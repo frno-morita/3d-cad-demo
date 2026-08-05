@@ -1,0 +1,65 @@
+//! Semantic / BIM element model, IFC-aligned. Owned by task `0.6`.
+//!
+//! [`ElementClass`] `{ Wall, Slab, Column, Beam, Roof, Opening, Space, Generic }`,
+//! [`Level`] `{ name, elevation }`, typed [`PropertySet`], and the [`Document`]
+//! root — which is also the undo snapshot unit.
+//!
+//! Per decision **D8**, georeferencing lives here rather than in the renderer:
+//! the `Document` carries an optional [`MapConversion`] (field-for-field
+//! equivalent to IFC4's `IfcMapConversion`), the active `Tolerance`, and a
+//! [`Unit`] display unit. Stored coordinates are **always metres**; changing the
+//! display unit must never rewrite them.
+//!
+//! ## What this layer is, and is not
+//!
+//! The model is the **semantic** half of an object — what it is, where it belongs,
+//! what it is worth in a schedule. The geometry is the kernel's, and the two are
+//! joined **by id, never by containment**: [`Element::solid`] holds a handle into
+//! task `0.4`'s solid arena. That split is what lets geometry be regenerated
+//! without rewriting semantics, and a property edit avoid invalidating a
+//! tessellation.
+//!
+//! Three invariants run through every module here:
+//!
+//! 1. **Metres, f64, model space.** Every stored magnitude. The display unit
+//!    ([`unit`]) and the georeference ([`georef`]) are read-time transforms, applied
+//!    at the UI and at import/export respectively — never in the kernel, never per
+//!    frame.
+//! 2. **Ids, not references** (`AGENTS.md` invariant 7). Nothing here holds an
+//!    `Rc<RefCell<>>` or an index. That is what makes [`Document`] clone into a
+//!    complete, acyclic undo snapshot for task `1.2`, and what makes
+//!    [`ElementId`] / [`LevelId`] newtypes over `EntityId` necessary rather than
+//!    decorative: the model's two arenas and the kernel's topology arenas are three
+//!    id spaces whose raw handles are indistinguishable.
+//! 3. **A relation is consistent or it is refused.** The voiding relation
+//!    (`Opening -> host`, IFC's `IfcRelVoidsElement`) is stored in both directions,
+//!    so only [`Document`] may edit it, and [`Document::validate`] proves the two
+//!    halves agree.
+//!
+//! ## Module map
+//!
+//! | Module | Contents |
+//! | --- | --- |
+//! | [`store`] | The model's generational arena — its own id space |
+//! | [`unit`] | Display units and dimension-aware conversion |
+//! | [`property`] | Typed `PropertyValue` / `PropertySet` |
+//! | [`georef`] | `MapConversion` / `ProjectedCrs` (D8) |
+//! | [`level`] | `Level`: a named horizontal datum |
+//! | [`element`] | `ElementClass`, `Element`, the IFC mapping |
+//! | [`document`] | `Document` root, the voiding relation, validation |
+
+pub mod document;
+pub mod element;
+pub mod georef;
+pub mod level;
+pub mod property;
+pub mod store;
+pub mod unit;
+
+pub use document::{Document, ElementId, LevelId, ModelIssue, VoidError};
+pub use element::{Element, ElementClass};
+pub use georef::{MapConversion, ProjectedCrs};
+pub use level::Level;
+pub use property::{PropertySet, PropertyValue};
+pub use store::Arena;
+pub use unit::Unit;

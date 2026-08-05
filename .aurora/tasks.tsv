@@ -9,20 +9,34 @@
 # Rules: own only your listed files. Never edit crate/src/lib.rs after SETUP-1.
 # 0.4 and GATE are deliberately single-agent -- do not split them.
 #
+# There is no priority column. WAVE is the priority band, and status/next print
+# rows in FILE order (rows() is a plain grep -- it does not sort), so within a
+# wave rows are ordered by how much they unblock:
+#   critical path first  ->  most tasks unblocked  ->  leaves last
+# A leaf task unblocks nothing, so it is the right pick only for a surplus agent.
+# Keep that ordering when adding rows, or `next` will misdirect the next agent.
+#
+TOOL-1	0	-	scripts/task.sh	Fix task.sh exit codes: done/mine reported failure on success
 SETUP-1	0	-	crate/src/lib.rs,crate/src/kernel/mod.rs,crate/src/model/mod.rs,crate/src/command/mod.rs	Module skeleton: create every mod.rs and register all modules in lib.rs
-SETUP-2	0	SETUP-1	crate/src/kernel/tol.rs,crate/src/kernel/geotrait.rs,crate/src/kernel/topo/id.rs	Contracts: signatures only (Tolerance, EntityId/PersistentName, ParametricCurve/Surface) with todo!() bodies
+SETUP-2	0	SETUP-1	crate/src/kernel/tol.rs,crate/src/kernel/geotrait.rs,crate/src/kernel/topo/id.rs	Contracts: Tolerance + ParametricCurve/Surface signatures with todo!() bodies; EntityId REAL and frozen (D10)
 0.1	1	SETUP-2	crate/src/kernel/tol.rs	Tolerance model (f64). Cross-product same_dir; non-transitivity test
 0.2	1	0.1	crate/src/kernel/geotrait.rs,crate/src/kernel/geom	Geometry traits + Line/Arc/Plane impls, mirroring truck-geotrait shapes
-0.3	1	SETUP-2	crate/src/kernel/topo/id.rs	Stable topological naming: EntityId arena handle + derivation-based PersistentName
-0.4	2	0.1,0.2,0.3	crate/src/kernel/topo	Topology entities + validate.rs. SINGLE AGENT, critical path, do not split
-0.5a	1	SETUP-1	crate/src/geometry/triangulate.rs	Triangulation with holes (hole-bridging, earcut approach). No new deps
-0.5b	3	0.4,0.5a	crate/src/kernel/tess.rs	Tessellation driver Solid -> MeshData; f64->f32 and origin-offset boundary
-0.6	1	0.3	crate/src/model	Semantic model: IFC-aligned elements, Level, PropertySet, Document, MapConversion
-0.7	1	SETUP-1	crate/src/camera.rs,crate/src/uniforms.rs	f64 camera + Ray/ray_from_ndc/world_to_ndc/pixels_per_metre_at
-0.8	2	0.7	crate/src/renderer.rs,crate/src/shaders/overlay.wgsl,crate/src/geometry/mod.rs	Overlay line pipeline + MeshData::edges(). Depends on 0.7 to avoid renderer.rs conflict
+0.3	1	SETUP-2	crate/src/kernel/topo/id.rs	Stable topological naming: derivation-based PersistentName (EntityId frozen by SETUP-2)
+0.7	1	SETUP-1	crate/src/camera.rs,crate/src/uniforms.rs,crate/src/wasm_api.rs,crate/src/scene.rs,crate/src/renderer.rs	f64 camera + Ray/ray_from_ndc/world_to_ndc/pixels_per_metre_at. Owns every f32 call site incl. wasm-gated ones
 1.0	1	SETUP-1	crate/src/command/parser.rs,crate/src/command/registry.rs	Command parser + registry. Pure string handling, highest test value in Phase 1
-1.1	2	1.0	crate/src/command/session.rs	Modal command state machine emitting PromptState
+0.5a	1	SETUP-1	crate/src/geometry/triangulate.rs	Triangulation with holes (hole-bridging, earcut approach). No new deps
+0.6	1	SETUP-2	crate/src/model	Semantic model: IFC-aligned elements, Level, PropertySet, Document, MapConversion
 2.0	1	SETUP-1	crate/src/pick.rs	Ray/primitive math: Moller-Trumbore ray_triangle, ray_aabb
-4.0	2	0.7	crate/src/gumball.rs	Gumball handle geometry, hit_test, drag math, constant screen size
 5.0	1	SETUP-1	crate/src/cplane.rs	CPlane frame math incl. arbitrary-axis algorithm. Self-contained
+TOOL-3	1	-	scripts/task.sh	done: surface verify output, attribute failures to other live claims, --force escape hatch
+TOOL-4	1	TOOL-3	scripts/task.sh	done: gate on wasm32 build too (host tests cannot see wasm-gated files); claim: warn on duplicate owner
+TOOL-2	1	TOOL-3	.github/workflows/ci.yml,scripts/task_selftest.sh	CI workflow (test:core + lint:core + typecheck + shellcheck) and a permanent task.sh exit-code selftest
+TOOL-5	1	TOOL-4	scripts/task.sh	done: name the offending file on fmt/clippy failures; stop advising crate-wide cargo fmt
+0.4	2	0.1,0.2,0.3	crate/src/kernel/topo	Topology entities + validate.rs. SINGLE AGENT, critical path, do not split
+0.8	2	0.7	crate/src/renderer.rs,crate/src/shaders/overlay.wgsl,crate/src/geometry/mod.rs	Overlay line pipeline + MeshData::edges(). MUST follow 0.7: both own renderer.rs
+1.1	2	1.0	crate/src/command/session.rs	Modal command state machine emitting PromptState
+4.0	2	0.7	crate/src/gumball.rs	Gumball handle geometry, hit_test, drag math, constant screen size
+1.2	2	0.6	crate/src/command/history.rs	Undo/redo: one record per completed command, capped ring of Document snapshots
+0.5b	3	0.4,0.5a	crate/src/kernel/tess.rs	Tessellation driver Solid -> MeshData; f64->f32 and origin-offset boundary
 GATE	3	0.5b,0.6	-	Phase 0 verification gate: L-plan mass via B-rep, no visible change. SINGLE AGENT
+3.0	3	0.4,0.7	crate/src/snap.rs	Object snaps: exact candidates from topology, Rhino kind-priority then pixel ranking

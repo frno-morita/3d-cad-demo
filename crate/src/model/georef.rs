@@ -1,0 +1,649 @@
+//! Georeferencing: [`MapConversion`] and [`ProjectedCrs`]. Task `0.6`, decision
+//! **D8**.
+//!
+//! Three coordinate frames are kept explicitly separate, which is IFC's model and
+//! the one that survives contact with real projects:
+//!
+//! 1. **Model space** — every stored coordinate. SI metres, f64, origin at the
+//!    project base point, bounded to roughly ±1e4 m by construction.
+//! 2. **Projected space** — the real-world CRS. This module. A 1e6 m easting lives
+//!    *here*, never in the model, which is what keeps the 1e-7 m linear tolerance
+//!    meaningful: f64 resolves ~2e-12 m at 1e4 m but only ~1e-10 m at 1e6 m.
+//! 3. **Render space** — f32, relative to the render offset. Produced in
+//!    `kernel/tess.rs`; never stored.
+//!
+//! **Applied only at import, export and coordinate annotation.** Never in the
+//! kernel, never per frame. Georeferencing a document must not move a single
+//! stored coordinate — a survey offset that reached the kernel would defeat the
+//! whole scheme, and [`super::Document`]'s tests pin that it does not.
+
+use glam::DVec3;
+
+/// The target coordinate reference system of a [`MapConversion`], after IFC's
+/// `IfcProjectedCRS`.
+///
+/// `name` is authoritative and is what round-trips through IFC; `epsg` is a parsed
+/// convenience. The two cannot disagree, because [`ProjectedCrs::named`] derives
+/// the code from the name and [`ProjectedCrs::from_epsg`] derives the name from the
+/// code. A struct where a caller could set `name = "EPSG:25832"` alongside
+/// `epsg = Some(27700)` would eventually be handed to a reprojection library, and
+/// the disagreement would surface as a site in the wrong country.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProjectedCrs {
+    name: String,
+    epsg: Option<u32>,
+}
+
+impl ProjectedCrs {
+    /// A CRS from its name, e.g. `"EPSG:25832"` or `"Site Grid"`.
+    ///
+    /// An `EPSG:<digits>` name (case-insensitive) also yields the numeric code.
+    /// Anything else is a named engineering grid with no EPSG identity, which is
+    /// legitimate and common on projects with a local grid.
+    pub fn named(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let epsg = parse_epsg(&name);
+        Self { name, epsg }
+    }
+
+    /// A CRS from an EPSG code, named canonically `EPSG:<code>`.
+    pub fn from_epsg(code: u32) -> Self {
+        Self {
+            name: format!("EPSG:{code}"),
+            epsg: Some(code),
+        }
+    }
+
+    /// The CRS name as it will be written out.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The EPSG code, when the name carries one.
+    pub const fn epsg(&self) -> Option<u32> {
+        self.epsg
+    }
+}
+
+/// The EPSG code in an `EPSG:<digits>` name, if that is what this is.
+///
+/// Deliberately strict: exactly the prefix, then digits that fit a `u32`, and
+/// nothing else. `"EPSG:25832 (ETRS89)"` is rejected rather than guessed at,
+/// because a georeference that is *nearly* right is worse than one that is
+/// explicitly unidentified.
+fn parse_epsg(name: &str) -> Option<u32> {
+    if !name.get(..5)?.eq_ignore_ascii_case("EPSG:") {
+        return None;
+    }
+    let digits = name.get(5..)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Model space to projected space, field-for-field equivalent to IFC4's
+/// `IfcMapConversion`.
+///
+/// The transform is a **similarity**: rotate about +Z by the angle the x-axis
+/// pair encodes, scale uniformly, translate. So it preserves angles and multiplies
+/// every distance by exactly `scale` — pinned by tests, and the property that makes
+/// it safe to state a tolerance in either frame.
+///
+/// Two design notes worth keeping:
+///
+/// - **The axis pair is stored as given and normalised on use.** IFC's
+///   `XAxisAbscissa` / `XAxisOrdinate` are direction *components*, not a unit
+///   vector, and a file may carry `(3, 4)`. Normalising at construction would
+///   export different numbers than were imported; not normalising at all would let
+///   the vector's length multiply into the transform, silently scaling the site by
+///   5x in that example. Both are real failure modes, so the numbers are preserved
+///   and [`MapConversion::basis`] divides the length out. A bulk caller can hoist
+///   that one `sqrt`; per **D8** this runs at import and export only.
+/// - **`scale` applies to all three axes.** IFC4 has a single `Scale`, documented
+///   as converting the length unit of the engineering CRS to that of the map CRS —
+///   a unit conversion, which is isotropic by nature. IFC4.3's `ScaleY` / `ScaleZ`
+///   describe the anisotropic case; adding them is an additive change to this
+///   struct (**D12**), whereas making `scale` mean "horizontal grid factor only"
+///   later would silently reinterpret every stored document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapConversion {
+    target_crs: ProjectedCrs,
+    eastings: f64,
+    northings: f64,
+    orthogonal_height: f64,
+    x_axis_abscissa: f64,
+    x_axis_ordinate: f64,
+    scale: f64,
+}
+
+impl MapConversion {
+    /// The IFC field-for-field constructor.
+    ///
+    /// `None` unless every value is finite, `scale` is strictly positive, and the
+    /// axis pair has a usable length. Each rejection is a real import defect:
+    /// a zero axis pair specifies no rotation at all, a zero or negative scale
+    /// makes the transform non-invertible (and a mirrored coordinate system is not
+    /// a similarity), and a non-finite field poisons every coordinate it touches.
+    pub fn new(
+        target_crs: ProjectedCrs,
+        eastings: f64,
+        northings: f64,
+        orthogonal_height: f64,
+        x_axis_abscissa: f64,
+        x_axis_ordinate: f64,
+        scale: f64,
+    ) -> Option<Self> {
+        let finite = [
+            eastings,
+            northings,
+            orthogonal_height,
+            x_axis_abscissa,
+            x_axis_ordinate,
+            scale,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite || scale <= 0.0 {
+            return None;
+        }
+        let conversion = Self {
+            target_crs,
+            eastings,
+            northings,
+            orthogonal_height,
+            x_axis_abscissa,
+            x_axis_ordinate,
+            scale,
+        };
+        // Rejects a pair with no usable direction: `(0, 0)`, or one whose length
+        // overflows even `hypot`.
+        conversion.basis().map(|_| conversion)
+    }
+
+    /// The ergonomic constructor: a rotation about +Z in radians, measured from
+    /// grid east towards grid north, rather than a pair of axis components.
+    ///
+    /// Equivalent to [`MapConversion::new`] with `(cos(rotation), sin(rotation))`,
+    /// which is a unit pair by construction and therefore always usable.
+    pub fn with_rotation(
+        target_crs: ProjectedCrs,
+        eastings: f64,
+        northings: f64,
+        orthogonal_height: f64,
+        rotation: f64,
+        scale: f64,
+    ) -> Option<Self> {
+        if !rotation.is_finite() {
+            return None;
+        }
+        Self::new(
+            target_crs,
+            eastings,
+            northings,
+            orthogonal_height,
+            rotation.cos(),
+            rotation.sin(),
+            scale,
+        )
+    }
+
+    /// The target CRS.
+    pub const fn target_crs(&self) -> &ProjectedCrs {
+        &self.target_crs
+    }
+
+    /// Easting of the model origin, in the target CRS's length unit.
+    pub const fn eastings(&self) -> f64 {
+        self.eastings
+    }
+
+    /// Northing of the model origin.
+    pub const fn northings(&self) -> f64 {
+        self.northings
+    }
+
+    /// Height of the model origin (model `z = 0`) above the CRS's vertical datum.
+    pub const fn orthogonal_height(&self) -> f64 {
+        self.orthogonal_height
+    }
+
+    /// `XAxisAbscissa`: the easting component of the model's +X direction, as
+    /// stored. Not normalised — see the type-level note.
+    pub const fn x_axis_abscissa(&self) -> f64 {
+        self.x_axis_abscissa
+    }
+
+    /// `XAxisOrdinate`: the northing component of the model's +X direction, as
+    /// stored.
+    pub const fn x_axis_ordinate(&self) -> f64 {
+        self.x_axis_ordinate
+    }
+
+    /// The uniform scale factor.
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// The normalised axis pair `(cos, sin)`, with the stored vector's length
+    /// divided out.
+    ///
+    /// `None` only if the pair has no usable direction, which
+    /// [`MapConversion::new`] already rejects — so it is `Some` for every value
+    /// that exists. Public so a bulk import/export can hoist the `sqrt` out of a
+    /// loop.
+    ///
+    /// `hypot` rather than `sqrt(a * a + b * b)`, which is not a micro-optimisation:
+    /// squaring loses the whole magnitude band above ~1e154, and `kernel::tol`
+    /// documents that band as a real fail-closed limit precisely because
+    /// `DVec3::length` has it. `hypot` scales its inputs, so this normalisation
+    /// holds across the full range of finite components.
+    pub fn basis(&self) -> Option<(f64, f64)> {
+        let length = self.x_axis_abscissa.hypot(self.x_axis_ordinate);
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        let (cos, sin) = (self.x_axis_abscissa / length, self.x_axis_ordinate / length);
+        (cos.is_finite() && sin.is_finite()).then_some((cos, sin))
+    }
+
+    /// The rotation from grid east to the model's +X axis, in radians, in
+    /// `(-pi, pi]`.
+    ///
+    /// Derived from the stored pair rather than stored separately: two
+    /// representations of one angle is one representation too many.
+    pub fn rotation(&self) -> f64 {
+        self.x_axis_ordinate.atan2(self.x_axis_abscissa)
+    }
+
+    /// Model space to projected space: `(easting, northing, height)`.
+    ///
+    /// Packed into a `DVec3` because that is what the caller has, not because a
+    /// projected coordinate is a vector in model space — the two frames must not be
+    /// mixed, and the only functions that convert between them are this one and
+    /// [`MapConversion::model_from_map`].
+    pub fn map_from_model(&self, point: DVec3) -> DVec3 {
+        let (cos, sin) = self.basis().unwrap_or((1.0, 0.0));
+        DVec3::new(
+            self.eastings + self.scale * (cos * point.x - sin * point.y),
+            self.northings + self.scale * (sin * point.x + cos * point.y),
+            self.orthogonal_height + self.scale * point.z,
+        )
+    }
+
+    /// Projected space back to model space. The exact inverse of
+    /// [`MapConversion::map_from_model`], up to f64 rounding.
+    ///
+    /// Note what the round trip costs: at a 1e6 m easting, f64 resolves about
+    /// 1e-10 m, so a coordinate that has been through projected space and back
+    /// carries error four orders of magnitude *above* the 1e-7 m linear tolerance.
+    /// That is exactly why D8 keeps survey offsets out of the model instead of
+    /// storing large coordinates and converting on the fly.
+    pub fn model_from_map(&self, point: DVec3) -> DVec3 {
+        let (cos, sin) = self.basis().unwrap_or((1.0, 0.0));
+        let east = (point.x - self.eastings) / self.scale;
+        let north = (point.y - self.northings) / self.scale;
+        DVec3::new(
+            cos * east + sin * north,
+            cos * north - sin * east,
+            (point.z - self.orthogonal_height) / self.scale,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    /// Relative comparison. Projected coordinates reach 1e6 m, where f64 resolves
+    /// ~1e-10 m, so an absolute tolerance would be testing the magnitude of the
+    /// test data rather than the transform.
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    fn close_point(a: DVec3, b: DVec3) -> bool {
+        close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z)
+    }
+
+    fn crs() -> ProjectedCrs {
+        ProjectedCrs::from_epsg(25832)
+    }
+
+    /// A realistic ETRS89/UTM32N site: a 1e6 m easting, a 6e6 m northing, rotated
+    /// off grid north, at unit scale.
+    fn utm32n() -> MapConversion {
+        MapConversion::with_rotation(crs(), 512_345.678, 6_179_876.543, 42.5, 0.3, 1.0)
+            .expect("a realistic georeference must be constructible")
+    }
+
+    fn model_points() -> [DVec3; 5] {
+        [
+            DVec3::ZERO,
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::new(-37.5, 82.25, 12.0),
+            // The far edge of the model domain (see D8).
+            DVec3::new(1e4, -1e4, 1e3),
+        ]
+    }
+
+    /// The defining property of a similarity: every distance is multiplied by
+    /// exactly `scale`. This is what lets a tolerance stated in one frame mean
+    /// something in the other.
+    #[test]
+    fn the_conversion_scales_every_distance_by_exactly_the_scale_factor() {
+        for scale in [0.5, 1.0, 0.999_6, 3.280_839_895_013_123] {
+            let conversion =
+                MapConversion::with_rotation(crs(), 1e6, 6e6, 10.0, 0.7, scale).expect("valid");
+            let points = model_points();
+            for (i, &a) in points.iter().enumerate() {
+                for &b in &points[i + 1..] {
+                    let model_distance = (b - a).length();
+                    let map_distance =
+                        (conversion.map_from_model(b) - conversion.map_from_model(a)).length();
+                    assert!(
+                        close(map_distance, scale * model_distance),
+                        "scale {scale}: {model_distance} -> {map_distance}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A similarity preserves angles. If it did not, a right angle in the model
+    /// would not be a right angle on the survey drawing.
+    #[test]
+    fn the_conversion_preserves_angles() {
+        let conversion = utm32n();
+        let origin = DVec3::new(3.0, -4.0, 5.0);
+        let arms = [
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Z,
+            DVec3::new(1.0, 2.0, 3.0).normalize(),
+        ];
+        let mapped_origin = conversion.map_from_model(origin);
+        for (i, &u) in arms.iter().enumerate() {
+            for &v in &arms[i + 1..] {
+                let before = u.angle_between(v);
+                let after = (conversion.map_from_model(origin + v) - mapped_origin)
+                    .angle_between(conversion.map_from_model(origin + u) - mapped_origin);
+                assert!(close(before, after), "{before} != {after}");
+            }
+        }
+    }
+
+    /// Round trip, at realistic survey magnitudes. The relative bound is the point:
+    /// this is the accuracy D8 gives up by converting, and it is why the model does
+    /// not store projected coordinates.
+    #[test]
+    fn model_to_map_and_back_recovers_the_point() {
+        for conversion in [
+            utm32n(),
+            MapConversion::new(crs(), 0.0, 0.0, 0.0, 1.0, 0.0, 1.0).expect("identity"),
+            MapConversion::with_rotation(crs(), -1e5, 2e5, -30.0, -2.1, 0.5).expect("valid"),
+        ] {
+            for point in model_points() {
+                let there = conversion.map_from_model(point);
+                let back = conversion.model_from_map(there);
+                assert!(close_point(back, point), "{point} -> {there} -> {back}");
+            }
+        }
+    }
+
+    /// And the other direction, starting from projected coordinates as an importer
+    /// would.
+    #[test]
+    fn map_to_model_and_back_recovers_the_coordinate() {
+        let conversion = utm32n();
+        for point in [
+            DVec3::new(512_345.678, 6_179_876.543, 42.5),
+            DVec3::new(512_400.0, 6_179_900.0, 51.25),
+            DVec3::new(500_000.0, 6_180_000.0, 0.0),
+        ] {
+            let model = conversion.model_from_map(point);
+            let back = conversion.map_from_model(model);
+            assert!(close_point(back, point), "{point} -> {model} -> {back}");
+        }
+    }
+
+    /// The unrotated, unscaled, unshifted conversion is the identity. A transform
+    /// that quietly reorders or flips axes would still pass a round-trip test, so
+    /// this pins the actual mapping: model +X to easting, model +Y to northing,
+    /// model +Z to height.
+    #[test]
+    fn the_null_conversion_is_the_identity_and_fixes_the_axis_mapping() {
+        let identity = MapConversion::new(crs(), 0.0, 0.0, 0.0, 1.0, 0.0, 1.0).expect("valid");
+        for point in model_points() {
+            assert_eq!(identity.map_from_model(point), point);
+            assert_eq!(identity.model_from_map(point), point);
+        }
+        assert_eq!(identity.rotation(), 0.0);
+
+        // Z-up, right-handed (`AGENTS.md` invariant 5): +X is east, +Y is north.
+        let offset = MapConversion::new(crs(), 100.0, 200.0, 300.0, 1.0, 0.0, 1.0).expect("valid");
+        assert_eq!(
+            offset.map_from_model(DVec3::ZERO),
+            DVec3::new(100.0, 200.0, 300.0)
+        );
+        assert_eq!(
+            offset.map_from_model(DVec3::X),
+            DVec3::new(101.0, 200.0, 300.0)
+        );
+        assert_eq!(
+            offset.map_from_model(DVec3::Y),
+            DVec3::new(100.0, 201.0, 300.0)
+        );
+        assert_eq!(
+            offset.map_from_model(DVec3::Z),
+            DVec3::new(100.0, 200.0, 301.0)
+        );
+    }
+
+    /// The rotation is about **+Z only**: height is a translation and a scale, never
+    /// a rotation. A conversion that tilted the model would put a level's elevation
+    /// at a different height depending on where on site it was measured.
+    #[test]
+    fn rotation_is_about_the_vertical_axis_alone() {
+        let conversion =
+            MapConversion::with_rotation(crs(), 1e6, 6e6, 25.0, FRAC_PI_2, 1.0).expect("valid");
+        // A quarter turn: model +X becomes grid north, model +Y becomes grid west.
+        let origin = conversion.map_from_model(DVec3::ZERO);
+        assert!(close_point(
+            conversion.map_from_model(DVec3::X) - origin,
+            DVec3::Y
+        ));
+        assert!(close_point(
+            conversion.map_from_model(DVec3::Y) - origin,
+            -DVec3::X
+        ));
+        // Z is untouched by the rotation at any angle.
+        for rotation in [0.0, 0.3, FRAC_PI_4, FRAC_PI_2, PI, -1.7] {
+            let conversion =
+                MapConversion::with_rotation(crs(), 0.0, 0.0, 0.0, rotation, 1.0).expect("valid");
+            for z in [-10.0, 0.0, 3.5] {
+                assert_eq!(conversion.map_from_model(DVec3::new(0.0, 0.0, z)).z, z);
+            }
+        }
+    }
+
+    /// The hazard the type-level note describes. IFC's axis attributes are
+    /// components, not a unit vector, so a file may carry `(3, 4)`. If the length
+    /// were not divided out it would multiply into the transform and scale the whole
+    /// site by 5.
+    #[test]
+    fn the_axis_pairs_length_does_not_leak_into_the_transform() {
+        let unit = MapConversion::new(crs(), 1e6, 6e6, 0.0, 0.6, 0.8, 1.0).expect("valid");
+        let scaled = MapConversion::new(crs(), 1e6, 6e6, 0.0, 3.0, 4.0, 1.0).expect("valid");
+        let tiny = MapConversion::new(crs(), 1e6, 6e6, 0.0, 6e-9, 8e-9, 1.0).expect("valid");
+        // Far outside any plausible file, and the reason `basis` uses `hypot`: a
+        // `sqrt(a * a + b * b)` normalisation overflows here and reports no usable
+        // direction, which `kernel::tol` documents as a real limit of
+        // `DVec3::length`. This module does not inherit it.
+        let huge = MapConversion::new(crs(), 1e6, 6e6, 0.0, 3e200, 4e200, 1.0).expect("valid");
+
+        for point in model_points() {
+            let expected = unit.map_from_model(point);
+            assert!(
+                close_point(scaled.map_from_model(point), expected),
+                "(3, 4)"
+            );
+            assert!(
+                close_point(tiny.map_from_model(point), expected),
+                "(6e-9, 8e-9)"
+            );
+            assert!(
+                close_point(huge.map_from_model(point), expected),
+                "(3e200, 4e200)"
+            );
+        }
+        assert!(close(scaled.rotation(), unit.rotation()));
+        // The stored numbers are preserved, so an export round-trips what it read.
+        assert_eq!(scaled.x_axis_abscissa(), 3.0);
+        assert_eq!(scaled.x_axis_ordinate(), 4.0);
+        assert!(close(scaled.basis().expect("usable").0, 0.6));
+        assert!(close(scaled.basis().expect("usable").1, 0.8));
+    }
+
+    #[test]
+    fn rotation_round_trips_through_the_axis_pair() {
+        // Endpoints excluded: at exactly pi the sign of `atan2` on the returned
+        // branch is a boundary case, and at -pi the round trip legitimately lands
+        // on +pi. The claim here is about the interior.
+        for rotation in [0.0, 0.3, FRAC_PI_4, FRAC_PI_2, 2.0, -0.3, -FRAC_PI_2, -3.0] {
+            let conversion =
+                MapConversion::with_rotation(crs(), 0.0, 0.0, 0.0, rotation, 1.0).expect("valid");
+            assert!(
+                close(conversion.rotation(), rotation),
+                "{rotation} -> {}",
+                conversion.rotation()
+            );
+        }
+    }
+
+    /// `(0, 0)` specifies no rotation at all, and a pair whose length overflows
+    /// even `hypot` has no direction this code can recover. Both fail closed rather
+    /// than producing a `NaN` transform that would quietly poison every exported
+    /// coordinate.
+    #[test]
+    fn a_conversion_with_no_usable_axis_direction_is_rejected() {
+        for (abscissa, ordinate) in [(0.0, 0.0), (-0.0, 0.0), (0.0, -0.0), (f64::MAX, f64::MAX)] {
+            assert!(
+                MapConversion::new(crs(), 0.0, 0.0, 0.0, abscissa, ordinate, 1.0).is_none(),
+                "({abscissa}, {ordinate}) must be rejected"
+            );
+        }
+        // But a merely extreme pair is usable, since `hypot` does not square.
+        assert!(MapConversion::new(crs(), 0.0, 0.0, 0.0, 1e-200, 1e-200, 1.0).is_some());
+        assert!(MapConversion::new(crs(), 0.0, 0.0, 0.0, 1e200, 1e200, 1.0).is_some());
+    }
+
+    /// A non-positive scale is not a similarity: zero collapses the site to a point
+    /// and negative mirrors it, which would turn a right-handed model into a
+    /// left-handed one without saying so.
+    #[test]
+    fn a_non_positive_or_non_finite_scale_is_rejected() {
+        for scale in [0.0, -1.0, -0.5, f64::NAN, f64::INFINITY] {
+            assert!(
+                MapConversion::new(crs(), 0.0, 0.0, 0.0, 1.0, 0.0, scale).is_none(),
+                "scale {scale} must be rejected"
+            );
+        }
+        assert!(MapConversion::new(crs(), 0.0, 0.0, 0.0, 1.0, 0.0, 1e-6).is_some());
+    }
+
+    #[test]
+    fn non_finite_fields_are_rejected() {
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        for value in bad {
+            assert!(MapConversion::new(crs(), value, 0.0, 0.0, 1.0, 0.0, 1.0).is_none());
+            assert!(MapConversion::new(crs(), 0.0, value, 0.0, 1.0, 0.0, 1.0).is_none());
+            assert!(MapConversion::new(crs(), 0.0, 0.0, value, 1.0, 0.0, 1.0).is_none());
+            assert!(MapConversion::new(crs(), 0.0, 0.0, 0.0, value, 0.0, 1.0).is_none());
+            assert!(MapConversion::new(crs(), 0.0, 0.0, 0.0, 1.0, value, 1.0).is_none());
+            assert!(MapConversion::with_rotation(crs(), 0.0, 0.0, 0.0, value, 1.0).is_none());
+        }
+    }
+
+    /// Every conversion that exists has a usable basis, so `map_from_model` never
+    /// has to invent one. This pins the constructor's guarantee rather than the
+    /// fallback.
+    #[test]
+    fn every_constructible_conversion_has_a_usable_basis() {
+        for conversion in [
+            utm32n(),
+            MapConversion::new(crs(), 0.0, 0.0, 0.0, 1.0, 0.0, 1.0).expect("valid"),
+            MapConversion::new(crs(), 1e6, 6e6, 0.0, 3.0, 4.0, 0.999_6).expect("valid"),
+        ] {
+            let (cos, sin) = conversion.basis().expect("constructible implies usable");
+            assert!(close(cos * cos + sin * sin, 1.0), "the basis must be unit");
+        }
+    }
+
+    /// Survey magnitude belongs to the conversion, not to the model — the D8
+    /// invariant stated in the only place it can be measured. A 1e6 m easting is
+    /// reachable in projected space while the model coordinate that produced it
+    /// stays inside the ±1e4 m band where the kernel's tolerances are meaningful.
+    #[test]
+    fn survey_magnitude_lives_in_the_conversion_not_in_the_model() {
+        let conversion = utm32n();
+        let model = DVec3::new(12.5, -8.0, 3.0);
+        let map = conversion.map_from_model(model);
+        assert!(
+            map.x > 5e5 && map.y > 6e6,
+            "projected space is large: {map}"
+        );
+        assert!(
+            model.length() < 1e4,
+            "and the model coordinate stays small: {model}"
+        );
+        // f64 at 6e6 m resolves ~1e-9 m, so the 1e-7 m linear tolerance would sit
+        // barely two orders above the noise floor if these coordinates were stored,
+        // against five orders of margin inside the ±1e4 m model domain.
+        let resolution_at = |magnitude: f64| magnitude.abs() * f64::EPSILON;
+        assert!(resolution_at(map.y) > 1e-10 && resolution_at(map.y) < 1e-8);
+        assert!(resolution_at(1e4) < 1e-11);
+    }
+
+    #[test]
+    fn an_epsg_name_and_its_code_cannot_disagree() {
+        let from_code = ProjectedCrs::from_epsg(25832);
+        assert_eq!(from_code.name(), "EPSG:25832");
+        assert_eq!(from_code.epsg(), Some(25832));
+        // Naming it back yields the same CRS, so import and export agree.
+        assert_eq!(ProjectedCrs::named("EPSG:25832"), from_code);
+        assert_eq!(ProjectedCrs::named("epsg:25832").epsg(), Some(25832));
+        assert_eq!(ProjectedCrs::named("EPSG:27700").epsg(), Some(27700));
+    }
+
+    /// A local engineering grid has no EPSG identity, and that is a legitimate
+    /// state rather than a missing value to be guessed at.
+    #[test]
+    fn a_name_that_is_not_an_epsg_code_has_no_code() {
+        for name in [
+            "Site Grid",
+            "",
+            "EPSG:",
+            "EPSG:25832 (ETRS89 / UTM 32N)",
+            "EPSG-25832",
+            "EPSG:abc",
+            "EPSG: 25832",
+            "25832",
+            // `u32::from_str` accepts a leading `+`, so without the explicit
+            // digit check this one would parse. A CRS name is matched, not
+            // interpreted — no IFC file writes `EPSG:+25832`, and accepting a
+            // spelling is far harder to withdraw later than to add (**D12**).
+            "EPSG:+25832",
+            "EPSG:-25832",
+            // Beyond u32, so not a code this type can carry. Rejected rather than
+            // truncated.
+            "EPSG:99999999999",
+        ] {
+            let crs = ProjectedCrs::named(name);
+            assert_eq!(crs.epsg(), None, "{name:?} must not yield a code");
+            assert_eq!(crs.name(), name, "the name is preserved verbatim");
+        }
+    }
+}

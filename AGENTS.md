@@ -18,6 +18,52 @@ Load the **`task-coordination`** skill for the full workflow. The task graph is
 If nothing is claimable, ask the user — do not invent work and do not take a
 task another agent holds.
 
+**One task per agent session. Stop after it.** Finish the task, `done` it, update
+`PLAN.md`, report — then end. Do not claim a second task in the same session,
+even when `next` is full and the second task looks small.
+
+The reason is context, not tidiness. By the end of one task the window is already
+carrying that task's files, its test output, and every `done` refusal along the
+way; a second task starts from that residue rather than from a clean read of the
+code. That is when an agent starts pattern-matching against what it happens to
+remember instead of what is in the file — which in this repo means guessing at a
+tolerance, an ownership boundary or an invariant it half-recalls. A fresh session
+re-reads `PLAN.md` and `AGENTS.md`, which is exactly the behaviour the task graph
+assumes. Two sequential sessions cost a few seconds of startup; one over-long
+session costs a silent violation nobody traces back for days.
+
+Corollaries:
+
+- **Hold exactly one claim at a time.** `claim` warns when a name already holds a
+  live claim — treat that warning as a stop, not a note.
+- **A blocked task is not a licence to start another.** If `done` refuses because
+  a neighbour's file is red, wait, or release and report. Do not fill the wait by
+  claiming something else.
+- **The user decides what comes next.** Report the board and stop, even if the
+  next task is obvious.
+
+## Ending a session
+
+When the work is genuinely finished — the task is `done`, `PLAN.md` is updated,
+the board is reported, and you are not waiting on anything — close the final
+message with this line, as its own paragraph, exactly:
+
+    Done for now 🎉 Thank you for your cooperation.
+
+The emoji is requested explicitly by the user, which overrides the usual
+no-emoji default. Keep it.
+
+It is a **signal, not decoration**: it is how a reader tells an agent that
+finished apart from an agent that merely stopped. So do not write it when:
+
+- you are mid-task, or `done` refused;
+- you released a claim without completing the work — say what blocked you;
+- you are asking a question or offering options, including "what next?";
+- you are reporting a blocker and waiting on someone.
+
+If in doubt, leave it off. A missing sign-off costs nothing; a false one claims
+the work is complete when it is not.
+
 ## Non-negotiable invariants
 
 Violating any of these requires an explicit decision recorded in `PLAN.md`.
@@ -50,6 +96,26 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 
 7. **Entities are referenced by generational id, not index or `Rc<RefCell<>>`.**
    Arenas snapshot cleanly for undo and serialize without cycles.
+
+8. **When two designs both satisfy the invariants above, take the one that will
+   not need a breaking change later** (**D12**). Name the extension you are
+   leaving room for; if you cannot name one, this rule does not apply and the
+   simpler design wins.
+
+   The roadmap is the evidence, not speculation. `PLAN.md` already warns that
+   hardcoding `z = 0` means rewriting all six Phase 3 tools — CPlanes are Phase 5,
+   so a point type with no frame field is a known future rewrite, not a
+   hypothetical one. The same test applies to units (`Angle`, not a bare `f64`
+   whose degrees-or-radians depends on a field name), to identity (an opaque id,
+   not a raw index), and to accepting syntax (adding an accepted form is
+   backwards-compatible; removing one is not — so when unsure, reject it now and
+   reserve it).
+
+   Two things this rule is **not**: it is not licence to build the extension
+   before it is needed — leave *room*, write the code for today — and it is not a
+   reason to add a dependency, widen file ownership, or exceed your claimed task.
+   Future-proofing that violates invariants 1-7 or the ownership rules is just a
+   violation with a nicer excuse.
 
 ## Commands
 

@@ -21,6 +21,10 @@ and are non-negotiable. The task graph is `.aurora/tasks.tsv`.
 
 ## If `next` lists one or more tasks
 
+**Pick exactly one, and end the session when it is done** — see "One task per
+agent session" in `AGENTS.md` for why. `next` listing five more tasks is not an
+invitation to take a second.
+
 1. Pick one. Prefer the **lowest wave number**; within a wave, prefer the task
    marked critical path in `PLAN.md` (currently `0.1` -> `0.2` -> `0.4`).
 2. Claim it before writing any code:
@@ -38,6 +42,7 @@ and are non-negotiable. The task graph is `.aurora/tasks.tsv`.
    This refuses unless `cargo test` and `clippy -D warnings` + `fmt --check` all
    pass. Then tick the checkbox in `PLAN.md` and append a line to its Session
    log. Both are required — that is how the next session knows where things are.
+6. **Report the board to the user and stop.** Do not claim anything else.
 
 ## If `next` prints `NOTHING AVAILABLE` (exit 3)
 
@@ -77,6 +82,11 @@ Leave a note in `PLAN.md` describing how far you got and what blocked you.
    `validate.rs` exists to catch.
 5. **Leave the build green.** `pnpm test:core` and `pnpm lint:core` must pass
    before you mark anything done.
+6. **Prefer the design that will not need a breaking change later**
+   (`AGENTS.md` invariant 8, **D12**). Name the extension you are leaving room
+   for — it should be something already on the roadmap, not speculation — and
+   record it. This never justifies exceeding your claimed files or adding a
+   dependency.
 
 ## Commands
 
@@ -90,4 +100,20 @@ Leave a note in `PLAN.md` describing how far you got and what blocked you.
 | `./scripts/task.sh show <id>` | Deps, files, state for one task |
 | `./scripts/task.sh mine [who]` | Active claims |
 
-Set `AURORA_AGENT` in your environment to avoid passing your name every time.
+## Your agent name — set it before you claim anything
+
+```sh
+export AURORA_AGENT=borealis    # then `claim <id>` needs no name argument
+```
+
+**Every concurrently running agent must use a different name.** This is not
+cosmetic. Ownership, `mine`, and stale-claim takeover are all keyed on the name,
+so two agents sharing one makes a genuine collision indistinguishable from your
+own earlier claim — which has already happened once in this repo and cost real
+time. `claim` now warns when a name already holds another live claim; if you see
+that warning and it was not you, stop and rename.
+
+Pick an unused name from the aurora vocabulary so they stay easy to tell apart —
+`borealis`, `australis`, `corona`, `airglow`, `substorm`, `keogram`. Avoid
+`opencode`, `agent`, `me`, and anything suffixed `-1` / `-a`: those are exactly
+the names two agents pick independently. `mine` shows who holds what.
