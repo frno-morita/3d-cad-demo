@@ -1,0 +1,19 @@
+# Supply-chain hardening (ChainDrop/Shai-Hulud): only install versions
+# published >= N minutes ago. 4320 = 3 days (use 1440 for 1 day).
+minimumReleaseAge: 4320
+
+# pnpm blocks dep build scripts by default. Add packages here ONLY after
+# verifying a legitimate build script is required (e.g. esbuild, sharp).
+# esbuild ships its native binary via a build script and is a transitive
+# dependency of Vite; without this, Vite's dev/build fails.
+onlyBuiltDependencies:
+  - esbuild
+
+# pnpm records the explicit build approvals here (written by
+# `pnpm approve-builds`). Keep in sync with onlyBuiltDependencies above.
+allowBuilds:
+  esbuild: true
+
+# Bypass the quarantine for a specific urgent, trusted version:
+# minimumReleaseAgeExclude:
+#   - 'some-pkg@1.2.3'

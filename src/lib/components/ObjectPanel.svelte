@@ -1,0 +1,128 @@
+<script lang="ts">
+  import { aurora } from "$lib/aurora/state.svelte";
+  import { Button } from "$lib/components/ui/button";
+  import * as Card from "$lib/components/ui/card";
+  import { Input } from "$lib/components/ui/input";
+  import { Label } from "$lib/components/ui/label";
+  import { Separator } from "$lib/components/ui/separator";
+
+  // Box parameters, in metres. Height runs along +Z.
+  let boxWidth = $state(6);
+  let boxDepth = $state(4);
+  let boxHeight = $state(3);
+
+  // Footprint for extrusion: a flat "x,y" list in the XY plane. Defaults to a
+  // concave L so the ear-clipping triangulator is visibly exercised.
+  let footprintText = $state("0,0\n8,0\n8,4\n3,4\n3,9\n0,9");
+  let extrudeHeight = $state(3.2);
+  let footprintError = $state<string | null>(null);
+
+  function addBox() {
+    // Offset each new box so they do not land on top of one another.
+    const n = aurora.objects.length;
+    aurora.addBox((n % 4) * 8 - 12, Math.floor(n / 4) * 8 - 8, 0, boxWidth, boxDepth, boxHeight);
+  }
+
+  function parseFootprint(text: string): number[] | null {
+    const points: number[] = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line === "") continue;
+      const parts = line.split(/[,\s]+/).filter(Boolean);
+      if (parts.length !== 2) return null;
+      const x = Number(parts[0]);
+      const y = Number(parts[1]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+      points.push(x, y);
+    }
+    return points.length >= 6 ? points : null;
+  }
+
+  function addExtrusion() {
+    const footprint = parseFootprint(footprintText);
+    if (!footprint) {
+      footprintError = "Need at least 3 lines of `x, y` numbers.";
+      return;
+    }
+    footprintError = null;
+    aurora.addExtrusion(footprint, 0, extrudeHeight);
+  }
+</script>
+
+<aside class="bg-card flex w-72 shrink-0 flex-col gap-3 overflow-y-auto border-l p-3">
+  <Card.Root class="gap-3 py-3">
+    <Card.Header class="px-3">
+      <Card.Title class="text-sm">Box</Card.Title>
+      <Card.Description class="text-xs">Metres; height rises along +Z.</Card.Description>
+    </Card.Header>
+    <Card.Content class="space-y-2 px-3">
+      <div class="grid grid-cols-3 gap-2">
+        <div class="space-y-1">
+          <Label for="bw" class="text-xs">W (x)</Label>
+          <Input id="bw" type="number" min="0.1" step="0.1" bind:value={boxWidth} class="h-7" />
+        </div>
+        <div class="space-y-1">
+          <Label for="bd" class="text-xs">D (y)</Label>
+          <Input id="bd" type="number" min="0.1" step="0.1" bind:value={boxDepth} class="h-7" />
+        </div>
+        <div class="space-y-1">
+          <Label for="bh" class="text-xs">H (z)</Label>
+          <Input id="bh" type="number" min="0.1" step="0.1" bind:value={boxHeight} class="h-7" />
+        </div>
+      </div>
+      <Button size="sm" class="w-full" disabled={!aurora.ready} onclick={addBox}>
+        Add box
+      </Button>
+    </Card.Content>
+  </Card.Root>
+
+  <Card.Root class="gap-3 py-3">
+    <Card.Header class="px-3">
+      <Card.Title class="text-sm">Extrude footprint</Card.Title>
+      <Card.Description class="text-xs">
+        One `x, y` per line in the XY plane. Concave outlines are supported.
+      </Card.Description>
+    </Card.Header>
+    <Card.Content class="space-y-2 px-3">
+      <textarea
+        bind:value={footprintText}
+        rows="6"
+        spellcheck="false"
+        class="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 w-full rounded-md border px-2 py-1.5 font-mono text-xs outline-none focus-visible:ring-3"
+      ></textarea>
+      <div class="space-y-1">
+        <Label for="eh" class="text-xs">Height (m)</Label>
+        <Input id="eh" type="number" min="0.1" step="0.1" bind:value={extrudeHeight} class="h-7" />
+      </div>
+      {#if footprintError}
+        <p class="text-destructive text-xs">{footprintError}</p>
+      {/if}
+      <Button size="sm" class="w-full" disabled={!aurora.ready} onclick={addExtrusion}>
+        Extrude
+      </Button>
+    </Card.Content>
+  </Card.Root>
+
+  <Separator />
+
+  <div class="space-y-1">
+    <div class="flex items-baseline justify-between">
+      <h2 class="text-sm font-medium">Objects</h2>
+      <span class="text-muted-foreground font-mono text-xs">{aurora.objects.length}</span>
+    </div>
+    {#if aurora.objects.length === 0}
+      <p class="text-muted-foreground text-xs">Nothing in the scene yet.</p>
+    {:else}
+      <ul class="space-y-1">
+        {#each aurora.objects as object (object.id)}
+          <li class="bg-muted/40 rounded-md px-2 py-1.5 text-xs">
+            <span class="font-medium">{object.kind}</span>
+            <span class="text-muted-foreground block font-mono text-[11px]">
+              {object.detail}
+            </span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+</aside>
