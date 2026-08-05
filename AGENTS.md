@@ -18,9 +18,23 @@ Load the **`task-coordination`** skill for the full workflow. The task graph is
 If nothing is claimable, ask the user — do not invent work and do not take a
 task another agent holds.
 
+When you *finish*, two skills run in order before you report:
+
+1. **`task-proposal`** — work you discovered that is ready to claim (a seam you
+   had to leave, a defect in a file you did not own, a requirement the next agent
+   will hit) becomes a row in `.aurora/tasks.tsv`.
+2. **`idea-capture`** — everything else you noticed becomes a one-line entry in
+   `.aurora/ideas.tsv`. If you are about to write "worth noting…" in your closing
+   message, it belongs there first. The standing `RECUR-IDEAS` task promotes or
+   rejects those later, with clean context.
+
+Filing either is not starting it; the one-task-per-session rule below still ends
+the session.
+
 **One task per agent session. Stop after it.** Finish the task, `done` it, update
-`PLAN.md`, report — then end. Do not claim a second task in the same session,
-even when `next` is full and the second task looks small.
+`PLAN.md`, file any follow-up rows, report — then end. Do not claim a second task
+in the same session, even when `next` is full and the second task looks small —
+including a row you just filed yourself.
 
 The reason is context, not tidiness. By the end of one task the window is already
 carrying that task's files, its test output, and every `done` refusal along the

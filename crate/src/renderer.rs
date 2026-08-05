@@ -7,11 +7,11 @@
 //!   unacceptable in architectural views. Falls back to 1x if unsupported.
 //! * Per-object uniforms via a **dynamic-offset** uniform buffer.
 
-use glam::{Mat4, Vec3};
+use glam::{DMat4, DVec3};
 use web_sys::HtmlCanvasElement;
 
 use crate::camera::OrbitCamera;
-use crate::geometry::primitives;
+use crate::geometry::{primitives, LineVertex, OverlayLines};
 use crate::scene::{vertex_layout, GpuMesh, Scene};
 use crate::uniforms::{align_to, Globals, ObjectData};
 
@@ -24,6 +24,11 @@ const GRID_MINOR_M: f32 = 1.0;
 const GRID_MAJOR_M: f32 = 10.0;
 /// How many objects the per-object uniform buffer can hold before it grows.
 const INITIAL_OBJECT_CAPACITY: u64 = 256;
+/// How many overlay line vertices fit before the buffer grows. Two per segment;
+/// the wireframe of a 12-edge box is 48, so this covers a modest scene without
+/// a single reallocation.
+const INITIAL_OVERLAY_CAPACITY: u64 = 4_096;
+const LINE_VERTEX_SIZE: u64 = std::mem::size_of::<LineVertex>() as u64;
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -38,6 +43,10 @@ pub struct Renderer {
 
     mesh_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
+    /// Overlay lines occluded by solids: wireframe, selection outlines.
+    overlay_pipeline: wgpu::RenderPipeline,
+    /// Overlay lines drawn through solids: gumball handles, snap markers.
+    overlay_on_top_pipeline: wgpu::RenderPipeline,
 
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
@@ -47,6 +56,18 @@ pub struct Renderer {
     object_bind_group_layout: wgpu::BindGroupLayout,
     object_stride: u64,
     object_capacity: u64,
+
+    /// One persistent, growable vertex buffer for every overlay line in the
+    /// frame — never a buffer per frame, which would allocate 60 times a second
+    /// and leave the driver to reclaim them.
+    overlay_buffer: wgpu::Buffer,
+    /// Capacity of `overlay_buffer`, in vertices.
+    overlay_capacity: u64,
+
+    /// Overlay lines for the next frame. Callers `clear()` and refill this each
+    /// frame; `render` uploads whatever it finds. Public because the producers
+    /// (tool previews, selection, the gumball) live outside the renderer.
+    pub overlay: OverlayLines,
 
     /// Ground quad carrying the procedural grid.
     ground: GpuMesh,
@@ -196,6 +217,10 @@ impl Renderer {
             label: Some("aurora-grid-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/grid.wgsl").into()),
         });
+        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aurora-overlay-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/overlay.wgsl").into()),
+        });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aurora-pipeline-layout"),
@@ -212,8 +237,11 @@ impl Renderer {
             sample_count,
             // Opaque: write depth, cull backfaces.
             PipelineOptions {
+                vertex_layout: vertex_layout(),
+                topology: wgpu::PrimitiveTopology::TriangleList,
                 blend: Some(wgpu::BlendState::REPLACE),
                 depth_write: true,
+                depth_compare: wgpu::CompareFunction::Less,
                 cull_back: true,
             },
         );
@@ -228,11 +256,54 @@ impl Renderer {
             // Blended overlay: depth-tested so solids occlude it, but it must
             // not write depth. Double-sided so it is visible from below.
             PipelineOptions {
+                vertex_layout: vertex_layout(),
+                topology: wgpu::PrimitiveTopology::TriangleList,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 depth_write: false,
+                depth_compare: wgpu::CompareFunction::Less,
                 cull_back: false,
             },
         );
+
+        // Two overlay pipelines differing only in the depth comparison. Both
+        // are `LineList` over the same vertex buffer, so a frame costs two draw
+        // calls regardless of how many overlays contributed to it.
+        let overlay_options = |depth_compare| PipelineOptions {
+            vertex_layout: overlay_vertex_layout(),
+            topology: wgpu::PrimitiveTopology::LineList,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            // Overlay lines never occlude anything, including each other.
+            depth_write: false,
+            depth_compare,
+            // Lines have no back face.
+            cull_back: false,
+        };
+
+        let overlay_pipeline = create_pipeline(
+            &device,
+            "aurora-overlay-pipeline",
+            &pipeline_layout,
+            &overlay_shader,
+            format,
+            sample_count,
+            // `LessEqual`, not `Less`: a wireframe edge is coplanar with the
+            // faces that produced it, so `Less` drops it to z-fighting. The
+            // usual fix, a depth bias, is not available -- WebGPU forbids a
+            // non-zero bias on line and point topologies.
+            overlay_options(wgpu::CompareFunction::LessEqual),
+        );
+
+        let overlay_on_top_pipeline = create_pipeline(
+            &device,
+            "aurora-overlay-on-top-pipeline",
+            &pipeline_layout,
+            &overlay_shader,
+            format,
+            sample_count,
+            overlay_options(wgpu::CompareFunction::Always),
+        );
+
+        let overlay_buffer = create_overlay_buffer(&device, INITIAL_OVERLAY_CAPACITY);
 
         let ground = GpuMesh::upload(
             &device,
@@ -250,6 +321,8 @@ impl Renderer {
             msaa_view,
             mesh_pipeline,
             grid_pipeline,
+            overlay_pipeline,
+            overlay_on_top_pipeline,
             globals_buffer,
             globals_bind_group,
             object_buffer,
@@ -257,12 +330,17 @@ impl Renderer {
             object_bind_group_layout,
             object_stride,
             object_capacity: INITIAL_OBJECT_CAPACITY,
+            overlay_buffer,
+            overlay_capacity: INITIAL_OVERLAY_CAPACITY,
+            overlay: OverlayLines::new(),
             ground,
         })
     }
 
-    pub fn aspect(&self) -> f32 {
-        self.config.width as f32 / self.config.height.max(1) as f32
+    /// Viewport width / height. f64 to match the camera: every consumer feeds it
+    /// straight into projection math.
+    pub fn aspect(&self) -> f64 {
+        self.config.width as f64 / self.config.height.max(1) as f64
     }
 
     /// Reconfigure the surface and rebuild size-dependent attachments. Without
@@ -304,6 +382,17 @@ impl Renderer {
         self.object_capacity = capacity;
     }
 
+    /// Grow the overlay vertex buffer when a frame outgrows it. Capacity only
+    /// ever rises, so a scene that peaks once stops reallocating afterwards.
+    fn ensure_overlay_capacity(&mut self, needed: u64) {
+        if needed <= self.overlay_capacity {
+            return;
+        }
+        let capacity = needed.next_power_of_two();
+        self.overlay_buffer = create_overlay_buffer(&self.device, capacity);
+        self.overlay_capacity = capacity;
+    }
+
     /// Draw one frame.
     pub fn render(&mut self, scene: &Scene, camera: &OrbitCamera) -> Result<(), RenderError> {
         let aspect = self.aspect();
@@ -316,12 +405,14 @@ impl Renderer {
             camera.view_projection(aspect),
             camera.eye(),
             // Key light from above and to one side.
-            Vec3::new(0.35, -0.55, 0.75),
+            DVec3::new(0.35, -0.55, 0.75),
             [
                 GRID_MINOR_M,
                 GRID_MAJOR_M,
-                camera.distance * 4.0,
-                camera.distance * 14.0,
+                // Grid fade radii are shader parameters, not model coordinates,
+                // so they narrow here rather than travelling as f64.
+                (camera.distance * 4.0) as f32,
+                (camera.distance * 14.0) as f32,
             ],
         );
         self.queue
@@ -331,7 +422,7 @@ impl Renderer {
         self.queue.write_buffer(
             &self.object_buffer,
             0,
-            bytemuck::bytes_of(&ObjectData::new(Mat4::IDENTITY, [1.0; 4])),
+            bytemuck::bytes_of(&ObjectData::new(DMat4::IDENTITY, [1.0; 4])),
         );
         for (i, object) in scene.objects.iter().enumerate() {
             let offset = (i as u64 + 1) * self.object_stride;
@@ -339,6 +430,26 @@ impl Renderer {
                 &self.object_buffer,
                 offset,
                 bytemuck::bytes_of(&ObjectData::new(object.transform, object.color)),
+            );
+        }
+
+        // Overlay lines, rewritten into the persistent buffer. The two depth
+        // classes go in back to back so each is one contiguous draw range.
+        let overlay_tested = self.overlay.depth_tested().len() as u64;
+        let overlay_on_top = self.overlay.on_top().len() as u64;
+        self.ensure_overlay_capacity(overlay_tested + overlay_on_top);
+        if overlay_tested > 0 {
+            self.queue.write_buffer(
+                &self.overlay_buffer,
+                0,
+                bytemuck::cast_slice(self.overlay.depth_tested()),
+            );
+        }
+        if overlay_on_top > 0 {
+            self.queue.write_buffer(
+                &self.overlay_buffer,
+                overlay_tested * LINE_VERTEX_SIZE,
+                bytemuck::cast_slice(self.overlay.on_top()),
             );
         }
 
@@ -432,6 +543,25 @@ impl Renderer {
                 wgpu::IndexFormat::Uint32,
             );
             pass.draw_indexed(0..self.ground.index_count, 0, 0..1);
+
+            // Overlay lines last, over both the solids and the grid. One vertex
+            // buffer, two draws: depth-tested first, then the on-top class.
+            if overlay_tested + overlay_on_top > 0 {
+                // Slot 0 again: identity transform, white tint. Set explicitly
+                // rather than inherited from the grid draw above, so reordering
+                // the passes cannot silently tint every overlay.
+                pass.set_bind_group(1, &self.object_bind_group, &[0]);
+                pass.set_vertex_buffer(0, self.overlay_buffer.slice(..));
+                if overlay_tested > 0 {
+                    pass.set_pipeline(&self.overlay_pipeline);
+                    pass.draw(0..overlay_tested as u32, 0..1);
+                }
+                if overlay_on_top > 0 {
+                    pass.set_pipeline(&self.overlay_on_top_pipeline);
+                    let end = (overlay_tested + overlay_on_top) as u32;
+                    pass.draw(overlay_tested as u32..end, 0..1);
+                }
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -457,9 +587,35 @@ impl core::fmt::Display for RenderError {
 }
 
 struct PipelineOptions {
+    vertex_layout: wgpu::VertexBufferLayout<'static>,
+    topology: wgpu::PrimitiveTopology,
     blend: Option<wgpu::BlendState>,
     depth_write: bool,
+    depth_compare: wgpu::CompareFunction,
     cull_back: bool,
+}
+
+/// Vertex buffer layout matching `geometry::LineVertex` and `overlay.wgsl`.
+///
+/// It lives here rather than beside `vertex_layout` in `scene.rs` because only
+/// the overlay pipelines consume it; nothing uploads a `LineVertex` as a mesh.
+fn overlay_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+    wgpu::VertexBufferLayout {
+        array_stride: LINE_VERTEX_SIZE as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRS,
+    }
+}
+
+fn create_overlay_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("aurora-overlay-lines"),
+        size: capacity * LINE_VERTEX_SIZE,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn create_pipeline(
@@ -477,7 +633,7 @@ fn create_pipeline(
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            buffers: &[Some(vertex_layout())],
+            buffers: &[Some(options.vertex_layout.clone())],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -491,7 +647,7 @@ fn create_pipeline(
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
+            topology: options.topology,
             strip_index_format: None,
             front_face: wgpu::FrontFace::Ccw,
             cull_mode: if options.cull_back {
@@ -509,8 +665,10 @@ fn create_pipeline(
             // The grid keeps depth *testing* (Less) while disabling depth
             // writes, so solids occlude it but it never occludes them.
             depth_write_enabled: Some(options.depth_write),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_compare: Some(options.depth_compare),
             stencil: wgpu::StencilState::default(),
+            // Must stay zero for the line pipelines: WebGPU rejects a non-zero
+            // depth bias on a non-triangle topology at pipeline creation.
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState {

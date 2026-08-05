@@ -1,0 +1,5 @@
+owner: borealis
+finished: 2026-08-05T18:18:10Z
+forced: yes
+forced_failure: clippy (pnpm lint:core)
+reason: only failures are geometry/triangulate.rs, held live by corona (0.5a); crate/src/pick.rs is green on cargo test, clippy -D warnings and rustfmt --check

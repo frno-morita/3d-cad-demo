@@ -3,7 +3,7 @@
 //! Kept deliberately flat (a `Vec` of objects, each referencing a mesh by id)
 //! which is enough for architectural massing and keeps draw submission simple.
 
-use glam::{Mat4, Vec3};
+use glam::{DMat4, DVec3, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::geometry::{MeshData, Vertex};
@@ -50,9 +50,14 @@ impl GpuMesh {
 }
 
 /// A placed instance of a mesh.
+///
+/// The transform is **f64**: where an object sits is a model coordinate, and
+/// invariant 2 keeps those out of f32. It narrows once, at `ObjectData::new`.
+/// The mesh it instances stays f32 — that is vertex data already resident on the
+/// GPU, not something the kernel will ever compare against.
 pub struct Object {
     pub mesh_id: usize,
-    pub transform: Mat4,
+    pub transform: DMat4,
     pub color: [f32; 4],
 }
 
@@ -74,7 +79,7 @@ impl Scene {
     }
 
     /// Place a mesh in the world, returning the object index.
-    pub fn add_object(&mut self, mesh_id: usize, transform: Mat4, color: [f32; 4]) -> usize {
+    pub fn add_object(&mut self, mesh_id: usize, transform: DMat4, color: [f32; 4]) -> usize {
         self.objects.push(Object {
             mesh_id,
             transform,
@@ -88,9 +93,14 @@ impl Scene {
     }
 
     /// World-space bounds across every object, or `None` when the scene is empty.
-    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
+    ///
+    /// Returned in f64 because the only consumer is `OrbitCamera::fit_bounds`.
+    /// The mesh-local bounds are widened rather than the placement narrowed: a
+    /// mesh spans metres, while its placement can sit at the 1e4 m model bound
+    /// where f32 rounds to the nearest millimetre.
+    pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
         let mut any = false;
 
         for object in &self.objects {
@@ -102,7 +112,7 @@ impl Scene {
                     if i & 2 == 0 { lo.y } else { hi.y },
                     if i & 4 == 0 { lo.z } else { hi.z },
                 );
-                let world = object.transform.transform_point3(corner);
+                let world = object.transform.transform_point3(corner.as_dvec3());
                 min = min.min(world);
                 max = max.max(world);
                 any = true;

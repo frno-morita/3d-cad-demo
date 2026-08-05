@@ -241,6 +241,34 @@ show_log() {
   return 0
 }
 
+# Files named in a verification log, repo-relative and de-duplicated (TOOL-5).
+#
+# rustfmt reports "Diff in <abs path>:<line>:"; cargo and clippy report
+# "  --> <path relative to the manifest>:<line>:<col>". Both are normalised to
+# repo-relative form here so the list can be compared directly against the
+# `files:` column in tasks.tsv and against blame_context's output.
+#
+# Why this exists: `done` compiles the whole shared working tree, so a failure is
+# frequently in a file the reader neither owns nor may edit. blame_context says
+# *who else is live*; this says *which file*, which is the half that was missing.
+offending_files() { # offending_files <log>
+  local log="$1" path
+  # Strip ANSI colour first: rustfmt colours its diff even when redirected.
+  sed 's/\x1b\[[0-9;]*[mK]//g' "$log" \
+    | sed -n \
+        -e 's|^Diff in \(.*\):[0-9]\{1,\}:$|\1|p' \
+        -e 's|^Diff in \(.*\) at line [0-9]\{1,\}:$|\1|p' \
+        -e 's|^[[:space:]]*--> \([^: ]*\):[0-9]\{1,\}:[0-9]\{1,\}.*$|\1|p' \
+    | while IFS= read -r path; do
+        path="${path#"$ROOT"/}"
+        # cargo runs in the manifest directory, so its paths start at `src/`.
+        [[ "$path" == src/* ]] && path="crate/$path"
+        printf '%s\n' "$path"
+      done \
+    | sort -u
+  return 0
+}
+
 # Other live claims held by <who>, excluding <exclude-id>. Space separated.
 owner_other_claims() { # owner_other_claims <exclude-id> <who>
   local self="$1" who="$2" id out=""
@@ -288,6 +316,19 @@ cmd_done() {
   exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
   is_done "$id" && { echo "'$id' already marked done"; return 0; }
 
+  # Recurring tasks (RECUR-*) are standing work and must never carry a done
+  # marker: markers are permanent and committed, so one `done` would retire the
+  # row for good and the mechanism would die silently -- the exact failure shape
+  # this repo keeps meeting. Checked before --force is even parsed, because
+  # "forcing" is not a meaningful answer to "this task does not end".
+  if [[ "$id" == RECUR-* ]]; then
+    echo "error: '$id' is a recurring task; it is never done." >&2
+    echo "  A done marker is permanent, so this would retire the row for good." >&2
+    echo "  Finish your pass and hand it back to the board instead:" >&2
+    echo "    ./scripts/task.sh release $id" >&2
+    exit 2
+  fi
+
   # Optional escape hatch: --force <reason>. The reason is mandatory and is
   # recorded in the (committed) done marker, so forcing is visible in review.
   local force=0 reason=""
@@ -322,8 +363,14 @@ cmd_done() {
   #
   # Checks run in sequence and stop at the first failure, written flat rather than
   # nested so adding a fifth does not deepen the indentation by another level.
+  #
+  # `mktemp -t <prefix>` is a BSD spelling: GNU requires the template to carry at
+  # least three trailing X's and treats `-t` as deprecated. Passing an explicit
+  # template works on both, and getting this wrong is not a small bug --
+  # `set -euo pipefail` aborts the function before the first check runs, so every
+  # task on a GNU system refused with a message that looked like a check failure.
   local log failed="" manifest="$ROOT/crate/Cargo.toml"
-  log="$(mktemp -t aurora-verify)"
+  log="$(mktemp "${TMPDIR:-/tmp}/aurora-verify.XXXXXX")"
 
   if [[ -z "$failed" ]]; then
     if cargo test --manifest-path "$manifest" >"$log" 2>&1; then
@@ -345,7 +392,11 @@ cmd_done() {
     if cargo fmt --manifest-path "$manifest" --check >"$log" 2>&1; then
       echo "  fmt        OK"
     else
-      failed="rustfmt -- run 'cargo fmt --manifest-path crate/Cargo.toml' to fix"
+      # Deliberately does NOT advise crate-wide `cargo fmt` (TOOL-5): it takes no
+      # path argument, so it rewrites every file in the crate including the ones
+      # other agents are editing right now. That has already damaged in-flight
+      # work once. `rustfmt` on your own paths is the safe equivalent.
+      failed="rustfmt -- run: rustfmt --edition 2021 <your files>  (NOT crate-wide cargo fmt)"
     fi
   fi
 
@@ -372,6 +423,21 @@ cmd_done() {
     echo >&2
     echo "FAILED: $failed" >&2
     show_log "$log"
+
+    # Name the files before naming the other claimants: "which file broke" is
+    # what makes "is it mine?" answerable (TOOL-5).
+    local blamed blamed_file
+    blamed="$(offending_files "$log")"
+    if [[ -n "$blamed" ]]; then
+      echo >&2
+      echo "Files named in the output:" >&2
+      while IFS= read -r blamed_file; do
+        printf '  %s\n' "$blamed_file" >&2
+      done <<< "$blamed"
+      echo >&2
+      echo "Compare these against your claim's 'files:' list. Touch only yours." >&2
+    fi
+
     blame_context "$id"
     if [[ "$force" -eq 0 ]]; then
       echo >&2

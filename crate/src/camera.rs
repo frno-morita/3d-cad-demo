@@ -5,8 +5,16 @@
 //! Conventions: right-handed, **+Z up**, one unit = one metre. `glam`'s
 //! `perspective_rh` / `orthographic_rh` both produce the `[0, 1]` depth range
 //! that WebGPU expects (the `_gl` variants would be wrong here).
+//!
+//! **Everything here is f64** (`AGENTS.md` invariant 2). The camera is not a
+//! rendering detail: unprojection feeds picking and snapping, which compare
+//! against kernel geometry that is f64 throughout. A f32 camera would cap
+//! screen->world accuracy at roughly a millimetre at the 1e4 m model bound (D8),
+//! which is coarser than `Tolerance::DEFAULT_JOIN` — snapping would then be
+//! deciding vertex identity on numbers noisier than the identity test itself.
+//! The f32 conversion happens once, at `Globals` upload in `uniforms.rs`.
 
-use glam::{Mat4, Vec3};
+use glam::{DMat4, DVec2, DVec3};
 
 /// Projection mode. Architectural workflows need orthographic for plans and
 /// elevations, and perspective for eye-level views.
@@ -31,37 +39,100 @@ pub enum StandardView {
     Iso,
 }
 
+/// A half-line in world space: everything at `origin + t * direction` for
+/// `t >= 0`. The product of unprojecting a screen position.
+///
+/// **Fields are private and `direction` is always unit length**, which is what
+/// makes the ray parameter `t` a distance in metres. Picking (`2.0`) compares
+/// `t` across candidates to find the nearest hit, and snapping (`3.0`) converts
+/// hit points to pixel distances — both are wrong by an arbitrary scale factor
+/// if a caller can hand in an unnormalised direction. Same reasoning as
+/// [`Tolerance::new`](crate::kernel::tol::Tolerance::new): the invariant is
+/// cheap to enforce at construction and silent when violated.
+///
+/// This is deliberately **not** [`Line3`](crate::kernel::geom::Line3), which is
+/// a *bounded* segment on `[0, 1]` with an unnormalised parameter, carries no
+/// direction invariant, and belongs to the kernel's curve algebra. A ray is a
+/// viewing construct with different endpoints (one, at infinity) and a different
+/// parameterisation; unifying them would force one of the two to lie about its
+/// domain.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Ray {
+    origin: DVec3,
+    direction: DVec3,
+}
+
+impl Ray {
+    /// Checked constructor. Returns `None` unless `origin` is finite and
+    /// `direction` is finite with a usable length; `direction` is normalised.
+    ///
+    /// Rejected rather than clamped, for the reason `Tolerance::new` rejects:
+    /// a zero-length direction means the caller's geometry collapsed upstream,
+    /// and substituting an arbitrary axis would hide it behind plausible-looking
+    /// misses.
+    pub fn new(origin: DVec3, direction: DVec3) -> Option<Self> {
+        if !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
+        // `is_finite` first, so the comparison below never sees a NaN: a NaN
+        // length would make `length <= 0.0` false and slip through.
+        let length = direction.length();
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            origin,
+            direction: direction / length,
+        })
+    }
+
+    /// Point the ray starts from.
+    pub const fn origin(&self) -> DVec3 {
+        self.origin
+    }
+
+    /// Unit direction of travel.
+    pub const fn direction(&self) -> DVec3 {
+        self.direction
+    }
+
+    /// Point at distance `t` metres along the ray.
+    pub fn at(&self, t: f64) -> DVec3 {
+        self.origin + self.direction * t
+    }
+}
+
 /// Pitch is clamped just short of straight up/down: at exactly +/-90 degrees the
 /// view direction becomes parallel to the up axis and `look_at` degenerates.
-const PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
-const MIN_DISTANCE: f32 = 0.05;
-const MAX_DISTANCE: f32 = 20_000.0;
+const PITCH_LIMIT: f64 = 89.0 * std::f64::consts::PI / 180.0;
+const MIN_DISTANCE: f64 = 0.05;
+const MAX_DISTANCE: f64 = 20_000.0;
 
 #[derive(Clone, Debug)]
 pub struct OrbitCamera {
     /// Pivot point the camera orbits and looks at, in world space.
-    pub target: Vec3,
+    pub target: DVec3,
     /// Azimuth around +Z, in radians.
-    pub yaw: f32,
+    pub yaw: f64,
     /// Elevation above the XY plane, in radians.
-    pub pitch: f32,
+    pub pitch: f64,
     /// Distance from `target` to the eye, in metres.
-    pub distance: f32,
+    pub distance: f64,
     /// Vertical field of view in radians (also drives orthographic extents).
-    pub fov_y: f32,
+    pub fov_y: f64,
     pub projection: Projection,
-    pub z_near: f32,
-    pub z_far: f32,
+    pub z_near: f64,
+    pub z_far: f64,
 }
 
 impl Default for OrbitCamera {
     fn default() -> Self {
         let mut cam = Self {
-            target: Vec3::ZERO,
+            target: DVec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
             distance: 25.0,
-            fov_y: 55.0_f32.to_radians(),
+            fov_y: 55.0_f64.to_radians(),
             projection: Projection::Perspective,
             z_near: 0.1,
             z_far: 5_000.0,
@@ -73,24 +144,29 @@ impl Default for OrbitCamera {
 
 impl OrbitCamera {
     /// Eye position derived from the orbit parameters (Z-up spherical coords).
-    pub fn eye(&self) -> Vec3 {
+    pub fn eye(&self) -> DVec3 {
         let (sp, cp) = self.pitch.sin_cos();
         let (sy, cy) = self.yaw.sin_cos();
-        self.target + self.distance * Vec3::new(cp * cy, cp * sy, sp)
+        self.target + self.distance * DVec3::new(cp * cy, cp * sy, sp)
     }
 
-    pub fn view(&self) -> Mat4 {
-        Mat4::look_at_rh(self.eye(), self.target, Vec3::Z)
+    /// Unit vector from the eye toward the pivot.
+    pub fn forward(&self) -> DVec3 {
+        (self.target - self.eye()).normalize_or_zero()
+    }
+
+    pub fn view(&self) -> DMat4 {
+        DMat4::look_at_rh(self.eye(), self.target, DVec3::Z)
     }
 
     /// Half-height of the orthographic view volume at the pivot plane. Derived
     /// from the perspective FOV and distance so toggling projection preserves
     /// the framing.
-    pub fn ortho_half_height(&self) -> f32 {
+    pub fn ortho_half_height(&self) -> f64 {
         self.distance * (self.fov_y * 0.5).tan()
     }
 
-    pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
+    pub fn projection_matrix(&self, aspect: f64) -> DMat4 {
         let aspect = if aspect.is_finite() && aspect > 0.0 {
             aspect
         } else {
@@ -98,36 +174,126 @@ impl OrbitCamera {
         };
         match self.projection {
             Projection::Perspective => {
-                Mat4::perspective_rh(self.fov_y, aspect, self.z_near, self.z_far)
+                DMat4::perspective_rh(self.fov_y, aspect, self.z_near, self.z_far)
             }
             Projection::Orthographic => {
                 let half_h = self.ortho_half_height().max(1e-4);
                 let half_w = half_h * aspect;
                 // Orthographic permits a negative near plane, so use a wide
                 // symmetric range: nothing behind the pivot gets clipped.
-                Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, -self.z_far, self.z_far)
+                DMat4::orthographic_rh(-half_w, half_w, -half_h, half_h, -self.z_far, self.z_far)
             }
         }
     }
 
-    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+    pub fn view_projection(&self, aspect: f64) -> DMat4 {
         self.projection_matrix(aspect) * self.view()
     }
 
+    /// Unproject a normalised device coordinate into a world-space ray.
+    ///
+    /// `ndc` is in WebGPU clip convention: `x` and `y` in `[-1, 1]` with **+y
+    /// up**, so a caller converting from pixels must flip y. Screen->NDC is left
+    /// to the caller because it needs the viewport, which the camera does not
+    /// know about.
+    ///
+    /// The same code serves both projections, which is the point: the ray is
+    /// built by unprojecting the near and far plane points at `ndc`, so
+    /// perspective yields rays diverging from the eye and orthographic yields
+    /// parallel rays with differing origins, without a branch. Note the
+    /// orthographic near plane sits at `-z_far` (see `projection_matrix`), so
+    /// ortho ray origins are far behind the model — `t` stays monotonic in depth,
+    /// which is all picking requires.
+    ///
+    /// `None` when the projection is not invertible, which needs a caller to have
+    /// set a degenerate `z_near == z_far` or an infinite field of view.
+    pub fn ray_from_ndc(&self, ndc: DVec2, aspect: f64) -> Option<Ray> {
+        let inverse = self.view_projection(aspect).inverse();
+        if !inverse.is_finite() {
+            return None;
+        }
+        let near = inverse.project_point3(DVec3::new(ndc.x, ndc.y, 0.0));
+        let far = inverse.project_point3(DVec3::new(ndc.x, ndc.y, 1.0));
+        Ray::new(near, far - near)
+    }
+
+    /// Project a world point into normalised device coordinates, or `None` when
+    /// it cannot be represented on screen.
+    ///
+    /// The returned `z` is the WebGPU depth in `[0, 1]` for anything between the
+    /// near and far planes. `x`/`y` outside `[-1, 1]` are returned as-is and are
+    /// meaningful — a gumball handle or rubber-band endpoint may legitimately sit
+    /// off-screen — so this is *not* a visibility test.
+    ///
+    /// `None` means the point is at or behind the perspective eye plane
+    /// (`w <= 0`), where the perspective divide mirrors the point through the
+    /// origin and would place a marker on the opposite side of the screen. That
+    /// failure is invisible in a `DVec3` return, which is why it is an `Option`.
+    /// Orthographic has no eye and so never rejects on that ground.
+    pub fn world_to_ndc(&self, point: DVec3, aspect: f64) -> Option<DVec3> {
+        if !point.is_finite() {
+            return None;
+        }
+        let clip = self.view_projection(aspect) * point.extend(1.0);
+        if !clip.is_finite() || clip.w <= 0.0 {
+            return None;
+        }
+        Some(clip.truncate() / clip.w)
+    }
+
+    /// How many pixels one metre at `point` covers on screen, given the viewport
+    /// height in device pixels.
+    ///
+    /// This is what keeps gumball handles and snap markers a constant size on
+    /// screen (Phase 4) and what lets snap ranking compare candidates in *pixel*
+    /// distance (Phase 3).
+    ///
+    /// Two details that are easy to get wrong:
+    ///
+    /// - **Perspective scales with depth along the view axis, not with euclidean
+    ///   distance to the eye.** The perspective divide uses view-space z, so a
+    ///   point far off-axis has a larger euclidean distance than depth and would
+    ///   be scaled too small. Orthographic is independent of `point` entirely.
+    /// - **No `aspect` parameter is needed.** Pixels are square — width and
+    ///   height are sampled off the same grid — so the scale is isotropic and the
+    ///   vertical measure fixes it.
+    ///
+    /// `None` when the viewport is degenerate, or when the point is at or behind
+    /// the eye under perspective, where the answer would be infinite.
+    pub fn pixels_per_metre_at(&self, point: DVec3, viewport_height_px: f64) -> Option<f64> {
+        if !viewport_height_px.is_finite() || viewport_height_px <= 0.0 || !point.is_finite() {
+            return None;
+        }
+        let world_height = match self.projection {
+            Projection::Orthographic => 2.0 * self.ortho_half_height(),
+            Projection::Perspective => {
+                let depth = (point - self.eye()).dot(self.forward());
+                if !depth.is_finite() || depth <= 0.0 {
+                    return None;
+                }
+                2.0 * depth * (self.fov_y * 0.5).tan()
+            }
+        };
+        if !world_height.is_finite() || world_height <= 0.0 {
+            return None;
+        }
+        Some(viewport_height_px / world_height)
+    }
+
     /// Orbit by pointer deltas in radians.
-    pub fn orbit(&mut self, delta_yaw: f32, delta_pitch: f32) {
-        self.yaw = (self.yaw + delta_yaw).rem_euclid(std::f32::consts::TAU);
+    pub fn orbit(&mut self, delta_yaw: f64, delta_pitch: f64) {
+        self.yaw = (self.yaw + delta_yaw).rem_euclid(std::f64::consts::TAU);
         self.pitch = (self.pitch + delta_pitch).clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 
     /// Pan the pivot within the camera's screen plane. `dx`/`dy` are fractions
     /// of the viewport (1.0 == a full viewport height), so panning tracks the
     /// cursor at any zoom level.
-    pub fn pan(&mut self, dx: f32, dy: f32, aspect: f32) {
+    pub fn pan(&mut self, dx: f64, dy: f64, aspect: f64) {
         let view = self.view();
         // Rows of the view matrix are the camera basis vectors in world space.
-        let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x);
-        let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y);
+        let right = DVec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x);
+        let up = DVec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y);
 
         let half_h = self.ortho_half_height();
         let world_per_unit_y = 2.0 * half_h;
@@ -137,7 +303,7 @@ impl OrbitCamera {
     }
 
     /// Zoom multiplicatively. Positive `amount` moves closer.
-    pub fn zoom(&mut self, amount: f32) {
+    pub fn zoom(&mut self, amount: f64) {
         let factor = (-amount).exp();
         self.distance = (self.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
@@ -150,28 +316,28 @@ impl OrbitCamera {
     pub fn set_standard_view(&mut self, view: StandardView) {
         let (yaw, pitch) = match view {
             // Looking straight down / up: clamped off the pole to stay stable.
-            StandardView::Top => (-std::f32::consts::FRAC_PI_2, PITCH_LIMIT),
-            StandardView::Bottom => (-std::f32::consts::FRAC_PI_2, -PITCH_LIMIT),
+            StandardView::Top => (-std::f64::consts::FRAC_PI_2, PITCH_LIMIT),
+            StandardView::Bottom => (-std::f64::consts::FRAC_PI_2, -PITCH_LIMIT),
             // Front looks along +Y, so the eye sits on -Y.
-            StandardView::Front => (-std::f32::consts::FRAC_PI_2, 0.0),
-            StandardView::Back => (std::f32::consts::FRAC_PI_2, 0.0),
-            StandardView::Left => (std::f32::consts::PI, 0.0),
+            StandardView::Front => (-std::f64::consts::FRAC_PI_2, 0.0),
+            StandardView::Back => (std::f64::consts::FRAC_PI_2, 0.0),
+            StandardView::Left => (std::f64::consts::PI, 0.0),
             StandardView::Right => (0.0, 0.0),
             StandardView::Iso => (
-                -135.0_f32.to_radians(),
-                35.264_f32.to_radians(), // classic isometric elevation
+                -135.0_f64.to_radians(),
+                35.264_f64.to_radians(), // classic isometric elevation
             ),
         };
-        self.yaw = yaw.rem_euclid(std::f32::consts::TAU);
+        self.yaw = yaw.rem_euclid(std::f64::consts::TAU);
         self.pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 
     /// Frame an axis-aligned bounding box, centring the pivot and backing off
     /// far enough to fit it in view.
-    pub fn fit_bounds(&mut self, min: Vec3, max: Vec3, aspect: f32) {
+    pub fn fit_bounds(&mut self, min: DVec3, max: DVec3, aspect: f64) {
         self.target = (min + max) * 0.5;
         let extent = (max - min).length();
-        if extent <= f32::EPSILON {
+        if extent <= f64::EPSILON {
             self.distance = 10.0;
             return;
         }
@@ -188,8 +354,17 @@ impl OrbitCamera {
 mod tests {
     use super::*;
 
-    fn approx(a: f32, b: f32, eps: f32) -> bool {
+    /// f64 lets the tolerances here be far tighter than the f32 originals; that
+    /// tightening is the point of the migration, so the constants are named.
+    const TIGHT: f64 = 1e-12;
+    const LOOSE: f64 = 1e-9;
+
+    fn approx(a: f64, b: f64, eps: f64) -> bool {
         (a - b).abs() < eps
+    }
+
+    fn both_projections() -> [Projection; 2] {
+        [Projection::Perspective, Projection::Orthographic]
     }
 
     #[test]
@@ -202,14 +377,14 @@ mod tests {
             ..Default::default()
         };
         let eye = cam.eye();
-        assert!(approx(eye.x, 10.0, 1e-4), "eye was {eye:?}");
-        assert!(approx(eye.y, 0.0, 1e-4));
-        assert!(approx(eye.z, 0.0, 1e-4));
+        assert!(approx(eye.x, 10.0, LOOSE), "eye was {eye:?}");
+        assert!(approx(eye.y, 0.0, LOOSE));
+        assert!(approx(eye.z, 0.0, LOOSE));
 
         // Straight overhead means the eye is on +Z.
-        cam.pitch = std::f32::consts::FRAC_PI_2;
+        cam.pitch = std::f64::consts::FRAC_PI_2;
         let eye = cam.eye();
-        assert!(approx(eye.z, 10.0, 1e-4), "eye was {eye:?}");
+        assert!(approx(eye.z, 10.0, LOOSE), "eye was {eye:?}");
     }
 
     #[test]
@@ -240,7 +415,7 @@ mod tests {
         cam.set_standard_view(StandardView::Front);
         let eye = cam.eye();
         assert!(eye.y < 0.0, "front view eye should be on -Y: {eye:?}");
-        assert!(approx(eye.z, 0.0, 1e-3));
+        assert!(approx(eye.z, 0.0, LOOSE));
     }
 
     #[test]
@@ -257,7 +432,7 @@ mod tests {
             let mut cam = OrbitCamera::default();
             cam.set_standard_view(view);
             assert!(cam.view().is_finite(), "{view:?} view not finite");
-            for projection in [Projection::Perspective, Projection::Orthographic] {
+            for projection in both_projections() {
                 cam.set_projection(projection);
                 assert!(
                     cam.view_projection(1.777).is_finite(),
@@ -270,7 +445,7 @@ mod tests {
     #[test]
     fn projections_use_zero_to_one_depth() {
         let cam = OrbitCamera::default();
-        for projection in [Projection::Perspective, Projection::Orthographic] {
+        for projection in both_projections() {
             let mut cam = cam.clone();
             cam.set_projection(projection);
             let vp = cam.view_projection(1.0);
@@ -307,7 +482,7 @@ mod tests {
         // Half-height at the pivot should agree between both projections,
         // which is what makes toggling visually continuous.
         let expected = cam.distance * (cam.fov_y * 0.5).tan();
-        assert!(approx(cam.ortho_half_height(), expected, 1e-5));
+        assert!(approx(cam.ortho_half_height(), expected, TIGHT));
     }
 
     #[test]
@@ -323,11 +498,11 @@ mod tests {
     #[test]
     fn fit_bounds_centres_and_frames() {
         let mut cam = OrbitCamera::default();
-        let min = Vec3::new(-5.0, -5.0, 0.0);
-        let max = Vec3::new(5.0, 5.0, 10.0);
+        let min = DVec3::new(-5.0, -5.0, 0.0);
+        let max = DVec3::new(5.0, 5.0, 10.0);
         cam.fit_bounds(min, max, 1.6);
         let centre = (min + max) * 0.5;
-        assert!((cam.target - centre).length() < 1e-5);
+        assert!((cam.target - centre).length() < LOOSE);
         assert!(cam.distance > 0.0 && cam.distance.is_finite());
         assert!(cam.view_projection(1.6).is_finite());
     }
@@ -335,8 +510,257 @@ mod tests {
     #[test]
     fn fit_bounds_handles_degenerate_box() {
         let mut cam = OrbitCamera::default();
-        cam.fit_bounds(Vec3::ZERO, Vec3::ZERO, 1.6);
+        cam.fit_bounds(DVec3::ZERO, DVec3::ZERO, 1.6);
         assert!(cam.distance > 0.0);
         assert!(cam.view_projection(1.6).is_finite());
+    }
+
+    // --- Ray ---------------------------------------------------------------
+
+    #[test]
+    fn a_ray_direction_is_always_unit_length() {
+        let ray = Ray::new(DVec3::ZERO, DVec3::new(3.0, 4.0, 0.0)).expect("usable direction");
+        assert!(approx(ray.direction().length(), 1.0, TIGHT));
+        // `t` is therefore a distance in metres.
+        assert!((ray.at(5.0) - DVec3::new(3.0, 4.0, 0.0)).length() < TIGHT);
+    }
+
+    #[test]
+    fn a_ray_with_no_usable_direction_is_refused() {
+        assert!(Ray::new(DVec3::ZERO, DVec3::ZERO).is_none());
+        assert!(Ray::new(DVec3::ZERO, DVec3::new(f64::NAN, 0.0, 0.0)).is_none());
+        assert!(Ray::new(DVec3::new(f64::INFINITY, 0.0, 0.0), DVec3::Z).is_none());
+
+        // Either side of the underflow boundary in `length()`, which squares
+        // components before summing. 1e-150 squares to 1e-300 and survives, so
+        // it normalises to unit length like any other direction.
+        let small = Ray::new(DVec3::ZERO, DVec3::new(1e-150, 0.0, 0.0)).expect("representable");
+        assert!(approx(small.direction().length(), 1.0, TIGHT));
+
+        // 1e-300 squares to 1e-600, which is not representable, so `length()`
+        // reports zero and the constructor refuses. That refusal is the safe
+        // outcome and is asserted rather than assumed: the alternative is
+        // dividing by zero and handing picking a NaN direction that silently
+        // misses everything.
+        assert!(Ray::new(DVec3::ZERO, DVec3::new(1e-300, 0.0, 0.0)).is_none());
+    }
+
+    // --- Unprojection ------------------------------------------------------
+
+    #[test]
+    fn the_centre_ray_points_from_the_eye_at_the_pivot() {
+        for projection in both_projections() {
+            let mut cam = OrbitCamera::default();
+            cam.set_projection(projection);
+            let ray = cam.ray_from_ndc(DVec2::ZERO, 1.6).expect("invertible");
+            let drift = (ray.direction() - cam.forward()).length();
+            assert!(
+                drift < LOOSE,
+                "{projection:?} centre ray drifted by {drift}"
+            );
+        }
+    }
+
+    #[test]
+    fn perspective_rays_all_pass_through_the_eye() {
+        let cam = OrbitCamera::default();
+        let eye = cam.eye();
+        for ndc in sample_ndc() {
+            let ray = cam.ray_from_ndc(ndc, 1.6).expect("invertible");
+            // Distance from the eye to the ray's infinite line.
+            let to_eye = eye - ray.origin();
+            let perpendicular = to_eye - ray.direction() * to_eye.dot(ray.direction());
+            assert!(
+                perpendicular.length() < LOOSE,
+                "ray at {ndc:?} missed the eye by {}",
+                perpendicular.length()
+            );
+        }
+    }
+
+    #[test]
+    fn orthographic_rays_are_parallel_and_offset() {
+        let mut cam = OrbitCamera::default();
+        cam.set_projection(Projection::Orthographic);
+        let reference = cam.ray_from_ndc(DVec2::ZERO, 1.6).expect("invertible");
+        let mut moved = false;
+        for ndc in sample_ndc() {
+            let ray = cam.ray_from_ndc(ndc, 1.6).expect("invertible");
+            let drift = (ray.direction() - reference.direction()).length();
+            assert!(drift < LOOSE, "ortho ray at {ndc:?} not parallel: {drift}");
+            if (ray.origin() - reference.origin()).length() > 1e-6 {
+                moved = true;
+            }
+        }
+        // Parallel would be trivially satisfied by every ray being identical.
+        assert!(moved, "ortho ray origins never moved across the viewport");
+    }
+
+    #[test]
+    fn unprojection_and_projection_are_inverse() {
+        // The defining relationship between the two new entry points: walking
+        // out along an unprojected ray and projecting back must return the NDC
+        // it started from, under either projection.
+        for projection in both_projections() {
+            let mut cam = OrbitCamera::default();
+            cam.set_projection(projection);
+            for ndc in sample_ndc() {
+                let ray = cam.ray_from_ndc(ndc, 1.6).expect("invertible");
+                for t in [1.0, 25.0, 400.0] {
+                    let point = ray.at(t + cam.distance);
+                    let back = cam.world_to_ndc(point, 1.6).expect("in front of the eye");
+                    let drift = (back.truncate() - ndc).length();
+                    assert!(
+                        drift < LOOSE,
+                        "{projection:?} round trip at {ndc:?}, t={t} drifted {drift}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unprojection_is_absolutely_accurate_at_the_model_bound() {
+        // The reason this task exists, and deliberately **not** a round trip: a
+        // round trip through one matrix and its inverse cancels the matrix's own
+        // error, so it stays green even with an f32 view-projection (verified by
+        // mutation). This measures against a known world point instead.
+        //
+        // The centre ray must pass through the pivot, by definition. D8 bounds
+        // model coordinates to ~1e4 m, where f32 resolves only ~1e-3 m -- 100x
+        // coarser than `Tolerance::DEFAULT_JOIN` (1e-5 m), so an f32 camera would
+        // have snapping decide vertex identity on numbers noisier than the
+        // identity test itself.
+        for projection in both_projections() {
+            let mut cam = OrbitCamera {
+                target: DVec3::new(1.0e4, -1.0e4, 1.0e3),
+                ..Default::default()
+            };
+            cam.set_projection(projection);
+            let ray = cam.ray_from_ndc(DVec2::ZERO, 1.6).expect("invertible");
+            // Perpendicular distance from the pivot to the ray's infinite line.
+            let to_target = cam.target - ray.origin();
+            let along = ray.direction() * to_target.dot(ray.direction());
+            let miss = (to_target - along).length();
+            assert!(
+                miss < 1.0e-9,
+                "{projection:?} centre ray missed the pivot by {miss} m at 1e4 m"
+            );
+        }
+    }
+
+    #[test]
+    fn a_point_behind_the_perspective_eye_has_no_ndc() {
+        let cam = OrbitCamera::default();
+        let behind = cam.eye() - cam.forward() * 10.0;
+        assert!(
+            cam.world_to_ndc(behind, 1.6).is_none(),
+            "a point behind the eye must not project to a mirrored position"
+        );
+        // The pivot, by contrast, is squarely in front.
+        let ndc = cam.world_to_ndc(cam.target, 1.6).expect("pivot is visible");
+        assert!(
+            ndc.x.abs() < LOOSE && ndc.y.abs() < LOOSE,
+            "pivot off centre"
+        );
+        assert!((0.0..=1.0).contains(&ndc.z));
+    }
+
+    #[test]
+    fn orthographic_projects_points_behind_the_pivot() {
+        // Ortho has no eye, so "behind" is only a depth, not a rejection.
+        let mut cam = OrbitCamera::default();
+        cam.set_projection(Projection::Orthographic);
+        let behind = cam.eye() - cam.forward() * 10.0;
+        assert!(cam.world_to_ndc(behind, 1.6).is_some());
+    }
+
+    // --- Screen scale ------------------------------------------------------
+
+    #[test]
+    fn perspective_screen_scale_halves_when_depth_doubles() {
+        let cam = OrbitCamera::default();
+        let near = cam.eye() + cam.forward() * 10.0;
+        let far = cam.eye() + cam.forward() * 20.0;
+        let a = cam.pixels_per_metre_at(near, 1000.0).expect("in front");
+        let b = cam.pixels_per_metre_at(far, 1000.0).expect("in front");
+        assert!(approx(a / b, 2.0, LOOSE), "scale ratio was {}", a / b);
+    }
+
+    #[test]
+    fn perspective_screen_scale_uses_depth_not_euclidean_distance() {
+        // A point pushed sideways stays on the same depth plane, so its screen
+        // scale must not change. Using |point - eye| instead of the view-axis
+        // projection would shrink it, which is the classic gumball bug.
+        let cam = OrbitCamera::default();
+        let centre = cam.eye() + cam.forward() * 10.0;
+        let sideways = cam.forward().cross(DVec3::Z).normalize() * 6.0;
+        let a = cam.pixels_per_metre_at(centre, 1000.0).expect("in front");
+        let b = cam
+            .pixels_per_metre_at(centre + sideways, 1000.0)
+            .expect("in front");
+        assert!(approx(a, b, LOOSE), "off-axis scale differed: {a} vs {b}");
+    }
+
+    #[test]
+    fn orthographic_screen_scale_is_independent_of_the_point() {
+        let mut cam = OrbitCamera::default();
+        cam.set_projection(Projection::Orthographic);
+        let a = cam.pixels_per_metre_at(cam.target, 1000.0).expect("ortho");
+        for offset in [1.0, 100.0, -250.0] {
+            let point = cam.target + cam.forward() * offset;
+            let b = cam.pixels_per_metre_at(point, 1000.0).expect("ortho");
+            assert!(approx(a, b, TIGHT), "ortho scale varied with depth");
+        }
+    }
+
+    #[test]
+    fn screen_scale_agrees_with_projected_ndc() {
+        // Cross-check against the projection itself: a one-metre step across the
+        // screen must move the NDC by the predicted number of pixels.
+        for projection in both_projections() {
+            let mut cam = OrbitCamera::default();
+            cam.set_projection(projection);
+            let height_px = 1000.0;
+            let point = cam.target;
+            let up = cam
+                .forward()
+                .cross(DVec3::Z)
+                .cross(cam.forward())
+                .normalize();
+
+            let ppm = cam.pixels_per_metre_at(point, height_px).expect("visible");
+            let a = cam.world_to_ndc(point, 1.6).expect("visible");
+            let b = cam.world_to_ndc(point + up, 1.6).expect("visible");
+            // NDC spans 2 units over the full viewport height.
+            let measured_px = (b.y - a.y).abs() * 0.5 * height_px;
+            assert!(
+                approx(measured_px, ppm, 1e-6),
+                "{projection:?}: predicted {ppm} px/m, measured {measured_px}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_scale_refuses_degenerate_input() {
+        let cam = OrbitCamera::default();
+        assert!(cam.pixels_per_metre_at(cam.target, 0.0).is_none());
+        assert!(cam.pixels_per_metre_at(cam.target, f64::NAN).is_none());
+        // At and behind the eye there is no finite answer under perspective.
+        assert!(cam.pixels_per_metre_at(cam.eye(), 1000.0).is_none());
+        let behind = cam.eye() - cam.forward() * 5.0;
+        assert!(cam.pixels_per_metre_at(behind, 1000.0).is_none());
+    }
+
+    /// A spread of NDC positions including the corners, where projection error
+    /// is largest.
+    fn sample_ndc() -> [DVec2; 5] {
+        [
+            DVec2::ZERO,
+            DVec2::new(-1.0, -1.0),
+            DVec2::new(1.0, -1.0),
+            DVec2::new(-1.0, 1.0),
+            DVec2::new(0.37, -0.62),
+        ]
     }
 }

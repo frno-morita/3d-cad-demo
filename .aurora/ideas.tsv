@@ -1,0 +1,49 @@
+# Aurora idea list. Things worth doing that are NOT yet tasks.
+#
+# The task graph (.aurora/tasks.tsv) holds work that is ready to claim: owned
+# files, real deps, a definition of done. This file holds everything upstream of
+# that -- something an agent noticed but could not turn into a row on the spot.
+#
+# Format, tab-separated:
+#   id <TAB> status <TAB> raised-by <TAB> idea: what, and why it matters <TAB> outcome
+#
+# status:  open | promoted | rejected
+# outcome: `-` while open; the task id once promoted; a one-line reason if rejected.
+#
+# PRIORITY IS FILE ORDER among `open` rows -- the topmost open row is next up.
+# There is no priority column for the same reason tasks.tsv has none: a number
+# every author sets themselves inflates to P1 within a week, whereas inserting a
+# row forces you to say what it beats. Put a new idea where it actually belongs,
+# not at the top by reflex.
+#
+# Ideas stay ONE LINE. They earn a PLAN.md section when they become a task, not
+# before -- that is what stops the design record filling with things that never
+# happen. `RECUR-IDEAS` is the standing task that promotes or rejects the top
+# open row; do not promote your own ideas in the session that raised them.
+#
+IDEA-1	promoted	plan-baseline	Object ids are Vec indices (scene.rs:83) so deletion invalidates every later handle -- this contradicts invariant 7, which requires generational ids; selection and undo both depend on handles surviving deletion	2.1
+IDEA-2	promoted	plan-baseline	Scene::add_mesh uploads and drops MeshData (scene.rs:71), so no CPU-side geometry survives for raycasting -- 2.0 picking needs it and cannot read it back off the GPU	2.2
+IDEA-3	promoted	plan-baseline	Object (scene.rs:53) has no id, name, layer or visibility, all of which Feature 2 (selection) and the object panel need before they can address anything	2.3 -- but only the visibility half, and on Element not Object: the name already exists (element.rs:125), layer is a concept the repo lacks (re-filed as IDEA-25), and the id is 2.1
+IDEA-9	rejected	corona	Invariant 3 (model-origin offset) has no implementation anywhere -- nothing in crate/src mentions an origin offset and Document (model/) carries no such field, yet 0.5b is specified as the place it gets applied and has nothing to read it from	premise is false: five sites in crate/src do reference the offset (tess.rs:4, uniforms.rs:15-19, geometry/mod.rs:208, pick.rs:9, triangulate.rs:20) and D8 deliberately keeps it OUT of Document as a render concern; both halves are assigned and specified -- 0.5b applies it in tess.rs, GATE in renderer.rs -- see the PLAN.md 0.5b section
+IDEA-4	open	borealis	Add a `task.sh lint` subcommand running the ownership-overlap and 5-field checks the task-proposal skill documents: TOOL-1 and TOOL-3 both own scripts/task.sh with no dep edge and nobody noticed until it was audited by hand	-
+IDEA-24	open	substorm	The idea-capture skill has every finishing agent append to ideas.tsv holding no claim, while RECUR-IDEAS holds a claim on that same file, so a pass doing the natural whole-file read-modify-write silently drops any row appended mid-pass -- borealis appended IDEA-21/22/23 during the 2026-08-05 substorm pass and nothing was lost only because the read happened to fall after the append, and no done leg or CI job reads this file	-
+IDEA-16	open	keogram	ci.yml has never executed on a runner (IDEA-6: nothing is committed yet) and three of its steps depend on runner-provided tooling -- corepack enable, a preinstalled shellcheck, and cargo install wasm-pack -- so the first push needs watching; a workflow that has never run still reads as a gate and is worse than no gate	-
+IDEA-12	open	keogram	GATE declares `files: -` in tasks.tsv but its own brief (rebuild seedExampleScene as a B-rep) must edit the wasm_api.rs seeding path, so it owns files it does not declare and no concurrent task can detect the collision -- hit while setting 2.1's deps, where the edge had to be written into PLAN.md prose instead of being inferable from the graph	-
+IDEA-26	open	airglow	PLAN.md cites code by file:line and nothing re-checks it once the cited file moves -- the 2.1 section sends the next agent to renderer.rs:340-347 and :416-417 for the dense uniform-slot mapping that is the whole point of the task, but 0.8 landed afterwards and those loops are now at :427-433 and :523-534; distinct from IDEA-13, which is one prose list going stale rather than every section's evidence	-
+IDEA-8	open	borealis	Scene::bounds (scene.rs:101) unions every object into one f64 box, but 2.0's ray_aabb broad phase needs one world-space box per object -- the 8-corner widening a rotated transform requires already lives there and would be copied wrong the first time someone writes it inline	-
+IDEA-10	open	corona	The deterministic random-layout sweep in triangulate.rs found a real ear-clipping failure that twelve hand-written cases all missed; the same cheap pattern (seeded xorshift, assert the invariant, print the failing input) likely pays off in 0.4 validate.rs and 2.0 pick.rs	-
+IDEA-11	open	corona	extrude_polygon (extrude.rs:19) takes one outer footprint and cannot express an opening even though triangulate now can, so Feature 6 needs a decision: give it a holes variant, or retire it once the kernel B-rep builders land as PLAN.md line 805 anticipates	-
+IDEA-14	open	corona	Nothing defines how a Face's Plane becomes a CPlane, yet 4.0 requires the gumball "oriented to the CPlane" and Phase 5 lists a `CPlane Object` command -- Plane axes may be skew and scaled while CPlane must be orthonormal, so the projection rule (keep u as X? or re-run from_normal and discard the face's own u?) is a real decision with no owner and two features waiting on it	-
+IDEA-25	open	airglow	No Layer concept exists anywhere in crate/src, yet Phase 2's object panel assumes one and IDEA-3 asked for a layer field on scene::Object -- model::Level is an IFC storey that Phase 5 unifies with CPlanes, whereas a Rhino layer is an inheritance channel for colour/visibility/lock, so this is a model-side design decision with no owner; carved out of IDEA-3 when 2.3 was promoted	-
+IDEA-21	open	borealis	validate_solid checks each shell in isolation, so a void shell that is not actually inside its outer shell -- or two shells that intersect -- validates clean and reports a plausible volume; containment needs a point-in-solid test, which is ray casting and therefore 2.0's math, so the check has no natural owner yet	-
+IDEA-22	open	borealis	Topology has no deletion API: Arena::remove exists but nothing above it does, and topology.rs's remove_for_test is #[cfg(test)] precisely because the cascade (a face's loops, a loop's edges, an edge's vertices -- how far does removal reach?) is the same question 0.6 had to settle for the model; Phase 2's Delete and Phase 6's booleans both need the answer	-
+IDEA-23	open	borealis	The loop-winding check (validate.rs) tests the chord polygon's vector area against the surface normal, which is exact only while every face is planar; the form that works for a cylinder is the sign of the pcurve loop's area in (u,v), and that needs pcurves to become mandatory rather than optional on EdgeUse -- a decision, not a refactor	-
+IDEA-5	open	plan-baseline	prism() is a faceted N-gon whose test tolerates 1% error (primitives.rs:33,103); it becomes an exact Arc-based cylinder once the kernel can express one	-
+IDEA-6	open	plan-baseline	Nothing is committed yet, and PLAN.md names committed work as the trigger for worktree isolation at 4+ agents -- so the isolation plan is unreachable until a first commit exists	-
+IDEA-13	open	airglow	PLAN.md's "Known gaps as of baseline" list (line ~1939) restates six ideas.tsv rows in prose and nothing updates it on promotion -- IDEA-1 and IDEA-2 are now tasks 2.1 and 2.2 while the list still presents both as open gaps, so the two records will disagree further every RECUR-IDEAS pass	-
+IDEA-15	open	corona	The "vector has no usable direction" rule (zero, non-finite, or magnitude outside the band length() can square) is now written twice as private helpers -- sin_angle_between in kernel/tol.rs:111 and unit() in cplane.rs -- so the two fail-closed bands can diverge silently the first time either is touched, and every future frame-building module will write a third	-
+IDEA-17	open	keogram	done's gate (tests/clippy/fmt/wasm32) is now a strict subset of CI, which also runs typecheck, shellcheck and task_selftest.sh, so a task can be marked done and still redden CI; whether done should shell out to the extra legs is a real call -- it would pull node, node_modules and a built pkg/ into the completion of every pure-Rust task	-
+IDEA-18	open	keogram	the wasm32 check is hand-copied in two places (scripts/task.sh:415 and .github/workflows/ci.yml) because package.json has no check:wasm script, while every other CI leg calls a pnpm script precisely so it cannot drift from done's gate	-
+IDEA-7	open	borealis	task.sh pads ids to %-9s in status/next/mine/blame_context, so the 11-char RECUR-IDEAS breaks column alignment; cosmetic only, and filed last because it is the least important row here	-
+IDEA-19	open	australis	Overlay lines are 1px only (LineList, overlay.wgsl) but 4.0 needs thick screen-constant gumball handles as grab targets, and quad expansion has to happen in renderer.rs + overlay.wgsl which 4.0 does not own -- so the gumball is drawable but not grabbable until whoever next owns renderer.rs (GATE or 2.1) adds it	-
+IDEA-20	open	australis	Nothing writes renderer.overlay: 0.8 built the pipeline and MeshData::edges() but the producers (wireframe toggle, selection outline, rubber-band) all live behind wasm_api.rs, which only GATE and 2.1 may edit, so the overlay renders nothing until one of them wires a caller -- easy to mistake for a broken pipeline	-

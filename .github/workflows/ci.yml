@@ -1,0 +1,162 @@
+# Aurora CI (TOOL-2).
+#
+# `scripts/task.sh done` already gates every task on tests + clippy + fmt +
+# wasm32, but it only ever runs on the machine of whichever agent is finishing,
+# against whatever is in that agent's working tree. CI is the other half: it
+# runs on the merged result, and it covers the two legs `done` cannot -- the
+# Svelte side (`pnpm typecheck`) and the shell scripts the whole coordination
+# mechanism depends on (`shellcheck`, `task_selftest.sh`).
+#
+# Jobs are split so a failure names the layer. They are deliberately NOT
+# collapsed into one job: the Rust core must stay runnable without Node, which
+# is the same purity boundary AGENTS.md invariant 1 protects in the crate.
+#
+# Where a command exists as a pnpm script, CI runs the pnpm script rather than
+# a hand-copied cargo line, so CI and `done` cannot drift apart. The two
+# exceptions are commented where they appear.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: Rust core — test, clippy, fmt, wasm32
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add wasm32-unknown-unknown
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crate/target
+          key: core-${{ runner.os }}-${{ hashFiles('crate/Cargo.lock') }}
+          restore-keys: core-${{ runner.os }}-
+
+      # `pnpm install` is deliberately absent: test:core and lint:core are pure
+      # cargo, so the Rust core stays buildable without a single node_module.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+
+      - run: pnpm test:core
+
+      - run: pnpm lint:core
+
+      # No pnpm script exists for this one. It mirrors the wasm leg of
+      # `scripts/task.sh done` (TOOL-4) and is not optional: renderer.rs,
+      # scene.rs and wasm_api.rs are all #[cfg(target_arch = "wasm32")], so a
+      # host `cargo test` never compiles them and the application can be broken
+      # with a fully green host gate.
+      - name: cargo check (wasm32)
+        run: cargo check --manifest-path crate/Cargo.toml --target wasm32-unknown-unknown
+
+  web:
+    name: Svelte chrome — typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (wasm32)
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache cargo and wasm-pack
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-pack
+            ~/.cargo/registry
+            ~/.cargo/git
+            crate/target
+          key: web-${{ runner.os }}-${{ hashFiles('crate/Cargo.lock') }}
+          restore-keys: web-${{ runner.os }}-
+
+      - name: Install wasm-pack if it is not cached
+        run: command -v wasm-pack || cargo install wasm-pack --locked
+
+      # setup-node first, then corepack: enabling corepack against the
+      # preinstalled node and then switching node versions is a known way to
+      # end up with a shim pointing at the wrong runtime. pnpm's version comes
+      # from the `packageManager` field in package.json.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: corepack enable
+
+      - run: pnpm install --frozen-lockfile
+
+      # pkg/ is generated and gitignored, but tsconfig.app.json includes
+      # `pkg/*.d.ts` and src/lib/aurora/bridge.ts imports from `../../../pkg`,
+      # so svelte-check cannot resolve the WASM surface until this has run.
+      # The dev profile is used because only the .d.ts matters here; it also
+      # makes this step a check that `wasm-pack build` itself still works,
+      # which `cargo check --target wasm32` does not cover.
+      - name: Build the WASM package (typecheck needs pkg/*.d.ts)
+        run: pnpm build:wasm:dev
+
+      - run: pnpm typecheck
+
+  scripts:
+    name: Coordination scripts — shellcheck and selftest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # shellcheck is not installed on the machines agents work from (checked),
+      # so this job is the only automated gate on the coordination mechanism.
+      # TOOL-1's bug class is exactly what SC2015 and friends catch.
+      - name: shellcheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+          shellcheck --version
+          shellcheck scripts/*.sh
+
+      - name: Rust toolchain
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: scripts-${{ runner.os }}-${{ hashFiles('crate/Cargo.lock') }}
+          restore-keys: scripts-${{ runner.os }}-
+
+      # Drives task.sh end to end in a temp sandbox against a synthetic graph
+      # and a synthetic crate. It never touches .aurora/ or crate/, so it is
+      # safe to run beside anything. Needs clippy, rustfmt and the wasm32
+      # target because it asserts that all four verification legs really run --
+      # a missing target would otherwise turn those assertions into skips.
+      - name: task.sh selftest
+        run: ./scripts/task_selftest.sh
