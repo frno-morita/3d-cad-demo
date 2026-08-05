@@ -10,10 +10,7 @@ use glam::{Mat4, Vec3};
 
 /// Projection mode. Architectural workflows need orthographic for plans and
 /// elevations, and perspective for eye-level views.
-#[cfg_attr(
-    target_arch = "wasm32",
-    wasm_bindgen::prelude::wasm_bindgen
-)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum Projection {
     #[default]
@@ -22,10 +19,7 @@ pub enum Projection {
 }
 
 /// Canonical CAD viewpoints.
-#[cfg_attr(
-    target_arch = "wasm32",
-    wasm_bindgen::prelude::wasm_bindgen
-)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StandardView {
     Top,
@@ -111,14 +105,7 @@ impl OrbitCamera {
                 let half_w = half_h * aspect;
                 // Orthographic permits a negative near plane, so use a wide
                 // symmetric range: nothing behind the pivot gets clipped.
-                Mat4::orthographic_rh(
-                    -half_w,
-                    half_w,
-                    -half_h,
-                    half_h,
-                    -self.z_far,
-                    self.z_far,
-                )
+                Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, -self.z_far, self.z_far)
             }
         }
     }
@@ -207,13 +194,13 @@ mod tests {
 
     #[test]
     fn eye_respects_z_up_spherical_coords() {
-        let mut cam = OrbitCamera::default();
-        cam.target = Vec3::ZERO;
-        cam.distance = 10.0;
-
-        // Looking from +X: yaw 0, pitch 0.
-        cam.yaw = 0.0;
-        cam.pitch = 0.0;
+        // `default()` already pivots on the origin; look from +X.
+        let mut cam = OrbitCamera {
+            distance: 10.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            ..Default::default()
+        };
         let eye = cam.eye();
         assert!(approx(eye.x, 10.0, 1e-4), "eye was {eye:?}");
         assert!(approx(eye.y, 0.0, 1e-4));
@@ -248,8 +235,8 @@ mod tests {
 
     #[test]
     fn front_view_places_eye_on_negative_y() {
+        // `default()` already pivots on the origin.
         let mut cam = OrbitCamera::default();
-        cam.target = Vec3::ZERO;
         cam.set_standard_view(StandardView::Front);
         let eye = cam.eye();
         assert!(eye.y < 0.0, "front view eye should be on -Y: {eye:?}");

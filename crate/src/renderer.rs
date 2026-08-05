@@ -427,7 +427,10 @@ impl Renderer {
             pass.set_pipeline(&self.grid_pipeline);
             pass.set_bind_group(1, &self.object_bind_group, &[0]);
             pass.set_vertex_buffer(0, self.ground.vertex_buffer.slice(..));
-            pass.set_index_buffer(self.ground.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_index_buffer(
+                self.ground.index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
             pass.draw_indexed(0..self.ground.index_count, 0, 0..1);
         }
 

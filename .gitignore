@@ -15,3 +15,12 @@ target/
 *.log
 .idea/
 .vscode/
+
+# Multi-agent task coordination (see scripts/task.sh).
+# In-flight claims are ephemeral working-tree locks and would conflict on every
+# push, so they stay local. Completion markers ARE committed: they mirror the
+# PLAN.md checkboxes and are real project history.
+# Note the tradeoff: agents sharing one working tree see each other's claims;
+# agents in separate worktrees or branches do not. For separate worktrees,
+# coordinate through PLAN.md instead.
+/.aurora/claims/

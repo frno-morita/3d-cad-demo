@@ -1,0 +1,93 @@
+---
+name: task-coordination
+description: Use at the START of any Aurora implementation work, and when asked "what should I work on", "what's next", "pick up the next task", or when working in parallel with other agents on this repo. Claims a task from .aurora/tasks.tsv via scripts/task.sh so two agents never take the same work, and asks the user what to do when nothing is available. Use ONLY for implementation work on this repo, not for questions about the code.
+---
+
+# Aurora task coordination
+
+Multiple agents work this repo in parallel. Task state lives on the filesystem,
+not in your head. **Never guess what to work on and never assume a task is
+free.** Claiming is atomic (`mkdir`-based), so the tool is the arbiter.
+
+Design notes for each task ID are in `PLAN.md`. Invariants are in `AGENTS.md`
+and are non-negotiable. The task graph is `.aurora/tasks.tsv`.
+
+## Start of every session
+
+```sh
+./scripts/task.sh status     # the whole board
+./scripts/task.sh next       # what you may actually claim
+```
+
+## If `next` lists one or more tasks
+
+1. Pick one. Prefer the **lowest wave number**; within a wave, prefer the task
+   marked critical path in `PLAN.md` (currently `0.1` -> `0.2` -> `0.4`).
+2. Claim it before writing any code:
+   ```sh
+   ./scripts/task.sh claim <id> <your-agent-name>
+   ```
+   If this fails, another agent won the race. Re-run `next` and pick again.
+3. Read `PLAN.md` for that ID's design notes, and `AGENTS.md` for the invariants.
+4. Work **only inside the files the claim printed.** If you need a change in a
+   file you do not own, stop and report it — do not edit it.
+5. When finished:
+   ```sh
+   ./scripts/task.sh done <id>
+   ```
+   This refuses unless `cargo test` and `clippy -D warnings` + `fmt --check` all
+   pass. Then tick the checkbox in `PLAN.md` and append a line to its Session
+   log. Both are required — that is how the next session knows where things are.
+
+## If `next` prints `NOTHING AVAILABLE` (exit 3)
+
+Everything is done, claimed, or blocked. **Do not invent work, do not take a
+claimed task, and do not start something not in the graph.**
+
+Report the board to the user and ask what they want. Offer concretely:
+
+- **Wait** — a dependency is mid-flight and will unblock shortly.
+- **Take over a stale claim** — if a claim is hours old and its files show no
+  progress, the owning agent probably died. Confirm with the user, then
+  `./scripts/task.sh release <id>` and re-claim.
+- **Add a task** — if the user wants work not in the graph, add a row to
+  `.aurora/tasks.tsv` with explicit deps and file ownership, and design notes to
+  `PLAN.md`, before starting.
+- **Non-graph work** — review, docs, CI, or answering questions needs no claim.
+
+## Abandoning work
+
+If you cannot finish, release the claim so someone else can take it:
+
+```sh
+./scripts/task.sh release <id>
+```
+
+Leave a note in `PLAN.md` describing how far you got and what blocked you.
+
+## Rules that cause real damage if broken
+
+1. **Never edit `crate/src/lib.rs`** after `SETUP-1` is done. It is the worst
+   merge-conflict magnet in the repo; module registration happens once.
+2. **No new Cargo dependencies.** The pure crate is `glam` + `bytemuck` + `log`.
+   A new dep requires an explicit decision recorded in `PLAN.md`.
+3. **f64 in the kernel, f32 only at the GPU boundary.** See `AGENTS.md`.
+4. **Do not split `0.4` (topology) or `GATE`.** Both are single-agent by design;
+   splitting topology across agents produces exactly the inconsistent invariants
+   `validate.rs` exists to catch.
+5. **Leave the build green.** `pnpm test:core` and `pnpm lint:core` must pass
+   before you mark anything done.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `./scripts/task.sh status` | Full board with states and owners |
+| `./scripts/task.sh next` | Claimable tasks; exit 3 if none |
+| `./scripts/task.sh claim <id> [who]` | Atomic claim |
+| `./scripts/task.sh done <id>` | Verify tests+lint, then complete |
+| `./scripts/task.sh release <id>` | Abandon a claim |
+| `./scripts/task.sh show <id>` | Deps, files, state for one task |
+| `./scripts/task.sh mine [who]` | Active claims |
+
+Set `AURORA_AGENT` in your environment to avoid passing your name every time.

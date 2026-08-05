@@ -219,7 +219,12 @@ impl Aurora {
     }
 
     /// Upload a mesh and place it at `translation`.
-    fn place(&self, mesh: crate::geometry::MeshData, label: &str, translation: Vec3) -> Option<usize> {
+    fn place(
+        &self,
+        mesh: crate::geometry::MeshData,
+        label: &str,
+        translation: Vec3,
+    ) -> Option<usize> {
         if mesh.is_empty() {
             log::warn!("aurora: refusing to add an empty {label} mesh");
             return None;

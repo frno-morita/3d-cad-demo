@@ -1,0 +1,28 @@
+# Aurora task graph. Single source of truth for task IDs, dependencies and file
+# ownership. Detailed design notes for each task live in PLAN.md under the same
+# ID. Mutable state (claimed / done) is NOT here -- it lives in
+# .aurora/claims/<id>.lock/ and .aurora/done/<id>. See scripts/task.sh.
+#
+# Format, tab-separated:
+#   id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
+#
+# Rules: own only your listed files. Never edit crate/src/lib.rs after SETUP-1.
+# 0.4 and GATE are deliberately single-agent -- do not split them.
+#
+SETUP-1	0	-	crate/src/lib.rs,crate/src/kernel/mod.rs,crate/src/model/mod.rs,crate/src/command/mod.rs	Module skeleton: create every mod.rs and register all modules in lib.rs
+SETUP-2	0	SETUP-1	crate/src/kernel/tol.rs,crate/src/kernel/geotrait.rs,crate/src/kernel/topo/id.rs	Contracts: signatures only (Tolerance, EntityId/PersistentName, ParametricCurve/Surface) with todo!() bodies
+0.1	1	SETUP-2	crate/src/kernel/tol.rs	Tolerance model (f64). Cross-product same_dir; non-transitivity test
+0.2	1	0.1	crate/src/kernel/geotrait.rs,crate/src/kernel/geom	Geometry traits + Line/Arc/Plane impls, mirroring truck-geotrait shapes
+0.3	1	SETUP-2	crate/src/kernel/topo/id.rs	Stable topological naming: EntityId arena handle + derivation-based PersistentName
+0.4	2	0.1,0.2,0.3	crate/src/kernel/topo	Topology entities + validate.rs. SINGLE AGENT, critical path, do not split
+0.5a	1	SETUP-1	crate/src/geometry/triangulate.rs	Triangulation with holes (hole-bridging, earcut approach). No new deps
+0.5b	3	0.4,0.5a	crate/src/kernel/tess.rs	Tessellation driver Solid -> MeshData; f64->f32 and origin-offset boundary
+0.6	1	0.3	crate/src/model	Semantic model: IFC-aligned elements, Level, PropertySet, Document, MapConversion
+0.7	1	SETUP-1	crate/src/camera.rs,crate/src/uniforms.rs	f64 camera + Ray/ray_from_ndc/world_to_ndc/pixels_per_metre_at
+0.8	2	0.7	crate/src/renderer.rs,crate/src/shaders/overlay.wgsl,crate/src/geometry/mod.rs	Overlay line pipeline + MeshData::edges(). Depends on 0.7 to avoid renderer.rs conflict
+1.0	1	SETUP-1	crate/src/command/parser.rs,crate/src/command/registry.rs	Command parser + registry. Pure string handling, highest test value in Phase 1
+1.1	2	1.0	crate/src/command/session.rs	Modal command state machine emitting PromptState
+2.0	1	SETUP-1	crate/src/pick.rs	Ray/primitive math: Moller-Trumbore ray_triangle, ray_aabb
+4.0	2	0.7	crate/src/gumball.rs	Gumball handle geometry, hit_test, drag math, constant screen size
+5.0	1	SETUP-1	crate/src/cplane.rs	CPlane frame math incl. arbitrary-axis algorithm. Self-contained
+GATE	3	0.5b,0.6	-	Phase 0 verification gate: L-plan mass via B-rep, no visible change. SINGLE AGENT

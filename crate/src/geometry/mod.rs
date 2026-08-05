@@ -82,7 +82,8 @@ impl MeshData {
     pub fn merge(&mut self, other: &MeshData) {
         let offset = self.vertices.len() as u32;
         self.vertices.extend_from_slice(&other.vertices);
-        self.indices.extend(other.indices.iter().map(|i| i + offset));
+        self.indices
+            .extend(other.indices.iter().map(|i| i + offset));
     }
 
     /// Axis-aligned bounding box as `(min, max)`, or `None` when empty.

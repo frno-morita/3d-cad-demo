@@ -16,12 +16,7 @@ use super::{MeshData, Vertex};
 /// Input winding does not matter; it is normalized internally. Returns an empty
 /// mesh for degenerate input (fewer than 3 points, zero area, or
 /// non-positive height).
-pub fn extrude_polygon(
-    footprint: &[Vec2],
-    base_z: f32,
-    height: f32,
-    color: [f32; 3],
-) -> MeshData {
+pub fn extrude_polygon(footprint: &[Vec2], base_z: f32, height: f32, color: [f32; 3]) -> MeshData {
     let mut mesh = MeshData::new();
     if footprint.len() < 3 || height <= 0.0 {
         return mesh;
@@ -46,11 +41,8 @@ pub fn extrude_polygon(
     // shared within the cap since they all carry the same normal.
     let top_base = mesh.vertices.len() as u32;
     for p in &ring {
-        mesh.vertices.push(Vertex::new(
-            Vec3::new(p.x, p.y, top_z),
-            Vec3::Z,
-            color,
-        ));
+        mesh.vertices
+            .push(Vertex::new(Vec3::new(p.x, p.y, top_z), Vec3::Z, color));
     }
     for t in &cap_tris {
         mesh.push_indices(top_base + t[0], top_base + t[1], top_base + t[2]);
@@ -60,11 +52,8 @@ pub fn extrude_polygon(
     // Same triangles with reversed winding so they face -Z.
     let bottom_base = mesh.vertices.len() as u32;
     for p in &ring {
-        mesh.vertices.push(Vertex::new(
-            Vec3::new(p.x, p.y, base_z),
-            -Vec3::Z,
-            color,
-        ));
+        mesh.vertices
+            .push(Vertex::new(Vec3::new(p.x, p.y, base_z), -Vec3::Z, color));
     }
     for t in &cap_tris {
         mesh.push_indices(bottom_base + t[2], bottom_base + t[1], bottom_base + t[0]);
@@ -185,7 +174,10 @@ mod tests {
         let centre = Vec3::new(0.5, 0.5, 1.0);
         for v in &mesh.vertices {
             let n = Vec3::from_array(v.normal);
-            assert!((n.length() - 1.0).abs() < 1e-5, "normal not normalized: {n:?}");
+            assert!(
+                (n.length() - 1.0).abs() < 1e-5,
+                "normal not normalized: {n:?}"
+            );
             // Every face normal must point away from the solid's centre.
             let outward = Vec3::from_array(v.position) - centre;
             assert!(

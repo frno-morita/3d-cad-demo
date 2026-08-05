@@ -9,6 +9,9 @@ layout). It creates a `<canvas>`, hands it to the Rust core, and forwards
 high-level commands. Rust drives its own `requestAnimationFrame` loop, so no
 per-frame work crosses the JS boundary.
 
+> **Status:** early prototype under active design. See [`PLAN.md`](./PLAN.md)
+> for the roadmap, decision log, and current progress.
+
 ## Conventions
 
 - **Z-up**, right-handed — matching Revit/AutoCAD/Rhino rather than the Y-up
