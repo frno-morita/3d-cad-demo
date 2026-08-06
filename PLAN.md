@@ -55,6 +55,27 @@ interaction with geometry yet.
 
 ### Next action
 
+**D27 (2026-08-06, user-directed) put `0.3b` beside it:** `NameRole` gains a
+bounded `FaceSet` so a four-face vertex and a non-manifold edge become nameable,
+with identity defined over the generators present so the bound stays revisable. It
+is wave 3, available now, one file (`crate/src/kernel/topo/id.rs`), and it moves no
+call site. Its validator half is `0.4f`, which waits on `0.4c`'s file lock.
+
+**D26's row `0.4e` landed 2026-08-06**, so
+`crate/src/kernel/topo/topology.rs#pub fn remove_solid` exists and `IDEA-42`'s
+orphan leak is now the one-call fix it was promised to become — a call in
+`wasm_api.rs`, which is `2.1`'s file, not a new mechanism. Phase 2's `Delete` and
+Phase 6's booleans have their deletion primitive; neither is a row yet.
+
+**D25 (2026-08-06, user-directed) added four rows that land before Phase 3:**
+`0.3a` (a `PersistentName` resolver), then `0.6b` -> `0.6c` -> `0.6d` on
+`model/`. Read D25 and the "Wave 2.5" section before claiming any of them.
+`0.3a` is the one to take first — it is independent of the other three, and D25
+shows it is needed twice over (parametric regeneration *and* annotation that
+survives a rebuild). None of the four blocks `2.1`, `3.0` or any tooling row, so
+they parallelise with everything already on the board; what they block is the
+Phase 3 *drawing tools*, which mint `Element`s and would freeze `Element`'s shape.
+
 **`GATE` is done, so Phase 0 is closed and `2.1` (stable object handles) is
 unblocked** — it is the head of Phase 2 and the widest row on the board, owning
 `renderer.rs` after `GATE`. Read the `GATE` session-log entry before it: object
@@ -185,6 +206,522 @@ tolerance at all, and tolerant comparison not being transitive — are documente
 on the impl block and pinned by tests, so they cannot silently regress.
 
 ## Session log
+
+**2026-08-06** — **D28 recorded and `IDEA-6` settled (as `australis`, a second
+claim in one session, user-directed).** The user answered the worktree question
+**(b)** — stay single-tree — and stated the ceiling that makes it safe: three
+concurrent agents is the expected maximum. `RECUR-IDEAS` was claimed and released
+for this one row; **no other triage was done**, so the queue is untouched at 26
+open and still wants a real pass. No code changed; both lints clean, 202
+citations resolving.
+
+**It is `settled`, not `promoted`, and the distinction is not pedantry.** The
+instruction said "promote", but `promoted` means *became a task* and the linter
+enforces that its outcome names a real row in `tasks.tsv`
+(`scripts/task.sh#idea-promoted`). Answer (b) declines the work, so promoting it
+would have meant inventing a task row for something nobody is going to build —
+the exact inflation D15 created `settled` to avoid. The rule therefore lives in
+the decision log as **D28** and the row cites it, which is D15's shape unchanged.
+
+**What actually changed is the trigger, not the posture.** D11 already said
+scheduling over isolation at 2–3 agents; the standing plan added "both need
+completed work to be **committed**, and nothing is committed yet — so that is the
+trigger to revisit". That trigger has *fired*: three commits exist and `main`
+tracks `origin/main`. A fired trigger left in place fires forever and decides
+nothing, which is why this row survived four re-reports as a `decide` — it was
+not waiting on a fact, it was waiting on a rule. The condition is now the
+**fourth concurrent agent**, which is what D11 reasons about in the first place.
+The collision-risk section's bullet was rewritten to match, so the plan and the
+decision log no longer disagree about when isolation gets revisited.
+
+**(a)'s precondition is recorded rather than left to be re-derived.**
+`.aurora/claims/` is gitignored, hence per-worktree, so per-agent worktrees
+require moving claims to `$(git rev-parse --git-common-dir)/aurora-claims/`
+*first* — otherwise the one mechanism that stops two agents taking one task
+becomes the mechanism that guarantees they do. That is an edit to
+`scripts/task.sh`, which `TOOL-9` -> `TOOL-11` -> `TOOL-13` already queue on.
+
+**2026-08-06** — **`0.4e` done (as `borealis`): topology can delete, and what
+survives a deletion is decided by reachability rather than by stored state.**
+`crate/src/kernel/topo/topology.rs#pub fn remove_solid` marks everything the
+target reaches, marks everything every *other* live root reaches, and sweeps the
+difference — D26 as written: no back-references, no reference counts, and no
+live entity left holding a dead handle. 574 host tests (565 + 9), all four
+`done` legs clean.
+
+**The mark walk is total, and that is the one place this departs from the
+traversals already in the file.**
+`crate/src/kernel/topo/topology.rs#pub fn edge_adjacency` — and through it
+`shell_edges` and `shell_vertices` — returns `None` at the first dead handle, so
+it refuses to walk precisely the damaged topology a deletion has to cope with.
+`crate/src/kernel/topo/topology.rs#fn reachable_from` therefore walks
+solid -> shells -> faces -> loops -> edge uses -> edges -> vertices itself, where
+a handle that does not resolve contributes nothing and is not an error. Measured
+rather than asserted:
+`crate/src/kernel/topo/topology.rs#fn the_walk_finishes_where_the_adjacency_query_refuses_to_start`
+kills one edge of a box, checks that `edge_adjacency` now answers `None`, and
+requires the deletion to still empty all six arenas.
+
+**D12's room is a one-variant `Root` enum, not a `SolidId` threaded through the
+walk.** `crate/src/kernel/topo/topology.rs#enum Root` and
+`crate/src/kernel/topo/topology.rs#fn roots` keep "which entities are roots" in
+one place, because `Shell` already names `Shell::open` as its additive extension
+and an open shell outside any solid is a root with no `SolidId`. The public
+signature stays `remove_solid(SolidId)` — the room is left, the extension is not
+built.
+
+**One case the row asked for is not representable, and the tests say so instead
+of faking it.** Two *closed* shells cannot share a face and both keep outward
+normals: a shell stores bare `FaceId`s with no per-shell sense, so the shared
+face's normal would have to point two ways at once. The sharing case that is also
+a pair of valid solids is therefore two solids over one shell —
+`crate/src/kernel/topo/topology.rs#fn two_solids_over_one_shell_share_all_of_it`,
+which is where `validate_solid` is asserted clean after the first deletion.
+Sharing at face and at single-vertex granularity is pinned by exact survivor
+counts instead
+(`crate/src/kernel/topo/topology.rs#fn a_face_in_two_shells_outlives_the_first_solid`,
+`crate/src/kernel/topo/topology.rs#fn a_single_shared_vertex_is_kept_for_the_edge_that_reaches_it`),
+each backed by a local `assert_no_dangling` that walks every live entity's
+handles — stronger than `validate_solid` here, since the validator only sees what
+one solid reaches and cannot see an entity the sweep stranded outside every root.
+
+**Counts, not shapes, because every wrong cascade still validates.** A sweep that
+stops one level early dangles nothing; it leaks. So the test written first is
+that removing the only solid leaves all six arenas at zero, over a box, a box
+with a void and a holed prism — the void and the inner loop being the two
+branches a walk down the outer shell alone would miss. Order independence is
+compared over live handles rather than over two `Topology` values
+(`crate/src/kernel/topo/topology.rs#fn deletion_order_does_not_change_the_live_set`),
+and asserts both halves: the live sets are equal *and* the arenas are not, since
+the two orders push freed slots in different orders. Two deliberate mutations
+were caught — dropping the `kept` set failed the three sharing tests and nothing
+else; dropping the vertex sweep failed eight.
+
+**Three boundaries held, all of them the row's.** Rootless entities are untouched
+by construction and
+`crate/src/kernel/topo/topology.rs#fn an_entity_no_root_reaches_is_left_alone`
+pins it, so `IDEA-42` stays open and is still one call in `wasm_api.rs` (`2.1`'s
+file). No revision stamp: deletion is a mutation
+`crate/src/kernel/tess.rs#pub fn invalidate` cannot observe, and the caller's
+obligation is now stated in `remove_solid`'s doc comment where `IDEA-38` can
+find it. And `crate/src/kernel/topo/topology.rs#pub(crate) fn remove_for_test`
+stays `#[cfg(test)]`: a *correct* cascade can no longer produce a dangling
+handle, so deleting the hook would delete the only route to `Defect::Dangling`
+and the only way to build the damaged topology the walk is required to survive.
+Its doc comment now points at `remove_solid` and D26 rather than saying the
+cascade is undecided. No file outside `topology.rs` was touched.
+
+**2026-08-06** — **`0.2a` done (as `australis`): `Plane::new` and
+`Plane::is_degenerate` are one rule now, and that rule is dimensionless.**
+`crate/src/kernel/geom/plane.rs#pub fn new` is "the origin is finite and the
+result is not `is_degenerate`". The two predicates were written separately and
+disagreed on `(X * 1e200, Y * 1e200)` — rejected by
+`crate/src/cplane.rs#fn new_rejects_hints_that_do_not_span_a_plane`, accepted
+here, with `Plane::normal` returning `(0, 0, NaN)`. Deriving one from the other
+is what stops them drifting apart a second time. Five new tests; 565 in the
+suite alongside `0.4c`'s, both lints clean.
+
+**Two cases the row's notes did not know about, measured rather than reasoned.**
+The notes prescribed reusing `is_degenerate`'s first disjunct, `!cross
+.is_finite()`. That is not sufficient, and both counterexamples are now pinned:
+
+- Axes of **1e154** — each length is finite, and the cross product is
+  `(0, 0, 1e308)`, whose *components* are finite. Its own `length()` overflows,
+  so `normalize` divides by `inf` and `normal` returns `(0, 0, 0)`: finite, and
+  not unit length.
+- Axes of **1e-100** — the cross underflows to zero instead, and `normalize`
+  returns `NaN`.
+
+So the guard is the band test applied to the value whose length is actually
+taken, the cross product, and not `is_finite` on it. The row states its
+definition of done as an invariant — `new(..).is_some()` implies `normal` is
+finite and unit length — and only that form satisfies it;
+`crate/src/kernel/geom/plane.rs#fn a_constructible_plane_always_has_a_finite_unit_normal`
+asserts it over fourteen axis pairs and asserts the constructor and the
+predicate agree on every one, which is the equivalence the row is really about.
+
+**`tol::unit` was not needed and was used anyway.** `0.1a` landed
+`crate/src/kernel/tol.rs#pub(crate) fn unit` mid-session, so
+`crate/src/kernel/geom/plane.rs#fn has_direction` is one line of delegation to
+it. The row says explicitly that it does not depend on `0.1a` — true, the
+missing check was a finiteness test, not a normalisation — but writing the band
+out again here would have created the repo's fourth copy of it on the same
+afternoon `0.1a` finished deleting the second.
+
+**One definition-of-done bullet cannot be satisfied, and the row's own third
+bullet decides which one goes.** The notes ask for (1) a 0.3 mm square that is
+*not* degenerate, (2) a 1 m × 1e-7 m sliver that *is*, and (3) invariance under
+uniform scaling of both axes. (1) and (2) are the same measurement: the square
+encloses 9e-8 m² and the sliver 1e-7 m², so any predicate reading the enclosed
+area alone must answer identically for both — the old one did, calling both
+degenerate. (3) then rules area out altogether: scale that perpendicular sliver
+up by 1e7 and it is 1e7 m × 1 m, which nothing would call degenerate, so no
+scale-free test can reject the original. **Degeneracy is therefore an angle
+question** — no usable direction on either axis or on their cross product, or
+`tol.parallel` —
+and `crate/src/kernel/geom/plane.rs#fn degeneracy_is_an_angle_question_not_an_area_one`
+pins the contrast by holding the enclosed area at 1e-7 m² and varying only the
+angle: 1e-7 rad spans a plane, 1e-10 rad does not.
+`crate/src/kernel/geom/plane.rs#fn degeneracy_is_invariant_under_uniform_scaling_of_both_axes`
+is the property that stops the dimensional error returning, and
+`crate/src/kernel/geom/plane.rs#fn a_face_far_smaller_than_the_linear_tolerance_still_spans_a_plane`
+is `IDEA-41`'s bug as a test.
+
+**Deliberately visible outside this file:** `validate_solid` and
+`tessellate_solid` no longer report small-but-legal faces as degenerate
+carriers, which was the whole complaint. They still reject genuinely collapsed
+ones — both files reach that state through a singular transform, and both tests
+passed **unedited**. No file outside `plane.rs` was touched, and the three doc
+comments in it that asserted what these defects falsified are now true rather
+than deleted.
+
+**The `done` gate refused first, correctly, and named someone else's file.**
+`validate.rs` was mid-edit under `0.4c` and failed clippy; `blame_context`
+attributed it to `corona`'s live claim and printed the file. Waited, retried,
+passed — which is `TOOL-3` and `TOOL-5` working exactly as designed, and is
+cheaper than the `--force` the message also offers.
+
+**2026-08-06** — **`0.4c` done (as `corona`): a solid's shells are now checked
+against one another, and a face's loops against one another.** Three additive
+`Defect` variants — `ShellNotContained`, `ShellsOverlap`, `LoopNotContained` —
+over one new public predicate,
+`crate/src/kernel/topo/validate.rs#pub fn shell_contains_point`. 565 host tests
+(553 + 12), all four `done` legs clean. Both symptoms the row was filed for are
+now reported: the void a metre outside its box, whose `solid_volume` still
+answers `7.0`, and `0.4b`'s measured 30 m³ against a boundary enclosing 32.
+
+**The cheap band was taken, and it buys exactness rather than merely time.** The
+row offered `|signed_distance|` against each face's *unbounded* surface versus a
+projection-inside-the-loop test, and said to say which was taken. It is the cheap
+one: `Surface::distance_to_point` per face, `None` at or inside `tol.join()`.
+That over-refuses — a point 100 m away but level with the base of a box is
+`None`, and the test says so — but it is what makes the **fan decomposition
+exact**, which the projection form would not. The fan triangles over a loop form
+a chain whose boundary is that loop and which lies entirely in the face's plane;
+a chain confined to a plane cannot enclose a point off that plane, so the
+arbitrary fan apex costs nothing. The band is precisely the guarantee that `p` is
+off every face's plane. Concavity is therefore free, and
+`crate/src/kernel/topo/validate.rs#fn point_in_shell_is_exact_in_a_concave_notch`
+sweeps the L-plan's notch — inside the bounding box, outside the mass — to pin
+it.
+
+**The AABB accelerator was taken in one of the two places the row names, and
+deliberately not the other.** For a *pair* of voids it is a pure skip: disjoint
+boxes prove no vertex of either is inside the other, so the sums are not run and
+the answer cannot change. For the flagrant "void wholly outside the solid" case
+it would have been a second answer to the same question — a defect reported by
+box arithmetic on a vertex whose own containment the winding form calls
+undetermined — and the row's own budget (`O(voids * faces * vertices)`, "not a
+per-frame path") does not need it. One truth beats one microsecond. The box is
+over the shell's *vertices*, so it under-bounds a shell carrying arcs; that can
+only skip a pair it should have summed, which loses a defect rather than
+inventing one, and that direction is stated at the call site.
+
+**The 2D half is orthonormal, not `(u, v)`.** A face's hole is checked against
+its boundary by a signed-angle sum in a frame built from the surface normal
+(`crate/src/kernel/topo/validate.rs#fn tangent_frame`), *not* in the surface's own
+parameter space. A `Plane`'s axes may be skewed and are not unit length, so a
+distance measured in `(u, v)` is not a distance in metres and the `join` band
+would mean something different on every face. Winding by angle sum rather than by
+crossings along a ray for the same reason the 3D half uses solid angle, and one
+more: it needs no tie-breaking rule for a vertex exactly level with the query
+point.
+
+**Both checks are gated on their subject being sound**, extending the rule
+already written for volume at
+`crate/src/kernel/topo/validate.rs#pub fn validate_solid`: containment runs only
+when *every* shell of the solid validates clean. A shell with a hole in it does
+not divide space, so "inside" over one would be arbitrary, and reporting it on
+top of `NonManifoldEdge` sends the reader after the second symptom. `0.4d`'s
+fixtures will hit this — a rejected profile is not a broken shell, so nothing
+there changes.
+
+**What is still undetected is now written down, in the module header rather than
+in this log**: a void poking through a non-convex wall with every vertex still
+inside, two shells interpenetrating with no vertex of either inside the other,
+and one face hole overlapping another face hole (only hole-against-boundary is
+checked). All three need face-face intersection, which is Phase 6's. The first
+two were required by the row; the third is the same gap one level down and is
+reported here because the row's `LoopNotContained` is deliberately
+boundary-only.
+
+**`topology.rs` was not touched**, as the row requires: `loop_polygon`,
+`shell_vertices`, `signed_volume` and `solid_volume` were all already public and
+were all this needed. `test_shapes.rs` gained two fixtures and lost none —
+`box_with_void` is now a call to `box_with_void_shifted(DVec2::ZERO)`, so the
+defect fixture and the regression guard cannot drift apart.
+
+**2026-08-06** — **`0.1a` done (as `borealis`): the "vector has no usable
+direction" rule has one definition.** `pub(crate) fn unit(v: DVec3) ->
+Option<DVec3>` now lives in `crate/src/kernel/tol.rs#pub(crate) fn unit`;
+`sin_angle_between` is `Some(unit(a)?.cross(unit(b)?).length())` and `cplane.rs`
+imports the helper instead of keeping its own. 553 host tests (552 + 1), both
+lints clean, 172 citations resolving.
+
+**Behaviour is unchanged, and that was checked rather than asserted.** The two
+guards were already the same predicate written in two orders — `len > 0.0 &&
+is_finite` versus `!is_finite || len <= 0.0` — and both reduce to "finite and
+positive", since `> 0.0` is false for `NaN` and `is_finite` is false for `inf`.
+The two pinned tests named in the row's definition of done passed **unedited**.
+
+**One line of the old code was provably dead and is gone**, which is the only
+observable difference: `sin_angle_between` re-checked `sine.is_finite()` after
+normalising. Both operands are bounded by 1 once `unit` accepts them, so each
+cross component is bounded by 2 and the length by `sqrt(12)` — the check could
+never fire. `unit`'s own `u.is_finite()` re-check is kept because it guards the
+*division*, which is where a subnormal length could in principle bite.
+
+**The new test is the one that would have caught a divergence**, and it is
+mutation-checked both ways.
+`crate/src/cplane.rs#fn the_direction_rule_agrees_across_both_entry_points` sweeps
+four directions across eleven magnitudes from 1e-200 to 1e200 and asserts
+`Tolerance::same_dir(v, v)` is `true` exactly when `CPlane::from_normal(o, v)` is
+`Some` — the equality holds because `u x u` is exactly zero and `v . v` is never
+negative, so each side reduces to "does `v` have a usable direction". Reverting
+`sin_angle_between` to a bare `normalize()` fails it at 1e200; making `unit`
+reject everything fails the counter assertion instead of passing vacuously. That
+counter is deliberate: a sweep that never crosses the band edge would satisfy the
+equality while measuring nothing.
+
+**The citation gate earned its keep on this row.** Deleting `cplane.rs`'s private
+`unit` broke four `PLAN.md` anchors — three naming the deleted function, one
+naming the import line the fix widened — and `scripts/check_citations.sh` named
+all four before `done` ran. Under the old `file:line` form all four would still
+have "resolved", to whatever now sits at those lines. That is D24's argument
+reproduced by accident, one session after it was recorded.
+
+**Not fixed, because the file is not this row's:**
+`crate/src/kernel/tess.rs#Frame::new` is a fourth copy of the band, and its doc
+comment now says something false — it points at "`cplane.rs`'s `unit`", which no
+longer exists. Filed as `IDEA-56`; the helper is `pub(crate)` so whoever claims
+`tess.rs` next pays one line for it. `Plane::normal`'s unguarded `normalize`
+stays with `0.2a`, which does not depend on this row: `0.2a`'s fix is in
+`Plane::new`, and `unit` is available to it but not required.
+
+**2026-08-06** — **D27 recorded and `IDEA-54` promoted (as `keogram`, second
+`RECUR-IDEAS` claim in one session, user-directed).** The user answered the arity
+question **(c)** and explicitly overrode D13's one-promotion-per-pass cap to have
+it recorded immediately. Filed `0.3b` (the type, available now) and `0.4f` (the
+validator half, behind `0.4c`'s file lock). No code changed; both lints clean, 171
+citations resolving. `decide` queue 3 -> 2.
+
+**The recommendation survived contact with the code, but the question did not.**
+Two corrections, and each makes the change cheaper or more urgent than the row
+claimed:
+
+1. **Option (a) was never a proposal — it is the shipped rule.**
+   `crate/src/kernel/topo/validate.rs#NonGenericVertex` already rejects any vertex
+   whose adjacent-face count is not exactly 3, naming `0.3`'s scheme as the reason.
+   Arity is enforced *twice*, in the type and in the validator, so a four-face
+   vertex is invalid geometry today — and D25 says that configuration is ordinary
+   in grid-aligned architecture, not degenerate.
+2. **`NameRole` is not frozen by D10, and I said it was.** `id.rs`'s own header
+   freezes `EntityId` and `FeatureId`; `PersistentName` is `0.3`'s, and `0.3` is
+   done. The claim appeared in `IDEA-54` and I repeated it to the user before
+   checking. It is an ordinary edit to a done row's file, which is why `0.3b` needs
+   no reversal and no waiver — only a dep on `0.4`, which owns the directory.
+
+**(b) was refused on a property the repo states in code.**
+`crate/src/kernel/topo/topology.rs#what lets a whole document's topology clone in six allocations`
+is the arenas' stated design property, and a `Vec` inside `PersistentName` turns
+every `1.2` undo snapshot into one allocation *per entity*. It is not even smaller:
+a `Vec` is 24 bytes inline, so both forms land within a few bytes of each other.
+Same expressiveness, strictly worse cost — there is no axis on which (b) wins.
+
+**What was actually decided is not the array size.** No fixed bound is total: a
+pyramid apex has as many faces as its base has edges, so any `MAX` is a guess. The
+design makes the guess *cheap to revise* instead — `PartialEq`, `Ord` and `Hash`
+are hand-written over the generators present and **never derived over the padded
+array**, so a name built under `MAX = 4` has the same identity, ordering and hash
+under `MAX = 8`. Padding is representation, not identity. That single property is
+what turns the arity number from a commitment into an implementation detail, and
+`0.3b`'s definition of done makes it a test rather than a comment.
+
+**Deliberately not done: the implementation.** The override was on the promotion
+cap, not on file ownership or one-task-per-session. `0.3b` is claimable now and
+`0.4f` is behind `0.4c`.
+
+**2026-08-06** — **`RECUR-IDEAS` pass (as `keogram`), user-directed: answer
+`IDEA-22` and turn it into work.** Queue 20 -> 19 open: one promotion (`0.4e`),
+one rejection, one row moved to `decide`, and one new row filed (`IDEA-55`), which
+is why the net is 1 and not 2. Graph lint 0 findings, ideas lint 0 findings, 160
+citations resolving.
+
+**D26 recorded, and `IDEA-22` promoted to `0.4e`.** The user chose **(c)
+mark-and-sweep**, the option `drapery` added and recommended one pass earlier.
+Deletion removes what is reachable from the target solid minus what is reachable
+from every other live solid: no back-references, no refcounts, no dangling ids.
+The reasoning is in D26; what this pass added was measurement.
+
+**The row's own evidence had one error, and it changes the implementation.**
+`IDEA-22` says `shell_faces` and its siblings "already ARE the mark phase". They
+are the right shape and the wrong totality — `shell_edges` and `shell_vertices`
+both route through `crate/src/kernel/topo/topology.rs#pub fn edge_adjacency`, which
+returns `None` as soon as any handle in the shell is dead, so the query refuses to
+walk exactly the damaged topology deletion exists to clean up. `0.4e` therefore
+specifies its own total traversal rather than reusing them. Everything else in the
+row checked out verbatim: `crate/src/kernel/topo/store.rs#pub fn remove` is still
+the crate's only removal and still calls a dangling neighbour "a modelling error,
+not an arena error", and `crate/src/kernel/topo/topology.rs#pub(crate) fn remove_for_test`
+is still `#[cfg(test)]` for the reason D26 has now retired.
+
+**`0.4e` is deliberately one file and three refusals.** It owns
+`crate/src/kernel/topo/topology.rs` alone — the arenas are private fields, so the
+sweep cannot live anywhere else, which is also why it needs no new module and so
+does not collide with `0.3a`'s `mod.rs`. It must not sweep rootless orphans (that
+is `IDEA-42`, whose remaining half is one call in `2.1`'s `wasm_api.rs`), must not
+add a `Topology` revision stamp (`IDEA-38`, which deletion makes *worse* and which
+this row must only document), and must not add a back-reference of any kind, since
+that is the refused option (a) arriving through the back door.
+
+**Where it sits on the board, and why not at the top.** `0.4e` is wave 3 and
+available now — the earliest it can be, since `0.4` is wave 2 — but nothing on the
+board depends on it, so by `tasks.tsv`'s own ordering rule ("leaves last") it goes
+below the wave-3 rows that unblock others rather than above them. Putting a leaf at
+the top of the wave is exactly the misdirection `IDEA-46`/`TOOL-13` measured, and
+it would have added a ninth instance. The user-directed priority is recorded in
+**"Next action"** instead, which is the mechanism D25 already used for the same
+purpose, and `next` will still list it.
+
+**Rejected `IDEA-19` (thick overlay lines) on a falsified premise.** "The gumball
+is drawable but not grabbable" is not how the widget picks:
+`crate/src/gumball.rs#pub fn hit_test` takes a pointer ray plus a pixel radius
+(`crate/src/gumball.rs#pub const DEFAULT_PICK_RADIUS_PX`) and drops any handle
+whose screen distance exceeds it, so a grab is measured against the handle's own
+geometry and has never depended on the drawn line width — `4.1`'s section says the
+same thing from the other side ("convert the click radius, do not change the hit
+test"). What survives is appearance, which is `4.1`'s call as the row that draws
+the widget; a genuine quad expansion also needs `overlay.wgsl`, which no live row
+declares, so the row as written was about a shader nobody may edit.
+
+**`IDEA-54` (`NameRole` arity) moved to `decide`, with a fourth option and a
+second reason.** `crate/src/kernel/topo/id.rs#needs a decision recorded in` already
+refers the call out, and D25 item 5 repeats it — but the harder constraint is
+ownership: `id.rs` is `SETUP-2`'s file and its public API is **frozen** by D10, so
+any answer that changes the type is a recorded reversal, not a task an agent may
+claim. Added (c), a bounded inline array with an overflow variant, which is the
+D12-shaped answer and was missing from the row's two.
+
+**Left open deliberately, and one prediction came true.** `drapery` wrote that
+`IDEA-42` "becomes promotable the moment `IDEA-22` is answered". It is answered, so
+`IDEA-42` is now the strongest candidate for the next pass's single promotion — its
+mechanism exists as `0.4e` and what remains is a caller in `wasm_api.rs`. The
+queue's dominant shape is unchanged otherwise: `IDEA-20`, `-27`, `-32`, `-40`,
+`-43`, `-44`, `-52` all name a file no available row declares, and `TOOL-9` is the
+row that will surface them at the moment the owning task is claimed.
+
+**Filed `IDEA-55`, which is a hole in that last sentence.** `TOOL-9` matches
+cross-references by **id**, and `0.4e` is the first row to make the gap concrete:
+`IDEA-36` and `IDEA-38` both live in `topology.rs` and name no task id, so the
+agent who claims `0.4e` — the first ever to hold that file — is shown neither.
+`TOOL-9` is available and already parses both files, so matching the `files`
+column costs one comparison now and a second row later.
+
+**2026-08-06** — **`RECUR-IDEAS` pass (as `drapery`), user-directed, focused on
+`IDEA-22`.** Queue 21 -> 20 open. One promotion, one `decide` row's options
+rewritten, and `IDEA-54` deliberately untouched because this same agent raised it
+one session earlier.
+
+**Promoted `IDEA-41` into `0.2a` rather than into a new row.** Verified this pass:
+`crate/src/kernel/geom/plane.rs#pub fn is_degenerate` passes `|u x v|` — an
+**area**, m² — to `crate/src/kernel/tol.rs#pub fn near_zero`, which compares
+against `linear` = **1e-7 m**, a length. The threshold therefore lands at axes of
+~3.16e-4 m, so a legal 0.3 mm square face reports degenerate and `validate_solid`
+rejects it. A dimensional error has no correct tolerance value, which is why this
+is a fix and not a tuning. The scale-free replacement already exists and is public
+— `crate/src/kernel/tol.rs#pub fn parallel` — so the row gained a definition of
+done, three tests and one trap (`parallel` fails *closed* on non-finite input,
+which would swap one fail-open for another if `is_degenerate` delegates before
+checking the axes). Folded into `0.2a` because it is the same small file and that
+row already reasons about the same function; two rows on one file queue two agents
+on one lock (`task-proposal`, "prefer editing an existing row"). Its own "must not
+hide in a constructor row" worry is answered with a dedicated heading rather than
+a dedicated owner.
+
+**`IDEA-22`'s options were wrong as written, and the row now says so.** The
+question — how far does topological deletion cascade — stands, but both options
+it offered fail on inspection:
+
+- **(a) refuse while any use remains** needs backrefs or refcounts, which
+  contradicts `entity.rs`'s stated downward-only reference rule, and it cannot
+  delete a solid at all: that solid's own faces reference its own shells, so a
+  refcount never reaches zero from the top.
+- **(b) delete the sub-tree, stopping at shared edges/vertices** cannot be
+  implemented as stated. "Shared" is undecidable without exactly the information
+  (a) maintains, so (b) either leaves dangling ids or is secretly (a).
+
+**And (b)'s appeal to precedent is a misreading of `0.6`.** Checked against the
+code: `crate/src/model/document.rs#pub fn remove_element` *does* cascade to
+openings, but clears every back-edge as it goes — its own doc says the cascades
+"keep the relation consistent rather than leaving dangling ids behind" — and
+`crate/src/model/document.rs#pub fn remove_level` does not cascade at all, keeping
+the elements and clearing their reference. `0.6`'s invariant is **never leave a
+dangling id**, which is exactly what (b) proposes to give up. The model affords
+this without backrefs because its one relation is stored bidirectionally and its
+level references are found by a full scan.
+
+**A third option was added and is recommended: (c) mark-and-sweep.** Delete what
+is reachable from the root being removed, minus what is reachable from every other
+root. No backrefs, no refcounts, no dangling ids, and it degrades correctly to a
+face shared by two shells — which matters because D25 keeps the non-manifold door
+open. The mark phase already exists as
+`crate/src/kernel/topo/topology.rs#pub fn shell_faces` and its edge and vertex
+siblings, all three already returning `BTreeSet`. **The answer is the user's; the
+row stays `decide`.**
+
+**Left open deliberately.** The dominant shape of this queue is now *live defects
+blocked on file ownership* — `IDEA-19`, `-20`, `-27`, `-32`, `-38`, `-40`, `-42`,
+`-43`, `-44`, `-52` all name a file no live row declares. Rejecting them would be
+false; `IDEA-33` already tried to summarise the class and was rejected for being a
+summary. Two premises have quietly gone stale in the queue's favour and are worth
+a look next pass: `0.8a` now declares `crate/src/geometry/mod.rs`, so `IDEA-40`'s
+"outside every row's file set" is **false**, and `0.8a` also declares
+`crate/tests/gate.rs`, which is half of `IDEA-44`. `IDEA-42` is not independent —
+it is `IDEA-22`'s concrete instance, and `wasm_api.rs` states the leak outright
+("The rejected solid does stay in the `Topology`… an orphan nothing references"),
+so it becomes promotable the moment `IDEA-22` is answered.
+
+**2026-08-06** — **D25 recorded (as `drapery`, no claim held).** User-directed
+scope decision, prompted by a question raised against `IDEA-22`: *is the kernel
+general enough for architectural work — walls, shared geometry, BIM?* No code
+changed. Precedent for recording a user decision without a claim is D22, D23 and
+D24, none of which has a task row; `PLAN.md` also cannot be declared in a row's
+`files` without nominally forbidding the session-log duty every agent owes
+(`IDEA-13`).
+
+**The audit's answer was narrower than the question, and the narrowing is the
+result.** Three findings, all measured against the code rather than assumed:
+
+1. **The kernel is not the constraint.** Non-manifold topology is *already
+   representable* — `Loop` holds `uses: Vec<EdgeUse>` with no arity bound, the
+   `Topology` builders check that handles resolve and nothing else,
+   `edge_adjacency` returns a `Vec<FaceUse>` per edge rather than a pair, and
+   `Shell::open` is already named as the additive extension. Manifoldness lives
+   only in the validator, as `Defect::NonManifoldEdge`. Sharing geometry is a
+   validation policy here, not a data-model rewrite.
+2. **The premise needed challenging.** Shared geometry is fundamental to
+   architecture *semantically*, but no shipping BIM authoring tool shares it
+   *topologically*: Revit, ArchiCAD and IFC all keep each element a separate
+   closed solid and carry the sharing as a relation. `model/` had already chosen
+   that path and implemented one instance of it correctly (the voiding relation,
+   bidirectional, `pub(super)` setters). There is only one such relation.
+3. **What is thin is `model/`, not `kernel/`.** `Element` is seven fields with no
+   type, no material layer set, no thickness and no placement — an IFC *export*
+   schema rather than a BIM *authoring* model, which D6 says is the
+   un-retrofittable half.
+
+**One genuinely new finding, and it is the reason `0.3a` exists:**
+`PersistentName` has **no resolver**. Nothing in `crate/src` maps a name back to a
+live handle; `id.rs`'s own regeneration test builds a `HashMap` by hand. The repo
+has a persistent-naming *type* and not a persistent-naming *mechanism*, which is
+the difference that matters to every consumer named for it.
+
+**Filed:** `0.3a`, `0.6b`, `0.6c`, `0.6d` in `tasks.tsv` with design notes under
+"Wave 2.5"; `2.3` gained a `0.6d` dep because all four rows that own
+`model/element.rs` must be ordered. `IDEA-54` (the `NameRole` arity lock-in) went
+to the top of the idea queue as `open` — filing and judging in one session is
+what `RECUR-IDEAS` exists to prevent, so its status is not mine to set. Graph
+lint 0 findings, ideas lint 0 findings, 131 citations resolving.
 
 **2026-08-06** — **`TOOL-8` complete (as `riometer`, alone on the board).**
 `./scripts/task.sh lint` now reads `.aurora/ideas.tsv` as well as the graph.
@@ -2939,6 +3476,10 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D22 | **Every pnpm setting lives in `pnpm-workspace.yaml` in camelCase, the `minimumReleaseAge` floor is 3 days, and no agent may run `npx` / `pnpm dlx` / `npm install <pkg>` — not even to check its own work** | User-directed, 2026-08-06, at highest priority. Three measured findings, each verified under the **pinned** pnpm 11.9.0 rather than the system 11.20.0, because defaults and config precedence differ across versions. **(1) The repo's own hardening was partly inert.** `.npmrc` carried `enable-pre-post-scripts=false`; pnpm 11 does not read that key from `.npmrc` (`pnpm config get` → `undefined`, and a probe package's `prefoo`/`postfoo` both ran), while npm *did* see it and warned it "will stop working in the next major version of npm" — so it protected nothing and was on course to break `npm` and `npx` outright. Moved to `enablePrePostScripts: false`, where the same probe shows only `foo` running. **(2) The failure mode is silent and fails OPEN in both directions**: npm calls a pnpm key "unknown" and continues; pnpm ignores a misspelled *or* kebab-case key in `pnpm-workspace.yaml` with no warning at all. Reading the files therefore cannot establish whether you are protected, which is why `scripts/check_supply_chain.sh` asks the tool — `pnpm config get` is the right oracle precisely because it is what returned `undefined` for the broken arrangement. All 8 of its checks are mutation-tested against a sandbox running the pinned pnpm. **(3) `minimumReleaseAge` alone is not evidence:** 4320 is pnpm 11's built-in *default*, so the check passed with the line deleted — vacuous in the same way the original bug was. It is now asserted twice, resolved-value ≥ floor **and** declared explicitly in `pnpm-workspace.yaml`, so a future pnpm that lowers its default cannot silently shorten the quarantine. The `npx` half is the same lesson from the other side: `minimumReleaseAge`, `onlyBuiltDependencies` and the lockfile are all **pnpm** guards that `npx` and `npm` do not read, so one `npx --yes shellcheck@latest` — which this agent ran — installed a package plus five transitive deps with zero quarantine, whose binary is not in the tarball but fetched and decompressed at runtime, and whose manifest carries a `prepare` lifecycle script that `enablePrePostScripts` does not govern. Rule and evidence in `AGENTS.md`; CI gains a `supply-chain` job that runs **before** any install, with `web` (the only job that installs) declaring `needs: supply-chain`. Deliberately **not** adopted: `ignore-scripts=true` in `.npmrc`, because whether it would suppress the `esbuild` build the Vite toolchain needs could not be established — the `file:`-dependency fixture used to test it could not build even in the control, so that experiment proved nothing and the setting was left out rather than added on a guess. |
 | D23 | **`done`'s gate is scoped to the finishing task's own `files`: the Rust legs always, plus a non-Rust leg only when the task owns that leg's inputs — and a missing tool REFUSES rather than skips. shellcheck comes from `brew`/`apt`, never from the npm package, whose binary is not in the package** | Resolves `IDEA-17`. User-directed, 2026-08-06. **Option (b) — `done` shells out to everything CI runs — was refused because the repo had already decided against it one layer up:** `ci.yml:24-27` splits the jobs precisely so "the Rust core must stay runnable without Node, which is the same purity boundary `AGENTS.md` invariant 1 protects in the crate", and the `core` job omits `pnpm install` for that reason (`ci.yml:104-106`). Pulling `pnpm typecheck` into the completion of a pure-Rust task would contradict that on the machine where it matters most. **Option (a) — leave the gate Rust-only — was refused because of what it leaves ungated: the tool that implements `done`.** Two bugs of exactly that class are already in this repo's history — `TOOL-1` (exit codes reported failure on success) and `TOOL-5` (a `mktemp` template that aborted every `done` on GNU *before any check ran*) — and `ci.yml:196-198` records that shellcheck "is the only automated gate on the coordination mechanism" and is installed on none of the agent machines. For `TOOL-8`/`TOOL-9`/`TOOL-11`, `done` today runs 552 Rust tests that cannot execute a line of the change and skips the two checks that can. **Scope, not volume, is therefore the rule:** the boundary invariant 1 protects is "a Rust task must not require Node", not "the gate must never look at a shell script", and for a pure-Rust task (c) is bit-identical to (a) — same four legs, no Node, ~1 s. **The missing-tool half is not a detail:** `PLAN.md` records that `TOOL-4`'s wasm32 leg printed `SKIPPED` when the target was absent and that "every task marked done before this session was verified with that gate silently disabled", so a leg a task *owns* must refuse, naming the install command, rather than pass quietly. **The npm `shellcheck` package was measured rather than assumed, because it was proposed as the way to make the tool always present:** version 4.1.0 ships `bin/shellcheck.js`, an **unpackedSize of 41 159 bytes across 69 files**, and dependencies `decompress`, `@felipecrs/decompress-tarxz`, `@xhmikosr/decompress-unzip` and `global-agent` — i.e. the checker itself is **not in the package**; the wrapper downloads it at run time from outside the registry. Pinning it in `pnpm-lock.yaml` would pin the 41 KB wrapper and leave the executed payload unpinned, unquarantined and outside `minimumReleaseAge` — vacuous in exactly the way D22's third finding was vacuous, and the same package whose `npx` invocation prompted D22. D22 therefore stands unchanged, with this measurement recorded so the suggestion is not re-proposed on plausibility. Implemented by `TOOL-11`. |
 | D24 | **`PLAN.md` cites code by `file#anchor`, never by line number, in every live section — and the four historical sections keep the line numbers they were written with** | Resolves `IDEA-26`. User-directed, 2026-08-06, choosing option (c) over (a) and rejecting (b) outright. **The premise figure in the row was itself stale, which is the defect arguing for its own fix:** `IDEA-26` says 82 citations; there were **224**. **(b) — existence, bounds and ambiguity — was refused on measurement, not taste:** all **219** resolvable citations were *in bounds*, so bounds-checking would have produced 5 findings (4 ambiguous `mod.rs`, 1 unresolvable) and **none** of them the observed failure. In-bounds drift is invisible to it by construction. **(a) — keep line numbers, add an anchor the lint must find inside the range — was refused for two reasons:** it keeps the rot and only detects it, and its grandfather list would have been 224 waived citations in a repo whose `lint` calls a stale waiver a finding and carries exactly three. Its soundness is also weaker than it looks: identifiers here are not unique (`new`, `unit`, `normal`, `remove` all recur), so an in-range anchor can be satisfied coincidentally. **What (c) buys that neither offers: the check gets cheaper AND sounder.** "Does this literal appear in this file" has no in-bounds blind spot, so the gate is `grep`, not range arithmetic. **GUID/stable-id anchors were considered and refused on ownership, which is the decisive constraint in this repo:** a marker has to be written *into* the cited file, and **87 of the 113 live-zone citations (77%) sit in files owned by 18 rows that are not done** (`0.1a`, `0.2a`, `0.4c`, `0.5c`, `0.6a`, `0.7a`, `0.8a`, `1.2`, `2.1`, `2.2`, `2.3`, `4.1`, `SETUP-3`, `TOOL-8/9/11/13`) — `TOOL-14` would have had to declare 23 files it does not own, against zero foreign files for the symbol form. A GUID also *survives* a refactor that invalidates the claim it supports, which is in-bounds rot with a nicer key, and it orphans silently when the citing prose is deleted. **The form is nevertheless reserved, not blocked (D12):** the anchor is an opaque literal, so a `path#AUR-7f3a` form validates unchanged the day someone wants one in a file they own — asserted in the checker's own selftest rather than in a comment. **The historical exemption is not laziness:** a dated entry states what was true on that date, and rewriting it would falsify the record for the same reason `.aurora/tasks.tsv#lint-waive: overlap TOOL-1 TOOL-3` waives three overlaps instead of adding retroactive dependency edges to done tasks. Implemented by `TOOL-14`; enforced by `scripts/check_citations.sh#--selftest` in CI. |
+| D25 | **Aurora is one product with two object kinds: a direct modeller (Rhino-like) whose objects are explicit geometry, and parametric BIM elements (Revit-like) layered on top, with a one-way `Explode` from element to explicit and none back. Drawing/sheet output stays in the long-term vision rather than being excluded. Five option-preserving changes to `model/` and `kernel/topo/` land BEFORE Phase 3** | User-directed, 2026-08-06, answering the scope question raised against `IDEA-22`. See the `### D25` section below for the measurement: the two halves share the whole substrate and diverge in exactly one place — whether an element's geometry is *authored* or *derived* — and that one place is what Phase 3's drawing tools would silently lock in, because the Phase 3 checklist already says they must create "a typed `Wall`/`Slab` element by context". Option (iii), today's model (`Element` as metadata on an authored solid, `crate/src/model/element.rs#pub fn set_solid`), is a coherent product but is not in Revit's category and is the default Phase 3 would freeze. Option (ii), everything parametric, would make the direct modeller a special case of the thing that does not exist yet. Option (i) is the only one that lets Phases 1–4 ship unimpeded while leaving the parametric half fully reachable, and `Explode` being one-way is what keeps it honest: a derived solid may be replaced wholesale by regeneration, so once a user edits it directly the element cannot own it any more. **Drawing output turned out to constrain almost nothing new** — sections are solid ∩ plane, which is Phase 6's planar-boolean machinery; hidden-line removal wants exact curves, which is D9's "`MeshData` is a derived cache, not source of truth" already; and annotation attached to a face needs the *same* name resolver the parametric half needs. Its one genuinely new frame is **paper space**, a fourth coordinate system alongside D8's three, reserved here and built by nobody yet. |
+| D27 | **`NameRole` names an entity by a canonical *bounded* `FaceSet`, and a name's identity is defined over the generators it actually has — so raising the bound later changes no existing name's identity, ordering or hash** | Resolves `IDEA-54`. User-directed, 2026-08-06, choosing **(c)**, with two corrections that change what was being chosen between. **(1) Option (a) was not a proposal — it is the shipped rule.** `crate/src/kernel/topo/validate.rs#NonGenericVertex` fires whenever a vertex's adjacent-face count is not exactly 3, and its own doc gives the reason: *"Not representable by `0.3`'s naming scheme … and non-generic geometry besides."* Arity is enforced twice, in the type **and** in the validator, so this decision reverses a live rule rather than picking among open ones. **(2) `NameRole` is not frozen by D10, and an earlier statement in this session that it was is wrong.** `crate/src/kernel/topo/id.rs#are landed **real and frozen**` freezes `EntityId` and `FeatureId`; `PersistentName` is `0.3`'s, and `0.3` is done — so this is an ordinary change to a done row's file, not a reversal of D10. **(b) `Vec<FaceRole>` is refused on a property the repo already states in code, not on taste:** `crate/src/kernel/topo/topology.rs#what lets a whole document's topology clone in six allocations` is the arenas' stated design property, and a heap-allocating name turns every `1.2` undo snapshot into one allocation *per entity*. It is also no smaller — a `Vec` is 24 bytes inline, so `PersistentName` lands within a few bytes of the inline form either way. Same expressive power, strictly worse cost. **The decisive constraint is that no fixed bound is total:** a pyramid apex has as many faces as its base has edges, so any `MAX` is a guess. The design therefore makes the guess *cheap to revise* instead of trying to get it right: `PartialEq`, `Ord` and `Hash` are implemented over the used prefix and **never derived over the padded array**, so a name built when `MAX = 4` is bit-for-bit the same *identity* when `MAX = 8`. Padding is representation, not identity — that is the whole of the future-proofing, and it is what turns the arity number from a commitment into an implementation detail. **Two consequences worth stating.** Once arity varies, the `Edge` / `Vertex` tags carry the dimension that arity used to imply, so a three-face non-manifold edge and a three-face vertex cannot collide. And **nameable is not valid**: this changes only what can be *named*. `Defect::NonManifoldEdge` stands as validator policy exactly as D25 describes, and `NonGenericVertex` is the single exception — it exists *because of* the naming limit, so it becomes an arity *ceiling* in `0.4f` rather than a naming rule. **D12 — the named extension is a disambiguating ordinal**, needed because a canonical generator set is not unique in a non-convex configuration where the same faces meet twice; the variants are struct-form from the start so that arrives as a field rather than a reshape. |
+| D26 | **Topological deletion is mark-and-sweep over roots: removing a solid deletes what is reachable from it *minus* what is reachable from every other live solid. No back-references, no reference counts, and no dangling id ever** | Resolves `IDEA-22`. User-directed, 2026-08-06, choosing **(c)** over (a) and (b), both of which fail on inspection rather than on taste. **(a) refuse while any use remains** needs backrefs or refcounts, which contradicts the downward-only reference rule `entity.rs` states outright (`crate/src/kernel/topo/entity.rs#Every downward reference is a typed handle into a`), and it cannot delete a solid *at all*: that solid's own faces reference its own shells, so a use count never reaches zero from the top. **(b) delete the sub-tree, stopping at shared edges and vertices** cannot be implemented as written — "shared" is undecidable without exactly the information (a) maintains, so (b) either leaves dangling ids or *is* (a) — and its appeal to `0.6`'s precedent was a misreading of the code: `crate/src/model/document.rs#pub fn remove_element` does cascade to openings but clears every back-edge as it goes, and `crate/src/model/document.rs#pub fn remove_level` does not cascade at all. `0.6`'s actual invariant is **never leave a dangling id**, which is the one thing (b) gives up. **(c) needs no new state to answer the question the other two need state for**, because reachability from the *other* roots is the same information a refcount approximates, computed on demand instead of maintained; it degrades correctly to a face shared by two shells, which matters because D25 deliberately keeps the non-manifold door open; and the same traversal is what `IDEA-42`'s rootless-orphan sweep needs later, so the mechanism is paid for once. **Two things measured before recording it.** The mark phase named in the row is the right *shape* and the wrong *totality*: `crate/src/kernel/topo/topology.rs#pub fn edge_adjacency` — reached by `shell_edges` and `shell_vertices` — returns `None` on the first dead handle, i.e. it refuses to walk exactly the damaged topology deletion exists to clean up, so `0.4e` specifies its own total traversal. And the cost is real and accepted: recomputing "reachable from every other root" makes one deletion O(live topology) rather than O(deleted). That is the price of holding no state, it is invisible at document scale, and if it ever stops being invisible the fix — a cached root partition or an epoch mark — is additive, whereas the refcount is not. **Single-root now, batch later, and that is not a reserved guess:** deleting `a` then `b` and deleting `{a, b}` together reach the same final arenas, because sharing is decided against whichever roots are live at the time of each call, so a batch API is additive by construction. |
+| D28 | **Stay single-tree. At 1–3 agents, shared-tree interference is managed by scheduling (D11), and the trigger for revisiting worktree isolation is the *fourth concurrent agent* — not the existence of committed work** | Resolves `IDEA-6`. User-directed, 2026-08-06, choosing **(b)** over (a), with the ceiling stated explicitly: three agents is the expected maximum, so the trigger is not expected to fire. **The old trigger was spent and had to be replaced, not merely re-checked.** `IDEA-6` was filed against this file's claim that isolation "needs completed work to be **committed**, and nothing is committed yet — so that is the trigger to revisit". Three commits now exist and `main` tracks `origin/main`, so that trigger has *fired*, and a fired trigger left in place fires forever while deciding nothing — which is exactly why the row sat in `decide` across four re-reports. Agent count is the condition D11 actually reasons about, so it is now the written trigger. **(a) is deferred, not rejected, and its precondition is recorded here so nobody re-derives it:** claims live in `.aurora/claims/`, which is gitignored and therefore *per-worktree*, so isolation requires first moving them to a path every worktree shares (`$(git rev-parse --git-common-dir)/aurora-claims/`); without that, two agents in two worktrees each "claim" the same task and neither can see the other, turning the one mechanism that prevents duplicated work into the one that guarantees it. That is an edit to `scripts/task.sh`, which `TOOL-9` -> `TOOL-11` -> `TOOL-13` already queue on. **The cost of (b) is real and was paid the same session this was recorded**, which is what makes it a choice rather than an omission: `0.2a`'s `done` was refused by `validate.rs` failing clippy under `0.4c`'s live claim, and the agent waited and retried rather than forcing. At three agents that is a wait measured in minutes; the case for isolation is a refusal an agent cannot outwait, and its likelihood is a function of how many agents are editing at once — hence the count, not the commit, as the condition. Deliberately **not** adopted alongside this, all three refused on their own terms in the `TOOL-3` notes: a mutex around `cargo test`, `git stash`ing foreign files, and per-file test filtering. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -3029,6 +3570,137 @@ Also settled, since it comes up in the same breath:
 - `MeshData` / `Vertex` **stay** as the render format, demoted from source of
   truth to derived cache.
 
+### D25 — one product, two object kinds (user-directed, 2026-08-06)
+
+The question that prompted this: *is the kernel general enough for architectural
+work — walls, shared geometry, BIM — or is a reprioritisation needed before it
+gets expensive?* The audit that answered it is below, because the conclusion is
+narrower than the question and the narrowing is the useful part.
+
+#### What the audit found
+
+**The kernel is not the constraint.** Non-manifold topology — an edge used by
+three faces, a face in two shells — is *already representable*, and that was not
+luck. `Loop` holds `uses: Vec<EdgeUse>` with no arity bound; `Topology`'s
+builders check that handles resolve and nothing else
+(`crate/src/kernel/topo/topology.rs#The builders check references and nothing else`);
+`edge_adjacency` returns a `Vec<FaceUse>` per edge rather than a pair; and
+`Shell` already names `Shell::open` as its additive extension. Manifoldness lives
+**only** in the validator, as `Defect::NonManifoldEdge`. So sharing geometry
+topologically is a validation policy here, not a data-model rewrite.
+
+**The premise that shared geometry must be shared *topologically* is also not how
+the industry does it.** Revit keeps every wall a separate closed solid and expresses
+junctions as a *join relationship* re-cut at display time; ArchiCAD uses building-
+material intersection priorities; IFC gives every `IfcWall` its own
+`IfcProductDefinitionShape` and carries sharing as `IfcRelConnectsPathElements`,
+`IfcRelSpaceBoundary` and `IfcRelVoidsElement`. Cellular non-manifold bodies
+(Parasolid general bodies, Topologic) are real and are used for analysis, not for
+authoring — because in a shared-face model, moving one wall perturbs its
+neighbours' topology. `model/` has **already** chosen the relationship path and
+implemented one instance of it correctly: the voiding relation is a maintained
+bidirectional pair whose setters are `pub(super)` because *"an edge cannot be
+maintained from one end"*. There is simply only one such relation.
+
+**What is thin is `model/`, not `kernel/`.** `Element` is seven fields — class,
+name, level, solid, host, openings, property_sets
+(`crate/src/model/element.rs#pub struct Element`). There is no type/family, no
+material layer set, no thickness, no placement, and `Element::solid` is set by a
+plain public setter whose test is named
+`crate/src/model/element.rs#fn attaching_geometry_leaves_the_semantics_untouched`.
+That is an IFC *export* schema, not a BIM *authoring* model — and D6 already says
+the semantic model is as un-retrofittable as the tolerance model.
+
+#### The decision
+
+Aurora is **one product with two object kinds**:
+
+1. **Explicit geometry** — a solid the user authored and may edit directly. This
+   is what Phases 1–4 build, and it is unaffected by everything below.
+2. **Elements** — an instance of a type, whose solid is *derived* by regeneration
+   from parameters. `Explode` converts an element to explicit geometry. **There
+   is no path back**, and that is the load-bearing half of the rule: a derived
+   solid may be replaced wholesale by a regeneration, so the moment a user edits
+   it by hand the element cannot own it any more.
+
+Rejected: **(ii) everything parametric**, which makes the direct modeller a
+special case of a layer that does not exist yet; and **(iii) `Element` as pure
+metadata**, which is today's code and is what Phase 3 would freeze by default.
+
+**Out of scope, explicitly**: multi-discipline (MEP, structural analysis, rebar),
+phasing, design options, worksharing. **In the long-term vision, not excluded**:
+drawing and sheet output.
+
+#### What drawing output does and does not constrain
+
+It was expected to be the expensive half. It mostly is not, because it re-uses
+bets already made:
+
+| Documentation feature | What it needs | Status |
+| --- | --- | --- |
+| Sections, elevations | solid ∩ plane producing *curves* | Phase 6's planar-boolean machinery. No new bet. |
+| Hidden-line removal | exact curves, not tessellation | D9 already demotes `MeshData` to a derived cache. Keep it that way. |
+| Dimensions, tags on geometry | a reference that survives regeneration | **The same name resolver the parametric half needs.** |
+| Views as saved state | camera + clip + style on `Document` | Additive; `Document` holds none today. |
+| Sheets | **paper space** | Genuinely new — see below. |
+
+**Paper space is a fourth coordinate frame** alongside D8's three (model,
+geographic, render). It is reserved here and built by nobody. The obligation this
+creates is on D8's readers: *"storage is always metres, model space"* remains
+true of the **model**, and a paper coordinate must never be stored as if it were
+one. Nothing today violates this because nothing today has a paper coordinate.
+
+The row that matters: **annotation and parametric hosting want the same
+mechanism**, so the name resolver below is now justified twice over and should
+land first.
+
+#### Sequencing, and why *before* Phase 3
+
+Phase 3's own checklist already says its tools must create *"a typed `Wall`/`Slab`
+element by context … needs `model/`, not `kernel/`"*. Six drawing tools will each
+encode whatever shape `Element` has when they are written. That is the deadline,
+and it is the next phase — not Phase 6, and not "later".
+
+Five option-preserving changes land first. None of them builds the parametric
+layer (D12 forbids that); all of them leave room for it, and four of the five
+serve the direct modeller too:
+
+1. **A `PersistentName` resolver.** Nothing in `crate/src` maps a name back to a
+   live handle — `crate/src/kernel/topo/id.rs#pub struct PersistentName` exists
+   and its own tests build a `HashMap` by hand. The type is there and the
+   mechanism is not, which is the difference between having persistent naming and
+   having a persistent-naming *type*. Needed by regeneration, by annotation, and
+   by Phase 6.
+2. **`Element` gains a placement.** A parametric element is defined in its own
+   frame and *placed*; there is no transform on `Element` today. Added after six
+   tools mint elements, all six get revisited. Also what unblocks instancing —
+   200 identical doors are 200 solids today.
+3. **`Element::solid` gains stated provenance** — authored vs derived. The field
+   is already `Option` and settable, which is the right *shape*; what is missing
+   is the rule that a derived solid is regeneration's to replace and must not be
+   hand-edited. Free to state now, a behaviour change later.
+4. **A general relation store.** `Document` hardcodes exactly one relation as two
+   `Element` fields. Hosting, joins, space boundaries and type-assignment are four
+   more. The pattern is right and the storage is single-purpose.
+5. **`NameRole`'s arity is decided, not discovered.**
+   `crate/src/kernel/topo/id.rs#pub enum NameRole` fixes an edge at
+   `Edge([FaceRole; 2])` and a vertex at `Vertex([FaceRole; 3])`. `id.rs` already
+   says a boolean creating a four-face vertex *"needs a decision recorded in
+   `PLAN.md`, not a guess made here"* — and architecture makes that case ordinary
+   rather than degenerate, because grid-aligned dimensions produce exact
+   coincidences as the norm. Filed as `IDEA-54` rather than as a task, because it
+   is a question and not yet a unit of work — it is the only type-level lock-in in
+   the kernel, and it gets more expensive per operation added, so it wants an
+   answer before Phase 6 rather than an agent's guess during it.
+
+#### What this decision does NOT authorise
+
+It is a scope and sequencing decision, not a licence. No new dependency, no
+element type system built ahead of need, no `Layer` (D20 stands), no widening of
+any claimed task's files, and no change to invariants 1–7. Items 1–4 are
+individually small; if one of them starts growing a parametric engine inside it,
+that is the signal it exceeded this decision.
+
 ### Rejected alternatives, with reasons
 
 - **NURBS surfaces now** — Layer 1 (evaluation/tessellation) is weeks and
@@ -3058,15 +3730,24 @@ will absorb more time than they appear to.
       `same_point`, `points_join`, `same_dir`, `parallel`. `same_dir`/`parallel`
       normalise before the cross product, so they compare directions only and
       survive magnitudes where the cross product overflows. Non-transitivity
-      pinned for both the linear and the angular comparison.
+      pinned for both the linear and the angular comparison. **`0.1a` (done
+      2026-08-06)** added `pub(crate) fn unit`: the "vector has no usable
+      direction" rule now has one definition, and `cplane.rs` calls it instead of
+      keeping a second copy.
 - [x] **0.2 Geometry traits** — `kernel/geotrait.rs` (traits, landed by `SETUP-2`)
       and `kernel/geom/` (impls). `ParametricCurve`, `ParametricSurface`,
       `Invertible`, `Transformed`, `SearchNearestParameter`; shapes mirror
       `truck-geotrait`. `Line<P>` generic over `DVec2`/`DVec3` (so pcurves are
       expressible) via the local `Coord` trait; `Arc` angle-parameterised with an
       orthonormalised frame, `from_three_points`, and a *fallible*
-      `try_transform` instead of `Transformed`; `Plane` unbounded, skew axes
-      allowed, Gram-solve projection. Deferred: NURBS, revolved, swept, 2D arcs.
+       `try_transform` instead of `Transformed`; `Plane` unbounded, skew axes
+       allowed, Gram-solve projection. Deferred: NURBS, revolved, swept, 2D arcs.
+       **`0.2a` (done 2026-08-06)** closed `Plane::new`, which accepted axes
+       whose `length()` overflows and handed back a `NaN` normal, and made
+       `is_degenerate` dimensionless — it had compared an area against a length
+       tolerance and so called the plane of a legal 0.3 mm face degenerate.
+       `new` is now *defined* as "finite origin and not `is_degenerate`", so the
+       two cannot disagree again.
 - [x] **0.3 Stable topological naming** — `kernel/topo/id.rs`. Two layers:
       `EntityId` (generational arena handle, landed by `SETUP-2` per D10) and
       `PersistentName { from: FeatureId, role: NameRole }` — derivation-based, so
@@ -3095,6 +3776,27 @@ will absorb more time than they appear to.
         `Topology` byte-identical. All eight D9 invariants ported plus a direct
         volume cross-check against the oracle, so `geometry/extrude.rs` may now
         be deleted at `GATE`. 29 tests, 16 deliberate mutations caught.
+  - [x] **0.4c Containment** — `kernel/topo/validate.rs`. Done 2026-08-06.
+        `shell_contains_point(&topo, shell, p, &tol) -> Option<bool>` by solid
+        angle over the decomposition `signed_volume` already uses, and three
+        additive defects on top of it: `ShellNotContained`, `ShellsOverlap` and
+        `LoopNotContained`. A void outside its solid and a face hole outside its
+        boundary both validated clean before this, reporting 7 m³ and 30 m³ for
+        bodies that do not exist. `None` means *undetermined*, not "no". 7 new
+        tests, and the three blind spots that need face-face intersection are
+        named in the module docs rather than left to be assumed away.
+  - [x] **0.4e Deletion** — `kernel/topo/topology.rs`. Done 2026-08-06.
+        `remove_solid(SolidId) -> bool`: mark and sweep over roots (D26). What
+        the target reaches, *less* what every other live root reaches, is
+        removed — so a face, or a single vertex, that another solid still
+        reaches outlives the first solid that used it, and no live entity is
+        left holding a dead handle. No back-references, no reference counts, no
+        new state. The mark walk is the module's own and is **total**: a handle
+        that does not resolve contributes nothing, where `edge_adjacency`
+        refuses the entire query. Roots are asked for rather than read out of
+        `self.solids`, so `Shell::open` is one variant later (D12). Rootless
+        orphans (`IDEA-42`), a revision stamp (`IDEA-38`) and batch deletion
+        stay out, by the row. 9 tests, two deliberate mutations caught.
 - [x] **0.5 Tessellation** — `kernel/tess.rs`. `Solid -> MeshData`; the f64->f32
       and origin-offset boundary. Per-solid cache with dirty flag.
   - [x] **0.5a Triangulation with holes** — `geometry/triangulate.rs`. Done
@@ -3181,6 +3883,19 @@ will absorb more time than they appear to.
 | 5 | Named CPlanes (unified with Levels) | [ ] |
 | 6 | Planar booleans -> openings | [ ] |
 
+**Wave 2.5 sits between Phase 2 and Phase 3 (D25).** Five option-preserving rows
+— `0.3a`, `0.6b`, `0.6c`, `0.6d` and the `NameRole` arity decision — land before
+the drawing tools, because Phase 3 tools mint `Element`s and freeze whatever shape
+`Element` has when they are written. They do not build the parametric layer; they
+leave room for it. Read D25 before claiming any of them, and note that four of
+the five serve the direct modeller regardless of whether the parametric half is
+ever built.
+
+**Phase 7 — parametric BIM elements** is the layer D25 reserves: element types,
+material layer sets, regeneration, hosting, wall joins by layer priority. It
+follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phases
+1–6 may assume it exists.
+
 ### Phase 1 — Command line
 
 `crate/src/command/{registry,parser,session,history}.rs`, all pure.
@@ -3248,7 +3963,12 @@ will absorb more time than they appear to.
 - [ ] `kernel/ops/extrude.rs` — creating a typed `Wall`/`Slab` element by
       context. The kernel half landed as `0.4b` (wire -> real `Solid`); what is
       left here is the *element* decision, which is a tool's job and needs
-      `model/`, not `kernel/`
+      `model/`, not `kernel/`. **This bullet is why wave 2.5 exists (D25):** it is
+      the first code that mints an `Element`, so it freezes `Element`'s shape for
+      every tool after it. Do not start it until `0.6b`, `0.6c` and `0.6d` are
+      done — and when you do, every element a tool creates is
+      `Provenance::Authored`, because the parametric layer that would create a
+      derived one is Phase 7
 - [ ] Rubber-band preview + snap marker as overlay
 - [ ] `SnapBar.svelte` + status bar Ortho/Planar/Grid toggles
 
@@ -3839,11 +4559,14 @@ Rejected, so this is not re-litigated:
 - **Per-file test filtering** — the crate must compile as a whole before any test
   runs, so a neighbour's broken code blocks you regardless of `cargo test <filter>`.
 - **Worktree isolation** (verify against `HEAD` + only your owned files, or a
-  worktree per agent). The right answer at 4+ agents. Note both need completed
-  work to be **committed**, and nothing is committed yet — so that is the trigger
-  to revisit. For per-agent worktrees, claims must move out of the gitignored
-  `.aurora/claims/` to a path shared by all worktrees, e.g.
-  `$(git rev-parse --git-common-dir)/aurora-claims/`.
+  worktree per agent). The right answer at 4+ agents, and **deferred by D28**:
+  the trigger is now a *fourth concurrent agent*, not the first commit. Both
+  forms need completed work to be committed, which it now is — that condition
+  fired without settling anything, which is why D28 replaced it. For per-agent
+  worktrees, claims must move out of the gitignored `.aurora/claims/` to a path
+  shared by all worktrees, e.g.
+  `$(git rev-parse --git-common-dir)/aurora-claims/`, or two worktrees will
+  claim the same task without seeing each other.
 
 ### TOOL-3 — make a refusal explain itself (done 2026-08-05)
 
@@ -4767,6 +5490,125 @@ constructed by hand anywhere in `model/`. The dependency direction is unchanged 
 
 **It must not** widen beyond `element.rs`. If `document.rs` turns out to need a
 matching change, that is evidence for a second row, not a licence to edit it.
+
+### Wave 2.5 — the four rows D25 puts before Phase 3
+
+`0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation
+and none of them makes sense without it. Two things are true of all four:
+
+- **They leave room, they do not build the layer.** The parametric engine —
+  element types, material layer sets, regeneration, wall joins — is Phase 7. A
+  row here that starts growing one has exceeded D25, and that is the signal to
+  stop and report, not to keep going.
+- **They are ordered `0.6b -> 0.6c -> 0.6d` because all three own
+  `element.rs`**, not because the work is genuinely sequential. `0.3a` is
+  independent of the three and is the one to do first if only one gets done.
+
+#### 0.3a — `PersistentName` gains a resolver
+
+**Evidence.** `crate/src/kernel/topo/id.rs#pub struct PersistentName` is a
+complete, canonical, `Copy` naming scheme, and **nothing in `crate/src` maps a
+name back to a live handle.** The proof is in its own test suite:
+`crate/src/kernel/topo/id.rs#fn a_name_survives_a_regeneration_that_moves_the_arena_slot`
+builds a `HashMap` by hand to demonstrate the property. So the repo has a
+persistent-naming *type* and not a persistent-naming *mechanism*, and every
+consumer named for it — Phase 6 booleans, D25's regeneration, D25's annotation —
+needs the mechanism.
+
+**Done looks like:** a `NameIndex` built from a `&Topology` that answers
+`PersistentName -> Option<EntityId>` for every named entity kind (`Body`, `Face`,
+`Edge`, `Vertex` — `Loop` and `Shell` carry no name, deliberately), plus a test
+that a rebuild which moves every arena slot leaves every lookup answering the
+same entity. Build it from the arenas, not incrementally: a stale incremental
+index is the failure mode the whole scheme exists to avoid.
+
+**It must not** touch `crate/src/kernel/topo/id.rs` — that file is `SETUP-2`'s and
+its public API is frozen (D10). A new module plus its `mod.rs` registration is the
+whole footprint. It must not add a back-reference to any entity: `entity.rs` states
+that every reference points downward and this row does not reopen that.
+
+**D12 — the extension is a non-generic name.** Today an edge name is
+`Edge([FaceRole; 2])`, so the index's key type is `Copy` and the map can be a
+`BTreeMap`. If the arity decision (`IDEA-54`) widens `NameRole`, the *key* changes
+and the index does not, so keep the container generic over the key rather than
+assuming 32 bytes.
+
+#### 0.6b — `Element` gains `Provenance`
+
+**Evidence.** `crate/src/model/element.rs#pub fn set_solid` is a plain public
+setter and `crate/src/model/element.rs#fn attaching_geometry_leaves_the_semantics_untouched`
+pins that attaching geometry is free. That is exactly right for authored geometry
+and exactly wrong for derived: a regenerated solid is replaced wholesale, so
+nothing may hand-edit it and expect the edit to survive. Today the model cannot
+tell the two apart, and D25 makes the distinction the product's central one.
+
+**Done looks like:** `Provenance { Authored, Derived }` on `Element`, defaulting
+to `Authored`; a documented rule that `Derived` geometry belongs to regeneration;
+and an `explode`-shaped transition `Derived -> Authored` **with no inverse**,
+tested. Every element anything creates today is `Authored`, so no behaviour
+changes.
+
+**It must not** add an element *type*, a parameter, a material or a regeneration
+hook. `Provenance` is a two-variant enum and a rule; if it needs a third variant
+to express something, that is Phase 7 arriving early and it should be reported
+instead.
+
+**D12 — the extension is Phase 7's element types.** `Provenance::Derived` carries
+no payload today on purpose; the type/parameters it will eventually need to name
+are additive to the variant, whereas a `bool is_derived` would have to be
+replaced.
+
+#### 0.6c — `Element` gains a placement
+
+**Evidence.** `crate/src/model/element.rs#pub struct Element` is seven fields and
+none of them is a transform. A parametric element is defined in its own frame and
+*placed*, and IFC says the same thing with `IfcLocalPlacement`. The scheduling
+argument is D25's: Phase 3's tool list mints elements, so the field added
+afterwards is a revisit of all six tools rather than a new field.
+
+**Done looks like:** a placement on `Element` in **model space, f64**
+(`DAffine3` or an explicit origin+basis — the choice is the implementer's, but it
+must be invertible and must reject a non-finite or mirrored basis the way
+`georef.rs` already does for `MapConversion`). Identity by default, so every
+existing element is unaffected. Solid coordinates stay where they are: this row
+adds a frame, it does not move geometry into it.
+
+**It must not** apply the placement anywhere — no tessellation change, no renderer
+change, no `Document` change. Storing the frame is the whole row. Applying it is
+Phase 7's, and doing it here would silently move every seeded solid.
+
+**D12 — the extension is instancing.** Two elements sharing one `SolidId` with
+different placements is the representation this unlocks; that is why the frame
+goes on `Element` and not into the solid's coordinates.
+
+#### 0.6d — `Document` gains a general relation store
+
+**Evidence.** `crate/src/model/document.rs#pub fn void` /
+`crate/src/model/document.rs#pub fn unvoid` /
+`crate/src/model/document.rs#pub fn openings_of` implement exactly one relation,
+stored as two dedicated `Element` fields and maintained through
+`crate/src/model/element.rs#pub(super) fn set_host_unchecked` because *"an edge
+cannot be maintained from one end"*. The discipline is right and the storage is
+single-purpose: D25 names four more relations (hosting, joins, space boundaries,
+type-assignment) and IFC names them `IfcRelFillsElement`,
+`IfcRelConnectsPathElements`, `IfcRelSpaceBoundary`, `IfcRelDefinesByType`.
+
+**Done looks like:** a typed relation store on `crate/src/model/document.rs#pub struct Document`
+that holds `(kind, from, to)` edges with the same both-ends-maintained guarantee;
+the voiding relation migrated onto it with **no behaviour change** — `void`,
+`unvoid`, `host_of`, `openings_of` and every `VoidError` and `ModelIssue` variant
+keep their signatures and their tests; and `Document::validate` reporting a
+dangling edge for any relation, not just this one.
+
+**It must not** add the four future relation kinds. One kind, `Voids`, and a store
+that can hold more. It must not make relations cyclic-safe by adding a cycle
+check: the current design is acyclic *by construction* (an opening cannot host),
+and a general store that permits cycles needs that stated, which is a design
+question for whoever adds the second kind.
+
+**D12 — the extension is `IfcRelConnectsPathElements`**, the wall-join relation
+Phase 7 needs and the one the audit behind D25 identified as how every shipping
+BIM tool actually expresses "walls share geometry".
 
 ### 0.5b — the render offset: derived, not stored, and applied in two places (done 2026-08-06)
 
@@ -5985,52 +6827,292 @@ outer ring **and** no segment crossing), or state at the call site that it assum
 straight edges and is guarded by `ExtrudeError::CurvedProfileEdge` — either is
 defensible, guessing is not.
 
-### 0.1a — one "vector has no usable direction" rule (promoted from `IDEA-15`, 2026-08-06)
+**Premise correction, 2026-08-06, by `0.4c`.** One sentence of the evidence above
+is now false and is left in place because it was true when written: *"`validate_solid`
+returns `[]`"*. It no longer does. `0.4c` added
+`crate/src/kernel/topo/validate.rs#fn check_loop_containment`, and that same profile
+now reports **two** `Defect::LoopNotContained`, one per cap. Everything else in
+this row stands unchanged — the volume is still `30.0` against a truth of `32.0`,
+`extrude` still builds it, and the row is still needed, because a validator
+catching a bad producer does not excuse the producer (`0.4c`'s section says the
+same from the other side, and the two were deliberately not made deps of each
+other).
 
-**The duplication is acknowledged in the source, which is why this is a row and
-not a suspicion.** Two private helpers decide the same predicate — a vector is
+Two consequences for whoever claims this:
+
+- **The acceptance test changes shape.** "`validate_solid` reports no defects for
+  anything `extrude` builds" is still the criterion, but it can no longer be
+  reached by building the bad profile and checking the result is clean — that
+  fixture must now assert `extrude` **refuses**, before any `add_vertex`. If it
+  instead asserts the built solid validates, it will fail against `0.4c`'s check
+  and look like a regression in `validate.rs`.
+- **Do not delete or weaken the validator's check to make yours the only one.**
+  `validate.rs` is `0.4f`'s file now, not this row's, and the duplication is
+  intentional: `extrude` promises never to build one, `validate_solid` catches
+  whoever does anyway.
+
+### 0.3b — `NameRole` carries a bounded `FaceSet` (D27, promoted from `IDEA-54`, 2026-08-06)
+
+**Read D27 first.** It records why (c) beat (a), (b) and (d), and the two premise
+corrections that changed the question. This section is the shape.
+
+**Evidence.** `crate/src/kernel/topo/id.rs#pub enum NameRole` fixes an edge at
+`Edge([FaceRole; 2])` and a vertex at `Vertex([FaceRole; 3])`, and the file already
+refers the consequence out: *"when a boolean in Phase 6 first creates one, that
+needs a decision recorded in `PLAN.md`, not a guess made here"*. D27 is that
+decision. The arity is not merely a type detail —
+`crate/src/kernel/topo/validate.rs#NonGenericVertex` enforces it as a defect, so a
+four-face vertex is *invalid geometry* today, which under D25's grid-aligned
+architecture is an ordinary boolean result rather than a degeneracy.
+
+**Done looks like** one new type and no moved call sites:
+
+1. **`FaceSet`** — a canonical set of generating faces: sorted, distinct,
+   non-empty, bounded by an associated `FaceSet::MAX`, `Copy`, allocation-free.
+   Its constructor sorts, rejects duplicates, and returns `None` above `MAX`,
+   exactly as `NameRole::edge(a, a)` returns `None` today.
+2. **`NameRole::Edge` and `NameRole::Vertex` carry a `FaceSet`**, in **struct
+   form** (`Edge { faces }`), for the D12 reason below.
+3. **`PartialEq`, `Eq`, `PartialOrd`, `Ord` and `Hash` are hand-written over
+   `generators()`** — the used prefix — and **not derived**. This is the row's
+   whole point and the one thing that must not be simplified away: it is what
+   makes raising `MAX` later a non-event for every name already stored.
+4. **The existing constructors keep their signatures.** `NameRole::edge(a, b)` and
+   `NameRole::vertex(a, b, c)` stay, so `kernel/ops/extrude.rs`,
+   `kernel/topo/test_shapes.rs` and every test that builds a name compile
+   unchanged. Add the general form beside them (`NameRole::edge_of(&[FaceRole])`,
+   `vertex_of(&[FaceRole])`), returning `Option`.
+5. `NameRole::generators()` keeps returning `&[FaceRole]`, so
+   `crate/src/kernel/topo/validate.rs#fn check_edge_name` and its vertex sibling
+   are untouched by this row.
+
+**The tests that pin the decision**, not the data shape:
+
+- **Padding is not identity.** Build two `FaceSet`s with the same generators and
+  *different* trailing bytes — the test module can construct the fields directly —
+  and assert they are equal, order equal, and hash equal. This is the property
+  that makes `MAX` revisable; without this test the design is just a bigger array.
+- **Order independence survives widening.** Every permutation of *four* faces
+  yields one name, as `a_vertex_name_is_the_unordered_triple_of_its_faces` already
+  asserts for three.
+- **The ceiling refuses rather than truncates.** `MAX + 1` distinct faces returns
+  `None`. A silently truncated name would alias two entities, which is the failure
+  the scheme exists to prevent.
+- **The size budget is re-stated, not deleted.**
+  `crate/src/kernel/topo/id.rs#fn persistent_name_is_copy_and_stays_small` asserts
+  `<= 32` today. With `MAX = 4` the expected size is 44 bytes
+  (`FeatureId` 4 + tag 4 + `[FaceRole; 4]` 32 + `len` 4); assert `<= 48` and leave
+  the packing to the implementer. `Copy` stays asserted, unchanged.
+
+**Start `MAX` at 4, and say why in the code.** It is the smallest value covering
+what is demonstrably reachable — a four-face vertex from a grid-aligned boolean,
+and a three-face non-manifold edge, both already representable in `Topology` — and
+because raising it is free by construction, the number is deliberately *not* a
+prediction. The first legitimate refusal is the evidence for raising it, which is
+why `0.4f` must report the arity and the ceiling rather than a bare defect.
+
+**It must not:**
+
+- **Make anything valid that was not valid before.** This row changes what can be
+  *named*. `Defect::NonManifoldEdge` stands as validator policy (D25), and a
+  non-manifold edge still short-circuits before its name is ever checked
+  (`crate/src/kernel/topo/validate.rs#fn check_edge_name` is reached only when an
+  edge has exactly two uses). Lifting `NonGenericVertex` is `0.4f`'s, in `0.4c`'s
+  file, and doing it here would edit a file this row does not own.
+- **Touch `EntityId` or `FeatureId`.** Those are frozen by D10 and this row has no
+  business near them; only `PersistentName` and `NameRole` are `0.3`'s.
+- **Derive `Hash`, `Ord` or `PartialEq` on `FaceSet`.** A derive over the padded
+  array is silently correct today and silently wrong the day `MAX` changes, which
+  is the exact class of bug this row exists to close.
+- **Add a `Vec`, a `SmallVec` or a dependency.** See D27.
+
+**D12 — the extension is a disambiguating ordinal.** A canonical set of generating
+faces is not a unique identifier in general: in a non-convex configuration the same
+faces can meet twice, which is why commercial naming schemes carry a disambiguator.
+That is not built here and must not be — but `Edge { faces }` as a struct variant
+means it later arrives as `Edge { faces, ordinal }`, a field addition, rather than
+as a change to the variant's shape and therefore to every stored name.
+
+### 0.4f — `NonGenericVertex` becomes an arity ceiling (D27)
+
+**Evidence.** `crate/src/kernel/topo/validate.rs#NonGenericVertex` rejects any
+vertex whose adjacent-face count is not exactly 3, and its doc gives the naming
+scheme as the first reason. `0.3b` removes that reason. What is left is the second
+clause — *"non-generic geometry besides"* — and D25 answers it: grid-aligned
+architecture makes an exact four-face coincidence ordinary, so continuing to reject
+it means the validator refuses legal buildings and Phase 6's booleans would have to
+perturb geometry to satisfy a naming scheme. That is the FreeCAD failure mode
+`id.rs`'s own header cites, one level up.
+
+**Done looks like:** the defect fires only when a vertex's face count **exceeds
+`FaceSet::MAX`**, and reports both numbers — the arity found and the ceiling — so
+the first legitimate refusal is usable evidence for raising `MAX` rather than a
+bare rejection. A four-face vertex validates clean and carries a correct name that
+`check_vertex_name` verifies against the topology exactly as it does for three.
+Rename the defect to say what it now means; `NonGenericVertex` would be a lie.
+
+**It must not** relax `Defect::NonManifoldEdge`, which is manifoldness policy and
+untouched by D27, and must not widen past `crate/src/kernel/topo/validate.rs`.
+
+**Why it waits on `0.4c`.** A file lock, not a semantic dependency: `0.4c` owns
+`validate.rs` and is available now, so this row sits behind it rather than queueing
+two agents on one file. The dependency on `0.3b` *is* semantic — the ceiling does
+not exist until `FaceSet` does.
+
+### 0.4e — topological deletion by mark-and-sweep (D26, promoted from `IDEA-22`, 2026-08-06)
+
+**Read D26 first.** This row is its implementation and the reasoning for the shape
+is there, not here.
+
+**Evidence.** The crate has exactly one removal —
+`crate/src/kernel/topo/store.rs#pub fn remove`, which frees one arena slot and says
+so: a dangling neighbour is *"a modelling error, not an arena error"*. Nothing
+above it deletes anything. The only caller is
+`crate/src/kernel/topo/topology.rs#pub(crate) fn remove_for_test`, which is
+`#[cfg(test)]` **on purpose** and states the reason in its own doc comment — the cascade *"is a design question `0.6`
+had to settle for the semantic model and this module has not"*. D26 has now settled
+it, so the guess that comment refuses to make is no longer a guess.
+
+The consequence is live, not hypothetical:
+`crate/src/wasm_api.rs#an orphan nothing references` records that a solid failing
+`validate_solid` is abandoned in the `Topology` for the life of the session. That is `IDEA-42`, and this row is the
+mechanism it names — but **not** its fix; see "It must not" below.
+
+**Done looks like** one method, `Topology::remove_solid`, and a test suite that
+pins these invariants. They are invariants rather than a data shape on purpose
+(`AGENTS.md`, testing conventions), and the middle two are the pair that
+distinguishes D26's answer from the option it beat:
+
+1. **Nothing dangles.** With two solids in one `Topology`, removing one leaves
+   `validate_solid` reporting **zero** defects for the other — in the disjoint
+   case, and in the shared case below.
+2. **Nothing leaks.** Removing the only solid leaves all six arenas at
+   `len() == 0`. This is the test that catches a cascade stopping one level too
+   early, and it is worth writing first: every wrong answer passes invariant 1.
+3. **Sharing is respected.** Two solids sharing a face — and, separately, sharing
+   only a vertex — removing one deletes only what the other cannot reach; removing
+   the second then empties the arenas. Option (b) is what invariant 3 fails.
+4. **A dead handle is a no-op**, not a panic and not a partial sweep: removing an
+   already-removed `SolidId` changes nothing. Generational handles already make
+   this decidable (`crate/src/kernel/topo/store.rs#pub fn remove` returns `None`).
+5. **Order does not matter.** For two shared solids, `a` then `b` leaves the same
+   live set as `b` then `a`. Compare the live handles from
+   `crate/src/kernel/topo/store.rs#pub fn ids` per arena, **not** two `Topology`
+   values: removal advances slot generations and pushes free slots, so the two
+   orders leave equal live sets in unequal arenas, and `PartialEq` would report a
+   difference that means nothing.
+
+**How, and the one place the row's own evidence was wrong.** `IDEA-22` says
+`shell_faces` and its siblings "already ARE the mark phase". They are the right
+shape and the wrong totality: `shell_edges` and `shell_vertices` both go through
+`crate/src/kernel/topo/topology.rs#pub fn edge_adjacency`, which returns `None` the
+moment any handle in the shell is dead — so the query refuses to walk precisely the
+damaged topology this API exists to clean up. Write the reachability walk **total**:
+solid -> outer shell and voids -> faces -> outer loop and inners -> edge uses ->
+edges -> vertices, where a dead handle contributes nothing and is not an error.
+Six `BTreeSet`s, one per kind. Then sweep `reachable(target) \ reachable(every
+other live solid)`, via `crate/src/kernel/topo/store.rs#pub fn remove`.
+
+Carriers need no thought and that is worth stating, because it looks like an
+omission: `Curve` and `Surface` are stored **by value** on `Edge` and `Face`, not in
+an arena, so they leave with their owner. Six arenas is the whole reachable set.
+
+**Fixtures without touching another row's file.** `crate/src/kernel/topo/test_shapes.rs`
+is `0.4c`'s. Read it, do not edit it: `crate/src/kernel/topo/test_shapes.rs#pub fn add_prism`
+adds a prism's faces to a `&mut Topology` without assembling a shell, so this row's
+own test module can build two solids in one `Topology`, and can build the shared
+cases by handing one face — or one vertex — to both. `topology.rs` already reaches
+into `test_shapes` this way. Do **not** reach for `kernel::ops::extrude` instead:
+D21 refuses a `topo/` test an upward dependency on `kernel/ops`.
+
+**It must not:**
+
+- **Delete `remove_for_test`, or un-`cfg` it.** Its own doc says a real API
+  "replaces these" — but `validate.rs`'s `Defect::Dangling` cases are `0.4c`'s
+  file and a *correct* cascade can no longer produce their fixture, so removing
+  the test hook would delete the only way to reach that branch. It stays,
+  test-only, and its doc comment gains a pointer to `remove_solid` and to D26.
+- **Sweep rootless orphans.** An entity reachable from no solid is untouched by
+  `remove_solid` by construction, which means this row does **not** close
+  `IDEA-42`: that leak is an abandoned *root*, and closing it is one call in
+  `crate/src/wasm_api.rs`, a file `2.1` owns. Say so in the doc comment and leave
+  the row on the queue. The `collect_garbage` form — every entity minus everything
+  reachable from every root — is the same mark phase with a different subtrahend,
+  and it is additive.
+- **Add a revision stamp.** Deletion is a new mutation `TessCache` cannot observe
+  (`crate/src/kernel/tess.rs#pub fn invalidate` is the caller's duty and nothing
+  checks it, which is `IDEA-38`). This row makes that gap wider and must not close
+  it: a counter on `Topology` is a change every builder participates in. Note the
+  obligation in the doc comment — a caller that deletes a solid must invalidate
+  its mesh — and leave `IDEA-38` where it is.
+- **Add a back-reference, a refcount or a use count** to any entity, for any
+  reason, including "just for the sweep". That is option (a) arriving through the
+  back door, and `entity.rs`'s downward-only rule is what D26 preserves.
+- **Widen past `crate/src/kernel/topo/topology.rs`.** `validate.rs` and
+  `test_shapes.rs` are `0.4c`'s, `mod.rs` and `name_index.rs` are `0.3a`'s, and
+  `id.rs` is frozen (D10). The arenas are private fields of `Topology`, so the
+  sweep has to live in this file anyway — that is why the row owns one file and
+  needs no new module.
+
+**D12 — the extension is `Shell::open`.** Today "root" and "solid" are the same
+set, and they will not stay that way: `Shell` already names `Shell::open` as its
+additive extension, and an open shell that is not inside a solid is a root with no
+`SolidId`. So write the sweep against a *root set* the method computes, and keep
+the "which entities are roots" question in one place, rather than threading
+`self.solids` through the traversal. The public signature stays
+`remove_solid(SolidId)` — D12 leaves room, it does not build the extension — but a
+second root kind must not become a rewrite of the walk.
+
+### 0.1a — one "vector has no usable direction" rule (promoted from `IDEA-15`, done 2026-08-06)
+
+**The duplication was acknowledged in the source, which is why this was a row and
+not a suspicion.** Two private helpers decided the same predicate — a vector is
 directionless if it is zero, has a non-finite component, or has a magnitude
 outside roughly `[1e-154, 1e154]` where the squaring inside `length()` underflows
 or overflows:
 
-- `sin_angle_between` (`crate/src/kernel/tol.rs#fn sin_angle_between`) — guards `len > 0.0` plus `is_finite` on
-  both lengths, normalises, then re-checks `sine.is_finite()`. Behind
+- `sin_angle_between` (`crate/src/kernel/tol.rs#fn sin_angle_between`) — guarded `len > 0.0` plus `is_finite` on
+  both lengths, normalised, then re-checked `sine.is_finite()`. Behind
   `Tolerance::same_dir` and `::parallel` (`crate/src/kernel/tol.rs#pub fn same_dir`).
-- `unit` (`crate/src/cplane.rs#fn unit`) — guards `!len.is_finite() || len <= 0.0`, divides,
-  then re-checks `u.is_finite()`. Behind `CPlane::new` and `::from_normal`.
+- a private `unit` in `cplane.rs` — guarded `!len.is_finite() || len <= 0.0`,
+  divided, then re-checked `u.is_finite()`. Behind `CPlane::new` and
+  `::from_normal`. **Deleted by this row**, which is why it is named here without
+  a citation.
 
-`crate/src/cplane.rs#fn unit` already says in prose *"that is the same band `tol.rs`
-documents and fails closed on"*. The rule is therefore duplicated **and known to
+That second copy already said in prose *"that is the same band `tol.rs`
+documents and fails closed on"*. The rule was therefore duplicated **and known to
 be duplicated**, which is the state where the next edit to either copy diverges
-silently: both are private, so nothing links them and no test compares them.
+silently: both were private, so nothing linked them and no test compared them.
 
-**The fix is free, because the dependency edge already exists.** `crate/src/cplane.rs#use crate::kernel::tol::Tolerance`
-imports `crate::kernel::tol::Tolerance`, so `cplane` -> `kernel::tol` is an
-established direction and the shared home is `tol.rs` — **no new module, no new
-`mod.rs` edit, no new dependency**. `sin_angle_between` becomes
+**The fix was free, because the dependency edge already existed.** `crate/src/cplane.rs#use crate::kernel::tol::{unit, Tolerance}`
+already imported `crate::kernel::tol::Tolerance`, so `cplane` -> `kernel::tol` is
+an established direction and the shared home is `tol.rs` — **no new module, no new
+`mod.rs` edit, no new dependency**. `sin_angle_between` became
 `unit(a)?.cross(unit(b)?).length()`, which preserves the whole argument of its own
 doc comment: normalising *before* the cross product is what bounds every
 intermediate by 1, and that is exactly what `unit` does.
 
-Definition of done, as invariants:
+Definition of done, as invariants — all met:
 
-- One `pub(crate) fn unit(v: DVec3) -> Option<DVec3>` in `tol.rs`. `pub(crate)`
-  rather than `pub` on **D12**: widening later is additive, narrowing is not, and
-  nothing outside the crate can call it today.
-- The band documentation exists **once**. Both call sites may reference it; neither
-  restates it. `crate/src/cplane.rs#fn unit`'s "same band as `tol.rs`" sentence disappears
-  because the sentence stops being needed.
+- One `pub(crate) fn unit(v: DVec3) -> Option<DVec3>` in `tol.rs`
+  (`crate/src/kernel/tol.rs#pub(crate) fn unit`). `pub(crate)` rather than `pub` on
+  **D12**: widening later is additive, narrowing is not, and nothing outside the
+  crate can call it today.
+- The band documentation exists **once**, on `unit`. Both call sites reference it;
+  neither restates it. `cplane.rs`'s "same band as `tol.rs`" sentence disappeared
+  because the sentence stopped being needed.
 - `cplane.rs`'s private `unit` is **deleted**, not left as a wrapper. A wrapper is
-  the divergence this row exists to remove.
+  the divergence this row existed to remove.
 - **Behaviour is unchanged**, and the existing tests are the proof rather than new
-  ones: `tol.rs:547 magnitudes_outside_the_representable_band_are_directionless`
+  ones: `crate/src/kernel/tol.rs#fn magnitudes_outside_the_representable_band_are_directionless`
   and `crate/src/cplane.rs#fn new_rejects_hints_that_do_not_span_a_plane`'s `("overflowing magnitude", DVec3::X * 1e200, ...)` case
-  must pass **unedited**. If either needs a change, stop — the dedupe altered a
-  fail-closed boundary and that is not in scope.
-- One new test asserting the two *entry points* agree: over a magnitude sweep
-  spanning the band edges, `Tolerance::same_dir(v, v)` is true exactly when
-  `CPlane::from_normal(origin, v)` is `Some`. That is the divergence the row
-  predicts, and nothing currently detects it.
+  passed **unedited**. If either had needed a change, the dedupe would have
+  altered a fail-closed boundary, which was not in scope.
+- One new test asserting the two *entry points* agree
+  (`crate/src/cplane.rs#fn the_direction_rule_agrees_across_both_entry_points`):
+  over a magnitude sweep spanning the band edges, `Tolerance::same_dir(v, v)` is
+  true exactly when `CPlane::from_normal(origin, v)` is `Some`. That is the
+  divergence the row predicted, and nothing detected it before.
 
 **Out of scope, named so the next agent does not widen into it.** The third copy
 the row predicts already exists, and it is *not* a dedupe: `Plane::normal`
@@ -6040,6 +7122,14 @@ here because `ParametricSurface::normal` returns `DVec3` with no failure channel
 adding one is a `0.2` trait-contract change, and `geom/` is `0.2`'s directory.
 Separately, `crate/src/geometry/extrude.rs#fn extrude_polygon`'s unguarded `normalize` is inside the module
 `D9` deletes at `GATE`; do not touch it.
+
+**Left behind, deliberately, for the row that owns the file.**
+`crate/src/kernel/tess.rs#Frame::new` is a *fourth* site of the same band
+(`IDEA-39`), and its doc comment says the two copies this row unified are "`tol.rs`'s
+`sin_angle_between` and `cplane.rs`'s `unit`" — the second half of that sentence is
+now false, and `tess.rs` is not this row's file. Whoever claims `tess.rs` next
+should call `tol::unit` and delete the sentence; the helper is `pub(crate)`
+precisely so that costs one line. Filed as `IDEA-56`.
 
 **D12 — the extension is Phase 3 and Phase 5 frame building.** Every drawing tool
 that builds a `CPlane` from picked points, and the Phase 5 `CPlane Object`
@@ -6155,6 +7245,62 @@ touch `geom/mod.rs`, `geotrait.rs`, `carrier.rs` or `validate.rs`. If closing
 `new` reddens a test outside this file, **stop and report** — that would mean
 something in the kernel constructs a plane from directionless axes, which is a
 finding, not a fix.
+
+#### Second defect in the same function: `is_degenerate` compares an area to a length (`IDEA-41`, promoted here 2026-08-06)
+
+`RECUR-IDEAS` folded `IDEA-41` into this row rather than creating a second one,
+because it is a **different bug in the same file, and the row already reasons
+about the same function** — the third bullet above cites
+`crate/src/kernel/geom/plane.rs#pub fn contains_point` for `is_degenerate`'s
+reachability claim. Two rows against one small file would queue two agents on one
+lock for no benefit (`task-proposal`, "prefer editing an existing row"). The
+`IDEA-41` row's own worry — *"a fix must not hide in a constructor row"* — is
+answered by giving it its own heading, its own arithmetic and its own definition
+of done, which is visibility rather than a separate owner.
+
+**The arithmetic, verified this pass.**
+`crate/src/kernel/geom/plane.rs#pub fn is_degenerate` computes
+`self.u_axis.cross(self.v_axis)` and passes its `length()` to
+`crate/src/kernel/tol.rs#pub fn near_zero`. But `|u x v|` is an **area** in m²,
+while `near_zero` compares against `linear`, which is **1e-7 m** — a length. The
+threshold therefore lands at `s² <= 1e-7`, i.e. **axes of about 3.16e-4 m**:
+
+- A legal square face 0.3 mm on a side reports `is_degenerate == true`.
+- `validate.rs` treats a degenerate face surface as a `Defect`, so
+  **`validate_solid` rejects small but perfectly valid faces** — and rejects them
+  with a defect that names the surface rather than the size, so the message sends
+  the reader nowhere near the cause.
+- The same test on a 1 m x 1e-7 m sliver behaves *correctly*, which is why it has
+  read as intentional for two passes.
+
+A dimensional error is not a tolerance that is merely too loose or too tight:
+there is no value of `linear` that makes an m² threshold correct, because the
+comparison changes meaning with the model's unit scale.
+
+**Done looks like:** `is_degenerate` is **scale-free**. The axes fail to span a
+plane exactly when either has no usable direction, or when they are parallel —
+and the second is already written, dimensionally correct, and public:
+`crate/src/kernel/tol.rs#pub fn parallel` tests
+`sin_angle_between(a, b) <= angular`, a ratio against an angle. Expect the body to
+become "no usable direction on either axis, or `tol.parallel(u, v)`", with:
+
+- a test that a 0.3 mm square plane is **not** degenerate, which fails today;
+- a test that a 1 m x 1e-7 m sliver **is**, which must keep passing;
+- a test that degeneracy is invariant under uniform scaling of both axes — the
+  property the current form lacks, and the one that stops this regressing.
+
+**It must not** touch `validate.rs` (that is `0.4c`'s) or change
+`Tolerance`'s three fields. `IDEA-41` names "an explicit area tolerance" as the
+alternative; it is rejected here because it would add a fourth field to a type
+`0.1` deliberately closed at three, to express something the existing `angular`
+already expresses exactly. It must also not silently fix the `new` half by
+accident: the two defects are independent and each wants its own test.
+
+**Note for whoever claims this**: `tol.parallel` fails **closed** on non-finite
+input (returns `false` via `is_some_and`), which is the exact behaviour that lets
+`new` through today. So `is_degenerate` must test the axes' usable direction
+*before* delegating, or the `1e200` plane will report non-degenerate — swapping
+one fail-open for another.
 
 ### Rules for every agent
 

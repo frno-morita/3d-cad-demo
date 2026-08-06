@@ -51,7 +51,7 @@
 
 use glam::{DAffine3, DMat3, DVec3};
 
-use crate::kernel::tol::Tolerance;
+use crate::kernel::tol::{unit, Tolerance};
 
 /// A right-handed orthonormal frame: an origin and unit X/Y axes, with Z
 /// implied as `x_axis × y_axis`.
@@ -82,27 +82,6 @@ pub struct CPlane {
 /// power of two, so `|n| < POLE_CONE` is decided exactly in binary floating
 /// point and the branch cannot depend on rounding.
 const POLE_CONE: f64 = 1.0 / 64.0;
-
-/// Unit vector, or `None` if `v` has no usable direction.
-///
-/// Rejects zero length, non-finite components, and — via `len.is_finite()` — the
-/// magnitudes outside roughly `[1e-154, 1e154]` where the squaring inside
-/// `length()` overflows or underflows. That is the same band `tol.rs` documents
-/// and fails closed on, and it is ~150 orders of magnitude outside the ±1e4 m
-/// model domain. Without this check `DVec3::normalize` would return a silently
-/// wrong zero or `NaN` vector and the frame invariant would be broken from birth.
-fn unit(v: DVec3) -> Option<DVec3> {
-    let len = v.length();
-    // `is_finite` first, so the length comparison never sees a `NaN` — a
-    // non-finite component makes `length()` `NaN` or `inf`, and both are
-    // rejected here rather than by a comparison that would quietly answer
-    // `false` and fall through.
-    if !len.is_finite() || len <= 0.0 {
-        return None;
-    }
-    let u = v / len;
-    u.is_finite().then_some(u)
-}
 
 impl CPlane {
     /// The world XY frame: origin at the model origin, X = +X, Y = +Y, Z = +Z.
@@ -143,8 +122,8 @@ impl CPlane {
             return None;
         }
         // Normalise before the cross product, not after: bounding both operands
-        // by 1 keeps every intermediate representable for the same reason
-        // `tol.rs` normalises before crossing.
+        // by 1 keeps every intermediate representable. That is `tol::unit`'s
+        // reason for existing, and `tol.rs` crosses in the same order.
         let x_axis = unit(x_dir)?;
         let y_hint = unit(y_hint)?;
         if tol.parallel(x_axis, y_hint) {
@@ -214,7 +193,7 @@ impl CPlane {
     /// placement.
     ///
     /// `None` if `normal` is zero, non-finite, or of a magnitude outside the
-    /// band `unit` accepts.
+    /// band `tol::unit` accepts.
     pub fn from_normal(origin: DVec3, normal: DVec3) -> Option<Self> {
         if !origin.is_finite() {
             return None;
@@ -226,8 +205,8 @@ impl CPlane {
             DVec3::Z
         };
         // The branch guarantees `reference` is at least ~1/64 rad off `z_axis`,
-        // so this cross product is never near-degenerate and `unit` cannot fail
-        // for a normal that reached this point. It is still checked, because
+        // so this cross product is never near-degenerate and `tol::unit` cannot
+        // fail for a normal that reached this point. It is still checked, because
         // "cannot fail" arguments are how silent `NaN`s get into frames.
         let x_axis = unit(reference.cross(z_axis))?;
         let y_axis = unit(z_axis.cross(x_axis))?;
@@ -692,6 +671,62 @@ mod tests {
             );
         }
         assert!(CPlane::from_normal(DVec3::splat(f64::NAN), DVec3::Z).is_none());
+    }
+
+    /// The two **entry points** to the "vector has no usable direction" rule
+    /// must agree. Until `0.1a` the rule was written twice — `tol.rs`'s
+    /// `sin_angle_between`, behind `Tolerance::same_dir`, and a private `unit`
+    /// here, behind `CPlane::from_normal` — and nothing compared them, so the
+    /// first edit to either could have moved one band without the other.
+    ///
+    /// `same_dir(v, v)` is true exactly when `v` has a usable direction (`u x u`
+    /// is exactly zero, and `v . v` is never negative), and `from_normal`
+    /// succeeds exactly then, so the two answers must match at every magnitude —
+    /// including the band edges, where a divergence would appear first. The
+    /// counters keep the sweep honest: a band that accepted or rejected
+    /// everything would satisfy the equality vacuously.
+    #[test]
+    fn the_direction_rule_agrees_across_both_entry_points() {
+        let t = tol();
+        let (mut accepted, mut rejected) = (0, 0);
+        for dir in [
+            DVec3::X,
+            DVec3::new(1.0, 2.0, 3.0),
+            DVec3::new(-4.0, 0.0, 0.25),
+            DVec3::splat(1.0),
+        ] {
+            for m in [
+                1e-200, 1e-160, 1e-154, 1e-100, 1e-6, 1.0, 1e6, 1e100, 1e154, 1e160, 1e200,
+            ] {
+                let v = dir * m;
+                let usable = t.same_dir(v, v);
+                assert_eq!(
+                    usable,
+                    CPlane::from_normal(DVec3::ZERO, v).is_some(),
+                    "{dir} at magnitude {m}: the two entry points disagree"
+                );
+                if usable {
+                    accepted += 1;
+                } else {
+                    rejected += 1;
+                }
+            }
+        }
+        assert!(
+            accepted > 0 && rejected > 0,
+            "the sweep must cross the band edge in both directions \
+             ({accepted} accepted, {rejected} rejected)"
+        );
+        // The other two ways a vector is directionless, agreed on the same way.
+        for v in [
+            DVec3::ZERO,
+            DVec3::new(f64::NAN, 1.0, 0.0),
+            DVec3::new(f64::INFINITY, 1.0, 0.0),
+            DVec3::new(0.0, f64::NEG_INFINITY, 1.0),
+        ] {
+            assert!(!t.same_dir(v, v), "{v} has no direction");
+            assert!(CPlane::from_normal(DVec3::ZERO, v).is_none());
+        }
     }
 
     // -- the frame map -----------------------------------------------------

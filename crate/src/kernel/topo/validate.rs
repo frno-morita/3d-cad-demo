@@ -40,17 +40,38 @@
 //! | No two vertices are the same point | [`Defect::CoincidentVertices`] |
 //! | Normals point outward (voids inward) | [`Defect::InvertedShell`] |
 //! | Euler-Poincare admits an integer genus | [`Defect::EulerInconsistent`] |
+//! | Each void lies inside the outer shell, and voids do not overlap | [`Defect::ShellNotContained`], [`Defect::ShellsOverlap`] |
+//! | A face's hole lies inside its outer boundary | [`Defect::LoopNotContained`] |
 //! | Names agree with the adjacency they claim | [`Defect::NameRoleMismatch`], [`Defect::NameAdjacencyMismatch`], [`Defect::NonGenericVertex`] |
 //!
 //! Every check returns *all* defects rather than the first, in a deterministic
 //! order: a broken solid usually has several, and fixing them one round trip at a
 //! time is how a rebuild loop turns into an afternoon.
+//!
+//! # What is **not** checked, and why it is written down
+//!
+//! The containment checks in the last two rows above are *vertex sampled*: they
+//! ask whether the corners of one boundary lie inside another. That is exact for
+//! the failures they exist to catch — a hole placed outside its boundary, a void
+//! floating outside its solid — and blind to three others, which need
+//! face-face and edge-edge intersection and are therefore Phase 6's:
+//!
+//! - a void that pokes through a non-convex outer wall while every one of its
+//!   own vertices stays inside;
+//! - two shells that interpenetrate with no vertex of either inside the other;
+//! - a face's hole overlapping *another hole* on the same face (only
+//!   hole-against-boundary is checked).
+//!
+//! A validator that is honest about its blind spots is worth more than one that
+//! implies it has none: a caller may read "no defects" as "these invariants
+//! hold", never as "this solid is sound in every respect".
 
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
 use super::id::{FaceRole, NameRole};
 use super::topology::Topology;
 use crate::kernel::geotrait::{ParametricCurve, ParametricSurface, SearchNearestParameter};
 use crate::kernel::tol::Tolerance;
+use glam::{DVec2, DVec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -262,6 +283,40 @@ pub enum Defect {
     /// An entity's name claims generating faces that are not the ones the
     /// topology records as adjacent to it.
     NameAdjacencyMismatch(EntityRef),
+    /// A void is not inside the solid it hollows out.
+    ///
+    /// Every shell can be perfect on its own and the solid still describe
+    /// nothing: `solid_volume` sums outer and voids, so a cavity a metre outside
+    /// its body reports a plausible number for a body that does not exist —
+    /// worse than a refusal, because a rebuild loop believes it.
+    ShellNotContained {
+        /// The void.
+        shell: ShellId,
+        /// A vertex of it found outside the outer shell.
+        vertex: VertexId,
+    },
+    /// Two voids of one solid share material, so the volume they remove is
+    /// counted twice.
+    ShellsOverlap {
+        /// The void `vertex` belongs to.
+        shell: ShellId,
+        /// The void it was found inside.
+        other: ShellId,
+        /// The vertex of `shell` that lies inside `other`.
+        vertex: VertexId,
+    },
+    /// A face's hole is not inside that face's outer boundary.
+    ///
+    /// The same failure as [`Defect::ShellNotContained`] one level down, and it
+    /// costs the same thing: the hole's area is subtracted from a boundary it
+    /// never overlapped, so the face — and the solid swept from it — measures
+    /// less material than it bounds.
+    LoopNotContained {
+        /// The face.
+        face: FaceId,
+        /// Its inner loop, found (partly) outside the outer one.
+        boundary: LoopId,
+    },
 }
 
 impl fmt::Display for Defect {
@@ -379,12 +434,36 @@ impl fmt::Display for Defect {
                 f,
                 "{what}'s name claims generating faces it is not adjacent to"
             ),
+            Self::ShellNotContained { shell, vertex } => write!(
+                f,
+                "void {} is not inside its solid: {} lies outside the outer shell",
+                shell.entity().index(),
+                EntityRef::Vertex(*vertex)
+            ),
+            Self::ShellsOverlap {
+                shell,
+                other,
+                vertex,
+            } => write!(
+                f,
+                "voids {} and {} overlap: {} is inside both",
+                shell.entity().index(),
+                other.entity().index(),
+                EntityRef::Vertex(*vertex)
+            ),
+            Self::LoopNotContained { face, boundary } => write!(
+                f,
+                "loop {} is a hole of face {} but is not inside its boundary",
+                boundary.entity().index(),
+                face.entity().index()
+            ),
         }
     }
 }
 
-/// Check a whole solid: every shell, plus the orientation rule that only a
-/// solid can state — the outer shell encloses material, the voids remove it.
+/// Check a whole solid: every shell, plus the two rules only a solid can state
+/// — the outer shell encloses material and the voids remove it, and each void
+/// is somewhere the material actually is.
 ///
 /// Returns every defect found, in a deterministic order, or an empty vector for
 /// a valid solid.
@@ -397,6 +476,7 @@ pub fn validate_solid(topo: &Topology, solid: SolidId, tol: &Tolerance) -> Vec<D
         defects.push(Defect::NameRoleMismatch(EntityRef::Solid(solid)));
     }
 
+    let mut every_shell_sound = true;
     for (position, shell) in entity.shells().enumerate() {
         let shell_defects = validate_shell(topo, shell, tol);
         // The volume of a shell that is not a closed orientable surface is not
@@ -404,6 +484,7 @@ pub fn validate_solid(topo: &Topology, solid: SolidId, tol: &Tolerance) -> Vec<D
         // and an "inverted shell" defect on top of a "non-manifold edge" one
         // sends the reader after the wrong problem.
         let sound = shell_defects.is_empty();
+        every_shell_sound &= sound;
         defects.extend(shell_defects);
         if !sound {
             continue;
@@ -416,7 +497,200 @@ pub fn validate_solid(topo: &Topology, solid: SolidId, tol: &Tolerance) -> Vec<D
             defects.push(Defect::InvertedShell { shell, volume });
         }
     }
+
+    // "Inside which shell" is only a question once every shell is a surface, for
+    // the same reason the volume above is: a shell with a hole in it does not
+    // divide space, so a containment answer over one would be arbitrary.
+    if every_shell_sound {
+        check_shell_containment(topo, entity, tol, &mut defects);
+    }
     defects
+}
+
+/// Each void inside the outer shell, and no two voids inside one another.
+///
+/// Order is fixed by [`Solid::voids`](super::entity::Solid::voids): every
+/// [`Defect::ShellNotContained`] first, in void order, then every
+/// [`Defect::ShellsOverlap`] in pair order. At most one defect per void and one
+/// per pair — a void wholly outside its solid has eight vertices outside it, and
+/// eight identical diagnostics say nothing the first does not.
+fn check_shell_containment(
+    topo: &Topology,
+    solid: &super::entity::Solid,
+    tol: &Tolerance,
+    defects: &mut Vec<Defect>,
+) {
+    let voids = solid.voids();
+    for &shell in voids {
+        if let Some(vertex) = probe_vertices(topo, solid.outer(), shell, false, tol) {
+            defects.push(Defect::ShellNotContained { shell, vertex });
+        }
+    }
+
+    for (index, &first) in voids.iter().enumerate() {
+        for &second in &voids[index + 1..] {
+            // Boxes that do not overlap prove no vertex of either is inside the
+            // other, so the sums are skipped. Boxes that *do* overlap prove
+            // nothing at all, which is why this is only ever an early exit.
+            //
+            // The box is over the shell's vertices, so it under-bounds a shell
+            // with arcs on it; that can only make this skip a pair it should
+            // have summed, which loses a defect rather than inventing one.
+            if let (Some(a), Some(b)) = (shell_bounds(topo, first), shell_bounds(topo, second)) {
+                if boxes_apart(a, b) {
+                    continue;
+                }
+            }
+            let found = probe_vertices(topo, first, second, true, tol)
+                .map(|vertex| (second, first, vertex))
+                .or_else(|| {
+                    probe_vertices(topo, second, first, true, tol)
+                        .map(|vertex| (first, second, vertex))
+                });
+            if let Some((shell, other, vertex)) = found {
+                defects.push(Defect::ShellsOverlap {
+                    shell,
+                    other,
+                    vertex,
+                });
+            }
+        }
+    }
+}
+
+/// The first vertex of `probe`, in id order, that [`shell_contains_point`]
+/// answers `inside` for against `container`.
+///
+/// `None` covers both "no such vertex" and "undetermined", which is what makes
+/// this fail open: a vertex whose containment cannot be decided is not evidence
+/// of anything.
+fn probe_vertices(
+    topo: &Topology,
+    container: ShellId,
+    probe: ShellId,
+    inside: bool,
+    tol: &Tolerance,
+) -> Option<VertexId> {
+    topo.shell_vertices(probe)?.into_iter().find(|&id| {
+        topo.vertex(id)
+            .and_then(|vertex| shell_contains_point(topo, container, vertex.point(), tol))
+            == Some(inside)
+    })
+}
+
+/// Axis-aligned bounds of a shell's **vertices**. `None` if a handle is dead or
+/// a coordinate is not finite.
+fn shell_bounds(topo: &Topology, shell: ShellId) -> Option<(DVec3, DVec3)> {
+    let mut min = DVec3::splat(f64::INFINITY);
+    let mut max = DVec3::splat(f64::NEG_INFINITY);
+    for id in topo.shell_vertices(shell)? {
+        let point = topo.vertex(id)?.point();
+        min = min.min(point);
+        max = max.max(point);
+    }
+    (min.is_finite() && max.is_finite()).then_some((min, max))
+}
+
+/// Whether two boxes are separated along some axis.
+fn boxes_apart((min_a, max_a): (DVec3, DVec3), (min_b, max_b): (DVec3, DVec3)) -> bool {
+    (0..3).any(|axis| max_a[axis] < min_b[axis] || max_b[axis] < min_a[axis])
+}
+
+/// Is `p` inside the region `shell` bounds?
+///
+/// `None` means **undetermined**, not "no": the answer is refused whenever `p`
+/// is within `tol.join()` of any of the shell's surfaces, which is this module's
+/// one tolerance rule applied to a point rather than to a pair of vertices. A
+/// void may legitimately touch the wall of its solid, and `loop_polygon` returns
+/// a *chord* polygon, so a shell bounded by arcs is approximated — refusing to
+/// answer near the surface is what keeps both of those from being reported as
+/// defects. Over-refusing is the safe direction; a caller must treat `None` as
+/// "do not report anything".
+///
+/// **Winding number by solid angle, not by ray casting.** Sum the signed solid
+/// angles of the shell's triangles (Van Oosterom-Strackee): `|Omega|` is `4*pi`
+/// inside and `0` outside, so `> 2*pi` decides it. A ray cast would need a
+/// direction that misses every vertex and edge, and "pick another direction and
+/// retry" is a *nondeterministic* validator, which this module is not. The
+/// decisive argument is reuse, though: the sum runs over exactly the surface
+/// decomposition [`Topology::signed_volume`] already trusts — a fan over each
+/// loop's polygon, signed by the face's orientation, so a hole loop subtracts —
+/// and if one is right the other is. There is no second notion of "the surface
+/// of this shell" to keep in step.
+///
+/// That the fan is taken from an arbitrary vertex is exact rather than
+/// convenient: the fan triangles form a chain whose boundary is the loop, all of
+/// them lie in the face's plane, and a chain confined to a plane cannot enclose
+/// a point off that plane — which the tolerance band above guarantees `p` is.
+///
+/// The extension this leaves room for (**D12**) is Phase 6's booleans, which
+/// produce multi-shell solids in bulk and need this same predicate, as does
+/// sub-object selection. Hence a free `pub fn` over `(&Topology, ShellId,
+/// DVec3, &Tolerance)` rather than a loop inlined into
+/// [`check_shell_containment`]: a second copy of point-in-shell is the one
+/// duplication this module can least afford.
+///
+/// `None` also when a handle is dead or a coordinate is not finite. Cost is
+/// `O(faces * vertices)`; this is validation, not a per-frame path.
+pub fn shell_contains_point(
+    topo: &Topology,
+    shell: ShellId,
+    p: DVec3,
+    tol: &Tolerance,
+) -> Option<bool> {
+    if !p.is_finite() {
+        return None;
+    }
+    let faces = topo.shell(shell)?.faces();
+    for &face_id in faces {
+        // The *surface*, not the trimmed face: the cheap band. It calls some
+        // far-away points ambiguous that a projection-inside-the-loop test would
+        // resolve, and that costs nothing but a `None` where a `Some(false)` was
+        // available.
+        if topo.face(face_id)?.surface().distance_to_point(p, tol)? <= tol.join() {
+            return None;
+        }
+    }
+
+    let mut omega = 0.0;
+    for &face_id in faces {
+        let face = topo.face(face_id)?;
+        let sign = face.orientation().sign();
+        for loop_id in face.loops() {
+            omega += sign * fan_solid_angle(&topo.loop_polygon(loop_id)?, p);
+        }
+    }
+    omega
+        .is_finite()
+        .then_some(omega.abs() > 2.0 * std::f64::consts::PI)
+}
+
+/// Solid angle subtended at `p` by one loop's polygon, fan-triangulated from its
+/// first point — the solid-angle twin of `topology::fan_volume`, and the same
+/// decomposition.
+fn fan_solid_angle(polygon: &[DVec3], p: DVec3) -> f64 {
+    if polygon.len() < 3 {
+        return 0.0;
+    }
+    let apex = polygon[0] - p;
+    polygon[1..]
+        .windows(2)
+        .map(|w| triangle_solid_angle(apex, w[0] - p, w[1] - p))
+        .sum()
+}
+
+/// Signed solid angle of the triangle `(a, b, c)` seen from the origin, by Van
+/// Oosterom and Strackee's closed form.
+///
+/// `tan(Omega / 2)` is the scalar triple product over
+/// `|a||b||c| + (a.b)|c| + (a.c)|b| + (b.c)|a|`, evaluated with `atan2` so the
+/// quadrant is not lost. Every intermediate is a product of three lengths, so
+/// coordinates bounded to ~1e4 m (see `tol.rs`) leave ~290 orders of headroom.
+fn triangle_solid_angle(a: DVec3, b: DVec3, c: DVec3) -> f64 {
+    let (la, lb, lc) = (a.length(), b.length(), c.length());
+    let numerator = a.dot(b.cross(c));
+    let denominator = la * lb * lc + a.dot(b) * lc + a.dot(c) * lb + b.dot(c) * la;
+    2.0 * numerator.atan2(denominator)
 }
 
 /// Check one closed shell.
@@ -565,6 +839,125 @@ fn check_face(
             check_edge_on_face(topo, face_id, edge_use, tol, defects);
         }
     }
+    check_loop_containment(topo, face_id, tol, defects);
+}
+
+/// A face's holes must lie inside its outer boundary.
+///
+/// The same failure as [`Defect::ShellNotContained`] one level down, and one
+/// dimension cheaper: every loop of a face is on one surface by construction, so
+/// this projects the corners into an **orthonormal** frame of that surface and
+/// sums signed angles in 2D. Orthonormal rather than the surface's own `(u, v)`
+/// — a plane's axes may be skewed and are not unit length, so a distance
+/// measured in parameter space is not a distance in metres and the tolerance
+/// band below would mean something different on every face.
+///
+/// Fails open exactly as [`shell_contains_point`] does, and reports at most one
+/// defect per hole. Out-of-plane deviation is discarded here on purpose: a loop
+/// that does not lie on its surface is [`Defect::LoopOffSurface`], and measuring
+/// it twice would send the reader after the second symptom.
+fn check_loop_containment(
+    topo: &Topology,
+    face_id: FaceId,
+    tol: &Tolerance,
+    defects: &mut Vec<Defect>,
+) {
+    let Some(face) = topo.face(face_id) else {
+        return;
+    };
+    if face.inners().is_empty() {
+        return;
+    }
+    let Some(outer) = topo.loop_polygon(face.outer()) else {
+        return;
+    };
+    let Some(&origin) = outer.first() else {
+        return;
+    };
+    let surface = face.surface();
+    let Some((u, v)) = surface.search_nearest_parameter(origin, None, tol, 32) else {
+        return;
+    };
+    let Some((right, up)) = tangent_frame(surface.normal(u, v)) else {
+        return;
+    };
+    let flatten = |p: DVec3| {
+        let offset = p - origin;
+        DVec2::new(offset.dot(right), offset.dot(up))
+    };
+
+    let boundary: Vec<DVec2> = outer.iter().map(|&p| flatten(p)).collect();
+    for &inner in face.inners() {
+        let Some(polygon) = topo.loop_polygon(inner) else {
+            continue;
+        };
+        let escapes = polygon
+            .iter()
+            .any(|&p| polygon_contains_point(&boundary, flatten(p), tol) == Some(false));
+        if escapes {
+            defects.push(Defect::LoopNotContained {
+                face: face_id,
+                boundary: inner,
+            });
+        }
+    }
+}
+
+/// An orthonormal pair spanning the plane with unit normal `normal`, ordered so
+/// that `right.cross(up) == normal`. `None` for a direction that is not usable.
+fn tangent_frame(normal: DVec3) -> Option<(DVec3, DVec3)> {
+    let normal = normal.normalize_or_zero();
+    if !normal.is_finite() || normal == DVec3::ZERO {
+        return None;
+    }
+    // Whichever axis the normal leans on least; the cross product with it is
+    // then far from degenerate.
+    let axis = if normal.x.abs() < 0.9 {
+        DVec3::X
+    } else {
+        DVec3::Y
+    };
+    let right = axis.cross(normal).normalize_or_zero();
+    let up = normal.cross(right);
+    (right.is_finite() && right != DVec3::ZERO && up.is_finite()).then_some((right, up))
+}
+
+/// Is `p` inside the 2D polygon `ring`?
+///
+/// The planar form of [`shell_contains_point`], with the same contract: `None`
+/// within `tol.join()` of the ring, and the winding number by a **signed angle
+/// sum** rather than by crossings along a chosen ray. In 2D there is no
+/// direction to choose at all, which removes the tie-breaking rules a crossing
+/// count needs at a vertex exactly level with `p` — and the band above already
+/// keeps every term well away from the `atan2` singularity.
+fn polygon_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Option<bool> {
+    if ring.len() < 3 || !p.is_finite() {
+        return None;
+    }
+    let mut turned = 0.0;
+    for (index, &from) in ring.iter().enumerate() {
+        let to = ring[(index + 1) % ring.len()];
+        if segment_distance(from, to, p) <= tol.join() {
+            return None;
+        }
+        let (a, b) = (from - p, to - p);
+        turned += a.perp_dot(b).atan2(a.dot(b));
+    }
+    turned
+        .is_finite()
+        .then_some(turned.abs() > std::f64::consts::PI)
+}
+
+/// Distance from `p` to the segment `from -> to`, clamped to its ends. `NaN` for
+/// non-finite input, which fails every `<=` and so cannot silence a check.
+fn segment_distance(from: DVec2, to: DVec2, p: DVec2) -> f64 {
+    let along = to - from;
+    let length_squared = along.length_squared();
+    if !(length_squared.is_finite() && length_squared > 0.0) {
+        return (p - from).length();
+    }
+    let t = ((p - from).dot(along) / length_squared).clamp(0.0, 1.0);
+    (p - (from + along * t)).length()
 }
 
 /// A face's outer loop runs anticlockwise about its **surface's** normal and
@@ -826,9 +1219,11 @@ mod tests {
     use crate::kernel::topo::handle::TopoHandle;
     use crate::kernel::topo::id::{CapEnd, EntityId, FaceRole, FeatureId, PersistentName};
     use crate::kernel::topo::test_shapes::{
-        add_prism, box_solid, box_with_void, hole, holed_prism, outer_shell, prism, rectangle,
+        add_prism, box_solid, box_with_two_voids, box_with_void, box_with_void_shifted, hole,
+        holed_prism, outer_shell, prism, rectangle,
     };
     use glam::{DAffine3, DVec2, DVec3};
+    use std::f64::consts::PI;
 
     fn tol() -> Tolerance {
         Tolerance::default()
@@ -1697,5 +2092,282 @@ mod tests {
             EntityRef::Face(FaceId::from_entity(EntityId::new(2, 5))).to_string(),
             "face 2v5"
         );
+
+        let shown = Defect::ShellNotContained {
+            shell: ShellId::from_entity(EntityId::new(1, 0)),
+            vertex: VertexId::from_entity(EntityId::new(7, 0)),
+        }
+        .to_string();
+        assert!(shown.contains("vertex 7v0"), "{shown}");
+    }
+
+    /// xorshift64*, seeded. A sweep whose points cannot be reproduced is a test
+    /// whose failures cannot be investigated.
+    fn unit_random(state: &mut u64) -> f64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        // The top 53 bits are the ones a f64 mantissa can hold exactly.
+        let bits = x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11;
+        bits as f64 / (1u64 << 53) as f64
+    }
+
+    /// The predicate the containment checks are built on, swept against the
+    /// closed form for a box: inside is "strictly within on all three axes".
+    ///
+    /// Points hugging a face are skipped here and pinned by the test below —
+    /// this one is about the *answer*, not the band.
+    #[test]
+    fn point_in_shell_agrees_with_the_closed_form() {
+        let extent = DVec3::new(3.0, 5.0, 7.0);
+        let (topo, solid) = box_solid(extent.x, extent.y, extent.z);
+        let shell = outer_shell(&topo, solid);
+        let mut state = 0x5eed_0f4c_9abc_def1;
+        let (mut inside, mut outside) = (0, 0);
+
+        for _ in 0..2000 {
+            let p = DVec3::new(
+                unit_random(&mut state) * (extent.x + 2.0) - 1.0,
+                unit_random(&mut state) * (extent.y + 2.0) - 1.0,
+                unit_random(&mut state) * (extent.z + 2.0) - 1.0,
+            );
+            if (0..3).any(|axis| p[axis].abs() < 1e-3 || (p[axis] - extent[axis]).abs() < 1e-3) {
+                continue;
+            }
+            let expected = (0..3).all(|axis| p[axis] > 0.0 && p[axis] < extent[axis]);
+            assert_eq!(
+                shell_contains_point(&topo, shell, p, &tol()),
+                Some(expected),
+                "at {p}"
+            );
+            if expected {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        assert!(
+            inside > 100 && outside > 100,
+            "the sweep must exercise both answers: {inside} in, {outside} out"
+        );
+    }
+
+    /// A bounding box is not a containment test, and this is the shape that
+    /// proves it: every point in the L-plan's notch is inside the box the mass
+    /// spans and outside the mass. It is also where the fan decomposition earns
+    /// its keep — the concave corner makes two of the fan's triangles cancel.
+    #[test]
+    fn point_in_shell_is_exact_in_a_concave_notch() {
+        let (topo, solid) = prism(&l_plan(), &[], 3.0);
+        let shell = outer_shell(&topo, solid);
+        let mut state = 0x1234_5678_9abc_def0;
+
+        for _ in 0..400 {
+            let notch = DVec3::new(
+                2.0 + unit_random(&mut state) * 4.0,
+                2.0 + unit_random(&mut state) * 3.0,
+                unit_random(&mut state) * 3.0,
+            );
+            // Inside the AABB (0..6, 0..5, 0..3) and outside the mass, unless
+            // the sample lands on the notch's own walls.
+            if [notch.x - 2.0, notch.x - 6.0, notch.y - 2.0, notch.y - 5.0]
+                .iter()
+                .any(|d| d.abs() < 1e-3)
+                || notch.z < 1e-3
+                || notch.z > 3.0 - 1e-3
+            {
+                continue;
+            }
+            assert_eq!(
+                shell_contains_point(&topo, shell, notch, &tol()),
+                Some(false),
+                "the notch is not material: {notch}"
+            );
+        }
+        // ...while both legs of the L are.
+        for p in [DVec3::new(5.0, 1.0, 1.5), DVec3::new(1.0, 4.0, 1.5)] {
+            assert_eq!(shell_contains_point(&topo, shell, p, &tol()), Some(true));
+        }
+    }
+
+    /// Fail open, never invent a defect. A void may legitimately touch the wall
+    /// of its solid and `loop_polygon` only approximates an arc, so the answer
+    /// is *refused* within `join` of the surface rather than guessed — and the
+    /// band is against the unbounded surface, which is the cheap form and
+    /// refuses some far-away points a trimmed test would answer.
+    #[test]
+    fn point_in_shell_refuses_to_answer_near_the_surface() {
+        let (topo, solid) = box_solid(3.0, 5.0, 7.0);
+        let shell = outer_shell(&topo, solid);
+        let t = tol();
+        let on_the_base = DVec3::new(1.5, 2.5, 0.0);
+        let band = DVec3::Z * t.join();
+
+        for offset in [DVec3::ZERO, band * 0.5, -band * 0.5] {
+            assert_eq!(
+                shell_contains_point(&topo, shell, on_the_base + offset, &t),
+                None,
+                "within the band at {offset}"
+            );
+        }
+        assert_eq!(
+            shell_contains_point(&topo, shell, on_the_base + band * 10.0, &t),
+            Some(true),
+            "ten times the band is answered"
+        );
+        assert_eq!(
+            shell_contains_point(&topo, shell, on_the_base - band * 10.0, &t),
+            Some(false)
+        );
+        assert_eq!(
+            shell_contains_point(&topo, shell, DVec3::new(100.0, 2.5, 0.0), &t),
+            None,
+            "far away, but in the plane of the base"
+        );
+
+        // Rubble is undetermined, never `false`: a defect must not follow from
+        // a dead handle or a NaN.
+        assert_eq!(
+            shell_contains_point(&topo, shell, DVec3::new(f64::NAN, 0.0, 0.0), &t),
+            None
+        );
+        assert_eq!(
+            shell_contains_point(
+                &topo,
+                ShellId::from_entity(EntityId::new(404, 0)),
+                DVec3::ZERO,
+                &t
+            ),
+            None
+        );
+    }
+
+    /// The closed form the sum has to reproduce: a closed shell subtends `4*pi`
+    /// at any interior point and nothing at all at an exterior one. Checked
+    /// directly on the raw sum so a sign convention cannot hide behind the
+    /// `abs()` in [`shell_contains_point`].
+    #[test]
+    fn a_closed_shell_subtends_the_whole_sphere_from_inside() {
+        let (topo, solid) = box_solid(2.0, 2.0, 2.0);
+        let shell = outer_shell(&topo, solid);
+        let faces = topo.shell(shell).expect("live").faces().to_vec();
+        let sum = |p: DVec3| -> f64 {
+            faces
+                .iter()
+                .map(|&id| {
+                    let face = topo.face(id).expect("live");
+                    face.loops()
+                        .map(|l| {
+                            face.orientation().sign()
+                                * fan_solid_angle(&topo.loop_polygon(l).expect("live"), p)
+                        })
+                        .sum::<f64>()
+                })
+                .sum()
+        };
+        assert!((sum(DVec3::splat(1.0)) - 4.0 * PI).abs() < 1e-12, "centre");
+        assert!(
+            (sum(DVec3::new(0.1, 0.1, 0.1)) - 4.0 * PI).abs() < 1e-9,
+            "a corner is still fully enclosed"
+        );
+        assert!(sum(DVec3::new(9.0, 9.0, 9.0)).abs() < 1e-12, "outside");
+    }
+
+    /// A void a metre outside its own solid: every shell is still perfect, so
+    /// nothing local can see it, and `solid_volume` still answers 7 — a
+    /// plausible number for a body that does not exist, which is worse than a
+    /// refusal because a rebuild loop believes it.
+    #[test]
+    fn a_void_outside_its_solid_is_reported() {
+        // The regression guard, first and deliberately: the likely failure of a
+        // containment check is a false positive on a legitimate void, and that
+        // is the outcome that would make the validator unusable.
+        let (topo, solid) = box_with_void();
+        assert_valid(&topo, solid);
+
+        let (topo, solid) = box_with_void_shifted(DVec2::new(5.0, 0.0));
+        let void = topo.solid(solid).expect("live").voids()[0];
+        let defects = validate_solid(&topo, solid, &tol());
+        assert_eq!(defects.len(), 1, "{}", report(&defects));
+        assert!(
+            matches!(defects[0], Defect::ShellNotContained { shell, .. } if shell == void),
+            "{}",
+            report(&defects)
+        );
+        assert!(
+            (topo.solid_volume(solid).expect("live") - 7.0).abs() < 1e-12,
+            "the symptom this row is about"
+        );
+        assert_eq!(
+            defects,
+            validate_solid(&topo, solid, &tol()),
+            "same defects, same order, across runs"
+        );
+    }
+
+    /// Two voids removing the same material remove it twice. Disjoint ones are
+    /// the common case and must stay silent — the fixture differs only in where
+    /// the second cavity sits.
+    #[test]
+    fn overlapping_voids_are_reported_and_disjoint_ones_are_not() {
+        let (topo, solid) = box_with_two_voids(DVec3::splat(0.5), DVec3::splat(1.8));
+        assert_valid(&topo, solid);
+        assert!((topo.solid_volume(solid).expect("live") - 25.0).abs() < 1e-12);
+
+        let (topo, solid) = box_with_two_voids(DVec3::splat(0.5), DVec3::splat(1.2));
+        let voids = topo.solid(solid).expect("live").voids().to_vec();
+        let defects = validate_solid(&topo, solid, &tol());
+        assert_eq!(defects.len(), 1, "{}", report(&defects));
+        assert!(
+            matches!(
+                defects[0],
+                Defect::ShellsOverlap { shell, other, .. }
+                    if shell == voids[1] && other == voids[0]
+            ),
+            "{}",
+            report(&defects)
+        );
+        // Both cavities are inside the box, so this is the only thing wrong...
+        assert!((topo.solid_volume(solid).expect("live") - 25.0).abs() < 1e-12);
+        // ...and the truth is 25.027: the shared 0.3 m cube is removed twice.
+        assert_eq!(defects, validate_solid(&topo, solid, &tol()));
+    }
+
+    /// The same hole one level down, and the one `0.4b` measured rather than
+    /// inferred: a 4x4 profile whose 1x1 hole ring sits 6 m outside it builds,
+    /// validates clean today, and reports 30 m3 where its boundary encloses 32.
+    #[test]
+    fn a_hole_outside_its_boundary_is_reported() {
+        // Regression guard again, and this one matters more: `holed_prism` is
+        // in the "all Phase 0 solids are valid" test for a reason.
+        let (topo, solid) = holed_prism();
+        assert_valid(&topo, solid);
+
+        let (topo, solid) = prism(
+            &rectangle(DVec2::ZERO, DVec2::splat(4.0)),
+            &[&hole(DVec2::splat(6.0), DVec2::splat(7.0))],
+            2.0,
+        );
+        let defects = validate_solid(&topo, solid, &tol());
+        assert_eq!(
+            defects.len(),
+            2,
+            "one stray hole on each cap, and nothing else: {}",
+            report(&defects)
+        );
+        assert!(
+            defects
+                .iter()
+                .all(|d| matches!(d, Defect::LoopNotContained { .. })),
+            "{}",
+            report(&defects)
+        );
+        assert!(
+            (topo.solid_volume(solid).expect("live") - 30.0).abs() < 1e-12,
+            "the measured symptom: 30 m3 against a truth of 32"
+        );
+        assert_eq!(defects, validate_solid(&topo, solid, &tol()));
     }
 }

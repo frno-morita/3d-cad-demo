@@ -296,9 +296,20 @@ pub fn hole(min: DVec2, max: DVec2) -> Vec<DVec2> {
 /// The void's faces are inverted, because a face normal points **away from
 /// material** and the material here is outside the cavity.
 pub fn box_with_void() -> (Topology, SolidId) {
+    box_with_void_shifted(DVec2::ZERO)
+}
+
+/// The same box and void, with the void's ring moved by `shift` in XY.
+///
+/// Neither shell changes shape, so both still validate on their own and
+/// `solid_volume` still answers `8 - 1 = 7` — for a body that, once the shift
+/// carries the cavity out of the material, does not exist. That is the whole
+/// point of the fixture: it is one translation away from
+/// [`box_with_void`] and every *local* invariant survives it.
+pub fn box_with_void_shifted(shift: DVec2) -> (Topology, SolidId) {
     let mut topo = Topology::new();
     let outer = rectangle(DVec2::ZERO, DVec2::splat(2.0));
-    let inner = rectangle(DVec2::splat(0.5), DVec2::splat(1.5));
+    let inner = rectangle(DVec2::splat(0.5) + shift, DVec2::splat(1.5) + shift);
 
     let solid_parts = add_prism(&mut topo, &[&outer], 0.0, 2.0, 1, false);
     let void_parts = add_prism(&mut topo, &[&inner], 0.5, 1.0, 2, true);
@@ -309,6 +320,44 @@ pub fn box_with_void() -> (Topology, SolidId) {
         .add_solid(
             outer_shell,
             vec![void_shell],
+            PersistentName::new(FeatureId::new(1), NameRole::Body),
+        )
+        .expect("live shells");
+    (topo, solid)
+}
+
+/// A 3 m cubic box with two 1 m cubic voids, each placed with its low corner at
+/// the given point — so the caller decides whether they are disjoint or
+/// interpenetrating, which is the only difference between the two cases a
+/// containment check has to tell apart.
+///
+/// Both voids are inverted, and the returned voids are in the order given.
+pub fn box_with_two_voids(first: DVec3, second: DVec3) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let parts = add_prism(
+        &mut topo,
+        &[&rectangle(DVec2::ZERO, DVec2::splat(3.0))],
+        0.0,
+        3.0,
+        1,
+        false,
+    );
+    let outer_shell = topo.add_shell(parts.faces).expect("live faces");
+
+    let voids: Vec<ShellId> = [first, second]
+        .into_iter()
+        .enumerate()
+        .map(|(index, corner)| {
+            let ring = rectangle(corner.truncate(), corner.truncate() + DVec2::ONE);
+            let cavity = add_prism(&mut topo, &[&ring], corner.z, 1.0, index as u32 + 2, true);
+            topo.add_shell(cavity.faces).expect("live faces")
+        })
+        .collect();
+
+    let solid = topo
+        .add_solid(
+            outer_shell,
+            voids,
             PersistentName::new(FeatureId::new(1), NameRole::Body),
         )
         .expect("live shells");

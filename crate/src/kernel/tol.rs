@@ -86,36 +86,56 @@ impl Default for Tolerance {
     }
 }
 
+/// Unit vector along `v`, or `None` if `v` has no usable direction.
+///
+/// **This is the one place that rule is written** (`0.1a`). A vector is
+/// directionless in exactly three ways, and all three fail closed here:
+///
+/// - **zero length** — neither parallel nor antiparallel to anything, so callers
+///   must reject it rather than invent an answer. `0.2` guarantees such inputs
+///   occur: `ParametricCurve::derivative` is documented as unnormalised and may
+///   legitimately return zero at a degenerate parameter.
+/// - **a non-finite component** — `length()` is then `NaN` or `inf`.
+/// - **a magnitude outside roughly `[1e-154, 1e154]`**, where the squaring
+///   inside `length()` underflows to 0 or overflows to `inf`. Model coordinates
+///   are bounded to about ±1e4 m (see the module header), so this is ~150 orders
+///   of magnitude outside the reachable domain; it is documented and tested
+///   rather than pre-scaled against.
+///
+/// Without the check `DVec3::normalize` would return a silently wrong zero or
+/// `NaN` vector — `normalize` is `self * self.length_recip()`, and `recip(inf)`
+/// is `0.0` — and a frame built from one is broken from birth.
+///
+/// `pub(crate)` rather than `pub` on **D12**: every caller that needs it is in
+/// this crate (`cplane.rs` today; Phase 3's drawing tools and Phase 5's
+/// `CPlane Object` next), and widening later is additive where narrowing is not.
+pub(crate) fn unit(v: DVec3) -> Option<DVec3> {
+    let len = v.length();
+    // `is_finite` first, so the length comparison never sees a `NaN` — a
+    // non-finite component makes `length()` `NaN` or `inf`, and both are
+    // rejected here rather than by a comparison that would quietly answer
+    // `false` and fall through.
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    let u = v / len;
+    u.is_finite().then_some(u)
+}
+
 /// Sine of the angle between `a` and `b`, independent of their magnitudes.
 ///
-/// `None` when either vector has no direction to compare: zero length, a
-/// non-finite component, or a length that overflows to infinity. A zero vector
-/// is neither parallel nor antiparallel to anything, so the callers below must
-/// reject it rather than invent an answer — and `0.2` guarantees such inputs
-/// occur, since `ParametricCurve::derivative` is documented as unnormalised and
-/// may legitimately return zero at a degenerate parameter.
+/// `None` when either vector has no usable direction; [`unit`] defines that.
 ///
 /// The vectors are normalised *before* the cross product rather than dividing
 /// the cross magnitude by `|a| * |b|` afterwards. `length()` squares, so the
 /// latter overflows well inside the representable range: two vectors of
 /// magnitude 1e150 a hair apart have cross components near 1e290, whose squares
 /// are `inf`, and the ratio then reports genuinely parallel vectors as not
-/// parallel. Normalising first bounds every intermediate by 1.
-///
-/// The surviving limit is `|v|` itself: outside roughly `[1e-154, 1e154]` the
-/// squaring inside `length()` underflows to 0 or overflows to `inf`, and such a
-/// vector is reported as directionless. Model coordinates are bounded to about
-/// ±1e4 m (see the module header), so this is ~150 orders of magnitude outside
-/// the reachable domain; it is documented and tested rather than pre-scaled
-/// against, and it fails closed.
+/// parallel. Normalising first bounds every intermediate by 1, which is also why
+/// the result needs no finiteness check of its own: the cross product of two
+/// vectors [`unit`] accepted is bounded by `sqrt(12)`.
 fn sin_angle_between(a: DVec3, b: DVec3) -> Option<f64> {
-    let (len_a, len_b) = (a.length(), b.length());
-    // `> 0.0` is false for NaN, so this rejects non-finite components too.
-    if !(len_a > 0.0 && len_b > 0.0) || !len_a.is_finite() || !len_b.is_finite() {
-        return None;
-    }
-    let sine = (a / len_a).cross(b / len_b).length();
-    sine.is_finite().then_some(sine)
+    Some(unit(a)?.cross(unit(b)?).length())
 }
 
 /// Comparison helpers.

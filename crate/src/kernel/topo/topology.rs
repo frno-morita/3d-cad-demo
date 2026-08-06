@@ -240,18 +240,171 @@ impl Topology {
         &self.solids
     }
 
+    /// Delete `solid` and everything only it could reach.
+    ///
+    /// **Mark and sweep over the roots** (**D26**). The entities reachable from
+    /// `solid`, *less* the entities reachable from every other live root, are
+    /// removed. So a face — or an edge, or a single vertex — that another solid
+    /// can still reach outlives the first solid that used it, and no surviving
+    /// entity is ever left holding a dead handle. Nothing is reference-counted
+    /// and nothing points upward: "is anyone else still using this?" is answered
+    /// by walking the other roots, which is why [`entity`](super::entity)'s
+    /// downward-only rule survives deletion.
+    ///
+    /// Returns `false` when the handle is already dead, having changed nothing:
+    /// deleting twice is a no-op, not a panic.
+    ///
+    /// **Two things it deliberately does not do.**
+    ///
+    /// - **It does not collect rootless entities.** Something reachable from no
+    ///   root at all — a solid abandoned after failing validation, which
+    ///   `wasm_api` does today — is untouched here *by construction*, since it
+    ///   is in neither set. Collecting those is the same mark phase with a
+    ///   different subtrahend (everything, less everything reachable), and it is
+    ///   additive.
+    /// - **It does not stamp a revision.** Deletion is a mutation
+    ///   [`TessCache`](crate::kernel::tess::TessCache) cannot observe, so a
+    ///   caller that deletes a solid must invalidate that solid's mesh itself.
+    ///
+    /// The cost is O(live topology) rather than O(deleted), because the other
+    /// roots are re-walked on every call. That is the price of holding no state;
+    /// if it ever stops being invisible at document scale, a cached partition is
+    /// additive where a reference count would not have been.
+    pub fn remove_solid(&mut self, solid: SolidId) -> bool {
+        if !self.solids.contains(solid) {
+            return false;
+        }
+        let target = Root::Solid(solid);
+        let doomed = self.reachable_from(std::iter::once(target));
+        let kept = self.reachable_from(self.roots().filter(|&root| root != target));
+
+        for &id in doomed.solids.difference(&kept.solids) {
+            self.solids.remove(id);
+        }
+        for &id in doomed.shells.difference(&kept.shells) {
+            self.shells.remove(id);
+        }
+        for &id in doomed.faces.difference(&kept.faces) {
+            self.faces.remove(id);
+        }
+        for &id in doomed.loops.difference(&kept.loops) {
+            self.loops.remove(id);
+        }
+        for &id in doomed.edges.difference(&kept.edges) {
+            self.edges.remove(id);
+        }
+        for &id in doomed.vertices.difference(&kept.vertices) {
+            self.vertices.remove(id);
+        }
+        true
+    }
+
+    /// Every root of this topology — the entities nothing else refers to, and
+    /// therefore the set reachability is measured from.
+    ///
+    /// Asking here rather than reading `self.solids` inside the walk is the
+    /// **D12** move: "root" and "solid" are the same set *today*, and
+    /// [`Shell`](super::entity::Shell) already names `Shell::open` as its
+    /// additive extension — an open shell outside any solid is a root with no
+    /// [`SolidId`]. A second root kind is then one variant and one match arm,
+    /// not a rewrite of the traversal.
+    fn roots(&self) -> impl Iterator<Item = Root> + '_ {
+        self.solids.ids().map(Root::Solid)
+    }
+
+    /// Everything `roots` can reach, marked **totally**: a handle that does not
+    /// resolve contributes nothing and is not an error.
+    ///
+    /// Deliberately not assembled from [`Topology::shell_faces`] and its
+    /// siblings. Those are the right shape and the wrong totality — they run
+    /// through [`Topology::edge_adjacency`], which returns `None` at the first
+    /// dead handle, so they refuse to walk exactly the damaged topology a
+    /// deletion has to be able to clean up.
+    fn reachable_from(&self, roots: impl Iterator<Item = Root>) -> Reachable {
+        let mut marked = Reachable::default();
+        for root in roots {
+            match root {
+                Root::Solid(id) => self.mark_solid(id, &mut marked),
+            }
+        }
+        marked
+    }
+
+    fn mark_solid(&self, id: SolidId, marked: &mut Reachable) {
+        let Some(solid) = self.solids.get(id) else {
+            return;
+        };
+        if !marked.solids.insert(id) {
+            return;
+        }
+        for shell in solid.shells() {
+            self.mark_shell(shell, marked);
+        }
+    }
+
+    fn mark_shell(&self, id: ShellId, marked: &mut Reachable) {
+        let Some(shell) = self.shells.get(id) else {
+            return;
+        };
+        if !marked.shells.insert(id) {
+            return;
+        }
+        for &face in shell.faces() {
+            self.mark_face(face, marked);
+        }
+    }
+
+    fn mark_face(&self, id: FaceId, marked: &mut Reachable) {
+        let Some(face) = self.faces.get(id) else {
+            return;
+        };
+        if !marked.faces.insert(id) {
+            return;
+        }
+        for cycle in face.loops() {
+            self.mark_loop(cycle, marked);
+        }
+    }
+
+    fn mark_loop(&self, id: LoopId, marked: &mut Reachable) {
+        let Some(cycle) = self.loops.get(id) else {
+            return;
+        };
+        if !marked.loops.insert(id) {
+            return;
+        }
+        for edge_use in cycle.uses() {
+            self.mark_edge(edge_use.edge(), marked);
+        }
+    }
+
+    fn mark_edge(&self, id: EdgeId, marked: &mut Reachable) {
+        let Some(edge) = self.edges.get(id) else {
+            return;
+        };
+        if !marked.edges.insert(id) {
+            return;
+        }
+        for vertex in [edge.start(), edge.end()] {
+            if self.vertices.contains(vertex) {
+                marked.vertices.insert(vertex);
+            }
+        }
+    }
+
     /// Remove a vertex, edge or face, leaving every reference to it dangling.
     ///
-    /// **Test-only, and deliberately so.** Nothing in Phase 0 deletes topology,
-    /// and the deletion *cascade* — which of an entity's neighbours go with it —
-    /// is a design question `0.6` had to settle for the semantic model and this
-    /// module has not. Guessing at it here would freeze the answer.
+    /// **Test-only, and deliberately so.** The deletion *cascade* — which of an
+    /// entity's neighbours go with it — is now settled and implemented by
+    /// [`Topology::remove_solid`] (**D26**); this is the opposite operation, and
+    /// the reason it survives that arrival is that a *correct* cascade can no
+    /// longer produce a dangling handle, so nothing else can reach
+    /// `Defect::Dangling` — the validator's most basic check would otherwise
+    /// ship unverified. It also builds the damaged topology
+    /// [`Topology::reachable_from`] has to walk.
     ///
-    /// It exists because `Defect::Dangling` is otherwise a branch no test can
-    /// reach: the builders refuse a dead handle, so a validator's most basic
-    /// check would ship unverified. When a Phase 6 boolean needs real deletion,
-    /// it replaces these with an owned, cascading API — it does not un-`cfg`
-    /// them.
+    /// It stays `#[cfg(test)]`: a caller that wants to delete something calls
+    /// [`Topology::remove_solid`].
     #[cfg(test)]
     pub(crate) fn remove_for_test(&mut self, target: crate::kernel::topo::validate::EntityRef) {
         use crate::kernel::topo::validate::EntityRef;
@@ -400,6 +553,32 @@ impl Topology {
     }
 }
 
+/// One entity that nothing else refers to, from which reachability is measured.
+///
+/// One variant, because today every root is a [`Solid`]. It is an enum rather
+/// than a bare [`SolidId`] so that the second root kind — an open shell, once
+/// `Shell::open` exists — arrives as a variant and a match arm instead of a
+/// second traversal (**D12**; see [`Topology::roots`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Root {
+    Solid(SolidId),
+}
+
+/// Everything a set of roots can reach, one set per arena.
+///
+/// `BTreeSet` rather than `HashSet` so the sweep frees slots in slot order:
+/// removal pushes the freed index onto the arena's free list, so a hash order
+/// would make two identical deletions leave arenas that reuse slots differently.
+#[derive(Debug, Default)]
+struct Reachable {
+    vertices: BTreeSet<VertexId>,
+    edges: BTreeSet<EdgeId>,
+    loops: BTreeSet<LoopId>,
+    faces: BTreeSet<FaceId>,
+    shells: BTreeSet<ShellId>,
+    solids: BTreeSet<SolidId>,
+}
+
 /// Six times the signed volume of the cone from the origin over one polygon,
 /// fan-triangulated from its first point.
 fn fan_volume(points: &[DVec3]) -> f64 {
@@ -419,8 +598,12 @@ mod tests {
     use crate::kernel::geom::{Line3, Plane};
     use crate::kernel::tol::Tolerance;
     use crate::kernel::topo::carrier::Curve;
-    use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole};
-    use crate::kernel::topo::test_shapes::{box_solid, prism, unit_square};
+    use crate::kernel::topo::id::{CapEnd, EntityId, FaceRole, FeatureId, NameRole};
+    use crate::kernel::topo::test_shapes::{
+        add_prism, box_solid, box_with_void, prism, rectangle, unit_square, PrismParts,
+    };
+    use crate::kernel::topo::validate::validate_solid;
+    use glam::DVec2;
 
     fn body() -> PersistentName {
         PersistentName::new(FeatureId::new(1), NameRole::Body)
@@ -700,6 +883,359 @@ mod tests {
         assert_eq!(
             topo.solid(solid).expect("live").name().role(),
             NameRole::Body
+        );
+    }
+
+    // ---- deletion by mark and sweep (`0.4e`, D26) ----------------------------
+
+    /// Live counts arena by arena: vertices, edges, loops, faces, shells,
+    /// solids. Every wrong cascade leaves a *valid* topology behind, so what
+    /// separates the right one from a sweep that stopped a level too early is
+    /// the count.
+    fn counts(topo: &Topology) -> [usize; 6] {
+        [
+            topo.vertices.len(),
+            topo.edges.len(),
+            topo.loops.len(),
+            topo.faces.len(),
+            topo.shells.len(),
+            topo.solids.len(),
+        ]
+    }
+
+    /// Live handles arena by arena, untyped so the six can sit in one array.
+    ///
+    /// Compared instead of two whole `Topology` values because removal advances
+    /// slot generations and pushes freed slots onto a free list: two deletion
+    /// orders leave equal live sets in unequal arenas, and `PartialEq` would
+    /// report a difference that means nothing about what survived.
+    fn live(topo: &Topology) -> [Vec<EntityId>; 6] {
+        [
+            topo.vertices.ids().map(VertexId::entity).collect(),
+            topo.edges.ids().map(EdgeId::entity).collect(),
+            topo.loops.ids().map(LoopId::entity).collect(),
+            topo.faces.ids().map(FaceId::entity).collect(),
+            topo.shells.ids().map(ShellId::entity).collect(),
+            topo.solids.ids().map(SolidId::entity).collect(),
+        ]
+    }
+
+    /// Every handle held by a live entity resolves — "nothing dangles" stated
+    /// over the arenas themselves.
+    ///
+    /// Stronger than `validate_solid` here, and deliberately so: the validator
+    /// walks what one solid reaches, so it cannot see an entity the sweep
+    /// stranded outside every solid.
+    fn assert_no_dangling(topo: &Topology) {
+        for (id, solid) in topo.solids.iter() {
+            for shell in solid.shells() {
+                assert!(topo.shells.contains(shell), "{id:?} -> dead {shell:?}");
+            }
+        }
+        for (id, shell) in topo.shells.iter() {
+            for &face in shell.faces() {
+                assert!(topo.faces.contains(face), "{id:?} -> dead {face:?}");
+            }
+        }
+        for (id, face) in topo.faces.iter() {
+            for cycle in face.loops() {
+                assert!(topo.loops.contains(cycle), "{id:?} -> dead {cycle:?}");
+            }
+        }
+        for (id, cycle) in topo.loops.iter() {
+            for edge_use in cycle.uses() {
+                let edge = edge_use.edge();
+                assert!(topo.edges.contains(edge), "{id:?} -> dead {edge:?}");
+            }
+        }
+        for (id, edge) in topo.edges.iter() {
+            assert!(topo.vertices.contains(edge.start()), "{id:?} -> dead start");
+            assert!(topo.vertices.contains(edge.end()), "{id:?} -> dead end");
+        }
+    }
+
+    /// A 1 m cube's faces, added to `topo` with its low corner at `corner` and
+    /// **no shell assembled**, so the test decides what two solids share.
+    fn unit_prism(topo: &mut Topology, corner: DVec2, feature: u32) -> PrismParts {
+        add_prism(
+            topo,
+            &[&rectangle(corner, corner + DVec2::ONE)],
+            0.0,
+            1.0,
+            feature,
+            false,
+        )
+    }
+
+    /// The counts of one such cube, which is the unit every assertion below is
+    /// stated in.
+    const CUBE: [usize; 6] = [8, 12, 6, 6, 1, 1];
+
+    fn solid_over(topo: &mut Topology, faces: Vec<FaceId>) -> SolidId {
+        let shell = topo.add_shell(faces).expect("live faces");
+        topo.add_solid(shell, vec![], body()).expect("live shell")
+    }
+
+    /// Invariant 2, and the one worth writing first: every wrong answer passes
+    /// "nothing dangles", and only a count catches a cascade that stopped one
+    /// level too early. A void and an inner loop are here because they are the
+    /// two branches a walk down the outer shell alone would miss.
+    #[test]
+    fn removing_the_only_solid_leaves_every_arena_empty() {
+        let fixtures = [
+            box_solid(2.0, 3.0, 4.0),
+            box_with_void(),
+            prism(
+                &rectangle(DVec2::ZERO, DVec2::splat(4.0)),
+                &[&crate::kernel::topo::test_shapes::hole(
+                    DVec2::ONE,
+                    DVec2::splat(3.0),
+                )],
+                2.0,
+            ),
+        ];
+        for (mut topo, solid) in fixtures {
+            assert!(topo.remove_solid(solid), "the handle was live");
+            assert_eq!(counts(&topo), [0; 6]);
+            assert!(topo.solid(solid).is_none());
+        }
+    }
+
+    /// Invariant 1 in the disjoint case: a neighbour that shares nothing must
+    /// lose nothing, and must still validate — not merely still resolve.
+    #[test]
+    fn a_disjoint_neighbour_survives_whole() {
+        let mut topo = Topology::new();
+        let a_parts = unit_prism(&mut topo, DVec2::ZERO, 1);
+        let b_parts = unit_prism(&mut topo, DVec2::new(5.0, 0.0), 2);
+        let a = solid_over(&mut topo, a_parts.faces);
+        let b = solid_over(&mut topo, b_parts.faces);
+        assert_eq!(counts(&topo), [16, 24, 12, 12, 2, 2]);
+
+        assert!(topo.remove_solid(a));
+        assert_eq!(counts(&topo), CUBE);
+        assert!(topo.solid(a).is_none());
+
+        let defects = validate_solid(&topo, b, &Tolerance::default());
+        assert!(defects.is_empty(), "{defects:?}");
+        assert!((topo.solid_volume(b).expect("live") - 1.0).abs() < 1e-12);
+        assert_no_dangling(&topo);
+    }
+
+    /// Invariant 3 at its coarsest, and the only sharing case that is also a
+    /// pair of *valid* solids: two solids over one shell. The first deletion
+    /// must take the solid record and nothing else, and the second must then
+    /// take everything.
+    #[test]
+    fn two_solids_over_one_shell_share_all_of_it() {
+        let mut topo = Topology::new();
+        let parts = unit_prism(&mut topo, DVec2::ZERO, 1);
+        let shell = topo.add_shell(parts.faces).expect("live faces");
+        let a = topo.add_solid(shell, vec![], body()).expect("live shell");
+        let b = topo.add_solid(shell, vec![], body()).expect("live shell");
+
+        assert!(topo.remove_solid(a));
+        assert_eq!(counts(&topo), CUBE, "only the solid record was unshared");
+        let defects = validate_solid(&topo, b, &Tolerance::default());
+        assert!(defects.is_empty(), "{defects:?}");
+        assert_no_dangling(&topo);
+
+        assert!(topo.remove_solid(b));
+        assert_eq!(counts(&topo), [0; 6]);
+    }
+
+    /// Invariant 3 at face granularity: one face in two shells outlives the
+    /// first solid, and takes exactly its own loop, edges and vertices with it
+    /// when the second goes.
+    ///
+    /// The pair is not a body anyone could build — two closed shells cannot
+    /// share a face *and* both keep outward normals, since the shared face's
+    /// normal would have to point two ways at once, and a shell stores no
+    /// per-face sense to fix that. Validity is pinned by the two cases above;
+    /// what this pins is that survival is decided by **reachability**, at the
+    /// granularity of a single entity, and not by kind or by shell membership.
+    #[test]
+    fn a_face_in_two_shells_outlives_the_first_solid() {
+        let mut topo = Topology::new();
+        let a_parts = unit_prism(&mut topo, DVec2::ZERO, 1);
+        let b_parts = unit_prism(&mut topo, DVec2::new(5.0, 0.0), 2);
+        let shared = a_parts.start_cap;
+        let a = solid_over(&mut topo, a_parts.faces.clone());
+        let mut b_faces = b_parts.faces;
+        b_faces.push(shared);
+        let b = solid_over(&mut topo, b_faces);
+
+        assert!(topo.remove_solid(a));
+        // B's own cube, plus the shared cap and exactly what it reaches: its
+        // one loop, its four edges, their four vertices.
+        assert_eq!(counts(&topo), [8 + 4, 12 + 4, 6 + 1, 6 + 1, 1, 1]);
+        assert!(
+            topo.face(shared).is_some(),
+            "another shell still reaches it"
+        );
+        assert!(topo.face(a_parts.end_cap).is_none(), "nothing reaches it");
+        for wall in a_parts.walls {
+            assert!(topo.face(wall).is_none());
+        }
+        for &vertex in &a_parts.bottom[0] {
+            assert!(topo.vertex(vertex).is_some(), "a corner of the shared cap");
+        }
+        for &vertex in &a_parts.top[0] {
+            assert!(topo.vertex(vertex).is_none(), "the far end went with it");
+        }
+        assert_no_dangling(&topo);
+
+        assert!(topo.remove_solid(b));
+        assert_eq!(counts(&topo), [0; 6]);
+    }
+
+    /// Invariant 3 at its finest: two solids sharing **one vertex** and nothing
+    /// else. Seven of the first cube's eight corners go; the eighth stays,
+    /// because one edge in the other solid still ends there.
+    #[test]
+    fn a_single_shared_vertex_is_kept_for_the_edge_that_reaches_it() {
+        let mut topo = Topology::new();
+        let a_parts = unit_prism(&mut topo, DVec2::ZERO, 1);
+        let b_parts = unit_prism(&mut topo, DVec2::new(5.0, 0.0), 2);
+        let shared = a_parts.bottom[0][0];
+        let far = b_parts.bottom[0][0];
+
+        let curve = Curve::Line(Line3::new(
+            topo.vertex(shared).expect("live").point(),
+            topo.vertex(far).expect("live").point(),
+        ));
+        let tie = topo.add_edge(shared, far, curve, body()).expect("live");
+        let cycle = topo
+            .add_loop(vec![EdgeUse::new(tie, Orientation::Forward)])
+            .expect("live edge");
+        let bridge = topo
+            .add_face(plane_xy(), Orientation::Forward, cycle, vec![], body())
+            .expect("live loop");
+
+        let a = solid_over(&mut topo, a_parts.faces.clone());
+        let mut b_faces = b_parts.faces;
+        b_faces.push(bridge);
+        let b = solid_over(&mut topo, b_faces);
+
+        assert!(topo.remove_solid(a));
+        assert_eq!(counts(&topo), [8 + 1, 12 + 1, 6 + 1, 6 + 1, 1, 1]);
+        assert!(topo.vertex(shared).is_some(), "the tie still ends here");
+        for &vertex in a_parts.bottom[0].iter().skip(1) {
+            assert!(topo.vertex(vertex).is_none());
+        }
+        for &vertex in &a_parts.top[0] {
+            assert!(topo.vertex(vertex).is_none());
+        }
+        assert_no_dangling(&topo);
+
+        assert!(topo.remove_solid(b));
+        assert_eq!(counts(&topo), [0; 6]);
+    }
+
+    /// Invariant 4. Generational handles make "already deleted" decidable, so a
+    /// second deletion is a no-op rather than a panic or — worse — a partial
+    /// sweep of whatever took the slot over.
+    #[test]
+    fn a_dead_solid_handle_changes_nothing() {
+        use crate::kernel::topo::handle::TopoHandle;
+
+        let mut topo = Topology::new();
+        let a_parts = unit_prism(&mut topo, DVec2::ZERO, 1);
+        let b_parts = unit_prism(&mut topo, DVec2::new(5.0, 0.0), 2);
+        let a = solid_over(&mut topo, a_parts.faces);
+        let b = solid_over(&mut topo, b_parts.faces);
+
+        assert!(topo.remove_solid(a));
+        let after = live(&topo);
+        assert!(!topo.remove_solid(a), "already gone");
+        assert_eq!(live(&topo), after);
+
+        let never_issued = SolidId::from_entity(EntityId::new(999, 0));
+        assert!(!topo.remove_solid(never_issued));
+        assert_eq!(live(&topo), after);
+
+        let defects = validate_solid(&topo, b, &Tolerance::default());
+        assert!(defects.is_empty(), "{defects:?}");
+    }
+
+    /// Two solids sharing a face, plus a bystander that shares nothing.
+    fn shared_pair_and_a_bystander() -> (Topology, SolidId, SolidId) {
+        let mut topo = Topology::new();
+        let a_parts = unit_prism(&mut topo, DVec2::ZERO, 1);
+        let b_parts = unit_prism(&mut topo, DVec2::new(5.0, 0.0), 2);
+        let c_parts = unit_prism(&mut topo, DVec2::new(10.0, 0.0), 3);
+        let a = solid_over(&mut topo, a_parts.faces.clone());
+        let mut b_faces = b_parts.faces;
+        b_faces.push(a_parts.start_cap);
+        let b = solid_over(&mut topo, b_faces);
+        solid_over(&mut topo, c_parts.faces);
+        (topo, a, b)
+    }
+
+    /// Invariant 5. Sharing is decided against whichever roots are live at the
+    /// time of each call, so the order two shared solids are deleted in cannot
+    /// change what is left — which is also what makes a batch API additive
+    /// rather than a different answer (D26).
+    #[test]
+    fn deletion_order_does_not_change_the_live_set() {
+        let (mut forward, a, b) = shared_pair_and_a_bystander();
+        assert!(forward.remove_solid(a));
+        assert!(forward.remove_solid(b));
+
+        let (mut backward, a, b) = shared_pair_and_a_bystander();
+        assert!(backward.remove_solid(b));
+        assert!(backward.remove_solid(a));
+
+        assert_eq!(live(&forward), live(&backward));
+        assert_eq!(counts(&forward), CUBE, "the bystander, and only it");
+        assert_no_dangling(&forward);
+        // And the reason the assertion above is over live handles: the arenas
+        // themselves differ, because the two orders freed slots in different
+        // orders and will hand them back out in different orders.
+        assert_ne!(forward, backward);
+    }
+
+    /// The boundary this row stops at. An entity no root reaches is in neither
+    /// set, so the sweep cannot touch it — collecting those is a separate
+    /// subtrahend over the same mark phase, and the abandoned-root leak it would
+    /// close is one call in a file this task does not own.
+    #[test]
+    fn an_entity_no_root_reaches_is_left_alone() {
+        let (mut topo, solid) = box_solid(1.0, 1.0, 1.0);
+        let stray = topo.add_vertex(DVec3::splat(9.0), body());
+
+        assert!(topo.remove_solid(solid));
+        assert_eq!(counts(&topo), [1, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            topo.vertex(stray).map(Vertex::point),
+            Some(DVec3::splat(9.0))
+        );
+    }
+
+    /// The mark walk is **total**, which is the one place this row departs from
+    /// the traversals already here: `edge_adjacency` — and so `shell_edges` and
+    /// `shell_vertices` — returns `None` at the first dead handle, refusing to
+    /// walk exactly the damaged topology a deletion has to cope with.
+    #[test]
+    fn the_walk_finishes_where_the_adjacency_query_refuses_to_start() {
+        use crate::kernel::topo::validate::EntityRef;
+
+        let (mut topo, solid) = box_solid(1.0, 1.0, 1.0);
+        let shell = topo.solid(solid).expect("live").outer();
+        let face = topo.shell(shell).expect("live").faces()[0];
+        let boundary = topo.face(face).expect("live").outer();
+        let edge = topo.edge_loop(boundary).expect("live").uses()[0].edge();
+        topo.remove_for_test(EntityRef::Edge(edge));
+
+        assert!(
+            topo.edge_adjacency(shell).is_none(),
+            "the query the mark phase is deliberately not built from"
+        );
+        assert!(topo.remove_solid(solid));
+        assert_eq!(
+            counts(&topo),
+            [0; 6],
+            "a dead handle contributes nothing and stops nothing"
         );
     }
 }

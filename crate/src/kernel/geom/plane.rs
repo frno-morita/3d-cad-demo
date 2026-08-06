@@ -3,7 +3,7 @@
 use glam::{DAffine3, DVec3};
 
 use crate::kernel::geotrait::{Invertible, ParametricSurface, SearchNearestParameter, Transformed};
-use crate::kernel::tol::Tolerance;
+use crate::kernel::tol::{unit, Tolerance};
 
 /// A plane parameterised as `origin + u * u_axis + v * v_axis`.
 ///
@@ -36,27 +36,51 @@ pub struct Plane {
     v_axis: DVec3,
 }
 
+/// True when `v` has a direction the kernel can work with. A spelling of
+/// [`unit`], not a second definition of it: `0.1a` made that rule one function
+/// and this is a third caller, not a fourth copy.
+///
+/// The rule is that `length()` squares its components before taking a root, so
+/// the usable band is roughly `[1e-154, 1e154]`; outside it the square
+/// underflows to `0` or overflows to `inf` and the vector has no direction,
+/// however finite its components look.
+///
+/// Asking it here is necessary because *`Tolerance::parallel`'s* version of the
+/// same check is silent: `parallel` answers `false` — "not parallel" — for a
+/// directionless vector, so a caller that asks only `parallel` reads an unusable
+/// axis as a perfectly good one. That is the exact shape of the `0.2a` defect.
+fn has_direction(v: DVec3) -> bool {
+    unit(v).is_some()
+}
+
 impl Plane {
     /// Plane through `origin` spanned by `u_axis` and `v_axis`.
     ///
-    /// `None` unless every input is finite, both axes have non-zero length, and
-    /// they are not parallel — the three ways a "plane" can fail to span one.
+    /// `None` unless the origin is finite and the axes span a plane — that is,
+    /// unless [`Plane::is_degenerate`] would answer `false` for the result. The
+    /// two used to be written separately and disagreed: axes of `1e200` are
+    /// finite *per component*, so `length()` overflowed to `inf`, `inf <= 0.0`
+    /// was false, and construction succeeded on a plane whose `normal` is
+    /// `(0, 0, NaN)` (`0.2a`). Deriving one from the other is what keeps them
+    /// from drifting apart again.
     ///
-    /// The zero-length check is not subsumed by the parallel check: `parallel`
+    /// The direction checks are not subsumed by the parallel check: `parallel`
     /// answers *false* for a zero vector, since a zero vector has no direction
     /// (see `tol.rs`), so a zero axis would otherwise pass as "not parallel".
+    ///
+    /// **Guarantee**, on which [`Plane::normal`] and
+    /// [`Plane::search_nearest_parameter`] both rely: if this returns `Some`,
+    /// `normal` is finite and unit length.
     pub fn new(origin: DVec3, u_axis: DVec3, v_axis: DVec3, tol: &Tolerance) -> Option<Self> {
-        if !(origin.is_finite() && u_axis.is_finite() && v_axis.is_finite()) {
+        if !origin.is_finite() {
             return None;
         }
-        if u_axis.length() <= 0.0 || v_axis.length() <= 0.0 || tol.parallel(u_axis, v_axis) {
-            return None;
-        }
-        Some(Self {
+        let candidate = Self {
             origin,
             u_axis,
             v_axis,
-        })
+        };
+        (!candidate.is_degenerate(tol)).then_some(candidate)
     }
 
     /// Plane through three points: `a` is the origin, `u_axis = b - a`,
@@ -103,11 +127,43 @@ impl Plane {
         tol.near_zero(self.signed_distance(p))
     }
 
-    /// True when the axes no longer span a plane — reachable only through
-    /// [`Transformed`], since [`Plane::new`] rejects such input.
+    /// True when the axes no longer span a plane: either axis has no usable
+    /// direction, their cross product has none, or they are parallel.
+    ///
+    /// [`Plane::new`] rejects exactly this, so a plane that exists is never
+    /// degenerate — reachable only through [`Transformed`], which has no failure
+    /// channel.
+    ///
+    /// **Scale-free, and it must stay that way.** Multiplying *both* axes by any
+    /// positive factor cannot change the answer, because "do these span a plane"
+    /// is a question about directions, not sizes — an unbounded surface has no
+    /// size to ask about; a `Face`'s extent lives in its loops (`0.4`). The
+    /// previous form compared `|u x v|` — an **area**, m² — against `linear`,
+    /// which is a length, 1e-7 m. That put the threshold at axes of about
+    /// 3.2e-4 m, so `validate_solid` reported the plane of a legal 0.3 mm face
+    /// as a defect (`IDEA-41`), and no value of `linear` fixes it: a dimensional
+    /// error changes meaning with the model's unit scale rather than being
+    /// merely too tight. `tol.parallel` is the same test done dimensionlessly —
+    /// a sine against an angle.
+    ///
+    /// Two orderings matter:
+    ///
+    /// - The direction tests come **first**. `tol.parallel` fails closed on a
+    ///   directionless vector by answering `false`, so delegating to it alone
+    ///   would report axes of 1e200 as spanning a plane — trading one fail-open
+    ///   for another.
+    /// - The **cross product** needs its own test, and `is_finite` on it is not
+    ///   enough. Axes of 1e154 have finite length *and* a cross product with
+    ///   finite components (`(0, 0, 1e308)`), yet that vector's own `length()`
+    ///   overflows, so `normalize` divides by `inf` and `normal` returns
+    ///   `(0, 0, 0)` — finite, and not unit length. Axes of 1e-100 underflow the
+    ///   other way to a `NaN` normal. Both are ~100 orders outside the ±1e4 m
+    ///   model domain (`tol.rs` header) and both now fail closed.
     pub fn is_degenerate(&self, tol: &Tolerance) -> bool {
-        let normal = self.u_axis.cross(self.v_axis);
-        !normal.is_finite() || tol.near_zero(normal.length())
+        !has_direction(self.u_axis)
+            || !has_direction(self.v_axis)
+            || !has_direction(self.u_axis.cross(self.v_axis))
+            || tol.parallel(self.u_axis, self.v_axis)
     }
 }
 
@@ -142,8 +198,18 @@ impl ParametricSurface for Plane {
     /// Constant unit normal, `normalize(u_axis x v_axis)`.
     ///
     /// A plane has no parametric degeneracy, so the cross-product route the trait
-    /// warns about is exact here. Normalising is required by the trait contract
-    /// and matters in practice: the axes carry arbitrary lengths.
+    /// warns about is exact for any plane [`Plane::new`] accepted — that
+    /// constructor's guarantee is precisely that this is finite and unit length,
+    /// and it is enforced by rejecting the axis magnitudes at which the cross
+    /// product over- or underflows rather than by testing anything here.
+    /// Normalising is required by the trait contract and matters in practice:
+    /// the axes carry arbitrary lengths.
+    ///
+    /// A plane collapsed by a singular [`Transformed`] has no normal, and this
+    /// returns a non-finite or zero vector for one. The trait has no failure
+    /// channel, so a caller holding a transformed plane checks
+    /// [`Plane::is_degenerate`] — which is exactly what `validate.rs` and
+    /// `tess.rs` do before touching a face's frame.
     fn normal(&self, _u: f64, _v: f64) -> DVec3 {
         self.u_axis.cross(self.v_axis).normalize()
     }
@@ -206,10 +272,14 @@ impl SearchNearestParameter for Plane {
     /// [ u.v  v.v ] [ b ] = [ w.v ]      w = p - origin
     /// ```
     ///
-    /// whose determinant is positive exactly when the axes are independent — the
-    /// condition [`Plane::new`] enforces. No clamping, because the surface is
-    /// unbounded: trimming is the `Face`'s business (`0.4`), and clamping to an
-    /// infinite range is a no-op anyway.
+    /// whose determinant is positive exactly when the axes are independent *and
+    /// their squares are representable* — the condition [`Plane::new`] enforces.
+    /// The finiteness guard below is not redundant with that: a plane pushed
+    /// outside the representable band by a [`Transformed`] reaches here with
+    /// `uu = inf` and a determinant of `inf - inf = NaN`, and `NaN <= 0.0` is
+    /// false. No clamping, because the surface is unbounded: trimming is the
+    /// `Face`'s business (`0.4`), and clamping to an infinite range is a no-op
+    /// anyway.
     ///
     /// `None` for non-finite input or a degenerate plane. `hint` and `trials` are
     /// unused: there is nothing to iterate.
@@ -302,6 +372,81 @@ mod tests {
         // Non-finite input.
         assert!(Plane::new(DVec3::new(f64::NAN, 0.0, 0.0), DVec3::X, DVec3::Y, &t).is_none());
         assert!(Plane::new(o, DVec3::new(f64::INFINITY, 0.0, 0.0), DVec3::Y, &t).is_none());
+        // Magnitudes outside the band `length()` can square. Every component is
+        // finite, so the per-component `is_finite` test passes; `length()`
+        // overflows to `inf`, and `inf <= 0.0` is false, so the old zero-length
+        // guard let these through and `normal` came back `(0, 0, NaN)`. Mirrors
+        // the "overflowing magnitude" case in `cplane.rs`'s constructor test by
+        // value: two constructors may not disagree on one input.
+        assert!(Plane::new(o, DVec3::X * 1e200, DVec3::Y * 1e200, &t).is_none());
+        assert!(
+            Plane::new(o, DVec3::X * 1e-200, DVec3::Y * 1e-200, &t).is_none(),
+            "the underflow end of the same band"
+        );
+        assert!(
+            Plane::new(o, DVec3::X * 1e200, DVec3::Y * 1e-200, &t).is_none(),
+            "one of each: their cross product is a perfectly usable (0, 0, 1)"
+        );
+        // Both axes usable and independent, but their cross product is not:
+        // `(0, 0, 1e308)` has finite components and an infinite length, so
+        // `is_finite` on the cross cannot see this and `normalize` returns zero.
+        assert!(Plane::new(o, DVec3::X * 1e154, DVec3::Y * 1e154, &t).is_none());
+        assert!(
+            Plane::new(o, DVec3::X * 1e-100, DVec3::Y * 1e-100, &t).is_none(),
+            "the same trap underflowing: the cross is zero and `normalize` is NaN"
+        );
+    }
+
+    /// The constructor's guarantee, stated as the invariant rather than as a
+    /// list of rejections: **`Plane::new(..).is_some()` implies `normal` is
+    /// finite and unit length** — and it accepts exactly the axis pairs
+    /// [`Plane::is_degenerate`] does not reject, because one is written in terms
+    /// of the other. They were separate rules and disagreed (`0.2a`).
+    ///
+    /// The extreme magnitudes are ~150 orders outside the ±1e4 m model domain
+    /// (`tol.rs` header) and are unreachable from a document. They are pinned by
+    /// value because they are where the two predicates parted company.
+    #[test]
+    fn a_constructible_plane_always_has_a_finite_unit_normal() {
+        let t = tol();
+        let o = DVec3::new(1.0, -2.0, 0.5);
+        let cases = [
+            (DVec3::X, DVec3::Y),
+            (DVec3::new(2.0, 0.0, 1.0), DVec3::new(0.5, 3.0, -1.0)),
+            (DVec3::X * 3e-4, DVec3::Y * 3e-4),
+            (DVec3::X * 1e4, DVec3::Y * 1e-4),
+            (DVec3::X, DVec3::new(1.0, 1e-8, 0.0)),
+            (DVec3::X * 1e200, DVec3::Y * 1e200),
+            (DVec3::X * 1e-200, DVec3::Y * 1e-200),
+            (DVec3::X * 1e200, DVec3::Y * 1e-200),
+            (DVec3::X * 1e154, DVec3::Y * 1e154),
+            (DVec3::X * 1e-100, DVec3::Y * 1e-100),
+            (DVec3::ZERO, DVec3::Y),
+            (DVec3::X, DVec3::X * -4.0),
+            (DVec3::new(f64::NAN, 0.0, 0.0), DVec3::Y),
+            (DVec3::new(f64::INFINITY, 0.0, 0.0), DVec3::Y),
+        ];
+        for (u, v) in cases {
+            let unchecked = Plane {
+                origin: o,
+                u_axis: u,
+                v_axis: v,
+            };
+            let built = Plane::new(o, u, v, &t);
+            assert_eq!(
+                built.is_some(),
+                !unchecked.is_degenerate(&t),
+                "the constructor and is_degenerate disagree on ({u}, {v})"
+            );
+            let Some(p) = built else { continue };
+            let n = p.normal(0.0, 0.0);
+            assert!(n.is_finite(), "({u}, {v}) yields a non-finite normal");
+            assert!(
+                (n.length() - 1.0).abs() < EPS,
+                "({u}, {v}) yields a normal of length {}",
+                n.length()
+            );
+        }
     }
 
     #[test]
@@ -331,6 +476,111 @@ mod tests {
         assert!(Plane::from_three_points(a, a + DVec3::X, a + DVec3::X * 3.0, &t).is_none());
         assert!(Plane::from_three_points(a, a, a + DVec3::Y, &t).is_none());
         assert!(Plane::from_three_points(a, a, a, &t).is_none());
+    }
+
+    /// `from_three_points` needs no guard of its own — it delegates — but it is
+    /// the *reachable* form of the overflow, since three points 1e200 apart are
+    /// three individually finite points.
+    #[test]
+    fn three_points_too_far_apart_to_measure_do_not_define_a_plane() {
+        let t = tol();
+        let a = DVec3::ZERO;
+        assert!(Plane::from_three_points(a, DVec3::X * 1e200, DVec3::Y * 1e200, &t).is_none());
+        assert!(Plane::from_three_points(a, DVec3::X * 1e154, DVec3::Y * 1e154, &t).is_none());
+        // The far end of the *model* domain, by contrast, must build: ±1e4 m is
+        // the bound D8 works to, and rejecting it would be a real regression.
+        assert!(Plane::from_three_points(a, DVec3::X * 1e4, DVec3::Y * 1e4, &t).is_some());
+    }
+
+    // -- degeneracy --------------------------------------------------------
+
+    /// The plane of a 0.3 mm face is a plane. This failed before `0.2a`:
+    /// `is_degenerate` compared `|u x v|` — an **area**, m² — against `linear`,
+    /// 1e-7 m, which put the threshold at axes of about 3.2e-4 m, so
+    /// `validate_solid` reported a legal small face as defective and named its
+    /// surface rather than its size.
+    #[test]
+    fn a_face_far_smaller_than_the_linear_tolerance_still_spans_a_plane() {
+        let t = tol();
+        for side in [3e-4, 1e-6, 1e-9] {
+            let p = Plane::new(DVec3::ZERO, DVec3::X * side, DVec3::Y * side, &t)
+                .unwrap_or_else(|| panic!("a {side} m square face is legal geometry"));
+            assert!(!p.is_degenerate(&t));
+            assert!(t.same_dir(p.normal(0.0, 0.0), DVec3::Z));
+        }
+    }
+
+    /// The property that stops the area-versus-length error coming back:
+    /// scaling both axes together may not change whether they span a plane,
+    /// because that is a question about directions and an unbounded surface has
+    /// no size to ask about. The old form failed this on the first pair below —
+    /// the 1 m square was fine and the same square at 1e-4 m was degenerate.
+    #[test]
+    fn degeneracy_is_invariant_under_uniform_scaling_of_both_axes() {
+        let t = tol();
+        let pairs = [
+            (DVec3::X, DVec3::Y),
+            (DVec3::new(2.0, 0.0, 1.0), DVec3::new(0.5, 3.0, -1.0)),
+            // Perpendicular but 1 : 1e-7 thin. Spans a plane exactly — the
+            // normal is exactly Z — and how thin a *face* may be is a question
+            // for its loops, not for its surface.
+            (DVec3::X, DVec3::Y * 1e-7),
+            // Inside the angular tolerance: these genuinely do not span one.
+            (DVec3::X, DVec3::new(1.0, 1e-10, 0.0)),
+            (DVec3::X, DVec3::ZERO),
+        ];
+        for (u, v) in pairs {
+            let verdict = |u, v| {
+                Plane {
+                    origin: DVec3::ZERO,
+                    u_axis: u,
+                    v_axis: v,
+                }
+                .is_degenerate(&t)
+            };
+            let base = verdict(u, v);
+            for scale in [1e-9, 1e-4, 1e-2, 1.0, 1e2, 1e4, 1e9] {
+                assert_eq!(
+                    verdict(u * scale, v * scale),
+                    base,
+                    "({u}, {v}) changes verdict at scale {scale}"
+                );
+            }
+        }
+    }
+
+    /// What "does not span a plane" means now that the test is dimensionless:
+    /// the **angle** between the axes, never the area they enclose. Both pairs
+    /// below enclose 1e-7 m² — as does a 3.2e-4 m square — and the old form
+    /// therefore had to give all three the same answer. It gave "degenerate",
+    /// which is right for none of them.
+    #[test]
+    fn degeneracy_is_an_angle_question_not_an_area_one() {
+        let t = tol();
+        let unchecked = |u, v| Plane {
+            origin: DVec3::ZERO,
+            u_axis: u,
+            v_axis: v,
+        };
+
+        let thin = Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y * 1e-7, &t)
+            .expect("perpendicular axes span a plane at any thickness");
+        assert!(!thin.is_degenerate(&t));
+        assert!(t.same_dir(thin.normal(0.0, 0.0), DVec3::Z));
+
+        // The same enclosed area with the axes 1e-7 rad apart. Ill-conditioned,
+        // but 1e-7 rad is a hundred times the 1e-9 rad tolerance, so these axes
+        // do span a plane and both `new` and `is_degenerate` must say so.
+        let sliver = DVec3::new(1.0, 1e-7, 0.0);
+        assert!(!unchecked(DVec3::X, sliver).is_degenerate(&t));
+        assert!(Plane::new(DVec3::ZERO, DVec3::X, sliver, &t).is_some());
+
+        // Inside the angular tolerance, it is degenerate — at every magnitude,
+        // which is the part the area form could not manage.
+        let collapsed = DVec3::new(1.0, 1e-10, 0.0);
+        assert!(unchecked(DVec3::X, collapsed).is_degenerate(&t));
+        assert!(unchecked(DVec3::X * 1e6, collapsed * 1e6).is_degenerate(&t));
+        assert!(Plane::new(DVec3::ZERO, DVec3::X, collapsed, &t).is_none());
     }
 
     // -- the parameterisation ----------------------------------------------
