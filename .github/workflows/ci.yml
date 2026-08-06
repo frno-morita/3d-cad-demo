@@ -34,6 +34,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The WGSL gate (TOOL-6) deliberately has no job of its own. It lives in
+  # `crate/tests/shaders.rs` and therefore runs inside `pnpm test:core` below --
+  # and, more importantly, inside `scripts/task.sh done`, which is the only place
+  # that can stop a broken shader before it is marked complete. A separate
+  # CI-only `scripts/check_shaders.sh` was the rejected alternative; see PLAN.md
+  # under TOOL-6.
   core:
     name: Rust core — test, clippy, fmt, wasm32
     runs-on: ubuntu-latest

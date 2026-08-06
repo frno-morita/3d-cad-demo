@@ -73,6 +73,11 @@ Not good enough:
    judging in one breath defeats the queue.
 6. **Never edit another row's status or outcome.** Those columns belong to
    whoever runs `RECUR-IDEAS`.
+7. **Append; never rewrite the file.** Add your rows with an insert or an append
+   that leaves every other byte alone — not a read-the-whole-file, edit, write-it-
+   back. You hold no claim on this file and `RECUR-IDEAS` may be editing it right
+   now (`IDEA-24`); a whole-file write silently drops whatever landed since your
+   read. Same rule for `RECUR-IDEAS` itself, in the other direction.
 
 ## Format
 
@@ -83,8 +88,12 @@ id <TAB> status <TAB> raised-by <TAB> idea: what, and why it matters <TAB> outco
 ```
 
 - `id` — next free `IDEA-<n>`. Never reuse one, including rejected ones.
-- `status` — `open` when you file it. Only `RECUR-IDEAS` writes `promoted` or
-  `rejected`.
+- `status` — `open` when you file it. Only `RECUR-IDEAS` writes the other four:
+  `promoted` (became a task, outcome is its id), `rejected` (with a reason),
+  `decide` (a question only the user can answer, so it left the queue and gets
+  re-reported to them every pass — see `PLAN.md`, D13), or `settled` (the user
+  answered it and no task was needed; the outcome cites the `D<n>` in the decision
+  log that holds the actual rule — D15).
 - `raised-by` — your `AURORA_AGENT` name.
 - `idea` — one line covering **what** and **why it matters**. The "why" is what
   lets a later reader judge it without re-deriving your session.
@@ -94,12 +103,20 @@ Verify before you finish:
 
 ```sh
 awk -F'\t' '!/^#/ && NF && NF!=5 {print "BAD ROW: "NR": "$0}' .aurora/ideas.tsv
-grep -c '	open	' .aurora/ideas.tsv     # queue depth -- is it growing without bound?
+grep -c '	open	' .aurora/ideas.tsv       # queue depth
+grep -c '	decide	' .aurora/ideas.tsv     # questions waiting on the user
 ```
 
-If the open queue keeps growing, say so in your report: it means ideas are being
-raised faster than `RECUR-IDEAS` is being run, and the user may want to schedule
-it.
+**If `open` is 15 or more, say so in your report with the count and the top row,
+and recommend a `RECUR-IDEAS` pass before the next feature task.** Not a vague
+"the list is getting long" — a number, because the whole reason it reached 21 once
+(2026-08-06) is that nothing surfaced the depth where scheduling decisions get
+made. The intake rate is ~1.4 ideas per implementation session and a pass drains
+the cheap outcomes in bulk (D13), so one well-timed pass is worth several
+sessions of filing.
+
+**If any row is `decide`, name those too.** They are questions addressed to the
+user, and they stay unanswered until someone repeats them.
 
 ## Then sign off
 

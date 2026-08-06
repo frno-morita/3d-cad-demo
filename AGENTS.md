@@ -25,8 +25,11 @@ When you *finish*, two skills run in order before you report:
    will hit) becomes a row in `.aurora/tasks.tsv`.
 2. **`idea-capture`** — everything else you noticed becomes a one-line entry in
    `.aurora/ideas.tsv`. If you are about to write "worth noting…" in your closing
-   message, it belongs there first. The standing `RECUR-IDEAS` task promotes or
-   rejects those later, with clean context.
+   message, it belongs there first. The standing `RECUR-IDEAS` task later promotes
+   one of those, or rejects them, or marks them `decide` when only the user can
+   answer — then `settled`, citing a decision-log entry, once the user has answered
+   — with clean context. **Report the `open` count if it is 15 or more**:
+   ideas arrive faster than they drain, and nothing else surfaces the depth.
 
 Filing either is not starting it; the one-task-per-session rule below still ends
 the session.

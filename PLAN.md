@@ -3,26 +3,36 @@
 Living document. Update the checklists and the decision log as work lands.
 Durable rules live in `AGENTS.md`.
 
-Last updated: 2026-08-05
+Last updated: 2026-08-06
 Baseline commit: `d283600 [WIP]: Initial commit.`
 
 ## You are here
 
-Phase 0 (substrate) **nearly complete**. Done: **0.9 (tooling)**, **`SETUP-1`
-(module skeleton)**, **`SETUP-2` (contracts)**, **0.1 (tolerance)**, **0.2
-(geometry)**, **0.3 (naming)**, **0.4 (topology)**, **0.5a (triangulation)**,
-**0.6 (model)**, **0.7 (f64 camera)**, **0.8 (overlay lines)**, **1.0 (command
-parser)**, **2.0 (ray math)**, **5.0 (CPlane)** and the `TOOL-*` rows. Remaining:
-**0.5b**, plus the extrusion (`0.4b`) that gives it something to tessellate.
-429 host tests.
+Phase 0 (substrate) **complete**, bar the verification gate. Done: **0.9
+(tooling)**, **`SETUP-1` (module skeleton)**, **`SETUP-2` (contracts)**, **0.1
+(tolerance)**, **0.2 (geometry)**, **0.3 (naming)**, **0.4 (topology)**, **0.5a
+(triangulation)**, **0.5b (tessellation)**, **0.6 (model)**, **0.7 (f64
+camera)**, **0.8 (overlay lines)**, **1.0 (command parser)**, **1.1 (modal
+session)**, **2.0 (ray math)**, **0.4b (extrusion)**, **5.0 (CPlane)** and every
+`TOOL-*` row except `TOOL-7`. **`GATE` is the only Phase 0 *milestone* left** — the
+other `0.x` rows on the board are defect and dedupe follow-ups filed after their
+parent landed, so read `./scripts/task.sh next` for that list rather than a
+restatement here (`IDEA-13`). **530 host
+tests as of `0.5b` landing** — 521 unit, plus the four WGSL tests `TOOL-6` added
+in `crate/tests/shaders.rs`, which are the first integration tests in the repo,
+plus five doc tests.
 
 The kernel now has real algorithms, not just types: `Tolerance`'s comparison
 helpers, `PersistentName`, `Line`/`Arc`/`Plane` implementing the five geometry
 traits with exact closed-form projection, and a **B-rep with a validator** —
 `Vertex`…`Solid` in typed generational arenas, checked against sixteen
 invariants including outward normals by the divergence theorem and a derived
-Euler-Poincare genus. Still ahead in Phase 0: **tessellation (`0.5b`)**, which is
-now the critical path, and the extrusion that feeds it (`0.4b`).
+Euler-Poincare genus — and, since `0.4b`, an **extrusion that builds one outside a
+test module**, so a real solid can be handed to tessellation and to the
+verification gate — which, since `0.5b`, **exists**: a solid becomes a
+flat-shaded `MeshData` in render space, and the whole path from a footprint to a
+vertex buffer is host-testable. Still ahead in Phase 0: **`GATE`** alone, and it
+is the critical path.
 
 Coordination tooling is settled, so the next sessions should be pure substrate
 work. Before starting two or three agents in parallel, read the **collision-risk
@@ -36,18 +46,28 @@ interaction with geometry yet.
 
 ### Next action
 
-**`0.4` is done, so `0.5b` (tessellation) is the critical path** (`0.5b -> GATE`)
-and `3.0` (snaps) is unblocked. Before consuming topology, read the `0.4`
+**`0.5b` is done, so `GATE` is the critical path** — and it is now the *only*
+Phase 0 row, single-agent by design, blocking `2.1` and through it most of
+Phase 2. Read the `0.5b` entry before taking it: `GATE` owns the second half of
+the render offset (`RenderOrigin::offset()` subtracted from the camera position
+and every `ObjectData` placement), `TessCache::set_origin` tells it when meshes
+were dropped, and a disagreement between the two halves shifts the whole model by
+a constant that no screenshot reveals.
+
+Before consuming topology, read the `0.4`
 session-log entry: the pcurve slot is on the `EdgeUse` rather than the `Edge`,
 face normals point **away from material** (so a void's signed volume is
 negative), a face's loops wind about its *surface's* normal rather than the
-face's, and `Topology::loop_polygon` returns a **chord** polygon — a curved edge
-needs the caller to walk the curve.
+face's, and `Topology::loop_polygon` returns a **chord** polygon — which is why
+`0.5b` refuses a curved edge outright rather than drawing its chord.
 
-**`0.5b` and `GATE` both need a `Solid` that is not a test fixture**, and nothing
-builds one outside `#[cfg(test)]`: that is task **`0.4b`** (`kernel/ops/
-extrude.rs`), filed by `0.4` and claimable now. Taking `0.5b` without it means
-hand-building a shell in its tests.
+**`0.4b` is done, so `0.5b` and `GATE` have a `Solid` that is not a test
+fixture.** Call `kernel::ops::extrude::extrude` rather than hand-building a shell,
+and read the `0.4b` entry first: input winding is normalised but `profile_edge`
+stays an input-wire ordinal, the sweep is a *vector* so the caps are named by
+sweep parameter and not by height, a profile hole is a **through** hole (genus 1,
+one shell, no void), and arcs in a profile are *rejected* — reserved for the
+cylindrical `Surface` variant, not chorded.
 
 Before writing tests anywhere in the kernel, read the `0.1` session-log entry on
 **power-of-two tolerances** and the `0.2` entry on **second differences**:
@@ -57,10 +77,15 @@ is accurate to only ~1e-4. Both entries also record that the tests were
 mutation-checked; that is the standard here, and in `0.2` it found a real bug and
 a dead branch that reading the code had not.
 
-`1.0` is done, so **`1.1`** (modal session state machine) is claimable and is the
-natural next Phase 1 slot — but read the `1.2` seam note first: `1.1` owns
-`session.rs` while `1.2` owns `history.rs`, and whichever lands second cannot wire
-them together.
+`1.1` is done, so the Phase 1 chrome (`wasm_api` + `CommandLine.svelte`) and the
+Phase 3 tools have a machine to drive. Read the `1.1` entry before either: the
+session **does not run commands** — it is a coroutine the caller advances with
+`ask`/`finish` — `Mode` has a fifth state (`Running`) for a command that has not
+asked anything yet, answers are already world-space f64, and three inputs (`<45`,
+a bare number at a point prompt, a nested command name) are deliberately refused
+and reserved. **`1.2` (undo/redo) is still unwired**: `Session::finish` is the
+documented hook, but `history.rs` is an empty stub, so whoever integrates Phase 1
+needs both files.
 
 Run **`./scripts/task.sh next`** for what is claimable; it lists in priority order
 and is the only non-stale source. A hardcoded list here was wrong within minutes of
@@ -68,7 +93,7 @@ being written, which is why there is no longer one.
 
 `0.6` is done, so **`1.2`** (undo/redo) is claimable — it needs only `Document`,
 which is now a real, `Clone`-able, `PartialEq` snapshot unit — and **`GATE` waits
-only on `0.5b`**. Read the `0.6` entry on the deletion cascade before touching the
+on nothing**. Read the `0.6` entry on the deletion cascade before touching the
 model: a snapshot restore is a whole-document assignment, which is what makes `1.2`
 a ring of clones rather than a command-inverse scheme.
 
@@ -112,6 +137,705 @@ tolerance at all, and tolerant comparison not being transitive — are documente
 on the impl block and pinned by tests, so they cannot silently regress.
 
 ## Session log
+
+**2026-08-06** — `RECUR-IDEAS` pass (as `streamer`), at the user's instruction.
+Promoted `IDEA-37` to **`0.2a`** (notes in its section), rejected `IDEA-29` and
+`IDEA-31`, moved `IDEA-35` to `decide`, and filed one of its own (`IDEA-41`).
+Queue: **15 `open`, 8 `decide`, 2 `settled`, 8 `promoted`, 8 `rejected`** — 41
+rows, ids contiguous, so `IDEA-24`'s race has still never fired in 41 filings.
+The `open` count went 18 -> 14 on triage and back to **15**, so `AGENTS.md`'s
+report-at-15 threshold is met exactly — and met by a triage pass that filed its
+own row, which is now the second consecutive pass to do that (`keogram` filed
+`IDEA-37`, this one filed `IDEA-41`). Both rows came out of *verifying* the row
+being promoted, which is the one activity in this process that reads unfamiliar
+code closely; the intake is a property of the promotion path, not of neglect.
+
+**A defect in this pass, worth recording because a check would catch it.**
+`IDEA-37`'s outcome column was filled in with `0.2a` while its **status stayed
+`open`** — the promotion was recorded and the row was left in the queue, so the
+next pass would have re-promoted work already on the board. It was caught only by
+tallying the statuses against the previous pass's numbers and finding `promoted`
+had not moved from 7. This is exactly `TOOL-8`'s "outcome-vs-status" check
+(`tasks.tsv`: *"status vocabulary, outcome-vs-status, promoted ids exist in
+tasks.tsv"*), and it is the first observed instance of the failure that check was
+specified for — until now the argument for it was hypothetical. `TOOL-8` is
+`blocked` on `TOOL-7`.
+
+**The promotion is a defect, not a risk, and the code says so three times over.**
+`Plane::new` accepts axes of `1e200` and `Plane::normal` then returns
+`(0, 0, NaN)`, while `CPlane::new` rejects that exact vector pair and
+`cplane.rs:493` asserts it must. Every step was checked against the crates rather
+than reasoned: `Capabilities`-style assumptions are what this queue keeps
+falsifying, so `glam` 0.30's `normalize` was read (`mul(length_recip())`, and
+`recip(inf) == 0.0` gives the `NaN`), and `debug-glam-assert` was confirmed off so
+nothing panics on the way. **The row was wrong in one detail and pessimistic about
+the thing that had kept it off the board.** Wrong: `plane.rs:49-51` *does* check
+`is_finite()` per component — the missing guard is `length().is_finite()`.
+Pessimistic: `IDEA-37` and `0.1a`'s section both say closing this needs a failure
+channel on `ParametricSurface::normal`, a `0.2` trait-contract change. It does
+not. With `new` closed, the input that produces a `NaN` normal is
+**unconstructible**, so the trait can stay as it is — the same resolution shape as
+`D17`, where `carrier.rs` already contained the answer. That is the third time a
+row has been re-scoped by reading the code it cites (`IDEA-9`, `IDEA-21`,
+`IDEA-37`), and the second time the re-scoping *removed* the blocker rather than
+the work.
+
+**What made it promotable was not the `NaN`.** It is that three doc comments in
+`plane.rs` assert invariants the defect falsifies: `:106` says `is_degenerate` is
+"reachable only through `Transformed`, since `Plane::new` rejects such input"
+(false — the `1e200` plane is degenerate and `new` accepted it), `:143` says the
+cross-product route "is exact here", and `:207` says the Gram determinant is
+positive "exactly when the axes are independent — the condition `Plane::new`
+enforces". A constructor whose own file documents a contract it does not hold is
+how this survived `0.2`'s review, so `0.2a`'s definition of done includes making
+those three sentences true.
+
+**`IDEA-41` is a second bug in the same function family, and it is deliberately
+*not* in `0.2a`.** `Plane::is_degenerate` compares `|u x v|` — an **area**, m² —
+against `Tolerance::linear`, 1e-7 **m**. The threshold therefore lands at axes of
+about 3.2e-4 m, so the plane of a legal 0.3 mm face reports degenerate, and
+`validate.rs:525` treats a degenerate face surface as a **defect**. It reads as
+intentional because it behaves correctly on the case anyone would test — a
+1 m x 1e-7 m sliver — and only misfires on small *square* faces, where the error
+is quadratic. It spans `plane.rs` (`0.2a`) and `validate.rs` (`0.4c`), and the fix
+is a `Tolerance`-model question (`|u x v| / (|u||v|)`, which is `sin(angle)` and
+scale-free, versus a fourth `Tolerance` field), so folding it into a constructor
+row would have buried a model decision inside a finiteness guard. `0.2a`'s section
+names it as out of scope and forbids `new` from rejecting it, because refusing
+legal small faces is a behaviour change no test in the repo would catch as wrong.
+
+**Both rejections were measurements, and one of them found a wrong comment.**
+`IDEA-29`'s premise is **true** — naga 30.0.0's `Capabilities::default()` really is
+`MULTISAMPLED_SHADING | CUBE_ARRAY_TEXTURES` (`valid/mod.rs:259-262`) — but "if a
+browser-legal shader ever goes red, the fix is a named capability set" is a
+contingency, not a definition of done, and all three shaders validate today. The
+live half is that `shaders.rs:108-109` asserts *"`Capabilities::default()` is the
+WebGPU baseline"*, which the row disproves: a comment in a gate claiming a
+guarantee the gate does not give. That belongs at the call site, corrected in
+passing, which is where the rejection now points. `IDEA-31` is one more `printf`
+inside a file scan `TOOL-8` already specifies twice over.
+
+**Where the two rejections land is itself `IDEA-30`'s evidence.** Both now say
+"the owning row does it in passing" — and that instruction lives in a *rejected*
+`ideas.tsv` row that nothing surfaces to the agent who takes `TOOL-8`. With
+`IDEA-7` that is two instances, and `IDEA-30` was filed about the same shape one
+level up (`RECUR-IDEAS`'s instruction for judging `IDEA-8` lives inside the `2.2`
+section). This pass hit that one directly: finding it required grepping `PLAN.md`
+for `IDEA-8`, which a pass that did not think to look would have skipped, judging
+the top row blind. So `IDEA-30` now has three instances across two files and is
+the strongest of the process rows.
+
+**`IDEA-8` stays `open` for the second pass running, and that is now a cost.**
+The `2.2` section says to judge it against what `2.2` actually lands; `2.2` is
+wave 5 behind `GATE`, so this will recur for many passes, each paying a re-read of
+the same two sections to reach the same verdict. Deferring is still right — the
+previous pass's finding (that `2.2` transforms the ray into mesh-local space and
+may never need a world AABB) is a prediction, not a result. But a row that is
+correctly deferred and permanently top-of-queue is a third thing the two statuses
+do not express, distinct from `open` and from `decide`. Not filed as an idea,
+because the fix is either reordering (which the pass procedure does not authorise)
+or a status the queue does not have (which is a `decide` about the process, and
+this pass already routed one process question to the user).
+
+**One correction to this document, made in place.** "You are here" said
+"**`GATE` is the only Phase 0 row left**", which five available `0.x` rows already
+falsified (`0.1a`, `0.4c`, `0.4d`, `0.5c`, `0.6a`) — six with `0.2a`. It now says
+*milestone* and points at `task.sh next` instead of listing them: another instance
+of `IDEA-13`'s pattern, repaired in the form `IDEA-13` argues for (cite the live
+source, do not restate it) rather than by writing one more list that rots on the
+next promotion.
+
+**2026-08-06** — **`0.5b` complete (as `substorm`)**: `kernel/tess.rs`, the
+f64 -> f32 and origin-offset boundary. **Phase 0's substrate is finished**, so
+`GATE` is unblocked and is now the only thing between here and Phase 1. 21 tests
+(521 in the suite) plus a doc test, and 13 deliberate mutations, all caught —
+two of them only after the tests were strengthened, see below.
+
+What landed: `tessellate_solid(&topo, solid, RenderOrigin, &tol) -> Result<MeshData,
+TessError>`, `RenderOrigin`, `TessCache`, and `solid_bounds`. Six decisions the
+next agent should not re-derive.
+
+**The 2D frame is orthonormal and face-local, not the surface's `(u, v)`.** A
+`Plane` may be skew *and* unequally scaled *and* its parameters are unbounded
+(`0.2` deliberately), so projecting through them would hand `0.5a`'s f32
+triangulator distorted coordinates whose magnitude is a site coordinate. Instead
+each face builds `(e1, e2)` from its own tangent and **outward** normal, oriented
+so `e1 x e2 == n`, and measures from the outer loop's first corner — so the
+numbers reaching f32 are the face's own extent however far out the model sits.
+The `e1 x e2 == n` choice is what makes `0.5a`'s "always counter-clockwise"
+output counter-clockwise *seen from outside*; nothing here reasons about winding
+beyond that, and hole rings need no special case because `0.5a` normalises both.
+
+**Vertex colour is white, and that is a decision about ownership.** `mesh.wgsl`
+computes `in.color * object.color.rgb`, so white is the identity and the material
+stays on the object (`ObjectData`, from `0.6`'s model). A colour argument here
+would also have to enter the `TessCache` key, for a value the shader multiplies
+out anyway.
+
+**A curved edge is *refused*, not chorded — and the reason refinement is not here
+is a decision, not an omission.** `Topology::loop_polygon` returns a chord
+polygon, so tessellating an arc through it would draw a straight line where the
+model has a curve, silently. `0.4b` refuses an arc profile for the same reason
+(**D12**): accepting an input form later is backwards-compatible, changing what an
+accepted form means is not. Refinement needs one thing this task deliberately does
+not invent — **the chord budget for rendering is not `Tolerance::linear`**. At
+1e-7 m a 1 m quarter-arc wants ~1700 segments, so the render tolerance is a
+separate quantity with a separate owner. `&Tolerance` is already a parameter and
+`0.2` already exposes curvature, so lifting the restriction is additive. Filed as
+`0.5c`.
+
+**The cache's dirty flag is absence, and the offset rule lives in one method.**
+`TessCache::set_origin` drops every mesh when the origin changes and returns
+whether it did — that return is the signal `renderer.rs` needs, because the camera
+and placement offsets have to move in the same frame. There is no revision stamp
+on `Topology`, so a mesh cannot notice its solid was edited: `invalidate(solid)` is
+the caller's duty, which is a real seam and is filed as `IDEA-38` rather than
+guessed at here.
+
+**The cache is keyed by `SolidId`, so one cache belongs to one document.** Found
+by a test, not by reading: two `Topology`s both call their first solid
+`SolidId(0, 0)`, so a cache fed from two of them silently held one entry. The test
+now builds both solids in one topology and asserts the handles differ.
+
+**The narrowing checks its own result even though `0.5a` checks finiteness.** Not
+redundant: the projection *discards* the out-of-plane component, so a vertex 1e39 m
+off its face's plane gives `0.5a` an ordinary little triangle and reaches the
+vertex buffer as an `inf`. An in-plane offset of the same size is caught one level
+earlier as `DegenerateOuter`, because at 1e39 m an f64 difference of two metres is
+exactly zero. Both cases are pinned.
+
+**Testing note, in the spirit of `0.1`'s power-of-two entry: a fixture on integer
+metres cannot measure narrowing at all.** The precision test first "passed" with
+0 m of error both with and without the offset, because `1e4 + 3.0` is an exact
+f32 — the assertion proved nothing. It now sits at `12345.6789, -9876.54321,
+1234.5678` and asserts *both* directions: under 1e-4 m with the derived offset,
+and over 1e-4 m without it. Any test of this boundary needs the second half or it
+is measuring nothing.
+
+**Two mutations survived until the tests grew**, both in `Frame::new` and both
+unreachable through `Surface::Plane`, whose axes are in-plane and independent by
+construction: dropping the tangent's out-of-plane projection, and dropping the
+"no in-plane direction" guard. The answer was a direct unit test of the private
+frame rather than deleting the guards — the first surface whose tangent is not
+perpendicular to its normal is a cylinder, and Phase 6 brings one.
+
+**`Frame::new` is a third copy of the "vector has no usable direction" band**
+(`tol.rs:111`, `cplane.rs:94`, now `tess.rs`). `0.1a` owns the first two and
+cannot edit `tess.rs`; when it lands, this site should follow. Recorded as
+`IDEA-39` rather than widened into `0.1a`'s row.
+
+**There is a *third* consumer, and it is in a file no row owns.** `OverlayLines`
+(`geometry/mod.rs:204-209`) says in its own doc that the offset "belongs here too
+when it lands", and `OverlayLines::wireframe(mesh, transform)` now takes a
+**render-space** `MeshData` from `tess` and multiplies it by a **model-space**
+`DMat4` — so the wireframe and the solid it outlines part company the moment the
+origin is non-zero. `GATE` declares `renderer.rs,wasm_api.rs`, not
+`geometry/mod.rs`, so whoever takes it will need that file too. Filed as
+`IDEA-40`; it is the same ownership funnel `IDEA-33` describes.
+
+**What `GATE` inherits.** `RenderOrigin::offset()` is the vector to subtract from
+the camera position and every `ObjectData` placement, and `solid_bounds` +
+`RenderOrigin::for_bounds` are here — rather than in `renderer.rs` — precisely so
+that deriving it is host-testable. `GRID` is 1024 m and snapping is `round`, so
+ordinary drawing never moves the origin; a nudge test pins that. If the two halves
+disagree the whole model shifts by a constant, every screenshot looks perfect and
+picking is silently wrong everywhere, which is the defect `GATE` exists to catch.
+
+**2026-08-06** — `RECUR-IDEAS` pass (as `keogram`), at the user's instruction.
+Promoted `IDEA-15` to **`0.1a`** (notes in its section) and moved `IDEA-13` to
+`decide`. Queue: **15 `open`, 7 `decide`, 2 `settled`, 7 `promoted`, 6
+`rejected`** — 37 rows, ids still contiguous, so `IDEA-24`'s race has still never
+fired in 37 filings. The queue went 16 -> 14 on triage and back to **15** because
+this pass filed one of its own (`IDEA-37`, below), which is `AGENTS.md`'s
+report-at-15 threshold hit exactly — and hit by a triage pass, which is the one
+session type that is supposed to drain it.
+
+**A thin pass, and the reason is that the queue's cheap outcomes are used up.**
+Fourteen of the sixteen open rows survived triage with no verdict, and that is a
+finding rather than a shortfall: they are not vague, they are **blocked on
+ownership**. `IDEA-19`, `-20`, `-27`, `-32` need `renderer.rs` or `wasm_api.rs`,
+declared only by `GATE` and `2.1`; `IDEA-34` needs `geometry/primitives.rs`, which
+*no* row declares; `IDEA-35` and `IDEA-36` collide with `0.4c`; `IDEA-18`,
+`IDEA-31` collide with `TOOL-7`/`TOOL-8`. `IDEA-33` already says this about four of
+them and is now true of eight. So the queue's depth is no longer evidence of
+under-draining — it is `GATE` and `2.1` being the funnel, which is exactly the
+estimate `IDEA-33` warns a single-agent `GATE` gets wrong.
+
+**`IDEA-15` was promoted on evidence the row itself understated, in both
+directions.** `cplane.rs:88-93` already contains the sentence *"that is the same
+band `tol.rs` documents and fails closed on"*, so the duplication is
+acknowledged in the source rather than latent — a rule known to be written twice
+and linked by nothing but prose. And the fix costs nothing to reach:
+`cplane.rs:54` already imports `crate::kernel::tol::Tolerance`, so the dependency
+direction is established and the shared helper needs no new module, no `mod.rs`
+edit and no dep. The row also predicted "every future frame-building module will
+write a third" — the third is **already there** and is deliberately *out* of
+`0.1a`'s scope: `Plane::normal` (`kernel/geom/plane.rs:148`) normalises unguarded
+and returns `DVec3` with no failure channel, so guarding it is a `0.2`
+trait-contract change, not a dedupe. Filed separately as `IDEA-37`, and reading it
+properly turned it into something sharper than "a third copy": `Plane::new`
+(`plane.rs:49-54`) guards `u_axis.length() <= 0.0` where the other two guard
+`is_finite`, so it is the one copy that fails **open**. Axes of `1e200` pass
+construction — `length()` squares to `inf`, `inf <= 0.0` is false, and
+`tol.parallel` fails closed to `false` on the same input — and `normal()` then
+returns `(0, 0, NaN)`, because `normalize` multiplies by `recip(inf) = 0`. That is
+the *exact* vector pair `cplane.rs:493` already asserts `CPlane::new` must reject,
+so two constructors in this kernel return opposite verdicts on one input today.
+`IDEA-37` is inserted second in the queue on ownership grounds, which the row
+states: `geom/` belongs to `0.2` and `0.2` is `done`, so it is claimable now,
+unlike the eight rows below it.
+
+**`IDEA-13` became a question because the repair has no owner, not because it has
+no value.** `PLAN.md` is the one file every agent **must** write — the session-log
+duty in `AGENTS.md` — so no row can declare it in `files` without nominally
+forbidding that duty, and `IDEA-13` is the second row to stall on that fact
+(`IDEA-26` is the first). It is also worse than filed: the list is at `:3929-3941`,
+not `~1939`, and **3 of its 7 bullets are false rather than stale** — "No
+unprojection" (`0.7` done, `ray_from_ndc`), "Only a `TriangleList` pipeline
+(`renderer.rs:491`) — no lines" (`0.8` done), "No linter, formatter, or CI"
+(`TOOL-2` done) — under a heading that claims currency. Not repaired here: step 4
+forbids it, and the "fix it in passing" answer has had an opportunity at the end
+of every task for two days and has not been taken, which is evidence against
+option (c) as much as for it.
+
+**One fact worth recording for whoever eventually deletes `geometry/extrude.rs`.**
+`IDEA-34` lists the callers `GATE` does not own; re-reading found one more that
+nobody has, and it is not a caller in the ordinary sense —
+`kernel/ops/extrude.rs:934` calls `geometry::extrude::extrude_polygon` inside a
+test, as `0.4b`'s independent volume cross-check. So `D9`'s deletion also deletes
+`0.4b`'s only comparison against the implementation it replaced. Left in the row's
+future owner's hands, not folded into `IDEA-34`'s line: rewriting another agent's
+open row is how the detail gets lost.
+
+**2026-08-06** — **`0.4b` complete (as `substorm`)**: `kernel/ops/extrude.rs`, the
+first `Solid` builder outside `#[cfg(test)]`. 29 tests, 16 deliberate mutations,
+all caught. **Phase 0 now has `0.5b` and nothing else**, so tessellation is
+unblocked and no longer has to hand-build a shell. Five things that change what the
+next agent should assume.
+
+**Input winding is normalised, and `profile_edge` is still an input-wire ordinal.**
+These look like they conflict and do not. D9 requires the legacy "outward winding
+regardless of input winding" behaviour be carried over — and a Phase 3 footprint
+tool cannot control winding, because the user's click order decides it — so each
+ring is reoriented internally: the outer ring anticlockwise about the sweep, holes
+clockwise. What is *not* reversed is the ordinal: reorienting reverses the
+traversal while each ordinal stays attached to the input curve it came from, so the
+wall generated by input curve `k` is `Sweep { profile_edge: k }` whichever way the
+ring was drawn. The two facts are compatible because a name describes *adjacency*,
+not traversal order: at a corner the pair of walls meeting there is the same pair
+either way. `a_wall_is_named_by_the_input_curve_that_generated_it` runs both
+windings against the L-plan and is the only thing standing between this and an
+output index, which — as `0.3`'s brief warns — nothing in `topo/` can detect.
+
+**Nothing is built until everything is checked.** There is no rollback in a
+generational arena: freeing a slot bumps its generation, so a half-built shell
+cannot be undone, only abandoned in the caller's `Topology`. `Plan::new` therefore
+does every tolerant comparison and `Plan::build` only calls builders, and
+`a_rejected_profile_leaves_the_topology_untouched` asserts `topo == before` after
+four different rejections. Anything added to this module belongs on the planning
+side unless it provably cannot fail.
+
+**Two tolerance decisions that are not stylistic.** (1) A ring's degeneracy test
+divides its vector area by the ring's extent, because area is m² and `linear` is m
+— comparing them is the category error `validate.rs` warns about, and it would
+reject a 1 mm footprint while passing a 1 km sliver 1 nm wide.
+`ring_degeneracy_is_scale_free` pins both directions. (2) The sweep must clear the
+profile plane by more than **`join`**, not `linear`: a prism thinner than the
+distance at which two points are one point has its two caps on one surface, which
+is a topological statement and so takes the topological tolerance.
+
+**Newell's formula is taken about the ring's own first corner.** At the far edge of
+the model's ±1e4 m range, cross products of absolute coordinates are ~1e8 while a
+1 mm square's answer is 2e-6, so the world-origin form keeps about four digits.
+Worth knowing because `check_loop_winding` (`validate.rs:599-602`) uses the
+world-origin form on the same quantity — it only needs the *sign*, so it is not
+wrong today, but it is one requirement away from being. The first draft's test for
+this **survived** the mutation that switches the two forms (a unit square at
+`splat(1e4)` is exact either way); the case that separates them is a small
+footprint at a non-power-of-two offset, which is now what the test uses. That is
+the `0.1` power-of-two lesson arriving from the opposite direction: a well-chosen
+input can hide an error as easily as it can manufacture one.
+
+**Arcs are rejected, not chorded, and that is the D12 call.** `Profile` takes rings
+of `Curve` so the first arc-sided slab needs no signature change, but sweeping an
+arc wants a cylindrical `Surface` variant that does not exist. Accepting an input
+form later is backwards-compatible; changing what an already-accepted form *means*
+is not — so `ExtrudeError::CurvedProfileEdge` reserves it. The `match` on `Curve`
+has no catch-all arm, so a new variant lands here as a compile error.
+
+**2026-08-06** — **`1.1` complete (as `airglow`)**: the modal session state
+machine, 42 tests, all 14 mutations caught. Full notes in the `1.1` section; four
+things that change what the next agent should assume.
+
+**The session does not run commands, and no place to put command behaviour was
+added.** `CommandSpec` is still data only. `Session` is a coroutine the caller
+advances (`Started` -> `ask` -> `Answered` -> `ask`/`finish`), which is why the
+whole module is testable with no `Document`, no renderer and no browser. A Phase 3
+tool is a function that consumes `Reply`; it is not a variant of anything in
+`session.rs`.
+
+**`Mode` has five states, not the four the task title named.** `Running` is a
+command that has not asked anything yet — transient between `Started` and the
+first `ask`, durable for a command like `SelAll` that asks nothing. Reporting
+`Idle` while a command is live would have been a lie, so the state is named.
+`Mode` is derived from the active command and its prompt on every call, never
+stored.
+
+**The wasm boundary needs a mirror struct, and that is not a defect.**
+`PromptState` is pure, so it cannot carry `#[wasm_bindgen(getter_with_clone)]`
+(invariant 1, `wasm-bindgen` is target-gated). Every field is a `String`,
+`Vec<String>`, `Option<String>` or a C-like enum precisely so the mirror in
+`wasm_api.rs` is a field-by-field copy — **do not reach for `serde` to avoid
+writing it**, which the Phase 1 checklist already says.
+
+**`1.2`'s seam is documented but still open.** `Session::finish` is the undo hook
+and says so in its doc comment; `history.rs` is an empty stub, so there was no
+call to write, and `1.1` may not create one. Landing `1.1` first did not close the
+seam — it narrowed it to one line inside one function, which is the best a
+single-file claim could do.
+
+**2026-08-06** — third `RECUR-IDEAS` pass of the day (as `keogram`), at the user's
+instruction. Promoted `IDEA-21` to **`0.4c`** (notes in its section), rejected
+`IDEA-5` and `IDEA-10`, moved `IDEA-26` to `decide`. Queue: **9 `open`, 6
+`decide`, 2 `settled`, 6 `promoted`, 6 `rejected`** — 29 rows, ids still
+contiguous, so `IDEA-24`'s race has still never fired.
+
+**The promotion is a validator that blesses solids that do not exist.**
+`validate_solid` (`validate.rs:400-418`) checks each shell in isolation — closure,
+manifoldness, then the *sign* of `signed_volume` — and nothing relates the shells
+to each other, so a void a metre outside its outer shell satisfies all sixteen
+invariants while `solid_volume` reports `8 - 1 = 7`. `IDEA-21` said the check "has
+no natural owner yet" because containment needs ray casting and therefore `2.0`'s
+math; re-reading the code says it needs **neither**. Winding number over the same
+`fan_volume`/`loop_polygon` decomposition `signed_volume` already trusts
+(`topology.rs:379-389`) answers point-in-shell with no ray direction to choose and
+no vertex tie-break — which matters because a validator whose answer depends on a
+seed cannot return defects in a deterministic order, as this module's docs promise.
+So `0.4c` deps on `0.4` alone, owns `validate.rs` + `test_shapes.rs`, and does not
+touch `pick.rs`. It is deliberately **not** a `GATE` dep: Phase 0 remaining is
+still `0.5b` + `0.4b`.
+
+**Three of the four verdicts came from re-reading rather than from judgement.**
+
+- **`IDEA-5` restates `D9`.** The decision log already says `prism` becomes an
+  exact `Arc`-based cylinder and that this retires the 1% tolerance at
+  `primitives.rs:103`, tied to the `GATE` deletion gate. It also could not have
+  been claimed: `Surface` has one variant, `Plane` (`carrier.rs:67-71`, `D17`), so
+  a cylinder is not yet expressible. Rejected as a duplicate of a recorded
+  decision — the first row rejected for restating `PLAN.md` rather than for being
+  wrong.
+- **`IDEA-21`'s premise was pessimistic, not false** — see above. Worth naming as
+  its own pattern: `IDEA-9`, `-12`, `-16` and `-6` were rejected or reopened
+  because their premises had gone *false*, whereas this row understated what the
+  repo could already do. Both failure directions come from filing against a
+  search instead of a read.
+- **`IDEA-10` is a convention, not a task.** "Likely pays off" is not a definition
+  of done, and both named targets (`0.4` `validate.rs`, `2.0` `pick.rs`) are done.
+  Rejected, but the value is not dropped: `0.4c`'s definition of done requires a
+  seeded xorshift sweep of random query points against a closed-form box, which is
+  the pattern applied where it is live rather than asserted in the abstract.
+- **`IDEA-8` was left `open` on purpose, and this is the one verdict I declined to
+  give.** The `2.2` section says "`RECUR-IDEAS` should judge `IDEA-8` against what
+  `2.2` actually lands rather than promoting it blind", and `2.2` is blocked behind
+  `GATE`. Recording the finding so the next pass need not redo it: `2.2`'s design
+  transforms the **ray into mesh-local space**, so its broad phase runs against the
+  f32 local bounds `GpuMesh::upload` already keeps (`scene.rs:32-49`) and a
+  per-object *world* AABB may be something `2.2` never needs. The 8-corner widening
+  at `scene.rs:106-120` serves camera framing, a different consumer. Likely a
+  rejection once `2.2` lands — but not before.
+
+**`IDEA-26` became a question because the cheap version of the check would not
+have caught the bug that raised it.** There are now **82** `file:line` citations in
+`PLAN.md`. The observed rot — `renderer.rs:340-347` (three times) and `:416-417`,
+against true positions `:427-433` and `:523-534` — is *in bounds*, so an
+existence-plus-bounds lint passes it. Catching in-bounds drift needs an anchor
+token inside the cited range, which means a citation rule every agent must follow
+and a grandfather waiver for all 82; dropping line numbers for symbols means
+rewriting 82 citations in the one file every agent appends to. Three options with
+materially different costs, all of which legislate how every agent writes
+`PLAN.md` — a scope call on the process, which is what `decide` is for (D13). The
+evidence is not confined to code citations either: `PLAN.md:445` sends a reader to
+"line 2605" and `IDEA-13` to "~1939" for a list that now starts at `:3391`.
+
+**`IDEA-13` is live and worse than filed**, and stays `open` rather than being
+rejected as small. The "Known gaps as of baseline" list now has two bullets that
+are flatly **false**, not merely stale: "Only a `TriangleList` pipeline
+(`renderer.rs:491`) — no lines" (`0.8` is done) and "No linter, formatter, or CI"
+(`TOOL-2` is done). Its real defect is the *heading*: the list is historical by its
+own title, but it sits under "## Baseline: what exists today", which claims
+currency. Not repaired here — step 4 forbids implementing the idea, and repairing
+it would remove the evidence for whoever promotes it.
+
+**One correction to this document, made in place.** The `RECUR-IDEAS` section said
+"Only the first kind can ever be promoted" of the three kinds of open row. That is
+false in both directions and the file proves it: `TOOL-8` was promoted from
+`IDEA-24`, which is not shapeable-work-in-the-kernel but a process defect whose
+durable form is a *checker*; and `IDEA-10`, first-kind by that taxonomy, was
+rejected this pass for having no definition of done. The paragraph now says the
+test is whether someone could finish the row and know they had. Noting also that
+this paragraph is a **third** instance of `IDEA-13`'s pattern — a prose list of
+idea numbers inside `PLAN.md` that rots every time the queue moves — so its
+examples are now dated rather than presented as current.
+
+Still on the user, re-reported per D13, now **six**: `IDEA-6` (worktrees — the
+trigger has fired), `IDEA-11`, `IDEA-17`, `IDEA-22`, `IDEA-25`, `IDEA-26`.
+
+**2026-08-06** — second `RECUR-IDEAS` pass of the day (as `keogram`), **at the
+user's explicit instruction to suspend the one-task-per-session rule**. Recorded
+here as a deliberate exception rather than left to look like a violation: the same
+agent re-claimed `RECUR-IDEAS` minutes after releasing it. What it bought was
+`decide`'s missing exit (`D15`) plus the first two answers (`D16`, `D17`), landing
+before `TOOL-8` could be built against the wrong vocabulary.
+
+**`decide` had an entrance and no exit.** D13 created the status and the
+re-reporting duty but never said what an *answered* question becomes; the four
+statuses forced `rejected`, which files a design decision as a dismissed idea.
+`settled` closes that, and the budget follows D13's existing asymmetry — the user
+did the design, so transcribing is a read and two column edits, while a task row is
+still a capped promotion.
+
+**Both answers were "whatever is future-proof" (D12), and both resolved to no code
+at all.** That is the headline, because it is the opposite of what the questions
+implied:
+
+- **`D17` (`IDEA-23`, pcurves).** The row's premise was already false: `Surface`
+  has exactly **one** variant, `Plane` (`carrier.rs:67-71`), so a non-planar face is
+  not expressible and `check_loop_winding` is exact for every face the types
+  permit. Mandating pcurves would delete `EdgeUse::new` and store what the plane's
+  projection already recovers — a breaking change today to avoid an additive one
+  later, which is D12 inverted. I had drafted a "fail closed on a non-planar
+  surface with no pcurve" guard before reading the code; with one variant it is
+  unreachable, and D12 explicitly forbids building the extension early. `0.4` had
+  already recorded the whole answer at `entity.rs:184-187` and
+  `validate.rs:580-584`.
+- **`D16` (`IDEA-14`, Face `Plane` → CPlane).** Keep the face's `u`, because
+  `CPlane::new(origin, x_dir, y_hint, tol)` (`cplane.rs:141`) already orthonormalises
+  and already returns `None` on degeneracy, so `(a)` is one existing call with
+  `from_normal` as a total fallback — a strict superset of `(b)`, not a costlier
+  option. The D12 extension it protects is the Phase 4 gumball's "align to
+  Object/CPlane/World": discard `u` and "align to Object" would silently disagree
+  with a CPlane derived from that object's face, and fixing that later means
+  changing shipped behaviour.
+
+**Two corrections to my own claims from the previous pass, both found by re-reading
+rather than by being challenged.** I told the user `4.0` had no `PLAN.md` section —
+false: `PLAN.md:1716-1725` is a Phase 4 checklist including "oriented to the
+CPlane", which is `IDEA-14` itself. The real pattern is that id-prefixed sections
+belong to tasks that are *done* or *promoted from an idea*, while original
+phase-plan tasks live under their Phase heading; `1.1` and `4.0` are the only
+claimable rows without one and neither is a defect. Neither wrong claim reached a
+file. Separately, a malformed `rg` made me briefly believe `Plane` had no public
+accessors; it exposes `origin()`, `u_axis()`, `v_axis()` at `plane.rs:73-84`, which
+is what makes `D16` free.
+
+**`TOOL-8`'s spec was amended in the same pass**, deliberately: five statuses, a
+`settled` ⇒ `D<n>`-exists check mirroring the `promoted` ⇒ task-id one, and the
+expected row tally **deleted** from its acceptance criterion. I had pinned
+`13 open / 7 decide / 5 promoted / 4 rejected` into it an hour earlier and `D16`
+and `D17` made it stale immediately — a frozen count inside the section that
+promotes a checker against documentation rot, which is `IDEA-13`/`IDEA-26` in
+miniature. "Zero findings" is the part that does not rot.
+
+Queue: **13 `open`, 5 `decide`, 2 `settled`, 5 `promoted`, 4 `rejected`.** The five
+questions still on the user are `IDEA-6` (worktrees — the trigger has fired),
+`IDEA-11`, `IDEA-17`, `IDEA-22`, `IDEA-25`.
+
+**2026-08-06** — `RECUR-IDEAS` pass (as `keogram`), the first under D13. Promoted
+`IDEA-24` to **`TOOL-8`** (notes in its section) and drained the queue in batch:
+**24 `open` -> 13**, with 3 rejections and 7 rows moved to `decide`. Full outcomes
+are in the file's outcome column; four things belong here.
+
+**D13's procedure defeated D13's purpose, and D14 fixes it.** Step 2 said walk from
+the top; step 3 said a promotion "ends the triage". The top row is where a
+promotion is most likely, so promoting it first ends the pass at row one — a
+one-row drain, which is exactly what D13 was written to end. Measured both ways on
+this pass: promote-first would have gone 24 -> 23; cheap-outcomes-first went
+24 -> 13. Step 3's "give each row one of four outcomes" was also unsafe read
+literally — with one promotion available it forces rejecting live ideas to comply,
+so "stays `open`" is now written down as a legitimate result.
+
+**Four rows had premises that had gone false, and only one was a judgement call.**
+This is the argument for re-verifying rather than reading:
+
+- **`IDEA-16` — CI has run.** Run `31039599194`, push to `main` @`4506a68`,
+  2026-08-05T19:28Z, 3m0s, **success**. All three steps the row said needed
+  watching (`corepack enable`, `cargo install wasm-pack`, shellcheck) survived a
+  real runner, and the shellcheck leg was never runner-dependent: `ci.yml:142-144`
+  apt-installs it when absent. Caveat kept in the outcome column: the run predates
+  `crate/tests/`, still untracked, so `TOOL-6`'s shader gate has not itself been
+  through CI.
+- **`IDEA-6` — the repo is committed and pushed.** 3 commits, 130 tracked files,
+  `main` tracks `origin/main`. So the row is not merely stale: the trigger D11
+  names for revisiting worktree isolation has **fired**, which is why this became
+  `decide` rather than a rejection. `TOOL-7`'s section still argues "of which there
+  have been none (`IDEA-6`)" — that sentence is now wrong, and `TOOL-8`'s section
+  says so.
+- **`IDEA-12` — `GATE` declares its files** (`tasks.tsv:44`), so the undeclared
+  ownership it reported is gone and dep-ordered.
+- **`IDEA-7` — cosmetic, and undercounted.** It is 5 `printf` format strings
+  (`task.sh:136,137,152,297,521`), not 1. Rejected as too small for a row, not as
+  wrong.
+
+**Seven `decide` rows, six of them D13's own founding examples.** `IDEA-6`, `-11`,
+`-14`, `-17`, `-22`, `-23`, `-25`. Each outcome column now carries the question and
+the two options, so answering happens in a reply rather than in a design session.
+They are re-reported every pass from here.
+
+**Two things deliberately not done.** `IDEA-13` and `IDEA-26` were **not merged**
+despite both being "`PLAN.md` goes stale": one is a prose list that rots when an
+idea is promoted, the other is `file:line` citations that rot when code moves —
+different inputs, different checks, and fixing one fixes neither half of the other.
+`IDEA-26` was also confirmed live and got worse: the `2.1` section still sends the
+next agent to `renderer.rs:340-347` and `:416-417` (PLAN.md:2493-2494, and again at
+:648) while the true positions are `:427-433` and `:523-534` — which this very
+document records correctly 200 lines further down. The three citations were left
+unfixed on purpose: repairing them is implementing the idea, which step 4 forbids,
+and it would remove the evidence for whoever promotes it.
+
+**Next pass's strongest candidates, with their blockers now cleared.** `IDEA-21`
+(shell containment in `validate_solid`) said it had no owner because it needs point-
+in-solid ray casting — `2.0` is `done` and `pick.rs` has `ray_triangle`, `ray_aabb`
+and `Aabb::from_points`. `IDEA-8` is partly mitigated by that same
+`Aabb::from_points` (`pick.rs:208`), so its "copied wrong the first time" concern is
+smaller than filed. `IDEA-10`'s two named targets (`0.4` `validate.rs`, `2.0`
+`pick.rs`) are both `done`, so that row needs reframing as a convention before it
+can be promoted at all. `IDEA-26` is the highest-value one.
+
+**One process caveat about this pass.** `raised-by` records an agent *name*, and
+this session reused `keogram`, which raised `IDEA-16`, `-12`, `-17`, `-18`, `-27`,
+`-28`, `-29` in earlier sessions. "Do not judge your own rows in the session that
+raised them" is therefore unverifiable from the file. The two `keogram` rows
+rejected here (`IDEA-16`, `-12`) were both settled by measurement — a CI run id and
+a line in `tasks.tsv` — not by opinion, and `IDEA-17` was routed to the user, which
+is what the row itself asked for. Overrule any of the three if that is too close
+for comfort.
+
+**2026-08-06** — `TOOL-6` complete (as `keogram`). WGSL is now gated on the host:
+`crate/tests/shaders.rs`, four tests, `naga` 30 as a `[dev-dependencies]` entry
+with `features = ["wgsl-in"]`. Full reasoning is in the `TOOL-6` section; three
+things are worth carrying forward from here.
+
+**The dependency was affordable and the measurement says so.** `cargo test` warm
+**0.55s -> 0.55s**, clean 5.7s -> 9.5s, `Cargo.lock` **+1 line**. The warm number
+is the one the ~1s claim is about, and it did not move. No new package enters the
+tree — `naga` and `codespan-reporting` were
+already resolved through `wgpu` — and `cargo check --target wasm32` does not build
+dev-dependencies, so the wasm leg is untouched. The stated ~1s host loop survives
+intact. `scripts/check_shaders.sh` was rejected and **never created**; the
+deciding argument is *when* a gate fires, not how fragile it is, and only `done`
+can stop a broken shader before the row says `done`.
+
+**Validation alone would have covered one failure class of three.** A reordered
+uniform field and a widened `@location` are both legal WGSL *and* legal Rust in
+isolation; each was mutation-tested and each is caught by exactly one of the
+cross-checks against `offset_of!`/`size_of` on `uniforms::Globals`,
+`ObjectData`, `geometry::Vertex` and `LineVertex`. So if you are adding a shader
+gate anywhere else, `parse_str` + `Validator` is the floor, not the job.
+
+**Six mutations, each confirmed red then green** — the table is in the `TOOL-6`
+section. Including one that removes all three `.wgsl` files, because every test
+iterates a directory read and a wrong path would have made the whole gate a
+silent no-op. That is the `TOOL-2` failure mode, and `shader_sources` now asserts
+against it by name.
+
+The known gap is deliberate and recorded: `renderer.rs`/`scene.rs` are wasm-gated,
+so the `vertex_attr_array!` formats and the `@group`/`@binding` indices cannot be
+read from a host test and remain unchecked (`IDEA-27`). All three shaders pass
+unmodified — no shader defect to report.
+
+**2026-08-06** — `RECUR-IDEAS` pass (as `streamer`). Promoted the top open row,
+`IDEA-4` (`task.sh lint` for the checks the `task-proposal` skill documents), to
+task **`TOOL-7`**; design notes in the `TOOL-7` section.
+
+The idea held up, and running its own check widened it twice. **The documented
+`awk` overlap snippet is adjacent-pairs-only**: it sorts `file<TAB>id` and
+compares each line to the previous, so a file owned by *n* rows yields *n-1* of
+the *n(n-1)/2* pairs. `renderer.rs` has five owners (`0.7`, `0.8`, `2.1`, `2.3`,
+`GATE`); the snippet prints four pairs and is silent about six, including
+`0.7+GATE`. Those six are transitively ordered — but a reader established that,
+not the check. It also compares exact strings, so `0.6`'s `crate/src/model`
+versus `2.3`'s `crate/src/model/element.rs` is invisible. Against today's file it
+prints 18 lines and leaves a dep-path trace to the human for each, which is
+precisely the step that gets skipped.
+
+**And a hole the idea did not name:** `claim` warns on a duplicate owner *name*
+(`TOOL-4`) but never on a shared *file*. A dep edge orders two rows, not two
+sessions, so two live claims can legitimately share `renderer.rs` — and per D11
+that window is when the damage happens, since the first to reach `done` compiles
+the neighbour's half-written code. Static coherence and live-claim collision are
+therefore two checks, and `TOOL-7` carries both.
+
+`TOOL-7` is wave 2, `deps: TOOL-1,TOOL-5,TOOL-2` — `TOOL-1` because the overlap
+rule this row enforces demands an edge to every other owner of `scripts/task.sh`
+and `TOOL-5`'s chain does not cover it, `TOOL-2` because it owns
+`task_selftest.sh`. Deliberately **no** `ci.yml` leg: that is `TOOL-6`'s file, and
+a graph defect is dangerous the moment two agents can claim into it, not after a
+push (`IDEA-6`: there have been none). Acceptance is a measurement — `lint` must
+report exactly one finding on today's graph, `TOOL-1 + TOOL-3`, which is then
+waived in-file by a syntax reusable by later checks (D12), because a lint that
+prints one expected line every run is a lint people skim.
+
+**Then, at the user's request, an evaluation of whether the idea queue is working
+at all — recorded as D13, with the process changes made in the same session.**
+The queue is sound in *design* and broken in *throughput*, and the numbers are
+not close:
+
+| | measured 2026-08-06 |
+| --- | --- |
+| ideas raised | 26 over 19 implementation sessions ≈ **1.4 per session** |
+| `RECUR-IDEAS` passes | 5 of 24 sessions (21%), draining **exactly 1 each** |
+| open now | **21** (4 promoted, 1 rejected) |
+| triage share needed to hold flat | **58% of all agent sessions** |
+
+The last row is the finding. Under one-decision-per-pass, keeping the list level
+requires nearly three of every five agent sessions to be idea triage — so the
+backlog grew by construction, not because anyone neglected it. No amount of
+discipline fixes a rule with that shape.
+
+Two things were nonetheless working and were kept. The **two-list split** does
+what it was built for: the bar for capturing stayed low, the board stayed free of
+speculative rows, and no promoted row has turned out to be junk. And **one idea
+per pass produced real analysis** rather than rubber-stamping — the `IDEA-3` pass
+found the idea's four fields had four different homes, the `IDEA-9` pass found all
+three of its premises false, and this one found the documented overlap check
+reports 4 of 10 pairs. That quality is a property of the *promotion* path, which
+is why D13 leaves the promotion cap at one.
+
+What was wrong was treating all four outcomes as equally expensive. A rejection is
+a read and a column edit; a `decide` is a read and a question. Capping those at one
+per session bought nothing and cost the whole drain rate — hence **uncapped cheap
+outcomes, one promotion**.
+
+The sharper problem was that **6 of the 21 open rows are questions no agent may
+answer** — `IDEA-11` (holes variant or retire `extrude_polygon`), `-14` (how a
+Face's `Plane` becomes a CPlane), `-17` (`done`'s gate versus CI's), `-22`
+(topology deletion cascade), `-23` (mandatory pcurves), `-25` (whether a Layer
+concept exists at all). Each self-describes as "a decision with no owner". An
+agent cannot promote one without inventing the answer, and the old rules allowed
+deferring a row only *once* — so the second pass to reach it was pushed toward
+rejecting a live design question to stay compliant. That is a latent failure the
+queue would have walked into within a few passes, and it is why `decide` is a
+status rather than advice: the row leaves the queue, stops blocking, and is
+re-reported to the user every pass until answered.
+
+Worth naming as a cost of the mechanism rather than a defect in it: **each pass
+grows `PLAN.md`, which is the subject of two of the open rows** (`IDEA-13`,
+`IDEA-26` — prose and `file:line` citations going stale). This session added ~140
+lines to a 2,900-line file. Triage makes the thing triage is about slightly worse,
+which is an argument for draining in bulk rather than in dribs.
+
+**Deliberately not done.** No triage of the 21 rows in this session: the rules
+changed here, and applying them in the same window would be exactly the residue
+problem `AGENTS.md` forbids — the next pass gets them with clean context and can
+now clear several. Intake was **not** capped (the observations are real; a full
+queue is the symptom). No priority column was added, for the same inflation reason
+`tasks.tsv` has none. And `task.sh` was not touched to print the queue depth even
+though that is the obvious enforcement point — `TOOL-7` now owns that file, and
+widening a row filed forty minutes earlier is how scope creep enters a graph; the
+reporting duty went into `AGENTS.md` and the `idea-capture` skill instead, where
+it costs no ownership. `IDEA-24`'s race is likewise only *mitigated* in process
+(append, never whole-file rewrite, now stated in the skill and the file header) —
+nothing enforces it, so the row stays open.
 
 **2026-08-05** — `RECUR-IDEAS` pass (as `airglow`). Promoted the top open row,
 `IDEA-3` (`Object` has no id, name, layer or visibility), to task **`2.3`**;
@@ -1268,6 +1992,11 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D10 | **`SETUP-2` lands `EntityId` as a working type with a frozen public API, not a `todo!()` stub; `0.6` therefore depends on `SETUP-2` rather than `0.3`** | `EntityId` is ~20 lines of generational handle. Stubbing it forces `0.6` to queue behind all of `0.3` for no benefit, since the semantic model only *stores and compares* ids — its tests are about property typing, level elevation and `MapConversion` math, none of which call `EntityId` methods. Freezing the API is the price: `0.3`'s scope narrows to `PersistentName` plus arena generation logic. |
 | D12 | **When two designs both satisfy the invariants, take the one that will not need a breaking change later — and name the extension it leaves room for** | Now `AGENTS.md` invariant 8. The roadmap is already the evidence: this file warns that hardcoding `z = 0` costs a rewrite of all six Phase 3 tools, and CPlanes are Phase 5, so a frameless point type is a *scheduled* rewrite rather than a hypothetical one. Applies to units (an `Angle` newtype, not an f64 whose unit lives in a field name), identity (opaque ids, not indices) and accepted syntax (adding a form is backwards-compatible, removing one is not — so reserve rather than accept when unsure). Bounded deliberately: leave *room*, do not build the extension early, and never let it justify a new dependency, wider file ownership or work beyond the claimed task. Where no extension can be named, the rule is silent and the simpler design wins. |
 | D11 | **At 2–3 agents, manage shared-tree interference by *scheduling* (see the collision-risk table), not by isolating working trees** | `done` runs `cargo test` over the whole shared tree, so any agent's uncommitted breakage can refuse another's completion. Real, but the cheap fixes dominate at this scale: pick concurrent tasks that don't touch each other's tested code, and make refusals self-explanatory (`TOOL-3`). Worktree isolation is the right answer at 4+ agents and is deliberately deferred. |
+| D13 | **A `RECUR-IDEAS` pass triages the open queue in batch — unlimited `reject` and `decide` outcomes — but promotes at most one idea, and gains a third outcome `decide` for questions only the user can answer** | Measured 2026-08-06: 26 ideas raised across 19 implementation sessions (≈1.4/session) against 5 passes draining exactly one each. Holding the queue flat under one-decision-per-pass needs ≈58% of *all* agent sessions to be triage, so the backlog grows by construction, not through neglect. The asymmetry is the fix: a promotion is expensive (evidence re-check, a row, a `PLAN.md` section) and must stay one-per-session for the context reason in `AGENTS.md`; a rejection or a deferral is a read and a column edit, so capping those at one bought nothing and cost throughput. `decide` exists because 6 of the 21 open rows self-describe as "a decision with no owner" (`IDEA-11`, `-14`, `-17`, `-22`, `-23`, `-25`) — an agent cannot promote those without inventing the answer, and under the old rules the once-per-pass "leave it open" escape hatch expires on the second encounter, which drove the mechanism toward *rejecting live design questions*. Deliberately not adopted: capping intake (the observations are real, and the queue is a symptom), or a priority column (D-rejected for `tasks.tsv` for the same inflation reason). |
+| D14 | **A `RECUR-IDEAS` pass does the cheap outcomes over the whole list first and its one promotion last, and a row may be left `open`** | D13 fixed the drain rate and then defeated it in the procedure: step 2 said walk from the top, step 3 said a promotion "ends the triage", and the top row is where a promotion is most likely — so promoting it makes a pass exactly the pre-D13 one-row drain D13 was written to end. Measured on the first pass under the new rules: promoting `IDEA-24` (the top row) first would have taken the queue 24 -> 23; doing the cheap outcomes first took it to 13. The cap's reason is context residue in *design* work, which reads and column edits do not create, so ordering costs nothing and recovers the whole gain. Also fixed: "give each row one of four outcomes" read literally forces a verdict on every row, which with one promotion available means rejecting live ideas to comply — a row surviving triage stays `open`, and that is a result, not an omission. |
+| D15 | **`decide` rows exit via a fifth status, `settled`, and transcribing the user's answer is a cheap uncapped outcome — only an answer that needs a task row costs the promotion** | D13 gave `decide` an entrance and re-reporting but no exit, so an answered question had nowhere to go: the four statuses forced `rejected`, which records a design decision as a dismissed idea. `settled` means answered-and-closed, is not re-reported, and its outcome column cites the `D<n>` that holds the actual rule — the rule never lives in the TSV, because a one-line column cannot hold a design decision and recording it only there is `IDEA-26`'s failure mode. The budget follows D13's asymmetry unchanged: transcribing a decision the user made is a read and two column edits, whereas writing a task row with a `PLAN.md` section is design, so the one-per-pass cap still applies to that and only that. |
+| D16 | **A CPlane derived from a planar face keeps the face's own `u` as its X axis, orthonormalised, and falls back to the arbitrary-axis algorithm only when that degenerates** | Resolves `IDEA-14`, delegated to D12. `CPlane::new(origin, x_dir, y_hint, tol)` (`cplane.rs:141`) already orthonormalises and already returns `None` on degenerate input, so this is `CPlane::new(plane.origin(), plane.u_axis(), plane.v_axis(), tol).or_else(\|\| CPlane::from_normal(origin, surface.normal(u, v)))` — two existing tested calls, no new code, and total. It wins on D12 rather than on taste: keeping `u` is a strict **superset** of discarding it, and the named roadmap extension it protects is the gumball's "align to Object/CPlane/World" (Phase 4 checklist) — if a face-derived CPlane threw `u` away, "align to Object" and "align to the CPlane derived from that object's face" would silently disagree, and closing that gap later means changing shipped behaviour. `from_normal` stays load-bearing as the fallback and for normals with no surface behind them. |
+| D17 | **`EdgeUse.pcurve` stays `Option`, and the winding check's `(u, v)` form lands in the same change that adds a second `Surface` variant — not before** | Resolves `IDEA-23`, delegated to D12, and the row's premise was already false in code: `Surface` has exactly one variant, `Plane` (`carrier.rs:67-71`), so a non-planar face is **not expressible** and `check_loop_winding` (`validate.rs:585`) is exact for every face the type system permits — not an approximation with a live hole. D12 then answers itself: the room is already left in two places (`pcurve: Option<PCurve>` at `entity.rs:178`, and `Surface` being an enum), and adding a variant is additive. Mandating pcurves now would delete `EdgeUse::new`, break every existing call site, and store data the plane's own projection recovers exactly — a breaking change made today to avoid an additive one later, which is D12 inverted. A fail-closed "non-planar surface without a pcurve" guard was considered and rejected for the same reason: with one variant it is unreachable code, and D12 forbids building the extension before it is needed. The obligation this creates is on whoever adds that variant, and it is already recorded at both code sites (`entity.rs:184-187`, `validate.rs:580-584`). |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -1308,14 +2037,35 @@ gate, but only once every invariant below has a counterpart test in
 `kernel/ops/extrude.rs`. Tick these off as they are ported — this list *is* the
 deletion gate:
 
-- [ ] closed-solid topology for a simple footprint
-- [ ] positive, correct volume (divergence theorem)
-- [ ] outward winding regardless of input winding
-- [ ] concave footprint volume (the L-plan case)
-- [ ] unit-length normals
-- [ ] `base_z` offset honoured
-- [ ] degenerate input rejected (< 3 points, zero area)
-- [ ] rectangle centring
+- [x] closed-solid topology for a simple footprint —
+      `a_square_extrusion_is_a_closed_genus_zero_solid`, and `validate_solid`
+      clean is asserted for every prism the module builds
+- [x] positive, correct volume (divergence theorem) —
+      `square_extrusion_volume_is_positive_and_correct`
+- [x] outward winding regardless of input winding —
+      `input_winding_does_not_change_the_solid`, plus
+      `a_hole_wound_like_a_boundary_is_reoriented_too` for the case the legacy
+      module could not express
+- [x] concave footprint volume (the L-plan case) —
+      `concave_footprint_volume_is_correct`
+- [x] unit-length normals —
+      `every_face_normal_is_unit_length_and_points_away_from_material`, against
+      `Face::normal` rather than per-vertex normals, which a B-rep does not have
+- [x] `base_z` offset honoured —
+      `the_profile_may_sit_anywhere_and_volume_is_translation_invariant`
+- [x] degenerate input rejected (< 3 points, zero area) — four tests, one per
+      rejection, and the ring-degeneracy test pins that the test is *scale-free*
+      (an area compared against a tolerance in metres would be a category error)
+- [x] rectangle centring — `extrusion_reproduces_the_profile_coordinates_exactly`.
+      The B-rep counterpart of "centred on the origin" is that extrusion moves
+      nothing: there is no `extrude_rect` in the kernel, because centring is the
+      caller's arithmetic on its own profile
+- [x] **the oracle itself** — `volume_agrees_with_the_legacy_oracle_it_replaces`
+      compares `solid_volume` against `extrude_polygon(...).signed_volume()` for
+      the L-plan, which is the cross-check this whole clause was keeping the
+      module alive for. **`geometry/extrude.rs` is now free to be deleted at
+      `GATE`**; `geometry/primitives.rs` and `wasm_api.rs` are its remaining
+      callers.
 
 Also settled, since it comes up in the same breath:
 
@@ -1382,8 +2132,19 @@ will absorb more time than they appear to.
       deterministic order, over sixteen invariants: the five in this brief plus
       loop winding, Euler-Poincare genus, name-versus-adjacency and referential
       integrity. 50 new tests (68 in `kernel/topo/` with `0.3`'s), and all
-      sixteen deliberate mutations caught. See the Session log.
-- [ ] **0.5 Tessellation** — `kernel/tess.rs`. `Solid -> MeshData`; the f64->f32
+       sixteen deliberate mutations caught. See the Session log.
+  - [x] **0.4b Extrusion** — `kernel/ops/extrude.rs`. Done 2026-08-06.
+        `extrude(&mut Topology, &Profile, sweep: DVec3, FeatureId, &Tolerance)
+        -> Result<SolidId, ExtrudeError>`: the first `Solid` builder outside
+        `#[cfg(test)]`, so `0.5b` and `GATE` no longer have to hand-build a
+        shell. Rings of `Curve` and a sweep **vector** (D12 room for arc
+        profiles and leaning walls); input winding normalised per ring while
+        `profile_edge` stays an *input-wire* ordinal; every profile check runs
+        before the first `add_vertex`, so a rejected profile leaves the caller's
+        `Topology` byte-identical. All eight D9 invariants ported plus a direct
+        volume cross-check against the oracle, so `geometry/extrude.rs` may now
+        be deleted at `GATE`. 29 tests, 16 deliberate mutations caught.
+- [x] **0.5 Tessellation** — `kernel/tess.rs`. `Solid -> MeshData`; the f64->f32
       and origin-offset boundary. Per-solid cache with dirty flag.
   - [x] **0.5a Triangulation with holes** — `geometry/triangulate.rs`. Done
         2026-08-05, no new deps. `triangulate_with_holes(outer, holes)` returns
@@ -1392,11 +2153,18 @@ will absorb more time than they appear to.
         vertex pair rather than earcut's ray cast — see the Session log for why
         the ray cast cannot work here — and prefers a target no other bridge
         has used. Failure is a `TriangulationError`, not an empty vec. 24 tests.
-  - [ ] **0.5b Solid -> MeshData** — the remaining half: walk faces, narrow to
-        f32, apply the origin offset, cache per solid. The offset is **derived
-        at run time and stored nowhere**, passed in as an explicit argument, and
-        the per-solid cache must treat a change to it as dirty — see the `0.5b`
-        section. The camera-and-placement half of applying it belongs to `GATE`.
+  - [x] **0.5b Solid -> MeshData** — `kernel/tess.rs`. Done 2026-08-06.
+        `tessellate_solid(&topo, solid, RenderOrigin, &tol)`: walks the outer
+        shell then each void, projects every face into an orthonormal frame of
+        its own plane oriented so `e1 x e2` is the **outward** normal, and emits
+        flat-shaded triangles wound counter-clockwise seen from outside. The
+        offset is `RenderOrigin` — **derived at run time, stored nowhere**, an
+        explicit argument, snapped to a 1024 m grid so drawing never moves it —
+        and `TessCache::set_origin` drops every mesh when it changes. A curved
+        edge is **refused** rather than chorded (`0.5c` lifts that). Vertex
+        colour is white so `ObjectData` keeps the material. 21 tests, 13
+        deliberate mutations caught. The camera-and-placement half of applying
+        the offset belongs to `GATE`.
 - [x] **0.6 Semantic model** — `model/`. Done 2026-08-05. `ElementClass` (IFC
       -aligned, with the `ifc_type` mapping and the hosting rules on it), `Level`,
       typed `PropertySet`, `Document` as the undo snapshot unit, `MapConversion` /
@@ -1461,8 +2229,13 @@ validation passes, the substrate is real.
       Points carry `Frame` + `Origin` and angles are an `Angle` newtype (D12);
       see the `1.0` section below for the grammar and what it deliberately
       refuses to resolve.
-- [ ] `session.rs` — modal state machine `Idle | AwaitingPoint | AwaitingNumber
-      | ...`, driven by `CommandEvent`, emitting `PromptState`
+- [x] `session.rs` — modal state machine `Idle | Running | AwaitingPoint |
+      AwaitingNumber | AwaitingKeyword`, driven by `CommandEvent`, emitting
+      `PromptState`. Done 2026-08-06 (`1.1`), 42 tests. Resolves all three things
+      the parser deliberately left: relative points, CPlane points and
+      abbreviated option keys. See the `1.1` section for the coroutine shape the
+      Phase 3 tools have to drive, and for the undo seam left at
+      `Session::finish`
 - [ ] `history.rs` — undo/redo, **one record per completed command** (Rhino
       semantics). Coarse `Document` snapshots in a capped ring buffer.
 - [ ] `wasm_api`: `commandInput(text)`, `commandKey(key)`, `commandState()`.
@@ -1507,8 +2280,10 @@ validation passes, the substrate is real.
 - [ ] `crate/src/command/tools/` — `Line`, `Polyline` (Close/Undo options),
       `Rectangle` (2pt/3pt/Center), `Circle` (Center-Radius/Diameter/3pt),
       `Box`, `ExtrudeCrv`
-- [ ] `kernel/ops/extrude.rs` — wire -> real `Solid`, creating a typed
-      `Wall`/`Slab` element by context
+- [ ] `kernel/ops/extrude.rs` — creating a typed `Wall`/`Slab` element by
+      context. The kernel half landed as `0.4b` (wire -> real `Solid`); what is
+      left here is the *element* decision, which is a tool's job and needs
+      `model/`, not `kernel/`
 - [ ] Rubber-band preview + snap marker as overlay
 - [ ] `SnapBar.svelte` + status bar Ortho/Planar/Grid toggles
 
@@ -1923,6 +2698,35 @@ mirror that split — `task-proposal` files rows for evidenced, ownable work,
 priority column: a self-assigned number inflates to P1 within a week, whereas
 inserting a row forces the author to say what it beats.
 
+**One queue, three kinds of thing.** The `open` rows are not a homogeneous
+backlog, and this is what the drain has to account for (D13): some are
+*shapeable work* (`IDEA-8`, `-15`, `-18`), some are *documentation rot* that gets
+worse while it waits (`IDEA-13`, `-26`), and some are *design questions no agent
+may answer* (`IDEA-6`, `-11`, `-17`, `-22`, `-25`, with `-14` and `-23` since
+answered). Examples as of 2026-08-06 — the kinds are stable, the row numbers are
+not.
+
+**The kind does not decide promotability; a definition of done does.** An earlier
+draft of this paragraph said only the first kind could ever be promoted, and the
+file falsifies it in both directions. Documentation rot *is* promotable when the
+durable form is a **check** rather than a repair — that is exactly `TOOL-8`,
+promoted from `IDEA-24` because the queue's depth was "remembered, not measured",
+and it is what both live options under `IDEA-26` would be for `PLAN.md`'s
+citations. And a first-kind row is *not* automatically promotable: `IDEA-10`
+(seeded random sweeps) was rejected precisely because "likely pays off" is not a
+definition of done and its two named targets were already done. So ask of a row
+whether someone could finish it and know they had — not which of the three boxes
+it falls in.
+
+The `decide` status exists so the third kind leaves the
+queue without being falsely rejected, and so it is put in front of the user
+repeatedly rather than sinking. When the user answers, the row becomes `settled`
+with a decision-log citation (D15) — or `promoted`, if the answer needs work.
+`IDEA-14` and `IDEA-23` are the first two through that exit (`D16`, `D17`), and
+both closed with **no code change at all**, which is the outcome to expect when
+the answer is "whatever is future-proof": D12 usually resolves to *leave the room
+you already left*.
+
 **Ideas stay one line and get no `PLAN.md` section.** They earn one when promoted.
 That is what keeps the design record free of things that never happen.
 
@@ -1938,29 +2742,72 @@ end". A `RECUR-*` task consequently never runs `done`'s verification gate, which
 is correct — it edits no Rust — but it means the holder must leave the board
 coherent by hand.
 
-The pass, once per session:
+The pass, once per session. **Triage is batch; promotion is not** (D13):
 
 1. `./scripts/task.sh claim RECUR-IDEAS <you>`.
-2. Take the **topmost `open` row**. Not your favourite one; the order is the
-   decision that was already made.
-3. Decide one of three outcomes:
-   - **Promote.** Write a real row per the `task-proposal` skill — id, wave, deps,
-     non-overlapping `files`, and a `PLAN.md` section with evidence, definition of
-     done, and ownership boundaries. Set the idea's status to `promoted` and its
-     outcome to the new task id.
-   - **Reject.** Set `rejected` with a one-line reason in the outcome column. A
-     rejection is a real result: it stops the idea being re-raised every quarter.
-   - **Leave it open and say why.** If it is too vague to promote or reject,
-     record the question for the user in your report and move to the next open
-     row. Do this at most once per pass — an idea nobody can act on twice running
-     should be rejected, not carried forever.
+2. Walk the `open` rows **from the top**, in file order. Not your favourite one;
+   the order is the decision that was already made. Walk the **whole** list doing
+   only the cheap outcomes, and do the single promotion **last**, after the walk
+   (D14) — a promotion taken on the way down ends the pass at whatever row it
+   reached, and since the top row is the likeliest candidate that turns a batch
+   triage back into the one-row drain D13 exists to fix.
+3. Each row gets one of four outcomes **or stays `open`** — surviving triage is a
+   result, and with one promotion available a forced verdict on every row means
+   rejecting live ideas to comply (D14). Three outcomes are cheap and
+   **uncapped** — do as many as the pass warrants:
+   - **Reject** (cheap). Set `rejected` with a one-line reason in the outcome
+     column. A rejection is a real result: it stops the idea being re-raised every
+     quarter. No `PLAN.md` section, unless the reasoning is worth keeping — then
+     one paragraph in the session log, as `IDEA-9`'s rejection did.
+   - **Decide** (cheap). Set `decide` when the row is a **question only the user
+     can answer** — a design call with no owner, a scope call on the process. It
+     leaves the `open` queue, so it stops blocking rows behind it, and every later
+     pass **re-reports all `decide` rows to the user** so it cannot go quiet.
+     Write the question, and the options you can see, into the outcome column.
+     This is not a polite rejection: the row is live, it is just not an agent's
+     call. `IDEA-11`, `-14`, `-17`, `-22`, `-23`, `-25` are the founding examples.
+   - **Settled** (cheap, D15). How a `decide` row **leaves** once the user has
+     answered. Record the answer as a decision-log entry, set the row `settled`,
+     and cite that `D<n>` in the outcome column. The rule lives in the decision
+     log, never in the column — a one-liner cannot hold a design decision. Not
+     re-reported afterwards, and not `rejected`: the idea was answered, not
+     dismissed. If the answer needs work, the row is a **promotion** instead and
+     the cap applies. Transcribing is uncapped because it is a read and two column
+     edits; the user did the design, not you. Verify the answer's premises against
+     the code before writing it down — `D16` and `D17` both came out different
+     from the shape the question implied, because `cplane.rs` and `carrier.rs`
+     already contained the answer.
+   - **Merge** (cheap). Two rows describing one thing: `rejected` on the later,
+     outcome `duplicate of IDEA-<n>`. Fold any detail the survivor lacks into it.
+   - **Promote** (expensive) — **at most one per pass, and it ends the pass.**
+      Do it after the walk, on the topmost row that survived triage and warrants
+      it. Write a real row per the `task-proposal` skill: id, wave, deps,
+      non-overlapping `files`, and a `PLAN.md` section with evidence, definition of
+      done, and ownership boundaries. Set the idea's status to `promoted` and its
+      outcome to the new task id. Then stop — the cap exists for the same context
+      reason as one-task-per-session, since a second promotion is designed from the
+      residue of the first.
 4. **Do not implement the idea.** The output of this task is a row, not code.
    That boundary is what stops a standing task becoming an unbounded work
-   generator.
-5. `./scripts/task.sh release RECUR-IDEAS`, report, end the session.
+   generator. The uncapped outcomes are cheap *because* they are reads and column
+   edits; if one starts wanting a design section, it is a promotion, and the cap
+   applies.
+5. Report: what you rejected, what became `decide` (with the questions, so the
+   user can answer them in the reply), the one thing you promoted, and the new
+   `open` count.
+6. `./scripts/task.sh release RECUR-IDEAS`, report, end the session.
 
 **Do not promote an idea in the session that raised it.** The point of the queue
 is that a second reader, with clean context, decides whether it deserves a row.
+The cheap outcomes are subject to the same rule — do not reject your own row
+either; being unable to defend it later is not evidence it was wrong.
+
+**Why the cheap outcomes are uncapped.** Before D13 every outcome cost one pass,
+so the drain was one idea per session against an intake of ~1.4 per implementation
+session. Keeping the queue flat would have required 58% of all agent sessions to
+be triage. Uncapping the outcomes that need no design work makes a pass's cost
+proportional to what it actually decides, and leaves the expensive path — the one
+that puts a claimable row in front of the next agent — deliberately narrow.
 
 ### Collision risk — how to pick tasks that can run concurrently (D11)
 
@@ -2281,17 +3128,135 @@ and adding one would reach into `0.6`'s files. `Frame::World` bypasses the frame
 entirely rather than resolving against `CPlane::world()`, so the two paths stay
 distinguishable once a plane *is* set.
 
+### 1.1 — modal session state machine (done 2026-08-06)
+
+The rules are in the `session.rs` module docs; what belongs here is the shape of
+the seam every later phase has to drive, and what was refused.
+
+**The session does not run commands, and that is the whole design.**
+`CommandSpec` is data only, so a command's behaviour is not reachable from
+`session.rs` and no place to put one was invented. Instead the session is a
+coroutine driven from outside:
+
+```text
+handle(Input("Line"))  -> Started(id)      caller: ask(Prompt::point("Start"))
+handle(Input("0,0"))   -> Answered(Point)  caller: ask(Prompt::point("End"))
+handle(Input("r5,0"))  -> Answered(Point)  caller: finish()
+```
+
+`Session` owns modality, input resolution and the prompt text; the caller — the
+Phase 3 tools, and `wasm_api` above them — owns the geometry and the `Document`.
+That is what makes 42 tests possible with no `Document`, no renderer and no
+browser, and it is why `Session::new` takes only a `Registry`. **A Phase 3 tool
+is a function that consumes `Reply` and calls `ask`/`finish`; it is not a variant
+of anything in here.**
+
+**`Mode` gained a fifth state, `Running`, that the task title did not name.** A
+command between `Started` and its first `ask` has no pending prompt, and so does
+a command that asks nothing at all (`SelAll`). Both are the same state and it is
+real, not transient — so it is named rather than papered over by reporting `Idle`
+while a command is live. `Mode` is *derived* from the active command and its
+prompt on every call, never stored, so it cannot fall out of step; a mutation
+that made `mode()` ignore the pending prompt was caught by the tests.
+
+**Answers are world-space f64 and frame-free.** `Answer::Point(DVec3)` is already
+resolved, so no consumer downstream ever sees `Frame` or `Origin` again — the
+four-case table is in the `resolve_point` doc comment. Two of the four cases are
+worth knowing here:
+
+- **`Frame::World` bypasses the plane** rather than resolving against
+  `CPlane::world()`, exactly as `1.0` asked, so `w1,2` and `1,2` stay
+  distinguishable once a plane is set.
+- **A relative CPlane delta goes through `to_world_transform().transform_vector3`**
+  — the rotation without the translation. `to_world(v) - origin()` is the same
+  vector in exact arithmetic but loses precision at site scale, where the origin
+  is large and the delta is not. A test pins the property directly: moving the
+  plane's origin by 1e4 m must not move a relative point.
+
+**Polar input is not a separate code path.** A distance and an angle are a point
+in the frame's own XY plane, so `resolve_polar` computes the components and calls
+`resolve_point`; `z = 0` means "on the frame's plane" for both, and there is one
+place where frames are applied rather than two that can drift.
+
+**Three inputs are refused and reserved (D12), each because the state it needs
+does not exist yet:**
+
+- **`<45`, an angle with no distance.** `1.0` correctly calls this a valid
+  partial input — angle locked, length dragged — but the length comes off a
+  cursor this layer cannot see. Phase 3's direction lock is where it starts
+  meaning something.
+- **A bare number at a point prompt.** Same reason: a length along a locked
+  direction, and there is no direction yet.
+- **A command name typed while another command runs.** Rhino nests commands; that
+  needs a session stack, and a stack that has to unwind correctly is not
+  something to bolt onto an untested machine. `SessionError::Unexpected` says so
+  today, and turning that into a nested run is backwards-compatible.
+
+**Option values stay `String`s.** Reading `Height=3.2` as a number needs the
+option's *type*, and `CommandSpec` is a list of names — widening it is `1.0`'s
+file, not this task's. Typed accessors later take nothing away. Abbreviations
+resolve through `Registry::resolve_option` and are stored **canonically**, so a
+command never has to recognise `he` and `Height` as the same thing, and last
+write wins so `Height=3 Height=4` is one record.
+
+**Rejection never changes the mode.** A refused input leaves the user answering
+the same question, with the reason in `PromptState::error` — that is a property
+test over 19 inputs × 3 prompt kinds, not three examples, and it also asserts no
+refusal is silent. `last_command` is set when a command *starts*, not when it
+finishes, so Enter repeats a command that was cancelled with Escape; that is
+Rhino's behaviour and it fell out of one line.
+
+**The `1.2` seam is still open, and `1.1` landing first did not close it.**
+`Session::finish` is documented as the undo hook — one completed command is one
+undo record — but `history.rs` is still an empty stub, so there is no call to
+write. The integration is one line inside `finish`, and it needs an owner who
+holds both files.
+
+**Tests were mutation-checked**, per the standard `0.1` and `0.2` set: 14
+deliberate mutations (sin/cos swapped, radians read as degrees, canonical option
+key replaced by the typed one, prompt not consumed on answer, `NoLastPoint`
+silently defaulting to the origin, rejection made silent, and eight more) — all
+14 caught. One real defect surfaced while writing them: a one-sided
+`length() - 5.0 < 1e-12` assertion that no mutation could fail.
+
 ### 1.2 — undo/redo, and the seam it leaves open
 
 Ring buffer of coarse `Document` snapshots, one record per *completed* command
 (Rhino semantics), so it depends on `0.6` for `Document` and nothing else.
 
-**Known unowned seam, flagged deliberately rather than papered over with a fake
-dependency:** `session.rs` (`1.1`) is what knows a command completed, so it is
-what must call into `history`. But `1.1` owns `session.rs` and `1.2` owns
-`history.rs`, and neither may edit the other. Whichever lands second cannot wire
-the two together. Options when Phase 1 integrates: give one agent both files, or
-add an explicit integration task that owns both. Decide before claiming `1.1`.
+**The seam is resolved by the first of the two options the previous note offered:
+one agent gets both files.** Amended 2026-08-06 by `1.1`, which landed first and
+so could not wire anything. `1.2`'s row now reads `deps 0.6,1.1` and
+`files crate/src/command/history.rs,crate/src/command/session.rs`, and moved to
+wave 3 because a wave-3 dep outranks its old band. No third row: an integration
+task owning both files would be a second row against `session.rs`, which is two
+agents queueing for one lock, and the wiring is one call.
+
+**The evidence, and what "wire it" means.** `Session::finish` (`session.rs`) is
+the single place a command ends normally — `Reply::Completed` is returned from
+nowhere else — and its doc comment says so and says why the call is missing. It is
+the only edit `1.2` needs in `session.rs`; `Session::cancel` is **not** a second
+hook, because a cancelled command produced no change to record.
+
+**What done looks like:** a completed command pushes exactly one record, a
+cancelled one pushes none, undo restores the previous `Document` by whole-document
+assignment (the `0.6` deletion-cascade entry is why this is a ring of clones and
+not a command-inverse scheme), and the ring is capped with the oldest record
+dropped. Test the invariants, not the container: *n* commands then *n* undos
+returns the document to its start state and is `PartialEq` to it; undo past the
+cap is refused rather than wrong.
+
+**What it must not do:**
+
+- **Do not put the `Document` in `Session`.** `1.1` deliberately kept it out —
+  that is what makes the session testable with no model — so the snapshot has to
+  be handed in at the `finish` call, not read off session state.
+- **Do not widen the seam into `Reply`.** Adding a history variant would make
+  every existing `match` on `Reply` in future tools carry a case that is not
+  theirs. `Reply::Completed(id)` already tells the caller everything.
+- **`Mode`, `PromptState` and the resolution rules are not `1.2`'s to change**,
+  even though it owns the file. Its 42 tests are the contract; if one has to
+  change, that is a decision for this log, not a quiet edit.
 
 ### 3.0 — object snaps
 
@@ -2542,6 +3507,11 @@ row on `scene.rs`. All three edges are real ordering, not caution.
 
 ### 0.4b — extrusion: the operation `test_shapes.rs` is a stand-in for
 
+**Landed 2026-08-06 as `substorm`.** The brief below is kept as written; what
+actually shipped, and the five things a caller has to know, are in the Session log
+entry of the same date. The entry point is
+`kernel::ops::extrude::extrude(&mut Topology, &Profile, sweep, FeatureId, &Tolerance)`.
+
 **Evidence.** `0.4` needed prisms to test topology against, so
 `crate/src/kernel/topo/test_shapes.rs` builds them — box, concave L-plan,
 genus-1 with a through hole, and a solid with a void — but it is `#[cfg(test)]`
@@ -2593,7 +3563,15 @@ constructed by hand anywhere in `model/`. The dependency direction is unchanged 
 **It must not** widen beyond `element.rs`. If `document.rs` turns out to need a
 matching change, that is evidence for a second row, not a licence to edit it.
 
-### 0.5b — the render offset: derived, not stored, and applied in two places
+### 0.5b — the render offset: derived, not stored, and applied in two places (done 2026-08-06)
+
+**Shipped as `RenderOrigin` in `crate/src/kernel/tess.rs`, exactly as decided
+below.** All three definition-of-done invariants are pinned by tests, the offset is
+an argument, and `TessCache::set_origin` is the single place the "a change
+invalidates every cached mesh" rule lives. The **camera-and-placement half is
+still open and belongs to `GATE`**, whose `files` column already declares
+`renderer.rs,wasm_api.rs`. See the `0.5b` session-log entry for what the
+implementation decided on top of this section.
 
 D8 already resolved the coordinate architecture and assigned this: "Task `0.6`
 owns `MapConversion` / `ProjectedCrs` / `display_unit`; task `0.5b` owns the
@@ -2689,7 +3667,53 @@ assigns both halves. The rejection also established that the "nothing in
 `triangulate.rs:20` all reference it. If invariant 3 is ever questioned again,
 the answer is here and in D8, not a new idea row.
 
-### TOOL-6 — nothing in the repo validates WGSL (filed by `0.8`, 2026-08-05)
+### 0.5c — refine curved edges, once the render chord budget has an owner
+
+**Evidence.** `kernel/tess.rs` returns `TessError::CurvedEdge` for any edge whose
+carrier is not a `Curve::Line`, so an arc-sided face does not render at all. That
+is `0.5b`'s deliberate choice — chording it silently would draw a straight line
+where the model has a curve, and `Topology::loop_polygon` documents itself as a
+*chord* polygon for exactly that reason — but four places in the crate already
+assume the refinement exists: `geotrait.rs:19` ("curvature is needed for
+tessellation refinement (`0.5b`)"), `arc.rs:539`, `line.rs:182`, and `pick.rs:95`
+and `:566`, which reason about the slivers "tessellating an arc at
+`Tolerance::linear`" produces. Nothing can build such a solid outside a test today
+— `extrude` rejects arc profiles (`0.4b`) — so this blocks no visible feature until
+the first arc tool, and it is a leaf.
+
+**The decision this row exists to take, and why `0.5b` did not take it.** The
+chord budget for *rendering* is not `Tolerance::linear`. At 1e-7 m a 1 m
+quarter-arc wants ~1700 segments, so using the kernel's comparison tolerance as a
+quality knob makes every arc pathological. It is a separate quantity, and naming it
+inside a tessellation session would have frozen it by accident.
+
+**What done looks like.** An arc edge tessellates to a polyline whose sagitta is
+within the chosen budget — testable analytically, since `Arc`'s curvature is
+`1/radius` and `arc.rs` already pins that — the face still triangulates, the
+mesh's signed volume approaches the analytic volume from **inside** (an inscribed
+chord polygon under-measures, so the error's sign is an invariant, not a
+tolerance), and `MeshData::edges` still yields a usable wireframe. `CurvedEdge`
+stops being reachable for `Curve::Arc` and stays reachable for whatever variant
+`carrier.rs` gains next.
+
+**What it must not do.** Do not add a field to `Tolerance` — `tol.rs` belongs to
+`0.1`/`0.1a`, and `Tolerance` is "when are two things the same", not "how good
+should this look". A newtype in `tess.rs` (or a parameter on the entry point) keeps
+the ownership clean and is additive. Do not touch `loop_polygon`: the chord polygon
+is correct for the volume check it exists for, and walking the curve is the
+*caller's* job by that method's own contract. Do not widen to `renderer.rs` to pick
+a screen-space budget; a metric budget refines to a screen-adaptive one later
+without a signature change if the value is an argument.
+
+**Room left (D12).** A curvature-driven segment count generalises to the NURBS and
+cylindrical carriers `carrier.rs` names as its next variants, because it reads
+`der`/`der2` through the trait rather than matching on the enum.
+
+### TOOL-6 — nothing in the repo validates WGSL (done 2026-08-06)
+
+Shipped as `crate/tests/shaders.rs`, four tests. The brief below is kept because
+it is the rationale; **the decision it asked for, and what the gate grew beyond
+it, are recorded at the end of this section.**
 
 **Evidence.** `0.8` added `crate/src/shaders/overlay.wgsl`. It is pulled in with
 `include_str!` at `renderer.rs:200` and handed to
@@ -2736,6 +3760,636 @@ in the manifest, least of all the target-gating that invariant 1 depends on.
 `scene.rs` — `GATE` and `2.1` are queued on `renderer.rs` and a shader change is
 a rendering change, not a tooling one. If validation reveals a real defect in a
 shader, report it and file a row; do not fix it here.
+
+#### The dependency decision, decided (2026-08-06, as `keogram`)
+
+**`naga` 30 is now a `[dev-dependencies]` entry of `crate/aurora`, with
+`default-features = false, features = ["wgsl-in"]`.** The first shape was taken —
+`crate/tests/shaders.rs` — because the measurement allowed it:
+
+| | clean `cargo test` | warm `cargo test` | `Cargo.lock` |
+| --- | --- | --- | --- |
+| before | 5.7 s | 0.55 s | — |
+| after | 9.5 s | **0.55 s** | **+1 line** |
+
+The warm number is the one the ~1s claim is about, and it did not move; the
+`+3.8 s` is one-time per clean target dir. The lock changes by a single line —
+one dependency edge — because `naga` and even `codespan-reporting` were already
+resolved through `wgpu`, so **no new package enters the tree**. `wgsl-in` alone
+is enough: naga's `stderr` and `termcolor` features only change *where* a
+diagnostic is written, not its quality, so `emit_to_string` returns the same
+span-annotated text without them (`naga/src/error.rs:114-156`). Both were
+measured and dropped.
+
+**This does not weaken invariant 1.** naga is a WGSL front end, not the GPU
+stack: no `wgpu-core`, no `wgpu-hal`, no `wasm-bindgen`. It is reachable only
+from `crate/tests/`, nothing in `src/` may import it, and `cargo check --target
+wasm32` does not build dev-dependencies, so the wasm leg is untouched (verified,
+17.8 s, green). `crate/Cargo.toml` gained exactly one section; the target-gating
+was not touched.
+
+**Rejected: `scripts/check_shaders.sh`.** It was never created — do not look for
+it. The deciding argument was not fragility but *when* it fires: only `done` can
+stop a broken shader before the agent who broke it marks the task complete, and
+`done` runs `pnpm test:core`. A CI-only script catches the same defect one push
+later, by which time the row says `done`. There is a comment to that effect at
+the head of `jobs:` in `ci.yml`, which is the only change that file needed — the
+`core` job already runs `pnpm test:core`.
+
+#### What the gate actually checks, and why it is more than `parse_str`
+
+Validation alone covers one of the three failure classes the brief names. The
+other two are legal WGSL *and* legal Rust independently, so only a cross-check
+finds them. Shaders are discovered by reading `src/shaders/`, not from a list, so
+a new `.wgsl` is covered the moment it lands.
+
+1. `every_shader_is_valid_wgsl` — `parse_str` then `Validator` with
+   `ValidationFlags::all()` and `Capabilities::default()`. **`default()`, not
+   `all()`**: `all()` accepts features the browser will reject, which would make
+   the gate laxer than the real compiler.
+2. `wgsl_uniform_blocks_match_the_rust_upload_structs` — WGSL member offsets and
+   struct `span` against `uniforms::Globals` / `ObjectData` via `offset_of!` and
+   `size_of`. These are `Pod` and memcpy'd, so a reordered field silently
+   reinterprets every field after it.
+3. `wgsl_vertex_inputs_match_the_rust_vertex_structs` — `@location` component
+   counts against `geometry::Vertex` / `LineVertex`, with the expectation
+   *derived* from `offset_of!` rather than transcribed, so it cannot drift from
+   the type it describes.
+4. `every_shader_declares_the_entry_points_the_renderer_asks_for` — `vs_main` /
+   `fs_main` at the right stage. `renderer.rs` passes those names as strings, so a
+   rename validates cleanly and fails at pipeline creation in the browser.
+
+**The known gap, stated so the next agent does not assume otherwise.**
+`renderer.rs` and `scene.rs` are `#[cfg(target_arch = "wasm32")]`, so a host test
+cannot read the `wgpu::VertexBufferLayout` or the bind group layouts. The Rust
+vertex struct stands in for the layout — sound, because both layouts take their
+`array_stride` from `size_of` of those same structs — but the
+`vertex_attr_array!` *formats* and the `@group`/`@binding` indices are still
+unchecked, and one line in `shaders.rs` maps each shader to its vertex struct by
+file name. That mapping is the only thing in the file that mirrors `renderer.rs`
+instead of being derived from it. Filed as `IDEA-27`.
+
+**Mutation-checked, six ways** (the brief demanded this after `TOOL-2` shipped a
+vacuous gate; the standard is the one `0.2` set). Each was applied to a real
+shader, confirmed red, then reverted and confirmed green:
+
+| mutation | caught by | still valid WGSL? |
+| --- | --- | --- |
+| `normalize` -> `normalise` in `mesh.wgsl` | 1 | no |
+| `Globals.camera_pos` <-> `light_dir` in `mesh.wgsl` | **2 only** | **yes** |
+| `overlay.wgsl` `@location(1) color` `vec4`->`vec3` | 1 and 3 | no |
+| `grid.wgsl` `@location(2) color` `vec3`->`vec4` | **3 only** | **yes** |
+| `fs_main` -> `fragment_main` in `grid.wgsl` | **4 only** | yes |
+| all three `.wgsl` renamed away | anti-vacuity assert | n/a |
+
+The two bold "yes" rows are the whole argument for checks 2 and 3: a reordered
+uniform and a widened vertex attribute both **pass `parse_str` and `Validator`**
+and would have reached the browser. The last row is the `TOOL-2` lesson made
+permanent — `shader_sources` asserts the discovered set is non-empty, because
+every test iterates it and a wrong path would turn the gate into a silent no-op.
+
+**No shader defect was found.** All three files pass unmodified, as `0.8`'s
+out-of-tree check predicted, so nothing needed reporting under "what it must not
+do" — and now that result is reproducible by anyone running `pnpm test:core`.
+
+### TOOL-7 — nothing checks the task graph itself (promoted from `IDEA-4`, 2026-08-06)
+
+**Evidence.** The `task-proposal` skill documents two `awk` one-liners — a
+five-field check and an ownership-overlap check — and asks every filing agent to
+run them by hand. Three things are wrong with that, all verified against the live
+file while promoting the idea:
+
+1. **`IDEA-4`'s original case.** `TOOL-1` and `TOOL-3` both own
+   `scripts/task.sh` with `deps` of `-`, so nothing ordered them. It stayed safe
+   only because `TOOL-1` was wave 0 and happened to land first, and nobody
+   noticed until the graph was audited by hand. A wave difference is **not**
+   enforcement: `next` merely prefers lower waves.
+2. **The documented overlap check is adjacent-pairs-only.** It sorts
+   `file<TAB>id` and compares each line to the previous one, so for a file owned
+   by *n* rows it reports *n-1* of the *n(n-1)/2* pairs. `crate/src/renderer.rs`
+   is owned by `0.7`, `0.8`, `2.1`, `2.3`, `GATE`; the snippet prints four pairs
+   and stays silent about `0.7+2.1`, `0.7+GATE`, `0.8+GATE` and three more. Those
+   six happen to be transitively ordered today — but the check did not establish
+   that, a reader did.
+3. **It proves nothing on its own.** It reports 18 overlaps against today's file
+   and leaves the human to trace a dep path for each, which is the step that gets
+   skipped. It also compares exact strings, so directory containment is invisible:
+   `0.6` owns `crate/src/model` while `0.6a` and `2.3` own
+   `crate/src/model/element.rs`, and `0.4` owns `crate/src/kernel/topo` while
+   `0.3`/`SETUP-2` own `crate/src/kernel/topo/id.rs`. Both are correctly ordered;
+   neither is checked.
+
+**A second, larger hole found while promoting.** `claim` warns about a duplicate
+*owner name* (`TOOL-4`) but never about a duplicate *file*. Two agents can hold
+live claims on rows that share `renderer.rs` with a legitimate dep edge between
+them — the edge orders the rows, not the sessions — and D11 says that window is
+exactly when the damage happens: the neighbour is mid-edit, the tree is red, and
+the first to reach `done` compiles the other's half-written code. The static
+graph can be perfectly coherent while this occurs, so it is a distinct check.
+
+**What done looks like.**
+
+- `./scripts/task.sh lint` exits 0 on a coherent graph, non-zero with one line
+  per problem naming the rows involved. It checks, at minimum: field count;
+  duplicate ids; `deps` that name a row that does not exist; `wave` lower than
+  the highest wave among its deps; and **every** overlapping pair — including
+  directory containment in either direction — having a dep path in one direction,
+  computed transitively rather than eyeballed.
+- Running it against the file as it stands today reports **exactly one** finding,
+  `TOOL-1 + TOOL-3`, and nothing else. That is the acceptance test: it is a real
+  measurement of both the checker and the graph, and any second finding is either
+  a bug in the lint or a genuine defect that must be reported, not silenced.
+- `TOOL-1 + TOOL-3` is then waived **explicitly and in the file** — a comment
+  line the lint parses, naming the pair and the reason ("historical; both done").
+  A permanent warning nobody can clear is the broken-window failure this repo
+  already has instances of; a lint that is expected to print one line every run
+  is a lint everybody learns to skim. Do not "fix" it by adding a retroactive dep
+  edge to a done task, and do not blanket-exempt done rows: `2.3`+`GATE` overlap
+  on `renderer.rs` and both are live.
+- `claim` prints a warning, not a refusal, when another **live claim** owns any
+  file the claimed row owns — naming the id, the owner, and the shared file(s).
+  A warning because the dep edge may make it legitimate and the agent may be
+  taking over a stale claim; the point is that the collision is visible at the
+  moment it starts rather than at the `done` refusal an hour later. Follow the
+  duplicate-owner warning's shape (`cmd_claim`, `task.sh:205-219`): after
+  `CLAIMED`, on stderr, saying what to do about it.
+- `scripts/task_selftest.sh` covers both, and covers them **non-vacuously**:
+  build a temp graph with a real unordered overlap and assert `lint` fails on it,
+  as well as asserting it passes on the real file. `TOOL-2`'s lesson applies
+  directly — a refusal-only test would have missed the `TOOL-1` bug, and a
+  pass-only test here would miss a lint that can never fail.
+
+**What it must not do.**
+
+- **No CI leg, deliberately.** That needs `.github/workflows/ci.yml`, which
+  `TOOL-6` owns and has not landed. More importantly the enforcement point is
+  wrong: a graph defect is dangerous the moment two agents can claim into it, and
+  CI runs after a push — of which there have been none (`IDEA-6`). `lint` running
+  from the commands agents already type is the whole design. Whoever next owns
+  `ci.yml` may add the leg; note it there, do not reach for the file here.
+- **Do not add it to `done`'s gate.** `done` refuses on the finishing agent's
+  behalf, and graph incoherence is usually not the finishing agent's doing.
+  `IDEA-17` is the open question about `done` versus CI coverage; leave it there.
+- **Do not restructure `tasks.tsv` to make linting easier** (no priority column,
+  no state column, no JSON). Row order is the priority signal and mutable state
+  lives in `.aurora/claims/`; both are recorded decisions. The lint reads the
+  format that exists.
+- Do not touch `.github/`, `crate/`, or `.aurora/ideas.tsv`. Editing `task.sh`
+  in place while another agent is mid-`done` can corrupt its running parse — the
+  existing caution for this file — so prefer a quiet board.
+
+**Extension it leaves room for (D12).** The waiver syntax is the thing that will
+need to survive: name it generically enough that a future check can be waived the
+same way (a `# lint-waive: <check> <args...>  -- reason` line the lint reads and
+reports as a waiver count), not a one-off `TOOL-1/TOOL-3` special case buried in
+the overlap code. `TOOL-6`'s shader gate and any later `ideas.tsv` field check
+are the named candidates for reusing it.
+
+### TOOL-8 — the idea queue is unchecked and its depth is remembered, not measured (promoted from `IDEA-24`, 2026-08-06)
+
+`.aurora/ideas.tsv` is 29 rows and is now load-bearing: it is where task rows come
+from, and `AGENTS.md` asks every agent to report its depth. Nothing reads it.
+`rg ideas.tsv scripts/ .github/` returns exactly one hit — a synthetic fixture
+string in `task_selftest.sh:70` — so no `done` leg, no CI job and no lint has ever
+looked at the real file. The only check that exists is an `awk` line in the
+`idea-capture` skill that agents are asked to run by hand, which is precisely the
+arrangement `TOOL-7` was promoted to end for `tasks.tsv`.
+
+**Scope it to detection, not prevention.** `IDEA-24` names a write race: finishing
+agents append while holding no claim, `RECUR-IDEAS` edits the status and outcome
+columns while holding one, and a whole-file read-modify-write from either side
+silently drops whatever landed since its read. Two measurements bound how much
+that is worth:
+
+- **The race has fired zero times in 29 filings.** Ids are never reused
+  (`idea-capture` rule, format section), so a dropped row leaves a hole in the
+  sequence — and `IDEA-1` … `IDEA-29` are contiguous with no duplicates. That is
+  the only evidence available either way, and it says the process mitigation
+  (skill rule 7 plus the file header) has held.
+- **Prevention cannot be enforced from a shell script.** The hazard is an agent
+  writing the whole file from a stale buffer; a lock or a mediated
+  `task.sh idea add` writer only helps if the writer chooses to use it, which is
+  the same cooperation rule 7 already asks for. Detection needs no cooperation:
+  the gap is still there tomorrow.
+
+So `TOOL-8` buys the audit, not the mutex, and the id-gap check is the load-bearing
+one — it is the only check here that catches the failure `IDEA-24` is actually
+about.
+
+**What done looks like.** `lint` gains an `ideas.tsv` section, reported the same
+way as the graph findings (one line per problem, non-zero exit):
+
+- Five tab-separated fields on every non-comment, non-blank row.
+- Ids unique **and gapless** — `IDEA-1` … `IDEA-N` with none missing. A gap is
+  reported as a possibly-lost row, naming the missing id and `IDEA-24`, not as a
+  numbering nit.
+- `status` in `open | promoted | rejected | decide | settled` (five since D15) —
+  anything else is a typo that makes a row invisible to `grep '\topen\t'`,
+  including the queue-depth count the skill asks for.
+- Outcome versus status: `open` ⇒ outcome is exactly `-`; every other status ⇒
+  outcome is not `-`. A `rejected` row with no reason is the one shape that makes
+  the idea come back next quarter.
+- `promoted` ⇒ the first whitespace-delimited token of the outcome is an id
+  present in `tasks.tsv`. Not the converse: task rows exist that no idea raised.
+- `settled` ⇒ the first token of the outcome is a `D<n>` that exists in the
+  decision log — the mirror of the `promoted` check, and the thing that stops an
+  answered question being recorded as a one-line opinion in a TSV column.
+- `lint` prints the `open` count and every `decide` row in full. **This is the
+  half that changes behaviour rather than catching typos.** `AGENTS.md` and the
+  `idea-capture` skill currently ask each agent to report the depth when it is 15
+  or more, and to repeat the `decide` questions — a duty landed in prose in the
+  2026-08-06 pass only because `TOOL-7` had just taken the file. It has a
+  mechanical home now.
+- Acceptance is a measurement, as `TOOL-7`'s is: **zero findings against the file
+  as it stands**. Zero, not one: unlike the graph, this file has no historical
+  waiver. Deliberately **no expected row tally here** — the first draft of this
+  section pinned one, and it was stale within the hour when `D16`/`D17` settled two
+  rows. A count in a spec is the `IDEA-13`/`IDEA-26` failure mode reproduced inside
+  the very section that promotes a checker for it; "zero findings" is the part that
+  does not rot.
+- `task_selftest.sh` covers the gap check **non-vacuously** — a fixture with
+  `IDEA-2` removed must fail, and the real file must pass. `TOOL-2`'s lesson again:
+  every other check here would pass today whether or not it was implemented, so a
+  pass-only test proves nothing.
+
+**What it must not do.**
+
+- **Do not write `.aurora/ideas.tsv`.** `RECUR-IDEAS` owns that file, and a lint
+  that repairs its own input destroys the evidence the gap check exists to
+  surface. Read-only, and `TOOL-7`'s section already states the same boundary.
+- **No lock, no `idea add` subcommand, no advisory claim on the file** — see the
+  two measurements above. If a gap ever appears, that is the moment to revisit,
+  and the finding will say so.
+- **No CI leg here.** `.github/workflows/ci.yml` belongs to `TOOL-6`. Worth
+  recording that `TOOL-7`'s stated reason for skipping CI ("of which there have
+  been none (`IDEA-6`)") is now stale — CI has run and passed on a runner (run
+  `31039599194`) — but the enforcement point is still `lint` from the commands
+  agents already type, and the file is not this row's.
+- **Do not reformat or reorder `ideas.tsv` to make linting easier.** Row order is
+  the priority signal (D13), exactly as it is in `tasks.tsv`.
+
+**Reuse `TOOL-7`'s waiver syntax rather than inventing one (D12).** `TOOL-7`'s own
+D12 note names "any later `ideas.tsv` field check" as the intended second consumer
+of its `# lint-waive: <check> <args...>  -- reason` line, so this row is the case
+that syntax was generalised for. If it does not fit, say so in the session log —
+that is a finding about `TOOL-7`, not a licence for a second waiver dialect.
+
+**Ownership.** `deps: TOOL-7` alone, and that is deliberate: it is the minimum
+that gives a dep path to every other owner of both files —
+`TOOL-7 -> TOOL-1`, `-> TOOL-5 -> TOOL-4 -> TOOL-3` for `scripts/task.sh`, and
+`TOOL-7 -> TOOL-2` for `scripts/task_selftest.sh`. So adding this row does **not**
+add a finding to `TOOL-7`'s acceptance measurement: that count stays at exactly one
+(`TOOL-1 + TOOL-3`). Check it, rather than trusting this paragraph, if the number
+comes out at two.
+
+### 0.4c — shell containment in `validate_solid` (promoted from `IDEA-21`, 2026-08-06)
+
+`validate_solid` (`validate.rs:391`) walks `entity.shells()` and checks every
+shell **in isolation**: `validate_shell` for closure and manifoldness, then the
+*sign* of `signed_volume` — positive for the outer shell, negative for a void
+(`validate.rs:400-418`). Nothing relates the shells to one another. A solid whose
+void sits a metre outside its outer shell therefore satisfies all sixteen
+invariants, and `solid_volume` (`topology.rs:395`) reports `outer + void` — a
+plausible number for a body that does not exist, which is worse than a refusal
+because a rebuild loop believes it.
+
+This is constructible today, not a Phase 6 hypothetical: `Topology::add_solid`
+(`topology.rs:164`) is public and rejects exactly one bad case, the same shell
+used as both outer and void (`topology.rs:511`). `test_shapes::box_with_void`
+(`test_shapes.rs:298`) is one translation away from the defect.
+
+**Point-in-shell by winding number, not by ray casting.** Sum the signed solid
+angles of the shell's triangles (Van Oosterom–Strackee); `|Omega| > 2pi` is
+inside, near-zero is outside. A ray cast needs a direction that misses every
+vertex and edge, and "pick another direction and retry" is a *nondeterministic*
+validator — this module returns all defects in a deterministic order by design
+(`validate.rs` module docs), so a check whose answer depends on a random seed does
+not belong in it. The decisive argument is reuse: solid angle takes **the same
+surface decomposition `signed_volume` already trusts** — `fan_volume` over
+`loop_polygon`, with the face's `orientation().sign()`, per loop
+(`topology.rs:379-389`, `fan_volume` at `topology.rs:405`) — including the
+cancellation that makes an inner loop subtract. If one is right the other is, and
+there is no second notion of "the surface of this shell" to keep in step.
+
+**Fail open, never invent a defect.** `loop_polygon` returns a **chord** polygon,
+so a shell bounded by an `Arc` edge is approximated, and a void may legitimately
+touch its outer shell. Give the predicate the signature
+
+```rust
+pub fn shell_contains_point(topo: &Topology, shell: ShellId, p: DVec3, tol: &Tolerance) -> Option<bool>
+```
+
+and return `None` — *undetermined* — whenever `p` is within `tol.join()` of the
+shell's surface, matching this module's one tolerance rule (join, never linear;
+see the module docs). A defect fires only on `Some(false)`. Over-returning `None`
+is the safe direction: the cheap band is `|Plane::signed_distance|`
+(`plane.rs:94`) against each face's surface, which calls some far-away points
+ambiguous that a projection-inside-the-loop test would resolve. Take the cheap
+form unless a test forces otherwise, and say which you took in the session log.
+
+**What is checked, and what is provably out of scope.** Two new `Defect`
+variants, reported in `Solid::voids()` order and then in index order for pairs
+(`entity.rs:392-399` — use `outer()` / `voids()` rather than re-deriving the
+outer shell from `shells()` position):
+
+- **`ShellNotContained`** — some vertex of a void is `Some(false)` against the
+  outer shell. Query points come from `Topology::shell_vertices`
+  (`topology.rs:325`); an AABB of the void wholly outside the outer shell's AABB
+  is the cheap accelerator for the flagrant case, and AABB *overlap* proves
+  nothing.
+- **`ShellsOverlap`** — a vertex of one void is inside another. Disjoint AABBs
+  prove the pair is fine and skip the sum.
+
+Two conditions stay **undetected**, and the doc comment must say so rather than
+let the next reader assume the check is complete: a void that pokes through a
+non-convex outer wall while every one of its vertices remains inside, and two
+shells that interpenetrate with no vertex of either inside the other. Both need
+face-face intersection, which is Phase 6's, and a validator that is honest about
+its blind spots is worth more than one that implies it has none.
+
+**No `crate::pick`.** `ray_triangle` is not needed by the winding-number form, and
+`pick.rs` is `2.2`'s file — calling into it would add a dep edge to buy nothing.
+This is a layering choice, not an invariant: `pick.rs` is pure and host-built.
+
+Definition of done, as invariants:
+
+- `box_with_void()` still validates clean. This is the regression guard, and it
+  must be written first: the check's most likely failure is a false positive on a
+  legitimate void, which is the outcome that makes the validator unusable.
+- A void translated wholly outside its outer shell reports exactly one
+  `ShellNotContained` and no other new defect — and `solid_volume` still returns
+  `7.0` for it, which is the symptom the row is about.
+- Two voids at the same place report `ShellsOverlap`; two disjoint voids in one
+  solid validate clean.
+- `shell_contains_point` agrees with the closed form on a box under a **seeded
+  xorshift sweep** of random query points, and points placed deliberately within
+  `tol.join()` of a face return `None` rather than either bool. (The sweep is
+  `IDEA-10`'s pattern, applied where it is live rather than asserted in general.)
+- Determinism: the same defects in the same order across runs, as everything else
+  in this module.
+- `O(voids * faces * vertices)` is acceptable. Validation is not a per-frame path
+  — do not build a BVH, and do not cache anything on `Topology`.
+
+**D12 — the extension is Phase 6 booleans**, which produce multi-shell solids in
+bulk and need this same predicate, as does sub-object selection later. That is why
+`shell_contains_point` is a free `pub fn` over `(&Topology, ShellId, DVec3,
+&Tolerance)` rather than a loop inlined into the containment check: `validate` is
+already `pub mod` (`mod.rs:56`), so it is reachable as
+`kernel::topo::validate::shell_contains_point` **without touching `mod.rs`**, and
+a second copy of point-in-shell is exactly `IDEA-15`'s failure shape. Leave the
+room; do not build the boolean. New `Defect` variants are additive — the enum is
+matched nowhere outside `topo` (`mod.rs:62` re-exports it) — and do **not** add
+`#[non_exhaustive]`: within a single crate it changes nothing, and this crate
+publishes nothing.
+
+**Ownership.** `validate.rs` and `test_shapes.rs` only, both inside
+`crate/src/kernel/topo`, which `0.4` owns as a directory — hence `deps: 0.4` and
+nothing else. `topology.rs` is **read-only** here: `loop_polygon`,
+`shell_vertices`, `shell_faces`, `signed_volume` and `solid_volume` are all
+already public and are all this row needs. If a helper there looks necessary,
+stop and report it — do not edit it. `test_shapes.rs` is `#[cfg(test)]`
+(`mod.rs:53-54`), so new fixtures there cost the wasm build nothing.
+
+**Widened 2026-08-06 by `0.4b`: the same hole exists one level down.** A face's
+inner loop is never checked against its outer loop either, and `0.4b` measured it
+rather than inferring it — extruding a 4x4 profile with a 1x1 hole placed 6 m
+*outside* it builds, `validate_solid` returns `[]`, and `solid_volume` reports
+**30 m³ against a truth of 32**. Same failure shape as the void case, same fix
+shape: `check_loop_winding` (`validate.rs:585`) already computes each loop's vector
+area against the surface normal, so a containment test between loops on one planar
+face is 2D and needs no solid angle at all.
+
+Take it in this row rather than filing a third: it is the same file, the same
+`Defect`-ordering contract, and the same "fail open near the tolerance band" rule,
+so splitting it would put two agents in `validate.rs`. A third `Defect` variant —
+`LoopNotContained { face, boundary }` — is additive on the same argument as the
+two above. `0.4d` is the *prevention* half in `kernel/ops` and is deliberately
+**not** a dep of this row: neither should wait on the other, and one being fixed
+does not make the other unnecessary — the validator has to catch a bad producer,
+and `extrude` has to keep its promise never to be one.
+
+### 0.4d — `extrude` must refuse a hole that is not inside the boundary
+
+**Evidence, measured not inferred.** `0.4b`'s acceptance criterion is that
+`validate_solid` reports no defects for anything `extrude` builds, and it holds for
+every shape in the test module. It does not hold for a profile whose hole ring
+lies outside its outer ring: with `outer = rectangle(0,0 .. 4,4)` and
+`hole = rectangle(10,10 .. 11,11)` in the same plane, `extrude` builds a solid,
+`validate_solid` returns `[]`, and `solid_volume` returns `Some(30.0)` where the
+truthful answer is `32.0`. Every check in `Plan::new`
+(`kernel/ops/extrude.rs`) passes: the rings are planar, coplanar, non-degenerate,
+correctly wound about the sweep and share no corner. Containment was left out
+deliberately — it is the one profile question that is not local to a single ring —
+and this row is the note saying so.
+
+**Done looks like:** a new `ExtrudeError` variant, reported before anything is
+added to the caller's `Topology` (that invariant is already tested by
+`a_rejected_profile_leaves_the_topology_untouched`, which must keep passing), for
+each of:
+
+- a hole ring not inside the outer ring;
+- a hole ring inside another hole ring.
+
+Plus the regression guard first, for the same reason `0.4c`'s brief demands one:
+the likely failure is a false positive on the legitimate case, which would make
+`extrude` unusable. `a_hole_wound_like_a_boundary_is_reoriented_too` and
+`hole_walls_continue_the_outer_rings_numbering` are the fixtures that must stay
+green.
+
+**How.** The work is 2D and needs no new maths from elsewhere. Every ring is
+already known coplanar with a unit `normal` by the time containment could be
+asked, so project the corners into that plane and use a winding number over the
+2D polygon — the same reason `0.4c` gives for preferring winding over ray casting
+applies verbatim here, and more strongly, because in 2D there is no direction to
+choose at all. Fail **open** within `tol.join()` of the boundary: a hole touching
+the boundary is already refused by `check_coincident_corners`, so the ambiguous
+band should be reported as its own error rather than silently accepted.
+
+**It must not** widen beyond `crate/src/kernel/ops` — in particular not into
+`validate.rs`, which is `0.4c`'s — add a dependency, or attempt general
+self-intersection. A ring that crosses *itself*, and two rings that interpenetrate
+with no corner of either inside the other, both need segment-segment intersection
+over the whole profile; that is a bigger row and wants its own evidence. Say in the
+doc comment which cases are still undetected, as `0.4c` is required to.
+
+**D12 — the extension is `0.4b`'s own reserved arc profile.** Once a ring may
+contain an `Arc`, the corners alone no longer bound the ring, so a containment
+predicate written over *corner points* would silently become wrong rather than
+merely approximate. Write it over the ring's segments (a hole corner inside the
+outer ring **and** no segment crossing), or state at the call site that it assumes
+straight edges and is guarded by `ExtrudeError::CurvedProfileEdge` — either is
+defensible, guessing is not.
+
+### 0.1a — one "vector has no usable direction" rule (promoted from `IDEA-15`, 2026-08-06)
+
+**The duplication is acknowledged in the source, which is why this is a row and
+not a suspicion.** Two private helpers decide the same predicate — a vector is
+directionless if it is zero, has a non-finite component, or has a magnitude
+outside roughly `[1e-154, 1e154]` where the squaring inside `length()` underflows
+or overflows:
+
+- `sin_angle_between` (`tol.rs:111-119`) — guards `len > 0.0` plus `is_finite` on
+  both lengths, normalises, then re-checks `sine.is_finite()`. Behind
+  `Tolerance::same_dir` and `::parallel` (`tol.rs:177-184`).
+- `unit` (`cplane.rs:94-105`) — guards `!len.is_finite() || len <= 0.0`, divides,
+  then re-checks `u.is_finite()`. Behind `CPlane::new` and `::from_normal`.
+
+`cplane.rs:88-93` already says in prose *"that is the same band `tol.rs`
+documents and fails closed on"*. The rule is therefore duplicated **and known to
+be duplicated**, which is the state where the next edit to either copy diverges
+silently: both are private, so nothing links them and no test compares them.
+
+**The fix is free, because the dependency edge already exists.** `cplane.rs:54`
+imports `crate::kernel::tol::Tolerance`, so `cplane` -> `kernel::tol` is an
+established direction and the shared home is `tol.rs` — **no new module, no new
+`mod.rs` edit, no new dependency**. `sin_angle_between` becomes
+`unit(a)?.cross(unit(b)?).length()`, which preserves the whole argument of its own
+doc comment: normalising *before* the cross product is what bounds every
+intermediate by 1, and that is exactly what `unit` does.
+
+Definition of done, as invariants:
+
+- One `pub(crate) fn unit(v: DVec3) -> Option<DVec3>` in `tol.rs`. `pub(crate)`
+  rather than `pub` on **D12**: widening later is additive, narrowing is not, and
+  nothing outside the crate can call it today.
+- The band documentation exists **once**. Both call sites may reference it; neither
+  restates it. `cplane.rs:88-93`'s "same band as `tol.rs`" sentence disappears
+  because the sentence stops being needed.
+- `cplane.rs`'s private `unit` is **deleted**, not left as a wrapper. A wrapper is
+  the divergence this row exists to remove.
+- **Behaviour is unchanged**, and the existing tests are the proof rather than new
+  ones: `tol.rs:547 magnitudes_outside_the_representable_band_are_directionless`
+  and `cplane.rs:493`'s `("overflowing magnitude", DVec3::X * 1e200, ...)` case
+  must pass **unedited**. If either needs a change, stop — the dedupe altered a
+  fail-closed boundary and that is not in scope.
+- One new test asserting the two *entry points* agree: over a magnitude sweep
+  spanning the band edges, `Tolerance::same_dir(v, v)` is true exactly when
+  `CPlane::from_normal(origin, v)` is `Some`. That is the divergence the row
+  predicts, and nothing currently detects it.
+
+**Out of scope, named so the next agent does not widen into it.** The third copy
+the row predicts already exists, and it is *not* a dedupe: `Plane::normal`
+(`kernel/geom/plane.rs:148`) is `self.u_axis.cross(self.v_axis).normalize()` with
+no guard at all, so a degenerate plane yields `NaN` silently. It cannot be fixed
+here because `ParametricSurface::normal` returns `DVec3` with no failure channel —
+adding one is a `0.2` trait-contract change, and `geom/` is `0.2`'s directory.
+Separately, `geometry/extrude.rs:72`'s unguarded `normalize` is inside the module
+`D9` deletes at `GATE`; do not touch it.
+
+**D12 — the extension is Phase 3 and Phase 5 frame building.** Every drawing tool
+that builds a `CPlane` from picked points, and the Phase 5 `CPlane Object`
+command, needs this predicate; so does `0.4c`, whose section already cites
+`IDEA-15` as the failure shape it is avoiding for point-in-shell. A `pub(crate)`
+helper is what makes the fourth caller free. This row does **not** add those
+callers.
+
+**Ownership.** `crate/src/kernel/tol.rs` and `crate/src/cplane.rs`, nothing else —
+`deps: 0.1,5.0`, both `done`, so no live claim shares either file. `tol.rs` is
+also declared by `SETUP-2` (done). Do not touch `kernel/mod.rs`: `tol` is already
+`pub mod` and `pub(crate)` needs no re-export.
+
+### 0.2a — `Plane::new` fails open (promoted from `IDEA-37`, 2026-08-06)
+
+**Two constructors return opposite verdicts on one input, today.** This is not a
+latent duplication risk like `0.1a`'s — it is a live disagreement, and both halves
+are already written down:
+
+- `CPlane::new(o, DVec3::X * 1e200, DVec3::Y * 1e200, tol)` is **`None`**, and
+  `cplane.rs:493` asserts it must be, under the case name `"overflowing
+  magnitude"` with the comment *"`tol.parallel` already fails closed here, but so
+  must construction"*.
+- `Plane::new(o, DVec3::X * 1e200, DVec3::Y * 1e200, tol)` is **`Some`**.
+
+The arithmetic, verified rather than reasoned (`glam` 0.30, `debug-glam-assert`
+off so nothing panics):
+
+1. `plane.rs:49-51` checks `is_finite()` **per component**, and `1e200` is finite.
+   So the row's phrasing "guards `length() <= 0.0` where the others guard
+   `is_finite`" is imprecise — the guard that is missing is `length().is_finite()`,
+   not `is_finite()`.
+2. `plane.rs:52` tests `u_axis.length() <= 0.0`. `length()` squares first, so
+   `1e200` gives `inf`, and `inf <= 0.0` is **false**.
+3. `tol.parallel` is **false** on the same pair, because `sin_angle_between`
+   (`tol.rs:113-116`) requires `len_a.is_finite()` and returns `None`, which
+   `is_some_and` turns into `false` (`tol.rs:182-184`). Failing closed *there*
+   is what lets construction through *here*.
+4. `Plane::normal` (`plane.rs:147-149`) is `u_axis.cross(v_axis).normalize()`.
+   The cross is `(0, 0, inf)`; `glam`'s `normalize` is `self.mul(self.length_recip())`
+   and `recip(inf)` is `0.0`, so the result is **`(0.0, 0.0, NaN)`** — a value the
+   trait contract says is unit length.
+
+**Three doc comments in this file assert what this defect falsifies**, which is
+the strongest argument that the fix belongs in `new` and not at the use sites:
+
+- `plane.rs:106-107` — `is_degenerate` is "reachable only through `Transformed`,
+  since `Plane::new` rejects such input". It is reachable through `new`: the
+  `1e200` plane's cross product is non-finite, so `is_degenerate` returns `true`
+  on a plane `new` accepted.
+- `plane.rs:143-146` — `normal`'s "the cross-product route the trait warns about
+  is exact here".
+- `plane.rs:207-208` — `search_nearest_parameter`'s Gram determinant "is positive
+  exactly when the axes are independent — the condition `Plane::new` enforces".
+
+Definition of done, as invariants:
+
+- `Plane::new` returns `None` whenever either axis has a non-finite `length()`,
+  i.e. whenever the axes fall outside the band `length()` can square. Stated as
+  the invariant to test: **`Plane::new(..).is_some()` implies `normal(u, v)` is
+  finite and unit-length**, for every `(u, v)`.
+- The `cplane.rs:493` case is mirrored here by value — `DVec3::X * 1e200,
+  DVec3::Y * 1e200` — and added to
+  `the_constructor_rejects_axes_that_do_not_span_a_plane` (`plane.rs:286`), which
+  is the test that currently enumerates every rejection reason and omits this one.
+  Also cover the underflow edge (`1e-200`), which the band documentation in
+  `tol.rs:105-110` names alongside the overflow edge and no test in this file
+  reaches.
+- `from_three_points` needs no separate guard (it delegates, `plane.rs:68`) but
+  does need a case: points `1e200` apart is the reachable form.
+- **The three doc comments above become true**, or say what is actually enforced.
+  A comment that claims an invariant the constructor does not hold is how this
+  defect survived `0.2`'s review.
+- **Nothing else changes.** In particular the *angular* rejection
+  (`tol.parallel`) and the acceptance of small-but-independent axes stay exactly
+  as they are; the existing tests at `plane.rs:286` and `:502` must pass
+  unedited apart from the added cases.
+
+**Do not implement this as a fourth copy of the band.** The predicate already
+exists in this file in the right form — `is_degenerate` (`plane.rs:108-111`) is
+`!normal.is_finite() || tol.near_zero(normal.length())`. Reuse its **first
+disjunct**; do not call `is_degenerate` whole, because its second disjunct is a
+different question and pulling it into `new` would narrow acceptance (see below).
+`0.1a`'s `tol::unit` is *not* needed and this row does **not** depend on it: the
+missing check is a finiteness test on a value `new` already has, not a
+normalisation.
+
+**Explicitly out of scope, and why — `is_degenerate`'s `near_zero` half compares
+an area to a length tolerance.** `normal.length()` has units of m² while
+`Tolerance::linear` is 1e-7 **m** (`tol.rs:34`, `near_zero` at `:141-142`), so the
+threshold sits at axes of about 3.2e-4 m: the plane of a legal 0.3 mm face is
+reported degenerate, and `validate.rs:525` treats a degenerate face surface as a
+**defect**. That is a separate, reachable bug in a second file and is filed as its
+own idea row — `0.2a` must not fix it, and must not make `new` reject it either,
+because refusing legal small faces at construction is a behaviour change no test
+in the repo would catch as wrong.
+
+**D12 — the extension is Phase 6.** `Surface` has exactly one variant, `Plane`
+(`carrier.rs:67-71`, `D17`), and the second one will be a cylinder whose
+constructor faces the identical question about its axis. Fixing this in `new`
+rather than at `normal`'s call sites is what makes that constructor's contract a
+copy of a rule that holds, instead of a copy of one that does not. Deliberately
+**not** done here: adding a failure channel to `ParametricSurface::normal`.
+`0.1a`'s section names that as a `0.2` trait-contract change and it is what kept
+`IDEA-37` off the board — but it is **not required**, because with `new` closed
+the input that produces a `NaN` normal is unconstructible, which is exactly `D17`'s
+shape: the room is already left, and widening the trait later is additive.
+
+**Ownership.** `crate/src/kernel/geom/plane.rs` only — `deps: 0.2`, which is
+`done` and declares the whole `crate/src/kernel/geom` directory, so this row is a
+containment overlap with a dep edge and no live claim shares the file. Do not
+touch `geom/mod.rs`, `geotrait.rs`, `carrier.rs` or `validate.rs`. If closing
+`new` reddens a test outside this file, **stop and report** — that would mean
+something in the kernel constructs a plane from directionless axes, which is a
+finding, not a fix.
 
 ### Rules for every agent
 

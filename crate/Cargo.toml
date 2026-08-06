@@ -35,6 +35,21 @@ features = [
     "HtmlCanvasElement",
 ]
 
+# Test-only. `crate/tests/shaders.rs` (TOOL-6) parses and validates every
+# shaders/*.wgsl on the host, because the shaders are otherwise compiled for the
+# first time by `create_shader_module` in the browser -- a typo used to pass all
+# four legs of `task.sh done` and surface as a blank canvas.
+#
+# This does NOT weaken invariant 1. naga is a WGSL front end, not the GPU stack:
+# no wgpu-core, no wgpu-hal, no wasm-bindgen, and nothing in `src/` may import
+# it. It is already in Cargo.lock as a transitive dependency of wgpu, so
+# declaring it here adds one edge and zero new packages. Measured cost of the
+# whole dev-dependency: clean `cargo test` 5.7s -> 9.5s, warm 0.55s -> 0.55s,
+# so the stated ~1s host test loop is untouched. Decision recorded in PLAN.md
+# under TOOL-6.
+[dev-dependencies]
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
+
 [profile.release]
 opt-level = "s"
 lto = true
