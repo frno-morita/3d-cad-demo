@@ -728,6 +728,225 @@ lint_graph \
 expect_status 0 "a coherent graph"
 expect_out "0 finding(s)" "and it says so numerically"
 
+# ------------------------------------------------------- lint: the idea queue
+#
+# TOOL-8. Everything above ran with NO .aurora/ideas.tsv in the lintbox, which is
+# also the assertion that the second half is skipped cleanly when the file is
+# absent -- every check above would have gone red otherwise.
+#
+# From here the lintbox gains an ideas.tsv and a PLAN.md, so a fixture must
+# supply all three files. The graph and the decision log are synthetic and
+# minimal for the same reason the graph fixtures are: a fixture that borrows the
+# real board silently changes meaning every time somebody edits the board.
+
+lint_ideas() { # lint_ideas <line>...
+  printf '%s\n' \
+    '# Synthetic graph for the ideas fixtures.' \
+    'A|0|-|crate/src/x.rs|Alpha, the task a promoted row may name' \
+    | tr '|' '\t' > "$LINTBOX/.aurora/tasks.tsv"
+  printf '%s\n' \
+    '# Synthetic PLAN.md.' \
+    '| ID | Decision | Why |' \
+    '| D7 | A decision a settled row may cite | because |' \
+    > "$LINTBOX/PLAN.md"
+  printf '%s\n' "$@" | tr '|' '\t' > "$LINTBOX/.aurora/ideas.tsv"
+  OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"
+  STATUS=$?
+}
+
+section "lint: the real .aurora/ideas.tsv must pass (TOOL-8's acceptance is a"
+echo    "measurement -- ZERO findings, and unlike the graph this file has no"
+echo    "historical waiver, so the number is zero rather than zero-after-waivers)"
+
+cp "$REPO_ROOT/.aurora/tasks.tsv" "$LINTBOX/.aurora/tasks.tsv"
+cp "$REPO_ROOT/.aurora/ideas.tsv" "$LINTBOX/.aurora/ideas.tsv"
+cp "$REPO_ROOT/PLAN.md" "$LINTBOX/PLAN.md"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 0 "lint on the real .aurora/ideas.tsv"
+expect_out "ideas lint:" "the ideas section runs at all"
+expect_out "0 finding(s) waived, 0 finding(s)" "no ideas finding, and none waived either"
+expect_out "idea queue:" "the queue depth is reported"
+expect_out "next up" "the topmost open row is named (IDEA-31: file order is the priority signal)"
+expect_out "decide row(s)" "decide rows are surfaced"
+expect_out "QUESTION:" "a decide row prints its QUESTION, not just its id (D18)"
+expect_out "AGENTS.md, D18" "and points at the duty it is the backstop for"
+
+section "lint: an id GAP must FAIL -- the load-bearing check, because it is the"
+echo    "only trace the IDEA-24 append/rewrite race leaves behind"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-3|open|tester|third, with IDEA-2 gone|-'
+expect_status 1 "a hole in the IDEA-<n> sequence"
+expect_out "FINDING  idea-gap" "the gap is tagged idea-gap"
+expect_out "IDEA-2 is missing" "the missing id is named"
+expect_out "IDEA-24" "and the race it points to is cited, so it does not read as a numbering nit"
+expect_out "ideas lint: 2 rows" "the surviving rows are still counted"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-2|open|tester|second|-' \
+  'IDEA-3|open|tester|third|-'
+expect_status 0 "a contiguous sequence passes"
+expect_out "0 finding(s) waived, 0 finding(s)" "a gapless file is silent"
+
+section "lint: the rest of the ideas.tsv row checks, each shown FAILING (a"
+echo    "pass-only suite would accept a checker that was never wired up -- every"
+echo    "one of these passes against the real file today whether or not it exists)"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|open|tester|only four fields'
+expect_status 1 "an ideas row with the wrong field count"
+expect_out "FINDING  idea-fields" "the field-count finding is tagged idea-fields"
+expect_out "expected 5 (id/status/raised-by/idea/outcome)" "and says what it wanted"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-1|open|tester|first again|-'
+expect_status 1 "a duplicate idea id"
+expect_out "duplicate id IDEA-1" "the duplicate is named with both line numbers"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|open|tester|first|-' \
+  'NOTE-2|open|tester|not an IDEA-<n>|-'
+expect_status 1 "an id outside the IDEA-<n> form"
+expect_out "FINDING  idea-id" "a malformed id is tagged idea-id"
+expect_out "gap check" "and says why the form matters"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|opne|tester|status typo|-'
+expect_status 1 "a status outside the five-word vocabulary"
+expect_out "FINDING  idea-status" "the typo is tagged idea-status"
+expect_out "open|promoted|rejected|decide|settled" "the vocabulary is spelled out"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|open|tester|an open row that already has an outcome|TOOL-9'
+expect_status 1 "an open row whose outcome is not '-'"
+expect_out "FINDING  idea-outcome" "tagged idea-outcome"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|rejected|tester|a rejection with no reason|-'
+expect_status 1 "a rejected row with an empty outcome"
+expect_out "FINDING  idea-outcome" "the reasonless rejection is a finding"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|promoted|tester|promoted to a task that does not exist|GHOST -- and a note'
+expect_status 1 "a promoted row naming a task id that is not in the graph"
+expect_out "FINDING  idea-promoted" "tagged idea-promoted"
+expect_out "'GHOST'" "the bad token is quoted"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|promoted|tester|promoted to a real row|A -- and a note about it'
+expect_status 0 "a promoted row naming a real task passes"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|settled|tester|settled citing a decision that does not exist|D99 -- answered'
+expect_status 1 "a settled row citing a D<n> that is not in PLAN.md's log"
+expect_out "FINDING  idea-settled" "tagged idea-settled"
+expect_out "IDEA-26" "and names the failure mode: an answer recorded only in a TSV column"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|settled|tester|settled citing a real decision|D7 -- answered'
+expect_status 0 "a settled row citing a real decision passes"
+
+# D23's shape, one file over: a check whose input is missing must REFUSE, not
+# quietly pass. A skipped settled check is indistinguishable from a clean one.
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|settled|tester|settled, but the decision log is gone|D7 -- answered'
+rm -f "$LINTBOX/PLAN.md"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 1 "a settled row with no PLAN.md to check it against"
+expect_out "PLAN.md was not found" "the missing decision log refuses rather than skipping"
+
+section "lint: the queue report is unconditional (D18), and TOOL-7's waiver"
+echo    "syntax is reused rather than a second dialect being invented (D12)"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|decide|tester|a question with no owner|QUESTION: (a) this or (b) that'
+expect_status 0 "a decide row is not itself a finding"
+expect_out "1 decide row(s)" "it is counted"
+expect_out "QUESTION: (a) this or (b) that" "and its question is printed in full, not its id alone"
+
+# Independent of the 15-row open threshold: D18 makes the decide half
+# unconditional, and one open row is well under it.
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|open|tester|the only open row|-' \
+  'IDEA-2|decide|tester|a question|QUESTION: (a) or (b)'
+expect_out "decide row(s)" "decide rows print even with the open count far below 15"
+expect_no_out "at or over the 15" "and the 15-row nudge stays quiet below the threshold"
+expect_out "next up   IDEA-1" "the top open row is the first one in FILE order"
+
+lint_ideas \
+  '# fixture' \
+  'IDEA-1|open|tester|r1|-'  'IDEA-2|open|tester|r2|-'  'IDEA-3|open|tester|r3|-' \
+  'IDEA-4|open|tester|r4|-'  'IDEA-5|open|tester|r5|-'  'IDEA-6|open|tester|r6|-' \
+  'IDEA-7|open|tester|r7|-'  'IDEA-8|open|tester|r8|-'  'IDEA-9|open|tester|r9|-' \
+  'IDEA-10|open|tester|r10|-' 'IDEA-11|open|tester|r11|-' 'IDEA-12|open|tester|r12|-' \
+  'IDEA-13|open|tester|r13|-' 'IDEA-14|open|tester|r14|-' 'IDEA-15|open|tester|r15|-'
+expect_status 0 "fifteen open rows is not a finding"
+expect_out "at or over the 15" "but it does trigger the RECUR-IDEAS nudge AGENTS.md asks for"
+
+lint_ideas \
+  '# fixture' \
+  '# lint-waive: idea-gap IDEA-2  -- allocated and withdrawn before it was ever a row' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-3|open|tester|third|-'
+expect_status 0 "an ideas finding can be waived with TOOL-7's existing syntax"
+expect_out "1 finding(s) waived, 0 finding(s)" "the waiver is counted in the ideas summary, not hidden"
+expect_no_out "FINDING" "and the waived finding is not also printed"
+
+lint_ideas \
+  '# fixture' \
+  '# lint-waive: idea-gap IDEA-2  -- nothing to waive any more' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-2|open|tester|second|-'
+expect_status 1 "an ideas waiver that matches nothing is stale"
+expect_out "stale waiver" "so a licence nobody remembers granting cannot accumulate here either"
+expect_out "ideas.tsv line 2" "and the stale waiver names its own file, not just a line number"
+
+lint_ideas \
+  '# fixture' \
+  '# lint-waive: idea-gpa IDEA-2  -- typo in the check name' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-3|open|tester|third|-'
+expect_status 1 "an ideas waiver naming an unknown check is refused"
+expect_out "unknown check" "the typo is named rather than silently waiving nothing"
+expect_out "FINDING  idea-gap" "and the gap it failed to waive is still reported"
+
+section "lint: the two sections are independent -- a broken graph must not"
+echo    "suppress the ideas report, and vice versa"
+
+printf '%s\n' \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|crate/src/x.rs|Beta, unordered against Alpha' \
+  | tr '|' '\t' > "$LINTBOX/.aurora/tasks.tsv"
+printf '%s\n' \
+  '# fixture' \
+  'IDEA-1|open|tester|a perfectly good row|-' \
+  | tr '|' '\t' > "$LINTBOX/.aurora/ideas.tsv"
+printf '%s\n' '| D7 | A decision | because |' > "$LINTBOX/PLAN.md"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 1 "a graph finding alone still fails the run"
+expect_out "FINDING  overlap" "the graph finding is reported"
+expect_out "ideas lint: 1 rows, 0 waiver line(s), 0 finding(s) waived, 0 finding(s)" \
+  "and the clean ideas file is reported clean in its own summary"
+
 # ------------------------------------------------------------------ report
 
 printf '\n%s\n' "-----------------------------------------------------------"

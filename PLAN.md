@@ -14,7 +14,7 @@ Baseline commit: `d283600 [WIP]: Initial commit.`
 **0.5b (tessellation)**, **0.6 (model)**, **0.7 (f64 camera)**, **0.8 (overlay
 lines)**, **1.0 (command parser)**, **1.1 (modal session)**, **2.0 (ray math)**,
 **0.4b (extrusion)**, **5.0 (CPlane)**, **4.0 (gumball)**, **`GATE`** and every
-`TOOL-*` row through **`TOOL-7`** plus **`TOOL-14`**; `TOOL-8` … `TOOL-13` are
+`TOOL-*` row through **`TOOL-8`** plus **`TOOL-14`**; `TOOL-9` … `TOOL-13` are
 open tooling rows, so
 read `./scripts/task.sh status` rather than this sentence, which has now been stale
 twice (`IDEA-13`). The remaining `0.x` rows on the board are defect and dedupe follow-ups
@@ -114,12 +114,21 @@ and reorders the board; until then, read the wave as the priority and not the
 position within it.
 
 Run **`./scripts/task.sh lint`** after adding or editing a row in
-`.aurora/tasks.tsv` (`TOOL-7`). It checks fields, ids, deps, waves, cycles, and
-that every pair of rows sharing a file — including a directory containing one — is
-ordered by a transitive dependency path. It is expected to print **zero** findings
-and three waived ones; anything else is yours. The `awk` one-liners the
-`task-proposal` skill still documents saw 18 of the 64 real overlaps, so do not
-substitute them.
+`.aurora/tasks.tsv` (`TOOL-7`) **or in `.aurora/ideas.tsv` (`TOOL-8`)**. The graph
+half checks fields, ids, deps, waves, cycles, and that every pair of rows sharing a
+file — including a directory containing one — is ordered by a transitive dependency
+path. The ideas half checks five fields, ids that are unique **and gapless** (a hole
+is a row a concurrent whole-file write dropped, `IDEA-24`), the five-word status
+vocabulary, outcome-versus-status, and that every `promoted` row names a real task
+and every `settled` row cites a real `D<n>`. It is expected to print **zero**
+findings on both, and three waived ones on the graph; anything else is yours. The
+`awk` one-liners the `task-proposal` skill still documents saw 18 of the 64 real
+overlaps, so do not substitute them.
+
+`lint` also **prints the idea queue**: the `open` count, the topmost `open` row, and
+every `decide` row with its question in full. That is a backstop for the reporting
+duty in `AGENTS.md`, not the duty itself — it prints to your terminal, and D18 is
+about what reaches the user.
 
 `0.6` is done, so **`1.2`** (undo/redo) is claimable — it needs only `Document`,
 which is now a real, `Clone`-able, `PartialEq` snapshot unit — and **`GATE` waits
@@ -176,6 +185,80 @@ tolerance at all, and tolerant comparison not being transitive — are documente
 on the impl block and pinned by tests, so they cannot silently regress.
 
 ## Session log
+
+**2026-08-06** — **`TOOL-8` complete (as `riometer`, alone on the board).**
+`./scripts/task.sh lint` now reads `.aurora/ideas.tsv` as well as the graph.
+**Acceptance measured, not asserted: zero findings against the real file, and zero
+waived** — unlike the graph, this file needed no historical waiver. 51 idea rows,
+48 task rows, whole run still ~60 ms. `task_selftest.sh` grew from 130 to **212
+checks**; `cargo test` 573 passing, clippy and fmt clean.
+
+**Seven checks, and only one of them is load-bearing.** `idea-fields`, `idea-id`
+(duplicate, or an id outside `IDEA-<n>`), `idea-status`, `idea-outcome`
+(`open` ⇒ outcome exactly `-`, every other status ⇒ not `-`), `idea-promoted` (the
+outcome's first token is a row in `tasks.tsv`), `idea-settled` (the first token is a
+`D<n>` in `PLAN.md`'s decision log) — and **`idea-gap`**, which is the only one that
+catches the failure `IDEA-24` is actually about. The other six are typo-catchers and
+every one of them passes today whether or not it was implemented, which is exactly
+why the suite had to be shown failing rather than passing.
+
+**Shown failing, twice, because a pass-only suite proves nothing here** (`TOOL-2`'s
+lesson). A copy with the gap loop short-circuited to `if (1) continue` reddens **8**
+checks; a copy that never opens the file at all reddens **48**. Both mutations were
+run, not reasoned about.
+
+**Two things came out differently from the brief, both worth recording.**
+
+1. **`PLAN.md` had to become a third input**, because the `settled` check needs the
+   decision log and nothing else holds it. That is a read, never a write — the same
+   move `TOOL-9` makes for cross-references. It also forced the one non-obvious
+   structural decision: `PLAN.md` is dispatched **first and always `next`s**, before
+   the waiver rule, because it documents the waiver syntax inside a fenced code
+   block and would otherwise report its own example as a waiver naming the unknown
+   check `<check>`. A lint that fails on the documentation of itself is a good
+   reminder that "read one more file" is not free.
+2. **The ideas check names are prefixed `idea-*` rather than reusing `fields`/`id`.**
+   A waiver keys on the check name plus its args, and `fields` keys on a line
+   number — line 40 exists in both files, so the unprefixed form would let one
+   waiver silence a finding in a file it was never written about. Cheap to get right
+   once; invisible if got wrong.
+
+**`TOOL-7`'s waiver syntax was reused unchanged and it fit** — the D12 note naming
+"any later `ideas.tsv` field check" as its intended second consumer was correct.
+Adding seven names to `known[]` bought the mandatory reason, the unknown-check
+guard and the stale-waiver report for free, and all three are asserted against
+`idea-gap` in the selftest so the reuse is measured rather than claimed. One thing
+did need widening: a stale-waiver finding now names **which file** the waiver is in,
+which was unambiguous while only one file could carry one.
+
+**Two instructions parked in rejected `ideas.tsv` rows were discharged in passing**,
+which is the `IDEA-30`/`TOOL-9` shape working by luck rather than by mechanism.
+`IDEA-31` asked for the topmost `open` row to be printed — it is, on the `next up`
+line, for one `printf` inside a pass that was happening anyway. `IDEA-7` asked for
+`%-9s` to be widened to `%-11s`; `TOOL-7` had already done it, so there was nothing
+to do, which is only knowable by looking. Neither was surfaced by any tool. That is
+the argument for `TOOL-9`, restated with two more data points.
+
+**What the queue report deliberately does NOT do** (D18, amended into this row's
+section mid-flight): it does not discharge the reporting duty. It prints the `open`
+count, the 15-row nudge, the top `open` row and every `decide` row *with its
+question word-wrapped in full* — but to an agent's terminal, and D18 is about what
+reaches the user. The `decide` half is **not** gated on the 15-row threshold; the
+two are independent and the selftest pins that both ways.
+
+**Boundaries held:** `.aurora/ideas.tsv` is read-only here (`RECUR-IDEAS` owns it,
+and a lint that repairs its own input destroys the evidence `idea-gap` exists to
+surface), no lock and no `idea add` subcommand, no CI leg (`ci.yml` is `TOOL-6`'s
+file), and `ideas.tsv` was neither reordered nor reformatted — file order is the
+priority signal (D13).
+
+**Not verified locally: `shellcheck`.** It is not installed on this machine and D22
+forbids fetching it from npm, so CI's `scripts` job is the gate for this change.
+The `awk` was written for portability rather than for the awk in front of it —
+`match`/`substr` instead of `split()` on a single-character `"|"`, whose literal-vs-
+regex treatment differs between awks — because CI runs mawk and this machine runs
+BSD awk, and a portability difference in a lint is a check that quietly stops
+checking. Bash 3.2 was verified directly (`/bin/bash`, 3.2.57), not assumed.
 
 **2026-08-06** — **`TOOL-14`: `PLAN.md` citations migrated to symbols (D24), as
 `keogram`, and this is a SECOND task in one session at the user's explicit
@@ -5322,6 +5405,37 @@ comes out at two.
 `TOOL-3` — and all three are now waived in `.aurora/tasks.tsv`. The reasoning
 above still holds where it matters: this row adds **no** finding, and
 `./scripts/task.sh lint` will say so. Expect `3 finding(s) waived, 0 finding(s)`.
+
+#### What landed (2026-08-06, as `riometer`)
+
+Done, exactly as specified: seven `idea-*` checks, the queue report, zero findings
+against the live file and zero waived. The prediction in the paragraph above held —
+the graph half still reports `3 finding(s) waived, 0 finding(s)`. Full reasoning is
+in the Session log entry; three things belong here because the *next* owner of
+`scripts/task.sh` needs them:
+
+- **`lint` now reads three files in one `awk` pass**, dispatched on `FILENAME`:
+  `.aurora/tasks.tsv`, `.aurora/ideas.tsv`, and `PLAN.md` for its decision log
+  alone. `PLAN.md` is matched **first** and always `next`s, because it documents the
+  waiver syntax in a fenced block and would otherwise report its own example as a
+  malformed waiver. Do not move that rule below the waiver rule.
+- **Every existing pattern is now guarded by `FILENAME`.** The old bare `{ ... }`
+  row block would have consumed `ideas.tsv` rows as task rows. A new check must say
+  which file it reads.
+- **Check names for a new file must be prefixed.** `fields` and `id` are the graph's;
+  `idea-fields` and `idea-id` are the queue's. A waiver keys on the check name plus
+  its args, and `fields` keys on a *line number*, which is not unique across files.
+
+`TOOL-7`'s waiver syntax was reused unchanged and needed no extension beyond seven
+entries in `known[]`, which settles the D12 note above: it did fit, and there is no
+second dialect. One widening, for the same reason as the prefixes — a stale-waiver
+finding now names the file the waiver lives in.
+
+**Still open after this row, and deliberately:** no CI leg (`ci.yml` is `TOOL-6`'s),
+no gate on `done` (`TOOL-11` scopes that), and no write path of any kind to
+`ideas.tsv`. `IDEA-47` — pinning the waiver *count* in the selftest rather than the
+waiver *list* — is untouched and still open; this row added no waiver, so the pinned
+`3` is still correct, but the row's argument is unaffected.
 
 ### TOOL-9 — a task cannot see what other sections say about it (promoted from `IDEA-30`, 2026-08-06)
 
