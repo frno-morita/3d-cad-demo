@@ -57,10 +57,11 @@ Usage:
   scripts/task.sh release <id>              # abandon a claim
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # tasks currently claimed
+  scripts/task.sh lint                      # check the task graph is coherent
 
 Exit codes:
   0  success
-  1  refused (verification failed, task blocked, or claim lost)
+  1  refused (verification failed, task blocked, claim lost, lint findings)
   2  usage error
   3  `next` found nothing available
 EOF
@@ -81,6 +82,51 @@ field() { # field <id> <n>
 }
 
 exists() { rows | awk -F'\t' -v id="$1" '$1 == id { found=1 } END { exit !found }'; }
+
+# The file-ownership overlap rule, in awk, written ONCE and shared by `lint`
+# (which checks every pair of ROWS in the graph) and `claim` (which checks the
+# pair of live SESSIONS). Two copies of one rule is how the two commands end up
+# disagreeing about what "shares a file" means; the crate half of this repo is
+# carrying two open tasks (0.1a, 0.2a) that exist only because a rule was written
+# twice, so it is not a hypothetical cost.
+#
+# A row may own a DIRECTORY (`crate/src/model`, `crate/src/kernel/topo`), so
+# equality is not enough: containment in either direction is an overlap too, and
+# exact-string comparison is what made the hand-run awk snippet in the
+# task-proposal skill blind to `0.6` vs `0.6a`.
+awk_overlap_fns() {
+  cat <<'AWK'
+function overlaps(fa, fb) {
+  if (fa == "-" || fb == "-" || fa == "" || fb == "") return 0
+  if (fa == fb) return 1
+  if (substr(fb, 1, length(fa) + 1) == fa "/") return 1
+  if (substr(fa, 1, length(fb) + 1) == fb "/") return 1
+  return 0
+}
+
+# Human-readable description of how two comma-separated `files:` columns
+# overlap, or "" when they are disjoint. `a <> b` marks directory containment.
+function shared_desc(csv_a, csv_b,   a, b, na, nb, i, j, out, one) {
+  na = split(csv_a, a, ",")
+  nb = split(csv_b, b, ",")
+  out = ""
+  for (i = 1; i <= na; i++) {
+    for (j = 1; j <= nb; j++) {
+      if (!overlaps(a[i], b[j])) continue
+      if (a[i] == b[j]) one = a[i]; else one = a[i] " <> " b[j]
+      if (out == "") out = one; else out = out ", " one
+    }
+  }
+  return out
+}
+AWK
+}
+
+# Shared files between two `files:` columns, "" when disjoint.
+shared_files() { # shared_files <csv-a> <csv-b>
+  awk -v a="$1" -v b="$2" "$(awk_overlap_fns)"'BEGIN { print shared_desc(a, b) }' </dev/null
+  return 0
+}
 
 deps_of()  { field "$1" 3; }
 files_of() { field "$1" 4; }
@@ -133,8 +179,12 @@ was_forced() { [[ -f "$DONE/$1" ]] && grep -q '^forced: yes$' "$DONE/$1"; }
 # --------------------------------------------------------------------- actions
 
 cmd_status() {
-  printf '%-9s %-5s %-10s %s\n' "ID" "WAVE" "STATE" "DETAIL"
-  printf '%-9s %-5s %-10s %s\n' "---------" "----" "----------" "------"
+  # Ids are padded to 11, not 9: `RECUR-IDEAS` is 11 characters and used to break
+  # every column to its right (IDEA-7, which was rejected as too small for a row
+  # and delegated to whoever next edited this file). Widen this again, in all six
+  # places at once, if a longer id ever appears.
+  printf '%-11s %-5s %-10s %s\n' "ID" "WAVE" "STATE" "DETAIL"
+  printf '%-11s %-5s %-10s %s\n' "-----------" "----" "----------" "------"
   local id state detail
   while IFS=$'\t' read -r id wave _deps _files title; do
     state="$(state_of "$id")"
@@ -149,7 +199,7 @@ cmd_status() {
       blocked)   detail="waiting on: $(unmet_deps "$id")" ;;
       available) detail="$title" ;;
     esac
-    printf '%-9s %-5s %-10s %s\n' "$id" "$wave" "$state" "$detail"
+    printf '%-11s %-5s %-10s %s\n' "$id" "$wave" "$state" "$detail"
   done < <(rows)
   return 0
 }
@@ -175,6 +225,215 @@ cmd_next() {
   fi
   return 0
 }
+
+# ------------------------------------------------------------------------ lint
+#
+# Nothing used to check the graph itself (TOOL-7). The task-proposal skill asked
+# every filing agent to run two awk one-liners by hand; all three problems with
+# that were measured against the live file rather than assumed:
+#
+#   1. The overlap snippet was adjacent-pairs-only. It sorted `file<TAB>id` and
+#      compared each line with the previous one, so for a file owned by n rows it
+#      reported n-1 of the n(n-1)/2 pairs. That is not an academic gap: `TOOL-1`
+#      is unordered against THREE other owners of this very file, and the
+#      hand-audit that promoted this task found only one of them.
+#   2. It compared exact strings, so a row owning a directory was invisible.
+#   3. It proved nothing on its own -- it printed 18 overlaps and left a human to
+#      trace a dep path for each, which is the step that gets skipped.
+#
+# So the dep path is computed TRANSITIVELY here and every pair is checked. What
+# this deliberately does NOT do: gate `done` (graph incoherence is usually not
+# the finishing agent's doing -- IDEA-17 is the open question there), and it does
+# not look at row ORDER, which is the priority signal and a human judgement.
+awk_lint_body() {
+  cat <<'AWK'
+BEGIN {
+  FS = "\t"
+  nrow = 0; nid = 0; nfind = 0; nwaive = 0
+  # Waivable check names. A typo in a waiver would otherwise silently waive
+  # nothing, which is the same broken-window failure the waiver exists to avoid.
+  known["overlap"] = 1   # two rows own the same file with nothing ordering them
+  known["fields"]  = 1   # not five tab-separated fields
+  known["id"]      = 1   # duplicate id
+  known["dep"]     = 1   # deps names a row that does not exist
+  known["wave"]    = 1   # wave below a dependency's wave, or non-numeric
+  known["cycle"]   = 1   # dependency cycle
+  known["waiver"]  = 1   # a malformed waiver line
+}
+
+# Key a finding so a waiver can name it. `overlap` is symmetric, so its two ids
+# are sorted: a waiver must not depend on which order the lint happened to walk
+# the rows in.
+function fkey_of(check, args,   a, b, n, m, i, t, s) {
+  n = split(args, a, /[ \t]+/)
+  # Compact first. split() on a string with leading whitespace yields an empty
+  # first token, which would leave `overlap B A` at three tokens and silently
+  # skip the sort below -- so the waiver would only match the order the lint
+  # happened to print. The selftest caught exactly that.
+  m = 0
+  for (i = 1; i <= n; i++) if (a[i] != "") { m++; b[m] = a[i] }
+  if (check == "overlap" && m == 2 && b[1] > b[2]) { t = b[1]; b[1] = b[2]; b[2] = t }
+  s = check
+  for (i = 1; i <= m; i++) s = s " " b[i]
+  return s
+}
+
+# Findings are buffered, not printed: waiver lines may appear anywhere in the
+# file, including after the row a finding is about.
+function add(check, args, msg) {
+  nfind++
+  fchk[nfind] = check
+  fkey[nfind] = fkey_of(check, args)
+  fmsg[nfind] = msg
+}
+
+function trim(s) { gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); return s }
+
+function abbrev(s) { gsub(/\t/, "<TAB>", s); return substr(s, 1, 60) }
+
+# Waiver syntax, deliberately generic so a later check reuses it rather than
+# inventing a second dialect (D12):
+#     # lint-waive: <check> <args...>  -- reason
+/^#[ \t]*lint-waive:/ {
+  body = $0
+  sub(/^#[ \t]*lint-waive:[ \t]*/, "", body)
+  sep = index(body, "--")
+  if (sep == 0) {
+    add("waiver", FNR, "line " FNR ": lint-waive has no '-- <reason>'. A waiver nobody can date or justify is indistinguishable from a bug: " abbrev(body))
+    next
+  }
+  args = trim(substr(body, 1, sep - 1))
+  reason = trim(substr(body, sep + 2))
+  if (args == "") { add("waiver", FNR, "line " FNR ": lint-waive names no check"); next }
+  if (reason == "") { add("waiver", FNR, "line " FNR ": lint-waive for '" args "' has an empty reason"); next }
+  split(args, wa, /[ \t]+/)
+  if (!(wa[1] in known)) {
+    add("waiver", FNR, "line " FNR ": lint-waive names unknown check '" wa[1] "' (a typo here waives nothing)")
+    next
+  }
+  key = fkey_of(wa[1], substr(args, length(wa[1]) + 1))
+  waiver[key] = reason
+  wline[key] = FNR
+  nwaive++
+  next
+}
+
+/^#/ { next }
+/^[ \t]*$/ { next }
+
+{
+  nrow++
+  if (NF != 5) {
+    add("fields", FNR, "line " FNR " has " NF " tab-separated field(s), expected 5 (id/wave/deps/files/title): " abbrev($0))
+    next
+  }
+  if ($1 in wave) {
+    add("id", $1, "duplicate id " $1 " on lines " line[$1] " and " FNR)
+    next
+  }
+  nid++
+  ids[nid] = $1
+  wave[$1] = $2; deps[$1] = $3; files[$1] = $4; line[$1] = FNR
+  if ($2 !~ /^[0-9]+$/) add("wave", $1, $1 " has a non-numeric wave '" $2 "'")
+}
+
+END {
+  # Direct edges, plus the two checks that only need one edge at a time.
+  for (i = 1; i <= nid; i++) {
+    id = ids[i]
+    if (deps[id] == "-" || deps[id] == "") continue
+    n = split(deps[id], d, ",")
+    for (j = 1; j <= n; j++) {
+      dep = trim(d[j])
+      if (dep == "") continue
+      if (!(dep in wave)) {
+        add("dep", id " " dep, id " depends on " dep ", which is not a row in the graph")
+        continue
+      }
+      if (dep == id) { add("cycle", id, id " depends on itself"); continue }
+      reach[id, dep] = 1
+      if (wave[id] + 0 < wave[dep] + 0)
+        add("wave", id " " dep, id " is wave " wave[id] " but depends on " dep " in wave " wave[dep] "; a task cannot run before its own dependency")
+    }
+  }
+
+  # Transitive closure (Floyd-Warshall). nid is a few dozen, so cubic is free,
+  # and this is the whole point of the task: "0.7 and 2.1 are ordered" must be
+  # something the checker establishes, not something a reader asserts.
+  for (k = 1; k <= nid; k++) {
+    kk = ids[k]
+    for (i = 1; i <= nid; i++) {
+      ii = ids[i]
+      if (!((ii, kk) in reach)) continue
+      for (j = 1; j <= nid; j++) {
+        jj = ids[j]
+        if ((kk, jj) in reach) reach[ii, jj] = 1
+      }
+    }
+  }
+
+  for (i = 1; i <= nid; i++)
+    if ((ids[i], ids[i]) in reach)
+      add("cycle", ids[i], ids[i] " is in a dependency cycle (it transitively depends on itself), so nothing can ever be claimed on that path")
+
+  # Every pair, both directions of containment.
+  for (i = 1; i <= nid; i++) {
+    for (j = i + 1; j <= nid; j++) {
+      a = ids[i]; b = ids[j]
+      desc = shared_desc(files[a], files[b])
+      if (desc == "") continue
+      if ((a, b) in reach || (b, a) in reach) continue
+      add("overlap", a " " b, a " + " b " both own " desc " with no dependency path either way, so nothing orders them")
+    }
+  }
+
+  shown = 0; waived = 0
+  for (i = 1; i <= nfind; i++) {
+    if (fkey[i] in waiver) { used[fkey[i]] = 1; waived++; continue }
+    shown++
+    printf "FINDING  %-8s %s\n", fchk[i], fmsg[i]
+  }
+
+  # A waiver that no longer matches anything is stale, and a stale waiver is a
+  # licence nobody remembers granting.
+  for (key in waiver) {
+    if (key in used) continue
+    shown++
+    printf "FINDING  %-8s line %d: stale waiver -- nothing matches '%s' any more, so delete it\n", "waiver", wline[key], key
+  }
+
+  printf "\ngraph lint: %d rows, %d waiver line(s), %d finding(s) waived, %d finding(s)\n",
+    nrow, nwaive, waived, shown
+  if (shown == 0) {
+    print "OK: fields, ids, deps and waves check out, and every overlapping file pair is ordered by a dependency path."
+    exit 0
+  }
+  exit 1
+}
+AWK
+}
+
+cmd_lint() {
+  local rc=0
+  awk "$(awk_overlap_fns)$(awk_lint_body)" "$TASKS" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo >&2
+    echo "Fix the ROW, not the lint:" >&2
+    echo "  overlap  add the dep edge in the direction the work must happen, or" >&2
+    echo "           narrow one row's files: column. Do NOT add a retroactive dep" >&2
+    echo "           to an already-done task -- waive it instead." >&2
+    echo "  waiver   an overlap that is genuinely historical is recorded in" >&2
+    echo "           .aurora/tasks.tsv as a comment the lint reads:" >&2
+    echo "             # lint-waive: overlap <idA> <idB>  -- why" >&2
+    echo >&2
+    echo "This is advisory: 'done' deliberately does not gate on it, because a" >&2
+    echo "graph defect is usually not the finishing agent's doing." >&2
+    return 1
+  fi
+  return 0
+}
+
+# ------------------------------------------- claim / done / release / show / mine
 
 cmd_claim() {
   local id="${1:-}" who="${2:-${AURORA_AGENT:-$(whoami)-$$}}"
@@ -216,6 +475,29 @@ cmd_claim() {
     echo "  If it is a DIFFERENT agent using the same name, stop and set a" >&2
     echo "  distinct AURORA_AGENT: duplicate names make 'mine', ownership and" >&2
     echo "  stale-claim takeover meaningless." >&2
+  fi
+
+  # A dep edge orders the ROWS, not the SESSIONS. `lint` proves the static graph
+  # is ordered; it cannot see that two agents are inside overlapping rows RIGHT
+  # NOW, which is when the damage happens (D11): the neighbour is mid-edit, the
+  # shared tree is red, and whoever reaches `done` first compiles the other's
+  # half-written code. A warning rather than a refusal, because the dep edge may
+  # make it legitimate and the agent may be taking over a stale claim -- the
+  # point is that the collision is visible at the moment it starts instead of at
+  # a `done` refusal an hour later.
+  local conflicts cid cowner cfiles
+  conflicts="$(claim_file_conflicts "$id")"
+  if [[ -n "$conflicts" ]]; then
+    echo >&2
+    echo "warning: '$id' shares files with a LIVE claim:" >&2
+    while IFS=$'\t' read -r cid cowner cfiles; do
+      printf '  %-11s %-12s %s\n' "$cid" "$cowner" "$cfiles" >&2
+    done <<< "$conflicts"
+    echo "  A dependency edge orders the ROWS, not the SESSIONS: while both are" >&2
+    echo "  live the tree carries both halves, so whoever reaches 'done' first" >&2
+    echo "  compiles the other's work in progress." >&2
+    echo "  Talk to that owner before touching a shared file, or wait for them." >&2
+    echo "  If their claim is stale: 'task.sh release <id>' then re-claim." >&2
   fi
 
   echo
@@ -269,6 +551,23 @@ offending_files() { # offending_files <log>
   return 0
 }
 
+# Live claims other than <id> whose files overlap <id>'s, one per line:
+#   <other-id><TAB><owner><TAB><shared files>
+claim_file_conflicts() { # claim_file_conflicts <id>
+  local self="$1" own id other_files shared
+  own="$(files_of "$self")"
+  if [[ "$own" == "-" ]]; then return 0; fi
+  while IFS=$'\t' read -r id _w _d other_files _t; do
+    if [[ "$id" != "$self" ]] && is_claimed "$id"; then
+      shared="$(shared_files "$own" "$other_files")"
+      if [[ -n "$shared" ]]; then
+        printf '%s\t%s\t%s\n' "$id" "$(owner_of "$id")" "$shared"
+      fi
+    fi
+  done < <(rows)
+  return 0
+}
+
 # Other live claims held by <who>, excluding <exclude-id>. Space separated.
 owner_other_claims() { # owner_other_claims <exclude-id> <who>
   local self="$1" who="$2" id out=""
@@ -294,7 +593,7 @@ blame_context() {
         echo "Other agents hold claims right now:" >&2
       fi
       any=1
-      printf '  %-9s %s since %s\n' "$id" "$(owner_of "$id")" "$(claimed_at "$id")" >&2
+      printf '  %-11s %s since %s\n' "$id" "$(owner_of "$id")" "$(claimed_at "$id")" >&2
       echo "            files: $files" >&2
     fi
   done < <(rows)
@@ -518,7 +817,7 @@ cmd_mine() {
   while IFS=$'\t' read -r id _w _d _f t; do
     if is_claimed "$id"; then
       if [[ -z "$who" || "$(owner_of "$id")" == "$who" ]]; then
-        any=1; printf '%-9s %s (%s)\n' "$id" "$t" "$(owner_of "$id")"
+        any=1; printf '%-11s %s (%s)\n' "$id" "$t" "$(owner_of "$id")"
       fi
     fi
   done < <(rows)
@@ -536,6 +835,7 @@ case "${1:-status}" in
   release) shift; cmd_release "$@" ;;
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
+  lint)    shift; cmd_lint "$@" ;;
   *)
     usage
     exit 2 ;;

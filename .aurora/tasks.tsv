@@ -16,6 +16,32 @@
 # A leaf task unblocks nothing, so it is the right pick only for a surplus agent.
 # Keep that ordering when adding rows, or `next` will misdirect the next agent.
 #
+# `./scripts/task.sh lint` checks this file: five fields, unique ids, deps that
+# exist, no wave below a dependency's wave, no cycles, and every pair of rows
+# that share a file (including a directory containing a file) ordered by a
+# dependency path in one direction. Run it after adding or editing a row.
+#
+# A finding that must stand is waived here, explicitly and with a reason:
+#   # lint-waive: <check> <args...>  -- reason
+# For `overlap` the args are the two ids, in either order. Waive only what is
+# genuinely unfixable -- a stale waiver is itself a finding.
+#
+# The three below are one defect with one shape: TOOL-1 carries deps of `-` and
+# landed before the TOOL-3 -> TOOL-4 -> TOOL-5 chain existed, so nothing ever
+# ordered it against the other three owners of scripts/task.sh. It stayed safe
+# only because TOOL-1 was wave 0 and happened to land first. All four are done,
+# and adding a retroactive dep edge to a done task would falsify the history the
+# graph is supposed to record, so they are waived rather than "fixed".
+#
+# Worth noting for whoever adds the next scripts/task.sh row: TOOL-7's brief
+# predicted ONE finding here (TOOL-1 + TOOL-3). The hand-audit that wrote that
+# prediction missed TOOL-1 + TOOL-4 and TOOL-1 + TOOL-5 -- which is precisely the
+# adjacent-pairs blindness the lint was promoted to end, reproduced inside its own
+# acceptance criterion.
+# lint-waive: overlap TOOL-1 TOOL-3  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
+# lint-waive: overlap TOOL-1 TOOL-4  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
+# lint-waive: overlap TOOL-1 TOOL-5  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
+#
 TOOL-1	0	-	scripts/task.sh	Fix task.sh exit codes: done/mine reported failure on success
 SETUP-1	0	-	crate/src/lib.rs,crate/src/kernel/mod.rs,crate/src/model/mod.rs,crate/src/command/mod.rs	Module skeleton: create every mod.rs and register all modules in lib.rs
 SETUP-2	0	SETUP-1	crate/src/kernel/tol.rs,crate/src/kernel/geotrait.rs,crate/src/kernel/topo/id.rs	Contracts: Tolerance + ParametricCurve/Surface signatures with todo!() bodies; EntityId REAL and frozen (D10)
@@ -54,5 +80,13 @@ GATE	3	0.5b,0.6,0.8,0.4b	crate/src/renderer.rs,crate/src/wasm_api.rs,crate/tests
 0.5c	4	0.5b	crate/src/kernel/tess.rs	Refine curved edges in tessellation: tess.rs refuses them as TessError::CurvedEdge, so an arc-sided face cannot render at all -- needs the RENDER chord budget decided first (not Tolerance::linear: 1e-7 m puts ~1700 segments on a 1 m quarter-arc)
 0.8a	4	GATE	crate/src/geometry/extrude.rs,crate/src/geometry/primitives.rs,crate/src/geometry/mod.rs,crate/tests/gate.rs	Finish D9: delete geometry/extrude.rs and the f32 model primitives it feeds (box_solid/prism/plane), keep ground_quad, and freeze the oracle numbers gate.rs currently compares against. GATE cleared wasm_api.rs but primitives.rs is not a GATE file
 0.7a	5	GATE,0.8a,2.1	crate/src/uniforms.rs,crate/src/shaders/grid.wgsl,crate/src/renderer.rs,crate/tests/gate.rs	Globals carries the RenderOrigin: fold the offset inside Globals::new where the host can test it (renderer.rs composes it today, so gate.rs can only re-write the formula), and have grid.wgsl add it back so the 10 m lines and the world axes stay anchored to model space instead of following the render origin
+4.1	7	4.0,2.3	crate/src/renderer.rs,crate/src/scene.rs,crate/src/wasm_api.rs	Draw the gumball and wire it up: HandleShape strokes/region/marker into the 0.8 overlay pipeline, plus wasm entry points for hit_test and a pointer drag. 4.0 built the whole widget and nothing consumes it, so it is complete and invisible
 TOOL-8	3	TOOL-7	scripts/task.sh,scripts/task_selftest.sh	lint reads ideas.tsv too: 5 fields, unique and GAPLESS ids (a gap is a row lost to IDEA-24's race), status vocabulary, outcome-vs-status, promoted ids exist in tasks.tsv; and print the open count plus every decide row so AGENTS.md's reporting duty is measured, not remembered
-RECUR-IDEAS	3	-	.aurora/ideas.tsv	RECURRING -- release, NEVER done: promote the top open idea in ideas.tsv into a task row, or reject it with a reason. One idea per session
+TOOL-9	4	TOOL-8	scripts/task.sh,scripts/task_selftest.sh	show (and therefore claim) surfaces cross-references: every PLAN.md section that mentions an id outside the id's own section, and every ideas.tsv row naming it -- an instruction addressed to one task hides inside another's section today (2.2's section is where RECUR-IDEAS is told how to judge IDEA-8) and five open ideas rows name 2.1 with nothing summing them
+TOOL-11	5	TOOL-9	scripts/task.sh,scripts/task_selftest.sh	Scope done's gate to the finishing task's own files (D23): Rust legs always, plus shellcheck+selftest when it owns a scripts/*.sh and pnpm typecheck when it owns a .svelte/.ts. Missing tool REFUSES, never SKIPPED -- the silent-skip failure PLAN.md records for TOOL-4's wasm leg
+TOOL-13	6	TOOL-11	scripts/task.sh,scripts/task_selftest.sh	lint measures row ORDER, the one priority signal nothing checks: a LEAF (unblocks nothing) placed above a non-leaf in the SAME wave is a finding, waivable as 'order <id>'. 8 rows are misplaced today and every one of them is available, so a wave-3 agent following the documented convention takes 3.0 (unblocks 0) over 0.6a and TOOL-8 (3 each)
+TOOL-10	3	TOOL-7	.opencode/skill/task-proposal/SKILL.md,.opencode/skill/task-coordination/SKILL.md	Point the coordination skills at 'task.sh lint' instead of the two by-hand awk snippets: the documented overlap check saw 18 of the 64 real overlapping pairs, compares exact strings so a directory containing another row's file is invisible, and the "one historical exception" it names is actually three pairs, all waived in tasks.tsv now
+TOOL-12	3	-	crate/tests/purity.rs	Make invariant 1 a test: no module outside renderer/scene/wasm_api may name wgpu, wasm-bindgen or web-sys in ANY form, cfg_attr included. camera.rs:21,30 violates it today and all four done legs pass, because the host build compiles the attribute out and the wasm build accepts it
+TOOL-14	3	TOOL-6	scripts/check_citations.sh,.github/workflows/ci.yml	Citations cite SYMBOLS, not line numbers (D24, resolves IDEA-26): migrate all 125 file:line refs in PLAN.md's live sections to `file#anchor` where the anchor is a literal that must appear in the file, freeze the 119 dated refs in the four historical sections, and gate both halves in CI -- every anchor resolves, and a NEW file:line ref in a live section is a finding
+RECUR-IDEAS	3	-	.aurora/ideas.tsv	RECURRING -- release, NEVER done: triage ideas.tsv from the TOP -- reject/decide/settled/merge are cheap and UNCAPPED and a row may stay open (D13/D14) -- then PROMOTE AT MOST ONE surviving row, LAST, and report every decide row to the user (D18)
+SETUP-3	8	4.1,0.7a,0.8a,TOOL-11,TOOL-13,TOOL-14,TOOL-6,TOOL-12	crate/Cargo.toml,crate/src/lib.rs,crate/src/renderer.rs,crate/src/scene.rs,crate/src/wasm_api.rs,crate/src/camera.rs,crate/src/shaders,crate/tests,package.json,.github/workflows/ci.yml,Cargo.toml,scripts/task.sh	SINGLE AGENT, idle board, re-opens the closed lib.rs: split the crate into a pure aurora-kernel whose MANIFEST cannot name the GPU stack and a thin aurora-wasm holding renderer/scene/wasm_api, making invariant 1 a compile error instead of a convention. Widest blast radius on the board -- rewires wasm-pack, CI and task.sh paths

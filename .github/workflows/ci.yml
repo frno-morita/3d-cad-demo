@@ -3,9 +3,10 @@
 # `scripts/task.sh done` already gates every task on tests + clippy + fmt +
 # wasm32, but it only ever runs on the machine of whichever agent is finishing,
 # against whatever is in that agent's working tree. CI is the other half: it
-# runs on the merged result, and it covers the two legs `done` cannot -- the
-# Svelte side (`pnpm typecheck`) and the shell scripts the whole coordination
-# mechanism depends on (`shellcheck`, `task_selftest.sh`).
+# runs on the merged result, and it covers the three legs `done` cannot -- the
+# Svelte side (`pnpm typecheck`), the shell scripts the whole coordination
+# mechanism depends on (`shellcheck`, `task_selftest.sh`), and the supply-chain
+# hardening that governs whether installing a dependency is safe at all.
 #
 # Jobs are split so a failure names the layer. They are deliberately NOT
 # collapsed into one job: the Rust core must stay runnable without Node, which
@@ -34,6 +35,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Runs FIRST, and `web` waits on it, because it verifies the guards that govern
+  # installing -- checking them after `pnpm install` would be checking the lock on
+  # a door already opened. It deliberately does not install anything itself.
+  #
+  # It exists because a hardening setting in this repo was silently inert for an
+  # unknown length of time: `.npmrc` carried `enable-pre-post-scripts=false`, which
+  # pnpm 11 does not read from that file, while npm warned that the unknown key
+  # "will stop working in the next major version of npm". Neither tool errors on
+  # this, and pnpm does not warn about a misspelled key in pnpm-workspace.yaml
+  # either, so the whole class of mistake fails OPEN and is invisible to review.
+  # Reading the config cannot tell you whether you are protected; the script asks
+  # pnpm, which is what reported `undefined` for the broken arrangement.
+  supply-chain:
+    name: Supply chain — hardening is in force
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # corepack, so the pnpm under test is the pinned one. The script asserts
+      # this too: pnpm's defaults and config precedence differ between majors, so
+      # a check run against an unpinned pnpm measures a different program.
+      - run: corepack enable
+
+      - run: pnpm verify:supply-chain
+
   # The WGSL gate (TOOL-6) deliberately has no job of its own. It lives in
   # `crate/tests/shaders.rs` and therefore runs inside `pnpm test:core` below --
   # and, more importantly, inside `scripts/task.sh done`, which is the only place
@@ -85,6 +115,9 @@ jobs:
   web:
     name: Svelte chrome — typecheck
     runs-on: ubuntu-latest
+    # This is the only job that runs `pnpm install`, so it is the only one that can
+    # execute third-party code. It does not start until the hardening verifies.
+    needs: supply-chain
     steps:
       - uses: actions/checkout@v4
 
@@ -166,3 +199,19 @@ jobs:
       # a missing target would otherwise turn those assertions into skips.
       - name: task.sh selftest
         run: ./scripts/task_selftest.sh
+
+      # PLAN.md's code citations (D24). Two gates in one script: every
+      # `file#anchor` still resolves, and no live design section has gone back to
+      # citing line numbers. Both are pure text over files already checked out,
+      # so this costs milliseconds and needs no toolchain.
+      #
+      # The selftest runs FIRST and is not optional: this checker passes trivially
+      # on a document with no citations, so "it exited 0" means nothing until the
+      # fixtures have shown it can go red. It has already earned that -- the
+      # fixtures found a `pipefail` bug that made every line-number finding exit
+      # silently.
+      - name: PLAN.md citation checker selftest
+        run: ./scripts/check_citations.sh --selftest
+
+      - name: PLAN.md citations resolve
+        run: ./scripts/check_citations.sh

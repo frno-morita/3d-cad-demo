@@ -61,6 +61,11 @@ chmod +x "$TASK"
 #            test that expected a claim on a task it had just completed --
 #            completing a task releases its claim)
 #   RECUR-X  recurring: `done` must refuse it outright
+#   D        owns A's file, so `claim` has a live-claim file collision to warn
+#            about (TOOL-7). Deliberately unordered against A: this graph is a
+#            fixture for the CLAIM checks, not a specimen of a coherent graph --
+#            `lint` is exercised against its own fixtures further down, and
+#            against the real board.
 printf '%s\n' \
   '# Synthetic graph for scripts/task_selftest.sh. Not the real board.' \
   '' \
@@ -68,6 +73,7 @@ printf '%s\n' \
   "B	0	A	crate/src/b.rs	Beta, waits on A" \
   "C	1	-	crate/src/c.rs	Gamma, an independent leaf" \
   "RECUR-X	1	-	.aurora/ideas.tsv	RECURRING -- never done" \
+  "D	1	-	crate/src/lib.rs	Delta, shares Alpha's file on purpose" \
   > "$SANDBOX/.aurora/tasks.tsv"
 
 cat > "$SANDBOX/crate/Cargo.toml" <<'EOF'
@@ -228,6 +234,14 @@ expect_out() { # expect_out <fixed-string> <description>
   fi
 }
 
+expect_out_re() { # expect_out_re <ERE> <description>
+  if printf '%s\n' "$OUT" | grep -qE -- "$1"; then
+    pass "$2"
+  else
+    fail "$2 (no line matching: $1)"
+  fi
+}
+
 expect_no_out() { # expect_no_out <fixed-string> <description>
   if printf '%s\n' "$OUT" | grep -qF -- "$1"; then
     fail "$2 (unexpectedly present: $1)"
@@ -335,6 +349,44 @@ run release C
 expect_status 0 "release an already-released claim is not an error"
 expect_no_file "$CLAIMS/C.lock" "release removes the lock"
 
+section "claim warns when a LIVE claim owns a file you are about to edit (TOOL-7:"
+echo    "a dep edge orders the ROWS, not the SESSIONS)"
+
+reset_state
+"$TASK" claim A neighbour >/dev/null 2>&1
+
+# Stderr is captured SEPARATELY here on purpose. `claim` ends by calling `show`,
+# whose stdout already contains "files: crate/src/lib.rs" -- so a merged capture
+# would pass the "names the shared file" assertion whether or not the warning
+# said anything, and the check would be vacuous. This also pins the requirement
+# that the warning goes to stderr.
+CLAIM_ERR="$SANDBOX/claim-stderr"
+
+OUT="$("$TASK" claim D tester 2>"$CLAIM_ERR")"; STATUS=$?
+expect_status 0 "claim with a colliding live claim still succeeds (warn, not refuse)"
+expect_out "CLAIMED D by tester" "the claim itself goes through"
+
+OUT="$(cat "$CLAIM_ERR")"; STATUS=0
+expect_out "shares files with a LIVE claim" "claim warns about the collision, on stderr"
+expect_out "crate/src/lib.rs" "the warning names the shared file"
+expect_out "neighbour" "the warning names the other owner"
+
+# Non-vacuity: the warning must be caused by the shared FILE, not merely by
+# another claim existing. C owns a file nobody else does.
+OUT="$("$TASK" claim C tester2 2>"$CLAIM_ERR")"; STATUS=$?
+expect_status 0 "claim a task with no shared files"
+expect_out "CLAIMED C by tester2" "the claim goes through"
+OUT="$(cat "$CLAIM_ERR")"; STATUS=0
+expect_no_out "shares files with a LIVE claim" "no collision warning when files are disjoint"
+
+# And it must be the LIVE claim that matters, not the static graph: with nothing
+# else claimed, the same row on the same graph must be silent.
+reset_state
+OUT="$("$TASK" claim D tester 2>"$CLAIM_ERR")"; STATUS=$?
+expect_status 0 "claim D with nothing else live"
+OUT="$(cat "$CLAIM_ERR")"; STATUS=0
+expect_no_out "shares files with a LIVE claim" "no warning when the overlapping row is unclaimed"
+
 section "next -> exit 3 when nothing is available (a meaningful code:"
 echo    "flattening it to 0 makes an idle board look like work)"
 
@@ -342,6 +394,7 @@ reset_state
 "$TASK" claim A a1 >/dev/null 2>&1
 "$TASK" claim C a2 >/dev/null 2>&1
 "$TASK" claim RECUR-X a3 >/dev/null 2>&1
+"$TASK" claim D a4 >/dev/null 2>&1
 run next
 expect_status 3 "next with everything claimed or blocked"
 expect_out "NOTHING AVAILABLE" "next says so explicitly"
@@ -375,7 +428,10 @@ if [[ -f "$DONE_DIR/A" ]]; then
 fi
 
 run status
-expect_out "A         0     done" "status shows the task done"
+# A regex, not a fixed string: this used to hard-code the exact column padding,
+# so widening the id column for RECUR-IDEAS (IDEA-7) turned it red for a reason
+# that has nothing to do with what it is checking.
+expect_out_re '^A +0 +done' "status shows the task done"
 expect_no_out "FORCED" "a clean completion carries no FORCED flag"
 
 run next
@@ -483,6 +539,194 @@ expect_out "release RECUR-X" "refusal points at release instead"
 run "done" RECUR-X --force "trying to sneak past"
 expect_status 2 "--force cannot override a RECUR- task"
 expect_no_file "$DONE_DIR/RECUR-X" "forced RECUR- attempt still writes no marker"
+
+# ------------------------------------------------------------------ lint
+#
+# A second sandbox, because every lint check needs a DIFFERENT graph and the
+# fixture above is shared by the claim/done checks. Same isolation trick: task.sh
+# derives ROOT from BASH_SOURCE, so a copy beside a .aurora/tasks.tsv is a
+# complete graph.
+
+LINTBOX="$SANDBOX/lintbox"
+mkdir -p "$LINTBOX/scripts" "$LINTBOX/.aurora"
+cp "$SCRIPT_UNDER_TEST" "$LINTBOX/scripts/task.sh"
+chmod +x "$LINTBOX/scripts/task.sh"
+
+# Fixtures are written with '|' where a TAB belongs. A literal tab in this source
+# is invisible, and a fixture whose field count is wrong by accident would pass
+# the field-count check for the wrong reason.
+lint_graph() { # lint_graph <line>...
+  printf '%s\n' "$@" | tr '|' '\t' > "$LINTBOX/.aurora/tasks.tsv"
+  OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"
+  STATUS=$?
+}
+
+section "lint: the real board must pass (the measurement TOOL-7 is accepted on)"
+
+cp "$REPO_ROOT/.aurora/tasks.tsv" "$LINTBOX/.aurora/tasks.tsv"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 0 "lint on the real .aurora/tasks.tsv"
+expect_out "OK:" "real board reports OK"
+expect_no_out "FINDING" "real board has no unwaived finding"
+# The real board's three findings are waived, so a lint that silently waived
+# EVERYTHING would also pass above. Pin the count.
+#
+# This deliberately couples one assertion to the live graph: adding a fourth
+# `# lint-waive:` line to .aurora/tasks.tsv turns this red. That is the intent --
+# a waiver should cost a conversation -- but the cost lands in a file the
+# waiver-adder may not own, so if you are here because of that: the honest fix is
+# to remove the waiver you just added by ordering the rows, and if the waiver is
+# genuinely right, update the number here and say why in PLAN.md.
+expect_out "3 finding(s) waived" "real board's historical overlaps are waived, not invisible"
+
+section "lint: an unordered overlap must FAIL (a pass-only test would accept a"
+echo    "lint that can never fail -- TOOL-2's lesson, and TOOL-1's bug class)"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|crate/src/x.rs|Beta'
+expect_status 1 "two rows own one file with no dep edge"
+expect_out "FINDING  overlap" "the finding is tagged overlap"
+expect_out "A + B" "the finding names both rows"
+expect_out "crate/src/x.rs" "the finding names the file"
+expect_out "1 finding(s)" "exactly one finding"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|A|crate/src/x.rs|Beta'
+expect_status 0 "the same overlap with a direct dep edge is fine"
+expect_out "OK:" "an ordered overlap is not a finding"
+
+# The whole point of the task: the dep path is COMPUTED, not eyeballed. An
+# adjacent-pairs or direct-edge-only check passes the fixture above and fails
+# this one.
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|A|crate/src/mid.rs|Beta, the middle of the path' \
+  'C|2|B|crate/src/x.rs|Gamma, ordered against A only transitively'
+expect_status 0 "an overlap ordered only TRANSITIVELY is fine"
+expect_out "OK:" "the dep path is computed through B"
+
+section "lint: directory containment counts as an overlap in either direction"
+echo    "(the hand-run snippet compared exact strings and could not see this)"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/model|Alpha owns the directory' \
+  'B|1|-|crate/src/model/element.rs|Beta owns a file inside it'
+expect_status 1 "a directory and a file inside it, unordered"
+expect_out "crate/src/model <> crate/src/model/element.rs" "containment is reported as such"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/model/element.rs|Alpha owns the file' \
+  'B|1|-|crate/src/model|Beta owns the directory containing it'
+expect_status 1 "containment is symmetric: file first, directory second"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/model|Alpha owns the directory' \
+  'B|1|A|crate/src/model/element.rs|Beta owns a file inside it'
+expect_status 0 "an ordered containment is fine"
+
+# A sibling directory must NOT read as containment: a prefix match without the
+# path separator would make crate/src/model overlap crate/src/model_test.rs.
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/model|Alpha owns the directory' \
+  'B|1|-|crate/src/model_test.rs|Beta owns a sibling with a shared prefix'
+expect_status 0 "a shared path PREFIX is not containment"
+
+section "lint: waivers are explicit, reasoned, and go stale"
+
+lint_graph \
+  '# fixture' \
+  '# lint-waive: overlap B A  -- historical, both done' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|crate/src/x.rs|Beta'
+expect_status 0 "a waived overlap passes"
+expect_out "1 finding(s) waived" "the waiver is counted, not hidden"
+expect_no_out "FINDING" "a waived finding is not also printed"
+
+lint_graph \
+  '# fixture' \
+  '# lint-waive: overlap A B' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|crate/src/x.rs|Beta'
+expect_status 1 "a waiver with no reason is refused"
+expect_out "FINDING  waiver" "the malformed waiver is itself a finding"
+
+lint_graph \
+  '# fixture' \
+  '# lint-waive: ovarlap A B  -- typo in the check name' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|crate/src/x.rs|Beta'
+expect_status 1 "a waiver naming an unknown check is refused"
+expect_out "unknown check" "the typo is named rather than silently waiving nothing"
+expect_out "FINDING  overlap" "and the overlap it failed to waive is still reported"
+
+lint_graph \
+  '# fixture' \
+  '# lint-waive: overlap A B  -- nothing to waive any more' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|A|crate/src/x.rs|Beta'
+expect_status 1 "a waiver that matches nothing is stale"
+expect_out "stale waiver" "a stale waiver is reported so it can be deleted"
+
+section "lint: rows themselves -- fields, ids, deps, waves, cycles"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|only four fields'
+expect_status 1 "a row with the wrong field count"
+expect_out "expected 5" "the field-count finding says what it wanted"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'A|1|-|crate/src/y.rs|Alpha again'
+expect_status 1 "a duplicate id"
+expect_out "duplicate id A" "the duplicate is named with both line numbers"
+
+lint_graph \
+  '# fixture' \
+  'A|0|GHOST|crate/src/x.rs|Alpha depends on a row that does not exist'
+expect_status 1 "a dep naming a row that does not exist"
+expect_out "not a row in the graph" "the missing dep is named"
+
+lint_graph \
+  '# fixture' \
+  'A|3|-|crate/src/x.rs|Alpha in wave 3' \
+  'B|1|A|crate/src/y.rs|Beta in wave 1 depends on it'
+expect_status 1 "a row in a lower wave than its dependency"
+expect_out "FINDING  wave" "the wave inversion is tagged wave"
+
+lint_graph \
+  '# fixture' \
+  'A|0|B|crate/src/x.rs|Alpha' \
+  'B|0|A|crate/src/y.rs|Beta'
+expect_status 1 "a dependency cycle"
+expect_out "FINDING  cycle" "the cycle is reported"
+
+lint_graph \
+  '# fixture' \
+  'A|0|A|crate/src/x.rs|Alpha depends on itself'
+expect_status 1 "a self-dependency"
+expect_out "FINDING  cycle" "a self-dep is a cycle"
+
+section "lint: a coherent graph with no overlaps at all is silent"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|A|crate/src/y.rs|Beta' \
+  'C|2|B|-|Gamma owns no files'
+expect_status 0 "a coherent graph"
+expect_out "0 finding(s)" "and it says so numerically"
 
 # ------------------------------------------------------------------ report
 

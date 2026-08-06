@@ -28,8 +28,10 @@ When you *finish*, two skills run in order before you report:
    message, it belongs there first. The standing `RECUR-IDEAS` task later promotes
    one of those, or rejects them, or marks them `decide` when only the user can
    answer — then `settled`, citing a decision-log entry, once the user has answered
-   — with clean context. **Report the `open` count if it is 15 or more**:
-   ideas arrive faster than they drain, and nothing else surfaces the depth.
+   — with clean context. **Reporting the queue is not part of this skill**: see
+   "Report the queue, every session" under "Ending a session" below, which states
+   it unconditionally, so that an agent with nothing to file still repeats the
+   open questions.
 
 Filing either is not starting it; the one-task-per-session rule below still ends
 the session.
@@ -61,6 +63,36 @@ Corollaries:
 
 ## Ending a session
 
+### Report the queue, every session, whatever the task was (D18)
+
+**This is unconditional and it does not depend on any skill.** Three things, in
+the final message:
+
+1. **The `open` count** in `.aurora/ideas.tsv`. Flag it explicitly when it is 15
+   or more and recommend a `RECUR-IDEAS` pass — ideas arrive faster than they
+   drain and nothing else surfaces the depth.
+2. **Every `decide` row, as a one-line-each table.** Id plus the question
+   compressed to one line, options named but not spelled out. `decide` means only
+   the user can answer, so these are questions addressed to them and **nothing
+   else in the repo repeats them**.
+3. **One recommended question, when one is actually urgent** — that is, when an
+   *available* task will make the answer expensive if it lands first. Write that
+   one's options out in full underneath the table, and name the task. When nothing
+   is at risk, recommend nothing rather than manufacture a ranking.
+
+**Never report a `decide` row as a bare id.** `IDEA-11` tells the reader nothing
+and cannot be answered without opening a TSV. That is not hypothetical: the
+2026-08-06 re-report at `PLAN.md:779` listed five of six rows as bare ids, and of
+the ten rows that have ever reached `decide`, two have left — both in the single
+session where the user had the questions in front of them.
+
+Do not restate this rule anywhere else. It was previously stated only inside the
+`idea-capture` skill, whose own description scopes it to *appending* rows, so the
+agent with nothing to file — the one whose report is shortest — never loaded it.
+That is why it lives here, in the section every agent reads on the way out.
+
+### The sign-off
+
 When the work is genuinely finished — the task is `done`, `PLAN.md` is updated,
 the board is reported, and you are not waiting on anything — close the final
 message with this line, as its own paragraph, exactly:
@@ -77,6 +109,13 @@ finished apart from an agent that merely stopped. So do not write it when:
 - you released a claim without completing the work — say what blocked you;
 - you are asking a question or offering options, including "what next?";
 - you are reporting a blocker and waiting on someone.
+
+**The D18 queue report is not "asking a question" for this purpose.** It is a
+standing re-report of questions that were already open before your session and
+will still be open after it, so it never blocks the sign-off — otherwise the rule
+above would retire the sign-off entirely, which is not the intent. The test is
+whether *your work* is waiting on an answer: if you can end the session either
+way, sign off; if you genuinely cannot proceed until the user chooses, do not.
 
 If in doubt, leave it off. A missing sign-off costs nothing; a false one claims
 the work is complete when it is not.
@@ -143,8 +182,43 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm test:core` | `cargo test` — the primary test suite |
 | `pnpm typecheck` | `svelte-check` |
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
+| `pnpm verify:supply-chain` | Assert the install-time hardening is in force |
+| `./scripts/task.sh lint` | Assert the task graph is coherent |
 
 `~/.cargo/bin` must be on `PATH`.
+
+### Never `npx`, `pnpm dlx`, or `npm install <pkg>` (D22)
+
+**Not even to check your own work, and not with `--yes`.** If a tool is not
+already in `devDependencies` or on the system, you do not have it; say so in your
+report and move on. This is a hard rule, not a preference, because fetching a
+package is the one action in this repo that runs someone else's code on the user's
+machine — and every guard the repo has is a **pnpm** guard, which `npx` and `npm`
+do not read:
+
+| Guard | `pnpm install` | `npx` / `npm install` |
+| --- | --- | --- |
+| `minimumReleaseAge` (3-day quarantine) | enforced | **ignored** |
+| `onlyBuiltDependencies` allowlist | enforced | **ignored** |
+| `pnpm-lock.yaml` version pinning | enforced | **bypassed** |
+
+Measured, not assumed: `npx --yes shellcheck@latest` was run in this repo on
+2026-08-06 to lint a shell script. It installed `shellcheck@4.1.0` **published
+minutes-to-days earlier for all the quarantine knew**, plus five transitive
+dependencies, and its binary is not in the package — a script fetches and
+decompresses a 70 MB tarball at runtime. The manifest also carries a `prepare`
+lifecycle script (`npx ts-patch install`, `npx husky install`); `prepare` is a
+standard lifecycle hook and is **not** covered by `enablePrePostScripts`, which
+governs only `pre`/`post` hooks around our own named scripts. One command, `@latest`,
+zero quarantine, arbitrary code. That cache entry has been deleted.
+
+So: **shellcheck comes from `brew install shellcheck` or from CI, never from npm.**
+CI's `scripts` job apt-installs it and is the gate; if you do not have it locally,
+that is the correct state and the CI job is your check.
+
+The narrow exception is a **system** package manager the user controls (`brew`,
+`apt`, `rustup`, `cargo install --locked`) — and even then, ask first rather than
+installing on someone's machine unprompted.
 
 ## Testing conventions
 

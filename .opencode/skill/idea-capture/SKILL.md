@@ -107,16 +107,17 @@ grep -c '	open	' .aurora/ideas.tsv       # queue depth
 grep -c '	decide	' .aurora/ideas.tsv     # questions waiting on the user
 ```
 
-**If `open` is 15 or more, say so in your report with the count and the top row,
-and recommend a `RECUR-IDEAS` pass before the next feature task.** Not a vague
-"the list is getting long" — a number, because the whole reason it reached 21 once
-(2026-08-06) is that nothing surfaced the depth where scheduling decisions get
-made. The intake rate is ~1.4 ideas per implementation session and a pass drains
-the cheap outcomes in bulk (D13), so one well-timed pass is worth several
-sessions of filing.
+The two counts are for the queue report, and **that report is not this skill's
+duty** — it belongs to `AGENTS.md`, under "Report the queue, every session"
+(D18), which states it unconditionally for every session whether or not anything
+was filed. Read it there and do not restate it here.
 
-**If any row is `decide`, name those too.** They are questions addressed to the
-user, and they stay unanswered until someone repeats them.
+That split is the whole point. This page is about *appending* rows, so its own
+description tells an agent to load it when it has something to file — which meant
+the agent with nothing to file, whose report is shortest, never reached the
+`decide` re-reporting rule that used to sit at this spot. Ten rows have reached
+`decide` and two have left. A second copy of the rule here would also be the
+divergence `0.1a` exists to remove.
 
 ## Then sign off
 

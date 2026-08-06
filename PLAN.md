@@ -13,11 +13,14 @@ Baseline commit: `d283600 [WIP]: Initial commit.`
 (geometry)**, **0.3 (naming)**, **0.4 (topology)**, **0.5a (triangulation)**,
 **0.5b (tessellation)**, **0.6 (model)**, **0.7 (f64 camera)**, **0.8 (overlay
 lines)**, **1.0 (command parser)**, **1.1 (modal session)**, **2.0 (ray math)**,
-**0.4b (extrusion)**, **5.0 (CPlane)**, **`GATE`** and every `TOOL-*` row except
-`TOOL-7`. The remaining `0.x` rows on the board are defect and dedupe follow-ups
+**0.4b (extrusion)**, **5.0 (CPlane)**, **4.0 (gumball)**, **`GATE`** and every
+`TOOL-*` row through **`TOOL-7`** plus **`TOOL-14`**; `TOOL-8` … `TOOL-13` are
+open tooling rows, so
+read `./scripts/task.sh status` rather than this sentence, which has now been stale
+twice (`IDEA-13`). The remaining `0.x` rows on the board are defect and dedupe follow-ups
 filed after their parent landed, so read `./scripts/task.sh next` for that list
-rather than a restatement here (`IDEA-13`). **537 host tests as of `GATE`
-landing** — 521 unit, plus the four WGSL tests in `crate/tests/shaders.rs`
+rather than a restatement here (`IDEA-13`). **568 host tests as of `4.0`
+landing** — 552 unit, plus the four WGSL tests in `crate/tests/shaders.rs`
 (`TOOL-6`) and the seven gate tests in `crate/tests/gate.rs`, plus five doc
 tests.
 
@@ -47,7 +50,7 @@ concurrently in one working tree, and which will make each other's `done` fail.
 
 The repo renders correctly but is not yet a drawing tool. It can display
 geometry created programmatically (`seedExampleScene` in
-`src/lib/aurora/state.svelte.ts:117`) and orbit a camera. There is no
+`src/lib/aurora/state.svelte.ts#seedExampleScene`) and orbit a camera. There is no
 interaction with geometry yet.
 
 ### Next action
@@ -101,15 +104,37 @@ and reserved. **`1.2` (undo/redo) is still unwired**: `Session::finish` is the
 documented hook, but `history.rs` is an empty stub, so whoever integrates Phase 1
 needs both files.
 
-Run **`./scripts/task.sh next`** for what is claimable; it lists in priority order
-and is the only non-stale source. A hardcoded list here was wrong within minutes of
-being written, which is why there is no longer one.
+Run **`./scripts/task.sh next`** for what is claimable; it is the only non-stale
+source. A hardcoded list here was wrong within minutes of being written, which is
+why there is no longer one. It lists in **wave order, then file order** — which is
+*supposed* to mean most-unblocking first, and currently does not: wave 3 is headed
+by `3.0`, which unblocks nothing, above `0.6a` and `TOOL-8`, which unblock three
+each. Eight rows are misplaced that way today. `TOOL-13` makes it a `lint` finding
+and reorders the board; until then, read the wave as the priority and not the
+position within it.
+
+Run **`./scripts/task.sh lint`** after adding or editing a row in
+`.aurora/tasks.tsv` (`TOOL-7`). It checks fields, ids, deps, waves, cycles, and
+that every pair of rows sharing a file — including a directory containing one — is
+ordered by a transitive dependency path. It is expected to print **zero** findings
+and three waived ones; anything else is yours. The `awk` one-liners the
+`task-proposal` skill still documents saw 18 of the 64 real overlaps, so do not
+substitute them.
 
 `0.6` is done, so **`1.2`** (undo/redo) is claimable — it needs only `Document`,
 which is now a real, `Clone`-able, `PartialEq` snapshot unit — and **`GATE` waits
 on nothing**. Read the `0.6` entry on the deletion cascade before touching the
 model: a snapshot restore is a whole-document assignment, which is what makes `1.2`
 a ring of clones rather than a command-inverse scheme.
+
+**`4.0` is done, so the gumball exists and is invisible.** Nothing consumes
+`HandleShape`, so drawing it is `4.1`, which must follow `2.1` — both own
+`renderer.rs`. Read the `4.0` entry before either: the widget's scale is taken
+**once, at its origin**, and passing a per-point scale would shear it; hit testing
+ranks by kind before distance, with `Rotate` deliberately last so edge-on arcs
+cannot steal an axis arrow in a plan view; `Drag` is not `Copy` because rotation
+accumulates; and `Drag::transform` returns a `DAffine3`, so a caller holding a
+`DMat4` placement converts with `DMat4::from`.
 
 `0.7` is done, so **`0.8`** (overlay lines), **`4.0`** (gumball) and **`3.0`**
 (snaps, which also needs `0.4`) are unblocked. `0.8` and `0.7` both own
@@ -151,6 +176,717 @@ tolerance at all, and tolerant comparison not being transitive — are documente
 on the impl block and pinned by tests, so they cannot silently regress.
 
 ## Session log
+
+**2026-08-06** — **`TOOL-14`: `PLAN.md` citations migrated to symbols (D24), as
+`keogram`, and this is a SECOND task in one session at the user's explicit
+instruction** ("Do (ii) … Depth is fine because the longer we wait the worse the
+outcome"). Recorded as a deliberate exception, as the earlier `keogram` and
+`airglow` double sessions were, rather than left looking like a violation of
+one-task-per-session. The board was **idle** — zero live claims — which is the
+condition a whole-file `PLAN.md` sweep needs, and it was checked before the first
+edit rather than assumed. **125 line-number citations in live sections became 0**
+— 111 of them anchored, 14 reduced to a bare file path — for **115 anchored
+citations now gated in CI** (the extra four are D24's and this row's own). The 119
+refs in the four historical sections were left alone. `cargo test` 573 passing and
+`task.sh lint` unchanged.
+
+**The user's premise was right and the row's own number proved it.** `IDEA-26`
+claimed 82 `file:line` citations; there were **224**. A row about citation rot had
+itself rotted by 2.7x, which is the strongest possible argument for its own fix,
+and it is why the answer was measured rather than argued: 219 of 224 resolved
+uniquely, **all 219 were in bounds**, so option (b) would have produced five
+findings and none of the observed drift.
+
+**GUID anchors were the user's counter-proposal and were priced, not dismissed.**
+The decisive number is ownership: **87 of the 113 live-zone citations sit in files
+owned by 18 rows that are not done**, so a marker-in-the-file scheme would have
+had `TOOL-14` declaring 23 files belonging to `0.1a`, `0.2a`, `0.4c`, `0.5c`,
+`0.6a`, `0.7a`, `0.8a`, `1.2`, `2.1`, `2.2`, `2.3`, `4.1`, `SETUP-3` and
+`TOOL-8/9/11/13` — against **zero** foreign files for the symbol form. Two further
+objections survive even if ownership were free: a GUID *survives* the refactor that
+invalidates the claim it supports (in-bounds rot with a nicer key), and it orphans
+silently when the citing prose is deleted. **But the question changed the design
+for the better**: it exposed quote-a-phrase anchors as the weak part, and the fix
+was to stop anchoring module headers at all and cite the file alone — 14 citations
+that would otherwise have been fragile. The GUID form is reserved rather than
+blocked, and the reservation is *asserted in the selftest* rather than promised in
+a comment.
+
+**What the migration found, which is the case for having done it rather than
+scheduled it. Nine live citations pointed at the wrong code entirely:**
+
+| citation | claimed | what was actually there |
+| --- | --- | --- |
+| `renderer.rs:308-324` | `render(…, camera)` | pipeline construction inside `new` |
+| `renderer.rs:340-347` | the per-object uniform write | overlay pipeline creation |
+| `renderer.rs:416-417` | the draw loop | a blank line |
+| `renderer.rs:311` | `ground_quad`'s live caller | a closing paren |
+| `renderer.rs:200` | `include_str!` of `overlay.wgsl` | `mapped_at_creation: false` |
+| `task.sh:235` | `cmd_mine`'s terminal conditional | a comment inside `cmd_next()` |
+| `task.sh:182` | where the done-marker is written | a comment inside `cmd_status()` |
+| `ci.yml:170-176` | why `typecheck` needs `pnpm install` | the shellcheck job |
+| `PLAN.md:3579-3583` | `2.2`'s instruction to `RECUR-IDEAS` | the `settled` bullet |
+
+Two of those — the uniform write and the draw loop — are the pair `2.1`'s section
+is *about*, the "dense uniform-slot mapping" that is its stated reason for
+existing; an agent claiming `2.1` would have been sent to pipeline setup. The last
+row sits inside **`TOOL-9`'s** section, whose subject is exactly this failure. Four
+more were ambiguous rather than stale (`mod.rs` matches seven files; three meant
+`kernel/topo/mod.rs` and resolved to `model/mod.rs`), and the migration
+**reproduced that error on its first pass** — caught by reading the diff, which is
+why every citation now carries a full repo-relative path. A prose claim fell out
+too: `2.1`'s `(i + 1) * object_stride` is `(i + FIRST_OBJECT_SLOT)` since `GATE`,
+as the same section says four paragraphs later.
+
+**The checker earned its selftest twice in one session.** The fixtures found a
+`pipefail` bug on the first run — `grep` exits 1 on a document with no anchors, so
+the script aborted *before* printing findings and every line-number finding
+surfaced as a silent `exit 1`, i.e. the gate was reporting failure without saying
+why. Then the checker caught **two of my own edits**: D24's
+illustration of the reserved id form, which named a plausible `.rs` file that does
+not exist (prose illustrating the syntax is indistinguishable from a citation —
+examples must use an extension-less placeholder, now written down in the script,
+and this sentence is deliberately phrased to avoid the same trap a third time) and
+the evidence table above, when it was first drafted inside the
+`TOOL-14` design section. That second one is worth keeping: the gate mechanically
+enforces a separation this repo already believed in — **durable conventions in
+design sections, dated findings in the log** — and it moved the table to where it
+belonged. The selftest also lives inside `check_citations.sh` rather than
+`task_selftest.sh`, because that file is declared by four other rows and `TOOL-14`
+owns only its own script and `ci.yml`.
+
+**2026-08-06** — `RECUR-IDEAS` pass (as `keogram`), at the user's instruction.
+**Promoted `IDEA-46` -> `TOOL-13`, rejected two (`IDEA-45` fixed in passing,
+`IDEA-51` merged into `IDEA-50`).** `open` 21 -> 18, `decide` unchanged at 4. No
+Rust touched; `task.sh lint` clean (47 rows, 3 waived, 0 findings).
+
+**The top row was the pass's own instruction sheet, and it was wrong.** `IDEA-45`
+observed that `RECUR-IDEAS`'s **title** in `tasks.tsv` still stated the pre-D13
+rule — "promote the top open idea … or reject it with a reason. One idea per
+session" — which contradicts D13 (uncapped reject/decide), D14 (cheap outcomes over
+the whole list first, promotion last, a row may stay `open`) and D15 (`settled`).
+`cmd_claim` calls `cmd_show` (`task.sh:222`), so that sentence is the **first**
+thing a pass holder reads, ahead of `PLAN.md`, and a pass that followed it would
+revert the mechanism to the one-row drain D13 measured as growing the queue by
+construction. Verified live at claim time this session, then fixed in the same
+pass: it is one field in the file every promotion already writes, which is
+`IDEA-7`/`IDEA-29`'s precedent — the right cost for a stale line is the next edit
+of that file, not a row.
+
+**The row's own reason for having no owner is a reason not to give it one.**
+`IDEA-45` says "no row declares `tasks.tsv`, so it has no owner". True, and it must
+stay that way: every finishing agent appends rows there under the `task-proposal`
+duty, so a `files` column naming `.aurora/tasks.tsv` would nominally forbid that
+duty — precisely the objection `IDEA-13` raises about `PLAN.md` and the session-log
+duty. That is now the **third** row to run into the same unanswered question
+(`IDEA-13`, `IDEA-26`, this one), and `TOOL-13`'s own step 4 edits `tasks.tsv`
+without declaring it for the same reason. Recorded here because it is starting to
+look like the answer matters more than any single row that trips over it.
+
+**`IDEA-46` promoted, and its own example was spent while the defect got worse.**
+The row cited `4.0` sitting above `TOOL-7`; both are `done`. So the pass measured
+the whole board instead, by reverse transitive closure: within **wave 3**, `3.0`
+unblocks 0 and heads `next`, above `0.6a` and `TOOL-8` at 3 each and `TOOL-12` at
+1; within **wave 4**, `0.5c` unblocks 0 and sits above `0.8a` at 4. **Eight rows
+are misplaced, and all eight are `available`** — which is what makes the check a
+pure function of the file, needing no claim state. Full numbers are in the
+`TOOL-13` section.
+
+**The open question was answered narrowly rather than turned into a `decide`.**
+`IDEA-46` asked whether a mis-ordered row is a finding or advisory output, "since
+order is partly human judgement". Both halves resolve from evidence already in the
+repo. It is a **finding**, because "advisory" is already false: `cmd_lint` says so
+(`task.sh:429`) but `task_selftest.sh:564-568` pins the real board to exit 0 and CI
+runs the selftest, so a note nothing can redden would be the only check in that
+file which cannot fail — `TOOL-2`'s lesson. And the judgement half is preserved by
+checking **only a leaf above a non-leaf in the same wave**: that is the case
+`tasks.tsv:16` already states in prose, and it cannot collide with "critical path
+first" because a critical-path row is never a leaf. Strict non-increasing counts
+were rejected as the alternative after measuring them: wave 1 alone would report
+six pairs, all on `done` rows, all of them the deliberate phase-family grouping.
+
+**`IDEA-51` merged into `IDEA-50`: one cause, two symptoms.** The gumball
+arrowhead collapsing to a point down-axis and `hit_test` having no depth ordering
+both end at "hand the widget a camera", which `4.0` kept out deliberately — one in
+`shape()`, one in `hit_test`. Neither is decidable alone, and answering it once
+decides both, so keeping two rows would have split one design question across two
+places for a later pass to rediscover.
+
+**Two open rows were re-verified and left `open` with corrections that belong
+here, not in a column** (an `open` row's outcome must stay `-`, which `TOOL-8` will
+check):
+
+- **`IDEA-18`** (the wasm32 command written twice) is live — `task.sh:702-717`,
+  `ci.yml:112-113`, no `check:wasm` in `package.json` — but its framing is wrong in
+  a way that would mislead whoever promotes it. "Every other CI leg calls a pnpm
+  script so it cannot drift from `done`'s gate" is false in the direction that
+  matters: `done` calls **no** pnpm script, it runs `cargo test`/`clippy`/`fmt`
+  directly (`task.sh:675-700`), so all four legs are hand-copies of
+  `package.json:14-15`, not just wasm32. And the remedy the row names — both call
+  `pnpm check:wasm` — is refused by **D23**, which scopes `done` to Rust legs
+  precisely so a pure-Rust task does not require Node. The workable form is a
+  `scripts/check_wasm.sh` both call, in **`TOOL-11`**'s neighbourhood, since
+  `TOOL-11` rewrites that same leg (`SKIPPED` -> refuses). Named so `TOOL-9`'s
+  cross-reference scan surfaces this paragraph when `TOOL-11` is claimed.
+- **`IDEA-40`** (`OverlayLines::wireframe` mixes render space and model space) is
+  confirmed at `geometry/mod.rs:272-289` — it transforms render-space `MeshData`
+  positions by a model-space `DMat4` — but its stated blocker, "the one file that
+  has to change is outside every row's file set", is **no longer true**: `0.8a`
+  declares `geometry/mod.rs`. Two things a promoter needs that the row does not
+  say: the defect is **latent**, because `RenderOrigin` is `ZERO` today and
+  `wireframe` has no production caller at all (`IDEA-20`), and it turns live the
+  moment **`0.7a`** lands the origin inside `Globals`. Left `open` rather than
+  promoted because fixing it is not `0.8a`'s brief (delete `geometry/extrude.rs`)
+  and this pass had spent its one promotion.
+
+**Two more stale claims repaired in passing, both `IDEA-13`'s class.**
+`PLAN.md:105` told every agent that `next` "lists in priority order", which is the
+property `TOOL-13` exists to make true; and "You are here" claimed every `TOOL-*`
+row except `TOOL-7`, `TOOL-8` and `TOOL-9` was done — wrong in both directions,
+since `TOOL-7` is done and `TOOL-10`…`TOOL-13` are not. Both now point at
+`task.sh`. Third and fourth instances of prose restating board state, on top of the
+list `IDEA-13` names.
+
+**2026-08-06** — **`D23` recorded and three rows filed, as `corona`, user-directed
+in the same session as `4.0`.** No claim: writing a decision the user has just
+made, and filing rows, are both explicitly not task work (`AGENTS.md`, and the
+`task-proposal` skill's "adding a row is not starting work"). Recorded as a
+deliberate continuation rather than left to look like a second task, the way the
+`keogram` and `airglow` entries below record theirs. Nothing was ticked.
+
+**The user asked two questions and the second one reframed the first.** They are
+worth keeping together because the answers are linked and both corrected something
+I had said.
+
+**`IDEA-17` is now `settled` → `D23`, and the answer is neither option the row
+offered.** The row asked "should `done` run CI's extra legs, yes or no". Both
+answers are wrong, for reasons already written down in this repo: `ci.yml:24-27`
+had already decided against "yes" one layer up — the jobs are split so the Rust
+core stays runnable without Node — while "no" leaves the tool that implements
+`done` gated by cargo alone, which is the exact class of `TOOL-1` and `TOOL-5`.
+The rule is **scope**: Rust legs always, a non-Rust leg only when the finishing
+task owns its inputs, and a missing tool **refuses** rather than skipping. For a
+pure-Rust task that is bit-identical to today. `TOOL-11` implements it.
+
+**The proposal to add `shellcheck` as a devDependency was measured, not argued —
+and it fails.** npm `shellcheck@4.1.0` ships `bin/shellcheck.js` with an
+**unpackedSize of 41 159 bytes across 69 files** and depends on `decompress`,
+`@felipecrs/decompress-tarxz`, `@xhmikosr/decompress-unzip` and `global-agent`:
+the checker is **not in the package**, and the wrapper fetches it at run time from
+outside the registry. Pinning it in `pnpm-lock.yaml` pins the 41 KB wrapper and
+leaves the executed payload unpinned and outside `minimumReleaseAge` — vacuous in
+precisely the way D22's third finding was vacuous, on precisely the package whose
+`npx` invocation caused D22. Recorded in `D23` so the idea is not re-proposed on
+plausibility; it is a reasonable-looking suggestion and the registry metadata is
+the only thing that settles it.
+
+**A separate repository for the Rust core was refused, and the measurements are
+the argument.** Rust is **25 441 LOC**, of which only **1 450 (5.7%)** are
+wasm-gated; JS/Svelte is **1 266 LOC — 4.7% of the codebase**; and **exactly one
+file** imports the WASM package (`src/lib/aurora/bridge.ts`, re-exporting all 16
+entry points). The boundary is already enforced three independent ways: target-
+gated deps in `crate/Cargo.toml`, `#[cfg(target_arch)]` on the three files, and
+that single import site. A split adds no enforcement, and it would cost the thing
+this repo is actually good at — `tasks.tsv` file ownership, `task.sh lint`'s
+all-pairs overlap check over **64 real overlapping pairs**, `PLAN.md` keyed by id
+— while turning today's cross-boundary work (`2.1`, `4.1`, `IDEA-43`, and `0.7`
+leaving `addExtrusion` as `&[f32]` because `state.svelte.ts` was not its file)
+into two-repo, publish-and-bump changes. The ratio also gets worse, not better:
+Phases 1-6 are almost entirely Rust behind thin chrome.
+
+**But the instinct inside the question was right, and it found a live violation I
+had claimed did not exist.** I told the user no purity breach had landed. Wrong:
+`camera.rs:21` and `:30` carry
+`#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]`, in the
+one module invariant 1 names by hand, under a doc comment that says "no `wgpu` or
+DOM dependency". Nothing detects it — the host build compiles the attribute out
+(the GPU stack is not even in the host dependency graph: `cargo tree --edges
+normal` matches it zero times), and the wasm32 leg compiles it and accepts it, so
+all four legs of `done` pass. `command/session.rs:40` shows the same problem
+solved correctly one module over, with the `wasm_bindgen` mirror in `wasm_api.rs`.
+
+So the split was filed at the right granularity, in two rows rather than one:
+
+- **`TOOL-12`** (wave 3, **available now**, one new unowned file) makes invariant 1
+  a test. It is the whole detector for the class, needs no dependencies and no
+  build rewiring, and does not fix `camera.rs` — that would decide a contested API
+  change by stealth.
+- **`SETUP-3`** (wave 8, single agent, idle board) is the structural fix: a
+  workspace whose kernel manifest cannot name the GPU stack. It is the third
+  `SETUP-*` row for the same reason as the first two, and the only row allowed to
+  re-open `lib.rs`. Its deps are wide because the cost is file locks, not the
+  move: it rewires `package.json`, `ci.yml` and `scripts/task.sh:671`
+  (`manifest="$ROOT/crate/Cargo.toml"`, which all four legs use) and takes the
+  three gated files four other rows own. Its notes carry the instruction to
+  **release it rather than do it** if the only motivation left is enforcing
+  invariant 1, since `TOOL-12` will already have done that.
+
+**On "fix architecture early".** Broadly true, and it is why `TOOL-12` is wave 3
+rather than parked. But this particular change's cost is dominated by whether five
+other rows are mid-flight in `renderer.rs`, not by the refactor, so *earlier* is
+not automatically *cheaper* here — which is the honest reason `SETUP-3` sits at
+the back of the queue instead of the front.
+
+**2026-08-06** — **`4.0` (gumball) complete, as `corona`.** 552 host unit tests
+(up from 521), all four `done` checks green. One file, `crate/src/gumball.rs`, no
+new dependencies, nothing outside the claim touched. The widget is **complete and
+invisible**: it produces geometry, resolves clicks and returns transforms, but
+nothing draws it yet — see `4.1`.
+
+**One screen scale, taken once, at the origin.** Every dimension is a fraction of
+one `size_px` knob, converted to metres by `world_per_pixel` at the *gumball
+origin*. Converting per handle point instead is the classic bug: the near end of
+an axis would take a different scale from the far end and the widget would shear
+as it turned toward the viewer. The payoff is that the invariant is **exact
+rather than approximate** — because the geometry is proportional to the origin's
+depth, changing camera distance scales the whole configuration about the eye,
+which is a symmetry of the perspective projection, so the widget's *image* is
+identical at 2 m and at 5000 m to float error. That is what
+`the_widget_image_is_identical_at_every_camera_distance` asserts (< 1e-6 px), and
+it is a stronger statement than "looks the same size". A second test measures the
+projected arrow against `size_px` in a square-on view, which is what catches the
+scale being used upside down (pixels-per-metre where metres-per-pixel is meant):
+that mistake keeps the widget self-consistent and constant, and wrong by four
+orders of magnitude.
+
+**The frame is a `CPlane`, not three axis vectors.** `CPlane::new` already
+guarantees orthonormal and right-handed, so "align to Object / CPlane / World" is
+three ways of producing one type rather than three code paths — `align_to` takes
+a frame and keeps the origin, `relocate` takes an origin and keeps the axes. This
+is the extension **D16** was decided to protect, and it is now load bearing
+rather than hypothetical.
+
+**Hit testing measures the drawn geometry in world units and divides by the pixel
+scale.** Following `pick.rs`: the caller converts its click radius, and this
+module never sees a camera. Arcs are tested against the same chords they are
+drawn as, so what is visible is what is grabbable, and the arc's chord count is
+justified by sag in pixels rather than by `Tolerance::linear`.
+
+**Kind priority is `PlanarTranslate > Scale > Translate > Rotate`, and `Rotate`
+being last is the load-bearing part.** Two overlaps are unavoidable and both are
+tested:
+
+- The arrow shaft runs *through* its own scale marker, so `Scale` must outrank
+  `Translate` or the scale handle can never be grabbed.
+- An arc seen edge-on projects onto an axis line — in a top view the arcs about X
+  and Y collapse onto the drawn Y and X arrows. Ranking rotation above
+  translation would make the arrows unusable in exactly the plan and elevation
+  views this application exists for. Flipping those two priorities was
+  mutation-checked and fails `an_edge_on_arc_does_not_steal_its_axis_arrow`.
+
+**The proportions are a design, and their separation is a test.** Eleven pixel
+figures behind one knob, with a test that samples every handle's geometry and
+asserts no two are within the pick radius — two documented exceptions, the three
+shafts meeting at the origin and the scale marker on its own shaft. Mutation
+checked: widening the planar quad from `0.28` to `0.34` of the size puts its
+corner 7 px from the arc and fails three tests. Retuning any constant there is
+therefore checked rather than eyeballed, which is the only reason the numbers can
+be trusted at all — they were picked by hand.
+
+**Delta and transform are separate values, and that is where numeric entry
+plugs in.** `Drag::delta_from_ray` measures, `Drag::transform` converts, and
+typing `3.5` mid-drag builds the same `DragDelta` the pointer produces, so there
+will be no second code path to keep in agreement. The rotation delta is a
+**`command::parser::Angle`**, not a bare `f64` — the units argument under D12,
+and the numeric-entry path is literally the parser's, so a second angle newtype
+would be two types that must agree about radians. That does mean `gumball`
+depends on `command::parser` for a *unit*, which is the wrong home for one; filed
+as an idea rather than moved, since `parser.rs` is not my file.
+
+**Rotation accumulates, and `Drag` is deliberately not `Copy`.** The pointer only
+ever reports an angle modulo a full turn, so a drag that returns `atan2`
+directly snaps back at the half turn — the second most common gumball bug. The
+total is accumulated from wrapped steps, which makes `delta_from_ray` take
+`&mut self`; a `Copy` `Drag` would then let `let mut d = drag;` fork that
+accumulator silently. A test winds three full turns and asserts monotonicity.
+
+**Scale clamps at `1e-4` instead of refusing.** Dragging a scale handle back
+through the origin asks for a zero or negative factor: zero collapses the object
+into a plane, negative mirrors it, and neither is undone by continuing the drag,
+because both have destroyed the length the factor is measured from. Clamping
+keeps `transform` total and every returned transform invertible, which is
+asserted for all twelve handles across a sweep of deltas. Rhino refuses to flip a
+scale handle for the same reason.
+
+**Everything else degenerate is refused, not substituted** — a ray along the axis
+it is meant to slide, a ray edge-on to the plane it is meant to turn in, a plane
+met behind the pointer (which under perspective would mirror the drag), a grab on
+the frame origin where there is no length or angle to measure against. This is
+the convention `0.7` established for `Option`, and every refusal has a test. A
+caller should hold the last good delta rather than read `None` as zero, which
+would snap the object back to its start; that is on the doc comment.
+
+**`ray_segment_distance` is exact, not sampled.** The closest pair between a ray
+and a skew segment is interior to both, so the endpoint-only shortcut is wrong —
+and wrong in the direction that makes a handle silently unpickable. It solves the
+convex quadratic and falls back to the three boundary edges, checked against a
+20 000-sample sweep including the parallel, collapsed and entirely-behind cases.
+
+**Not built, deliberately:** no drawing (`4.1`), no Alt-drag copy (a caller
+policy — apply the transform to a copy), no numeric-entry UI, no free-move centre
+handle (not on the roadmap, so D12 does not license it, and it would collide with
+the three shafts at the origin), and no depth ordering in `hit_test` — in a view
+where two frame axes project onto one screen line a near miss on a
+high-priority handle can beat a dead hit on a low-priority one. Both known
+limitations are on the `hit_test` doc comment rather than left for a reader to
+discover.
+
+**`pick::Aabb`'s second consumer has appeared**, which `2.0`'s entry predicted
+would be the trigger to move it out of `pick.rs`. `at_bounds_centre` takes one.
+Filed as an idea, not acted on: `pick.rs` is not my file.
+
+**2026-08-06** — **Supply-chain hardening repaired and made verifiable (D22), as
+`airglow`, user-directed at highest priority after `TOOL-7`.** No claim: `AGENTS.md`
+and the `task-coordination` skill both classify CI and docs as non-graph work, and
+the board had no live claim. Non-graph work, so nothing was ticked.
+
+**The repo had a security setting that was doing nothing.** `.npmrc` carried
+`enable-pre-post-scripts=false`. pnpm 11 does not read that key from `.npmrc` —
+`pnpm config get` returned `undefined` and a probe package's `prefoo`/`postfoo`
+both ran — while npm *did* see it and warned "Unknown project config … will stop
+working in the next major version of npm". So it protected nothing **and** was on
+course to break `npm` and `npx` outright. It now lives in `pnpm-workspace.yaml` as
+`enablePrePostScripts: false`, verified behaviourally inside this repo: the probe
+runs `foo` only.
+
+**Everything was re-verified under the pinned pnpm 11.9.0, not the system 11.20.0**
+— and that distinction was not academic. The first round of sandbox tests ran
+outside the repo, where corepack does not activate the `packageManager` pin, so
+they measured a different program. The bug reproduces identically under 11.9.0;
+recording the trap because every conclusion here is version-specific, and
+`check_supply_chain.sh` now asserts the running pnpm matches the pin for that
+reason.
+
+**Two silent-failure modes make reading the config worthless as evidence.** npm
+calls a pnpm key in `.npmrc` "unknown" and carries on; pnpm ignores an unrecognised
+*or* kebab-case key in `pnpm-workspace.yaml` with **no warning at all**. Both fail
+OPEN. Hence `scripts/check_supply_chain.sh` (`pnpm verify:supply-chain`), 8 checks,
+which asks pnpm rather than grepping — `pnpm config get` being the right oracle
+precisely because it is what said `undefined` for the broken arrangement. Every
+check is mutation-tested against a sandbox on the pinned pnpm: 8 mutations, 8 red,
+control clean.
+
+**One of my own checks was vacuous and the mutation test caught it.** Deleting
+`minimumReleaseAge` from `pnpm-workspace.yaml` left the check passing, because
+**4320 is pnpm 11's built-in default** — it resolves in an empty directory with no
+config. Asking the tool answers "is it in force" but not "is it ours", and relying
+on a default means a pnpm upgrade could shorten the quarantine with no diff in this
+repo. It is now asserted twice: resolved value ≥ floor, **and** declared explicitly
+in the file. The floor is 3 days (4320 minutes) per the user; the comment that used
+to offer "use 1440 for 1 day" is gone, since that is the opposite of a floor.
+
+**The `npx` hole, which I created.** I ran `npx --yes shellcheck@latest` to lint my
+own work earlier in this session. `minimumReleaseAge`, `onlyBuiltDependencies` and
+`pnpm-lock.yaml` are all **pnpm** guards; `npx` and `npm` read none of them. That
+one command installed `shellcheck@4.1.0` with zero quarantine plus five transitive
+dependencies, and the binary is not in the package — a script fetches and
+decompresses a 70 MB tarball at runtime. Its manifest also carries a `prepare`
+script (`npx ts-patch install`, `npx husky install`), and `prepare` is a standard
+lifecycle hook that `enablePrePostScripts` does **not** govern. The 70 MB cache
+entry has been deleted; the user's two pre-existing `_npx` entries were left alone.
+Rule and evidence are in `AGENTS.md` under D22. Consequence for future sessions:
+**shellcheck is not available locally and that is the correct state** — CI's
+`scripts` job is the gate, so `scripts/check_supply_chain.sh` has been syntax- and
+mutation-checked but never shellchecked, and CI is what will say.
+
+**An experiment that proved nothing, recorded so nobody repeats it.** `ignore-scripts=true`
+in `.npmrc` was considered to harden npm without touching pnpm. It was tested with a
+local `file:` dependency carrying a `postinstall`, and the **control invalidated the
+result**: pnpm refused to build that fixture even when explicitly allowlisted, so
+the apparent "ignore-scripts suppresses an allowlisted build" finding was an
+artifact. Settling it properly needs a real registry package with a build script,
+i.e. the exact thing under quarantine. The setting was therefore **not** added —
+absence of evidence, not evidence it is safe. Two npm-side probes are confounded the
+same way (npm links `file:` deps rather than building them) and should not be cited.
+
+**Also verified in passing:** pnpm blocks unapproved dependency build scripts by
+default and fails loudly (`ERR_PNPM_IGNORED_BUILDS`), so `onlyBuiltDependencies:
+[esbuild]` is a narrowing of an already-closed default rather than the thing
+holding the door shut. CI gains a `supply-chain` job that runs **before** anything
+installs, and `web` — the only job that runs `pnpm install` — now declares
+`needs: supply-chain`. The workflow YAML was validated with the system Ruby, since
+per D22 there is no fetching a YAML parser to check it.
+
+**2026-08-06** — `TOOL-7` complete (as `airglow`, alone on the board).
+`./scripts/task.sh lint` checks the task graph, and `claim` now warns when a
+**live** claim owns a file you are about to edit. Selftest 118 -> 152 checks. No
+Rust touched, no CI leg (deliberately — `ci.yml` is `TOOL-6`'s file, and the
+enforcement point is the command agents already type).
+
+**The acceptance measurement came out at three findings, not the one the brief
+predicted — and the two extra ones are the bug the task exists to fix.** The
+brief said "reports exactly one finding, `TOOL-1 + TOOL-3`, and nothing else …
+any second finding is either a bug in the lint or a genuine defect that must be
+reported". It is the latter, twice: `TOOL-1` carries `deps` of `-` and is
+unordered against **`TOOL-4` and `TOOL-5` as well**, both of which own
+`scripts/task.sh` through the `TOOL-3 -> TOOL-4 -> TOOL-5` chain that `TOOL-1`
+predates. The hand-audit that wrote the prediction found one of the three pairs —
+which is precisely the adjacent-pairs blindness the lint was promoted to end,
+reproduced inside its own acceptance criterion. All three are waived explicitly in
+`.aurora/tasks.tsv`, one line each with a reason, because a retroactive dep edge to
+a done task would falsify the history the graph records.
+
+**What the all-pairs measurement actually is: 64 overlapping pairs, 61 ordered
+transitively, 3 not.** Seven of the 64 are directory containment, invisible to the
+exact-string snippet in the `task-proposal` skill. That snippet reported 18 pairs
+(it walked adjacent lines of a sort, so for a file owned by *n* rows it saw *n-1*
+of the *n(n-1)/2*), and left the dep path to a reader. Both numbers are worth
+keeping: 18-of-64 is how much the hand check could see, and 61 is how many
+"they are ordered, I checked" claims are now machine-established.
+
+**The selftest found a real bug in the waiver key, which is the reason for the
+non-vacuity rule.** `# lint-waive: overlap B A` did not match the finding for the
+pair `A + B`: `split()` on a string with leading whitespace yields an empty first
+token, so the arg list was three tokens long, the "sort the two ids" branch never
+fired, and the waiver silently matched nothing — it would only have worked in the
+order the lint happened to print. A waiver whose effect depends on argument order
+is worse than no waiver. Fixed by compacting before sorting (`fkey_of`), and the
+fixture writes the pair reversed on purpose so it stays fixed.
+
+**Four mutants, each confirmed red, since a lint that cannot fail is the failure
+mode here:** closure loop disabled -> 7 red (transitive ordering, cycles, and the
+real board); containment clauses deleted -> 3 red; `claim`'s conflict lookup
+stubbed to empty -> 3 red; waiver application disabled -> 7 red. The claim-warning
+checks capture **stderr separately** because `claim` ends by calling `show`, whose
+stdout already prints `files: crate/src/lib.rs` — a merged capture passed the
+"names the shared file" assertion with the warning removed entirely, so that
+check was vacuous until it was scoped. `shellcheck` 0.11.0 clean on `scripts/*.sh`.
+
+**One seam left, filed as `TOOL-10`:** the `task-proposal` skill still documents
+the two by-hand `awk` one-liners, including the adjacent-pairs one now measured as
+18-of-64. `.opencode/skill/` is nobody's file in `tasks.tsv` and was not mine to
+edit.
+
+**`IDEA-7` discharged in passing, as its rejection instructed.** Ids now pad to
+`%-11s` in all six printf sites, so `RECUR-IDEAS` stops breaking every column to
+its right. The rejection reads "TOOL-7 and TOOL-8 both edit this file and can
+widen `%-9s` to `%-11s` in passing, which is the right cost for a column width" —
+an instruction addressed to this task, parked in a `rejected` ideas row that
+nothing surfaces, which is `IDEA-30`'s shape and the case for `TOOL-9`. It also
+cost a selftest assertion: one check hard-coded the exact column padding of a
+`status` line, so it went red for a reason unrelated to what it tested. It is a
+regex now, via a new `expect_out_re` helper — the suite's own header says not to
+assert on wording, and padding is wording.
+
+**2026-08-06** — `RECUR-IDEAS` pass (as `australis`), the first under D18, and it
+drained the `decide` list rather than the `open` one: **three answered, none
+promoted, none rejected.** `decide` 8 -> 5, `settled` 2 -> 5, `open` unchanged at
+14. `D19` (`IDEA-11`), `D20` (`IDEA-25`), `D21` (`IDEA-35`). No Rust touched.
+
+**The user's answer was a criterion, not seven answers, and the honest scope was
+three rows.** Given the D18 re-report, the user answered "whatever is most
+future-proof and gives good performance" for every `decide` row except `IDEA-6`.
+Read literally that settles nothing new — "most future-proof" **is** D12, which is
+already invariant 8 — so the pass reported back which rows the criterion actually
+reaches, and the user took the narrow scope. Four rows stay `decide` because they
+are not design forks and D12 is silent on them: `IDEA-13` (ownership of a file
+every agent must write), `IDEA-17` (a process cost trade where "performance"
+argues the *other* way, since it pulls node and a built `pkg/` into every
+pure-Rust `done`), `IDEA-22` (a genuine fork where future-proofing and performance
+point in opposite directions — D12 cannot break that tie until the extension is
+named), and `IDEA-26` (tooling scope). Recording a blanket answer against all
+seven would have left the interpretation to be invented silently by whoever
+touched the code first, which is the outcome `decide` exists to prevent.
+
+**All three answers came out different from the shape their question implied** —
+three passes running now, after `D16` and `D17`, which is the case for step 3's
+"verify the premises against the code" being mandatory rather than diligent:
+
+- `IDEA-11`'s condition had already resolved itself. It turns on "whether anything
+  needs openings BEFORE `0.4b` lands", and `0.4b` is **done**, so there was no
+  trade left to weigh — only an f32 signature in a file `0.8a` is available to
+  delete.
+- `IDEA-25`'s future-proof answer is **(b), not (a)**. D12 explicitly bounds
+  against building the extension early, so the *more* future-proof reading is the
+  one that adds no `Layer` — the opposite of how the question reads. What it costs
+  is an obligation on `2.3`'s implementer, recorded in D20.
+- `IDEA-35`'s option (b) is not a trade-off at all. `extrude` cannot hand back an
+  unassembled shell, cannot build a void (`ops/extrude.rs:494`), and refuses
+  invalid topology — and four of the six fixture call sites need exactly those
+  things. The two "duplicate" prism builders are not duplicates.
+
+**The `open` queue was deliberately not walked, and the next pass loses nothing.**
+This session's scope was the three transcriptions, so all 14 `open` rows carry
+over untriaged in unchanged file order; the next pass starts where this one would
+have, at `IDEA-18`. Stated explicitly because a pass that reports no rejections
+otherwise reads as a pass that found nothing to reject.
+
+**One stale citation repaired in passing.** D18's own example list (`:216`) named
+`IDEA-25` before `2.3` and `IDEA-35` before `0.4c` as the live urgent
+recommendations — and this pass answered both, on the same day D18 was written.
+That is `IDEA-13`/`IDEA-26`'s rot pattern reaching the newest entry in the file,
+and it is left as evidence for whichever of those two is eventually answered.
+
+**2026-08-06** — **second task of the `airglow` session, at the user's explicit
+instruction to override the one-task-per-session limit** ("We need to get this
+fixed now since it's been surfacing many times"). Recorded as a deliberate
+exception, as the `keogram` double pass was, rather than left to look like a
+violation. No Rust touched; the nine edits are `AGENTS.md` (three), `PLAN.md`
+(four), and both session skills. **`D18` records the rule.**
+
+**The ninth edit fixed a contradiction the other eight created, and it is the
+same failure shape as the one being repaired.** `AGENTS.md`'s sign-off list said
+do not sign off when "you are asking a question or offering options" — and D18 now
+puts questions in *every* report, so read literally the new rule retired the
+sign-off entirely. Caught while writing this session's own closing message, which
+is the only reason it was caught at all: a rule about final messages is only
+exercised by writing one. "The sign-off" now states that a standing D18 re-report
+is not "asking a question" for that purpose, and gives the test — whether *your*
+work is waiting on an answer, not whether the message contains one.
+
+**The question was "why don't I get the `decide` questions often?" and the answer
+was three separate failures, not one.** Worth writing down because each is a
+different shape and only one of them looks like a bug.
+
+1. **The duty was reachable only through a skill that the agent who needed it
+   most would skip.** It lived at `idea-capture/SKILL.md:118`, and that skill's
+   *description* — the text an agent uses to decide whether to load it — scopes it
+   to appending rows to `ideas.tsv`. So an agent with nothing to file had no reason
+   to open the page carrying "if any row is `decide`, name those too", and that is
+   precisely the agent whose report is shortest. `AGENTS.md:31`, the only
+   unconditionally-read statement, named the `open` count at 15+ and never
+   mentioned `decide` at all; `task-coordination`, loaded unconditionally at
+   session *start*, mentioned neither `ideas.tsv` nor `decide` nor `RECUR-IDEAS`.
+2. **The pass procedure contradicted itself in the same document.** Step 5 said
+   report "what *became* `decide`"; the bullet thirty lines above said "re-reports
+   **all** `decide` rows". A pass that created no new row owed nothing under the
+   step it was actually following.
+3. **When rows were reported, they were reported as bare ids.** `PLAN.md:779`
+   lists five of six that way. An id is not answerable without opening a TSV,
+   which inverts D13's own stated purpose ("with the questions, so the user can
+   answer them in the reply").
+
+**The measurement that made it a rule change rather than a reminder.** Ten rows
+have entered `decide`; **two** have left, both in the single session where the
+user had the questions in front of them (`D16`, `D17`). The count went
+7 -> 5 -> 6 -> **8** while `open` was drained four times over the same period. So
+the triage machinery works and the *reporting* channel is what leaks.
+
+**Fixed by consolidation, not by adding a reminder.** The duty now lives in one
+place — `AGENTS.md`, "Report the queue, every session, whatever the task was" —
+inside "Ending a session", the section every agent reads on the way out regardless
+of what it did. Every other statement became a **pointer**: `AGENTS.md:31`, the
+`idea-capture` page, and `RECUR-IDEAS` step 5 all now cite it rather than restate
+it. That is deliberate and it is the `0.1a` lesson applied to prose: three copies
+of one rule is three chances to diverge, and this rule had already diverged twice
+(failure 2 above) before anyone noticed. `task-coordination` gained the one thing
+it was missing — that a second queue exists and the closing message owes it a
+report — stated at the start, where an agent can plan for it.
+
+**Two decisions inside D18 the user made explicitly, both of which I would have
+got wrong alone.**
+
+- **The recommendation is advisory, not mandatory.** A pass names one question
+  only when an *available* row will make the answer expensive if it lands first
+  (the two examples current when D18 was written, `IDEA-25` before `2.3` and
+  `IDEA-35` before `0.4c`, were both answered in the 2026-08-06 pass — D20 and
+  D21 — which is the mechanism working, not the examples going stale). Forcing a
+  ranking of eight every session manufactures urgency and trains the reader to
+  skip the list.
+- **All `decide` rows get their question in the report, as a one-line table.** The
+  outcome column is not one line — `IDEA-26`'s is a paragraph with three lettered
+  options — so verbatim rendering runs to ~60 lines and defeats itself. One line
+  each, options named but not spelled out; the recommended one gets its options in
+  full underneath.
+
+**What was deliberately not done.** `TOOL-7 -> TOOL-8` is the mechanical backstop
+and stays on the board. `TOOL-8` already commits to printing the `open` count and
+every `decide` row, but it prints to an *agent's terminal*, and the defect is about
+what reaches the user — so it cannot be the home for this duty, only a measurement
+of it. `TOOL-8`'s section was amended in place to say so, with two constraints for
+its implementer: print each question rather than its id, and do not gate the
+`decide` output on the 15-row `open` threshold, since D18 makes that half
+unconditional.
+
+**One thing this does not fix, and it is the honest limit of a prose rule.**
+Nothing mechanically verifies that a final message contained the table. `TOOL-8`
+makes it checkable by an agent that runs `lint`; it does not make it enforced. The
+failure mode remains an agent that forgets, and the only defence is that the rule
+now sits in the section that agent is already reading in order to write its
+sign-off.
+
+**2026-08-06** — `RECUR-IDEAS` pass (as `airglow`), at the user's instruction.
+Promoted `IDEA-30` to **`TOOL-9`** (notes in its section), rejected `IDEA-8`,
+`IDEA-34` and `IDEA-33` — the last as a **merge** into the row being promoted.
+Queue: **14 `open`, 8 `decide`, 2 `settled`, 9 `promoted`, 11 `rejected`** — 44
+rows, ids contiguous 1…44, so `IDEA-24`'s race has still never fired in 44
+filings. The `open` count went **18 -> 14**, the first pass to leave it below
+`AGENTS.md`'s report-at-15 threshold, and it did so **without filing a row of its
+own** — the first pass in three not to, which breaks the run `keogram` (`IDEA-37`)
+and `streamer` (`IDEA-41`) started. Not a virtue: the difference is that this
+pass's promotion was a *process* row, so verifying it meant reading `task.sh` and
+`PLAN.md` rather than unfamiliar Rust, and the intake those two passes recorded is
+a property of reading kernel code closely.
+
+**The same defect as last pass, caught the same way, which settles the argument
+for `TOOL-8`.** Two rows had their outcome column filled while their **status
+stayed `open`** (`IDEA-33`, `IDEA-34`), so both rejections were recorded and both
+rows were left in the queue for the next pass to re-judge. Found only by tallying
+statuses against the previous entry's numbers and seeing `rejected` sit at 9 when
+two more had just been written. `streamer` recorded the identical failure on
+`IDEA-37` yesterday and called it "the first observed instance of the failure that
+check was specified for". It is now the **second in two passes**, in a different
+direction (there a promotion, here two rejections), which is the pattern that
+distinguishes a slip from a missing check: the edit that changes the outcome and
+the edit that changes the status are physically separate, so doing one and not the
+other is the default outcome of hand-editing a TSV. `TOOL-8`'s outcome-vs-status
+check is the fix and it is `blocked` on `TOOL-7`, which is `available` now.
+
+**Why `IDEA-30` and not the two rows above it.** `IDEA-8` sat at the top of the
+queue for four passes under an instruction in the `2.2` section to judge it
+"against what `2.2` actually lands". This pass rejected it instead, on the ground
+that **no branch of that instruction produces a row**: `scene.rs` belongs to `2.1`
+and then `2.2`, so no separate row can declare the file, and whether a per-object
+world AABB gets built is `2.2`'s implementation call inside `2.2`'s own files. If
+`2.2` lands without a broad phase, its finishing agent files a row with a measured
+cost — better evidence than the row. The content is not lost: `PLAN.md:3579-3583`
+already names it "this task's broad phase" and cites the 8-corner widening at
+`scene.rs:106-120`, which was **re-verified exact this pass** (the loop is
+precisely those lines, and `Aabb::from_points` already exists at `pick.rs:194`).
+That is one citation checked and found *not* rotted, which is worth recording
+against `IDEA-26`: the observed rot rate is not 100%.
+
+`IDEA-34` was rejected because the board overtook it — `0.8a`, filed by `GATE`,
+declares exactly the three `geometry/` files plus `crate/tests/gate.rs` the row
+says nobody owns, and the `wasm_api.rs:213` caller it names is gone. Filed before
+`0.8a` existed, and `0.8a`'s evidence paragraph reached the same conclusion
+independently, which is the queue working rather than a duplicate.
+
+**The promotion got wider than the row, and the reason is one line of `task.sh`.**
+`cmd_claim` already calls `cmd_show` (`task.sh:222`), so anything `show` prints
+lands at the moment an agent takes a task and has read nothing else. That turns
+`IDEA-30` from "`PLAN.md` is hard to search" into a one-function change at the
+only moment it matters, and it is what made a **merge** the right outcome for
+`IDEA-33`: that row's complaint is literally "nothing sums that backlog", and five
+`open` rows name `2.1` (`IDEA-19`, `-20`, `-27`, `-32`, `-33` itself), so an
+`ideas.tsv` scan in `show` *is* the sum. Half of `IDEA-33`'s premise was spent by
+events and the other half got worse — `GATE` is done and absorbed none of the
+four, `wasm_api.rs` still contains no `overlay` mention at all, so the whole
+integration queue fell to `2.1`, which is `available` right now with no signal
+attached to it.
+
+**Scoped by measurement, not by taste.** The cross-mention volume was counted
+before the output shape was chosen: `2.1` is named **32** times in `PLAN.md`,
+`1.2` 19, `TOOL-7` 16, `0.4c` 11. Thirty-two lines is a wall nobody reads, so the
+row specifies grouping by section heading. And the one way it can fail quietly is
+named in the section: ids are **not prefix-free** (`0.4` prefixes `0.4b/c/d`,
+`TOOL-1` prefixes `TOOL-12`) and `.` is a regex metacharacter, so the match must
+be a delimited literal with a selftest proving `0.4` does not report `0.4c`'s
+mentions.
+
+**`TOOL-9` clears the ownership objection that blocks `IDEA-13` and `IDEA-26`, and
+does not resolve them.** Both of those want `PLAN.md` *edited*, and no row can put
+`PLAN.md` in `files` without nominally forbidding the session-log duty every agent
+has — the reason both are `decide`. `TOOL-9` edits `scripts/` and only reads
+`PLAN.md`, which is the move `TOOL-8` made for `ideas.tsv`. Its section explicitly
+refuses to check whether citations point at the right lines: that is `IDEA-26`, and
+it still needs the user's answer.
+
+**One correction to this document, made in place.** "You are here" said Phase 0
+was done including "every `TOOL-*` row except `TOOL-7`", which `TOOL-8` already
+falsified before this pass and `TOOL-9` falsifies again. Now names all three.
+Third consecutive pass to repair a stale claim in that section — the pattern
+`IDEA-13` is about, and the strongest live argument for whatever answers it.
 
 **2026-08-06** — **`GATE` complete (as `steve`): Phase 0 is finished.** The
 `seedExampleScene` shapes are B-rep solids now — `Profile` -> `extrude` ->
@@ -2113,6 +2849,13 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D15 | **`decide` rows exit via a fifth status, `settled`, and transcribing the user's answer is a cheap uncapped outcome — only an answer that needs a task row costs the promotion** | D13 gave `decide` an entrance and re-reporting but no exit, so an answered question had nowhere to go: the four statuses forced `rejected`, which records a design decision as a dismissed idea. `settled` means answered-and-closed, is not re-reported, and its outcome column cites the `D<n>` that holds the actual rule — the rule never lives in the TSV, because a one-line column cannot hold a design decision and recording it only there is `IDEA-26`'s failure mode. The budget follows D13's asymmetry unchanged: transcribing a decision the user made is a read and two column edits, whereas writing a task row with a `PLAN.md` section is design, so the one-per-pass cap still applies to that and only that. |
 | D16 | **A CPlane derived from a planar face keeps the face's own `u` as its X axis, orthonormalised, and falls back to the arbitrary-axis algorithm only when that degenerates** | Resolves `IDEA-14`, delegated to D12. `CPlane::new(origin, x_dir, y_hint, tol)` (`cplane.rs:141`) already orthonormalises and already returns `None` on degenerate input, so this is `CPlane::new(plane.origin(), plane.u_axis(), plane.v_axis(), tol).or_else(\|\| CPlane::from_normal(origin, surface.normal(u, v)))` — two existing tested calls, no new code, and total. It wins on D12 rather than on taste: keeping `u` is a strict **superset** of discarding it, and the named roadmap extension it protects is the gumball's "align to Object/CPlane/World" (Phase 4 checklist) — if a face-derived CPlane threw `u` away, "align to Object" and "align to the CPlane derived from that object's face" would silently disagree, and closing that gap later means changing shipped behaviour. `from_normal` stays load-bearing as the fallback and for normals with no surface behind them. |
 | D17 | **`EdgeUse.pcurve` stays `Option`, and the winding check's `(u, v)` form lands in the same change that adds a second `Surface` variant — not before** | Resolves `IDEA-23`, delegated to D12, and the row's premise was already false in code: `Surface` has exactly one variant, `Plane` (`carrier.rs:67-71`), so a non-planar face is **not expressible** and `check_loop_winding` (`validate.rs:585`) is exact for every face the type system permits — not an approximation with a live hole. D12 then answers itself: the room is already left in two places (`pcurve: Option<PCurve>` at `entity.rs:178`, and `Surface` being an enum), and adding a variant is additive. Mandating pcurves now would delete `EdgeUse::new`, break every existing call site, and store data the plane's own projection recovers exactly — a breaking change made today to avoid an additive one later, which is D12 inverted. A fail-closed "non-planar surface without a pcurve" guard was considered and rejected for the same reason: with one variant it is unreachable code, and D12 forbids building the extension before it is needed. The obligation this creates is on whoever adds that variant, and it is already recorded at both code sites (`entity.rs:184-187`, `validate.rs:580-584`). |
+| D18 | **Open questions are re-reported in every session's final message, unconditionally, with each question written out — and one is recommended only when an available task makes the answer expensive** | D13 created `decide` and a re-reporting duty, and three independent failures made it ineffective. **(1) The duty was reachable only through a skill.** It lived at `idea-capture/SKILL.md:118`, and that skill's own description scopes it to *appending* rows to `ideas.tsv` — so the agent with nothing to file, whose report is shortest, had no reason to load the page carrying it. `AGENTS.md`, the only file every agent reads unconditionally, named just the `open` count at 15+ and never mentioned `decide` at all; `task-coordination`, loaded unconditionally at session *start*, mentioned neither `ideas.tsv` nor `decide`. **(2) The pass procedure contradicted itself.** Step 5 said report "what *became* `decide`" while the bullet thirty lines above said "re-reports **all** `decide` rows", so a pass that created no new row owed nothing. **(3) When rows were reported they were reported as bare ids** — `PLAN.md:779` lists five of six that way, and an id cannot be answered without opening a TSV, which is the opposite of D13's stated purpose ("with the questions, so the user can answer them in the reply"). Measured 2026-08-06: **ten rows have entered `decide` and two have left**, both in the single session where the user had the questions in front of them; the count went 7 -> 5 -> 6 -> 8 while `open` was drained four times. The duty therefore moves to `AGENTS.md`'s "Ending a session", where it is unconditional and skill-independent, and every other statement of it becomes a pointer — a second copy is the divergence `0.1a` exists to remove. **The recommendation is advisory, not mandatory**, and that is deliberate: an obligation to rank eight questions every session manufactures urgency where none exists and trains the reader to skip the list, so one is named only when an *available* row will make the answer expensive if it lands first (2026-08-06: `IDEA-25` before `2.3`, `IDEA-35` before `0.4c`). The table format is also load-bearing — one line per row, options named but not spelled out, because rendering eight outcome columns verbatim runs to sixty lines and defeats itself. `TOOL-8`'s `lint` remains the mechanical backstop, not the home: it prints to an agent's terminal, and the duty is about what reaches the user. |
+| D19 | **`geometry::extrude_polygon` never gains a `holes` parameter: openings are the kernel `Profile`'s job, and the module stays scheduled for deletion by `0.8a`** | Resolves `IDEA-11`, delegated to D12, and the row's own trigger has already fired: it says the call "turns on whether anything needs openings BEFORE `0.4b` lands", and `0.4b` is **done**. Nothing is left to weigh — `Profile::new(outer, holes)` (`ops/extrude.rs:92`), `Profile::polygon` (`:103`) and `extrude` (`:300`) carry openings in f64 today, with `0.4d` already on the board to reject a hole that escapes its boundary. Option (a) would also have widened an **f32** signature — `extrude_polygon(footprint: &[Vec2], base_z: f32, height: f32, ..)` at `geometry/extrude.rs:19` — putting a second hole-capable path on the wrong side of invariant 2, in a file D9 has scheduled for deletion since Phase 0 and `0.8a` is available now to remove. D12 resolves as it usually does, to *leave the room already left*: no code change, no new obligation, and `0.8a`'s checklist is unaffected. |
+| D20 | **The model gets no `Layer` entity: `Element` stays the sole owner of visibility, and a Rhino-style layer arrives later as a model-side inheritance channel that visibility resolution consults** | Resolves `IDEA-25`, delegated to D12. Premises verified: nothing in `crate/src` declares a `Layer` — the only matches are wgpu's `depth_or_array_layers` and prose about *layering* — and `Element` has no `visible` field yet, because `2.3` is wave 6 and blocked on `0.6a`, `2.1`, `2.2` and `0.7a`. The answer therefore lands before the code, which is exactly what the row asked for. Option (a) is what D12 explicitly bounds against: building the extension before it is needed, and inventing a concept the repo does not have, while the roadmap still routes grouping through `model::Level` until Phase 5 unifies it with CPlanes. The room is already left by `2.3`'s own design (`:3792-3797`) — `Element` owns the truth and `scene::Object` carries a refreshed mirror behind a descriptor struct — so a later layer changes how the resolved value is *computed* on the model side without touching the mirror's shape or any call site that reads it. **The obligation this puts on `2.3`'s implementer**: `Element::visible` is a stored per-element flag and must not be documented, named or serialized as the *final authority* on visibility, so that a later `layer.visible && element.visible` resolution is additive rather than a behaviour change. The named roadmap extension is the Phase 2 object panel's colour / visibility / lock inheritance. |
+| D21 | **A `topo/` test may not depend on `kernel/ops`, and the two prism builders are not duplicates: `add_prism` expresses shapes `extrude` cannot** | Resolves `IDEA-35`, delegated to D12, and as with D17 the code already held the answer. `add_prism` (`test_shapes.rs:60`) builds the faces of a prism "without assembling them into a shell", so a test can assemble one itself "including a deliberately broken one" (`:38-39`), and its `invert` flag flips every face's sense to build a **void** — whereas `extrude` states outright that a swept result is one shell of genus `holes` and that "voids come from Phase 6 booleans, never from a sweep" (`ops/extrude.rs:494`), and the `prism` helper wrapping it asserts `validate_solid == vec![]` (`:817-826`). Four of the six fixture call sites need one of those two things: `invert: true` at `test_shapes.rs:304` and `validate.rs:1069`, and hand-assembly of a deliberately wrong void at `validate.rs:1088-1106` ("not inverted: the bug"). Option (b) is therefore not a layering violation to be weighed against convenience — for the fixtures that matter it is **not expressible**, because an operation that refuses to build invalid topology cannot supply a test whose subject is a defect. Option (c) would move `test_shapes.rs`, declared by `0.4c`, into the directory declared by `0.4d`, with no dep edge between two rows that are both available right now: exactly the undeclared containment overlap `TOOL-7` exists to catch. The repo has also already refused an upward dependency rather than de-duplicate ~100 lines, and recorded it in code at `kernel/topo/store.rs:12-14`. The duplication stands, bounded to the winding and naming conventions the two share, with `0.4b`'s volume cross-check as the divergence detector `IDEA-15` asks for. |
+| D22 | **Every pnpm setting lives in `pnpm-workspace.yaml` in camelCase, the `minimumReleaseAge` floor is 3 days, and no agent may run `npx` / `pnpm dlx` / `npm install <pkg>` — not even to check its own work** | User-directed, 2026-08-06, at highest priority. Three measured findings, each verified under the **pinned** pnpm 11.9.0 rather than the system 11.20.0, because defaults and config precedence differ across versions. **(1) The repo's own hardening was partly inert.** `.npmrc` carried `enable-pre-post-scripts=false`; pnpm 11 does not read that key from `.npmrc` (`pnpm config get` → `undefined`, and a probe package's `prefoo`/`postfoo` both ran), while npm *did* see it and warned it "will stop working in the next major version of npm" — so it protected nothing and was on course to break `npm` and `npx` outright. Moved to `enablePrePostScripts: false`, where the same probe shows only `foo` running. **(2) The failure mode is silent and fails OPEN in both directions**: npm calls a pnpm key "unknown" and continues; pnpm ignores a misspelled *or* kebab-case key in `pnpm-workspace.yaml` with no warning at all. Reading the files therefore cannot establish whether you are protected, which is why `scripts/check_supply_chain.sh` asks the tool — `pnpm config get` is the right oracle precisely because it is what returned `undefined` for the broken arrangement. All 8 of its checks are mutation-tested against a sandbox running the pinned pnpm. **(3) `minimumReleaseAge` alone is not evidence:** 4320 is pnpm 11's built-in *default*, so the check passed with the line deleted — vacuous in the same way the original bug was. It is now asserted twice, resolved-value ≥ floor **and** declared explicitly in `pnpm-workspace.yaml`, so a future pnpm that lowers its default cannot silently shorten the quarantine. The `npx` half is the same lesson from the other side: `minimumReleaseAge`, `onlyBuiltDependencies` and the lockfile are all **pnpm** guards that `npx` and `npm` do not read, so one `npx --yes shellcheck@latest` — which this agent ran — installed a package plus five transitive deps with zero quarantine, whose binary is not in the tarball but fetched and decompressed at runtime, and whose manifest carries a `prepare` lifecycle script that `enablePrePostScripts` does not govern. Rule and evidence in `AGENTS.md`; CI gains a `supply-chain` job that runs **before** any install, with `web` (the only job that installs) declaring `needs: supply-chain`. Deliberately **not** adopted: `ignore-scripts=true` in `.npmrc`, because whether it would suppress the `esbuild` build the Vite toolchain needs could not be established — the `file:`-dependency fixture used to test it could not build even in the control, so that experiment proved nothing and the setting was left out rather than added on a guess. |
+| D23 | **`done`'s gate is scoped to the finishing task's own `files`: the Rust legs always, plus a non-Rust leg only when the task owns that leg's inputs — and a missing tool REFUSES rather than skips. shellcheck comes from `brew`/`apt`, never from the npm package, whose binary is not in the package** | Resolves `IDEA-17`. User-directed, 2026-08-06. **Option (b) — `done` shells out to everything CI runs — was refused because the repo had already decided against it one layer up:** `ci.yml:24-27` splits the jobs precisely so "the Rust core must stay runnable without Node, which is the same purity boundary `AGENTS.md` invariant 1 protects in the crate", and the `core` job omits `pnpm install` for that reason (`ci.yml:104-106`). Pulling `pnpm typecheck` into the completion of a pure-Rust task would contradict that on the machine where it matters most. **Option (a) — leave the gate Rust-only — was refused because of what it leaves ungated: the tool that implements `done`.** Two bugs of exactly that class are already in this repo's history — `TOOL-1` (exit codes reported failure on success) and `TOOL-5` (a `mktemp` template that aborted every `done` on GNU *before any check ran*) — and `ci.yml:196-198` records that shellcheck "is the only automated gate on the coordination mechanism" and is installed on none of the agent machines. For `TOOL-8`/`TOOL-9`/`TOOL-11`, `done` today runs 552 Rust tests that cannot execute a line of the change and skips the two checks that can. **Scope, not volume, is therefore the rule:** the boundary invariant 1 protects is "a Rust task must not require Node", not "the gate must never look at a shell script", and for a pure-Rust task (c) is bit-identical to (a) — same four legs, no Node, ~1 s. **The missing-tool half is not a detail:** `PLAN.md` records that `TOOL-4`'s wasm32 leg printed `SKIPPED` when the target was absent and that "every task marked done before this session was verified with that gate silently disabled", so a leg a task *owns* must refuse, naming the install command, rather than pass quietly. **The npm `shellcheck` package was measured rather than assumed, because it was proposed as the way to make the tool always present:** version 4.1.0 ships `bin/shellcheck.js`, an **unpackedSize of 41 159 bytes across 69 files**, and dependencies `decompress`, `@felipecrs/decompress-tarxz`, `@xhmikosr/decompress-unzip` and `global-agent` — i.e. the checker itself is **not in the package**; the wrapper downloads it at run time from outside the registry. Pinning it in `pnpm-lock.yaml` would pin the 41 KB wrapper and leave the executed payload unpinned, unquarantined and outside `minimumReleaseAge` — vacuous in exactly the way D22's third finding was vacuous, and the same package whose `npx` invocation prompted D22. D22 therefore stands unchanged, with this measurement recorded so the suggestion is not re-proposed on plausibility. Implemented by `TOOL-11`. |
+| D24 | **`PLAN.md` cites code by `file#anchor`, never by line number, in every live section — and the four historical sections keep the line numbers they were written with** | Resolves `IDEA-26`. User-directed, 2026-08-06, choosing option (c) over (a) and rejecting (b) outright. **The premise figure in the row was itself stale, which is the defect arguing for its own fix:** `IDEA-26` says 82 citations; there were **224**. **(b) — existence, bounds and ambiguity — was refused on measurement, not taste:** all **219** resolvable citations were *in bounds*, so bounds-checking would have produced 5 findings (4 ambiguous `mod.rs`, 1 unresolvable) and **none** of them the observed failure. In-bounds drift is invisible to it by construction. **(a) — keep line numbers, add an anchor the lint must find inside the range — was refused for two reasons:** it keeps the rot and only detects it, and its grandfather list would have been 224 waived citations in a repo whose `lint` calls a stale waiver a finding and carries exactly three. Its soundness is also weaker than it looks: identifiers here are not unique (`new`, `unit`, `normal`, `remove` all recur), so an in-range anchor can be satisfied coincidentally. **What (c) buys that neither offers: the check gets cheaper AND sounder.** "Does this literal appear in this file" has no in-bounds blind spot, so the gate is `grep`, not range arithmetic. **GUID/stable-id anchors were considered and refused on ownership, which is the decisive constraint in this repo:** a marker has to be written *into* the cited file, and **87 of the 113 live-zone citations (77%) sit in files owned by 18 rows that are not done** (`0.1a`, `0.2a`, `0.4c`, `0.5c`, `0.6a`, `0.7a`, `0.8a`, `1.2`, `2.1`, `2.2`, `2.3`, `4.1`, `SETUP-3`, `TOOL-8/9/11/13`) — `TOOL-14` would have had to declare 23 files it does not own, against zero foreign files for the symbol form. A GUID also *survives* a refactor that invalidates the claim it supports, which is in-bounds rot with a nicer key, and it orphans silently when the citing prose is deleted. **The form is nevertheless reserved, not blocked (D12):** the anchor is an opaque literal, so a `path#AUR-7f3a` form validates unchanged the day someone wants one in a file they own — asserted in the checker's own selftest rather than in a comment. **The historical exemption is not laziness:** a dated entry states what was true on that date, and rewriting it would falsify the record for the same reason `.aurora/tasks.tsv#lint-waive: overlap TOOL-1 TOOL-3` waives three overlaps instead of adding retroactive dependency edges to done tasks. Implemented by `TOOL-14`; enforced by `scripts/check_citations.sh#--selftest` in CI. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -2321,7 +3064,10 @@ will absorb more time than they appear to.
       clippy lints in `camera.rs` tests and applied `cargo fmt` crate-wide as
       the baseline. CI landed 2026-08-05 as `TOOL-2`:
       `.github/workflows/ci.yml` runs `test:core` + `lint:core` + wasm32 +
-      `typecheck` + `shellcheck` + `scripts/task_selftest.sh`.
+      `typecheck` + `shellcheck` + `scripts/task_selftest.sh`. `TOOL-14` added
+      `scripts/check_citations.sh` (D24) on 2026-08-06: every `file#anchor`
+      citation in `PLAN.md` resolves, no live section cites a line number, and its
+      own `--selftest` runs first so the gate cannot pass vacuously.
 
 ### Verification gate (must pass before Phase 1)
 
@@ -2425,14 +3171,21 @@ will absorb more time than they appear to.
 
 ### Phase 4 — Gumball
 
-- [ ] `crate/src/gumball.rs` — procedural handles (3 arrows, 3 arcs, 3 scale, 3
-      planar-move quads), `hit_test`, `drag -> transform`
-- [ ] Constant screen size via `pixels_per_metre_at` (perspective depends on
+- [x] `crate/src/gumball.rs` — procedural handles (3 arrows, 3 arcs, 3 scale, 3
+      planar-move quads), `hit_test`, `drag -> transform` (`4.0`, 2026-08-06)
+- [x] Constant screen size via `pixels_per_metre_at` (perspective depends on
       distance to gumball origin; ortho is constant) — the detail most
       implementations get wrong
 - [ ] Numeric entry mid-drag, Alt-drag copy, relocate, align to
-      Object/CPlane/World
-- [ ] Placed at selection bbox centre, oriented to the CPlane
+      Object/CPlane/World — `relocate` and `align_to` landed with `4.0`, and
+      numeric entry has its seam (`Drag::transform` takes a `DragDelta` the
+      pointer and the command line both build); what is left is the *UI*, which
+      needs the widget drawn first
+- [x] Placed at selection bbox centre, oriented to the CPlane
+      (`Gumball::at_bounds_centre`, taking `pick::Aabb`)
+- [ ] Draw it and wire it up: nothing consumes `HandleShape` yet, so the widget
+      is complete and invisible. That is `4.1`, which must follow `2.1` because
+      both own `renderer.rs`
 
 ### Phase 5 — Named CPlanes
 
@@ -2442,7 +3195,7 @@ will absorb more time than they appear to.
 - [ ] Commands: `CPlane World/3Point/Object/Elevation/Named`
 - [ ] Unify with `model::Level` — the architectural payoff
 - [ ] Grid follows the CPlane: transform the ground quad, which already occupies
-      object slot 0 (`renderer.rs:330`)
+      object slot 0 (`crate/src/renderer.rs#fn new`)
 - [ ] Toolbar CPlane indicator + named-CPlane dropdown
 
 > Sequencing note: `CPlane` is defined in Phase 0 (0.2/0.6) and threaded through
@@ -2554,7 +3307,7 @@ Two corrections to the first draft of these notes, both found by actually
 testing rather than reading:
 
 1. **`cmd_mine` had the identical bug**, which the draft dismissed as "ends in a
-   loop and probably fine". It does not end in a loop; `:235` was the same
+   loop and probably fine". It does not end in a loop; `scripts/task.sh#cmd_mine()` was the same
    terminal conditional. It was latent only because `mine` had only ever been run
    with zero claims, where `any=0` makes the test *true*. Reproduced live: with
    `TOOL-1` claimed, `mine` exited 1.
@@ -2562,7 +3315,7 @@ testing rather than reading:
    an `&&` list is exempt from `set -e`, so the function body completes; the
    `cmd_done "$@"` call in the `case` is a plain simple command, so *that* is
    what trips `-e`. Harmless here only because the conditional was last and the
-   done-marker is written earlier, at `:182` — no state was lost. Had any
+   done-marker is written earlier, in `scripts/task.sh#cmd_done()` — no state was lost. Had any
    statement followed it, it would have been silently skipped.
 
 Fixed with two deliberately redundant defences: terminal conditionals rewritten
@@ -2692,7 +3445,7 @@ signatures that three files it did *not* own depend on:
 - `crate/src/wasm_api.rs` — 10+ call sites (`camera.orbit/pan/zoom/fit_bounds`,
   and direct field writes `camera.target = Vec3::ZERO`, `camera.distance = 25.0`).
   **No task owns this file at all.**
-- `crate/src/renderer.rs:308-324` — `render(&mut self, …, camera: &OrbitCamera)`
+- `crate/src/renderer.rs#pub fn render` — `render(&mut self, …, camera: &OrbitCamera)`
   plus `view_projection`, `eye`, `distance`. Owned by **`0.8`**, which is blocked
   *on `0.7`*. So `0.7` must edit `0.8`'s file to compile, and `0.8` cannot start
   first. That is a genuine ownership deadlock, not a stylistic one.
@@ -2757,7 +3510,7 @@ $ echo $?
 1
 ```
 
-`scripts/task.sh:326` was `log="$(mktemp -t aurora-verify)"`. GNU `mktemp`
+`scripts/task.sh#awk_lint_body()` was `log="$(mktemp -t aurora-verify)"`. GNU `mktemp`
 requires at least three trailing `X`s in the template; BSD/macOS `mktemp -t`
 takes a bare prefix and appends them itself. With `set -euo pipefail` (line 30)
 the failure aborted the whole function **before any check ran**, so no task could
@@ -2928,9 +3681,13 @@ The pass, once per session. **Triage is batch; promotion is not** (D13):
    generator. The uncapped outcomes are cheap *because* they are reads and column
    edits; if one starts wanting a design section, it is a promotion, and the cap
    applies.
-5. Report: what you rejected, what became `decide` (with the questions, so the
-   user can answer them in the reply), the one thing you promoted, and the new
-   `open` count.
+5. Report: what you rejected, the one thing you promoted, and the queue report
+   `AGENTS.md` requires of **every** session ("Report the queue, every session",
+   D18) — which for a pass means **all** `decide` rows with their questions, not
+   only the ones this pass created. Until 2026-08-06 this step said "what *became*
+   `decide`", contradicting the "re-reports all" bullet thirty lines above, and the
+   narrower reading is how the list reached eight with two ever answered. Do not
+   restate `AGENTS.md`'s rule here; cite it.
 6. `./scripts/task.sh release RECUR-IDEAS`, report, end the session.
 
 **Do not promote an idea in the session that raised it.** The point of the queue
@@ -3049,7 +3806,7 @@ Prompted by two real incidents in the `0.6` session, not by speculation. The scr
 is currently a *cause* of cross-agent damage rather than merely a passive witness to
 it.
 
-**1. The `fmt` remedy text is actively harmful.** `task.sh:348` prints:
+**1. The `fmt` remedy text is actively harmful.** `scripts/task.sh#awk_lint_body()` prints:
 
 ```
 failed="rustfmt -- run 'cargo fmt --manifest-path crate/Cargo.toml' to fix"
@@ -3253,7 +4010,7 @@ to design; it is built by chaining (`new().alias().option()`) so adding a field
 later cannot break existing registrations.
 
 **Resolving `Frame::Cplane` now has an implementation to call** (`5.0`, landed).
-`parser.rs:10-11` defers CPlane resolution to `cplane.rs`, and the call is
+`crate/src/command/parser.rs` defers CPlane resolution to `cplane.rs`, and the call is
 `cplane.to_world(DVec3::new(x, y, z))` — a 2-D input is `z = 0`, which is a point
 *on* the plane, not on world XY. Two things `1.1` should not re-derive: the
 active CPlane is a plain `CPlane` value with `Default` = `CPlane::world()`, which
@@ -3403,10 +4160,210 @@ Rhino's: snap-kind priority first, then pixel distance, so `End` beats `Near` at
 equal distance. The stub at `crate/src/snap.rs` was created by `SETUP-1` and had
 no owner until now.
 
+### TOOL-12 — make invariant 1 a test (filed 2026-08-06, user-directed)
+
+**The evidence, and it is a live violation.** `crate/src/camera.rs#enum Projection` and `crate/src/camera.rs#enum StandardView`
+carry `#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]`
+on `Projection` and `StandardView`. Invariant 1 names `camera.rs` explicitly as a
+module that "carr[ies] NO `wgpu` / `wasm-bindgen` / `web-sys` dependency", and
+`crate/src/camera.rs` says of itself "Pure math: no `wgpu` or DOM dependency". Both are
+false on the wasm32 target.
+
+**Why no existing check sees it.** Measured this session:
+
+- On the host the GPU stack is **not in the dependency graph at all** —
+  `cargo tree --edges normal` matches `wgpu`/`wasm-bindgen` zero times — so
+  `cargo test` compiles the attribute out and cannot notice.
+- `cargo check --target wasm32-unknown-unknown` *does* compile it, and it is
+  legal there, so the wasm leg passes too.
+- All four legs of `task.sh done` therefore pass on a file that contradicts the
+  invariant. This is the same shape as the `TOOL-6` shader typo: green gate,
+  broken rule.
+
+**What done looks like.** `crate/tests/purity.rs` fails when any file under
+`crate/src` other than `renderer.rs`, `scene.rs` and `wasm_api.rs` names `wgpu`,
+`wasm_bindgen`/`wasm-bindgen` or `web_sys`/`web-sys` **in any form** — `use`,
+path-qualified call, `cfg_attr` attribute, or derive — with prose in doc comments
+excluded, since four modules legitimately *discuss* the boundary
+(`crate/src/geometry/mod.rs`, `crate/src/kernel/mod.rs`, `crate/src/camera.rs`, `crate/src/command/session.rs`).
+It must name the offending file and line, and its own test must fail if the
+allow-list is emptied.
+
+**What it must not do.**
+
+- **Do not fix `camera.rs`.** This row owns one new file. The violation is
+  `SETUP-3`'s to resolve, and the fix is contested (see below), so a test row
+  that silently changed the API would be making that decision by stealth. Land
+  the test `#[ignore]`d with the violation named in the ignore reason, or assert
+  the *known* violation explicitly so the count can only go down — the row's
+  claimer picks, and says which in `PLAN.md`.
+- **No new dependencies.** Reading `src/**/*.rs` with `std::fs` and matching
+  strings is the whole job. `syn` would be a parser for a grep.
+- Do not add a `[[test]]` section: files in `crate/tests/` are auto-discovered,
+  which is why this row does not own `crate/Cargo.toml` and therefore does not
+  queue behind `TOOL-6`.
+
+**Its relationship to `SETUP-3`.** This is the *detector*, available now;
+`SETUP-3` is the structural fix, in wave 8. `SETUP-3` must **update** this test,
+not delete it: once the kernel is its own crate the manifest enforces the
+dependency half, but nothing stops a `cfg_attr` on a re-exported type, and the
+allow-list becomes "the wasm crate" instead of three filenames.
+
+### TOOL-11 — scope `done`'s gate to the task's own files (D23, 2026-08-06)
+
+**The rule is D23**; this row implements it. Read that entry first — it records
+why both simpler answers were refused, and the npm `shellcheck` measurement, so
+that neither is re-proposed here.
+
+**What done looks like.**
+
+1. `done` runs the four Rust legs for every task, unchanged.
+2. It additionally runs `shellcheck` on the task's own `scripts/*.sh` **and**
+   `scripts/task_selftest.sh` when the finishing row's `files` contain a `.sh`,
+   and `pnpm typecheck` when they contain a `.svelte`, `.ts` or `tsconfig*`.
+3. A pure-Rust task's output is byte-identical to today's: no Node, no
+   `node_modules`, no `pkg/`, ~1 s.
+4. When a required tool is absent, `done` **refuses** and prints the sanctioned
+   install command (`brew install shellcheck` on macOS, `apt-get install
+   shellcheck` on Linux) — never `SKIPPED`, and never an npm package (D22, D23).
+5. `task_selftest.sh` gains cases for both directions: a synthetic Rust-only row
+   must not invoke the shell leg, and a synthetic row owning a `.sh` must fail
+   when that script is broken. The selftest already builds a synthetic graph and
+   crate in a sandbox, so this is a new case, not new machinery.
+
+**What it must not do.**
+
+- **Do not make the Rust legs depend on Node.** That is the boundary D23 turns
+  on, and `.github/workflows/ci.yml#is deliberately absent` is the precedent.
+- Do not read the task's *diff* to decide which legs to run. The `files` column
+  is the declared ownership and is what `claim` printed; a diff-driven gate would
+  silently change behaviour when an agent edited less than it claimed.
+- Do not fetch a tool. D22 is absolute, and D23 records the measurement for the
+  one package that looks like an exception.
+
+**Note on `typecheck`'s cost, so it is not a surprise:** it needs
+`pnpm install` **and** `pnpm build:wasm:dev`, because `bridge.ts` imports
+`../../../pkg` and `tsconfig.app.json` includes `pkg/*.d.ts` — `.github/workflows/ci.yml#Build the WASM package`
+explains exactly this. That is ~1-2 minutes, paid only by a task that owns a
+front-end file.
+
+### SETUP-3 — split the crate: a kernel whose manifest cannot reach the GPU (2026-08-06, user-directed)
+
+**Filed at the user's direction after a `4.0` follow-up discussion**, not promoted
+from an idea, so nothing in `ideas.tsv` corresponds to it. It is the third
+`SETUP-*` row for the reason the first two exist: a whole-tree structural change
+that every other row must not be mid-flight during, and the only row permitted to
+re-open `crate/src/lib.rs`, which `SETUP-1` closed. **Single agent, idle board,
+like `GATE`.**
+
+**The goal.** A Cargo workspace with two members: a pure `aurora-kernel` whose
+`Cargo.toml` does not name `wgpu`, `wasm-bindgen`, `web-sys` or `js-sys` **at
+all**, and a thin `aurora-wasm` holding `renderer.rs`, `scene.rs`, `wasm_api.rs`
+and the WGSL, depending on the kernel. That makes invariant 1 a **compile error**
+rather than a convention, and it makes "the API" a named artifact instead of a
+habit.
+
+**The honest scope of the win, because it was overstated once already in
+discussion.** Invariant 1 is *already* compiler-enforced in the direction that
+matters most: the GPU stack is target-gated in `crate/Cargo.toml`, so on the host
+it is not in the dependency graph at all (`cargo tree --edges normal` → zero
+matches) and a pure module cannot `use wgpu` and still compile. What the split
+adds is narrower and specific:
+
+1. It closes the `cfg`-gated hole, which is **not hypothetical**:
+   `camera.rs:21,30` reaches `wasm_bindgen` under `cfg_attr(target_arch)` today,
+   invisible to every leg of `done` (see `TOOL-12`).
+2. It makes the kernel independently consumable — a CLI, a headless geometry
+   service, a native viewer — without dragging the bindings.
+3. It gives the JS surface one crate to own, which is what makes
+   `src/lib/aurora/bridge.ts` being the sole import site (measured: exactly one
+   file imports `pkg/`) a *structural* fact rather than a coincidence.
+
+**The `camera.rs` decision this row must make and record.** The repo already has
+the right pattern and uses it once: `crate/src/command/session.rs` and `crate/src/command/session.rs#struct CommandOption` state that
+`PromptState`'s `wasm_bindgen` mirror lives in `wasm_api.rs` as a field-by-field
+copy, precisely so the pure module stays pure. `camera.rs` does the opposite.
+Either (a) move the two enums' JS-visible mirrors into the wasm crate, following
+`session.rs`, and keep the kernel enums plain — note `bridge.ts` re-exports
+`Projection` and `StandardView`, so the mirror must land in the same commit or
+the front end breaks; or (b) amend invariant 1 in `AGENTS.md` to permit
+`cfg_attr`-gated `wasm_bindgen` on plain data enums, and say so. **(a) is the
+default**, because it is the pattern already in the tree; (b) requires a decision
+entry. What is not acceptable is leaving the invariant and the code disagreeing
+with nothing detecting it, which is the state this row inherits.
+
+**Why the file list is this wide, and why the row sits in wave 8.** Splitting the
+crate rewires every path that names the manifest: `package.json`'s
+`wasm-pack build crate`, `ci.yml`'s `--manifest-path crate/Cargo.toml` in two
+jobs, and `scripts/task.sh#cmd_done()`, where `manifest="$ROOT/crate/Cargo.toml"` is the
+value all four verification legs use. It also moves the three gated files that
+`2.1`, `2.3`, `4.1` and `0.7a` own, and the tests `0.7a`, `0.8a` and `TOOL-6`
+own. Every one of those is a real file lock, which is why the deps are
+`4.1,0.7a,0.8a,TOOL-11,TOOL-13,TOOL-6,TOOL-12` and `task.sh lint` reports the
+graph clean with them (`TOOL-13` added 2026-08-06 when it was promoted — it owns
+`scripts/task.sh` too, and the two are otherwise unordered). **Do not reduce the deps to make it claimable sooner** — the cost of
+this row is dominated by whether those files are quiet, not by the move itself.
+
+**The cheaper alternative the claimer must consciously reject.** `TOOL-12` alone
+catches the entire violation class today, in one new file, with no dependencies
+and no build rewiring. If the only motivation left when this row comes up is
+"invariant 1 should be enforced", `TOOL-12` has already done that and this row
+should be released rather than done. Claim it for reasons 2 and 3 above — a
+second consumer of the kernel, or a genuinely versioned API surface — and say
+which in the session log.
+
+### 4.1 — draw the gumball and wire it up (filed by `4.0`, 2026-08-06)
+
+**The evidence.** `4.0` landed the whole widget and **nothing consumes it**.
+`gumball.rs` hands out `HandleShape` (per-handle stroke polylines, one filled quad
+for the planar handles, one marker point for the scale handles), `Gumball::hit_test`
+resolves a pointer ray to a handle, and `Drag::delta_from_ray` / `Drag::transform`
+turn pointer motion into a `DAffine3`. There is no caller for any of it: no draw,
+no pointer plumbing, no selection to attach it to. Drawing needs `renderer.rs` and
+the overlay line pipeline `0.8` built; `4.0` owned neither.
+
+**What done looks like.** Selecting an object shows a gumball at its bounds
+centre, oriented to the current CPlane, at a constant size on screen while
+orbiting and zooming in both projections; dragging an arrow moves the object,
+an arc turns it, a marker stretches it, a quad slides it in plane; releasing
+leaves the object where it was dragged and the widget re-centred on it.
+
+**What it must not do.**
+
+- **No geometry, hit testing or drag math in `renderer.rs` or JS.** All four exist
+  in `gumball.rs` and are tested there (invariant 6, D1). This row is plumbing:
+  build a `Gumball`, ask it for shapes, feed them to the overlay, forward pointer
+  rays, apply the transform.
+- **Take the screen scale from `Gumball::world_per_pixel` and pass it whole.**
+  Handing per-point scales, or recomputing a scale per handle, breaks the one
+  invariant `4.0` exists to hold — see its session-log entry.
+- **`None` from `world_per_pixel` means draw no widget**, not draw it at some
+  fallback size: the origin is at or behind the eye.
+- **Convert the click radius, do not change the hit test.**
+  `DEFAULT_PICK_RADIUS_PX` is the input-device budget and is a `hit_test`
+  argument for that reason.
+- Everything the renderer receives is in **render space** (`GATE`), so the
+  gumball's world-space output needs the origin offset applied on the way in,
+  exactly as placements do.
+
+**Why it waits on `2.3`.** Not a semantic dependency — a file lock. `GATE`, `2.1`,
+`2.3`, `0.7a` and this row all own `renderer.rs`, and `task.sh lint` requires
+overlapping rows to be ordered by a dependency path. `2.3` is the last of them, so
+this row sits behind it. If the board reshuffles, the edge to keep is "after
+whichever row owns `renderer.rs` last", not "after object visibility".
+
+**The extension it leaves room for (D12).** The remaining Phase 4 checklist items
+are all callers of what `4.0` already exposes and should stay that way: numeric
+entry mid-drag builds a `DragDelta` and calls `Drag::transform` (the pointer path
+and the typed path must not diverge), Alt-drag copy applies the same transform to
+a duplicate, and "align to Object / CPlane / World" is `Gumball::align_to` with a
+different `CPlane`. If this row finds itself adding a second way to compute any of
+those, that is the signal it has drifted out of plumbing.
+
 ### 2.1 — stable object handles (promoted from `IDEA-1`, 2026-08-05)
 
-`Scene::add_object` returns `self.objects.len() - 1` (`scene.rs:82-88`) and
-`add_mesh` does the same (`scene.rs:76-79`). Both are raw `Vec` indices, so the
+`Scene::add_object` returns `self.objects.len() - 1` (`crate/src/scene.rs#fn add_object`) and
+`add_mesh` does the same (`crate/src/scene.rs#fn add_mesh`). Both are raw `Vec` indices, so the
 first `remove` silently re-points every handle after it. That is a direct
 contradiction of **invariant 7**, and Phase 2 is the point at which it stops
 being theoretical: `Delete` is on the Phase 2 command list, and selection sets
@@ -3414,7 +4371,7 @@ and undo records both have to survive it.
 
 **The arena already exists — do not write a second one.** `0.6` landed a generic
 generational `Arena<T>` in `model/store.rs`, exported as `model::Arena`
-(`model/mod.rs:64`), with `insert` / `get` / `remove` / `contains` / `iter` /
+(`crate/src/model/mod.rs#pub use store::Arena`), with `insert` / `get` / `remove` / `contains` / `iter` /
 `ids` and 20-odd tests including stale-handle and generation-exhaustion cases.
 `scene.rs` is wgpu-side and `model/` is pure, so the dependency runs the
 permitted direction (invariant 1 forbids pure -> wgpu, not wgpu -> pure);
@@ -3427,8 +4384,8 @@ test pinning that the first `ElementId` and the first `LevelId` are
 where another belongs compiles and resolves to the wrong entity at run time.
 
 **The real design content is the uniform-slot mapping, and it is why this is not
-a five-line change.** `renderer.rs:340-347` writes per-object uniforms at
-`(i + 1) * object_stride` from `enumerate()`, and `renderer.rs:416-417` walks the
+a five-line change.** `crate/src/renderer.rs#let slot = (i as u64 + FIRST_OBJECT_SLOT)` writes per-object uniforms at
+`(i + FIRST_OBJECT_SLOT) * object_stride` from `enumerate()`, and `crate/src/renderer.rs#scene.objects.iter().enumerate()` walks the
 same dense index again to draw. An arena's `iter()` is *sparse* — after one
 removal the slot indices have holes — so the dense GPU offset can no longer be
 the arena index. Whoever takes this must decide explicitly between compacting
@@ -3498,9 +4455,9 @@ days; do not repeat it here.
 
 ### 2.2 — CPU pick geometry and `Scene::raycast` (promoted from `IDEA-2`, 2026-08-05)
 
-`GpuMesh::upload` (`scene.rs:32-49`) keeps three buffers, an index count and an
+`GpuMesh::upload` (`crate/src/scene.rs#fn upload`) keeps three buffers, an index count and an
 f32 local bounds box; the `&MeshData` it was handed is dropped at the end of
-`Scene::add_mesh` (`scene.rs:76-79`), and `wasm_api.rs:257` is the only caller,
+`Scene::add_mesh` (`crate/src/scene.rs#fn add_mesh`), and `crate/src/wasm_api.rs#fn start` is the only caller,
 which owns its `MeshData` for exactly that statement. Reading it back is not an
 option: both buffers are created with `VERTEX` / `INDEX` usage only
 (`scene.rs:36,41`), so a readback needs `COPY_SRC`, a staging buffer and an async
@@ -3508,7 +4465,7 @@ map — per frame, across the JS boundary, against invariant 6. `2.0` landed
 `ray_triangle` / `ray_aabb` / `Aabb` and they have no geometry to run against.
 
 **Put the raycast in `pick.rs`, not in `scene.rs`.** `scene.rs` is
-`#[cfg(target_arch = "wasm32")]` (`lib.rs:31-32`), so anything written there is
+`#[cfg(target_arch = "wasm32")]` (`crate/src/lib.rs#mod renderer`), so anything written there is
 invisible to `cargo test` — the whole 300-test host suite would say nothing about
 the intersection loop. `pick.rs` is pure and host-built. `scene.rs`'s share is
 therefore only: retain the triangles, and loop objects calling into `pick.rs`.
@@ -3568,7 +4525,7 @@ is also the edge that orders the shared `pick.rs`. `Scene::add_mesh` keeps its
 widening the claim. Note the `done` gate builds wasm32 (`TOOL-4`), so a break in
 `scene.rs` is caught even though no host test covers it.
 
-**The render offset is not constant, so do not build on it.** `pick.rs:9` says
+**The render offset is not constant, so do not build on it.** `crate/src/pick.rs` says
 the caller adds the model-origin offset back when widening triangles, which
 presumes retained geometry is render-space. `0.5b`'s offset is *derived* and can
 change (see that section), so retaining render-space geometry means retaining the
@@ -3578,20 +4535,20 @@ offset — and is the option to take unless something forces otherwise.
 
 **Related, still open on the idea list:** `IDEA-8` (per-object world AABB) is
 this task's broad phase — the 8-corner widening it describes already exists
-inline at `scene.rs:106-120` for camera framing. Whoever takes `2.2` will need it
+inline at `crate/src/scene.rs#fn bounds` for camera framing. Whoever takes `2.2` will need it
 per object; `RECUR-IDEAS` should judge `IDEA-8` against what `2.2` actually
 lands rather than promoting it blind.
 
 ### 2.3 — object visibility as document state (promoted from `IDEA-3`, 2026-08-05)
 
-`IDEA-3` reads "`Object` (`scene.rs:53`) has no id, name, layer or visibility".
+`IDEA-3` reads "`Object` (`crate/src/scene.rs#struct Object`) has no id, name, layer or visibility".
 Four fields, and reading the code they turn out to have **four different homes** —
 which is the whole content of this row, because the obvious action (add four
 fields to `scene::Object`) is wrong for three of them.
 
 - **`id`** is already task `2.1`. Not in scope here.
 - **`name` is not missing.** `model::Element` has carried one since `0.6`
-  (`element.rs:125`, with `name()` / `set_name()` at `:166-174` and a test pinning
+  (`crate/src/model/element.rs#struct Element`, with `name()` / `set_name()` at `crate/src/model/element.rs#pub fn name` and a test pinning
   that it is a label and never identity). A second name string on `scene::Object`
   would be two records of one fact, and the Phase 2 object panel would have to
   pick one. The scene must *reference* the element, never restate it.
@@ -3607,7 +4564,7 @@ fields to `scene::Object`) is wrong for three of them.
 idea invites.** Two independent reasons, both from files that already exist:
 
 1. `scene.rs` and `renderer.rs` are `#[cfg(target_arch = "wasm32")]`
-   (`lib.rs:29-32`). State stored there is invisible to `cargo test` — the host
+   (`crate/src/lib.rs#mod uniforms`). State stored there is invisible to `cargo test` — the host
    suite is where this repo's guarantees live, and a `visible` flag put in
    `Scene` would have no test at all, only the wasm32 compile leg of `done`.
 2. `Hide` / `Show` are on the Phase 2 command list, and `1.2` records undo as
@@ -3626,13 +4583,13 @@ from the document. A cache of a document fact is not a duplicate record of it.
 **The bug this row exists to prevent is divergence between draw and pick.** There
 are three consumers and they must not each grow their own filter:
 
-- the per-object uniform write and the draw loop (`renderer.rs:427-433` and
-  `:523-534` — note both walk `scene.objects` twice, so a filter applied to one
+- the per-object uniform write and the draw loop (`crate/src/renderer.rs#fn ensure_object_capacity` and
+  `crate/src/renderer.rs#scene.objects.iter().enumerate()` — note both walk `scene.objects` twice, so a filter applied to one
   and not the other misaligns every dynamic offset after the first hidden
   object);
 - `2.2`'s raycast loop over objects in `scene.rs`;
-- `Scene::bounds` (`scene.rs:101-127`), whose only consumer is
-  `OrbitCamera::fit_bounds` via `wasm_api.rs:164-165`.
+- `Scene::bounds` (`crate/src/scene.rs#fn bounds`), whose only consumer is
+  `OrbitCamera::fit_bounds` via `crate/src/wasm_api.rs#fn sync_scene`.
 
 Picking hidden geometry is the classic form of this: the object is invisible, the
 click selects it anyway, and the user has no way to see what they hit. Expose one
@@ -3647,7 +4604,7 @@ Definition of done, as invariants rather than shapes:
   hidden, and showing again restores the object without re-adding it.
 - With every object hidden, `Scene::bounds()` is `None` — zoom-extents frames
   what can be seen, and `fit_bounds` already handles the empty case
-  (`camera.rs:511`). Framing a degenerate box at the origin is the wrong answer,
+  (`crate/src/camera.rs#fn fit_bounds_handles_degenerate_box`). Framing a degenerate box at the origin is the wrong answer,
   not a harmless one.
 - Visibility survives a `Document` clone, which is what makes it undoable. That is
   host-testable today via `Element`'s existing `Clone` + `PartialEq`.
@@ -3712,7 +4669,7 @@ anything to allow now and both are on the Phase 3 tool list.
 
 ### 0.6a — `Element::solid` follows `SolidId`
 
-**Evidence.** `crate/src/model/element.rs:183` stores the solid as a raw
+**Evidence.** `crate/src/model/element.rs#pub const fn solid` stores the solid as a raw
 `EntityId` with a comment saying exactly why: "If `0.4` introduces its own
 `SolidId` newtype, this field's type follows it — inventing one here would
 pre-empt their decision." `0.4` has now introduced it
@@ -3742,22 +4699,22 @@ D8 already resolved the coordinate architecture and assigned this: "Task `0.6`
 owns `MapConversion` / `ProjectedCrs` / `display_unit`; task `0.5b` owns the
 render offset." What D8 does **not** settle is where the offset value lives at
 run time, and the seam comments left across the crate disagree about who applies
-it — `kernel/tess.rs:4` calls itself "the only place the model-origin offset is
-applied", while `uniforms.rs:15-19` describes the camera side folding it into
+it — `crate/src/kernel/tess.rs` calls itself "the only place the model-origin offset is
+applied", while `crate/src/uniforms.rs` describes the camera side folding it into
 `view_proj`. Both are right about their half; neither is the whole mechanism.
 Settled here so `0.5b` does not have to settle it mid-tessellation.
 
 **The offset is derived at run time and stored nowhere.** No `Document` field:
 D8 puts render space outside the stored model, so `model/` stays closed, `0.6`'s
 files are not reopened, and `1.2`'s undo snapshots carry nothing new. Survey
-coordinates are already handled a level up by `MapConversion` (`georef.rs:110`),
+coordinates are already handled a level up by `MapConversion` (`crate/src/model/georef.rs#struct MapConversion`),
 so this offset exists only to keep f32 near zero — it is a render concern, and
 persisting it would make it a model concern.
 
 **It is an explicit parameter to the tessellation entry point, never a global.**
 Same shape invariant 4 mandates for `Tolerance`, and here it is forced rather
 than stylistic: `kernel/tess.rs` is pure while `renderer.rs` and `scene.rs` are
-`#[cfg(target_arch = "wasm32")]` (`lib.rs:29-32`), so tess *cannot* read a value
+`#[cfg(target_arch = "wasm32")]` (`crate/src/lib.rs#mod uniforms`), so tess *cannot* read a value
 the render side owns. Passing it in is the only design that compiles on the host,
 and it is what keeps `0.5b`'s tests in the host suite.
 
@@ -3781,13 +4738,13 @@ get re-derived from scratch.
 tessellated vertices, the camera position folded into `view_proj`, and each
 object's placement at `ObjectData::new` all have to be offset by the *same*
 vector. If they disagree, the entire model shifts by a constant: every screenshot
-looks perfect, while picking is silently wrong everywhere. `uniforms.rs:15-19`
+looks perfect, while picking is silently wrong everywhere. `crate/src/uniforms.rs`
 deliberately takes no offset parameter, stating that the **caller** subtracts it
 — so the render half lands in `renderer.rs`, which `0.5b` does not own. See the
 ownership split below.
 
 **Consequence for `2.2`, recorded so it is not inherited as a bug:**
-`pick.rs:9` assumes the caller adds the offset back when widening triangles to
+`crate/src/pick.rs` assumes the caller adds the offset back when widening triangles to
 f64, which presumes retained geometry is render-space. With a *derived* offset
 that can change, retained pick geometry must either be stored in model space —
 the simpler answer, and then the offset never enters picking at all — or carry
@@ -3798,7 +4755,7 @@ Definition of done, as invariants, all host-testable because `tess.rs` is pure:
 
 - A solid placed at the ±1e4 m model bound tessellates, with the derived offset
   applied, to f32 vertices whose round-trip error is sub-millimetre. Contrast
-  `uniforms.rs:160-176`, which today tolerates 1e-2 m precisely because no offset
+  `crate/src/uniforms.rs#fn a_degenerate_light_direction_does_not_become_nan`, which today tolerates 1e-2 m precisely because no offset
   exists — that tolerance is the gap this closes.
 - Re-tessellating after the offset changes yields geometry consistent with the
   new origin, and no cached mesh built against the old one survives.
@@ -3828,8 +4785,8 @@ implementation... `Document` carries no such field". Its premise is contradicted
 above: D8 puts the offset outside the stored model deliberately, and this section
 assigns both halves. The rejection also established that the "nothing in
 `crate/src` mentions an origin offset" half of the row was factually wrong —
-`kernel/tess.rs:4`, `uniforms.rs:15-19`, `geometry/mod.rs:208`, `pick.rs:9` and
-`triangulate.rs:20` all reference it. If invariant 3 is ever questioned again,
+`crate/src/kernel/tess.rs`, `crate/src/uniforms.rs`, `crate/src/geometry/mod.rs#struct OverlayLines`, `crate/src/pick.rs` and
+`crate/src/geometry/triangulate.rs` all reference it. If invariant 3 is ever questioned again,
 the answer is here and in D8, not a new idea row.
 
 ### 0.8a — finish D9: retire `geometry/extrude.rs` (filed by `GATE`, 2026-08-06)
@@ -3837,14 +4794,14 @@ the answer is here and in D8, not a new idea row.
 **Evidence.** D9's deletion gate is fully ticked and `GATE` removed the last
 *application* caller — `wasm_api.rs` builds every shape through
 `kernel::ops::extrude` now. The module is still compiled because
-`geometry/primitives.rs:5` imports `extrude_polygon` and `extrude_rect` for
+`crate/src/geometry/primitives.rs#use super::extrude::` imports `extrude_polygon` and `extrude_rect` for
 `box_solid`, `prism` and `plane`, and `primitives.rs` is not a `GATE` file. So the
 f32 mesh builders for *model* geometry are alive with no caller outside their own
 tests and `crate/tests/gate.rs`.
 
 **Done looks like:** `geometry/extrude.rs` is gone, along with `box_solid`, `prism`
 and `plane`. `ground_quad` **stays** — D9 says so explicitly: it is a render
-primitive, and `renderer.rs:311` is its live caller. `geometry/mod.rs` drops the
+primitive, and `crate/src/renderer.rs#primitives::ground_quad` is its live caller. `geometry/mod.rs` drops the
 `extrude` module declaration. `triangulate.rs` stays untouched (`kernel/tess.rs`
 depends on it).
 
@@ -3872,7 +4829,7 @@ deliberately temporary module whose replacement already exists.
 
 **Evidence, in two halves that turn out to be one fix.**
 
-1. `grid.wgsl:60` derives its grid lines *and* its red/green world-axis highlight
+1. `crate/src/shaders/grid.wgsl#fn fs_main` derives its grid lines *and* its red/green world-axis highlight
    from `world_position`, which since `GATE` is a **render**-space position. With a
    non-zero origin the 1 m minor lines still land on model metres (the origin is
    snapped to 1024 m, an integer number of them) but the 10 m major lines slip by
@@ -3886,7 +4843,7 @@ deliberately temporary module whose replacement already exists.
    and unobserved as an implementation.
 
 Both are solved by moving the offset one level down, into the module whose entire
-job is the f64 -> f32 boundary. `uniforms.rs:15-19` already predicts this and says
+job is the f64 -> f32 boundary. `crate/src/uniforms.rs` already predicts this and says
 it "needs no signature change here — which is why the offset is not anticipated
 with a parameter now"; `GATE` is the evidence that it does need one.
 
@@ -3920,9 +4877,9 @@ carrier is not a `Curve::Line`, so an arc-sided face does not render at all. Tha
 is `0.5b`'s deliberate choice — chording it silently would draw a straight line
 where the model has a curve, and `Topology::loop_polygon` documents itself as a
 *chord* polygon for exactly that reason — but four places in the crate already
-assume the refinement exists: `geotrait.rs:19` ("curvature is needed for
-tessellation refinement (`0.5b`)"), `arc.rs:539`, `line.rs:182`, and `pick.rs:95`
-and `:566`, which reason about the slivers "tessellating an arc at
+assume the refinement exists: `crate/src/kernel/geotrait.rs#trait ParametricCurve` ("curvature is needed for
+tessellation refinement (`0.5b`)"), `crate/src/kernel/geom/arc.rs#fn the_tangent_is_perpendicular_to_the_radius`, `crate/src/kernel/geom/line.rs#fn the_midpoint_is_the_average_of_the_endpoints`, and `crate/src/pick.rs#fn front_facing`
+and `crate/src/pick.rs#fn a_millimetre_sliver_is_still_pickable_head_on`, which reason about the slivers "tessellating an arc at
 `Tolerance::linear`" produces. Nothing can build such a solid outside a test today
 — `extrude` rejects arc profiles (`0.4b`) — so this blocks no visible feature until
 the first arc tool, and it is a leaf.
@@ -3962,7 +4919,7 @@ it is the rationale; **the decision it asked for, and what the gate grew beyond
 it, are recorded at the end of this section.**
 
 **Evidence.** `0.8` added `crate/src/shaders/overlay.wgsl`. It is pulled in with
-`include_str!` at `renderer.rs:200` and handed to
+`include_str!` at `crate/src/renderer.rs#include_str!("shaders/overlay.wgsl")` and handed to
 `device.create_shader_module`, which compiles it **in the browser at runtime**.
 So a syntax error, a `@location` that does not match the vertex layout, or a
 struct field out of order passes `cargo test`, `clippy -D warnings`,
@@ -4024,7 +4981,7 @@ one dependency edge — because `naga` and even `codespan-reporting` were alread
 resolved through `wgpu`, so **no new package enters the tree**. `wgsl-in` alone
 is enough: naga's `stderr` and `termcolor` features only change *where* a
 diagnostic is written, not its quality, so `emit_to_string` returns the same
-span-annotated text without them (`naga/src/error.rs:114-156`). Both were
+span-annotated text without them (naga 30.0.0's `emit_to_string`). Both were
 measured and dropped.
 
 **This does not weaken invariant 1.** naga is a WGSL front end, not the GPU
@@ -4098,7 +5055,12 @@ every test iterates it and a wrong path would turn the gate into a silent no-op.
 out-of-tree check predicted, so nothing needed reporting under "what it must not
 do" — and now that result is reproducible by anyone running `pnpm test:core`.
 
-### TOOL-7 — nothing checks the task graph itself (promoted from `IDEA-4`, 2026-08-06)
+### TOOL-7 — nothing checks the task graph itself (promoted from `IDEA-4`, done 2026-08-06)
+
+**Shipped as `./scripts/task.sh lint` plus a `claim` warning; the brief below is
+kept as written, because the prediction in it turned out to be wrong in an
+informative way. What landed, and where it departs from the brief, is recorded at
+the end of this section.**
 
 **Evidence.** The `task-proposal` skill documents two `awk` one-liners — a
 five-field check and an ownership-overlap check — and asks every filing agent to
@@ -4157,7 +5119,7 @@ graph can be perfectly coherent while this occurs, so it is a distinct check.
   A warning because the dep edge may make it legitimate and the agent may be
   taking over a stale claim; the point is that the collision is visible at the
   moment it starts rather than at the `done` refusal an hour later. Follow the
-  duplicate-owner warning's shape (`cmd_claim`, `task.sh:205-219`): after
+  duplicate-owner warning's shape (`cmd_claim`, `scripts/task.sh#cmd_status()`): after
   `CLAIMED`, on stderr, saying what to do about it.
 - `scripts/task_selftest.sh` covers both, and covers them **non-vacuously**:
   build a temp graph with a real unordered overlap and assert `lint` fails on it,
@@ -4191,12 +5153,69 @@ reports as a waiver count), not a one-off `TOOL-1/TOOL-3` special case buried in
 the overlap code. `TOOL-6`'s shader gate and any later `ideas.tsv` field check
 are the named candidates for reusing it.
 
+#### What landed (2026-08-06, as `airglow`)
+
+`./scripts/task.sh lint`, exit 0 or 1, one `FINDING <check> <message>` line per
+problem, then a summary line carrying the row count, the waiver-line count, how
+many findings were waived and how many were printed. Seven checks: `fields`,
+`id` (duplicates), `dep` (names a row that does not exist), `wave` (non-numeric,
+or below a dependency's wave), `cycle`, `overlap`, and `waiver` (a malformed or
+**stale** waiver). The dep path behind `overlap` is a Floyd-Warshall transitive
+closure over the ~40 rows; the whole run is 60 ms, so there was never a reason to
+approximate it.
+
+**The waiver syntax, as the generic thing `TOOL-8` should reuse:**
+
+```
+# lint-waive: <check> <args...>  -- reason
+```
+
+Parsed anywhere in `.aurora/tasks.tsv` (findings are buffered and matched in
+`END`, so a waiver may sit above or below the row it concerns). Four properties
+worth not re-deciding: the reason is **mandatory** — a waiver without one is
+itself a finding; an unknown check name is a finding rather than a silent no-op,
+because a typo would otherwise waive nothing while looking like it waived
+something; `overlap`'s two ids sort, so a waiver cannot depend on the order the
+lint walked the rows; and a waiver matching nothing is reported as **stale**, so
+the mechanism cannot accumulate licences nobody remembers granting. `TOOL-8` adds
+its check names to the `known[]` table in `awk_lint_body` and gets all four free.
+
+**Three findings, not one — see the Session log entry for the full argument.**
+`TOOL-1` is unordered against `TOOL-3`, `TOOL-4` **and** `TOOL-5`; all three are
+waived in the file with a reason. Whoever adds the next `scripts/task.sh` row
+should expect the waiver count to be 3, and should give the new row a dep on the
+most recent `TOOL-*` that owns the file rather than adding a fourth waiver.
+
+**The overlap rule is defined once**, as `awk_overlap_fns` in `task.sh`, and used
+by both `lint` (every pair of rows) and `claim` (the pair of live sessions). Two
+copies would let the two commands disagree about what "shares a file" means,
+which is the defect `0.1a` and `0.2a` are open to fix on the Rust side. It treats
+`a` and `a/b` as overlapping in either direction but **not** `model` and
+`model_test.rs` — the separator matters, and there is a fixture for that.
+
+**What `claim` prints**, after `CLAIMED`, on stderr, following the duplicate-owner
+warning's shape: every live claim whose files overlap, with id, owner and the
+shared paths, then why it matters (a dep edge orders the rows, not the sessions —
+D11) and what to do. A warning, not a refusal, exactly as the brief asked.
+
+**Boundaries held:** no CI leg, `done` is not gated on `lint`, `tasks.tsv` was not
+restructured (only comment lines added), and `.github/`, `crate/` and
+`.aurora/ideas.tsv` were untouched.
+
+**Not done, and deliberately not attempted:** `lint` does not check **row order**,
+which `tasks.tsv`'s own header declares to be the priority signal ("critical path
+first -> most tasks unblocked -> leaves last"). That convention is violated today —
+`4.0` is a leaf and sits above `TOOL-7`, which unblocks two rows — and checking it
+would have added a finding to the acceptance measurement for something no dep edge
+can express — though the number *is* computable from the closure `lint` already
+builds. Filed as `IDEA-46`, so it is a deferral rather than a silent omission.
+
 ### TOOL-8 — the idea queue is unchecked and its depth is remembered, not measured (promoted from `IDEA-24`, 2026-08-06)
 
 `.aurora/ideas.tsv` is 29 rows and is now load-bearing: it is where task rows come
 from, and `AGENTS.md` asks every agent to report its depth. Nothing reads it.
 `rg ideas.tsv scripts/ .github/` returns exactly one hit — a synthetic fixture
-string in `task_selftest.sh:70` — so no `done` leg, no CI job and no lint has ever
+string in `scripts/task_selftest.sh#Synthetic graph for` — so no `done` leg, no CI job and no lint has ever
 looked at the real file. The only check that exists is an `awk` line in the
 `idea-capture` skill that agents are asked to run by hand, which is precisely the
 arrangement `TOOL-7` was promoted to end for `tasks.tsv`.
@@ -4246,6 +5265,16 @@ way as the graph findings (one line per problem, non-zero exit):
   or more, and to repeat the `decide` questions — a duty landed in prose in the
   2026-08-06 pass only because `TOOL-7` had just taken the file. It has a
   mechanical home now.
+
+  **Amended 2026-08-06 (D18): `lint` is the backstop, not the home.** The duty is
+  now stated unconditionally in `AGENTS.md` under "Report the queue, every
+  session", because what matters is what reaches *the user* and `lint` prints to
+  an agent's terminal. So this check does not discharge the reporting rule and
+  must not be written as though it does — it makes the rule *measurable* by an
+  agent who chose to run `lint`. Two consequences for whoever builds it: print
+  each `decide` row's question, not just its id (`PLAN.md#one-function change at the` is the failure
+  mode), and do not gate the `decide` output on the 15-row `open` threshold — the
+  two are independent, and D18 makes the `decide` half unconditional.
 - Acceptance is a measurement, as `TOOL-7`'s is: **zero findings against the file
   as it stands**. Zero, not one: unlike the graph, this file has no historical
   waiver. Deliberately **no expected row tally here** — the first draft of this
@@ -4288,21 +5317,397 @@ add a finding to `TOOL-7`'s acceptance measurement: that count stays at exactly 
 (`TOOL-1 + TOOL-3`). Check it, rather than trusting this paragraph, if the number
 comes out at two.
 
+**Corrected 2026-08-06, having built the checker:** the count was never one. It is
+**three** — `TOOL-1` is unordered against `TOOL-4` and `TOOL-5` as well as
+`TOOL-3` — and all three are now waived in `.aurora/tasks.tsv`. The reasoning
+above still holds where it matters: this row adds **no** finding, and
+`./scripts/task.sh lint` will say so. Expect `3 finding(s) waived, 0 finding(s)`.
+
+### TOOL-9 — a task cannot see what other sections say about it (promoted from `IDEA-30`, 2026-08-06)
+
+`task.sh show <id>` prints the row and then one sentence: "Design notes for `<id>`
+are in `PLAN.md`." That is true and incomplete. Design notes *addressed to* an id
+are scattered across other ids' sections, and nothing points at them.
+
+**Four instances, in both files and both directions.**
+
+1. `PLAN.md#2.2 — CPU pick geometry` — the `2.2` section is where `RECUR-IDEAS` is told how to
+   judge `IDEA-8` ("`RECUR-IDEAS` should judge `IDEA-8` against what `2.2`
+   actually lands"). Two passes found it only by grepping for an unrelated reason;
+   a pass that did not think to look would have judged the top row blind. It cost
+   three passes and was closed only when this pass rejected the row.
+2. `PLAN.md#no depth ordering in` — "`geometry/mod.rs`, so whoever takes it will need that file
+   too", which is a **file-ownership** fact living outside the `files` column of
+   the row it constrains.
+3. `IDEA-7`, `IDEA-29` and `IDEA-31` each end with a correction addressed to
+   whoever next edits a file — widen `%-9s` to `%-11s`, fix the
+   `Capabilities::default()` comment at `crate/tests/shaders.rs#fn parse_and_validate`, print the top open
+   row — parked inside a **`rejected`** `ideas.tsv` row. `IDEA-31`'s own outcome
+   says so: it is "`IDEA-30`'s shape one level down". Three deliberate decisions
+   are currently stored where nothing will read them.
+4. The volume is not marginal: `2.1` is named **32** times in `PLAN.md`, `1.2` 19,
+   `TOOL-7` 16, `0.4c` 11. Counted this pass, and it is what decides the output
+   shape below.
+
+**Why this is worth a row when the repair of a single stale citation is not**
+(`IDEA-13`, `IDEA-26`). Those two ask for `PLAN.md` to be *edited*, and no row can
+declare `PLAN.md` in `files` without nominally forbidding the session-log duty
+every agent has. This row edits `scripts/`, reads `PLAN.md`, and changes nothing
+in it — so the ownership objection that blocks both of those does not apply here.
+It is the same move `TOOL-8` made for `ideas.tsv`: buy the read, not the write.
+
+**What makes it cheap is that `cmd_claim` already calls `cmd_show`**
+(`scripts/task.sh#cmd_next()`), so anything added to `show` prints at the exact moment an agent
+takes the task and has not yet read anything. One function, two consumers.
+
+**What done looks like.** `show <id>` gains two sections after the row and before
+the "Design notes" line, both silent when empty:
+
+- **`PLAN.md` cross-references.** Every `PLAN.md` section, identified by its
+  heading, that mentions `<id>` and is not `<id>`'s own section. One line per
+  section: the heading text, the count, and the first line number. **Group by
+  section; do not list every line** — 32 lines for `2.1` is a wall nobody reads,
+  8 headings is a map. A section "is `<id>`'s own" when its heading begins with
+  `<id>` after the `###` marker; ids with more than one section (`0.5b` has one,
+  `2.1` has one, but do not assume) must all be suppressed, so match every
+  heading, not the first. **Some tasks have no id-prefixed section at all and that
+  is not a defect** — id-prefixed sections belong to tasks that are done or were
+  promoted from an idea, while original phase-plan tasks keep their notes under
+  their Phase heading (`1.1` and `4.0` are the two, established in the 2026-08-06
+  `keogram` entry). For those, every match is a cross-reference and the list *is*
+  the pointer to their real notes, which is the behaviour to want: do not special-
+  case them, and do not report a missing section as a finding.
+- **`ideas.tsv` rows.** Every row whose idea text or outcome names `<id>`, with
+  its status, `open` rows first. This is the half that discharges `IDEA-33`: five
+  `open` rows name `2.1` (`IDEA-19`, `-20`, `-27`, `-32`, `-33`), which is the
+  integration backlog that row says nothing sums. Print `rejected` and `promoted`
+  matches too — instance 3 above is entirely inside rejected rows.
+
+**The token match is the one place this can go quietly wrong.** Ids are not
+prefix-free: `0.4` is a prefix of `0.4b`, `0.4c`, `0.4d`; `0.8` of `0.8a`; `2.1`
+of `2.10` if one ever exists; `TOOL-1` of `TOOL-12`. A naive `grep 0.4` reports
+every mention of four other tasks, and — worse — `.` is a regex metacharacter, so
+`grep 0.4` also matches `0x4` and `0-4`. Match the id as a **delimited literal**
+(escape `.`, require a non-`[0-9A-Za-z._-]` boundary either side) and cover it in
+`task_selftest.sh`: a fixture where `0.4b`'s section mentions `0.4c` must not
+report a cross-reference for `0.4`. That test is the reason to write this row
+carefully rather than in one `grep -c`.
+
+**Non-vacuous selftest, per `TOOL-2`.** `task_selftest.sh` copies `task.sh` into a
+sandbox `ROOT` (`scripts/task_selftest.sh#SCRIPT_UNDER_TEST=`), so a synthetic `PLAN.md` and
+`ideas.tsv` fixture belong there — not assertions against the real files, which
+would encode today's line numbers and rot exactly as `IDEA-26` describes. Two
+cases at minimum: a fixture where a cross-reference exists must report it, and
+the prefix case above must not.
+
+**What it must not do.**
+
+- **Do not write `PLAN.md` or `ideas.tsv`.** Read-only, for `TOOL-8`'s reason:
+  `RECUR-IDEAS` owns one and every agent writes the other, and a tool that
+  repairs its own input destroys the evidence.
+- **Do not add this to `lint`.** `lint` is a pass/fail gate and a cross-reference
+  is not a defect — an id mentioned in nine sections is normal. Non-zero exit
+  here would make `lint` fail permanently on a healthy repo, which is how a gate
+  gets ignored. `show` is advisory output; keep it advisory.
+- **Do not verify that citations point at the right lines.** That is `IDEA-26`,
+  still `decide`, and it needs an answer from the user about what a citation
+  checker may assume. This row surfaces *which sections* talk about you; it makes
+  no claim about whether their `file:line` refs are current.
+- **Do not reformat or reorder either file** to make scanning easier. Row order in
+  `ideas.tsv` is the priority signal (D13); heading order in `PLAN.md` is history.
+
+**Ownership.** `deps: TOOL-8` alone, mirroring `TOOL-8`'s own reasoning: it is the
+minimum that gives a dep path to every other owner of both files, since
+`TOOL-8 -> TOOL-7` and `TOOL-7` already chains to `TOOL-1`, `TOOL-5 -> TOOL-4 ->
+TOOL-3` for `scripts/task.sh` and to `TOOL-2` for `scripts/task_selftest.sh`. So
+this row must **not** raise `TOOL-7`'s overlap-finding count, which its section
+pins at exactly one (`TOOL-1 + TOOL-3`) — check that, do not trust it. Wave 4,
+behind `TOOL-8` at 3. (**The pinned number was wrong: it is three, all waived.**
+Verified 2026-08-06 — this row still adds none. Run `lint`.)
+
+**Room left (D12):** the section-scanning helper this needs — "which `PLAN.md`
+section does line *N* belong to" — is the same primitive a citation checker needs
+if `IDEA-26` is ever answered in favour of option (a) or (b), and the same one a
+`show` that printed a task's own section inline would need. Write it as a helper
+that maps line to heading, not as a single-purpose `grep` pipeline.
+
+### TOOL-14 — citations name symbols, not line numbers (D24, promoted from `IDEA-26`, done 2026-08-06)
+
+**What landed.** All **125** line-number citations in `PLAN.md`'s live sections
+became `file#anchor` — 111 anchored, 14 reduced to a bare file path — the four
+historical sections kept their 119, and `scripts/check_citations.sh` gates both
+halves in CI. The migration is described here rather than only in the session log
+because the *convention* is the durable part: anyone adding a citation needs this
+section, not the story of the sweep.
+
+**The form.** `` `crate/src/kernel/tol.rs#pub fn near_zero` `` — a repo-relative
+path, `#`, then a literal that must appear in that file. Split on the **first**
+`#`, so an anchor may contain anything but a backtick, including `#`, spaces and
+parentheses (`` `crate/src/camera.rs#[cfg_attr(target_arch = "wasm32"` `` is a
+valid citation, and is checked).
+
+Choosing an anchor, in the order to try:
+
+1. **The enclosing declaration** — `pub fn near_zero`, `struct Element`,
+   `enum Projection`, `pub mod validate`, `fn fs_main`. Include `pub` when the
+   source does; it usually makes the anchor unique.
+2. **A doc comment's item, not the comment.** A `///` block documents the thing
+   *below* it, so cite that. Anchoring the comment's wording means a reword breaks
+   the citation for no semantic reason.
+3. **A module header (`//!`) has nothing to name: cite the file alone**, with no
+   `#`. A file-only citation cannot rot except by rename or deletion, which is
+   caught. This replaced 14 citations that would otherwise have needed
+   quote-a-phrase anchors, and it is the rule that kept the fragile class out.
+4. **A shell function** (`scripts/task.sh#cmd_lint()`), a **CI step name**
+   (`.github/workflows/ci.yml#Build the WASM package`), a **`PLAN.md` heading**, or
+   a **distinctive line of a config or comment block** when the target is genuinely
+   prose — `.aurora/tasks.tsv#A leaf task unblocks nothing`.
+
+**Do not cite a line number in a live section, and do not write a bare `` `:<line>` ``
+continuation.** Both are findings. The bare form was 9 of the old citations and is
+worse than it looks: it inherits a file from surrounding prose, so nothing —
+machine or human — can resolve it after an edit moves the two apart.
+
+**Why the historical sections are exempt.** `## Session log`, `## Decision log`,
+`## Goal` and `## Baseline: what exists today` keep their line numbers. A dated
+entry is a claim about what was true on that date; rewriting it would falsify the
+record, which is the same reason `.aurora/tasks.tsv` waives three overlap findings
+instead of adding retroactive dependency edges to done tasks. **The anchor check
+still runs there** — an anchor claims something exists *now*, wherever it is
+written — but the line-number rule does not.
+
+**What the checker does not check, deliberately.** A bare filename in prose
+(`` `renderer.rs` `` with no anchor) carries no location claim, so it is ignored;
+verifying every backticked filename would flag `pkg/*.d.ts`, an external crate's
+path, and every hypothetical file a design section discusses. If you want a
+citation checked, give it an anchor. One consequence, found while writing D24 and
+recorded in the script: prose that *illustrates* the syntax must use a
+placeholder without a file extension, because a plausible example is
+indistinguishable from a citation and fails.
+
+**Evidence the exercise was worth more than a tidy-up: 9 live citations pointed at
+the wrong code entirely, and 4 more resolved to the wrong file.** None of it was
+visible to a bounds check — every one of them was in bounds — and it was found only
+by resolving all 125 by hand. The table of what each one claimed versus what was
+actually at that line is in the **2026-08-06 session-log entry for `TOOL-14`**,
+because it necessarily quotes the old `file:line` form and this section may not
+(the checker flags it, correctly: a durable convention section and a dated finding
+are different things, and the gate now enforces that separation).
+
+Two consequences worth keeping here. **The sharpest instance sits inside `TOOL-9`'s
+own section** — whose subject is instructions hiding in other sections — and it
+pointed at the wrong place. And **two of the stale ones are the pair `2.1`'s design
+section is about**: the "dense uniform-slot mapping" that is the task's stated
+reason for existing. **Every citation now carries a full repo-relative path**,
+because the ambiguous ones (`mod.rs` matches seven files) had silently resolved to
+`model/mod.rs` when three of them meant `kernel/topo/mod.rs`; the migration
+reproduced that error on its first pass and it was caught by reading the diff. That
+is the one defect class the migration itself can introduce.
+
+**A prose correction fell out of it.** The `2.1` section said per-object uniforms
+are written at `(i + 1) * object_stride`; `GATE` added two leading slots, so it is
+`(i + FIRST_OBJECT_SLOT) * object_stride` — as the same section says four
+paragraphs later. Fixed, because the anchor now points at the line that
+contradicted it.
+
+**Non-vacuity, and where the selftest lives.** Ten fixture cases run the real code
+path via `scripts/check_citations.sh#--selftest`: a resolving anchor passes; a
+renamed item, a missing file, a live line number, and a bare continuation each
+fail; the same line number in the session log passes; the exemption ends at the
+next `## `; a broken anchor in a frozen section still fails; an anchor containing
+`#` and spaces passes; and an opaque id anchor validates, which is D24's reserved
+GUID form asserted rather than promised. **The fixtures found a real bug
+immediately** — `grep` exits 1 on a document with no anchors, and under
+`set -o pipefail` that aborted the script *before* findings printed, so every
+line-number finding was reported as a silent `exit 1`. It lives inside the checker
+rather than in `scripts/task_selftest.sh` because that file is declared by
+`TOOL-8`, `TOOL-9`, `TOOL-11` and `TOOL-13`, and `TOOL-14` owns only this script
+and `ci.yml`; a check whose fixtures cannot be added is a check nobody can prove.
+
+**Why GUID anchors were refused, since it will be proposed again.** Recorded in
+full in D24. The short version is ownership: **87 of the 113 live-zone citations
+sit in files owned by 18 rows that are not done**, and a stable-id scheme has to
+write a marker *into* the cited file — 23 foreign files, against zero for the
+symbol form. It also survives refactors that invalidate the claim it supports
+(in-bounds rot with a nicer key) and orphans silently when the citing prose is
+deleted. Reserved, not blocked: the anchor is opaque, so the form works unchanged
+in a file you own.
+
+**Room left (D12).** Two extensions this deliberately does not build: existence
+checking for bare filenames (would need an ignore list for globs and external
+crates — the reason it is out of scope, not an oversight), and reporting an
+anchor's occurrence count so a citation can be *required* to be unique. Both are
+additive to a checker whose contract is "the anchor is a literal that appears in
+the file", so neither needs the form to change.
+
+### TOOL-13 — row order is the priority signal and nothing checks it (promoted from `IDEA-46`, 2026-08-06)
+
+`.aurora/tasks.tsv#There is no priority column` states the scheduling rule: there is no priority column,
+**wave** is the priority band, and `status`/`next` print rows in **file order**
+(`rows()` is a plain `grep` — it does not sort), so within a wave rows are ordered
+"critical path first -> most tasks unblocked -> leaves last". `PLAN.md#the only non-stale` tells
+every agent that `next` "lists in priority order". Nothing verifies either claim,
+and both are wrong on today's board.
+
+**Measured this pass, by reverse transitive closure over the graph** (how many
+rows can only run after this one):
+
+| wave | file order, with unblock counts |
+| --- | --- |
+| 3 | `0.5b` 9, `0.4b` 9, `GATE` 7, **`3.0` 0**, `0.6a` 3, **`0.4c` 0**, **`0.4d` 0**, **`1.2` 0**, **`0.1a` 0**, **`0.2a` 0**, `TOOL-8` 3, **`TOOL-10` 0**, `TOOL-12` 1, `RECUR-IDEAS` 0 |
+| 4 | `2.1` 5, **`0.5c` 0**, `0.8a` 4, `TOOL-9` 2 |
+
+So `next` currently heads wave 3 with `3.0`, which unblocks **nothing**, above
+`0.6a` and `TOOL-8`, which unblock **three each** — and an agent that follows the
+documented convention ("prefer the lowest wave; within a wave prefer the critical
+path") takes the leaf. **Eight rows are misplaced under the rule below, and every
+one of them is `available`** — none is `done`. That is the measurement that decides
+the design: the check needs no claim state and stays a pure function of the file.
+
+**The rule, deliberately narrow — a leaf above a non-leaf, same wave.** A row is a
+**leaf** when nothing transitively depends on it. Finding: a leaf that appears
+before a non-leaf of the same wave in file order. One finding per misplaced leaf,
+naming the rows it should sit below — **not one per pair**, which is 14 lines for
+today's 8 defects.
+
+This is how `IDEA-46`'s open question ("is a mis-ordered row a finding or advisory
+output?") is answered, and the narrowness is the whole answer:
+
+- It is the case `.aurora/tasks.tsv#A leaf task unblocks nothing` **already** states in prose — "a leaf task unblocks
+  nothing, so it is the right pick only for a surplus agent".
+- It **cannot collide with "critical path first"**, because a critical-path row is
+  never a leaf. Ordering between two *non-leaves* stays unchecked, exactly as
+  `TOOL-7` left it (`scripts/task.sh#cmd_next()`: "it does not look at row ORDER, which is the
+  priority signal and a human judgement"). That comment is now half wrong and this
+  row must correct it, not delete it: the human-judgement half survives.
+- A **finding**, not advisory output, because "advisory" is already false in
+  practice: `cmd_lint` says so at `scripts/task.sh#cmd_lint()`, but `scripts/task_selftest.sh#lint_graph()`
+  pins the **real board** to exit 0, and CI runs the selftest. A note nothing can
+  redden would be the only check in this file that cannot fail — `TOOL-2`'s lesson.
+
+**What done looks like.**
+
+1. `lint` computes the unblock count from the transitive closure it **already
+   builds** (`reach[i,j]`, `awk_lint_body`) — `unblocks(x)` is the number of `i`
+   with `reach[i,x]`. No new pass over the file, no new data structure.
+2. A new waivable check name `order`, keyed per row (`order <id>`), reusing the
+   existing `# lint-waive:` dialect rather than inventing a second one (D12 — the
+   waiver syntax was written generic for this).
+3. **`RECUR-*` ids are exempt on both sides.** `RECUR-IDEAS` is a standing row that
+   never completes and never unblocks anything; it is not competing for scheduling
+   priority, and it sits last in wave 3 today only by luck — the next appended
+   wave-3 row would make it a finding forever.
+4. **Reorder the real board so `lint` is green**, in the same session: move the
+   six wave-3 leaves below `0.6a`/`TOOL-8`/`TOOL-12`, and `0.5c` below
+   `0.8a`/`TOOL-9`. Findings say "fix the ROW, not the lint" and this row is no
+   exception — a check that ships red teaches agents to ignore output.
+5. Selftest cases in the sandbox, per `TOOL-2`: a leaf above a non-leaf in one wave
+   **fails**; the same two rows in different waves **passes**; a waiver for
+   `order <id>` suppresses it and goes **stale** when the row is moved; and the
+   real board passes. Also assert the `RECUR-*` exemption, which is the one clause
+   a future reader will be tempted to delete as arbitrary.
+6. Fix `PLAN.md#the only non-stale` and `scripts/task.sh#cmd_next()` in passing, both of which currently
+   assert the unchecked property as fact.
+
+**What it must not do.**
+
+- **Do not read claim/done state.** Measured above: all eight of today's findings
+  are on `available` rows, so state buys nothing and would make `lint` output
+  depend on `.aurora/done/`, which the selftest sandbox does not copy.
+- **Do not check strict non-increasing unblock counts.** It looks like the same
+  rule and is not: wave 1 alone would report `1.0` (2) above `0.5a`/`0.6` (10 each)
+  and five more pairs, all on `done` rows, all of them the deliberate grouping of
+  the phase families. That is the false-positive wall that would get `order`
+  waived en masse in a week.
+- **Do not reorder rows for readability**, only to clear findings. File order is a
+  decision each author made about what a row beats.
+
+**Ownership.** `deps: TOOL-11`, which is the minimum that orders this row against
+every other owner of both files: `TOOL-11 -> TOOL-9 -> TOOL-8 -> TOOL-7 ->
+TOOL-1,TOOL-5,TOOL-2`, and `TOOL-5 -> TOOL-4 -> TOOL-3`. Wave 6, behind `TOOL-11`
+at 5. `SETUP-3` gained a dep on it in the same edit (it owns `scripts/task.sh`).
+`lint` reports zero findings and three waived with the row added — verified, not
+assumed. **`.aurora/tasks.tsv` is deliberately *not* in the `files` column** even
+though step 4 edits it: every finishing agent appends rows to that file under the
+`task-proposal` duty, so declaring it would nominally forbid that duty — the same
+objection `IDEA-13` raises for `PLAN.md`, one file over, and still unanswered.
+
+**Room left (D12).** The unblock count is a number the graph did not previously
+expose. Print it in `show` (and therefore `claim`, `scripts/task.sh#cmd_next()`) only if it is
+free — it answers "why is this row here rather than lower down" for the agent
+being handed the task — but that is a `TOOL-9`-shaped addition and not this row's
+definition of done.
+
+### TOOL-10 — the skills still teach the check `lint` replaced (filed by `TOOL-7`, 2026-08-06)
+
+**Evidence, measured while building `lint`.** The `task-proposal` skill documents
+two `awk` one-liners and asks every filing agent to run them by hand. Both are now
+strictly worse than `./scripts/task.sh lint`, and one of them is actively
+misleading:
+
+1. The overlap snippet sorts `file<TAB>id` and compares each line with the
+   previous one, so for a file owned by *n* rows it reports *n-1* of the
+   *n(n-1)/2* pairs. Against today's graph that is **18 of 64** real overlapping
+   pairs. `lint` checks all 64 and establishes the dep path transitively.
+2. The skill says so itself — "The check compares exact strings, so it will not
+   catch a directory containing another row's file … Read the `files` column
+   yourself for containment" — and **7 of the 64** pairs are exactly that shape.
+   `lint` reports them as `a <> b`.
+3. Its "One historical exception is still in the file: `TOOL-1` and `TOOL-3`" is
+   wrong in a way that matters, because it is the sentence an agent copies its
+   mental model from: the exception is **three** pairs (`TOOL-1` against `TOOL-3`,
+   `TOOL-4` and `TOOL-5`), and all three are now `# lint-waive:` lines in
+   `.aurora/tasks.tsv` rather than folklore in a skill.
+
+The `task-coordination` skill's command table and its "Rules that cause real
+damage" list also predate `lint` and never mention it, so the agent most likely to
+add a row is the one least likely to hear about the checker.
+
+**What done looks like.**
+
+- `task-proposal`'s "The rule that causes real damage" section tells the agent to
+  run `./scripts/task.sh lint`, and the two `awk` blocks are **deleted**, not left
+  beside it. Two checks for one property is how the weaker one keeps getting run.
+- The `TOOL-1 + TOOL-3` folklore paragraph goes too. The waiver lines in
+  `.aurora/tasks.tsv` carry that history now, with reasons, where the checker can
+  see them; the replacement text should say how to waive, not what was waived.
+- `task-coordination`'s command table gains `lint`, and its rule list says a row
+  you add must pass it.
+- Both skills state the expected output so a reader can tell a clean run from a
+  broken one: `3 finding(s) waived, 0 finding(s)`.
+
+**What it must not do.**
+
+- **Do not touch `AGENTS.md`.** It is the file every agent must write and none
+  owns, which is the open question `IDEA-13` — do not settle it by taking the file
+  for a docs edit. `PLAN.md`'s "Run `./scripts/task.sh lint`" paragraph near the
+  top already covers the agent who reads the plan.
+- **Do not touch `scripts/`.** `TOOL-8` and `TOOL-9` own both scripts and are
+  live rows; this is a documentation row only.
+- Do not add a *second* description of the waiver syntax. Point at `TOOL-7`'s
+  `PLAN.md` section, which is where the four properties of a waiver are recorded.
+
+**Room left (D12).** `TOOL-8` extends `lint` to `.aurora/ideas.tsv`, so write the
+skill text as "run `lint`, it checks the coordination files" rather than
+"run `lint`, it checks `tasks.tsv`" — otherwise the sentence needs rewriting the
+week `TOOL-8` lands, and the `idea-capture` skill's own by-hand `awk` line is the
+next instance of exactly this row.
+
 ### 0.4c — shell containment in `validate_solid` (promoted from `IDEA-21`, 2026-08-06)
 
-`validate_solid` (`validate.rs:391`) walks `entity.shells()` and checks every
+`validate_solid` (`crate/src/kernel/topo/validate.rs#fn validate_solid`) walks `entity.shells()` and checks every
 shell **in isolation**: `validate_shell` for closure and manifoldness, then the
 *sign* of `signed_volume` — positive for the outer shell, negative for a void
-(`validate.rs:400-418`). Nothing relates the shells to one another. A solid whose
+(`crate/src/kernel/topo/validate.rs#fn validate_solid`). Nothing relates the shells to one another. A solid whose
 void sits a metre outside its outer shell therefore satisfies all sixteen
-invariants, and `solid_volume` (`topology.rs:395`) reports `outer + void` — a
+invariants, and `solid_volume` (`crate/src/kernel/topo/topology.rs#fn solid_volume`) reports `outer + void` — a
 plausible number for a body that does not exist, which is worse than a refusal
 because a rebuild loop believes it.
 
 This is constructible today, not a Phase 6 hypothetical: `Topology::add_solid`
-(`topology.rs:164`) is public and rejects exactly one bad case, the same shell
-used as both outer and void (`topology.rs:511`). `test_shapes::box_with_void`
-(`test_shapes.rs:298`) is one translation away from the defect.
+(`crate/src/kernel/topo/topology.rs#fn add_solid`) is public and rejects exactly one bad case, the same shell
+used as both outer and void (`crate/src/kernel/topo/topology.rs#fn a_boundary_cannot_also_be_one_of_its_own_holes`). `test_shapes::box_with_void`
+(`crate/src/kernel/topo/test_shapes.rs#fn box_with_void`) is one translation away from the defect.
 
 **Point-in-shell by winding number, not by ray casting.** Sum the signed solid
 angles of the shell's triangles (Van Oosterom–Strackee); `|Omega| > 2pi` is
@@ -4313,7 +5718,7 @@ validator — this module returns all defects in a deterministic order by design
 not belong in it. The decisive argument is reuse: solid angle takes **the same
 surface decomposition `signed_volume` already trusts** — `fan_volume` over
 `loop_polygon`, with the face's `orientation().sign()`, per loop
-(`topology.rs:379-389`, `fan_volume` at `topology.rs:405`) — including the
+(`crate/src/kernel/topo/topology.rs#pub fn signed_volume`, `fan_volume` at `crate/src/kernel/topo/topology.rs#fn fan_volume`) — including the
 cancellation that makes an inner loop subtract. If one is right the other is, and
 there is no second notion of "the surface of this shell" to keep in step.
 
@@ -4329,18 +5734,18 @@ and return `None` — *undetermined* — whenever `p` is within `tol.join()` of 
 shell's surface, matching this module's one tolerance rule (join, never linear;
 see the module docs). A defect fires only on `Some(false)`. Over-returning `None`
 is the safe direction: the cheap band is `|Plane::signed_distance|`
-(`plane.rs:94`) against each face's surface, which calls some far-away points
+(`crate/src/kernel/geom/plane.rs#pub fn signed_distance`) against each face's surface, which calls some far-away points
 ambiguous that a projection-inside-the-loop test would resolve. Take the cheap
 form unless a test forces otherwise, and say which you took in the session log.
 
 **What is checked, and what is provably out of scope.** Two new `Defect`
 variants, reported in `Solid::voids()` order and then in index order for pairs
-(`entity.rs:392-399` — use `outer()` / `voids()` rather than re-deriving the
+(`crate/src/kernel/topo/entity.rs#pub fn voids` — use `outer()` / `voids()` rather than re-deriving the
 outer shell from `shells()` position):
 
 - **`ShellNotContained`** — some vertex of a void is `Some(false)` against the
   outer shell. Query points come from `Topology::shell_vertices`
-  (`topology.rs:325`); an AABB of the void wholly outside the outer shell's AABB
+  (`crate/src/kernel/topo/topology.rs#fn shell_vertices`); an AABB of the void wholly outside the outer shell's AABB
   is the cheap accelerator for the flagrant case, and AABB *overlap* proves
   nothing.
 - **`ShellsOverlap`** — a vertex of one void is inside another. Disjoint AABBs
@@ -4380,11 +5785,11 @@ Definition of done, as invariants:
 bulk and need this same predicate, as does sub-object selection later. That is why
 `shell_contains_point` is a free `pub fn` over `(&Topology, ShellId, DVec3,
 &Tolerance)` rather than a loop inlined into the containment check: `validate` is
-already `pub mod` (`mod.rs:56`), so it is reachable as
+already `pub mod` (`crate/src/kernel/topo/mod.rs#pub mod validate`), so it is reachable as
 `kernel::topo::validate::shell_contains_point` **without touching `mod.rs`**, and
 a second copy of point-in-shell is exactly `IDEA-15`'s failure shape. Leave the
 room; do not build the boolean. New `Defect` variants are additive — the enum is
-matched nowhere outside `topo` (`mod.rs:62` re-exports it) — and do **not** add
+matched nowhere outside `topo` (`crate/src/kernel/topo/mod.rs#pub use validate::` re-exports it) — and do **not** add
 `#[non_exhaustive]`: within a single crate it changes nothing, and this crate
 publishes nothing.
 
@@ -4394,14 +5799,14 @@ nothing else. `topology.rs` is **read-only** here: `loop_polygon`,
 `shell_vertices`, `shell_faces`, `signed_volume` and `solid_volume` are all
 already public and are all this row needs. If a helper there looks necessary,
 stop and report it — do not edit it. `test_shapes.rs` is `#[cfg(test)]`
-(`mod.rs:53-54`), so new fixtures there cost the wasm build nothing.
+(`crate/src/kernel/topo/mod.rs#pub mod test_shapes`), so new fixtures there cost the wasm build nothing.
 
 **Widened 2026-08-06 by `0.4b`: the same hole exists one level down.** A face's
 inner loop is never checked against its outer loop either, and `0.4b` measured it
 rather than inferring it — extruding a 4x4 profile with a 1x1 hole placed 6 m
 *outside* it builds, `validate_solid` returns `[]`, and `solid_volume` reports
 **30 m³ against a truth of 32**. Same failure shape as the void case, same fix
-shape: `check_loop_winding` (`validate.rs:585`) already computes each loop's vector
+shape: `check_loop_winding` (`crate/src/kernel/topo/validate.rs#fn check_loop_winding`) already computes each loop's vector
 area against the surface normal, so a containment test between loops on one planar
 face is 2D and needs no solid angle at all.
 
@@ -4474,18 +5879,18 @@ directionless if it is zero, has a non-finite component, or has a magnitude
 outside roughly `[1e-154, 1e154]` where the squaring inside `length()` underflows
 or overflows:
 
-- `sin_angle_between` (`tol.rs:111-119`) — guards `len > 0.0` plus `is_finite` on
+- `sin_angle_between` (`crate/src/kernel/tol.rs#fn sin_angle_between`) — guards `len > 0.0` plus `is_finite` on
   both lengths, normalises, then re-checks `sine.is_finite()`. Behind
-  `Tolerance::same_dir` and `::parallel` (`tol.rs:177-184`).
-- `unit` (`cplane.rs:94-105`) — guards `!len.is_finite() || len <= 0.0`, divides,
+  `Tolerance::same_dir` and `::parallel` (`crate/src/kernel/tol.rs#pub fn same_dir`).
+- `unit` (`crate/src/cplane.rs#fn unit`) — guards `!len.is_finite() || len <= 0.0`, divides,
   then re-checks `u.is_finite()`. Behind `CPlane::new` and `::from_normal`.
 
-`cplane.rs:88-93` already says in prose *"that is the same band `tol.rs`
+`crate/src/cplane.rs#fn unit` already says in prose *"that is the same band `tol.rs`
 documents and fails closed on"*. The rule is therefore duplicated **and known to
 be duplicated**, which is the state where the next edit to either copy diverges
 silently: both are private, so nothing links them and no test compares them.
 
-**The fix is free, because the dependency edge already exists.** `cplane.rs:54`
+**The fix is free, because the dependency edge already exists.** `crate/src/cplane.rs#use crate::kernel::tol::Tolerance`
 imports `crate::kernel::tol::Tolerance`, so `cplane` -> `kernel::tol` is an
 established direction and the shared home is `tol.rs` — **no new module, no new
 `mod.rs` edit, no new dependency**. `sin_angle_between` becomes
@@ -4499,13 +5904,13 @@ Definition of done, as invariants:
   rather than `pub` on **D12**: widening later is additive, narrowing is not, and
   nothing outside the crate can call it today.
 - The band documentation exists **once**. Both call sites may reference it; neither
-  restates it. `cplane.rs:88-93`'s "same band as `tol.rs`" sentence disappears
+  restates it. `crate/src/cplane.rs#fn unit`'s "same band as `tol.rs`" sentence disappears
   because the sentence stops being needed.
 - `cplane.rs`'s private `unit` is **deleted**, not left as a wrapper. A wrapper is
   the divergence this row exists to remove.
 - **Behaviour is unchanged**, and the existing tests are the proof rather than new
   ones: `tol.rs:547 magnitudes_outside_the_representable_band_are_directionless`
-  and `cplane.rs:493`'s `("overflowing magnitude", DVec3::X * 1e200, ...)` case
+  and `crate/src/cplane.rs#fn new_rejects_hints_that_do_not_span_a_plane`'s `("overflowing magnitude", DVec3::X * 1e200, ...)` case
   must pass **unedited**. If either needs a change, stop — the dedupe altered a
   fail-closed boundary and that is not in scope.
 - One new test asserting the two *entry points* agree: over a magnitude sweep
@@ -4515,11 +5920,11 @@ Definition of done, as invariants:
 
 **Out of scope, named so the next agent does not widen into it.** The third copy
 the row predicts already exists, and it is *not* a dedupe: `Plane::normal`
-(`kernel/geom/plane.rs:148`) is `self.u_axis.cross(self.v_axis).normalize()` with
+(`crate/src/kernel/geom/plane.rs#fn normal`) is `self.u_axis.cross(self.v_axis).normalize()` with
 no guard at all, so a degenerate plane yields `NaN` silently. It cannot be fixed
 here because `ParametricSurface::normal` returns `DVec3` with no failure channel —
 adding one is a `0.2` trait-contract change, and `geom/` is `0.2`'s directory.
-Separately, `geometry/extrude.rs:72`'s unguarded `normalize` is inside the module
+Separately, `crate/src/geometry/extrude.rs#fn extrude_polygon`'s unguarded `normalize` is inside the module
 `D9` deletes at `GATE`; do not touch it.
 
 **D12 — the extension is Phase 3 and Phase 5 frame building.** Every drawing tool
@@ -4541,7 +5946,7 @@ latent duplication risk like `0.1a`'s — it is a live disagreement, and both ha
 are already written down:
 
 - `CPlane::new(o, DVec3::X * 1e200, DVec3::Y * 1e200, tol)` is **`None`**, and
-  `cplane.rs:493` asserts it must be, under the case name `"overflowing
+  `crate/src/cplane.rs#fn new_rejects_hints_that_do_not_span_a_plane` asserts it must be, under the case name `"overflowing
   magnitude"` with the comment *"`tol.parallel` already fails closed here, but so
   must construction"*.
 - `Plane::new(o, DVec3::X * 1e200, DVec3::Y * 1e200, tol)` is **`Some`**.
@@ -4549,17 +5954,17 @@ are already written down:
 The arithmetic, verified rather than reasoned (`glam` 0.30, `debug-glam-assert`
 off so nothing panics):
 
-1. `plane.rs:49-51` checks `is_finite()` **per component**, and `1e200` is finite.
+1. `crate/src/kernel/geom/plane.rs#fn new` checks `is_finite()` **per component**, and `1e200` is finite.
    So the row's phrasing "guards `length() <= 0.0` where the others guard
    `is_finite`" is imprecise — the guard that is missing is `length().is_finite()`,
    not `is_finite()`.
-2. `plane.rs:52` tests `u_axis.length() <= 0.0`. `length()` squares first, so
+2. `crate/src/kernel/geom/plane.rs#fn new` tests `u_axis.length() <= 0.0`. `length()` squares first, so
    `1e200` gives `inf`, and `inf <= 0.0` is **false**.
 3. `tol.parallel` is **false** on the same pair, because `sin_angle_between`
-   (`tol.rs:113-116`) requires `len_a.is_finite()` and returns `None`, which
-   `is_some_and` turns into `false` (`tol.rs:182-184`). Failing closed *there*
+   (`crate/src/kernel/tol.rs#fn sin_angle_between`) requires `len_a.is_finite()` and returns `None`, which
+   `is_some_and` turns into `false` (`crate/src/kernel/tol.rs#fn parallel`). Failing closed *there*
    is what lets construction through *here*.
-4. `Plane::normal` (`plane.rs:147-149`) is `u_axis.cross(v_axis).normalize()`.
+4. `Plane::normal` (`crate/src/kernel/geom/plane.rs#fn normal`) is `u_axis.cross(v_axis).normalize()`.
    The cross is `(0, 0, inf)`; `glam`'s `normalize` is `self.mul(self.length_recip())`
    and `recip(inf)` is `0.0`, so the result is **`(0.0, 0.0, NaN)`** — a value the
    trait contract says is unit length.
@@ -4567,13 +5972,13 @@ off so nothing panics):
 **Three doc comments in this file assert what this defect falsifies**, which is
 the strongest argument that the fix belongs in `new` and not at the use sites:
 
-- `plane.rs:106-107` — `is_degenerate` is "reachable only through `Transformed`,
+- `crate/src/kernel/geom/plane.rs#pub fn contains_point` — `is_degenerate` is "reachable only through `Transformed`,
   since `Plane::new` rejects such input". It is reachable through `new`: the
   `1e200` plane's cross product is non-finite, so `is_degenerate` returns `true`
   on a plane `new` accepted.
-- `plane.rs:143-146` — `normal`'s "the cross-product route the trait warns about
+- `crate/src/kernel/geom/plane.rs#fn normal` — `normal`'s "the cross-product route the trait warns about
   is exact here".
-- `plane.rs:207-208` — `search_nearest_parameter`'s Gram determinant "is positive
+- `crate/src/kernel/geom/plane.rs#fn search_nearest_parameter` — `search_nearest_parameter`'s Gram determinant "is positive
   exactly when the axes are independent — the condition `Plane::new` enforces".
 
 Definition of done, as invariants:
@@ -4582,25 +5987,25 @@ Definition of done, as invariants:
   i.e. whenever the axes fall outside the band `length()` can square. Stated as
   the invariant to test: **`Plane::new(..).is_some()` implies `normal(u, v)` is
   finite and unit-length**, for every `(u, v)`.
-- The `cplane.rs:493` case is mirrored here by value — `DVec3::X * 1e200,
+- The `crate/src/cplane.rs#fn new_rejects_hints_that_do_not_span_a_plane` case is mirrored here by value — `DVec3::X * 1e200,
   DVec3::Y * 1e200` — and added to
-  `the_constructor_rejects_axes_that_do_not_span_a_plane` (`plane.rs:286`), which
+  `the_constructor_rejects_axes_that_do_not_span_a_plane` (`crate/src/kernel/geom/plane.rs#fn the_constructor_rejects_axes_that_do_not_span_a_plane`), which
   is the test that currently enumerates every rejection reason and omits this one.
   Also cover the underflow edge (`1e-200`), which the band documentation in
-  `tol.rs:105-110` names alongside the overflow edge and no test in this file
+  `crate/src/kernel/tol.rs#fn sin_angle_between` names alongside the overflow edge and no test in this file
   reaches.
-- `from_three_points` needs no separate guard (it delegates, `plane.rs:68`) but
+- `from_three_points` needs no separate guard (it delegates, `crate/src/kernel/geom/plane.rs#fn from_three_points`) but
   does need a case: points `1e200` apart is the reachable form.
 - **The three doc comments above become true**, or say what is actually enforced.
   A comment that claims an invariant the constructor does not hold is how this
   defect survived `0.2`'s review.
 - **Nothing else changes.** In particular the *angular* rejection
   (`tol.parallel`) and the acceptance of small-but-independent axes stay exactly
-  as they are; the existing tests at `plane.rs:286` and `:502` must pass
+  as they are; the existing tests at `crate/src/kernel/geom/plane.rs#fn the_constructor_rejects_axes_that_do_not_span_a_plane` and `crate/src/kernel/geom/plane.rs#fn the_residual_of_a_projection_is_perpendicular_to_the_plane` must pass
   unedited apart from the added cases.
 
 **Do not implement this as a fourth copy of the band.** The predicate already
-exists in this file in the right form — `is_degenerate` (`plane.rs:108-111`) is
+exists in this file in the right form — `is_degenerate` (`crate/src/kernel/geom/plane.rs#fn is_degenerate`) is
 `!normal.is_finite() || tol.near_zero(normal.length())`. Reuse its **first
 disjunct**; do not call `is_degenerate` whole, because its second disjunct is a
 different question and pulling it into `new` would narrow acceptance (see below).
@@ -4610,16 +6015,16 @@ normalisation.
 
 **Explicitly out of scope, and why — `is_degenerate`'s `near_zero` half compares
 an area to a length tolerance.** `normal.length()` has units of m² while
-`Tolerance::linear` is 1e-7 **m** (`tol.rs:34`, `near_zero` at `:141-142`), so the
+`Tolerance::linear` is 1e-7 **m** (`crate/src/kernel/tol.rs#DEFAULT_LINEAR`, `near_zero` at `crate/src/kernel/tol.rs#pub fn near_zero`), so the
 threshold sits at axes of about 3.2e-4 m: the plane of a legal 0.3 mm face is
-reported degenerate, and `validate.rs:525` treats a degenerate face surface as a
+reported degenerate, and `crate/src/kernel/topo/validate.rs#fn check_face` treats a degenerate face surface as a
 **defect**. That is a separate, reachable bug in a second file and is filed as its
 own idea row — `0.2a` must not fix it, and must not make `new` reject it either,
 because refusing legal small faces at construction is a behaviour change no test
 in the repo would catch as wrong.
 
 **D12 — the extension is Phase 6.** `Surface` has exactly one variant, `Plane`
-(`carrier.rs:67-71`, `D17`), and the second one will be a cylinder whose
+(`crate/src/kernel/topo/carrier.rs#enum Surface`, `D17`), and the second one will be a cylinder whose
 constructor faces the identical question about its axis. Fixing this in `new`
 rather than at `normal`'s call sites is what makes that constructor's contract a
 copy of a rule that holds, instead of a copy of one that does not. Deliberately

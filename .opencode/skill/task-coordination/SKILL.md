@@ -19,6 +19,16 @@ and are non-negotiable. The task graph is `.aurora/tasks.tsv`.
 ./scripts/task.sh next       # what you may actually claim
 ```
 
+**There are two queues, and you owe the second one a report.**
+`.aurora/tasks.tsv` is what you may claim; `.aurora/ideas.tsv` is the upstream
+list it is fed from, including `decide` rows — questions only the user can answer,
+which nothing in the repo repeats except an agent's closing message. You do not
+act on that file, and you do not need to read it now. But your final message must
+name its `open` count and every `decide` row, so read "Report the queue, every
+session" in `AGENTS.md` before you write that message. Knowing this at the start
+is the point: the rule used to live only in the skill loaded at the *end*, and
+only when an agent had something to file.
+
 ## If `next` lists one or more tasks
 
 **Pick exactly one, and end the session when it is done** — see "One task per

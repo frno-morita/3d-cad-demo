@@ -1,6 +1,26 @@
-# Supply-chain hardening (ChainDrop/Shai-Hulud): only install versions
-# published >= N minutes ago. 4320 = 3 days (use 1440 for 1 day).
+# Supply-chain hardening. EVERY pnpm setting belongs in this file, in camelCase --
+# .npmrc is only for keys npm also understands (see the note there). pnpm does not
+# warn about a key it does not recognise, so a typo here fails silently and OPEN:
+# verify with `pnpm verify:supply-chain`, never by reading.
+
+# Only install versions published >= N minutes ago (ChainDrop/Shai-Hulud).
+# Minutes. 4320 = 3 days, and 3 days is the FLOOR, not the suggestion: raising it
+# is fine, lowering it is not, and `pnpm verify:supply-chain` fails below 4320.
+# (The line that used to sit here offered "use 1440 for 1 day" as an alternative,
+# which is the opposite of a floor.)
 minimumReleaseAge: 4320
+
+# Do not auto-run pre<script>/post<script> hooks around our own scripts, so a
+# patch that adds `predev`/`postbuild` cannot execute just because someone ran
+# `pnpm dev`. Moved here from .npmrc as `enable-pre-post-scripts`, where pnpm 11
+# ignored it entirely and npm warned about it -- verified by behavioural test, not
+# by reading: with this key the pre/post halves of a probe script do not run, and
+# without it they do.
+#
+# Scope, so this is not mistaken for more than it is: this governs OUR OWN
+# package's scripts. Dependency install scripts are blocked by the default plus
+# the allowlist below, which is the load-bearing protection.
+enablePrePostScripts: false
 
 # pnpm blocks dep build scripts by default. Add packages here ONLY after
 # verifying a legitimate build script is required (e.g. esbuild, sharp).
@@ -14,6 +34,10 @@ onlyBuiltDependencies:
 allowBuilds:
   esbuild: true
 
-# Bypass the quarantine for a specific urgent, trusted version:
+# Bypass the quarantine for a specific urgent, trusted version. This is a HOLE in
+# the 3-day floor above, so it is per-version, never per-package, and it is meant
+# to be deleted again once the version has aged past the floor.
+# `pnpm verify:supply-chain` lists any entry here as an active exception rather
+# than letting one become permanent by being forgotten.
 # minimumReleaseAgeExclude:
 #   - 'some-pkg@1.2.3'
