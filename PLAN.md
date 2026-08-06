@@ -8,19 +8,25 @@ Baseline commit: `d283600 [WIP]: Initial commit.`
 
 ## You are here
 
-Phase 0 (substrate) **complete**, bar the verification gate. Done: **0.9
-(tooling)**, **`SETUP-1` (module skeleton)**, **`SETUP-2` (contracts)**, **0.1
-(tolerance)**, **0.2 (geometry)**, **0.3 (naming)**, **0.4 (topology)**, **0.5a
-(triangulation)**, **0.5b (tessellation)**, **0.6 (model)**, **0.7 (f64
-camera)**, **0.8 (overlay lines)**, **1.0 (command parser)**, **1.1 (modal
-session)**, **2.0 (ray math)**, **0.4b (extrusion)**, **5.0 (CPlane)** and every
-`TOOL-*` row except `TOOL-7`. **`GATE` is the only Phase 0 *milestone* left** — the
-other `0.x` rows on the board are defect and dedupe follow-ups filed after their
-parent landed, so read `./scripts/task.sh next` for that list rather than a
-restatement here (`IDEA-13`). **530 host
-tests as of `0.5b` landing** — 521 unit, plus the four WGSL tests `TOOL-6` added
-in `crate/tests/shaders.rs`, which are the first integration tests in the repo,
-plus five doc tests.
+**Phase 0 is complete, `GATE` included.** Done: **0.9 (tooling)**, **`SETUP-1`
+(module skeleton)**, **`SETUP-2` (contracts)**, **0.1 (tolerance)**, **0.2
+(geometry)**, **0.3 (naming)**, **0.4 (topology)**, **0.5a (triangulation)**,
+**0.5b (tessellation)**, **0.6 (model)**, **0.7 (f64 camera)**, **0.8 (overlay
+lines)**, **1.0 (command parser)**, **1.1 (modal session)**, **2.0 (ray math)**,
+**0.4b (extrusion)**, **5.0 (CPlane)**, **`GATE`** and every `TOOL-*` row except
+`TOOL-7`. The remaining `0.x` rows on the board are defect and dedupe follow-ups
+filed after their parent landed, so read `./scripts/task.sh next` for that list
+rather than a restatement here (`IDEA-13`). **537 host tests as of `GATE`
+landing** — 521 unit, plus the four WGSL tests in `crate/tests/shaders.rs`
+(`TOOL-6`) and the seven gate tests in `crate/tests/gate.rs`, plus five doc
+tests.
+
+**The app now draws what the kernel builds.** `wasm_api.rs` builds no triangles:
+every shape is a `Profile` handed to `kernel::ops::extrude`, refused if
+`validate_solid` reports a defect, and meshed by `TessCache`. The whole path from
+a JavaScript footprint to a vertex buffer runs through the substrate, and the
+render offset is applied on both sides of the f32 boundary — vertices in
+`tess.rs`, camera and placements in `renderer.rs`.
 
 The kernel now has real algorithms, not just types: `Tolerance`'s comparison
 helpers, `PersistentName`, `Line`/`Arc`/`Plane` implementing the five geometry
@@ -31,8 +37,8 @@ Euler-Poincare genus — and, since `0.4b`, an **extrusion that builds one outsi
 test module**, so a real solid can be handed to tessellation and to the
 verification gate — which, since `0.5b`, **exists**: a solid becomes a
 flat-shaded `MeshData` in render space, and the whole path from a footprint to a
-vertex buffer is host-testable. Still ahead in Phase 0: **`GATE`** alone, and it
-is the critical path.
+vertex buffer is host-testable. Since `GATE`, that path is also the one the
+running app uses.
 
 Coordination tooling is settled, so the next sessions should be pure substrate
 work. Before starting two or three agents in parallel, read the **collision-risk
@@ -46,13 +52,21 @@ interaction with geometry yet.
 
 ### Next action
 
-**`0.5b` is done, so `GATE` is the critical path** — and it is now the *only*
-Phase 0 row, single-agent by design, blocking `2.1` and through it most of
-Phase 2. Read the `0.5b` entry before taking it: `GATE` owns the second half of
-the render offset (`RenderOrigin::offset()` subtracted from the camera position
-and every `ObjectData` placement), `TessCache::set_origin` tells it when meshes
-were dropped, and a disagreement between the two halves shifts the whole model by
-a constant that no screenshot reveals.
+**`GATE` is done, so Phase 0 is closed and `2.1` (stable object handles) is
+unblocked** — it is the head of Phase 2 and the widest row on the board, owning
+`renderer.rs` after `GATE`. Read the `GATE` session-log entry before it: object
+ids handed to JavaScript are `scene.objects` indices that survive an
+origin-triggered rebuild only because `App::sync_scene` walks `App::solids` in
+order, `Scene` still has no replace/remove API (`2.1` should give it one), and
+`renderer.rs` now reserves **two** leading uniform slots — `GROUND_SLOT` and
+`OVERLAY_SLOT` — so scene objects start at index 2. That last one is exactly the
+"dense uniform-slot mapping" `2.1`'s row says it must resolve.
+
+Everything the renderer receives is now in **render space**: vertices from
+`tess.rs`, `view_proj` and `camera_pos` folded in `renderer.rs`, and
+`Scene::bounds` therefore render-space too — `zoomToFit` widens back through
+`origin.to_model` before touching the camera, and anything else that reads bounds
+must do the same.
 
 Before consuming topology, read the `0.4`
 session-log entry: the pcurve slot is on the `EdgeUse` rather than the `Edge`,
@@ -137,6 +151,108 @@ tolerance at all, and tolerant comparison not being transitive — are documente
 on the impl block and pinned by tests, so they cannot silently regress.
 
 ## Session log
+
+**2026-08-06** — **`GATE` complete (as `steve`): Phase 0 is finished.** The
+`seedExampleScene` shapes are B-rep solids now — `Profile` -> `extrude` ->
+`validate_solid` -> `TessCache` -> vertex buffer — and the render offset is
+applied on both sides of the f32 boundary. 7 new tests in `crate/tests/gate.rs`
+(535 in the suite), 7 deliberate mutations, **six caught and one survived**, which
+is the most useful thing in this entry. Nine things the next agent should not
+re-derive.
+
+**All three seed shapes went through, not only the L-plan.** The brief names the
+L-plan mass; `addBox` and `addPrism` were converted too, because leaving them on
+`geometry::extrude` would have left *two* mesh conventions in one frame — a
+tessellated mesh carries absolute coordinates minus the offset, an f32 primitive
+mesh carries local coordinates and needs the offset in its placement — and the
+whole defect class this gate exists to catch is two conventions disagreeing by a
+constant. The box's footprint is built centred on `(x, y)` where the f32 builder
+centred it on the local origin and translated, and the prism is still an N-gon of
+straight edges, so both occupy exactly the space they did. `crate/tests/gate.rs`
+measures that against the old builders on volume, bounds and triangle count
+(12 / 20 / 60 triangles, unchanged).
+
+**The material colour moved from the vertices to the object, and that is required,
+not tidy.** `tess.rs` emits white vertices because `mesh.wgsl` computes
+`in.color * object.color.rgb`. So `DEFAULT_COLOR` is now an `ObjectData` colour
+with alpha 1.0. Had it stayed a vertex colour the seed scene would have rendered
+white — the one *visible* change this task could have shipped, and it is invisible
+in a diff.
+
+**Render space is the only space the renderer sees, and the placement half is
+vacuous today.** `Renderer::render(scene, camera, origin)` folds the offset three
+ways: `view_proj = camera.view_projection(aspect) * translate(+offset)` (render ->
+model, post-multiplied, composed in f64 and narrowed once), `camera_pos =
+origin.to_render(camera.eye())` because both shaders subtract it from an
+interpolated position, and the ground quad's placement becomes
+`translate(-offset)` since it is the one *model-local* mesh in the frame. Every
+scene object is a solid whose mesh already carries the offset, so its placement is
+the identity and there is nothing to subtract — the brief's "every `ObjectData`
+placement" has no live case yet. The ground quad is the worked example for
+whoever adds the first placed instance (`Element::placement`, `2.1`).
+
+**A disagreement between the two halves does not shift the picture slightly — it
+empties the viewport.** Measured: render-space vertices under a model-space camera
+put the test corner at NDC ~(30.6, 5.7), thirty screens right. The `0.5b` notes
+say "the whole model shifts by a constant... every screenshot looks perfect",
+which is true only when the two origins are *close*; when one of them is zero the
+model is simply gone. Both statements now have a test.
+
+**The camera half of the offset is a consistency requirement, not a precision fix
+— at the documented model bound.** This was the session's surprise. Folding the
+offset into `view_proj` improves f32 accuracy at 1.2e4 m by only ~8x (1.5e-6 vs
+1.2e-5 NDC, both under a hundredth of a pixel at 2000 px). The first draft
+asserted a 100x improvement on the strength of "the shader cancels two ~1e4 terms"
+and **failed**. The cancellation is real but the terms are ~2.4e4, not ~1e8, and
+`view_proj` is composed in f64 before narrowing. The precision argument belongs to
+the *vertex* half, where f32 storage quantises 1e4 m to ~1 mm — `0.5b` measures
+that one. The test now asserts what is true and records the numbers.
+
+**The seed scene derives `RenderOrigin::ZERO`, which is what makes "no visible
+difference" exact rather than approximate.** Its bounds are
+`(-9.5, -5.4, 0)..(12, 11, 6.5)`, centre `(1.25, 2.8, 3.25)`, snapped to a 1024 m
+grid -> zero. So on first load render space *is* model space and every f32 value
+reaching the GPU is the value it was before this task. **The mutation that
+survived measured the headroom:** moving the seed box from x = -7 to x = -700 did
+*not* move the origin (the centre only reaches -345 m), and -7000 did. The scene
+can travel ~509 m in any direction before the origin leaves zero — the coarse snap
+`0.5b` chose for cache stability buys that, and it is why no ordinary drawing
+session will exercise the rebuild path below.
+
+**`Scene::bounds` is in render space, and the camera is not.** `zoomToFit` widens
+through `origin.to_model` before `fit_bounds`. Skipping that line aims the camera
+one offset away from the model, which from inside the viewport is
+indistinguishable from an empty scene. This is the second trap of the same shape
+as the first, and neither is visible at the call site — both are why the gate is
+the row that owns this.
+
+**When the origin moves, the GPU is stale, not just the cache.**
+`TessCache::set_origin` returns whether it dropped meshes; `App::sync_scene` acts
+on that by clearing `scene.objects` **and `scene.meshes`** and rebuilding from
+`App::solids` in order, which is what keeps the object ids handed to JavaScript
+stable across a rebuild. `scene.meshes.clear()` matters: appending instead would
+leak a vertex and an index buffer per rebuild. Both fields are `pub`, so no
+`scene.rs` edit was needed — `2.1` should give `Scene` a real replace/remove API
+when it takes the file.
+
+**`clearObjects` replaces the `Topology` *and* the `TessCache` together.** A fresh
+`Topology` reissues `SolidId(0, 0)`, and a cache fed from two topologies serves
+the first one's mesh for the second one's solid — the defect `0.5b` found with a
+test rather than by reading. Keeping the two in one statement is the only reason
+that cannot happen here.
+
+**What `GATE` could not do, in its own files:** `geometry/extrude.rs` is still
+alive. D9's deletion gate is fully ticked and `wasm_api.rs` no longer calls it,
+but `geometry/primitives.rs` does (`box_solid`, `prism`, `plane`), and neither
+`primitives.rs` nor `geometry/mod.rs` is a `GATE` file. Filed as a row rather than
+reached into. Likewise the grid: `grid.wgsl` derives its lines and its red/green
+axis highlight from the position it is handed, which is now render-space, so a
+non-zero origin slips the 10 m major lines by 0.4 m and draws the "world axes" at
+the render origin. Fixing it needs the offset in `Globals` (`uniforms.rs`) and an
+add-back in the shader. Two Globals slots via a dynamic offset — one model-space
+for the grid, one render-space for the meshes — was considered and rejected here:
+two matrices for coplanar geometry is the depth-fighting class `0.8` already paid
+for once.
 
 **2026-08-06** — `RECUR-IDEAS` pass (as `streamer`), at the user's instruction.
 Promoted `IDEA-37` to **`0.2a`** (notes in its section), rejected `IDEA-29` and
@@ -2067,6 +2183,15 @@ deletion gate:
       `GATE`**; `geometry/primitives.rs` and `wasm_api.rs` are its remaining
       callers.
 
+**Amended 2026-08-06 by `GATE`: the gate came and the module is still here.**
+`wasm_api.rs` no longer calls it — all three seed shapes go through
+`kernel::ops::extrude` — but `geometry/primitives.rs` still does, for `box_solid`,
+`prism` and `plane`, and neither `primitives.rs` nor `geometry/mod.rs` is a `GATE`
+file. So the deletion is now a one-row job with nothing left to decide: retire
+`extrude.rs`, keep `ground_quad`, and move the model primitives to `kernel/` as
+this section already specifies. Filed rather than reached into; `crate/tests/gate.rs`
+depends on the oracle until then, which is the right dependency to break last.
+
 Also settled, since it comes up in the same breath:
 
 - `geometry/triangulate.rs` **stays** — extended with holes in `0.5a` and used
@@ -2200,10 +2325,21 @@ will absorb more time than they appear to.
 
 ### Verification gate (must pass before Phase 1)
 
-Rebuild the `seedExampleScene` L-plan mass as a B-rep `Solid` -> `validate.rs`
--> `tess.rs` -> rendered, with **no visible difference and no UI change**. The
-concave L-plan exercises hole-free ear clipping; if it renders identically and
-validation passes, the substrate is real.
+- [x] **`GATE`** — done 2026-08-06. Rebuild the `seedExampleScene` L-plan mass as
+      a B-rep `Solid` -> `validate.rs` -> `tess.rs` -> rendered, with **no visible
+      difference and no UI change**. The concave L-plan exercises hole-free ear
+      clipping; if it renders identically and validation passes, the substrate is
+      real.
+
+      All three seed shapes went through, not just the L-plan: `addBox`,
+      `addExtrusion` and `addPrism` build a `Profile`, call
+      `kernel::ops::extrude`, refuse to draw anything `validate_solid` reports a
+      defect on, and get their `MeshData` from `TessCache`. `wasm_api.rs` no
+      longer builds a triangle. The render offset's second half landed with it:
+      `Renderer::render` takes a `RenderOrigin` and folds it into `view_proj`,
+      `camera_pos` and the ground quad's placement. Verified on the host by
+      `crate/tests/gate.rs` — 7 tests, 7 deliberate mutations, one of which
+      *survived* and taught the headroom figure below. See the Session log.
 
 ## Features
 
@@ -3323,6 +3459,35 @@ because `GATE` used to declare `files: -`; it now declares
 `renderer.rs,wasm_api.rs` (see the `0.5b` section), so the overlap is visible to
 the check and `renderer.rs` is totally ordered `0.8 -> GATE -> 2.1`.
 
+**Amended 2026-08-06 by `GATE`, which has now rewritten both of the files this row
+inherits.** Four things changed under it:
+
+- **The dense slot mapping moved, so re-read `renderer.rs` rather than the line
+  numbers above.** Two leading uniform slots are reserved — `GROUND_SLOT = 0` and
+  `OVERLAY_SLOT = 1` — and scene objects start at `FIRST_OBJECT_SLOT = 2`. The
+  overlay slot exists because the ground's placement is no longer the identity
+  (it carries `-offset`), so sharing it would have translated every overlay line.
+  Whatever this row decides about sparse arena ids has to keep those two.
+- **Object ids handed to JavaScript now survive a full scene rebuild, but only by
+  convention.** When the render origin moves, `App::sync_scene` clears
+  `scene.objects` *and* `scene.meshes` and rebuilds from `App::solids` in order, so
+  index `i` lands back on index `i`. That is precisely the fragile arrangement this
+  row exists to delete — and the rebuild is also why `ObjectId` has to be stable
+  across it, not merely across a `remove`.
+- **`Scene` needs a real replace/remove API and does not have one.** `GATE` cleared
+  the two `pub` fields directly (`scene.objects.clear()`, `scene.meshes.clear()`)
+  because `clear_objects` leaves the meshes behind and appending instead would leak
+  a vertex and an index buffer per rebuild. Giving `Scene` that operation belongs
+  here, with the id space.
+- **A `Scene` object's `transform` is a render-space placement now.** The doc
+  comment on `Object` still says "where an object sits is a model coordinate",
+  which was true when every mesh was model-local. Today every object is a
+  tessellated solid whose vertices already carry the offset, so its placement is
+  the identity and the contradiction is dormant; the first *placed instance*
+  (`Element::placement`) wakes it. Decide which space `Object::transform` is in and
+  say so in the type, not only in the comment — `0.7a` moves the folding into
+  `Globals::new`, which is the other half of that decision.
+
 **Not in scope:** `IDEA-2` (`add_mesh` drops `MeshData`, so nothing can be
 raycast) and `IDEA-3` (object attributes) are the other two `scene.rs` rows on
 the idea list. They are deliberately *not* folded in — but they touch this file,
@@ -3666,6 +3831,87 @@ assigns both halves. The rejection also established that the "nothing in
 `kernel/tess.rs:4`, `uniforms.rs:15-19`, `geometry/mod.rs:208`, `pick.rs:9` and
 `triangulate.rs:20` all reference it. If invariant 3 is ever questioned again,
 the answer is here and in D8, not a new idea row.
+
+### 0.8a — finish D9: retire `geometry/extrude.rs` (filed by `GATE`, 2026-08-06)
+
+**Evidence.** D9's deletion gate is fully ticked and `GATE` removed the last
+*application* caller — `wasm_api.rs` builds every shape through
+`kernel::ops::extrude` now. The module is still compiled because
+`geometry/primitives.rs:5` imports `extrude_polygon` and `extrude_rect` for
+`box_solid`, `prism` and `plane`, and `primitives.rs` is not a `GATE` file. So the
+f32 mesh builders for *model* geometry are alive with no caller outside their own
+tests and `crate/tests/gate.rs`.
+
+**Done looks like:** `geometry/extrude.rs` is gone, along with `box_solid`, `prism`
+and `plane`. `ground_quad` **stays** — D9 says so explicitly: it is a render
+primitive, and `renderer.rs:311` is its live caller. `geometry/mod.rs` drops the
+`extrude` module declaration. `triangulate.rs` stays untouched (`kernel/tess.rs`
+depends on it).
+
+**The part that needs a decision, not just a delete.** `crate/tests/gate.rs`
+currently proves "no visible difference" by comparing each B-rep solid against the
+f32 builder it replaced — that comparison is the oracle, and this row removes the
+other side of it. Replace it with the *numbers* the oracle produces today, as
+literals with the derivation written out: volume (analytic, already asserted that
+way), triangle count (12 / 20 / 60) and the bounds corners. That keeps the
+regression value and loses only the ability to re-derive it, which is what a
+retired oracle means. Do not delete the tests.
+
+**It must not** move `box_solid` / `prism` into `kernel/` as part of this row.
+D9 wants an *exact* `Arc`-based cylinder there, and `extrude` reserves curved
+profile edges rather than chording them (`0.4b`, `0.5c`) — so the replacement needs
+a cylindrical `Surface` variant that does not exist. `wasm_api.rs` already builds
+its N-gon prism from a polygon profile, so nothing is waiting on it. If a kernel
+builder turns out to be needed anyway, that is evidence for a second row, not a
+licence to edit `crate/src/kernel/ops`.
+
+**Room left (D12):** nothing here reserves anything — this row removes a
+deliberately temporary module whose replacement already exists.
+
+### 0.7a — `Globals` should carry the render origin (filed by `GATE`, 2026-08-06)
+
+**Evidence, in two halves that turn out to be one fix.**
+
+1. `grid.wgsl:60` derives its grid lines *and* its red/green world-axis highlight
+   from `world_position`, which since `GATE` is a **render**-space position. With a
+   non-zero origin the 1 m minor lines still land on model metres (the origin is
+   snapped to 1024 m, an integer number of them) but the 10 m major lines slip by
+   0.4 m and the axes are drawn at the render origin instead of at model x = 0,
+   y = 0. The grid stops meaning what it says.
+2. `renderer.rs` composes `camera.view_projection(aspect) *
+   translate(+offset)` and `origin.to_render(camera.eye())` inside a
+   `#[cfg(target_arch = "wasm32")]` file, so `crate/tests/gate.rs` can only write
+   the same formula a second time and check *that*. The gate's central invariant —
+   vertices, camera and placements share one origin — is therefore pinned as a rule
+   and unobserved as an implementation.
+
+Both are solved by moving the offset one level down, into the module whose entire
+job is the f64 -> f32 boundary. `uniforms.rs:15-19` already predicts this and says
+it "needs no signature change here — which is why the offset is not anticipated
+with a parameter now"; `GATE` is the evidence that it does need one.
+
+**Done looks like:** `Globals::new` takes a `RenderOrigin` (or the offset) and does
+the folding, so `renderer.rs` passes a model-space camera and a value rather than a
+composed matrix. `Globals` gains the offset as a `vec4` field — `crate/tests/shaders.rs`
+already checks WGSL member offsets against `offset_of!`, so a field added on one
+side and not the other fails on the host. `grid.wgsl` adds it back before computing
+lines, so a 10 m line and the world axes land on model coordinates at any origin.
+`crate/tests/gate.rs` drops its copy of the composition and calls the real one, and
+a mutation of the sign or the direction inside `Globals::new` fails a host test.
+
+**It must not** put the offset in a global or read it from anywhere: it stays an
+argument (invariant 4's shape, and `0.5b`'s reasoning about why `tess.rs` cannot
+read the render side). It must not give the grid its own `Globals` slot via a
+dynamic offset — `GATE` weighed that and rejected it: two view-projection matrices
+for coplanar geometry is the depth-fighting class `0.8` already paid for with the
+`LessEqual` comparison, and it doubles the per-frame upload to fix a 0.4 m line
+phase. And it must not change what `mesh.wgsl` or `overlay.wgsl` receive; only the
+grid needs the model-space position back.
+
+**Room left (D12):** an offset in `Globals` is what a *shader-side* model-space
+query needs in general — the CPlane grid of Phase 5 draws on a plane that is not
+z = 0 and will want exactly this, and so will any snap marker drawn procedurally
+rather than as overlay geometry.
 
 ### 0.5c — refine curved edges, once the render chord budget has an owner
 

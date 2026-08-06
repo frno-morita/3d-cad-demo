@@ -6,12 +6,41 @@
 //! * **4x MSAA** with a resolve to the surface, since unantialiased edges look
 //!   unacceptable in architectural views. Falls back to 1x if unsupported.
 //! * Per-object uniforms via a **dynamic-offset** uniform buffer.
+//!
+//! # Everything this file submits is in *render* space (`GATE`)
+//!
+//! Render space is model space minus [`RenderOrigin::offset`], which is what
+//! keeps f32 coordinates near zero at site scale (`AGENTS.md` invariant 3).
+//! `kernel/tess.rs` applies the offset to vertices; this file applies it to the
+//! **camera** and to **every placement**, and the two must use one value or the
+//! whole model shifts by a constant — a defect every screenshot hides and every
+//! pick reveals. So [`Renderer::render`] takes the origin as an argument rather
+//! than deriving one: the frame's vertices were tessellated against a specific
+//! origin ([`TessCache::origin`](crate::kernel::tess::TessCache::origin)), and
+//! that is the only value this frame may use.
+//!
+//! Two consequences worth stating, because neither is visible in a screenshot:
+//!
+//! * A [`Scene`] object's `transform` is a **render-space** placement — its
+//!   caller subtracts the offset, exactly as `ObjectData::new` documents. The
+//!   objects `wasm_api.rs` builds today are all tessellated solids carrying
+//!   absolute coordinates, so their placements are the identity and the
+//!   subtraction has nothing to bite on yet; the ground quad below is the worked
+//!   example of the non-identity case.
+//! * The grid in `grid.wgsl` derives its lines and its red/green axis highlight
+//!   from the position it receives, which is now render-space. With a non-zero
+//!   origin the 1 m minor lines still land on model metres ([`RenderOrigin::GRID`]
+//!   is 1024 m, an integer number of them) but the 10 m major lines slip by 0.4 m
+//!   and the "world axes" are drawn at the render origin instead of the model
+//!   origin. Fixing that needs the offset in `Globals` and an add-back in
+//!   `grid.wgsl`, neither of which `GATE` owns — see `PLAN.md`.
 
 use glam::{DMat4, DVec3};
 use web_sys::HtmlCanvasElement;
 
 use crate::camera::OrbitCamera;
 use crate::geometry::{primitives, LineVertex, OverlayLines};
+use crate::kernel::tess::RenderOrigin;
 use crate::scene::{vertex_layout, GpuMesh, Scene};
 use crate::uniforms::{align_to, Globals, ObjectData};
 
@@ -24,6 +53,22 @@ const GRID_MINOR_M: f32 = 1.0;
 const GRID_MAJOR_M: f32 = 10.0;
 /// How many objects the per-object uniform buffer can hold before it grows.
 const INITIAL_OBJECT_CAPACITY: u64 = 256;
+/// Uniform slot of the ground quad. Its placement is `translate(-offset)`: the
+/// quad is a *model-local* mesh centred on the model origin, so it is the one
+/// draw in the frame that carries the offset in its transform.
+const GROUND_SLOT: u64 = 0;
+/// Uniform slot the overlay draws use — the identity, on its own slot rather
+/// than borrowing the ground's.
+///
+/// Not a micro-optimisation avoided: once the ground stops being the identity,
+/// sharing its slot would silently translate every overlay line by `-offset`,
+/// which happens to be *right* for a producer that pushes model-space points and
+/// wrong for one that pushes render-space points. `OverlayLines` documents the
+/// offset as subtracted on the way in (`geometry/mod.rs`), so render space is the
+/// convention and the identity is what it needs.
+const OVERLAY_SLOT: u64 = 1;
+/// Scene objects start here; the two slots above are reserved.
+const FIRST_OBJECT_SLOT: u64 = 2;
 /// How many overlay line vertices fit before the buffer grows. Two per segment;
 /// the wireframe of a 12-edge box is 48, so this covers a modest scene without
 /// a single reallocation.
@@ -393,17 +438,40 @@ impl Renderer {
         self.overlay_capacity = capacity;
     }
 
-    /// Draw one frame.
-    pub fn render(&mut self, scene: &Scene, camera: &OrbitCamera) -> Result<(), RenderError> {
+    /// Draw one frame, with `origin` the render origin its vertex data was
+    /// tessellated against.
+    ///
+    /// Passing an origin that disagrees with the meshes' is the one mistake this
+    /// signature exists to make hard: the model still draws, shifted by the
+    /// difference, and nothing reports it.
+    pub fn render(
+        &mut self,
+        scene: &Scene,
+        camera: &OrbitCamera,
+        origin: RenderOrigin,
+    ) -> Result<(), RenderError> {
         let aspect = self.aspect();
+        let offset = origin.offset();
 
-        // Ground quad occupies slot 0; scene objects follow.
-        let object_count = scene.objects.len() as u64 + 1;
+        // Two reserved slots (ground, overlay) plus one per scene object.
+        let object_count = scene.objects.len() as u64 + FIRST_OBJECT_SLOT;
         self.ensure_object_capacity(object_count);
 
+        // Model -> clip is `view_projection`; this frame's vertices are in
+        // render space, so the matrix uploaded must be render -> clip. Composing
+        // in f64 and narrowing once is what makes the offset worth having: the
+        // product's translation column is measured from the render origin, so it
+        // is metres rather than site coordinates by the time it reaches f32.
+        //
+        // `translate(+offset)` is render -> model, the inverse of
+        // `RenderOrigin::to_render`. Pinned by `crate/tests/gate.rs`.
+        let view_proj = camera.view_projection(aspect) * DMat4::from_translation(offset);
         let globals = Globals::new(
-            camera.view_projection(aspect),
-            camera.eye(),
+            view_proj,
+            // Render space too: `mesh.wgsl` and `grid.wgsl` both subtract this
+            // from an interpolated vertex position, so a model-space eye would
+            // make the specular highlight and the grid fade wrong by `offset`.
+            origin.to_render(camera.eye()),
             // Key light from above and to one side.
             DVec3::new(0.35, -0.55, 0.75),
             [
@@ -418,17 +486,27 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
-        // Slot 0: the ground plane, identity transform.
+        // The ground quad is built about the *model* origin, so its placement is
+        // where the offset shows up in a transform: `translate(-offset)` puts
+        // model z = 0 at render z = 0.
         self.queue.write_buffer(
             &self.object_buffer,
-            0,
+            GROUND_SLOT * self.object_stride,
+            bytemuck::bytes_of(&ObjectData::new(DMat4::from_translation(-offset), [1.0; 4])),
+        );
+        // The overlay slot stays the identity: overlay positions arrive in render
+        // space (see `OVERLAY_SLOT`).
+        self.queue.write_buffer(
+            &self.object_buffer,
+            OVERLAY_SLOT * self.object_stride,
             bytemuck::bytes_of(&ObjectData::new(DMat4::IDENTITY, [1.0; 4])),
         );
         for (i, object) in scene.objects.iter().enumerate() {
-            let offset = (i as u64 + 1) * self.object_stride;
+            // Already a render-space placement; see the module header.
+            let slot = (i as u64 + FIRST_OBJECT_SLOT) * self.object_stride;
             self.queue.write_buffer(
                 &self.object_buffer,
-                offset,
+                slot,
                 bytemuck::bytes_of(&ObjectData::new(object.transform, object.color)),
             );
         }
@@ -527,8 +605,8 @@ impl Renderer {
                 if mesh.index_count == 0 {
                     continue;
                 }
-                let offset = ((i as u64 + 1) * self.object_stride) as u32;
-                pass.set_bind_group(1, &self.object_bind_group, &[offset]);
+                let slot = ((i as u64 + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
+                pass.set_bind_group(1, &self.object_bind_group, &[slot]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -536,7 +614,11 @@ impl Renderer {
 
             // Ground grid last: alpha-blended, no depth write.
             pass.set_pipeline(&self.grid_pipeline);
-            pass.set_bind_group(1, &self.object_bind_group, &[0]);
+            pass.set_bind_group(
+                1,
+                &self.object_bind_group,
+                &[(GROUND_SLOT * self.object_stride) as u32],
+            );
             pass.set_vertex_buffer(0, self.ground.vertex_buffer.slice(..));
             pass.set_index_buffer(
                 self.ground.index_buffer.slice(..),
@@ -547,10 +629,15 @@ impl Renderer {
             // Overlay lines last, over both the solids and the grid. One vertex
             // buffer, two draws: depth-tested first, then the on-top class.
             if overlay_tested + overlay_on_top > 0 {
-                // Slot 0 again: identity transform, white tint. Set explicitly
-                // rather than inherited from the grid draw above, so reordering
-                // the passes cannot silently tint every overlay.
-                pass.set_bind_group(1, &self.object_bind_group, &[0]);
+                // The overlay slot: identity transform, white tint. Set
+                // explicitly rather than inherited from the grid draw above, so
+                // reordering the passes cannot silently tint — or, now that the
+                // ground carries `-offset`, silently translate — every overlay.
+                pass.set_bind_group(
+                    1,
+                    &self.object_bind_group,
+                    &[(OVERLAY_SLOT * self.object_stride) as u32],
+                );
                 pass.set_vertex_buffer(0, self.overlay_buffer.slice(..));
                 if overlay_tested > 0 {
                     pass.set_pipeline(&self.overlay_pipeline);

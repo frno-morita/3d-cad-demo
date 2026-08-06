@@ -13,35 +13,168 @@
 //!
 //! The one exception is `addExtrusion`'s footprint, which stays `&[f32]`
 //! (`Float32Array` in TS). Widening it would change the generated TypeScript
-//! type and break `state.svelte.ts:95`, a file this task does not own, and the
-//! values feed `geometry::extrude`, which is f32 and slated for deletion at
-//! `GATE` (D9). Recorded in `PLAN.md` as a seam for whoever rebuilds that path.
+//! type and break `state.svelte.ts:95`, a file this task does not own; the values
+//! are widened to f64 here instead, on the first line that touches them.
+//!
+//! # Every shape here is a B-rep solid (`GATE`)
+//!
+//! `addBox`, `addExtrusion` and `addPrism` all build one profile and hand it to
+//! [`kernel::ops::extrude`](crate::kernel::ops::extrude), then
+//! [`validate_solid`], then [`TessCache`]. Nothing in this file builds triangles.
+//! That path — footprint -> `Solid` -> validator -> `MeshData` -> vertex buffer —
+//! *is* the Phase 0 verification gate: the same three shapes as before, drawn from
+//! the kernel instead of from `geometry::extrude`'s f32 mesh builders.
+//!
+//! Three things follow, and each is a decision rather than an accident:
+//!
+//! * **A solid carries absolute model coordinates and its placement is the
+//!   identity.** The profile is built where the shape belongs, so there is no
+//!   local frame to place. `Element::placement` (`0.6`) is where instancing will
+//!   live; until an element owns a solid, inventing a placement here would mean
+//!   choosing a local origin for every primitive and re-deriving it at every
+//!   edit.
+//! * **The material colour moved from the vertices to the object.** `tess.rs`
+//!   emits white vertices because `mesh.wgsl` multiplies the two, so
+//!   [`DEFAULT_COLOR`] is now an `ObjectData` colour. Same pixels, one owner.
+//! * **A solid that does not validate is not drawn.** `validate_solid` reporting
+//!   a defect means the kernel disagrees with itself about the shape; rendering it
+//!   anyway would turn the gate into decoration. The rejected solid does stay in
+//!   the `Topology` — there is no solid-level deletion, and a generational arena
+//!   cannot roll back — so it is an orphan nothing references.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use glam::{DMat4, DVec3, Vec2};
+use glam::{DMat4, DVec3};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
 use crate::camera::{OrbitCamera, Projection, StandardView};
-use crate::geometry::{extrude, primitives};
+use crate::kernel::ops::extrude::{extrude, Profile};
+use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
+use crate::kernel::tol::Tolerance;
+use crate::kernel::topo::id::FeatureId;
+use crate::kernel::topo::{validate_solid, SolidId, Topology};
 use crate::renderer::Renderer;
 use crate::scene::Scene;
 
 /// Default colour applied to new objects (a neutral architectural grey).
-const DEFAULT_COLOR: [f32; 3] = [0.72, 0.73, 0.76];
+///
+/// An **object** colour, not a vertex colour: tessellated vertices are white and
+/// `mesh.wgsl` computes `in.color * object.color.rgb`, so this is the same grey
+/// the f32 mesh builders used to bake into every vertex.
+const DEFAULT_COLOR: [f32; 4] = [0.72, 0.73, 0.76, 1.0];
 
 /// The `requestAnimationFrame` closure's own slot. It holds an `Rc` to this so
 /// it can reschedule itself, which is what keeps it alive across frames.
 type FrameCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
+
+/// One solid the document holds, and how it is drawn.
+///
+/// Kept alongside the scene rather than in it because the GPU side is derived:
+/// when the render origin moves, every mesh is rebuilt from this list, in order,
+/// which is what keeps the object ids handed to JavaScript stable across a
+/// rebuild. (`2.1` replaces those indices with real handles.)
+#[derive(Clone, Debug)]
+struct DocumentSolid {
+    solid: SolidId,
+    label: String,
+    color: [f32; 4],
+}
 
 struct App {
     renderer: Renderer,
     scene: Scene,
     camera: OrbitCamera,
     running: bool,
+    /// The document's B-rep. Every solid on screen lives here.
+    topo: Topology,
+    /// Tessellated meshes, and the render origin they were built against. **One
+    /// cache belongs to one `Topology`** (`0.5b`): handles are scoped to the
+    /// topology that issued them, so replacing one means replacing both.
+    meshes: TessCache,
+    /// The document's modelling tolerance, passed explicitly everywhere
+    /// (invariant 4).
+    tol: Tolerance,
+    /// Solids in scene-object order: `solids[i]` is drawn by `scene.objects[i]`.
+    solids: Vec<DocumentSolid>,
+    /// Next feature id. Monotonic across `clearObjects`, so two solids never
+    /// share a `PersistentName` derivation within one session.
+    next_feature: u32,
+}
+
+impl App {
+    /// The document's model-space bounds, across every solid it holds.
+    ///
+    /// Model space, not render space: this is the input
+    /// [`RenderOrigin::for_bounds`] wants, and feeding it render-space bounds
+    /// would make the origin chase itself.
+    fn document_bounds(&self) -> Option<(DVec3, DVec3)> {
+        self.solids
+            .iter()
+            .filter_map(|entry| solid_bounds(&self.topo, entry.solid))
+            .reduce(|(a_min, a_max), (b_min, b_max)| (a_min.min(b_min), a_max.max(b_max)))
+    }
+
+    /// Re-derive the render origin from the document, dropping stale meshes.
+    ///
+    /// Returns whether cached meshes were dropped — the signal
+    /// [`TessCache::set_origin`] exists to give, and the reason a derived offset
+    /// is safe. Without acting on it, the first frame after the origin moves mixes
+    /// meshes built against two origins, which looks like geometry displaced by a
+    /// constant with no error anywhere.
+    fn retarget_origin(&mut self) -> bool {
+        let Some((min, max)) = self.document_bounds() else {
+            return false;
+        };
+        let Some(origin) = RenderOrigin::for_bounds(min, max) else {
+            // Non-finite bounds mean a solid escaped with a NaN vertex; keeping
+            // the old origin draws the rest of the document rather than blanking
+            // every frame.
+            log::error!("aurora: document bounds are not finite; keeping the render origin");
+            return false;
+        };
+        self.meshes.set_origin(origin)
+    }
+
+    /// Make the GPU scene match `self.solids`, re-deriving the render origin
+    /// first.
+    ///
+    /// The whole scene is rebuilt when the origin moves, because every uploaded
+    /// vertex buffer was built against the old one. `scene.meshes` is *cleared*
+    /// rather than appended to — leaving the old `GpuMesh`es in place would leak a
+    /// vertex and an index buffer per rebuild.
+    fn sync_scene(&mut self) {
+        if self.retarget_origin() {
+            self.scene.clear_objects();
+            self.scene.meshes.clear();
+        }
+        while self.scene.objects.len() < self.solids.len() {
+            let index = self.scene.objects.len();
+            let entry = self.solids[index].clone();
+            match self.meshes.mesh(&self.topo, entry.solid, &self.tol) {
+                Ok(mesh) => {
+                    let mesh_id = self
+                        .scene
+                        .add_mesh(&self.renderer.device, &entry.label, mesh);
+                    // Identity: the mesh already carries absolute coordinates
+                    // with the render origin subtracted (see the module header).
+                    self.scene.add_object(mesh_id, DMat4::IDENTITY, entry.color);
+                }
+                Err(err) => {
+                    // Unreachable for anything `extrude` can build — it refuses
+                    // curved profile edges — so this is a kernel disagreement,
+                    // not user input. Drop the solid rather than spin on it.
+                    log::error!(
+                        "aurora: {} could not be tessellated: {err}; dropping it",
+                        entry.label
+                    );
+                    self.solids.remove(index);
+                }
+            }
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -68,6 +201,11 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             scene: Scene::new(),
             camera,
             running: false,
+            topo: Topology::new(),
+            meshes: TessCache::new(RenderOrigin::ZERO),
+            tol: Tolerance::default(),
+            solids: Vec::new(),
+            next_feature: 1,
         })),
     })
 }
@@ -99,9 +237,12 @@ impl Aurora {
                     renderer,
                     scene,
                     camera,
+                    meshes,
                     ..
                 } = &mut *app;
-                if let Err(err) = renderer.render(scene, camera) {
+                // The frame's origin comes from the cache that built its
+                // meshes, so the camera and the vertices cannot disagree.
+                if let Err(err) = renderer.render(scene, camera, meshes.origin()) {
                     log::error!("aurora: render error: {err}");
                 }
             }
@@ -161,8 +302,17 @@ impl Aurora {
     pub fn zoom_to_fit(&self) {
         let mut app = self.inner.borrow_mut();
         let aspect = app.renderer.aspect();
+        // `Scene::bounds` measures what is on the GPU, so it is in **render**
+        // space, while the camera lives in model space. Widening back through the
+        // origin is the whole of the difference; skipping it would aim the camera
+        // one offset away from the model and look, from inside the viewport,
+        // exactly like an empty scene.
+        let origin = app.meshes.origin();
         match app.scene.bounds() {
-            Some((min, max)) => app.camera.fit_bounds(min, max, aspect),
+            Some((min, max)) => {
+                app.camera
+                    .fit_bounds(origin.to_model(min), origin.to_model(max), aspect)
+            }
             None => {
                 app.camera.target = DVec3::ZERO;
                 app.camera.distance = 25.0;
@@ -182,12 +332,18 @@ impl Aurora {
         depth: f64,
         height: f64,
     ) -> Option<usize> {
-        // Position stays f64 all the way to the placement transform; the
-        // dimensions narrow here because `geometry::primitives` builds f32 vertex
-        // data. That asymmetry is invariant 2, not an oversight: where the object
-        // is matters at site scale, how big its mesh is does not.
-        let mesh = primitives::box_solid(width as f32, depth as f32, height as f32, DEFAULT_COLOR);
-        self.place(mesh, "box", DVec3::new(x, y, z))
+        // The footprint is centred on `(x, y)` — where the f32 mesh builder's
+        // "centred on the local origin, then translated" put it, so the box
+        // occupies the same space it always did. Nothing narrows on the way in any
+        // more: the profile is f64 because the kernel is (invariant 2).
+        let (hx, hy) = (width * 0.5, depth * 0.5);
+        let ring = [
+            DVec3::new(x - hx, y - hy, z),
+            DVec3::new(x + hx, y - hy, z),
+            DVec3::new(x + hx, y + hy, z),
+            DVec3::new(x - hx, y + hy, z),
+        ];
+        self.add_solid("box", &Profile::polygon(&ring, &[]), DVec3::Z * height)
     }
 
     /// Extrude a footprint into a solid.
@@ -205,13 +361,19 @@ impl Aurora {
             );
             return None;
         }
-        let ring: Vec<Vec2> = footprint
+        // Widened here, on the first line that reads them: everything downstream
+        // is f64. Winding is normalised by `extrude`, so a clockwise footprint
+        // still yields outward normals.
+        let ring: Vec<DVec3> = footprint
             .chunks_exact(2)
-            .map(|c| Vec2::new(c[0], c[1]))
+            .map(|c| DVec3::new(f64::from(c[0]), f64::from(c[1]), base_z))
             .collect();
 
-        let mesh = extrude::extrude_polygon(&ring, base_z as f32, height as f32, DEFAULT_COLOR);
-        self.place(mesh, "extrusion", DVec3::ZERO)
+        self.add_solid(
+            "extrusion",
+            &Profile::polygon(&ring, &[]),
+            DVec3::Z * height,
+        )
     }
 
     /// Add a regular prism (column) with its base at `(x, y, z)`.
@@ -225,13 +387,35 @@ impl Aurora {
         sides: u32,
         height: f64,
     ) -> Option<usize> {
-        let mesh = primitives::prism(radius as f32, sides, height as f32, DEFAULT_COLOR);
-        self.place(mesh, "prism", DVec3::new(x, y, z))
+        // Still an N-gon of straight edges, as the f32 builder drew it, so the
+        // silhouette is unchanged. D9 wants a *cylinder* here eventually — an
+        // exact `Arc` profile, which retires the 1% volume tolerance the mesh
+        // builder's test carries — but `extrude` reserves curved profile edges
+        // rather than chording them (`0.4b`), so that belongs to the task that
+        // adds a cylindrical surface, not to this gate.
+        let sides = sides.max(3);
+        let ring: Vec<DVec3> = (0..sides)
+            .map(|i| {
+                let angle = (f64::from(i) / f64::from(sides)) * std::f64::consts::TAU;
+                DVec3::new(x + radius * angle.cos(), y + radius * angle.sin(), z)
+            })
+            .collect();
+
+        self.add_solid("prism", &Profile::polygon(&ring, &[]), DVec3::Z * height)
     }
 
     #[wasm_bindgen(js_name = clearObjects)]
     pub fn clear_objects(&self) {
-        self.inner.borrow_mut().scene.clear_objects();
+        let mut app = self.inner.borrow_mut();
+        app.scene.clear_objects();
+        app.scene.meshes.clear();
+        app.solids.clear();
+        // A fresh `Topology` reissues `SolidId(0, 0)`, so the cache has to go with
+        // it: a cache fed from two topologies silently serves the first one's mesh
+        // for the second one's solid — which `0.5b` found with a test, not by
+        // reading.
+        app.topo = Topology::new();
+        app.meshes = TessCache::new(RenderOrigin::ZERO);
     }
 
     #[wasm_bindgen(js_name = objectCount)]
@@ -239,27 +423,51 @@ impl Aurora {
         self.inner.borrow().scene.objects.len()
     }
 
-    /// Upload a mesh and place it at `translation`.
-    fn place(
-        &self,
-        mesh: crate::geometry::MeshData,
-        label: &str,
-        translation: DVec3,
-    ) -> Option<usize> {
-        if mesh.is_empty() {
-            log::warn!("aurora: refusing to add an empty {label} mesh");
+    /// Extrude `profile` along `sweep`, validate the result, and draw it.
+    ///
+    /// `None` — with the reason logged — if the profile cannot be extruded or the
+    /// solid does not validate. `state.svelte.ts` reports that to the user as
+    /// "degenerate input", which is what the f32 path's empty mesh meant too.
+    fn add_solid(&self, label: &str, profile: &Profile, sweep: DVec3) -> Option<usize> {
+        let mut app = self.inner.borrow_mut();
+
+        let feature = FeatureId::new(app.next_feature);
+        app.next_feature += 1;
+        // Copied out of the `RefMut`: `Tolerance` is `Copy`, and borrowing it in
+        // place would hold a shared borrow of the whole `App` across the `&mut`
+        // that `extrude` needs.
+        let tol = app.tol;
+
+        let solid = match extrude(&mut app.topo, profile, sweep, feature, &tol) {
+            Ok(solid) => solid,
+            Err(err) => {
+                log::warn!("aurora: refusing to add a {label}: {err}");
+                return None;
+            }
+        };
+
+        let defects = validate_solid(&app.topo, solid, &tol);
+        if !defects.is_empty() {
+            log::error!(
+                "aurora: the {label} built an invalid solid, {} defect(s); not drawing it",
+                defects.len()
+            );
+            for defect in &defects {
+                log::error!("aurora:   {defect}");
+            }
             return None;
         }
-        let mut app = self.inner.borrow_mut();
-        let App {
-            renderer, scene, ..
-        } = &mut *app;
-        let mesh_id = scene.add_mesh(&renderer.device, label, &mesh);
-        Some(scene.add_object(
-            mesh_id,
-            DMat4::from_translation(translation),
-            [1.0, 1.0, 1.0, 1.0],
-        ))
+
+        app.solids.push(DocumentSolid {
+            solid,
+            label: label.to_owned(),
+            color: DEFAULT_COLOR,
+        });
+        app.sync_scene();
+
+        // `sync_scene` drops a solid it cannot tessellate, so an object exists
+        // only if the whole path succeeded.
+        (app.solids.len() == app.scene.objects.len()).then(|| app.scene.objects.len() - 1)
     }
 }
 
