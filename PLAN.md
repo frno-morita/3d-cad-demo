@@ -642,6 +642,22 @@ will absorb more time than they appear to.
         `validate.rs`'s two absolute-coordinate readers and the render offset
         (D8) are all untouched. 3 tests, each verified red against the previous
         implementation.
+  - [x] **0.4i Shared fixtures gain a placement** —
+        `kernel/topo/test_shapes.rs`, `kernel/topo/topology.rs`. Done
+        2026-08-08. `crate/src/kernel/topo/test_shapes.rs#pub struct Placement`
+        is where a fixture is built — `ORIGIN`, `at`, and `far_corner(extent)`
+        carrying `0.4h`'s **9999.9-not-9000** warning — and
+        `crate/src/kernel/topo/test_shapes.rs#pub fn prism_placed` and
+        `crate/src/kernel/topo/test_shapes.rs#pub fn box_with_cavity` take one.
+        `topology.rs`'s local `prism_at` and `far_corner` are **deleted** and
+        its three far-from-origin tests run on the shared builders; all three
+        were re-verified red against a world-origin fan. `box_with_void`,
+        `box_with_void_shifted`, `prism`, `box_solid` and `holed_prism` keep
+        their signatures and their entity-for-entity output, which a test
+        asserts. An opaque `Placement` rather than a `DVec3` (**D12**) so the
+        non-`+Z` sweep the module header already names arrives as a constructor,
+        not as a signature change across files no one task owns. 3 fixture
+        tests, 784 in the suite.
 - [x] **0.5 Tessellation** — `kernel/tess.rs`. `Solid -> MeshData`; the f64->f32
       and origin-offset boundary. Per-solid cache with dirty flag.
   - [x] **0.5a Triangulation with holes** — `geometry/triangulate.rs`. Done
@@ -723,6 +739,16 @@ will absorb more time than they appear to.
         left with the code; `geometry/` no longer builds a `MeshData` that
         anything models with. See the Session log for the two judgement calls:
         the retired oracle's numbers, and the one foreign file this needed.
+  - [x] **0.8b the overlay has a producer, and a space** — `geometry/mod.rs`,
+        `wasm_api.rs`. Done 2026-08-08. Overlay positions are **render space**,
+        said in the type: `wireframe` takes a `RenderPlacement`, so `IDEA-40`'s
+        render-space-mesh-through-a-model-space-matrix no longer compiles, and
+        the offset is subtracted exactly once, before a point reaches
+        `OverlayLines`. `wasm_api.rs` gained the wireframe producer — `clear()`
+        and refill per frame from the meshes `TessCache` already holds, no second
+        copy — behind `setWireframe`, off by default. The pinning test moves the
+        render origin ~15 km, because at `RenderOrigin::ZERO` a double
+        subtraction, a single one and none at all are the same picture.
 - [x] **0.9 Tooling** — `pnpm lint:core` = `cargo clippy --all-targets -D
       warnings` + `cargo fmt --check`. Done 2026-08-05. Fixed 3 pre-existing
       clippy lints in `camera.rs` tests and applied `cargo fmt` crate-wide as
@@ -883,8 +909,15 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       once per query — see the Session log for why that is the decision this
       module was most likely to get wrong. `Int` is not built; the room left for
       it is named in the module docs
-- [ ] Constraints: Ortho + Planar in v1; SmartTrack inference lines as a
-      stretch (task `3.1`)
+- [x] Constraints: Ortho + Planar in v1 — `crate/src/command/constraint.rs`,
+      pure, 19 tests (`3.1`, 2026-08-08). Both are measured **from the
+      reference** in the CPlane frame, so the plane's origin is never read;
+      Ortho rewrites the two in-plane coordinates and Planar the height, which
+      is why the pair commutes and why neither toggle can make the other
+      redundant. The 45° tie is an angular band, not `==` — see the `3.1`
+      section for the two measurements behind that. SmartTrack (the stretch) is
+      unbuilt; its seam is the `reference` parameter. Nothing calls this yet:
+      the acquisition loop, and Rhino's snap-beats-Ortho precedence, are `3.4`'s
 - [ ] `crate/src/command/tools/` — `Line`, `Polyline` (Close/Undo options),
       `Rectangle` (2pt/3pt/Center), `Circle` (Center-Radius/Diameter/3pt),
       `Box`, `ExtrudeCrv` (task `3.2` proves the contract with `Line`; fan the
@@ -3427,7 +3460,7 @@ licence to edit `crate/src/kernel/ops`.
 **Room left (D12):** nothing here reserves anything — this row removes a
 deliberately temporary module whose replacement already exists.
 
-### 0.8b — the overlay gets its first producer, and a space (promoted from `IDEA-20` with `IDEA-40` folded in, 2026-08-07)
+### 0.8b — the overlay gets its first producer, and a space (promoted from `IDEA-20` with `IDEA-40` folded in, 2026-08-07) done 2026-08-08
 
 **The evidence, in two halves that are one edit.**
 
@@ -3506,6 +3539,56 @@ wireframe, selection, gumball and snap markers sharing the two draws through
 per-vertex RGBA. Whatever this row writes down becomes the contract those three
 are written against, which is why it is worth settling before the first caller
 rather than after the fourth.
+
+**As built (2026-08-08).** *The answer is **render space**, and it is stated in a
+type rather than in a comment.* `crate/src/geometry/mod.rs#pub fn wireframe`
+takes a `crate/src/geometry/objects.rs#pub struct RenderPlacement` instead of a
+bare `DMat4`, so the mismatch `IDEA-40` found — a render-space `MeshData` through
+a model-space matrix — no longer type-checks. The reserved note quoted above was
+**replaced**, not annotated: `crate/src/geometry/mod.rs#pub struct OverlayLines`
+now says the offset is subtracted exactly once *before* a point reaches it, by
+`kernel::tess` for mesh-derived geometry and by `RenderOrigin::to_render` for a
+caller holding model coordinates — the conversion `renderer.rs` already performs
+on the camera eye.
+
+Three things forced that direction over "world-space in, subtract here", and the
+first is decisive on its own: the renderer draws the overlay through a uniform
+slot whose object transform is the identity, and that slot is in `renderer.rs`,
+which this row may not touch. Subtracting inside `OverlayLines` would also mean
+holding a `RenderOrigin` — as state that can fall out of step with the
+`TessCache` that built the frame's meshes, or as a parameter on every method,
+which is the signature change the old note promised to avoid. And the meshes a
+producer reaches for are already render-space, so the alternative widens them
+back only to narrow them again.
+
+*The producer.* `crate/src/wasm_api.rs#fn rebuild_overlay` runs once per frame
+from the `requestAnimationFrame` closure, before the draw: it `clear()`s
+unconditionally — before reading the toggle, or switching the mode off would
+leave the previous frame's lines on screen — then outlines every solid whose
+object `object_is_drawable`, reading the `&MeshData` the `TessCache` already
+holds. `crate/src/wasm_api.rs#pub fn set_wireframe` is the toggle, **off by
+default**, with `isWireframe` beside it so the app owns the view mode rather than
+the chrome keeping a second copy. Both the object's placement and the
+wireframe's come from one `crate/src/wasm_api.rs#const SOLID_PLACEMENT`, so the
+outline cannot drift from the solid by one of the two being updated alone —
+`0.6c`'s per-element placement is the change that makes it a value, and it is
+then one edit with both readers in view.
+
+*The test that is not vacuous.* `a_wireframe_coincides_with_its_mesh_under_a_moved_render_origin`
+puts the footprint ~15 km out, derives the origin the application would derive,
+and asserts the wireframe's bounds equal the mesh's **exactly** — identity
+placement carries an f32 position out to f64 and back unchanged, so any drift is
+a real second operation — then widens both back through the origin onto the model
+box, which is what rules out "never subtracted" as well as "subtracted twice".
+Mutation-checked: placing the same mesh with `RenderPlacement::from_model(origin,
+IDENTITY)` — the double subtraction exactly — moves it 17 km and fails the
+assertion. At `RenderOrigin::ZERO` all three behaviours coincide, which is why
+every other fixture in that module stays at zero and this one does not.
+
+**Not done here, and deliberately:** nothing in `src/` calls `setWireframe`, so
+the mode is reachable from the console and not yet from the UI — filed as `1.4`,
+which owns the chrome. The other two producers (selection outline, rubber band)
+remain unclaimed by any row, as this row's brief requires.
 
 ### 0.8c — `signed_volume` fans about a mesh-local origin (promoted from archived `IDEA-129` under D42, 2026-08-08)
 
@@ -3831,7 +3914,7 @@ a home an agent reads, and a guard — are discharged. `TOOL-28`'s title still
 names `TOOL-22` as `AGENTS.md`'s owner; the instruction it carries ("not yours")
 is still right, the row behind it is gone.
 
-### 0.7a — `Globals` should carry the render origin (filed by `GATE`, 2026-08-06)
+### 0.7a — `Globals` should carry the render origin (filed by `GATE`, 2026-08-06) — done 2026-08-08
 
 **Evidence, in two halves that turn out to be one fix.**
 
@@ -3875,6 +3958,28 @@ grid needs the model-space position back.
 query needs in general — the CPlane grid of Phase 5 draws on a plane that is not
 z = 0 and will want exactly this, and so will any snap marker drawn procedurally
 rather than as overlay geometry.
+
+**Shipped 2026-08-08 as specified, with one thing this brief got wrong.** "It
+must not change what `mesh.wgsl` or `overlay.wgsl` receive" is not satisfiable
+alongside the `Globals` field, and the brief's own next sentence is why:
+`crate/tests/shaders.rs#wgsl_uniform_blocks_match_the_rust_upload_structs`
+compares **every** shader's declaration of `Globals` against `offset_of!`,
+struct size included, and all three declare it. The clause was written about
+*semantics* and reads as being about *text*; the two shaders receive nothing new
+(neither reads the field) but had to declare it, which is the gate working, not
+a violation of it. The row was widened by the user to `mesh.wgsl`,
+`overlay.wgsl` and `crate/tests/shaders.rs`, plus a `TOOL-18` dep so the
+`shaders.rs` co-declaration is ordered by a path rather than a waiver — `lint`
+stays at 0 findings and 4 waivers.
+
+Two implementation notes for whoever touches this next. The field is **last** in
+the block, so every existing member keeps its offset. And it narrows *exactly*:
+`RenderOrigin::for_bounds` snaps to 1024 m, and a multiple of 1024 is exact in
+f32 to 2^24 x 1024, six orders past the model bound — so `render + render_origin`
+in `grid.wgsl` reintroduces no error the f32 vertex did not already carry.
+`crate/src/uniforms.rs#the_uploaded_origin_is_the_offset_the_shader_must_add_back`
+asserts that with `assert_eq!` rather than a tolerance, and is the test that
+fails if the snapping is ever loosened.
 
 ### 0.5c — refine curved edges, once the render chord budget has an owner
 
@@ -6338,7 +6443,7 @@ it; write the inside-the-loop test against what a face *offers*, and a
 cylindrical face costs a surface method rather than a rewrite of the containment
 walk.
 
-### 0.4i — shared fixtures gain a placement (from `0.4h`, 2026-08-07)
+### 0.4i — shared fixtures gain a placement (from `0.4h`, 2026-08-07) — done 2026-08-08
 
 **Evidence.** Every shared B-rep fixture builds at the world origin and cannot be
 told otherwise: `crate/src/kernel/topo/test_shapes.rs#pub fn prism` takes a
@@ -7000,7 +7105,7 @@ not user input, and the `add_*` method logs the reason.
 its header section in `wasm_api.rs`, `SEED_OBJECTS` + `seedExampleScene`, and
 the `use` plus the four `seed::` reads in `gate.rs`.
 
-### 3.1 — Ortho + Planar constraints (Phase 3 groundwork, filed 2026-08-08)
+### 3.1 — Ortho + Planar constraints (Phase 3 groundwork, filed 2026-08-08) — done 2026-08-08
 
 **Evidence.** The Phase 3 checklist requires "Ortho + Planar in v1". Every
 tool acquires points; `3.0` deliberately scoped constraints out of `snap.rs`,
@@ -7026,6 +7131,36 @@ and registers the module in `command/mod.rs`, nothing else.
 **D12 room.** SmartTrack inference lines (the checklist's named stretch): the
 reference-point parameter is the seam — an inference engine supplies candidate
 references and the constraint math is unchanged. Named, not built.
+
+**As built** (2026-08-08). `Constraints::apply(raw, reference, cplane, tol)`,
+with three decisions worth knowing before `3.4` wires the acquisition loop.
+
+1. **The two constraints act on disjoint coordinates.** Written in the CPlane
+   frame relative to the reference, a point is `(du, dv, dw)`: Ortho rewrites
+   `(du, dv)`, Planar zeroes `dw`, neither touches the other's. The brief's
+   composition order (Planar then Ortho) is therefore tested and cannot matter.
+   The rejected reading is "project the 3-D point onto the axis *line*", which
+   zeroes `dw` as a side effect and so makes Ortho subsume Planar — one of the
+   two status-bar toggles would be dead whenever the other was on.
+2. **The CPlane's origin is never read** — only its axes. Both constraints are
+   defined against the reference ("a plane parallel to the CPlane *through the
+   last point*"), so the whole computation is `reference + axes * (delta from
+   the reference)`. That is also why it holds at the ±1e4 m model bound: no
+   site-scale coordinates are ever subtracted from each other.
+3. **The 45° tie is an angular band** through `Tolerance::parallel`, resolved to
+   the X axis. Two measured reasons, not one: a *linear* band on `|du| - |dv|`
+   has an angular width that varies with distance from the reference (1e-4 rad
+   at a millimetre, 1e-11 rad at the model bound), and a bare `|du| >= |dv|` is
+   decided by the last bit of a dot product — mutating the band away reddens
+   `the_two_constraints_commute`, because the two orders recompute `du`/`dv`
+   from points an ulp apart, pick different axes and land `|d| * sqrt(2)` apart.
+
+`reference` is `Option<DVec3>` — the shape of `Session::last_point` — and
+`None` (the first point of a command) means every constraint is inapplicable,
+as in Rhino. A supplied-but-non-finite reference is rejected *even on the
+no-constraint path*, so a corrupt command state cannot surface later as a bug
+that only appears once the user switches Ortho on. All six defects above were
+mutation-checked red, then reverted.
 
 ### 3.2 — the tool contract, proven by `Line` (Phase 3, filed 2026-08-08)
 
@@ -7126,6 +7261,15 @@ the preview rides the pointer events that already cross).
 `0.8b`'s producer API cannot express the rubber-band or the marker, that is a
 finding about `0.8b`'s API — stop and file it, do not widen this row.
 `CommandLine.svelte` is `1.3`'s; do not restyle it.
+
+**Where the toggle state lives** (from `3.1`, 2026-08-08). `Session` holds the
+active CPlane and the last point but **no** constraint state, and `session.rs`
+is not in this row's `files` — so the `Constraints` the toggles drive belong in
+the `App` in `wasm_api.rs`, which this row does own. `Constraints` is `Copy`,
+`Default` (both off, as Rhino ships) and holds no borrow, so that costs a field
+and nothing else. Its `apply` takes `reference: Option<DVec3>` — exactly
+`Session::last_point`, `None` meaning "first point of the command, no
+constraint applies" — so the loop passes it straight through.
 
 **D12 room.** SmartTrack: the overlay channel and the reference-point seam
 (named in `3.1`/`3.2`) are where inference lines arrive; nothing here may

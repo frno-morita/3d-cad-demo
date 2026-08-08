@@ -19,12 +19,11 @@ origin.** `command::constraint::Constraints::apply(raw, reference, cplane,
 tol)`, pure, 19 tests. In the CPlane frame relative to the reference a point is
 `(du, dv, dw)`: **Ortho rewrites `(du, dv)`, Planar zeroes `dw`** — so the pair
 commutes, and neither toggle can kill the other. The tempting "project the
-point onto the axis *line*" reading zeroes `dw` as well, which *is* Planar;
-that is the defect this shape avoids. Only the axes are read, so it holds at
-±1e4 m. The 45° tie is an **angular** band resolved to X, and that is measured
-twice: a linear band's angular width varies with range, and deleting the band
-reddens `the_two_constraints_commute` (a bare `|du| >= |dv|` turns on the last
-bit of a dot product, and the two orders then land `|d|·sqrt(2)` apart).
+point onto the axis *line*" reading zeroes `dw` too, which *is* Planar; that is
+the defect this shape avoids. Only the axes are read, so it holds at ±1e4 m.
+The 45° tie is an **angular** band resolved to X: deleting it reddens
+`the_two_constraints_commute`, since a bare `|du| >= |dv|` turns on the last
+bit of a dot product and the two orders then land `|d|·sqrt(2)` apart.
 **Next agent (`3.4`):** `reference` is `Option<DVec3>` — hand it
 `Session::last_point`; `None` (the first point of any tool) means no constraint
 applies. Snap-beats-Ortho precedence is your loop's, not this module's. Six
