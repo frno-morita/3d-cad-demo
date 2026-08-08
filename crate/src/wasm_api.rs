@@ -118,7 +118,8 @@ use crate::command::history::{History, Snapshot};
 use crate::command::registry::{CommandId, CommandSpec, Registry};
 use crate::command::session::{self, Answer, CommandEvent, Reply, Session};
 use crate::command::tools::{
-    BoxTool, Effect, ExtrudeCrv, FeatureSeq, Line, Outcome, ToolContext, ToolRunner,
+    BoxTool, Circle, Effect, ExtrudeCrv, FeatureSeq, Line, Outcome, Polyline, Rectangle,
+    ToolContext, ToolRunner,
 };
 use crate::geometry::seed;
 use crate::geometry::OverlayDepth;
@@ -501,17 +502,19 @@ const ZOOM_EXTENTS: &str = "ZoomExtents";
 /// **Still short, and still because of `D12`.** A registered name is an accepted
 /// input; accepting one is backwards-compatible and withdrawing one is not, so
 /// this holds only what the app can carry out today. `Delete`, `SelAll`,
-/// `SelNone`, `Hide`, `Show` and `Lock` are `2.3`'s. Of Phase 3's six tools three
-/// exist — `Line` (`3.2`), `Box` and `ExtrudeCrv` (`3.3`) — and the remaining
-/// three are `3.6`'s fan-out. Registering a name here before its tool exists
-/// would hand the user a command that starts, asks nothing and never ends.
+/// `SelNone`, `Hide`, `Show` and `Lock` are `2.3`'s. Phase 3's six drawing tools
+/// are all here as of `TOOL-33` — `Line` (`3.2`), `Box` and `ExtrudeCrv`
+/// (`3.3`), `Polyline`, `Rectangle` and `Circle` (`3.6`). Registering a name
+/// here before its tool exists would hand the user a command that starts, asks
+/// nothing and never ends.
 ///
-/// **`3.3`'s two tools are registered by `3.7` and not by `3.3`**, which is the
-/// seam this row closes rather than a delay anyone chose: `3.3` owned
-/// `command/tools` and this file is not in it, so the tools it built were
-/// unreachable from the browser — a `Box` nobody could type is a `Box` whose
-/// solid could not fail to be drawn. The same seam is open again for `3.6`: its
-/// three tools land in `command/tools` and their line here is a follow-up row.
+/// **A tool is registered by a row that owns this file, never by the row that
+/// built it** — a seam in the ownership graph rather than a delay anyone chose.
+/// `3.3` owned `command/tools` and this file is not in it, so the two tools it
+/// built were unreachable from the browser for a day: a `Box` nobody can type is
+/// a `Box` whose solid cannot fail to be drawn. `3.7` registered those two;
+/// `TOOL-33` registered `3.6`'s three. A seventh tool arrives the same way —
+/// built there, registered here by its own row.
 ///
 /// A refused registration is logged and skipped rather than panicking: `insert`
 /// refuses a duplicate name or one the parser cannot read back as a bare word,
@@ -521,10 +524,15 @@ fn command_registry() -> (Registry, ToolRunner) {
     let mut registry = Registry::new();
     let mut runner = ToolRunner::new();
 
-    // Evaluated in order, each borrow ending with its call, so this is three
-    // registrations and one error path rather than three copies of it.
+    // Evaluated in order, each borrow ending with its call, so this is six
+    // registrations and one error path rather than six copies of it. Curve tools
+    // first, then the two that mint elements: the order is the reader's, not the
+    // registry's, which issues ids on insertion and matches names on lookup.
     for registration in [
         runner.register::<Line>(&mut registry),
+        runner.register::<Polyline>(&mut registry),
+        runner.register::<Rectangle>(&mut registry),
+        runner.register::<Circle>(&mut registry),
         runner.register::<BoxTool>(&mut registry),
         runner.register::<ExtrudeCrv>(&mut registry),
     ] {

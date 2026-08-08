@@ -996,8 +996,9 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       `ToolRunner::answer` (the entry point `3.4` acquires points through).
       **`Polyline`, `Rectangle` and `Circle` landed with `3.6`, 2026-08-08**,
       with them the first prompts to carry *keywords* and the first closed
-      `DrawnCurve`s. The six tools are complete; registering them with the app
-      is `TOOL-33`, because `wasm_api.rs` is not this directory's to edit
+      `DrawnCurve`s. The six tools are complete, and **all six are typeable as
+      of `TOOL-33`, 2026-08-08** — registration is a separate row because
+      `wasm_api.rs` is not this directory's to edit
 - [x] `kernel/ops/extrude.rs` — creating a typed `Wall`/`Slab` element by
       context. The kernel half landed as `0.4b` (wire -> real `Solid`); the
       *element* decision landed as `3.3`, 2026-08-08, in
@@ -8375,7 +8376,7 @@ preview, or the band swings with the orbit.
 click will use; nothing here may assume the answer came from a *pointer*, only
 that it did not come from the command line.
 
-### TOOL-33 — register `3.6`'s three tools at the boundary (filed by `3.7`, 2026-08-08)
+### TOOL-33 — register `3.6`'s three tools at the boundary (filed by `3.7`, 2026-08-08) — done 2026-08-08
 
 **Evidence, measured by `3.7`.** `command_registry` in
 `crate/src/wasm_api.rs#fn command_registry` is the only place a tool becomes a
@@ -8400,6 +8401,26 @@ in `wasm_api.rs`; `1.5` is queued behind this row for the same file.
 
 **D12 room.** None needed — a registered name is an accepted input, and
 accepting one is the backwards-compatible direction.
+
+**Shipped as written.** All three of `3.6`'s tools were merged, so all three are
+registered, and the list is now grouped curve-tools-then-element-tools rather
+than by ship date — `Line`, `Polyline`, `Rectangle`, `Circle`, `BoxTool`,
+`ExtrudeCrv`. That reorder is safe and stays safe: a `CommandId` is issued on
+insertion, is opaque, lives only for the run, and nothing dispatches on one —
+`crate/src/wasm_api.rs#fn perform` matches the canonical *name*. Abbreviation
+was checked against the whole set: `l`, `p`, `r`, `c`, `b`, `e` and `z`/`ze` each
+resolve to exactly one command, so no existing input became ambiguous.
+
+**The one thing the next agent on this file must know: none of the above is
+covered by a host test, and cannot be.** `wasm_api.rs` is `wasm32`-gated, so
+`cargo test` never links it and D40 forbids a `#[cfg(test)]` module inside it —
+`cargo check --target wasm32-unknown-unknown` is the whole gate a change here
+passes. What *is* tested is the same six-tool registration performed against a
+real `Registry` from a pure module: `crate/src/command/tools/runner.rs#fn new`
+registers this exact name set and `expect`s every insert, so a name this function
+could not insert would be red there. That is evidence about the names, not about
+this call site, and the distinction is the reason `3.3`'s two tools sat
+unreachable for a day with a green board.
 
 ### 1.5 — undo/redo reaches the user (promotes `IDEA-144`, filed by `3.7`, 2026-08-08)
 

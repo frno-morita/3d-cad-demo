@@ -13,6 +13,23 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-33` done (as `corona.20260808-164601-058`): all six of
+Phase 3's drawing tools are typeable.** Three lines in
+`command_registry` — `Polyline`, `Rectangle`, `Circle` — plus the doc update, and
+nothing else in `wasm_api.rs` touched, since `1.5` is queued behind me on it. The
+list is now grouped curves-then-elements rather than by ship date; safe because a
+`CommandId` is opaque, run-scoped, and `App::perform` dispatches on the canonical
+*name*. Abbreviations were checked across the whole set (`l p r c b e z/ze` each
+resolve to one command), so nothing that used to parse became ambiguous. **What
+the next agent on this file must know: `cargo check --target
+wasm32-unknown-unknown` is the entire gate here** — `wasm_api.rs` is
+`wasm32`-gated so `cargo test` never links it, and D40 forbids a `#[cfg(test)]`
+inside it. `runner.rs`'s `Bench` registers this exact six-name set and would go
+red on a name the registry refuses, but that is evidence about the *names*, not
+about this call site — which is precisely how `3.3`'s two tools sat unreachable
+for a day with a green board. 966 lib tests pass, plus 12 doc, 28 purity, 11
+shaders, 7 gate. `done` passed first try.
+
 **2026-08-08** — **`3.6` done (as `keogram.20260808-160606-e95`): Phase 3's six
 drawing tools are complete.** `Polyline` (Close/Undo), `Rectangle`
 (2pt/3pt/Center) and `Circle` (Center-Radius/Diameter/3pt), all writing
