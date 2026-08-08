@@ -1903,16 +1903,29 @@ cmd_done() {
   # 0.7 (f64 camera) is exactly that shape: it changes signatures those three
   # files call. Skipped rather than failed when the toolchain cannot do it, so a
   # machine without the target is not blocked from completing work.
+  #
+  # `clippy`, not `check` (TOOL-31). The host clippy leg above runs where those
+  # three files DO NOT EXIST, so until this line said clippy no lint had ever
+  # read the whole JS boundary -- `2.1a` shipped a plain redundant_static_lifetimes
+  # through a green `pnpm lint:core`. Clippy implies a check, so this is a strict
+  # widening: every breakage the old `cargo check` caught still fails here, under
+  # the same label and the same "wasm32 build" refusal.
+  #
+  # Deliberately NOT `--all-targets`: `crate/tests` are host tests and nothing
+  # builds #[cfg(test)] on this target anyway (D39), so it would buy nothing and
+  # cost seconds. The clippy COMPONENT needs no probe of its own -- the host
+  # clippy leg above runs first and refuses when it is missing.
   if [[ -z "$failed" ]]; then
     if ! command -v rustup >/dev/null 2>&1; then
       echo "  wasm       SKIPPED (no rustup; cannot confirm the wasm32 target)"
     elif ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
       echo "  wasm       SKIPPED (target wasm32-unknown-unknown not installed)"
       echo "             install it with: rustup target add wasm32-unknown-unknown" >&2
-    elif cargo check --manifest-path "$manifest" --target wasm32-unknown-unknown >"$log" 2>&1; then
+    elif cargo clippy --manifest-path "$manifest" --target wasm32-unknown-unknown \
+           -- -D warnings >"$log" 2>&1; then
       echo "  wasm       OK"
     else
-      failed="wasm32 build -- renderer.rs / scene.rs / wasm_api.rs are cfg-gated, so host tests never compile them"
+      failed="wasm32 build or lint -- renderer.rs / scene.rs / wasm_api.rs are cfg-gated, so neither host tests nor host clippy ever read them"
     fi
   fi
 

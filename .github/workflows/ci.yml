@@ -104,13 +104,20 @@ jobs:
 
       - run: pnpm lint:core
 
-      # No pnpm script exists for this one. It mirrors the wasm leg of
+      # No pnpm script exists for this one, deliberately (TOOL-31 keeps it that
+      # way; `package.json` is SETUP-3's). It mirrors the wasm leg of
       # `scripts/task.sh done` (TOOL-4) and is not optional: renderer.rs,
       # scene.rs and wasm_api.rs are all #[cfg(target_arch = "wasm32")], so a
       # host `cargo test` never compiles them and the application can be broken
       # with a fully green host gate.
-      - name: cargo check (wasm32)
-        run: cargo check --manifest-path crate/Cargo.toml --target wasm32-unknown-unknown
+      #
+      # `clippy`, not `check` (TOOL-31): `pnpm lint:core` above runs on the host,
+      # where those three files are not compiled at all, so before this line no
+      # lint had ever read the JS boundary. Clippy implies a check, so the step
+      # keeps its old meaning and gains lints. No `--all-targets` -- `crate/tests`
+      # are host tests and #[cfg(test)] is not built on this target (D39).
+      - name: cargo clippy (wasm32)
+        run: cargo clippy --manifest-path crate/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
   web:
     name: Svelte chrome — typecheck
