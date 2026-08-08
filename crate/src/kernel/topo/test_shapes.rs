@@ -25,6 +25,32 @@
 //! - `CapEnd::Start` is the profile as drawn (here the bottom, since the sweep
 //!   is `+Z`) and `CapEnd::End` the far end. They are **not** re-derived from
 //!   which one has the larger `z`.
+//!
+//! # Building away from the world origin
+//!
+//! Every solid builder takes a [`Placement`], because *where* a fixture sits is
+//! a load-bearing test axis and not a decoration: `0.4h` measured a 1 mm cube at
+//! 9999.9 m coming back as **-8.85e-5 m³** against a truth of 1e-9 — eight
+//! orders too large and the wrong **sign**, which
+//! [`validate`](super::validate) duly reported as an inverted shell for a
+//! correctly wound solid. Before `0.4i` no fixture here could build that solid,
+//! so both `topology.rs` and `validate.rs` grew local copies of the idea.
+//!
+//! **Two traps make a far-from-origin fixture silently vacuous rather than
+//! merely weak.** Both were measured on 2026-08-07, so they read as warnings
+//! rather than preferences, and each is restated where it is made:
+//!
+//! 1. **An exactly representable base defeats the test** — see
+//!    [`Placement::far_corner`]. At 9000.0 m the corners are integers, every
+//!    cross product lands well inside f64's 53 bits, the sum is exact, and the
+//!    fixture passes against the *broken* implementation.
+//! 2. **The feature must be small next to the distance**, not merely far from
+//!    the origin — see [`box_with_cavity`]. A 2 m box with a 1 m void at such a
+//!    base is also exact, by luck of the bit patterns.
+//!
+//! `fixture_placement_is_not_exact` below pins the first, so a later edit that
+//! rounds the base off cannot quietly turn every far-from-origin test in the
+//! kernel into a tautology.
 
 use super::carrier::{Curve, Surface};
 use super::entity::{EdgeUse, Orientation};
@@ -34,6 +60,73 @@ use super::topology::Topology;
 use crate::kernel::geom::{Line3, Plane};
 use crate::kernel::tol::Tolerance;
 use glam::{DVec2, DVec3};
+
+/// Where a fixture is built.
+///
+/// A translation in model space, and deliberately an **opaque type** rather than
+/// a bare `DVec3` (**D12**). The extension it leaves room for is named in this
+/// module's own header: [`add_prism`] sweeps along `+Z` and caps on `X`/`Y` by
+/// construction, and the real `profile -> Solid` operation in
+/// `kernel/ops/extrude.rs` "needs a direction that is not `+Z`". The day a
+/// fixture wants one, the rotation lands as a constructor here and a transformed
+/// axis inside [`add_prism`] — additively, leaving every call site in
+/// `topology.rs` and `validate.rs` alone. A `DVec3` parameter would instead make
+/// that a signature change across files no single task owns, which is the exact
+/// shape of the problem `0.4i` exists to end.
+///
+/// It is **not** `model::Element`'s placement, which is a full `DAffine3`: a
+/// fixture that promised rotation and silently ignored it would be worse than
+/// one that does not offer it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    at: DVec3,
+}
+
+impl Placement {
+    /// The world origin — where every fixture sat before `0.4i`.
+    pub const ORIGIN: Placement = Placement { at: DVec3::ZERO };
+
+    /// A fixture translated by `at`.
+    pub fn at(at: DVec3) -> Placement {
+        Placement { at }
+    }
+
+    /// The far corner of the ±1e4 m model range for a body of size `extent`,
+    /// placed so the whole body stays inside it.
+    ///
+    /// **9999.9, and deliberately not a round 9000** (trap 1, measured
+    /// 2026-08-07 while writing `0.4h`'s tests). A base that is exactly
+    /// representable in binary makes the entire sum exact and the test blind to
+    /// the thing it is named for: with corners at 9000, 9001, … every cross
+    /// product is an integer well inside f64's 53 bits, so a world-origin fan
+    /// passes such a fixture completely unchanged. 9999.9 has no exact binary
+    /// form — the ordinary case, and the one worth testing.
+    pub fn far_corner(extent: DVec3) -> Placement {
+        Placement::at(DVec3::splat(9999.9) - extent)
+    }
+
+    /// The translation, for a caller that needs the number itself — a bound in
+    /// an assertion message, or the far corner of the body it just placed.
+    pub fn translation(self) -> DVec3 {
+        self.at
+    }
+
+    /// `point` placed.
+    pub fn point(self, point: DVec3) -> DVec3 {
+        point + self.at
+    }
+
+    /// A profile ring placed: the XY translation applied to every corner.
+    ///
+    /// The `Z` component rides on the sweep's `z0` instead, since [`add_prism`]
+    /// takes the profile in 2D — which is why this is a translation and not yet
+    /// a transform.
+    pub fn ring(self, ring: &[DVec2]) -> Vec<DVec2> {
+        ring.iter()
+            .map(|corner| *corner + self.at.truncate())
+            .collect()
+    }
+}
 
 /// What [`add_prism`] built, so a test can assemble a shell itself — including
 /// a deliberately broken one.
@@ -253,12 +346,32 @@ pub fn add_prism(
     }
 }
 
-/// A closed prism over `profile` with `holes`, as a complete solid.
+/// A closed prism over `profile` with `holes`, as a complete solid at the world
+/// origin.
 pub fn prism(profile: &[DVec2], holes: &[&[DVec2]], height: f64) -> (Topology, SolidId) {
+    prism_placed(Placement::ORIGIN, profile, holes, height)
+}
+
+/// The same prism, built at `at`: the footprint translated in XY and the sweep
+/// starting at the placement's `z`.
+///
+/// The shape does not change, only where it sits — so every closed-form volume,
+/// winding and containment answer is the same number, and any *difference* a
+/// test measures is the floating-point loss the placement was chosen to expose.
+/// See this module's header for the two traps in choosing one.
+pub fn prism_placed(
+    at: Placement,
+    profile: &[DVec2],
+    holes: &[&[DVec2]],
+    height: f64,
+) -> (Topology, SolidId) {
+    let rings: Vec<Vec<DVec2>> = std::iter::once(at.ring(profile))
+        .chain(holes.iter().map(|ring| at.ring(ring)))
+        .collect();
+    let borrowed: Vec<&[DVec2]> = rings.iter().map(Vec::as_slice).collect();
+
     let mut topo = Topology::new();
-    let mut rings: Vec<&[DVec2]> = vec![profile];
-    rings.extend_from_slice(holes);
-    let parts = add_prism(&mut topo, &rings, 0.0, height, 1, false);
+    let parts = add_prism(&mut topo, &borrowed, at.translation().z, height, 1, false);
     let shell = topo.add_shell(parts.faces).expect("live faces");
     let solid = topo
         .add_solid(
@@ -307,12 +420,46 @@ pub fn box_with_void() -> (Topology, SolidId) {
 /// point of the fixture: it is one translation away from
 /// [`box_with_void`] and every *local* invariant survives it.
 pub fn box_with_void_shifted(shift: DVec2) -> (Topology, SolidId) {
-    let mut topo = Topology::new();
-    let outer = rectangle(DVec2::ZERO, DVec2::splat(2.0));
-    let inner = rectangle(DVec2::splat(0.5) + shift, DVec2::splat(1.5) + shift);
+    block_with_cavity(Placement::ORIGIN, 2.0, 1.0, shift)
+}
 
-    let solid_parts = add_prism(&mut topo, &[&outer], 0.0, 2.0, 1, false);
-    let void_parts = add_prism(&mut topo, &[&inner], 0.5, 1.0, 2, true);
+/// A `block` m cube with a centred `cavity` m cubic void, built at `at`: the
+/// fixture for anything that has to stay right when a **small feature** sits
+/// **far from the origin**.
+///
+/// **Make the cavity small next to the placement's distance, not merely far
+/// away** (trap 2, measured 2026-08-07 by `0.4h`). A 2 m box with a 1 m void at
+/// 9999.9 m is exact by luck of the bit patterns and passes against the broken
+/// world-origin fan; `0.4h`'s cavity is 1 mm in a 2 m block for that reason. The
+/// block itself is large enough to survive either way, which is the point — a
+/// solid is a **sum of shells each fanned about its own first corner**, so this
+/// fixture is what tells a per-shell origin apart from one origin shared across
+/// the solid, where the cavity would still be measured from 2 m away.
+///
+/// The void's faces are inverted, so it encloses negative volume and
+/// `solid_volume` answers `block³ - cavity³` as a plain sum.
+pub fn box_with_cavity(at: Placement, block: f64, cavity: f64) -> (Topology, SolidId) {
+    block_with_cavity(at, block, cavity, DVec2::ZERO)
+}
+
+/// The shared body of [`box_with_void_shifted`] and [`box_with_cavity`]: a
+/// centred cubic void in a cubic block, with `shift` moving the void off centre
+/// in XY and `at` moving both.
+///
+/// One builder rather than two, because the pair differ only in which freedom
+/// their test needs: `box_with_void_shifted` walks the void out through a wall
+/// where every *local* invariant survives, and `box_with_cavity` shrinks it
+/// until only a shell-local origin can measure it.
+fn block_with_cavity(at: Placement, block: f64, cavity: f64, shift: DVec2) -> (Topology, SolidId) {
+    let margin = (block - cavity) / 2.0;
+    let low = DVec2::splat(margin) + shift;
+    let outer = at.ring(&rectangle(DVec2::ZERO, DVec2::splat(block)));
+    let inner = at.ring(&rectangle(low, low + DVec2::splat(cavity)));
+
+    let mut topo = Topology::new();
+    let base = at.translation().z;
+    let solid_parts = add_prism(&mut topo, &[&outer], base, block, 1, false);
+    let void_parts = add_prism(&mut topo, &[&inner], base + margin, cavity, 2, true);
 
     let outer_shell = topo.add_shell(solid_parts.faces).expect("live faces");
     let void_shell = topo.add_shell(void_parts.faces).expect("live faces");
@@ -401,4 +548,98 @@ pub fn unit_square() -> (Topology, LoopId) {
         .collect();
     let boundary = topo.add_loop(uses).expect("live edges");
     (topo, boundary)
+}
+
+/// Tests **of the fixtures**, which exist because a fixture that fails to do its
+/// job does not fail — it makes every test written against it pass.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trap 1, as an assertion rather than a comment: the placement the kernel's
+    /// far-from-origin tests use must actually **lose bits**, or every one of
+    /// them is a tautology.
+    ///
+    /// Measured 2026-08-07 (`0.4h`): placed at a round 9000 m with integer
+    /// corners, the pre-`0.4h` world-origin volume fan — the defect those tests
+    /// exist to catch — passes unchanged, because every coordinate, difference
+    /// and cross product is exact. The counter-example is asserted below beside
+    /// the real thing, so the two cannot drift apart.
+    #[test]
+    fn fixture_placement_is_not_exact() {
+        let extent = DVec3::splat(1e-3);
+        let at = Placement::far_corner(extent);
+        let base = at.translation();
+
+        assert!(
+            base.max_element() + extent.max_element() <= 1e4,
+            "the whole body must stay inside the ±1e4 m model range, not straddle it: {base}"
+        );
+
+        // A millimetre corner out there does not survive the addition: one ulp
+        // at 9999.9 m is 2^-39 ≈ 1.8e-12 m, and 1e-3 is not a multiple of it.
+        let corner = at.point(DVec3::new(1e-3, 0.0, 0.0));
+        assert_ne!(
+            corner.x - base.x,
+            1e-3,
+            "a placement that round-trips exactly tests nothing"
+        );
+
+        // And the trap itself: an exactly representable base with integer
+        // corners keeps every bit, so a fixture placed there is far from the
+        // origin and still measures nothing.
+        let round = Placement::at(DVec3::splat(9000.0));
+        assert_eq!(
+            round.point(DVec3::X).x - 9000.0,
+            1.0,
+            "9000 + 1 is exact — which is why far_corner does not use it"
+        );
+    }
+
+    /// A placement that quietly did nothing would leave every far-from-origin
+    /// test green and vacuous, so the corners are checked to have moved, and to
+    /// have moved by the translation and nothing else: the solid out there is
+    /// the same shape, which is what makes its closed-form volume comparable.
+    #[test]
+    fn a_placement_moves_every_corner_and_only_translates() {
+        let at = Placement::far_corner(DVec3::ONE);
+        let square = rectangle(DVec2::ZERO, DVec2::ONE);
+        let (here, unplaced) = prism(&square, &[], 1.0);
+        let (there, placed) = prism_placed(at, &square, &[], 1.0);
+
+        let corners = |topo: &Topology, solid: SolidId| -> Vec<DVec3> {
+            topo.shell_vertices(outer_shell(topo, solid))
+                .expect("live shell")
+                .into_iter()
+                .map(|v| topo.vertex(v).expect("live").point())
+                .collect()
+        };
+        let (before, after) = (corners(&here, unplaced), corners(&there, placed));
+
+        assert_eq!(before.len(), 8, "a unit cube has eight corners");
+        assert_eq!(after.len(), before.len());
+        for (from, to) in before.iter().zip(&after) {
+            assert!(
+                (*to - at.point(*from)).length() <= 1e-9,
+                "corner {from} placed to {to}, expected {}",
+                at.point(*from)
+            );
+            assert!(
+                from.distance(*to) > 1.0,
+                "corner {from} did not move: the placement was ignored"
+            );
+        }
+    }
+
+    /// The shared cavity builder is the old fixture generalised, not a second
+    /// one that happens to agree: at the origin with a 2 m block and a 1 m void
+    /// it must reproduce [`box_with_void`] entity for entity, names and slot
+    /// order included — which is what lets `validate.rs` and `name_index.rs`
+    /// keep asserting against it.
+    #[test]
+    fn the_cavity_builder_reproduces_the_original_fixture() {
+        let (original, _) = box_with_void();
+        let (generalised, _) = box_with_cavity(Placement::ORIGIN, 2.0, 1.0);
+        assert_eq!(original, generalised);
+    }
 }

@@ -650,7 +650,8 @@ mod tests {
     use crate::kernel::topo::carrier::Curve;
     use crate::kernel::topo::id::{CapEnd, EntityId, FaceRole, FeatureId, NameRole};
     use crate::kernel::topo::test_shapes::{
-        add_prism, box_solid, box_with_void, prism, rectangle, unit_square, PrismParts,
+        add_prism, box_solid, box_with_cavity, box_with_void, prism, prism_placed, rectangle,
+        unit_square, Placement, PrismParts,
     };
     use crate::kernel::topo::validate::validate_solid;
     use glam::DVec2;
@@ -818,48 +819,6 @@ mod tests {
         ]
     }
 
-    /// A prism over `profile` with `holes`, translated so its footprint sits at
-    /// `at` in XY and the sweep starts at `at.z`.
-    ///
-    /// `test_shapes::prism` builds at the world origin and only there, and
-    /// `0.4h` does not own that file — so the *moved* fixture, which is the
-    /// whole point of the test below, is assembled here from the same
-    /// `add_prism` builder rather than by widening the shared one.
-    fn prism_at(
-        at: DVec3,
-        profile: &[DVec2],
-        holes: &[&[DVec2]],
-        height: f64,
-    ) -> (Topology, SolidId) {
-        let shift = at.truncate();
-        let moved = |ring: &[DVec2]| -> Vec<DVec2> { ring.iter().map(|p| *p + shift).collect() };
-        let rings: Vec<Vec<DVec2>> = std::iter::once(moved(profile))
-            .chain(holes.iter().map(|ring| moved(ring)))
-            .collect();
-        let borrowed: Vec<&[DVec2]> = rings.iter().map(Vec::as_slice).collect();
-
-        let mut topo = Topology::new();
-        let parts = add_prism(&mut topo, &borrowed, at.z, height, 1, false);
-        let shell = topo.add_shell(parts.faces).expect("live faces");
-        let solid = topo.add_solid(shell, vec![], body()).expect("live shell");
-        (topo, solid)
-    }
-
-    /// The far corner of the model range for a body of size `extent`, placed so
-    /// the whole body stays inside ±1e4 m.
-    ///
-    /// **9999.9, and deliberately not a round 9000.** A base that is exactly
-    /// representable in binary makes the entire sum exact and the test blind to
-    /// the thing it is named for: with corners at 9000, 9001, … every cross
-    /// product is an integer well inside f64's 53 bits, so the pre-`0.4h`
-    /// world-origin fan passes below completely unchanged. Measured on
-    /// 2026-08-07 while writing that test, which is why this reads as a warning
-    /// rather than a preference. 9999.9 has no exact binary form — the ordinary
-    /// case, and the one worth testing.
-    fn far_corner(extent: DVec3) -> DVec3 {
-        DVec3::splat(9999.9) - extent
-    }
-
     /// The divergence theorem, which is the invariant this whole module is
     /// arranged around: volume comes from the boundary alone, is exact for a
     /// polyhedron, and is independent of where the origin sits.
@@ -870,28 +829,40 @@ mod tests {
     /// twice, once at the origin and once at the far corner of the ±1e4 m model
     /// range, and both must match the closed form to the same relative bound.
     /// Against the world-origin fan this test fails on its first moved fixture.
+    ///
+    /// The moved fixture is `test_shapes`'s (`0.4i`), not a local one: the
+    /// placement, and the two traps in choosing one, are stated once where every
+    /// module's tests can reach them.
     #[test]
     fn signed_volume_matches_the_closed_form_and_ignores_the_origin() {
         for (w, d, h) in [(1.0, 1.0, 1.0), (3.0, 5.0, 7.0), (0.25, 4.0, 0.5)] {
             let truth = w * d * h;
             let footprint = rectangle(DVec2::ZERO, DVec2::new(w, d));
-            for at in [DVec3::ZERO, far_corner(DVec3::new(w, d, h))] {
-                let (topo, solid) = prism_at(at, &footprint, &[], h);
+            for at in [
+                Placement::ORIGIN,
+                Placement::far_corner(DVec3::new(w, d, h)),
+            ] {
+                let (topo, solid) = prism_placed(at, &footprint, &[], h);
                 let volume = topo.solid_volume(solid).expect("live");
                 assert!(
                     (volume - truth).abs() <= truth * 1e-12,
-                    "box {w}x{d}x{h} at {at} measured {volume}, truth {truth}"
+                    "box {w}x{d}x{h} at {} measured {volume}, truth {truth}",
+                    at.translation()
                 );
             }
         }
 
         let truth = (6.0 * 2.0 + 2.0 * 3.0) * 3.0;
-        for at in [DVec3::ZERO, far_corner(DVec3::new(6.0, 5.0, 3.0))] {
-            let (topo, solid) = prism_at(at, &l_plan(), &[], 3.0);
+        for at in [
+            Placement::ORIGIN,
+            Placement::far_corner(DVec3::new(6.0, 5.0, 3.0)),
+        ] {
+            let (topo, solid) = prism_placed(at, &l_plan(), &[], 3.0);
             let volume = topo.solid_volume(solid).expect("live");
             assert!(
                 (volume - truth).abs() <= truth * 1e-12,
-                "L-plan at {at} measured {volume}, truth {truth}"
+                "L-plan at {} measured {volume}, truth {truth}",
+                at.translation()
             );
         }
 
@@ -921,28 +892,38 @@ mod tests {
     /// coordinates is itself only good to ~2e-9 relative, and a volume to
     /// roughly three times that. No arithmetic over these points can do better
     /// than ~1e-8, which is what the bound below says; the fan measures 6e-10.
+    ///
+    /// **Re-measured 2026-08-08 (`0.4i`)** while routing this test through the
+    /// shared fixture, by making `fan_volume` ignore its origin again: both
+    /// cubes come back four orders too large, as recorded — but *positive*
+    /// (+1.08e-5 and +8.91e-5), not negative. The magnitude bound is what fails
+    /// first today. Keep the sign assertion anyway: which way a cancellation
+    /// this total lands depends on the order the faces and loops are summed in,
+    /// so `0.4h`'s negative reading is one ordering away, and the sign is the
+    /// half that escapes this module as `Defect::InvertedShell`.
     #[test]
     fn a_millimetre_feature_at_the_model_bound_keeps_its_volume_and_its_sign() {
         let tol = Tolerance::default();
         for side in [1e-2, 1e-3] {
-            let at = far_corner(DVec3::splat(side));
+            let at = Placement::far_corner(DVec3::splat(side));
+            let corner = at.translation();
             let (topo, solid) =
-                prism_at(at, &rectangle(DVec2::ZERO, DVec2::splat(side)), &[], side);
+                prism_placed(at, &rectangle(DVec2::ZERO, DVec2::splat(side)), &[], side);
             let truth = side * side * side;
             let volume = topo.solid_volume(solid).expect("live");
 
             assert!(
                 volume > 0.0,
-                "a {side} m cube at {at} measured {volume}: an outward shell must not read as inverted"
+                "a {side} m cube at {corner} measured {volume}: an outward shell must not read as inverted"
             );
             assert!(
                 (volume - truth).abs() <= truth * 1e-8,
-                "a {side} m cube at {at} measured {volume}, truth {truth}"
+                "a {side} m cube at {corner} measured {volume}, truth {truth}"
             );
             assert_eq!(
                 validate_solid(&topo, solid, &tol),
                 vec![],
-                "a {side} m cube at {at} is a valid solid wherever it sits"
+                "a {side} m cube at {corner} is a valid solid wherever it sits"
             );
         }
     }
@@ -964,20 +945,10 @@ mod tests {
     /// one — a much worse failure, and silent.
     #[test]
     fn every_shell_is_measured_about_its_own_origin() {
-        let at = far_corner(DVec3::splat(2.0));
         let cavity = 1e-3;
-        let mut topo = Topology::new();
-        let outer = rectangle(at.truncate(), at.truncate() + DVec2::splat(2.0));
-        let inner_low = at.truncate() + DVec2::ONE;
-        let inner = rectangle(inner_low, inner_low + DVec2::splat(cavity));
-
-        let body_parts = add_prism(&mut topo, &[&outer], at.z, 2.0, 1, false);
-        let void_parts = add_prism(&mut topo, &[&inner], at.z + 1.0, cavity, 2, true);
-        let outer_shell = topo.add_shell(body_parts.faces).expect("live faces");
-        let void_shell = topo.add_shell(void_parts.faces).expect("live faces");
-        let solid = topo
-            .add_solid(outer_shell, vec![void_shell], body())
-            .expect("live shells");
+        let (topo, solid) = box_with_cavity(Placement::far_corner(DVec3::splat(2.0)), 2.0, cavity);
+        let outer_shell = topo.solid(solid).expect("live").outer();
+        let void_shell = topo.solid(solid).expect("live").voids()[0];
 
         let block = topo.signed_volume(outer_shell).expect("live");
         let hole = topo.signed_volume(void_shell).expect("live");
