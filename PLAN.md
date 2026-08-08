@@ -6026,6 +6026,44 @@ shape you pick, the leg that must answer "is this mine" from a `PLAN.md`
 line number is this one; the source-path comparison is only sound for the four
 Rust legs.
 
+### TOOL-49 — `done` demands a test total it does not print (filed by `TOOL-47`, 2026-08-08)
+
+**The evidence, and it is now two measurements apart.** D41/D42 require every
+`SESSIONS.md` entry to carry the **absolute** test total from *that* `done` run,
+never a delta. `cmd_done` prints `tests      OK` and nothing else: it names its
+log path only on **failure**, and deletes the log on success. `IDEA-149`
+(`borealis.20260808-162553-4c9`) recorded the first cost — a session either
+re-runs the whole suite for the figure or copies one from a different tree state,
+and three archived rows (`IDEA-62`/`119`/`122`) had already burned on the same
+convention.
+
+`TOOL-47`'s session, hours later, is the case that makes it a row rather than an
+annoyance: its gate ran **fully green**, and `F1b` widened
+`Document::from_parts` and left `persist/doc.rs` uncompiled within seconds. The
+number existed, was correct, was thrown away, and could not be re-measured at any
+price — the tree was red and stayed red. The entry says so instead of quoting a
+figure, which is the honest outcome and also a useless one for the next reader.
+
+**What done looks like.** A successful `done` prints the totals its own `cargo
+test` run produced, per target and summed, on the success path — near the
+`tests      OK` line or in the closing block, either is fine. Read them out of
+the log the leg already wrote (`test result: ok. N passed`, one line per binary)
+before it is deleted; do not run the suite twice. A selftest case asserts the
+number against the fixture crate, which has exactly one test, so the check
+cannot pass vacuously.
+
+**What it must not do.**
+
+- **Do not re-run `cargo test` to get the figure.** That doubles the slowest leg
+  and can report a *different* number than the one that gated the completion,
+  which is the exact defect.
+- **Do not print it on the refusal path as if it were a completion's figure**, and
+  do not resurrect `/tmp/aurora-verify.*` as a public artefact: `IDEA-149`'s own
+  warning is that the newest one may be another agent's failing run.
+- **Do not touch the leg sequence.** `TOOL-47` moved it into
+  `scripts/task.sh#run_verification`; adding a sixth output global is cheaper
+  than restructuring it again.
+
 ### TOOL-28 — `claim` checks the owner it is handed (D37, promoted from `IDEA-100`, 2026-08-07) — done 2026-08-08
 
 **Shipped, and the call D37 left open is recorded as D53: `claim` REFUSES.** The
@@ -9955,6 +9993,29 @@ because the F-track table did; the chunk, its codec and its tests shipped with
 `Some`. What is left here is *policy*: deciding when the app fills that field,
 and knowing that an unreadable `view` yields `None` and opens the document
 anyway, so a recovery path must not treat a missing viewpoint as a failure.
+`F2` fills it on every save, so a recovery revision already carries a viewpoint.
+
+**Where `F2` left the two seams this row plugs into** (2026-08-08). Both are in
+`src/lib/aurora/state.svelte.ts`, which this row owns:
+
+- **Restore on boot is a branch that already runs.**
+  `src/lib/aurora/state.svelte.ts#openOnBoot` restores or starts a new document,
+  never both, and starting a new one is what brings up the starter scene — so
+  suppressing the seed costs nothing here beyond returning bytes.
+  `attach(canvas, restore?)` takes the hook as an argument **and you will not be
+  able to pass it**: the `attach` call is in `Viewport.svelte`, which is not in
+  this row's `files`. Consult the `DocumentStore` inside `#openOnBoot` instead —
+  this row owns that method.
+- **All file handling is behind one class**, `DocumentFiles`, over two
+  interfaces: `Destination` (a `name` and `write(bytes)`) and `PickedFile` (a
+  `name` and `bytes`). An OPFS revision is another of each, so autosave is a
+  second `Destination` and recovery a second source of `PickedFile` — neither
+  needs the File menu to change, which is the D12 room `F2` was asked to leave.
+
+**Dirty tracking is already answered from Rust** — `isModified()` compares the
+document with the last saved state (see `F2`'s notes), so the autosave trigger
+reads `aurora.modified` and does not need a second bit. What P8 still needs and
+`F2` did not build is the *critical-chunk hash* for the skip-write.
 
 **Must not.** No server, no sync, no cloud backend — the interface exists
 precisely so that backend is additive later (F8+). No Rust changes:

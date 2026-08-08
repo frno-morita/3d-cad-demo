@@ -22,7 +22,9 @@
 #      trailing conditional later cannot reintroduce the bug.
 #
 # Exit codes are part of this script's contract: 0 = success, 2 = usage error,
-# 3 = `next` found nothing available (meaningful -- do not flatten it to 0).
+# 3 = `next` found nothing available (meaningful -- do not flatten it to 0),
+# 4 = `done` refused a failure that is provably NOT the finishing row's
+# (TOOL-47 -- distinct from 1 so a wrapper can loop on it without parsing prose).
 #
 # Target is bash 3.2 (the macOS system bash this shebang resolves to), so no
 # bash-4 idioms.
@@ -79,6 +81,7 @@ Usage:
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh claim <id> [who]          # atomically claim a task
   scripts/task.sh done <id> [who]           # verify (D23-scoped legs) then complete
+  scripts/task.sh done <id> --wait [secs]   # re-verify while the break is a NEIGHBOUR's
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
   scripts/task.sh release <id> [who]        # abandon a claim
   scripts/task.sh show <id>                 # deps, files, title, state
@@ -91,6 +94,10 @@ Exit codes:
   1  refused (verification failed, task blocked, claim lost, lint findings)
   2  usage error
   3  `next` found nothing available
+  4  `done` refused, but the break is NOT yours: every file named by the
+     failing leg belongs to another LIVE claim. Wait it out with --wait, or
+     loop on this code. Never --force it -- that marker means an overridden
+     red gate, not bad timing (TOOL-47).
 EOF
   return 0
 }
@@ -1710,8 +1717,13 @@ owner_other_claims() { # owner_other_claims <exclude-id> <who>
 # `cargo test` sees EVERY agent's uncommitted edits, so a refusal is not proof
 # the claiming agent broke anything. Naming the other owners and their files lets
 # the reader attribute the failure instead of "fixing" someone else's work.
-blame_context() {
-  local self="$1" id any=0
+#
+# <foreign> is 1 when the caller has already PROVEN the break is a neighbour's
+# (TOOL-47). The closing advice differs by that one bit and must: pointing a
+# timing collision at `--force` is exactly the misuse that would make the one
+# marker meaning "someone overrode a red gate" mean "someone was unlucky".
+blame_context() { # blame_context <id> [foreign]
+  local self="$1" foreign="${2:-0}" id any=0
   while IFS=$'\t' read -r id _w _d files _t; do
     if [[ "$id" != "$self" ]] && is_claimed "$id"; then
       if [[ "$any" -eq 0 ]]; then
@@ -1726,12 +1738,73 @@ blame_context() {
   echo >&2
   if [[ "$any" -eq 0 ]]; then
     echo "No other claims are live, so this failure is almost certainly yours." >&2
+  elif [[ "$foreign" -eq 1 ]]; then
+    echo "Coordinate with that owner if you like. Do NOT revert or 'fix' their work," >&2
+    echo "and do NOT --force: see the way through printed above." >&2
   else
     echo "If the failure above is in a file you do NOT own, it is not your break:" >&2
     echo "a shared tree means their in-flight edits are compiled with yours." >&2
     echo "Coordinate with that owner. Do NOT revert or 'fix' their work." >&2
     echo "If you are genuinely finished, re-run with: --force <reason>" >&2
   fi
+  return 0
+}
+
+# ------------------------------------------------- done: whose break is it?
+#
+# TOOL-47. `done` has printed the two halves of this answer since TOOL-5 and
+# TOOL-3 -- which files the failing leg named, and which other claims are live --
+# and then refused in identical words whether the reader broke something or a
+# neighbour did. Measured on TOOL-31 (a row owning NO Rust): ~20 refusals over
+# ~45 minutes, every one naming a file belonging to F1, 2.3 or 1.5, never one it
+# owned. TOOL-40 repeated it within the hour. The cost falls on exactly the rows
+# that cannot cause it, so the diagnosis is turned into behaviour here.
+#
+# The bar is deliberately high -- EVERY named file outside your claim AND inside
+# a live one -- because the only wrong answer that matters is telling an agent
+# its own break is somebody else's.
+
+# The first live claim other than <self> whose `files:` covers <path>:
+#   <id><TAB><owner>, or nothing and exit 1 when no live claim owns it.
+claim_owning_path() { # claim_owning_path <self> <path>
+  local self="$1" path="$2" id files
+  while IFS=$'\t' read -r id _w _d files _t; do
+    if [[ "$id" != "$self" ]] && is_claimed "$id"; then
+      if [[ -n "$(shared_files "$path" "$files")" ]]; then
+        printf '%s\t%s\n' "$id" "$(owner_of "$id")"
+        return 0
+      fi
+    fi
+  done < <(rows)
+  return 1
+}
+
+# Exits 0, printing "<path><TAB><other-id><TAB><owner>" per line, only when the
+# whole breakage is provably somebody else's. Exits 1 -- say nothing, refuse as
+# before -- the moment any of these does not hold:
+#
+#   * the log named no file at all (a failing assertion prints a panic line, not
+#     a `-->` span, so `cargo test` failures usually land here);
+#   * one of the named files is inside <self>'s own `files:` column;
+#   * one of the named files is in no LIVE claim -- an uncommitted edit by an
+#     agent that has since released, or a path that no longer exists, is not
+#     evidence of anything and must not read as "not mine".
+#
+# Ownership uses shared_files, so a row owning a DIRECTORY owns the files under
+# it, exactly as `lint` and `claim` already treat the column.
+foreign_breakage() { # foreign_breakage <id> <blamed-files>
+  local self="$1" blamed="$2" own path hit out=""
+  [[ -n "$blamed" ]] || return 1
+  own="$(files_of "$self")"
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    if [[ "$own" != "-" && -n "$(shared_files "$path" "$own")" ]]; then return 1; fi
+    hit="$(claim_owning_path "$self" "$path")" || return 1
+    out="$out$path	$hit
+"
+  done <<< "$blamed"
+  [[ -n "$out" ]] || return 1
+  printf '%s' "$out"
   return 0
 }
 
@@ -1880,9 +1953,260 @@ plan_done_convention() { # plan_done_convention <id>
   return 0
 }
 
+# ------------------------------------------------------- done: the gate itself
+#
+# One function rather than a straight line through cmd_done, because TOOL-47's
+# `--wait` has to run the whole thing again. Re-running ALL the legs, not just
+# the one that went red, is the point: a neighbour mid-edit breaks legs in any
+# order (measured on TOOL-31: tests -> clippy -> rustfmt -> tests -> clippy), and
+# a completion must be backed by a full green pass whichever attempt produced it.
+# It costs no more than the manual re-run it replaces, which was already the
+# whole gate.
+#
+# Results come back in three globals rather than a return code, because there
+# are three of them and bash has one:
+#   V_FAILED  the human sentence, "" when everything passed
+#   V_ADVICE  printed INSTEAD of the log, set only by missing-prerequisite legs
+#   V_LEG     which leg, as a stable key -- the one thing attribution keys on
+V_FAILED=""
+V_ADVICE=""
+V_LEG=""
+
+run_verification() { # run_verification <id> <log>
+  local id="$1" log="$2" manifest="$ROOT/crate/Cargo.toml"
+  V_FAILED=""
+  V_ADVICE=""
+  V_LEG=""
+
+  if [[ -z "$V_FAILED" ]]; then
+    if cargo test --manifest-path "$manifest" >"$log" 2>&1; then
+      echo "  tests      OK"
+    else
+      V_FAILED="tests (pnpm test:core)"; V_LEG=tests
+    fi
+  fi
+
+  if [[ -z "$V_FAILED" ]]; then
+    if cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings >"$log" 2>&1; then
+      echo "  clippy     OK"
+    else
+      V_FAILED="clippy (pnpm lint:core)"; V_LEG=clippy
+    fi
+  fi
+
+  if [[ -z "$V_FAILED" ]]; then
+    if cargo fmt --manifest-path "$manifest" --check >"$log" 2>&1; then
+      echo "  fmt        OK"
+    else
+      # Deliberately does NOT advise crate-wide `cargo fmt` (TOOL-5): it takes no
+      # path argument, so it rewrites every file in the crate including the ones
+      # other agents are editing right now. That has already damaged in-flight
+      # work once. `rustfmt` on your own paths is the safe equivalent.
+      V_FAILED="rustfmt -- run: rustfmt --edition 2021 <your files>  (NOT crate-wide cargo fmt)"
+      V_LEG=fmt
+    fi
+  fi
+
+  # The wasm32 build (TOOL-4). Host `cargo test` compiles neither renderer.rs,
+  # scene.rs nor wasm_api.rs -- all three are #[cfg(target_arch = "wasm32")] --
+  # so a task can turn the application into rubble with a fully green host gate.
+  # 0.7 (f64 camera) is exactly that shape: it changes signatures those three
+  # files call. Skipped rather than failed when the toolchain cannot do it, so a
+  # machine without the target is not blocked from completing work.
+  #
+  # `clippy`, not `check` (TOOL-31). The host clippy leg above runs where those
+  # three files DO NOT EXIST, so until this line said clippy no lint had ever
+  # read the whole JS boundary -- `2.1a` shipped a plain redundant_static_lifetimes
+  # through a green `pnpm lint:core`. Clippy implies a check, so this is a strict
+  # widening: every breakage the old `cargo check` caught still fails here, under
+  # the same label and the same "wasm32 build" refusal.
+  #
+  # Deliberately NOT `--all-targets`: `crate/tests` are host tests and nothing
+  # builds #[cfg(test)] on this target anyway (D39), so it would buy nothing and
+  # cost seconds. The clippy COMPONENT needs no probe of its own -- the host
+  # clippy leg above runs first and refuses when it is missing.
+  if [[ -z "$V_FAILED" ]]; then
+    if ! command -v rustup >/dev/null 2>&1; then
+      echo "  wasm       SKIPPED (no rustup; cannot confirm the wasm32 target)"
+    elif ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
+      echo "  wasm       SKIPPED (target wasm32-unknown-unknown not installed)"
+      echo "             install it with: rustup target add wasm32-unknown-unknown" >&2
+    elif cargo clippy --manifest-path "$manifest" --target wasm32-unknown-unknown \
+           -- -D warnings >"$log" 2>&1; then
+      echo "  wasm       OK"
+    else
+      V_FAILED="wasm32 build or lint -- renderer.rs / scene.rs / wasm_api.rs are cfg-gated, so neither host tests nor host clippy ever read them"
+      V_LEG=wasm
+    fi
+  fi
+
+  # PLAN.md's citations (D24), and the ONE leg here that is deliberately NOT
+  # scoped by `files:`. The document it protects is PLAN.md, which every row
+  # edits (the session-log duty) and no row owns, so ownership cannot select it;
+  # worse, the citing prose and the cited symbol are in different files by
+  # construction, so a scoped version would be blind in exactly the case that
+  # matters. Measured 2026-08-07: `0.6a`'s `done` printed four OKs while a
+  # mid-flight rename in `id.rs` had already broken an anchor, and only CI --
+  # after the push -- could see it.
+  #
+  # Free by D23's own test: pure awk/grep over files already on disk, ~0.1 s, no
+  # Node. A pure-Rust task keeps the property item 3 protects.
+  if [[ -z "$V_FAILED" ]]; then
+    local citations="$ROOT/scripts/check_citations.sh"
+    if [[ ! -x "$citations" ]]; then
+      V_FAILED="citations -- scripts/check_citations.sh is missing or not executable"
+      V_LEG=citations
+      V_ADVICE="This leg is not optional and has no scoped form (D23): it is the only
+gate that sees a rename break a PLAN.md anchor before the push. Restore
+the script rather than working around it."
+    elif "$citations" >"$log" 2>&1; then
+      echo "  citations  OK"
+    else
+      V_FAILED="PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)"
+      V_LEG=citations
+    fi
+  fi
+
+  # The shell legs, scoped: they fire only when the finishing row owns a script.
+  # `task_selftest.sh` is checked alongside the row's own scripts even when the
+  # row does not declare it, because it is the harness that proves the others
+  # work -- a change to `task.sh` that breaks the suite is exactly the failure
+  # this leg exists for, and CI's `scripts` job is otherwise the only gate on the
+  # coordination mechanism.
+  local shell_scripts sc_list sc_one sc_shown sc_missing
+  local selftest="$ROOT/scripts/task_selftest.sh"
+  shell_scripts="$(owned_shell_scripts "$id")"
+
+  if [[ -z "$V_FAILED" && -n "$shell_scripts" ]]; then
+    # Every DECLARED script must be on disk. Checking only the ones that happen
+    # to exist would be the same silent skip this leg refuses to do, one level
+    # down: a row whose `files:` column has drifted would gate on its neighbours
+    # and report OK.
+    sc_missing=""
+    while IFS= read -r sc_one; do
+      if [[ ! -f "$ROOT/$sc_one" ]]; then sc_missing="$sc_missing $sc_one"; fi
+    done <<< "$shell_scripts"
+
+    sc_list=()
+    sc_shown=""
+    while IFS= read -r sc_one; do
+      if [[ -f "$ROOT/$sc_one" ]]; then
+        sc_list+=("$ROOT/$sc_one")
+        sc_shown="$sc_shown $sc_one"
+      fi
+    done < <(printf '%s\n' "$shell_scripts" "scripts/task_selftest.sh" | sort -u)
+
+    V_LEG=shellcheck
+    if [[ -n "$sc_missing" ]]; then
+      V_FAILED="shellcheck -- '$id' declares a script that is not on disk:$sc_missing"
+      V_ADVICE="Either the file moved, or the row's files: column is wrong. Fix one.
+Gating on the scripts that happen to exist would report OK for a row
+whose declared ownership no longer matches the tree."
+    elif ! command -v shellcheck >/dev/null 2>&1; then
+      # REFUSES; never SKIPPED. TOOL-4's wasm leg printed SKIPPED when the target
+      # was absent, and PLAN.md records the consequence: every task marked done
+      # before that session was verified with the gate silently disabled. A leg a
+      # task OWNS must not be optional on the machine that owns it.
+      V_FAILED="shellcheck is not installed, and '$id' owns a shell script"
+      V_ADVICE="$(printf 'This machine can install it with:\n  %s\n' "$(install_advice shellcheck)")"
+    elif [[ "${#sc_list[@]}" -eq 0 ]]; then
+      V_FAILED="shellcheck -- '$id' owns no script that is on disk"
+      V_ADVICE="Nothing to check, which for a row that declares a script is a defect."
+    elif shellcheck "${sc_list[@]}" >"$log" 2>&1; then
+      echo "  shellcheck OK  --$sc_shown"
+      V_LEG=""
+    else
+      V_FAILED="shellcheck --$sc_shown"
+    fi
+  fi
+
+  if [[ -z "$V_FAILED" && -n "$shell_scripts" ]]; then
+    if [[ ! -x "$selftest" ]]; then
+      V_FAILED="selftest -- scripts/task_selftest.sh is missing or not executable"
+      V_LEG=selftest
+      V_ADVICE="'$id' owns a shell script, so the suite that drives it end to end must run.
+It is the check TOOL-5's mktemp bug -- which refused EVERY task for a whole
+session -- would have failed on before any verification leg ran."
+    elif "$selftest" >"$log" 2>&1; then
+      echo "  selftest   OK"
+    else
+      V_FAILED="task_selftest.sh -- the coordination suite is red"
+      V_LEG=selftest
+    fi
+  fi
+
+  # The web leg, scoped, and the only one that costs minutes. `pnpm typecheck`
+  # builds nothing: svelte-check reads the GENERATED pkg/*.d.ts that
+  # tsconfig.app.json includes, so running it bare compares the chrome against
+  # whatever WASM surface happens to be on disk. Both directions of that are
+  # wrong and were measured on 0.7c: widening addExtrusion to f64 is a TYPE
+  # ERROR against a stale .d.ts (a correct change refused), and a Rust-only
+  # signature change PASSES against it (a green leg that compared nothing).
+  # CI's web job already does the two steps in this order and says why.
+  #
+  # `pnpm install` is NOT run for you: it is a network fetch with a three-day
+  # quarantine to honour, and a gate that installs packages behind an agent's
+  # back is the shape D22 exists to prevent. Missing deps refuse, like any other
+  # missing prerequisite.
+  if [[ -z "$V_FAILED" ]] && row_owns_web_input "$id"; then
+    V_LEG=web
+    if ! command -v pnpm >/dev/null 2>&1; then
+      V_FAILED="pnpm is not installed, and '$id' owns a .svelte/.ts/tsconfig file"
+      V_ADVICE="$(printf 'This machine can install it with:\n  %s\n' "$(install_advice pnpm)")"
+    elif [[ ! -d "$ROOT/node_modules" ]]; then
+      V_FAILED="node_modules is absent, and '$id' owns a .svelte/.ts/tsconfig file"
+      V_ADVICE="$(printf 'svelte-check cannot run without it:\n  %s\n' "$(install_advice node_modules)")"
+    elif ! command -v wasm-pack >/dev/null 2>&1; then
+      V_FAILED="wasm-pack is not installed, so pkg/*.d.ts cannot be regenerated"
+      V_ADVICE="$(printf 'typecheck without a fresh pkg/ compares nothing:\n  %s\n' "$(install_advice wasm-pack)")"
+    elif ! ( cd "$ROOT" && pnpm build:wasm:dev ) >"$log" 2>&1; then
+      V_FAILED="pnpm build:wasm:dev -- typecheck reads the GENERATED pkg/*.d.ts, so this must succeed first"
+    elif ( cd "$ROOT" && pnpm typecheck ) >"$log" 2>&1; then
+      echo "  typecheck  OK"
+      V_LEG=""
+    else
+      V_FAILED="pnpm typecheck (svelte-check) -- the chrome does not agree with the WASM surface just built"
+    fi
+  fi
+
+  if [[ -z "$V_FAILED" ]]; then V_LEG=""; fi
+  return 0
+}
+
+# Whether a failure on <leg> can be attributed to a file at all (TOOL-47).
+#
+# ONLY the four Rust legs. This is the sharpest edge in the row and it is not a
+# conservatism: `offending_files` parses rustc/clippy `--> path:l:c` spans and
+# rustfmt `Diff in path:l:` headers, and nothing else in this script produces
+# either. The citations leg is the measured counter-example -- 0.4l's `done`
+# was refused on four anchors naming `crate/src/command/tools/curve.rs`, a path
+# 3.5 had just DELETED, so it belonged to no live claim's tree at all while the
+# breakage was entirely 3.5's. Answering "is this mine?" from a PLAN.md line
+# number needs evidence this comparison does not have, and a confident wrong
+# answer there is worse than no answer. shellcheck ("In file line N:"),
+# svelte-check and the selftest are excluded for the same reason: their output
+# is not in either parsed form, so a silent empty list would read as "no files
+# named" rather than "not understood".
+leg_is_attributable() { # leg_is_attributable <leg>
+  case "$1" in
+    tests|clippy|fmt|wasm) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# How long `--wait` waits when given no number, and how long it sleeps between
+# attempts. Five minutes is not a guess at how long a neighbour takes -- the
+# measured collisions ran 17 and 45 minutes -- it is a bound that keeps the
+# blocking call inside a tool-call timeout an agent can plausibly raise. Expiry
+# is not a failure: it exits 4, having said how to ask for longer, and the next
+# attempt costs one command instead of reading a full refusal again.
+WAIT_DEFAULT_SECS=300
+WAIT_MAX_SECS=3600
+WAIT_POLL_SECS=15
+
 cmd_done() {
   local id="${1:-}"
-  [[ -n "$id" ]] || { echo "usage: task.sh done <id> [who] [--force <reason>]" >&2; exit 2; }
+  [[ -n "$id" ]] || { echo "usage: task.sh done <id> [who] [--force <reason>] [--wait [secs]]" >&2; exit 2; }
   exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
   is_done "$id" && { echo "'$id' already marked done"; return 0; }
 
@@ -1907,7 +2231,7 @@ cmd_done() {
   # still a flag, and an unknown one is still a usage error: a mistyped flag
   # must not become an owner by falling through, which is the one way this
   # addition could weaken an existing check.
-  local force=0 reason="" who=""
+  local force=0 reason="" who="" wait_mode=0 wait_secs="$WAIT_DEFAULT_SECS"
   shift || true
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1919,20 +2243,50 @@ cmd_done() {
           exit 2
         fi
         shift 2 ;;
+      --wait)
+        # The seconds argument is OPTIONAL, so the next word is only consumed
+        # when it is all digits. `done A --wait corona` must still name a
+        # caller, which is the same position `claim <id> [who]` uses.
+        wait_mode=1
+        if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+          wait_secs="$2"
+          if [[ "$wait_secs" -gt "$WAIT_MAX_SECS" ]]; then
+            echo "error: --wait $wait_secs exceeds the $WAIT_MAX_SECS-second ceiling" >&2
+            echo "  A wait longer than an hour is a typo far more often than an intention," >&2
+            echo "  and this call BLOCKS. Re-run when it expires; exit 4 says it is still" >&2
+            echo "  not your break." >&2
+            exit 2
+          fi
+          shift 2
+        else
+          shift
+        fi ;;
       -*)
         echo "error: unexpected option '$1'" >&2
-        echo "usage: task.sh done <id> [who] [--force <reason>]" >&2
+        echo "usage: task.sh done <id> [who] [--force <reason>] [--wait [secs]]" >&2
         exit 2 ;;
       *)
         if [[ -n "$who" ]]; then
           echo "error: unexpected argument '$1' (the caller is already '$who')" >&2
-          echo "usage: task.sh done <id> [who] [--force <reason>]" >&2
+          echo "usage: task.sh done <id> [who] [--force <reason>] [--wait [secs]]" >&2
           exit 2
         fi
         who="$1"
         shift ;;
     esac
   done
+
+  # Mutually exclusive, and the refusal is the row's whole thesis in two lines
+  # (TOOL-47). `--force` records `forced: yes` in a marker that is committed and
+  # read in review forever; `--wait` exists so that waiting out a neighbour never
+  # needs that marker. Accepting both would let the combination mean "wait, then
+  # forge the signal anyway", which is the outcome the row is trying to prevent.
+  if [[ "$force" -eq 1 && "$wait_mode" -eq 1 ]]; then
+    echo "error: --wait and --force are alternatives, not a pair." >&2
+    echo "  --wait  a neighbour's in-flight edit is red; the gate is doing its job." >&2
+    echo "  --force a REAL failure you are overriding, recorded in the done marker." >&2
+    exit 2
+  fi
 
   # Whose claim is this? (TOOL-40.) Checked HERE, before the verification legs,
   # for two reasons that outweigh D41's "warnings print last" finding: this is
@@ -1954,9 +2308,6 @@ cmd_done() {
   # Deliberately outside the repo: no .gitignore entry needed and no `git status`
   # noise for the next agent.
   #
-  # Checks run in sequence and stop at the first failure, written flat rather than
-  # nested so adding a fifth does not deepen the indentation by another level.
-  #
   # `mktemp -t <prefix>` is a BSD spelling: GNU requires the template to carry at
   # least three trailing X's and treats `-t` as deprecated. Passing an explicit
   # template works on both, and getting this wrong is not a small bug --
@@ -1967,191 +2318,63 @@ cmd_done() {
   # branches: when the tool never ran there is no output to show, and `$log`
   # still holds the PREVIOUS leg's -- printing that would attribute a green
   # leg's text to a refusal nobody can act on.
-  local log failed="" advice="" manifest="$ROOT/crate/Cargo.toml"
+  local log failed="" advice="" leg=""
   log="$(mktemp "${TMPDIR:-/tmp}/aurora-verify.XXXXXX")"
 
-  if [[ -z "$failed" ]]; then
-    if cargo test --manifest-path "$manifest" >"$log" 2>&1; then
-      echo "  tests      OK"
-    else
-      failed="tests (pnpm test:core)"
+  # The gate runs once -- or repeatedly under --wait, for as long as the failure
+  # is PROVABLY a neighbour's (TOOL-47). The attribution is recomputed on every
+  # attempt because it is the loop's own condition and the answer changes as
+  # neighbours land; and because it gates the sleep, `--wait` can never spin on a
+  # failure in a file this row owns. That property is why the flag is safe to
+  # pass by habit: on your own break it costs one extra line of output and
+  # refuses exactly as it does today.
+  local blamed="" foreign="" attempt=0 started elapsed
+  started="$(date +%s)"
+
+  while :; do
+    attempt=$(( attempt + 1 ))
+    if [[ "$attempt" -gt 1 ]]; then
+      echo "  -- attempt $attempt, $(( $(date +%s) - started ))s into a ${wait_secs}s wait --"
     fi
-  fi
 
-  if [[ -z "$failed" ]]; then
-    if cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings >"$log" 2>&1; then
-      echo "  clippy     OK"
-    else
-      failed="clippy (pnpm lint:core)"
+    run_verification "$id" "$log"
+    failed="$V_FAILED"
+    advice="$V_ADVICE"
+    leg="$V_LEG"
+    [[ -n "$failed" ]] || break
+
+    blamed="$(offending_files "$log")"
+    foreign=""
+    if [[ -z "$advice" ]] && leg_is_attributable "$leg"; then
+      foreign="$(foreign_breakage "$id" "$blamed")" || foreign=""
     fi
-  fi
 
-  if [[ -z "$failed" ]]; then
-    if cargo fmt --manifest-path "$manifest" --check >"$log" 2>&1; then
-      echo "  fmt        OK"
-    else
-      # Deliberately does NOT advise crate-wide `cargo fmt` (TOOL-5): it takes no
-      # path argument, so it rewrites every file in the crate including the ones
-      # other agents are editing right now. That has already damaged in-flight
-      # work once. `rustfmt` on your own paths is the safe equivalent.
-      failed="rustfmt -- run: rustfmt --edition 2021 <your files>  (NOT crate-wide cargo fmt)"
-    fi
-  fi
-
-  # The wasm32 build (TOOL-4). Host `cargo test` compiles neither renderer.rs,
-  # scene.rs nor wasm_api.rs -- all three are #[cfg(target_arch = "wasm32")] --
-  # so a task can turn the application into rubble with a fully green host gate.
-  # 0.7 (f64 camera) is exactly that shape: it changes signatures those three
-  # files call. Skipped rather than failed when the toolchain cannot do it, so a
-  # machine without the target is not blocked from completing work.
-  #
-  # `clippy`, not `check` (TOOL-31). The host clippy leg above runs where those
-  # three files DO NOT EXIST, so until this line said clippy no lint had ever
-  # read the whole JS boundary -- `2.1a` shipped a plain redundant_static_lifetimes
-  # through a green `pnpm lint:core`. Clippy implies a check, so this is a strict
-  # widening: every breakage the old `cargo check` caught still fails here, under
-  # the same label and the same "wasm32 build" refusal.
-  #
-  # Deliberately NOT `--all-targets`: `crate/tests` are host tests and nothing
-  # builds #[cfg(test)] on this target anyway (D39), so it would buy nothing and
-  # cost seconds. The clippy COMPONENT needs no probe of its own -- the host
-  # clippy leg above runs first and refuses when it is missing.
-  if [[ -z "$failed" ]]; then
-    if ! command -v rustup >/dev/null 2>&1; then
-      echo "  wasm       SKIPPED (no rustup; cannot confirm the wasm32 target)"
-    elif ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
-      echo "  wasm       SKIPPED (target wasm32-unknown-unknown not installed)"
-      echo "             install it with: rustup target add wasm32-unknown-unknown" >&2
-    elif cargo clippy --manifest-path "$manifest" --target wasm32-unknown-unknown \
-           -- -D warnings >"$log" 2>&1; then
-      echo "  wasm       OK"
-    else
-      failed="wasm32 build or lint -- renderer.rs / scene.rs / wasm_api.rs are cfg-gated, so neither host tests nor host clippy ever read them"
-    fi
-  fi
-
-  # PLAN.md's citations (D24), and the ONE leg here that is deliberately NOT
-  # scoped by `files:`. The document it protects is PLAN.md, which every row
-  # edits (the session-log duty) and no row owns, so ownership cannot select it;
-  # worse, the citing prose and the cited symbol are in different files by
-  # construction, so a scoped version would be blind in exactly the case that
-  # matters. Measured 2026-08-07: `0.6a`'s `done` printed four OKs while a
-  # mid-flight rename in `id.rs` had already broken an anchor, and only CI --
-  # after the push -- could see it.
-  #
-  # Free by D23's own test: pure awk/grep over files already on disk, ~0.1 s, no
-  # Node. A pure-Rust task keeps the property item 3 protects.
-  if [[ -z "$failed" ]]; then
-    local citations="$ROOT/scripts/check_citations.sh"
-    if [[ ! -x "$citations" ]]; then
-      failed="citations -- scripts/check_citations.sh is missing or not executable"
-      advice="This leg is not optional and has no scoped form (D23): it is the only
-gate that sees a rename break a PLAN.md anchor before the push. Restore
-the script rather than working around it."
-    elif "$citations" >"$log" 2>&1; then
-      echo "  citations  OK"
-    else
-      failed="PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)"
-    fi
-  fi
-
-  # The shell legs, scoped: they fire only when the finishing row owns a script.
-  # `task_selftest.sh` is checked alongside the row's own scripts even when the
-  # row does not declare it, because it is the harness that proves the others
-  # work -- a change to `task.sh` that breaks the suite is exactly the failure
-  # this leg exists for, and CI's `scripts` job is otherwise the only gate on the
-  # coordination mechanism.
-  local shell_scripts sc_list sc_one sc_shown selftest="$ROOT/scripts/task_selftest.sh"
-  shell_scripts="$(owned_shell_scripts "$id")"
-
-  if [[ -z "$failed" && -n "$shell_scripts" ]]; then
-    # Every DECLARED script must be on disk. Checking only the ones that happen
-    # to exist would be the same silent skip this leg refuses to do, one level
-    # down: a row whose `files:` column has drifted would gate on its neighbours
-    # and report OK.
-    sc_missing=""
-    while IFS= read -r sc_one; do
-      if [[ ! -f "$ROOT/$sc_one" ]]; then sc_missing="$sc_missing $sc_one"; fi
-    done <<< "$shell_scripts"
-
-    sc_list=()
-    sc_shown=""
-    while IFS= read -r sc_one; do
-      if [[ -f "$ROOT/$sc_one" ]]; then
-        sc_list+=("$ROOT/$sc_one")
-        sc_shown="$sc_shown $sc_one"
-      fi
-    done < <(printf '%s\n' "$shell_scripts" "scripts/task_selftest.sh" | sort -u)
-
-    if [[ -n "$sc_missing" ]]; then
-      failed="shellcheck -- '$id' declares a script that is not on disk:$sc_missing"
-      advice="Either the file moved, or the row's files: column is wrong. Fix one.
-Gating on the scripts that happen to exist would report OK for a row
-whose declared ownership no longer matches the tree."
-    elif ! command -v shellcheck >/dev/null 2>&1; then
-      # REFUSES; never SKIPPED. TOOL-4's wasm leg printed SKIPPED when the target
-      # was absent, and PLAN.md records the consequence: every task marked done
-      # before that session was verified with the gate silently disabled. A leg a
-      # task OWNS must not be optional on the machine that owns it.
-      failed="shellcheck is not installed, and '$id' owns a shell script"
-      advice="$(printf 'This machine can install it with:\n  %s\n' "$(install_advice shellcheck)")"
-    elif [[ "${#sc_list[@]}" -eq 0 ]]; then
-      failed="shellcheck -- '$id' owns no script that is on disk"
-      advice="Nothing to check, which for a row that declares a script is a defect."
-    elif shellcheck "${sc_list[@]}" >"$log" 2>&1; then
-      echo "  shellcheck OK  --$sc_shown"
-    else
-      failed="shellcheck --$sc_shown"
-    fi
-  fi
-
-  if [[ -z "$failed" && -n "$shell_scripts" ]]; then
-    if [[ ! -x "$selftest" ]]; then
-      failed="selftest -- scripts/task_selftest.sh is missing or not executable"
-      advice="'$id' owns a shell script, so the suite that drives it end to end must run.
-It is the check TOOL-5's mktemp bug -- which refused EVERY task for a whole
-session -- would have failed on before any verification leg ran."
-    elif "$selftest" >"$log" 2>&1; then
-      echo "  selftest   OK"
-    else
-      failed="task_selftest.sh -- the coordination suite is red"
-    fi
-  fi
-
-  # The web leg, scoped, and the only one that costs minutes. `pnpm typecheck`
-  # builds nothing: svelte-check reads the GENERATED pkg/*.d.ts that
-  # tsconfig.app.json includes, so running it bare compares the chrome against
-  # whatever WASM surface happens to be on disk. Both directions of that are
-  # wrong and were measured on 0.7c: widening addExtrusion to f64 is a TYPE
-  # ERROR against a stale .d.ts (a correct change refused), and a Rust-only
-  # signature change PASSES against it (a green leg that compared nothing).
-  # CI's web job already does the two steps in this order and says why.
-  #
-  # `pnpm install` is NOT run for you: it is a network fetch with a three-day
-  # quarantine to honour, and a gate that installs packages behind an agent's
-  # back is the shape D22 exists to prevent. Missing deps refuse, like any other
-  # missing prerequisite.
-  if [[ -z "$failed" ]] && row_owns_web_input "$id"; then
-    if ! command -v pnpm >/dev/null 2>&1; then
-      failed="pnpm is not installed, and '$id' owns a .svelte/.ts/tsconfig file"
-      advice="$(printf 'This machine can install it with:\n  %s\n' "$(install_advice pnpm)")"
-    elif [[ ! -d "$ROOT/node_modules" ]]; then
-      failed="node_modules is absent, and '$id' owns a .svelte/.ts/tsconfig file"
-      advice="$(printf 'svelte-check cannot run without it:\n  %s\n' "$(install_advice node_modules)")"
-    elif ! command -v wasm-pack >/dev/null 2>&1; then
-      failed="wasm-pack is not installed, so pkg/*.d.ts cannot be regenerated"
-      advice="$(printf 'typecheck without a fresh pkg/ compares nothing:\n  %s\n' "$(install_advice wasm-pack)")"
-    elif ! ( cd "$ROOT" && pnpm build:wasm:dev ) >"$log" 2>&1; then
-      failed="pnpm build:wasm:dev -- typecheck reads the GENERATED pkg/*.d.ts, so this must succeed first"
-    elif ( cd "$ROOT" && pnpm typecheck ) >"$log" 2>&1; then
-      echo "  typecheck  OK"
-    else
-      failed="pnpm typecheck (svelte-check) -- the chrome does not agree with the WASM surface just built"
-    fi
-  fi
+    if [[ "$wait_mode" -eq 0 || -z "$foreign" ]]; then break; fi
+    elapsed=$(( $(date +%s) - started ))
+    if [[ "$elapsed" -ge "$wait_secs" ]]; then break; fi
+    echo "  waiting ${WAIT_POLL_SECS}s -- $leg is red only in files you do not own"
+    sleep "$WAIT_POLL_SECS"
+  done
 
   if [[ -n "$failed" ]]; then
     echo >&2
+
+    # The verdict goes FIRST, on the first line, and that placement is the whole
+    # of TOOL-47's complaint: this attribution was already printed, five lines
+    # down, under the other claims -- after the reader had spent the refusal
+    # deciding whether to go and "fix" a file it does not own.
+    local is_foreign=0 f_path f_id f_owner
+    if [[ -n "$foreign" ]]; then
+      is_foreign=1
+      echo "NOT YOUR BREAK -- every file the failing leg names is outside '$id'" >&2
+      echo "and inside a live claim that is not yours:" >&2
+      while IFS=$'\t' read -r f_path f_id f_owner; do
+        [[ -n "$f_path" ]] || continue
+        printf '  %-40s %s  (%s)\n' "$f_path" "$f_id" "$f_owner" >&2
+      done <<< "$foreign"
+      echo >&2
+    fi
+
     echo "FAILED: $failed" >&2
     if [[ -n "$advice" ]]; then
       echo >&2
@@ -2162,8 +2385,7 @@ session -- would have failed on before any verification leg ran."
 
     # Name the files before naming the other claimants: "which file broke" is
     # what makes "is it mine?" answerable (TOOL-5).
-    local blamed blamed_file
-    blamed="$(offending_files "$log")"
+    local blamed_file
     if [[ -n "$blamed" ]]; then
       echo >&2
       echo "Files named in the output:" >&2
@@ -2174,7 +2396,38 @@ session -- would have failed on before any verification leg ran."
       echo "Compare these against your claim's 'files:' list. Touch only yours." >&2
     fi
 
-    blame_context "$id"
+    # The one leg whose findings CANNOT be attributed, said out loud rather than
+    # left as silence that reads like "so it must be yours" (0.4l, 2026-08-08:
+    # refused on four PLAN.md anchors naming a path 3.5 had just deleted).
+    if [[ -z "$foreign" && -z "$advice" ]] && ! leg_is_attributable "$leg"; then
+      echo >&2
+      echo "Note: this leg reports PLAN.md lines or its own format, not source spans," >&2
+      echo "so '$id' cannot be cleared or blamed automatically here. Read the output." >&2
+    fi
+
+    blame_context "$id" "$is_foreign"
+
+    if [[ "$force" -eq 0 && "$is_foreign" -eq 1 ]]; then
+      echo >&2
+      if [[ "$wait_mode" -eq 1 ]]; then
+        echo "WAITED $(( $(date +%s) - started ))s over $attempt attempts and it is still red." >&2
+        echo "Ask for longer -- the ceiling is ${WAIT_MAX_SECS}s:" >&2
+        echo "  ./scripts/task.sh done $id --wait $WAIT_MAX_SECS" >&2
+      else
+        echo "Wait it out instead of retyping this command (TOOL-47):" >&2
+        echo "  ./scripts/task.sh done $id --wait            # up to ${WAIT_DEFAULT_SECS}s" >&2
+        echo "  ./scripts/task.sh done $id --wait 1800       # or name your own budget" >&2
+        echo "It re-runs the WHOLE gate until it goes green, and stops waiting the" >&2
+        echo "moment a failure names a file you do own." >&2
+      fi
+      echo >&2
+      echo "Do NOT --force this. That marker means 'someone overrode a red gate' and" >&2
+      echo "spending it on bad timing is what makes the signal useless." >&2
+      echo >&2
+      echo "REFUSING to mark '$id' done -- exit 4, not your break." >&2
+      exit 4
+    fi
+
     if [[ "$force" -eq 0 ]]; then
       echo >&2
       echo "REFUSING to mark '$id' done." >&2

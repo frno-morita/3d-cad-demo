@@ -367,6 +367,8 @@ expect_out "scripts/task.sh claim <id> [who]" "usage lists claim"
 expect_out "scripts/task.sh session [stem]" "usage lists session"
 expect_out "Exit codes:" "usage documents exit codes"
 expect_out "3  \`next\` found nothing available" "usage documents exit 3"
+expect_out "4  \`done\` refused, but the break is NOT yours" "usage documents exit 4 (TOOL-47)"
+expect_out "scripts/task.sh done <id> --wait [secs]" "usage lists the wait flag"
 expect_no_out "#!/usr/bin/env bash" "usage does not bleed the shebang"
 expect_no_out "set -euo pipefail" "usage does not bleed source lines"
 
@@ -1126,6 +1128,109 @@ expect_status 0 "and passes again once the anchor resolves"
 # referent for a third of the board.
 expect_out "to the heading at PLAN.md:" "closing message names C's dated-heading convention"
 expect_no_out "tick the checkbox" "and does NOT invent a checkbox C has not got"
+
+section "a break in a file the row does NOT own, that a LIVE claim DOES, is a"
+echo    "different refusal with a different exit code (TOOL-47). Both directions"
+echo    "are asserted: the whole risk of this feature is telling an agent that"
+echo    "its own broken code is somebody else's problem"
+
+# The shape TOOL-31 and TOOL-40 each measured: C owns crate/src/c.rs and has
+# broken nothing; D holds a live claim on crate/src/lib.rs, which is red.
+reset_state
+write_crate clippy_fail
+"$TASK" claim C corona >/dev/null 2>&1
+"$TASK" claim D substorm >/dev/null 2>&1
+run "done" C
+expect_status 4 "a wholly foreign breakage refuses with the distinct code"
+expect_out "NOT YOUR BREAK" "and says so"
+expect_out_re "^NOT YOUR BREAK" "on the FIRST line -- the complaint was that it came fifth"
+expect_out_re "crate/src/lib\.rs +D +\(substorm\)" "naming the file, the row that owns it and its owner"
+expect_out "--wait" "and offering the way through"
+expect_no_out "re-run with: --force" "and NOT offering --force for a timing collision"
+expect_no_file "$DONE_DIR/C" "a foreign breakage writes no completion marker"
+expect_file "$CLAIMS/C.lock" "and keeps the claim"
+
+# The converse, and the one that must never regress: A OWNS the broken file.
+# D is still live and also owns it, so the only thing separating this case from
+# the one above is the finishing row's own files: column.
+reset_state
+write_crate clippy_fail
+"$TASK" claim A corona >/dev/null 2>&1
+"$TASK" claim D substorm >/dev/null 2>&1
+run "done" A
+expect_status 1 "a breakage in a file the row OWNS still refuses exactly as before"
+expect_no_out "NOT YOUR BREAK" "and is never excused, even with a live claim over the same file"
+expect_out "REFUSING to mark 'A' done" "the refusal is the unchanged one"
+
+# No live claim owns the broken file: an edit by an agent that has since
+# released, or a path that no longer exists, is not evidence of anything.
+reset_state
+write_crate clippy_fail
+"$TASK" claim C corona >/dev/null 2>&1
+run "done" C
+expect_status 1 "an unowned breakage is NOT excused -- absence of a claimant proves nothing"
+expect_no_out "NOT YOUR BREAK" "and claims no attribution it cannot support"
+
+section "--wait: the supported way through, and it waits on nothing else"
+
+# On your own break it must refuse at once rather than sleep: this is what makes
+# the flag safe to pass by habit.
+reset_state
+write_crate clippy_fail
+"$TASK" claim A corona >/dev/null 2>&1
+"$TASK" claim D substorm >/dev/null 2>&1
+run "done" A --wait 60
+expect_status 1 "--wait on YOUR OWN break refuses immediately"
+# Anchored: the dumped cargo log itself contains "waiting for other jobs to
+# finish", so a bare substring test here passes or fails on someone else's prose.
+expect_no_out_re '^  waiting ' "and never sleeps -- it polls a neighbour, not your code"
+
+# --wait and --force are alternatives: accepting both would let the pair mean
+# "wait, then spend the overrode-a-red-gate marker on bad timing anyway".
+run "done" A --wait --force "because I say so"
+expect_status 2 "--wait with --force is a usage error"
+run "done" A --wait 99999
+expect_status 2 "--wait beyond the ceiling is a usage error, not an all-day block"
+run "done" A --wait
+expect_status 1 "a bare --wait still parses (the seconds argument is optional)"
+
+# The whole point, end to end: a foreign breakage that CLEARS completes the task
+# from inside one command. The writer fires well before the first poll expires.
+reset_state
+write_crate clippy_fail
+"$TASK" claim C corona >/dev/null 2>&1
+"$TASK" claim D substorm >/dev/null 2>&1
+( sleep 5; write_crate green ) &
+WAIT_FIXER=$!
+run "done" C --wait 120
+wait "$WAIT_FIXER" 2>/dev/null || true
+expect_status 0 "--wait completes the task once the neighbour's tree goes green"
+expect_out_re '^  waiting ' "having actually waited rather than passed on the first attempt"
+expect_out "attempt 2" "and re-run the WHOLE gate, not just the leg that was red"
+expect_out "DONE C" "the completion is an ordinary one"
+expect_file "$DONE_DIR/C" "with an ordinary marker"
+if [[ -f "$DONE_DIR/C" ]]; then
+  OUT="$(cat "$DONE_DIR/C")"; STATUS=0
+  expect_no_out "forced: yes" "carrying no forced flag -- waiting is not overriding"
+fi
+
+section "attribution is claimed ONLY where it is sound: the citations leg names"
+echo    "PLAN.md lines, and 0.4l was refused on four anchors pointing at a path"
+echo    "3.5 had just DELETED -- belonging to no claim while being entirely 3.5's"
+
+write_sandbox_plan broken
+reset_state
+write_crate green
+"$TASK" claim C corona >/dev/null 2>&1
+"$TASK" claim D substorm >/dev/null 2>&1
+run "done" C
+expect_status 1 "a citations failure is never auto-attributed, even with a live neighbour"
+expect_no_out "NOT YOUR BREAK" "because a PLAN.md line number cannot answer whose break it is"
+expect_out "cannot be cleared or blamed automatically" "and the silence is explained rather than left to read as guilt"
+run "done" C --wait 60
+expect_status 1 "--wait does not poll a leg whose findings cannot be attributed"
+expect_no_out_re '^  waiting ' "so an unattributable break is never waited out"
+write_sandbox_plan clean
 
 section "the shell legs are SCOPED to the finishing row's own files (TOOL-11,"
 echo    "D23). A owns only Rust and must not pay for them; SH owns a script and"
