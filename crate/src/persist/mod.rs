@@ -1,0 +1,117 @@
+//! The `.aurora` document container. Task `F0`; the design is `PERSISTENCE.md`,
+//! whose §11 holds the user's decisions **P1–P10**.
+//!
+//! A document is **a deterministic byte blob produced and consumed by pure
+//! Rust**. Everything above this module — the chrome's pickers, a future
+//! autosave, a future sync service — moves blobs; nothing outside `persist`
+//! parses one. That is the single rule the whole persistence track rests on
+//! (§7.1): the moment a second representation exists, every schema change costs
+//! twice.
+//!
+//! ## What is here, and what is not
+//!
+//! This row builds the **container**: magic, framing, checksums, the `HEAD`
+//! chunk, and the version gate.
+//!
+//! ```text
+//! "AURORA\0" · container version · HEAD · … · END
+//! ```
+//!
+//! There is **no model content yet**. `DOC` (the semantic
+//! [`Document`](crate::model::Document)) and `TOPO` (the
+//! [`Topology`](crate::kernel::topo::Topology)) are `F1`'s, and they arrive as
+//! payload chunks pushed through [`Writer::push`] — the container does not change
+//! to receive them. Nothing here crosses to JavaScript either; that boundary is
+//! `F2`'s.
+//!
+//! ## The four properties this module is built to have
+//!
+//! 1. **Determinism** (§4.3.1). Equal input, identical bytes, on every host,
+//!    every time: little-endian integers, no padding, no map iteration order. It
+//!    is a tested invariant rather than a nicety because §7.2 makes `hash(bytes)`
+//!    a revision identity — the basis of skip-writes today and of delta sync the
+//!    day a server exists.
+//! 2. **Load is hostile-input parsing** (§4.3.3). The decoder never panics,
+//!    never indexes unchecked, and never allocates on a length it read out of the
+//!    file. Today the bytes are off the user's disk; the stated end state is
+//!    bytes off a network, and the parser will not be rewritten for the occasion.
+//!    Every refusal is a [`LoadError`].
+//! 3. **Forward compatibility costs one bit** (§4.1). A chunk id's first letter
+//!    is uppercase for *critical* and lowercase for *ancillary*, PNG's trick: an
+//!    old build opens a newer file that only added a thumbnail and refuses one
+//!    that added a new geometry kind. See [`ChunkId`].
+//! 4. **Identity from birth** (§4.3.6, D12). Every file carries a document
+//!    [`DocumentId`], a revision counter and its parent's [`RevisionHash`], so a
+//!    service that does compare-and-swap on lineage needs no migration — every
+//!    file ever saved already has the fields. The named extension is §7's cloud
+//!    sync, which is on the roadmap rather than speculation, which is what
+//!    `AGENTS.md` invariant 8 asks before a design leaves room for anything.
+//!
+//! ## Purity (invariant 1, P1)
+//!
+//! `persist` is pure Rust, host-tested, and hosts no `wgpu`, `wasm-bindgen` or
+//! `web-sys`. It is top-level rather than under `model/` or `kernel/` because it
+//! reads both and will host the exporters (P1) — nesting it under either half
+//! would misstate the dependency direction. Its one-line registration in
+//! `crate/src/lib.rs` is the user-sanctioned exception to that file's closure,
+//! and covers that line only.
+//!
+//! Two consequences worth stating, because they look like omissions:
+//!
+//! - **Nothing here reads a clock**, and nothing mints a [`DocumentId`].
+//!   `SystemTime::now` panics on `wasm32-unknown-unknown` and there is no entropy
+//!   source; both values arrive from the boundary, which has `Date.now()` and
+//!   `crypto.randomUUID()`.
+//! - **No dependencies** (P2). The checksum is 30 lines of CRC-32 and the ids are
+//!   opaque byte arrays, which is why the whole export roster ahead of this row
+//!   needs no crate either.
+//!
+//! ## Writing and reading one
+//!
+//! ```
+//! use aurora::persist::{ChunkId, Container, DocumentId, Head, Timestamp, Writer};
+//!
+//! let head = Head::new(
+//!     DocumentId::from_bytes([0x42; 16]),
+//!     Timestamp::from_millis(1_775_000_000_000),
+//! );
+//!
+//! let view = ChunkId::new(*b"view").expect("a legal id");
+//! let mut writer = Writer::new(&head);
+//! writer.push(view, b"a camera pose").expect("a fresh id");
+//! let bytes = writer.finish();
+//!
+//! // `view` is ancillary, so a build that has never heard of it still reads the
+//! // file; a critical chunk it did not know would refuse it instead.
+//! let file = Container::read(&bytes, &[]).expect("the file just written");
+//! assert_eq!(file.head().document, head.document);
+//! assert_eq!(file.payload(view), Some(&b"a camera pose"[..]));
+//!
+//! // Determinism: equal documents encode to identical bytes (§4.3.1).
+//! let again = Writer::new(&head);
+//! assert_eq!(again.finish(), Writer::new(&head).finish());
+//! ```
+//!
+//! And what a damaged file does instead:
+//!
+//! ```
+//! use aurora::persist::{Container, DocumentId, Head, LoadError, Timestamp, Writer};
+//!
+//! let head = Head::new(DocumentId::from_bytes([7; 16]), Timestamp::from_millis(0));
+//! let bytes = Writer::new(&head).finish();
+//!
+//! assert!(matches!(Container::read(&bytes[..bytes.len() - 1], &[]), Err(_)));
+//! assert_eq!(Container::read(b"some other format", &[]), Err(LoadError::BadMagic));
+//! ```
+
+mod bytes;
+mod chunk;
+mod container;
+mod crc;
+mod error;
+mod head;
+
+pub use chunk::{Chunk, ChunkId};
+pub use container::{Container, Writer, CONTAINER_VERSION, MAGIC};
+pub use error::{LoadError, WriteError};
+pub use head::{DocumentId, Head, RevisionHash, SchemaVersion, Timestamp, WriterVersion};

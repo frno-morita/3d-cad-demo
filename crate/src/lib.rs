@@ -22,6 +22,7 @@ pub mod geometry;
 pub mod gumball;
 pub mod kernel;
 pub mod model;
+pub mod persist;
 pub mod pick;
 pub mod snap;
 pub mod uniforms;
