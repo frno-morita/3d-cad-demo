@@ -224,6 +224,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D45 | **Every session commits its own work when its task completes: after `done` and the PLAN.md/SESSIONS.md updates, `git add` ONLY the files the session touched (claimed files plus the coordination files) and `git commit` with the task id leading the message. Never push, never amend, never rebase — the user owns the remote** | User-directed 2026-08-08. Four days of work produced ten `[WIP]` mega-commits (~35k lines): no bisect, no per-task revert, and the D41 session had to flag "66 files / ~15k insertions uncommitted" as a hazard in prose because nothing bounded it. Disjoint file ownership is exactly what makes per-task commits safe in a shared tree — two live claims stage different paths. The known seam is the shared docs (`PLAN.md`, `SESSIONS.md`, the `.aurora` TSVs): staging them whole can sweep a concurrent session's uncommitted hunks into your commit. Accepted: commits stay local, content is preserved, and the rule is to check `git status` first and name the sweep in the message when it happens. Agent-side git-write permission is granted repo-locally in `opencode.json` because the user's global opencode config denies git writes; the same file denies push/amend/rebase so the boundary is enforced, not remembered. The full step lives in `AGENTS.md` under "Ending a session". |
 | D46 | **No browser/pixel-level test exists and none is added until `1.3` lands. Accepted and recorded so it stops being re-filed; the agent that finishes `1.3` must put the question back to the user** | User accepted the recommendation 2026-08-08. Every guard is host-side — the wasm legs are `cargo check` only — so a blank canvas is the one failure every gate misses; that is a known, bounded risk rather than an oversight, and the archived queue already carries its shape (`IDEA-99`, pipeline reachability). Deferred rather than closed because the chrome worth driving does not exist until `1.3` puts the command line in the app, and a headless-browser harness is a new dev-dependency: under D22 that is a user decision with a supply-chain cost, and spending it now would guard UI that `1.3`/`3.4` are about to rewrite. REVISIT AT `1.3` DONE: that session's final report must offer the choice — one Playwright-or-equivalent smoke test (canvas non-blank, one command round-trip) versus continued manual checks. Until then, re-filing this gap is a restatement of a recorded decision and does not clear the D41 bar. |
 | D47 | **The render chord budget is `ChordBudget` in `kernel/tess.rs` — a metric newtype, 1 mm by default, ceilinged at 16 384 chords per edge — never a field of `Tolerance`; and the segment count is the linear-interpolation error bound `n = ceil(span * sqrt(max|r''| / (8 * b)))` read through `ParametricCurve`, not a formula per carrier** | Taken by `0.5c` 2026-08-08, the decision that row existed to take (`0.5b` left it open rather than freeze it by accident). `Tolerance` answers "are these two things the same" and every kernel algorithm takes it (invariant 4), so a quality knob living there would mean changing what "the same point" means to draw a smoother arc — and at `linear` = 1e-7 m a 1 m quarter-arc wants 1756 chords against 18 at 1 mm. 1 mm is the domain's own drawing tolerance and is sub-pixel wherever a storey is on screen. **Metric, not screen-space, and an argument** (`tessellate_solid_with`): the screen-adaptive budget on the roadmap is then a different *value*, needing no signature change and no dependency on `renderer.rs` from a pure module (**D12**). The bound is a theorem for any C² curve rather than a circle formula, which is what makes `Line` (zero `der2`, one chord) and the NURBS/ellipse variants `carrier.rs` names fall out of the same three lines; its one soft edge is that `max|r''|` is *sampled* at nine parameters, exact for every carrier that exists and an obligation on whoever adds one whose curvature can hide between probes. The ceiling is a bound on the vertex buffer, not a quality knob, and an edge past it is **refused** (`TessError::CurvedEdge`, which survives with that meaning) rather than drawn coarser than promised — silently missing the budget being the same class of lie as silently chording an arc. It is set where the refusal cannot reach real geometry: 16 384 chords is the circumference of a 54 km circle at the default. |
+| D48 | **A drawn curve is session-scoped drawing context, not a document object: it lives in a `CurveStore` owned by the tool runner (`command/tools/curve.rs`), and is therefore NOT undoable — a tool that only writes there reports `Effect::Context` and the runner takes no undo record** | Taken by `3.2` 2026-08-08, the decision that row existed to take. The measurement stands: `model/` has no curve representation — `Element`'s geometry is a `SolidId` and nothing in the semantic model describes a wire — so a document-resident curve is `model/` surgery, which `3.2` does not own and which nothing yet needs: `3.3`'s `ExtrudeCrv` is the only consumer on the roadmap and a session-scoped store feeds it. Rejected for the same reason a third option was: storing drawn curves as loose vertices and edges in `Snapshot::topology` would buy undo for free without touching a file this row does not own, but it mints entities that `0.4`'s validator has no rule for and that `0.3`'s derivation-based naming cannot name, quietly extending kernel semantics from a caller — worse than either option the row named. **The cost is stated rather than hidden**: `Line` completes with no undo record, because the ring holds `Snapshot`s and a record for a change outside one would push a snapshot identical to the last, costing the user a Ctrl+Z that appears to do nothing. That is the line D38 already draws around `Session`'s `cplane` and `last_point` — Rhino does not undo the drawing *context* — and it is honest here only because a drawn curve is currently invisible, unselectable and unsaved: nothing renders one. **D12 — the extension**: document-resident curves (Rhino's semantics), reached by promoting the store's entries to `Document` elements, at which point `Line` returns `Effect::Model` and undo starts working with **no change to the runner**, because the record is keyed on the reported effect and not on which tool ran. Filed as `3.5`. Entries are point lists rather than exact arcs for a second reason of the same kind: `extrude` refuses a curved profile edge outright and a swept arc needs a cylindrical `Surface`, which D17 records as unbuilt — so every profile the kernel can consume between now and Phase 6 is a polygon. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -873,12 +874,20 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
         so undoing a delete no longer restores an `Element` whose handle is
         dead. Every `History` method takes one, so the app state a command
         mutates is a `Snapshot` too. See the `1.2a` section.
-- [ ] `wasm_api`: `commandInput(text)`, `commandKey(key)`, `commandState()`.
-      Expose `PromptState` via `#[wasm_bindgen(getter_with_clone)]` — do not add
-      `serde`. UI **pulls** after each input; Rust has no push channel.
-- [ ] `src/lib/components/CommandLine.svelte` — docked top (Rhino
-      convention), autocomplete dropdown, ArrowUp history, clickable option
-      chips, global keydown focus-on-type
+- [x] `wasm_api`: `commandInput(text)`, `commandKey(key)`, `commandState()`.
+      Done 2026-08-08 (`1.3`). **`PromptState` crosses as a `wasm_bindgen`
+      *mirror*, not as the pure struct annotated in place** — this line used to
+      read "expose `PromptState` via `#[wasm_bindgen(getter_with_clone)]`",
+      which **D29** and `crate/tests/purity.rs` made impossible the moment
+      `0.7b` landed: `command/session.rs` is pure and invariant 1 forbids it
+      naming `wasm-bindgen` in any form. Still no `serde`. UI **pulls** after
+      each input; Rust has no push channel.
+- [x] `src/lib/components/CommandLine.svelte` — docked top (Rhino convention).
+      Done 2026-08-08 (`1.3`): the boundary plus a line the user can type into.
+      The autocomplete dropdown, ArrowUp history, clickable option chips and
+      global keydown focus-on-type were explicitly **out** of that row and have
+      no row of their own yet — they are affordances over `PromptState` and need
+      no further Rust.
 
 ### Phase 2 — Selection
 
@@ -960,7 +969,11 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [ ] `crate/src/command/tools/` — `Line`, `Polyline` (Close/Undo options),
       `Rectangle` (2pt/3pt/Center), `Circle` (Center-Radius/Diameter/3pt),
       `Box`, `ExtrudeCrv` (task `3.2` proves the contract with `Line`; fan the
-      other five out only after it, per the parallelism note)
+      other five out only after it, per the parallelism note). **The contract and
+      `Line` landed with `3.2`, 2026-08-08**: `Tool` + `ToolRunner`, one undo
+      record per completed command taken by the runner rather than by each tool,
+      and D48 settling where a drawn curve lives. The five remaining tools are
+      `3.3` (`ExtrudeCrv`, `Box`) and the fan-out row it leaves behind
 - [ ] `kernel/ops/extrude.rs` — creating a typed `Wall`/`Slab` element by
       context. The kernel half landed as `0.4b` (wire -> real `Solid`); what is
       left here is the *element* decision, which is a tool's job and needs
@@ -2003,8 +2016,13 @@ cap is refused rather than wrong.
 
 **The evidence, and it is structural rather than a bug to reproduce.**
 `crate/src/model/element.rs#pub const fn solid` returns an `Option<SolidId>` — a
-handle into a `Topology`, which `crate/src/wasm_api.rs#topo: Topology` owns
-*beside* the `Document` rather than inside it. `1.2`'s ring snapshots the
+handle into a `Topology`, which `crate/src/wasm_api.rs` owned in a bare `topo:
+Topology` field *beside* the `Document` rather than inside it. (That field is
+`crate/src/wasm_api.rs#state: Snapshot` since `1.3` wired the app to the ring on
+2026-08-08, which is this row's fix arriving at the caller. The old spelling is
+quoted rather than re-pointed because this paragraph is `1.2a`'s evidence and
+describes the tree as it then stood — the `0.8a` convention for a cited item that
+moves.) `1.2`'s ring snapshots the
 `Document`, so a restore returns which elements exist and what they reference,
 and returns nothing about the B-rep those references point into. Two cases, and
 they are not equally bad:
@@ -2022,6 +2040,11 @@ Neither is reachable today, because nothing wires `Session` and `History` into
 `wasm_api` yet — the Phase 1 chrome bullet is still unticked. That is why this is
 a row rather than a hotfix: it must land **before** the first drawing tool creates
 or deletes a solid through a command, not after.
+
+*Superseded 2026-08-08 and kept as the evidence this row was filed on: `1.3`
+wired both, so `App` holds one `Snapshot` and one `History` and the ring is
+reachable. The ordering argument above is what makes that safe — this row landed
+first, so the caller had one field to hold rather than two to keep in step.*
 
 **What done looks like.** The ring's snapshot unit carries the `Document` *and*
 the `Topology`, and `n` create-or-delete commands followed by `n` undos returns
@@ -7230,7 +7253,7 @@ input (returns `false` via `is_some_and`), which is the exact behaviour that let
 *before* delegating, or the `1e200` plane will report non-degenerate — swapping
 one fail-open for another.
 
-### 1.3 — Phase 1's chrome: the command line reaches the app (promoted from `IDEA-32`, 2026-08-07)
+### 1.3 — Phase 1's chrome: the command line reaches the app (promoted from `IDEA-32`, 2026-08-07) — done 2026-08-08
 
 **The evidence, re-measured this pass.** `registry.rs`, `parser.rs`,
 `session.rs` and `history.rs` are all done and all pure. Nothing outside them
@@ -7325,7 +7348,60 @@ chrome row becomes unfinishable.
 **Verify by hand.** `done` does not run `pnpm typecheck` until `TOOL-11`, and a
 bare `pnpm typecheck` reads whatever generated `pkg/*.d.ts` is on disk — `0.7c`
 measured both directions of that being wrong. Run `pnpm build:wasm:dev` **then**
-`pnpm typecheck`, in that order.
+`pnpm typecheck`, in that order. (`TOOL-11` has since landed, so `done` runs
+`typecheck` itself for a row owning a `.svelte`/`.ts` file — the build-first
+ordering still has to be done by hand, and was.)
+
+**How it landed (2026-08-08, as `substorm.20260808-151430-4b2`).**
+
+`crate/src/wasm_api.rs#fn dispatch` is the caller the coroutine needed, and it
+is the only one: `handle` the event, act on the reply, then pipe **every** reply
+through `crate/src/command/history.rs#pub fn record`, which takes a record for a
+completion and none for anything else. `Session::finish` was not touched.
+
+`App` holds a `crate/src/wasm_api.rs#state: Snapshot`, not a `Document` beside a
+`Topology` — `1.2a`'s reason applies to the caller exactly as it applied inside
+the ring, and the field it replaced (`topo: Topology`) is the one that entry
+cites as the defect.
+
+**The registry is one command, and that is a `D12` decision rather than an
+unfinished one.** A registered name is an accepted input, and withdrawing one is
+not backwards-compatible, so `crate/src/wasm_api.rs#fn command_registry` holds
+only what this build can carry out: `ZoomExtents` (alias `ze`), which is Rhino's
+own name and belongs to no later row. Every other command on the roadmap is
+already owned — `Delete`/`SelAll`/`SelNone`/`Hide`/`Show`/`Lock` are `2.3`'s,
+and `3.4`'s brief says in as many words that it is the row which adds the Phase 3
+tool specs to *this* registry. Registering those names now would hand the user
+six commands that start, ask nothing and end.
+
+**What `3.4` inherits, and what it must change.** `dispatch`'s `Started` arm
+runs the command and finishes it in the same turn, which is the path
+`command/session.rs` documents for a command that asks nothing (`SelAll`). That
+is the whole of what a build with no tool contract can do — `CommandSpec` carries
+no execution closure — so the arm is where a tool's first `Prompt` gets asked
+instead once `3.2` lands. Dispatch is on the **canonical name**, because a
+`CommandId` is opaque and there is nothing else to match on yet.
+
+**Two conditions gate a record, not one, and `3.2` settled that the same day.**
+`History::record` decides whether the *reply* is a completion; `dispatch` decides
+whether there is anything to record at all, because the ring holds `Snapshot`s
+and `ZoomExtents` moves the camera, which is not in one. Recording it anyway
+would push a snapshot identical to the last and cost a `Ctrl+Z` that appears to
+do nothing — the cost **D48** names in writing. `perform` therefore returns a
+`bool`. That is the same rule
+`crate/src/command/tools/runner.rs#pub struct ToolRunner` states with a type
+(`Effect::Model`), and the typed one is what survives: **`3.4` should delete
+`perform` and its `bool` when it routes commands through the runner**, rather
+than keeping two callers of `History::record`.
+
+**The mirror drift check is in `crate/tests/purity.rs`, not a new file.** The
+row's `files:` column was widened for it (user-directed): `wasm_api.rs` is
+`wasm32`-gated so D40 forbids a test module in it, the other three files are
+TypeScript, and a new file under `crate/tests/` is `SETUP-3`'s under **D31**.
+`crate/tests/purity.rs#fn every_mirror_matches_the_pure_type_it_mirrors` compares
+all four mirrors' member lists — names, order, and field types with the mirror's
+declared renames undone — and the header section "D29's bill" records which of
+the four drifts the compiler already catches and which three it cannot.
 
 ### GATE-1 — the seed scene becomes one source (D44, promoted from `IDEA-44`, 2026-08-08) — done 2026-08-08
 
@@ -7450,7 +7526,58 @@ no-constraint path*, so a corrupt command state cannot surface later as a bug
 that only appears once the user switches Ortho on. All six defects above were
 mutation-checked red, then reverted.
 
-### 3.2 — the tool contract, proven by `Line` (Phase 3, filed 2026-08-08)
+### 3.2 — the tool contract, proven by `Line` (Phase 3, filed 2026-08-08, done 2026-08-08)
+
+**What landed (done 2026-08-08 by `keogram.20260808-151511-cce`).**
+`crate/src/command/tools/` holds the contract
+(`crate/src/command/tools/mod.rs#pub trait Tool`: `spec` / `begin` / `advance` /
+`commit`), the loop that drives it
+(`crate/src/command/tools/runner.rs#pub struct ToolRunner`) and `Line`. **The
+undo rule is structural, not per-tool**: the runner is the only caller of
+`History::record` for a tool, so no tool can forget to take a record or take
+two, the same way `record` reading the reply means no caller has to know which
+replies count. It ends a run in `1.2`'s order — apply, finish, record — and on
+the Enter-at-a-prompt path it passes the session's own `Reply::Completed`
+through instead of calling `finish` a second time, which would return `Noop` and
+silently cost that command its record; that is the trap `history.rs` documents,
+and it is now a test rather than a warning
+(`a_command_the_session_ends_is_committed_and_recorded`).
+
+**The decision this row owned: where a drawn curve lives — `D48`,
+session-scoped.** A `CurveStore` in `crate/src/command/tools/curve.rs`, owned by
+the runner, holding generational `DrawnCurveId` handles (invariant 7 — the crate's
+ninth id space). The consequence is stated rather than buried: **a drawn curve
+is not undoable**, because the ring holds `Snapshot`s and the store is not in
+one. `Line` therefore reports `Effect::Context` and the runner records nothing —
+the honest report, against the alternative of pushing a snapshot identical to
+the last and costing the user an undo press that appears to do nothing. The
+third option nobody offered, and the one worth refusing in writing: loose
+vertices and edges in `Snapshot::topology` would buy undo without touching an
+unowned file, and mints entities `0.4`'s validator has no rule for and `0.3`
+cannot name. Full reasoning in the decision log.
+
+**What a tool cannot see, deliberately.** A tool asks with a `Prompt` and
+receives an `Answer`; nothing in `tools/` can tell whether a point was typed,
+clicked, snapped or pulled onto an Ortho axis, and nothing there imports `snap`
+or `constraint`. That is `3.4`'s loop on one side of the seam and a scripted
+`CommandEvent` on the other, which is what makes the whole of Phase 3's
+behaviour testable with no viewport. **The trap left for `3.3`**:
+`Session::finish` takes the active command, so `session.options()` is empty by
+the time a command completes — including on the Enter path, where the session
+finishes itself before the runner sees anything. A tool needing `Height=3.2`
+must capture it when `Reply::OptionSet` arrives; the runner ignores that reply
+today because no tool here has an option, and adding the `Tool` method for it is
+`3.3`'s, in `3.3`'s own directory.
+
+**Tests.** 29 in-module plus 2 doctests, 12 mutations caught and reverted —
+including a record taken before the change instead of after, a record taken for
+every completion rather than only a model change, a cancelled command keeping
+its half-built tool, a tool outliving its run, and the coincidence band moved
+from `join` to `linear`. `Line` refuses a zero-length line at the *document's*
+tolerance (D8), not a default this module chose, and the refusal band is
+`Tolerance::points_join` — the exact test `extrude` applies before it refuses
+`CoincidentCorners`, so a curve the store accepts is not one the kernel then
+rejects as degenerate.
 
 **Evidence.** Phase 3 lists six tools sharing one contract, and the
 parallelism note orders ONE first: "Parallelise only *after* one tool is
@@ -7526,6 +7653,73 @@ regeneration — Phase 7.
 replaces; the context heuristic must be a named function so replacing it is
 one edit.
 
+**What `3.2` left you** (2026-08-08). The contract is
+`crate/src/command/tools/mod.rs#pub trait Tool` — `spec` / `begin` / `advance` /
+`commit` — and `Line` is the worked example beside it. Three things this row
+will hit that are not obvious from reading the trait:
+
+- **Options do not survive the command.** `Session::finish` takes the active
+  command, so `session.options()` is empty by the time a completion is
+  observable — including on the Enter-at-a-prompt path, where the session
+  finishes *itself* before the runner sees the reply. `Height=`/`Class=` must
+  therefore be captured when `Reply::OptionSet` arrives. The runner ignores that
+  reply today because no tool has an option; adding the `Tool` method for it is
+  this row's, in this row's own directory, and is additive.
+- **Report `Effect::Model`.** A tool that mints an `Element` writes the
+  `Snapshot`, and the runner takes exactly one undo record for that and none for
+  anything else (**D48**). A `Box` that reported `Context` would build geometry
+  the user cannot undo.
+- **The profile comes from `crate/src/command/tools/curve.rs#pub struct
+  CurveStore`**, reachable as `Workspace::curves`, and a `DrawnCurve` is a point
+  list: `Profile::polygon(curve.points(), &[])` closes the ring itself, so an
+  open two-point `Line` correctly fails `ExtrudeError::RingTooShort` rather than
+  silently extruding a sliver.
+
+**One addition this row should make, because it owns the directory and `3.4`
+does not** (filed by `3.2`, 2026-08-08). `ToolRunner::handle` takes a
+`CommandEvent`, so the only way to answer a prompt today is a typed line. `3.4`'s
+acquisition loop produces an already-snapped, already-constrained **point**, and
+its only route in is `format!` plus a re-parse — exact for f64 in Rust, and
+still absurd. The missing entry point is `answer(&Answer, &mut ToolContext)`,
+sharing the existing advance/commit path and calling
+`Session::set_last_point` on the way through, which is what keeps `r5,0` and
+Ortho's reference correct after a click; `session.rs` documents that setter as
+existing for exactly "a click, a snap, a gumball drag". `3.2` did not build it
+because it would have shipped with no caller, which is the defect this repo
+keeps filing (`IDEA-141`, `1.4`, `0.8b`). Build it here, with `3.4` as the
+caller, or hand it to whoever claims `3.4` by widening that row's `files`.
+
+### 3.5 — drawn curves become document objects (filed by `3.2`, 2026-08-08)
+
+**Evidence.** `D48` put drawn curves in a session-scoped `CurveStore` and stated
+the cost in the same breath: the undo ring holds `Snapshot`s, the store is not in
+one, so **a drawn `Line` cannot be undone and does not survive the session**.
+That is defensible only while a drawn curve is invisible and unselectable, which
+it is today — nothing renders one. `3.4` changes that: the moment a rubber band
+and a tool palette reach the app, a user draws a line, presses Ctrl+Z and
+nothing happens. This is the D12 extension `D48` named, filed rather than left
+as a comment because its trigger is a row already on the board.
+
+**What done looks like.** A curve representation in `model/` — the shape
+question this row owns: an `Element` whose geometry is a curve rather than a
+`SolidId`, or a second arena on `Document` beside the elements. Decide and record
+it here. Then: `Line` writes there and returns `Effect::Model`, so the existing
+runner takes the record with **no change to the runner** — that is the property
+`3.2` built for, and if it does not hold, the runner is what is wrong, not this
+row's design. `CurveStore` retires or becomes a cache; `ExtrudeCrv` reads
+document curves. One undo record per completed command, and an undone `Line`
+leaves no orphan behind.
+
+**Must not.** Do not widen `Snapshot` to carry a third field as a shortcut —
+`history.rs` is `1.2`'s and the pair is a type precisely so that document and
+topology cannot drift; a curve that belongs to the model belongs *in* the model.
+No renderer work: drawing curves is separate and unfiled.
+
+**D12 room.** Exact arcs. Entries are point lists today because `extrude`
+refuses a curved profile edge and a swept arc needs a cylindrical `Surface`,
+which D17 records as unbuilt; a document curve should not foreclose one, so give
+it a representation that can carry `Curve::Arc` even if nothing mints one yet.
+
 ### 3.4 — Phase 3 reaches the app (filed 2026-08-08)
 
 **Evidence.** `1.3` builds the command line and the app's `Registry`; without
@@ -7555,6 +7749,23 @@ the preview rides the pointer events that already cross).
 finding about `0.8b`'s API — stop and file it, do not widen this row.
 `CommandLine.svelte` is `1.3`'s; do not restyle it.
 
+**What `1.3` left you in `wasm_api.rs`** (2026-08-08). The `App` holds one
+`Session` over `crate/src/wasm_api.rs#fn command_registry`, and adding the Phase
+3 tool specs to *that* function is this row — the registry deliberately holds one
+command (`ZoomExtents`) because a registered name is an accepted input and
+withdrawing one is not backwards-compatible (**D12**). Two things to change
+rather than extend:
+
+- **`crate/src/wasm_api.rs#fn dispatch` runs a command and finishes it in the
+  same turn**, which is the path `session.rs` documents for a command that asks
+  nothing. Its `Reply::Started` arm is where a tool's first `Prompt` is asked
+  instead, through `crate/src/command/tools/runner.rs#pub struct ToolRunner`.
+- **Delete `App::perform` and its `bool` when you do.** It gates the undo record
+  on "did this change the `Snapshot`" (**D48**) because `ZoomExtents` moves the
+  camera and a record for that costs a `Ctrl+Z` that appears to do nothing. The
+  runner already states that rule with a type (`Effect::Model`), so keeping both
+  would be two callers of `History::record` — the thing `1.2` put in one place.
+
 **Where the toggle state lives** (from `3.1`, 2026-08-08). `Session` holds the
 active CPlane and the last point but **no** constraint state, and `session.rs`
 is not in this row's `files` — so the `Constraints` the toggles drive belong in
@@ -7567,6 +7778,23 @@ constraint applies" — so the loop passes it straight through.
 **D12 room.** SmartTrack: the overlay channel and the reference-point seam
 (named in `3.1`/`3.2`) are where inference lines arrive; nothing here may
 hardcode "exactly one rubber-band segment" into the producer calls it makes.
+
+**How the tools attach** (from `3.2`, 2026-08-08). The `App` holds one
+`crate/src/command/tools/runner.rs#pub struct ToolRunner` beside its `Session`,
+registers each tool with `ToolRunner::register::<Line>(&mut registry)` — which
+puts the spec in the `Registry` and the factory in the runner in one call, so a
+command cannot be registered without its behaviour — and routes every command
+event through `ToolRunner::handle`, borrowing session, snapshot and history as a
+`ToolContext` per event. **`1.3` already takes the undo record for the app's own
+`dispatch`; the runner takes it for a tool, so a tool event must not be recorded
+twice** — decide which one owns the call and say so where the wiring lives. A
+command with no tool registered is left running deliberately, for exactly that
+split. **The pointer path needs an entry point that does not exist yet**:
+`handle` takes a `CommandEvent`, so a clicked-and-snapped point can only get in
+as text. The shape and the reason are recorded under `3.3`, which owns
+`crate/src/command/tools`; if `3.3` has not landed when this row is claimed,
+widen this row's `files` to include that directory rather than round-tripping a
+`DVec3` through a string.
 
 ### 1.4 — the wireframe view mode reaches the UI (filed by `0.8b`, 2026-08-08)
 
@@ -7597,6 +7825,243 @@ surface turns out to be wrong, stop and report rather than widening into
 Both `1.3` and `3.4` restructure `state.svelte.ts` and `AppShell.svelte`, so
 wiring a toolbar button before them is rework — and it is a leaf either way, so
 nothing waits on it.
+
+### The F-track — files: save/load and exchange formats (filed 2026-08-08, user-directed)
+
+Nine rows — `F0`, `F0a`, `F1`–`F7` — filed at the user's direction from
+`PERSISTENCE.md`, the persistence track's reference, which holds the full
+design and the user's resolved decisions **P1–P10** (its §11). The sections
+below are claim-time briefs; where a brief and `PERSISTENCE.md` disagree,
+`PERSISTENCE.md` wins and the disagreement is a defect to report. The far
+work (F8+: IFC import, merge/insert, the cloud `DocumentStore` backend, the
+P10 translation service) is deliberately NOT filed — each is a design round
+of its own, and the first two are the first server work this repo will ever
+schedule.
+
+### F0 — native container skeleton (filed 2026-08-08)
+
+**Evidence.** PERSISTENCE.md §4: the native format is a chunked binary
+container (P2), extension `.aurora`, magic `AURORA\0` (P3). No serialization
+code exists anywhere in the repo today.
+
+**What done looks like.** A new top-level pure module `crate/src/persist/`:
+chunk framing (`id | length | payload | checksum`), the PNG-style
+critical/ancillary case bit, the HEAD chunk (schema version, writer version,
+document UUID, revision, parent-revision hash, feature counter, timestamps),
+the END whole-file checksum, and a version gate that refuses
+newer-than-known critical content. Hostile-input tests per §9: truncation,
+oversized declared lengths, wrong checksums — a typed `LoadError` every
+time, never a panic. No model content yet: DOC/TOPO codecs are `F1`'s.
+
+**The lib.rs exception.** "Rules for every agent" rule 3 and the tasks.tsv
+header both say never edit `crate/src/lib.rs`. **P1 is the recorded,
+user-sanctioned exception, and it covers exactly one line:**
+`pub mod persist;`. Nothing else in that file changes, and the closure
+stands for everyone after.
+
+**Must not.** No dependencies (P2 — rule 4 stands; the whole export roster
+needs none). No `crate/tests/` file — that directory is `SETUP-3`'s;
+persist's tests live inline in the pure module (D40 concerns wasm-gated
+files, which persist is not). No wasm_api surface — that is `F2`.
+
+**D12 room.** The chunk table is the named seam for VIEW/THMB (ancillary)
+and for partial sync (PERSISTENCE.md §7.7). Keep the case bit honest; do
+not build THMB.
+
+### F0a — colour and label move model-side (filed 2026-08-08)
+
+**Evidence.** P5, PERSISTENCE.md §2: object colour and label live only in
+the render mirror (`DocumentSolid` in `wasm_api.rs`), so the first save
+would silently drop them. `crate/src/model/element.rs#pub struct Element`
+already carries an optional name.
+
+**What done looks like.** `Element`'s name documented as the label's single
+source of truth (the JS-side duplicate dies at `F2`, not here). `Element`
+gains a colour override: `Option<[u8; 4]>` — bytes, not floats: exact
+equality, deterministic encoding, and colour is not geometry, so invariant 2
+does not apply — with accessors in the file's existing style, documented as
+an **override channel, never final authority**, exactly the rule D20 wrote
+for `visible`, so Phase 7 materials layer on additively.
+
+**Must not.** Do not wire the renderer or `wasm_api.rs` to read it — the
+mirror sync is `2.3`-shaped work, and `2.3` now depends on this row. No
+visibility (that is `2.3`'s), no materials, no per-face colour.
+
+**D12 room.** Phase 7 resolves appearance from layered channels; this field
+is one channel and its doc says so.
+
+### F1 — the Snapshot round-trips through bytes (filed 2026-08-08)
+
+**Evidence.** PERSISTENCE.md §4. The save unit is
+`crate/src/command/history.rs#pub struct Snapshot`, and both arena types
+(`crate/src/model/store.rs#pub struct Arena`,
+`crate/src/kernel/topo/store.rs#pub struct Arena`) already state in their
+doc comments that they will be serialised. A faithful encoding preserves
+slot index, generation and free list exactly, or every stored id breaks
+(invariant 7).
+
+**What done looks like.** `encode(&Snapshot) -> Vec<u8>` and
+`decode(&[u8]) -> Result<Snapshot, LoadError>` in `persist/`, covering DOC
+(elements, levels, relations, tolerance, display unit, georef), TOPO (six
+arenas, carriers, persistent names) and VIEW (camera pose — ancillary,
+outside identity, P4; `OrbitCamera`'s fields are already public). Raw-parts
+access stays in the owning files — this row's `files` list — as
+`pub(crate)` accessors with checked rebuild constructors: serialization is
+not a licence to make representation public, and `Tolerance` re-enters
+through its checked constructor (it currently exposes no read-back, which
+is why `crate/src/kernel/tol.rs` is in the list). Tests are §9's:
+round-trip `==` across representative documents (voids, through-holes,
+worked free lists, retired slots, georef on and off),
+equal-snapshots-encode-identically, id stability (stale generations still
+miss after load), feature-counter continuation minting no duplicate
+`PersistentName`, and decoded-invalid refused by the existing validators.
+Commit the first frozen fixture (P6).
+
+**Must not.** Never persist `crate/src/kernel/tess.rs#pub struct
+RenderOrigin` (derived, D8) or any cache. No remap-on-load. No wasm_api
+exports (`F2`). No new deps (P2).
+
+**D12 room.** Selection joins the snapshot one day — `history.rs` names it
+as the next field — so build the DOC codec so a new field is a version
+bump, not a redesign.
+
+### F2 — first user-visible save/load (filed 2026-08-08)
+
+**Evidence.** PERSISTENCE.md §5. Blocked on `1.3` (the app must hold the
+command line and `Snapshot`-shaped state) and on `3.4` — the latter purely
+because `crate/src/wasm_api.rs` and this chrome are single-owner files that
+`3.4`, `4.1` and `SETUP-3` already queue for; the dep orders the rows and
+takes nothing from them, and `4.1`/`1.4` gained a dep on this row for the
+same reason in the other direction.
+
+**What done looks like.** `saveDocument() -> Uint8Array` /
+`loadDocument(bytes)` with typed refusals crossing by the D29 mirror
+pattern; a File group in the toolbar (New/Open/Save/Save As), File System
+Access API with Blob-download fallback, drag-drop of `.aurora` onto the
+viewport; a dirty flag exposed from Rust ("modified since last save") wired
+to `beforeunload`; open-on-boot bypasses the seed
+(`crate/src/wasm_api.rs#pub fn seed` stops being unconditional); a
+`listObjects()` export repopulates the JS object list so the model stays
+the one source. Loading replaces the snapshot and resets history — a load
+is a new baseline; importing *into* a document is
+`crate/src/command/history.rs#pub fn push` and belongs to later rows.
+
+**Must not.** No format knowledge in TypeScript — JS moves bytes. No OPFS
+(`F3`). No export formats (`F4`–`F6`). Do not restyle `CommandLine.svelte`
+(`1.3`'s) or `SnapBar.svelte` (`3.4`'s).
+
+**D12 room.** Keep the chrome's file handling behind one small module so
+`F3`'s `DocumentStore` slots under it without touching the menu.
+
+### F3 — local-first complete: autosave, recovery, DocumentStore (filed 2026-08-08)
+
+**Evidence.** PERSISTENCE.md §5 (the P8 policy) and §7.4 (the storage
+interface is the cloud seam).
+
+**What done looks like.** A `DocumentStore { list, read, write, remove }`
+interface over `(id, revision, bytes)` with an OPFS implementation;
+event-driven autosave — 30 s idle after a change, a 2 min ceiling while
+continuously dirty, tab blur — skipping the write when the critical-chunk
+hash is unchanged (P4); the last 10 autosave revisions plus the last
+explicit save retained, oldest evicted first under quota pressure; a
+recovery prompt on boot when OPFS holds a revision newer than the last
+explicit save; Web Locks so two tabs cannot autosave one document.
+
+**Must not.** No server, no sync, no cloud backend — the interface exists
+precisely so that backend is additive later (F8+). No Rust changes:
+encoding is `F1`'s and the boundary is `F2`'s — if either is insufficient,
+stop and file it.
+
+**D12 room.** The interface IS the named extension point (PERSISTENCE.md
+§7.4): a cloud backend later implements the same five methods.
+
+### F4 — mesh exporters: glTF, OBJ, STL (filed 2026-08-08)
+
+**Evidence.** PERSISTENCE.md §6.1. Tessellation's exporter-relevant
+properties are already pinned by tests: CCW winding from outside, per-face
+vertices, voids with inward normals, deterministic output.
+
+**What done looks like.** Pure writers in `persist/`: `.glb` (one node per
+element, name and class in `extras`, a root rotation for glTF's Y-up —
+never rewrite vertices, invariant 5 holds inside the model), OBJ
+(full-precision text, one `o` per element), binary STL. Tessellate at an
+export origin — model space; `RenderOrigin` never leaks into an export.
+Curved-edge refusals surface per object, never as silent omission. Tests:
+divergence-theorem volume of the exported geometry matches the kernel's.
+
+**Must not.** No boundary/menu hooks — those follow on `F2`'s surface once
+both exist, as a separate filing. No chord-budget changes (`0.5c` owned
+that policy). No new deps: all three formats are hand-writable, and that
+is why they are the roster (P2).
+
+**D12 room.** glTF `extras` is the named carrier for BIM metadata readable
+by viewers that will never open IFC.
+
+### F5 — DXF plan export (filed 2026-08-08)
+
+**Evidence.** PERSISTENCE.md §6.2.
+
+**What done looks like.** A pure ASCII DXF writer (R2000 generation):
+LWPOLYLINE/LINE/ARC/CIRCLE; element footprints and level outlines; one DXF
+layer per level or per element class, documented as an **export artefact**
+— D20 stands, the model has no Layer entity. Deterministic output; the
+georef offset choice (site vs local coordinates) per §6's shared rules.
+
+**Must not.** No DWG (P10 — the translation service's). No section cuts:
+sections are solid∩plane, Phase 6's machinery — do not build a second
+slicer for export.
+
+**D12 room.** Keep entity emission separate from geometry gathering, so
+Phase 6's sections arrive as a new source rather than a rewrite.
+
+### F6 — IFC4 export, the flagship (filed 2026-08-08)
+
+**Evidence.** PERSISTENCE.md §6.3. The mappings are pinned in code —
+`crate/src/model/element.rs#pub const fn ifc_type`,
+`crate/src/model/document.rs#pub const fn ifc_type`,
+`crate/src/model/georef.rs#pub struct MapConversion` — which is what makes
+this a transcription, not a design.
+
+**What done looks like.** A pure SPF (STEP Part 21) writer producing IFC4:
+IfcProject, one synthesized IfcSite and IfcBuilding, an IfcBuildingStorey
+per Level with the aggregation/containment relations; elements as their
+pinned classes with IfcLocalPlacement relative to their storey (level-less
+elements attach to the building); geometry as IfcPolygonalFaceSet in f64
+model coordinates, voids included; property sets; SI metres;
+IfcMapConversion/IfcProjectedCRS written back exactly as stored. GlobalIds
+derive deterministically from document UUID + entity identity and are
+STABLE across two exports of one document — that stability is a test (§9),
+because consumers diff successive IFC drops by GlobalId. Structural schema
+checks run host-side; element volumes in the IFC match the kernel's.
+
+**Must not.** No IFC2x3 (P7 — only when a real consumer is named). No
+parametric IfcExtrudedAreaSolid — that is the D25 dividend for Derived
+elements, later and additive. No `.ifczip`.
+
+**D12 room.** The SPF serializer is deliberately schema-agnostic under the
+IFC mapping: STEP AP242 later is the same Part 21 encoding with a
+different schema (PERSISTENCE.md §6.4).
+
+### F7 — DXF import, the parser half (filed 2026-08-08)
+
+**Evidence.** PERSISTENCE.md §6.5: DXF in is the first importer —
+footprint polylines as drawing input for the trace-the-survey workflow.
+
+**What done looks like.** A pure, host-tested DXF reader in `persist/`:
+LWPOLYLINE/POLYLINE/LINE/ARC/CIRCLE from model space into f64 polyline
+profiles — the shape the drawing tools and `kernel::ops::extrude` consume —
+with the hostile-input posture of §9: refusals typed, never a panic, and
+entities beyond the curve set the kernel can hold (splines) refused with a
+named error rather than approximated.
+
+**Must not.** The app hook — opening/drag-dropping a `.dxf`, minting
+anything into the document, `crate/src/command/history.rs#pub fn push`
+wiring — follows `F2`'s surface as a separate filing and is NOT this row:
+no `wasm_api.rs`, no chrome files.
+
+**D12 room.** Underlay display (a DXF drawn as reference linework) is the
+named later consumer: return a neutral parsed model, not extrude-ready
+profiles only.
 
 ### Rules for every agent
 

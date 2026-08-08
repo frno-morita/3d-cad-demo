@@ -16,7 +16,15 @@ import {
 // the generator would be a second copy of an ABI (D44's lesson, in miniature):
 // rename a field in Rust and this import fails, a hand-written interface would
 // not.
-import type { ObjectHandle } from "../../../pkg/aurora.js";
+import type { ObjectHandle, PromptState } from "../../../pkg/aurora.js";
+// `PromptKey` and `PromptMode` are `wasm-bindgen` enums, so unlike the two
+// above they are needed as *values*: `PromptKey.Escape` is what `commandKey`
+// takes. Imported from the same module for the same reason, and it costs
+// nothing — `bridge` already imports it, and ES modules are instantiated once,
+// so this adds a named binding rather than an edge. `bridge.ts` re-exports
+// `Projection` and `StandardView` and would be the tidier door, but it is not
+// this row's file.
+import { PromptKey, PromptMode } from "../../../pkg/aurora.js";
 
 export type Status = "idle" | "initializing" | "ready" | "unsupported" | "error";
 
@@ -69,11 +77,97 @@ const SEED_OBJECTS: ReadonlyArray<{ kind: string; detail: string }> = [
 /** Used when the seed grows a shape before this list learns its name. */
 const UNNAMED_SEED_OBJECT = { kind: "Object", detail: "Seed scene" } as const;
 
+/**
+ * The command prompt as the widget sees it: a plain value, with no `free()` and
+ * nothing to keep alive.
+ *
+ * A copy of the core's `PromptState` rather than the thing itself, because that
+ * one is a `wasm-bindgen` **class** — a pointer into the module's linear memory
+ * with a `free()` — and parking a pointer wrapper in reactive state is exactly
+ * the leak `2.1a` refused for object ids. The copy is taken and the original
+ * freed in `readPrompt` below, which is the only place in the codebase that
+ * calls `free()`.
+ *
+ * Field names are camelCase here and snake_case across the boundary
+ * (`default_keyword`): this is the chrome's own type, and `readPrompt` is the
+ * one place the two spellings meet.
+ */
+export interface Prompt {
+  /** What the session is waiting for. */
+  mode: PromptMode;
+  /** Canonical name of the running command, if any. */
+  command: string | undefined;
+  /**
+   * The prompt text. **Empty when idle**, by the core's design: the widget
+   * renders its own `Command` label rather than having one baked into Rust.
+   */
+  message: string;
+  /** Keywords the prompt accepts, in declaration order. */
+  keywords: string[];
+  /** Which keyword Enter would answer with. */
+  defaultKeyword: string | undefined;
+  /** Names offered after an ambiguous token. */
+  candidates: string[];
+  /** The last input's failure, if it failed. */
+  error: string | undefined;
+}
+
+/**
+ * What the prompt is before the core exists, and what it falls back to if a
+ * call is made without one.
+ *
+ * A fresh object each time rather than a shared constant: it is assigned into
+ * `$state`, and one value handed out twice would be one proxy shared by two
+ * assignments.
+ */
+function idlePrompt(): Prompt {
+  return {
+    mode: PromptMode.Idle,
+    command: undefined,
+    message: "",
+    keywords: [],
+    defaultKeyword: undefined,
+    candidates: [],
+    error: undefined,
+  };
+}
+
+/**
+ * Copy a `PromptState` out of wasm memory and free it.
+ *
+ * The `finally` is the point: the copy is seven field reads, and any of them
+ * throwing would otherwise leak the allocation. One `free()`, one place.
+ */
+function readPrompt(raw: PromptState | undefined): Prompt {
+  if (raw === undefined) return idlePrompt();
+  try {
+    return {
+      mode: raw.mode,
+      command: raw.command,
+      message: raw.message,
+      keywords: raw.keywords,
+      defaultKeyword: raw.default_keyword,
+      candidates: raw.candidates,
+      error: raw.error,
+    };
+  } finally {
+    raw.free();
+  }
+}
+
 export class AuroraState {
   status = $state<Status>("idle");
   errorMessage = $state<string | null>(null);
   projection = $state<Projection>(Projection.Perspective);
   objects = $state<ObjectEntry[]>([]);
+  /**
+   * The command prompt, re-read after every input.
+   *
+   * **Pulled, never pushed.** Rust has no channel into JS (D1), so this is only
+   * ever assigned from the return value of a call the chrome made — which is
+   * why the three `command*` methods below all end the same way.
+   */
+  prompt = $state<Prompt>(idlePrompt());
 
   #aurora: Aurora | null = null;
 
@@ -97,6 +191,7 @@ export class AuroraState {
       aurora.start();
       this.status = "ready";
       this.seedExampleScene();
+      this.refreshPrompt();
     } catch (error) {
       this.status = "error";
       this.errorMessage = error instanceof Error ? error.message : String(error);
@@ -163,6 +258,39 @@ export class AuroraState {
   }
 
   /**
+   * Submit one line of command input, exactly as typed.
+   *
+   * One submission is one input — the core's parser never splits on whitespace
+   * — so `""` is Enter, which repeats the last command when idle and answers
+   * the pending prompt's default keyword when one is running.
+   */
+  commandInput(text: string): void {
+    this.prompt = readPrompt(this.#aurora?.commandInput(text));
+  }
+
+  /**
+   * Cancel the running command, or clear the message when idle.
+   *
+   * Named for what Escape *means* rather than for the key, because the key is
+   * the caller's business and the core takes a `PromptKey`, not a DOM key
+   * string.
+   */
+  cancelCommand(): void {
+    this.prompt = readPrompt(this.#aurora?.commandKey(PromptKey.Escape));
+  }
+
+  /**
+   * Re-read the prompt without submitting anything.
+   *
+   * What the widget renders on mount. It is also the read for anything that
+   * changes the prompt without input — a tool asking its next question, once
+   * Phase 3's tool contract lands.
+   */
+  refreshPrompt(): void {
+    this.prompt = readPrompt(this.#aurora?.commandState());
+  }
+
+  /**
    * A small starter scene so the viewport is not empty on first load.
    *
    * **The scene itself is Rust's** (D44): `seed()` builds it from
@@ -217,4 +345,4 @@ function fmt(value: number): string {
 }
 
 export const aurora = new AuroraState();
-export { Projection, StandardView };
+export { Projection, PromptMode, StandardView };

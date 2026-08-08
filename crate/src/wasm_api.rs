@@ -70,6 +70,36 @@
 //! reads the same constants this exports. Nothing new crosses the boundary for
 //! it: `seed()` drives the three `add_*` methods below and hands back the ids
 //! they already return.
+//!
+//! # The command line: one [`Session`], and the caller drives it (`1.3`)
+//!
+//! [`commandInput`](Aurora::command_input), [`commandKey`](Aurora::command_key)
+//! and [`commandState`](Aurora::command_state) are the whole of Phase 1's
+//! boundary. The [`App`] holds **one** [`Session`] over **one** [`Registry`],
+//! built by [`command_registry`] — there is no second one anywhere, and the
+//! `#[cfg(test)]` fixtures inside `command/` are not it.
+//!
+//! Three properties, each of which is a decision made elsewhere and honoured
+//! here rather than re-taken:
+//!
+//! * **The UI pulls; Rust never pushes.** There is no channel into JS (**D1**),
+//!   so every export here hands back a [`PromptState`] the caller asked for.
+//!   `commandInput` returning one is still a pull — it saves the round trip the
+//!   widget would otherwise make immediately — and `commandState` exists for the
+//!   read that follows no input, which is what the widget renders on mount.
+//! * **The session is a coroutine this file advances.** `command/session.rs`
+//!   says so: `handle` reports what happened and the *caller* decides whether to
+//!   `ask` again or to `finish`. [`App::dispatch`] is that caller.
+//! * **The undo record is taken here, never in `Session::finish`.** `1.2` proved
+//!   it cannot be taken there — `finish` also runs from inside `handle`, so a
+//!   snapshot taken in it predates the command's own effect. Every reply goes
+//!   through [`History::record`], which takes a record for a completion and none
+//!   for anything else, so the rule lives in one place and there is no call to
+//!   forget.
+//!
+//! What is deliberately **not** here: no autocomplete, no line history, no
+//! clickable option chips. Those are affordances over `PromptState` and belong
+//! to the widget, not to the boundary.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -80,6 +110,9 @@ use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
 use crate::camera::{self, OrbitCamera};
+use crate::command::history::{History, Snapshot};
+use crate::command::registry::{CommandId, CommandSpec, Registry};
+use crate::command::session::{self, CommandEvent, Reply, Session};
 use crate::geometry::seed;
 use crate::geometry::OverlayDepth;
 use crate::kernel::ops::extrude::{extrude, Profile};
@@ -219,6 +252,188 @@ impl From<StandardView> for camera::StandardView {
     }
 }
 
+/// JS-facing mirror of [`session::Mode`].
+///
+/// **Renamed on the way across, and that is the one liberty a mirror takes.**
+/// `Mode` is a fine name inside `command/session.rs`, where the module says what
+/// it is the mode *of*; exported it would be a bare `Mode` in a flat JavaScript
+/// namespace that already holds `Projection` and `StandardView`. The rename is
+/// declared to the drift check in `crate/tests/purity.rs` rather than inferred,
+/// so it costs a line there and buys a readable `pkg/aurora.d.ts`.
+///
+/// The variants and their order are the JS ABI — see the note above.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PromptMode {
+    Idle,
+    Running,
+    AwaitingPoint,
+    AwaitingNumber,
+    AwaitingKeyword,
+}
+
+/// Idle, matching [`session::Mode`]'s own default. Written out rather than
+/// derived because `#[wasm_bindgen]` owns the enum's attributes.
+impl Default for PromptMode {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+impl From<session::Mode> for PromptMode {
+    fn from(value: session::Mode) -> Self {
+        match value {
+            session::Mode::Idle => Self::Idle,
+            session::Mode::Running => Self::Running,
+            session::Mode::AwaitingPoint => Self::AwaitingPoint,
+            session::Mode::AwaitingNumber => Self::AwaitingNumber,
+            session::Mode::AwaitingKeyword => Self::AwaitingKeyword,
+        }
+    }
+}
+
+impl From<PromptMode> for session::Mode {
+    fn from(value: PromptMode) -> Self {
+        match value {
+            PromptMode::Idle => Self::Idle,
+            PromptMode::Running => Self::Running,
+            PromptMode::AwaitingPoint => Self::AwaitingPoint,
+            PromptMode::AwaitingNumber => Self::AwaitingNumber,
+            PromptMode::AwaitingKeyword => Self::AwaitingKeyword,
+        }
+    }
+}
+
+/// JS-facing mirror of [`session::Key`]: a key the prompt reacts to that is not
+/// a submitted line.
+///
+/// **An enum rather than the DOM's `KeyboardEvent.key` string**, per **D12**.
+/// A string would accept every key name there is, and every one it silently
+/// ignored today would be a shape someone could come to rely on; a mirror
+/// accepts exactly what the session handles, and gaining `Tab` or `ArrowUp`
+/// later is additive. The chrome does the one comparison it already has to do —
+/// `event.key === "Escape"` — and sends this.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PromptKey {
+    Escape,
+}
+
+impl From<session::Key> for PromptKey {
+    fn from(value: session::Key) -> Self {
+        match value {
+            session::Key::Escape => Self::Escape,
+        }
+    }
+}
+
+impl From<PromptKey> for session::Key {
+    fn from(value: PromptKey) -> Self {
+        match value {
+            PromptKey::Escape => Self::Escape,
+        }
+    }
+}
+
+/// JS-facing mirror of [`session::PromptState`]: everything the command widget
+/// needs, snapshotted.
+///
+/// A field-by-field copy, which is what `command/session.rs` promises when it
+/// keeps every field to a `String`, a `Vec<String>`, an `Option<String>` and a
+/// C-like enum. `getter_with_clone` is what makes the owning types readable from
+/// JS at all; the pure struct cannot carry it (invariant 1), which is the whole
+/// reason this type exists.
+///
+/// **Both `From` impls are exhaustive struct literals with no `..` rest**, and
+/// that is load-bearing rather than stylistic: a field added to
+/// [`session::PromptState`] fails to compile *here*, which is the one direction
+/// of drift the compiler can see. A rename, a reorder or a retyped field is
+/// still invisible to it — `crate/tests/purity.rs` is what sees those.
+///
+/// **It is a class, so JavaScript owes it a `free()`.** `2.1a` chose a plain
+/// object for `ObjectHandle` precisely to avoid that, and the difference is the
+/// lifetime: a handle is parked in a reactive list for as long as the object
+/// exists, while this is read once and dropped in the same statement. The chrome
+/// copies it into a plain object and frees it in one named function
+/// (`state.svelte.ts`), so there is exactly one `free()` in the codebase rather
+/// than one per call site.
+#[wasm_bindgen(getter_with_clone)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptState {
+    pub mode: PromptMode,
+    pub command: Option<String>,
+    pub message: String,
+    pub keywords: Vec<String>,
+    pub default_keyword: Option<String>,
+    pub candidates: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl From<session::PromptState> for PromptState {
+    fn from(value: session::PromptState) -> Self {
+        Self {
+            mode: value.mode.into(),
+            command: value.command,
+            message: value.message,
+            keywords: value.keywords,
+            default_keyword: value.default_keyword,
+            candidates: value.candidates,
+            error: value.error,
+        }
+    }
+}
+
+impl From<PromptState> for session::PromptState {
+    fn from(value: PromptState) -> Self {
+        Self {
+            mode: value.mode.into(),
+            command: value.command,
+            message: value.message,
+            keywords: value.keywords,
+            default_keyword: value.default_keyword,
+            candidates: value.candidates,
+            error: value.error,
+        }
+    }
+}
+
+/// The canonical name of the one command this build performs.
+///
+/// A constant because [`command_registry`] registers it and [`App::perform`]
+/// dispatches on it, and a command registered under a name nothing performs is
+/// a mode the user can enter and not leave.
+const ZOOM_EXTENTS: &str = "ZoomExtents";
+
+/// The application's one [`Registry`].
+///
+/// **Short on purpose, and short because of `D12` rather than because Phase 1 is
+/// unfinished.** A registered name is an accepted input, and accepting one is
+/// backwards-compatible while withdrawing one is not — so this holds only what
+/// the app can actually carry out today. Everything else on the roadmap is
+/// already owned: `Delete`, `SelAll`, `SelNone`, `Hide`, `Show` and `Lock` are
+/// Phase 2's (`2.3`), and the six drawing tools are Phase 3's — `3.4`'s brief
+/// says in as many words that it is the row which "includes the Phase 3 tool
+/// specs" in this registry. Registering those names here would hand the user six
+/// commands that start, ask nothing and end.
+///
+/// `ZoomExtents` qualifies on all three counts: the app performs it today
+/// ([`App::zoom_to_fit`]), it belongs to no later row, and it is Rhino's own
+/// name for the operation, so it is not a coinage that has to be walked back.
+///
+/// A refused insert is logged and skipped rather than panicking: `insert`
+/// refuses a name the parser cannot read back as a bare word, which is a
+/// programming error in this function, and taking the whole renderer down at
+/// startup for it would trade a missing command for a blank page.
+fn command_registry() -> Registry {
+    let mut registry = Registry::new();
+    for spec in [CommandSpec::new(ZOOM_EXTENTS).alias("ze")] {
+        if let Err(error) = registry.insert(spec) {
+            log::error!("aurora: command not registered: {error}");
+        }
+    }
+    registry
+}
+
 /// One solid the document holds, and how it is drawn.
 ///
 /// Kept alongside the scene rather than in it because the GPU side is derived:
@@ -245,8 +460,15 @@ struct App {
     scene: Scene,
     camera: OrbitCamera,
     running: bool,
-    /// The document's B-rep. Every solid on screen lives here.
-    topo: Topology,
+    /// The semantic document **and** the B-rep its elements' handles point
+    /// into, as one value.
+    ///
+    /// A [`Snapshot`] rather than a `Document` beside a `Topology`, because
+    /// `1.2a` made that pair the unit the undo ring restores: a caller holding
+    /// the two apart is a caller that can let them drift, and
+    /// [`History::undo`] assigns over exactly this. Every solid on screen lives
+    /// in `state.topology`.
+    state: Snapshot,
     /// Tessellated meshes, and the render origin they were built against. **One
     /// cache belongs to one `Topology`** (`0.5b`): handles are scoped to the
     /// topology that issued them, so replacing one means replacing both.
@@ -266,6 +488,13 @@ struct App {
     /// producer simply always running: a wireframe over a shaded model is a view
     /// mode, not the default appearance.
     wireframe: bool,
+    /// The one modal command line, over the one [`Registry`]. Owns modality,
+    /// input resolution and the prompt text; owns no geometry, which is what
+    /// keeps `command/` testable on the host with no document and no browser.
+    session: Session,
+    /// The undo ring. Fed by [`App::dispatch`] and by nothing else, so "one
+    /// record per completed command" holds without any call site knowing it.
+    history: History,
 }
 
 impl App {
@@ -277,7 +506,7 @@ impl App {
     fn document_bounds(&self) -> Option<(DVec3, DVec3)> {
         self.solids
             .iter()
-            .filter_map(|entry| solid_bounds(&self.topo, entry.solid))
+            .filter_map(|entry| solid_bounds(&self.state.topology, entry.solid))
             .reduce(|(a_min, a_max), (b_min, b_max)| (a_min.min(b_min), a_max.max(b_max)))
     }
 
@@ -329,7 +558,10 @@ impl App {
                 index += 1;
                 continue;
             }
-            match self.meshes.mesh(&self.topo, entry.solid, &self.tol) {
+            match self
+                .meshes
+                .mesh(&self.state.topology, entry.solid, &self.tol)
+            {
                 Ok(mesh) => {
                     let mesh_id = self
                         .scene
@@ -389,13 +621,14 @@ impl App {
         let App {
             renderer,
             scene,
-            topo,
+            state,
             meshes,
             tol,
             solids,
             wireframe,
             ..
         } = self;
+        let topo = &state.topology;
 
         // Unconditionally, before the toggle is read: the previous frame's lines
         // are still in there, so an early return without this leaves a wireframe
@@ -432,6 +665,118 @@ impl App {
                 // outline of it.
                 OverlayDepth::Tested,
             );
+        }
+    }
+
+    /// Frame the whole scene, or fall back to a sensible default when empty.
+    ///
+    /// On [`App`] rather than only on [`Aurora`] because it has two callers now:
+    /// the exported [`Aurora::zoom_to_fit`] and the `ZoomExtents` command. A
+    /// command that re-derived the camera itself would be a second copy of the
+    /// render-space-to-model-space widening below, which is exactly the class of
+    /// duplication that shows up as "the button and the command disagree".
+    fn zoom_to_fit(&mut self) {
+        let aspect = self.renderer.aspect();
+        // `Scene::bounds` measures what is on the GPU, so it is in **render**
+        // space, while the camera lives in model space. Widening back through the
+        // origin is the whole of the difference; skipping it would aim the camera
+        // one offset away from the model and look, from inside the viewport,
+        // exactly like an empty scene.
+        let origin = self.meshes.origin();
+        match self.scene.bounds() {
+            Some((min, max)) => {
+                self.camera
+                    .fit_bounds(origin.to_model(min), origin.to_model(max), aspect)
+            }
+            None => {
+                self.camera.target = DVec3::ZERO;
+                self.camera.distance = 25.0;
+            }
+        }
+    }
+
+    /// Feed one event to the session and act on what it replies.
+    ///
+    /// **This is the coroutine's caller**, and it is deliberately the only one:
+    /// `command/session.rs` reports what happened and leaves the next move to
+    /// whoever owns the geometry, which is this file.
+    ///
+    /// The only move it makes today is the one `session.rs` documents for a
+    /// command that asks nothing — run it and [`Session::finish`] it in the same
+    /// turn. That is not a simplification of the general case, it is the whole
+    /// of what this build can do: `CommandSpec` carries no execution closure, so
+    /// a command that *asks* something needs the tool contract `3.2` owns, and
+    /// inventing a second one here is what that row exists to prevent. When it
+    /// lands, the `Started` arm below is where a tool's first
+    /// [`Prompt`](session::Prompt) is asked instead.
+    ///
+    /// Every reply goes through [`History::record`], which reads the reply and
+    /// takes a record only for a completion. So a cancelled command records
+    /// nothing without this function knowing that rule.
+    ///
+    /// **Two conditions gate a record, and they are not the same condition**
+    /// (**D48**, taken by `3.2` on the tool path the same day). `record` decides
+    /// whether the *reply* is a completion, which keeps Rhino's rule in `1.2`'s
+    /// file; this function decides whether there is anything to record at all,
+    /// because the ring holds [`Snapshot`]s and a command that changed something
+    /// outside one would push a snapshot identical to the last — a Ctrl+Z that
+    /// appears to do nothing. `ZoomExtents` moves the camera, which is not in a
+    /// `Snapshot` and which Rhino does not undo either.
+    ///
+    /// `command/tools/runner.rs` states the same rule with a type,
+    /// `Effect::Model`, and that is the one that survives: when `3.4` routes
+    /// commands through the runner, [`App::perform`] and its `bool` go with it.
+    fn dispatch(&mut self, event: CommandEvent) {
+        let reply = self.session.handle(event);
+        if let Reply::Started(id) = reply {
+            let touched_model = self.perform(id);
+            let finished = self.session.finish();
+            if touched_model {
+                self.history.record(&finished, &self.state);
+            }
+            return;
+        }
+        // Unreachable as a `Completed` in this build -- every command here
+        // starts and ends inside the arm above, so nothing is ever left running
+        // for Enter to end. It is written as the general case because that is
+        // the path a prompting tool ends on, and `record` ignores every other
+        // reply.
+        self.history.record(&reply, &self.state);
+    }
+
+    /// Carry out a command that has just started, and report whether it changed
+    /// the [`Snapshot`] the undo ring holds — which is what decides whether a
+    /// record is taken (**D48**; see [`App::dispatch`]).
+    ///
+    /// Dispatch is on the **canonical name**, not on the [`CommandId`]: an id is
+    /// opaque and scoped to the registry that issued it, so there is nothing
+    /// else to match on until a spec can carry behaviour. The name comes out of
+    /// the registry as an owned `String` because performing the command needs
+    /// `&mut self` and the borrow of the spec would still be live.
+    ///
+    /// The fallback arm is not dead code: it fires if
+    /// [`command_registry`] ever registers a name this match does not answer,
+    /// which would otherwise leave the user in a mode with no way out but
+    /// Escape.
+    fn perform(&mut self, id: CommandId) -> bool {
+        let Some(name) = self
+            .session
+            .registry()
+            .get(id)
+            .map(|spec| spec.name().to_owned())
+        else {
+            log::error!("aurora: a command started that its own registry cannot name");
+            return false;
+        };
+        match name.as_str() {
+            ZOOM_EXTENTS => {
+                self.zoom_to_fit();
+                false
+            }
+            other => {
+                log::error!("aurora: `{other}` is registered but nothing performs it");
+                false
+            }
         }
     }
 }
@@ -553,18 +898,26 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
     let renderer = Renderer::new(canvas).await.map_err(js_err)?;
     let camera = OrbitCamera::default();
 
+    // The ring is seeded with the empty state, so the first command's undo has
+    // somewhere to return to. `History::new` clones it; the app keeps the
+    // original as its live state, which is the shape `1.2a` settled on.
+    let state = Snapshot::default();
+    let history = History::new(&state);
+
     Ok(Aurora {
         inner: Rc::new(RefCell::new(App {
             renderer,
             scene: Scene::new(),
             camera,
             running: false,
-            topo: Topology::new(),
+            state,
             meshes: TessCache::new(RenderOrigin::ZERO),
             tol: Tolerance::default(),
             solids: Vec::new(),
             next_feature: 1,
             wireframe: false,
+            session: Session::new(command_registry()),
+            history,
         })),
     })
 }
@@ -692,26 +1045,53 @@ impl Aurora {
     }
 
     /// Frame the whole scene, or fall back to a sensible default when empty.
+    ///
+    /// The same operation the `ZoomExtents` command runs, through the same
+    /// [`App::zoom_to_fit`], so the toolbar button and the typed command cannot
+    /// come to mean different things.
     #[wasm_bindgen(js_name = zoomToFit)]
     pub fn zoom_to_fit(&self) {
+        self.inner.borrow_mut().zoom_to_fit();
+    }
+
+    /// Submit one line of command input, exactly as typed, and read back the
+    /// prompt it left behind.
+    ///
+    /// One submission is one input — the parser never splits on whitespace — so
+    /// an empty string is Enter, which repeats the last command when idle and
+    /// answers the pending prompt's default keyword when one is running.
+    ///
+    /// Returning the new [`PromptState`] is a **pull**, not a push: the widget
+    /// would ask for it on the next line anyway, and handing it back saves a
+    /// second crossing without giving Rust a channel it does not have (**D1**).
+    #[wasm_bindgen(js_name = commandInput)]
+    pub fn command_input(&self, text: &str) -> PromptState {
         let mut app = self.inner.borrow_mut();
-        let aspect = app.renderer.aspect();
-        // `Scene::bounds` measures what is on the GPU, so it is in **render**
-        // space, while the camera lives in model space. Widening back through the
-        // origin is the whole of the difference; skipping it would aim the camera
-        // one offset away from the model and look, from inside the viewport,
-        // exactly like an empty scene.
-        let origin = app.meshes.origin();
-        match app.scene.bounds() {
-            Some((min, max)) => {
-                app.camera
-                    .fit_bounds(origin.to_model(min), origin.to_model(max), aspect)
-            }
-            None => {
-                app.camera.target = DVec3::ZERO;
-                app.camera.distance = 25.0;
-            }
-        }
+        app.dispatch(CommandEvent::Input(text.to_owned()));
+        app.session.prompt_state().into()
+    }
+
+    /// Send a key the prompt reacts to that is not a submitted line, and read
+    /// back the prompt it left behind.
+    ///
+    /// Escape only, today: it cancels the running command, or clears the message
+    /// when idle. See [`PromptKey`] for why this is an enum and not the DOM's
+    /// key string.
+    #[wasm_bindgen(js_name = commandKey)]
+    pub fn command_key(&self, key: PromptKey) -> PromptState {
+        let mut app = self.inner.borrow_mut();
+        app.dispatch(CommandEvent::Key(key.into()));
+        app.session.prompt_state().into()
+    }
+
+    /// Everything the command widget needs, snapshotted.
+    ///
+    /// The read that follows no input: what the widget renders when it mounts,
+    /// and what anything else that changes the prompt — a tool asking its next
+    /// question, once `3.2` lands — is observed through.
+    #[wasm_bindgen(js_name = commandState)]
+    pub fn command_state(&self) -> PromptState {
+        self.inner.borrow().session.prompt_state().into()
     }
 
     /// Add a box whose base sits at `(x, y, z)`; `height` rises along +Z.
@@ -849,7 +1229,12 @@ impl Aurora {
         // it: a cache fed from two topologies silently serves the first one's mesh
         // for the second one's solid — which `0.5b` found with a test, not by
         // reading.
-        app.topo = Topology::new();
+        //
+        // The `Document` beside it is deliberately untouched: nothing puts an
+        // `Element` in it yet, and clearing the drawn solids is not the same
+        // operation as discarding the semantic model. The row that mints
+        // elements (`3.2`/`3.4`) owns deciding what this button means then.
+        app.state.topology = Topology::new();
         app.meshes = TessCache::new(RenderOrigin::ZERO);
     }
 
@@ -873,7 +1258,7 @@ impl Aurora {
         // that `extrude` needs.
         let tol = app.tol;
 
-        let solid = match extrude(&mut app.topo, profile, sweep, feature, &tol) {
+        let solid = match extrude(&mut app.state.topology, profile, sweep, feature, &tol) {
             Ok(solid) => solid,
             Err(err) => {
                 log::warn!("aurora: refusing to add a {label}: {err}");
@@ -881,7 +1266,7 @@ impl Aurora {
             }
         };
 
-        let defects = validate_solid(&app.topo, solid, &tol);
+        let defects = validate_solid(&app.state.topology, solid, &tol);
         if !defects.is_empty() {
             log::error!(
                 "aurora: the {label} built an invalid solid, {} defect(s); not drawing it",

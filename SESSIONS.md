@@ -13,6 +13,24 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`1.3` done (as `substorm.20260808-151430-4b2`): Phase 1
+reaches the browser, and D29's mirror bill is now a test.** `wasm_api.rs` exports
+`commandInput`/`commandKey`/`commandState` over **one** `Session`; `App` holds a
+`Snapshot` (not a `Document` beside a `Topology`) and a `History`, and `dispatch`
+pipes every reply through `History::record` — `Session::finish` untouched.
+`PromptState`/`PromptMode`/`PromptKey` cross as D29 mirrors, and
+`purity.rs#every_mirror_matches_the_pure_type_it_mirrors` (files widened by that
+file, user-directed) pins all four member lists: the compiler catches only an
+*added* member, never a rename, reorder or retype. `CommandLine.svelte` is docked
+above the toolbar. **Next agent (`3.4`):** the registry holds **one** command,
+`ZoomExtents` — adding the Phase 3 tool specs is yours, and `dispatch`'s
+`Started` arm is where a tool's first `Prompt` gets asked instead of the
+run-and-finish-in-one-turn path a command that asks nothing takes, and
+`dispatch`'s `bool` gate should be deleted in favour of your runner's
+`Effect::Model` — two callers of `History::record`, one rule (**D48**). Tests
+**832** (781 lib + 7 + 28 + 7 + 9 doc) in a tree also carrying `3.2`'s
+uncommitted `command/tools/`.
+
 **2026-08-08** — **`0.4j` done (as `airglow.20260808-151519-f1a`): shell
 containment refuses near the *trimmed face*, not near the unbounded surface.**
 `shell_contains_point` still refuses inside `tol.join()` of a face, but a point
@@ -29,6 +47,23 @@ outside the block is the defect, flush with a wall is the silence guard), with a
 fixture test pinning every corner onto a cap plane. Both failing directions were
 measured before shipping. Tests **795** (752 lib + 7 + 22 + 7 + 7 doc) in a tree
 carrying two other live sessions; 3 new tests, no signature changed.
+
+**2026-08-08** — **`3.2` done (as `keogram.20260808-151511-cce`): the tool
+contract, its runner, and `Line` — and a drawn curve is session-scoped (D48).**
+`command/tools/` has `Tool` (`spec`/`begin`/`advance`/`commit`), `ToolRunner`,
+and a `CurveStore` the runner owns. **The undo rule is the runner's, not each
+tool's**: it is the only caller of `History::record` for a tool, applies then
+finishes then records, and on the Enter-at-a-prompt path passes the session's
+own `Completed` through rather than calling `finish` twice — the second call
+returns `Noop` and would cost that command its record. **Next agent (`3.3`):**
+`session.options()` is EMPTY once a command completes, on every path, so capture
+an option when `Reply::OptionSet` arrives; the runner ignores it today and the
+`Tool` method for it is yours to add. A tool reports what it changed — `Model`
+records, `Context` (the curve store) and `Nothing` do not — so a `Line` is not
+undoable, which is D48's stated cost and `3.5` lifts it. Tests **832** (781 lib +
+7 + 28 + 7 + 9 doc) in a tree carrying `1.3` live; 31 new, 12 mutations caught.
+`done` refused once on a PLAN.md citation into `wasm_api.rs`, which `1.3` is
+mid-rewrite of — not mine, and it cleared when they landed.
 
 **2026-08-08** — **`0.2b` done (as `substorm.20260808-144720-faf`): the
 segment-intersection predicate has one home, `kernel/geom/intersect.rs`.** A move,

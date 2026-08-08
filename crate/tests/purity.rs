@@ -1,11 +1,13 @@
-//! Invariants 1 and 2, and invariant 1's converse, as tests (`TOOL-12`,
-//! `TOOL-23`, `TOOL-29`).
+//! Invariants 1 and 2, invariant 1's converse, and the cost invariant 1
+//! charges, as tests (`TOOL-12`, `TOOL-23`, `TOOL-29`, `1.3`).
 //!
 //! Three of `AGENTS.md`'s non-negotiable rules are invisible to every other gate
 //! in this repo, and they are invisible for the same reason: what each one
 //! forbids is ordinary Rust that compiles clean on both targets. This file
 //! checks all three by reading the **source text**, because the source text is
-//! the only place any of the violations can be seen at all.
+//! the only place any of the violations can be seen at all. The fourth check is
+//! there because invariant 1 *creates* a hazard as well as forbidding one — see
+//! "D29's bill" below.
 //!
 //! | Rule | What is checked here | Detector |
 //! | --- | --- | --- |
@@ -13,6 +15,7 @@
 //! | 2, f64 kernel / f32 GPU | no `#[wasm_bindgen]`-exported signature names `f32` | `no_exported_signature_narrows_a_scalar_to_f32` |
 //! | 1's converse (D40) | no test lives inside a `wasm32`-gated module | `no_gated_module_holds_a_test` |
 //! | 1's converse (D40) | `BOUNDARY_MODULES` is the set `lib.rs` actually gates | `boundary_modules_are_exactly_the_modules_lib_rs_gates` |
+//! | 1's cost (D29) | every `wasm_api.rs` mirror has its pure type's members, in order | `every_mirror_matches_the_pure_type_it_mirrors` |
 //!
 //! None is a check anyone forgot to run — **every available check is
 //! structurally blind to them**:
@@ -34,6 +37,11 @@
 //!   does not compile `#[cfg(test)]` **at all** (D39, measured), so a test
 //!   module inside a gated file is not merely unexecuted, it is absent — a
 //!   deliberate type error inside one left every leg green.
+//! - For D29 the wasm leg sees *one* of the four drifts and calls the other
+//!   three legal code: the `From` impls are exhaustive matches and exhaustive
+//!   struct literals, so an **added** member fails to build — but a rename, a
+//!   reorder or a retyped field compiles on both sides and silently changes what
+//!   the boundary means.
 //!
 //! So all four legs of `scripts/task.sh done` pass on a file that contradicts
 //! any of the three. That is the same shape as the `TOOL-6` shader typo: a green
@@ -154,6 +162,46 @@
 //! `#[cfg(test)]` regardless — so the gap needs a hand-formatted file to reach
 //! and closing it would mean lexing item positions rather than reading lines.
 //!
+//! # D29's bill: a mirror is a second copy of a type, and copies drift
+//!
+//! The three checks above police what invariant 1 forbids. This one polices
+//! what it *costs*. A pure type that must cross to JavaScript cannot carry
+//! `wasm_bindgen`, so **D29** keeps the plain definition in the kernel and puts
+//! an annotated mirror in `wasm_api.rs` with `From` written by hand in both
+//! directions. That is a deliberate duplication, and D29 wrote its price down
+//! rather than hoping: *"nothing checks that a pure type and its mirror have not
+//! drifted"*, with the check deferred until there were two instances to justify
+//! it (`PLAN.md`, `0.7b`). `1.3` mirrored `PromptState`, `Mode` and `Key`, so
+//! there are now four.
+//!
+//! **The compiler sees exactly one of the four ways a mirror drifts.** The
+//! `From` impls are exhaustive — matches with no wildcard arm, struct literals
+//! with no `..` rest — so *adding* a variant or a field to the kernel type is a
+//! build failure in `wasm_api.rs`. That is why they are written that way and
+//! must stay that way. The other three are silent on both targets:
+//!
+//! | Drift | Compiler | Here |
+//! | --- | --- | --- |
+//! | a member added to the pure type | build error | reported |
+//! | a member **renamed** on one side | silent | reported |
+//! | two members **reordered** on one side | silent | reported |
+//! | a field **retyped** on one side | silent, whenever the new type still converts | reported |
+//!
+//! The reorder is the one worth naming, because nothing about it looks like a
+//! mistake: `wasm-bindgen` exports a C-like enum as its **discriminants**, so
+//! `Toolbar.svelte` sends `Projection.Orthographic` as the number `1`. Swapping
+//! two variants in the kernel enum changes what every existing JavaScript call
+//! means, with no error anywhere and no line of TypeScript touched.
+//!
+//! What is compared is the **member list**: names, order, and — for a struct —
+//! field types, after the mirror's own renames are undone. What is deliberately
+//! not compared is anything else about the two declarations, because a mirror is
+//! *allowed* to differ elsewhere and does: it carries `#[wasm_bindgen]`, its
+//! derives are its own, and its name may change (`Mode` is a poor export in a
+//! flat JavaScript namespace, so it crosses as `PromptMode`). Every such rename
+//! is a line in `MIRRORS` or `MIRROR_TYPE_RENAMES` — something someone wrote
+//! down, not a difference the checker learned to overlook.
+//!
 //! # Why one file, and why invariant 1 is what makes invariant 2 complete
 //!
 //! `TOOL-23` had to choose between a second file under `crate/tests/` and a
@@ -177,7 +225,13 @@
 //! did not re-litigate them: `crate/tests/` is `SETUP-3`'s to add files to, the
 //! comment stripper is shared, and D40's checks read `BOUNDARY_MODULES` too —
 //! which is the point, since a boundary that disagreed with itself between two
-//! files is the failure all of this is guarding against.
+//! files is the failure all of this is guarding against. `1.3` added the fifth
+//! for the same three, and for a fourth of its own: the mirror check reads
+//! `wasm_api.rs` on one side and a pure module on the other, so it is an
+//! argument *about* the boundary in both directions and belongs where the
+//! boundary is defined. It is why `1.3`'s `files:` column was widened to include
+//! this file (user-directed, 2026-08-08) — a new file under `crate/tests/` would
+//! have been the D31 violation reason 1 names.
 //!
 //! That third point is also the D12 answer for `SETUP-3`, which splits the crate
 //! and may add a second module with exported signatures: both checks take their
@@ -1973,4 +2027,535 @@ fn the_boundary_constant_resolves_to_real_files() {
             path.display()
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// D29's cost as a test: no mirror may drift from the pure type it mirrors
+// (`1.3`)
+//
+// See "D29's bill" in the module header for what this is for, which three of
+// the four drifts the compiler cannot see, and why a reorder is the dangerous
+// one. What follows is the mechanism.
+// ---------------------------------------------------------------------------
+
+/// One pure type and the `wasm_api.rs` mirror that must not drift from it.
+///
+/// **Both declarations are written out as literal text** rather than derived,
+/// for D24's reason: a line number goes stale on the next edit, and a literal
+/// that stops appearing in the file is a failure with a message rather than a
+/// check that quietly reads the wrong thing. The anti-vacuity assertion in the
+/// test below is what turns a stale entry into that failure.
+struct MirrorPair {
+    /// The pure type's file, relative to `SRC_DIR`, with `/` separators.
+    file: &'static str,
+    /// The pure declaration, exactly as it appears: `pub enum Mode`.
+    pure: &'static str,
+    /// The mirror's declaration in `wasm_api.rs`.
+    mirror: &'static str,
+}
+
+/// Every mirror D29 has produced. **Adding one is adding a row here**, in the
+/// same edit that writes the `From` impls — the two exist for one reason.
+///
+/// `wasm_api.rs`'s own module header carries the list in prose ("Mirrors of pure
+/// types that cross to JS"); this is the executable copy, and the test below
+/// fails rather than skips if either declaration stops existing, so the two
+/// cannot silently disagree about what is mirrored.
+///
+/// `ObjectHandle` is deliberately **not** here and is not an omission: `2.1a`
+/// made it an imported TypeScript interface over a plain JS object rather than a
+/// Rust type, so there is no second declaration to drift from. Its shape is
+/// pinned where it is written, in `wasm_api.rs`'s `typescript_custom_section`.
+const MIRRORS: [MirrorPair; 4] = [
+    MirrorPair {
+        file: "camera.rs",
+        pure: "pub enum Projection",
+        mirror: "pub enum Projection",
+    },
+    MirrorPair {
+        file: "camera.rs",
+        pure: "pub enum StandardView",
+        mirror: "pub enum StandardView",
+    },
+    MirrorPair {
+        file: "command/session.rs",
+        pure: "pub enum Mode",
+        mirror: "pub enum PromptMode",
+    },
+    MirrorPair {
+        file: "command/session.rs",
+        pure: "pub struct PromptState",
+        mirror: "pub struct PromptState",
+    },
+];
+
+/// Types a mirror renames, as `(mirror spelling, pure spelling)`.
+///
+/// Applied to the **mirror's** field types before comparison, so a struct whose
+/// field is `Mode` in the kernel and `PromptMode` at the boundary compares
+/// equal. One entry, and it should stay short: every row here is a name the two
+/// sides do not share, which a reader of either file has to hold in their head.
+const MIRROR_TYPE_RENAMES: [(&str, &str); 1] = [("PromptMode", "Mode")];
+
+/// One member of a mirrored declaration: an enum variant or a struct field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Member {
+    /// The variant or field name.
+    name: String,
+    /// A field's type, or a variant's payload or discriminant. Empty for the
+    /// plain C-like variants every mirror uses today — kept rather than dropped
+    /// so that giving one a payload on a single side is a difference and not a
+    /// blind spot.
+    ty: String,
+}
+
+impl std::fmt::Display for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.ty.is_empty() {
+            true => f.write_str(&self.name),
+            false => write!(f, "{}: {}", self.name, self.ty),
+        }
+    }
+}
+
+/// Strip a leading visibility from a struct field. Mirrors
+/// [`mod_declaration`]'s handling, including the restricted forms.
+fn strip_visibility(line: &str) -> &str {
+    let rest = line.trim_start();
+    let Some(after) = rest.strip_prefix("pub") else {
+        return rest;
+    };
+    let after = after.trim_start();
+    match after.strip_prefix('(') {
+        Some(restricted) => match restricted.split_once(')') {
+            Some((_, tail)) => tail.trim_start(),
+            None => after,
+        },
+        None => after,
+    }
+}
+
+/// One member line, or `None` for a line that declares none (a closing brace,
+/// a blank line, the tail of something that wrapped).
+///
+/// `is_struct` decides where the type comes from, rather than looking for a `:`:
+/// an enum variant *may* contain one, in a struct-like payload, and reading that
+/// as a field would compare the wrong halves.
+fn member_from(line: &str, is_struct: bool) -> Option<Member> {
+    let rest = match is_struct {
+        true => strip_visibility(line),
+        false => line.trim_start(),
+    };
+    let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let name = rest[..end].to_owned();
+    let tail = rest[end..].trim_start();
+    let tail = match is_struct {
+        // No colon means this is not a field: a wrapped line, or an item
+        // declared inside the body. Either way there is nothing to compare.
+        true => tail.strip_prefix(':')?,
+        false => tail,
+    };
+    let ty = tail
+        .trim()
+        .trim_end_matches(',')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(Member { name, ty })
+}
+
+/// Whether a line declares `decl`, as a whole declaration rather than a prefix.
+///
+/// The boundary matters: `pub enum Mode` must not match `pub enum ModeSet`, and
+/// `pub struct Prompt` must not match `pub struct PromptState`. A brace or a
+/// generic parameter after the name is fine.
+fn declares(line: &str, decl: &str) -> bool {
+    let rest = line.trim_start().strip_prefix(decl);
+    rest.is_some_and(|tail| !tail.starts_with(is_ident_char))
+}
+
+/// The members of the declaration `decl` in `source`, in declaration order, or
+/// an empty list when the declaration is not there.
+///
+/// A pure function of the source text, like [`exported_signatures`] and
+/// [`test_items`], so the failing fixtures below are synthetic sources rather
+/// than edits to the tree.
+///
+/// Comments are stripped and literals blanked, for the same two reasons
+/// [`test_items`] gives: `command/session.rs` discusses its own mirror in prose
+/// three times, and a `'{'` in a literal would desynchronise the brace count
+/// that finds the end of the body.
+///
+/// One limit, stated so nobody assumes otherwise: a member is read from **one**
+/// line, so a field whose type wrapped is skipped rather than misread. Every
+/// mirrored member in the tree is one line and `cargo fmt --check` is a `done`
+/// leg; a wrapped member would show up as the count mismatch this returns, not
+/// as a false pass, because the *other* side would still have it.
+fn members_of(source: &str, decl: &str) -> Vec<Member> {
+    let cleaned = strip_comments_and_literals(source);
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let Some(start) = lines.iter().position(|line| declares(line, decl)) else {
+        return Vec::new();
+    };
+    let is_struct = decl.split_whitespace().any(|word| word == "struct");
+
+    let mut members = Vec::new();
+    let mut depth = 0i32;
+    let mut index = start;
+    while index < lines.len() {
+        let line = lines[index].trim();
+
+        // Attributes are the mirror's own business -- `#[default]` on the pure
+        // side, `#[wasm_bindgen]` on the other -- and are stepped over whole,
+        // because one may wrap.
+        if depth == 1 && starts_attribute(line) {
+            let (_, after) = attribute_from(&lines, index);
+            index = after.max(index + 1);
+            continue;
+        }
+        if depth == 1 {
+            if let Some(member) = member_from(line, is_struct) {
+                members.push(member);
+            }
+        }
+
+        depth += brace_delta(lines[index]);
+        if depth <= 0 && index > start {
+            break;
+        }
+        index += 1;
+    }
+
+    members
+}
+
+/// Rewrite a type through [`MIRROR_TYPE_RENAMES`], as whole identifiers, so
+/// `Option<PromptMode>` becomes `Option<Mode>` and a type merely *containing*
+/// the name does not.
+fn undo_renames(ty: &str) -> String {
+    let mut out = String::with_capacity(ty.len());
+    let mut ident = String::new();
+
+    let flush = |ident: &mut String, out: &mut String| {
+        if ident.is_empty() {
+            return;
+        }
+        let pure = MIRROR_TYPE_RENAMES
+            .iter()
+            .find(|(mirror, _)| *mirror == ident.as_str())
+            .map(|(_, pure)| *pure);
+        out.push_str(pure.unwrap_or(ident.as_str()));
+        ident.clear();
+    };
+
+    for c in ty.chars() {
+        if is_ident_char(c) {
+            ident.push(c);
+        } else {
+            flush(&mut ident, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut ident, &mut out);
+    out
+}
+
+/// Read one mirrored pure module's source.
+fn mirror_source(file: &str) -> String {
+    let path = PathBuf::from(SRC_DIR).join(file);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read {} -- `MIRRORS` names a file that is not there. If a \
+             pure type moved, update the row; the mirror in wasm_api.rs has to \
+             move with it either way.\n{e}",
+            path.display()
+        )
+    })
+}
+
+/// The members of a pair's two sides, with the mirror's renames undone.
+fn mirror_members(pair: &MirrorPair, mirror_file: &str) -> (Vec<Member>, Vec<Member>) {
+    let pure = members_of(&mirror_source(pair.file), pair.pure);
+    let mirror = members_of(mirror_file, pair.mirror)
+        .into_iter()
+        .map(|member| Member {
+            name: member.name,
+            ty: undo_renames(&member.ty),
+        })
+        .collect();
+    (pure, mirror)
+}
+
+/// Members as one line, for a failure message.
+fn joined(members: &[Member]) -> String {
+    members
+        .iter()
+        .map(Member::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// ---------------------------------------------------------------------------
+// The gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_mirror_matches_the_pure_type_it_mirrors() {
+    let wasm_api = boundary_source("wasm_api.rs");
+    let mut findings = Vec::new();
+
+    for pair in &MIRRORS {
+        let (pure, mirror) = mirror_members(pair, &wasm_api);
+
+        // Anti-vacuity, per pair and in both directions. Two empty lists are
+        // equal, so a `MIRRORS` row whose declaration text has gone stale would
+        // otherwise pass by reading nothing -- which is exactly how a
+        // source-text check goes on passing after it stops working.
+        assert!(
+            !pure.is_empty(),
+            "`{}` declares no members in {}, so this row reads nothing and \
+             proves nothing. Either the declaration was renamed -- update the \
+             row -- or the type is gone, in which case its mirror in \
+             wasm_api.rs should be too.",
+            pair.pure,
+            pair.file
+        );
+        assert!(
+            !mirror.is_empty(),
+            "`{}` declares no members in wasm_api.rs, so this row reads nothing \
+             and proves nothing. Update the row if the mirror was renamed; \
+             delete it, and the mirror, if `{}` no longer crosses to JS.",
+            pair.mirror,
+            pair.pure
+        );
+
+        if pure != mirror {
+            findings.push(format!(
+                "  {} ({}) vs {} (wasm_api.rs)\n    pure:   {}\n    mirror: {}",
+                pair.pure,
+                pair.file,
+                pair.mirror,
+                joined(&pure),
+                joined(&mirror),
+            ));
+        }
+    }
+
+    assert!(
+        findings.is_empty(),
+        "D29 drift -- {} mirror(s) no longer match the pure type they \
+         mirror:\n\n{}\n\n\
+         A mirror exists because invariant 1 forbids the pure module from \
+         carrying `wasm_bindgen`, and it is a hand-written copy: the compiler \
+         catches a member *added* to the kernel type, because the `From` impls \
+         are exhaustive, and nothing catches a rename, a reorder or a retyped \
+         field. A reorder is the expensive one -- `wasm-bindgen` exports a \
+         C-like enum as its discriminants, so swapping two variants changes \
+         what every existing JavaScript call means with no error anywhere.\n\n\
+         Fix the mirror, not this test. If the difference is intended -- a \
+         deliberate rename at the boundary -- declare it: a renamed *type* is a \
+         `MIRRORS` row, a renamed *field type* is a `MIRROR_TYPE_RENAMES` \
+         entry. A renamed or reordered *member* is not declarable and is not \
+         meant to be: the member list is the ABI.",
+        findings.len(),
+        findings.join("\n\n"),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests of the mirror reader
+//
+// The tree is clean, so the gate above passes by finding nothing. Each of the
+// three drifts the compiler cannot see therefore has a synthetic failing
+// fixture, and the reorder has one built from the real files -- a guard that has
+// never once failed is how `TOOL-2` first shipped broken.
+// ---------------------------------------------------------------------------
+
+/// A pure declaration and a mirror of it that agree, as source text. The
+/// fixtures below perturb one side and assert the reader reports it.
+const PURE_FIXTURE: &str = "\
+#[derive(Clone, Debug, Default, PartialEq, Eq)]\n\
+pub struct PromptState {\n    \
+    pub mode: Mode,\n    \
+    pub command: Option<String>,\n    \
+    pub keywords: Vec<String>,\n\
+}\n";
+
+const MIRROR_FIXTURE: &str = "\
+#[wasm_bindgen(getter_with_clone)]\n\
+#[derive(Clone, Debug, Default, PartialEq, Eq)]\n\
+pub struct PromptState {\n    \
+    pub mode: PromptMode,\n    \
+    pub command: Option<String>,\n    \
+    pub keywords: Vec<String>,\n\
+}\n";
+
+fn read(source: &str, decl: &str) -> Vec<Member> {
+    members_of(source, decl)
+        .into_iter()
+        .map(|member| Member {
+            name: member.name,
+            ty: undo_renames(&member.ty),
+        })
+        .collect()
+}
+
+#[test]
+fn a_matching_mirror_is_not_a_finding() {
+    let pure = read(PURE_FIXTURE, "pub struct PromptState");
+    let mirror = read(MIRROR_FIXTURE, "pub struct PromptState");
+
+    assert_eq!(
+        joined(&pure),
+        "mode: Mode, command: Option<String>, keywords: Vec<String>",
+        "the reader does not read a struct body the way this file assumes"
+    );
+    // The rename is undone rather than tolerated: the mirror's `PromptMode`
+    // compares as `Mode`, and nothing else about the two declarations -- the
+    // `#[wasm_bindgen]`, the extra derive -- is compared at all.
+    assert_eq!(pure, mirror);
+}
+
+#[test]
+fn a_renamed_a_reordered_and_a_retyped_member_are_all_findings() {
+    let pure = read(PURE_FIXTURE, "pub struct PromptState");
+
+    let cases: [(&str, &str); 4] = [
+        (
+            "a field renamed on the mirror side",
+            "pub struct PromptState {\n    pub prompt_mode: PromptMode,\n    pub command: Option<String>,\n    pub keywords: Vec<String>,\n}\n",
+        ),
+        (
+            // The silent one: same names, same types, different ABI.
+            "two fields reordered",
+            "pub struct PromptState {\n    pub command: Option<String>,\n    pub mode: PromptMode,\n    pub keywords: Vec<String>,\n}\n",
+        ),
+        (
+            "a field retyped",
+            "pub struct PromptState {\n    pub mode: PromptMode,\n    pub command: String,\n    pub keywords: Vec<String>,\n}\n",
+        ),
+        (
+            "a field dropped",
+            "pub struct PromptState {\n    pub mode: PromptMode,\n    pub command: Option<String>,\n}\n",
+        ),
+    ];
+
+    for (what, drifted) in cases {
+        assert_ne!(
+            pure,
+            read(drifted, "pub struct PromptState"),
+            "{what} was not reported"
+        );
+    }
+
+    // ...and the check is not merely "anything different fails": adding the
+    // `#[wasm_bindgen]` attribute and a derive, which every real mirror does,
+    // is not a difference.
+    assert_eq!(pure, read(MIRROR_FIXTURE, "pub struct PromptState"));
+}
+
+#[test]
+fn an_added_or_reordered_variant_is_a_finding() {
+    let pure = "pub enum Projection {\n    Perspective,\n    Orthographic,\n}\n";
+
+    for (what, drifted) in [
+        (
+            "a variant added to one side only",
+            "pub enum Projection {\n    Perspective,\n    Orthographic,\n    TwoPoint,\n}\n",
+        ),
+        (
+            // What `Toolbar.svelte` sends as the number 1 changes meaning.
+            "two variants swapped",
+            "pub enum Projection {\n    Orthographic,\n    Perspective,\n}\n",
+        ),
+        (
+            "a variant renamed",
+            "pub enum Projection {\n    Perspective,\n    Ortho,\n}\n",
+        ),
+        (
+            "a variant given a payload",
+            "pub enum Projection {\n    Perspective,\n    Orthographic(f64),\n}\n",
+        ),
+        (
+            "a variant given an explicit discriminant",
+            "pub enum Projection {\n    Perspective = 3,\n    Orthographic,\n}\n",
+        ),
+    ] {
+        assert_ne!(
+            read(pure, "pub enum Projection"),
+            read(drifted, "pub enum Projection"),
+            "{what} was not reported"
+        );
+    }
+
+    // An attribute on a variant is the pure `Mode`'s shape (`#[default]`) and
+    // must not read as a member of its own.
+    assert_eq!(
+        read(pure, "pub enum Projection"),
+        read(
+            "pub enum Projection {\n    #[default]\n    Perspective,\n    Orthographic,\n}\n",
+            "pub enum Projection"
+        )
+    );
+}
+
+#[test]
+fn the_gate_would_catch_a_reorder_of_the_real_enum() {
+    // The strongest fixture available, and the shape
+    // `the_gate_would_have_caught_the_breach_it_exists_for` established: the
+    // *real* files, with one of them perturbed. A synthetic source only proves
+    // the reader can read what this test wrote.
+    let wasm_api = boundary_source("wasm_api.rs");
+    let pair = MirrorPair {
+        file: "camera.rs",
+        pure: "pub enum Projection",
+        mirror: "pub enum Projection",
+    };
+    let (pure, mirror) = mirror_members(&pair, &wasm_api);
+    assert_eq!(pure, mirror, "the real pair does not match; fix that first");
+
+    // Swap the mirror's two variants, exactly as a careless edit would, and
+    // nothing else. Both still compile, both still convert, and JavaScript's
+    // `Projection.Orthographic` silently becomes perspective.
+    let swapped = wasm_api.replace(
+        "pub enum Projection {\n    Perspective,\n    Orthographic,\n}",
+        "pub enum Projection {\n    Orthographic,\n    Perspective,\n}",
+    );
+    assert_ne!(
+        swapped, wasm_api,
+        "the mirror is no longer written the way this fixture perturbs -- \
+         re-point it at the real declaration rather than deleting it"
+    );
+    let (_, reordered) = mirror_members(&pair, &swapped);
+    assert_ne!(pure, reordered, "a reordered real mirror was not reported");
+}
+
+#[test]
+fn a_declaration_is_matched_whole_and_a_missing_one_reads_nothing() {
+    // `Prompt` and `PromptState` are both real declarations in
+    // `command/session.rs`, and a prefix match would read the wrong body.
+    let session = mirror_source("command/session.rs");
+    let prompt = members_of(&session, "pub struct Prompt");
+    let state = members_of(&session, "pub struct PromptState");
+    assert!(!prompt.is_empty() && !state.is_empty());
+    assert_ne!(
+        prompt, state,
+        "`pub struct Prompt` read `PromptState`'s body, so the boundary check \
+         in `declares` is not working"
+    );
+
+    // A declaration that is not there reads nothing, which is what the gate's
+    // anti-vacuity assertions turn into a failure rather than a silent pass.
+    assert!(members_of(&session, "pub struct NotThere").is_empty());
+
+    // Prose about a declaration is not the declaration: `wasm_api.rs`'s header
+    // discusses its mirrors, so comment stripping is load-bearing here too.
+    assert!(members_of(
+        "//! pub enum Projection {\n//!     Perspective,\n//! }\n",
+        "pub enum Projection"
+    )
+    .is_empty());
 }
