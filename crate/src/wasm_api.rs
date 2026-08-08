@@ -204,7 +204,7 @@ use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{validate_solid, SolidId};
-use crate::model::{Document, ElementId};
+use crate::model::{Document, DrawnCurve, ElementId};
 use crate::persist::{decode, encode, DocumentFile, DocumentId, Head, Timestamp};
 use crate::renderer::Renderer;
 use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};

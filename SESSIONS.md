@@ -13,6 +13,24 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`3.8` done (as `pillar.20260808-203554-a58`): a drawn curve
+is drawn.** `App::draw_curves`, the third producer in `rebuild_overlay`, walks
+`Document::curves` every frame — `windows(2)` over the corners plus the
+wrap-around pair when `is_closed`, so a rectangle has four sides and a circle
+closes. Corners are model coordinates and go through `RenderOrigin::to_render`
+here; a mesh does not. Opaque `CURVE_COLOR`, `OverlayDepth::Tested` (model
+geometry, so a wall hides it), drawn *after* the translucent wireframe because
+order in a depth class is blend order. Undo, `clearObjects`, `newDocument` and
+load need no code: each replaces the `Snapshot` and the producer re-reads it.
+**Read this before touching `wasm_api.rs`:** `F1b`'s pathspec commit (3b39cc7)
+swept this row's in-flight `draw_curves` in **without** its
+`use crate::model::DrawnCurve` line, so HEAD was red on wasm32 (host `cargo
+test`/`clippy` never compile the file) until the commit below restored it. Also
+D40 again — the closing-side rule is in a file no test runner compiles; verified
+by running the producer body against the pure types in a scratch crate outside
+the repo, and filed as IDEA-164. 1129 tests (1060 unit + 55 integration + 14
+doc), clippy/fmt/wasm/citations clean.
+
 **2026-08-08** — **Ideas triage pass (as `halo.20260808-202758-543`,
 user-ordered under D42/D55; no claim, the standing row is retired).** Walked 19
 open → 7 open / 5 decide / 4 rejected / 3 promoted; the board turned over
