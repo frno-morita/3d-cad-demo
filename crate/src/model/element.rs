@@ -52,6 +52,28 @@
 //! six drawing tools mint elements — added afterwards, all six get revisited —
 //! and as with [`Provenance`], **nothing applies it yet**: every element starts at
 //! [`Placement::identity`], so no stored coordinate moves.
+//!
+//! ## What is it called, and what colour is it? (task `F0a`, **P5**)
+//!
+//! Both answers were render-mirror state — a `label` and a `color` on
+//! `DocumentSolid` in `wasm_api.rs`, a cache keyed by [`SolidId`] with no element
+//! behind it, since nothing there mints one yet. A cache is not a document, so
+//! the first save would have written a file that silently dropped what the user
+//! typed and what the user picked. `PERSISTENCE.md`'s **P5** moves both here
+//! *before* the encoder exists, because the alternative is discovering it
+//! afterwards, in a released format, one migration too late.
+//!
+//! The label needed no new field: [`Element::name`] has held it since `0.6`. What
+//! it needed was to be **declared** the single source of truth, so the chrome's
+//! copy becomes a display cache rebuilt from the model — which is `F2`'s work,
+//! not this row's.
+//!
+//! The colour is [`Element::color_override`], and the word in that name is the
+//! whole of its contract: it is **one input to appearance, never the resolved
+//! answer**. That is D20's rule for `visible` applied to the second channel, and
+//! it is what lets Phase 7's materials — and any later layer — resolve *over* it
+//! additively instead of fighting it. Nothing resolves anything today, and
+//! nothing reads the field at all: the render mirror is `2.3`'s.
 
 use glam::DVec3;
 
@@ -372,6 +394,7 @@ pub struct Element {
     solid: Option<SolidId>,
     provenance: Provenance,
     placement: Placement,
+    color_override: Option<[u8; 4]>,
     property_sets: Vec<PropertySet>,
 }
 
@@ -403,6 +426,7 @@ impl Element {
             solid: None,
             provenance,
             placement: Placement::identity(),
+            color_override: None,
             property_sets: Vec::new(),
         }
     }
@@ -432,13 +456,30 @@ impl Element {
         self.class
     }
 
-    /// The user-facing name, if it has one.
+    /// The user-facing name, if it has one — **the one place an element's label
+    /// lives** (**P5**, task `F0a`).
+    ///
+    /// Written as a rule rather than as a description, because the running app
+    /// disagrees today and is the half that has to change: `DocumentSolid` in
+    /// `wasm_api.rs` carries a `label` string per *solid*, `state.svelte.ts`
+    /// copies it again per mutation, and neither has an [`Element`] behind it.
+    /// Those become caches rebuilt from this field at `F2`; the direction is
+    /// settled now so that the first save writes the model's label rather than
+    /// racing the chrome for it.
+    ///
+    /// A label is not identity — that is [`super::ElementId`] — so nothing here
+    /// is unique, validated or normalised, and two elements may share a name.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
-    /// Set or clear the name. Names are labels, never identity — identity is the
-    /// [`super::ElementId`].
+    /// Set or clear the name.
+    ///
+    /// Stored **verbatim**: no trimming, no case folding, no substituted
+    /// placeholder for the empty case. `None` and `Some("")` are therefore
+    /// different values and both survive — an element nobody has named is not an
+    /// element named the empty string, and an encoder that conflated the two
+    /// would lose the distinction on the first round trip (`F1`).
     pub fn set_name(&mut self, name: Option<String>) {
         self.name = name;
     }
@@ -557,6 +598,65 @@ impl Element {
         self.placement = placement;
     }
 
+    /// The colour the user pinned on this element, if any (**P5**, task `F0a`).
+    ///
+    /// **An override channel, never the final authority on appearance.** The name
+    /// says so on purpose: D20 requires that a stored per-element display value is
+    /// not named, documented or serialized as the resolved answer, so that Phase 7
+    /// can compute one — material, then any later layer, then this — without
+    /// changing what a call site that reads *this* means. A `color()` returning
+    /// "the element's colour" would have claimed the resolution, and taking that
+    /// claim back is the breaking change D12 exists to avoid.
+    ///
+    /// [`None`] is **not a colour**: it is the absence of an override, and the
+    /// consumer resolves whatever it would have resolved anyway (today that is
+    /// `wasm_api.rs`'s `DEFAULT_COLOR` grey). Storing that grey here instead would
+    /// erase the difference between a user who chose it and a user who chose
+    /// nothing — and the two must be told apart, because only the first survives a
+    /// change of default.
+    ///
+    /// # What the bytes mean
+    ///
+    /// Non-premultiplied **RGBA**, one byte each, in that order: sRGB-encoded
+    /// colour components and a **linear** alpha. That is the reading a hex triple
+    /// has in every colour picker, every DXF true colour and every stylesheet the
+    /// values will arrive from, and it is the encoding eight bits are *for* —
+    /// eight bits of linear light bands visibly in the shadows, which is why byte
+    /// colour is perceptually encoded everywhere it appears.
+    ///
+    /// Pinned here because a bare array cannot carry it, and an unstated encoding
+    /// is one each consumer guesses separately: the render mirror (`2.3`) hands
+    /// the GPU **linear** floats, so it must convert rather than divide by 255,
+    /// and every exporter faces the same question with a different answer.
+    ///
+    /// Bytes rather than floats is **P5**, for exact equality and a deterministic
+    /// encoding. Invariant 2 does not apply: colour is not geometry, so there is
+    /// no f64 kernel value here being narrowed.
+    ///
+    /// **D12 — the extension is Phase 7's layered appearance.** This is one
+    /// channel of it, and the resolution that reads several is a *different*
+    /// function with a different name, so adding it is additive.
+    pub const fn color_override(&self) -> Option<[u8; 4]> {
+        self.color_override
+    }
+
+    /// Set or clear the colour override. [`None`] restores whatever the consumer
+    /// resolves by default; it does not store a default.
+    ///
+    /// Infallible, and alone in this file for it: every other value an element
+    /// takes can be malformed — a non-finite origin, a frame with no usable
+    /// direction, a solid that belongs to regeneration — and each of those fails
+    /// closed. All 2^32 byte quadruples are meaningful colours, so there is
+    /// nothing here to refuse and no [`Result`] to invent.
+    ///
+    /// **Not refused for [`Provenance::Derived`]**, on the same grounds as
+    /// [`Element::set_placement`] and for a reason even plainer: colour is not
+    /// geometry at all, so no rebuild can overwrite it and no hand-edit of it is
+    /// discarded. Recolouring a parametric wall must not explode it.
+    pub fn set_color_override(&mut self, color: Option<[u8; 4]>) {
+        self.color_override = color;
+    }
+
     /// The property sets attached to this element, in the order they were added.
     ///
     /// A `Vec` rather than a map keyed by name: IFC allows several property sets on
@@ -626,6 +726,7 @@ mod tests {
         assert_eq!(wall.solid(), None);
         assert_eq!(wall.provenance(), Provenance::Authored);
         assert_eq!(wall.placement(), Placement::identity());
+        assert_eq!(wall.color_override(), None);
         assert!(wall.property_sets().is_empty());
         // Its relations are not among its fields: an element does not know what it
         // voids or what voids it, and since `0.6d` it does not store the answer
@@ -896,6 +997,7 @@ mod tests {
         wall.add_property_set(PropertySet::new("Pset_WallCommon"));
         wall.set_level_unchecked(None);
         wall.set_placement(Placement::at(DVec3::new(1.0, 2.0, 3.0)).expect("finite"));
+        wall.set_color_override(Some([200, 30, 30, 255]));
 
         assert_eq!(wall.name(), Some("Type A"));
         assert_eq!(wall.property_sets().len(), 1);
@@ -936,6 +1038,8 @@ mod tests {
         wall.remove_property_sets("Pset_WallCommon");
         wall.set_level_unchecked(None);
         wall.set_placement(Placement::at(DVec3::new(0.0, 0.0, 3.0)).expect("finite"));
+        wall.set_color_override(Some([0, 0, 0, 255]));
+        wall.set_color_override(None);
         assert_eq!(wall.provenance(), Provenance::Authored);
     }
 
@@ -956,6 +1060,7 @@ mod tests {
         wall.add_property_set(PropertySet::new("Pset_WallCommon"));
         let placement = Placement::at(DVec3::new(4.0, 0.0, 3.0)).expect("finite");
         wall.set_placement(placement);
+        wall.set_color_override(Some([0x2e, 0x9f, 0x4a, 0xff]));
 
         let mut expected = wall.clone();
         expected.provenance = Provenance::Authored;
@@ -1199,6 +1304,175 @@ mod tests {
             wall.provenance(),
             Provenance::Derived,
             "moving an element must not explode it"
+        );
+    }
+
+    // -- colour and label: the display state a save must not drop (`F0a`, P5) --
+
+    /// The label is kept **verbatim**, and absence is not emptiness.
+    ///
+    /// Both halves are `F1`'s problem the moment an encoder exists: a writer that
+    /// trimmed, case-folded or substituted a placeholder would round-trip a
+    /// different document than it was handed, and one that wrote `None` and
+    /// `Some("")` as the same bytes would lose a distinction the model can make.
+    /// The model's promise is that there is nothing to guess.
+    #[test]
+    fn a_label_is_stored_verbatim_and_absence_is_not_emptiness() {
+        let mut wall = Element::new(ElementClass::Wall);
+        for label in ["", " ", "  Party wall  ", "Kjeller — nivå 2", "壁", "a\nb"] {
+            wall.set_name(Some(label.to_string()));
+            assert_eq!(wall.name(), Some(label), "{label:?} came back changed");
+        }
+
+        let mut unnamed = Element::new(ElementClass::Wall);
+        let mut empty = Element::new(ElementClass::Wall);
+        empty.set_name(Some(String::new()));
+        assert_eq!(unnamed.name(), None);
+        assert_eq!(empty.name(), Some(""));
+        assert_ne!(unnamed, empty, "unnamed is not named the empty string");
+
+        unnamed.set_name(Some(String::new()));
+        assert_eq!(unnamed, empty);
+        unnamed.set_name(None);
+        assert_eq!(unnamed.name(), None, "a label clears back to absent");
+    }
+
+    /// Nothing is coloured unless someone colours it, and [`None`] is the absence
+    /// of an override rather than a stored default.
+    ///
+    /// That distinction is the whole reason the field is an `Option`: "the user
+    /// chose this grey" and "nobody chose" must stay distinguishable, because only
+    /// the first should survive a change of the default the consumer resolves.
+    #[test]
+    fn nothing_is_coloured_unless_someone_colours_it() {
+        for class in ElementClass::ALL {
+            assert_eq!(
+                Element::new(class).color_override(),
+                None,
+                "{class:?} from the ordinary constructor"
+            );
+            assert_eq!(
+                Element::derived(class).color_override(),
+                None,
+                "{class:?} from the derived constructor"
+            );
+        }
+    }
+
+    /// Bytes are exact and positional: every value of every channel comes back
+    /// unchanged, and the four channels neither permute nor bleed into each other.
+    ///
+    /// This is what P5 bought by storing bytes rather than floats — there is no
+    /// quantisation step between what a caller set and what an encoder will write,
+    /// so equality is equality and not a comparison within a tolerance.
+    #[test]
+    fn a_colour_override_stores_the_exact_bytes_it_was_given() {
+        let one_channel = |channel: usize, value: u8| {
+            let mut bytes = [0u8; 4];
+            bytes[channel] = value;
+            bytes
+        };
+
+        let mut wall = Element::new(ElementClass::Wall);
+        wall.set_color_override(Some([1, 2, 3, 4]));
+        assert_eq!(
+            wall.color_override(),
+            Some([1, 2, 3, 4]),
+            "channels swapped"
+        );
+
+        for channel in 0..4 {
+            for value in 0..=u8::MAX {
+                let bytes = one_channel(channel, value);
+                wall.set_color_override(Some(bytes));
+                assert_eq!(wall.color_override(), Some(bytes), "{bytes:?}");
+            }
+        }
+
+        // Fully transparent and fully opaque black are both colours, and neither
+        // is the absence of one: an alpha of zero must not read as "unset".
+        for bytes in [[0, 0, 0, 0], [0, 0, 0, 255], [255; 4]] {
+            wall.set_color_override(Some(bytes));
+            assert_eq!(wall.color_override(), Some(bytes));
+        }
+        wall.set_color_override(None);
+        assert_eq!(wall.color_override(), None);
+    }
+
+    /// A recolour changes the element in the `PartialEq` sense, and one unit of
+    /// any channel is enough.
+    ///
+    /// `1.2` records undo as one whole-`Document` snapshot per completed command,
+    /// so a colour that compared equal either way would let a future `SetColor` be
+    /// skipped by Ctrl-Z — invisible until a user recolours something and then
+    /// presses it. That is the same argument `2.3` makes for putting `visible` in
+    /// the document rather than in the scene, and it applies here for free only
+    /// because the field is inside the value that gets snapshotted.
+    #[test]
+    fn one_unit_of_any_channel_is_a_different_element() {
+        for channel in 0..4 {
+            let base = [128u8; 4];
+            let mut nudged = base;
+            nudged[channel] = base[channel] + 1;
+
+            let mut a = Element::new(ElementClass::Wall);
+            let mut b = Element::new(ElementClass::Wall);
+            a.set_color_override(Some(base));
+            b.set_color_override(Some(nudged));
+            assert_ne!(a, b, "channel {channel} is not compared");
+        }
+
+        let plain = Element::new(ElementClass::Wall);
+        let mut black = plain.clone();
+        black.set_color_override(Some([0, 0, 0, 255]));
+        assert_ne!(plain, black, "an override is not the absence of one");
+    }
+
+    /// Colour is display state and touches nothing else: setting it moves no
+    /// geometry, no semantics and no provenance, and clearing it restores the
+    /// element exactly — an override is a value, not a decision, so unlike
+    /// [`Element::explode`] it is reversible.
+    #[test]
+    fn colouring_an_element_changes_only_its_colour() {
+        let (solid, _) = two_solids();
+        let mut wall = Element::new(ElementClass::Wall);
+        wall.set_name(Some("Party wall".to_string()));
+        wall.add_property_set(PropertySet::new("Pset_WallCommon"));
+        assert_eq!(wall.set_solid(Some(solid)), Ok(()));
+        wall.set_placement(Placement::at(DVec3::new(6.0, -2.5, 3.0)).expect("finite"));
+        let before = wall.clone();
+
+        wall.set_color_override(Some([0x2e, 0x9f, 0x4a, 0xff]));
+        assert_eq!(wall.color_override(), Some([0x2e, 0x9f, 0x4a, 0xff]));
+        assert_eq!(wall.name(), before.name());
+        assert_eq!(wall.class(), before.class());
+        assert_eq!(wall.solid(), before.solid());
+        assert_eq!(wall.placement(), before.placement());
+        assert_eq!(wall.provenance(), before.provenance());
+        assert_eq!(wall.property_sets(), before.property_sets());
+
+        wall.set_color_override(None);
+        assert_eq!(
+            wall, before,
+            "clearing restores; it does not store a default"
+        );
+    }
+
+    /// A derived element can be recoloured without exploding it, and the reason is
+    /// plainer than [`Element::set_placement`]'s: colour is not geometry at all, so
+    /// no rebuild overwrites it and no edit of it is discarded. Refusing would only
+    /// force a user to destroy a parametric element to change its colour.
+    #[test]
+    fn a_derived_element_can_be_recoloured_without_exploding_it() {
+        let mut wall = Element::derived(ElementClass::Wall);
+        assert_eq!(wall.set_solid(None), Err(GeometryError::Derived));
+
+        wall.set_color_override(Some([10, 20, 30, 255]));
+        assert_eq!(wall.color_override(), Some([10, 20, 30, 255]));
+        assert_eq!(
+            wall.provenance(),
+            Provenance::Derived,
+            "recolouring must not explode the element"
         );
     }
 }
