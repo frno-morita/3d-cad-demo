@@ -6063,7 +6063,7 @@ shape you pick, the leg that must answer "is this mine" from a `PLAN.md`
 line number is this one; the source-path comparison is only sound for the four
 Rust legs.
 
-### TOOL-50 — every `impl Tool` must be reachable from the registry (promoted from `IDEA-150`, 2026-08-08)
+### TOOL-50 — every `impl Tool` must be reachable from the registry (promoted from `IDEA-150`, 2026-08-08) — done 2026-08-08
 
 **Evidence.** `crate/src/wasm_api.rs#fn command_registry` is the only place a
 tool becomes typeable, and it is wasm32-gated: no runner executes it (`cargo
@@ -6094,6 +6094,30 @@ matches names on lookup, so order is the reader's concern, not correctness.
 The test file is this row's only writable path: `wasm_api.rs` and
 `command/tools/` are read-only scans here, so the row stays clear of the
 queue on `wasm_api.rs` (`IDEA-159`/`IDEA-162`'s congestion).
+
+**Shipped 2026-08-08 (`cusp.20260808-210455-9af`) as briefed, plus the one thing
+the brief did not name: `command/tools/runner.rs` declares three tools inside
+its own `#[cfg(test)] mod tests` (`Instant`, `Marker`, `EndlessMint`), so a
+literal directory-and-token scan demands six impossible registrations on
+arrival.** A `#[cfg(test)]` region is therefore skipped, and the region is found
+by a *formatter-shaped* rule — from the attribute to the first lone `}` in the
+attribute's own column — rather than by counting braces, because a brace count
+needs a string-literal lexer to survive a `'{'` and that lexer is
+`crate/tests/purity.rs#fn strip`, which this file would then own a second copy
+of. `cargo fmt --check` is a `done` leg, so the column rule holds by
+construction, and every way it can be wrong is red rather than green: an
+unrecognised region counts fixtures as tools.
+
+The exclusion is the only place this gate can lose a real tool, so it is
+**measured, not trusted**, by `no_tool_is_implemented_outside_the_scan`: it
+counts what the exclusion removed per file (3 in `runner.rs`, 0 everywhere
+else) and separately walks all of `crate/src` for an `impl Tool` outside the
+scanned directory. Two other choices worth knowing: the anti-vacuity floor is a
+**subset** of known tool names, not an equality, so a seventh tool does not fail
+this file while it is correctly registered; and the last test deletes
+`register::<Circle>` from the real `wasm_api.rs` text in memory and requires
+`Circle` to be reported, which is what proves the gate is pointed at the tree
+rather than only at its own fixtures.
 
 ### TOOL-49 — `done` demands a test total it does not print (filed by `TOOL-47`, 2026-08-08) — done 2026-08-08
 
@@ -10373,7 +10397,7 @@ and the lint rule that every overlapping pair be ordered by a dependency path is
 what keeps two agents out of one directory. Colour in a viewer is worth less
 than DXF and IFC, so the tail of that chain is where it belongs.
 
-### F4b — F4's exporters reach the File menu (promoted from `IDEA-159` by user order, 2026-08-08)
+### F4b — F4's exporters reach the File menu (promoted from `IDEA-159` by user order, 2026-08-08) — done 2026-08-08
 
 **Evidence.** `F4` shipped `export_glb`, `export_obj` and `export_stl` in
 `crate/src/persist/export` — pure, tested, and with **no caller**: nothing in
@@ -10406,6 +10430,89 @@ wants a new file inside `crate/src/persist`, which drags this row into the
 **D12 room.** Export-selected later passes ids into the same three entry
 points; leave the internal gather step (document → element list) separable so
 that arrives as a parameter, not a rewrite.
+
+**What shipped (2026-08-08).** `crate/src/wasm_api.rs#exportGlb`, `#exportObj`
+and `#exportStl`, each one call returning a `Uint8Array` — OBJ narrowed from
+`String` to bytes on the way out, which is what lets the chrome hold **one**
+destination path for all three instead of one per encoding. All three go
+through `crate/src/wasm_api.rs#fn export`, a `&self` method taking the writer as a `fn`
+pointer: that is the D12 room made real, since export-selected changes *what is
+gathered* and so arrives beside `write` rather than as three rewrites. `&self`
+is load-bearing — an export touches neither `Head`, nor the revision, nor
+`App::saved`, because producing a `.stl` has not saved the drawing.
+
+Chrome: `src/lib/aurora/state.svelte.ts#MESH_EXPORTS` is one table carrying each format's
+label, tooltip, picker filter and core call, and `FileMenu.svelte` is an
+`{#each}` over it, so a button cannot offer a format nothing writes.
+`DocumentFiles` gained `#exportDestination` beside `destination`, both over one
+private `#choose`: the picking, the cancellation rule and the download fallback
+stay in one place, and the **one** difference is that an export never becomes
+`#handle`. That is not tidiness — remembering it would point the next silent
+Save at the `.glb`, overwriting the exported mesh with document bytes under an
+extension that then lies. The suggested name is `withExtension(fileName, …)`.
+The fallback download does not `prompt` for a name where Save As does: there
+the question is which existing file to become, here the answer is derived.
+
+**Left standing, and it is user-visible.** The starter scene exports as
+*nothing*. `crate/src/wasm_api.rs#fn add_solid` mints no `Element` (`Held::ByCaller`) and
+`persist::export`'s walk is over `document.elements()`, so a freshly booted
+Aurora lists three objects in the panel and writes an 84-byte STL. Not fixed
+here: minting elements for the seed changes `clearObjects`, the undo rebase and
+what a save contains, which is several times this row's size. Filed as `F4c`.
+
+### F4c — the starter scene is in no document (filed by `F4b`, 2026-08-08)
+
+**Evidence.** `crate/src/wasm_api.rs#fn add_solid` — the shared body of
+`addBox`, `addExtrusion` and `addPrism`, and therefore of
+`crate/src/wasm_api.rs#pub fn seed` — pushes a `DocumentSolid` with
+`held: Held::ByCaller` and mints **no** `Element`. Everything that reads the
+*document* therefore cannot see the starter scene, and three consequences are
+already measurable on a freshly booted tab:
+
+1. **Every export is empty.** `persist::export`'s walk is over
+   `document.elements()`, so `F4b`'s three buttons write an 84-byte STL and a
+   node-less `.glb` while the panel lists three objects.
+2. **A save does not round-trip it.** The three solids are in the topology and
+   in the `TOPO` chunk, but nothing references them, so reopening the file runs
+   `crate/src/wasm_api.rs#fn adopt_document_solids` over an empty element arena
+   and draws nothing.
+3. **The undo ring is rebased away** at every `add_*` call
+   (`crate/src/wasm_api.rs#fn rebase_history`), which exists *because* these
+   solids are held outside the document.
+
+Deliberate when it was written — `crate/src/wasm_api.rs#fn clear_objects` says
+the element-minting row had not landed yet — and stale now that it has: `3.7`
+and `crate/src/command/tools/mint.rs#fn mint_extrusion` make a drawn object an
+Authored `Element`, and the `add_*` boundary is the one path that still does
+not.
+
+**What done looks like.** The `add_*` boundary mints an `Element` the way a tool
+does, so `Held::ByCaller` has no producers left and can go with it. Observable:
+a booted tab exports three objects, and a save then load puts the starter scene
+back. `rebase_history`'s two callers should be re-examined in the same breath —
+if `add_*` becomes an ordinary document mutation, the ring's floor no longer
+predates anything it holds, and the whole method may be deletable (check
+`clearObjects` separately; that one is `2.3`'s `Delete`).
+
+**Must not.** Do not change `persist::export`'s predicate to chase the drawn
+list instead — "what is exported" is answered once, in
+`crate/src/persist/export/mod.rs`, and pointing it at a render-side `Vec` would
+put a second definition of "what is in this document" in the tree, which is the
+defect and not the fix. Do not touch `crate/src/persist`. Do not fold in
+`clearObjects`' undo semantics.
+
+**Ordering.** The dep on `4.1` is a **file lock, not a design one** — both own
+`crate/src/wasm_api.rs` and the lint rule wants every sharing pair ordered.
+Nothing about this row needs the gumball, so if the user wants it first, reverse
+that edge rather than working around it. `SETUP-3` gained the matching edge for
+the same reason.
+
+**D12 room.** The class the boundary mints is the open question, not this row's
+to settle beyond a default: `mint.rs` picks by tool and the `add_*` names carry
+no class at all. Take `ElementClass::Wall`/`Slab` as `runner.rs` already does
+for the equivalent shapes, and leave the class as a parameter so a caller that
+knows better can say so — adding an argument is backwards-compatible, changing
+what an unqualified `addBox` means is not.
 
 ### F5 — DXF plan export (filed 2026-08-08)
 

@@ -197,6 +197,43 @@ interface Destination {
 }
 
 /**
+ * A file format as the two file-placing mechanisms need to describe it: the
+ * picker's filter, and the blob a download carries.
+ *
+ * Deliberately the *whole* of what `DocumentFiles` knows about a format. It
+ * does not know which core call produces the bytes, or that `.glb` is a mesh —
+ * this file moves an opaque `Uint8Array` and that rule did not change when a
+ * second producer arrived (`F4b`).
+ */
+interface FileFormat {
+  /** Including the dot, as `withExtension` splices it on. */
+  readonly extension: string;
+  /** What the picker calls this kind of file. */
+  readonly description: string;
+  readonly mime: string;
+}
+
+/** The native format: what Open filters for, and what Save writes. */
+const AURORA_FORMAT: FileFormat = {
+  extension: ".aurora",
+  description: "Aurora document",
+  mime: "application/octet-stream",
+};
+
+/**
+ * `name` with `extension` in place of the one it has.
+ *
+ * A suggestion, not a rule: the user renames it in the picker, and every one of
+ * these formats is identified by its content rather than its name. A leading
+ * dot is left alone, so `.aurora` stays a name rather than becoming an empty
+ * one.
+ */
+function withExtension(name: string, extension: string): string {
+  const dot = name.lastIndexOf(".");
+  return `${dot > 0 ? name.slice(0, dot) : name}${extension}`;
+}
+
+/**
  * A document as bytes the DOM will accept.
  *
  * The buffer is spelled out because a `Uint8Array` over wasm memory is
@@ -234,10 +271,11 @@ interface FilePickers {
   showSaveFilePicker?: (options?: unknown) => Promise<FileHandle>;
 }
 
-/** What both pickers offer, so a `.aurora` file is the obvious choice. */
-const FILE_PICKER_OPTIONS = {
-  types: [{ description: "Aurora document", accept: { "application/octet-stream": [".aurora"] } }],
-};
+/** What a picker offers for `format`, so the right file is the obvious choice. */
+function pickerOptions(format: FileFormat) {
+  const accept = { [format.mime]: [format.extension] };
+  return { types: [{ description: format.description, accept }] };
+}
 
 function pickers(): FilePickers {
   return globalThis as unknown as FilePickers;
@@ -251,6 +289,24 @@ function pickers(): FilePickers {
  */
 function isCancellation(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
+}
+
+/**
+ * What one call to `DocumentFiles.#choose` is choosing.
+ *
+ * An object rather than four positional arguments because two of them are
+ * booleans that mean opposite things — `askForName: false, remember: true` and
+ * its mirror both read as `(…, false, true)` at the call site, and getting them
+ * the wrong way round silently points the next Save at an exported mesh.
+ */
+interface Choice {
+  /** The name to offer, already carrying `format`'s extension. */
+  readonly suggested: string;
+  readonly format: FileFormat;
+  /** Whether the fallback download asks rather than taking `suggested`. */
+  readonly askForName: boolean;
+  /** Whether a handle the picker returns becomes where the *document* saves. */
+  readonly remember: boolean;
 }
 
 class DocumentFiles {
@@ -278,27 +334,34 @@ class DocumentFiles {
    */
   async destination(suggested: string, fresh = false): Promise<Destination | null> {
     if (!fresh && this.#handle) return this.#writable(this.#handle);
+    // `remember` is what makes the *second* Save silent, and it is true only
+    // here: this is the document's own file.
+    return this.#choose({
+      suggested,
+      format: AURORA_FORMAT,
+      askForName: fresh,
+      remember: true,
+    });
+  }
 
-    const picker = pickers().showSaveFilePicker;
-    if (picker) {
-      try {
-        const handle = await picker({ suggestedName: suggested, ...FILE_PICKER_OPTIONS });
-        this.#handle = handle;
-        return this.#writable(handle);
-      } catch (error) {
-        if (isCancellation(error)) return null;
-        throw error;
-      }
-    }
-
-    // The fallback: a download, named by the user when they asked for Save As
-    // and by the last name otherwise (§5, "every save is a Save As, name
-    // remembered"). `prompt` rather than a dialog component because the chrome
-    // has no dialog primitive and D22 forbids fetching one for this.
-    const name = fresh ? globalThis.prompt("Save document as", suggested) : suggested;
-    if (name === null || name.trim() === "") return null;
-    const trimmed = name.trim();
-    return { name: trimmed, write: (bytes) => Promise.resolve(download(bytes, trimmed)) };
+  /**
+   * Where one export goes (`F4b`). Never remembered.
+   *
+   * **Every export asks, and none of them becomes where the document saves.**
+   * Remembering an export handle would point the next silent Save at the
+   * `.glb` — the user would ask to save their drawing and overwrite the mesh
+   * they exported, with a file whose extension now lies about its contents.
+   * That is the whole of what separates this from `destination`; the picking is
+   * shared.
+   *
+   * It does not ask for a name in the fallback, where `Save As` does. There the
+   * question is which of several *existing* files to become, and only the user
+   * knows; here the answer is the document's own name with a new extension, and
+   * a `prompt` before every download would be friction with a default nobody
+   * needs to change.
+   */
+  async exportDestination(suggested: string, format: FileFormat): Promise<Destination | null> {
+    return this.#choose({ suggested, format, askForName: false, remember: false });
   }
 
   /** Ask for a document to open, or `null` if the user cancelled. */
@@ -306,7 +369,7 @@ class DocumentFiles {
     const picker = pickers().showOpenFilePicker;
     if (picker) {
       try {
-        const [handle] = await picker({ multiple: false, ...FILE_PICKER_OPTIONS });
+        const [handle] = await picker({ multiple: false, ...pickerOptions(AURORA_FORMAT) });
         if (!handle) return null;
         this.#handle = handle;
         return readPicked(await handle.getFile());
@@ -328,6 +391,43 @@ class DocumentFiles {
   /** Forget where the last save went: these bytes came from somewhere else. */
   forget(): void {
     this.#handle = null;
+  }
+
+  /**
+   * The picker, and the download the browsers without one fall back to.
+   *
+   * Shared by both producers so that "how a file gets placed" is decided once —
+   * the `Destination` interface exists precisely so a new producer needs no new
+   * file plumbing, and an export that hand-rolled its own would be a second
+   * answer to cancellation, to the missing API, and to the blob type.
+   */
+  async #choose(choice: Choice): Promise<Destination | null> {
+    const picker = pickers().showSaveFilePicker;
+    if (picker) {
+      try {
+        const handle = await picker({
+          suggestedName: choice.suggested,
+          ...pickerOptions(choice.format),
+        });
+        if (choice.remember) this.#handle = handle;
+        return this.#writable(handle);
+      } catch (error) {
+        if (isCancellation(error)) return null;
+        throw error;
+      }
+    }
+
+    // The fallback: a download, named by the user when they asked for Save As
+    // and by the suggestion otherwise (§5, "every save is a Save As, name
+    // remembered"). `prompt` rather than a dialog component because the chrome
+    // has no dialog primitive and D22 forbids fetching one for this.
+    const name = choice.askForName
+      ? globalThis.prompt("Save document as", choice.suggested)
+      : choice.suggested;
+    if (name === null || name.trim() === "") return null;
+    const trimmed = name.trim();
+    const { mime } = choice.format;
+    return { name: trimmed, write: (bytes) => Promise.resolve(download(bytes, trimmed, mime)) };
   }
 
   #writable(handle: FileHandle): Destination {
@@ -368,8 +468,8 @@ function pickWithInput(): Promise<File | null> {
 }
 
 /** The pre-File-System-Access way to save: hand the browser a blob to download. */
-function download(bytes: DocumentBytes, name: string): void {
-  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+function download(bytes: DocumentBytes, name: string, mime: string): void {
+  const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const link = document.createElement("a");
   link.href = url;
   link.download = name;
@@ -417,6 +517,66 @@ function mintDocumentId(): Uint8Array {
  * `files`, so the argument cannot be passed from there.
  */
 export type RestoreDocument = () => Promise<PickedFile | null>;
+
+// ---------------------------------------------------------------------------
+// The mesh exports (`F4b`)
+// ---------------------------------------------------------------------------
+
+/**
+ * One interchange format, as the File menu offers it and as this file performs
+ * it.
+ *
+ * **One table, not a list of buttons beside a switch on a format name.** The
+ * three writers are `F4`'s and their roster is closed — the row that adds a
+ * fourth format is a Rust row first — so what the chrome needs is exactly this:
+ * the words, the picker's filter, and the call that produces the bytes. Keeping
+ * them in one entry is what makes the menu an `{#each}` and makes it impossible
+ * for a button to offer a format nothing writes.
+ */
+export interface MeshExport {
+  /** The word on the button. */
+  readonly label: string;
+  /** Its tooltip: what this format carries, so the choice is an informed one. */
+  readonly title: string;
+  readonly format: FileFormat;
+  /**
+   * The one core call that produces these bytes.
+   *
+   * Every one of them is a single crossing returning a byte string (invariant
+   * 6), and every one throws an `Error` whose message names the element it
+   * could not mesh.
+   */
+  readonly write: (aurora: Aurora) => Uint8Array;
+}
+
+/**
+ * The three, in the order the menu shows them: richest first.
+ *
+ * glTF leads because it is the only one that carries what the document knows
+ * about an object — its name, its IFC class, its property sets — so it is the
+ * right default for anyone who has not already been told which format they
+ * need. OBJ and STL are there because a receiving tool asks for them by name.
+ */
+export const MESH_EXPORTS: readonly MeshExport[] = [
+  {
+    label: "glTF",
+    title: "Export the visible model as glTF 2.0 binary, with element names and IFC types",
+    format: { extension: ".glb", description: "glTF 2.0 binary", mime: "model/gltf-binary" },
+    write: (aurora) => aurora.exportGlb(),
+  },
+  {
+    label: "OBJ",
+    title: "Export the visible model as Wavefront OBJ, one group per element",
+    format: { extension: ".obj", description: "Wavefront OBJ", mime: "model/obj" },
+    write: (aurora) => aurora.exportObj(),
+  },
+  {
+    label: "STL",
+    title: "Export the visible model as binary STL: triangles only, no names",
+    format: { extension: ".stl", description: "Binary STL", mime: "model/stl" },
+    write: (aurora) => aurora.exportStl(),
+  },
+];
 
 export class AuroraState {
   status = $state<Status>("idle");
@@ -869,6 +1029,37 @@ export class AuroraState {
       await destination.write(copyOf(bytes));
       this.fileName = destination.name;
       this.#afterDocumentChange();
+    });
+  }
+
+  /**
+   * Write the visible model to a file in `chosen`'s format (`F4b`).
+   *
+   * **An export is not a save, and none of what a save does happens here**: the
+   * document keeps its name, keeps its dirty flag, and does not remember where
+   * these bytes went. Producing a `.glb` has not made the drawing safe, and
+   * anything on screen that implied it had would be a lie the user acts on.
+   *
+   * The destination is still resolved before the bytes exist, as in `#write`,
+   * though for a smaller reason: tessellating the whole model for a picker the
+   * user then cancels is work nobody asked for.
+   *
+   * A refusal — an element whose geometry cannot be meshed — arrives as a
+   * thrown `Error` naming that element, and `#whileBusy` shows its sentence.
+   * There is no partial file: the core refuses the whole export rather than
+   * omitting the object, because a file that opens with one wall missing is
+   * the failure nobody notices.
+   */
+  async exportModel(chosen: MeshExport): Promise<void> {
+    await this.#whileBusy(`Could not export ${chosen.label}`, async () => {
+      const aurora = this.#aurora;
+      if (aurora === null) return;
+      const destination = await this.#files.exportDestination(
+        withExtension(this.fileName, chosen.format.extension),
+        chosen.format,
+      );
+      if (destination === null) return;
+      await destination.write(copyOf(chosen.write(aurora)));
     });
   }
 

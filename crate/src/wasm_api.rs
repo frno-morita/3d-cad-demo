@@ -176,6 +176,30 @@
 //! mirrors it here. Throwing an `Error` rather than a string is what leaves room
 //! for it (**D12**): a thrown object can gain a field, a thrown string cannot
 //! become one.
+//!
+//! # Mesh export: the same boundary, a different producer (`F4b`)
+//!
+//! [`exportGlb`](Aurora::export_glb), [`exportObj`](Aurora::export_obj) and
+//! [`exportStl`](Aurora::export_stl) hand back a byte string per call, the way
+//! `saveDocument` does, and for the same two reasons: one crossing per user
+//! action (invariant 6), and no format knowledge on this side of the line.
+//! `persist::export` decides what an export contains — which elements, where
+//! their origin is, and what a refusal says — and it decided all three of those
+//! once so the formats cannot drift.
+//!
+//! Three properties are worth stating because they are easy to break here:
+//!
+//! * **An export is a read.** It takes no clock, mints no identity, does not
+//!   touch [`App::head`] and does not mark the document saved: producing a
+//!   `.stl` is not saving the drawing, and telling the user it was would lose
+//!   work. That is the whole difference between this and [`App::save`].
+//! * **OBJ crosses as bytes, not as a string.** It is the one writer that
+//!   returns text, and narrowing all three to `Uint8Array` is what lets the
+//!   chrome hold one destination path for every format (`F2`'s `Destination`)
+//!   instead of one per encoding.
+//! * **Every element gets tessellated, so this is not a per-frame call**, and
+//!   nothing here caches the result: the [`TessCache`] is keyed to the render
+//!   origin, and an export is deliberately about the object's own centre.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -205,7 +229,9 @@ use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{validate_solid, SolidId};
 use crate::model::{Document, DrawnCurve, ElementId};
-use crate::persist::{decode, encode, DocumentFile, DocumentId, Head, Timestamp};
+use crate::persist::{
+    self, decode, encode, DocumentFile, DocumentId, ExportError, Head, Timestamp,
+};
 use crate::renderer::Renderer;
 use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};
 use crate::snap;
@@ -1679,6 +1705,30 @@ impl App {
         self.history = History::new(&self.state);
     }
 
+    /// Run one of `persist`'s mesh writers over what is open (`F4b`).
+    ///
+    /// **The one place that decides which model an export is of**, and the
+    /// reason the three entry points below share it rather than each naming
+    /// `self.state`. Export-selected is the extension already on the roadmap
+    /// (`2.3` owns selection): it changes *what is gathered*, so it arrives
+    /// here as an argument beside `write` and the three exports keep their
+    /// signatures. Three copies of `write(&self.state)` would make that a
+    /// rewrite of each (**D12**).
+    ///
+    /// `&self`, and that is load-bearing: an export must not touch the header,
+    /// the revision or [`App::saved`]. Compare [`App::save`], which does all
+    /// three.
+    ///
+    /// The refusal is [`ExportError`]'s own text, which names the element that
+    /// could not be meshed — see the module header for why it is not a D29
+    /// mirror.
+    fn export(
+        &self,
+        write: fn(&Snapshot) -> Result<Vec<u8>, ExportError>,
+    ) -> Result<Vec<u8>, String> {
+        write(&self.state).map_err(|error| error.to_string())
+    }
+
     /// Take the state as it now stands to be the saved one. See [`App::saved`].
     fn mark_saved(&mut self) {
         self.saved = self.state.clone();
@@ -2833,6 +2883,59 @@ impl Aurora {
     #[wasm_bindgen(js_name = isModified)]
     pub fn is_modified(&self) -> bool {
         self.inner.borrow().is_modified()
+    }
+
+    /// The visible model as a glTF 2.0 binary (`.glb`).
+    ///
+    /// The richest of the three: it carries each element's name, its IFC class
+    /// and its property sets, and it puts every object under a node whose
+    /// translation restores the model coordinate — so vertex magnitudes stay
+    /// small at site scale (invariant 3's argument, applied to somebody else's
+    /// format).
+    ///
+    /// Throws a JavaScript `Error` carrying
+    /// [`ExportError`](crate::persist::ExportError)'s text, which names the
+    /// element that could not be meshed. A refusal produces **no file**: the
+    /// alternative is one that opens, looks complete, and is missing a wall.
+    #[wasm_bindgen(js_name = exportGlb)]
+    pub fn export_glb(&self) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .borrow()
+            .export(persist::export_glb)
+            .map_err(js_error)
+    }
+
+    /// The visible model as Wavefront OBJ, one `o` group per element.
+    ///
+    /// **Bytes, not a string**, so the chrome writes it through the same
+    /// destination as the other two — see the module header. The text is UTF-8
+    /// and full-precision decimal in model space, which is what makes it the
+    /// format to reach for when the numbers matter more than the metadata.
+    ///
+    /// Throws as [`exportGlb`](Aurora::export_glb) does.
+    #[wasm_bindgen(js_name = exportObj)]
+    pub fn export_obj(&self) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .borrow()
+            .export(|snapshot| persist::export_obj(snapshot).map(String::into_bytes))
+            .map_err(js_error)
+    }
+
+    /// The visible model as binary STL: triangles and facet normals, nothing
+    /// else.
+    ///
+    /// No names, no classes, no per-object structure — the format has nowhere
+    /// to put them. It is here because it is what a mesher or a printer asks
+    /// for, and the chrome should not be the thing that decides one of these
+    /// three is unnecessary.
+    ///
+    /// Throws as [`exportGlb`](Aurora::export_glb) does.
+    #[wasm_bindgen(js_name = exportStl)]
+    pub fn export_stl(&self) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .borrow()
+            .export(persist::export_stl)
+            .map_err(js_error)
     }
 
     /// Extrude `profile` along `sweep`, validate the result, and draw it.

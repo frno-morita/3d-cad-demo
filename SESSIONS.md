@@ -13,6 +13,20 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`F4b` done (as `oval.20260808-210425-441`): `F4`'s three
+exporters have a user.** `exportGlb`/`exportObj`/`exportStl` in `wasm_api.rs`,
+one crossing each, all through one `&self` `App::export` — OBJ narrowed to
+bytes so the chrome keeps ONE destination path. `&self` is the point: an export
+touches no `Head`, no revision, no `saved`. Chrome is `MESH_EXPORTS`, one table
+the `FileMenu` `{#each}`es, plus `DocumentFiles.exportDestination` beside
+`destination` over a shared `#choose` — **an export never becomes `#handle`**,
+or the next silent Save overwrites the `.glb`. **What the next agent must
+know:** the starter scene exports as nothing — `add_solid` mints no `Element`
+and the walk is over `document.elements()`, so a fresh boot lists three objects
+and writes an 84-byte STL. Filed as `F4c`; do not "fix" it inside an export
+row. 1140 tests pass (1062 lib, 7 gate, 32 purity, 8 registry_reachability, 11
+shaders, 5 undo, 15 doc), clippy/fmt/wasm/citations and `svelte-check` clean.
+
 **2026-08-08** — **`TOOL-50` done (as `cusp.20260808-210455-9af`): a tool built
 but never registered is red now, not green.** `crate/tests/registry_reachability.rs`
 reads `command/tools/` as a directory, pairs every `impl Tool for X` with a

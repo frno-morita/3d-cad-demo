@@ -3,8 +3,9 @@
   import FilePlus from "@lucide/svelte/icons/file-plus";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import Save from "@lucide/svelte/icons/save";
+  import Share from "@lucide/svelte/icons/share";
 
-  import { aurora } from "$lib/aurora/state.svelte";
+  import { aurora, MESH_EXPORTS } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
 
   // New / Open / Save / Save As, as four buttons rather than a dropdown.
@@ -16,9 +17,20 @@
   // lands the primitive turns them into a menu without changing anything below
   // this file: every call here is one method on `aurora`.
   //
-  // Import and Export are deliberately absent. `F4`–`F7` own those formats, and
-  // a button that opens a picker for a format nothing can read is worse than no
-  // button.
+  // Export is three more of them (`F4b`), for the same reason and with one
+  // extra: the alternative to a submenu is a dialog asking which format, and
+  // the chrome has no dialog primitive either. Three narrow buttons under one
+  // icon says the same thing in one click instead of two. They are labelled by
+  // format rather than "Export…" because the format is the whole of the
+  // decision — the receiving tool has already named it.
+  //
+  // Import is still deliberately absent, and stays so: these formats are lossy
+  // by construction and none of them has a reader (`persist::export`'s header
+  // says why). A button that opens a picker for a file nothing can read is
+  // worse than no button.
+  //
+  // The list comes from `MESH_EXPORTS` rather than being spelled out here, so a
+  // button cannot come to offer a format the core does not write.
 
   // The document's name, with the standard "unsaved changes" marker beside it.
   // A dot rather than an asterisk in the name itself: the name is what the file
@@ -71,6 +83,29 @@
     <FileDown />
     Save As
   </Button>
+
+  <!--
+    The export group, marked by one icon rather than by a repeated word: three
+    buttons reading "Export glTF / Export OBJ / Export STL" spend the toolbar's
+    width saying the same thing three times.
+
+    `title` on the wrapper as well as on each button, so the icon is not a
+    mystery to a pointer that lands on it.
+  -->
+  <span class="ml-1 flex items-center gap-1" title="Export the model for another tool">
+    <Share class="text-muted-foreground size-3.5" aria-hidden="true" />
+    {#each MESH_EXPORTS as mesh (mesh.label)}
+      <Button
+        variant="ghost"
+        size="sm"
+        title={mesh.title}
+        disabled={!aurora.ready || aurora.fileBusy}
+        onclick={() => aurora.exportModel(mesh)}
+      >
+        {mesh.label}
+      </Button>
+    {/each}
+  </span>
 
   <span
     class="text-muted-foreground ml-1 max-w-40 truncate font-mono text-xs"
