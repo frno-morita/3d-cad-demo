@@ -13,6 +13,63 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`0.2b` done (as `substorm.20260808-144720-faf`): the
+segment-intersection predicate has one home, `kernel/geom/intersect.rs`.** A move,
+not a rewrite: `segments_cross`, `straddles`, `side_distance`, `segment_distance`,
+`Crossing`, `FlatEdge` and `edges_cross` came out of `ops/extrude.rs` unchanged,
+and six of `0.4g`'s eleven tests came with them character for character. The
+traversal `check_crossing_segments` stayed — rings, ordinals, adjacency and three
+`ExtrudeError` variants are `ops`-shaped. **Next agent:** the two remaining
+consumers (`check_loop_containment` in `validate.rs`, `IDEA-69`; `snap.rs`'s
+unbuilt `Intersection`) should now *import* rather than copy — that is the whole
+point of the row, and a third private copy of the `join` band is the failure it
+was filed against. The arc arm is deliberately unbuilt: `FlatEdge` is one variant
+and `edges_cross` dispatches on a pair, with a new test pinning the dispatch as a
+pass-through so the seam cannot drift first. `geom/mod.rs` re-exports nothing from
+it; write `geom::intersect::segments_cross`. Tests **792** (749 lib + 7 + 22 + 7 +
+7 doc) in a tree carrying two other live sessions; 1 new test, no behaviour change.
+`done` refused four times over `tess.rs` and `purity.rs` — neighbours' files, not
+mine — and passed once they landed.
+
+**2026-08-08** — **`0.5c` done (as `keogram.20260808-144810-8bf`): arc edges
+tessellate, and the render chord budget is a type of its own (D47).**
+`ChordBudget` in `tess.rs` — metric, 1 mm default, ceiling 16 384 chords per
+edge — never a `Tolerance` field; `tessellate_solid` keeps its signature and
+`tessellate_solid_with` takes the budget as an **argument**, so the
+screen-adaptive version later is a value, not a signature. The count is the
+linear-interpolation error bound `ceil(span * sqrt(max|r''| / (8 * b)))` read
+through `ParametricCurve`, not a circle formula: a line's `der2` is zero so it
+still takes one chord and no existing mesh moved. **Next agent:** rings now walk
+the edge uses (corners from vertices, interiors from the curve) and *reverse* the
+samples for a reversed use — never sample backwards, or two faces sharing an arc
+drift apart. `CurvedEdge` survives meaning "cannot meet its budget"; a closed
+solid with an arc edge is still unbuildable until `Surface` gains a cylinder, so
+the fixtures are one-face shells. `pick.rs` twice cites "arc tessellation at
+`Tolerance::linear`" as evidence, now false — filed as `TOOL-32`. Tests **792**
+(749 lib + 7 + 22 + 7 + 7 doc) in a tree also carrying two other live sessions;
+8 new tests, 7 deliberate mutations caught.
+
+**2026-08-08** — **`2.1a` done (as `australis.20260808-144807-6ff`): an object id
+crosses as `{index, generation}`, and the 53-bit cap is deleted rather than
+raised.** `wasm_api.rs` gains `ObjectHandle`, an *imported* type with a
+hand-written `typescript_custom_section`, built over `js_sys::Object` (already a
+dep). **Decided against a `#[wasm_bindgen]` class**: it is a pointer wrapper with
+a `free()`, `seed()` would hand the chrome three at first load, and it is *moved*
+when passed back by value — so `hide(handle)` would consume the caller's copy,
+spending the D12 room this row was told to leave. `to_bits`/`GENERATION_BITS` are
+gone; `ObjectId::index`/`generation` replace them, so `None` from `add_solid` now
+means only "the solid was not built". **Next agent:** a plain object compares by
+*reference* in JS — key on `state.svelte.ts`'s `objectKey`, never on the handle.
+**Ownership note:** the row's `files` omitted `geometry/objects.rs`, where the cap
+lived and where `ObjectId`'s parts were unreachable; the user approved widening
+it (2.1b owns it, is `done`, and is a transitive dep via `TOOL-29`, so `lint`
+stayed at `0 finding(s)`). Nothing here is browser-verified — `js_sys` is
+wasm-only and D40 forbids a test in a gated module — so the parts are host-tested
+in `objects.rs` and the ABI is read from the regenerated `pkg/aurora.d.ts`.
+`done` refused four times on `kernel/tess.rs`, which `0.5c` holds and was
+mid-edit; waited rather than `--force`. Tests **792** (749 lib + 7 + 22 + 7 + 7
+doc), which includes `0.5c`'s in-flight lib tests; lint/fmt/wasm/citations clean.
+
 **2026-08-08** — **`3.1` done (as `substorm.20260808-142417-96a`): drawing
 constraints exist, measured from the reference and never from the CPlane's
 origin.** `command::constraint::Constraints::apply(raw, reference, cplane,

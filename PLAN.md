@@ -223,6 +223,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D44 | **The seed scene lives in Rust: pure data in `crate/src/geometry/seed.rs`, one exported `seed()` in `wasm_api.rs`, and both the chrome and the gate read that single source** | Settles `IDEA-44` as **(a)**, promoted as `GATE-1`. User-directed 2026-08-08. Invariant 6 argues example content does not belong in the chrome, and the measured trap — `crate/tests/gate.rs` `mod seed` duplicating `seedExampleScene`'s constants with nothing pairing them, so a TS edit silently invalidates every "no visible difference" number the gate asserts — dies only when one copy is the source. The gate is a HOST test and `wasm_api.rs` is wasm-gated, which is why the data must live in a pure module both sides can read rather than in the export itself. Ordered BEFORE the surface-rewrite chain (`0.8b` → `2.1a` → `1.3`) for D29's reason: the export surface is rewritten once, against the final form. Option (d) — delete the seed once Phase 3 tools can draw a scene — remains the eventual end state; until then the single source stands and (d) shrinks to deleting one module. |
 | D45 | **Every session commits its own work when its task completes: after `done` and the PLAN.md/SESSIONS.md updates, `git add` ONLY the files the session touched (claimed files plus the coordination files) and `git commit` with the task id leading the message. Never push, never amend, never rebase — the user owns the remote** | User-directed 2026-08-08. Four days of work produced ten `[WIP]` mega-commits (~35k lines): no bisect, no per-task revert, and the D41 session had to flag "66 files / ~15k insertions uncommitted" as a hazard in prose because nothing bounded it. Disjoint file ownership is exactly what makes per-task commits safe in a shared tree — two live claims stage different paths. The known seam is the shared docs (`PLAN.md`, `SESSIONS.md`, the `.aurora` TSVs): staging them whole can sweep a concurrent session's uncommitted hunks into your commit. Accepted: commits stay local, content is preserved, and the rule is to check `git status` first and name the sweep in the message when it happens. Agent-side git-write permission is granted repo-locally in `opencode.json` because the user's global opencode config denies git writes; the same file denies push/amend/rebase so the boundary is enforced, not remembered. The full step lives in `AGENTS.md` under "Ending a session". |
 | D46 | **No browser/pixel-level test exists and none is added until `1.3` lands. Accepted and recorded so it stops being re-filed; the agent that finishes `1.3` must put the question back to the user** | User accepted the recommendation 2026-08-08. Every guard is host-side — the wasm legs are `cargo check` only — so a blank canvas is the one failure every gate misses; that is a known, bounded risk rather than an oversight, and the archived queue already carries its shape (`IDEA-99`, pipeline reachability). Deferred rather than closed because the chrome worth driving does not exist until `1.3` puts the command line in the app, and a headless-browser harness is a new dev-dependency: under D22 that is a user decision with a supply-chain cost, and spending it now would guard UI that `1.3`/`3.4` are about to rewrite. REVISIT AT `1.3` DONE: that session's final report must offer the choice — one Playwright-or-equivalent smoke test (canvas non-blank, one command round-trip) versus continued manual checks. Until then, re-filing this gap is a restatement of a recorded decision and does not clear the D41 bar. |
+| D47 | **The render chord budget is `ChordBudget` in `kernel/tess.rs` — a metric newtype, 1 mm by default, ceilinged at 16 384 chords per edge — never a field of `Tolerance`; and the segment count is the linear-interpolation error bound `n = ceil(span * sqrt(max|r''| / (8 * b)))` read through `ParametricCurve`, not a formula per carrier** | Taken by `0.5c` 2026-08-08, the decision that row existed to take (`0.5b` left it open rather than freeze it by accident). `Tolerance` answers "are these two things the same" and every kernel algorithm takes it (invariant 4), so a quality knob living there would mean changing what "the same point" means to draw a smoother arc — and at `linear` = 1e-7 m a 1 m quarter-arc wants 1756 chords against 18 at 1 mm. 1 mm is the domain's own drawing tolerance and is sub-pixel wherever a storey is on screen. **Metric, not screen-space, and an argument** (`tessellate_solid_with`): the screen-adaptive budget on the roadmap is then a different *value*, needing no signature change and no dependency on `renderer.rs` from a pure module (**D12**). The bound is a theorem for any C² curve rather than a circle formula, which is what makes `Line` (zero `der2`, one chord) and the NURBS/ellipse variants `carrier.rs` names fall out of the same three lines; its one soft edge is that `max|r''|` is *sampled* at nine parameters, exact for every carrier that exists and an obligation on whoever adds one whose curvature can hide between probes. The ceiling is a bound on the vertex buffer, not a quality knob, and an edge past it is **refused** (`TessError::CurvedEdge`, which survives with that meaning) rather than drawn coarser than promised — silently missing the budget being the same class of lie as silently chording an arc. It is set where the refusal cannot reach real geometry: 16 384 chords is the circumference of a 54 km circle at the default. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -504,6 +505,24 @@ will absorb more time than they appear to.
        tolerance and so called the plane of a legal 0.3 mm face degenerate.
        `new` is now *defined* as "finite origin and not `is_degenerate`", so the
        two cannot disagree again.
+  - [x] **0.2b The segment-intersection primitive's shared home** —
+        `kernel/geom/intersect.rs`. Done 2026-08-08. `0.4g` decided this
+        predicate is **shared, not duplicated**, and could not act on it: it
+        owned `kernel/ops` alone. This row is that move, and nothing else — the
+        four leaves `segments_cross`, `straddles`, `side_distance` and
+        `segment_distance`, plus `Crossing`, `FlatEdge` and `edges_cross`, now
+        live in `crate/src/kernel/geom/intersect.rs` and `extrude.rs` imports
+        them. Six of `0.4g`'s eleven tests moved with their subject unedited;
+        the other five test the traversal or a whole profile and stayed. The
+        traversal `crate/src/kernel/ops/extrude.rs#fn check_crossing_segments`
+        stayed too, by the row: rings, ordinals, adjacency and three
+        `ExtrudeError` variants are `ops`-shaped, and the two consumers still to
+        come — `check_loop_containment` in `validate.rs` (`IDEA-69`) and
+        `snap.rs`'s unbuilt `Intersection` — want the verdict and none of that.
+        `FlatEdge` stays an enum over one variant and `edges_cross` a dispatch
+        on a pair of them, unbuilt arc arm and all (**D12**), with one added
+        test pinning the dispatch as a pass-through so the seam cannot drift
+        before the second variant exists. No behaviour change, 749 passing.
 - [x] **0.3 Stable topological naming** — `kernel/topo/id.rs`. Two layers:
       `EntityId` (generational arena handle, landed by `SETUP-2` per D10) and
       `PersistentName { from: FeatureId, role: NameRole }` — derivation-based, so
@@ -679,6 +698,17 @@ will absorb more time than they appear to.
         colour is white so `ObjectData` keeps the material. 21 tests, 13
         deliberate mutations caught. The camera-and-placement half of applying
         the offset belongs to `GATE`.
+  - [x] **0.5c Curved edges refined** — `kernel/tess.rs`. Done 2026-08-08.
+        `ChordBudget` (**D47**) is the render quality knob, not `Tolerance`:
+        1 mm by default, ceiling 16 384 chords per edge, and an argument to
+        `tessellate_solid_with` so a screen-adaptive budget later is a value and
+        not a signature. The segment count is the linear-interpolation error
+        bound read through `ParametricCurve`, so a line still takes one chord and
+        the next carrier needs no new formula. Rings now walk the edge uses —
+        corners from the vertices, interiors from the curve, samples reversed for
+        a reversed use so shared arcs stay watertight. `CurvedEdge` remains as
+        the fail-closed channel for an edge that cannot meet its budget. 8 tests,
+        7 deliberate mutations caught.
 - [x] **0.6 Semantic model** — `model/`. Done 2026-08-05. `ElementClass` (IFC
       -aligned, with the `ifc_type` mapping and the hosting rules on it), `Level`,
       typed `PropertySet`, `Document` as the undo snapshot unit, `MapConversion` /
@@ -885,7 +915,16 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       below:** a selection set of raw indices is silently wrong the first time
       anything is removed. The GPU slot is now a position in
       `crate/src/geometry/objects.rs#pub fn draw_order`, so `Delete` costs the buffer
-      nothing; the id JavaScript holds is the handle, packed
+      nothing; the id JavaScript holds is the handle itself
+  - [x] **`2.1a` the id crosses as a handle, not a packed number** —
+        `wasm_api.rs`, `geometry/objects.rs`, `purity.rs`, `state.svelte.ts`,
+        `ObjectPanel.svelte`. Done 2026-08-08. `2.1` had to pack the handle into
+        the 53 bits a JavaScript `number` carries exactly and **refuse** above
+        them, which reached the user as "degenerate input" for a valid shape.
+        It now crosses as a plain `{index, generation}` object — decided against
+        a `#[wasm_bindgen]` class, which is a pointer wrapper with a `free()`
+        and is *moved* when passed back — so the cap and its `None` arm are
+        deleted rather than raised
 - [ ] Object visibility (task `2.3`) — `Element::visible` behind `Hide` / `Show`,
       because `1.2` snapshots the `Document` and a flag kept in `Scene` would not
       undo; draw, raycast and `bounds` must read one predicate or hidden geometry
@@ -2716,27 +2755,30 @@ objects rather than dereferencing a dead handle. It is also the loop's own
 termination condition, which is why it is a predicate and not an assertion.
 
 **4. The JavaScript boundary: an `EntityId` does not fit in a `number`, so the
-handle is packed and the residue fails closed.** `addBox` / `addExtrusion` /
-`addPrism` used to return `scene.objects.len() - 1`. They now return the
-`ObjectId`, packed by `crate/src/geometry/objects.rs#pub const fn to_bits` into the 53 bits
-an f64 carries exactly: the full 32-bit slot index, and 21 bits of generation.
-`Option<f64>` rather than `Option<usize>` — the same `number | undefined` in
-TypeScript, and it is what this module's own header already demanded of every
-other scalar (`D30`).
+handle is packed and the residue fails closed.** **Superseded by `2.1a`
+(2026-08-08), which deleted the packing entirely — this records what `2.1`
+shipped and why, because the reasoning is what `2.1a` acted on.** `addBox` /
+`addExtrusion` / `addPrism` used to return `scene.objects.len() - 1`. `2.1` made
+them return the `ObjectId`, packed by a `to_bits` (since deleted) into the 53
+bits an f64 carries exactly: the full 32-bit slot index, and 21 bits of
+generation. `Option<f64>` rather than `Option<usize>` — the same
+`number | undefined` in TypeScript, and it is what this module's own header
+already demanded of every other scalar (`D30`).
 
 **There is no total lossless encoding**, and pretending otherwise is the trap
 here: `EntityId` is 64 bits and a JS integer is 53, so *something* has to give.
 The choice is between silently rounding — which reissues one object's id for
 another, the exact aliasing generations exist to prevent — and refusing. It
-refuses: `to_bits` returns `None` above the cap, `add_solid` logs and reports a
-failed creation. Reaching it needs one slot freed 2^21 times, i.e. two million
-delete/recreate cycles landing on the same slot in a session.
+refused: `to_bits` returned `None` above the cap, and `add_solid` logged and
+reported a failed creation. Reaching it needed one slot freed 2^21 times, i.e.
+two million delete/recreate cycles landing on the same slot in a session.
 
-The alternative, an opaque `#[wasm_bindgen]` handle class, is strictly better and
-was **not** available to this row: it changes the TypeScript return type of all
-three functions, so it needs `src/lib/aurora/state.svelte.ts`, which `2.1` does
-not own. Filed rather than smuggled. Whoever takes it should delete the cap and
-the `None` arm with it.
+The alternative, an opaque handle, is strictly better and was **not** available
+to this row: it changes the TypeScript return type of all three functions, so it
+needs `src/lib/aurora/state.svelte.ts`, which `2.1` does not own. Filed rather
+than smuggled, as `2.1a` — which took the third option neither row had named,
+carrying the two fields instead of any encoding of them, and so deleted the cap
+rather than moving it.
 
 **What is not tested, and it is not a small caveat.** `lib.rs` gates `scene.rs`
 to `wasm32`, so `pnpm test:core` never compiles it and the repo has no wasm test
@@ -2752,18 +2794,19 @@ dev-dependency and a headless runner in CI, or `SETUP-3`'s crate split arriving
 early enough to give the pure id types a pure home. Naming which is the user's,
 and `TOOL-6` is the precedent for how such a dependency gets recorded.
 
-### 2.1a — the object id crosses as a handle, not a packed number (filed by `2.1`, 2026-08-07)
+### 2.1a — the object id crosses as a handle, not a packed number (filed by `2.1`, 2026-08-07) done 2026-08-08
 
 **The evidence is arithmetic, and it is why this is a row rather than a
 preference.** `EntityId` is two `u32`s. A JavaScript `number` is an f64, which
 represents integers exactly to 2^53 and *silently rounds* above it. 64 into 53
 does not go, so **no total lossless encoding of an `ObjectId` as a `number`
 exists** — this is not a shortcut `2.1` took, it is a proof that the shortcut was
-forced. `crate/src/geometry/objects.rs#pub const fn to_bits` therefore spends all 53 bits
-(the full 32-bit slot index, 21 bits of generation) and returns `None` above
-that; `crate/src/wasm_api.rs#fn js_object_id` logs, and `add_solid` reports the
-creation as failed. A user would see "degenerate input" for a shape that is
-perfectly good.
+forced. `2.1`'s `to_bits` therefore spent all 53 bits (the full 32-bit slot
+index, 21 bits of generation) and returned `None` above that; a `js_object_id`
+in `wasm_api.rs` logged, and `add_solid` reported the creation as failed. A user
+would see "degenerate input" for a shape that is perfectly good. **Both items
+are gone as of this row** — see "What shipped" below — so neither is cited by
+anchor here any more.
 
 That path needs one arena slot freed 2^21 times — two million delete/recreate
 cycles landing on the same slot in one session — so it is not urgent. It is also
@@ -2820,6 +2863,60 @@ chrome side the call site is `seedExampleScene`, which pairs the returned ids
 positionally with `SEED_OBJECTS` and passes each to `#record` — so it changes
 with `#record`'s signature and needs nothing else. Both files are already in
 this row's `files` list.
+
+**What shipped (2026-08-08). The decision is the plain `{index, generation}`
+object, and it is not a `#[wasm_bindgen]` class.** `crate/src/wasm_api.rs#pub type ObjectHandle`
+is an *imported* type carrying a hand-written `typescript_custom_section`
+interface, built by `crate/src/wasm_api.rs#fn set_u32` over `js_sys::Object` —
+already a dependency, so nothing was added. Three reasons, in ascending weight:
+
+1. **Lifetime.** Every handle this boundary produces goes straight into
+   `state.svelte.ts`'s reactive `objects` list and lives as long as the list.
+   A class instance is a pointer into wasm linear memory with a `free()` owed;
+   `seed()` would hand over three of them before the user has done anything.
+2. **A class is *moved* when passed back by value**, which neuters the JS
+   wrapper — so the obvious next call, `hide(handle)`, would consume the
+   caller's copy. That is the `D12` room this row was told to leave, and the
+   class spends it.
+3. **A plain object parses.** The chrome can author `{index: 3, generation: 1}`
+   itself, so the type is usable as an argument the moment something wants one.
+   No `ObjectId::from_parts` was written, because nothing calls it yet
+   (`EntityId::new` is public, so it is one additive `pub const fn` for `2.3` or
+   `Delete`).
+
+**The cap is gone rather than raised**, which is the row: `to_bits` and its
+`GENERATION_BITS` are deleted, and `crate/src/geometry/objects.rs#pub const fn index` /
+`crate/src/geometry/objects.rs#pub const fn generation` replace them. Both are total, so
+`Option::None` out of `add_solid` now means one thing only — the solid was not
+built. `2.1`'s packing test became
+`crate/src/geometry/objects.rs#fn the_handle_parts_are_total_and_injective`, which pins the
+opposite property: the pairs are total and injective, with the first
+generation the packing used to refuse (2^21) as a fixture.
+
+**The identity trap is real and is answered in the chrome.** A plain object
+compares by reference in JavaScript, so two handles naming one object are `!==`
+and a `Set` of them de-duplicates nothing — a class has exactly the same
+problem, so this is not a difference between the options. The canonical form is
+`src/lib/aurora/state.svelte.ts#export function objectKey`, and
+`ObjectPanel.svelte` keys its `{#each}` on that string rather than on the
+handle.
+
+**File ownership was widened, on the user's instruction (2026-08-08).** The row
+declared four files but its own definition of done required deleting `to_bits`,
+which lives in `crate/src/geometry/objects.rs` — `ObjectId`'s inner `EntityId`
+is private to that module, so no accessor existed for `wasm_api.rs` to read a
+handle's parts at all. That file belongs to `2.1b`, which is `done` and is a
+transitive dependency of this row via `TOOL-29`, so adding it to the row's
+`files` left `task.sh lint` at `0 finding(s)` and raced nobody. The alternative
+was releasing the claim so a later row could correct the file list.
+
+**Not verified in a browser, and nothing here can be.** The `{index, generation}`
+object is assembled with `js_sys`, so its construction is wasm-only by
+construction and `D40` forbids a `#[cfg(test)]` in a gated module. What *is*
+checked: the parts are host-tested in `objects.rs`, `pnpm typecheck` reads the
+regenerated `pkg/aurora.d.ts` (`ObjectHandle | undefined`, `ObjectHandle[]`),
+and the generated glue returns the value directly with no `__wrap` and no
+`free`, which is the observable difference from the class.
 
 ### 2.2 — CPU pick geometry and `Scene::raycast` (promoted from `IDEA-2`, 2026-08-05) done 2026-08-08
 
@@ -3981,7 +4078,36 @@ in `grid.wgsl` reintroduces no error the f32 vertex did not already carry.
 asserts that with `assert_eq!` rather than a tolerance, and is the test that
 fails if the snapping is ever loosened.
 
-### 0.5c — refine curved edges, once the render chord budget has an owner
+### 0.5c — refine curved edges, once the render chord budget has an owner — done 2026-08-08
+
+**Shipped, and the decision it existed to take (D47).** The budget is
+`crate/src/kernel/tess.rs#pub struct ChordBudget`, a newtype in `tess.rs` with
+`DEFAULT` = **1 mm** and a per-edge ceiling of 16 384 chords; `tessellate_solid`
+keeps its signature and passes the default, and `tessellate_solid_with` takes the
+budget as an argument, which is what leaves the screen-adaptive version a value
+rather than a signature change. The count is not a circle formula but the
+**linear-interpolation error bound**, `n = ceil(span * sqrt(max|r''| / (8 * b)))`
+(`crate/src/kernel/tess.rs#fn segment_count`), read through `ParametricCurve`, so
+a line takes one chord because its `der2` is zero and the next carrier gets a
+count from the same three lines. Exact for an arc — 18 chords on a 1 m
+quarter-arc, worst sagitta 0.95 mm — and conservative against the true
+`r * (1 - cos(theta / 2))` at every angle. `ring_points` now walks the edge uses
+itself instead of `loop_polygon`, taking **corners from the vertices and
+interiors from the curve**, and reverses the samples for a reversed use rather
+than sampling backwards, so the two faces either side of an arc hold bit-identical
+points (`crate/src/kernel/tess.rs#fn the_two_uses_of_one_arc_edge_hold_the_same_points`).
+`CurvedEdge` survives with a new meaning — an edge whose curve cannot be
+polylined within the budget at all — and is reachable, tested through both the
+ceiling and a nanometre budget. 8 tests added, 7 deliberate mutations caught
+(including `der2` swapped for `der`, which an arc alone cannot tell apart).
+
+**What a later session must not re-derive.** The budget is metric and belongs to
+the *render* side of the boundary; `TessCache` deliberately does not carry one,
+and the day a caller wants a second budget the cache must drop its meshes on a
+change exactly as `set_origin` does. Two comments in `crate/src/pick.rs` still
+justify the scale-free edge-on test with "tessellating an arc at
+`Tolerance::linear`", which is no longer what happens — the argument holds, its
+cited evidence does not.
 
 **Evidence.** `kernel/tess.rs` returns `TessError::CurvedEdge` for any edge whose
 carrier is not a `Curve::Line`, so an arc-sided face does not render at all. That
@@ -4912,6 +5038,72 @@ that writes it.
 **One trap to carry over**, also from `TOOL-11`: a comment line that *opens* with
 `# shellcheck` parses as a directive, not prose (SC1073/SC1072). Keep the word
 mid-line when writing about the tool.
+
+### TOOL-31 — clippy has never seen the JS boundary (filed by `2.1a`, 2026-08-08)
+
+**The evidence, measured 2026-08-08.** `pnpm lint:core` runs
+`cargo clippy --manifest-path crate/Cargo.toml --all-targets` on the **host**,
+where `renderer.rs`, `scene.rs` and `wasm_api.rs` are not compiled at all —
+`lib.rs` gates all three to `wasm32`, which is the same fact `crate/tests/purity.rs`
+exists because of. The wasm leg that *does* compile them, in
+`.github/workflows/ci.yml#cargo check (wasm32)` and in `scripts/task.sh`, is
+`cargo check`, which runs no lints. So **no lint has ever run over those three
+files**, including every `#[wasm_bindgen]` signature the chrome talks to.
+
+Not inferred: `2.1a` wrote `const OBJECT_HANDLE_TS: &'static str` — a plain
+`clippy::redundant_static_lifetimes` — and `pnpm lint:core` passed clean. It was
+found by running clippy against the wasm target by hand, which nothing in the
+repo does.
+
+**What done looks like.** The wasm leg of `scripts/task.sh done` and of CI's
+`rust` job is `cargo clippy --manifest-path crate/Cargo.toml --target
+wasm32-unknown-unknown -- -D warnings` instead of `cargo check`. Clippy implies
+a check, so this is a strict widening and the leg keeps its current meaning.
+
+**Adoption is free today, and that is why the row is worth taking now.**
+`cargo clippy --target wasm32-unknown-unknown` was run on 2026-08-08 and emitted
+**zero** warnings, so the change goes in without a cleanup pass attached. The
+cost grows with every line written into those three files unlinted.
+
+**What it must not do.** Do not add `--all-targets` to the wasm leg: `crate/tests`
+are host tests and `cargo check` does not build `#[cfg(test)]` on that target
+anyway (D39), so it would buy nothing and slow the leg. Do not drop the host
+clippy run — it covers the ~40 pure modules and this covers three. Do not touch
+`crate/Cargo.toml` or `package.json`: the wasm leg has deliberately never had a
+`pnpm` script (`ci.yml` says so at that step), and `package.json` is `SETUP-3`'s.
+
+**Room left (D12):** `SETUP-3` splits the crate so that `aurora-wasm` is its own
+package, at which point this leg becomes `-p aurora-wasm` rather than
+`--target`. That is a one-argument change either way, which is why this row does
+not wait for it — and `SETUP-3` gained a dependency on this row so the two land
+in that order.
+
+### TOOL-32 — `pick.rs` justifies a live design decision with evidence `0.5c` retired (filed by `0.5c`, 2026-08-08)
+
+**The evidence.** Two comments in `crate/src/pick.rs` argue for the scale-free
+edge-on test by naming a case that no longer occurs.
+`crate/src/pick.rs#fn front_facing` says an absolute determinant epsilon makes any
+triangle under ~1e-4 m on a side permanently unpickable, "a real case here, since
+tessellating an arc at `Tolerance::linear` produces exactly such slivers", and
+`crate/src/pick.rs#fn a_millimetre_sliver_is_still_pickable_head_on` repeats it —
+"Arc tessellation at `Tolerance::linear` produces triangles this thin routinely".
+Since `0.5c` (**D47**) an arc is refined at `ChordBudget`, 1 mm by default, which
+puts ~0.087 m chords on a 1 m quarter-arc and 0.038 m on the quadrant of a 50 mm
+fillet. Nothing in the crate tessellates at `Tolerance::linear` any more.
+
+**What done looks like.** The *design* is untouched — `|d . n_hat| <= angular` is
+right, and this row exists precisely so that a later reader does not "simplify" it
+after finding its stated reason false. The two comments state a case that is
+actually reachable (a millimetre-wide mullion face at metre scale is one; a
+tessellated arc is not), or say plainly that the guard is defensive, and the test
+keeps its 1e-6 scaling with its own justification. Grepping `Tolerance::linear`
+in `pick.rs` returns nothing that claims tessellation produces it.
+
+**What it must not do.** Do not change `front_facing`, its tolerance, or any
+assertion — this is a false premise under a correct conclusion, and rewriting the
+conclusion is a behaviour change nobody has asked for. Do not touch
+`kernel/tess.rs` (`0.5c`'s, and done) or `crate/src/gumball.rs` / `crate/src/snap.rs`
+(`3.0a`'s): the claim is only in `pick.rs`.
 
 ### TOOL-13 — row order is the priority signal and nothing checks it (promoted from `IDEA-46`, 2026-08-06)
 
@@ -6184,8 +6376,8 @@ distance at which two points are one point. Comparing the bare cross product
 against `join` would be the m²-against-m category error `0.2a` fixed in
 `Plane::is_degenerate`, and it would make the margin depend on how long the
 other edge happens to be — a 1 km edge would have a margin 1000x wider than a
-1 m one. `crate/src/kernel/ops/extrude.rs#fn the_straddle_margin_is_a_distance_not_an_area`
-is that as a test.
+1 m one. `crate/src/kernel/geom/intersect.rs#fn the_straddle_margin_is_a_distance_not_an_area`
+is that as a test (moved with its subject by `0.2b`, unedited).
 
 11 tests. **6 mutations, 6 caught, no survivors**: the check not called (4 fail);
 the straddle margin at zero instead of `join` (the band test); the non-finite
@@ -6216,25 +6408,27 @@ nothing else. `kernel/geom` is `0.2`/`0.2a` territory, and the
 `task-coordination` rule on a foreign file is to stop and report, not to edit.
 
 **So the code is written *movable*, and that is a checkable property, not an
-intention.** `crate/src/kernel/ops/extrude.rs#fn segments_cross`,
-`crate/src/kernel/ops/extrude.rs#fn straddles`,
-`crate/src/kernel/ops/extrude.rs#fn side_distance` and
-`crate/src/kernel/ops/extrude.rs#fn segment_distance` take `Line2` / `DVec2` plus
-`&Tolerance` and return a verdict. Not one of them names `Ring`, `Profile`,
-`ExtrudeError`, a ring index or a `profile_edge` ordinal. The move is a
-cut-and-paste plus a `use`.
+intention.** `crate/src/kernel/geom/intersect.rs#pub fn segments_cross`,
+`crate/src/kernel/geom/intersect.rs#fn straddles`,
+`crate/src/kernel/geom/intersect.rs#pub fn side_distance` and
+`crate/src/kernel/geom/intersect.rs#pub fn segment_distance` take `Line2` /
+`DVec2` plus `&Tolerance` and return a verdict. Not one of them names `Ring`,
+`Profile`, `ExtrudeError`, a ring index or a `profile_edge` ordinal. The move is
+a cut-and-paste plus a `use` — and the paths above are where `0.2b` put them on
+2026-08-08; they read `crate/src/kernel/ops/extrude.rs` while this row was
+written, which is the claim the property was making.
 
 **What the mover must not take with it.** `check_crossing_segments` itself stays:
 it is the traversal, and it is `ops`-shaped — rings, ordinals, and which of three
 `ExtrudeError` variants to raise. Only the four leaves above are shared. The
-seam between the two is `crate/src/kernel/ops/extrude.rs#enum FlatEdge`.
+seam between the two is `crate/src/kernel/geom/intersect.rs#pub enum FlatEdge`.
 
 **The arc arm is what makes this worth deciding rather than counting** (`IDEA-90`,
 folded into this row's brief). The third consumer is a superset: `snap.rs`'s
 unbuilt `Intersection` traverses topology carrying `Line` **and** `Arc`, so it
 needs curve/curve where these two need segment/segment. `FlatEdge` is an enum
 over a single variant today for exactly that: the pairwise dispatch in
-`crate/src/kernel/ops/extrude.rs#fn edges_cross` grows a `(Segment, Arc)` and an
+`crate/src/kernel/geom/intersect.rs#pub fn edges_cross` grows a `(Segment, Arc)` and an
 `(Arc, Arc)` arm, and the traversal, the pair enumeration, the adjacency rule and
 the diagnoses are untouched by it. A bare `Line2` there would have put the arc
 case in the traversal. One home can grow that arm; three private copies cannot,
@@ -6247,7 +6441,7 @@ declared by no live row now that `0.4f` is done. It stays where it is rather
 than becoming a second task row from this session — promoting it is
 `RECUR-IDEAS`'s call, and it is the *consumer*, where `0.2b` is about the *home*.
 
-### 0.2b — the segment-intersection primitive gets its shared home (filed by `0.4g`, 2026-08-07)
+### 0.2b — the segment-intersection primitive gets its shared home (filed by `0.4g`, 2026-08-07) — done 2026-08-08
 
 **The evidence is a decision, not a defect.** `0.4g` was required to decide and
 record whether this primitive is shared or duplicated, decided **(a) shared**,
@@ -6260,14 +6454,32 @@ carries it out. That is `IDEA-15`'s shape — two copies of one fail-closed band
 that drift the first time either is touched — and `0.1a` is the precedent for
 merging them after the fact rather than before.
 
-**Done looks like** `crate/src/kernel/ops/extrude.rs#fn segments_cross`,
-`crate/src/kernel/ops/extrude.rs#fn straddles`,
-`crate/src/kernel/ops/extrude.rs#fn side_distance` and
-`crate/src/kernel/ops/extrude.rs#fn segment_distance` living in `kernel/geom`
-with `crate/src/kernel/ops/extrude.rs#enum Crossing`, `extrude.rs` importing
-them, and **every one of `0.4g`'s eleven tests still passing with no assertion
-edited**. This is a move, not a rewrite: if a test has to change, something
-other than the move happened.
+**Done looks like** `crate/src/kernel/geom/intersect.rs#pub fn segments_cross`,
+`crate/src/kernel/geom/intersect.rs#fn straddles`,
+`crate/src/kernel/geom/intersect.rs#pub fn side_distance` and
+`crate/src/kernel/geom/intersect.rs#pub fn segment_distance` living in
+`kernel/geom` with `crate/src/kernel/geom/intersect.rs#pub enum Crossing`,
+`extrude.rs` importing them, and **every one of `0.4g`'s eleven tests still
+passing with no assertion edited**. This is a move, not a rewrite: if a test has
+to change, something other than the move happened.
+
+**Done, 2026-08-08.** The home is `crate/src/kernel/geom/intersect.rs`, and the
+paths above are the post-move ones — they read `crate/src/kernel/ops/extrude.rs`
+while this brief was open. Six of `0.4g`'s eleven tests moved with their subject,
+character for character; the other five test the traversal or the profile and
+stayed. What moved beyond the four leaves is exactly what the D12 paragraph below
+directs: `Crossing`, `FlatEdge` and `edges_cross`. What changed in transit: the
+five items a consumer needs are `pub`, `straddles` is not (it is half an answer —
+`false` means both "clear" and "too close to tell", the collapse `Crossing` exists
+to prevent); the `NaN`-guard comment in `segments_cross` no longer cites
+`DegenerateProfileEdge` as the reason it is unreachable, because that guard is
+`extrude`'s and a second consumer will arrive without it; and one test was
+**added**, `crate/src/kernel/geom/intersect.rs#fn the_edge_dispatch_agrees_with_the_segment_predicate`,
+which pins the dispatch as a pass-through — that is the seam the arc arm lands
+on, so a divergence there is the failure this row's shape is buying against.
+`kernel/geom/mod.rs` declares the module and re-exports **nothing** from it: a
+caller writes `geom::intersect::segments_cross`, which names the one copy of the
+band, and the `pub use` list stays the geometry types it has always been.
 
 The precondition is checkable before you start, which is the point of having
 written it that way — none of the four names `Ring`, `Profile`, `ExtrudeError`,
@@ -6292,10 +6504,10 @@ a ring index or a `profile_edge` ordinal. They take `Line2` / `DVec2` and
 **The extension it leaves room for (D12): the arc arm.** The third consumer is
 `snap.rs`'s unbuilt `Intersection` (Rhino's `Int`), which traverses topology
 carrying `Line` **and** `Arc`, so its need is curve/curve where the other two
-need segment/segment. `crate/src/kernel/ops/extrude.rs#enum FlatEdge` is an enum
-over one variant for exactly this, and
-`crate/src/kernel/ops/extrude.rs#fn edges_cross` is where the `(Segment, Arc)`
-and `(Arc, Arc)` arms go. Carry both across unchanged. Building the arms *here*
+need segment/segment. `crate/src/kernel/geom/intersect.rs#pub enum FlatEdge` is
+an enum over one variant for exactly this, and
+`crate/src/kernel/geom/intersect.rs#pub fn edges_cross` is where the
+`(Segment, Arc)` and `(Arc, Arc)` arms go. Carry both across unchanged. Building the arms *here*
 is the thing D12 explicitly is not licence for: leave the room, write today's
 code.
 
@@ -6969,6 +7181,17 @@ unticked boxes — the `wasm_api` line and the `CommandLine.svelte` line — sin
 This is the same defect `0.8b` exists to fix one subsystem over, and it is
 promoted for the same reason: a shipped, tested module that no caller reaches is
 indistinguishable, from the app, from a module that was never written.
+
+**One thing `2.1a` left you, if a command ever names an object** (2026-08-08).
+The boundary type for an object id is now `ObjectHandle`, a plain
+`{index, generation}` object, chosen partly *because* it parses — the chrome can
+author one, so it works as an **argument** and not only as a return value. The
+Rust half of that direction is deliberately unwritten: `ObjectId` has
+`index`/`generation` accessors but no `from_parts`, because nothing calls one
+yet. Adding it is one `pub const fn` over the public `EntityId::new` — but it
+lives in `crate/src/geometry/objects.rs`, which **neither this row nor `4.1`
+declares**, and `2.1a` had to have its own `files` widened for exactly that
+reason. Budget for the same widening rather than discovering it mid-session.
 
 **Definition of done.**
 

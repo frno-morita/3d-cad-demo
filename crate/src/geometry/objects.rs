@@ -92,33 +92,45 @@ pub struct MeshId(EntityId);
 pub struct ObjectId(EntityId);
 
 impl ObjectId {
-    /// Generation bits the packed form carries. `index` takes the 32 below it,
-    /// so a packed handle is exactly 53 bits — see [`ObjectId::to_bits`].
-    const GENERATION_BITS: u32 = 21;
+    /// The slot this handle names.
+    ///
+    /// **Not a position in anything drawn.** The arena is sparse once anything
+    /// has been removed, and the GPU slot is a position in
+    /// [`ObjectStore::draw_order`] instead — see that method. This is half of
+    /// the handle's identity and is meaningful only paired with
+    /// [`ObjectId::generation`].
+    pub const fn index(self) -> u32 {
+        self.0.index()
+    }
 
-    /// The handle as one integer, for a boundary that cannot carry a struct.
+    /// How many times this slot has been reused before the object it names.
     ///
-    /// The only such boundary is JavaScript, where an id has to arrive as a
-    /// `number`, i.e. an f64, which represents integers exactly up to 2^53 and
-    /// *silently rounds* above it. An `EntityId` is 64 bits, so no total,
-    /// lossless packing into a `number` exists; this one spends all 53 bits —
-    /// the full 32-bit slot index, and 21 bits of generation — and returns
-    /// `None` rather than round.
-    ///
-    /// `None` therefore means "this handle cannot cross to JavaScript", not
-    /// "invalid handle". It needs one slot to have been freed 2^21 times, which
-    /// is 2 million delete/recreate cycles landing on the same slot in one
-    /// session; the alternative to the cap is an opaque `#[wasm_bindgen]` class,
-    /// which changes the TypeScript type of every `addBox`-style return and so
-    /// needs `src/lib/aurora/state.svelte.ts`, a file `2.1` does not own.
-    pub const fn to_bits(self) -> Option<u64> {
-        let generation = self.0.generation();
-        if generation >> Self::GENERATION_BITS != 0 {
-            return None;
-        }
-        Some(((self.0.index() as u64) << Self::GENERATION_BITS) | generation as u64)
+    /// The other half of the identity, and the half that makes a stale handle
+    /// detectable: a handle whose generation no longer matches the slot's
+    /// resolves to `None` rather than to the object that took the slot over.
+    pub const fn generation(self) -> u32 {
+        self.0.generation()
     }
 }
+
+// `to_bits` was here until `2.1a` (2026-08-08), and its removal is the whole of
+// that row. It packed the handle into one integer for the one boundary that
+// could not carry a struct — JavaScript, where an id arrived as a `number`,
+// i.e. an f64, exact only to 2^53. An `EntityId` is 64 bits, so **no total
+// lossless packing into a `number` exists**: the packing spent all 53 bits (the
+// full 32-bit slot index and 21 bits of generation) and returned `None` above
+// that, which `wasm_api.rs` then reported to the user as a failed creation.
+//
+// The cap was not raised, because raising it cannot work — 64 into 53 does not
+// go at any split. It was deleted, by making the boundary carry the two fields
+// instead of an encoding of them (`{index, generation}`, see `wasm_api.rs`'s
+// `ObjectHandle`). The two accessors above are what that boundary reads, and
+// they are total.
+//
+// A constructor is deliberately **not** here. Nothing turns a pair back into an
+// `ObjectId` yet, and `EntityId::new` is public, so `from_parts` is one additive
+// `pub const fn` for the first caller that needs one — `2.3`'s `Hide`/`Show` or
+// a `Delete` command, which are what will send a handle the other way.
 
 /// Where an object sits, in **render space**.
 ///
@@ -574,35 +586,44 @@ mod tests {
         assert!(scene.objects.get(object.0).is_none());
     }
 
-    /// The packed form is injective over the range it accepts, and refuses
-    /// rather than rounds outside it. A JavaScript `number` carries 53 exact
-    /// bits; the packing spends exactly those.
+    /// The parts a handle crosses to JavaScript as are **total and injective**:
+    /// every handle an arena can issue has them, and two distinct handles never
+    /// share both.
+    ///
+    /// This replaces `2.1`'s `the_packed_handle_is_exact_or_absent`, which
+    /// asserted the opposite property — that the encoding refused rather than
+    /// rounded outside the range it accepted. `2.1a` deleted that cap instead of
+    /// raising it, so the thing to pin is now the absence of an excluded range.
     #[test]
-    fn the_packed_handle_is_exact_or_absent() {
-        let max = ObjectId(EntityId::new(
-            u32::MAX,
-            (1 << ObjectId::GENERATION_BITS) - 1,
-        ));
-        let bits = max.to_bits().expect("the largest accepted handle packs");
-        assert_eq!(bits, (1u64 << 53) - 1);
-        assert_eq!(
-            bits as f64 as u64, bits,
-            "f64 must carry it without rounding"
-        );
+    fn the_handle_parts_are_total_and_injective() {
+        // The extremes of both fields, including the generation that used to be
+        // the first refused one (2^21) and the largest either field can hold.
+        // Under the packing these were `None`; there is no `None` any more.
+        for (index, generation) in [
+            (0, 0),
+            (0, 1 << 21),
+            (u32::MAX, 1 << 21),
+            (u32::MAX, u32::MAX),
+        ] {
+            let id = ObjectId(EntityId::new(index, generation));
+            assert_eq!(id.index(), index);
+            assert_eq!(id.generation(), generation);
+        }
 
         // Distinct handles that share an index, and handles that share a
-        // generation, must not collide.
-        let a = ObjectId(EntityId::new(7, 1)).to_bits();
-        let b = ObjectId(EntityId::new(7, 2)).to_bits();
-        let c = ObjectId(EntityId::new(8, 1)).to_bits();
-        assert_ne!(a, b);
-        assert_ne!(a, c);
+        // generation, must differ in the pair — which is what the two
+        // accessors' *caller* keys on.
+        let parts = |id: ObjectId| (id.index(), id.generation());
+        let a = ObjectId(EntityId::new(7, 1));
+        let b = ObjectId(EntityId::new(7, 2));
+        let c = ObjectId(EntityId::new(8, 1));
+        assert_ne!(parts(a), parts(b));
+        assert_ne!(parts(a), parts(c));
 
-        assert_eq!(
-            ObjectId(EntityId::new(0, 1 << ObjectId::GENERATION_BITS)).to_bits(),
-            None,
-            "a generation past the cap must refuse, not wrap"
-        );
+        // Each field crosses as a JavaScript `number`, which is an f64: 32 bits
+        // is exact there, and 64 was not. This is the arithmetic that made the
+        // cap necessary and makes the pair total.
+        assert_eq!(f64::from(u32::MAX) as u32, u32::MAX);
     }
 
     /// The offset goes in one direction and `RenderPlacement` is where that is

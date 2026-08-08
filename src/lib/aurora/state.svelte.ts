@@ -10,14 +10,45 @@ import {
   StandardView,
   type Aurora,
 } from "./bridge";
+// Straight from the generated package rather than through `bridge`, which is
+// the *initialization* door and re-exports only what it loads. A type-only
+// import adds no runtime edge, and taking the handle's shape from anywhere but
+// the generator would be a second copy of an ABI (D44's lesson, in miniature):
+// rename a field in Rust and this import fails, a hand-written interface would
+// not.
+import type { ObjectHandle } from "../../../pkg/aurora.js";
 
 export type Status = "idle" | "initializing" | "ready" | "unsupported" | "error";
 
+export type { ObjectHandle };
+
 /** A scene object as far as the UI is concerned. */
 export interface ObjectEntry {
-  id: number;
+  /**
+   * Which object this is, as the core names it — opaque, and never an index
+   * into `objects` or anything else.
+   *
+   * A `{index, generation}` value rather than a number since `2.1a`: an
+   * `EntityId` is 64 bits and a JavaScript number carries 53, so the packing
+   * this replaced had to refuse the handles it could not fit and the core
+   * reported those as failed creations.
+   */
+  id: ObjectHandle;
   kind: string;
   detail: string;
+}
+
+/**
+ * A handle as a string, for the one thing JavaScript cannot do with the handle
+ * itself: compare it.
+ *
+ * Two handles naming one object are two distinct values, so `===`, `Set` and
+ * `Map` all treat them as different — and a keyed `{#each}` is exactly where
+ * that shows up. This is the canonical form to key, index and de-duplicate on.
+ * It is **not** an id: it is derived, and nothing may parse it back.
+ */
+export function objectKey(handle: ObjectHandle): string {
+  return `${handle.index}:${handle.generation}`;
 }
 
 /**
@@ -149,7 +180,7 @@ export class AuroraState {
    * is a chrome concern.
    */
   private seedExampleScene(): void {
-    const seeded = Array.from(this.#aurora?.seed() ?? []);
+    const seeded = this.#aurora?.seed() ?? [];
     seeded.forEach((id, index) => {
       const named = SEED_OBJECTS[index] ?? UNNAMED_SEED_OBJECT;
       this.#record(id, named.kind, named.detail);
@@ -164,7 +195,15 @@ export class AuroraState {
     this.zoomToFit();
   }
 
-  #record(id: number | undefined, kind: string, detail: string): void {
+  /**
+   * Add what the core just created to the object list, or report that it did
+   * not create it.
+   *
+   * `undefined` means one thing since `2.1a`: the solid was refused. It used to
+   * mean that *or* that a valid object's handle would not fit in a `number`,
+   * which reached the user as "degenerate input" about a perfectly good shape.
+   */
+  #record(id: ObjectHandle | undefined, kind: string, detail: string): void {
     if (id === undefined) {
       this.errorMessage = `Could not create ${kind.toLowerCase()} (degenerate input)`;
       return;

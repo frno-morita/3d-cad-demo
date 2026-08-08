@@ -1169,16 +1169,18 @@ fn the_scanner_finds_the_real_export_surface() {
     //
     // The return type is the *tail* marker and nothing more: it is here so a
     // scanner that stopped at the first newline fails, not because the invariant
-    // cares what `addBox` returns. It was `-> Option<usize>` until `2.1`
-    // (2026-08-07) made the return an object handle packed into the 53 bits a
-    // JavaScript `number` carries. If it changes again, move the marker — the
-    // thing under test is the join, and `height: f64` is what pins the middle.
+    // cares what `addBox` returns. It has now moved twice — `-> Option<usize>`
+    // until `2.1` (2026-08-07) packed the handle into the 53 bits a JavaScript
+    // `number` carries, and `-> Option<f64>` until `2.1a` (2026-08-08) deleted
+    // that packing for the `{index, generation}` mirror. If it changes again,
+    // move the marker; the thing under test is the join, and `height: f64` is
+    // what pins the middle.
     let add_box = exports
         .iter()
         .find(|e| e.item == "Aurora::add_box")
         .expect("addBox is exported");
     assert!(
-        add_box.text.contains("height: f64") && add_box.text.contains("-> Option<f64>"),
+        add_box.text.contains("height: f64") && add_box.text.contains("-> Option<ObjectHandle>"),
         "the nine-line `add_box` signature was not joined: {}",
         add_box.text
     );

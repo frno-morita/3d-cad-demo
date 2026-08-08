@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { aurora } from "$lib/aurora/state.svelte";
+  import { aurora, objectKey } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
   import * as Card from "$lib/components/ui/card";
   import { Input } from "$lib/components/ui/input";
@@ -114,7 +114,13 @@
       <p class="text-muted-foreground text-xs">Nothing in the scene yet.</p>
     {:else}
       <ul class="space-y-1">
-        {#each aurora.objects as object (object.id)}
+        <!--
+          Keyed on the handle's string form, not on the handle: an object id is
+          a `{index, generation}` value since `2.1a`, and two of them naming one
+          object are `!==`, so keying on the value itself would make the key
+          identity rather than identity the key.
+        -->
+        {#each aurora.objects as object (objectKey(object.id))}
           <li class="bg-muted/40 rounded-md px-2 py-1.5 text-xs">
             <span class="font-medium">{object.kind}</span>
             <span class="text-muted-foreground block font-mono text-[11px]">

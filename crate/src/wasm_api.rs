@@ -15,7 +15,7 @@
 //! reason f32 is safe at the GPU — hands the kernel coordinates already quantised
 //! coarser than the `Tolerance` it then applies (`D30`).
 //!
-//! # An object id is an opaque handle, not a position (`2.1`)
+//! # An object id is an opaque handle, not a position (`2.1`, `2.1a`)
 //!
 //! `addBox` and friends return the id of the object they created, and that id is
 //! a generational handle: it keeps naming the same object after another object
@@ -23,11 +23,19 @@
 //! slot. It used to be `scene.objects.len() - 1`, a `Vec` index, which the first
 //! deletion would have silently re-pointed (invariant 7).
 //!
-//! It crosses as a `number` like everything else here, so the handle is *packed*
-//! — see [`ObjectId::to_bits`], which also explains the one case that cannot
-//! cross and why the alternative needs a file this task does not own. Nothing in
-//! the chrome may do arithmetic on it, index with it, or assume it counts up:
-//! `objectCount` is the count, and this is identity.
+//! **It crosses as [`ObjectHandle`], a plain `{index, generation}` object, and
+//! not as a `number`** (`2.1a`). It was a number until then, and the reason it
+//! could not stay one is arithmetic rather than taste: an `EntityId` is two
+//! `u32`s and a JavaScript `number` is an f64, exact only to 2^53, so no total
+//! lossless packing exists. The packing that shipped with `2.1` spent all 53
+//! bits and refused above them — and `add_solid` reported that refusal to the
+//! user as a failed creation, so a perfectly good shape could come back as
+//! "degenerate input". Carrying the two fields instead of an encoding of them
+//! makes the boundary total: every handle an arena can issue crosses, at every
+//! generation.
+//!
+//! Nothing in the chrome may do arithmetic on either field, index with it, or
+//! assume it counts up: `objectCount` is the count, and this is identity.
 //!
 //! # Every shape here is a B-rep solid (`GATE`)
 //!
@@ -428,21 +436,103 @@ impl App {
     }
 }
 
-/// An [`ObjectId`] as JavaScript sees it: one `number`.
+// ---------------------------------------------------------------------------
+// The object handle: a mirror, and a plain object rather than a class (`2.1a`)
+//
+// A mirror for D29's reason — `ObjectId` lives in `geometry/objects.rs`, which
+// invariant 1 forbids from naming `wasm_bindgen` — but not the same *shape* of
+// mirror as `Projection` and `StandardView` above. Those are C-like enums, which
+// `wasm-bindgen` exports as plain numbers. A two-field handle has two ways
+// across, and the choice between them is recorded here because they are not
+// equivalent:
+//
+// * **A `#[wasm_bindgen] pub struct`** would be a **class**: a pointer into the
+//   linear memory of the wasm module, with a `free()` and a finalizer. It is
+//   also *moved* when passed back by value, which neuters the JS wrapper — so
+//   the obvious future call, `hide(handle)`, would consume the caller's copy.
+// * **A plain object** is a value the JS garbage collector owns outright.
+//
+// The plain object wins on the call sites that exist. Every handle this file
+// produces goes straight into `state.svelte.ts`'s reactive `objects` list and
+// lives as long as the list does, and `seed()` hands over three of them before
+// the user has done anything at all — three pointer wrappers, three `free()`s
+// owed, at first load. A plain object owes nothing. It also **parses**, which a
+// class does not: the chrome can build `{index: 3, generation: 1}` itself, so
+// the type is usable as an *argument* the moment something wants one, which is
+// the room `D12` asks to be left for `2.3`'s `Hide`/`Show` and for `Delete`.
+//
+// The cost, stated because it is real: a plain object compares by identity in
+// JavaScript, so two handles naming one object are `!==` and a `Set` of them
+// de-duplicates nothing. A class has exactly the same problem, so this is not a
+// difference between the options — but it is a trap either way, and the answer
+// is a canonical string key, which `state.svelte.ts` provides as `objectKey`.
+// ---------------------------------------------------------------------------
+
+/// The TypeScript the chrome sees for [`ObjectHandle`].
 ///
-/// `None` — logged, and reported to the user as a failed creation — when the
-/// handle cannot cross without rounding. See [`ObjectId::to_bits`] for why that
-/// case exists and what it would take to reach it.
-fn js_object_id(id: ObjectId) -> Option<f64> {
-    match id.to_bits() {
-        // Exact by construction: `to_bits` refuses anything wider than the 53
-        // bits an f64 carries.
-        Some(bits) => Some(bits as f64),
-        None => {
-            log::error!("aurora: object handle {id:?} does not fit a JavaScript number");
-            None
-        }
+/// Written out because the type below is an *imported* one: `wasm-bindgen`
+/// generates a definition for a class it owns, and nothing at all for a shape it
+/// merely names. That is the trade the plain object makes — the declaration is
+/// here rather than derived, so it is asserted against in `state.svelte.ts` by
+/// being the type the chrome's own signatures are written in.
+#[wasm_bindgen(typescript_custom_section)]
+const OBJECT_HANDLE_TS: &str = r#"
+/**
+ * A handle to one object in the scene: a plain value, with no `free()` and
+ * nothing to keep alive.
+ *
+ * **Opaque.** `index` is an arena slot and `generation` is how many times that
+ * slot has been reused. Neither counts objects, neither is a draw order, and
+ * arithmetic on either is meaningless — `objectCount()` is the count. Two
+ * handles name the same object exactly when *both* fields match; `===` compares
+ * object identity and will say no to two handles for one object, so compare the
+ * fields or a string built from them.
+ */
+export interface ObjectHandle {
+    readonly index: number;
+    readonly generation: number;
+}
+"#;
+
+#[wasm_bindgen]
+extern "C" {
+    /// An [`ObjectId`] as JavaScript sees it: `{index, generation}`.
+    ///
+    /// The boundary form only. `ObjectId` stays plain Rust in
+    /// `geometry/objects.rs` and is what every module inside the crate passes
+    /// around; this exists so the pair can cross without being encoded into one
+    /// number, which is impossible to do losslessly (see the module header).
+    #[wasm_bindgen(typescript_type = "ObjectHandle")]
+    pub type ObjectHandle;
+}
+
+impl From<ObjectId> for ObjectHandle {
+    fn from(id: ObjectId) -> Self {
+        let object = js_sys::Object::new();
+        set_u32(&object, "index", id.index());
+        set_u32(&object, "generation", id.generation());
+        object.unchecked_into()
     }
+}
+
+/// Write one `u32` field onto a plain object under construction.
+///
+/// `f64::from` is exact and always will be: a `u32` is 32 bits and a JavaScript
+/// `number` carries 53 of them. That headroom is the whole reason two fields
+/// cross where one 64-bit number could not.
+fn set_u32(object: &js_sys::Object, key: &str, value: u32) {
+    let set = js_sys::Reflect::set(
+        object.as_ref(),
+        &JsValue::from_str(key),
+        &JsValue::from_f64(f64::from(value)),
+    );
+    // Infallible on an extensible plain object this function just created;
+    // `Reflect::set` reports failure only for a frozen or exotic target. Checked
+    // in dev builds rather than ignored, because the failure mode — a handle
+    // missing a field — would reach the chrome as `undefined` and read as a
+    // different object.
+    debug_assert!(set.is_ok(), "setting `{key}` on a plain object cannot fail");
+    let _ = set;
 }
 
 #[wasm_bindgen]
@@ -635,7 +725,7 @@ impl Aurora {
         width: f64,
         depth: f64,
         height: f64,
-    ) -> Option<f64> {
+    ) -> Option<ObjectHandle> {
         // The footprint is centred on `(x, y)` — where the f32 mesh builder's
         // "centred on the local origin, then translated" put it, so the box
         // occupies the same space it always did. Nothing narrows on the way in any
@@ -657,7 +747,12 @@ impl Aurora {
     /// `height` extrudes along +Z from `base_z`.
     /// Returns the new object's id, or `None` if the input was degenerate.
     #[wasm_bindgen(js_name = addExtrusion)]
-    pub fn add_extrusion(&self, footprint: &[f64], base_z: f64, height: f64) -> Option<f64> {
+    pub fn add_extrusion(
+        &self,
+        footprint: &[f64],
+        base_z: f64,
+        height: f64,
+    ) -> Option<ObjectHandle> {
         if footprint.len() < 6 || !footprint.len().is_multiple_of(2) {
             log::warn!(
                 "aurora: addExtrusion needs at least 3 XY pairs, got {} values",
@@ -690,7 +785,7 @@ impl Aurora {
         radius: f64,
         sides: u32,
         height: f64,
-    ) -> Option<f64> {
+    ) -> Option<ObjectHandle> {
         // Still an N-gon of straight edges, as the f32 builder drew it, so the
         // silhouette is unchanged. D9 wants a *cylinder* here eventually — an
         // exact `Arc` profile, which retires the 1% volume tolerance the mesh
@@ -721,7 +816,7 @@ impl Aurora {
     /// kernel disagreement rather than bad input, and it stops the scene at the
     /// shape that failed instead of leaving a gap the caller cannot see. The
     /// reason is logged by the `add_*` method that refused.
-    pub fn seed(&self) -> Vec<f64> {
+    pub fn seed(&self) -> Vec<ObjectHandle> {
         let mut ids = Vec::with_capacity(3);
 
         let Some(id) = self.add_extrusion(&seed::L_PLAN, seed::L_PLAN_BASE_Z, seed::L_PLAN_HEIGHT)
@@ -768,7 +863,7 @@ impl Aurora {
     /// `None` — with the reason logged — if the profile cannot be extruded or the
     /// solid does not validate. `state.svelte.ts` reports that to the user as
     /// "degenerate input", which is what the f32 path's empty mesh meant too.
-    fn add_solid(&self, label: &str, profile: &Profile, sweep: DVec3) -> Option<f64> {
+    fn add_solid(&self, label: &str, profile: &Profile, sweep: DVec3) -> Option<ObjectHandle> {
         let mut app = self.inner.borrow_mut();
 
         let feature = FeatureId::new(app.next_feature);
@@ -815,7 +910,9 @@ impl Aurora {
             .iter()
             .find(|entry| entry.solid == solid)
             .and_then(|entry| entry.object)?;
-        js_object_id(object)
+        // Total since `2.1a`: every handle an arena can issue crosses, so a
+        // `None` from here now means one thing only — the solid was not built.
+        Some(object.into())
     }
 }
 
