@@ -9970,8 +9970,13 @@ it two pairs.
 
 **Left undone, deliberately.** The head composed for a save — revision bump,
 `modified`, `next_feature` — is four lines in `wasm_api.rs` that **no test
-runner compiles** (D40). `TOOL-49` moves it into `persist` where it can be
-host-tested.
+runner compiles** (D40), and a wrong `next_feature` writes a file that saves
+clean and is refused on load. It wants to be a host-tested `Head::for_save` in
+`crate/src/persist/head.rs`, and it is filed as `IDEA-162` rather than as a row
+because the call-site swap needs `crate/src/wasm_api.rs`, which `3.8`, `4.1` and
+`SETUP-3` already queue for: ordering a new row against those three is the
+scheduling call `IDEA-159` parks with the user, and this row should not make it
+by filing over it.
 
 ### F3 — local-first complete: autosave, recovery, DocumentStore (filed 2026-08-08)
 

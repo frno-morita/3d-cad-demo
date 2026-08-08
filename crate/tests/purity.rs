@@ -16,6 +16,7 @@
 //! | 1's converse (D40) | no test lives inside a `wasm32`-gated module | `no_gated_module_holds_a_test` |
 //! | 1's converse (D40) | `BOUNDARY_MODULES` is the set `lib.rs` actually gates | `boundary_modules_are_exactly_the_modules_lib_rs_gates` |
 //! | 1's cost (D29) | every `wasm_api.rs` mirror has its pure type's members, in order | `every_mirror_matches_the_pure_type_it_mirrors` |
+//! | 1's cost (D29, `2.1a`) | every hand-written TS interface field is a key the boundary writes, and back | `every_hand_written_interface_matches_the_object_the_boundary_builds` |
 //!
 //! None is a check anyone forgot to run — **every available check is
 //! structurally blind to them**:
@@ -42,6 +43,11 @@
 //!   struct literals, so an **added** member fails to build — but a rename, a
 //!   reorder or a retyped field compiles on both sides and silently changes what
 //!   the boundary means.
+//! - And where the boundary crosses a **plain JavaScript object** rather than a
+//!   Rust type (`2.1a`), there is no `From` impl to be exhaustive: the shape is
+//!   a hand-written TypeScript interface on one side and `Reflect::set` calls
+//!   on the other, and `Reflect::set` takes any string. Every leg is green on a
+//!   field the chrome reads as `undefined`.
 //!
 //! So all four legs of `scripts/task.sh done` pass on a file that contradicts
 //! any of the three. That is the same shape as the `TOOL-6` shader typo: a green
@@ -2563,4 +2569,354 @@ fn a_declaration_is_matched_whole_and_a_missing_one_reads_nothing() {
         "pub enum Projection"
     )
     .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// D29's bill again, in the one place `MIRRORS` cannot reach: a plain object and
+// the TypeScript that describes it (`F2`)
+//
+// `2.1a` chose a **plain JavaScript object** over a `wasm_bindgen` class for
+// `ObjectHandle`, so that a value parked in a reactive list owes no `free()`.
+// The cost it recorded is that `wasm-bindgen` then generates no type for it:
+// the interface is hand-written in a `typescript_custom_section` and the object
+// is hand-built with `Reflect::set`, and **the two are copies of one shape with
+// no compiler between them**. `F2` added a second such pair (`ObjectSummary`),
+// which is the point at which a checker is worth more than a comment — the same
+// threshold D29 set for `MIRRORS`.
+//
+// What drifts, and why nothing else sees it:
+//
+// * A field **renamed in the interface** compiles: TypeScript believes the
+//   declaration, the chrome reads `summary.label`, and the object carries
+//   `name`. The value is `undefined` at run time, which in Svelte renders as
+//   an empty row rather than as an error.
+// * A field **renamed in the builder** is the same failure from the other end,
+//   and `cargo check` is happy: `Reflect::set` takes any string.
+// * A field **added to the builder** and not declared is invisible to every
+//   consumer, which is a field that does not exist as far as the chrome is
+//   concerned.
+//
+// The check is containment in both directions between the interface fields and
+// the keys the boundary writes. It is deliberately *not* per interface: which
+// builder fills which interface is a fact about function bodies, and reading
+// that would mean parsing Rust rather than scanning it. Two sets, both
+// directions, is enough to catch every rename — a renamed field leaves the old
+// name declared-but-unwritten *and* the new one written-but-undeclared.
+// ---------------------------------------------------------------------------
+
+/// The functions that write a key onto a plain object bound for JavaScript.
+///
+/// **A new writer helper is a new entry here.** Nothing enforces that directly,
+/// and nothing needs to: a field written through a helper this list does not
+/// know is a field the gate below reports as declared-but-never-written, and the
+/// failure message says where to look.
+const PLAIN_OBJECT_WRITERS: [&str; 2] = ["set_u32", "set_value"];
+
+/// One hand-written TypeScript interface from a `typescript_custom_section`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TsInterface {
+    /// The interface's name, for the failure message.
+    name: String,
+    /// Its field names, in declaration order.
+    fields: Vec<String>,
+}
+
+/// Every `export interface` declared in `source`, with its field names.
+///
+/// A line scanner over the raw source, not over
+/// [`strip_comments_and_literals`]: the interfaces live *inside* raw string
+/// literals, which blanking would erase entirely. JSDoc lines are skipped by
+/// shape (`/`, `*`) rather than by lexing, because inside a raw string they are
+/// not Rust comments and the Rust comment lexer leaves them alone.
+fn ts_interfaces(source: &str) -> Vec<TsInterface> {
+    let mut interfaces = Vec::new();
+    let mut current: Option<TsInterface> = None;
+
+    for line in source.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("export interface ") {
+            let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+            current = Some(TsInterface {
+                name: rest[..end].to_owned(),
+                fields: Vec::new(),
+            });
+            continue;
+        }
+        let Some(interface) = current.as_mut() else {
+            continue;
+        };
+        if line.starts_with('}') {
+            interfaces.push(current.take().expect("just borrowed"));
+            continue;
+        }
+        // A JSDoc block: `/**`, its `*` continuations and its ` */`. Not a
+        // field, and its prose says field names out loud.
+        if line.starts_with('*') || line.starts_with('/') {
+            continue;
+        }
+        if let Some(field) = ts_field(line) {
+            interface.fields.push(field);
+        }
+    }
+
+    interfaces
+}
+
+/// The field name a TypeScript member line declares, or `None`.
+///
+/// `readonly` is stripped because every field the boundary writes carries it —
+/// these objects are values, and the chrome must not write back into one — and
+/// an optional marker is stripped so `label?: string` and `label: string`
+/// compare as one name.
+fn ts_field(line: &str) -> Option<String> {
+    let (before, _) = line.split_once(':')?;
+    let name = before
+        .trim()
+        .strip_prefix("readonly ")
+        .unwrap_or(before.trim())
+        .trim()
+        .trim_end_matches('?');
+    let ok = !name.is_empty() && name.chars().all(is_ident_char);
+    ok.then(|| name.to_owned())
+}
+
+/// Every key `source` writes onto a plain object: the first string literal
+/// argument of a call to one of [`PLAIN_OBJECT_WRITERS`].
+///
+/// A byte scan rather than a line scan, because `cargo fmt` wraps a call whose
+/// arguments are long — `set_value(&summary, "extent", ...)` is four lines in
+/// `wasm_api.rs` — so the key is routinely not on the same line as the callee.
+/// Comments are stripped first: the module header discusses these calls.
+///
+/// A call with no string literal before its closing parenthesis contributes
+/// nothing, which is what makes the helpers' own definitions and their internal
+/// forwarding calls invisible here.
+fn written_keys(source: &str) -> Vec<String> {
+    let cleaned = strip_comments(source);
+    let src = cleaned.as_bytes();
+    let mut keys = Vec::new();
+
+    for writer in PLAIN_OBJECT_WRITERS {
+        let mut from = 0;
+        while let Some(at) = find_from(src, writer.as_bytes(), from) {
+            from = at + writer.len();
+            // A whole identifier, so `set_value` does not match `my_set_value`,
+            // and it must be a call rather than a mention.
+            if at > 0 && is_ident_byte(src[at - 1]) {
+                continue;
+            }
+            if src.get(from) != Some(&b'(') {
+                continue;
+            }
+            if let Some(key) = first_literal_in_call(src, from + 1) {
+                keys.push(key);
+            }
+        }
+    }
+
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// The first string literal between `open` and the parenthesis that closes the
+/// call, or `None` if the call has none.
+fn first_literal_in_call(src: &[u8], open: usize) -> Option<String> {
+    let mut depth = 1usize;
+    let mut i = open;
+    while i < src.len() {
+        match src[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            b'"' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < src.len() && src[end] != b'"' {
+                    // An escape cannot appear in a key and is stepped over
+                    // rather than interpreted: what matters is where the
+                    // literal ends.
+                    end += if src[end] == b'\\' { 2 } else { 1 };
+                }
+                return std::str::from_utf8(src.get(start..end.min(src.len()))?)
+                    .ok()
+                    .map(str::to_owned);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// The gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_hand_written_interface_matches_the_object_the_boundary_builds() {
+    let wasm_api = boundary_source("wasm_api.rs");
+    let interfaces = ts_interfaces(&wasm_api);
+    let keys = written_keys(&wasm_api);
+
+    // Anti-vacuity, both halves. Two empty sets satisfy every containment
+    // there is, which is exactly how a source-text check goes on passing after
+    // it stops reading anything.
+    assert!(
+        !interfaces.is_empty(),
+        "no `export interface` was found in wasm_api.rs, so this check reads \
+         nothing and proves nothing. If the plain-object boundary is gone, \
+         delete this gate; if it moved, re-point it."
+    );
+    assert!(
+        !keys.is_empty(),
+        "no plain-object key was found in wasm_api.rs. `PLAIN_OBJECT_WRITERS` \
+         names the functions that write one; if the writer was renamed, update \
+         that list."
+    );
+
+    let mut findings = Vec::new();
+    for interface in &interfaces {
+        assert!(
+            !interface.fields.is_empty(),
+            "`export interface {}` declares no fields, so it describes nothing",
+            interface.name
+        );
+        for field in &interface.fields {
+            if !keys.contains(field) {
+                findings.push(format!(
+                    "  {}.{field} is declared and never written",
+                    interface.name
+                ));
+            }
+        }
+    }
+    let declared: Vec<&String> = interfaces
+        .iter()
+        .flat_map(|interface| interface.fields.iter())
+        .collect();
+    for key in &keys {
+        if !declared.contains(&key) {
+            findings.push(format!(
+                "  \"{key}\" is written onto a plain object and no interface declares it"
+            ));
+        }
+    }
+
+    assert!(
+        findings.is_empty(),
+        "{} plain-object field(s) disagree with the TypeScript that describes \
+         them:\n\n{}\n\n\
+         A plain object crossing to JS (`2.1a`) has a hand-written interface in \
+         a `typescript_custom_section` and a hand-written builder using \
+         `Reflect::set`, and nothing between them: the chrome believes the \
+         declaration and reads `undefined`, which renders as a blank row rather \
+         than as an error. Fix the pair, not this test. A key written through a \
+         helper this gate does not know is the other way to reach this message \
+         -- see `PLAIN_OBJECT_WRITERS`.",
+        findings.len(),
+        findings.join("\n"),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests of the interface reader
+//
+// The tree is clean, so the gate above passes by finding nothing. Each drift it
+// exists for therefore has a fixture, and the last one is built from the real
+// file for the reason `the_gate_would_catch_a_reorder_of_the_real_enum` gives.
+// ---------------------------------------------------------------------------
+
+/// An interface and the builder that fills it, as `wasm_api.rs` writes them —
+/// JSDoc, wrapped call and all.
+const PLAIN_OBJECT_FIXTURE: &str = "\
+const OBJECT_HANDLE_TS: &str = r#\"\n\
+/**\n\
+ * A handle. `index` is an arena slot: prose naming a field is not a field.\n\
+ */\n\
+export interface ObjectHandle {\n    \
+    readonly index: number;\n    \
+    readonly generation: number;\n\
+}\n\
+\"#;\n\
+impl From<ObjectId> for ObjectHandle {\n    \
+    fn from(id: ObjectId) -> Self {\n        \
+        set_u32(&object, \"index\", id.index());\n        \
+        set_value(\n            \
+            &object,\n            \
+            \"generation\",\n            \
+            &JsValue::from_f64(1.0),\n        \
+        );\n    \
+    }\n\
+}\n";
+
+#[test]
+fn the_interface_reader_reads_fields_and_not_prose() {
+    let interfaces = ts_interfaces(PLAIN_OBJECT_FIXTURE);
+    assert_eq!(interfaces.len(), 1, "{interfaces:?}");
+    assert_eq!(interfaces[0].name, "ObjectHandle");
+    assert_eq!(interfaces[0].fields, vec!["index", "generation"]);
+
+    // The wrapped call is the one a line scanner would miss, and `cargo fmt`
+    // produces it whenever the arguments are long.
+    assert_eq!(
+        written_keys(PLAIN_OBJECT_FIXTURE),
+        vec!["generation", "index"]
+    );
+}
+
+#[test]
+fn a_renamed_field_on_either_side_is_a_finding() {
+    let declared = |source: &str| -> Vec<String> {
+        ts_interfaces(source)
+            .into_iter()
+            .flat_map(|interface| interface.fields)
+            .collect()
+    };
+
+    // Renamed in the interface: the builder still writes `index`.
+    let interface_renamed = PLAIN_OBJECT_FIXTURE.replace("readonly index", "readonly slot");
+    assert_ne!(interface_renamed, PLAIN_OBJECT_FIXTURE);
+    assert!(!written_keys(&interface_renamed).contains(&"slot".to_owned()));
+    assert!(declared(&interface_renamed).contains(&"slot".to_owned()));
+
+    // Renamed in the builder: the interface still declares `index`.
+    let builder_renamed = PLAIN_OBJECT_FIXTURE.replace("\"index\"", "\"slot\"");
+    assert_ne!(builder_renamed, PLAIN_OBJECT_FIXTURE);
+    assert!(!declared(&builder_renamed).contains(&"slot".to_owned()));
+    assert!(written_keys(&builder_renamed).contains(&"slot".to_owned()));
+}
+
+#[test]
+fn the_gate_would_catch_a_rename_in_the_real_boundary() {
+    let wasm_api = boundary_source("wasm_api.rs");
+    let keys = written_keys(&wasm_api);
+    let fields: Vec<String> = ts_interfaces(&wasm_api)
+        .into_iter()
+        .flat_map(|interface| interface.fields)
+        .collect();
+    assert!(
+        fields.iter().all(|field| keys.contains(field)),
+        "the real boundary already disagrees; fix that first"
+    );
+
+    // Rename the field in the interface only, exactly as a careless edit would.
+    let renamed = wasm_api.replace("readonly label: string;", "readonly name: string;");
+    assert_ne!(
+        renamed, wasm_api,
+        "the interface is no longer written the way this fixture perturbs -- \
+         re-point it at the real declaration rather than deleting it"
+    );
+    let drifted: Vec<String> = ts_interfaces(&renamed)
+        .into_iter()
+        .flat_map(|interface| interface.fields)
+        .collect();
+    assert!(
+        !drifted.iter().all(|field| keys.contains(field)),
+        "a renamed real interface field was not reported"
+    );
 }

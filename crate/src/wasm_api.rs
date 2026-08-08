@@ -71,6 +71,11 @@
 //! it: `seed()` drives the three `add_*` methods below and hands back the ids
 //! they already return.
 //!
+//! Since `F2` it is also what a **new document** contains — see
+//! [`Aurora::new_document`], which calls it. That is what makes the scene
+//! conditional: a boot that restores a document never starts a new one, so it
+//! never seeds.
+//!
 //! # The command line: one [`Session`], and the caller drives it (`1.3`)
 //!
 //! [`commandInput`](Aurora::command_input), [`commandKey`](Aurora::command_key)
@@ -118,6 +123,59 @@
 //! What is deliberately **not** here: no autocomplete, no line history, no
 //! clickable option chips. Those are affordances over `PromptState` and belong
 //! to the widget, not to the boundary.
+//!
+//! # Save and load: this file moves bytes and mints the two values `persist`
+//! cannot (`F2`)
+//!
+//! [`newDocument`](Aurora::new_document), [`saveDocument`](Aurora::save_document)
+//! and [`loadDocument`](Aurora::load_document) are the whole of the persistence
+//! boundary — PERSISTENCE.md's layer B, and nothing more than a call into
+//! [`crate::persist`], which is pure and host-tested. **No format knowledge is
+//! on either side of this line**: not here, and emphatically not in TypeScript,
+//! because the moment a second parser exists every schema change costs twice
+//! (§7.1).
+//!
+//! Four things are genuinely this file's, and each is here because `persist`
+//! cannot have it:
+//!
+//! * **The identity and the clock.** `persist` compiles to
+//!   `wasm32-unknown-unknown`, where `SystemTime::now` panics and there is no
+//!   entropy at all, so a [`DocumentId`] and a [`Timestamp`] can only arrive
+//!   from outside. They arrive as *arguments* — `crypto.randomUUID()` and
+//!   `Date.now()` are the caller's, not read behind its back — which keeps this
+//!   file free of hidden impurity and keeps the values inspectable at the one
+//!   place they enter. The id is minted **once per document and kept**
+//!   (§4.3.6): re-minting per save forks the lineage a future service does
+//!   compare-and-swap on, so it lives in [`App::head`] and only
+//!   `newDocument`/`loadDocument` may replace it.
+//! * **The feature counter.** [`Head::next_feature`] is written from
+//!   [`App::features`] on the way out and restored into it on the way in. Not
+//!   bookkeeping: `decode` refuses a file whose counter is not past every
+//!   [`FeatureId`](crate::kernel::topo::id::FeatureId) in it, because loading
+//!   one would mint a [`PersistentName`](crate::kernel::topo::id::PersistentName)
+//!   that already names an entity. Forget either half and the failure is a file
+//!   that saved without complaint and will not open.
+//! * **What a load invalidates.** Everything derived from the *old* topology,
+//!   which is everything: [`App::solids`] holds [`SolidId`]s into arenas that no
+//!   longer exist. See [`App::adopt_file`].
+//! * **The dirty flag**, as a comparison rather than a bit — see
+//!   [`App::saved`].
+//!
+//! **A refusal crosses as a thrown JavaScript `Error` carrying the pure error's
+//! `Display` text**, which is written for a reader who has just failed to open a
+//! drawing ("this file was written by a newer Aurora" and "this file is damaged"
+//! are different sentences, and `persist::LoadError` keeps them apart precisely
+//! so). It is deliberately **not** a D29 mirror enum, and that is a decision
+//! rather than an omission: [`LoadError`](crate::persist::LoadError) has
+//! twenty-eight variants carrying payloads, which a `wasm_bindgen` C-like enum
+//! cannot express at all, so any crossing type would be a *coarser*
+//! classification — and the function mapping twenty-eight variants onto it is
+//! logic, which D40 forbids putting in a wasm-gated file where no `#[cfg(test)]`
+//! module is ever compiled. The row that first needs the chrome to **branch** on
+//! a refusal adds that classifier in `persist`, where it can be tested, and
+//! mirrors it here. Throwing an `Error` rather than a string is what leaves room
+//! for it (**D12**): a thrown object can gain a field, a thrown string cannot
+//! become one.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,6 +205,7 @@ use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{validate_solid, SolidId};
 use crate::model::{Document, ElementId};
+use crate::persist::{decode, encode, DocumentFile, DocumentId, Head, Timestamp};
 use crate::renderer::Renderer;
 use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};
 use crate::snap;
@@ -165,6 +224,19 @@ const DEFAULT_COLOR: [f32; 4] = [0.72, 0.73, 0.76, 1.0];
 /// visible only on the silhouette, which reads as a broken wireframe rather than
 /// as a subtle one.
 const WIREFRAME_COLOR: [f32; 4] = [0.15, 0.16, 0.18, 0.85];
+
+/// Colour of a curve the document holds — a line, polyline, rectangle or
+/// circle the user drew and committed (`3.8`).
+///
+/// Opaque and darker than [`WIREFRAME_COLOR`], because the two say different
+/// things and are drawn in the same depth class. A wireframe is an *annotation
+/// over* a surface, so it is translucent and lets the shading through; a drawn
+/// curve is a document object in its own right, with nothing behind it to show.
+/// Deliberately not [`RUBBER_BAND_COLOR`] either: the preview answers "where
+/// will this go?" and vanishes at commit, so a committed curve that kept the
+/// preview's colour would leave the user unable to tell a live rubber band from
+/// the four curves already on screen.
+const CURVE_COLOR: [f32; 4] = [0.10, 0.11, 0.13, 1.0];
 
 /// Colour of the rubber-band line from the last picked point to the pointer.
 ///
@@ -763,6 +835,39 @@ struct App {
     /// nothing crosses the boundary per frame, and this is written by the
     /// pointer events that already cross.
     preview: Option<Acquired>,
+    /// The document's identity, lineage and schema — everything true of the
+    /// document that is not its content (`F2`).
+    ///
+    /// **Held across saves, and replaced only by `newDocument` and
+    /// `loadDocument`.** §4.3.6 makes the [`DocumentId`] fixed at creation, so a
+    /// save reads this, bumps `revision` and `modified`, and writes it back;
+    /// minting a fresh id per save would fork the lineage the field exists to
+    /// track.
+    ///
+    /// Starts [`DocumentId::NIL`], which is the one value the format reserves as
+    /// "not a document": nothing in this crate can mint an id (see the module
+    /// header), so until the caller supplies one there is honestly no identity
+    /// here, and [`Aurora::save_document`] refuses rather than writing a file
+    /// that would be refused on load.
+    head: Head,
+    /// The document as it stood at the last save, load or creation — the
+    /// baseline "modified since last save" is measured against.
+    ///
+    /// **A stored state and a comparison, not a dirty bit**, and the reason is
+    /// which mistakes each makes possible. A `bool` has to be *set* by every
+    /// path that changes the model, so the next mutation added anywhere becomes
+    /// a silent "no unsaved changes" on a document that has them — the failure
+    /// that loses work. A comparison cannot be forgotten by a call site that
+    /// does not know it exists, and it answers the question the user actually
+    /// asks: undoing back to the saved state reports clean, because it *is* the
+    /// saved state.
+    ///
+    /// The cost is one [`Snapshot`] clone per save and a deep comparison per
+    /// [`Aurora::is_modified`] call. Both are bounded by user actions, and
+    /// [`History`] already clones a whole snapshot per completed command, so
+    /// neither is a new order of cost. If it ever measures badly the answer is a
+    /// revision counter on [`Document`], not a bit here.
+    saved: Snapshot,
     /// Viewport size in device pixels, as [`Aurora::resize`] was last given it.
     ///
     /// Kept because the pointer path needs it and the renderer publishes only
@@ -919,16 +1024,23 @@ impl App {
     /// `Topology` — not a copy of the lines here.
     ///
     /// **The producers are separate functions and the clear is not one of
-    /// them.** There are two now — the wireframe view mode and `3.4`'s drawing
-    /// preview — and they are independent: a rubber band must not vanish because
-    /// the wireframe is off. Clearing once here, and never inside a producer, is
-    /// what lets a third be added by adding a call.
+    /// them.** There are three now — the wireframe view mode, the document's
+    /// drawn curves (`3.8`) and `3.4`'s drawing preview — and they are
+    /// independent: a rubber band must not vanish because the wireframe is off.
+    /// Clearing once here, and never inside a producer, is what let the third be
+    /// added by adding a call, and is what lets a fourth be.
+    ///
+    /// **Order is blend order within a depth class, not a priority.** The two
+    /// depth-tested producers overlap on screen, [`WIREFRAME_COLOR`] is
+    /// translucent and [`CURVE_COLOR`] is not, so the curves go second and paint
+    /// over an outline that crosses them rather than being tinted by it.
     fn rebuild_overlay(&mut self) {
         // Unconditionally, before any producer runs: the previous frame's lines
         // are still in there, so a producer that returns early would otherwise
         // leave its last frame on screen after it stopped drawing.
         self.renderer.overlay.clear();
         self.draw_wireframe();
+        self.draw_curves();
         self.draw_preview();
     }
 
@@ -991,6 +1103,77 @@ impl App {
                 // outline of it.
                 OverlayDepth::Tested,
             );
+        }
+    }
+
+    /// Draw every curve the document holds, as its segments (`3.8`). Does not
+    /// clear: see [`App::rebuild_overlay`].
+    ///
+    /// **Read from the document every frame, which is what makes undo work
+    /// here.** A drawn curve has been a document object since `3.5`, so it is in
+    /// the [`Snapshot`] the ring restores; a producer that read it once and
+    /// cached would have to be told about undo, load and `newDocument`
+    /// separately. There is no toggle either, unlike the wireframe: a curve is
+    /// not a view mode, it is a thing the user drew and can save.
+    ///
+    /// Depth-**tested**, with the wireframe rather than with the preview: a
+    /// curve is model geometry, so a wall in front of it hides it. An overlay
+    /// that showed through would read as an x-ray of the model — the reason
+    /// [`App::draw_wireframe`] gives — and the exception `OnTop` exists for is
+    /// UI a user has to be able to grab.
+    fn draw_curves(&mut self) {
+        // Destructured because the overlay lives in `renderer` while the
+        // document lives in `state` and the render origin in `meshes`.
+        let App {
+            renderer,
+            state,
+            meshes,
+            ..
+        } = self;
+        // Model space to render space, subtracted exactly once and by the
+        // caller: `OverlayLines` takes render coordinates and never offsets them
+        // itself (invariant 3, and `geometry/mod.rs` says so at length). A curve
+        // is stored in absolute model coordinates, so unlike a mesh straight
+        // from `kernel::tess` it has not been through this yet.
+        let origin = meshes.origin();
+
+        for (_, curve) in state.document.curves() {
+            // Irrefutable today, and deliberately written so that the day
+            // `DrawnCurve::Arc` is minted this stops compiling: an arc drawn as
+            // its defining polygon is the silent wrongness the enum exists to
+            // prevent, and chording one belongs to whoever adds the variant.
+            let DrawnCurve::Polyline(polyline) = curve;
+            let points = polyline.points();
+
+            for pair in points.windows(2) {
+                renderer.overlay.line(
+                    origin.to_render(pair[0]),
+                    origin.to_render(pair[1]),
+                    CURVE_COLOR,
+                    OverlayDepth::Tested,
+                );
+            }
+
+            // The closing side, which `windows(2)` cannot see: it is the pair
+            // the wrap-around makes rather than a pair in the list.
+            // `Polyline::is_closed` is a flag and the first corner is stored
+            // exactly once (`3.6`), so a producer that skipped this would draw
+            // three sides of every rectangle and leave a gap in every circle.
+            //
+            // A slice pattern rather than an index: a closed `Polyline` is
+            // refused below three corners, so both ends are always there, and
+            // saying that with a pattern cannot panic in a function that runs
+            // once a frame.
+            if polyline.is_closed() {
+                if let [first, .., last] = points {
+                    renderer.overlay.line(
+                        origin.to_render(*last),
+                        origin.to_render(*first),
+                        CURVE_COLOR,
+                        OverlayDepth::Tested,
+                    );
+                }
+            }
         }
     }
 
@@ -1267,16 +1450,7 @@ impl App {
     /// the chrome would branch on the variant, and its `Display` text is written
     /// for a reader.
     fn rewind(&mut self, direction: Rewind) -> Result<(), String> {
-        if let Some(running) = self
-            .session
-            .active_command()
-            .and_then(|id| self.session.registry().get(id))
-            .map(|spec| spec.name().to_owned())
-        {
-            return Err(format!(
-                "{running} is running; finish it or press Escape first"
-            ));
-        }
+        self.refuse_while_running()?;
 
         // Disjoint fields: the ring assigns over the live state, which is the
         // shape `1.2a` settled on and the reason both live on `App`.
@@ -1289,6 +1463,34 @@ impl App {
 
         self.resync();
         Ok(())
+    }
+
+    /// Refuse, naming the command, if one is mid-flight.
+    ///
+    /// **Three callers, one rule** (`1.5`, `F2`): undo, redo, and every route
+    /// that replaces the whole [`Snapshot`] from outside the command line — a
+    /// load, and a new document. A mid-flight tool has been asked questions and
+    /// has not yet been handed a
+    /// [`Workspace`](crate::command::tools::Workspace), so its own state is not
+    /// in the ring and would survive a replacement it knows nothing about; it
+    /// would then commit into a [`Topology`](crate::kernel::topo::Topology) that
+    /// moved under it, writing an [`Element`](crate::model::Element) whose
+    /// [`SolidId`] names geometry from a document that is no longer open.
+    ///
+    /// Escape is the way out and the message says so, because "finish it" is the
+    /// other one and a user halfway through a `Polyline` will want to hear both.
+    fn refuse_while_running(&self) -> Result<(), String> {
+        match self
+            .session
+            .active_command()
+            .and_then(|id| self.session.registry().get(id))
+            .map(|spec| spec.name().to_owned())
+        {
+            Some(running) => Err(format!(
+                "{running} is running; finish it or press Escape first"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Make everything derived from `state.topology` follow it after the whole
@@ -1356,6 +1558,190 @@ impl App {
             );
         }
         self.history = History::new(&self.state);
+    }
+
+    // -----------------------------------------------------------------------
+    // Save and load (`F2`). See the module header for what is this file's and
+    // what is `persist`'s.
+    // -----------------------------------------------------------------------
+
+    /// Encode the whole document, and remember that this is where it was saved.
+    ///
+    /// Three fields of the header are written here and nowhere else, because
+    /// only this side of the boundary knows them:
+    ///
+    /// * `revision` counts saves and is incremented by the caller (§4.3.6).
+    ///   Saturating rather than wrapping — four billion saves is unreachable,
+    ///   and a wrapped counter would claim a document is older than its parent.
+    /// * `modified` is the caller's clock.
+    /// * `next_feature` is [`App::features`], the session's one issuer. It is
+    ///   read at save time rather than tracked, so it cannot lag: `decode`
+    ///   refuses a counter that is not past every feature id in the file.
+    ///
+    /// `parent` stays [`RevisionHash::NONE`](crate::persist::RevisionHash): the
+    /// lineage link is a hash of the parent revision's bytes, the crate has no
+    /// hash function and no dependency to bring one in (P2), and §7.2 is where
+    /// choosing it belongs. Zero is the honest value for "no parent recorded",
+    /// which is what this build can truthfully say.
+    ///
+    /// The camera rides along in the ancillary `view` chunk, so reopening a
+    /// document puts the viewpoint back; a build that had never heard of the
+    /// chunk would still open the file (`F0`'s case bit).
+    fn save(&mut self, now_ms: f64) -> Result<Vec<u8>, String> {
+        if self.head.document.is_nil() {
+            return Err(
+                "this document has no identity yet, so it cannot be saved: the boundary mints \
+                 one in newDocument"
+                    .to_owned(),
+            );
+        }
+
+        let head = Head {
+            revision: self.head.revision.saturating_add(1),
+            next_feature: self.features.peek(),
+            modified: timestamp_at(now_ms),
+            ..self.head
+        };
+        let bytes = encode(&DocumentFile {
+            head,
+            snapshot: self.state.clone(),
+            view: Some(self.camera.clone()),
+        })
+        .map_err(|error| error.to_string())?;
+
+        // Only after the bytes exist. A failed save must leave the header — and
+        // the dirty flag — saying exactly what they said before it.
+        self.head = head;
+        self.mark_saved();
+        Ok(bytes)
+    }
+
+    /// Become the decoded document: a new baseline, not an edit of the old one.
+    ///
+    /// **Everything derived from the old topology goes, and that is the whole
+    /// of the care this needs.** [`App::solids`] holds [`SolidId`]s, the
+    /// [`TessCache`] is keyed by them and scoped to one
+    /// [`Topology`](crate::kernel::topo::Topology) (`0.5b`), and the scene's
+    /// meshes were built from it — so keeping any of them across a load serves
+    /// the *previous* document's geometry for this one's handles. Nothing
+    /// errors; a box simply appears where a wall should be. This is
+    /// [`App::resync`]'s argument, one step stronger: an undo restores a
+    /// topology from the same lineage, and a load replaces it outright.
+    ///
+    /// **The history ring is replaced, not appended to.** A load is a new
+    /// baseline (`F2`'s brief): undoing across it would restore a document the
+    /// user closed, into a topology it does not match. Importing *into* an open
+    /// document is `crate/src/command/history.rs`'s `push` and a later row's.
+    ///
+    /// The tolerance comes from the loaded document, because D8 makes it a
+    /// document property: reading the file and then measuring it against this
+    /// session's default would apply a band the document does not declare.
+    fn adopt_file(&mut self, file: DocumentFile) {
+        self.head = file.head;
+        self.state = file.snapshot;
+        self.tol = *self.state.document.tolerance();
+        // Resumed, never restarted: a fresh counter would reissue feature ids
+        // the loaded topology already holds, and two derivations sharing a
+        // `PersistentName` is the silent corruption `decode`'s cross-check
+        // exists to prevent (PERSISTENCE.md §2).
+        self.features = FeatureSeq::resuming_at(self.head.next_feature);
+        if let Some(camera) = file.view {
+            self.camera = camera;
+        }
+
+        self.scene.clear();
+        self.solids.clear();
+        self.meshes = TessCache::new(RenderOrigin::ZERO);
+        self.preview = None;
+        self.history = History::new(&self.state);
+        self.mark_saved();
+        // Draws exactly what the loaded document references, by the same scan
+        // every completed command runs. A file whose elements reference no
+        // solid opens to an empty viewport, which is what it holds.
+        self.adopt_document_solids();
+    }
+
+    /// Empty the document and take `head` as its new identity.
+    ///
+    /// The shared half of `newDocument` and — via [`Aurora::clear_objects`]'s
+    /// own path — everything "start again" means. It deliberately does **not**
+    /// reset [`App::features`]: one issuer per session, so two solids never
+    /// share a `PersistentName` derivation even across two documents, and a
+    /// counter that only ever runs ahead can never be behind a file it writes.
+    fn reset(&mut self, head: Head) {
+        self.head = head;
+        self.state = Snapshot::default();
+        self.tol = *self.state.document.tolerance();
+        self.scene.clear();
+        self.solids.clear();
+        self.meshes = TessCache::new(RenderOrigin::ZERO);
+        self.preview = None;
+        self.history = History::new(&self.state);
+    }
+
+    /// Take the state as it now stands to be the saved one. See [`App::saved`].
+    fn mark_saved(&mut self) {
+        self.saved = self.state.clone();
+    }
+
+    /// Whether the document differs from the last saved, loaded or created
+    /// state.
+    ///
+    /// Camera moves, view toggles and snap settings are **not** modifications:
+    /// none of them is in the [`Snapshot`], which is P4's rule ("a camera move
+    /// alone never marks the document modified") holding by construction rather
+    /// than by a list of exceptions.
+    fn is_modified(&self) -> bool {
+        self.state != self.saved
+    }
+
+    /// Every object on screen, as the chrome's panel lists them.
+    ///
+    /// **The document is the source, not the `add_*` return values** — the
+    /// defect `3.7` measured and left for this row. The chrome used to append an
+    /// entry per `addBox`/`addExtrusion`/`addPrism` call, so a solid that
+    /// arrived any other way was invisible to the panel: a `Box` typed into the
+    /// command line drew a wall the list did not have, `objectCount()` and the
+    /// list disagreed, and the Clear button stayed disabled beside a viewport
+    /// with geometry in it. A load would have made a third way in.
+    ///
+    /// Only entries that have an [`ObjectId`] — an entry between its push and
+    /// its first tessellation is not on screen, and listing it would be the same
+    /// disagreement in the other direction.
+    ///
+    /// The label is read from the live [`Element`](crate::model::Element) rather
+    /// than from [`DocumentSolid::label`], which retires the last read of that
+    /// cache for a document-held solid: `Element::name` is the label's one
+    /// source of truth (`F0a`), and its class is what names an unnamed one.
+    fn object_summaries(&self) -> Vec<ObjectSummary> {
+        self.solids
+            .iter()
+            .filter_map(|entry| {
+                let object = entry.object?;
+                let extent = solid_bounds(&self.state.topology, entry.solid)
+                    .map_or(DVec3::ZERO, |(min, max)| max - min);
+                Some(ObjectSummary::new(object, &self.label_of(entry), extent))
+            })
+            .collect()
+    }
+
+    /// What the document calls one solid: its element's name, that element's
+    /// IFC class, or — for a solid the `add_*` boundary built, which no element
+    /// names — the label it was created with.
+    fn label_of(&self, entry: &DocumentSolid) -> String {
+        let Held::ByDocument(element) = entry.held else {
+            return entry.label.clone();
+        };
+        match self.state.document.element(element) {
+            Some(element) => element
+                .name()
+                .unwrap_or_else(|| element.class().ifc_type())
+                .to_owned(),
+            // The same disagreement `DocumentSolid::display` logs: the adoption
+            // scan re-seats this handle, so a dead one is a defect here. The
+            // cached label is a true thing to show meanwhile.
+            None => entry.label.clone(),
+        }
     }
 
     /// Answer a point prompt with the point under the pointer, in device pixels.
@@ -1581,6 +1967,44 @@ export interface ObjectHandle {
 }
 "#;
 
+/// The TypeScript the chrome sees for [`ObjectSummary`].
+///
+/// Written out for [`OBJECT_HANDLE_TS`]'s reason, and pinned the same way: every
+/// field named here must be one this file actually writes, which
+/// `crate/tests/purity.rs` checks in both directions — a hand-written interface
+/// and a hand-written builder are two copies of one shape, and a typo in either
+/// reaches the chrome as `undefined`.
+#[wasm_bindgen(typescript_custom_section)]
+const OBJECT_SUMMARY_TS: &str = r#"
+/**
+ * One object on screen, as the object panel lists it: a plain value, with no
+ * `free()` and nothing to keep alive.
+ *
+ * **The document is what produces this**, not the calls that created the
+ * objects — a solid drawn by a typed command, one added through `addBox`, and
+ * one that arrived in a loaded file are all here on the same terms.
+ */
+export interface ObjectSummary {
+    /** Which object this is. Opaque — see `ObjectHandle`. */
+    readonly id: ObjectHandle;
+    /**
+     * What the model calls it: an element's name, that element's IFC class, or
+     * the label a primitive was created with. Presentation is the chrome's, but
+     * the words are the model's.
+     */
+    readonly label: string;
+    /**
+     * The model-space bounding box's size in metres, `[x, y, z]`, or all zeros
+     * for a solid with no finite bounds.
+     *
+     * Numbers rather than a formatted string: how many decimals to show, and in
+     * what unit, is the chrome's business and changes with the document's
+     * display unit.
+     */
+    readonly extent: Float64Array;
+}
+"#;
+
 #[wasm_bindgen]
 extern "C" {
     /// An [`ObjectId`] as JavaScript sees it: `{index, generation}`.
@@ -1591,6 +2015,13 @@ extern "C" {
     /// number, which is impossible to do losslessly (see the module header).
     #[wasm_bindgen(typescript_type = "ObjectHandle")]
     pub type ObjectHandle;
+
+    /// One row of the object panel: `{id, label, extent}`.
+    ///
+    /// A plain object for [`ObjectHandle`]'s reason — the chrome parks these in
+    /// a reactive list, and a class would owe a `free()` per row per refresh.
+    #[wasm_bindgen(typescript_type = "ObjectSummary")]
+    pub type ObjectSummary;
 }
 
 impl From<ObjectId> for ObjectHandle {
@@ -1602,18 +2033,35 @@ impl From<ObjectId> for ObjectHandle {
     }
 }
 
+impl ObjectSummary {
+    /// Build one row. Not a `From`, because it composes three values that have
+    /// no reason to be a tuple anywhere else in the crate.
+    fn new(object: ObjectId, label: &str, extent: DVec3) -> Self {
+        let summary = js_sys::Object::new();
+        set_value(&summary, "id", &ObjectHandle::from(object));
+        set_value(&summary, "label", &JsValue::from_str(label));
+        set_value(
+            &summary,
+            "extent",
+            &js_sys::Float64Array::from(&extent.to_array()[..]),
+        );
+        summary.unchecked_into()
+    }
+}
+
 /// Write one `u32` field onto a plain object under construction.
 ///
 /// `f64::from` is exact and always will be: a `u32` is 32 bits and a JavaScript
 /// `number` carries 53 of them. That headroom is the whole reason two fields
 /// cross where one 64-bit number could not.
 fn set_u32(object: &js_sys::Object, key: &str, value: u32) {
-    let set = js_sys::Reflect::set(
-        object.as_ref(),
-        &JsValue::from_str(key),
-        &JsValue::from_f64(f64::from(value)),
-    );
-    // Infallible on an extensible plain object this function just created;
+    set_value(object, key, &JsValue::from_f64(f64::from(value)));
+}
+
+/// Write one field of any type onto a plain object under construction.
+fn set_value(object: &js_sys::Object, key: &str, value: &impl AsRef<JsValue>) {
+    let set = js_sys::Reflect::set(object.as_ref(), &JsValue::from_str(key), value.as_ref());
+    // Infallible on an extensible plain object the caller just created;
     // `Reflect::set` reports failure only for a frozen or exotic target. Checked
     // in dev builds rather than ignored, because the failure mode — a handle
     // missing a field — would reach the chrome as `undefined` and read as a
@@ -1640,7 +2088,7 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
     // Read before the canvas is moved into the renderer, which takes it by
     // value.
     let (canvas_width, canvas_height) = (canvas.width(), canvas.height());
-    let renderer = Renderer::new(canvas).await.map_err(js_err)?;
+    let renderer = Renderer::new(canvas).await.map_err(js_error)?;
     let camera = OrbitCamera::default();
 
     // The ring is seeded with the empty state, so the first command's undo has
@@ -1648,6 +2096,10 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
     // original as its live state, which is the shape `1.2a` settled on.
     let state = Snapshot::default();
     let history = History::new(&state);
+    // The document the app boots with is the empty one, and it is not modified:
+    // `saved` starts equal to `state`. Identity is nil until the caller mints
+    // one — see `App::head`.
+    let saved = state.clone();
     let (registry, runner) = command_registry();
     // What the canvas already is, so the pointer works before the first resize.
     // `Renderer::new` configured its surface from these, and a zero here would
@@ -1671,6 +2123,8 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             runner,
             acquire: Acquire::new(),
             preview: None,
+            head: Head::new(DocumentId::NIL, Timestamp::from_millis(0)),
+            saved,
             viewport_px,
         })),
     })
@@ -1774,6 +2228,18 @@ impl Aurora {
             .borrow_mut()
             .camera
             .set_projection(projection.into());
+    }
+
+    /// Which projection the camera is using.
+    ///
+    /// A getter for [`Aurora::is_wireframe`]'s reason, and `F2` is what made it
+    /// necessary rather than tidy: opening a document restores the camera the
+    /// file was saved with, projection included, so a chrome holding its own
+    /// copy of the toggle would show `Persp` over an orthographic viewport until
+    /// something else changed it.
+    #[wasm_bindgen(js_name = projection)]
+    pub fn projection(&self) -> Projection {
+        self.inner.borrow().camera.projection.into()
     }
 
     /// Jump to a canonical viewpoint. Takes the [`StandardView`] mirror.
@@ -2156,8 +2622,14 @@ impl Aurora {
     ///
     /// The shapes are [`crate::geometry::seed`]'s, in that module's order, built
     /// through the same three methods above that user input drives. Returns the
-    /// new objects' ids, which is all that crosses: the names the object list
-    /// shows are presentation and stay in the chrome.
+    /// new objects' ids, which is all that crosses.
+    ///
+    /// **The normal route in is [`Aurora::new_document`]**, which calls this:
+    /// the starter scene is what a *new document* holds, not what every boot
+    /// shows (`F2`). It stays exported because the scene is a boundary
+    /// operation of its own and withdrawing an accepted call is the breaking
+    /// direction (`D12`) — a caller that wants the shapes without minting a
+    /// document identity can still ask for them.
     ///
     /// **The returned ids are a prefix of the seed's own order**, so a caller
     /// may name them positionally. A seed shape is fixed, validated data — the
@@ -2244,6 +2716,125 @@ impl Aurora {
         self.inner.borrow().scene.object_count()
     }
 
+    /// Every object on screen, in creation order.
+    ///
+    /// **What the object panel is built from** (`F2`, closing the seam `3.7`
+    /// measured). The list is derived from the document each time it is asked
+    /// for, so it covers every way a solid can arrive — the `add_*` boundary, a
+    /// typed or clicked drawing command, an undo that brought one back, and a
+    /// loaded file — rather than only the three calls that return a handle.
+    ///
+    /// A pull, like every other read here (**D1**): the caller asks after doing
+    /// something that could have changed the model. Cheap enough to do exactly
+    /// that — one pass over the drawn solids, no tessellation — and deliberately
+    /// not something to call per frame.
+    #[wasm_bindgen(js_name = listObjects)]
+    pub fn list_objects(&self) -> Vec<ObjectSummary> {
+        self.inner.borrow().object_summaries()
+    }
+
+    /// Start a new, empty document with the starter scene in it, under the
+    /// identity `id` and created at `now_ms`.
+    ///
+    /// **The two values `persist` cannot mint arrive here**, and this is the
+    /// only door for one of them: `id` is sixteen bytes of
+    /// `crypto.randomUUID()` and `now_ms` is `Date.now()`. See the module
+    /// header for why they are arguments rather than something this file reads.
+    ///
+    /// **The starter scene is part of what a new document is** (`D44`), so it is
+    /// built here rather than by a separate call the caller must remember —
+    /// which is also what makes the seed *conditional* at boot, the thing `F2`
+    /// owed §5: a chrome that restores a document calls
+    /// [`loadDocument`](Aurora::load_document) and never calls this, so
+    /// [`Aurora::seed`] is no longer reached unconditionally on load.
+    ///
+    /// The document is **not modified** when this returns: a starter scene
+    /// nobody asked for must not make an untouched tab prompt on close.
+    ///
+    /// Refuses an id that is not sixteen bytes or is nil — nil is the value the
+    /// format reserves for "a zeroed buffer, not a document", and it encodes
+    /// without complaint and is refused on *load*, so catching it at the door is
+    /// the difference between a clear message now and a file that will not open
+    /// later. Refuses while a command is running, for
+    /// [`App::refuse_while_running`]'s reason.
+    #[wasm_bindgen(js_name = newDocument)]
+    pub fn new_document(&self, id: &[u8], now_ms: f64) -> Result<(), JsValue> {
+        let document = document_id(id)?;
+        {
+            let mut app = self.inner.borrow_mut();
+            app.refuse_while_running().map_err(js_error)?;
+            app.reset(Head::new(document, timestamp_at(now_ms)));
+        }
+        // Outside the borrow: `seed` drives the same `add_*` methods the chrome
+        // does, and each of them takes its own.
+        self.seed();
+        self.inner.borrow_mut().mark_saved();
+        Ok(())
+    }
+
+    /// The whole document as `.aurora` bytes, saved at `now_ms`.
+    ///
+    /// One crossing per user action, carrying a byte string — invariant 6 kept
+    /// rather than bent. What the bytes *are* is
+    /// [`crate::persist::encode`]'s and is not knowledge this file or the
+    /// chrome has.
+    ///
+    /// Saving marks the document unmodified ([`App::saved`]) and increments its
+    /// revision; a failed save changes neither, so the user is not told their
+    /// work is safe when it is not.
+    ///
+    /// Throws a JavaScript `Error` carrying
+    /// [`SaveError`](crate::persist::SaveError)'s own text — a document holding
+    /// something the format reserves but does not yet store — or the refusal
+    /// above for a document with no identity.
+    #[wasm_bindgen(js_name = saveDocument)]
+    pub fn save_document(&self, now_ms: f64) -> Result<Vec<u8>, JsValue> {
+        self.inner.borrow_mut().save(now_ms).map_err(js_error)
+    }
+
+    /// Open `bytes` as a document, replacing the one that is open.
+    ///
+    /// **A new baseline, not an edit**: the history ring is replaced, the
+    /// camera is restored from the file if it carried one, and every id handed
+    /// out before this call names an object that no longer exists — the caller
+    /// re-reads [`listObjects`](Aurora::list_objects), which is what makes the
+    /// document rather than a JS list the source. See [`App::adopt_file`].
+    ///
+    /// **Hostile input, by construction.** Everything about these bytes is
+    /// decided in `persist`, which never panics, never indexes unchecked and
+    /// never allocates on a length it read out of the file (§4.3.3). This
+    /// function adds no parsing of its own — not a magic check, not a length
+    /// guess — because a second opinion about a byte string is a second parser.
+    ///
+    /// Throws a JavaScript `Error` carrying
+    /// [`LoadError`](crate::persist::LoadError)'s text, which is written to be
+    /// shown to somebody whose file did not open. Nothing is changed when it
+    /// throws: the open document survives a failed open.
+    #[wasm_bindgen(js_name = loadDocument)]
+    pub fn load_document(&self, bytes: &[u8]) -> Result<(), JsValue> {
+        let mut app = self.inner.borrow_mut();
+        app.refuse_while_running().map_err(js_error)?;
+        // Decoded before anything is touched: `decode` is total, and a refusal
+        // must leave the open document exactly as it was.
+        let file = decode(bytes).map_err(|error| js_error(error.to_string()))?;
+        app.adopt_file(file);
+        Ok(())
+    }
+
+    /// Whether the document has changed since it was last saved, loaded or
+    /// created.
+    ///
+    /// **Exposed from Rust rather than tracked in JS** (§5): the model is here,
+    /// so a second dirty bit in the chrome would be a second answer to one
+    /// question. Wire it to `beforeunload` and to whatever says so on screen.
+    ///
+    /// A camera move alone never reports `true` (P4) — the camera is not in the
+    /// [`Snapshot`] this compares.
+    #[wasm_bindgen(js_name = isModified)]
+    pub fn is_modified(&self) -> bool {
+        self.inner.borrow().is_modified()
+    }
+
     /// Extrude `profile` along `sweep`, validate the result, and draw it.
     ///
     /// `None` — with the reason logged — if the profile cannot be extruded or the
@@ -2310,6 +2901,47 @@ impl Aurora {
     }
 }
 
-fn js_err(message: String) -> JsValue {
-    JsValue::from_str(&message)
+/// A refusal as JavaScript sees it: a thrown `Error`, never a bare string.
+///
+/// **An object rather than a string, and that is `D12` rather than taste**
+/// (`F2`). A thrown `Error` already carries a stack for the console and reads
+/// correctly in every `catch (e) { e.message }` the chrome writes, and it can
+/// gain a field later — a machine-readable kind, once a row puts the classifier
+/// in `persist` where it can be tested. A thrown string cannot become an object
+/// without breaking every caller.
+fn js_error(message: impl AsRef<str>) -> JsValue {
+    js_sys::Error::new(message.as_ref()).into()
+}
+
+/// A JavaScript `Date.now()` as a [`Timestamp`].
+///
+/// `as` saturates at the integer bounds and maps `NaN` to zero, which is the
+/// behaviour to want here: a clock that hands over nonsense yields an absurd
+/// instant in the header rather than a refused save, and nothing in the loader
+/// compares timestamps (`persist::head`'s note says why).
+fn timestamp_at(now_ms: f64) -> Timestamp {
+    Timestamp::from_millis(now_ms as i64)
+}
+
+/// Sixteen bytes as a [`DocumentId`], or a refusal naming what was wrong.
+///
+/// Nil is refused here because it is not refused by `encode`: a document id of
+/// all zeros writes a perfectly well-formed file that `decode` then rejects as
+/// a zeroed buffer (§4.3.6). Catching it at the one door identity comes through
+/// turns "the file you saved yesterday will not open" into a message at the
+/// moment the mistake is made.
+fn document_id(bytes: &[u8]) -> Result<DocumentId, JsValue> {
+    let bytes: [u8; 16] = bytes.try_into().map_err(|_| {
+        js_error(format!(
+            "a document id is 16 bytes, and this one is {}",
+            bytes.len()
+        ))
+    })?;
+    let id = DocumentId::from_bytes(bytes);
+    if id.is_nil() {
+        return Err(js_error(
+            "a document id of all zeros is the value the format reserves for a zeroed buffer",
+        ));
+    }
+    Ok(id)
 }

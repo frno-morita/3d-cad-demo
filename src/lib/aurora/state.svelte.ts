@@ -16,7 +16,7 @@ import {
 // the generator would be a second copy of an ABI (D44's lesson, in miniature):
 // rename a field in Rust and this import fails, a hand-written interface would
 // not.
-import type { ObjectHandle, PromptState } from "../../../pkg/aurora.js";
+import type { ObjectHandle, ObjectSummary, PromptState } from "../../../pkg/aurora.js";
 // `PromptKey` and `PromptMode` are `wasm-bindgen` enums, so unlike the two
 // above they are needed as *values*: `PromptKey.Escape` is what `commandKey`
 // takes. Imported from the same module for the same reason, and it costs
@@ -60,22 +60,13 @@ export function objectKey(handle: ObjectHandle): string {
 }
 
 /**
- * How the starter scene's objects are named in the object list, in the order
- * `seed()` creates them.
+ * What an unnamed document is called until it is saved or opened.
  *
- * Names only. The geometry is `crate/src/geometry/seed.rs` and is not repeated
- * here in any form — a detail line reading "5 x 6 x 6.5 m" would be exactly the
- * second copy D44 removed, and would go on reading correctly after the scene
- * changed underneath it.
+ * The extension is the core's format and the only place the chrome names it;
+ * what is *in* a `.aurora` file is not knowledge this side has (PERSISTENCE.md
+ * §3, layer C).
  */
-const SEED_OBJECTS: ReadonlyArray<{ kind: string; detail: string }> = [
-  { kind: "L-plan mass", detail: "Concave floor plan, extruded" },
-  { kind: "Box", detail: "Block set back from the mass" },
-  { kind: "Column", detail: "Regular prism" },
-];
-
-/** Used when the seed grows a shape before this list learns its name. */
-const UNNAMED_SEED_OBJECT = { kind: "Object", detail: "Seed scene" } as const;
+const DEFAULT_FILE_NAME = "untitled.aurora";
 
 /**
  * The object snaps the snap bar offers, in the core's own priority order.
@@ -176,10 +167,271 @@ function readPrompt(raw: PromptState | undefined): Prompt {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Where bytes come from and where they go (`F2`)
+//
+// **This is the only part of the chrome that touches the file system, and it
+// knows nothing about documents.** It moves an opaque `Uint8Array`; what those
+// bytes mean is `crate/src/persist`'s and is never parsed here — the moment
+// TypeScript can read a document there are two parsers to keep in sync
+// (PERSISTENCE.md §3, layer C).
+//
+// It is a class rather than four loose functions because there is one piece of
+// state to keep: the handle a save picker returned, which is what makes the
+// *second* Save silent. That is also the seam `F3` slots into — an OPFS
+// `DocumentStore` is another implementation of `Destination` and another source
+// of `PickedFile`, so autosave and recovery land here rather than in the menu.
+// ---------------------------------------------------------------------------
+
+/** A file the user chose, as bytes plus the name to show. */
+interface PickedFile {
+  name: string;
+  bytes: Uint8Array;
+}
+
+/** Somewhere one save can be written. */
+interface Destination {
+  /** What the file ends up called. */
+  readonly name: string;
+  write(bytes: DocumentBytes): Promise<void>;
+}
+
+/**
+ * A document as bytes the DOM will accept.
+ *
+ * The buffer is spelled out because a `Uint8Array` over wasm memory is
+ * `Uint8Array<ArrayBufferLike>`, which `Blob` and `FileSystemWritableFileStream`
+ * both refuse — they will not take a view that might be over a
+ * `SharedArrayBuffer`. `copyOf` below is where one becomes the other, and the
+ * copy is wanted anyway: a view into the module's memory is invalidated by the
+ * next allocation, and a save is `await`ed.
+ */
+type DocumentBytes = Uint8Array<ArrayBuffer>;
+
+function copyOf(bytes: Uint8Array): DocumentBytes {
+  return new Uint8Array(bytes);
+}
+
+/**
+ * The File System Access API, as much of it as this file uses.
+ *
+ * Declared locally and reached through a cast rather than imported: the API is
+ * not in every browser and its `lib.dom` typings differ between TypeScript
+ * versions, so a local minimal shape is both feature-detectable and stable. It
+ * is also the whole of the surface — if a call is not here, it is not made.
+ */
+interface FileHandle {
+  readonly name: string;
+  getFile(): Promise<File>;
+  createWritable(): Promise<{
+    write(data: BufferSource): Promise<void>;
+    close(): Promise<void>;
+  }>;
+}
+
+interface FilePickers {
+  showOpenFilePicker?: (options?: unknown) => Promise<FileHandle[]>;
+  showSaveFilePicker?: (options?: unknown) => Promise<FileHandle>;
+}
+
+/** What both pickers offer, so a `.aurora` file is the obvious choice. */
+const FILE_PICKER_OPTIONS = {
+  types: [{ description: "Aurora document", accept: { "application/octet-stream": [".aurora"] } }],
+};
+
+function pickers(): FilePickers {
+  return globalThis as unknown as FilePickers;
+}
+
+/**
+ * Whether a rejection is the user having cancelled a picker.
+ *
+ * Cancellation is not a failure and must not be reported as one; the API says
+ * so with `AbortError`, which is the one rejection this file swallows.
+ */
+function isCancellation(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+class DocumentFiles {
+  /**
+   * The handle the last save or open picker returned, when the browser has the
+   * API. `null` means the next save has nowhere to go silently — either nothing
+   * has been picked yet, or the bytes arrived by a route that carries no handle
+   * (a drag-drop, or `F3`'s restore).
+   */
+  #handle: FileHandle | null = null;
+
+  /**
+   * Where the next save goes, or `null` if the user cancelled.
+   *
+   * Resolved **before** the document is encoded, and that ordering is the
+   * point: the core marks the document unmodified as part of producing the
+   * bytes, so encoding first and then discovering the user cancelled the picker
+   * would leave unsaved work reported as saved.
+   *
+   * Without the File System Access API every save is a download, which is a
+   * one-way street — the browser may still put a dialog in front of it and this
+   * side never learns the outcome. That is stated rather than worked around:
+   * there is no way to detect it, and the alternative (never marking the
+   * document saved) would prompt on every close.
+   */
+  async destination(suggested: string, fresh = false): Promise<Destination | null> {
+    if (!fresh && this.#handle) return this.#writable(this.#handle);
+
+    const picker = pickers().showSaveFilePicker;
+    if (picker) {
+      try {
+        const handle = await picker({ suggestedName: suggested, ...FILE_PICKER_OPTIONS });
+        this.#handle = handle;
+        return this.#writable(handle);
+      } catch (error) {
+        if (isCancellation(error)) return null;
+        throw error;
+      }
+    }
+
+    // The fallback: a download, named by the user when they asked for Save As
+    // and by the last name otherwise (§5, "every save is a Save As, name
+    // remembered"). `prompt` rather than a dialog component because the chrome
+    // has no dialog primitive and D22 forbids fetching one for this.
+    const name = fresh ? globalThis.prompt("Save document as", suggested) : suggested;
+    if (name === null || name.trim() === "") return null;
+    const trimmed = name.trim();
+    return { name: trimmed, write: (bytes) => Promise.resolve(download(bytes, trimmed)) };
+  }
+
+  /** Ask for a document to open, or `null` if the user cancelled. */
+  async open(): Promise<PickedFile | null> {
+    const picker = pickers().showOpenFilePicker;
+    if (picker) {
+      try {
+        const [handle] = await picker({ multiple: false, ...FILE_PICKER_OPTIONS });
+        if (!handle) return null;
+        this.#handle = handle;
+        return readPicked(await handle.getFile());
+      } catch (error) {
+        if (isCancellation(error)) return null;
+        throw error;
+      }
+    }
+
+    const file = await pickWithInput();
+    if (file === null) return null;
+    // An `<input type=file>` yields no writable handle, so the next Save has to
+    // ask where to put it. Forgetting the old one is the honest state: writing
+    // this document over whatever was picked last would be a silent overwrite.
+    this.#handle = null;
+    return readPicked(file);
+  }
+
+  /** Forget where the last save went: these bytes came from somewhere else. */
+  forget(): void {
+    this.#handle = null;
+  }
+
+  #writable(handle: FileHandle): Destination {
+    return {
+      name: handle.name,
+      write: async (bytes) => {
+        const stream = await handle.createWritable();
+        try {
+          await stream.write(bytes);
+        } finally {
+          await stream.close();
+        }
+      },
+    };
+  }
+}
+
+/** A `File` as the bytes and name the core and the chrome each need. */
+async function readPicked(file: File): Promise<PickedFile> {
+  return { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) };
+}
+
+/**
+ * The pre-File-System-Access way to open: a detached `<input type=file>`.
+ *
+ * Resolves `null` when the user cancels. `cancel` is the modern event for that
+ * and is not everywhere, so a `change` carrying no file counts too.
+ */
+function pickWithInput(): Promise<File | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".aurora";
+    input.addEventListener("change", () => resolve(input.files?.[0] ?? null), { once: true });
+    input.addEventListener("cancel", () => resolve(null), { once: true });
+    input.click();
+  });
+}
+
+/** The pre-File-System-Access way to save: hand the browser a blob to download. */
+function download(bytes: DocumentBytes, name: string): void {
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  // On the next turn, not now: revoking the URL in the same tick as the click
+  // races the download the click started, and a cancelled download is silent.
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+/**
+ * Sixteen bytes of document identity, minted here because the core cannot mint
+ * them (PERSISTENCE.md §4.3.6).
+ *
+ * `crypto.randomUUID()` where it exists, which is everywhere a secure context
+ * does; `getRandomValues` otherwise, which is available in an insecure one and
+ * is what a plain-http dev server gets. The core deliberately does not enforce
+ * the RFC 4122 version and variant bits, so the fallback's bytes are as valid
+ * an id as the UUID's — what it does enforce is that they are not all zero.
+ */
+function mintDocumentId(): Uint8Array {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto.randomUUID === "function") {
+    const hex = crypto.randomUUID().replaceAll("-", "");
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return bytes;
+  }
+  crypto.getRandomValues(bytes);
+  return bytes;
+}
+
+/**
+ * How a document restored on boot arrives, when something can restore one.
+ *
+ * **The seam that makes the starter scene conditional** (§5: "opening on boot
+ * suppresses the seed"). Nothing implements it yet, and the point of the branch
+ * existing before anything takes it is that its *precedence* over the seed is
+ * settled and read on every boot rather than retrofitted.
+ *
+ * `F3` has two ways in and neither needs a new one: it owns this file, so its
+ * `DocumentStore` can be consulted directly inside `#openOnBoot`, and this
+ * parameter is for a caller that already holds the bytes. It will want the
+ * first — `Viewport.svelte` makes the `attach` call and is **not** in `F3`'s
+ * `files`, so the argument cannot be passed from there.
+ */
+export type RestoreDocument = () => Promise<PickedFile | null>;
+
 export class AuroraState {
   status = $state<Status>("idle");
   errorMessage = $state<string | null>(null);
   projection = $state<Projection>(Projection.Perspective);
+  /**
+   * Whether every drawn solid is outlined with its face-boundary edges.
+   *
+   * A mirror of the core's flag, never the flag itself: the app owns the view
+   * mode and is asked for it (`refreshViewMode`, and again after every
+   * `setWireframe`). Initialised to the core's own default rather than guessed
+   * — the guess would be right today and silently wrong the day the default
+   * changes, which is the same reason `projection` is re-read after a load.
+   */
+  wireframe = $state(false);
   objects = $state<ObjectEntry[]>([]);
   /**
    * The command prompt, re-read after every input.
@@ -201,14 +453,45 @@ export class AuroraState {
   planar = $state(false);
   snapKinds = $state<Record<SnapKind, boolean>>({} as Record<SnapKind, boolean>);
 
+  /**
+   * Whether the document has unsaved changes.
+   *
+   * A mirror of the core's answer, refreshed after everything that could change
+   * it — never a second dirty bit (§5 says so explicitly: the model is in Rust,
+   * so the question is answered there). A camera move never sets it.
+   */
+  modified = $state(false);
+  /** What the open document is called: the last name opened or saved. */
+  fileName = $state(DEFAULT_FILE_NAME);
+  /**
+   * Why the last file operation failed, if it did.
+   *
+   * Separate from `errorMessage`, which the viewport renders only when the
+   * renderer itself failed to start. A refusal from the core carries a sentence
+   * written for somebody whose file did not open, and it is shown beside the
+   * File buttons rather than swallowed into a console nobody has open.
+   */
+  fileError = $state<string | null>(null);
+  /** Whether a picker or a write is in flight, so the File buttons can wait. */
+  fileBusy = $state(false);
+
   #aurora: Aurora | null = null;
+  #files = new DocumentFiles();
 
   get ready(): boolean {
     return this.status === "ready" && this.#aurora !== null;
   }
 
-  /** Initialize the renderer against `canvas`. Safe to call once per canvas. */
-  async attach(canvas: HTMLCanvasElement): Promise<void> {
+  /**
+   * Initialize the renderer against `canvas`. Safe to call once per canvas.
+   *
+   * `restore` is how a document opens on boot, and passing none means none was
+   * restored — in which case a new document is started, which is what brings up
+   * the starter scene. **The seed is bound to "new document", not to "boot"**
+   * (§5), so the day `F3` restores an autosave the scene it restores is not
+   * quietly stacked on top of three demo shapes.
+   */
+  async attach(canvas: HTMLCanvasElement, restore?: RestoreDocument): Promise<void> {
     if (this.status === "initializing" || this.status === "ready") return;
 
     if (!isWebGPUSupported()) {
@@ -222,7 +505,7 @@ export class AuroraState {
       this.#aurora = aurora;
       aurora.start();
       this.status = "ready";
-      this.seedExampleScene();
+      await this.#openOnBoot(restore);
       this.refreshPrompt();
       this.refreshPointerSettings();
     } catch (error) {
@@ -263,14 +546,17 @@ export class AuroraState {
 
   /** Add a box; all dimensions in metres, base sitting at z. */
   addBox(x: number, y: number, z: number, width: number, depth: number, height: number): void {
-    const id = this.#aurora?.addBox(x, y, z, width, depth, height);
-    this.#record(id, "Box", `${fmt(width)} x ${fmt(depth)} x ${fmt(height)} m`);
+    this.#report(this.#aurora?.addBox(x, y, z, width, depth, height), "Box");
+    this.#afterModelChange();
   }
 
   /** Extrude an XY footprint (flat [x0,y0,x1,y1,...], metres) along +Z. */
   addExtrusion(footprint: number[], baseZ: number, height: number, label = "Extrusion"): void {
-    const id = this.#aurora?.addExtrusion(new Float64Array(footprint), baseZ, height);
-    this.#record(id, label, `${footprint.length / 2} pts, ${fmt(height)} m high`);
+    this.#report(
+      this.#aurora?.addExtrusion(new Float64Array(footprint), baseZ, height),
+      label,
+    );
+    this.#afterModelChange();
   }
 
   addPrism(
@@ -281,13 +567,13 @@ export class AuroraState {
     sides: number,
     height: number,
   ): void {
-    const id = this.#aurora?.addPrism(x, y, z, radius, sides, height);
-    this.#record(id, "Column", `r${fmt(radius)} x ${sides}, ${fmt(height)} m`);
+    this.#report(this.#aurora?.addPrism(x, y, z, radius, sides, height), "Column");
+    this.#afterModelChange();
   }
 
   clear(): void {
     this.#aurora?.clearObjects();
-    this.objects = [];
+    this.#afterModelChange();
   }
 
   /**
@@ -299,6 +585,7 @@ export class AuroraState {
    */
   commandInput(text: string): void {
     this.prompt = readPrompt(this.#aurora?.commandInput(text));
+    this.#afterModelChange();
   }
 
   /**
@@ -345,11 +632,13 @@ export class AuroraState {
    */
   undo(): void {
     this.prompt = readPrompt(this.#aurora?.undo());
+    this.#afterModelChange();
   }
 
   /** Redo the last undone command. The counterpart of `undo`, refusals and all. */
   redo(): void {
     this.prompt = readPrompt(this.#aurora?.redo());
+    this.#afterModelChange();
   }
 
   /**
@@ -401,6 +690,7 @@ export class AuroraState {
    */
   pointerClick(xDevicePx: number, yDevicePx: number): void {
     this.prompt = readPrompt(this.#aurora?.pointerClick(xDevicePx, yDevicePx));
+    this.#afterModelChange();
   }
 
   /**
@@ -465,58 +755,259 @@ export class AuroraState {
     ) as Record<SnapKind, boolean>;
   }
 
+  // -------------------------------------------------------------------------
+  // The document: new, open, save (`F2`)
+  //
+  // Every one of these ends the same way, in `#afterDocumentChange`: the object
+  // list and the dirty flag are re-read from the core rather than predicted
+  // here. That is the same rule the snap bar follows and the reason the panel
+  // no longer misses a solid a typed command created.
+  // -------------------------------------------------------------------------
+
   /**
-   * A small starter scene so the viewport is not empty on first load.
+   * Start a new document: a fresh identity, an empty model, and the starter
+   * scene in it.
    *
-   * **The scene itself is Rust's** (D44): `seed()` builds it from
-   * `crate/src/geometry/seed.rs`, which the Phase 0 gate reads too. This
-   * function used to pass the footprint, box and prism numbers itself, and
-   * `crate/tests/gate.rs` held a second copy of them because a host test cannot
-   * reach TypeScript — so editing them here silently invalidated every "no
-   * visible difference" number that gate asserts. There is one copy now, and it
-   * is not this one.
-   *
-   * What crosses back is the new objects' ids, in the seed's order and never
-   * with a gap, so `SEED_OBJECTS` can be paired with them positionally. Those
-   * names are all that is left here, and deliberately: they are presentation,
-   * they carry no dimension a change in Rust could falsify, and the object list
-   * is a chrome concern.
+   * The two values the core cannot produce are minted here and nowhere else —
+   * sixteen bytes of identity and the wall clock. Refuses, and says so, if the
+   * user has unsaved work they do not want to discard.
    */
-  private seedExampleScene(): void {
-    const seeded = this.#aurora?.seed() ?? [];
-    seeded.forEach((id, index) => {
-      const named = SEED_OBJECTS[index] ?? UNNAMED_SEED_OBJECT;
-      this.#record(id, named.kind, named.detail);
+  newDocument(): void {
+    if (!this.#discardUnsavedWork("Start a new document")) return;
+    this.#tryFileOperation("Could not start a new document", () => {
+      this.#aurora?.newDocument(mintDocumentId(), Date.now());
+      this.#files.forget();
+      this.fileName = DEFAULT_FILE_NAME;
+      this.#afterDocumentChange();
+      this.zoomToFit();
     });
-    if (seeded.length < SEED_OBJECTS.length) {
-      // `seed()` stops at the shape it could not build and logs the reason
-      // there, so this is a kernel disagreement rather than input anyone can
-      // fix. It is still surfaced: a starter scene that came up short would
-      // otherwise look deliberate, and the shapes it does draw are all valid.
-      this.errorMessage = "The starter scene is incomplete; see the console.";
-    }
+  }
+
+  /** Open a document the user picks. */
+  async openDocument(): Promise<void> {
+    if (!this.#discardUnsavedWork("Open another document")) return;
+    await this.#whileBusy("Could not open the document", async () => {
+      const picked = await this.#files.open();
+      if (picked === null) return;
+      this.#adopt(picked);
+    });
+  }
+
+  /**
+   * Open bytes that arrived without a picker: a drag-drop today, `F3`'s
+   * restored autosave tomorrow.
+   *
+   * The core decides whether they are a document at all — nothing here so much
+   * as checks the extension, because "is this an Aurora file" is a question
+   * with one authoritative answer and it is not in TypeScript.
+   */
+  async openBytes(name: string, bytes: Uint8Array): Promise<void> {
+    if (!this.#discardUnsavedWork("Open this document")) return;
+    await this.#whileBusy("Could not open the document", async () => {
+      // Dropped bytes carry no writable handle, so the first Save asks where
+      // to put them rather than overwriting whatever was picked last.
+      this.#files.forget();
+      this.#adopt({ name, bytes });
+    });
+  }
+
+  /** Save to where this document already lives, asking only if nowhere. */
+  async saveDocument(): Promise<void> {
+    await this.#write(false);
+  }
+
+  /** Save somewhere new, always asking. */
+  async saveDocumentAs(): Promise<void> {
+    await this.#write(true);
+  }
+
+  /**
+   * Encode and write, in that order — after the destination is known.
+   *
+   * The core marks the document unmodified as it produces the bytes, so asking
+   * where they go *first* is what keeps a cancelled picker from reporting
+   * unsaved work as saved. See `DocumentFiles.destination`.
+   */
+  async #write(fresh: boolean): Promise<void> {
+    await this.#whileBusy("Could not save the document", async () => {
+      const destination = await this.#files.destination(this.fileName, fresh);
+      if (destination === null) return;
+      const bytes = this.#aurora?.saveDocument(Date.now());
+      if (bytes === undefined) return;
+      await destination.write(copyOf(bytes));
+      this.fileName = destination.name;
+      this.#afterDocumentChange();
+    });
+  }
+
+  /** Take a picked file as the open document, or report why it is not one. */
+  #adopt(picked: PickedFile): void {
+    this.#aurora?.loadDocument(picked.bytes);
+    this.fileName = picked.name;
+    this.#afterDocumentChange();
     this.zoomToFit();
   }
 
   /**
-   * Add what the core just created to the object list, or report that it did
-   * not create it.
+   * Restore on boot, or start a new document — never both.
+   *
+   * A restore that throws is reported and falls through to a new document: a
+   * damaged autosave must not leave the app with no document at all.
+   */
+  async #openOnBoot(restore?: RestoreDocument): Promise<void> {
+    if (restore) {
+      try {
+        const restored = await restore();
+        if (restored) {
+          this.#adopt(restored);
+          return;
+        }
+      } catch (error) {
+        this.#reportFileError("Could not restore the last document", error);
+      }
+    }
+    this.newDocument();
+  }
+
+  /**
+   * Ask before throwing away unsaved work. `true` to go ahead.
+   *
+   * Two answers, not §5's three: discarding and cancelling are a `confirm`,
+   * while "save first" needs a dialog with three buttons and the chrome has no
+   * dialog primitive — adding one means adding a package, which D22 does not
+   * allow for this. The user can still save first; this only stops them doing
+   * it by accident.
+   */
+  #discardUnsavedWork(action: string): boolean {
+    if (!this.modified) return true;
+    return globalThis.confirm(`${action} and discard unsaved changes?`);
+  }
+
+  /** Run a file operation, reporting a refusal instead of throwing it. */
+  #tryFileOperation(what: string, run: () => void): void {
+    try {
+      this.fileError = null;
+      run();
+    } catch (error) {
+      this.#reportFileError(what, error);
+    }
+  }
+
+  /** The async half of `#tryFileOperation`, with the buttons disabled meanwhile. */
+  async #whileBusy(what: string, run: () => Promise<void>): Promise<void> {
+    if (this.fileBusy) return;
+    this.fileBusy = true;
+    try {
+      this.fileError = null;
+      await run();
+    } catch (error) {
+      this.#reportFileError(what, error);
+    } finally {
+      this.fileBusy = false;
+    }
+  }
+
+  /**
+   * Show why a file operation failed.
+   *
+   * The core throws an `Error` whose message is written for a reader — "this
+   * file was written by a newer Aurora" and "this file is damaged" are
+   * different sentences — so it is shown as it stands rather than replaced with
+   * a generic one. The console gets the original, stack and all.
+   */
+  #reportFileError(what: string, error: unknown): void {
+    const detail = error instanceof Error ? error.message : String(error);
+    this.fileError = `${what}: ${detail}`;
+    console.error(`Aurora: ${what}`, error);
+  }
+
+  /**
+   * Re-read what a change to the model can alter: the object list and the
+   * dirty flag.
+   *
+   * Deliberately **not** the prompt. Every caller has just been handed one as a
+   * return value, and a refusal — "nothing to undo" — lives in it; re-reading
+   * would replace that with the session's idle state and the message would
+   * never be seen.
+   */
+  #afterModelChange(): void {
+    this.refreshObjects();
+    this.modified = this.#aurora?.isModified() ?? false;
+  }
+
+  /** Re-read everything about the document that the chrome displays. */
+  #afterDocumentChange(): void {
+    this.#afterModelChange();
+    // The projection rides in the saved camera, so a load can change it under
+    // the toolbar's toggle. Read back rather than assumed, like every other
+    // core-owned setting here.
+    this.projection = this.#aurora?.projection() ?? Projection.Perspective;
+    this.refreshPrompt();
+  }
+
+  /**
+   * Re-read the object list from the core.
+   *
+   * **The document is the source, not the calls that built it.** The list used
+   * to be appended to by `addBox`, `addExtrusion` and `addPrism`, which made it
+   * blind to every other way a solid can appear: a `Box` typed into the command
+   * line drew a wall the panel did not list, `objectCount()` disagreed with
+   * `objects.length`, and the Clear button stayed disabled beside a viewport
+   * with geometry in it (`3.7` measured exactly that and left it here). Undo,
+   * redo and opening a file are three more ways, and all of them fall out of
+   * asking the core instead.
+   */
+  refreshObjects(): void {
+    const summaries: ObjectSummary[] = this.#aurora?.listObjects() ?? [];
+    this.objects = summaries.map((summary) => ({
+      id: summary.id,
+      kind: capitalize(summary.label),
+      detail: extentText(summary.extent),
+    }));
+  }
+
+  /**
+   * Report that the core refused to build something.
    *
    * `undefined` means one thing since `2.1a`: the solid was refused. It used to
    * mean that *or* that a valid object's handle would not fit in a `number`,
    * which reached the user as "degenerate input" about a perfectly good shape.
    */
-  #record(id: ObjectHandle | undefined, kind: string, detail: string): void {
+  #report(id: ObjectHandle | undefined, kind: string): void {
     if (id === undefined) {
       this.errorMessage = `Could not create ${kind.toLowerCase()} (degenerate input)`;
-      return;
     }
-    this.objects = [...this.objects, { id, kind, detail }];
   }
 }
 
 function fmt(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
+/**
+ * A bounding-box size as the panel shows it.
+ *
+ * The numbers are the model's and the formatting is the chrome's, which is why
+ * the core hands over three f64s and not a string: how many decimals, and in
+ * what unit, changes with the document's display unit and is presentation.
+ * All-zero means the solid had no finite bounds, and a size of nothing is
+ * better said with nothing.
+ */
+function extentText(extent: Float64Array): string {
+  const [x = 0, y = 0, z = 0] = extent;
+  if (x === 0 && y === 0 && z === 0) return "";
+  return `${fmt(x)} x ${fmt(y)} x ${fmt(z)} m`;
+}
+
+/**
+ * A model label as a heading reads it.
+ *
+ * Presentation only, and the whole of it: the words come from the document —
+ * an element's name, its IFC class, or a primitive's label — and this changes
+ * no more than the first letter.
+ */
+function capitalize(label: string): string {
+  return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
 export const aurora = new AuroraState();

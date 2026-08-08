@@ -42,11 +42,70 @@
     if (undo) aurora.undo();
     else aurora.redo();
   }
+
+  // Closing a tab with unsaved work asks first (`F2`, PERSISTENCE.md §5).
+  //
+  // **The core answers the question, not this file.** `aurora.modified` is a
+  // mirror of `isModified()`, which compares the document with the last saved
+  // state — so a camera move does not prompt, and an undo back to where the
+  // document was saved stops prompting. A second dirty bit kept here is the one
+  // thing §5 rules out by name.
+  //
+  // `preventDefault()` is the modern spelling and `returnValue` the one older
+  // browsers honour; the text is the browser's either way, and nothing here can
+  // change it.
+  function onbeforeunload(event: BeforeUnloadEvent) {
+    if (!aurora.modified) return;
+    event.preventDefault();
+    event.returnValue = "";
+  }
+
+  // Drag-and-drop of a document onto the window (§5).
+  //
+  // **On the window, not on an element.** Partly because `Viewport.svelte` is
+  // not this row's file, but mostly because a drop that lands two pixels
+  // outside the canvas — on the object panel, on the snap bar — is a drop the
+  // user meant, and because the browser's default for a file dropped *anywhere*
+  // is to navigate away from the app. Preventing that is a window-level job.
+  //
+  // What arrives is bytes. Nothing here reads the extension or sniffs a magic
+  // number: "is this an Aurora document" has one authoritative answer and it is
+  // in Rust (PERSISTENCE.md §3, layer C).
+  let dragging = $state(false);
+
+  function ondragover(event: DragEvent) {
+    if (!aurora.ready || !event.dataTransfer) return;
+    // Only a file drag. Without this, dragging selected text over the viewport
+    // would light up the drop target and then do nothing.
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    dragging = true;
+  }
+
+  function ondragleave(event: DragEvent) {
+    // `relatedTarget` is what the pointer entered; `null` means it left the
+    // window, which is the only case that ends the drag. Without the test,
+    // crossing from the toolbar into the viewport would clear the highlight.
+    if (event.relatedTarget === null) dragging = false;
+  }
+
+  async function ondrop(event: DragEvent) {
+    const file = event.dataTransfer?.files?.[0];
+    if (!file) return;
+    // Before anything else, and before any early return below it: the default
+    // for a file dropped on a page is to *navigate to the file*, which throws
+    // the application away along with whatever was on screen.
+    event.preventDefault();
+    dragging = false;
+    if (!aurora.ready) return;
+    await aurora.openBytes(file.name, new Uint8Array(await file.arrayBuffer()));
+  }
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydown} {onbeforeunload} {ondragover} {ondragleave} {ondrop} />
 
-<div class="flex h-screen w-screen flex-col overflow-hidden">
+<div class="relative flex h-screen w-screen flex-col overflow-hidden">
   <!--
     Above the toolbar, which is where Rhino puts it: the command line is the
     primary input surface, and the toolbar is a set of shortcuts into it.
@@ -65,4 +124,16 @@
     area rather than up with the view controls.
   -->
   <SnapBar />
+
+  {#if dragging}
+    <!--
+      A drop target the pointer cannot hit: `pointer-events-none` keeps it out
+      of the drag's way, so the events still land on the shell underneath.
+    -->
+    <div
+      class="border-primary bg-primary/5 text-primary pointer-events-none absolute inset-0 z-50 flex items-center justify-center border-2 border-dashed text-sm font-medium"
+    >
+      Drop an .aurora document to open it
+    </div>
+  {/if}
 </div>

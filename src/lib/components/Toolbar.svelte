@@ -7,6 +7,7 @@
   import { Button } from "$lib/components/ui/button";
   import { Separator } from "$lib/components/ui/separator";
   import * as ToggleGroup from "$lib/components/ui/toggle-group";
+  import FileMenu from "./FileMenu.svelte";
 
   // Orthographic plan/elevation views are the main reason to support both
   // projections, so the presets sit next to the projection toggle.
@@ -37,6 +38,16 @@
     <Box class="size-4" />
     AURORA
   </span>
+
+  <Separator orientation="vertical" class="mx-1 !h-5" />
+
+  <!--
+    The File group sits before the view controls, which is where every CAD
+    package a user has come from puts it (PERSISTENCE.md §5). Its own component
+    because the group is four buttons plus a name and a dirty marker, and the
+    row that adds a dropdown-menu primitive should have one file to change.
+  -->
+  <FileMenu />
 
   <Separator orientation="vertical" class="mx-1 !h-5" />
 

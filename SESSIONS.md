@@ -13,6 +13,26 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`F2` done (as `steve.20260808-200313-d06`): a document can be
+saved, opened and dropped onto the window, and the object panel is fed by the
+model instead of by three JS calls.** Boundary: `newDocument(id, nowMs)` (mints
+identity, resets, seeds, marks clean), `saveDocument(nowMs) -> Uint8Array`,
+`loadDocument(bytes)`, `isModified()`, `listObjects()`, `projection()`. Chrome:
+`FileMenu.svelte` in the toolbar, `beforeunload` + window drag-drop in
+`AppShell.svelte`, all file handling behind `DocumentFiles` in `state.svelte.ts`
+(`F3`'s seam; see F2/F3 notes in `PLAN.md`). **Next agent, three things.** (1) A
+refusal crosses as a thrown JS `Error` with the pure error's `Display` text, not
+as a D29 mirror — `LoadError`'s 28 payload-carrying variants cannot be a
+`wasm_bindgen` enum, and the classifier would be untestable logic in a gated
+file (D40); reasons in `wasm_api.rs`'s header. (2) The dirty flag is
+`state != saved`, a comparison, so no mutation path has to remember to set it.
+(3) The head a save composes (revision, `modified`, `next_feature`) is four
+untested lines in `wasm_api.rs`; `IDEA-162` says why it wants to be
+`Head::for_save` in `persist`. `purity.rs` gained a sixth check pairing each
+hand-written TS interface with the keys `Reflect::set` writes. 1125 tests pass
+(1056 lib, 32 purity, 14 doc, 23 across gate/shaders/undo), clippy and
+`svelte-check` clean on both targets.
+
 **2026-08-08** — **`TOOL-47` done (as `flame.20260808-201215-04e`): `done` now
 says *whose* break it is refusing, and `--wait` is the way through that is not
 `--force`.** When every file the failing leg named is outside the row's `files:`
