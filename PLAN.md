@@ -41,9 +41,9 @@ will make each other's `done` fail. What to work on next is the board's call,
 not this section's: `next`'s topmost row is the pick.
 
 The repo renders correctly but is not yet a drawing tool. It can display
-geometry created programmatically (`seedExampleScene` in
-`src/lib/aurora/state.svelte.ts#seedExampleScene`) and orbit a camera. There is no
-interaction with geometry yet.
+geometry created programmatically (the starter scene, which every new document
+gets — `src/lib/aurora/state.svelte.ts#newDocument`) and orbit a camera. There is
+no interaction with geometry yet.
 
 Everything the renderer receives is now in **render space**: vertices from
 `tess.rs`, `view_proj` and `camera_pos` folded in `renderer.rs`, and
@@ -5520,7 +5520,7 @@ mangled `geometry/seed.rs` was reformatted by a run naming only
 rustfmt 1.9 with or without `--unstable-features`. Hence "name the leaf files,
 and read `git status` afterwards". Nothing in `scripts/task.sh` was touched.
 
-### TOOL-48 — the wrong-owner warning cannot fire, because nothing tells an agent to pass its id (filed by `TOOL-40`, 2026-08-08)
+### TOOL-48 — the wrong-owner warning cannot fire, because nothing tells an agent to pass its id (filed by `TOOL-40`, 2026-08-08) — done 2026-08-08
 
 **The evidence, measured while shipping `TOOL-40` the same day.** `done` and
 `release` now warn when the claim they are finishing belongs to another agent
@@ -5559,6 +5559,31 @@ exporting it.
   done, so a row taking it would need three overlap waivers for one line. Fold
   it into the next row that legitimately owns that file instead. `AGENTS.md` is
   the half that matters: it is the one file every session reads unconditionally.
+
+**Shipped 2026-08-08 as `AGENTS.md#Finish the claim, and name yourself`**, a
+subsection at the head of "Ending a session" (before the commit recipe, which
+already begins "After `done`"), plus one forward clause on the claim paragraph
+so the id is kept rather than re-minted at the end.
+
+**The brief's premise was half wrong, in the direction that made it worse.**
+`AGENTS.md` did not spell `./scripts/task.sh done <id>` with no caller — it did
+not spell the command *at all*, naming `done` only in prose ("`done` it", "After
+`done`"). So every agent's typed recipe came from the `task-coordination` skill,
+which this row may not edit, and `AGENTS.md` had no line for a caller to be
+absent from. The new subsection is therefore the file's first `done`/`release`
+invocation, not an amendment to one.
+
+**Written against the parser, not the prose.** `scripts/task.sh#cmd_done` takes
+the caller as a bare word anywhere among its flags (a word starting with `-` is
+still a usage error, so a mistyped flag cannot become an owner), and `release`
+takes it second; `scripts/task.sh#warn_foreign_claim` returns silently on an
+unresolved caller and on a matching stem. Hence the two claims the text makes —
+"same position `claim` takes it" and "warns and never refuses" — and hence the
+paragraph saying omission is allowed, which keeps the argument optional as the
+brief requires. The recipe was then run as written: this row's own completion
+was `done TOOL-48 pulsation.20260808-202905-ee4`, which warned about nothing
+because the stems matched. `scripts/task.sh` and the skill's command table were
+not touched.
 
 ### TOOL-13 — row order is the priority signal and nothing checks it (promoted from `IDEA-46`, 2026-08-06)
 
@@ -5868,7 +5893,63 @@ Three things a later reader will otherwise re-litigate:
   hint now says so; `AGENTS.md` and the `task-coordination` skill still write
   `done <id>` and `release <id>` with no owner, and neither is this row's file.
 
-### TOOL-47 — `done` cannot say whose breakage it is refusing (filed by `TOOL-31`, 2026-08-08)
+### TOOL-47 — `done` cannot say whose breakage it is refusing (filed by `TOOL-31`, 2026-08-08) — done 2026-08-08
+
+**Shipped: `--wait`, with exit 4 as the thing it reports.** The brief asked for
+one of two shapes and the answer is both halves of one mechanism, because the
+smaller one is a strict part of the larger. `--wait` cannot poll without first
+knowing whose break it is — polling blind would spin on your own red code — so
+the attribution the brief calls "no new logic" had to be written either way; and
+having written it, a wait that expires still has to *say* it expired without the
+reader parsing prose. That is the exit code. Picking the exit code alone would
+have left the measured cost — twenty tool calls, forty-five minutes, a context
+window full of somebody else's build errors — entirely unpaid, since re-running
+`done` by hand on a distinct exit code is exactly what those twenty calls already
+were.
+
+**The attribution, in `scripts/task.sh#foreign_breakage`.** It answers yes only
+when *every* file `offending_files` named is outside the finishing row's `files:`
+column **and** inside some other **live** claim's. Three refusals to answer, each
+of which is a case where a confident wrong answer is worse than none:
+
+- **no file named** — a failing assertion prints a panic line, not a `-->` span,
+  so most `cargo test` failures land here;
+- **one named file is yours** — one is enough, whoever else also owns it;
+- **one named file is in no live claim** — a stale edit by an agent that has
+  since released, or `0.4l`'s deleted path, is not evidence of anything.
+
+Ownership goes through `shared_files`, so a row owning a directory owns the files
+under it, exactly as `lint` and `claim` already read the column.
+
+**The `citations` warning above is honoured by leg, not by hope**
+(`scripts/task.sh#leg_is_attributable`). Attribution is computed for `tests`,
+`clippy`, `fmt` and `wasm` and for nothing else, because those four are the only
+legs whose output is in a form `offending_files` parses. On the others the
+refusal now *says* it cannot attribute, rather than staying silent in a way that
+reads as guilt.
+
+**`--wait [secs]`** re-runs the **whole** gate, not the leg that went red:
+`TOOL-31` watched a neighbour break `tests` → `clippy` → `rustfmt` → `tests` →
+`clippy` in sequence, and a completion has to be backed by one full green pass
+whichever attempt produced it. It costs no more than the manual retry it
+replaces. Default 300 s, ceiling 3600 s, 15 s between attempts; the loop stops
+the moment a failure names a file the row owns, which is what makes the flag safe
+to pass by habit. `--wait` with `--force` is a **usage error** — accepting the
+pair would let it mean "wait, then spend the overrode-a-red-gate marker on bad
+timing anyway", which is the outcome this row exists to prevent.
+
+**Non-vacuity, both directions** (`scripts/task_selftest.sh`, 439 checks): the
+suite was run against two mutants. Making `leg_is_attributable` always refuse
+fails 11 checks (the feature goes inert); dropping the own-files guard fails 5,
+led by *"a breakage in a file the row OWNS still refuses exactly as before"* —
+the check the brief demanded. The `--wait` success case is real, not simulated:
+a background writer greens the fixture crate five seconds in and `done` completes
+on attempt 2.
+
+**Left for whoever wants it, not done here.** `blame_context`'s output is still
+printed in full on a foreign refusal — the verdict moved to the first line, the
+detail did not move anywhere. Trimming it is a readability change with no
+measurement behind it yet.
 
 **The evidence, measured while finishing `TOOL-31`, 2026-08-08.** That row owns
 `scripts/task.sh` and `.github/workflows/ci.yml` and **not one line of Rust**.
@@ -7605,7 +7686,7 @@ origin and at `Placement::far_corner`, with two *disjoint* holes asserted valid
 first — nothing in `test_shapes` had built a two-holed face before this row, so
 the false-positive case had never been asked either.
 
-### 0.4m — a loop that crosses itself validates clean (filed by `0.4l`, 2026-08-08)
+### 0.4m — a loop that crosses itself validates clean (filed by `0.4l`, 2026-08-08) — done 2026-08-08
 
 **Evidence, measured while finishing `0.4l` rather than inferred.** With `0.4l`
 in, `crate/src/kernel/topo/validate.rs`'s blind-spot list has one 2D entry left,
@@ -7652,6 +7733,76 @@ is `shell_contains_point`'s too.
 one `0.4j`, `0.4k` and `0.4l` name: build the edges through
 `crate/src/kernel/geom/intersect.rs#pub fn edges_cross` so an arc costs a
 `FlatEdge` variant there and not a rewrite here.
+
+**The `Defect` call the brief asked for, recorded: a new variant,
+`crate/src/kernel/topo/validate.rs#LoopSelfCrosses`, carrying `face` and
+`boundary` and nothing else.** `LoopsCross` with `boundary == other` was refused
+on the axis `0.4l` set: the variant that names a **pair** exists *because* naming
+one of two loops sends the reader hunting for the other, so repeating one loop in
+both fields tells them to go looking for a second loop that does not exist. Two
+fields rather than four: the crossing pair of *edges* was considered — it is what
+`ExtrudeError::SelfIntersectingRing` reports — and left out, because the loop is
+the whole of the fix (the modeller redraws that ring) and because the chord
+polygon this is measured on would name the wrong two edges the day a loop has
+arcs, where "this ring crosses itself" survives that change. `outer: bool`, which
+`LoopWindingReversed` carries, is also absent: that variant needs it because the
+*rule* differs between a boundary and a hole, and here it does not.
+
+**Two corrections to the brief above, both measured 2026-08-08 rather than
+argued.**
+
+1. **The outer bow tie was not "half caught" after this row — the symptom is
+   *replaced* by the cause, and correctly.** A symmetric outer tie did report
+   `Defect::InvertedShell` (volume 0.0) and does not any more, because
+   `crate/src/kernel/topo/validate.rs#fn validate_solid` has always refused to
+   read the volume of a shell carrying any defect ("an inverted-shell defect on
+   top of a non-manifold-edge one sends the reader after the wrong problem"), and
+   the caps now carry one. The lopsided tie's `Defect::LoopWindingReversed` is a
+   *face* defect, is not suppressed, and is not wrong — the ring really does wind
+   clockwise on balance — so that one arrives beside the cause, two per prism.
+   The brief's reading of which check fires was right; what it could not know is
+   which of the two survives.
+2. **Pointing `rings_cross` at one ring twice would have worked today, by
+   accident, and the row is still right to refuse it.** Measured: it answers
+   `false` for a square and for the L-plan and `true` for a bow tie. It does so
+   because every edge coincides with itself and every adjacent pair meets at
+   distance zero, both of which are `Crossing::Indeterminate`, which this module
+   drops — so the answer rests on the fail-open convention, not on the traversal.
+   The same accident runs the other way in the new code:
+   `crate/src/kernel/topo/validate.rs#fn adjacent_in_ring` is **inert** under the
+   current predicate (deleting the skip changes no answer in the repo, since two
+   edges sharing an endpoint can never straddle each other's carrier by `join`),
+   and is kept because `kernel/ops/extrude.rs` reads that same band as a refusal,
+   where the identical skip is what keeps every profile ever drawn from being
+   rejected. A rule that is stated survives a convention moving under it.
+
+**Shipped.** `crate/src/kernel/topo/validate.rs#fn ring_self_crosses` is the
+second traversal — every pair of a ring's own edges, skipping the adjacent pair
+each corner joins, the verdict from `edges_cross` as before — raised per loop by
+`crate/src/kernel/topo/validate.rs#fn check_loop_self_crossing`, over the
+**outer loop and every hole**, since a boundary can be a bow tie too. The
+flattening both planar passes need is hoisted into
+`crate/src/kernel/topo/validate.rs#fn flatten_face_loops`, which projects a
+face's loops into one orthonormal frame once and hands the result to the self
+test and to `crate/src/kernel/topo/validate.rs#fn check_loop_containment` (whose
+own behaviour and defect order are unchanged; it now takes the flattened loops
+instead of a `Topology`). The one line that turns corners into edges is
+`crate/src/kernel/topo/validate.rs#fn flat_edges`, shared by both traversals, so
+D12's arc arm reaches them together. The self test runs **first** per face: a
+ring that crosses itself makes the containment answers about it the nonzero-
+winding reading of a shape with no inside, and the reader who sees both knows
+which to fix. Three tests, each verified to fail with the check disabled:
+`crate/src/kernel/topo/validate.rs#fn a_hole_that_crosses_itself_is_reported`
+(the brief's two fixtures, 36.0 and 34.0, one defect per cap and nothing else,
+the lopsided one at `Placement::far_corner` too — the symmetric one is asserted
+at the origin only, since its exactly-zero signed area is float noise once
+placed and the winding verdict on it is then not a stable thing to assert),
+`crate/src/kernel/topo/validate.rs#fn an_outer_loop_that_crosses_itself_is_reported`
+(the exact defect lists in correction 1), and
+`crate/src/kernel/topo/validate.rs#fn a_ring_that_only_touches_itself_is_not_condemned`
+(the false-positive half: a triangle, a square, the L-plan, and a comb tooth
+stopping half a `join` short of the edge below it, which is undecidable and so
+not a defect — the same tooth ten bands through it is).
 
 ### 0.4i — shared fixtures gain a placement (from `0.4h`, 2026-08-07) — done 2026-08-08
 
@@ -8316,7 +8467,8 @@ the four drifts the compiler already catches and which three it cannot.
 ### GATE-1 — the seed scene becomes one source (D44, promoted from `IDEA-44`, 2026-08-08) — done 2026-08-08
 
 **Evidence.** `crate/tests/gate.rs` `mod seed` repeats the footprint, box and
-prism arguments from `src/lib/aurora/state.svelte.ts#seedExampleScene` as Rust
+prism arguments that `src/lib/aurora/state.svelte.ts` then passed from its own
+`seedExampleScene` (retired by `F2`) as Rust
 constants — re-verified exact at promotion: `[0,0,12,0,12,5,5,5,5,11,0,11]`,
 height `3.2`, box `(-7,3,0,5,6,6.5)`, prism `(-7,-5,0,0.4,16,3.2)` — because a
 host test cannot reach TypeScript. Nothing pairs the two copies, so editing
@@ -9659,7 +9811,7 @@ two tests with different lifetimes: `the_frozen_v1_fixture_still_decodes` must
 pass **forever**, and `this_build_still_writes_the_frozen_fixture` is the one to
 delete at the first schema bump — together with committing `v2.aurora` beside it.
 
-### F2 — first user-visible save/load (filed 2026-08-08)
+### F2 — first user-visible save/load (filed 2026-08-08, done 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §5. Blocked on `1.3` (the app must hold the
 command line and `Snapshot`-shaped state) and on `3.4` — the latter purely
@@ -9719,6 +9871,69 @@ one: the head it minted, the snapshot the app holds, and the camera. Two typed
 refusals cross with them, `LoadError` and `SaveError`; the second is new and has
 exactly one reachable variant today (a document containing an arc, which nothing
 can build). Both `impl Display`, and that string is what the chrome shows.
+
+**Shipped 2026-08-08** (`steve.20260808-200313-d06`). `newDocument(id, nowMs)`,
+`saveDocument(nowMs) -> Uint8Array`, `loadDocument(bytes)`, `isModified()` and
+`listObjects()` on the boundary; `FileMenu.svelte` in the toolbar, window-level
+drag-drop and `beforeunload` in `AppShell.svelte`, and all file handling behind
+one class (`DocumentFiles`) in `state.svelte.ts`, which is the seam `F3` slots
+under. Five judgement calls the next rows inherit rather than re-decide:
+
+1. **A refusal crosses as a thrown JavaScript `Error` carrying the pure error's
+   `Display` text — not as a D29 mirror**, and this is the one place the brief
+   above was not followed. `LoadError` has 28 variants *with payloads*, which a
+   `wasm_bindgen` C-like enum cannot express, so a crossing type would have to
+   be a coarser classification — and the function collapsing 28 variants onto it
+   is logic, which **D40** forbids putting in a wasm-gated file where no
+   `#[cfg(test)]` is ever compiled. Throwing an `Error` object rather than a
+   string is what leaves room (D12): the row that first needs the chrome to
+   *branch* adds the classifier in `persist`, host-tested, and a field beside
+   the message. Nothing today branches; the chrome shows the sentence.
+2. **The starter scene belongs to `newDocument`, which is what makes it
+   conditional.** §5 asked that opening on boot suppress the seed;
+   `crate/src/wasm_api.rs#pub fn new_document` calls
+   `crate/src/wasm_api.rs#pub fn seed` and `attach(canvas, restore?)` in
+   `src/lib/aurora/state.svelte.ts#attach` calls `newDocument` only when nothing
+   was restored. `F3` implements `RestoreDocument` and never touches the menu.
+   A new document is therefore *not* modified: a template nobody asked for must
+   not make an untouched tab prompt on close.
+3. **The dirty flag is a comparison, not a bit.** `App::saved` holds the
+   `Snapshot` as last saved/loaded/created and `isModified()` is
+   `state != saved`. A `bool` has to be *set* by every path that mutates the
+   model, so the next mutation anyone adds silently reports "no unsaved
+   changes"; a comparison cannot be forgotten, and undoing back to the saved
+   state correctly reports clean. Cost is one clone per save and a deep compare
+   per call — both bounded by user actions, and `History` already clones a whole
+   snapshot per command. If it ever measures badly the answer is a revision
+   counter on `Document`, not a bit.
+4. **The save order is destination-then-encode.** `saveDocument` marks the
+   document unmodified as it produces the bytes, so the chrome resolves the
+   picker *first*; encoding before the picker would report unsaved work as saved
+   when the user cancels. With no File System Access API the save is a download
+   and the outcome is genuinely unknowable — stated in
+   `DocumentFiles.destination` rather than worked around.
+5. **`listObjects()` returns `{id, label, extent}`, and the panel reads nothing
+   else.** The label is the live `Element::name`, else its IFC class, else the
+   primitive's label — which retires the last read of `DocumentSolid`'s cached
+   label for a document-held solid (`Held::ByDocument` said `F2` would). The
+   extent is three f64s and not a formatted string, because the display unit is
+   the chrome's business. This closes what `3.7` measured above and answers
+   `IDEA-154`.
+
+Two things this row added that its brief did not ask for, both one-liners with a
+reason: `projection()` on the boundary, because a load restores the saved camera
+and a chrome holding its own copy of the toggle would show `Persp` over an
+orthographic viewport; and a sixth check in `crate/tests/purity.rs`
+(`crate/tests/purity.rs#fn every_hand_written_interface_matches_the_object_the_boundary_builds`)
+pairing every hand-written `typescript_custom_section` interface with the keys
+`Reflect::set` actually writes — `2.1a` recorded that a plain object has no
+generated type and no compiler between the two copies, and `ObjectSummary` made
+it two pairs.
+
+**Left undone, deliberately.** The head composed for a save — revision bump,
+`modified`, `next_feature` — is four lines in `wasm_api.rs` that **no test
+runner compiles** (D40). `TOOL-49` moves it into `persist` where it can be
+host-tested.
 
 ### F3 — local-first complete: autosave, recovery, DocumentStore (filed 2026-08-08)
 

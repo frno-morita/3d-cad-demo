@@ -44,6 +44,7 @@
 //! | A face's hole lies inside its outer boundary | [`Defect::LoopNotContained`] |
 //! | ...and does not cross it, edge against edge | [`Defect::LoopsCross`] |
 //! | ...nor overlap another hole of the same face | [`Defect::LoopsCross`] |
+//! | No loop of a face crosses **itself** | [`Defect::LoopSelfCrosses`] |
 //! | Names agree with the adjacency they claim | [`Defect::NameRoleMismatch`], [`Defect::NameAdjacencyMismatch`] |
 //! | No more faces meet at a vertex than a name can record | [`Defect::UnnameableVertex`] |
 //!
@@ -68,13 +69,14 @@
 //! caught rather than deferred. Since `0.4l` both questions are asked of every
 //! *pair* of loops rather than of each hole against the boundary alone, so two
 //! holes that share area — crossing, or one swallowed by the other — are caught
-//! as well. One 2D gap remains, and it is a matter of scope rather than of cost:
-//!
-//! - a loop that crosses **itself**, which `kernel/ops/extrude.rs` refuses on the
-//!   producer side as `SelfIntersectingRing` and nothing rejects here. It wants a
-//!   traversal neither pass here performs — one ring against itself, skipping the
-//!   adjacent edges every ring shares a corner between, which distinct loops of
-//!   one face are not entitled to and this file therefore does not do.
+//! as well. Since `0.4m` every loop is also asked about **itself**
+//! ([`ring_self_crosses`]), which was the last 2D case deferred here: **no 2D
+//! gap remains** for the straight-edged loops Phase 0 builds, and everything
+//! listed above is the 3D work Phase 6 owns. All three 2D passes read a loop's
+//! **chord** polygon, so an arc bulging across something between its corners is
+//! the one 2D case left open — and it wants a second `FlatEdge` variant in
+//! [`kernel::geom::intersect`](crate::kernel::geom::intersect), not a traversal
+//! here.
 //!
 //! They are also *refusal* limited, which is a second thing and narrower since
 //! `0.4j`: [`shell_contains_point`] answers `None` near a face, `probe_vertices`
@@ -86,12 +88,13 @@
 //! host's cap *planes* — is caught. Sampling more than the corners is the
 //! remaining move, and it is Phase 6's for the same reason as the two above.
 //!
-//! The 2D crossing test fails open in the same direction and for a reason worth
+//! The 2D crossing tests fail open in the same direction and for a reason worth
 //! stating, because `kernel/ops/extrude.rs` makes the **opposite** call on the
 //! very same verdict: two edges within `join` of one another without cleanly
 //! crossing — [`Crossing::Indeterminate`] — are not a defect here. A hole drawn
-//! flush against its boundary lands in that band, and a validator that condemned
-//! it would make geometry the modeller can legitimately build unrepresentable.
+//! flush against its boundary lands in that band, as does a loop that touches
+//! itself without passing through, and a validator that condemned either would
+//! make geometry the modeller can legitimately build unrepresentable.
 //! `extrude` refuses the same profile because refusing *input* costs a redraw,
 //! where refusing *stored* geometry costs the model.
 //!
@@ -409,6 +412,37 @@ pub enum Defect {
         /// The loop it crossed, or the hole that swallowed it.
         other: LoopId,
     },
+    /// One loop of a face passes through itself: a bow tie, a figure of eight,
+    /// any ring two of whose non-adjacent edges intersect.
+    ///
+    /// Such a loop bounds no region — its lobes wind opposite ways, so the
+    /// signed area a cap and [`Topology::solid_volume`](super::Topology::solid_volume)
+    /// read is their *difference* rather than the material the modeller drew.
+    /// Measured by `0.4m` on 2026-08-08, both silently: a 6x6x1 prism whose only
+    /// hole is the symmetric bow tie `(1,1) (1,4) (4,1) (4,4)` reports the full
+    /// **36 m³**, the hole removing nothing at all; the lopsided
+    /// `(5,5) (5,1) (1,4) (1,1)` reports a plausible **34 m³** where its
+    /// footprint leaves 28.86. `kernel/ops/extrude.rs` refuses both profiles as
+    /// `SelfIntersectingRing`, which is the producer half of the same rule.
+    ///
+    /// **A new variant rather than [`Defect::LoopsCross`] with `boundary ==
+    /// other`, decided by `0.4m` and recorded as its D12 note.** Every pair
+    /// variant here — this one, [`Defect::ShellsOverlap`] — exists to name *two*
+    /// entities, because naming one of two sends the reader hunting for the
+    /// other. This fault has one entity, and a pair variant repeating it would
+    /// tell the reader to go looking for a second loop that does not exist.
+    /// The loop is also the whole of the fix: the modeller redraws that ring,
+    /// which is why no pair of crossing *edges* is carried either — the chord
+    /// polygon this is measured on (see [`ring_self_crosses`]) would name the
+    /// wrong two the day a loop has arcs, where "this ring crosses itself"
+    /// survives the same change.
+    LoopSelfCrosses {
+        /// The face.
+        face: FaceId,
+        /// The loop that crosses itself. Either the outer boundary or a hole —
+        /// unlike a winding, the rule does not differ between them.
+        boundary: LoopId,
+    },
 }
 
 impl fmt::Display for Defect {
@@ -562,6 +596,12 @@ impl fmt::Display for Defect {
                 "loops {} and {} of face {} overlap: a hole lies inside the boundary and clear of every other hole",
                 boundary.entity().index(),
                 other.entity().index(),
+                face.entity().index()
+            ),
+            Self::LoopSelfCrosses { face, boundary } => write!(
+                f,
+                "loop {} of face {} crosses itself, so it bounds no region",
+                boundary.entity().index(),
                 face.entity().index()
             ),
         }
@@ -1023,18 +1063,113 @@ fn check_face(
             check_edge_on_face(topo, face_id, edge_use, tol, defects);
         }
     }
-    check_loop_containment(topo, face_id, tol, defects);
+
+    // Both planar passes read the same flattening, so it is computed once here
+    // rather than by each: the frame costs a `search_nearest_parameter` per
+    // face, and `0.4m` made it every face's cost rather than only a holed
+    // face's. The self test runs first because a ring that crosses itself makes
+    // the containment answers *about it* the nonzero-winding reading of a shape
+    // with no inside — one defensible answer among several, and the reader who
+    // sees both defects knows which to fix first.
+    if let Some(loops) = flatten_face_loops(topo, face_id, tol) {
+        check_loop_self_crossing(face_id, &loops, tol, defects);
+        check_loop_containment(face_id, &loops, tol, defects);
+    }
+}
+
+/// Every loop of a face — outer first, then its holes in order — projected into
+/// one orthonormal frame of the face's surface.
+///
+/// One frame for the whole face, about a corner of its outer loop, because the
+/// questions asked of the result compare loops *with each other*: two loops
+/// flattened about different origins would be compared in different coordinates.
+/// Orthonormal rather than the surface's own `(u, v)` — a plane's axes may be
+/// skewed and are not unit length, so a distance measured in parameter space is
+/// not a distance in metres and every tolerance band downstream would mean
+/// something different on each face.
+///
+/// `None` when the face, its outer loop or a usable frame does not resolve; the
+/// defects for those are [`check_face`]'s, and reporting them again here would
+/// send the reader after a second symptom. A *hole* whose polygon does not
+/// resolve is skipped rather than fatal, for the same reason it was before
+/// `0.4m` hoisted this out of [`check_loop_containment`]: one broken hole must
+/// not silence the checks on its siblings.
+///
+/// The polygons are **chords** — [`Topology::loop_polygon`] returns one point per
+/// edge use — which is exact for the straight edges Phase 0 has. See
+/// [`ring_self_crosses`] for the arc extension that reaches (**D12**).
+fn flatten_face_loops(
+    topo: &Topology,
+    face_id: FaceId,
+    tol: &Tolerance,
+) -> Option<Vec<(LoopId, Vec<DVec2>)>> {
+    let face = topo.face(face_id)?;
+    let outer = topo.loop_polygon(face.outer())?;
+    let &origin = outer.first()?;
+    let surface = face.surface();
+    let (u, v) = surface.search_nearest_parameter(origin, None, tol, 32)?;
+    let (right, up) = tangent_frame(surface.normal(u, v))?;
+    let flatten = |p: DVec3| {
+        let offset = p - origin;
+        DVec2::new(offset.dot(right), offset.dot(up))
+    };
+
+    let mut loops: Vec<(LoopId, Vec<DVec2>)> = Vec::with_capacity(1 + face.inners().len());
+    loops.push((face.outer(), outer.iter().map(|&p| flatten(p)).collect()));
+    for &inner in face.inners() {
+        let Some(polygon) = topo.loop_polygon(inner) else {
+            continue;
+        };
+        loops.push((inner, polygon.iter().map(|&p| flatten(p)).collect()));
+    }
+    Some(loops)
+}
+
+/// No loop of a face may cross itself.
+///
+/// `0.4m`, and the case both other planar passes are blind to *by construction*:
+/// [`check_loop_containment`] compares a loop with some **other** loop, and a
+/// bow tie is wrong all on its own. Nothing else in the module saw it — the
+/// winding check reads a signed area, which a symmetric bow tie's two lobes
+/// cancel to exactly zero, and [`Topology::solid_volume`](super::Topology::solid_volume)
+/// reads the same cancelling sum, so the fault arrives as a plausible number
+/// with no defect beside it. See [`Defect::LoopSelfCrosses`] for the two
+/// measured fixtures.
+///
+/// Every loop, boundary and holes alike. An outer bow tie was *half* caught
+/// before this, and by accident: the two checks that read a signed area see the
+/// symptom — [`Defect::LoopWindingReversed`] when the larger lobe decides the
+/// sign, [`Defect::InvertedShell`] when the lobes cancel to a shell enclosing
+/// nothing — and each sends the reader after a winding or a normal that is not
+/// the mistake. Measured 2026-08-08, the two diagnoses now behave differently,
+/// and both correctly: the winding defect is a *face* defect and still fires
+/// beside this one, while [`validate_solid`] refuses to read the volume of a
+/// shell that has any defect at all, so the inverted-shell verdict is now
+/// *replaced* by the cause. That rule predates this row and is the reason it
+/// lands the right way round.
+fn check_loop_self_crossing(
+    face_id: FaceId,
+    loops: &[(LoopId, Vec<DVec2>)],
+    tol: &Tolerance,
+    defects: &mut Vec<Defect>,
+) {
+    for (loop_id, ring) in loops {
+        if ring_self_crosses(ring, tol) {
+            defects.push(Defect::LoopSelfCrosses {
+                face: face_id,
+                boundary: *loop_id,
+            });
+        }
+    }
 }
 
 /// A face's holes must lie inside its outer boundary, and clear of one another.
 ///
 /// The same failure as [`Defect::ShellNotContained`] one level down, and one
 /// dimension cheaper: every loop of a face is on one surface by construction, so
-/// this projects the corners into an **orthonormal** frame of that surface and
-/// sums signed angles in 2D. Orthonormal rather than the surface's own `(u, v)`
-/// — a plane's axes may be skewed and are not unit length, so a distance
-/// measured in parameter space is not a distance in metres and the tolerance
-/// band below would mean something different on every face.
+/// it can be flattened into one frame of that surface — [`flatten_face_loops`],
+/// which since `0.4m` does that for the whole face and hands the result here —
+/// and the questions asked in 2D.
 ///
 /// Fails open exactly as [`shell_contains_point`] does, and reports at most one
 /// defect per hole. Out-of-plane deviation is discarded here on purpose: a loop
@@ -1086,55 +1221,31 @@ fn check_face(
 /// the third, and two of the three would then drift. What stays is the traversal
 /// — which loops to compare, and which [`Defect`] a crossing raises.
 fn check_loop_containment(
-    topo: &Topology,
     face_id: FaceId,
+    loops: &[(LoopId, Vec<DVec2>)],
     tol: &Tolerance,
     defects: &mut Vec<Defect>,
 ) {
-    let Some(face) = topo.face(face_id) else {
+    let Some(((outer, boundary), holes)) = loops.split_first() else {
         return;
     };
-    if face.inners().is_empty() {
+    if holes.is_empty() {
         return;
     }
-    let Some(outer) = topo.loop_polygon(face.outer()) else {
-        return;
-    };
-    let Some(&origin) = outer.first() else {
-        return;
-    };
-    let surface = face.surface();
-    let Some((u, v)) = surface.search_nearest_parameter(origin, None, tol, 32) else {
-        return;
-    };
-    let Some((right, up)) = tangent_frame(surface.normal(u, v)) else {
-        return;
-    };
-    let flatten = |p: DVec3| {
-        let offset = p - origin;
-        DVec2::new(offset.dot(right), offset.dot(up))
-    };
 
-    let boundary: Vec<DVec2> = outer.iter().map(|&p| flatten(p)).collect();
-    let mut holes: Vec<(LoopId, Vec<DVec2>)> = Vec::with_capacity(face.inners().len());
-    for &inner in face.inners() {
-        let Some(polygon) = topo.loop_polygon(inner) else {
-            continue;
-        };
-        let hole: Vec<DVec2> = polygon.iter().map(|&p| flatten(p)).collect();
-        if any_corner(&boundary, &hole, false, tol) {
+    for (inner, hole) in holes {
+        if any_corner(boundary, hole, false, tol) {
             defects.push(Defect::LoopNotContained {
                 face: face_id,
-                boundary: inner,
+                boundary: *inner,
             });
-        } else if rings_cross(&hole, &boundary, tol) {
+        } else if rings_cross(hole, boundary, tol) {
             defects.push(Defect::LoopsCross {
                 face: face_id,
-                boundary: inner,
-                other: face.outer(),
+                boundary: *inner,
+                other: *outer,
             });
         }
-        holes.push((inner, hole));
     }
 
     for (index, (first, first_ring)) in holes.iter().enumerate() {
@@ -1187,30 +1298,105 @@ fn any_corner(container: &[DVec2], probe: &[DVec2], inside: bool, tol: &Toleranc
 /// **distinct** loops of one face, so a shared corner is not something either
 /// loop is entitled to.
 ///
+/// **Do not answer the self question by passing one ring here twice**, however
+/// nearly it works. Measured 2026-08-08: it returns the right answer for the
+/// rings in this file — `false` for a square and for the L-plan, `true` for a
+/// bow tie — and it does so *by accident*. Every edge coincides with itself and
+/// every adjacent pair shares a corner, so both land at distance zero, which is
+/// [`Crossing::Indeterminate`], which this module happens to drop. The answer
+/// therefore rests on the fail-open convention rather than on the traversal
+/// being right: `kernel/ops/extrude.rs` reads that same verdict as a refusal,
+/// and one ring passed to itself there would reject every profile ever drawn.
+/// A skip that is *stated* survives a convention moving under it, so it lives in
+/// [`ring_self_crosses`].
+///
 /// [`Crossing::Indeterminate`] answers `false`: see this module's header for
 /// which way a validator fails and why it is not `extrude`'s direction.
-///
-/// **The polygons are chords** — [`Topology::loop_polygon`] returns one point
-/// per edge use — which is exact for the straight edges Phase 0 has, and is the
-/// approximation the D12 note in
-/// [`FlatEdge`](crate::kernel::geom::intersect::FlatEdge) is about: an arc-sided
-/// loop wants a second `FlatEdge` variant built from the edge's own curve, and
-/// this traversal then costs nothing but the line that builds the edges.
 fn rings_cross(ring: &[DVec2], other: &[DVec2], tol: &Tolerance) -> bool {
     if ring.len() < 3 || other.len() < 3 {
         return false;
     }
-    let edges = |polygon: &[DVec2]| -> Vec<FlatEdge> {
-        (0..polygon.len())
-            .map(|j| FlatEdge::Segment(Line2::new(polygon[j], polygon[(j + 1) % polygon.len()])))
-            .collect()
-    };
-    let (ring, other) = (edges(ring), edges(other));
+    let (ring, other) = (flat_edges(ring), flat_edges(other));
     ring.iter().any(|&a| {
         other
             .iter()
             .any(|&b| matches!(edges_cross(a, b, tol), Crossing::Crosses))
     })
+}
+
+/// Do two edges of **one** flattened ring cross, other than by meeting at the
+/// corner they share?
+///
+/// The traversal [`rings_cross`] deliberately does not perform, and the reason
+/// it is a second function rather than an argument: adjacency. Every ring shares
+/// a corner between each adjacent pair of its own edges — that is what a ring
+/// *is* — while two distinct loops of one face are entitled to no shared corner
+/// at all, so the two questions want opposite skips over the same pairs.
+/// `check_crossing_segments` in `kernel/ops/extrude.rs` is the worked example on
+/// the producer side, and this is the same rule with the same skip.
+///
+/// Nothing else is skipped. Two non-adjacent edges of a ring are as able to
+/// cross as two edges of different rings, and a ring whose *adjacent* edges
+/// overlap — a spike doubling back along itself — is degenerate in a way
+/// [`Defect::CoincidentVertices`] and [`Defect::DegenerateCurve`] describe.
+///
+/// **The skip is stated, not load-bearing, and the two are not the same thing.**
+/// Measured 2026-08-08: deleting it changes no answer in this repo, because two
+/// edges sharing a corner cannot be reported as [`Crossing::Crosses`] at all —
+/// the shared endpoint lies on both carriers, and the straddle test wants a
+/// margin of `join` on each side before it will say so. What the skip buys is
+/// that this traversal is correct *by a rule* rather than by the fail-open
+/// convention holding still underneath it, which is the same reason
+/// [`rings_cross`] must not be pointed at one ring: in `kernel/ops/extrude.rs`
+/// the band is a refusal, and there the identical skip is what keeps every
+/// profile ever drawn from being rejected.
+///
+/// A ring of three edges or fewer answers `false` without measuring anything:
+/// every pair of a triangle's edges is adjacent, so no self-crossing triangle
+/// exists, and fewer edges than that is degenerate rather than crossing.
+///
+/// [`Crossing::Indeterminate`] answers `false`, the module header's convention:
+/// a loop that comes back to touch itself within `join` without passing through
+/// is not condemned here, though `extrude` refuses the same profile as input.
+///
+/// **The polygon is a chord ring** — [`Topology::loop_polygon`] returns one point
+/// per edge use — which is exact for the straight edges Phase 0 has, and is the
+/// approximation the D12 note in
+/// [`FlatEdge`](crate::kernel::geom::intersect::FlatEdge) is about: an arc-sided
+/// loop wants a second `FlatEdge` variant built from the edge's own curve, after
+/// which both traversals here cost nothing but the line that builds the edges —
+/// which is why that line is [`flat_edges`], once, rather than one copy each.
+fn ring_self_crosses(ring: &[DVec2], tol: &Tolerance) -> bool {
+    if ring.len() < 4 {
+        return false;
+    }
+    let edges = flat_edges(ring);
+    let n = edges.len();
+    (0..n).any(|i| {
+        (i + 1..n).any(|j| {
+            !adjacent_in_ring(i, j, n)
+                && matches!(edges_cross(edges[i], edges[j], tol), Crossing::Crosses)
+        })
+    })
+}
+
+/// Whether edges `i` and `j` of an `n`-edge ring meet at a corner. The same rule
+/// as `adjacent` in `kernel/ops/extrude.rs`, over the same closed traversal.
+fn adjacent_in_ring(i: usize, j: usize, n: usize) -> bool {
+    (i + 1) % n == j || (j + 1) % n == i
+}
+
+/// A closed ring of corners as the edges between them, in traversal order.
+///
+/// The single place an in-plane edge is built from a loop's flattened corners,
+/// so the arc arm reserved by
+/// [`FlatEdge`](crate::kernel::geom::intersect::FlatEdge) (**D12**) reaches both
+/// [`rings_cross`] and [`ring_self_crosses`] at once. Two copies of this line is
+/// how the two traversals would come to disagree about what an edge is.
+fn flat_edges(polygon: &[DVec2]) -> Vec<FlatEdge> {
+    (0..polygon.len())
+        .map(|j| FlatEdge::Segment(Line2::new(polygon[j], polygon[(j + 1) % polygon.len()])))
+        .collect()
 }
 
 /// An orthonormal pair spanning the plane with unit normal `normal`, ordered so
@@ -3325,5 +3511,291 @@ mod tests {
                 "same defects, same order, across runs"
             );
         }
+    }
+
+    /// The symmetric bow tie: two lobes of equal and opposite signed area.
+    ///
+    /// As a hole it removes **nothing** — the cap's signed area is unchanged —
+    /// and the winding check reads exactly zero and steps aside, which is why
+    /// nothing at all reported this before `0.4m`.
+    fn bow_tie() -> Vec<DVec2> {
+        vec![
+            DVec2::new(1.0, 1.0),
+            DVec2::new(1.0, 4.0),
+            DVec2::new(4.0, 1.0),
+            DVec2::new(4.0, 4.0),
+        ]
+    }
+
+    /// The lopsided bow tie, and the worse of the two: its lobes do not cancel,
+    /// so the number that comes out is *plausible*. Wound clockwise on balance
+    /// (signed area -2 m²), which is a hole's winding — so it does not trip the
+    /// winding check either.
+    fn lopsided_bow_tie() -> Vec<DVec2> {
+        vec![
+            DVec2::new(5.0, 5.0),
+            DVec2::new(5.0, 1.0),
+            DVec2::new(1.0, 4.0),
+            DVec2::new(1.0, 1.0),
+        ]
+    }
+
+    /// `0.4m`, and the last 2D case this module's header deferred: a hole that
+    /// crosses **itself**. Both fixtures were measured on 2026-08-08 and both
+    /// were silent — `validate_solid` returned `[]` for each.
+    ///
+    /// The pair is deliberate. The symmetric tie removes *nothing at all*, so
+    /// the 6x6x1 prism reports its full 36 m³; the lopsided one reports 34 m³
+    /// where the union of its lobes — 50/7 m² — leaves 28.86. The second is the
+    /// dangerous one, because 34 is a number a modeller will believe.
+    ///
+    /// The silent cases come first and matter more, as they do in the two tests
+    /// above: a self-crossing check's likely failure is a false positive on
+    /// legitimate geometry, and a **concave** hole is the ordinary shape that
+    /// would trip a check whose adjacency skip was wrong.
+    #[test]
+    fn a_hole_that_crosses_itself_is_reported() {
+        let square = rectangle(DVec2::ZERO, DVec2::splat(6.0));
+
+        // An L-shaped hole: concave, six corners, and no two of its edges cross.
+        // Reversed because a hole winds clockwise.
+        let mut ell: Vec<DVec2> = l_plan().iter().map(|p| *p * 0.5 + DVec2::ONE).collect();
+        ell.reverse();
+        assert!(
+            !ring_self_crosses(&ell, &tol()),
+            "a concave ring is not a crossing one"
+        );
+        let (topo, solid) = prism(&square, &[&ell], 1.0);
+        assert_valid(&topo, solid);
+
+        // The premise for both ties, asserted rather than assumed: every corner
+        // is inside the boundary and no edge of either reaches it, so nothing
+        // `0.4c`, `0.4k` or `0.4l` built can see these faces at all.
+        for tie in [bow_tie(), lopsided_bow_tie()] {
+            for &corner in &tie {
+                assert_eq!(
+                    polygon_contains_point(&square, corner, &tol()),
+                    Some(true),
+                    "{corner} is inside the boundary"
+                );
+            }
+            assert!(
+                !rings_cross(&tie, &square, &tol()),
+                "and clear of its edges"
+            );
+        }
+
+        // The symmetric tie at the origin only: its signed area is exactly zero
+        // there, where at a far placement it is float noise about zero, and the
+        // *winding* verdict on a ring like that is not a stable thing to assert.
+        let (topo, solid) = prism(&square, &[&bow_tie()], 1.0);
+        assert!(
+            (topo.solid_volume(solid).expect("live") - 36.0).abs() < 1e-12,
+            "the measured symptom: the full 36 m3, the hole removing nothing"
+        );
+        let defects = validate_solid(&topo, solid, &tol());
+        assert_eq!(
+            defects.len(),
+            2,
+            "one self-crossing hole on each cap, and nothing else: {}",
+            report(&defects)
+        );
+
+        // The lopsided one, placed as well as at the origin, for `0.4i`'s
+        // reason: the flattening is about a corner of the outer loop, so no
+        // answer here may move.
+        for at in [
+            Placement::ORIGIN,
+            Placement::far_corner(DVec3::new(6.0, 6.0, 1.0)),
+        ] {
+            let (topo, solid) = prism_placed(at, &square, &[&lopsided_bow_tie()], 1.0);
+            if at == Placement::ORIGIN {
+                assert!(
+                    (topo.solid_volume(solid).expect("live") - 34.0).abs() < 1e-12,
+                    "the symptom that looks plausible: 34 m3 against a truth of 28.86"
+                );
+            }
+            let defects = validate_solid(&topo, solid, &tol());
+            assert_eq!(
+                defects.len(),
+                2,
+                "at {at:?}: one self-crossing hole on each cap, and nothing else: {}",
+                report(&defects)
+            );
+            for defect in &defects {
+                let Defect::LoopSelfCrosses { face, boundary } = defect else {
+                    panic!("at {at:?}: {defect} should name the loop that crosses itself")
+                };
+                let face = topo.face(*face).expect("live face");
+                assert!(
+                    face.inners().contains(boundary),
+                    "the loop named is the hole, not the boundary it sits inside"
+                );
+            }
+            assert_eq!(
+                defects,
+                validate_solid(&topo, solid, &tol()),
+                "same defects, same order, across runs"
+            );
+        }
+    }
+
+    /// The other half of `0.4m`: the same bow tie as a face's **outer** loop.
+    ///
+    /// Unlike the hole above, this one was not silent — it was *misdiagnosed*,
+    /// by the two checks that read a signed area, and the exact lists below are
+    /// what changes. Both were measured on 2026-08-08:
+    ///
+    /// - the **symmetric** tie encloses nothing, so the shell was reported as
+    ///   inside out (`InvertedShell`, volume 0.0) and nothing named the ring.
+    ///   It no longer is, and that is [`validate_solid`]'s own older rule, not a
+    ///   new one: the volume of a shell carrying any defect is not a number
+    ///   worth reporting on, so the cause *replaces* the symptom.
+    /// - the **lopsided** tie is wound clockwise by its larger lobe, so both
+    ///   caps are reported as wound the wrong way for a boundary. That is a
+    ///   *face* defect, it is not suppressed, and it is not wrong either — the
+    ///   ring really does wind the wrong way. It now arrives beside the cause.
+    #[test]
+    fn an_outer_loop_that_crosses_itself_is_reported() {
+        // The symmetric tie: the cause, twice, and nothing else. An
+        // `InvertedShell` here would mean the shell's volume was still being
+        // read off a face known to be broken.
+        let (topo, solid) = prism(&bow_tie(), &[], 1.0);
+        assert_eq!(
+            topo.solid_volume(solid),
+            Some(0.0),
+            "the lobes cancel exactly, which is what used to be reported"
+        );
+        let defects = validate_solid(&topo, solid, &tol());
+        assert!(
+            defects.len() == 2
+                && defects
+                    .iter()
+                    .all(|d| matches!(d, Defect::LoopSelfCrosses { .. })),
+            "the cause on each cap, and no verdict about a volume: {}",
+            report(&defects)
+        );
+
+        // The lopsided tie: the winding defect survives, one per cap, and the
+        // cause arrives beside it.
+        let (topo, solid) = prism(&lopsided_bow_tie(), &[], 1.0);
+        let defects = validate_solid(&topo, solid, &tol());
+        assert_eq!(
+            defects.len(),
+            4,
+            "a winding and a crossing on each cap: {}",
+            report(&defects)
+        );
+        assert_eq!(
+            defects
+                .iter()
+                .filter(|d| matches!(d, Defect::LoopWindingReversed { outer: true, .. }))
+                .count(),
+            2,
+            "{}",
+            report(&defects)
+        );
+
+        // Whichever tie, the loop named is the face's own boundary.
+        for tie in [bow_tie(), lopsided_bow_tie()] {
+            let (topo, solid) = prism(&tie, &[], 1.0);
+            let defects = validate_solid(&topo, solid, &tol());
+            let crossing: Vec<&Defect> = defects
+                .iter()
+                .filter(|d| matches!(d, Defect::LoopSelfCrosses { .. }))
+                .collect();
+            assert_eq!(crossing.len(), 2, "one per cap: {}", report(&defects));
+            for defect in crossing {
+                let Defect::LoopSelfCrosses { face, boundary } = defect else {
+                    unreachable!("filtered")
+                };
+                assert_eq!(
+                    *boundary,
+                    topo.face(*face).expect("live face").outer(),
+                    "the loop named is the face's boundary"
+                );
+            }
+            assert_eq!(
+                defects,
+                validate_solid(&topo, solid, &tol()),
+                "same defects, same order, across runs"
+            );
+        }
+    }
+
+    /// The adjacency rule, and the fail-open band — the two ways this check
+    /// could be wrong in the direction that condemns geometry a modeller may
+    /// legitimately draw.
+    ///
+    /// Every ring shares a corner between each adjacent pair of its own edges,
+    /// which is what a ring *is*. And a ring that comes back to **touch** itself
+    /// without passing through lands in [`Crossing::Indeterminate`], which this
+    /// module drops — the header's convention, and not `kernel/ops`'s.
+    #[test]
+    fn a_ring_that_only_touches_itself_is_not_condemned() {
+        // Nothing Phase 0 builds crosses itself: a triangle (every pair of whose
+        // edges is adjacent), a square, and the concave L-plan the gate rebuilds.
+        for ring in [
+            vec![DVec2::ZERO, DVec2::X, DVec2::Y],
+            rectangle(DVec2::ZERO, DVec2::splat(4.0)),
+            l_plan(),
+        ] {
+            assert!(
+                !ring_self_crosses(&ring, &tol()),
+                "{ring:?} is a simple ring"
+            );
+        }
+
+        // Why those pass is worth pinning separately, because it is not the
+        // adjacency skip: two edges sharing a corner can never be answered
+        // `Crosses` in the first place — the shared endpoint lies on both
+        // carriers, and the straddle test wants `join` of clearance on each
+        // side. Measured 2026-08-08, deleting the skip changes no answer here.
+        // It is kept as a stated rule rather than a lucky one; see
+        // [`ring_self_crosses`], and `kernel/ops/extrude.rs`, where the same
+        // band is a refusal and the same skip is load-bearing.
+        let corner = DVec2::new(4.0, 0.0);
+        assert!(
+            matches!(
+                edges_cross(
+                    FlatEdge::Segment(Line2::new(DVec2::ZERO, corner)),
+                    FlatEdge::Segment(Line2::new(corner, DVec2::new(4.0, 4.0))),
+                    &tol()
+                ),
+                Crossing::Indeterminate { distance } if distance == 0.0
+            ),
+            "two edges of a ring meeting at a corner are undecidable, never crossing"
+        );
+
+        // A comb with one tooth, stopping half a `join` short of the edge below
+        // it: within the band, so undecidable, so not a defect here. The gap is
+        // between an edge's *end* and another edge's interior, not between two
+        // vertices — two corners that close would be `CoincidentVertices`, which
+        // is a different fault with its own diagnosis.
+        let short = tol().join() * 0.5;
+        let tooth = |gap: f64| {
+            vec![
+                DVec2::new(1.0, 1.0),
+                DVec2::new(5.0, 1.0),
+                DVec2::new(5.0, 5.0),
+                DVec2::new(3.0, 5.0),
+                DVec2::new(3.0, 1.0 + gap),
+                DVec2::new(2.0, 5.0),
+                DVec2::new(1.0, 5.0),
+            ]
+        };
+        assert!(
+            !ring_self_crosses(&tooth(short), &tol()),
+            "a tooth stopping {short} m short of the edge below is undecidable, not crossing"
+        );
+        assert!(
+            ring_self_crosses(&tooth(-tol().join() * 10.0), &tol()),
+            "and the same tooth pushed ten bands through it does cross"
+        );
+
+        // Where the two ties sit, for completeness: the predicate itself, before
+        // any topology is built around it.
+        assert!(ring_self_crosses(&bow_tie(), &tol()));
+        assert!(ring_self_crosses(&lopsided_bow_tie(), &tol()));
     }
 }

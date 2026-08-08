@@ -13,6 +13,37 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-48` done (as `pulsation.20260808-202905-ee4`):
+`AGENTS.md` now spells `done <id> <your id>` and `release <id> <your id>`, so
+`TOOL-40`'s wrong-owner warning has a caller to resolve.** New subsection
+"Finish the claim, and name yourself" at the head of *Ending a session*, plus a
+forward clause on the claim paragraph: keep the minted id, it is wanted twice.
+**Next agent, one correction to the brief:** `AGENTS.md` did not spell those
+commands *without* a caller, it did not spell them at all — `done` appeared only
+in prose — so the recipe you type comes from the `task-coordination` skill,
+whose command table still has the gap and is owned by three done rows
+(`TOOL-10`/`TOOL-21`/`TOOL-28`); fold that one line into the next row owning
+that file. The argument stays **optional**: an unresolved caller is silence,
+never a refusal. `scripts/task.sh` untouched. 1125 tests pass (1056 lib, 32
+purity, 14 doc, 11 shaders, 7 gate, 5 undo); clippy/fmt/wasm32/citations clean.
+
+**2026-08-08** — **`0.4m` done (as `proton.20260808-201426-c71`): a loop that
+crosses **itself** is now a defect, `Defect::LoopSelfCrosses { face, boundary }`,
+and `validate.rs` has no 2D blind spot left.** `ring_self_crosses` is a second
+traversal with the adjacent-edge skip `rings_cross` deliberately lacks, run over
+the outer loop and every hole; `flatten_face_loops` now projects a face's loops
+into one frame once for it and for `check_loop_containment` (unchanged
+behaviour, new signature). **Next agent, two measured corrections to the brief:**
+the outer bow tie's `InvertedShell` is now *replaced* by the cause, because
+`validate_solid` never reads the volume of a shell carrying a defect — while the
+lopsided tie's `LoopWindingReversed` is a face defect and still fires beside it;
+and the adjacency skip is **inert** today (two edges sharing a corner can never
+straddle), kept as a stated rule because the same band is a refusal in
+`kernel/ops/extrude.rs`. Both are in PLAN.md's `0.4m` section. 1125 tests pass
+(1056 lib, 32 purity, 14 doc, 11 shaders, 7 gate, 5 undo); clippy/fmt/wasm32
+clean, the citation leg green once `F2` landed its `state.svelte.ts` rename —
+`--wait` was not needed in the end, but the first `done` refused on it.
+
 **2026-08-08** — **`1.5a` done (as `torch.20260808-201509-995`): the id reuse
 `resync` and `adopt_document_solids` were written from *reading* is measured, in
 a new `crate/tests/undo.rs` (5 tests).** A restore reissues **both** id spaces —
