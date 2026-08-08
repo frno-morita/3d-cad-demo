@@ -13,6 +13,20 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-45` done (as `isochasm.20260808-204151-e85`): D47's
+chord bound has one home.** `ChordBudget::segments_for(span, max_der2)` is
+public on the budget and carries the derivation; `segment_count` keeps only the
+carrier half (sample `der2` at `CURVATURE_PROBES`, pass two scalars), and
+`circle.rs`'s `chord_count` is gone — `commit` calls `segments_for(TAU, radius)`
+and clamps to `MIN_CORNERS` itself, that being the polygon's rule and not the
+bound's. No count changed. **The copies differed in behaviour, not just in
+place:** `chord_count` checked the ceiling before the cast, `segment_count`
+casts and relies on saturation; the latter survives because it also refuses an
+intermediate overflowing to `inf`. Deleting a cited item broke two D24 anchors
+(here and in `3.6`) — run `scripts/check_citations.sh` yourself, `done` checks
+it after tests. 1132 tests pass (1062 lib, 7 gate, 32 purity, 11 shaders, 5
+undo, 15 doc), clippy/fmt/wasm clean.
+
 **2026-08-08** — **`3.8` done (as `pillar.20260808-203554-a58`): a drawn curve
 is drawn.** `App::draw_curves`, the third producer in `rebuild_overlay`, walks
 `Document::curves` every frame — `windows(2)` over the corners plus the

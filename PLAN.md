@@ -5443,10 +5443,10 @@ says the name records the reachable *case*, and warns that raising the scale to
 1e-3 makes the regression vacuous (`|det|` becomes 1e-6 and the textbook epsilon
 passes).
 
-### TOOL-45 — D47's chord bound is written twice (filed by `3.6`, 2026-08-08)
+### TOOL-45 — D47's chord bound is written twice (filed by `3.6`, 2026-08-08) — done 2026-08-08
 
-**The evidence.** `crate/src/command/tools/circle.rs#fn chord_count` computes
-`n = ceil(TAU * sqrt(radius / (8 * b)))`, which is D47's own bound
+**The evidence.** A private `chord_count` in `crate/src/command/tools/circle.rs`
+computed `n = ceil(TAU * sqrt(radius / (8 * b)))`, which is D47's own bound
 `n = ceil(span * sqrt(max|r''| / (8 * b)))` specialised to a circle. The
 tessellator computes the same thing at `crate/src/kernel/tess.rs#fn segment_count`,
 and `3.6` could not call it: it is private, and it takes a `Curve` — a *carrier*,
@@ -5476,6 +5476,40 @@ this into "the screen-adaptive budget" — that is a different *value*, and
 **D12 room.** A public `segments_for` is exactly the entry point the
 screen-adaptive budget on the roadmap will want, since it takes the budget as an
 argument rather than reading a default.
+
+**Shipped 2026-08-08 (`isochasm.20260808-204151-e85`).** The brief's shape,
+unchanged: `crate/src/kernel/tess.rs#pub fn segments_for` takes `(span,
+max_der2)` on the budget and carries D47's derivation, the `MAX_SEGMENTS`
+refusal and a doctest. `segment_count` kept only the part that needs a carrier —
+sampling `der2` at `CURVATURE_PROBES` for `max|r''|` — and hands two scalars
+over; `chord_count` is gone, and `commit` calls
+`ChordBudget::DEFAULT.segments_for(TAU, radius)` directly. The bound, the
+default and the ceiling are byte-for-byte D47's: 1062 core tests pass with no
+count anywhere changed.
+
+**Two things the brief did not settle.** The `.max(MIN_CORNERS)` clamp stayed in
+`circle.rs` rather than moving into `segments_for`: "a chord span needs at least
+one chord" is the bound's rule and "a ring needs at least three corners" is the
+polygon's, and a tessellator asking for one chord on a straight edge must keep
+getting `Some(1)`. And a **behaviour** difference between the two copies had to
+be reconciled — `chord_count` compared against the ceiling *before* the cast to
+`usize` while `segment_count` casts first and relies on saturation. The
+survivor is `segment_count`'s: both refuse the same inputs (a float-to-int cast
+saturates rather than wrapping, so any count too large for `usize` lands above
+the ceiling), but only the cast-first form also refuses the intermediate that
+overflows to `inf`, which no comparison made afterwards can catch.
+`a_circle_past_the_chord_budget_is_refused`'s `1e300` case still passes and its
+comment now says why.
+
+**On "the tests pass unchanged".** Both count-pinning tests still assert exactly
+what they asserted, at the same radii, but `the_chord_count_is_not_generous`
+could not keep *calling* a function the row deletes: it now counts corners off
+the drawn curve, which tests the call site's specialisation rather than a
+helper, and `a_circle_past_the_chord_budget_is_refused` asks the budget directly
+at radii too large to draw cheaply. Two new tests in `tess.rs` pin the property
+this row exists for — `the_scalar_bound_and_the_carrier_bound_are_one` (the
+`(TAU, r)` count equals `segment_count` of the same full circle, for four radii)
+and `the_scalar_bound_refuses_what_it_cannot_measure`.
 
 ### TOOL-46 — D35's fmt boundary is invisible until after the damage (promoted from `IDEA-143`, triage pass 2026-08-08) — done 2026-08-08
 
@@ -8920,7 +8954,6 @@ directory:
   keyword the chip row shows and nobody can type. Same D12 direction: accepting
   `3Point` too, the day the parser reads it back, is additive.
 - **`Circle`'s chord count is D47's bound, evaluated now rather than deferred.**
-  `crate/src/command/tools/circle.rs#fn chord_count` is
   `n = ceil(span * sqrt(max|r''| / (8 * b)))` with a circle's own `span = 2 * PI`
   and `|r''| = radius`, at `ChordBudget::DEFAULT` — so a drawn circle is chorded
   exactly as `tess.rs` would chord the arc it stands in for, and the polygon is
@@ -8928,8 +8961,10 @@ directory:
   five times the model bound) is **refused** — `ToolError::RadiusTooLarge` —
   rather than drawn coarser than promised, which is D47's own rule and also the
   guard that stops a typed `1e9` radius allocating a hundred megabytes of
-  corners. That the tool has to restate the formula rather than call `tess.rs`'s
-  private `segment_count` is the one seam this row leaves; see `TOOL-45`.
+  corners. `3.6` had to restate the formula, `tess.rs`'s `segment_count` being
+  private and wanting a `Curve`; that seam was the one this row left, and
+  `TOOL-45` closed it on 2026-08-08 — the tool now calls
+  `crate/src/kernel/tess.rs#pub fn segments_for` and no arithmetic remains here.
 - **`Rectangle` and `Box` share one ring builder.**
   `crate/src/command/tools/rectangle.rs#pub(super) fn axis_aligned` is where "go
   round, not across" is written down, and `BoxTool::footprint` now calls it — a

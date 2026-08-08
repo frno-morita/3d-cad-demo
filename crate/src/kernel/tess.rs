@@ -45,9 +45,18 @@
 //! The refinement is why `0.2` exposes second derivatives — see the `geotrait`,
 //! `line.rs` and `arc.rs` notes on curvature. It reads them **through the trait**
 //! rather than matching on [`Curve`]'s variants, so the rule is one theorem
-//! rather than one formula per carrier: see [`segment_count`]. A straight carrier
+//! rather than one formula per carrier: [`segment_count`] measures `max|r''|`
+//! and [`ChordBudget::segments_for`] turns it into a count. A straight carrier
 //! has `der2 == 0` and so takes exactly one chord, which is why every polygonal
 //! model tessellates to the mesh it did before refinement existed.
+//!
+//! The bound is stated **once**, on the budget, and it takes two scalars rather
+//! than a carrier (`TOOL-45`). That is what lets a caller who has no [`Curve`]
+//! ask the same question: `command/tools/circle.rs` chords a drawn circle into a
+//! polygon — the kernel cannot extrude an arc until `Surface::Cylinder` exists
+//! (D17) — and it must spend exactly the chords this module would spend on the
+//! arc that polygon stands in for, or the two drift apart the first time the
+//! bound is touched.
 //!
 //! What does **not** follow automatically is that a uniform-parameter sampling of
 //! `der2` sees the whole of a carrier that does not exist yet. That is the
@@ -228,6 +237,67 @@ impl ChordBudget {
     /// curve it replaces.
     pub const fn sagitta(self) -> f64 {
         self.0
+    }
+
+    /// How many equal-parameter chords a curve of parameter width `span` and
+    /// greatest second-derivative magnitude `max_der2` must be cut into before
+    /// none of them falls further than this budget from it.
+    ///
+    /// **The one place the chord bound is written** (`TOOL-45`). It takes two
+    /// scalars rather than a curve so that a caller with no carrier can ask —
+    /// `command/tools/circle.rs` chords a drawn circle into a polygon precisely
+    /// because no `Surface::Cylinder` exists to extrude an arc yet (D17), and it
+    /// must get the same count the tessellator would give the arc that polygon
+    /// stands in for. When the bound moves, both move.
+    ///
+    /// **The rule is the linear-interpolation error bound, not a formula per
+    /// carrier** (**D47**). A chord joining a C² curve's values at the ends of a
+    /// parameter interval of width `h` deviates from it by at most
+    /// `h^2 * max|r''| / 8` anywhere inside, so `n` chords over a span `s`
+    /// honour a budget `b` as soon as `(s / n)^2 * max|r''| / 8 <= b`, i.e.
+    ///
+    /// ```text
+    /// n = ceil(s * sqrt(max|r''| / (8 * b)))
+    /// ```
+    ///
+    /// For an arc it is not an approximation — `|r''|` is exactly the radius and
+    /// the bound is conservative against the true sagitta
+    /// `r * (1 - cos(theta / 2))` at every angle — so a 1 m quarter-arc comes out
+    /// at 18 chords whose worst deviation is 0.95 mm.
+    ///
+    /// `None` when the answer would exceed [`ChordBudget::MAX_SEGMENTS`], and
+    /// when either argument cannot be acted on: a span that is not a positive
+    /// finite width, a curvature that is not finite or is negative (no magnitude
+    /// is), or a count that overflows to infinity before it can be compared.
+    /// Refusing is the fail-closed half of the same rule the ceiling states —
+    /// never a count that quietly misses the budget.
+    ///
+    /// A straight carrier has `max_der2 == 0` and takes one chord, which is the
+    /// answer, not a special case.
+    ///
+    /// ```
+    /// # use aurora::kernel::tess::ChordBudget;
+    /// # use std::f64::consts::TAU;
+    /// // A full 1 m circle at the default budget, from its span and radius.
+    /// assert_eq!(ChordBudget::DEFAULT.segments_for(TAU, 1.0), Some(71));
+    /// // A straight span needs one chord at any budget.
+    /// assert_eq!(ChordBudget::DEFAULT.segments_for(1.0e6, 0.0), Some(1));
+    /// // And a circle nobody can chord within the ceiling is refused.
+    /// assert_eq!(ChordBudget::DEFAULT.segments_for(TAU, 1.0e9), None);
+    /// ```
+    pub fn segments_for(self, span: f64, max_der2: f64) -> Option<usize> {
+        if !span.is_finite() || span <= 0.0 || !max_der2.is_finite() || max_der2 < 0.0 {
+            return None;
+        }
+        let exact = span * (max_der2 / (8.0 * self.0)).sqrt();
+        if !exact.is_finite() {
+            return None;
+        }
+        // A float-to-int cast saturates, so an absurd count lands above the
+        // ceiling and is refused rather than wrapping round to a plausible small
+        // one.
+        let count = exact.ceil() as usize;
+        (count <= Self::MAX_SEGMENTS).then_some(count.max(1))
     }
 }
 
@@ -706,25 +776,17 @@ fn curve_interior(curve: &Curve, budget: ChordBudget) -> Option<Vec<DVec3>> {
 /// falls further than `budget` from it, or `None` if that is more than
 /// [`ChordBudget::MAX_SEGMENTS`] or cannot be measured.
 ///
-/// **The rule is the linear-interpolation error bound, not a formula per
-/// carrier.** A chord joining a C² curve's values at the ends of a parameter
-/// interval of width `h` deviates from it by at most `h^2 * max|r''| / 8`
-/// anywhere inside, so `n` chords over a span `s` honour a budget `b` as soon as
-/// `(s / n)^2 * max|r''| / 8 <= b`, i.e.
+/// **This is the measurement; the bound itself is
+/// [`ChordBudget::segments_for`]** (`TOOL-45`). All this adds to it is
+/// `max|r''|` for a carrier, read as the sharpest of [`CURVATURE_PROBES`]
+/// samples of `der2` through [`ParametricCurve`] — never by matching on a
+/// [`Curve`] variant, which is the D12 room this module leaves: a NURBS or
+/// elliptical carrier gets a segment count from the same three lines.
 ///
-/// ```text
-/// n = ceil(s * sqrt(max|r''| / (8 * b)))
-/// ```
-///
-/// That reads `der2` through [`ParametricCurve`] and never names a variant,
-/// which is the D12 room this module leaves: a NURBS or elliptical carrier gets
-/// a segment count from the same three lines. For an arc it is not an
-/// approximation — `|r''|` is exactly the radius and the bound is conservative
-/// against the true sagitta `r * (1 - cos(theta / 2))` at every angle — so a
-/// 1 m quarter-arc comes out at 18 chords whose worst deviation is 0.95 mm.
-///
-/// A straight carrier has `max|r''| == 0` and takes one chord, which is the
-/// answer, not a special case.
+/// A sample that does not evaluate finitely is `None` rather than a curvature of
+/// zero: `f64::max` *ignores* a `NaN` operand, so an unmeasurable probe would
+/// otherwise vanish into the running maximum and yield a plausible count for a
+/// curve nobody measured.
 fn segment_count(curve: &Curve, budget: ChordBudget) -> Option<usize> {
     let (start, end) = curve.parameter_range();
     let span = end - start;
@@ -740,17 +802,7 @@ fn segment_count(curve: &Curve, budget: ChordBudget) -> Option<usize> {
         }
         sharpest = sharpest.max(acceleration);
     }
-    if sharpest <= 0.0 {
-        return Some(1);
-    }
-    let exact = span * (sharpest / (8.0 * budget.sagitta())).sqrt();
-    if !exact.is_finite() {
-        return None;
-    }
-    // A float-to-int cast saturates, so an absurd count lands above the ceiling
-    // and is refused rather than wrapping round to a plausible small one.
-    let count = exact.ceil() as usize;
-    (count <= ChordBudget::MAX_SEGMENTS).then_some(count.max(1))
+    budget.segments_for(span, sharpest)
 }
 
 #[cfg(test)]
@@ -1394,6 +1446,56 @@ mod tests {
         let tight = ChordBudget::new(1.0e-12).expect("positive");
         assert_eq!(segment_count(&straight, tight), Some(1));
         assert_eq!(curve_interior(&straight, tight), Some(vec![]));
+    }
+
+    /// The bound has **one home** (`TOOL-45`): a caller holding two scalars gets
+    /// the answer a caller holding a carrier gets.
+    ///
+    /// That is not a tidiness property. `command/tools/circle.rs` chords a drawn
+    /// circle from `(TAU, radius)` alone — it has no [`Curve`] to hand over,
+    /// because no `Surface::Cylinder` exists for the kernel to extrude an arc
+    /// through (D17) — and the polygon it stores must be chorded exactly as this
+    /// module would chord the arc it stands in for. The formula used to be
+    /// written in both files, where a change to one was silent in the other.
+    #[test]
+    fn the_scalar_bound_and_the_carrier_bound_are_one() {
+        for radius in [0.05, 1.0, 12.5, 500.0] {
+            let circle =
+                Arc::circle(DVec3::ZERO, radius, DVec3::X, DVec3::Z, &tol()).expect("a circle");
+            let carrier = segment_count(&Curve::Arc(circle), ChordBudget::DEFAULT);
+            assert_eq!(
+                ChordBudget::DEFAULT.segments_for(TAU, radius),
+                carrier,
+                "r={radius}: a drawn circle and a tessellated one must be chorded alike"
+            );
+            assert!(carrier.is_some(), "r={radius} is well inside the ceiling");
+        }
+    }
+
+    /// The scalar bound refuses what it cannot act on rather than returning a
+    /// count nobody measured: a span that is not a positive finite width, a
+    /// curvature that is not a finite magnitude, and an intermediate that
+    /// overflows before the ceiling could be consulted.
+    ///
+    /// Zero curvature is **not** one of those. It is one chord — the answer for a
+    /// straight span at any budget, and the reason a polygonal model meshes
+    /// identically however tight the budget gets.
+    #[test]
+    fn the_scalar_bound_refuses_what_it_cannot_measure() {
+        let budget = ChordBudget::DEFAULT;
+        for span in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(budget.segments_for(span, 1.0), None, "span {span}");
+        }
+        for der2 in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(budget.segments_for(1.0, der2), None, "der2 {der2}");
+        }
+        assert_eq!(budget.segments_for(1.0e6, 0.0), Some(1), "a straight span");
+
+        // The count itself overflowing is the refusal no comparison against the
+        // ceiling could make afterwards: `inf.ceil() as usize` saturates to a
+        // number, and every number is either under the ceiling or over it.
+        let tightest = ChordBudget::new(f64::MIN_POSITIVE).expect("positive");
+        assert_eq!(tightest.segments_for(1.0e300, f64::MAX), None);
     }
 
     /// An inscribed polyline under-measures, so the error has a **sign**: the

@@ -217,25 +217,6 @@ fn circumcircle(a: DVec2, b: DVec2, c: DVec2, tol: &Tolerance) -> Result<(DVec2,
     Ok((a + offset, offset.length()))
 }
 
-/// How many chords a full circle of `radius` needs to stay within `budget`.
-///
-/// D47's bound, `n = ceil(span * sqrt(max|r''| / (8 * b)))`, with a circle's own
-/// `span = 2 * PI` and `|r''| = radius`: the same count `kernel/tess.rs` gives
-/// the arc this polygon stands in for, so a drawn circle and a tessellated one
-/// are chorded alike.
-///
-/// `None` when the count is past [`ChordBudget::MAX_SEGMENTS`] — the vertex
-/// budget an edge may not exceed. Compared before the cast, because a float too
-/// large for `usize` saturates silently and would pass a check made after it.
-fn chord_count(radius: f64, budget: ChordBudget) -> Option<usize> {
-    let count = (std::f64::consts::TAU * (radius / (8.0 * budget.sagitta())).sqrt()).ceil();
-    match count <= ChordBudget::MAX_SEGMENTS as f64 {
-        // `count` is finite and in range, so the cast is exact.
-        true => Some((count as usize).max(MIN_CORNERS)),
-        false => None,
-    }
-}
-
 /// `corners` points of the circle about `center` through `start`, going
 /// counter-clockwise in the plane of `center`.
 fn ring(center: DVec3, radius: f64, start: DVec3, corners: usize) -> Vec<DVec3> {
@@ -298,8 +279,17 @@ impl Tool for Circle {
         if !radius.is_finite() || radius <= 0.0 {
             return Err(ToolError::DegenerateRadius { radius });
         }
-        let corners = chord_count(radius, ChordBudget::DEFAULT)
-            .ok_or(ToolError::RadiusTooLarge { radius })?;
+        // D47's bound, asked of the budget itself, with the two things a circle
+        // knows: its parameter span is a full turn and `|r''|` is the radius
+        // everywhere. That is the same call `kernel/tess.rs` makes for the arc
+        // this polygon stands in for, so the two cannot drift (`TOOL-45`).
+        // `None` means the count is past `ChordBudget::MAX_SEGMENTS`, and a
+        // circle nobody can chord within the vertex ceiling is refused rather
+        // than drawn coarser than the budget promises.
+        let corners = ChordBudget::DEFAULT
+            .segments_for(std::f64::consts::TAU, radius)
+            .ok_or(ToolError::RadiusTooLarge { radius })?
+            .max(MIN_CORNERS);
         let ring = ring(center, radius, start, corners);
         let curve = DrawnCurve::closed_polyline(ring, &workspace.tol)?;
         workspace.state.document.add_curve(curve);
@@ -445,10 +435,15 @@ mod tests {
     /// And it does not spend more chords than the budget asks for: one fewer
     /// would miss it. That is what makes this the budget's count rather than a
     /// safe over-estimate.
+    ///
+    /// Counted off the **drawn** curve since `TOOL-45`, not off a private helper
+    /// in this file — the helper is gone, and the property that matters is what
+    /// the tool stored.
     #[test]
     fn the_chord_count_is_not_generous() {
         for radius in [1.0, 12.5, 500.0] {
-            let corners = chord_count(radius, ChordBudget::DEFAULT).expect("in range");
+            let mut bench = Bench::default();
+            let corners = draw(&mut bench, (0.0, 0.0, 0.0), radius).points().len();
             let coarser = corners - 1;
             let half_angle = std::f64::consts::PI / coarser as f64;
             let sagitta = radius * (1.0 - half_angle.cos());
@@ -648,18 +643,25 @@ mod tests {
     }
 
     /// A circle too large to chord within the budget is **refused**, not drawn
-    /// coarser than promised — D47's rule, and the same one `tess.rs` follows.
-    /// The threshold is past anything at site scale: 54 km of radius.
+    /// coarser than promised — D47's rule, and since `TOOL-45` literally the
+    /// same code `tess.rs` follows. The threshold is past anything at site
+    /// scale: 54 km of radius.
+    ///
+    /// Asked of the budget directly at the extremes, because drawing a 54 km
+    /// circle to find out costs 15 708 corners of polyline for an arithmetic
+    /// answer.
     #[test]
     fn a_circle_past_the_chord_budget_is_refused() {
+        let span = std::f64::consts::TAU;
         assert!(
-            chord_count(50_000.0, ChordBudget::DEFAULT).is_some(),
+            ChordBudget::DEFAULT.segments_for(span, 50_000.0).is_some(),
             "54 km"
         );
-        assert!(chord_count(1.0e9, ChordBudget::DEFAULT).is_none());
+        assert!(ChordBudget::DEFAULT.segments_for(span, 1.0e9).is_none());
         // A radius whose count overflows every integer there is takes the same
-        // exit, because the comparison happens before the cast.
-        assert!(chord_count(1.0e300, ChordBudget::DEFAULT).is_none());
+        // exit: the float-to-int cast saturates rather than wrapping round to a
+        // plausible small count.
+        assert!(ChordBudget::DEFAULT.segments_for(span, 1.0e300).is_none());
 
         let mut bench = Bench::default();
         let mut tool = Circle::default();
