@@ -19,6 +19,8 @@ not carry an exported `AURORA_AGENT` between commands, and a claim recorded unde
 a shell fallback name identifies nobody (measured twice, D37). Ownership keys on
 the **stem** (everything before the first dot), so a claim from your earlier
 session is still yours. The naming rules live in the `task-coordination` skill.
+Keep the id for the end of the session too: `done` and `release` take it in the
+same position — see "Finish the claim" below.
 
 Load the **`task-coordination`** skill for the full workflow. The task graph is
 `.aurora/tasks.tsv`; per-task design notes are in `PLAN.md` under the same ID.
@@ -75,6 +77,29 @@ Corollaries:
   next task is obvious.
 
 ## Ending a session
+
+### Finish the claim, and name yourself (TOOL-40)
+
+The command that completes the task, and the one that hands it back when you
+could not finish it, both take your session id in the same position `claim`
+takes it:
+
+```sh
+./scripts/task.sh done <id> corona.<tag>     # verify, then complete
+./scripts/task.sh release <id> corona.<tag>  # could not finish; hand it back
+```
+
+Name yourself there for the same reason you name yourself when claiming (D37,
+above): it is the only thing that lets the tool tell the claim you hold from an
+id you mistyped, and a mistyped id completes someone else's task silently — the
+lock is theirs, and it disappears either way. The check is advisory. It warns
+and never refuses, so taking over a stale claim on purpose still works exactly
+as described under "Abandoning work" in the `task-coordination` skill.
+
+Leaving the id off is allowed and changes nothing else: with `AURORA_AGENT`
+dropped by the harness and several sessions recorded today, the tool cannot
+work out who you are and says nothing rather than guess. You just lose the one
+check, on the command where losing it costs the most.
 
 ### Commit your work (D45; mechanics revised by D54)
 

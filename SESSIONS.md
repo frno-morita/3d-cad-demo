@@ -13,6 +13,24 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-47` done (as `flame.20260808-201215-04e`): `done` now
+says *whose* break it is refusing, and `--wait` is the way through that is not
+`--force`.** When every file the failing leg named is outside the row's `files:`
+and inside another **live** claim's, the refusal opens with `NOT YOUR BREAK`,
+names file/row/owner, and exits **4** (new; documented in `usage`). `--wait
+[secs]` re-runs the *whole* gate until it clears — default 300 s, ceiling 3600,
+15 s polls — and stops the instant a failure names a file you own, so it can
+never spin on your own red code; `--wait` with `--force` is a usage error.
+**Next agent:** attribution is computed for `tests`/`clippy`/`fmt`/`wasm` only —
+the citations leg reports PLAN.md lines and now *says* it cannot attribute
+(0.4l's deleted-path case). Verification legs moved into `run_verification`,
+results in `V_FAILED`/`V_ADVICE`/`V_LEG`. Selftest **439 checks pass, 1 skipped**
+(+31), proved non-vacuous against two mutants. **No cargo total: my `done` ran
+fully green (tests/clippy/fmt/wasm/citations/shellcheck/selftest), and `F1b` broke
+`persist/doc.rs` against a widened `Document::from_parts` seconds later — `done`
+prints only "tests OK", which is `IDEA-149` exactly, and copying a neighbour's
+figure from a different tree state is what D41 forbids.**
+
 **2026-08-08** — **`TOOL-48` done (as `pulsation.20260808-202905-ee4`):
 `AGENTS.md` now spells `done <id> <your id>` and `release <id> <your id>`, so
 `TOOL-40`'s wrong-owner warning has a caller to resolve.** New subsection
