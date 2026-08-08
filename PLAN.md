@@ -5396,7 +5396,7 @@ notes from a premise it never re-read against the tree, and the next agent to
 claim that row inherits it as an instruction. `show`/`claim` print the section,
 so the cost lands on the claimer. Re-measure a note before implementing it.
 
-### TOOL-32 — `pick.rs` justifies a live design decision with evidence `0.5c` retired (filed by `0.5c`, 2026-08-08)
+### TOOL-32 — `pick.rs` justifies a live design decision with evidence `0.5c` retired (filed by `0.5c`, 2026-08-08) — done 2026-08-08
 
 **The evidence.** Two comments in `crate/src/pick.rs` argue for the scale-free
 edge-on test by naming a case that no longer occurs.
@@ -5422,6 +5422,26 @@ assertion — this is a false premise under a correct conclusion, and rewriting 
 conclusion is a behaviour change nobody has asked for. Do not touch
 `kernel/tess.rs` (`0.5c`'s, and done) or `crate/src/gumball.rs` / `crate/src/snap.rs`
 (`3.0a`'s): the claim is only in `pick.rs`.
+
+**Shipped (2026-08-08).** Comments only — no code, no tolerance, no assertion
+moved. The argument is now stated as arithmetic over sizes the model already
+carries: `|det| = 2 * area * |sin|`, so a constant `eps` tests `eps / (2 * area)`,
+which at `1e-8` is ~3e-10 rad on a 10 m x 3 m wall panel's triangle and 1e-2 rad
+(0.57°) on a millimetre-square detail face — seven orders apart and straddling
+`Tolerance::DEFAULT_ANGULAR` in both directions, so the constant is *stricter*
+than asked on large triangles and loose on small ones. The ~1e-4 m
+total-invisibility endpoint is kept but labelled defensive, since nothing here
+was shown to produce such triangles. The retired example is named as retired and
+the reader told not to restore it: refinement chords at `ChordBudget`
+(~87 mm on a 1 m quarter-arc, ~20 mm on a 50 mm fillet quadrant), and under
+`0.5b` a curved edge did not tessellate at all — so the example was never true,
+not merely stale. One thing deliberately NOT done: the test's name says
+*millimetre* where its triangle is 1e-6 m. It is cited twice as a D24 anchor
+(here and in `0.5c`'s section), so renaming it is a PLAN.md edit in another
+task's section for a cosmetic gain; instead the comment states the true size,
+says the name records the reachable *case*, and warns that raising the scale to
+1e-3 makes the regression vacuous (`|det|` becomes 1e-6 and the textbook epsilon
+passes).
 
 ### TOOL-45 — D47's chord bound is written twice (filed by `3.6`, 2026-08-08)
 
@@ -5484,6 +5504,46 @@ post-failure advice already names offending files. Do not add a checker or a
 lint leg: D41 cut process tooling, and the failure here is pre-action
 ignorance, not missed detection. Do not restate D35's worktree escape hatch —
 cite it, the way D41 left it recorded (the technique is by-hand now).
+
+### TOOL-48 — the wrong-owner warning cannot fire, because nothing tells an agent to pass its id (filed by `TOOL-40`, 2026-08-08)
+
+**The evidence, measured while shipping `TOOL-40` the same day.** `done` and
+`release` now warn when the claim they are finishing belongs to another agent
+(`scripts/task.sh#warn_foreign_claim`), and they resolve the caller from the
+three sources `claim` uses: the argument, `AURORA_AGENT`, then the one session
+recorded today. In this repo, on a normal day, **all three fail**. `AGENTS.md`
+and the `task-coordination` skill both spell the commands `./scripts/task.sh
+done <id>` and `./scripts/task.sh release <id>` — no caller — so there is no
+argument. `AURORA_AGENT` is empty (`env` showed no `AURORA` variable at all
+during `TOOL-40`, the fourth such measurement after D37's three). And
+`.aurora/session/` held eight stems recorded that day, so the last resort
+refuses to choose by design. Resolution therefore yields nothing, and
+`TOOL-40`'s rule for nothing is to stay silent. The guard is real, tested and
+unreachable by the recipe every agent actually types.
+
+**What done looks like.** The two recipes in `AGENTS.md` name the caller —
+`./scripts/task.sh done <id> <your session id>`, likewise `release` — with one
+clause saying why: it is what lets the tool tell "my claim" from "the id I
+mistyped", and it warns rather than refuses, so a deliberate stale-claim
+takeover still works. The `claim` recipe already passes the id explicitly and is
+the pattern to match, including D37's reason for passing it rather than
+exporting it.
+
+**What it must not do.**
+
+- **`AGENTS.md` is the whole file set.** `scripts/task.sh` is not yours:
+  `SETUP-3` queues on it, and the warning, its help text and `session`'s hint
+  already shipped under `TOOL-40`.
+- **Do not make the argument sound mandatory.** It is not, and it must not
+  become so (`TOOL-40`: resolution failing is a reason to say nothing, never to
+  block a completion). An agent that omits it gets today's behaviour.
+- **Do not restate the warning's wording** — it belongs to `scripts/task.sh` and
+  rewording it must not turn a document red.
+- The `task-coordination` skill's command table has the same gap and is **not**
+  in this row's files: it is owned by `TOOL-10`, `TOOL-21` and `TOOL-28`, all
+  done, so a row taking it would need three overlap waivers for one line. Fold
+  it into the next row that legitimately owns that file instead. `AGENTS.md` is
+  the half that matters: it is the one file every session reads unconditionally.
 
 ### TOOL-13 — row order is the priority signal and nothing checks it (promoted from `IDEA-46`, 2026-08-06)
 
@@ -5713,7 +5773,7 @@ gained the dependency when this row was filed.
 so a step that runs `lint` needs no change when they land. Naming the step after
 the *files* it gates rather than after today's rule list is what keeps that true.
 
-### TOOL-40 — `done` and `release` compare no owner (filed by `TOOL-28`, 2026-08-08)
+### TOOL-40 — `done` and `release` compare no owner (filed by `TOOL-28`, 2026-08-08) — done 2026-08-08
 
 *Numbered 40 rather than 34–37: four attempts at `max+1` collided with a
 concurrent session allocating by the same rule, inside seconds each time. Task
@@ -5763,6 +5823,35 @@ which is nowhere near anything that could have failed. The completion was real a
 exit was noise, and the next agent to see it will not know that. `mv`ing a
 finished temp file over this one swaps the inode instead, and every already-open
 reader keeps the version it started with. Applies to `task_selftest.sh` equally.
+
+**Shipped** (`picket.20260808-194704-057`, 2026-08-08). Two functions, both in
+`scripts/task.sh`: `scripts/task.sh#resolve_caller` reads the same three sources
+`claim` reads and returns **empty** instead of refusing, and
+`scripts/task.sh#warn_foreign_claim` prints the mismatch. `done` takes the caller
+as an optional bare word after the id (`done <id> [who]`, mirroring
+`claim <id> [who]`) and checks **before** the verification legs, not after: that
+is the last point at which the completion can still be interrupted, and it is the
+only placement that also fires on the *refusal* path, which is precisely when an
+agent is about to go and edit files belonging to a task that is not theirs. That
+placement is knowingly against D41's "warnings print last" finding, which was
+measured on `claim`, where nothing is destroyed and ~45 lines of `show` follow.
+
+Three things a later reader will otherwise re-litigate:
+
+- **The anchor string is `not by you`**, and both directions are asserted against
+  it — a different stem prints it, another *session of the owning stem* must not
+  (D33). Verified non-vacuous by running the suite against three broken copies:
+  warning removed → 8 red; stem compare replaced by full-id compare → exactly the
+  2 silence checks red; refuse-instead-of-warn → the 5 "still succeeds" checks red.
+- **A mistyped flag must not become an owner.** `-*` is still an unexpected-option
+  usage error, and a *second* bare word is one too, so the positional caller
+  cannot swallow a typo.
+- **It fires less often than it looks.** With `AURORA_AGENT` dropped by the
+  harness (measured empty here again) and two or more sessions recorded today —
+  this repo's normal state — the caller resolves to nothing and the check is
+  silent by design. So it bites only when an agent *passes* its id. `session`'s
+  hint now says so; `AGENTS.md` and the `task-coordination` skill still write
+  `done <id>` and `release <id>` with no owner, and neither is this row's file.
 
 ### TOOL-47 — `done` cannot say whose breakage it is refusing (filed by `TOOL-31`, 2026-08-08)
 
@@ -5815,6 +5904,31 @@ bad luck: it falls on exactly the rows that cannot cause it. Every non-Rust row
 pays it whenever any Rust agent is mid-flight, which with four to six parallel
 agents is most of the time — `TOOL-46` (`AGENTS.md`), `TOOL-40` and `TOOL-30`
 (`scripts/`) are all queued into it right now.
+
+**The prediction above came true within the hour** (`TOOL-40`, 2026-08-08, a
+shell-only row). Three refusals over ~17 minutes, every one attributable to
+`3.5` alone and none to a file `TOOL-40` owned: first the `command/tools` build
+(`boxes.rs`, `extrude_crv.rs`, `mint.rs`, `runner.rs`), then — once that
+compiled — `rustfmt` on three more of the same directory's files, then the
+citations leg, on four `PLAN.md` anchors orphaned by that row moving
+`command/tools/curve.rs` to `model/curve.rs`. That third one widens the row's
+evidence rather than repeating it: **the failing leg was not a Rust leg at all**,
+so a design that keys on "the finishing row owns no Rust" would still have
+refused. Attribution has to be per-failure, against the live claim that owns the
+named file, which is what the brief above already asks for. Polling `cargo
+check`, then `cargo fmt --check`, then `check_citations.sh` by hand between
+attempts is the `--wait` loop this row proposes, run manually.
+
+**The `citations` leg breaks the attribution you are about to write (added by
+`0.4l`, 2026-08-08).** Its findings name **`PLAN.md` lines**, not source files, so
+comparing "files named in the output" against the row's `files:` list decides
+nothing there: `0.4l`'s `done` passed tests, clippy, fmt and wasm and was refused
+on four anchors pointing at `crate/src/command/tools/curve.rs`, a file `3.5` had
+just moved — `done` duly printed the deleted path under "Files named in the
+output", which belongs to nobody's claim because it no longer exists. Whatever
+shape you pick, the leg that must answer "is this mine" from a `PLAN.md`
+line number is this one; the source-path comparison is only sound for the four
+Rust legs.
 
 ### TOOL-28 — `claim` checks the owner it is handed (D37, promoted from `IDEA-100`, 2026-08-07) — done 2026-08-08
 
@@ -7389,7 +7503,7 @@ calling `segments_cross` directly — same predicate one dispatch up, and it is
 where that module's own D12 note puts a caller so the arc arm lands in
 `geom::intersect` and not here.
 
-### 0.4l — two holes of one face may overlap unchecked (filed by `0.4k`, 2026-08-08)
+### 0.4l — two holes of one face may overlap unchecked (filed by `0.4k`, 2026-08-08) — done 2026-08-08
 
 **Evidence, and it is the module's own writing.**
 `crate/src/kernel/topo/validate.rs` lists in its header exactly what it does not
@@ -7434,6 +7548,94 @@ deserves its own row.
 one `0.4j` and `0.4k` name: ask the loops for their polygons and route the
 verdict through `crate/src/kernel/geom/intersect.rs#pub fn edges_cross`, so an
 arc costs a `FlatEdge` variant there rather than a rewrite here.
+
+**The call the brief asked for, recorded: both hole-against-hole shapes raise
+`Defect::LoopsCross`, the nested one included.** The alternative — nesting as
+`Defect::LoopNotContained`, matching the corner-test/edge-test split — was
+rejected on `0.4c`'s own precedent one level up, which is the closest thing in
+the repo to this question: at the shell level the *corner*-detected sibling
+overlap raises `ShellsOverlap`, a **pair**, and `ShellNotContained` is kept for
+"outside the outer" alone. The axis that picks the variant is therefore which
+loops are compared, not which test saw it, and the parallel now reads
+`ShellNotContained`/`LoopNotContained` against the outer, `ShellsOverlap`/
+`LoopsCross` against a sibling. Naming one loop of a pair would also send the
+reader hunting for the other, which is the complaint `LoopsCross` was split out
+over in the first place.
+
+**What that cost, since it is not free.** A nested pair crosses nowhere, so the
+variant's `Display` no longer says "cross": it reads "loops A and B of face F
+overlap: a hole lies inside the boundary and clear of every other hole", true of
+all three shapes it can now raise. `0.4k`'s sharper wording for the boundary case
+— "its hole leaves the face between two corners" — moves into the variant's own
+doc comment, where the crossing/nesting split is spelled out for a programmer.
+The trade is deliberate: a message that lies for one of its shapes is worse than
+one that states the rule for all of them, and the variant *name* is read where
+the doc that qualifies it is. Renaming it to `LoopsOverlap` would have been the
+tidier third option and was refused as churn a day after `0.4k` minted it, with
+`PLAN.md`'s completed sections citing it.
+
+**Shipped:** `crate/src/kernel/topo/validate.rs#fn check_loop_containment` grew a
+second traversal over `face.inners()` pairs, mirroring
+`crate/src/kernel/topo/validate.rs#fn check_shell_containment` down to the defect
+order (boundary defects first in hole order, then pairs in pair order) and the
+no-skip rule for a hole already reported. The corner half is
+`crate/src/kernel/topo/validate.rs#fn any_corner`, the 2D twin of `probe_vertices`
+with the same `inside: bool` and the same fail-open reading of a refusal, and the
+existing hole-against-boundary check now goes through it too. Two tests, each
+verified to fail with the new traversal disabled: a **plus** of two bars whose
+every corner is outside the other bar (only the edge test can see it; 28 m³
+against a truth of 29) and a hole **swallowed** by a larger hole whose rings cross
+nowhere (only the corner test can see it; 19 m³ against 20), both run at the
+origin and at `Placement::far_corner`, with two *disjoint* holes asserted valid
+first — nothing in `test_shapes` had built a two-holed face before this row, so
+the false-positive case had never been asked either.
+
+### 0.4m — a loop that crosses itself validates clean (filed by `0.4l`, 2026-08-08)
+
+**Evidence, measured while finishing `0.4l` rather than inferred.** With `0.4l`
+in, `crate/src/kernel/topo/validate.rs`'s blind-spot list has one 2D entry left,
+and it is the one the module has carried since `0.4c`: a loop that crosses
+**itself**. A 6x6x1 prism whose single hole is a bow tie —
+`[(1,1), (1,4), (4,1), (4,4)]` — reports `solid_volume` **36.0 m³** and
+`validate_solid` **`[]`**: the hole's two lobes have equal and opposite signed
+area, so a hole the modeller drew removes *nothing at all* and nothing says so.
+Lopsided is worse because the number looks plausible:
+`[(5,5), (5,1), (1,4), (1,1)]` reports **34.0 m³** with zero defects, where the
+hole's actual footprint (the union of its lobes, 50/7 m²) leaves **28.86**.
+
+**It is only half-caught today, and by accident.** The same bow tie as an *outer*
+profile does get reported — a symmetric one as `Defect::InvertedShell` (volume
+0.0) and a lopsided one as `Defect::LoopWindingReversed` on both caps — because
+the lobes cancel in the signed area those two checks read. Both diagnoses send
+the reader after a winding or a normal, which are correct. `kernel/ops/extrude.rs`
+refuses the profile on the producer side as `SelfIntersectingRing`, so this is
+the same producer/validator asymmetry `0.4g`/`0.4k` closed for the boundary case,
+one entry further down.
+
+**Done looks like** a face whose outer loop or whose hole is a bow tie reporting
+a defect that names the *loop* and says it crosses itself, with the two measured
+fixtures above pinned (the silent 36.0 and the plausible 34.0), and the module
+header's blind-spot list carrying no 2D entry at all.
+
+**What it must not do.** Do not point
+`crate/src/kernel/topo/validate.rs#fn rings_cross` at one ring twice: it
+deliberately skips **no** pair, and its doc says why — two *distinct* loops of one
+face are not entitled to a shared corner, whereas every ring shares one between
+each adjacent pair of its own edges. The self test is a second traversal with the
+adjacent-edge skip `kernel/ops/extrude.rs#fn check_crossing_segments` already
+has; read that one before writing this one. **The `Defect` question is yours and
+must be recorded:** this fault is *one* loop, and every pair variant here names
+two — `Defect::LoopsCross` with `boundary == other` would be a lie of a different
+kind than the one `0.4l` weighed, so a new variant is the likely answer and, on
+`0.4l`'s reasoning, the diagnosis a reader can act on decides it. Keep the
+fail-open reading of `Crossing::Indeterminate` (the header states why it differs
+from `kernel/ops`) and do not touch `polygon_contains_point`'s `None` band, which
+is `shell_contains_point`'s too.
+
+**D12 — the extension it leaves room for** is `0.5c`'s arc-sided loop, the same
+one `0.4j`, `0.4k` and `0.4l` name: build the edges through
+`crate/src/kernel/geom/intersect.rs#pub fn edges_cross` so an arc costs a
+`FlatEdge` variant there and not a rewrite here.
 
 ### 0.4i — shared fixtures gain a placement (from `0.4h`, 2026-08-07) — done 2026-08-08
 
@@ -8361,11 +8563,12 @@ will hit that are not obvious from reading the trait:
   `Snapshot`, and the runner takes exactly one undo record for that and none for
   anything else (**D48**). A `Box` that reported `Context` would build geometry
   the user cannot undo.
-- **The profile comes from `crate/src/command/tools/curve.rs#pub struct
-  CurveStore`**, reachable as `Workspace::curves`, and a `DrawnCurve` is a point
-  list: `Profile::polygon(curve.points(), &[])` closes the ring itself, so an
-  open two-point `Line` correctly fails `ExtrudeError::RingTooShort` rather than
-  silently extruding a sliver.
+- **The profile comes from the drawn curves** — `Workspace::curves`, a
+  session store, when this row shipped; `3.5` moved them into the document and
+  the reader is now `crate/src/model/document.rs#pub fn curves`. Either way a
+  polyline is a point list: `Profile::polygon(curve.points(), &[])` closes the
+  ring itself, so an open two-point `Line` correctly fails
+  `ExtrudeError::RingTooShort` rather than silently extruding a sliver.
 
 **One addition this row should make, because it owns the directory and `3.4`
 does not** (filed by `3.2`, 2026-08-08). `ToolRunner::handle` takes a
@@ -8441,7 +8644,8 @@ complete. Four decisions worth reading before the next row touches this
 directory:
 
 - **A closed curve is a flag, never a repeated corner.** `DrawnCurve` gained
-  `crate/src/command/tools/curve.rs#pub fn closed_polyline` and `is_closed`, the
+  `crate/src/model/curve.rs#pub fn closed_polyline` and `is_closed` (in
+  `command/tools/curve.rs` until `3.5` moved the type to `model/`), the
   extension that type named when `3.2` built it open-only. A ring stores each
   corner once and `segment_count` counts the closing side; storing the first
   corner twice instead would reach `extrude` as `CoincidentCorners`, and the
@@ -8799,6 +9003,40 @@ Filed as `1.5a`: the refusal predicate and the "what a restore invalidates" rule
 are the host-testable halves, and both want a pure module that this row could
 not create.
 
+### 3.8 — draw the document's curves (filed by `3.5`, 2026-08-08)
+
+**Evidence.** `3.7` made a click place a point, so a user can draw a `Line`,
+`Polyline`, `Rectangle` or `Circle` end to end with the mouse and be shown
+**nothing**: the rubber band is the preview and it vanishes at commit, because
+nothing renders a curve. `3.5`'s brief named this and deliberately left it —
+"a renderer written against `CurveStore` first would be written twice" — and
+`3.5` has now removed that objection by making a curve a document object. What
+is left is the gap itself, and it is now worse in one specific way: before
+`3.5` the invisible curve also died with the session, so there was little to
+see; now it is saved, undoable state the user cannot see.
+
+**What done looks like.** `crate/src/model/document.rs#pub fn curves` is a
+third producer in `App::rebuild_overlay`, which clears once and calls one
+function per producer — its own doc says a third is added by adding a call, so
+this is the seam, already open. Every curve is drawn as its segments, and a
+**closed** curve draws the closing side: `crate/src/model/curve.rs#pub const fn
+is_closed` is a flag, not a repeated corner, so a producer that ignores it
+draws three sides of every rectangle. Undo removes a curve from the overlay,
+because the overlay is rebuilt from the document and the document is what undo
+restores.
+
+**The enum is deliberate — match it, do not flatten it.** `DrawnCurve` has one
+variant today and holds room for `Curve::Arc` (D17). Write
+`let DrawnCurve::Polyline(polyline) = curve;` and let the day an arc is minted
+be a compile error here: an arc drawn as its defining polygon is exactly the
+silent wrongness the enum exists to prevent.
+
+**What it must not do.** No selection, no highlight, no hit-testing — picking a
+curve is a later row and needs `3.0`'s snap candidates extended to curves. No
+change to `model/` or `command/tools`: this row reads the document and draws.
+And it owns `wasm_api.rs`, which is contended — `TOOL-33`, `1.5` and `F2` are
+ahead of it in that queue, which is why the deps run through `F2`.
+
 ### 1.5a — host-test the id reuse that forces undo to drop its caches (filed by `1.5`, 2026-08-08)
 
 **Evidence.** `1.5` had to establish, from reading alone, that a restore
@@ -8856,7 +9094,7 @@ list does not change.
 revision stamp above, which `App::rebuild_overlay` and `adopt_document_solids`
 both already name as the answer if either ever measures badly.
 
-### 3.5 — drawn curves become document objects (filed by `3.2`, 2026-08-08)
+### 3.5 — drawn curves become document objects (filed by `3.2`, 2026-08-08) — done 2026-08-08
 
 **Evidence.** `D48` put drawn curves in a session-scoped `CurveStore` and stated
 the cost in the same breath: the undo ring holds `Snapshot`s, the store is not in
@@ -8903,7 +9141,8 @@ contended file with a queue: see `TOOL-33` and `1.5`.
 
 **Added by `3.6`, 2026-08-08 — a curve is now open OR closed, and the document
 representation must carry that.** `3.6` gave `DrawnCurve` a `closed` flag
-(`crate/src/command/tools/curve.rs#pub fn closed_polyline`): `Rectangle` and
+(`crate/src/model/curve.rs#pub fn closed_polyline`, in `command/tools/` when
+`3.6` wrote this): `Rectangle` and
 `Circle` produce rings, `Polyline`'s `Close` produces one, and the corners of a
 ring are stored **once** — the closing segment is the flag, not a repeated
 point. Two consequences for this row, both cheap if known in advance and
@@ -8919,6 +9158,55 @@ expensive if not:
   extrude identically today. That is why `3.6` did not need to touch it — but it
   means nothing will fail loudly if the flag is dropped here, so the check is
   yours to make rather than the test suite's.
+
+**What shipped, and the shape question this row owed an answer to**
+(2026-08-08). A drawn curve is **a second arena on `Document`**, not an
+`Element` with curve geometry — `crate/src/model/curve.rs#pub enum DrawnCurve`,
+held by `crate/src/model/document.rs#pub fn add_curve` and read by
+`Document::curves`, with `DrawnCurveId` beside `ElementId`/`LevelId`. The
+reason is meaning, not cost: an `Element` is a class, a level, a provenance, a
+placement, property sets and a place in the relation store, and a construction
+line answers to none of them (IFC calls free-standing geometry an
+`IfcGeometricCurveSet`, not an `IfcElement`). Made an element, a curve would
+enter `element_count`, `elements_on_level` and every cardinality walk, each of
+which would then need "unless it is a curve" — the shape of a type asked to be
+two things. `ExtrudeCrv` is the bridge instead: a curve is authored input, and
+running it through the kernel is what mints the building element. The file list
+this row was given had already decided it — `element.rs` is not in it.
+
+Four consequences the next agent should have:
+
+- **`CurveStore` is retired, not cached**, and `ToolRunner` now owns *no* state
+  a tool writes: `Workspace` lost its `curves` field, so there is one place to
+  write and one undo rule rather than one of each per store. `Line`,
+  `Polyline`, `Rectangle` and `Circle` report `Effect::Model`; **the runner did
+  not change**, which is the property `3.2` built for and D48 predicted.
+  `Effect::Context` now has no producer and stays for D38's CPlane command,
+  which is the category it always described.
+- **`DrawnCurve` is an enum with one variant**, `Polyline(Polyline)` — the
+  shape `Surface` has, holding the `Curve::Arc` room D17 gates. The enum is the
+  point: a reader must name the variant, so an arc lands as a *compile error*
+  in `ExtrudeCrv` rather than a renderer quietly drawing a polygon. Closedness
+  sits on the polyline, not beside the enum, because a full circle is not "an
+  arc with a flag" — its sweep says so. Constructors stay on `DrawnCurve`
+  (`polyline`, `closed_polyline`), which is also why no tool ever has to name
+  `model::Polyline` beside the `Polyline` *tool*; only `runner.rs`'s tests do,
+  and they alias it.
+- **`persist` drops every drawn curve, silently, and that is a filed defect.**
+  `Document::from_parts` documents itself as the one place listing every field
+  so a new one is a compile error at the decoder — `3.5` could not honour that,
+  because the error lands in `crate/src/persist/doc.rs`, which `F4` holds and
+  this row does not own. The arena is defaulted empty there with the defect
+  named in the doc comment. Latent today (nothing outside `persist`'s own tests
+  encodes), and the follow-up row must write a **kind tag** per curve: the file
+  format, not the in-memory type, is where the arc extension becomes
+  irreversible.
+- **Drawing them is still unrendered and still unfiled.** The note above about
+  `3.7` stands unchanged except for its target: the thing to draw is now
+  `Document::curves`, the producer seam is `App::rebuild_overlay`, and that row
+  owns `wasm_api.rs` — contended, see `TOOL-33` and `1.5`. `wasm_api.rs`'s
+  field doc for `runner` still says "and the session-scoped curves they write",
+  which is now false; `3.5` does not own that file either.
 
 ### 3.4 — Phase 3 reaches the app (filed 2026-08-08, done 2026-08-08)
 
@@ -9292,8 +9580,9 @@ Four findings, all of which change what the next claimer builds.
    `Topology`**: the only two production `Topology::add_edge` calls take their
    curve from `crate/src/kernel/ops/extrude.rs#fn chord`, which returns
    `Curve::Line` unconditionally for cap *and* lateral edges, and a drawn curve
-   lives as a point list in
-   `crate/src/command/tools/curve.rs#pub struct CurveStore`, never in topology.
+   lives as a point list in `crate/src/model/curve.rs#pub struct Polyline`
+   (a session `CurveStore` when this was written; `3.5` moved it into the
+   document), never in topology.
    So the TOPO codec routes every curve through **one** function that writes
    the variant tag and refuses `Curve::Arc` with a typed error, on both the
    encode and the decode side. That reserves the tag without accepting a form
@@ -9443,6 +9732,53 @@ stop and file it.
 
 **D12 room.** The interface IS the named extension point (PERSISTENCE.md
 §7.4): a cloud backend later implements the same five methods.
+
+### F1b — the `DOC ` chunk must carry the curve arena (filed by `3.5`, 2026-08-08)
+
+**Evidence, and it is a defect rather than a gap.** `3.5` gave `Document` a
+third arena (`crate/src/model/document.rs#pub fn add_curve`) and could **not**
+extend the decoder to match: `crate/src/model/document.rs#pub(crate) const fn
+from_parts` says in its own doc comment that it is "the one place that lists
+every field, so a field added later is a compile error here rather than a value
+silently dropped on load" — and honouring that guard produces a compile error
+in `crate/src/persist/doc.rs`, which `F4` holds and `3.5` did not own. So the
+arena is defaulted empty there, the exception is written into that doc comment,
+and **a save/load cycle drops every drawn curve, silently**. That is the exact
+state the guard exists to prevent.
+
+**Why it is not yet urgent, and when it becomes so.** Nothing outside
+`persist`'s own tests calls `encode` today, so the loss is latent. `F2` is the
+row that puts save and load behind a file menu; the day it lands, a user draws
+a plan, saves, reopens and finds their setting-out lines gone. `F2` is neither
+a dependency nor a dependent of this row — they share no file — so the
+ordering is the user's call, not the graph's.
+
+**What done looks like.** `from_parts` takes the curve arena, so the guard
+above is true again with no exception written into it. The `DOC ` chunk carries
+the arena in raw-parts form beside the element and level arenas — slot index,
+generation and free list preserved (PERSISTENCE.md §4.3.5) — a document with
+curves round-trips to an equal document, and equal documents still encode to
+identical bytes (§4.3.1). Each curve goes back through
+`crate/src/model/curve.rs#pub fn polyline` or `closed_polyline` rather than
+being assembled: the document's tolerance is decoded first (that is why it is
+first), so the checked constructors are available and §4.3.3 applies unchanged.
+
+**The one thing this row must get right: write a KIND TAG per curve.** A
+`DrawnCurve` is an enum with one variant precisely because
+`crate::kernel::topo::Curve::Arc` is the extension D17 gates, and the *file
+format* is where that choice stops being reversible — a bare point list per
+curve cannot later say "this one is an arc" without a version bump. Reserve
+tag `1` and refuse it on both sides with a typed error, exactly as
+`crate/src/persist/topo.rs#fn put_curve` already does for `Curve::Arc`. D12:
+adding an accepted form later is backwards-compatible, removing one is not.
+
+**What it must not do.** Do not widen `DrawnCurve` or `Polyline` to make
+encoding convenient — `Polyline`'s fields are private so that every value has
+been checked, and a `pub(crate)` verbatim rebuild is only justified if a
+constructor genuinely cannot reproduce the stored value (the `CPlane`/`Arc`
+case `F1a` records; a polyline is not one, because it stores what it is given).
+Do not put curves in the `TOPO` chunk: a drawn curve is model state and carries
+no topology.
 
 ### F4 — mesh exporters: glTF, OBJ, STL (filed 2026-08-08)
 

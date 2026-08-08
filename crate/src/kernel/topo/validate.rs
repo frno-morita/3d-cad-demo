@@ -43,6 +43,7 @@
 //! | Each void lies inside the outer shell, and voids do not overlap | [`Defect::ShellNotContained`], [`Defect::ShellsOverlap`] |
 //! | A face's hole lies inside its outer boundary | [`Defect::LoopNotContained`] |
 //! | ...and does not cross it, edge against edge | [`Defect::LoopsCross`] |
+//! | ...nor overlap another hole of the same face | [`Defect::LoopsCross`] |
 //! | Names agree with the adjacency they claim | [`Defect::NameRoleMismatch`], [`Defect::NameAdjacencyMismatch`] |
 //! | No more faces meet at a vertex than a name can record | [`Defect::UnnameableVertex`] |
 //!
@@ -64,14 +65,16 @@
 //! A face's loops are sampled at their corners **and**, since `0.4k`, tested
 //! edge against edge, so the 2D twin of the first — a hole whose corners all sit
 //! inside a concave boundary and whose edges leave through the reflex notch — is
-//! caught rather than deferred. Two 2D gaps remain, and both are now a matter of
-//! scope rather than of cost, since the predicate they want is already imported
-//! here:
+//! caught rather than deferred. Since `0.4l` both questions are asked of every
+//! *pair* of loops rather than of each hole against the boundary alone, so two
+//! holes that share area — crossing, or one swallowed by the other — are caught
+//! as well. One 2D gap remains, and it is a matter of scope rather than of cost:
 //!
-//! - a face's hole overlapping *another hole* on the same face (only
-//!   hole-against-boundary is asked, at either level of detail);
 //! - a loop that crosses **itself**, which `kernel/ops/extrude.rs` refuses on the
-//!   producer side as `SelfIntersectingRing` and nothing rejects here.
+//!   producer side as `SelfIntersectingRing` and nothing rejects here. It wants a
+//!   traversal neither pass here performs — one ring against itself, skipping the
+//!   adjacent edges every ring shares a corner between, which distinct loops of
+//!   one face are not entitled to and this file therefore does not do.
 //!
 //! They are also *refusal* limited, which is a second thing and narrower since
 //! `0.4j`: [`shell_contains_point`] answers `None` near a face, `probe_vertices`
@@ -367,30 +370,43 @@ pub enum Defect {
         /// Its inner loop, found (partly) outside the outer one.
         boundary: LoopId,
     },
-    /// Two loops of one face cross: every corner of the hole is where it should
-    /// be and an *edge* between two of them is not.
+    /// Two loops of one face are wrongly placed against **each other**: they
+    /// share area they must not.
+    ///
+    /// Two shapes reach this, and `0.4l` widened it from the first to both —
+    /// which is the extension its own **D12** note reserved, so the variant is
+    /// unchanged and only its traversal grew:
+    ///
+    /// - a hole and the loop it *crosses*, edge against edge: every corner of
+    ///   the hole is where it should be and an edge between two of them is not.
+    ///   `other` is the outer boundary when the hole leaves the face through a
+    ///   reflex notch, and a sibling hole when two holes interlock.
+    /// - a hole nested **inside another hole**, whose rings cross nothing at
+    ///   all, so only a corner test sees it. Its area is then subtracted twice.
     ///
     /// Separate from [`Defect::LoopNotContained`] because the two say different
-    /// things to whoever has to fix the solid. That one names a corner-level
-    /// escape — the hole is somewhere else — and this one names a hole that
-    /// looks right at every corner and leaves through a reflex notch in between,
-    /// which is the fault a reader will otherwise hunt for at the corners and
-    /// not find. `kernel/ops/extrude.rs` splits its own diagnosis along exactly
-    /// this line (`HoleOutsideBoundary` against `CrossingRings`), and a producer
-    /// and a validator disagreeing about what to call one fault is how the two
-    /// stop being readable together.
+    /// things to whoever has to fix the solid, and the line between them is
+    /// *which loops*, not which test found it. That one names a hole in the
+    /// wrong place against the face's **boundary** — the same failure as
+    /// [`Defect::ShellNotContained`] one level down — and this one names a
+    /// **pair**, as [`Defect::ShellsOverlap`] does at the shell level, for the
+    /// same reason: naming one of two loops sends the reader hunting for the
+    /// other. `kernel/ops/extrude.rs` splits its own diagnosis along the same
+    /// line (`HoleOutsideBoundary` against `CrossingRings`), and a producer and
+    /// a validator disagreeing about what to call one fault is how the two stop
+    /// being readable together.
     ///
-    /// Both loops are named because the pair is the fault, and because of the
-    /// extension it leaves room for (**D12**): `other` is the face's outer
-    /// boundary in every case this can raise today, and the remaining 2D blind
-    /// spot in this module's header — a hole overlapping *another hole* — is the
-    /// same defect over a pair this variant can already express.
+    /// The name says `Cross` because that is what raises it in the common case;
+    /// [`Display`](fmt::Display) deliberately does **not**, since a nested pair
+    /// crosses nowhere and a diagnostic that sent its reader looking for an
+    /// intersection there would cost more than the sharper wording buys.
     LoopsCross {
         /// The face.
         face: FaceId,
-        /// The inner loop whose edge left.
+        /// The inner loop in the wrong place: the one whose edge left, or the
+        /// one found inside another hole.
         boundary: LoopId,
-        /// The loop it crossed.
+        /// The loop it crossed, or the hole that swallowed it.
         other: LoopId,
     },
 }
@@ -543,7 +559,7 @@ impl fmt::Display for Defect {
                 other,
             } => write!(
                 f,
-                "loops {} and {} of face {} cross, so its hole leaves the face between two corners",
+                "loops {} and {} of face {} overlap: a hole lies inside the boundary and clear of every other hole",
                 boundary.entity().index(),
                 other.entity().index(),
                 face.entity().index()
@@ -1010,7 +1026,7 @@ fn check_face(
     check_loop_containment(topo, face_id, tol, defects);
 }
 
-/// A face's holes must lie inside its outer boundary.
+/// A face's holes must lie inside its outer boundary, and clear of one another.
 ///
 /// The same failure as [`Defect::ShellNotContained`] one level down, and one
 /// dimension cheaper: every loop of a face is on one surface by construction, so
@@ -1041,6 +1057,25 @@ fn check_face(
 /// happen to meet. Hence at most one defect per hole still. The crossing test
 /// also runs when every corner was *refused*, which is the case a hole tangent
 /// to its boundary produces.
+///
+/// # Hole against hole (`0.4l`)
+///
+/// Both questions are then asked of each **pair of holes**, which is the last
+/// 2D case this module's header used to defer: two holes that share area
+/// subtract it twice, so the face measures less material than it bounds —
+/// [`Defect::ShellsOverlap`]'s failure one level down, and that variant exists
+/// because the shell-level version was worth catching. The corner test carries
+/// the *nested* pair, whose rings cross nowhere; the crossing test carries the
+/// interlocked pair, whose corners are each outside the other hole. A pair that
+/// merely straddles trips whichever runs first, and one defect per pair is all
+/// either raises.
+///
+/// The traversal mirrors [`check_shell_containment`] deliberately, down to the
+/// order defects come out in: every hole-against-boundary defect first, in the
+/// face's own hole order, then every hole-against-hole defect in pair order.
+/// A hole already reported against the boundary is **not** skipped here — a hole
+/// in the wrong place can also swallow its neighbour, and the pair is a separate
+/// thing to fix.
 ///
 /// # The verdict is not here (`0.2b`)
 ///
@@ -1081,15 +1116,13 @@ fn check_loop_containment(
     };
 
     let boundary: Vec<DVec2> = outer.iter().map(|&p| flatten(p)).collect();
+    let mut holes: Vec<(LoopId, Vec<DVec2>)> = Vec::with_capacity(face.inners().len());
     for &inner in face.inners() {
         let Some(polygon) = topo.loop_polygon(inner) else {
             continue;
         };
         let hole: Vec<DVec2> = polygon.iter().map(|&p| flatten(p)).collect();
-        let escapes = hole
-            .iter()
-            .any(|&p| polygon_contains_point(&boundary, p, tol) == Some(false));
-        if escapes {
+        if any_corner(&boundary, &hole, false, tol) {
             defects.push(Defect::LoopNotContained {
                 face: face_id,
                 boundary: inner,
@@ -1101,7 +1134,46 @@ fn check_loop_containment(
                 other: face.outer(),
             });
         }
+        holes.push((inner, hole));
     }
+
+    for (index, (first, first_ring)) in holes.iter().enumerate() {
+        for (second, second_ring) in &holes[index + 1..] {
+            // Same order of questions as `check_shell_containment`, and the same
+            // reading of the pair: `boundary` is the loop found inside the
+            // other, `other` the one containing it. A crossing pair contains
+            // neither, so it takes the traversal's order — the fault is the
+            // pair, and the two names are printed together.
+            let found = any_corner(first_ring, second_ring, true, tol)
+                .then_some((*second, *first))
+                .or_else(|| {
+                    any_corner(second_ring, first_ring, true, tol).then_some((*first, *second))
+                })
+                .or_else(|| rings_cross(first_ring, second_ring, tol).then_some((*second, *first)));
+            if let Some((boundary, other)) = found {
+                defects.push(Defect::LoopsCross {
+                    face: face_id,
+                    boundary,
+                    other,
+                });
+            }
+        }
+    }
+}
+
+/// Does any corner of `probe` land `inside` (or, for `false`, outside)
+/// `container`?
+///
+/// The 2D twin of [`probe_vertices`], and it fails open the same way: a corner
+/// [`polygon_contains_point`] refuses to place — one within `tol.join()` of the
+/// container's ring — answers neither question, so a hole drawn flush against
+/// what it is being compared with is no evidence of anything. That convention is
+/// this module's header's, and it is why the crossing test still runs when every
+/// corner was refused.
+fn any_corner(container: &[DVec2], probe: &[DVec2], inside: bool, tol: &Tolerance) -> bool {
+    probe
+        .iter()
+        .any(|&p| polygon_contains_point(container, p, tol) == Some(inside))
 }
 
 /// Does any edge of `ring` cross any edge of `other`, both already flattened
@@ -3082,6 +3154,169 @@ mod tests {
                 assert!(
                     face.inners().contains(boundary),
                     "and the crosser is one of that face's holes"
+                );
+            }
+            assert_eq!(
+                defects,
+                validate_solid(&topo, solid, &tol()),
+                "same defects, same order, across runs"
+            );
+        }
+    }
+
+    /// `0.4l`, and the last 2D case this module's header deferred: two holes of
+    /// one face that share area subtract it twice, so the face — and the solid
+    /// swept from it — measures less material than it bounds. That is
+    /// [`Defect::ShellsOverlap`]'s failure one level down, over the pair
+    /// [`Defect::LoopsCross`] was already shaped to name.
+    ///
+    /// This is the half no corner test can see: a **plus** of two bars, each of
+    /// whose four corners lies outside the other bar, asserted below rather than
+    /// assumed. Only the edge test `0.4k` imported reaches it.
+    ///
+    /// The silent case comes first and matters more, because a containment
+    /// check's likely failure is a false positive on legitimate geometry, and
+    /// two disjoint holes in one face is the most ordinary thing a modeller
+    /// draws. Nothing in `test_shapes` built a two-holed face before this row,
+    /// so it had never been asked.
+    #[test]
+    fn two_holes_that_cross_are_reported_and_disjoint_ones_are_not() {
+        let square = rectangle(DVec2::ZERO, DVec2::splat(6.0));
+        let (topo, solid) = prism(
+            &square,
+            &[
+                &hole(DVec2::splat(1.0), DVec2::splat(2.0)),
+                &hole(DVec2::splat(4.0), DVec2::splat(5.0)),
+            ],
+            1.0,
+        );
+        assert_valid(&topo, solid);
+        assert!(
+            (topo.solid_volume(solid).expect("live") - 34.0).abs() < 1e-12,
+            "36 m3 less two 1 m2 holes, both of which are real"
+        );
+
+        // The plus: a 4x1 bar across a 1x4 one, sharing the 1 m2 square in the
+        // middle. Both stay well clear of the boundary, so nothing here is a
+        // hole-against-boundary defect wearing a disguise.
+        let across = hole(DVec2::new(1.0, 2.0), DVec2::new(5.0, 3.0));
+        let up = hole(DVec2::new(2.0, 1.0), DVec2::new(3.0, 5.0));
+        for (ring, other) in [(&across, &up), (&up, &across)] {
+            for &corner in ring {
+                assert_eq!(
+                    polygon_contains_point(other, corner, &tol()),
+                    Some(false),
+                    "{corner} is outside the other hole: no corner test can see this pair"
+                );
+            }
+        }
+        assert!(
+            rings_cross(&across, &up, &tol()),
+            "and their edges do cross, which is the only thing that can"
+        );
+
+        // Placed as well as at the origin, for `0.4i`'s reason: the flattening
+        // is about a corner of the outer loop, so no answer here may move.
+        for at in [
+            Placement::ORIGIN,
+            Placement::far_corner(DVec3::new(6.0, 6.0, 1.0)),
+        ] {
+            let (topo, solid) = prism_placed(at, &square, &[&across, &up], 1.0);
+            if at == Placement::ORIGIN {
+                assert!(
+                    (topo.solid_volume(solid).expect("live") - 28.0).abs() < 1e-12,
+                    "the symptom: 28 m3 against a truth of 29, the shared square twice"
+                );
+            }
+            let defects = validate_solid(&topo, solid, &tol());
+            assert_eq!(
+                defects.len(),
+                2,
+                "at {at:?}: one pair on each cap, and nothing else: {}",
+                report(&defects)
+            );
+            for defect in &defects {
+                let Defect::LoopsCross {
+                    face,
+                    boundary,
+                    other,
+                } = defect
+                else {
+                    panic!("at {at:?}: {defect} should name the pair")
+                };
+                let face = topo.face(*face).expect("live face");
+                assert_ne!(boundary, other, "a loop does not overlap itself");
+                assert!(
+                    face.inners().contains(boundary) && face.inners().contains(other),
+                    "both loops named are holes of the face, not its boundary"
+                );
+            }
+            assert_eq!(
+                defects,
+                validate_solid(&topo, solid, &tol()),
+                "same defects, same order, across runs"
+            );
+        }
+    }
+
+    /// The other half of `0.4l`, and the mirror image of the one above: a hole
+    /// wholly inside another hole crosses **nothing**, so the edge test is blind
+    /// to it and only the corner test answers — the same split
+    /// [`check_loop_containment`] already had against the boundary.
+    ///
+    /// The defect names the *contained* loop as the one in the wrong place and
+    /// the loop that swallowed it as `other`, which is
+    /// [`Defect::ShellsOverlap`]'s reading of a pair, one level down.
+    #[test]
+    fn a_hole_swallowed_by_another_hole_is_reported() {
+        let square = rectangle(DVec2::ZERO, DVec2::splat(6.0));
+        let big = hole(DVec2::splat(1.0), DVec2::splat(5.0));
+        let small = hole(DVec2::splat(2.0), DVec2::splat(3.0));
+        assert!(
+            !rings_cross(&big, &small, &tol()),
+            "the premise: nothing crosses, so the edge test cannot see this face"
+        );
+        for &corner in &small {
+            assert_eq!(
+                polygon_contains_point(&big, corner, &tol()),
+                Some(true),
+                "{corner} is inside the larger hole, which is what the corner test reads"
+            );
+        }
+
+        for at in [
+            Placement::ORIGIN,
+            Placement::far_corner(DVec3::new(6.0, 6.0, 1.0)),
+        ] {
+            let (topo, solid) = prism_placed(at, &square, &[&big, &small], 1.0);
+            if at == Placement::ORIGIN {
+                assert!(
+                    (topo.solid_volume(solid).expect("live") - 19.0).abs() < 1e-12,
+                    "the symptom: 19 m3 against a truth of 20, the small hole removed twice"
+                );
+            }
+            let defects = validate_solid(&topo, solid, &tol());
+            assert_eq!(
+                defects.len(),
+                2,
+                "at {at:?}: one pair on each cap, and nothing else: {}",
+                report(&defects)
+            );
+            for defect in &defects {
+                let Defect::LoopsCross {
+                    face,
+                    boundary,
+                    other,
+                } = defect
+                else {
+                    panic!("at {at:?}: {defect} should name the pair")
+                };
+                let face = topo.face(*face).expect("live face");
+                assert_eq!(face.inners().len(), 2, "both holes are on this cap");
+                assert_eq!(
+                    (*boundary, *other),
+                    (face.inners()[1], face.inners()[0]),
+                    "the swallowed hole is the one in the wrong place, not the one that swallowed it"
                 );
             }
             assert_eq!(

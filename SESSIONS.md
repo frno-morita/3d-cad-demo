@@ -13,6 +13,70 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-40` done (as `picket.20260808-194704-057`): `done` and
+`release` now say when the claim is not yours, and still do it.** `resolve_caller`
+reads `claim`'s three sources but returns *empty* rather than refusing;
+`warn_foreign_claim` compares **stems** (D33: an agent that died and came back is
+not a stranger) on stderr. `done` gained an optional `[who]` after the id and
+checks *before* the verification legs, so it fires on the refusal path too — the
+moment an agent is about to edit another task's files. **Next agent: it is silent
+unless you pass your id.** The harness drops `AURORA_AGENT` and several sessions
+are recorded most days, so resolution fails and says nothing by design — yet
+`AGENTS.md` and the `task-coordination` skill still write `done <id>` bare, and
+neither is this row's file to fix. Suite 408 checks (27 new), all three directions
+shown red against broken copies; 1078 tests pass, clippy/fmt/wasm32/citations
+clean, after waiting out three of `3.5`'s breakages rather than `--force`. I did
+edit both scripts **in place**, which this row's PLAN.md note warns against.
+
+**2026-08-08** — **`0.4l` done (as `dune.20260808-194952-082`): the validator's
+last 2D blind spot is closed — two holes of one face that share area are now a
+defect.** `check_loop_containment` grew a second traversal over `face.inners()`
+pairs, mirroring `check_shell_containment` down to defect order (boundary first
+in hole order, then pairs in pair order). The corner half is the new `any_corner`,
+a 2D `probe_vertices` with the same `inside: bool` and the same fail-open reading
+of a refusal; the crossing half reuses `rings_cross` unchanged. **The call the
+brief left open, recorded in PLAN.md: both shapes raise `Defect::LoopsCross`, the
+*nested* pair included** — `0.4c`'s precedent one level up puts a corner-detected
+sibling overlap in `ShellsOverlap`, a pair, not in `ShellNotContained`. So its
+`Display` no longer says "cross" (a nested pair crosses nowhere); the sharper
+boundary-case wording moved into the variant's doc. Next agent: the header's
+remaining 2D gap is a loop crossing **itself**, and it is deliberately not this
+traversal — it needs the adjacent-edge skip `extrude`'s `check_crossing_segments`
+has and this file does not. 1078 tests pass, clippy/fmt/wasm32 clean.
+
+**2026-08-08** — **`3.5` done (as `veil.20260808-194504-5f7`): a drawn curve is a
+document object, and Ctrl+Z reaches it.** The shape question this row owed:
+curves are a **second arena on `Document`** (`model/curve.rs`, `DrawnCurveId`
+beside `ElementId`), not an `Element` with curve geometry — a construction line
+has no class, level, provenance or relation, and making it one would put
+"unless it is a curve" into every semantic walk. `CurveStore` is **retired**:
+`Workspace` lost `curves`, `ToolRunner` owns no tool-written state, and `Line`
+/`Polyline`/`Rectangle`/`Circle` report `Effect::Model`. **The runner did not
+change** — that is D48's prediction holding. `DrawnCurve` is a one-variant enum
+(`Polyline`), so `Curve::Arc` lands as a compile error in `ExtrudeCrv` rather
+than a silently wrong picture. Next agent, two things: **`persist` silently
+drops every curve** — `Document::from_parts` could not gain the parameter
+without editing `persist/doc.rs` (F4's), the defect is named in its doc comment
+and filed as `F1b`, and that row must write a per-curve **kind tag**; and
+`wasm_api.rs`'s `runner` field doc still says "session-scoped curves", now
+false. 1019 lib tests pass (1078 across all targets), wasm32 + clippy clean.
+
+**2026-08-08** — **`TOOL-32` done (as `omega.20260808-194738-658`): `pick.rs`'s
+scale-free edge-on test keeps its design and loses its false evidence.** Comments
+only — no code, no tolerance, no assertion touched. `ray_triangle`'s note now
+argues from arithmetic instead of an example: `|det| = 2 * area * |sin|`, so a
+constant `eps` silently tests `eps / (2 * area)` — ~3e-10 rad on a wall panel's
+triangle, 1e-2 rad (0.57°) on a millimetre-square detail face, straddling
+`Tolerance::DEFAULT_ANGULAR` in *both* directions. The ~1e-4 m
+total-invisibility endpoint is kept but labelled defensive. The retired arc claim
+is named as retired (chords are ~87 mm at `ChordBudget`; under `0.5b` curved
+edges did not tessellate at all, so it was never true) with an explicit "this is
+not a reason to put a constant back". Next agent: the test's name says
+*millimetre*, its triangle is 1e-6 m — left alone on purpose, it is a D24 anchor
+in two PLAN sections, and 1e-3 would make the regression vacuous; the comment
+says so. 1078 tests pass. `done` was refused ~12 min by `3.5`'s in-flight
+`model/` and `command/tools/` edits (theirs, not mine) — waited, did not force.
+
 **2026-08-08** — **`2.3a` done (as `arcus.20260808-194629-aba`): the visibility
 mirror has a writer, and the wireframe stopped outlining what the frame does not
 draw.** `Held::ByDocument` now **carries the `ElementId`** (not a fourth field:
