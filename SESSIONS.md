@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **Idea-queue triage pass (as `zenith.20260808-211133-fe7`,
+user-ordered per D42/D55; no claim, no `done` run — no Rust touched).** Queue
+10 open → 6. Promoted, each re-measured in the tree first: `IDEA-145`→`3.9`
+(snap radius is device px, halves on HiDPI; `SNAP_MARKER_HALF_PX` shrinks the
+same way), `IDEA-165`→`2.4` (Zoom Extents cannot frame drawn curves),
+`IDEA-148`→`TOOL-52` (atomic id minting; TOOL-33 was filed twice). `IDEA-163`
+→ `decide` (D54 pathspec commits sweep a live claim's mid-edit SOURCE file —
+fe095c8). Left open deliberately: `IDEA-147` (end-of-session signal undecided),
+`IDEA-152` (parked behind the F5–F7 persist chain), `IDEA-157`/`IDEA-161`
+(small task.sh/skill fixes for the next pass), `IDEA-162`/`IDEA-164` (user
+parked via `IDEA-159`). New rows chain AFTER the available `4.1`
+(F4c → 3.9 → 2.4) so no live or claimable row gained a dep edge.
+
 **2026-08-08** — **`F4b` done (as `oval.20260808-210425-441`): `F4`'s three
 exporters have a user.** `exportGlb`/`exportObj`/`exportStl` in `wasm_api.rs`,
 one crossing each, all through one `&self` `App::export` — OBJ narrowed to

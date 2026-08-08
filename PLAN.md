@@ -10514,6 +10514,103 @@ for the equivalent shapes, and leave the class as a parameter so a caller that
 knows better can say so — adding an argument is backwards-compatible, changing
 what an unqualified `addBox` means is not.
 
+### 3.9 — snap capture is device px on a screen-px convention (promoted from `IDEA-145`, 2026-08-08)
+
+**Evidence.** `crate/src/snap.rs#DEFAULT_RADIUS_PX` is `10.0`, documented "in
+device pixels", and the pointer genuinely arrives in that space:
+`src/lib/components/Viewport.svelte` multiplies `clientX/Y` by
+`window.devicePixelRatio` before `pointerMove`, and sizes the canvas by the same
+factor before `crate/src/wasm_api.rs#fn resize`. So on a 2x display the capture
+area is 5 CSS px — half the ~10-screen-px feel Rhino tunes this against — and on
+a 1x display nothing is wrong, which is why it survived. The constant was
+decided when nothing called it; since `3.4`/`3.7` every drawn point snaps, so
+this is a drawing-accuracy defect on every HiDPI screen. Same family:
+`crate/src/wasm_api.rs#SNAP_MARKER_HALF_PX` (6.0 device px), so the marker
+*glyph* shrinks identically.
+
+**What done looks like.** The device-pixel ratio crosses the boundary once —
+extend `fn resize` with a `dpr` argument or add a sibling setter; decide and
+record which — and the snap radius and marker half-width become screen-px
+constants scaled by it. `crate/src/command/acquire.rs` holds the `Snapper`, and
+`Snapper::with_radius_px` already exists, so the scaling itself is pure and
+host-testable: pin radius-at-dpr-2 with a test, and pin that dpr 1.0 changes
+nothing (the regression guard). One trap:
+`crate/src/command/acquire.rs#fn set_snap_kinds` rebuilds the `Snapper` from
+scratch, so a stored ratio must survive a kinds toggle — that trap is why this
+is not a one-liner.
+
+**Must not.** Do not convert the pointer or viewport to CSS px:
+`crate/src/camera.rs#pixels_per_metre_at`, NDC math and the renderer are all
+sized in device px and agree today — the defect is the radius's *unit*, not the
+coordinate space. Do not touch `src/lib/aurora/state.svelte.ts` (not owned).
+Snap *ranking* thresholds that are fractions of the radius scale with it for
+free; do not introduce a second scaled constant.
+
+**D12 room.** Rhino exposes a user-configurable snap radius; keep the screen-px
+radius one stored value with a default so a settings row later changes a source,
+not call sites.
+
+### 2.4 — Zoom Extents unions the document's curves (promoted from `IDEA-165`, 2026-08-08)
+
+**Evidence.** `crate/src/wasm_api.rs#fn zoom_to_fit` matches on
+`self.scene.bounds()` alone, and `crate/src/geometry/objects.rs#fn bounds`
+measures uploaded meshes only — while `crate/src/wasm_api.rs#fn draw_curves`
+(`3.8`) renders the curve arena straight from the document every frame. A
+document holding only drawn curves therefore takes the empty-scene arm (target
+`DVec3::ZERO`, distance 25.0), and a curve outside the solids' box stays off
+screen with no command that can navigate to it.
+
+**What done looks like.** A pure, host-tested AABB over the curve arena — on
+`DrawnCurve`/`Polyline` in `crate/src/model/curve.rs`, or a `Document` helper
+beside `crate/src/model/document.rs#fn curves` — in model space.
+`zoom_to_fit` unions it with the mesh bounds **after** the render-origin
+widening (mesh bounds are render space, curve bounds are model space; unioning
+before the widen re-creates the offset bug the function's own comment warns
+about), hands the union to `crate/src/camera.rs#fn fit_bounds`, and falls back
+to the 25 m default only when *both* are empty. Observable: ZoomExtents on a
+curves-only document frames the curves.
+
+**Must not.** Do not thread curves into `Scene` or widen `Scene::bounds` — the
+scene is the GPU mirror of meshes and `2.3` settled its visibility mirroring;
+the union belongs at the caller. Do not add a second copy of the origin
+widening. Do not touch `crate/src/persist` or the tools.
+
+**D12 room.** Curves have no hide/show yet; when curve visibility lands (`2.3`'s
+shape), a bounds helper that takes the arena (not the whole `Document`) grows a
+filter argument instead of moving.
+
+### TOOL-52 — `task.sh` mints ids, so filings stop colliding (promoted from `IDEA-148`, 2026-08-08)
+
+**Evidence.** Ids in both TSVs are chosen by *reading the file*, so concurrent
+filings collide: two sessions filed `TOOL-33` on 2026-08-08 — `show` printed
+both rows interleaved, `claim` reached only the first, and the second was
+unclaimable and invisible on the board until a later session repaired it by
+hand. The same day `3.6` and `TOOL-28` raced over `TOOL-36/-37/-40` within
+minutes before one side jumped to `TOOL-45`, and `TOOL-51` was minted mid-triage
+and burned unused. `scripts/task.sh#cmd_session` already mints session tags
+atomically (`mkdir`), so the substrate exists in the same file.
+
+**What done looks like.** A subcommand reserves the next id in a numeric family
+atomically (`TOOL-<n>`, `IDEA-<n>`): two concurrent mints never print the same
+id, and the selftest pins that in the failing direction the way
+`scripts/task_selftest.sh` pins exit codes. `lint`'s guarantees survive: a
+minted-but-not-yet-filed `IDEA` id must not read as a GAP to the gapless check,
+so reservations live where `lint` can see them and count as filling their slot
+(and a reservation abandoned without a row is reported, not silently forgiven —
+`TOOL-51`'s case, made visible). The two filing skills' sequences name the
+command where they currently say "next free"; that is why this row owns both
+SKILL.md files.
+
+**Must not.** Phase ids (`3.9`, `F4c`) stay hand-chosen — they are semantic, not
+sequential. Do not renumber anything existing, do not touch
+`.aurora/ideas-archive.tsv` (read-only; its ids are lint's floor), and do not
+gate `done`, `claim` or `lint` on the mint having been used — advisory tooling,
+`TOOL-7`'s precedent. Minting is not claiming: the subcommand needs no claim,
+exactly like `session`.
+
+**D12 room.** Key the reservation store by family so a third id family is an
+argument, not a rewrite.
+
 ### F5 — DXF plan export (filed 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §6.2.
