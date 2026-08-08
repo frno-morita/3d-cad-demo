@@ -508,6 +508,7 @@ export class AuroraState {
       await this.#openOnBoot(restore);
       this.refreshPrompt();
       this.refreshPointerSettings();
+      this.refreshViewMode();
     } catch (error) {
       this.status = "error";
       this.errorMessage = error instanceof Error ? error.message : String(error);
@@ -542,6 +543,37 @@ export class AuroraState {
 
   zoomToFit(): void {
     this.#aurora?.zoomToFit();
+  }
+
+  /**
+   * Switch the wireframe view mode on or off, and re-read what the core now
+   * holds.
+   *
+   * **Read back rather than assumed**, the rule `setOrtho` and `setProjection`
+   * already follow: the core owns the mode (`isWireframe` exists to say so),
+   * and a copy of a toggle in the chrome disagrees with it the first time
+   * anything but a click changes one.
+   *
+   * What the mode *is* is the core's too — face-boundary edges drawn over the
+   * shaded model, not instead of it — so nothing here decides how it looks.
+   */
+  setWireframe(on: boolean): void {
+    this.#aurora?.setWireframe(on);
+    this.refreshViewMode();
+  }
+
+  /**
+   * Re-read the view mode the core holds. What the toolbar's toggle mounts on.
+   *
+   * Called once on `attach`, and that is currently enough: the flag is app
+   * state, not document state — `loadDocument` restores the saved camera but
+   * never touches the view mode — so nothing but `setWireframe` can change it
+   * afterwards. If the mode ever joins the saved VIEW chunk, this call belongs
+   * in `#afterDocumentChange` beside the projection's read, which is there for
+   * exactly that reason.
+   */
+  refreshViewMode(): void {
+    this.wireframe = this.#aurora?.isWireframe() ?? false;
   }
 
   /** Add a box; all dimensions in metres, base sitting at z. */

@@ -6,6 +6,7 @@
   import { aurora, Projection, StandardView } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Separator } from "$lib/components/ui/separator";
+  import { Toggle } from "$lib/components/ui/toggle";
   import * as ToggleGroup from "$lib/components/ui/toggle-group";
   import FileMenu from "./FileMenu.svelte";
 
@@ -65,6 +66,33 @@
       Ortho
     </ToggleGroup.Item>
   </ToggleGroup.Root>
+
+  <!--
+    The view mode, beside the projection because both answer "how am I looking
+    at this" rather than "what is in it".
+
+    A `Toggle` and not a third `ToggleGroup.Item`: that group is single-select
+    perspective-or-orthographic, and the wireframe is independent of it — plan
+    view with edges on is an ordinary thing to want. It is also not exclusive
+    with shading, which is what the tooltip spells out: the core draws the
+    edges *over* the shaded solids rather than instead of them, so this is not
+    Rhino's Wireframe display mode and must not read as one.
+
+    `pressed` comes from `aurora.wireframe`, which is read back from the core
+    after every call and on mount. Nothing here keeps a second copy, so the
+    button cannot come to show a mode the viewport is not in.
+  -->
+  <Toggle
+    variant="outline"
+    size="sm"
+    pressed={aurora.wireframe}
+    onPressedChange={(pressed) => aurora.setWireframe(pressed)}
+    disabled={!aurora.ready}
+    title="Outline every solid with its face-boundary edges, over the shaded model"
+    aria-label="Wireframe view mode"
+  >
+    Wire
+  </Toggle>
 
   <Separator orientation="vertical" class="mx-1 !h-5" />
 
