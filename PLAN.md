@@ -232,6 +232,9 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D53 | **`claim` REFUSES an owner naming nobody — it does not warn — and `session` RECORDS what it mints in `.aurora/session/<stem>`, so the id survives without an environment variable** | Taken by `TOOL-28` 2026-08-08, which D37 required to settle refuse-vs-flag deliberately and record it. **Refuse, because flag is option (b) re-run.** D37 already rejected "a nudge in `claim`'s output" as a message an agent cannot act on; a warning that still writes `deck-397636` into the owner column leaves the exact defect the row exists to remove, because the damage is not a missing nudge but the *recorded* owner — `mine` cannot find that claim, the duplicate-stem warning cannot fire on it, and stale-claim takeover has nobody to ask. Refusal is affordable only because half two exists: the escape hatch is one command (`session <stem>`), it works for any stem, so nothing is ever unclaimable. Exit 2, checked before the `mkdir`, so a refused claim leaves the board untouched. **Two accepted shapes, deliberately independent.** A vocabulary name, bare or suffixed — D33 keeps the suffix optional, and the migration case (every existing claim, marker and ideas row carries a bare stem) is the common one — *or* anything carrying a minted tag, whatever its stem, because `session` mints for any stem and a `claim` refusing what `session` had just printed would be one tool arguing with another. The vocabulary is therefore a convenience, not a closed set: a seventh name costs one `session seventh` (D12 — the extension named is a vocabulary the user grows, not a rewrite). What is left over is the target: `deck-397636`, `me`, `agent`, `opencode`, `tester`. **The durable half, and what it deliberately does NOT do.** `session` writes the minted id to `.aurora/session/<stem>` — one file per stem, overwritten, so the count is bounded by the vocabulary and no two agents write one path. `claim` with no owner uses it only when exactly ONE session was recorded today; with two or more it refuses and lists them, because five agents share this tree and guessing would attribute one agent's claim to another. Recency is a string compare against the date the id already carries — no `date -d` / `date -j -f`, neither of which is portable to the bash 3.2 floor — so crossing UTC midnight degrades to passing the id explicitly, never to a wrong owner. `$PPID` was measured stable across tool calls (unlike `$$`) and is deliberately NOT keyed on: it is harness-specific, and a shared supervisor would misattribute in silence. The directory carries its own `.gitignore` holding `*`, because the repo `.gitignore` belongs to no row's `files:` column and five agents do not need a permanent untracked path. **Evidence:** the export failure is now measured three times, the third in this row's own session — a variable exported in one tool call read empty in the next, with `env` showing no `AURORA` variable at all. |
 | D54 | **Commits go by pathspec — `git commit -m "<id>: …" -- <own files>` — and `git add` leaves the recipe entirely: the commit takes the working-tree content of exactly the named paths and disregards the index** | Settles `IDEA-142`, user choice **(a)** 2026-08-08, over (b) a mkdir commit-lock and (c) status quo. D45's stage-then-commit form breaks on the one index every agent shares, in BOTH directions: between one agent's `git add` and its `git commit` a neighbour's `git add` lands and is swept (measured: 321491f, GATE-1's commit, carried keogram's staged `TOOL-29` files), and an index snapshot staged before a neighbour's commit silently reverts that neighbour at the tip when committed after it (nearly measured the same day: `2.3`'s close-out sat fully staged across another session's commit while this decision was being written). Pathspec commits remove both races by construction — nothing is ever in the index — where (b) merely serialises the window and needs `task.sh` support plus a stale-lock recovery story, which D53's own history prices as days of repair. Two residues, named rather than hidden: two simultaneous `git commit` calls can collide on `index.lock` — benign, retry — and a SHARED file (`PLAN.md`, `SESSIONS.md`, the TSVs) is still committed whole, so a foreign hunk still rides along and D45's "name the sweep or leave it out, silence is not acceptable" still binds for those files. `opencode.json`'s allowlist is unchanged (`git add` stays permitted by config, unused by the recipe). |
 | D55 | **Ideas-queue triage passes run ONLY on a Fable-family model, and a pass may promote up to THREE rows, not one** | User-directed 2026-08-08, revising D13's cap; implemented in the ordering session itself (`drapery.20260808-165511-a9c`) at the user's explicit override of one-task-per-session — D33/D34's same-session precedent. The model restriction is enforced the only place it can be, by refusal at the agent: the running model names itself in its own context while `task.sh` cannot see it, so a non-Fable session ordered to run a pass DECLINES and reports, and the order falls to a Fable session. What does not change at three: D14's ordering still binds — cheap outcomes over the whole list first, promotions last, taken in file order among surviving rows that warrant one — each promotion still carries full task-proposal rigor (claimable row, real deps and files, a PLAN.md brief, `lint` clean), a pass still never judges rows its own session raised, and one pass is still one session, ended after the report. The context-residue risk D13 recorded does not vanish at three; the user accepts it for throughput — the queue was measured outliving one-promotion passes (9 open this morning, 6 of them promotable-shaped, drained by 1). If triple-promotion passes start shipping half-checked rows, that evidence belongs here and the cap comes back down. |
+| D56 | **D54 gains its one exception: a finishing session runs `git add` on exactly its own new `.aurora/done/<id>` marker, immediately followed by the pathspec commit that names it. Everything else D54 says stands — no other `git add`, never `-A`/`.`/`-u`, never a bare `git commit`** | User-directed 2026-08-08, answering `IDEA-156` as (a) over (b) drop-the-marker. `git commit -- <path>` refuses an untracked pathspec, so D54's recipe as written exited 1 for every finishing agent; the measured responses were rule-breaks with apologies (`9aa7ecd`, `648f71c`) and silently dropping the marker from the pathspec — eight markers sat `??` in one evening, including tasks whose sessions had ended. (b) was refused because the marker is the board's ground truth: claimed/done state deliberately lives in the filesystem, so an uncommitted marker means every clone shows finished work as claimable, and one `git clean -fd` erases completion history. The index races D54 killed cannot reach this path: it is new, content-final, unique to the finishing task, and named by no other agent's pathspec — sweep-into-a-neighbour's-commit requires a bare `git commit`, which stays banned. The one-time sweep of the eight stranded markers rides the commit recording this decision, named there. |
+| D57 | **The selection set lives in session/app state, not in the `Document`** | User-directed 2026-08-08, answering `IDEA-141` as (a) over (b) document-state. Clicks are not commands: a Document-side set either dirties the one-record-per-command undo ring (`1.2`) or resurrects a stale selection when a snapshot restores, and the CAD convention (Rhino) is that undo never replays selection. `2.3`'s visibility argument does not transfer — Hide/Show ARE commands mutating document state; selecting is the gesture that precedes one. The set keys generational `ObjectId`s and is pruned against the document on every model change, so a restored snapshot cannot leave it pointing at dead or reissued ids (`1.5a` is the reuse evidence). The four Phase-2 selection features (click-replaces/Shift-adds, Delete/SelAll/Hide-selected, outlines, two-way ObjectPanel) remain unfiled by choice; whoever files them reads this row first. |
+| D58 | **`PERSISTENCE.md` and `opencode.json` are tracked. What AGENTS.md cites as enforced must be in the repository, and a design record no row owns is still the repo's to keep** | User-directed 2026-08-08, answering `IDEA-153` and `IDEA-155` as commit-both. Both files were untracked since creation: one `git clean -fd` would have destroyed the F-track's only design record (~40 doc-comment citations from `crate/src/persist` point at it), and the push/amend/rebase denial AGENTS.md presents as config-enforced existed only in this working copy. Committed by the triage session the user ordered it of; `opencode.json` was read before committing — permission patterns only, no secrets. Neither file gains an owning row: PERSISTENCE.md stays editable the way PLAN.md is (D32's rule), and opencode.json changes are the user's. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -6092,7 +6095,7 @@ The test file is this row's only writable path: `wasm_api.rs` and
 `command/tools/` are read-only scans here, so the row stays clear of the
 queue on `wasm_api.rs` (`IDEA-159`/`IDEA-162`'s congestion).
 
-### TOOL-49 — `done` demands a test total it does not print (filed by `TOOL-47`, 2026-08-08)
+### TOOL-49 — `done` demands a test total it does not print (filed by `TOOL-47`, 2026-08-08) — done 2026-08-08
 
 **The evidence, and it is now two measurements apart.** D41/D42 require every
 `SESSIONS.md` entry to carry the **absolute** test total from *that* `done` run,
@@ -6130,25 +6133,40 @@ cannot pass vacuously.
   `scripts/task.sh#run_verification`; adding a sixth output global is cheaper
   than restructuring it again.
 
-**Two riders, folded by the 2026-08-08 triage pass (`halo.20260808-202758-543`).
-Both live in this row's files and neither touches the leg sequence.**
+**Shipped 2026-08-08 (`electrojet.20260808-204007-c08`).**
+`scripts/task.sh#test_totals` reads the tests leg's own log — the one it has
+already written and is about to delete — and composes SESSIONS.md's house
+sentence, `1132 tests pass (1062 lib, 7 gate, …)`, so the figure is copied
+rather than re-measured. It reaches the reader twice: on the `tests` leg line,
+and again in the closing block immediately under the instruction that demands
+it. Carried in a `V_TESTS` global beside `V_FAILED`/`V_ADVICE`/`V_LEG`; the leg
+sequence is untouched and the suite is never run twice.
 
-1. **`IDEA-151` — `session` must not clobber a live stem's record.**
-   `scripts/task.sh#record_session` overwrites `.aurora/session/<stem>`
-   unconditionally, which is exactly the recovery data D53 built it for:
-   measured 2026-08-08, `session substorm` clobbered the record of
-   `substorm.20260808-164746-5d5` **while that id held `F1` live**, so a later
-   claimless `session` or ownerless `claim` under the stem would have handed
-   the wrong agent its id (restored by hand). When the stem's current record
-   names a *different* id whose stem holds a live claim, refuse — or warn and
-   leave the record in place; either preserves the data. Selftest both
-   directions.
-2. **`IDEA-158` — the fmt advice names the descent.** The fmt leg's refusal
-   string (`rustfmt --edition 2021 <your files>`) gains the caveat AGENTS.md
-   carries since `TOOL-46`: `rustfmt` descends into a `mod.rs`'s declared
-   children — a neighbour's dirty file included (`--skip-children` is
-   nightly-only) — so name **leaf** files. One string, no behaviour change;
-   too small for its own row (`IDEA-7` precedent), which is why it rides.
+**Three decisions worth the next reader's time.** (1) **Zero-count targets stay
+in the breakdown** — `0 shaders` is one word of noise against the failure
+`TOOL-18` exists for, a test binary that silently stops containing tests, which
+shows up nowhere else. (2) **It never invents a number.** No `test result:` line
+parsed prints "no total to report", and a completion forced past a red tests leg
+says so in place of the figure rather than leaving the SESSIONS.md instruction
+dangling — a number from another run is worse than none. (3) **A reporting line
+must not be able to refuse a completion**, so the parse cannot abort a green
+gate (`set -e` and an assignment from a command substitution). The selftest
+pins the number against a one-test fixture crate *and* a three-test variant, so
+a constant that merely looks plausible fails; both regressions were watched
+failing against broken copies, as were the two riders' four.
+
+**Two riders, folded by the 2026-08-08 triage pass — and shipped, despite
+losing a race the fold rule assumes cannot happen.** They were written into
+this brief at ~20:44; `electrojet.20260808-204007-c08` had claimed the row at
+20:40:07, so the brief read at claim carried neither — folding into an
+*unclaimed* row is sanctioned precisely because the claimer reads it at claim.
+Electrojet still found them (plausibly via `done`'s cross-reference report
+naming the ideas rows on its files) and shipped both: `record_session` now
+refuses to overwrite a load-bearing stem record and its callers read the
+verdict (`IDEA-151`), and the fmt advice names leaf files and the `mod.rs`
+descent (`IDEA-158`). The triage session briefly re-filed the riders as a
+`TOOL-51` while reading a mid-edit tree — withdrawn within minutes when the
+diff showed both shipped; the id is spent, unused.
 
 ### TOOL-28 — `claim` checks the owner it is handed (D37, promoted from `IDEA-100`, 2026-08-07) — done 2026-08-08
 
@@ -10354,6 +10372,40 @@ for the conversion; it is four lines of arithmetic.
 and the lint rule that every overlapping pair be ordered by a dependency path is
 what keeps two agents out of one directory. Colour in a viewer is worth less
 than DXF and IFC, so the tail of that chain is where it belongs.
+
+### F4b — F4's exporters reach the File menu (promoted from `IDEA-159` by user order, 2026-08-08)
+
+**Evidence.** `F4` shipped `export_glb`, `export_obj` and `export_stl` in
+`crate/src/persist/export` — pure, tested, and with **no caller**: nothing in
+`crate/src/wasm_api.rs` exports them, so no user can produce a file. `F4`'s own
+brief deferred the hook to "a separate filing once `F2` exists"; `F2` exists.
+The user placed this row **ahead of `4.1`** (small row before big row,
+`IDEA-159` answered 2026-08-08); `4.1` and `F3` carry the dep edge, and the
+`3.8`/`1.4` deps are the lint ordering for the files this row shares with
+those two finished rows.
+
+**What done looks like.** Three `wasm_bindgen` exports returning `Uint8Array`
+(names in the JS convention, e.g. `exportGlb`), each one call per export —
+invariant 6, no per-frame traffic. Refusals cross exactly as `F2`'s save does:
+a thrown JS `Error` carrying the pure error's `Display` text (see
+`wasm_api.rs`'s header for why not a D29 mirror), and a curved-edge refusal
+surfaces per object, never as silent omission. Chrome: entries in
+`FileMenu.svelte`; the bytes go through a `Destination` from `F2`'s
+`DocumentFiles` — that interface exists precisely so a new producer needs no
+new file plumbing (`F3`'s brief calls it the D12 room `F2` left; consuming it
+is this row proving that room real). Suggested filenames derive from the
+document name plus the format extension.
+
+**Must not.** No new formats, no export options UI, no `RenderOrigin` in any
+byte (`F4` already pins that; do not disturb it). Do not touch
+`crate/src/persist` — the writers are done and owned by the `F5`–`F7` chain.
+`IDEA-162`'s `Head::for_save` extraction is deliberately NOT folded in: it
+wants a new file inside `crate/src/persist`, which drags this row into the
+`F5` chain's ordering; it stays parked for a later `wasm_api.rs` row.
+
+**D12 room.** Export-selected later passes ids into the same three entry
+points; leave the internal gather step (document → element list) separable so
+that arrives as a parameter, not a rewrite.
 
 ### F5 — DXF plan export (filed 2026-08-08)
 

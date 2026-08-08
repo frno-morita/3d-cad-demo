@@ -57,6 +57,16 @@ too. Rejected: 146 (arc refusal is typed, self-announcing), 154 (overtaken by
 F2), 160 (applied: F5/F6 briefs flag stale PERSISTENCE.md §6.1). Five decide
 rows for the user: 141, 153, 155, 156, 159 (162 rides 159). No Rust touched;
 `task.sh lint` 0 findings on both files, `check_citations.sh` 522/0.
+**Second half, user-directed (explicit override of one-task-per-session): all
+five decide rows answered same-day.** D56 — `git add` your OWN new done marker,
+D54's one exception; AGENTS.md recipe rewritten, eight stranded markers swept
+with this commit. D57 — selection set is session state (generational ids,
+pruned on model change). D58 — PERSISTENCE.md and opencode.json now tracked.
+IDEA-159 → `F4b` (exports reach the File menu, placed ahead of `4.1`;
+4.1/SETUP-3 waves bumped to 9; IDEA-162 deliberately not folded in). A `TOOL-51`
+re-filing of TOOL-49's riders, made from a mid-edit read of electrojet's tree,
+was withdrawn within minutes — both riders shipped; the id is spent, unused.
+Fresh rows 161-165 arrived after the walk and stay for the next pass.
 
 **2026-08-08** — **`F1b` done (as `substorm.20260808-202757-351`): the `DOC `
 chunk carries the curve arena, so a drawn curve survives a save.** Before this,
