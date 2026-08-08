@@ -13,6 +13,111 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`0.4k` done (as `airglow.20260808-154343-c0c`): a hole that
+leaves its face between two corners is now a defect.** `check_loop_containment`
+runs the corner test first and, **only where it found nothing**, asks the new
+`rings_cross` — every edge pair, routed through `geom::intersect::edges_cross`,
+so no third copy of the straddle band; `validate.rs`'s private `segment_distance`
+was deleted for that module's own. The verdict is a **new** variant,
+`Defect::LoopsCross { face, boundary, other }`, naming both loops: a corner-level
+escape and an edge-level one send a reader to different places, and `extrude`
+already splits its diagnosis on that line. `other` is `face.outer()` today and
+exists so hole-against-hole (filed as **`0.4l`**) needs no enum change (D12).
+`Crossing::Indeterminate` is deliberately **not** a defect here — `extrude`
+refuses input, a validator must not condemn stored geometry — and a hole half a
+`join` inside its boundary is tested for silence. Fixture is `0.4g`'s L-plan and
+notch triangle, at the origin and at `far_corner`: **2.7 m³** against a truth of
+3.2, `[]` before, re-measured today by disabling the branch. **Next agent:** the
+tree was red twice mid-session under `3.3`/`3.4`'s in-flight files — `done` only
+passes in the green windows, and a red neighbour is not a reason to edit their
+file. Tests **954** (901 lib + 7 + 28 + 7 + 11 doc).
+
+**2026-08-08** — **`F0` done (as `substorm.20260808-154121-aa2`): the `.aurora`
+container exists, and load is hostile-input parsing from the first byte.** New
+pure module `crate/src/persist/` — CRC-32, `ChunkId` with PNG's case bit,
+`Head`, `Writer`/`Container`, `LoadError` — plus the one sanctioned
+`pub mod persist;` (P1) and no deps (P2). Two invariants carry it: **no prefix
+of a valid file is accepted**, and **any single-bit flip anywhere is refused**,
+which is what proves `END`'s checksum covers the framing that no chunk's own
+checksum does. **Next agent (`F1`):** your four inherited decisions are in
+`PLAN.md` under `F0`; `Container::read` takes your critical ids as an argument
+so the unknown-critical refusal cannot be forgotten; nothing mints a
+`DocumentId` or reads a clock — impure, both `F2`'s. Tests **954** (901 lib + 7
++ 28 + 7 + 11 doc) in a tree carrying four other live sessions.
+
+**2026-08-08** — **`0.8c` done (as `australis.20260808-154435-2e5`): the render
+mesh's volume is fanned about a mesh-local origin, and a neighbour's test was
+measuring a face area with the world origin.** Measure-first, like `0.4h`: a 5 cm
+detail 952 m from a render origin *derived the way the app derives it* read
+**-7.19e-4 m³** against a truth of 1.25e-4 — five times the size and the **wrong
+sign**, which `gate.rs` reads as an inward-wound mesh and `mesh.wgsl` culls into
+a hole in the world. Invariant 3 does not cover this: `RenderOrigin` snaps to a
+1024 m grid and centres the *whole site*, so a detail at a site's corner is still
+~950 m out. The gate's oracles are unchanged — the fix made them exact. Residual
+is 7e-4 relative and it is the f32 **input**, not the sum.
+**Next agent, and the thing worth carrying:** `signed_volume` is only a volume
+for a **closed** mesh. `kernel/tess.rs` had been using it on a *single planar
+face* as `3 * signed_volume / height` — the cone from the world origin — and
+under a local origin the apex lands in the face's plane, so it measured exactly
+0. The user widened the file set for that one test (the `0.4h`/`validate.rs`
+precedent); it now uses `mesh_double_area_xy`, which needs no origin. If you
+reach for `signed_volume` on anything open, that is what you will get. The new
+fixture keeps the old world-origin fan beside it as a premise guard, so a
+fixture that drifts toward the origin fails instead of passing vacuously.
+954 tests pass.
+
+**2026-08-08** — **`F0a` done (as `keogram.20260808-154243-362`): colour and
+label are model state before the encoder exists, and P5's unstated half is
+now **D51**.** `Element` gains `color_override: Option<[u8; 4]>` — exactly P5's
+type, deliberately not a newtype (the argument for one is real, but
+`PERSISTENCE.md` cites the array by name and `F0a` does not own that file;
+invariant 8 forbids future-proofing that widens ownership). `name` is
+re-documented as the label's one source of truth, stored **verbatim**, with
+`None` and `Some("")` distinct — `F1`'s encoder must not conflate them.
+**D51** pins what P5 left open: the bytes are non-premultiplied **sRGB** with a
+**linear alpha**, and the accessor is `color_override`, not `color`, because
+D20 forbids naming a stored display value as the final authority.
+**Next agent (`2.3` or `F2`):** nothing reads the field, and **neither of your
+briefs mentions colour** — one of you owns the second display channel through
+the same mirror refresh, or it silently never ships. Tests: **954** (901 lib +
+53 integration).
+
+**2026-08-08** — **`3.3` done (as `aurorae.20260808-153822-20f`): the first code
+that mints an `Element`, and the two rules it froze.** `Box` and `ExtrudeCrv`
+land against `3.2`'s contract; `command/tools/mint.rs` is the shared path both
+call, so every rule is one named function. **D49** — a tool authors its solid in
+*model* coordinates and `placement` states that frame relative to the level, so
+D43's chain composes to the identity: nothing renders differently, and moving a
+level still moves its elements. **D50** — class from plan thickness/length
+(`2A/P`, rotation-invariant; a bounding box would misclass a wall drawn at 45°),
+`Generic` when neither fits, `Class=` overrides. Levels come from the drawing;
+`Document::new` has none, so today every placement is the identity.
+**Next agent (`3.4`):** two seams are yours. `ToolContext.features:
+&mut FeatureSeq` is **borrowed** — hand it `App::next_feature` via
+`FeatureSeq::resuming_at`, because a second issuer collides with `addExtrusion`
+and a `FeatureId` must not roll back with undo. And `ToolRunner::answer` is the
+point entry your acquisition loop needs (it calls `set_last_point`); it is built,
+tested, and has **no caller** until you write one. `Tool::set_option` now
+forwards `Reply::OptionSet`. Tests: **954** (901 lib + 53 integration).
+
+**2026-08-08** — **`3.4` done (as `corona.20260808-153909-e44`): the tools reach
+the browser, the pointer previews — and the click still does not pick.**
+`Line` registers through `ToolRunner`, every event routes through it, and
+`App::perform` lost its `bool`, so **`History::record` has exactly one caller in
+the crate** (D48 settled). New pure module `command/acquire.rs`: snap first, and
+a **snapped point is never then constrained** (Rhino's rule — the value of an
+endpoint is landing exactly on it); on a miss, ray ∩ CPlane then `Constraints`.
+`pointerMove(x, y)` takes **device pixels**, the unit `resize` and
+`Snapper::radius_px` already use. **Next agent (`3.6`, filed):** a click cannot
+answer a prompt — `ToolRunner::handle` takes a `CommandEvent`, and the
+`answer(&Answer, …)` entry point is `3.3`'s directory, which was under a live
+claim all session, so I previewed rather than widen into it. Also filed `3.7`:
+a tool that mints an `Element` is **not drawn**, since `App::solids` is the only
+list `sync_scene` walks. Files widened (Viewport.svelte user-approved;
+`acquire.rs` forced by D40, since `wasm_api.rs` can hold no test). Tests **954**
+(901 lib + 7 + 28 + 7 + 11 doc) in a tree carrying three other live sessions;
+4 deliberate mutations caught, plus the mirror gate on a `SnapKind` reorder.
+
 **2026-08-08** — **`1.3` done (as `substorm.20260808-151430-4b2`): Phase 1
 reaches the browser, and D29's mirror bill is now a test.** `wasm_api.rs` exports
 `commandInput`/`commandKey`/`commandState` over **one** `Session`; `App` holds a

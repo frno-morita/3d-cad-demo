@@ -225,6 +225,9 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D46 | **No browser/pixel-level test exists and none is added until `1.3` lands. Accepted and recorded so it stops being re-filed; the agent that finishes `1.3` must put the question back to the user** | User accepted the recommendation 2026-08-08. Every guard is host-side — the wasm legs are `cargo check` only — so a blank canvas is the one failure every gate misses; that is a known, bounded risk rather than an oversight, and the archived queue already carries its shape (`IDEA-99`, pipeline reachability). Deferred rather than closed because the chrome worth driving does not exist until `1.3` puts the command line in the app, and a headless-browser harness is a new dev-dependency: under D22 that is a user decision with a supply-chain cost, and spending it now would guard UI that `1.3`/`3.4` are about to rewrite. REVISIT AT `1.3` DONE: that session's final report must offer the choice — one Playwright-or-equivalent smoke test (canvas non-blank, one command round-trip) versus continued manual checks. Until then, re-filing this gap is a restatement of a recorded decision and does not clear the D41 bar. |
 | D47 | **The render chord budget is `ChordBudget` in `kernel/tess.rs` — a metric newtype, 1 mm by default, ceilinged at 16 384 chords per edge — never a field of `Tolerance`; and the segment count is the linear-interpolation error bound `n = ceil(span * sqrt(max|r''| / (8 * b)))` read through `ParametricCurve`, not a formula per carrier** | Taken by `0.5c` 2026-08-08, the decision that row existed to take (`0.5b` left it open rather than freeze it by accident). `Tolerance` answers "are these two things the same" and every kernel algorithm takes it (invariant 4), so a quality knob living there would mean changing what "the same point" means to draw a smoother arc — and at `linear` = 1e-7 m a 1 m quarter-arc wants 1756 chords against 18 at 1 mm. 1 mm is the domain's own drawing tolerance and is sub-pixel wherever a storey is on screen. **Metric, not screen-space, and an argument** (`tessellate_solid_with`): the screen-adaptive budget on the roadmap is then a different *value*, needing no signature change and no dependency on `renderer.rs` from a pure module (**D12**). The bound is a theorem for any C² curve rather than a circle formula, which is what makes `Line` (zero `der2`, one chord) and the NURBS/ellipse variants `carrier.rs` names fall out of the same three lines; its one soft edge is that `max|r''|` is *sampled* at nine parameters, exact for every carrier that exists and an obligation on whoever adds one whose curvature can hide between probes. The ceiling is a bound on the vertex buffer, not a quality knob, and an edge past it is **refused** (`TessError::CurvedEdge`, which survives with that meaning) rather than drawn coarser than promised — silently missing the budget being the same class of lie as silently chording an arc. It is set where the refusal cannot reach real geometry: 16 384 chords is the circumference of a 54 km circle at the default. |
 | D48 | **A drawn curve is session-scoped drawing context, not a document object: it lives in a `CurveStore` owned by the tool runner (`command/tools/curve.rs`), and is therefore NOT undoable — a tool that only writes there reports `Effect::Context` and the runner takes no undo record** | Taken by `3.2` 2026-08-08, the decision that row existed to take. The measurement stands: `model/` has no curve representation — `Element`'s geometry is a `SolidId` and nothing in the semantic model describes a wire — so a document-resident curve is `model/` surgery, which `3.2` does not own and which nothing yet needs: `3.3`'s `ExtrudeCrv` is the only consumer on the roadmap and a session-scoped store feeds it. Rejected for the same reason a third option was: storing drawn curves as loose vertices and edges in `Snapshot::topology` would buy undo for free without touching a file this row does not own, but it mints entities that `0.4`'s validator has no rule for and that `0.3`'s derivation-based naming cannot name, quietly extending kernel semantics from a caller — worse than either option the row named. **The cost is stated rather than hidden**: `Line` completes with no undo record, because the ring holds `Snapshot`s and a record for a change outside one would push a snapshot identical to the last, costing the user a Ctrl+Z that appears to do nothing. That is the line D38 already draws around `Session`'s `cplane` and `last_point` — Rhino does not undo the drawing *context* — and it is honest here only because a drawn curve is currently invisible, unselectable and unsaved: nothing renders one. **D12 — the extension**: document-resident curves (Rhino's semantics), reached by promoting the store's entries to `Document` elements, at which point `Line` returns `Effect::Model` and undo starts working with **no change to the runner**, because the record is keyed on the reported effect and not on which tool ran. Filed as `3.5`. Entries are point lists rather than exact arcs for a second reason of the same kind: `extrude` refuses a curved profile edge outright and a swept arc needs a cylindrical `Surface`, which D17 records as unbuilt — so every profile the kernel can consume between now and Phase 6 is a polygon. |
+| D49 | **A drawing tool authors its solid in MODEL coordinates, and `Element::placement` states where that authoring frame sits relative to the element's level — the identity with no level, and a world-aligned frame at `(0, 0, -elevation)` with one** | Taken by `3.3` 2026-08-08, the pairing D43 left to the first minting tool. D43 fixed the chain (`world = level ∘ placement`) but not which half holds the geometry, and the two readings are not interchangeable. **(a) author level-relative, placement = identity** and **(b) author in model space, placement = the level's translation inverted** compose to the same world pose, so D12 is decided by what each costs *before* the consumer exists — and nothing applies the chain yet: `Element::set_placement` says so in writing, and Phase 7's regeneration is what will. Under (a) a wall drawn on a 3 m storey renders 3 m low from the moment levels are used, because tessellation reads the solid and not the chain; under (b) the composed transform is the identity, so nothing renders differently today and nothing has to move when Phase 7 lands. (b) is also the honest statement rather than a cancelling trick: the element's local frame *is* model space, and `(0, 0, -e)` is where model space sits measured from the level. D43's stated behaviour falls out — re-elevating from `e` to `e'` shifts the element by exactly `e' - e` — and it is asserted as arithmetic in `crate/src/command/tools/mint.rs`, not as prose. **`model/` is untouched**, which is the other half of why (b) is available: declaring a frame is not moving geometry, which is what `set_placement` already documents. **D12 — the extension is instancing**, the one `Placement`'s own docs name: an element whose geometry is authored in its own frame (200 doors, one solid) differs only in what its placement holds and needs no change here, because this is the rule for tools that author in model space and not a rule about placements in general. **The cost is stated**: an element's placement is not where the element *is*, so a reader wanting that must compose the chain — `crate/src/command/tools/mint.rs#pub fn placement_on` is the one place it is written. |
+| D50 | **A swept footprint's `ElementClass` is read from its plan THICKNESS and LENGTH — `2A/P` and `P/2 - 2A/P` — against the sweep: `Slab` when thickness ≥ 2×height, `Wall` when height ≥ 2×thickness AND length ≥ 4×thickness, `Generic` otherwise; `Class=` overrides it** | Taken by `3.3` 2026-08-08, the context rule the Phase 3 checklist has demanded since it was written ("a typed `Wall`/`Slab` element by context"). Measured from area and perimeter rather than from a bounding box because a box is **not invariant under rotation**: a 5 m × 200 mm wall drawn at 45° has a nearly square box and would class as a block, while `2A/P` gives 192 mm whichever way it was drawn. Both are exact for a rectangle (`l × w` gives `lw/(l+w) ≈ w` and `≈ l`), and `length` is positive for every ring by the isoperimetric inequality, so the wall ratio never divides by a negative. **The two rules cannot both hold** — `t ≥ 2h` and `h ≥ 2t` give `t ≥ 4t` — so the order they are tested in decides nothing, which is what stops the rule's meaning from living in an `if`/`else` chain. **`Generic` is a real answer, not a fallback**: a 5 × 4 m block 3 m tall is neither a wall nor a slab, a square-plan prism is a column this rule declines to guess at, and `ElementClass::Generic` is documented as the class for the unclassified precisely so nothing has to invent one. **D12 — this is the seam Phase 7's element types replace**: it is one named function (`crate/src/command/tools/mint.rs#pub fn classify`) taking measurements and returning a class, so swapping a guess for a chosen wall type is one edit, and `Column`/`Beam` — which want a square plan and a horizontal sweep — are additions to that body and to nothing else. The `Class=` override is the user-facing half of the same seam and outranks the heuristic unconditionally; it is not second-guessed, because a user who names a class knows something the shape does not say. |
+| D51 | **A stored element colour is `Element::color_override`: non-premultiplied 8-bit RGBA whose components are sRGB-encoded with a LINEAR alpha, and `None` is the absence of an override rather than a stored default** | Taken by `F0a` 2026-08-08. **P5** settled the storage — model-side, per element, bytes not floats, an override channel — and left two things unstated that no consumer can avoid deciding. **(1) What the bytes mean.** Unstated, each consumer guesses: the render mirror (`2.3`) hands the GPU floats through an sRGB *surface*, so a shader value is linear light and a naive `/255.0` would darken every colour, while every source these bytes arrive from — a picker, a hex triple, a DXF true colour — is sRGB. The same file would then round-trip through two different colours depending on who read it. Eight bits is also *why* the encoding is perceptual rather than linear: 8 bits of linear light bands visibly in the shadows, which is what byte colour is sRGB-encoded for everywhere it appears. Alpha is linear because coverage is not a perceptual quantity. **(2) The name.** D20 requires that a stored per-element display value is not *named*, documented or serialized as the final authority, so the accessor is `color_override`, not `color`: Phase 7's resolution over material, layer and override is a **different function with a different name**, so adding it changes no existing call site. `None` stays distinguishable from a stored default for the same reason — only a colour the user actually chose should survive a change of the default the consumer resolves. Invariant 2 does not apply: colour is not geometry, so no f64 kernel value is being narrowed. **The type stays exactly P5's `Option<[u8; 4]>`** and is deliberately not a newtype: the argument for one is real (a bare array cannot carry the encoding this row had to write into a doc comment instead), but `Option<[u8;4]>` is cited by name in `PERSISTENCE.md` §2 and §11, which `F0a` does not own — and invariant 8 says in terms that future-proofing which widens file ownership is a violation with a nicer excuse. **D12 — the extension is Phase 7's layered appearance**; this is one channel of it and its doc says so. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -780,6 +783,19 @@ will absorb more time than they appear to.
         copy — behind `setWireframe`, off by default. The pinning test moves the
         render origin ~15 km, because at `RenderOrigin::ZERO` a double
         subtraction, a single one and none at all are the same picture.
+  - [x] **0.8c `signed_volume` fans about a mesh-local origin** —
+        `geometry/mod.rs`, `kernel/tess.rs`. Done 2026-08-08. `0.4h`'s fix one
+        level down and in f32, and measure-first like it: a 5 cm detail 952 m
+        from a render origin *derived the way the application derives it* read
+        **-7.19e-4 m³** against a truth of 1.25e-4 — five times the size and the
+        wrong **sign**, which `crate/tests/gate.rs` reads as a mesh wound inward
+        and `mesh.wgsl` culls into a hole in the world. Invariant 3 does not
+        cover this: `RenderOrigin` snaps to a 1024 m grid and centres the *whole*
+        site, so a small feature at a site's far corner is still hundreds of
+        metres out. The origin is the first vertex and is per **mesh**, never
+        finer. The gate's oracles are unchanged — the fix made them exact, not
+        different. Residual is now 7e-4 relative and it is the f32 *input*, not
+        the sum. File set widened by `kernel/tess.rs` (user-directed, below).
 - [x] **0.9 Tooling** — `pnpm lint:core` = `cargo clippy --all-targets -D
       warnings` + `cargo fmt --check`. Done 2026-08-05. Fixed 3 pre-existing
       clippy lints in `camera.rs` tests and applied `cargo fmt` crate-wide as
@@ -972,21 +988,34 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       other five out only after it, per the parallelism note). **The contract and
       `Line` landed with `3.2`, 2026-08-08**: `Tool` + `ToolRunner`, one undo
       record per completed command taken by the runner rather than by each tool,
-      and D48 settling where a drawn curve lives. The five remaining tools are
-      `3.3` (`ExtrudeCrv`, `Box`) and the fan-out row it leaves behind
-- [ ] `kernel/ops/extrude.rs` — creating a typed `Wall`/`Slab` element by
-      context. The kernel half landed as `0.4b` (wire -> real `Solid`); what is
-      left here is the *element* decision, which is a tool's job and needs
-      `model/`, not `kernel/`. **This bullet is why wave 2.5 exists (D25):** it is
-      the first code that mints an `Element`, so it freezes `Element`'s shape for
-      every tool after it. Do not start it until `0.6b`, `0.6c` and `0.6d` are
-      done — and when you do, every element a tool creates is
+      and D48 settling where a drawn curve lives. **`Box` and `ExtrudeCrv`
+      landed with `3.3`, 2026-08-08**, together with `Tool::set_option` (the
+      option-capture hook `3.2` left as a note) and
+      `ToolRunner::answer` (the entry point `3.4` acquires points through).
+      `Polyline`, `Rectangle` and `Circle` are the fan-out row `3.3` left behind
+- [x] `kernel/ops/extrude.rs` — creating a typed `Wall`/`Slab` element by
+      context. The kernel half landed as `0.4b` (wire -> real `Solid`); the
+      *element* decision landed as `3.3`, 2026-08-08, in
+      `crate/src/command/tools/mint.rs`. **This bullet is why wave 2.5 exists
+      (D25):** it is the first code that mints an `Element`, so it freezes
+      `Element`'s shape for every tool after it. Every element a tool creates is
       `Provenance::Authored`, because the parametric layer that would create a
-      derived one is Phase 7. (Task `3.3`: all three preconditions are done as
-      of 2026-08-08, and D43 adds the level-relative placement rule it must
-      honour)
-- [ ] Rubber-band preview + snap marker as overlay (task `3.4`)
-- [ ] `SnapBar.svelte` + status bar Ortho/Planar/Grid toggles (task `3.4`)
+      derived one is Phase 7. The two rules it froze are **D49** (a tool authors
+      in model coordinates and states the level-relative pose of that authoring
+      frame, which is D43's chain composed to the identity) and **D50** (the
+      class heuristic, one named function, with `Class=` overriding it)
+- [x] Rubber-band preview + snap marker as overlay (`3.4`, 2026-08-08). Both
+      ride the pointer-move path and draw through `0.8b`'s `OverlayLines` in
+      **render space**, `OnTop` so the model cannot occlude them; the marker is
+      a screen-facing square sized through `pixels_per_metre_at`, so it is a
+      constant size on screen. **A click does not yet pick**: the acquisition
+      loop resolves the point and previews it, and `ToolRunner` has no
+      point-shaped entry (`3.6`)
+- [x] `SnapBar.svelte` + status bar Ortho/Planar toggles (`3.4`, 2026-08-08).
+      Per-kind osnaps over the `SnapKind` D29 mirror, so the bitset encoding
+      never leaves the crate. **Grid is deliberately absent, not disabled**:
+      there is no grid snap in the core, and a button that does nothing is a
+      shape someone comes to rely on (D12)
 
 ### Phase 4 — Gumball
 
@@ -3164,6 +3193,22 @@ and supplies the descriptor and the `ObjectId`, `2.2` because the "hidden object
 are not picked" invariant needs a raycast to exist and because it is the other
 row on `scene.rs`. All three edges are real ordering, not caution.
 
+**Note from `F0a` (2026-08-08): `visible` is no longer the only display channel
+on `Element`, and this row is the only one holding the mirror.**
+`crate/src/model/element.rs#pub const fn color_override` shipped as document
+state under P5 and **nothing reads it** — `F0a` was forbidden from wiring a
+consumer, `F2`'s brief covers only the object list, and the `F0a` dep on this
+row was added for exactly this reason. So decide it here rather than leave it:
+either the same descriptor refresh carries the colour, or say in writing that it
+does not and name who does. The reason it is one decision and not two is this
+section's own argument — a refresh that learns one display channel and not the
+other is a second filter over one document fact, which is the divergence the
+three-consumer rule above exists to stop. The D12 note applies unchanged: a
+second attribute lands additively on both sides, and there are now two of them,
+so do not thread a bare `visible: bool`. `D51` states what the colour bytes mean
+(non-premultiplied sRGB, linear alpha) — the GPU wants **linear** floats, so the
+mirror converts rather than dividing by 255.
+
 ### 0.4b — extrusion: the operation `test_shapes.rs` is a stand-in for
 
 **Landed 2026-08-06 as `substorm`.** The brief below is kept as written; what
@@ -3710,7 +3755,7 @@ the mode is reachable from the console and not yet from the UI — filed as `1.4
 which owns the chrome. The other two producers (selection outline, rubber band)
 remain unclaimed by any row, as this row's brief requires.
 
-### 0.8c — `signed_volume` fans about a mesh-local origin (promoted from archived `IDEA-129` under D42, 2026-08-08)
+### 0.8c — `signed_volume` fans about a mesh-local origin (promoted from archived `IDEA-129` under D42, 2026-08-08) — done 2026-08-08
 
 **Evidence, re-verified at promotion:** `crate/src/geometry/mod.rs#pub fn
 signed_volume` sums `a.dot(b.cross(c))` over **absolute f32** vertex positions
@@ -3734,6 +3779,40 @@ different.
 (not owned); no f64 widening — this stays the render-side mesh in f32 per
 invariant 2, and locality, not precision, is the fix. Ordered behind `0.8b`,
 which owns this file and is available now.
+
+**Outcome, 2026-08-08 (`australis.20260808-154435-2e5`) — measured true, and the
+file set had to be widened for the same reason `0.4h`'s was.** Two corrections to
+the section above are worth leaving rather than editing away, since both are
+things the next measure-first row will meet:
+
+1. **The premise held, but not at the distance this section predicted.** The
+   brief reasoned from "the 1024 m snap-grid bound" as if render coordinates were
+   bounded by it. They are not: `RenderOrigin::for_bounds` snaps the centre of
+   the *whole site*, so a detail at a corner of a 1.5 × 2.5 km site sits ~950 m
+   out with the offset working perfectly. That is where the fixture was built,
+   and the failure is worse than a lost magnitude — a 5 cm cube read
+   **-7.19e-4 m³** against a truth of 1.25e-4, wrong sign included. The
+   millimetre feature the section asked for was not needed to break it.
+2. **`kernel/tess.rs` had to be opened, and for a `#[cfg(test)]` premise, exactly
+   as `0.4h` found in `validate.rs`.**
+   `crate/src/kernel/tess.rs#fn a_refined_arc_face_measures_the_analytic_area_from_inside`
+   recovers a *single planar face's* area as `3 * signed_volume / height` — the
+   volume of the cone from the **world** origin over it. A mesh-local origin puts
+   the apex in the face's plane, so that cone is flat and the area reads exactly
+   0; the test failed by its whole analytic area. It now measures the triangles
+   directly via `crate/src/kernel/tess.rs#fn mesh_double_area_xy`, which needs no
+   origin at all — the same shoelace the file already used at `z = 0`, where the
+   cone trick degenerates for the identical reason. The file set was widened by
+   the user, scoped to that one test, and the row gained a dep on `0.5c` so the
+   graph orders it behind the second row declaring `tess.rs`.
+
+The D12 choice was taken as written — the **first vertex**, not a bounds centre —
+and `crate/src/geometry/mod.rs#pub fn signed_volume` records the reasoning at the
+point of use. The new fixture,
+`crate/src/geometry/mod.rs#fn signed_volume_keeps_the_sign_and_size_of_a_small_feature_far_from_the_render_origin`,
+keeps the old world-origin fan beside it as a **premise guard**: it asserts that
+the form this row replaced still fails, so a fixture that later drifts toward the
+origin fails loudly instead of passing vacuously.
 
 ### 0.7b — clear the invariant 1 violation in `camera.rs` (D29, promoted from `IDEA-74`, 2026-08-07)
 
@@ -6464,6 +6543,39 @@ declared by no live row now that `0.4f` is done. It stays where it is rather
 than becoming a second task row from this session — promoting it is
 `RECUR-IDEAS`'s call, and it is the *consumer*, where `0.2b` is about the *home*.
 
+### 0.2c — `ray_plane` gets the same shared home (filed by `3.4`, 2026-08-08)
+
+**Evidence.** Ray/plane intersection is now written twice, with the same
+tolerance band and the same refusals, in two files that cannot see each other:
+`crate/src/gumball.rs#fn ray_plane` (private, `4.0`) and
+`crate/src/command/acquire.rs#fn ray_cplane` (`3.4`). Both refuse an edge-on ray
+at `tol.angular()` on `direction . normal` — sound only because the normal is
+unit, which both rely on and each states separately — and both refuse `t < 0`
+so that a plane behind the eye cannot be picked under perspective.
+
+`3.4` wrote the second copy knowingly and could not avoid it: `gumball.rs`
+belongs to another row, and the alternative was a `pub` reach into it or an
+untestable copy in `wasm_api.rs`. This is the same shape `0.2b` resolved for
+`segments_cross` and `3.0a` for ray/segment — the third occurrence of one
+predicate is the one nobody notices is inconsistent.
+
+**What done looks like.** One `ray_plane` in `crate/src/kernel/geom`, taking a
+point and a unit normal (not a `CPlane` — `gumball` intersects planes it builds
+from an `Axis`, and a signature that demanded a `CPlane` would force it to
+construct one per drag). Both call sites import it and neither keeps a copy.
+Behaviour is unchanged in both, which their existing tests already pin: `4.0`'s
+drag tests and `3.4`'s `an_edge_on_ray_acquires_nothing` /
+`a_plane_behind_the_pointer_acquires_nothing` must pass untouched.
+
+**Must not.** Do not fold `axis_param` in with it — it is a different solve
+(ray to *line*) that merely shares the sine test, and merging them would produce
+one function with two meanings. Do not change either band while moving it: a
+tolerance change hidden inside a move is unreviewable.
+
+**D12 room.** `Surface`-carrying faces (`0.5c` left cylinders unbuilt) will want
+ray/surface intersection; a free function over a point and a normal is what that
+generalises from, a method on `CPlane` is not.
+
 ### 0.2b — the segment-intersection primitive gets its shared home (filed by `0.4g`, 2026-08-07) — done 2026-08-08
 
 **The evidence is a decision, not a defect.** `0.4g` was required to decide and
@@ -6692,7 +6804,7 @@ sign of the noise, so the fan is skipped rather than trusted. The fixture is
 `crate/src/kernel/topo/test_shapes.rs#pub fn block_with_shaft`, whose own test
 pins the property the row rests on — every corner on a cap plane.
 
-### 0.4k — the validator's loop containment is still corner-level (filed by `0.2b`, 2026-08-08)
+### 0.4k — the validator's loop containment is still corner-level (filed by `0.2b`, 2026-08-08) — done 2026-08-08
 
 **Evidence, read today rather than inherited.**
 `crate/src/kernel/topo/validate.rs#fn check_loop_containment` flattens a face's
@@ -6742,6 +6854,98 @@ the same reason: a curved face is on the roadmap twice (`0.5c`, D17's cylinder).
 Ask the face's loops for their polygons rather than assuming straight edges, so
 that an arc-sided inner loop costs a `FlatEdge` variant in `geom::intersect` —
 where `0.2b` left room for exactly that — rather than a rewrite here.
+
+**As shipped (2026-08-08).** Corners first, then edges:
+`crate/src/kernel/topo/validate.rs#fn check_loop_containment` keeps the corner
+test unchanged and, **only where it found nothing**, asks the new
+`crate/src/kernel/topo/validate.rs#fn rings_cross` whether the hole's edges cross
+the boundary's. The order is `extrude`'s and for its reason — the corner answer
+is cheaper and the more specific diagnosis — so "at most one defect per hole"
+still holds, and the existing `LoopNotContained` counts are untouched. The
+crossing test also runs when every corner was *refused*, which is strictly more
+than before.
+
+**The call the row asked to be recorded: a new variant, not a widening.**
+`Defect::LoopsCross { face, boundary, other }` names both loops, because a
+corner-level escape and an edge-level one send a reader to different places, and
+because `extrude` already splits its own diagnosis along that exact line
+(`HoleOutsideBoundary` against `CrossingRings`) — a producer and a validator
+disagreeing about what to call one fault is how the two stop being readable
+together. The `other` field is what makes it non-breaking under **D12**: it is
+`face.outer()` in everything this can raise today, and the remaining 2D blind
+spot named in that module's header — a hole overlapping *another hole* — is the
+same defect over a pair the variant can already express, so closing it costs a
+traversal and no enum change. That gap is now `0.4l`.
+
+**`Crossing::Indeterminate` is not a defect here, and that is the opposite of
+`extrude`'s call on the same verdict.** A hole drawn flush against its boundary
+lands in the `join` band; refusing *input* costs a redraw, refusing *stored*
+geometry costs the model, so the validator fails open and its header says so. The
+test pins both directions — a hole half a `join` inside its boundary stays
+silent.
+
+**The fixture is `0.4g`'s, corner for corner** (`crate/src/kernel/ops/extrude.rs#fn a_hole_spanning_a_reflex_notch_is_rejected`'s
+L-plan and notch triangle), so the two sides of the repo can be read against each
+other: before this row that solid built, measured **2.7 m³** against a truth of
+3.2, and `validate_solid` returned `[]` — re-measured on 2026-08-08 by disabling
+the new branch, not inherited. It is checked at the origin and at
+`Placement::far_corner`, since the flattening is about a corner of the outer loop
+and a placement must move no answer.
+
+**One duplicate died on the way.** `validate.rs` carried its own private
+`segment_distance`, character for character the one
+`crate/src/kernel/geom/intersect.rs#pub fn segment_distance` exports; importing
+the module for `edges_cross` made keeping it indefensible. The traversal routes
+through `crate/src/kernel/geom/intersect.rs#pub fn edges_cross` rather than
+calling `segments_cross` directly — same predicate one dispatch up, and it is
+where that module's own D12 note puts a caller so the arc arm lands in
+`geom::intersect` and not here.
+
+### 0.4l — two holes of one face may overlap unchecked (filed by `0.4k`, 2026-08-08)
+
+**Evidence, and it is the module's own writing.**
+`crate/src/kernel/topo/validate.rs` lists in its header exactly what it does not
+check, and after `0.4k` one 2D entry is left: "a face's hole overlapping *another
+hole* on the same face (only hole-against-boundary is asked, at either level of
+detail)". Both halves of `crate/src/kernel/topo/validate.rs#fn check_loop_containment`
+compare each inner loop against the **outer** one and nothing else, so two holes
+that overlap subtract the shared area twice and the face — and the solid swept
+from it — measures less material than it bounds. That is
+`Defect::ShellsOverlap`'s failure exactly, one level down, and that variant
+exists because the shell-level version was worth catching.
+
+**Why it is a row now rather than Phase 6's.** The header used to defer it on
+cost: it "needs face-face and edge-edge intersection". Edge-edge is imported into
+this file as of `0.4k` and the corner test is a `for` loop over a pair, so what
+is left is a traversal over `face.inners()` pairs — the reason the entry is still
+open is scope, and `0.4k`'s brief said not to widen.
+
+**Done looks like** a face carrying two overlapping holes reporting a defect —
+both the *crossing* pair (their edges cross) and the *nested* pair (one hole
+wholly inside another, whose edges cross nothing, so only a corner test sees it,
+which is the same split `0.4c` and `0.4k` have against the boundary) — with a
+fixture that builds one and the module header's blind-spot list shortened to
+match. `crate/src/kernel/topo/validate.rs#fn rings_cross` already answers the
+first question and takes two rings, not a hole and a boundary, for this reason.
+
+**What it must not do.** No new `Defect` variant is needed and one should not be
+added: `Defect::LoopsCross` names `boundary` and `other` precisely so a
+hole-against-hole pair lands in it (`0.4k`, **D12**), and the nested case is
+`Defect::LoopNotContained`'s shape — decide which reads better for a pair and
+record the call. Do not change `polygon_contains_point`'s `None` band: it is
+`shell_contains_point`'s too, and
+`a_full_height_shaft_is_reported_outside_and_stays_silent_against_a_wall` is what
+will say so. Keep the fail-open convention on
+`Crossing::Indeterminate` — the header states it and states why it differs from
+`kernel/ops`. Do not fold in the other entry on that list, a loop that crosses
+**itself**: it needs a different traversal (one ring against itself, with the
+adjacent-edge skip `check_crossing_segments` has and this file does not) and it
+deserves its own row.
+
+**D12 — the extension it leaves room for** is `0.5c`'s arc-sided loop, the same
+one `0.4j` and `0.4k` name: ask the loops for their polygons and route the
+verdict through `crate/src/kernel/geom/intersect.rs#pub fn edges_cross`, so an
+arc costs a `FlatEdge` variant there rather than a rewrite here.
 
 ### 0.4i — shared fixtures gain a placement (from `0.4h`, 2026-08-07) — done 2026-08-08
 
@@ -7620,7 +7824,7 @@ keyword without knowing how the answer is produced — that is the seam `3.4`
 wires to the real pointer and `SnapBar`, and the same seam a scripted test
 drives. Name it in the contract's docs.
 
-### 3.3 — `ExtrudeCrv` and `Box` mint typed elements (Phase 3, filed 2026-08-08)
+### 3.3 — `ExtrudeCrv` and `Box` mint typed elements (Phase 3, filed 2026-08-08, done 2026-08-08)
 
 **Evidence.** The Phase 3 bullet this row implements is why wave 2.5 exists
 (D25): "it is the first code that mints an `Element`, so it freezes
@@ -7689,6 +7893,151 @@ because it would have shipped with no caller, which is the defect this repo
 keeps filing (`IDEA-141`, `1.4`, `0.8b`). Build it here, with `3.4` as the
 caller, or hand it to whoever claims `3.4` by widening that row's `files`.
 
+**What landed** (2026-08-08). `crate/src/command/tools/mint.rs` is the shared
+minting path — every rule below is one named function in it, so replacing a
+guess is one edit — with `crate/src/command/tools/boxes.rs#pub struct BoxTool` and
+`crate/src/command/tools/extrude_crv.rs#pub struct ExtrudeCrv` as its two callers. Both report
+`Effect::Model`, so the runner's one-record rule applies unchanged. The three
+decisions the row was told to take:
+
+- **D49 — placement.** Recorded in the decision log. The pairing question the
+  row did not state, and the one that decided it: a tool authors its solid in
+  **model** coordinates (which is what `wasm_api.rs` has always done and what
+  the renderer assumes), so D43's `level ∘ placement` chain must compose to the
+  identity, and the placement is the level's translation *inverted*. Authoring
+  level-relative with an identity placement composes to the same truth but draws
+  every element on a 3 m storey 3 m low until Phase 7 applies the chain, which
+  is a visible regression this row would have shipped.
+- **D50 — class by context.** Recorded in the decision log.
+  `crate/src/command/tools/mint.rs#pub fn classify` measures the footprint's plan **thickness** and
+  **length** from its area and perimeter — `2A/P` and `P/2 - 2A/P`, exact for a
+  rectangle and invariant under rotation, which a bounding box is not: a 5 m
+  wall drawn at 45° has a nearly square box and would class as a block.
+- **The level** comes from the drawing — the highest level at or below the
+  solid's lowest point — with `Level=` naming one and a bare `Level=` detaching.
+  Every `Document` the crate creates has **no levels**, so today's answer is
+  `None` and every placement is the identity: the rule is observationally inert
+  until levels exist, which is what makes it safe to freeze now.
+
+Two things this row added that were not in its own brief, both because it owns
+the directory and the row that needs them does not:
+
+- **`Tool::set_option`**, the capture hook `3.2` left as a note above. Defaulted
+  to doing nothing, so `Line` is untouched; the runner's `Reply::OptionSet` arm
+  now forwards instead of ignoring.
+- **`ToolRunner::answer`**, the entry point in the paragraph above. It shipped
+  with **no caller** — the one deliberate exception to this repo's own rule
+  against an uncalled seam, taken because the row that needs it does not own
+  this directory and could not add it. It is covered by five tests, including
+  the one that would fail if `Session::set_last_point` were dropped: a typed
+  `r5,0,0` after a pick. `3.4` closed the `FeatureSeq` half the same afternoon
+  and filed `3.7` for this one.
+
+**`FeatureSeq` is the one seam left open, and it is `3.4`'s to close.**
+`Workspace`/`ToolContext` carry `features: &mut FeatureSeq`, borrowed rather
+than owned, because a `FeatureId` must be unique per `Topology` and must **not**
+roll back with undo — a reissued id gives two derivations the same
+`PersistentName`s. `wasm_api.rs` already keeps exactly such a counter
+(`next_feature`) for its own `addExtrusion` path, and that is the one to hand
+over via `FeatureSeq::resuming_at`; a runner with its own would collide with it.
+**Closed by `3.4` the same afternoon**: `App` holds one `FeatureSeq`, and
+`add_solid` issues from it, so `addExtrusion` and the tools share an issuer.
+
+### 3.6 — Phase 3's last three tools (filed by `3.3`, 2026-08-08)
+
+**Evidence.** The Phase 3 checklist lists six tools; `3.2` built `Line` and
+`3.3` built `Box` and `ExtrudeCrv`, both saying in writing that the rest are "the
+fan-out row after it". That row did not exist on the board. `Polyline`,
+`Rectangle` and `Circle` are named in the checklist with their Rhino options and
+have no home.
+
+**What done looks like.** Three tools in `crate/src/command/tools/`, each
+implementing `crate/src/command/tools/mod.rs#pub trait Tool` and registered by
+the same `ToolRunner::register` call the others use:
+
+- **`Polyline`** with `Close` and `Undo` keywords. It is the tool that exercises
+  the two paths the contract has never had a real user for: a prompt with
+  *keywords* beside its point, and a tool that never asks to commit, so only
+  Enter ends it — the `Endless` fixture in `runner.rs`'s tests stands in for it
+  today, and should be deleted when the real thing lands.
+- **`Rectangle`** (2pt / 3pt / Center) and **`Circle`** (Center-Radius /
+  Diameter / 3pt). Both need option *keywords at a prompt*, which
+  `Prompt::keyword`/`default_to` already carry, and neither needs a new
+  `Session` behaviour.
+
+Each writes a `DrawnCurve` and reports `Effect::Context`, exactly as `Line`
+does, so nothing about the undo rule changes.
+
+**Must not.** No `session.rs`, `parser.rs`, `registry.rs` or `history.rs` edits —
+this directory extends them by consumption, and if a tool genuinely needs a new
+`Expect` or a new `Reply`, stop and report rather than widen them. No element
+minting: `Rectangle` draws a curve, and turning one into a `Wall` is
+`ExtrudeCrv`'s job through `mint.rs`, which is already written. No arcs in the
+kernel: `Circle` stores a chorded polyline because `extrude` refuses a curved
+profile edge (D17, and `curve.rs`'s module docs give the whole argument) — do
+not add a `Surface` variant to make it exact.
+
+**Ordering.** `3.5` now depends on this row rather than on `3.3`: `3.5` promotes
+drawn curves to document objects and owns this directory while it does, so
+writing three more tools against the *session* store first and letting one row
+move all five is cheaper than blocking three drawing tools behind persistence
+(`3.5` depends on `F1`). That is the same "rewrite the surface once, against its
+final form" argument D29 used, applied in the direction that does not stall
+user-visible work.
+
+**D12 room.** `Circle`'s chord count is `ChordBudget`'s (D47) the moment a
+`Surface::Cylinder` exists; storing points now forecloses nothing, because
+`DrawnCurve` is constructed only through its own constructors and gaining a
+segment representation beside `points` is additive.
+
+### 3.7 — close the tool path at the boundary (filed by `3.4`, 2026-08-08)
+
+**Evidence, measured this session.** Two halves of the tool path stop one call
+short of the user, and both are in `wasm_api.rs`:
+
+1. **A click does not pick.** `3.4` resolves the pointer to a world point —
+   snapped, or on the CPlane with Ortho/Planar applied — and draws it as a
+   rubber band, but `Aurora::pointer_move` only *stores* it. Every Phase 3 tool
+   is therefore keyboard-only: the user watches the preview follow the cursor
+   and has to type the coordinates anyway. `3.4` could not close this because
+   the entry point lived in `crate/src/command/tools`, which `3.3` held under a
+   live claim for that whole session.
+2. **A solid a tool mints is never drawn.** `App::sync_scene` walks
+   `wasm_api.rs#struct DocumentSolid` — the `App::solids` list — and a tool
+   writes `state.topology` through `Workspace`. Nothing joins the two, so
+   `3.3`'s `Box` builds a correct, validated B-rep that never reaches the GPU.
+
+**What done looks like.** A click at a prompt answers it, through
+`crate/src/command/tools/runner.rs#pub fn answer` — **which now exists**, so
+this is wiring and not design. `3.3` built it after `3.4` had shipped, and it
+already calls `Session::set_last_point` and shares the advance/commit path, so
+the undo rule and every refusal apply unchanged; do not reimplement either.
+And: after any commit reporting `Effect::Model`, every solid an `Element` in the
+`Snapshot` references is drawn — adopted into `App::solids` if it is not already
+there, and dropped when it stops being referenced.
+
+**Two things to decide and record here**, because both are one-way:
+
+- **What ends a command by mouse.** Enter ends one today. Rhino uses a right
+  click; `Viewport.svelte` currently `preventDefault`s `contextmenu` and nothing
+  reads button 2. Accepting a gesture is backwards-compatible, withdrawing one
+  is not (D12) — so decide deliberately rather than by whichever is easier.
+- **Whether adoption is a scan or a signal.** A scan of the document after every
+  `Effect::Model` is O(elements) per command and needs no new API; a signal
+  needs `Workspace` to report what it created, which is `3.3`'s file. Prefer the
+  scan unless it measures badly — it keeps the seam inside the row.
+
+**Must not.** Do not reopen `crate/src/command/tools` — `answer` is there and is
+sufficient; if it genuinely is not, that is a finding about `3.3`, not a licence.
+Do not give `App` a second `Topology` or a second undo caller: `History::record`
+has exactly one call site since `3.4` and that is the property to preserve. The
+drag path in `Viewport.svelte` is a camera gesture and must keep clearing the
+preview, or the band swings with the orbit.
+
+**D12 room.** The same `answer` path is what a gumball drag and a `2.3` selection
+click will use; nothing here may assume the answer came from a *pointer*, only
+that it did not come from the command line.
+
 ### 3.5 — drawn curves become document objects (filed by `3.2`, 2026-08-08)
 
 **Evidence.** `D48` put drawn curves in a session-scoped `CurveStore` and stated
@@ -7720,7 +8069,59 @@ refuses a curved profile edge and a swept arc needs a cylindrical `Surface`,
 which D17 records as unbuilt; a document curve should not foreclose one, so give
 it a representation that can carry `Curve::Arc` even if nothing mints one yet.
 
-### 3.4 — Phase 3 reaches the app (filed 2026-08-08)
+### 3.4 — Phase 3 reaches the app (filed 2026-08-08, done 2026-08-08)
+
+**What shipped, and the one half that did not** (2026-08-08). `Line` is
+registered through `crate/src/command/tools/runner.rs#pub fn register`, every
+command event routes through `ToolRunner::handle`, and `App::perform` lost its
+`bool` — so **`History::record` now has exactly one caller in the crate**, which
+is D48 settled rather than restated. The acquisition loop is
+`crate/src/command/acquire.rs#pub fn point`, pure and host-tested, and the
+preview it feeds draws through `0.8b`'s overlay.
+
+**The pick does not land yet, and that is an ownership fact rather than an
+oversight.** `ToolRunner::handle` takes a `CommandEvent`, so a clicked point has
+no route into a running tool that is not a `format!` and a re-parse; the entry
+point this needs — `answer(&Answer, &mut ToolContext)` — is named in `3.3`'s
+section and lives in `crate/src/command/tools`, which `3.3` held under a live
+claim for the whole of this session. The brief said to widen this row's `files`
+into that directory "if `3.3` has not landed"; that instruction assumed the row
+was *unclaimed*, and widening into a live claim is the one thing the task graph
+exists to prevent. So `pointerMove` previews and `3.6` picks.
+
+**Three files were added to this row's `files`, each because the work had
+nowhere legal to go** (user-approved 2026-08-08 for the first, forced by D40 for
+the second):
+
+- `src/lib/components/Viewport.svelte` — the canvas pointer handlers live there
+  and **no row in the graph owned it**, so `pointerMove` would have shipped with
+  no caller, which is the defect `IDEA-141`, `1.4` and `0.8b` all record.
+- `crate/src/command/acquire.rs` + `crate/src/command/mod.rs` — `wasm_api.rs` is
+  wasm32-gated and **D40** forbids a `#[cfg(test)]` inside one, so the
+  precedence rule could not be tested where the pointer events are.
+- `crate/tests/purity.rs` — a new D29 mirror is a `MIRRORS` row by that file's
+  own rule, in the same edit as the `From` impls.
+
+**Decisions this row took.**
+
+- **An object snap is final: it is not then constrained** (`acquire.rs` module
+  docs). Rhino's rule, and the only self-consistent one — the value of snapping
+  to an endpoint is landing *exactly* on it, so an Ortho that moved the result
+  afterwards would produce a point on neither the geometry nor the axis. The
+  snap still runs *first* when Ortho is armed, which is what keeps an off-axis
+  endpoint reachable.
+- **One pixel space at the boundary: device pixels.** `resize` already defines
+  it and `snap.rs` already documents its radius in it, so `pointerMove` is in
+  the same unit and `Viewport.svelte` does the one `devicePixelRatio` multiply.
+- **`pointerMove` returns nothing.** "Did it snap" is the obvious `boolean` and
+  is exactly what D12 says to reserve: the useful answer later is *which kind*,
+  which a `bool` would have to be widened to carry. Adding a return value breaks
+  no caller; changing one does.
+- **`SnapKind` crosses as a mirror enum, not the bitset.** `SnapKindSet` is a
+  `u32` whose bit positions are the enum's discriminants; crossing the number
+  would put that encoding in TypeScript, where a variant reordered in Rust would
+  silently re-point every checkbox.
+
 
 **Evidence.** `1.3` builds the command line and the app's `Registry`; without
 this row the tools of `3.2`/`3.3` join the pure, unreachable subsystems the
@@ -7838,7 +8239,7 @@ P10 translation service) is deliberately NOT filed — each is a design round
 of its own, and the first two are the first server work this repo will ever
 schedule.
 
-### F0 — native container skeleton (filed 2026-08-08)
+### F0 — native container skeleton (filed 2026-08-08, done 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §4: the native format is a chunked binary
 container (P2), extension `.aurora`, magic `AURORA\0` (P3). No serialization
@@ -7868,7 +8269,41 @@ files, which persist is not). No wasm_api surface — that is `F2`.
 and for partial sync (PERSISTENCE.md §7.7). Keep the case bit honest; do
 not build THMB.
 
-### F0a — colour and label move model-side (filed 2026-08-08)
+**Shipped 2026-08-08** (`substorm.20260808-154121-aa2`), with four judgement
+calls `F1` inherits rather than re-decides:
+
+1. **Ancillary chunks are spelled in lower case on disk.** PERSISTENCE.md §4.2
+   names them `VIEW`/`THMB` in prose, but the case bit *is* the criticality
+   (`crate/src/persist/chunk.rs#pub const fn is_critical`), so an ancillary
+   chunk written in capitals would be critical and every old build would refuse
+   a file that merely gained a camera pose. On disk they are `view` and `thmb`,
+   exactly as PNG spells `tEXt` beside `IHDR`. `F1` writes `view`.
+2. **The first schema version is 1, and 0 is reserved as "no version written"**
+   (`crate/src/persist/head.rs#pub struct SchemaVersion`). P6's "fixtures from
+   v0" is about the fixture régime, not the integer; a zeroed buffer is the
+   commonest shape of a corrupt file, and reserving 0 makes it fail the version
+   gate instead of passing for the oldest schema.
+3. **Two version numbers, deliberately.** The container version (the envelope)
+   is beside the magic; the schema version (what payloads mean) is the first
+   field of `HEAD`, so the gate runs before anything is interpreted. `F1`..`F6`
+   move the second freely without implying the first is wrong.
+4. **Chunk lengths are `u64`, not PNG's `u32`.** On wasm32 `usize` is 32 bits,
+   so `u32` is the width that silently truncates a hostile declaration into a
+   plausible one; the declared length is checked against the bytes that remain
+   before anything is taken on it (`crate/src/persist/chunk.rs#pub(super) fn
+   read_frame`).
+
+`F1` pushes `DOC `/`TOPO`/`view` through
+`crate/src/persist/container.rs#pub fn push` and lists its critical ids in the
+`known_critical` argument of `crate/src/persist/container.rs#pub fn read` —
+that argument is a parameter rather than a method precisely so the
+unknown-critical refusal cannot be forgotten. Not built, and deliberately:
+nothing mints a `DocumentId` or reads a clock (no entropy and no working
+`SystemTime` on `wasm32-unknown-unknown` — both arrive from `F2`'s boundary),
+and nothing computes a `RevisionHash`; it is 32 opaque bytes so `F1` can pick
+SHA-256 or BLAKE3 without a schema bump.
+
+### F0a — colour and label move model-side (filed 2026-08-08, done 2026-08-08)
 
 **Evidence.** P5, PERSISTENCE.md §2: object colour and label live only in
 the render mirror (`DocumentSolid` in `wasm_api.rs`), so the first save
@@ -7889,6 +8324,26 @@ visibility (that is `2.3`'s), no materials, no per-face colour.
 
 **D12 room.** Phase 7 resolves appearance from layered channels; this field
 is one channel and its doc says so.
+
+**What shipped, and the one thing P5 did not say (D51).** The field is
+`crate/src/model/element.rs#pub const fn color_override`, exactly P5's
+`Option<[u8; 4]>`, with `set_color_override` beside it and `name` /
+`set_name` re-documented as the label's single source of truth — stored
+verbatim, with `None` and `Some("")` distinct, because an encoder that
+conflated them would round-trip a different document. **P5 fixed the storage
+and not the meaning**, so `D51` pins the bytes as non-premultiplied sRGB with
+a linear alpha and the accessor's name as the D20 override-channel form. Six
+tests: nothing is coloured unless coloured, every byte of every channel
+survives positionally, one unit of any channel makes the element `!=` (which
+is what a snapshot-based undo reads), colouring touches nothing else and
+clearing restores exactly, and a derived element recolours without exploding.
+
+**Still nothing reads it, by design.** No consumer was wired and none is
+scheduled by name: `2.3` mirrors `visible` and `F2` re-syncs the object list,
+and neither row's brief mentions colour. Whoever claims either decides
+whether the second display channel rides the same descriptor — it is one
+mirror refresh, and a refresh that learns one channel and not the other is
+the duplicate-record bug `2.3` exists to avoid.
 
 ### F1 — the Snapshot round-trips through bytes (filed 2026-08-08)
 
@@ -7952,6 +8407,14 @@ is a new baseline; importing *into* a document is
 
 **D12 room.** Keep the chrome's file handling behind one small module so
 `F3`'s `DocumentStore` slots under it without touching the menu.
+
+**Two values only this row can supply** (from `F0`, 2026-08-08). `persist` is
+pure, so it cannot mint a document id or read a clock: `crypto.randomUUID()`
+into `DocumentId::from_bytes` and `Date.now()` into `Timestamp::from_millis`
+are this row's three lines, and the id must be minted **once per document and
+kept** — re-minting per save forks the lineage §4.3.6 exists to track. A nil id
+encodes without complaint and is refused on *load*, so getting this wrong
+surfaces as a file that saved fine and will not open.
 
 ### F3 — local-first complete: autosave, recovery, DocumentStore (filed 2026-08-08)
 

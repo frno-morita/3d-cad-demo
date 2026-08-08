@@ -42,6 +42,7 @@
 //! | Euler-Poincare admits an integer genus | [`Defect::EulerInconsistent`] |
 //! | Each void lies inside the outer shell, and voids do not overlap | [`Defect::ShellNotContained`], [`Defect::ShellsOverlap`] |
 //! | A face's hole lies inside its outer boundary | [`Defect::LoopNotContained`] |
+//! | ...and does not cross it, edge against edge | [`Defect::LoopsCross`] |
 //! | Names agree with the adjacency they claim | [`Defect::NameRoleMismatch`], [`Defect::NameAdjacencyMismatch`] |
 //! | No more faces meet at a vertex than a name can record | [`Defect::UnnameableVertex`] |
 //!
@@ -51,17 +52,26 @@
 //!
 //! # What is **not** checked, and why it is written down
 //!
-//! The containment checks in the last two rows above are *vertex sampled*: they
-//! ask whether the corners of one boundary lie inside another. That is exact for
-//! the failures they exist to catch — a hole placed outside its boundary, a void
-//! floating outside its solid — and blind to three others, which need
-//! face-face and edge-edge intersection and are therefore Phase 6's:
+//! The **shell** containment checks are *vertex sampled*: they ask whether the
+//! corners of one boundary lie inside another. That is exact for the failure
+//! they exist to catch — a void floating outside its solid — and blind to two
+//! others, which need face-face intersection and are therefore Phase 6's:
 //!
 //! - a void that pokes through a non-convex outer wall while every one of its
 //!   own vertices stays inside;
-//! - two shells that interpenetrate with no vertex of either inside the other;
+//! - two shells that interpenetrate with no vertex of either inside the other.
+//!
+//! A face's loops are sampled at their corners **and**, since `0.4k`, tested
+//! edge against edge, so the 2D twin of the first — a hole whose corners all sit
+//! inside a concave boundary and whose edges leave through the reflex notch — is
+//! caught rather than deferred. Two 2D gaps remain, and both are now a matter of
+//! scope rather than of cost, since the predicate they want is already imported
+//! here:
+//!
 //! - a face's hole overlapping *another hole* on the same face (only
-//!   hole-against-boundary is checked).
+//!   hole-against-boundary is asked, at either level of detail);
+//! - a loop that crosses **itself**, which `kernel/ops/extrude.rs` refuses on the
+//!   producer side as `SelfIntersectingRing` and nothing rejects here.
 //!
 //! They are also *refusal* limited, which is a second thing and narrower since
 //! `0.4j`: [`shell_contains_point`] answers `None` near a face, `probe_vertices`
@@ -71,7 +81,16 @@
 //! coplanar point off the face is decided and the family that motivated `0.4j` —
 //! a full-height shaft, refused at every corner because the corners are on the
 //! host's cap *planes* — is caught. Sampling more than the corners is the
-//! remaining move, and it is Phase 6's for the same reason as the three above.
+//! remaining move, and it is Phase 6's for the same reason as the two above.
+//!
+//! The 2D crossing test fails open in the same direction and for a reason worth
+//! stating, because `kernel/ops/extrude.rs` makes the **opposite** call on the
+//! very same verdict: two edges within `join` of one another without cleanly
+//! crossing — [`Crossing::Indeterminate`] — are not a defect here. A hole drawn
+//! flush against its boundary lands in that band, and a validator that condemned
+//! it would make geometry the modeller can legitimately build unrepresentable.
+//! `extrude` refuses the same profile because refusing *input* costs a redraw,
+//! where refusing *stored* geometry costs the model.
 //!
 //! A validator that is honest about its blind spots is worth more than one that
 //! implies it has none: a caller may read "no defects" as "these invariants
@@ -80,6 +99,8 @@
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
 use super::id::{FaceRole, FaceSet, NameRole};
 use super::topology::Topology;
+use crate::kernel::geom::intersect::{edges_cross, segment_distance, Crossing, FlatEdge};
+use crate::kernel::geom::Line2;
 use crate::kernel::geotrait::{ParametricCurve, ParametricSurface, SearchNearestParameter};
 use crate::kernel::tol::Tolerance;
 use glam::{DVec2, DVec3};
@@ -346,6 +367,32 @@ pub enum Defect {
         /// Its inner loop, found (partly) outside the outer one.
         boundary: LoopId,
     },
+    /// Two loops of one face cross: every corner of the hole is where it should
+    /// be and an *edge* between two of them is not.
+    ///
+    /// Separate from [`Defect::LoopNotContained`] because the two say different
+    /// things to whoever has to fix the solid. That one names a corner-level
+    /// escape — the hole is somewhere else — and this one names a hole that
+    /// looks right at every corner and leaves through a reflex notch in between,
+    /// which is the fault a reader will otherwise hunt for at the corners and
+    /// not find. `kernel/ops/extrude.rs` splits its own diagnosis along exactly
+    /// this line (`HoleOutsideBoundary` against `CrossingRings`), and a producer
+    /// and a validator disagreeing about what to call one fault is how the two
+    /// stop being readable together.
+    ///
+    /// Both loops are named because the pair is the fault, and because of the
+    /// extension it leaves room for (**D12**): `other` is the face's outer
+    /// boundary in every case this can raise today, and the remaining 2D blind
+    /// spot in this module's header — a hole overlapping *another hole* — is the
+    /// same defect over a pair this variant can already express.
+    LoopsCross {
+        /// The face.
+        face: FaceId,
+        /// The inner loop whose edge left.
+        boundary: LoopId,
+        /// The loop it crossed.
+        other: LoopId,
+    },
 }
 
 impl fmt::Display for Defect {
@@ -488,6 +535,17 @@ impl fmt::Display for Defect {
                 f,
                 "loop {} is a hole of face {} but is not inside its boundary",
                 boundary.entity().index(),
+                face.entity().index()
+            ),
+            Self::LoopsCross {
+                face,
+                boundary,
+                other,
+            } => write!(
+                f,
+                "loops {} and {} of face {} cross, so its hole leaves the face between two corners",
+                boundary.entity().index(),
+                other.entity().index(),
                 face.entity().index()
             ),
         }
@@ -966,6 +1024,32 @@ fn check_face(
 /// defect per hole. Out-of-plane deviation is discarded here on purpose: a loop
 /// that does not lie on its surface is [`Defect::LoopOffSurface`], and measuring
 /// it twice would send the reader after the second symptom.
+///
+/// # Corners first, then edges (`0.4k`)
+///
+/// The corner test alone was blind to a hole whose every corner sits inside a
+/// **concave** boundary and whose edges leave it through the reflex notch, which
+/// `0.4g` measured on the producer side on 2026-08-07: 2.7 m³ against a truth of
+/// 3.2, and [`validate_solid`] returning `[]`. That is not the usual division of
+/// labour failing to catch something — `extrude` promising never to build such a
+/// profile is no backstop when producer and validator were written from the same
+/// corners — so both halves are asked here.
+///
+/// The order is deliberate and matches `extrude`'s: the corner test is cheaper,
+/// it runs first, and where both can see one fault its diagnosis is the more
+/// specific, naming a hole that is somewhere else rather than two edges that
+/// happen to meet. Hence at most one defect per hole still. The crossing test
+/// also runs when every corner was *refused*, which is the case a hole tangent
+/// to its boundary produces.
+///
+/// # The verdict is not here (`0.2b`)
+///
+/// "Do these two edges cross?" is
+/// [`edges_cross`](crate::kernel::geom::intersect::edges_cross)'s question, in
+/// [`kernel::geom::intersect`](crate::kernel::geom::intersect), which is where
+/// `0.4g`'s straddle test and its `join` band live. A private copy here would be
+/// the third, and two of the three would then drift. What stays is the traversal
+/// — which loops to compare, and which [`Defect`] a crossing raises.
 fn check_loop_containment(
     topo: &Topology,
     face_id: FaceId,
@@ -1001,16 +1085,60 @@ fn check_loop_containment(
         let Some(polygon) = topo.loop_polygon(inner) else {
             continue;
         };
-        let escapes = polygon
+        let hole: Vec<DVec2> = polygon.iter().map(|&p| flatten(p)).collect();
+        let escapes = hole
             .iter()
-            .any(|&p| polygon_contains_point(&boundary, flatten(p), tol) == Some(false));
+            .any(|&p| polygon_contains_point(&boundary, p, tol) == Some(false));
         if escapes {
             defects.push(Defect::LoopNotContained {
                 face: face_id,
                 boundary: inner,
             });
+        } else if rings_cross(&hole, &boundary, tol) {
+            defects.push(Defect::LoopsCross {
+                face: face_id,
+                boundary: inner,
+                other: face.outer(),
+            });
         }
     }
+}
+
+/// Does any edge of `ring` cross any edge of `other`, both already flattened
+/// into one frame?
+///
+/// Every pair, which is the quadratic form and matches the reasoning recorded
+/// for `check_crossing_segments` in `kernel/ops/extrude.rs`: the faces Phase 0
+/// builds have tens of corners, and a sweep line would be a second set of
+/// degenerate cases to keep in step with `join`. No pair is skipped — unlike
+/// that traversal, which skips a ring's own adjacent edges, these are two
+/// **distinct** loops of one face, so a shared corner is not something either
+/// loop is entitled to.
+///
+/// [`Crossing::Indeterminate`] answers `false`: see this module's header for
+/// which way a validator fails and why it is not `extrude`'s direction.
+///
+/// **The polygons are chords** — [`Topology::loop_polygon`] returns one point
+/// per edge use — which is exact for the straight edges Phase 0 has, and is the
+/// approximation the D12 note in
+/// [`FlatEdge`](crate::kernel::geom::intersect::FlatEdge) is about: an arc-sided
+/// loop wants a second `FlatEdge` variant built from the edge's own curve, and
+/// this traversal then costs nothing but the line that builds the edges.
+fn rings_cross(ring: &[DVec2], other: &[DVec2], tol: &Tolerance) -> bool {
+    if ring.len() < 3 || other.len() < 3 {
+        return false;
+    }
+    let edges = |polygon: &[DVec2]| -> Vec<FlatEdge> {
+        (0..polygon.len())
+            .map(|j| FlatEdge::Segment(Line2::new(polygon[j], polygon[(j + 1) % polygon.len()])))
+            .collect()
+    };
+    let (ring, other) = (edges(ring), edges(other));
+    ring.iter().any(|&a| {
+        other
+            .iter()
+            .any(|&b| matches!(edges_cross(a, b, tol), Crossing::Crosses))
+    })
 }
 
 /// An orthonormal pair spanning the plane with unit normal `normal`, ordered so
@@ -1040,6 +1168,12 @@ fn tangent_frame(normal: DVec3) -> Option<(DVec3, DVec3)> {
 /// direction to choose at all, which removes the tie-breaking rules a crossing
 /// count needs at a vertex exactly level with `p` — and the band above already
 /// keeps every term well away from the `atan2` singularity.
+///
+/// The band itself is measured by
+/// [`segment_distance`](crate::kernel::geom::intersect::segment_distance), which
+/// this module carried a private copy of until `0.4k` had to import the module
+/// it lives in anyway. Two identical bodies, one of which nothing would have
+/// updated.
 fn polygon_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Option<bool> {
     if ring.len() < 3 || !p.is_finite() {
         return None;
@@ -1056,18 +1190,6 @@ fn polygon_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Option<b
     turned
         .is_finite()
         .then_some(turned.abs() > std::f64::consts::PI)
-}
-
-/// Distance from `p` to the segment `from -> to`, clamped to its ends. `NaN` for
-/// non-finite input, which fails every `<=` and so cannot silence a check.
-fn segment_distance(from: DVec2, to: DVec2, p: DVec2) -> f64 {
-    let along = to - from;
-    let length_squared = along.length_squared();
-    if !(length_squared.is_finite() && length_squared > 0.0) {
-        return (p - from).length();
-    }
-    let t = ((p - from).dot(along) / length_squared).clamp(0.0, 1.0);
-    (p - (from + along * t)).length()
 }
 
 /// A face's outer loop runs anticlockwise about its **surface's** normal and
@@ -1354,7 +1476,8 @@ mod tests {
     use crate::kernel::topo::id::{CapEnd, EntityId, FaceRole, FeatureId, PersistentName};
     use crate::kernel::topo::test_shapes::{
         add_prism, block_with_shaft, box_solid, box_with_two_voids, box_with_void,
-        box_with_void_shifted, hole, holed_prism, outer_shell, prism, rectangle, Placement,
+        box_with_void_shifted, hole, holed_prism, outer_shell, prism, prism_placed, rectangle,
+        Placement,
     };
     use glam::{DAffine3, DVec2, DVec3};
     use std::f64::consts::PI;
@@ -2482,6 +2605,17 @@ mod tests {
         }
         .to_string();
         assert!(shown.contains("vertex 7v0"), "{shown}");
+
+        // A crossing names *both* loops: which hole left, and which boundary it
+        // left through. One of the two would send the reader hunting.
+        let shown = Defect::LoopsCross {
+            face: FaceId::from_entity(EntityId::new(2, 0)),
+            boundary: LoopId::from_entity(EntityId::new(9, 0)),
+            other: LoopId::from_entity(EntityId::new(6, 0)),
+        }
+        .to_string();
+        assert!(shown.contains('9') && shown.contains('6'), "{shown}");
+        assert!(shown.contains("face 2"), "{shown}");
     }
 
     /// xorshift64*, seeded. A sweep whose points cannot be reproduced is a test
@@ -2851,5 +2985,110 @@ mod tests {
             "the measured symptom: 30 m3 against a truth of 32"
         );
         assert_eq!(defects, validate_solid(&topo, solid, &tol()));
+    }
+
+    /// The corner test's own blind spot, which is `0.4k`: a triangular hole with
+    /// **all three corners inside** an L-plan, spanning its reflex notch, so
+    /// part of it lies outside the material and no corner says so.
+    ///
+    /// The coordinates are `0.4g`'s, corner for corner — not this module's
+    /// larger [`l_plan`] — because the producer and the validator are meant to
+    /// be read against each other, and this is the profile `extrude` refuses as
+    /// `CrossingRings`. Measured there on 2026-08-07 and unchanged until this
+    /// row: `solid_volume` reports **2.7 m³** against a truth of 3.2 (the hole's
+    /// area is 2.3 m², of which 0.5 m² is outside the L), and `validate_solid`
+    /// returned **`[]`**.
+    ///
+    /// Both silent cases are asserted too, and first, because a containment
+    /// check's likely failure is a false positive on legitimate geometry: a hole
+    /// well inside its boundary, and a hole *within the band* of it. The second
+    /// is the convention this module's header states — `Crossing::Indeterminate`
+    /// is not a defect here, however it is treated in `kernel/ops` — and a hole
+    /// drawn flush against its boundary is what lands there.
+    #[test]
+    fn a_hole_crossing_its_boundary_is_reported_and_one_in_the_band_is_not() {
+        let (topo, solid) = holed_prism();
+        assert_valid(&topo, solid);
+
+        // A hole whose left edge runs half a `join` inside the boundary's: too
+        // close to decide, so no defect. Condemning it would make geometry a
+        // modeller can legitimately draw unrepresentable.
+        let inset = tol().join() * 0.5;
+        let (topo, solid) = prism(
+            &rectangle(DVec2::ZERO, DVec2::splat(4.0)),
+            &[&hole(DVec2::new(inset, 1.0), DVec2::new(1.0, 3.0))],
+            2.0,
+        );
+        assert_valid(&topo, solid);
+
+        let l = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(3.0, 0.0),
+            DVec2::new(3.0, 1.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(1.0, 3.0),
+            DVec2::new(0.0, 3.0),
+        ];
+        // `0.4g` drew this triangle anticlockwise; a hole ring winds the other
+        // way, and a reversed one would be `LoopWindingReversed` instead.
+        let notch = vec![
+            DVec2::new(0.5, 2.5),
+            DVec2::new(2.5, 0.5),
+            DVec2::new(0.2, 0.5),
+        ];
+        // The premise, asserted rather than assumed: every corner is inside the
+        // boundary, so the corner test has nothing to report and the crossing
+        // test is the only thing that can see this profile at all.
+        for &corner in &notch {
+            assert_eq!(
+                polygon_contains_point(&l, corner, &tol()),
+                Some(true),
+                "{corner} is inside the L-plan"
+            );
+        }
+
+        let (topo, solid) = prism(&l, &[&notch], 1.0);
+        assert!(
+            (topo.solid_volume(solid).expect("live") - 2.7).abs() < 1e-12,
+            "the measured symptom: 2.7 m3 against a truth of 3.2"
+        );
+
+        // Far from the origin as well as at it: the flattening is about a corner
+        // of the outer loop, so a placement must not move any answer here — and
+        // `0.4i` exists because that is exactly the axis fixtures used to miss.
+        for at in [
+            Placement::ORIGIN,
+            Placement::far_corner(DVec3::new(3.0, 3.0, 1.0)),
+        ] {
+            let (topo, solid) = prism_placed(at, &l, &[&notch], 1.0);
+            let defects = validate_solid(&topo, solid, &tol());
+            assert_eq!(
+                defects.len(),
+                2,
+                "at {at:?}: one crossing hole on each cap, and nothing else: {}",
+                report(&defects)
+            );
+            for defect in &defects {
+                let Defect::LoopsCross {
+                    face,
+                    boundary,
+                    other,
+                } = defect
+                else {
+                    panic!("at {at:?}: {defect} should be a crossing")
+                };
+                let face = topo.face(*face).expect("live face");
+                assert_eq!(*other, face.outer(), "the loop crossed is the boundary");
+                assert!(
+                    face.inners().contains(boundary),
+                    "and the crosser is one of that face's holes"
+                );
+            }
+            assert_eq!(
+                defects,
+                validate_solid(&topo, solid, &tol()),
+                "same defects, same order, across runs"
+            );
+        }
     }
 }
