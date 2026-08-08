@@ -13,6 +13,35 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`1.5` done (as `airglow.20260808-164833-84c`): the undo ring
+can finally be spent.** `Aurora::undo`/`redo` cross, Ctrl+Z / Ctrl+Shift+Z /
+Ctrl+Y bind at `<svelte:window>` in `AppShell.svelte` (global on purpose — the
+command line is usually empty, so a focus-dependent chord *is* the "Ctrl+Z does
+nothing" bug), and a refusal lands in `PromptState::error`, which `CommandLine`
+already renders. Next agent, three rules now load-bearing in `wasm_api.rs`: a
+restore drops **both** mesh caches because a restored `Snapshot` restores the
+arena generations and the next mint reuses the undone `SolidId`; the
+`add_*`/`clearObjects` paths **rebase** the ring (`App::rebase_history`) because
+they write `state.topology` without taking a record; and undo **refuses while a
+command runs**, since `Polyline` already spells `Undo` as a keyword. None of it
+is testable — wasm-gated, D40 — so I filed `1.5a` for the host half. 1071 tests
+pass, wasm32 clippy clean; `done` was refused ~2h by F1's in-flight files.
+
+**2026-08-08** — **`TOOL-31` done (as `streamer.20260808-165223-412`): clippy
+finally reads the JS boundary.** The wasm leg of `done` and of CI's `core` job is
+`cargo clippy --target wasm32-unknown-unknown -- -D warnings`, not `cargo check`,
+so `renderer.rs`/`scene.rs`/`wasm_api.rs` — invisible to host `lint:core` — are
+linted for the first time. Proved rather than assumed: `2.1a`'s exact
+`&'static str` behind a `wasm32` cfg gives `check` exit 0, the new leg exit 101.
+Next agent: two strings are a **contract with `task_selftest.sh`**, which this row
+does not own — the green line is `wasm       OK` and the refusal must contain
+`wasm32 build`; keep both if you touch that leg. No `--all-targets` there (D39).
+Also **corrected `3.7`'s "second hole" note in this row's section**: it asks for a
+`typecheck` leg `TOOL-11` had already shipped two hours earlier
+(`row_owns_web_input`, wasm build first) — re-measure an inherited note before
+building it. 1071 tests pass (1012 lib, 13 doc, 28 purity, 11 shaders, 7 gate),
+selftest 380 checks, wasm32 clippy clean.
+
 **2026-08-08** — **`F1` done (as `substorm.20260808-164746-5d5`): a `Snapshot`
 round-trips through bytes.** `DOC `+`TOPO`+`view` codecs in `persist/`, plus
 `pub(crate)` raw parts and **checked** rebuilds in the two arenas, `Document` and

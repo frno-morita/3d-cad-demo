@@ -5711,6 +5711,58 @@ died-and-came-back case, already asserted — keep it green).
 - `AGENTS.md` is nobody's file; if the warning needs documenting, say so in the
   report rather than editing it.
 
+### TOOL-47 — `done` cannot say whose breakage it is refusing (filed by `TOOL-31`, 2026-08-08)
+
+**The evidence, measured while finishing `TOOL-31`, 2026-08-08.** That row owns
+`scripts/task.sh` and `.github/workflows/ci.yml` and **not one line of Rust**.
+Its `done` was refused about twenty times across roughly forty-five minutes. Not
+once did a refusal name a file it owned: every one named `crate/src/persist/*`,
+`crate/src/kernel/topo/*`, `crate/src/model/*` or `crate/src/geometry/objects.rs`
+— the live claims of `F1`, `2.3` and `1.5`, mid-edit in the shared tree. The
+refusals walked the gate as those agents worked: `tests` → `clippy` → `rustfmt`
+→ `tests` → `clippy`. The row completed only when its three neighbours happened
+to finish. Nothing about the change under test ever failed.
+
+**The sharp part is that `done` already knows.** `scripts/task.sh#Files named in the output:`
+prints `offending_files`, `blame_context` then prints the live claims and their
+`files:` lists, and the text under them reads *"If the failure above is in a file
+you do NOT own, it is not your break."* The tool computes the attribution,
+prints it — and then refuses in exactly the same words, with exactly the same
+exit code, as it would for your own broken code. The diagnosis is there and the
+behaviour ignores it.
+
+**What done looks like.** `done` distinguishes the two cases it already
+separates in its output. When **every** file named in the failing leg is outside
+the finishing row's `files:` and inside some other **live** claim's, the refusal
+says so in its first line rather than its fifth, and there is a supported way
+through that is not `--force`. `--wait`/`--retry`, polling the failing leg until
+it clears or a timeout expires, is the cheapest shape and needs no new
+attribution logic; a plain "this is not your break" exit code that a wrapper can
+loop on is a smaller alternative. Pick one, record which and why. A selftest case
+per direction: a breakage in a file the row **owns** must keep refusing exactly
+as it does today.
+
+**What it must not do.**
+
+- **Do not weaken the gate, and specifically do not skip the Rust legs for a row
+  that owns no Rust.** That was the first idea and it is wrong: it would let a
+  row complete against a tree it never compiled, and `TOOL-11`'s scoping
+  precedent does not extend here — it scoped the shell and web legs, which are
+  *inputs* the row owns, not the tree the row lands in.
+- **`--force` is not the answer already present.** It writes `forced: yes` into
+  the marker and is visible in review forever (see `2.0`'s), which is correct for
+  overriding a real failure and wrong for waiting out a neighbour. Using it here
+  would make the one signal that means "someone overrode a red gate" mean
+  "someone was unlucky with timing".
+- Do not touch `next`/`status` output (`IDEA-105`, `IDEA-117`), and do not add a
+  checker.
+
+**Why it is worth a row rather than patience.** The cost is not one session's
+bad luck: it falls on exactly the rows that cannot cause it. Every non-Rust row
+pays it whenever any Rust agent is mid-flight, which with four to six parallel
+agents is most of the time — `TOOL-46` (`AGENTS.md`), `TOOL-40` and `TOOL-30`
+(`scripts/`) are all queued into it right now.
+
 ### TOOL-28 — `claim` checks the owner it is handed (D37, promoted from `IDEA-100`, 2026-08-07) — done 2026-08-08
 
 **Shipped, and the call D37 left open is recorded as D53: `claim` REFUSES.** The
@@ -8693,6 +8745,49 @@ no pure module to put logic in. `pnpm test:core` is unchanged at 1024 passing.
 Filed as `1.5a`: the refusal predicate and the "what a restore invalidates" rule
 are the host-testable halves, and both want a pure module that this row could
 not create.
+
+### 1.5a — host-test the id reuse that forces undo to drop its caches (filed by `1.5`, 2026-08-08)
+
+**Evidence.** `1.5` had to establish, from reading alone, that a restore
+invalidates every mesh keyed by `SolidId`: a `Snapshot` carries the `Topology`,
+a `Topology` clone carries its arenas' free lists and generation counters, so
+the first solid minted after an undo takes the `SolidId` the undone one held.
+`crate/src/kernel/tess.rs#pub struct TessCache` is a `BTreeMap<SolidId,
+MeshData>` and says on the type that one cache belongs to one topology — so
+holding it across a restore serves the undone solid's mesh for the new one, with
+no error on any path. That reasoning is now load-bearing in
+`crate/src/wasm_api.rs#fn resync` and **nothing tests it**: the file is
+wasm32-gated, D40 forbids a `#[cfg(test)]` module inside one, and `1.5` owned no
+pure module to move logic into. A future edit that "optimises away" the cache
+drop passes every gate the repo has.
+
+**What done looks like.** A host test, in a new `crate/tests/undo.rs`, that
+demonstrates the hazard rather than the workaround, in the style the repo uses
+for invariants:
+
+1. Build a `Snapshot`, extrude a solid into `snapshot.topology`, record it in a
+   `History`.
+2. Undo. Extrude a *differently shaped* solid into the restored topology.
+3. Assert the two `SolidId`s are **equal** — that is the reuse, and it is the
+   whole premise.
+4. Feed both through one `TessCache` across the restore and assert the second
+   lookup returns the first's mesh — the wrong answer, pinned — then assert that
+   a cache cleared at the restore returns the right one.
+
+Step 3 is the durable half: if a future arena stops reusing generations the test
+fails loudly and `resync` can be relaxed on evidence instead of by guess.
+
+**What it must not do.** It owns `crate/tests/undo.rs` and nothing else — not
+`wasm_api.rs`, which `2.3a` and `F2` are already queued on, and not `tess.rs`.
+Do not add a `Topology` revision stamp or an id-generation counter to fix the
+hazard: `1.5` chose to drop the caches precisely because that is the change
+`0.5b` and D26 keep deferring, and it needs its own row and its own evidence.
+Do not test `Aurora::undo` — it cannot be reached from the host, which is the
+reason this row exists.
+
+**D12 room.** None claimed. The named extension the row leaves alone is the
+revision stamp above, which `App::rebuild_overlay` and `adopt_document_solids`
+both already name as the answer if either ever measures badly.
 
 ### 3.5 — drawn curves become document objects (filed by `3.2`, 2026-08-08)
 

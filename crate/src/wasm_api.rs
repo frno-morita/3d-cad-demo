@@ -97,6 +97,24 @@
 //!   for anything else, so the rule lives in one place and there is no call to
 //!   forget.
 //!
+//! # Spending a record: [`undo`](Aurora::undo) and [`redo`](Aurora::redo) (`1.5`)
+//!
+//! The ring had taken a record per completed command since `1.2` and nothing
+//! could spend one, so Ctrl+Z did nothing at all. Two exports close that, and
+//! three rules around them are this file's rather than `History`'s:
+//!
+//! * **What a restore invalidates is derived state, and all of it goes**
+//!   ([`App::resync`]). A restored [`Snapshot`] restores the topology's arena
+//!   slots and generations, so a later mint reuses a [`SolidId`] the undone
+//!   solid held — which makes both mesh caches, CPU and GPU, wrong rather than
+//!   merely stale.
+//! * **A running command refuses.** See [`App::rewind`]; `Polyline` already
+//!   spells `Undo` as a prompt keyword meaning something else.
+//! * **The caller-driven paths rebase the ring** ([`App::rebase_history`]). The
+//!   `add_*` boundary and [`clearObjects`](Aurora::clear_objects) change
+//!   `state.topology` without taking a record, so the ring's floor would
+//!   otherwise predate solids [`App::solids`] still holds.
+//!
 //! What is deliberately **not** here: no autocomplete, no line history, no
 //! clickable option chips. Those are affordances over `PromptState` and belong
 //! to the widget, not to the boundary.
@@ -114,7 +132,7 @@ use crate::camera::{self, OrbitCamera};
 use crate::command::acquire::{
     marker_ring, ndc_from_pixels, screen_axes, Acquire, Acquired, PointerView,
 };
-use crate::command::history::{History, Snapshot};
+use crate::command::history::{History, HistoryError, Snapshot};
 use crate::command::registry::{CommandId, CommandSpec, Registry};
 use crate::command::session::{self, Answer, CommandEvent, Reply, Session};
 use crate::command::tools::{
@@ -600,6 +618,22 @@ enum Held {
     /// The JS `add_*` boundary created it directly. It lives until
     /// [`Aurora::clear_objects`].
     ByCaller,
+}
+
+/// Which way along the undo ring one step is taken.
+///
+/// **One parameter rather than two near-identical methods.** Undo and redo
+/// differ in exactly one line — which [`History`] call is made — and agree on
+/// everything around it: the same refusal while a command is running, the same
+/// invalidation of both mesh caches, the same re-adoption of the document. Two
+/// copies of that sequence would drift the first time either grows a step, and
+/// the half that drifted would be the one nobody tested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rewind {
+    /// Back one record, towards the oldest state the ring retains.
+    Undo,
+    /// Forward one record, towards the newest state that was undone.
+    Redo,
 }
 
 struct App {
@@ -1090,6 +1124,129 @@ impl App {
         // make the scan disagree with the document, and `extrude` builds nothing
         // that reaches that arm anyway (see `sync_scene`).
         self.sync_scene();
+    }
+
+    /// Step the document one record along the undo ring and put the scene back
+    /// in step, or say why it was refused.
+    ///
+    /// **The ring has taken a record per completed command since `1.2`, and
+    /// until now nothing spent one.** [`History::undo`] had no call site outside
+    /// `command/`'s own tests, so a user drew a wall, pressed Ctrl+Z and watched
+    /// nothing at all happen.
+    ///
+    /// The restore itself is one assignment — `History` overwrites the whole
+    /// [`Snapshot`], document and topology together, so there is no half-state a
+    /// caller can produce. What this adds is the three things that assignment
+    /// invalidates, in [`App::resync`].
+    ///
+    /// **Refused while a command is running**, naming the command. Two reasons,
+    /// and the second is the one that decides it. A mid-flight tool has been
+    /// asked questions and has not yet been handed a [`Workspace`](crate::command::tools::Workspace),
+    /// so its own state is not in the ring and would survive an undo it knows
+    /// nothing about — it would then commit against a topology that moved under
+    /// it. And `3.6`'s `Polyline` already answers `Undo` as a *prompt keyword*,
+    /// meaning "drop the last point"; one chord that means "drop the last point"
+    /// during `Polyline` and "drop the last command" everywhere else is a chord
+    /// whose effect the user cannot predict. Refusing reserves both readings
+    /// (**D12**): accepting Ctrl+Z mid-command later is additive, withdrawing it
+    /// would not be.
+    ///
+    /// The refusal is a `String` because it is bound for
+    /// [`PromptState::error`], which is where a refused *input* is already
+    /// reported — see [`Aurora::undo`]. A [`HistoryError`] is turned into one
+    /// here rather than crossing the boundary as a type of its own: nothing in
+    /// the chrome would branch on the variant, and its `Display` text is written
+    /// for a reader.
+    fn rewind(&mut self, direction: Rewind) -> Result<(), String> {
+        if let Some(running) = self
+            .session
+            .active_command()
+            .and_then(|id| self.session.registry().get(id))
+            .map(|spec| spec.name().to_owned())
+        {
+            return Err(format!(
+                "{running} is running; finish it or press Escape first"
+            ));
+        }
+
+        // Disjoint fields: the ring assigns over the live state, which is the
+        // shape `1.2a` settled on and the reason both live on `App`.
+        let App { history, state, .. } = self;
+        match direction {
+            Rewind::Undo => history.undo(state),
+            Rewind::Redo => history.redo(state),
+        }
+        .map_err(|err: HistoryError| err.to_string())?;
+
+        self.resync();
+        Ok(())
+    }
+
+    /// Make everything derived from `state.topology` follow it after the whole
+    /// snapshot was replaced.
+    ///
+    /// **Both mesh caches go, and that is a correctness requirement rather than
+    /// housekeeping.** A [`SolidId`] is an arena slot plus a generation, and a
+    /// restored [`Snapshot`] restores the arena's free list and generation
+    /// counters with it — so a solid minted *after* an undo takes the same
+    /// `SolidId` the undone one had. The [`TessCache`] is keyed by `SolidId` and
+    /// scoped to one topology (`0.5b` says so in writing), so keeping it across
+    /// a restore serves the undone solid's mesh for the new one: draw a box,
+    /// undo, draw a cylinder, and the cylinder appears as a box. Nothing errors.
+    /// [`Aurora::clear_objects`] replaces the cache for exactly this reason, and
+    /// a restore is the same event.
+    ///
+    /// The GPU meshes go for the same reason and must go *here* rather than be
+    /// left to [`App::sync_scene`], which rebuilds only solids missing a
+    /// drawable object: a surviving object whose `SolidId` now names different
+    /// geometry keeps its old vertex buffer otherwise.
+    /// [`Scene::clear_meshes`](crate::scene::Scene::clear_meshes) keeps the
+    /// objects, so every [`ObjectId`] already handed to JavaScript survives.
+    ///
+    /// The preview goes because the pointer may be snapped to an edge that no
+    /// longer exists. Dropped rather than recomputed, as `clear_objects` does
+    /// it: this call has no pointer position, and the next move re-acquires.
+    fn resync(&mut self) {
+        self.meshes.clear();
+        self.scene.clear_meshes();
+        self.preview = None;
+        // Idempotent, and recomputes the drawn set from whatever the restored
+        // document references — which is exactly what a restore leaves behind.
+        self.adopt_document_solids();
+    }
+
+    /// Make the ring's oldest reachable state the one the app is in now,
+    /// discarding what it held.
+    ///
+    /// **The `add_*` and `clearObjects` boundary changes `state.topology`
+    /// without taking a record, and this is the price of that.** Both write
+    /// solids that no `Element` references ([`Held::ByCaller`]) — the starter
+    /// scene is three of them — so the ring's floor would otherwise predate
+    /// geometry [`App::solids`] still holds: unwinding to it restores a topology
+    /// those [`SolidId`]s are not in, they fail to tessellate, and
+    /// [`App::sync_scene`] drops them. Safe, and wrong-looking: the starter
+    /// scene vanishes one shape at a time and no error names a cause.
+    ///
+    /// Rebasing instead of recording, because neither call is a command: `1.2`
+    /// takes a record per completed *command*, and making the clear undoable is
+    /// `2.3`'s `Delete` and its own row. Recording would not fix it either — an
+    /// undo past the record lands on the same stale floor.
+    ///
+    /// Discarding is what the [`History`] API allows: there is no way to rewrite
+    /// the floor of a ring in place, and applying the caller's solid to every
+    /// snapshot already in it is not a thing a snapshot ring can do. It is
+    /// logged when something was actually discarded, because losing an undo
+    /// stack silently is worse than losing it.
+    fn rebase_history(&mut self) {
+        if self.history.can_undo() || self.history.can_redo() {
+            log::info!(
+                "aurora: the add/clear boundary changed the model outside the undo ring; \
+                 discarding {} undo(s) and {} redo(s)",
+                self.history.undo_depth(),
+                self.history.redo_depth()
+            );
+        }
+        self.history = History::new(&self.state);
     }
 
     /// Answer a point prompt with the point under the pointer, in device pixels.
@@ -1590,6 +1747,60 @@ impl Aurora {
         self.inner.borrow().session.prompt_state().into()
     }
 
+    /// Undo the last completed command.
+    ///
+    /// One record per completed command, which is the rule `1.2` built and
+    /// `3.4` made true of every route into a tool: a command finished by a click
+    /// and one finished by a typed line take exactly one record each, so one
+    /// call here steps back exactly one command either way. Camera moves, view
+    /// toggles and snap settings are not in the ring and are not stepped —
+    /// Rhino does not undo them either.
+    ///
+    /// **Returns the [`PromptState`] it left behind, with a refusal in
+    /// [`PromptState::error`]** — the field a refused input already uses, so the
+    /// existing command line renders this with no new affordance. That matters
+    /// more here than anywhere else on this boundary: "nothing to undo" and "the
+    /// ring dropped it" mean very different things to someone who has just lost
+    /// work, and reporting neither is indistinguishable from a broken key
+    /// binding, which is the state this row found the app in.
+    ///
+    /// A successful undo says nothing, deliberately. The model visibly changes,
+    /// and the only other channel is `message` — which the widget renders as the
+    /// prompt *label*, so writing "Undo" into it would replace `Command` until
+    /// the next input.
+    pub fn undo(&self) -> PromptState {
+        self.rewind(Rewind::Undo)
+    }
+
+    /// Redo the last undone command.
+    ///
+    /// The exact counterpart of [`Aurora::undo`], including how a refusal comes
+    /// back. Recording after an undo discards the forward states, so a redo is
+    /// available only until the next completed command.
+    pub fn redo(&self) -> PromptState {
+        self.rewind(Rewind::Redo)
+    }
+
+    /// The shared half of [`Aurora::undo`] and [`Aurora::redo`]: step, then
+    /// report the prompt with any refusal written into it.
+    ///
+    /// The prompt is read *after* the step because a step can change it — it
+    /// cannot today, since a running command refuses, but it is the same pull
+    /// every other export makes (**D1**) and reading it first would be a second
+    /// rule to remember when that changes.
+    fn rewind(&self, direction: Rewind) -> PromptState {
+        let mut app = self.inner.borrow_mut();
+        let refusal = app.rewind(direction).err();
+        let mut prompt: PromptState = app.session.prompt_state().into();
+        // Only on refusal. On success the session's own error stands: a
+        // rejected input is still rejected, and clearing it here would make
+        // Ctrl+Z a way to dismiss a message it had nothing to do with.
+        if refusal.is_some() {
+            prompt.error = refusal;
+        }
+        prompt
+    }
+
     /// Tell the core where the pointer is, in **device pixels** within the
     /// viewport — the same units [`Aurora::resize`] takes.
     ///
@@ -1887,12 +2098,18 @@ impl Aurora {
     /// mesh for the second one's solid — which `0.5b` found with a test, not by
     /// reading.
     ///
-    /// **Not undoable and not recorded**, because it is not a command: `1.2`
-    /// takes a record per completed *command*, and the ring still holds the
-    /// snapshots the commands before this one left, so an undo returns to a
-    /// state this button discarded. That is the same behaviour as before, now
-    /// with more in the snapshot; making the clear itself a command is `2.3`'s
-    /// `Delete` and its own row.
+    /// **Not undoable, not recorded, and since `1.5` not undoable *past*
+    /// either.** `1.2` takes a record per completed *command*, and this is not
+    /// one; making the clear itself a command is `2.3`'s `Delete` and its own
+    /// row. What `1.5` had to settle is what the ring means afterwards. The note
+    /// here used to accept that "an undo returns to a state this button
+    /// discarded", which cost nothing while nothing could undo — and the moment
+    /// Ctrl+Z worked it became half a resurrection: the document's elements come
+    /// back and are re-adopted, while the [`Held::ByCaller`] solids this call
+    /// dropped from [`App::solids`] do not, leaving a scene that is neither the
+    /// one cleared nor the one left. So the ring is rebased on the empty state
+    /// ([`App::rebase_history`]) and nothing before the clear is reachable,
+    /// which is what "not undoable" was always meant to say.
     ///
     /// [`App::features`] is deliberately *not* reset: it is one issuer per
     /// session, so two solids never share a `PersistentName` derivation across a
@@ -1908,6 +2125,9 @@ impl Aurora {
         // Dropped rather than recomputed: this call has no pointer position, and
         // the next move re-acquires.
         app.preview = None;
+        // Last, so the floor of the ring is the state this call leaves, not the
+        // one it found.
+        app.rebase_history();
     }
 
     #[wasm_bindgen(js_name = objectCount)]
@@ -1960,6 +2180,11 @@ impl Aurora {
             held: Held::ByCaller,
         });
         app.sync_scene();
+        // The solid is now in `state.topology` and in no undo record, so the
+        // ring's floor predates it. See [`App::rebase_history`] — without this
+        // the first Ctrl+Z after `1.5` unwinds the starter scene out from under
+        // the entries that still hold it.
+        app.rebase_history();
 
         // `sync_scene` drops a solid it cannot tessellate, so the entry is still
         // here — and carries an object — only if the whole path succeeded. Found

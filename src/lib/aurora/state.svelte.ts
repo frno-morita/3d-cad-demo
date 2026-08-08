@@ -330,6 +330,29 @@ export class AuroraState {
   }
 
   /**
+   * Undo the last completed command.
+   *
+   * One call steps back exactly one command, however it was finished — a click
+   * and a typed line take one record each. What is *not* stepped: the camera,
+   * the view toggles and the snap bar, none of which are in the core's undo
+   * ring, which is Rhino's behaviour too.
+   *
+   * **Refusals arrive as `prompt.error`**, the same field a rejected command
+   * line input uses, so the command line renders them with no extra wiring.
+   * That is the whole reason this returns a prompt rather than nothing:
+   * "nothing to undo" and "the ring dropped it" are different facts, and
+   * showing neither is indistinguishable from a dead key.
+   */
+  undo(): void {
+    this.prompt = readPrompt(this.#aurora?.undo());
+  }
+
+  /** Redo the last undone command. The counterpart of `undo`, refusals and all. */
+  redo(): void {
+    this.prompt = readPrompt(this.#aurora?.redo());
+  }
+
+  /**
    * Re-read the prompt without submitting anything.
    *
    * What the widget renders on mount, and the read for anything that changes
