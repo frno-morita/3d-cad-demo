@@ -1,6 +1,7 @@
 //! Phase 0 verification gate (`GATE`).
 //!
-//! The gate is "rebuild the `seedExampleScene` shapes as B-rep solids, through
+//! The gate is "rebuild the starter scene's shapes — `geometry::seed`, which
+//! `seedExampleScene` used to carry its own copy of — as B-rep solids, through
 //! `validate.rs` and `tess.rs`, with **no visible difference**". `wasm_api.rs`
 //! now does that — and, like `renderer.rs`, it is `#[cfg(target_arch = "wasm32")]`,
 //! so `cargo test` cannot see a line of it. "No visible difference" would
@@ -43,6 +44,7 @@
 //! call. Filed as a follow-up rather than smuggled into this task's files.
 
 use aurora::camera::OrbitCamera;
+use aurora::geometry::seed;
 use aurora::geometry::MeshData;
 use aurora::kernel::ops::extrude::{extrude, Profile};
 use aurora::kernel::tess::{solid_bounds, tessellate_solid, RenderOrigin};
@@ -52,26 +54,18 @@ use aurora::kernel::topo::{validate_solid, Topology};
 use aurora::uniforms::{Globals, ObjectData};
 use glam::{DMat4, DVec3, Mat4, Vec3, Vec4};
 
-/// The seed scene, as `seedExampleScene` in
-/// `src/lib/aurora/state.svelte.ts:117` calls it. Repeated rather than parsed:
-/// the TypeScript is not reachable from a Rust test, so if that function changes
-/// these numbers must be changed with it.
-mod seed {
-    /// The concave L-shaped floor plan, flat `[x0, y0, x1, y1, ...]` in metres.
-    ///
-    /// f64, like every other coordinate here and like the `number[]` the
-    /// TypeScript passes: this was `[f32; 12]` only so the deleted f32 oracle
-    /// could be handed it directly, and `0.7c` has since widened `addExtrusion`
-    /// itself to f64 (D30).
-    pub const L_PLAN: [f64; 12] = [
-        0.0, 0.0, 12.0, 0.0, 12.0, 5.0, 5.0, 5.0, 5.0, 11.0, 0.0, 11.0,
-    ];
-    pub const L_PLAN_HEIGHT: f64 = 3.2;
-    /// `addBox(-7, 3, 0, 5, 6, 6.5)`.
-    pub const BOX: (f64, f64, f64, f64, f64, f64) = (-7.0, 3.0, 0.0, 5.0, 6.0, 6.5);
-    /// `addPrism(-7, -5, 0, 0.4, 16, 3.2)`.
-    pub const PRISM: (f64, f64, f64, f64, u32, f64) = (-7.0, -5.0, 0.0, 0.4, 16, 3.2);
-}
+// The seed scene these tests measure is `aurora::geometry::seed`, imported
+// above, and this file no longer keeps a copy of it (`GATE-1`, D44). It used to:
+// a `mod seed` holding `L_PLAN`, `L_PLAN_HEIGHT`, `BOX` and `PRISM` as Rust
+// constants, "repeated rather than parsed: the TypeScript is not reachable from
+// a Rust test". The chrome is what changed — it builds the scene by calling
+// `seed()` rather than by passing its own numbers — so the data is now readable
+// from here, and the pairing this file could not have is a compile dependency.
+//
+// The frozen literals below are unchanged by that move and are still derived by
+// hand, per the header. **A number here that disagrees with `geometry::seed` is
+// the failure this arrangement exists to produce**: it means the scene moved,
+// and the assertion is the report, not the bug.
 
 /// How far a measurement of the render mesh may sit from its frozen number.
 ///
@@ -151,7 +145,7 @@ fn the_seed_l_plan_mass_is_a_valid_solid_of_the_footprints_volume() {
     // use the same ear-clipping triangulator — cannot agree its way past the
     // gate.
     let (volume, mesh) = build(
-        &l_plan_ring(0.0),
+        &l_plan_ring(seed::L_PLAN_BASE_Z),
         DVec3::Z * seed::L_PLAN_HEIGHT,
         RenderOrigin::ZERO,
     );
@@ -167,7 +161,7 @@ fn the_seed_l_plan_mass_is_a_valid_solid_of_the_footprints_volume() {
 #[test]
 fn the_seed_l_plan_mass_matches_its_frozen_render_numbers() {
     let (_, mesh) = build(
-        &l_plan_ring(0.0),
+        &l_plan_ring(seed::L_PLAN_BASE_Z),
         DVec3::Z * seed::L_PLAN_HEIGHT,
         RenderOrigin::ZERO,
     );
@@ -286,7 +280,7 @@ fn the_seed_scene_needs_no_render_offset_at_all() {
     let mut min = DVec3::splat(f64::INFINITY);
     let mut max = DVec3::splat(f64::NEG_INFINITY);
     for (ring, height) in [
-        (l_plan_ring(0.0), seed::L_PLAN_HEIGHT),
+        (l_plan_ring(seed::L_PLAN_BASE_Z), seed::L_PLAN_HEIGHT),
         (
             {
                 let (x, y, z, w, d, _) = seed::BOX;

@@ -20,6 +20,24 @@ export interface ObjectEntry {
   detail: string;
 }
 
+/**
+ * How the starter scene's objects are named in the object list, in the order
+ * `seed()` creates them.
+ *
+ * Names only. The geometry is `crate/src/geometry/seed.rs` and is not repeated
+ * here in any form — a detail line reading "5 x 6 x 6.5 m" would be exactly the
+ * second copy D44 removed, and would go on reading correctly after the scene
+ * changed underneath it.
+ */
+const SEED_OBJECTS: ReadonlyArray<{ kind: string; detail: string }> = [
+  { kind: "L-plan mass", detail: "Concave floor plan, extruded" },
+  { kind: "Box", detail: "Block set back from the mass" },
+  { kind: "Column", detail: "Regular prism" },
+];
+
+/** Used when the seed grows a shape before this list learns its name. */
+const UNNAMED_SEED_OBJECT = { kind: "Object", detail: "Seed scene" } as const;
+
 export class AuroraState {
   status = $state<Status>("idle");
   errorMessage = $state<string | null>(null);
@@ -113,19 +131,36 @@ export class AuroraState {
     this.objects = [];
   }
 
-  /** A small starter scene so the viewport is not empty on first load. */
+  /**
+   * A small starter scene so the viewport is not empty on first load.
+   *
+   * **The scene itself is Rust's** (D44): `seed()` builds it from
+   * `crate/src/geometry/seed.rs`, which the Phase 0 gate reads too. This
+   * function used to pass the footprint, box and prism numbers itself, and
+   * `crate/tests/gate.rs` held a second copy of them because a host test cannot
+   * reach TypeScript — so editing them here silently invalidated every "no
+   * visible difference" number that gate asserts. There is one copy now, and it
+   * is not this one.
+   *
+   * What crosses back is the new objects' ids, in the seed's order and never
+   * with a gap, so `SEED_OBJECTS` can be paired with them positionally. Those
+   * names are all that is left here, and deliberately: they are presentation,
+   * they carry no dimension a change in Rust could falsify, and the object list
+   * is a chrome concern.
+   */
   private seedExampleScene(): void {
-    // A concave L-shaped floor plan extruded into a mass, exercising the
-    // ear-clipping triangulator.
-    this.addExtrusion(
-      [0, 0, 12, 0, 12, 5, 5, 5, 5, 11, 0, 11],
-      0,
-      3.2,
-      "L-plan mass",
-    );
-    // A smaller block set back from it, and a column.
-    this.addBox(-7, 3, 0, 5, 6, 6.5);
-    this.addPrism(-7, -5, 0, 0.4, 16, 3.2);
+    const seeded = Array.from(this.#aurora?.seed() ?? []);
+    seeded.forEach((id, index) => {
+      const named = SEED_OBJECTS[index] ?? UNNAMED_SEED_OBJECT;
+      this.#record(id, named.kind, named.detail);
+    });
+    if (seeded.length < SEED_OBJECTS.length) {
+      // `seed()` stops at the shape it could not build and logs the reason
+      // there, so this is a kernel disagreement rather than input anyone can
+      // fix. It is still surfaced: a starter scene that came up short would
+      // otherwise look deliberate, and the shapes it does draw are all valid.
+      this.errorMessage = "The starter scene is incomplete; see the console.";
+    }
     this.zoomToFit();
   }
 

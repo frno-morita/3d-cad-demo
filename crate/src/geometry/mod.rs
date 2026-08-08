@@ -7,6 +7,7 @@
 
 pub mod objects;
 pub mod primitives;
+pub mod seed;
 pub mod triangulate;
 
 use std::collections::HashMap;

@@ -1,17 +1,20 @@
-//! Invariants 1 and 2 as tests (`TOOL-12`, `TOOL-23`).
+//! Invariants 1 and 2, and invariant 1's converse, as tests (`TOOL-12`,
+//! `TOOL-23`, `TOOL-29`).
 //!
-//! Two of `AGENTS.md`'s non-negotiable invariants are invisible to every other
-//! gate in this repo, and they are invisible for the same reason: what each one
+//! Three of `AGENTS.md`'s non-negotiable rules are invisible to every other gate
+//! in this repo, and they are invisible for the same reason: what each one
 //! forbids is ordinary Rust that compiles clean on both targets. This file
-//! checks both by reading the **source text**, because the source text is the
-//! only place either violation can be seen at all.
+//! checks all three by reading the **source text**, because the source text is
+//! the only place any of the violations can be seen at all.
 //!
-//! | Invariant | The rule checked here | Detector |
+//! | Rule | What is checked here | Detector |
 //! | --- | --- | --- |
 //! | 1, purity split | no module outside `BOUNDARY_MODULES` names `wgpu` / `wasm-bindgen` / `web-sys` | `no_pure_module_names_the_gpu_or_dom_stack` |
 //! | 2, f64 kernel / f32 GPU | no `#[wasm_bindgen]`-exported signature names `f32` | `no_exported_signature_narrows_a_scalar_to_f32` |
+//! | 1's converse (D40) | no test lives inside a `wasm32`-gated module | `no_gated_module_holds_a_test` |
+//! | 1's converse (D40) | `BOUNDARY_MODULES` is the set `lib.rs` actually gates | `boundary_modules_are_exactly_the_modules_lib_rs_gates` |
 //!
-//! Neither is a check anyone forgot to run — **every available check is
+//! None is a check anyone forgot to run — **every available check is
 //! structurally blind to them**:
 //!
 //! - On the host the GPU stack is not in the dependency graph at all (the
@@ -27,9 +30,13 @@
 //!   *is* an f64, so `wasm-bindgen` generates `number` for an `f32` parameter
 //!   and for an `f64` one alike. The narrowing is invisible in TypeScript by
 //!   construction.
+//! - And for D40, the wasm leg is blind in the other direction: `cargo check`
+//!   does not compile `#[cfg(test)]` **at all** (D39, measured), so a test
+//!   module inside a gated file is not merely unexecuted, it is absent — a
+//!   deliberate type error inside one left every leg green.
 //!
 //! So all four legs of `scripts/task.sh done` pass on a file that contradicts
-//! either invariant. That is the same shape as the `TOOL-6` shader typo: a green
+//! any of the three. That is the same shape as the `TOOL-6` shader typo: a green
 //! gate over a broken rule.
 //!
 //! # Invariant 1: what is checked
@@ -105,6 +112,48 @@
 //! need a resolver rather than a reader. A type alias to `f32` in an exported
 //! signature is the realistic one; there is none today.
 //!
+//! # D40: a test in a gated module is not slow to run, it does not exist
+//!
+//! Invariant 1 says a pure module may not name the GPU stack. D40 is its
+//! converse — a gated module holds only code that genuinely names that stack,
+//! and never a test — and it exists because of a measurement, not a preference.
+//! D39 injected `fn deliberate_type_error() -> u32 { "not a u32" }` into
+//! `scene.rs`'s test module and watched `cargo test`, `cargo check
+//! --target wasm32-unknown-unknown` and every `done` leg stay green. Seven
+//! tests were in that state; `2.1b` moved them to
+//! `crate/src/geometry/objects.rs` by hand. Nothing prevented the eighth.
+//!
+//! Two checks, because the first is only true and the second is what makes it
+//! **complete**:
+//!
+//! 1. `no_gated_module_holds_a_test` — no file in `BOUNDARY_MODULES` carries a
+//!    `#[cfg(test)]` item or a `#[test]` function.
+//! 2. `boundary_modules_are_exactly_the_modules_lib_rs_gates` — the constant is
+//!    the set of modules `lib.rs` gates, read from `lib.rs` as text. The gate is
+//!    written on the `mod` line in `lib.rs` and *not* inside the gated file, so
+//!    a fourth gated module added tomorrow is invisible to check 1 on its own.
+//!    That is the same completeness argument invariant 2 makes below, in the
+//!    same single constant.
+//!
+//! **`#[test]` is checked as well as `#[cfg(test)]`, and that is not scope
+//! creep.** A bare `#[test] fn` in a gated module is the identical defect with
+//! the wrapper removed — it compiles nowhere and runs nowhere — so checking only
+//! the `#[cfg(test)]` spelling would leave the shorter way of writing the same
+//! mistake undetected. Neither attribute has a legitimate use in a gated
+//! module, so this fires only on genuinely dead test code.
+//!
+//! What it does not do: it does not read `#[cfg(not(test))]` as a test (that
+//! item compiles in ordinary builds), and it does not read a `feature = "test"`
+//! gate as one — literals are blanked for this check, so a feature that happens
+//! to be named `test` is not the `test` cfg. Both have fixtures below.
+//!
+//! One limit, stated so nobody assumes otherwise: an attribute is recognised
+//! where it **begins a line**, so a `#[test]` written mid-line inside a
+//! function body is not seen. `cargo fmt --check` is a `done` leg and puts
+//! attributes on their own line, and the module case is caught by its
+//! `#[cfg(test)]` regardless — so the gap needs a hand-formatted file to reach
+//! and closing it would mean lexing item positions rather than reading lines.
+//!
 //! # Why one file, and why invariant 1 is what makes invariant 2 complete
 //!
 //! `TOOL-23` had to choose between a second file under `crate/tests/` and a
@@ -123,6 +172,12 @@
 //!    export for this one to miss. The two checks are one argument, and putting
 //!    them in one file is what keeps the second half from being read as an
 //!    arbitrary allow-list.
+//!
+//! `TOOL-29` added the third and fourth checks under the same three reasons and
+//! did not re-litigate them: `crate/tests/` is `SETUP-3`'s to add files to, the
+//! comment stripper is shared, and D40's checks read `BOUNDARY_MODULES` too —
+//! which is the point, since a boundary that disagreed with itself between two
+//! files is the failure all of this is guarding against.
 //!
 //! That third point is also the D12 answer for `SETUP-3`, which splits the crate
 //! and may add a second module with exported signatures: both checks take their
@@ -146,18 +201,24 @@ const SRC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 /// `SRC_DIR`. These are the only files allowed to name the GPU stack, and all
 /// three are `#[cfg(target_arch = "wasm32")]` in `lib.rs`.
 ///
-/// **Read by both checks, in opposite directions**, which is why there is one
-/// constant and not two. Invariant 1 *excludes* these files from its scan;
-/// invariant 2 scans *only* these files, for exported signatures. The second is
-/// complete because of the first — see the module header — so a module added
-/// here gains the export scan in the same edit that exempts it from the purity
-/// scan, and the two can never disagree about where the boundary is.
+/// **Read by every check in this file, in opposite directions**, which is why
+/// there is one constant and not three. Invariant 1 *excludes* these files from
+/// its scan; invariant 2 scans *only* these files, for exported signatures; and
+/// D40 scans *only* these files, for tests. Each is complete because of the
+/// first — see the module header — so a module added here gains the export and
+/// test scans in the same edit that exempts it from the purity scan, and the
+/// three can never disagree about where the boundary is.
+///
+/// It is not maintained by hand either:
+/// `boundary_modules_are_exactly_the_modules_lib_rs_gates` asserts this list is
+/// the set of modules `crate/src/lib.rs` gates to `wasm32`, so a module gated
+/// there and forgotten here is a failure rather than a silent gap.
 ///
 /// `SETUP-3` replaces this list with "the wasm crate" once the kernel is its own
 /// package. It must **update** this test rather than delete it: a manifest
 /// enforces the dependency half, but nothing in a manifest stops a `cfg_attr` on
-/// a re-exported type or an `f32` in an exported signature, which are precisely
-/// the two violations found here.
+/// a re-exported type, an `f32` in an exported signature, or a test written
+/// where nothing compiles it — precisely the three violations found here.
 const BOUNDARY_MODULES: [&str; 3] = ["renderer.rs", "scene.rs", "wasm_api.rs"];
 
 /// The names a pure module may not use. Both spellings of each crate are
@@ -1329,5 +1390,585 @@ fn f32_is_matched_as_a_whole_token() {
         "pub fn addExtrusionF32()",  // and case matters
     ] {
         assert!(!names_f32(miss), "false positive: {miss}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 1's converse: no test lives in a gated module (D40, `TOOL-29`)
+//
+// See the module header for the measurement this rests on, why `#[test]` is
+// checked beside `#[cfg(test)]`, and why the second check is what makes the
+// first complete.
+// ---------------------------------------------------------------------------
+
+/// One test-only item found in a module where nothing compiles it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TestItem {
+    /// 1-based line of the **attribute**, which is what a reader must delete.
+    line_number: usize,
+    /// The attribute, joined across the lines it wrapped onto.
+    attr: String,
+    /// The item it applies to, truncated at the body or `;`: `mod tests`,
+    /// `fn round_trips`, `use crate::kernel::Tolerance`.
+    item: String,
+}
+
+impl std::fmt::Display for TestItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "line {}: {} on `{}`",
+            self.line_number, self.attr, self.item
+        )
+    }
+}
+
+/// The attribute beginning at `lines[start]`, joined across the lines it wraps
+/// onto and whitespace-collapsed, plus the index of the line after it.
+///
+/// Bracket depth is tracked rather than assuming one line, because a wrapped
+/// `#[cfg(all(\n    test,\n    ...\n))]` is invisible to a per-line scan —
+/// `TOOL-19`'s blind spot, which is why there is a fixture for exactly that
+/// shape below. The 64-line cap guards a malformed file, not a real limit.
+fn attribute_from(lines: &[&str], start: usize) -> (String, usize) {
+    let mut text = String::new();
+    let mut depth = 0i32;
+    let mut end = start;
+
+    for (index, line) in lines.iter().enumerate().skip(start).take(64) {
+        text.push_str(line);
+        text.push(' ');
+        end = index + 1;
+        depth += brace_delta_of(line, '[', ']');
+        if depth <= 0 {
+            break;
+        }
+    }
+
+    (text.split_whitespace().collect::<Vec<_>>().join(" "), end)
+}
+
+/// `open` minus `close` on one already-cleaned line. [`brace_delta`] is the
+/// `{`/`}` case; attributes need `[`/`]`.
+fn brace_delta_of(line: &str, open: char, close: char) -> i32 {
+    line.chars()
+        .map(|c| match c {
+            c if c == open => 1,
+            c if c == close => -1,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Whether a line is the start of an attribute. `#![...]` is included so the
+/// scan steps over it; whether it *counts* is the caller's business.
+fn starts_attribute(line: &str) -> bool {
+    line.starts_with("#[") || line.starts_with("#![")
+}
+
+/// The path of an attribute: `cfg` from `#[cfg(test)]`, `test` from `#[test]`,
+/// `wasm_bindgen` from `#[wasm_bindgen(js_name = addBox)]`.
+fn attribute_path(attr: &str) -> &str {
+    let rest = attr.trim_start_matches('#').trim_start_matches('!');
+    let rest = rest.strip_prefix('[').unwrap_or(rest).trim_start();
+    let end = rest
+        .find(|c: char| !is_ident_char(c) && c != ':')
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// Whether a `cfg`-style attribute names `token` as a whole word in a
+/// **positive** position.
+///
+/// The `not(...)` case is the reason this is not a substring search.
+/// `#[cfg(not(test))]` marks an item that compiles in every ordinary build, and
+/// `#[cfg(not(target_arch = "wasm32"))] mod host_only;` is a *host* module —
+/// reporting either would be a false positive about correct code, which is how
+/// a gate gets deleted by the first agent it annoys.
+fn cfg_names(attr: &str, token: &str) -> bool {
+    let bytes = attr.as_bytes();
+    let mut at = 0;
+    while let Some(pos) = find_from(bytes, token.as_bytes(), at) {
+        let before = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let after = bytes
+            .get(pos + token.len())
+            .is_none_or(|b| !is_ident_byte(*b));
+        if before && after && !negated_at(bytes, pos) {
+            return true;
+        }
+        at = pos + 1;
+    }
+    false
+}
+
+/// Whether the token at `pos` sits inside an odd number of `not(...)` scopes.
+///
+/// Scopes, not the preceding characters: `not(` negates a whole predicate and
+/// need not sit next to the token it flips. `#[cfg(not(target_arch =
+/// "wasm32"))]` is the case that makes this necessary — the `not(` is four
+/// tokens to the left of `wasm32` — and `#[cfg(all(not(test), unix))]` is the
+/// same shape one level down.
+fn negated_at(bytes: &[u8], pos: usize) -> bool {
+    // One entry per open paren: whether the identifier before it was `not`.
+    let mut scopes: Vec<bool> = Vec::new();
+    for (at, byte) in bytes.iter().enumerate().take(pos) {
+        match byte {
+            b'(' => scopes.push(ident_before(bytes, at) == b"not"),
+            b')' => {
+                scopes.pop();
+            }
+            _ => {}
+        }
+    }
+    scopes.iter().filter(|negating| **negating).count() % 2 == 1
+}
+
+/// The identifier ending immediately before `at`, as bytes.
+fn ident_before(bytes: &[u8], at: usize) -> &[u8] {
+    let mut start = at;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    &bytes[start..at]
+}
+
+/// Whether an attribute makes the item below it test-only.
+fn marks_a_test(attr: &str) -> bool {
+    let path = attribute_path(attr);
+    if path == "test" || path.ends_with("::test") {
+        return true;
+    }
+    matches!(path, "cfg" | "cfg_attr") && cfg_names(attr, "test")
+}
+
+/// The item an attribute stack applies to, truncated at its body or `;`, or a
+/// placeholder when the file ends first.
+fn item_after(lines: &[&str], from: usize) -> String {
+    for line in lines.iter().skip(from).take(64) {
+        let line = line.trim();
+        if line.is_empty() || starts_attribute(line) {
+            continue;
+        }
+        let head = line
+            .split(['{', ';'])
+            .next()
+            .unwrap_or(line)
+            .trim()
+            .to_owned();
+        return if head.is_empty() {
+            line.to_owned()
+        } else {
+            head
+        };
+    }
+    "<no item>".to_owned()
+}
+
+/// Every test-only item in one source file.
+///
+/// A pure function of the source text, like [`exported_signatures`], so the
+/// failing fixtures below are synthetic sources rather than edits to the tree.
+///
+/// Comments are stripped **and literals blanked** first. Stripping comments is
+/// not optional: `crate/src/scene.rs`'s own module header discusses
+/// `#[cfg(test)]` in prose — it is the file that records D39's measurement — so
+/// a naive scan is red on day one against a clean tree. Blanking literals is
+/// the opposite choice from invariant 1's scan, and deliberate: a dependency
+/// written in a `#[cfg(feature = "...")]` string *is* a dependency, but a cfg
+/// name written in a string is not a cfg.
+fn test_items(source: &str) -> Vec<TestItem> {
+    let cleaned = strip_comments_and_literals(source);
+    let lines: Vec<&str> = cleaned.lines().collect();
+
+    let mut items = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if !starts_attribute(lines[index].trim()) {
+            index += 1;
+            continue;
+        }
+        let (attr, after) = attribute_from(&lines, index);
+        if marks_a_test(&attr) {
+            items.push(TestItem {
+                line_number: index + 1,
+                attr,
+                item: item_after(&lines, after),
+            });
+        }
+        index = after.max(index + 1);
+    }
+    items
+}
+
+/// The modules `lib.rs` gates to `wasm32`, by module name, in declaration
+/// order.
+///
+/// Comments are stripped but literals are **kept**, unlike [`test_items`]: the
+/// gate this reads *is* a literal — `target_arch = "wasm32"` — so blanking it
+/// would make every module look ungated and the check would pass by finding
+/// nothing. The anti-vacuity assertion in the test below is what catches that
+/// class of mistake.
+///
+/// A `mod` nested inside an inline module body is out of scope: `lib.rs` has
+/// none, and one would be a file under a gated directory, which invariant 1's
+/// scan already reports because it is not in `BOUNDARY_MODULES`.
+fn gated_modules(lib_source: &str) -> Vec<String> {
+    let cleaned = strip_comments(lib_source);
+    let lines: Vec<&str> = cleaned.lines().collect();
+
+    let mut modules = Vec::new();
+    let mut gated = false;
+    let mut index = 0;
+
+    while index < lines.len() {
+        let line = lines[index].trim();
+
+        if line.is_empty() {
+            index += 1;
+            continue;
+        }
+
+        if starts_attribute(line) {
+            let (attr, after) = attribute_from(&lines, index);
+            // Attributes stack, so `#[cfg(...)] #[allow(...)] mod x;` still
+            // gates `x`. An inner `#![...]` applies to the file, not to the
+            // next item, so it must not gate anything.
+            if !attr.starts_with("#!") {
+                gated |= attribute_path(&attr) == "cfg" && cfg_names(&attr, "wasm32");
+            }
+            index = after.max(index + 1);
+            continue;
+        }
+
+        if gated {
+            if let Some(name) = mod_declaration(line) {
+                modules.push(name);
+            }
+        }
+        gated = false;
+        index += 1;
+    }
+
+    modules
+}
+
+/// The name declared by a `mod x;` / `pub mod x {` line, at any visibility.
+fn mod_declaration(line: &str) -> Option<String> {
+    let mut rest = line.trim();
+    if let Some(after) = rest.strip_prefix("pub") {
+        let after = after.trim_start();
+        rest = match after.strip_prefix('(') {
+            // `pub(crate)`, `pub(super)`, `pub(in path)`.
+            Some(restricted) => restricted.split_once(')')?.1.trim_start(),
+            None => after,
+        };
+    }
+    let name = rest.strip_prefix("mod ")?.trim_start();
+    let end = name.find(|c: char| !is_ident_char(c)).unwrap_or(name.len());
+    (end > 0).then(|| name[..end].to_owned())
+}
+
+/// The file a module name resolves to, relative to `SRC_DIR`, in the same
+/// spelling `BOUNDARY_MODULES` uses.
+fn module_file(name: &str) -> String {
+    let flat = format!("{name}.rs");
+    if PathBuf::from(SRC_DIR).join(&flat).is_file() {
+        flat
+    } else {
+        format!("{name}/mod.rs")
+    }
+}
+
+/// Read `crate/src/lib.rs`. **Read, never edit** — module registration happened
+/// once, in `SETUP-1`, and the file is closed.
+fn lib_rs_source() -> String {
+    let path = PathBuf::from(SRC_DIR).join("lib.rs");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// The gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_gated_module_holds_a_test() {
+    let mut findings = Vec::new();
+    for module in BOUNDARY_MODULES {
+        for item in test_items(&boundary_source(module)) {
+            findings.push(format!("  {module} {item}"));
+        }
+    }
+
+    assert!(
+        findings.is_empty(),
+        "D40 violated -- {} test-only item(s) live in a `wasm32`-gated module:\n\n{}\n\n\
+         A test written there runs nowhere and is checked nowhere. `cargo test` \
+         does not build the module at all (it is `#[cfg(target_arch = \
+         \"wasm32\")]` in lib.rs), and `cargo check --target \
+         wasm32-unknown-unknown` does not compile `#[cfg(test)]` at all -- D39 \
+         measured that by putting a deliberate type error in one and watching \
+         every leg stay green. So these are not slow tests or unexecuted tests: \
+         they do not exist, and they may already name items that do not \
+         either.\n\n\
+         The fix is addressing, not tooling: move the logic that needs testing \
+         into a pure module and test it there. `2.1b` is the worked example -- \
+         it moved the object id space and the draw walk out of `scene.rs` into \
+         `crate/src/geometry/objects.rs`, where the seven trapped tests now \
+         run. A wasm test runner was refused by D40, and would be a new \
+         dependency under D22 besides.",
+        findings.len(),
+        findings.join("\n"),
+    );
+}
+
+#[test]
+fn boundary_modules_are_exactly_the_modules_lib_rs_gates() {
+    let gated = gated_modules(&lib_rs_source());
+
+    // Anti-vacuity, and the first thing to check if this test ever goes
+    // strange: an empty list would make the comparison below a comparison of
+    // nothing, and `lib.rs` has gated modules today.
+    assert!(
+        !gated.is_empty(),
+        "no `#[cfg(target_arch = \"wasm32\")] mod ...` was found in lib.rs -- \
+         the reader is broken, not the tree"
+    );
+
+    let mut found: Vec<String> = gated.iter().map(|m| module_file(m)).collect();
+    found.sort();
+    let mut expected: Vec<String> = BOUNDARY_MODULES.iter().map(|m| (*m).to_owned()).collect();
+    expected.sort();
+
+    assert_eq!(
+        found, expected,
+        "`BOUNDARY_MODULES` is {expected:?} but lib.rs gates {found:?}.\n\n\
+         Every check in this file reads that constant -- invariant 1 exempts \
+         those files, invariant 2 scans them for exported signatures, and D40 \
+         scans them for tests -- so a gated module missing from it is exempt \
+         from nothing and scanned by nothing, which is a silent hole rather \
+         than a failure.\n\n\
+         If a module was just gated in lib.rs, add its file to \
+         `BOUNDARY_MODULES`. If one became a directory, note that only its \
+         `mod.rs` is named here; its submodules stay under invariant 1's scan \
+         and must not name the GPU stack, or they need listing too.\n\n\
+         Do not edit lib.rs to make this pass: it is closed (`SETUP-1`), and \
+         the constant is the side that follows."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests of the D40 detectors
+//
+// The tree is clean, so both gates above pass by finding nothing -- which is
+// exactly how a source-text check passes forever without working. Each gate
+// therefore has a synthetic failing fixture, and the first has one built from
+// the real file.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_test_in_a_gated_module_is_a_finding() {
+    // One fixture per way a test reaches a gated module.
+    let cases: [(&str, &str, usize); 6] = [
+        (
+            "the shape 2.1b had to move by hand",
+            "#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n",
+            1,
+        ),
+        (
+            // The wrapper removed: the identical defect, one line shorter.
+            "a bare #[test] fn with no cfg at all",
+            "#[test]\nfn round_trips() {}\n",
+            1,
+        ),
+        (
+            "a cfg(test) item that is not a module",
+            "#[cfg(test)]\nuse crate::kernel::Tolerance;\n",
+            1,
+        ),
+        (
+            "a compound cfg naming test",
+            "#[cfg(all(test, target_arch = \"wasm32\"))]\nmod tests {}\n",
+            1,
+        ),
+        (
+            // TOOL-19's blind spot: a per-line scan sees neither half.
+            "a cfg that wrapped across lines",
+            "#[cfg(all(\n    test,\n    target_arch = \"wasm32\"\n))]\nmod tests {}\n",
+            1,
+        ),
+        (
+            "a module and the tests inside it",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {}\n\n    #[test]\n    fn b() {}\n}\n",
+            3,
+        ),
+    ];
+
+    for (what, source, expected) in cases {
+        let items = test_items(source);
+        assert_eq!(
+            items.len(),
+            expected,
+            "{what}: expected {expected} finding(s), got {items:?}"
+        );
+    }
+
+    // The attribute's own line and the item it applies to are both reported,
+    // because a bare count tells the reader nothing about what to delete.
+    let stacked = test_items("#[cfg(test)]\n#[allow(dead_code)]\nmod tests {}\n");
+    assert_eq!(stacked.len(), 1);
+    assert_eq!(stacked[0].line_number, 1);
+    assert_eq!(stacked[0].item, "mod tests");
+}
+
+#[test]
+fn the_gate_would_have_caught_the_module_2_1b_moved() {
+    // The strongest fixture available, and the same shape as
+    // `the_gate_would_have_caught_the_breach_it_exists_for`: the *real*
+    // `scene.rs`, with a test module put back on the end of it. A synthetic
+    // source only proves the scanner can read what this test wrote; this proves
+    // it can read the file the gate actually scans.
+    let source = boundary_source("scene.rs");
+    assert!(
+        test_items(&source).is_empty(),
+        "scene.rs is not clean, so the difference measured below is not the \
+         appended module"
+    );
+
+    let breached = format!(
+        "{source}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn object_ids_are_generational() {{}}\n}}\n"
+    );
+    let items = test_items(&breached);
+    assert_eq!(
+        items.len(),
+        2,
+        "reintroducing a test module into the real scene.rs produced \
+         {items:?}, not the `#[cfg(test)]` and the `#[test]`"
+    );
+    assert_eq!(items[0].item, "mod tests");
+    assert_eq!(items[1].item, "fn object_ids_are_generational()");
+}
+
+#[test]
+fn prose_and_negative_cfgs_are_not_findings() {
+    // The measured case, not a hypothetical one: `scene.rs` records D39 in its
+    // own header and therefore contains this text. A scan that skipped comment
+    // stripping would be red against a clean tree on the day it shipped.
+    let scene = boundary_source("scene.rs");
+    assert!(
+        scene.contains("#[cfg(test)]"),
+        "scene.rs no longer discusses `#[cfg(test)]` in prose -- this fixture \
+         asserted that comment stripping is load-bearing, so re-point it at \
+         whatever module now does, or at a comment fixture, but do not delete it"
+    );
+    assert!(test_items(&scene).is_empty());
+
+    for clean in [
+        "//! Anything tested from here is tested nowhere: `#[cfg(test)]`.\n",
+        "/// A `#[cfg(test)]` module here would run nowhere.\n",
+        "/* #[cfg(test)]\n   mod tests {} */\n",
+        // Compiled in every ordinary build; not a test.
+        "#[cfg(not(test))]\nfn real() {}\n",
+        "#[cfg(all(not(test), unix))]\nfn real() {}\n",
+        // A feature that happens to be named `test` is not the `test` cfg --
+        // this is what blanking literals buys.
+        "#[cfg(feature = \"test\")]\nfn gated_on_a_feature() {}\n",
+        // Neither is an identifier that merely contains it.
+        "#[cfg(feature = \"testing\")]\nfn f() {}\n",
+        "#[derive(Debug)]\nstruct Latest;\n",
+        "#[wasm_bindgen(js_name = addBox)]\npub fn add_box() {}\n",
+    ] {
+        assert!(test_items(clean).is_empty(), "false positive on: {clean:?}");
+    }
+}
+
+#[test]
+fn a_fourth_gated_module_is_visible_to_the_boundary_check() {
+    // Leg 2's failing fixture: the case the check exists for is a module gated
+    // in lib.rs and forgotten here, which leg 1 cannot see on its own because
+    // the gate is written in lib.rs and not in the gated file.
+    let lib = "\
+pub mod camera;\n\
+\n\
+#[cfg(target_arch = \"wasm32\")]\n\
+mod renderer;\n\
+#[cfg(target_arch = \"wasm32\")]\n\
+mod scene;\n\
+#[cfg(target_arch = \"wasm32\")]\n\
+mod overlay;\n\
+\n\
+#[cfg(target_arch = \"wasm32\")]\n\
+pub use wasm_api::*;\n";
+
+    assert_eq!(
+        gated_modules(lib),
+        vec!["renderer", "scene", "overlay"],
+        "a gated module was missed, or an ungated one was counted"
+    );
+
+    // ...and that list would not match a two-entry constant, which is the
+    // failure `boundary_modules_are_exactly_the_modules_lib_rs_gates` reports.
+    assert_ne!(gated_modules(lib).len(), 2);
+}
+
+#[test]
+fn only_a_positively_gated_mod_declaration_counts() {
+    // A pure module is not gated, and neither is a host-only one.
+    assert!(gated_modules("pub mod camera;\n").is_empty());
+    assert!(
+        gated_modules("#[cfg(not(target_arch = \"wasm32\"))]\nmod host_only;\n").is_empty(),
+        "a `not(wasm32)` module is host code, not boundary code"
+    );
+
+    // A gated `use` is not a module: lib.rs has exactly this line, and counting
+    // it would put a non-existent `wasm_api::*` file in the expected set.
+    assert!(gated_modules("#[cfg(target_arch = \"wasm32\")]\npub use wasm_api::*;\n").is_empty());
+
+    // An inner attribute applies to the file, not to the item below it.
+    assert!(
+        gated_modules("#![cfg(target_arch = \"wasm32\")]\nmod scene;\n").is_empty(),
+        "an inner `#![cfg]` was read as gating the next item"
+    );
+
+    // Every visibility, and a stacked attribute between the gate and the item.
+    for (source, expected) in [
+        ("#[cfg(target_arch = \"wasm32\")]\nmod a;\n", "a"),
+        ("#[cfg(target_arch = \"wasm32\")]\npub mod b;\n", "b"),
+        ("#[cfg(target_arch = \"wasm32\")]\npub(crate) mod c;\n", "c"),
+        (
+            "#[cfg(target_arch = \"wasm32\")]\n#[allow(dead_code)]\nmod d;\n",
+            "d",
+        ),
+        (
+            "#[cfg(all(target_arch = \"wasm32\", feature = \"gpu\"))]\nmod e;\n",
+            "e",
+        ),
+    ] {
+        assert_eq!(
+            gated_modules(source),
+            vec![expected.to_owned()],
+            "{source:?}"
+        );
+    }
+
+    // The gate does not carry past the item it applies to.
+    assert_eq!(
+        gated_modules("#[cfg(target_arch = \"wasm32\")]\nmod a;\nmod b;\n"),
+        vec!["a".to_owned()],
+        "the gate leaked onto the next declaration"
+    );
+}
+
+#[test]
+fn the_boundary_constant_resolves_to_real_files() {
+    // `module_file` picks `x.rs` or `x/mod.rs`, and the whole comparison is
+    // wrong if it guesses. Every name lib.rs gates must resolve to a file that
+    // is there.
+    for name in gated_modules(&lib_rs_source()) {
+        let path = PathBuf::from(SRC_DIR).join(module_file(&name));
+        assert!(
+            path.is_file(),
+            "`mod {name}` in lib.rs resolves to {}, which does not exist",
+            path.display()
+        );
     }
 }

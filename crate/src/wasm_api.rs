@@ -54,6 +54,14 @@
 //!   anyway would turn the gate into decoration. The rejected solid does stay in
 //!   the `Topology` — there is no solid-level deletion, and a generational arena
 //!   cannot roll back — so it is an orphan nothing references.
+//!
+//! # The starter scene is content, and content is not the chrome's (`D44`)
+//!
+//! [`Aurora::seed`] builds the first-load scene from
+//! [`crate::geometry::seed`] — plain f64 data in a pure module, so the host gate
+//! reads the same constants this exports. Nothing new crosses the boundary for
+//! it: `seed()` drives the three `add_*` methods below and hands back the ids
+//! they already return.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -64,6 +72,7 @@ use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
 use crate::camera::{self, OrbitCamera};
+use crate::geometry::seed;
 use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
@@ -582,6 +591,43 @@ impl Aurora {
             .collect();
 
         self.add_solid("prism", &Profile::polygon(&ring, &[]), DVec3::Z * height)
+    }
+
+    /// Build the starter scene, so the viewport is not empty on first load.
+    ///
+    /// The shapes are [`crate::geometry::seed`]'s, in that module's order, built
+    /// through the same three methods above that user input drives. Returns the
+    /// new objects' ids, which is all that crosses: the names the object list
+    /// shows are presentation and stay in the chrome.
+    ///
+    /// **The returned ids are a prefix of the seed's own order**, so a caller
+    /// may name them positionally. A seed shape is fixed, validated data — the
+    /// host gate extrudes and validates all three — so a failure here is a
+    /// kernel disagreement rather than bad input, and it stops the scene at the
+    /// shape that failed instead of leaving a gap the caller cannot see. The
+    /// reason is logged by the `add_*` method that refused.
+    pub fn seed(&self) -> Vec<f64> {
+        let mut ids = Vec::with_capacity(3);
+
+        let Some(id) = self.add_extrusion(&seed::L_PLAN, seed::L_PLAN_BASE_Z, seed::L_PLAN_HEIGHT)
+        else {
+            return ids;
+        };
+        ids.push(id);
+
+        let (x, y, z, width, depth, height) = seed::BOX;
+        let Some(id) = self.add_box(x, y, z, width, depth, height) else {
+            return ids;
+        };
+        ids.push(id);
+
+        let (x, y, z, radius, sides, height) = seed::PRISM;
+        let Some(id) = self.add_prism(x, y, z, radius, sides, height) else {
+            return ids;
+        };
+        ids.push(id);
+
+        ids
     }
 
     #[wasm_bindgen(js_name = clearObjects)]
