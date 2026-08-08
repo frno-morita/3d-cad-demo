@@ -66,17 +66,21 @@ Agent id:    <stem>.<session tag>, e.g. corona.20260807-124512-1f3
              The suffix is optional; a bare VOCABULARY name works as before.
              `claim` REFUSES an owner that is neither (D53) -- there is no
              whoami fallback, because it recorded owners naming nobody.
-Session ids: .aurora/session/<stem>, written by `session` and read by `claim`
-             when AURORA_AGENT did not survive to the next command.
+             `done` and `release` only WARN on a stem mismatch (TOOL-40):
+             taking over a stale claim is the documented recovery, and it
+             is performed by definition by an agent that does not own it.
+Session ids: .aurora/session/<stem>, written by `session` and read by `claim`,
+             `done` and `release` when AURORA_AGENT did not survive to the
+             next command.
 
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
   scripts/task.sh status                    # full board
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh claim <id> [who]          # atomically claim a task
-  scripts/task.sh done <id>                 # verify (D23-scoped legs) then complete
+  scripts/task.sh done <id> [who]           # verify (D23-scoped legs) then complete
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
-  scripts/task.sh release <id>              # abandon a claim
+  scripts/task.sh release <id> [who]        # abandon a claim
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # tasks currently claimed
   scripts/task.sh lint                      # check the task graph and idea queue
@@ -364,6 +368,80 @@ owner_of() {
 }
 claimed_at() {
   if [[ -f "$CLAIMS/$1.lock/started" ]]; then cat "$CLAIMS/$1.lock/started"; else echo "unknown"; fi
+}
+
+# Who is running this command -- resolved the way `claim` resolves it, but
+# WITHOUT ever refusing (TOOL-40).
+#
+# The three sources and their order are `claim`'s: the explicit argument, then
+# $AURORA_AGENT, then the one session recorded today. The refusal is where the
+# two part company, and deliberately. `claim` must refuse an unresolvable caller
+# (D53), because the string it cannot resolve is about to become a lock's owner
+# and a lock owned by nobody defeats `mine`, the duplicate-stem warning and
+# stale-claim takeover at once. `done` and `release` act on a claim that ALREADY
+# has an owner: failing to name the caller costs one advisory warning, so
+# refusing would block a completion over an environment variable the harness
+# dropped.
+#
+# Empty output means "unknown", and every caller must treat that as silence.
+resolve_caller() { # resolve_caller [explicit]
+  local who="${1:-${AURORA_AGENT:-}}" live
+  if [[ -z "$who" ]]; then
+    live="$(live_sessions)"
+    # Exactly one, or nothing. Two recorded sessions is this repo's normal
+    # state and nothing on disk says which is yours, so picking one would
+    # invent a mismatch as readily as it would hide one -- and this caller has
+    # no user to ask, unlike `claim`, which stops and lists them.
+    if [[ "$(count_lines "$live")" -eq 1 ]]; then
+      who="$live"
+    fi
+  fi
+  printf '%s\n' "$who"
+  return 0
+}
+
+# Say so when `done` or `release` is about to finish or hand back a claim that
+# belongs to a DIFFERENT agent (TOOL-40). Advisory in every case: it reports,
+# and never changes what happens.
+#
+# The gap it closes: since D53 `claim` checks identity, while these two read no
+# owner at all, so a mistyped id silently completes another agent's task --
+# their lock disappears, a completion marker lands, and the first they hear of
+# it is `done` telling them the row is already finished.
+#
+# Why it must never refuse: stale-claim takeover is the repo's ONLY documented
+# recovery from an agent that died mid-task (AGENTS.md and the
+# task-coordination skill both say "confirm with the user, then release and
+# re-claim"), and it is performed by definition by an agent that does not hold
+# the lock. A refusal here would trade the recovery path for the typo.
+#
+# Why the STEM and not the session id (D33): an agent that died and came back
+# holds its previous session's claim, and keeping that working is exactly why
+# `mine`, `release` and `done` split at the first dot. Comparing full ids would
+# fire on every one of those, and a warning that fires on the normal case is a
+# warning nobody reads.
+#
+# The owner is passed in rather than read here, because both callers destroy the
+# lock and only one of them can warn before doing so.
+warn_foreign_claim() { # warn_foreign_claim <id> <lock-owner> <caller> <gerund>
+  local id="$1" owner="$2" who="$3" gerund="$4"
+  # An unknown caller says NOTHING. Resolution fails whenever the harness
+  # dropped AURORA_AGENT and two or more sessions were recorded today, which is
+  # the common case here; a "who are you?" note on every completion would train
+  # the reader to skip exactly the lines below.
+  [[ -n "$who" ]] || return 0
+  [[ -n "$owner" && "$owner" != "unknown" ]] || return 0
+  if [[ "$(stem_of "$owner")" == "$(stem_of "$who")" ]]; then
+    return 0
+  fi
+  echo >&2
+  echo "warning: '$id' is claimed by $owner, not by you." >&2
+  echo "  You are $who -- stem '$(stem_of "$who")', theirs is '$(stem_of "$owner")'." >&2
+  echo "  $gerund it anyway: taking over a stale claim is the documented" >&2
+  echo "  recovery in AGENTS.md, so this is a warning and never a refusal." >&2
+  echo "  If you meant a different id, that agent has just lost their claim" >&2
+  echo "  and nothing else will tell them -- say so on the board." >&2
+  return 0
 }
 
 # Unmet dependencies, space separated. Empty means ready.
@@ -1804,7 +1882,7 @@ plan_done_convention() { # plan_done_convention <id>
 
 cmd_done() {
   local id="${1:-}"
-  [[ -n "$id" ]] || { echo "usage: task.sh done <id> [--force <reason>]" >&2; exit 2; }
+  [[ -n "$id" ]] || { echo "usage: task.sh done <id> [who] [--force <reason>]" >&2; exit 2; }
   exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
   is_done "$id" && { echo "'$id' already marked done"; return 0; }
 
@@ -1823,7 +1901,13 @@ cmd_done() {
 
   # Optional escape hatch: --force <reason>. The reason is mandatory and is
   # recorded in the (committed) done marker, so forcing is visible in review.
-  local force=0 reason=""
+  #
+  # The optional bare word is the caller (TOOL-40), mirroring `claim <id> [who]`
+  # so the two commands are typed the same way. Anything starting with `-` is
+  # still a flag, and an unknown one is still a usage error: a mistyped flag
+  # must not become an owner by falling through, which is the one way this
+  # addition could weaken an existing check.
+  local force=0 reason="" who=""
   shift || true
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1835,14 +1919,31 @@ cmd_done() {
           exit 2
         fi
         shift 2 ;;
-      *)
-        echo "error: unexpected argument '$1'" >&2
-        echo "usage: task.sh done <id> [--force <reason>]" >&2
+      -*)
+        echo "error: unexpected option '$1'" >&2
+        echo "usage: task.sh done <id> [who] [--force <reason>]" >&2
         exit 2 ;;
+      *)
+        if [[ -n "$who" ]]; then
+          echo "error: unexpected argument '$1' (the caller is already '$who')" >&2
+          echo "usage: task.sh done <id> [who] [--force <reason>]" >&2
+          exit 2
+        fi
+        who="$1"
+        shift ;;
     esac
   done
 
-  if ! is_claimed "$id"; then
+  # Whose claim is this? (TOOL-40.) Checked HERE, before the verification legs,
+  # for two reasons that outweigh D41's "warnings print last" finding: this is
+  # the last moment at which the completion can still be interrupted, and a
+  # refusal path exits further down without reaching any closing block, which
+  # is precisely when an agent is about to go and edit another task's files.
+  local lock_owner=""
+  if is_claimed "$id"; then
+    lock_owner="$(owner_of "$id")"
+    warn_foreign_claim "$id" "$lock_owner" "$(resolve_caller "$who")" "Completing"
+  else
     echo "warning: '$id' was never claimed; marking done anyway" >&2
   fi
 
@@ -2119,11 +2220,16 @@ session -- would have failed on before any verification leg ran."
 }
 
 cmd_release() {
-  local id="${1:-}"
-  [[ -n "$id" ]] || { echo "usage: task.sh release <id>" >&2; exit 2; }
+  local id="${1:-}" owner
+  [[ -n "$id" ]] || { echo "usage: task.sh release <id> [who]" >&2; exit 2; }
   if is_claimed "$id"; then
-    echo "released $id (was $(owner_of "$id") since $(claimed_at "$id"))"
+    owner="$(owner_of "$id")"
+    echo "released $id (was $owner since $(claimed_at "$id"))"
     rm -rf "$CLAIMS/$id.lock"
+    # After the release, not before (TOOL-40): a stale-claim takeover is a
+    # legitimate use of exactly this path, so the warning is a note about what
+    # just happened rather than a question about whether it should.
+    warn_foreign_claim "$id" "$owner" "$(resolve_caller "${2:-}")" "Releasing"
   else
     echo "'$id' was not claimed"
   fi
@@ -2157,8 +2263,9 @@ cmd_show() {
 # Filters on the STEM, prints the SESSION (D33). An agent that died and came back
 # under a fresh session id is the case this exists for: it must still be able to
 # find -- and then `release` or `done` -- the claim its previous session made.
-# `release` and `done` compare no owner at all and so accept it already; this is
-# the one place `mine` could have refused to show it.
+# Since TOOL-40 those two compare the caller's stem against the lock's, so they
+# accept that case by the same rule this function uses rather than by comparing
+# nothing at all; `mine` is still the one place it could have been hidden.
 cmd_mine() {
   local who="${1:-${AURORA_AGENT:-}}"
   local stem; stem="$(stem_of "$who")"
@@ -2256,6 +2363,9 @@ cmd_session() {
   echo "  cannot tell two runs apart." >&2
   echo "  Ownership still keys on the stem '$stem', so 'mine', 'release' and" >&2
   echo "  stale-claim takeover keep working on a claim an earlier session made." >&2
+  echo "  'done' and 'release' take the id in the same position and WARN when" >&2
+  echo "  the claim you name is another agent's -- never refuse (TOOL-40), so" >&2
+  echo "  a takeover still works. Pass it there too, or that check cannot fire." >&2
   echo "  Stems come from the aurora vocabulary: $AURORA_STEMS." >&2
   echo "  Two concurrent agents must not share one." >&2
   return 0

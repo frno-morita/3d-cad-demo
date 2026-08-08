@@ -754,6 +754,137 @@ if [[ -f "$DONE_DIR/A" ]]; then
     "the completion marker records WHICH SESSION finished it (D33's room for IDEA-70/D28)"
 fi
 
+section "done and release WARN when the claim is someone else's, and NEVER"
+echo    "refuse (TOOL-40): claim has checked identity since D53, these two read"
+echo    "no owner at all, so a mistyped id silently finishes another agent's task"
+
+# Stderr is captured SEPARATELY throughout this section, for the reason the
+# TOOL-7 section captures it separately: `done` writes the id, the completion
+# and the newly-unblocked rows to stdout, so a merged capture could satisfy an
+# assertion about the warning's content without the warning existing at all.
+# It also pins the requirement that these go to stderr rather than into the
+# output an agent pastes into a report.
+OWNER_ERR="$SANDBOX/owner-stderr"
+
+run_split() { # run_split <agent|-> <args...>   -- stdout in OUT, stderr in OWNER_ERR
+  local agent="$1"; shift
+  if [[ "$agent" == "-" ]]; then
+    OUT="$(env -u AURORA_AGENT "$TASK" "$@" 2>"$OWNER_ERR")"
+  else
+    OUT="$(env AURORA_AGENT="$agent" "$TASK" "$@" 2>"$OWNER_ERR")"
+  fi
+  STATUS=$?
+}
+
+owner_err() { OUT="$(cat "$OWNER_ERR")"; STATUS=0; }
+
+# Direction one: a different stem. The exit code is the lesser half here --
+# what matters is that the lock is really gone, because stale-claim takeover is
+# the documented recovery from an agent that died mid-task and is performed BY
+# DEFINITION by an agent that does not own the claim.
+reset_state
+reset_sessions
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+
+run_split - release A corona.20260808-090000-abc
+expect_status 0 "release by a different stem still succeeds (warn, not refuse)"
+expect_no_file "$CLAIMS/A.lock" "and the lock is really gone: takeover is not blocked"
+owner_err
+expect_out "not by you" "release warns that the claim was another agent's"
+expect_out "airglow.20260807-101500-1f3" "the warning names the OWNER in full"
+expect_out "corona.20260808-090000-abc" "and the CALLER, so 'which of us is wrong' is answerable"
+
+# Direction two, and the case that must stay green: D33's died-and-came-back
+# agent holds its previous session's claim. Ownership keys on the stem
+# everywhere else, so comparing full session ids here would warn on every
+# recovered agent -- and a warning that fires on the normal case is one nobody
+# reads.
+reset_state
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_split - release A airglow.20260808-142200-9ab
+expect_status 0 "release by another SESSION of the owning stem still succeeds"
+owner_err
+expect_no_out "not by you" "and says nothing: one stem is one agent, whatever the session (D33)"
+
+# The same pair for `done`, which is the destructive half: it writes a permanent
+# marker as well as dropping the lock.
+reset_state
+write_crate green
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_split - "done" A corona.20260808-090000-abc
+expect_status 0 "done by a different stem still completes (warn, not refuse)"
+expect_file "$DONE_DIR/A" "and the completion marker is written"
+owner_err
+expect_out "not by you" "done warns that the claim was another agent's"
+expect_out "airglow.20260807-101500-1f3" "naming the owner"
+expect_out "corona.20260808-090000-abc" "and the caller"
+
+reset_state
+write_crate green
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_split - "done" A airglow.20260808-142200-9ab
+expect_status 0 "done by another session of the owning stem completes"
+owner_err
+expect_no_out "not by you" "and stays silent -- the D33 case asserted above, still green"
+
+# The caller is resolved the way `claim` resolves it: argument, then
+# AURORA_AGENT, then the ONE session recorded today. Both fallbacks are checked,
+# because the argument form is the one an agent is least likely to type.
+reset_state
+reset_sessions
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_split corona.20260808-090000-abc release A
+expect_status 0 "release with the caller in AURORA_AGENT only"
+owner_err
+expect_out "not by you" "AURORA_AGENT is read when no argument is given"
+
+reset_state
+reset_sessions
+MINTED_C="$(session_value - substorm)"
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_split - release A
+expect_status 0 "release with neither argument nor environment"
+owner_err
+expect_out "$MINTED_C" "the one session recorded today is the last resort, exactly as in claim"
+
+# ...and where resolution finds nothing, it says NOTHING. Two sessions recorded
+# today is this repo's normal state, and `claim` refuses that ambiguity because
+# it is about to write an owner; these two are only reporting, so the ambiguous
+# case must cost silence rather than a completion.
+reset_state
+reset_sessions
+session_value - substorm >/dev/null
+session_value - keogram >/dev/null
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_split - release A
+expect_status 0 "an unresolvable caller does not block the release"
+expect_no_file "$CLAIMS/A.lock" "the lock is still gone"
+owner_err
+expect_no_out "not by you" "and nothing is claimed about a caller that could not be resolved"
+reset_sessions
+
+# The owner argument must not weaken the argument checking `done` already had:
+# a mistyped FLAG must stay a usage error rather than fall through and be read
+# as the caller.
+reset_state
+write_crate green
+"$TASK" claim A corona >/dev/null 2>&1
+run "done" A --frce "a typo, not a caller"
+expect_status 2 "a mistyped option is still a usage error, not an owner"
+expect_no_file "$DONE_DIR/A" "and nothing is completed by a typo"
+run "done" A corona extra-word
+expect_status 2 "two bare words is a usage error: only one of them can be the caller"
+expect_no_file "$DONE_DIR/A" "and again nothing is completed"
+
+# An unclaimed row has no owner to compare against, so the only thing said is
+# the pre-existing "was not claimed" line.
+reset_state
+run_split - release C corona.20260808-090000-abc
+expect_status 0 "releasing an unclaimed row is still not an error"
+expect_out "was not claimed" "and reports exactly that"
+owner_err
+expect_no_out "not by you" "with no owner to mismatch against, there is nothing to warn about"
+
 section "display keeps the FULL session -- printing only the stem would discard"
 echo    "exactly what the suffix was added for"
 
