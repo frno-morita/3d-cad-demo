@@ -9,6 +9,15 @@
 //! | [`line`] | [`Line`] segment; [`Line3`] in model space, [`Line2`] as a pcurve |
 //! | [`arc`] | [`Arc`], circular, angle-parameterised, exact |
 //! | [`plane`] | [`Plane`], the only surface Phase 0 needs |
+//! | [`intersect`] | Do two in-plane curves cross, and how far apart are they? |
+//!
+//! [`intersect`] is the one module here that is not a *type*: it is the shared
+//! home for a predicate three layers above want (`0.2b`, moved intact out of
+//! `kernel/ops/extrude.rs`), and it is here because `kernel/geom` sits below all
+//! three of them. It re-exports nothing into this module, deliberately — a
+//! caller writes `geom::intersect::segments_cross`, which says where the one
+//! copy of that tolerance band lives, and the names below stay the geometry
+//! types they have always been.
 //!
 //! Three conventions hold across all three types, so they are stated once here:
 //!
@@ -32,6 +41,7 @@
 
 pub mod arc;
 pub mod coord;
+pub mod intersect;
 pub mod line;
 pub mod plane;
 

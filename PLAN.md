@@ -6636,8 +6636,9 @@ its solid's wall, and `loop_polygon` returns a **chord** polygon, so a shell
 bounded by arcs is an approximation — refusing near the *trimmed* face is correct
 and stays. What changes is refusing near that face's unbounded extension. It must
 also not widen into `0.4f`'s arity ceiling, the `InvertedShell` rule, or
-`check_loop_containment`'s corner-level blind spot: that last is `IDEA-69`, still
-open, and is a 2D question about one face where this is a 3D one about a shell.
+`check_loop_containment`'s corner-level blind spot: that last is `0.4k` (filed
+2026-08-08, and it was `IDEA-69` until the queue was archived under D42), and is
+a 2D question about one face where this is a 3D one about a shell.
 
 **The fixture is shared, which is why this row declares two files and depends on
 `0.4i`.** `validate.rs` has already hand-built two local fixtures for want of
@@ -6654,6 +6655,47 @@ puts a cylinder in Phase 6. So the projection must go through the face's
 it; write the inside-the-loop test against what a face *offers*, and a
 cylindrical face costs a surface method rather than a rewrite of the containment
 walk.
+
+### 0.4k — the validator's loop containment is still corner-level (filed by `0.2b`, 2026-08-08)
+
+**Evidence, read today rather than inherited.**
+`crate/src/kernel/topo/validate.rs#fn check_loop_containment` flattens a face's
+outer loop and then asks `polygon_contains_point` about the inner loop's
+**points** — `polygon.iter().any(...)`. So an inner loop whose every corner sits
+inside the boundary and whose *edges* leave it through a reflex notch is reported
+as contained. That is the blind spot `0.4g` measured on the *producer* side and
+closed there on 2026-08-07 (its table: 2.7 m³ against a truth of 3.2, with
+`validate_solid` returning `[]`), and it is the reason the usual division of
+labour did not hold — `extrude` promising never to build one is not a backstop
+when the validator was written from the same corners.
+
+**Why it is a row now.** It was `IDEA-69`, which the idea queue was archived
+under D42 without promoting, and `0.2b`'s brief deferred the call to
+`RECUR-IDEAS`, a standing task that no longer exists. Left alone it is recorded
+only in this document's prose. It is also cheaper than it was: the predicate has
+a home as of `0.2b`.
+
+**Done looks like** a face whose inner loop crosses its outer loop reporting a
+defect, with a fixture that builds one, and
+`crate/src/kernel/geom/intersect.rs#pub fn segments_cross` **imported**. Whether
+the crossing is a new `Defect` variant or a widening of
+`crate/src/kernel/topo/validate.rs#LoopNotContained` is the claimer's call, but
+record it: a new variant is a public enum change, and the existing variant names
+a `boundary` loop, which a crossing has two of.
+
+**What it must not do.** Do not grow a private copy of the straddle test or its
+`join` band — importing it is the whole point of `0.2b`, and a third copy is the
+`IDEA-15` shape both rows were filed against. Do not touch `kernel/ops`:
+`extrude` already refuses these profiles, and this row is about the solids that
+arrive from anywhere else. Do not fold in `0.4j` — that row is 3D shell
+containment refusing on a coplanar point, a different function and a different
+failure, and this row depends on it only because both own `validate.rs`.
+
+**D12 — the extension it leaves room for** is the same one `0.4j` names, and for
+the same reason: a curved face is on the roadmap twice (`0.5c`, D17's cylinder).
+Ask the face's loops for their polygons rather than assuming straight edges, so
+that an arc-sided inner loop costs a `FlatEdge` variant in `geom::intersect` —
+where `0.2b` left room for exactly that — rather than a rewrite here.
 
 ### 0.4i — shared fixtures gain a placement (from `0.4h`, 2026-08-07) — done 2026-08-08
 

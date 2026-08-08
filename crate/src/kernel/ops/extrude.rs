@@ -57,6 +57,7 @@
 //!
 //! [`Solid`]: crate::kernel::topo::Solid
 
+use crate::kernel::geom::intersect::{edges_cross, segment_distance, Crossing, FlatEdge};
 use crate::kernel::geom::{Line2, Line3, Plane};
 use crate::kernel::tol::{unit, Tolerance};
 use crate::kernel::topo::carrier::{Curve, Surface};
@@ -1119,54 +1120,6 @@ fn ring_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Containment
     }
 }
 
-/// Distance from `p` to the segment `from -> to`, clamped to its ends. `NaN` for
-/// non-finite input, which fails every `<=` and so cannot silence a check.
-fn segment_distance(from: DVec2, to: DVec2, p: DVec2) -> f64 {
-    let along = to - from;
-    let length_squared = along.length_squared();
-    if !length_squared.is_finite() || length_squared <= 0.0 {
-        return (p - from).length();
-    }
-    let t = ((p - from).dot(along) / length_squared).clamp(0.0, 1.0);
-    (p - (from + along * t)).length()
-}
-
-/// One profile edge, projected into the profile's own 2D frame.
-///
-/// An enum over a single variant, and deliberately so (**D12**). The traversal
-/// in [`check_crossing_segments`] asks one question — "do these two edges
-/// cross?" — of every pair of edges, and routes it through [`edges_cross`].
-/// When [`ExtrudeError::CurvedProfileEdge`] is lifted and a swept arc becomes
-/// legal, an in-plane arc arrives here as a second variant and the pairwise
-/// dispatch grows a `(Segment, Arc)` and an `(Arc, Arc)` arm. The traversal, the
-/// pair enumeration, the adjacency rule and the diagnoses are untouched by that
-/// change, which is the property this shape exists for; a bare [`Line2`] here
-/// would put the arc case in the traversal instead.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum FlatEdge {
-    Segment(Line2),
-}
-
-/// Whether two profile edges cross.
-///
-/// Three-valued for [`Containment`]'s reason: two edges within `join` of each
-/// other but not cleanly crossing have no answer, and a two-valued predicate
-/// would have to invent one — in the direction that lets a bad profile through,
-/// since "not crossing" is the permissive reply.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Crossing {
-    /// Further apart than `join` everywhere, so they cannot meet.
-    Clear,
-    /// They intersect, unambiguously: each edge's ends are clear of the other's
-    /// carrier line by more than `join`, on opposite sides.
-    Crosses,
-    /// Within `join` of one another without crossing cleanly.
-    Indeterminate {
-        /// Their separation, or `NaN` if the arithmetic failed.
-        distance: f64,
-    },
-}
-
 /// No two profile edges may cross.
 ///
 /// # Why this exists beside [`check_hole_containment`]
@@ -1206,6 +1159,19 @@ enum Crossing {
 /// to cross as two edges of different rings, and every other coincidence between
 /// corners has already been refused by [`check_coincident_corners`], so a pair
 /// reaching here shares no endpoint by construction.
+///
+/// # This is the traversal; the verdict is not here (`0.2b`)
+///
+/// "Do these two edges cross?" is answered by
+/// [`edges_cross`](crate::kernel::geom::intersect::edges_cross) in
+/// [`kernel::geom::intersect`](crate::kernel::geom::intersect), which is where
+/// `0.4g`'s straddle test, its `join` band and its
+/// [`Crossing`](crate::kernel::geom::intersect::Crossing) verdict moved. This
+/// function keeps everything that is `ops`-shaped and cannot be shared: which
+/// pairs to ask about, the adjacency rule, the ring an edge came from, its
+/// input-wire ordinal, and which of the three [`ExtrudeError`] variants a
+/// crossing raises. `validate.rs` and `snap.rs` want the verdict and none of
+/// that, which is exactly why the two halves are in different modules.
 fn check_crossing_segments(
     rings: &[Ring],
     flat: &[Vec<DVec2>],
@@ -1277,85 +1243,6 @@ struct ProfileEdge {
 /// Whether edges `i` and `j` of an `n`-edge ring meet at a corner.
 fn adjacent(i: usize, j: usize, n: usize) -> bool {
     (i + 1) % n == j || (j + 1) % n == i
-}
-
-/// Whether two profile edges cross, dispatched on what they are.
-///
-/// The single point where edge geometry is interpreted, so that lifting the
-/// curved-profile guard adds arms here rather than anywhere else — see
-/// [`FlatEdge`].
-fn edges_cross(a: FlatEdge, b: FlatEdge, tol: &Tolerance) -> Crossing {
-    match (a, b) {
-        (FlatEdge::Segment(a), FlatEdge::Segment(b)) => segments_cross(a, b, tol),
-    }
-}
-
-/// Whether two 2D segments cross, by the **straddle test**, tolerance-scaled.
-///
-/// Two segments intersect exactly when each straddles the other's carrier line,
-/// which is the textbook predicate. What is not textbook is the margin: an
-/// endpoint is required to clear the other carrier by more than `join` before
-/// its side counts, so `Crosses` is only ever returned for a crossing that
-/// survives being nudged by the distance at which two points are one point.
-/// Everything closer than that falls through to the band test below and is
-/// reported as undecidable rather than resolved by the sign of a float.
-///
-/// The order matters: a genuine crossing has separation zero, so asking
-/// "do they straddle?" first and "how far apart are they?" second is what keeps
-/// a clean crossing out of the undecidable band it would otherwise land in.
-fn segments_cross(a: Line2, b: Line2, tol: &Tolerance) -> Crossing {
-    let join = tol.join();
-    if straddles(a, b, join) && straddles(b, a, join) {
-        return Crossing::Crosses;
-    }
-    // Two segments that do not cross are nearest at an endpoint of one of them,
-    // so four point-to-segment distances are the whole minimum.
-    let distances = [
-        segment_distance(b.start, b.end, a.start),
-        segment_distance(b.start, b.end, a.end),
-        segment_distance(a.start, a.end, b.start),
-        segment_distance(a.start, a.end, b.end),
-    ];
-    if distances.iter().any(|d| !d.is_finite()) {
-        // Unreachable: a non-finite corner already made its own segment
-        // `DegenerateProfileEdge`. Kept because `inf > join` is *true*, which
-        // would report the pair as safely clear — the permissive answer, and the
-        // failure this whole function exists to prevent.
-        return Crossing::Indeterminate { distance: f64::NAN };
-    }
-    let distance = distances.into_iter().fold(f64::INFINITY, f64::min);
-    if distance > join {
-        Crossing::Clear
-    } else {
-        Crossing::Indeterminate { distance }
-    }
-}
-
-/// True when `other`'s two ends lie on opposite sides of `line`'s carrier, each
-/// more than `clearance` away from it.
-fn straddles(line: Line2, other: Line2, clearance: f64) -> bool {
-    let (start, end) = (
-        side_distance(line, other.start),
-        side_distance(line, other.end),
-    );
-    start.abs() > clearance && end.abs() > clearance && (start < 0.0) != (end < 0.0)
-}
-
-/// Signed perpendicular distance from `p` to `line`'s carrier, in metres,
-/// positive to the left of `start -> end`.
-///
-/// A distance rather than the bare cross product, because `clearance` is in
-/// metres: comparing an area against a length is the category error `validate.rs`
-/// warns about, and it would make the margin depend on how long the segment
-/// happens to be. `NaN` when the segment has no direction, which fails every
-/// comparison in [`straddles`] and so can only make it answer `false`.
-fn side_distance(line: Line2, p: DVec2) -> f64 {
-    let along = line.end - line.start;
-    let length = along.length();
-    if !length.is_finite() || length <= 0.0 {
-        return f64::NAN;
-    }
-    along.perp_dot(p - line.start) / length
 }
 
 #[cfg(test)]
@@ -2574,95 +2461,11 @@ mod tests {
         ));
     }
 
-    // -- The 2D predicates themselves --------------------------------------
-
-    /// The straddle test is symmetric in its arguments and indifferent to each
-    /// segment's own direction — four spellings of one crossing, which is the
-    /// property a hand-rolled orientation test gets wrong first.
-    #[test]
-    fn a_crossing_is_seen_from_either_side_and_either_direction() {
-        let a = Line2::new(DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0));
-        let b = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, 1.0));
-        for first in [a, Line2::new(a.end, a.start)] {
-            for second in [b, Line2::new(b.end, b.start)] {
-                assert_eq!(segments_cross(first, second, &tol()), Crossing::Crosses);
-                assert_eq!(segments_cross(second, first, &tol()), Crossing::Crosses);
-            }
-        }
-    }
-
-    /// A segment stopping short of another does not cross it, however nearly it
-    /// does: the straddle test must read the *segment*, not its carrier line.
-    #[test]
-    fn a_segment_stopping_short_of_another_is_clear_of_it() {
-        let a = Line2::new(DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0));
-        let short = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, -0.5));
-        assert_eq!(segments_cross(a, short, &tol()), Crossing::Clear);
-        // ...and the same segment extended past the crossing does cross.
-        let through = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, 0.5));
-        assert_eq!(segments_cross(a, through, &tol()), Crossing::Crosses);
-    }
-
-    /// The undecidable band is `join` wide, symmetric, and carries the measured
-    /// separation out — the same contract `ring_contains_point` has, because it
-    /// is the same tolerance question one dimension up.
-    #[test]
-    fn the_crossing_band_is_join_wide_and_carries_its_distance() {
-        let join = tol().join();
-        let a = Line2::new(DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0));
-        for gap in [-join * 0.5, 0.0, join * 0.5] {
-            // A T-junction: `b` ends on `a`, give or take half the band. It
-            // neither crosses cleanly nor clears.
-            let b = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, gap));
-            assert!(
-                matches!(
-                    segments_cross(a, b, &tol()),
-                    Crossing::Indeterminate { distance } if distance <= join
-                ),
-                "a segment ending {gap} m from another is undecidable"
-            );
-        }
-        // Ten times the band is decided, and decided both ways.
-        let clear = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, -join * 10.0));
-        assert_eq!(segments_cross(a, clear, &tol()), Crossing::Clear);
-        let crossing = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, join * 10.0));
-        assert_eq!(segments_cross(a, crossing, &tol()), Crossing::Crosses);
-    }
-
-    /// Collinear overlap has no crossing point to find and no side to be on, so
-    /// the straddle test answers `false` for the right reason and the band test
-    /// catches it. Answering `Clear` here would let a hole edge run along a
-    /// boundary edge.
-    #[test]
-    fn collinear_overlapping_segments_are_undecidable() {
-        let a = Line2::new(DVec2::ZERO, DVec2::new(2.0, 0.0));
-        let b = Line2::new(DVec2::new(1.0, 0.0), DVec2::new(3.0, 0.0));
-        assert!(matches!(
-            segments_cross(a, b, &tol()),
-            Crossing::Indeterminate { distance } if distance == 0.0
-        ));
-        // Collinear and disjoint is genuinely clear, and must stay so.
-        let apart = Line2::new(DVec2::new(3.0, 0.0), DVec2::new(4.0, 0.0));
-        assert_eq!(segments_cross(a, apart, &tol()), Crossing::Clear);
-    }
-
-    /// A non-finite segment must never be answered `Clear`, which is the reply
-    /// that lets a bad profile through. `inf > join` is *true*, so the guard is
-    /// not the same one `NaN` needs.
-    #[test]
-    fn a_non_finite_segment_is_never_reported_clear() {
-        let a = Line2::new(DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0));
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let b = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, bad));
-            assert!(
-                matches!(
-                    segments_cross(a, b, &tol()),
-                    Crossing::Indeterminate { .. } | Crossing::Crosses
-                ),
-                "a segment reaching {bad} is not clear of anything"
-            );
-        }
-    }
+    // -- The traversal's own rule ------------------------------------------
+    //
+    // The six tests that used to sit here belong to the predicate itself, and
+    // moved with it to `kernel/geom/intersect.rs` under `0.2b` — unchanged, and
+    // with no assertion edited. What stays is the part `extrude` still owns.
 
     /// Adjacency is a ring question and wraps: edge `n - 1` meets edge `0`. Off
     /// by one here and every ring reports itself self-intersecting at its own
@@ -2676,28 +2479,6 @@ mod tests {
         for (i, j) in [(0, 1), (1, 2), (2, 0)] {
             assert!(adjacent(i, j, 3));
         }
-    }
-
-    /// The straddle margin is a distance in metres, not a cross product in m².
-    /// A long segment scales its cross products with its length, so an area
-    /// compared against `join` would make the margin depend on how far away the
-    /// other end of the edge happens to be.
-    #[test]
-    fn the_straddle_margin_is_a_distance_not_an_area() {
-        let join = tol().join();
-        // 1 km long, and a point half `join` off its carrier: inside the band,
-        // whose cross product is 1e3 * 5e-6 = 5e-3, five hundred times `join`.
-        let long = Line2::new(DVec2::ZERO, DVec2::new(1e3, 0.0));
-        let near = DVec2::new(500.0, join * 0.5);
-        assert!(
-            side_distance(long, near).abs() < join,
-            "{near} is in the band"
-        );
-        let clear = DVec2::new(500.0, join * 2.0);
-        assert!(side_distance(long, clear).abs() > join, "{clear} is not");
-        // Sign follows the left of `start -> end`, and flips with the segment.
-        assert!(side_distance(long, near) > 0.0);
-        assert!(side_distance(Line2::new(long.end, long.start), near) < 0.0);
     }
 
     // -- The 2D containment predicate --------------------------------------
