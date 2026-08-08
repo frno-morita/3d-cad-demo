@@ -103,7 +103,12 @@ EOF
 #
 # Each mode fails exactly one leg of the gate and passes the others, so a check
 # that asserts "clippy failed" cannot be satisfied by an accidental test break.
-write_crate() { # write_crate green|test_fail|clippy_fail|fmt_fail|wasm_fail
+#
+# `green` holds exactly ONE test and `green_three` exactly three. That is not
+# incidental any more (TOOL-49): the pair is what proves `done`'s printed test
+# total is COUNTED from the run it just did, rather than a constant that happens
+# to look right. Keep the counts, or move both assertions with them.
+write_crate() { # write_crate green|green_three|test_fail|clippy_fail|fmt_fail|wasm_fail
   local lib="$SANDBOX/crate/src/lib.rs"
   case "$1" in
     green)
@@ -121,6 +126,35 @@ mod tests {
     #[test]
     fn two_is_two() {
         assert_eq!(two(), 2);
+    }
+}
+EOF
+      ;;
+    green_three)
+      cat > "$lib" <<'EOF'
+//! Fixture crate for scripts/task_selftest.sh.
+
+pub fn two() -> u32 {
+    2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::two;
+
+    #[test]
+    fn two_is_two() {
+        assert_eq!(two(), 2);
+    }
+
+    #[test]
+    fn two_is_not_three() {
+        assert_ne!(two(), 3);
+    }
+
+    #[test]
+    fn two_doubles_to_four() {
+        assert_eq!(two() + two(), 4);
     }
 }
 EOF
@@ -665,7 +699,49 @@ run next
 expect_status 0 "and the board still offers the work"
 expect_out "A  --  Alpha" "with the recorded stem's task still available"
 
+section "a record a LIVE claim depends on is not overwritten (IDEA-151, folded"
+echo    "into TOOL-49): measured on the real board -- a second agent's 'session"
+echo    "substorm' destroyed the id that was holding F1, and with it the only"
+echo    "recovery path a harness that drops AURORA_AGENT leaves"
+
+reset_state
+reset_sessions
+
+HOLDER="$(session_value - substorm)"
+run_as - claim A "$HOLDER"
+expect_status 0 "the recorded id takes a claim"
+
+# A second mint under the same stem. It still MINTS -- an agent that died and
+# came back under its own stem must be able to name the new run -- but the
+# record stays with the session that is holding work.
+INTRUDER="$(session_value - substorm)"
+expect_ne "$INTRUDER" "$HOLDER" "a second mint on a live stem still returns a new id"
+expect_eq "$(cat "$SESSIONS_DIR/substorm")" "$HOLDER" \
+  "and the record still names the session holding the claim"
+
+run_as - session substorm
+expect_status 0 "preserving the record is a warning, not a refusal"
+expect_out "NOT overwriting" "the mint says the record was left alone"
+expect_out "$HOLDER" "and names the session that owns it"
+expect_out_re '^    A +substorm\.' "and the claim that makes it load bearing"
+expect_out "NOT recorded" "so the promise that a bare claim finds this id is withdrawn"
+
+# The property all of that exists to protect: the holder can still recover.
+expect_eq "$(session_value -)" "$HOLDER" \
+  "the holder still recovers its own id from the record"
+
+# The other direction, which must keep working: with no live claim on the stem,
+# a record is scratch and a new mint replaces it. A guard that never lets go
+# would pin every stem to its first session of the day.
+reset_state
+FIRST="$(session_value - keogram)"
+SECOND="$(session_value - keogram)"
+expect_ne "$SECOND" "$FIRST" "a fresh mint on an idle stem is a new id"
+expect_eq "$(cat "$SESSIONS_DIR/keogram")" "$SECOND" \
+  "and it replaces the record, the ordinary case being untouched"
+
 # Handed back, so nothing below inherits a record.
+reset_state
 reset_sessions
 
 # --------------------------------------------- done: the citations leg (TOOL-11)
@@ -962,6 +1038,16 @@ expect_out "fmt        OK" "done ran the fmt leg"
 expect_out "citations  OK" "done ran the citations leg (D23 item 6: always on)"
 expect_out "DONE A" "done confirms completion"
 
+# The test total D41 makes mandatory in SESSIONS.md, which `done` withheld until
+# TOOL-49: it printed "tests OK" and deleted the log, so the figure had to be
+# re-measured in a tree several agents are editing, or copied from another run.
+# The fixture crate has exactly one test, so the expected sentence is known
+# exactly -- including the per-target breakdown, which is the form SESSIONS.md
+# entries are written in.
+expect_out_re '^  tests      OK  -- 1 test passes \(1 lib' "the tests leg prints the total it just measured, per target"
+expect_out "0 doc" "a zero-count target stays in the breakdown -- a binary that stops running tests shows nowhere else"
+expect_out "do not re-run cargo test" "the closing block repeats the total beside the SESSIONS.md duty"
+
 # A is a Rust-only row, so the SCOPED legs must not have fired. Asserted on the
 # leg labels rather than the words: the closing message and the unblocked list
 # both name SH, whose title contains the word "shell".
@@ -1005,6 +1091,19 @@ expect_status 0 "done on an already-done task is a no-op"
 
 run claim A corona
 expect_status 1 "claim a completed task"
+
+section "the test total is COUNTED from this run, not a constant (TOOL-49):"
+echo    "three tests in the crate must print three, or the figure SESSIONS.md"
+echo    "quotes is decoration"
+
+reset_state
+write_crate green_three
+"$TASK" claim A corona >/dev/null 2>&1
+run "done" A
+expect_status 0 "done on the three-test crate"
+expect_out_re '^  tests      OK  -- 3 tests pass \(3 lib' "the total moved with the crate, and pluralised"
+expect_no_out "1 test passes" "the one-test figure is gone -- nothing carried over"
+write_crate green
 
 section "done reports the OPEN ideas rows it may have just falsified (TOOL-25,"
 echo    "D34). Every case above ran with NO ideas.tsv in the sandbox, which is"
@@ -1062,6 +1161,14 @@ for mode in test_fail clippy_fail fmt_fail; do
   expect_out "REFUSING to mark 'A' done" "$mode refusal is explicit"
   expect_no_file "$DONE_DIR/A" "$mode writes no completion marker"
   expect_file "$CLAIMS/A.lock" "$mode keeps the claim (the work is not finished)"
+  if [[ "$mode" == "fmt_fail" ]]; then
+    # The advice is the whole point of this leg's refusal, and it has two halves
+    # now (D35, and IDEA-158 folded into TOOL-49): not crate-wide, and not a
+    # mod.rs either -- rustfmt descends into the children a mod.rs declares, so
+    # the "scoped" command rewrites a neighbour's dirty file all the same.
+    expect_out "NOT crate-wide cargo fmt" "the fmt refusal still refuses to advise cargo fmt"
+    expect_out "NOT a mod.rs" "and warns that rustfmt descends into a mod.rs's children"
+  fi
 done
 
 section "done names the offending file (TOOL-5) and the other live claims"
@@ -1401,6 +1508,12 @@ run "done" A --force "neighbour holds the failing file"
 expect_status 0 "--force with a reason completes"
 expect_out "FORCED" "forced completion is announced loudly"
 expect_file "$DONE_DIR/A" "forced completion writes a marker"
+
+# The crate here is `test_fail`, so the tests leg produced no total at all. A
+# completion that says nothing about that is how a figure from another run --
+# or another tree -- ends up in SESSIONS.md as fact (TOOL-49).
+expect_out "NO test total" "a forced completion says the total is missing"
+expect_no_out_re 'tests pass \(' "and invents no number to fill the gap"
 
 if [[ -f "$DONE_DIR/A" ]]; then
   OUT="$(cat "$DONE_DIR/A")"; STATUS=0

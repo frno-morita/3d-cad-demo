@@ -311,12 +311,56 @@ owner_names_somebody() { # owner_names_somebody <owner-string>
 # lock, which the repo's own .gitignore already excludes; but that file belongs
 # to no task's `files:` column, so this directory carries its own rather than
 # leaving every agent an untracked path in `git status` forever.
-record_session() { # record_session <session-id>
-  local id="${1:-}"
+#
+# EXCEPT when the record it would overwrite is still load bearing (IDEA-158's
+# sibling `IDEA-151`, folded into TOOL-49). "Two agents must use different
+# stems" is a rule, not a mechanism, and it was broken on 2026-08-08: `session
+# substorm` clobbered the record of `substorm.20260808-164746-5d5` **while that
+# id held `F1` live**, destroying the one thing that lets a holder recover its
+# own id when the harness drops AURORA_AGENT -- the exact recovery D53 built
+# this directory for. It was restored by hand; nothing would have noticed
+# otherwise, and the next ownerless `claim` would have credited the wrong agent.
+#
+# So: when the stem's current record names a DIFFERENT id, and that id's stem is
+# holding a live claim, the record stands and the caller is told. Warn rather
+# than refuse -- an agent that died and came back under its own stem is a
+# documented case (AGENTS.md, "ownership keys on the stem"), and refusing to
+# mint would leave it unable to name a new run without abandoning ownership of
+# its own claim. The mint still happens; only the shortcut is withheld, and the
+# id is usable exactly as AGENTS.md says to use it: passed explicitly.
+#
+# Returns 1 -- not an error -- when it preserved instead of writing, because
+# `session`'s closing hint promises the record and must stop promising it.
+record_session() { # record_session <session-id>  -> 1 if the record was preserved
+  local id="${1:-}" stem prior held hid howner
   [[ -n "$id" ]] || return 0
   mkdir -p "$SESSIONS" 2>/dev/null || return 0
   [[ -f "$SESSIONS/.gitignore" ]] || printf '*\n' > "$SESSIONS/.gitignore"
-  printf '%s\n' "$id" > "$SESSIONS/$(stem_of "$id")"
+  stem="$(stem_of "$id")"
+
+  if [[ -f "$SESSIONS/$stem" ]]; then prior="$(cat "$SESSIONS/$stem")"; else prior=""; fi
+  if [[ -n "$prior" && "$prior" != "$id" ]]; then
+    # Keyed on the STEM, like every other ownership question here (D33): the
+    # recorded id and the lock's owner are two sessions of one agent whenever
+    # they share one, and it is the stem that `mine` and `release` will use.
+    held="$(owner_other_claims "" "$prior")"
+    if [[ -n "$held" ]]; then
+      echo >&2
+      echo "warning: NOT overwriting .aurora/session/$stem." >&2
+      echo "  It names $prior, which is holding:" >&2
+      while IFS=$'\t' read -r hid howner; do
+        [[ -n "$hid" ]] || continue
+        printf '    %-11s %s\n' "$hid" "$howner" >&2
+      done <<< "$held"
+      echo "  That record is how the holder recovers its id when the harness drops" >&2
+      echo "  AURORA_AGENT (D53), so overwriting it destroys live data." >&2
+      echo "  If $prior is NOT you, two agents are on one stem -- which AGENTS.md" >&2
+      echo "  forbids because every guard here keys on it. Mint under an unused name." >&2
+      return 1
+    fi
+  fi
+
+  printf '%s\n' "$id" > "$SESSIONS/$stem"
   return 0
 }
 
@@ -1963,24 +2007,101 @@ plan_done_convention() { # plan_done_convention <id>
 # It costs no more than the manual re-run it replaces, which was already the
 # whole gate.
 #
-# Results come back in three globals rather than a return code, because there
-# are three of them and bash has one:
+# Results come back in four globals rather than a return code, because there
+# are four of them and bash has one:
 #   V_FAILED  the human sentence, "" when everything passed
 #   V_ADVICE  printed INSTEAD of the log, set only by missing-prerequisite legs
 #   V_LEG     which leg, as a stable key -- the one thing attribution keys on
+#   V_TESTS   the tests leg's own totals (TOOL-49), "" when it did not produce any
 V_FAILED=""
 V_ADVICE=""
 V_LEG=""
+V_TESTS=""
+
+# The test total D41 makes mandatory, read out of the log the tests leg ALREADY
+# wrote (TOOL-49).
+#
+# Why parse instead of re-running: `done` demanded an absolute figure in
+# SESSIONS.md and printed only "tests OK", so a session either ran the whole
+# suite a second time -- for a number that can differ from the one that gated
+# the completion, in a tree several agents are editing -- or copied one from
+# somewhere else. `TOOL-47`'s session is the case that settles it: its gate ran
+# green, `F1b` broke the build seconds later, and the correct number was
+# unrecoverable at any price.
+#
+# Output is one sentence in SESSIONS.md's own house style ("1129 tests pass
+# (1060 lib, 7 gate, ...)"), so it is copied rather than transcribed.
+#
+# Zero-count targets are KEPT in the breakdown. It is one word of noise against
+# the failure TOOL-18 exists for: a test binary that silently stops containing
+# tests reads as green everywhere else, and "0 shaders" is the only place it
+# would ever show.
+#
+# Prints nothing at all when no `test result:` line is found. A parse that has
+# lost the format must not answer "0" -- that number would go straight into
+# SESSIONS.md as fact.
+test_totals() { # test_totals <log>  -> one sentence, or nothing
+  awk '
+    /^[[:space:]]*Running / {
+      t = $0
+      sub(/^[[:space:]]*Running[[:space:]]+/, "", t)
+      sub(/[[:space:]]*\(.*$/, "", t)
+      if (t ~ /^unittests /) {
+        label = "lib"
+      } else {
+        label = t
+        sub(/^tests\//, "", label)
+        sub(/\.rs$/, "", label)
+      }
+      next
+    }
+    /^[[:space:]]*Doc-tests / { label = "doc"; next }
+    /^test result:/ {
+      passed = -1
+      ignored = 0
+      for (i = 2; i <= NF; i++) {
+        if ($i ~ /^passed;?$/) passed = $(i - 1) + 0
+        if ($i ~ /^ignored;?$/) ignored = $(i - 1) + 0
+      }
+      if (passed < 0) next
+      n += 1
+      total += passed
+      ign += ignored
+      if (label == "") label = "?"
+      part = part (part == "" ? "" : ", ") passed " " label
+      label = ""
+    }
+    END {
+      if (n == 0) exit 0
+      if (total == 1) printf "1 test passes"; else printf "%d tests pass", total
+      if (ign > 0) printf ", %d ignored", ign
+      printf " (%s)\n", part
+    }
+  ' "$1"
+}
 
 run_verification() { # run_verification <id> <log>
   local id="$1" log="$2" manifest="$ROOT/crate/Cargo.toml"
   V_FAILED=""
   V_ADVICE=""
   V_LEG=""
+  V_TESTS=""
 
   if [[ -z "$V_FAILED" ]]; then
     if cargo test --manifest-path "$manifest" >"$log" 2>&1; then
-      echo "  tests      OK"
+      # Read the totals HERE, not later: every leg below writes the same $log,
+      # and the success path deletes it. This is the only moment they exist.
+      #
+      # The `|| V_TESTS=""` is not decoration: `set -e` aborts a function when a
+      # command substitution in an assignment fails, so without it a broken awk
+      # would kill a GREEN gate outright -- a reporting line must never be able
+      # to refuse a completion. The empty case already has a message.
+      V_TESTS="$(test_totals "$log")" || V_TESTS=""
+      if [[ -n "$V_TESTS" ]]; then
+        echo "  tests      OK  -- $V_TESTS"
+      else
+        echo "  tests      OK  (no 'test result:' line in the output; no total to report)"
+      fi
     else
       V_FAILED="tests (pnpm test:core)"; V_LEG=tests
     fi
@@ -2002,7 +2123,17 @@ run_verification() { # run_verification <id> <log>
       # path argument, so it rewrites every file in the crate including the ones
       # other agents are editing right now. That has already damaged in-flight
       # work once. `rustfmt` on your own paths is the safe equivalent.
-      V_FAILED="rustfmt -- run: rustfmt --edition 2021 <your files>  (NOT crate-wide cargo fmt)"
+      #
+      # "leaf", and the parenthesis that says why (IDEA-158, the caveat AGENTS.md
+      # has carried since TOOL-46): `rustfmt path/to/mod.rs` DESCENDS into every
+      # module that file declares, so the scoped-looking command rewrites a
+      # neighbour's dirty child file just as a crate-wide run would.
+      # `--skip-children` is nightly-only -- stable rustfmt 1.9 rejects it, with
+      # or without `--unstable-features` -- so naming leaves is the whole fix.
+      #
+      # ONE line, deliberately: this string is also written into the done marker
+      # as `forced_failure:`, which is a line-per-field file.
+      V_FAILED="rustfmt -- run: rustfmt --edition 2021 <your LEAF files>  (NOT crate-wide cargo fmt, and NOT a mod.rs: rustfmt descends into the modules it declares, rewriting a neighbour's dirty child with it)"
       V_LEG=fmt
     fi
   fi
@@ -2459,6 +2590,18 @@ cmd_done() {
   echo "-- and add a SHORT entry at the top of SESSIONS.md (~10 lines, D42): what"
   echo "shipped, what the next agent must know, and the test total from THIS run,"
   echo "never a delta."
+  # That total, beside the instruction that demands it (TOOL-49). Measured by
+  # the gate above and by nothing else: do not re-run the suite for it, and do
+  # not reach for another session's figure if this run did not produce one.
+  echo
+  if [[ -n "$V_TESTS" ]]; then
+    echo "The total, as this run measured it -- copy the line, do not re-run cargo test:"
+    echo "  $V_TESTS"
+  else
+    echo "This run produced NO test total: the tests leg did not pass (forced), or"
+    echo "its output could not be parsed. Say that in SESSIONS.md. A number from"
+    echo "another run, or another tree, is worse than no number."
+  fi
   stale_ideas "$id"
   echo
   echo "Newly unblocked:"
@@ -2583,7 +2726,9 @@ cmd_session() {
     # an agent re-reading its own name mid-session is the ordinary case.
     if [[ "$current" == *.* ]]; then
       printf '%s\n' "$current"
-      record_session "$current"
+      # `|| true`: preserving another live session's record is a warning, not a
+      # failure, and `set -e` would otherwise abort after the id was printed.
+      record_session "$current" || true
       echo "note: AURORA_AGENT already names a session; echoed unchanged." >&2
       return 0
     fi
@@ -2599,18 +2744,27 @@ cmd_session() {
     exit 2
   fi
 
-  local value
+  local value recorded=0
   value="$stem.$(session_tag)"
   printf '%s\n' "$value"
-  record_session "$value"
+  if record_session "$value"; then recorded=1; fi
   echo >&2
   echo "  ./scripts/task.sh claim <id> $value" >&2
   echo >&2
   echo "  Pass it EXPLICITLY, like that. An export is optional and in some" >&2
   echo "  harnesses impossible: 'export AURORA_AGENT=\$(... session ...)' in one" >&2
   echo "  tool call has been measured EMPTY in the next, three times (D37)." >&2
-  echo "  This id is also recorded in .aurora/session/$stem, so a later 'claim'" >&2
-  echo "  with no owner picks it up when it is the only session recorded today." >&2
+  if [[ "$recorded" -eq 1 ]]; then
+    echo "  This id is also recorded in .aurora/session/$stem, so a later 'claim'" >&2
+    echo "  with no owner picks it up when it is the only session recorded today." >&2
+  else
+    # The promise above would be false, and a false one here is worse than none:
+    # it is read by an agent deciding whether it can leave the owner off.
+    echo "  This id is NOT recorded (see the warning): .aurora/session/$stem still" >&2
+    echo "  names the live session it belongs to. Passing this id explicitly is the" >&2
+    echo "  ONLY way it reaches claim/done/release -- a bare 'session' or an" >&2
+    echo "  ownerless 'claim' will read the OTHER id, not this one." >&2
+  fi
   echo "  Keep it for the whole session: it is what 'raised-by' in" >&2
   echo "  .aurora/ideas.tsv and the PLAN.md session log record, and a name alone" >&2
   echo "  cannot tell two runs apart." >&2

@@ -13,6 +13,22 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-49` done (as `electrojet.20260808-204007-c08`): the
+number this file demands is printed by the gate that measures it.** A green
+`done` prints `1132 tests pass (1062 lib, 7 gate, …)` on the `tests` leg line
+and again under the closing SESSIONS.md instruction — `test_totals` parses the
+log the leg already wrote, so the suite never runs twice and the figure is the
+one that gated the completion. It invents nothing: an unparseable log, or a
+completion forced past a red tests leg, says there is no total. Zero-count
+targets stay in the breakdown (a binary that stops running tests shows nowhere
+else). **Two riders shipped with it**, folded in four minutes after the claim:
+`record_session` will not overwrite a stem record whose id holds a live claim
+(it warns, keeps it, and `session` withdraws the "a bare claim finds this id"
+promise), and the fmt refusal now says **leaf** files — `rustfmt` descends into
+a `mod.rs`'s children. Selftest **460 checks pass, 1 skipped**, every new check
+watched failing against four broken copies. 1132 tests pass (1062 lib, 7 gate,
+32 purity, 11 shaders, 5 undo, 15 doc), clippy/fmt/wasm/citations clean.
+
 **2026-08-08** — **`TOOL-45` done (as `isochasm.20260808-204151-e85`): D47's
 chord bound has one home.** `ChordBudget::segments_for(span, max_der2)` is
 public on the budget and carries the derivation; `segment_count` keeps only the
