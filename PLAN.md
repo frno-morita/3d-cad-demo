@@ -5477,7 +5477,7 @@ this into "the screen-adaptive budget" — that is a different *value*, and
 screen-adaptive budget on the roadmap will want, since it takes the budget as an
 argument rather than reading a default.
 
-### TOOL-46 — D35's fmt boundary is invisible until after the damage (promoted from `IDEA-143`, triage pass 2026-08-08)
+### TOOL-46 — D35's fmt boundary is invisible until after the damage (promoted from `IDEA-143`, triage pass 2026-08-08) — done 2026-08-08
 
 **The evidence.** D35 records the rule — in the shared tree, crate-wide
 `cargo fmt` reformats other agents' dirty in-flight files — but only in the
@@ -5504,6 +5504,21 @@ post-failure advice already names offending files. Do not add a checker or a
 lint leg: D41 cut process tooling, and the failure here is pre-action
 ignorance, not missed detection. Do not restate D35's worktree escape hatch —
 cite it, the way D41 left it recorded (the technique is by-hand now).
+
+**Shipped 2026-08-08 (`ribbon.20260808-201602-0a3`).** `AGENTS.md#Commands` gained
+both halves: a table row for `rustfmt --edition 2021 <your files>` and a
+`### Format per file, never crate-wide (D35)` subsection above the `npx` one.
+**Two corrections to the brief, both measured, not argued.** The brief's
+`cargo fmt -- <files>` **does not scope**: `cargo fmt` takes no path argument at
+all, so the documented command is `rustfmt` directly — which is also what
+`task.sh done` advises (`TOOL-5`), so the two agree rather than offering two
+recipes. And a *new* sharp edge the rule did not cover: `rustfmt` descends into
+the modules a file declares, so `rustfmt` on a `mod.rs` you own rewrites every
+child module too — verified in a throwaway copy under `/tmp` (a deliberately
+mangled `geometry/seed.rs` was reformatted by a run naming only
+`geometry/mod.rs`), and `--skip-children` is nightly-only, rejected by stable
+rustfmt 1.9 with or without `--unstable-features`. Hence "name the leaf files,
+and read `git status` afterwards". Nothing in `scripts/task.sh` was touched.
 
 ### TOOL-48 — the wrong-owner warning cannot fire, because nothing tells an agent to pass its id (filed by `TOOL-40`, 2026-08-08)
 
@@ -9038,7 +9053,7 @@ change to `model/` or `command/tools`: this row reads the document and draws.
 And it owns `wasm_api.rs`, which is contended — `TOOL-33`, `1.5` and `F2` are
 ahead of it in that queue, which is why the deps run through `F2`.
 
-### 1.5a — host-test the id reuse that forces undo to drop its caches (filed by `1.5`, 2026-08-08)
+### 1.5a — host-test the id reuse that forces undo to drop its caches (filed by `1.5`, 2026-08-08) — done 2026-08-08
 
 **Evidence.** `1.5` had to establish, from reading alone, that a restore
 invalidates every mesh keyed by `SolidId`: a `Snapshot` carries the `Topology`,
@@ -9781,7 +9796,7 @@ case `F1a` records; a polyline is not one, because it stores what it is given).
 Do not put curves in the `TOPO` chunk: a drawn curve is model state and carries
 no topology.
 
-### F4 — mesh exporters: glTF, OBJ, STL (filed 2026-08-08)
+### F4 — mesh exporters: glTF, OBJ, STL (filed 2026-08-08, done 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §6.1. Tessellation's exporter-relevant
 properties are already pinned by tests: CCW winding from outside, per-face
@@ -9802,6 +9817,96 @@ is why they are the roster (P2).
 
 **D12 room.** glTF `extras` is the named carrier for BIM metadata readable
 by viewers that will never open IFC.
+
+**What shipped** (2026-08-08). `crate/src/persist/export/` — `mod.rs` (the
+shared walk and `ExportError`), `json.rs` (a writer, and a strict test-only
+reader), `gltf.rs`, `obj.rs`, `stl.rs`. Five public names off `persist`:
+`export_glb`, `export_obj`, `export_stl`, `export_stl_element`, `ExportError`.
+`crate/src/persist/bytes.rs` gained `put_f32`, which nothing in the `.aurora`
+format may use — it exists because glTF and STL mandate f32 and the "bytes do
+not inherit the host's endianness" rule lives in that one file. No new
+dependency, and nothing crosses to JS.
+
+**Four decisions the brief left open, all made in the module header.**
+
+1. **Hidden elements are not exported.** `Element::visible` is a document fact
+   that the draw walk, the raycast and the camera framing already filter on
+   (`crate/src/geometry/objects.rs#pub fn draw_order`); an exporter is a fourth
+   consumer of the same predicate. The omission is the user's and is reversible
+   by unhiding, which is what distinguishes it from the silent omission §6.1
+   forbids. `export_stl_element` *refuses* a hidden element by name instead,
+   because that caller asked for one thing.
+2. **Each object is tessellated about its own bounds centre**, and the f64
+   centre travels beside the mesh. `MeshData` is f32 (invariant 2), so a vertex
+   8 km out quantises to ~0.5 mm before any writer sees it; a local mesh plus an
+   f64 origin puts the loss at a fraction of the *object* instead. OBJ and STL
+   add the centre back as they print, glTF carries it as a node `translation` —
+   §6.1's "per-node translations keep vertex magnitudes small", generalised to
+   all three. `RenderOrigin` is the parameter type, never the render side's
+   value.
+3. **A refusal fails the whole export and names the element.** Per object, as
+   §6.1 requires, but not per object *and continue*: a partial file opens, looks
+   complete, and is discovered by somebody downstream.
+4. **No materials.** `Element::color_override` is not written; every object gets
+   the viewer's default. A `materials` array plus one index per primitive is
+   purely additive later, and the sRGB-to-linear conversion it needs is a colour
+   decision rather than a file-format one. Filed as `F4a`.
+
+**§6.1 is stale in one line and the next reader should not act on it.** "Curved
+edges are currently refused by tessellation, not chorded" was true of `0.5b` and
+was lifted by `0.5c`: `TessError::CurvedEdge` now fires only past
+`ChordBudget::MAX_SEGMENTS`, which at the default budget is a 54 km circle. The
+mesh tier still inherits `TessError` **whole** as its per-object refusal, which
+is what that paragraph was for; only the named cause changed.
+
+**Placement is deliberately not applied.** Every `Element::placement` is
+`Placement::identity()` and solids already hold model coordinates
+(`crate/src/model/element.rs#pub const fn placement` says so). Applying it here
+would double-transform the day the first caller sets one. This walk is one of
+the call sites that has to learn it when placements start being applied, and
+`ExportObject::origin` is where the composed frame lands.
+
+**For `F2`'s menu, when it hooks these up.** All three entry points take
+`&Snapshot` and return owned bytes (`String` for OBJ), so the boundary is one
+`Uint8Array` each way and no format knowledge crosses. Binary STL has no object
+structure, which is why it has two entry points: `export_stl` merges the
+document and `export_stl_element` is §6.1's per-solid default, one file per
+object. `ExportError` implements `Display`, and every variant names the element
+it is about — that string is what the chrome shows.
+
+### F4a — glTF carries the element's colour (filed by `F4`, 2026-08-08)
+
+**Evidence.** `F4` shipped `crate/src/persist/export/gltf.rs` with no
+`materials` array, so every exported object renders in the viewer's default
+material. `crate/src/model/element.rs#pub const fn color_override` has existed
+since `F0a` (P5) and the document stores it; glTF is the one format on the mesh
+roster that can show it, and it is the format whose whole purpose is
+visualisation. A user who colours a scene, exports it, and opens it in a viewer
+sees uniform grey and has no way to tell that from an export bug.
+
+**What done looks like.** A `materials` array in the JSON, one entry per
+*distinct* colour in the document (not per object — a hundred walls of one
+colour are one material), and a `material` index on each primitive. Objects with
+no override reference no material and keep the default. The conversion is the
+substance of the row and is not a file-format question: `color_override` is
+non-premultiplied **sRGB** bytes with linear alpha (`element.rs` says so), and
+glTF's `pbrMetallicRoughness.baseColorFactor` is **linear** RGBA in 0..1 — so the
+sRGB electro-optical transfer function has to be applied per channel, and getting
+it wrong is a visible shift nobody attributes to the exporter. Pin the transfer
+function with a test at the three points that catch a `powf(2.2)` approximation:
+0, the 0.04045 knee, and 1.
+
+**Must not.** Not OBJ and not STL. OBJ's colour lives in a sidecar `.mtl` file,
+which makes the export two files and the boundary's problem, and binary STL's
+"colour in the attribute byte count" is a convention with at least three
+incompatible readings — writing one is writing noise. Do not add a dependency
+for the conversion; it is four lines of arithmetic.
+
+**Ordering.** The dependency on `F7` is a file lock, not a design one:
+`F5`, `F6` and `F7` all own `crate/src/persist`, which contains this row's file,
+and the lint rule that every overlapping pair be ordered by a dependency path is
+what keeps two agents out of one directory. Colour in a viewer is worth less
+than DXF and IFC, so the tail of that chain is where it belongs.
 
 ### F5 — DXF plan export (filed 2026-08-08)
 

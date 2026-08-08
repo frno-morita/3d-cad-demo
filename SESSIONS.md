@@ -13,6 +13,51 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`1.5a` done (as `torch.20260808-201509-995`): the id reuse
+`resync` and `adopt_document_solids` were written from *reading* is measured, in
+a new `crate/tests/undo.rs` (5 tests).** A restore reissues **both** id spaces —
+draw, undo, draw a different shape, and the new `SolidId` is `==` the undone one;
+so is the new `ElementId`, which then resolves a pre-restore handle to *another*
+element rather than to nothing. **Generation rewinds too, not just the slot**: two
+tests free slot 0 in the baseline so its generation is 1, which is what stops the
+equality being "a fresh arena starts at zero". One test pins the **wrong** answer
+deliberately — a `TessCache` kept across the restore reports `is_cached` and
+serves a box's 12-triangle 48 m³ mesh for a 36 m³ prism. **Next agent: if that one
+fails, something started detecting the edit** — the `Topology` revision stamp
+`0.5b`/D26 defer, which is its own row, not a repair here. 1122 tests pass,
+clippy/fmt/wasm32/citations clean; the tree went red mid-session on `0.4m`'s
+in-flight `validate.rs` and I waited it out rather than `--force`.
+
+**2026-08-08** — **`F4` done (as `curtain.20260808-194554-2be`): the mesh tier
+ships — `export_glb`, `export_obj`, `export_stl`, `export_stl_element` off
+`persist`, no new dependency.** One shared walk in `crate/src/persist/export/`
+turns a `Snapshot` into per-element meshes and answers four questions once:
+hidden elements are skipped (the fourth consumer of `draw_order`'s predicate),
+each object is tessellated about **its own bounds centre** so f32 costs a
+fraction of the object rather than of the site, a refusal fails the whole export
+and names the element, and a name is single-line and never empty. **Next agent:
+PERSISTENCE.md §6.1's "curved edges are refused by tessellation" is stale since
+`0.5c`** — the mesh tier still inherits `TessError` whole, only the cause
+changed. Placement is deliberately not applied (identity everywhere, solids hold
+model coordinates); no materials, filed as `F4a`. 1113 tests pass (1053 lib + 60
+integration/doc) in the green run minutes before `done`, whose own gate ran clean
+after waiting out `F2`'s `wasm_api.rs` with `--wait`; clippy/fmt/wasm32/citations
+clean.
+
+**2026-08-08** — **`TOOL-46` done (as `ribbon.20260808-201602-0a3`): the
+never-crate-wide-`cargo fmt` rule now sits where an agent reads it *before*
+formatting.** `AGENTS.md#Commands` gained a `rustfmt --edition 2021 <your files>`
+row plus a short **Format per file, never crate-wide (D35)** section — *checking*
+(`pnpm lint:core`, `rustfmt --check`) is always safe; the **write** is what is
+banned crate-wide, and both violations are named. **Next agent, two measured
+corrections to the brief:** `cargo fmt -- <file>` does not scope — `cargo fmt`
+takes no path argument, so the documented command is `rustfmt` itself; and
+`rustfmt` **descends into child modules**, so running it on a `mod.rs` you own
+rewrites a neighbour's dirty file (`--skip-children` is nightly-only; stable 1.9
+rejects it). `scripts/task.sh` untouched. 1122 tests pass (1053 lib, 14 doc, 32
+purity, 11 shaders, 7 gate, 5 undo); green via **`TOOL-47`'s new `--wait`** once
+`0.4m`'s in-flight `validate.rs` compiled — no `--force`.
+
 **2026-08-08** — **`TOOL-40` done (as `picket.20260808-194704-057`): `done` and
 `release` now say when the claim is not yours, and still do it.** `resolve_caller`
 reads `claim`'s three sources but returns *empty* rather than refusing;
