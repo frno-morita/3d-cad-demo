@@ -41,10 +41,10 @@
 //!   right way round: accepting `PL` later is backwards-compatible, withdrawing
 //!   it is not.
 
-use super::curve::DrawnCurve;
 use super::{Effect, Step, Tool, ToolError, Workspace};
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
+use crate::model::DrawnCurve;
 use glam::DVec3;
 
 /// The keyword that ends the command by joining the last corner to the first.
@@ -136,10 +136,10 @@ impl Tool for Polyline {
             true => DrawnCurve::closed_polyline(points, &workspace.tol)?,
             false => DrawnCurve::polyline(points, &workspace.tol)?,
         };
-        workspace.curves.insert(curve);
-        // Not `Model`: the store is session-scoped drawing context, so there is
-        // nothing in the undo ring to record. D48.
-        Ok(Effect::Context)
+        workspace.state.document.add_curve(curve);
+        // `Model` since `3.5`: a drawn curve is a document object, so it is in
+        // the `Snapshot` and the runner owes this command one undo record. D48.
+        Ok(Effect::Model)
     }
 }
 
@@ -147,13 +147,12 @@ impl Tool for Polyline {
 mod tests {
     use super::*;
     use crate::command::history::Snapshot;
-    use crate::command::tools::curve::{CurveError, CurveStore};
     use crate::command::tools::mint::FeatureSeq;
+    use crate::model::{CurveError, Polyline as PolylineCurve};
 
     #[derive(Debug, Default)]
     struct Bench {
         state: Snapshot,
-        curves: CurveStore,
         features: FeatureSeq,
     }
 
@@ -162,17 +161,25 @@ mod tests {
             let tol = *self.state.document.tolerance();
             Workspace {
                 state: &mut self.state,
-                curves: &mut self.curves,
                 features: &mut self.features,
                 tol,
             }
         }
 
         /// The one curve the tool drew, panicking unless there is exactly one.
-        fn only_curve(&self) -> DrawnCurve {
-            assert_eq!(self.curves.len(), 1);
-            let (_, curve) = self.curves.iter().next().expect("one curve");
-            curve.clone()
+        ///
+        /// Aliased on import because this file's own `Polyline` is the *tool* —
+        /// the only place in the crate where the two names meet, which is why
+        /// `DrawnCurve`'s constructors are what tools call.
+        fn only_curve(&self) -> PolylineCurve {
+            assert_eq!(self.state.document.curve_count(), 1);
+            let (_, curve) = self.state.document.curves().next().expect("one curve");
+            let DrawnCurve::Polyline(polyline) = curve;
+            polyline.clone()
+        }
+
+        fn curve_count(&self) -> usize {
+            self.state.document.curve_count()
         }
     }
 
@@ -245,15 +252,15 @@ mod tests {
         let mut tool = Polyline::default();
         pick(&mut tool, 4);
 
-        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Context));
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
         let curve = bench.only_curve();
         assert!(!curve.is_closed());
         assert_eq!(curve.points().len(), 4);
         assert_eq!(curve.segment_count(), 3);
-        assert_eq!(
+        assert_ne!(
             bench.state,
             Snapshot::default(),
-            "a drawn curve is not model state"
+            "a drawn curve IS model state since 3.5"
         );
     }
 
@@ -267,7 +274,7 @@ mod tests {
         pick(&mut tool, 3);
         assert_eq!(tool.advance(&keyword(CLOSE)), Step::Commit);
 
-        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Context));
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
         let curve = bench.only_curve();
         assert!(curve.is_closed());
         assert_eq!(curve.points().len(), 3, "three corners, stored once each");
@@ -327,7 +334,7 @@ mod tests {
     }
 
     /// Enter before there are two corners ends the command having drawn
-    /// nothing, and reports `Nothing` rather than `Context` so the runner takes
+    /// nothing, and reports `Nothing` rather than `Model` so the runner takes
     /// no record for a command that changed nothing.
     #[test]
     fn an_unfinished_polyline_draws_nothing() {
@@ -340,7 +347,7 @@ mod tests {
                 Ok(Effect::Nothing),
                 "{picks} pick(s)"
             );
-            assert!(bench.curves.is_empty(), "{picks} pick(s)");
+            assert_eq!(bench.curve_count(), 0, "{picks} pick(s)");
         }
     }
 
@@ -362,7 +369,7 @@ mod tests {
                 distance: 0.0
             }))
         );
-        assert!(bench.curves.is_empty());
+        assert_eq!(bench.curve_count(), 0);
     }
 
     /// Closing a ring whose last corner is already its first is refused rather
@@ -384,7 +391,7 @@ mod tests {
                 distance: 0.0
             }))
         );
-        assert!(bench.curves.is_empty());
+        assert_eq!(bench.curve_count(), 0);
     }
 
     /// An answer of the wrong kind changes nothing and re-asks — reachable only

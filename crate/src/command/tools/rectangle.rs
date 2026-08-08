@@ -47,12 +47,12 @@
 //!   reservation is the right way round: accepting `Rec` later is
 //!   backwards-compatible, withdrawing it is not.
 
-use super::curve::DrawnCurve;
 use super::{Effect, Step, Tool, ToolError, Workspace};
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
 use crate::kernel::geom::intersect::side_distance;
 use crate::kernel::geom::Line2;
+use crate::model::DrawnCurve;
 use glam::{DVec2, DVec3};
 
 /// The keyword that reads the first pick as the centre.
@@ -233,10 +233,10 @@ impl Tool for Rectangle {
             return Ok(Effect::Nothing);
         };
         let curve = DrawnCurve::closed_polyline(corners.to_vec(), &workspace.tol)?;
-        workspace.curves.insert(curve);
-        // Not `Model`: the store is session-scoped drawing context, so there is
-        // nothing in the undo ring to record. D48.
-        Ok(Effect::Context)
+        workspace.state.document.add_curve(curve);
+        // `Model` since `3.5`: a drawn curve is a document object, so it is in
+        // the `Snapshot` and the runner owes this command one undo record. D48.
+        Ok(Effect::Model)
     }
 }
 
@@ -244,13 +244,12 @@ impl Tool for Rectangle {
 mod tests {
     use super::*;
     use crate::command::history::Snapshot;
-    use crate::command::tools::curve::{CurveError, CurveStore};
     use crate::command::tools::mint::FeatureSeq;
+    use crate::model::{CurveError, Polyline};
 
     #[derive(Debug, Default)]
     struct Bench {
         state: Snapshot,
-        curves: CurveStore,
         features: FeatureSeq,
     }
 
@@ -259,16 +258,24 @@ mod tests {
             let tol = *self.state.document.tolerance();
             Workspace {
                 state: &mut self.state,
-                curves: &mut self.curves,
                 features: &mut self.features,
                 tol,
             }
         }
 
-        fn only_curve(&self) -> DrawnCurve {
-            assert_eq!(self.curves.len(), 1);
-            let (_, curve) = self.curves.iter().next().expect("one curve");
-            curve.clone()
+        /// The one curve the tool drew, panicking unless there is exactly one.
+        /// Its polyline, not the `DrawnCurve` wrapping it: every assertion here
+        /// is about corners, and the `match` is what an `Arc` variant would
+        /// break loudly rather than silently (`model/curve.rs`).
+        fn only_curve(&self) -> Polyline {
+            assert_eq!(self.state.document.curve_count(), 1);
+            let (_, curve) = self.state.document.curves().next().expect("one curve");
+            let DrawnCurve::Polyline(polyline) = curve;
+            polyline.clone()
+        }
+
+        fn curve_count(&self) -> usize {
+            self.state.document.curve_count()
         }
     }
 
@@ -293,7 +300,7 @@ mod tests {
     }
 
     /// The area a closed drawn ring encloses, in m2.
-    fn area(curve: &DrawnCurve) -> f64 {
+    fn area(curve: &Polyline) -> f64 {
         double_area(curve.points()).abs() / 2.0
     }
 
@@ -373,7 +380,7 @@ mod tests {
         let mut bench = Bench::default();
         assert_eq!(
             draw(&mut bench, None, &[(1.0, 2.0, 0.0), (6.0, 5.0, 0.0)]),
-            Effect::Context
+            Effect::Model
         );
 
         let curve = bench.only_curve();
@@ -381,10 +388,10 @@ mod tests {
         assert_eq!(curve.points().len(), 4);
         assert_eq!(curve.segment_count(), 4, "four sides, not three");
         assert!((area(&curve) - 15.0).abs() < 1.0e-12, "{}", area(&curve));
-        assert_eq!(
+        assert_ne!(
             bench.state,
             Snapshot::default(),
-            "a drawn curve is not model state"
+            "a drawn curve IS model state since 3.5"
         );
     }
 
@@ -544,7 +551,7 @@ mod tests {
                 Ok(Effect::Nothing),
                 "{mode:?} with {picks} pick(s)"
             );
-            assert!(bench.curves.is_empty());
+            assert_eq!(bench.curve_count(), 0);
         }
     }
 
@@ -582,7 +589,7 @@ mod tests {
                 ),
                 "{mode:?} {picks:?}"
             );
-            assert!(bench.curves.is_empty(), "{mode:?} {picks:?}");
+            assert_eq!(bench.curve_count(), 0, "{mode:?} {picks:?}");
         }
     }
 

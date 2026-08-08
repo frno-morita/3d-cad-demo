@@ -7622,7 +7622,8 @@ header's blind-spot list carrying no 2D entry at all.
 deliberately skips **no** pair, and its doc says why — two *distinct* loops of one
 face are not entitled to a shared corner, whereas every ring shares one between
 each adjacent pair of its own edges. The self test is a second traversal with the
-adjacent-edge skip `kernel/ops/extrude.rs#fn check_crossing_segments` already
+adjacent-edge skip `crate/src/kernel/ops/extrude.rs#fn check_crossing_segments`
+already
 has; read that one before writing this one. **The `Defect` question is yours and
 must be recorded:** this fault is *one* loop, and every pair variant here names
 two — `Defect::LoopsCross` with `boundary == other` would be a lie of a different

@@ -16,10 +16,10 @@
 //! - **A rubber band.** Nothing draws the line being dragged; that is `3.4`'s
 //!   overlay work, over the seam `0.8b` settled.
 
-use super::curve::DrawnCurve;
 use super::{Effect, Step, Tool, ToolError, Workspace};
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
+use crate::model::DrawnCurve;
 use glam::DVec3;
 
 /// Draws one straight segment between two picked points.
@@ -81,11 +81,11 @@ impl Tool for Line {
             return Ok(Effect::Nothing);
         };
         let curve = DrawnCurve::polyline(vec![start, end], &workspace.tol)?;
-        workspace.curves.insert(curve);
-        // Not `Model`: the store is session-scoped drawing context, so there is
-        // nothing in the undo ring to record. D48, and the reasoning is in
-        // `curve`'s module docs.
-        Ok(Effect::Context)
+        workspace.state.document.add_curve(curve);
+        // `Model`, not `Context`: since `3.5` a drawn curve is a document
+        // object, so it is in the `Snapshot` and the runner owes this command
+        // exactly one undo record. D48 named this the moment curves moved.
+        Ok(Effect::Model)
     }
 }
 
@@ -93,16 +93,15 @@ impl Tool for Line {
 mod tests {
     use super::*;
     use crate::command::history::Snapshot;
-    use crate::command::tools::curve::{CurveError, CurveStore};
     use crate::command::tools::mint::FeatureSeq;
     use crate::kernel::tol::Tolerance;
+    use crate::model::{CurveError, Polyline};
 
     /// A workspace with nothing in it, and the pieces to build one. Held apart
     /// from the `Workspace` itself because that borrows all of them.
     #[derive(Debug, Default)]
     struct Bench {
         state: Snapshot,
-        curves: CurveStore,
         features: FeatureSeq,
     }
 
@@ -111,10 +110,21 @@ mod tests {
             let tol = *self.state.document.tolerance();
             Workspace {
                 state: &mut self.state,
-                curves: &mut self.curves,
                 features: &mut self.features,
                 tol,
             }
+        }
+
+        /// The one curve the tool drew, panicking unless there is exactly one.
+        fn only_curve(&self) -> Polyline {
+            assert_eq!(self.state.document.curve_count(), 1);
+            let (_, curve) = self.state.document.curves().next().expect("one curve");
+            let DrawnCurve::Polyline(polyline) = curve;
+            polyline.clone()
+        }
+
+        fn curve_count(&self) -> usize {
+            self.state.document.curve_count()
         }
     }
 
@@ -140,25 +150,41 @@ mod tests {
         assert_eq!(line.advance(&point(5.0, 0.0)), Step::Commit);
     }
 
+    /// The curve lands in the **document**, and the effect says so: `3.5` moved
+    /// it there, which is what makes the command undoable.
     #[test]
-    fn two_points_become_one_curve() {
+    fn two_points_become_one_document_curve() {
         let mut bench = Bench::default();
         let mut line = Line::default();
         line.advance(&point(1.0, 2.0));
         line.advance(&point(4.0, 6.0));
 
-        assert_eq!(line.commit(&mut bench.workspace()), Ok(Effect::Context));
-        assert_eq!(bench.curves.len(), 1);
-        let (_, curve) = bench.curves.iter().next().expect("one curve");
+        assert_eq!(line.commit(&mut bench.workspace()), Ok(Effect::Model));
         assert_eq!(
-            curve.points(),
+            bench.only_curve().points(),
             [DVec3::new(1.0, 2.0, 0.0), DVec3::new(4.0, 6.0, 0.0)]
         );
-        assert_eq!(
+        assert_ne!(
             bench.state,
             Snapshot::default(),
-            "a drawn curve is not model state"
+            "a drawn curve IS model state now, which is what Effect::Model reports"
         );
+    }
+
+    /// Drawing a curve touches the curve arena and nothing else: no element is
+    /// minted, and no topology. The assertion that a curve is not quietly an
+    /// `Element` — the design question `3.5` decided, argued in `model/curve.rs`.
+    #[test]
+    fn a_drawn_curve_is_not_an_element_and_has_no_geometry() {
+        let mut bench = Bench::default();
+        let mut line = Line::default();
+        line.advance(&point(0.0, 0.0));
+        line.advance(&point(5.0, 0.0));
+        line.commit(&mut bench.workspace()).expect("a line");
+
+        assert_eq!(bench.state.document.element_count(), 0);
+        assert_eq!(bench.state.topology.solids().len(), 0);
+        assert!(bench.state.document.validate().is_empty());
     }
 
     /// Enter at either prompt ends the command. Nothing is drawn, nothing is
@@ -177,7 +203,7 @@ mod tests {
                 Ok(Effect::Nothing),
                 "{picks} pick(s)"
             );
-            assert!(bench.curves.is_empty(), "{picks} pick(s)");
+            assert_eq!(bench.curve_count(), 0, "{picks} pick(s)");
         }
     }
 
@@ -195,7 +221,7 @@ mod tests {
                 distance: 0.0
             }))
         );
-        assert!(bench.curves.is_empty());
+        assert_eq!(bench.curve_count(), 0);
     }
 
     /// The tolerance is the *document's*, not a default this module chose: a
@@ -213,7 +239,7 @@ mod tests {
         line.advance(&point(separation, 0.0));
         assert_eq!(
             line.commit(&mut bench.workspace()),
-            Ok(Effect::Context),
+            Ok(Effect::Model),
             "1 cm is a line at the default tolerance"
         );
 

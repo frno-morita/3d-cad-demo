@@ -50,7 +50,6 @@
 //!   for as long as nothing else starts with `C`. Per D12 the reservation is the
 //!   right way round.
 
-use super::curve::DrawnCurve;
 use super::{Effect, Step, Tool, ToolError, Workspace};
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
@@ -58,6 +57,7 @@ use crate::kernel::geom::intersect::side_distance;
 use crate::kernel::geom::Line2;
 use crate::kernel::tess::ChordBudget;
 use crate::kernel::tol::Tolerance;
+use crate::model::DrawnCurve;
 use glam::{DVec2, DVec3};
 
 /// The keyword that reads three picks as points on the rim.
@@ -302,10 +302,10 @@ impl Tool for Circle {
             .ok_or(ToolError::RadiusTooLarge { radius })?;
         let ring = ring(center, radius, start, corners);
         let curve = DrawnCurve::closed_polyline(ring, &workspace.tol)?;
-        workspace.curves.insert(curve);
-        // Not `Model`: the store is session-scoped drawing context, so there is
-        // nothing in the undo ring to record. D48.
-        Ok(Effect::Context)
+        workspace.state.document.add_curve(curve);
+        // `Model` since `3.5`: a drawn curve is a document object, so it is in
+        // the `Snapshot` and the runner owes this command one undo record. D48.
+        Ok(Effect::Model)
     }
 }
 
@@ -313,8 +313,8 @@ impl Tool for Circle {
 mod tests {
     use super::*;
     use crate::command::history::Snapshot;
-    use crate::command::tools::curve::{CurveError, CurveStore};
     use crate::command::tools::mint::FeatureSeq;
+    use crate::model::{CurveError, Polyline};
 
     /// The model bound D8 works to, where a coordinate is ~1e4 m and its square
     /// is ~1e8: the case the circumcentre solve is translated for.
@@ -323,7 +323,6 @@ mod tests {
     #[derive(Debug, Default)]
     struct Bench {
         state: Snapshot,
-        curves: CurveStore,
         features: FeatureSeq,
     }
 
@@ -332,16 +331,24 @@ mod tests {
             let tol = *self.state.document.tolerance();
             Workspace {
                 state: &mut self.state,
-                curves: &mut self.curves,
                 features: &mut self.features,
                 tol,
             }
         }
 
-        fn only_curve(&self) -> DrawnCurve {
-            assert_eq!(self.curves.len(), 1);
-            let (_, curve) = self.curves.iter().next().expect("one curve");
-            curve.clone()
+        /// The one curve the tool drew, panicking unless there is exactly one.
+        /// Its polyline, not the `DrawnCurve` wrapping it: every assertion here
+        /// is about corners, and the `match` is what an `Arc` variant would
+        /// break loudly rather than silently (`model/curve.rs`).
+        fn only_curve(&self) -> Polyline {
+            assert_eq!(self.state.document.curve_count(), 1);
+            let (_, curve) = self.state.document.curves().next().expect("one curve");
+            let DrawnCurve::Polyline(polyline) = curve;
+            polyline.clone()
+        }
+
+        fn curve_count(&self) -> usize {
+            self.state.document.curve_count()
         }
     }
 
@@ -354,7 +361,7 @@ mod tests {
     }
 
     /// A circle about `center` of `radius`, drawn and committed.
-    fn draw(bench: &mut Bench, center: (f64, f64, f64), radius: f64) -> DrawnCurve {
+    fn draw(bench: &mut Bench, center: (f64, f64, f64), radius: f64) -> Polyline {
         let mut tool = Circle::default();
         tool.advance(&point(center.0, center.1, center.2));
         tool.advance(&Answer::Number(radius));
@@ -405,10 +412,10 @@ mod tests {
             assert!(((*corner - center).length() - 5.0).abs() < 1.0e-12);
             assert_eq!(corner.z, 2.5, "the circle is in the centre's plane");
         }
-        assert_eq!(
+        assert_ne!(
             bench.state,
             Snapshot::default(),
-            "a drawn curve is not model state"
+            "a drawn curve IS model state since 3.5"
         );
     }
 
@@ -616,7 +623,7 @@ mod tests {
             tool.commit(&mut bench.workspace()),
             Err(ToolError::NoCircleThrough { .. })
         ));
-        assert!(bench.curves.is_empty());
+        assert_eq!(bench.curve_count(), 0);
     }
 
     /// A radius that is not a positive length is refused with the number in it,
@@ -636,7 +643,7 @@ mod tests {
                 ),
                 "{radius}"
             );
-            assert!(bench.curves.is_empty(), "{radius}");
+            assert_eq!(bench.curve_count(), 0, "{radius}");
         }
     }
 
@@ -662,7 +669,7 @@ mod tests {
             tool.commit(&mut bench.workspace()),
             Err(ToolError::RadiusTooLarge { .. })
         ));
-        assert!(bench.curves.is_empty());
+        assert_eq!(bench.curve_count(), 0);
     }
 
     /// A circle so small that its corners are one point to the topology is
@@ -680,7 +687,7 @@ mod tests {
             tool.commit(&mut bench.workspace()),
             Err(ToolError::Curve(CurveError::CoincidentPoints { .. }))
         ));
-        assert!(bench.curves.is_empty());
+        assert_eq!(bench.curve_count(), 0);
     }
 
     /// Enter before the circle is described draws nothing, in either mode, and
@@ -702,7 +709,7 @@ mod tests {
                     Ok(Effect::Nothing),
                     "{mode:?} with {picks} pick(s)"
                 );
-                assert!(bench.curves.is_empty());
+                assert_eq!(bench.curve_count(), 0);
             }
         }
     }

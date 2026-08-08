@@ -19,6 +19,13 @@
 //! without rewriting semantics, and a property edit avoid invalidating a
 //! tessellation.
 //!
+//! Since task `3.5` the document also holds geometry that is **not** an object in
+//! that sense: a [`DrawnCurve`] has no class, no level and no properties, because
+//! a construction line is not a building element and IFC does not call one either
+//! ([`curve`] argues it at length). It is here because it is *authored* and must
+//! therefore be undoable and saved — the document is the undo unit, so anything
+//! the user creates and expects to keep belongs in it.
+//!
 //! Three invariants run through every module here:
 //!
 //! 1. **Metres, f64, model space.** Every stored magnitude. The display unit
@@ -28,9 +35,9 @@
 //! 2. **Ids, not references** (`AGENTS.md` invariant 7). Nothing here holds an
 //!    `Rc<RefCell<>>` or an index. That is what makes [`Document`] clone into a
 //!    complete, acyclic undo snapshot for task `1.2`, and what makes
-//!    [`ElementId`] / [`LevelId`] newtypes over `EntityId` necessary rather than
-//!    decorative: the model's two arenas and the kernel's topology arenas are three
-//!    id spaces whose raw handles are indistinguishable.
+//!    [`ElementId`] / [`LevelId`] / [`DrawnCurveId`] newtypes over `EntityId`
+//!    necessary rather than decorative: the model's three arenas and the kernel's
+//!    topology arenas are id spaces whose raw handles are indistinguishable.
 //! 3. **A relation is consistent or it is refused.** Every edge between two
 //!    elements lives in one store on [`Document`], typed by [`RelationKind`] and
 //!    held in both directions, so only [`Document`] may edit it and
@@ -43,6 +50,7 @@
 //! | Module | Contents |
 //! | --- | --- |
 //! | [`store`] | The model's generational arena — its own id space |
+//! | [`curve`] | `DrawnCurve` / `Polyline`: free-standing drawn geometry (`3.5`) |
 //! | [`unit`] | Display units and dimension-aware conversion |
 //! | [`property`] | Typed `PropertyValue` / `PropertySet` |
 //! | [`georef`] | `MapConversion` / `ProjectedCrs` (D8) |
@@ -61,6 +69,7 @@
 //! Phase 3 tool author who guessed the obvious path. A new public type in any
 //! module below belongs in that list in the same commit.
 
+pub mod curve;
 pub mod document;
 pub mod element;
 pub mod georef;
@@ -69,7 +78,10 @@ pub mod property;
 pub mod store;
 pub mod unit;
 
-pub use document::{Document, ElementId, LevelId, ModelIssue, Relation, RelationKind, VoidError};
+pub use curve::{CurveError, DrawnCurve, Polyline};
+pub use document::{
+    Document, DrawnCurveId, ElementId, LevelId, ModelIssue, Relation, RelationKind, VoidError,
+};
 pub use element::{Element, ElementClass, GeometryError, Placement, Provenance};
 pub use georef::{MapConversion, ProjectedCrs};
 pub use level::Level;

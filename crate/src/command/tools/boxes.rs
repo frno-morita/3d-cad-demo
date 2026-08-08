@@ -136,14 +136,12 @@ impl Tool for BoxTool {
 mod tests {
     use super::*;
     use crate::command::history::Snapshot;
-    use crate::command::tools::curve::CurveStore;
     use crate::command::tools::mint::FeatureSeq;
     use crate::model::{ElementClass, Level, Placement, Provenance};
 
     #[derive(Debug, Default)]
     struct Bench {
         state: Snapshot,
-        curves: CurveStore,
         features: FeatureSeq,
     }
 
@@ -152,7 +150,6 @@ mod tests {
             let tol = *self.state.document.tolerance();
             Workspace {
                 state: &mut self.state,
-                curves: &mut self.curves,
                 features: &mut self.features,
                 tol,
             }

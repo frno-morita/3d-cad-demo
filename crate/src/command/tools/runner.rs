@@ -6,7 +6,6 @@
 //! Rhino's "one undo record per completed command" becomes structural rather
 //! than a convention each of Phase 3's six tools re-implements.
 
-use super::curve::CurveStore;
 use super::mint::FeatureSeq;
 use super::{Effect, Step, Tool, ToolError, Workspace};
 use crate::command::history::History;
@@ -79,14 +78,20 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
     Box::new(T::default())
 }
 
-/// Drives the registered tools, and owns the session-scoped drawing context they
-/// write to.
+/// Drives the registered tools.
+///
+/// **It owns no state a tool writes**, which is `3.5`'s doing: it used to hold
+/// a session-scoped `CurveStore` beside the model, because a drawn curve had
+/// nowhere else to live. Curves are document objects now, so everything a tool
+/// writes is in the [`Snapshot`] the caller already owns, and this type is the
+/// dispatch loop and nothing more.
 ///
 /// ```
 /// use aurora::command::history::{History, Snapshot};
 /// use aurora::command::registry::Registry;
 /// use aurora::command::session::{CommandEvent, Mode, Session};
 /// use aurora::command::tools::{FeatureSeq, Line, ToolContext, ToolRunner};
+/// use aurora::model::DrawnCurve;
 ///
 /// let mut registry = Registry::new();
 /// let mut runner = ToolRunner::new();
@@ -107,18 +112,18 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
 ///     runner.handle(CommandEvent::Input(input.to_string()), &mut ctx);
 /// }
 ///
-/// let (_, curve) = runner.curves().iter().next().expect("one drawn curve");
-/// assert_eq!(curve.points().len(), 2);
+/// let (_, curve) = state.document.curves().next().expect("one drawn curve");
+/// let DrawnCurve::Polyline(line) = curve;
+/// assert_eq!(line.points().len(), 2);
 /// assert_eq!(session.mode(), Mode::Idle, "the command is over");
-/// // D48: a drawn curve is drawing context, not model state, so there is
-/// // nothing in the ring to undo.
-/// assert!(!history.can_undo());
+/// // `3.5`: the curve is in the document, so the command took a record and
+/// // Ctrl+Z reaches it. This is the limitation D48 stated and left open.
+/// assert!(history.can_undo());
 /// ```
 #[derive(Debug, Default)]
 pub struct ToolRunner {
     tools: Vec<Registered>,
     active: Option<Box<dyn Tool>>,
-    curves: CurveStore,
 }
 
 impl ToolRunner {
@@ -127,7 +132,6 @@ impl ToolRunner {
         Self {
             tools: Vec::new(),
             active: None,
-            curves: CurveStore::new(),
         }
     }
 
@@ -154,12 +158,6 @@ impl ToolRunner {
             make: factory::<T>,
         });
         Ok(id)
-    }
-
-    /// The curves drawn this session. Not undoable — see
-    /// [`Effect`](super::Effect) and the [`curve`](super::curve) module docs.
-    pub const fn curves(&self) -> &CurveStore {
-        &self.curves
     }
 
     /// Is a tool mid-run?
@@ -316,7 +314,6 @@ impl ToolRunner {
         let tol = *ctx.state.document.tolerance();
         let result = tool.commit(&mut Workspace {
             state: &mut *ctx.state,
-            curves: &mut self.curves,
             features: &mut *ctx.features,
             tol,
         });
@@ -339,7 +336,11 @@ mod tests {
     use crate::command::tools::line::Line;
     use crate::command::tools::polyline::Polyline;
     use crate::command::tools::rectangle::Rectangle;
-    use crate::model::ElementClass;
+    // The model's `Polyline` is the geometry; this module's `Polyline` is the
+    // *tool*. The only two names in the crate that meet, and they meet only
+    // here, in the file that drives every tool.
+    use crate::model::Polyline as PolylineCurve;
+    use crate::model::{DrawnCurve, ElementClass};
     use glam::DVec3;
 
     /// A tool that asks nothing and changes the model: the `Mode::Running`
@@ -513,10 +514,35 @@ mod tests {
         fn elements(&self) -> usize {
             self.state.document.element_count()
         }
+
+        /// Every drawn curve, in the order it was drawn — read out of the
+        /// **document**, which is where `3.5` put them. The runner holds no
+        /// store any more, and that is the point: one place to write, one undo
+        /// rule.
+        fn drawn(&self) -> Vec<&PolylineCurve> {
+            self.state
+                .document
+                .curves()
+                .map(|(_, curve)| {
+                    let DrawnCurve::Polyline(polyline) = curve;
+                    polyline
+                })
+                .collect()
+        }
+
+        fn only_curve(&self) -> &PolylineCurve {
+            let drawn = self.drawn();
+            assert_eq!(drawn.len(), 1, "expected exactly one drawn curve");
+            drawn[0]
+        }
+
+        fn curve_count(&self) -> usize {
+            self.state.document.curve_count()
+        }
     }
 
     #[test]
-    fn a_line_typed_at_the_command_line_lands_in_the_store() {
+    fn a_line_typed_at_the_command_line_lands_in_the_document() {
         let mut bench = Bench::new();
         bench.input("Line");
         assert_eq!(bench.session.mode(), Mode::AwaitingPoint);
@@ -524,17 +550,16 @@ mod tests {
         assert_eq!(bench.session.mode(), Mode::AwaitingPoint, "still asking");
 
         let outcome = bench.input("5,0,0");
-        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)));
         assert_eq!(bench.session.mode(), Mode::Idle, "the command ended itself");
         assert!(!bench.runner.is_running());
 
-        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
         assert_eq!(
-            curve.points(),
+            bench.only_curve().points(),
             [DVec3::ZERO, DVec3::new(5.0, 0.0, 0.0)],
             "the points that were typed, resolved to world coordinates"
         );
-        assert_eq!(bench.runner.curves().len(), 1);
+        assert_eq!(bench.elements(), 0, "a curve is not an element");
     }
 
     /// The second point may be typed relative to the first — the session
@@ -548,9 +573,8 @@ mod tests {
         bench.input("2,3,0");
         bench.input("r5,0,0");
 
-        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
         assert_eq!(
-            curve.points(),
+            bench.only_curve().points(),
             [DVec3::new(2.0, 3.0, 0.0), DVec3::new(7.0, 3.0, 0.0)]
         );
     }
@@ -573,7 +597,7 @@ mod tests {
                 "{picks} pick(s): {outcome:?}"
             );
             assert_eq!(outcome.commit, None, "{picks} pick(s)");
-            assert!(bench.runner.curves().is_empty(), "{picks} pick(s)");
+            assert_eq!(bench.curve_count(), 0, "{picks} pick(s)");
             assert!(!bench.runner.is_running(), "{picks} pick(s)");
             assert_eq!(bench.session.mode(), Mode::Idle, "{picks} pick(s)");
             assert!(!bench.history.can_undo(), "{picks} pick(s)");
@@ -585,22 +609,58 @@ mod tests {
             assert_eq!(bench.session.mode(), Mode::AwaitingPoint);
             bench.input("0,0,0");
             bench.input("1,0,0");
-            assert_eq!(bench.runner.curves().len(), 1, "{picks} pick(s)");
+            assert_eq!(bench.curve_count(), 1, "{picks} pick(s)");
         }
     }
 
-    /// A drawn curve is not model state, so it takes no undo record. D48 — and
-    /// this is the assertion that goes red if a later change puts curves in the
-    /// `Snapshot` without also making `Line` report `Effect::Model`.
+    /// **The limitation D48 stated, now lifted.** A drawn curve is model state
+    /// since `3.5`, so drawing one takes exactly one record and Ctrl+Z removes
+    /// the curve — the whole point of the promotion, asserted end to end
+    /// through the command line rather than at the tool.
+    ///
+    /// Note what did *not* change to make this pass: the runner still records
+    /// on [`Effect::Model`] and nothing else. `Line` reporting a different
+    /// effect is the entire diff, which is the property `3.2` built for.
     #[test]
-    fn a_drawn_curve_takes_no_undo_record() {
+    fn a_drawn_curve_is_undoable() {
         let mut bench = Bench::new();
         bench.input("Line");
         bench.input("0,0,0");
         bench.input("5,0,0");
 
-        assert!(!bench.history.can_undo());
-        assert_eq!(bench.history.undo_depth(), 0);
+        assert!(bench.history.can_undo());
+        assert_eq!(bench.history.undo_depth(), 1, "one command, one record");
+        assert_eq!(bench.curve_count(), 1);
+
+        bench.history.undo(&mut bench.state).expect("one record");
+        assert_eq!(bench.curve_count(), 0, "the curve is gone");
+        assert_eq!(bench.elements(), 0);
+        assert_eq!(
+            bench.state.topology.solids().len(),
+            0,
+            "and no orphan: a curve carries no topology to leak"
+        );
+
+        bench.history.redo(&mut bench.state).expect("one undo");
+        assert_eq!(bench.curve_count(), 1, "and redo brings it back");
+    }
+
+    /// Two curves are two records, walked back one at a time — the ring is not
+    /// collapsing a drawing session into a single step.
+    #[test]
+    fn each_drawn_curve_is_its_own_undo_step() {
+        let mut bench = Bench::new();
+        for start in 0..2 {
+            bench.input("Line");
+            bench.input(&format!("{start},0,0"));
+            bench.input(&format!("{start},9,0"));
+        }
+        assert_eq!(bench.history.undo_depth(), 2);
+
+        bench.history.undo(&mut bench.state).expect("second");
+        assert_eq!(bench.curve_count(), 1);
+        bench.history.undo(&mut bench.state).expect("first");
+        assert_eq!(bench.curve_count(), 0);
     }
 
     #[test]
@@ -682,10 +742,10 @@ mod tests {
 
         let outcome = bench.input("");
         assert!(matches!(outcome.reply, Reply::Completed(_)));
-        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)));
         assert_eq!(bench.session.mode(), Mode::Idle);
 
-        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
+        let curve = bench.only_curve();
         assert!(!curve.is_closed());
         assert_eq!(
             curve.points(),
@@ -695,10 +755,9 @@ mod tests {
                 DVec3::new(4.0, 3.0, 0.0)
             ]
         );
-        assert!(
-            !bench.history.can_undo(),
-            "a drawn curve is not model state"
-        );
+        // The session-ended path takes its record too: a command Enter finished
+        // is as undoable as one that asked to commit.
+        assert_eq!(bench.history.undo_depth(), 1);
     }
 
     /// A keyword typed at a prompt reaches the tool in the prompt's canonical
@@ -718,10 +777,10 @@ mod tests {
             outcome.reply,
             Reply::Answered(Answer::Keyword("Close".to_string()))
         );
-        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)));
         assert_eq!(bench.session.mode(), Mode::Idle);
 
-        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
+        let curve = bench.only_curve();
         assert!(curve.is_closed());
         assert_eq!(curve.points().len(), 3, "each corner stored once");
     }
@@ -743,34 +802,33 @@ mod tests {
 
         bench.input("4,3,0");
         bench.input("");
-        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
-        assert_eq!(curve.points().len(), 3, "no pick was lost");
+        assert_eq!(bench.only_curve().points().len(), 3, "no pick was lost");
     }
 
     /// `Rectangle` and `Circle` end themselves, so the mode keyword and the
     /// picks after it are the whole command — two closed curves from six typed
-    /// lines, with no undo record between them.
+    /// lines, and **one undo record each**.
     #[test]
     fn a_rectangle_and_a_circle_typed_at_the_command_line_draw_closed_curves() {
         let mut bench = Bench::new();
         bench.input("Rectangle");
         bench.input("0,0,0");
         let outcome = bench.input("5,4,0");
-        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)));
 
         bench.input("Circle");
         bench.input("Three");
         bench.input("1,0,0");
         bench.input("0,1,0");
         let outcome = bench.input("-1,0,0");
-        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)));
         assert_eq!(bench.session.mode(), Mode::Idle);
 
-        let drawn: Vec<_> = bench.runner.curves().iter().collect();
+        let drawn = bench.drawn();
         assert_eq!(drawn.len(), 2);
-        assert!(drawn.iter().all(|(_, curve)| curve.is_closed()));
-        assert_eq!(drawn[0].1.points().len(), 4, "four corners");
-        assert!(!bench.history.can_undo(), "curves are not model state");
+        assert!(drawn.iter().all(|curve| curve.is_closed()));
+        assert_eq!(drawn[0].points().len(), 4, "four corners");
+        assert_eq!(bench.history.undo_depth(), 2, "two commands, two records");
     }
 
     /// A rectangle drawn as a curve is a profile the element-minting tool can
@@ -785,17 +843,30 @@ mod tests {
         bench.input("0,0,0");
         bench.input("5,4,0");
 
-        // The curve lives in the runner that drew it, and `ExtrudeCrv` reads the
-        // last one drawn — one runner, which is how the app holds it.
+        // The curve lives in the document, and `ExtrudeCrv` reads the last one
+        // drawn out of it. Since `3.5` that is the same place undo restores, so
+        // the two commands are two records rather than one.
         bench.input("ExtrudeCrv");
         let outcome = bench.input("3");
         assert_eq!(outcome.commit, Some(Ok(Effect::Model)), "{outcome:?}");
-        assert_eq!(bench.history.undo_depth(), 1, "one command, one record");
+        assert_eq!(bench.history.undo_depth(), 2, "two commands, two records");
 
         let (_, element) = bench.state.document.elements().next().expect("one element");
         let solid = element.solid().expect("geometry");
         let volume = bench.state.topology.solid_volume(solid).expect("a solid");
         assert!((volume - 60.0).abs() < 1.0e-9, "{volume} m3");
+
+        // Undo walks the two commands back separately, and in order: the
+        // element and its solid go first, leaving the curve that produced them
+        // — which is what "one record per completed command" means once the
+        // curve is a command's product too.
+        bench.history.undo(&mut bench.state).expect("the extrusion");
+        assert_eq!(bench.elements(), 0);
+        assert_eq!(bench.state.topology.solids().len(), 0, "no orphan solid");
+        assert_eq!(bench.curve_count(), 1, "the rectangle is still drawn");
+
+        bench.history.undo(&mut bench.state).expect("the rectangle");
+        assert_eq!(bench.curve_count(), 0);
     }
 
     /// The same path with nothing collected: the command ends, the tool builds
@@ -809,7 +880,7 @@ mod tests {
 
         assert!(matches!(outcome.reply, Reply::Completed(_)));
         assert_eq!(outcome.commit, Some(Ok(Effect::Nothing)));
-        assert!(bench.runner.curves().is_empty());
+        assert_eq!(bench.curve_count(), 0);
         assert!(!bench.history.can_undo());
         assert!(!bench.runner.is_running());
     }
@@ -825,7 +896,7 @@ mod tests {
             matches!(outcome.commit, Some(Err(ToolError::Curve(_)))),
             "{outcome:?}"
         );
-        assert!(bench.runner.curves().is_empty());
+        assert_eq!(bench.curve_count(), 0);
         assert!(
             !bench.history.can_undo(),
             "a refused command records nothing"
@@ -863,8 +934,10 @@ mod tests {
         assert!(bench.runner.is_running());
 
         bench.input("5,0,0");
-        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
-        assert_eq!(curve.points(), [DVec3::ZERO, DVec3::new(5.0, 0.0, 0.0)]);
+        assert_eq!(
+            bench.only_curve().points(),
+            [DVec3::ZERO, DVec3::new(5.0, 0.0, 0.0)]
+        );
     }
 
     /// Each run gets a fresh tool. A tool instance that outlived its run would
@@ -879,12 +952,7 @@ mod tests {
             bench.input(&format!("{start},9,0"));
         }
 
-        let drawn: Vec<&[DVec3]> = bench
-            .runner
-            .curves()
-            .iter()
-            .map(|(_, curve)| curve.points())
-            .collect();
+        let drawn: Vec<&[DVec3]> = bench.drawn().iter().map(|curve| curve.points()).collect();
         assert_eq!(
             drawn,
             vec![
@@ -1021,9 +1089,11 @@ mod tests {
         assert_eq!(bench.session.mode(), Mode::AwaitingPoint);
 
         let outcome = bench.pick(5.0, 0.0, 0.0);
-        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
-        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
-        assert_eq!(curve.points(), [DVec3::ZERO, DVec3::new(5.0, 0.0, 0.0)]);
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)));
+        assert_eq!(
+            bench.only_curve().points(),
+            [DVec3::ZERO, DVec3::new(5.0, 0.0, 0.0)]
+        );
         assert_eq!(bench.session.mode(), Mode::Idle);
     }
 
@@ -1038,9 +1108,8 @@ mod tests {
         bench.pick(2.0, 3.0, 0.0);
         bench.input("r5,0,0");
 
-        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
         assert_eq!(
-            curve.points(),
+            bench.only_curve().points(),
             [DVec3::new(2.0, 3.0, 0.0), DVec3::new(7.0, 3.0, 0.0)]
         );
     }

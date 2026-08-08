@@ -1,9 +1,13 @@
 //! `ExtrudeCrv` — a drawn curve becomes a typed element. Task `3.3`.
 //!
-//! The command that closes `3.2`'s loop: `Line` puts a curve in the
-//! [`CurveStore`](super::curve::CurveStore), and this takes one out and mints an
-//! [`Element`](crate::model::Element) from it. Between them they are the whole
-//! of "draw something, make it a thing", which is what Phase 3 is for.
+//! The command that closes `3.2`'s loop: `Line` puts a
+//! [`DrawnCurve`](crate::model::DrawnCurve) in the document, and this takes one
+//! out and mints an [`Element`](crate::model::Element) from it. Between them
+//! they are the whole of "draw something, make it a thing", which is what Phase
+//! 3 is for — and since `3.5` they are also **the boundary between the two
+//! kinds of thing the document holds**: a curve is authored geometry with no
+//! semantics, and running it through the kernel is what produces a building
+//! element.
 //!
 //! # Which curve: the last one drawn
 //!
@@ -16,9 +20,11 @@
 //! Two consequences worth naming:
 //!
 //! - **The curve is not consumed.** Extruding twice with different heights gives
-//!   two elements from one curve, which is useful and is also the only behaviour
-//!   [`CurveStore`](super::curve::CurveStore) can have — it has no removal, and
-//!   adding one is not this row's.
+//!   two elements from one curve, which is useful and matches Rhino, where
+//!   `ExtrudeCrv` leaves the curve behind. It is also what
+//!   [`Document::curves`](crate::model::Document::curves) can promise: nothing
+//!   removes a curve yet, so "the last one" is well defined, and the day
+//!   deletion arrives this tool needs a selection rather than a convention.
 //! - **A curve is closed by the profile, not by the tool.**
 //!   [`Profile::polygon`](crate::kernel::ops::extrude::Profile::polygon) closes
 //!   each ring from its last point back to its first, so an open polyline
@@ -42,6 +48,7 @@ use super::mint::{mint_extrusion, ElementOptions};
 use super::{Effect, Step, Tool, ToolError, Workspace};
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
+use crate::model::DrawnCurve;
 
 /// Sweeps the last drawn curve vertically into one typed element.
 ///
@@ -89,18 +96,23 @@ impl Tool for ExtrudeCrv {
             // Enter at the prompt ends the command with nothing built.
             return Ok(Effect::Nothing);
         };
-        // Slot order is insertion order and nothing is ever removed, so the last
-        // entry is the last curve drawn. Cloned rather than borrowed because
-        // `mint_extrusion` takes the workspace mutably, and the store is part of
-        // it; a polyline's corners are a handful of points.
-        let footprint: Vec<_> = workspace
-            .curves
-            .iter()
+        // Slot order is insertion order and nothing removes a curve yet, so the
+        // last entry is the last curve drawn. Cloned rather than borrowed
+        // because `mint_extrusion` takes the workspace mutably and the document
+        // is part of it; a polyline's corners are a handful of points.
+        //
+        // The `match` is the enum earning its keep: an `Arc` variant would land
+        // here as a compile error, which is the right outcome — `extrude`
+        // refuses a curved profile edge, so this tool would have to chord one
+        // or refuse it, and neither is something to guess silently.
+        let (_, curve) = workspace
+            .state
+            .document
+            .curves()
             .last()
-            .ok_or(ToolError::NoCurveDrawn)?
-            .1
-            .points()
-            .to_vec();
+            .ok_or(ToolError::NoCurveDrawn)?;
+        let DrawnCurve::Polyline(polyline) = curve;
+        let footprint = polyline.points().to_vec();
         mint_extrusion(workspace, &footprint, distance, &self.options)?;
         Ok(Effect::Model)
     }
@@ -110,7 +122,6 @@ impl Tool for ExtrudeCrv {
 mod tests {
     use super::*;
     use crate::command::history::Snapshot;
-    use crate::command::tools::curve::{CurveStore, DrawnCurve};
     use crate::command::tools::mint::FeatureSeq;
     use crate::model::{Element, ElementClass};
     use glam::DVec3;
@@ -118,7 +129,6 @@ mod tests {
     #[derive(Debug, Default)]
     struct Bench {
         state: Snapshot,
-        curves: CurveStore,
         features: FeatureSeq,
     }
 
@@ -127,7 +137,6 @@ mod tests {
             let tol = *self.state.document.tolerance();
             Workspace {
                 state: &mut self.state,
-                curves: &mut self.curves,
                 features: &mut self.features,
                 tol,
             }
@@ -136,8 +145,8 @@ mod tests {
         /// Draw a curve through `points`, the way `Line` would.
         fn draw(&mut self, points: &[DVec3]) {
             let tol = *self.state.document.tolerance();
-            self.curves
-                .insert(DrawnCurve::polyline(points.to_vec(), &tol).expect("a curve"));
+            let curve = DrawnCurve::polyline(points.to_vec(), &tol).expect("a curve");
+            self.state.document.add_curve(curve);
         }
 
         fn only_element(&self) -> Element {
@@ -218,8 +227,8 @@ mod tests {
         );
     }
 
-    /// The curve stays in the store, so a second `ExtrudeCrv` extrudes it again.
-    /// Two elements, one curve.
+    /// The curve stays in the document, so a second `ExtrudeCrv` extrudes it
+    /// again. Two elements, one curve.
     #[test]
     fn extruding_does_not_consume_the_curve() {
         let mut bench = Bench::default();
@@ -230,7 +239,7 @@ mod tests {
             tool.advance(&Answer::Number(distance));
             tool.commit(&mut bench.workspace()).expect("the L sweeps");
         }
-        assert_eq!(bench.curves.len(), 1);
+        assert_eq!(bench.state.document.curve_count(), 1);
         assert_eq!(bench.state.document.element_count(), 2);
     }
 
@@ -258,11 +267,15 @@ mod tests {
         let mut bench = Bench::default();
         bench.draw(&[DVec3::ZERO, DVec3::new(5.0, 0.0, 0.0)]);
 
+        let before = bench.state.clone();
         let mut tool = ExtrudeCrv::default();
         tool.advance(&Answer::Number(3.0));
         let error = tool.commit(&mut bench.workspace()).expect_err("two edges");
         assert!(matches!(error, ToolError::Extrude(_)), "{error}");
-        assert_eq!(bench.state, Snapshot::default(), "nothing was minted");
+        assert_eq!(
+            bench.state, before,
+            "nothing was minted, and the curve stayed"
+        );
     }
 
     /// An open polyline is closed by the profile, so three picks are enough for
@@ -287,9 +300,13 @@ mod tests {
         let mut bench = Bench::default();
         bench.draw(&l_plan(0.0));
 
+        let before = bench.state.clone();
         let mut tool = ExtrudeCrv::default();
         assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Nothing));
-        assert_eq!(bench.state, Snapshot::default());
+        assert_eq!(
+            bench.state, before,
+            "the curve is untouched, and nothing built"
+        );
     }
 
     #[test]

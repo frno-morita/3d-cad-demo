@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::EntityId;
 
+use super::curve::DrawnCurve;
 use super::element::{Element, ElementClass};
 use super::georef::MapConversion;
 use super::level::Level;
@@ -85,6 +86,23 @@ impl LevelId {
 
     /// Adopt a stored handle. `persist` only — see [`ElementId::from_entity`].
     pub(crate) const fn from_entity(id: EntityId) -> Self {
+        Self(id)
+    }
+}
+
+/// Handle to a [`DrawnCurve`] in a [`Document`]. See [`ElementId`] for why this
+/// is a newtype — this is the crate's **tenth** `(u32, u32)` id space, and only
+/// the type system keeps a curve handle out of a slot holding an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DrawnCurveId(EntityId);
+
+impl DrawnCurveId {
+    /// The underlying arena handle.
+    pub const fn entity(&self) -> EntityId {
+        self.0
+    }
+
+    pub(super) const fn new(id: EntityId) -> Self {
         Self(id)
     }
 }
@@ -572,6 +590,10 @@ pub enum ModelIssue {
 pub struct Document {
     elements: Arena<Element>,
     levels: Arena<Level>,
+    /// Free-standing drawn geometry: not elements, not semantic, and in the
+    /// snapshot all the same. See [`curve`](super::curve) for why it is an
+    /// arena of its own rather than a kind of [`Element`].
+    curves: Arena<DrawnCurve>,
     relations: Relations,
     tolerance: Tolerance,
     display_unit: Unit,
@@ -584,6 +606,7 @@ impl Document {
         Self {
             elements: Arena::new(),
             levels: Arena::new(),
+            curves: Arena::new(),
             relations: Relations::default(),
             tolerance: Tolerance::default(),
             display_unit: Unit::default(),
@@ -788,6 +811,47 @@ impl Document {
             self.remove_element(opening);
         }
         self.elements.remove(id.entity()).is_some()
+    }
+
+    // -- drawn curves ---------------------------------------------------------
+    //
+    // Free-standing geometry with no semantics: no class, no level, no relation,
+    // no property set. `model/curve.rs` argues the split; the short version is
+    // that a construction line is not a building object, and `ExtrudeCrv` is the
+    // bridge that turns one into an `Element`.
+
+    /// Add a drawn curve and return its handle.
+    ///
+    /// Takes a constructed [`DrawnCurve`], so "no zero-length segment, every
+    /// coordinate finite" is already established and cannot be bypassed here —
+    /// the same contract [`Document::set_tolerance`] has. The tolerance those
+    /// checks were made at is this document's, because a tool reads it from
+    /// here before it builds the curve.
+    pub fn add_curve(&mut self, curve: DrawnCurve) -> DrawnCurveId {
+        DrawnCurveId::new(self.curves.insert(curve))
+    }
+
+    /// Borrow a drawn curve.
+    pub fn curve(&self, id: DrawnCurveId) -> Option<&DrawnCurve> {
+        self.curves.get(id.entity())
+    }
+
+    /// Every drawn curve, in arena order.
+    ///
+    /// Arena order is insertion order for as long as nothing is removed, which
+    /// is what `ExtrudeCrv`'s "the last curve drawn" relies on. Removal exists
+    /// to be added — the arena is generational precisely so a retained handle
+    /// cannot then alias the next occupant — and the day it does, that tool
+    /// needs a selection rather than a convention.
+    pub fn curves(&self) -> impl Iterator<Item = (DrawnCurveId, &DrawnCurve)> {
+        self.curves
+            .iter()
+            .map(|(id, curve)| (DrawnCurveId::new(id), curve))
+    }
+
+    /// Number of drawn curves.
+    pub const fn curve_count(&self) -> usize {
+        self.curves.len()
     }
 
     // -- relations ------------------------------------------------------------
@@ -1088,6 +1152,22 @@ impl Document {
     /// instead of re-checking: this is the one place that lists every field, so
     /// a field added later is a compile error here rather than a value silently
     /// dropped on load.
+    ///
+    /// # The curve arena is the one exception, and it is a known defect
+    ///
+    /// `3.5` added `curves` and **could not** add the parameter: the compile
+    /// error that guard produces lands in `crate/src/persist/doc.rs`, which
+    /// `3.5` does not own, and `AGENTS.md` forbids editing a file outside a
+    /// claim. So it is defaulted empty below and **a save/load cycle drops
+    /// every drawn curve** — silently, which is exactly what the paragraph
+    /// above promises cannot happen.
+    ///
+    /// Latent rather than live today: nothing outside `persist`'s own tests
+    /// calls [`encode`](crate::persist::encode) yet. The row that fixes it owns
+    /// this signature *and* the `DOC ` chunk, and it must write a **kind tag**
+    /// per curve rather than a bare point list — the file format is where the
+    /// arc extension (see [`curve`](super::curve)) becomes irreversible, and
+    /// D12 is about exactly that.
     pub(crate) const fn from_parts(
         elements: Arena<Element>,
         levels: Arena<Level>,
@@ -1098,6 +1178,7 @@ impl Document {
         Self {
             elements,
             levels,
+            curves: Arena::new(),
             relations: Relations {
                 forward: BTreeMap::new(),
                 backward: BTreeMap::new(),
@@ -2156,5 +2237,116 @@ mod tests {
             "the first is the one every reader sees; the rest are what it hides"
         );
         assert_eq!(Limit::Any.excess(&[a, b, c]), []);
+    }
+
+    // -- drawn curves (`3.5`) --------------------------------------------------
+
+    fn line(document: &Document, from: DVec3, to: DVec3) -> DrawnCurve {
+        DrawnCurve::polyline(vec![from, to], document.tolerance()).expect("two distinct points")
+    }
+
+    #[test]
+    fn a_drawn_curve_is_stored_and_handed_back() {
+        let mut document = Document::new();
+        assert_eq!(document.curve_count(), 0);
+
+        let first = line(&document, DVec3::ZERO, DVec3::X);
+        let second = line(&document, DVec3::Y, DVec3::Z);
+        let first_id = document.add_curve(first.clone());
+        let second_id = document.add_curve(second.clone());
+
+        assert_ne!(first_id, second_id);
+        assert_eq!(document.curve(first_id), Some(&first));
+        assert_eq!(document.curve(second_id), Some(&second));
+        assert_eq!(document.curve_count(), 2);
+        assert_eq!(
+            document.curves().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec![first_id, second_id],
+            "iteration is slot order, which `ExtrudeCrv`'s `last` relies on"
+        );
+    }
+
+    /// A handle is `(index, generation)`, not an index — invariant 7 — and it is
+    /// its own **type**. The bytes are the same as every other id in the crate,
+    /// so this is what stops a curve handle from resolving in the element arena.
+    #[test]
+    fn a_curve_handle_is_generational_and_typed() {
+        let mut document = Document::new();
+        let curve = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        let element = document.add_element(ElementClass::Wall);
+
+        assert_eq!(
+            std::mem::size_of::<DrawnCurveId>(),
+            std::mem::size_of::<EntityId>()
+        );
+        assert_eq!(curve.entity().generation(), 0);
+        assert_eq!(
+            curve.entity(),
+            element.entity(),
+            "the same raw handle in two arenas: only the newtype tells them apart"
+        );
+    }
+
+    /// **The reason a curve is not an `Element`.** It has no class, no level and
+    /// no relation, so none of the semantic counts or walks sees one — which is
+    /// exactly what would need an "unless it is a curve" clause if curves had
+    /// been made a kind of element instead.
+    #[test]
+    fn a_drawn_curve_is_not_an_element_and_no_semantic_walk_sees_it() {
+        let mut document = Document::new();
+        let ground = document.add_level(level("Ground Floor", 0.0));
+        document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+
+        assert_eq!(document.element_count(), 0);
+        assert_eq!(document.elements().count(), 0);
+        assert_eq!(document.elements_on_level(ground).count(), 0);
+        assert_eq!(document.relations().count(), 0);
+        assert!(document.validate().is_empty());
+        assert_eq!(document.curve_count(), 1);
+    }
+
+    /// The property `1.2`'s undo ring needs: a clone is a complete, independent
+    /// snapshot, so restoring one drops a curve drawn after it and nothing else
+    /// is disturbed.
+    #[test]
+    fn a_clone_taken_before_a_curve_does_not_have_it() {
+        let mut document = Document::new();
+        document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        let before = document.clone();
+
+        let added = document.add_curve(line(&document, DVec3::Y, DVec3::Z));
+        assert_eq!(document.curve_count(), 2);
+        assert_ne!(
+            document, before,
+            "the curve is part of what `PartialEq` sees"
+        );
+
+        assert_eq!(before.curve_count(), 1);
+        assert_eq!(
+            before.curve(added),
+            None,
+            "and the handle resolves to nothing"
+        );
+    }
+
+    /// Removing a level clears its elements' references and touches nothing
+    /// else — a curve is not on a level, so it cannot be orphaned by one going
+    /// away. Cheap to assert and the kind of thing that quietly breaks when a
+    /// third arena is added to a cascade written for two.
+    #[test]
+    fn a_curve_survives_the_removal_of_everything_it_does_not_reference() {
+        let mut document = Document::new();
+        let ground = document.add_level(level("Ground Floor", 0.0));
+        let wall = document.add_element(ElementClass::Wall);
+        assert!(document.assign_level(wall, Some(ground)));
+        let curve = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+
+        let drawn = document.curve(curve).cloned().expect("just added");
+        assert!(document.remove_level(ground));
+        assert!(document.remove_element(wall));
+
+        assert_eq!(document.curve(curve), Some(&drawn), "untouched by both");
+        assert_eq!(document.curve_count(), 1);
+        assert!(document.validate().is_empty());
     }
 }

@@ -64,7 +64,6 @@
 
 pub mod boxes;
 pub mod circle;
-pub mod curve;
 pub mod extrude_crv;
 pub mod line;
 pub mod mint;
@@ -74,7 +73,6 @@ pub mod runner;
 
 pub use boxes::BoxTool;
 pub use circle::Circle;
-pub use curve::{CurveError, CurveStore, DrawnCurve, DrawnCurveId};
 pub use extrude_crv::ExtrudeCrv;
 pub use line::Line;
 pub use mint::{ElementOptions, FeatureSeq};
@@ -87,6 +85,7 @@ use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
 use crate::kernel::ops::extrude::ExtrudeError;
 use crate::kernel::tol::Tolerance;
+use crate::model::CurveError;
 use std::fmt;
 
 /// One drawing command's behaviour: what it is called, what it asks, and what it
@@ -182,15 +181,21 @@ pub enum Step {
 /// | Effect | What changed | Recorded? |
 /// | --- | --- | --- |
 /// | [`Model`](Effect::Model) | the [`Snapshot`]: document, topology, or both | yes, one record |
-/// | [`Context`](Effect::Context) | session-scoped drawing context — the [`CurveStore`] | no |
+/// | [`Context`](Effect::Context) | session-scoped drawing context — D38's `cplane`, `last_point` | no |
 /// | [`Nothing`](Effect::Nothing) | nothing | no |
 ///
-/// `Context` is not a loophole for a tool that would rather not be undoable: it
-/// is the honest report that the thing it wrote is not in the ring, which is
-/// the same line D38 draws around `Session`'s `cplane` and `last_point`. When
-/// curves become document objects — the D12 extension named in
-/// [`curve`] — `Line` returns `Model` and undo starts working with no change to
-/// the runner.
+/// **No tool reports `Context` as of `3.5`**, and that is the outcome D48
+/// predicted rather than a variant left over. Drawn curves were the only
+/// session-scoped thing a tool wrote; `3.5` moved them into the
+/// [`Document`](crate::model::Document), so every drawing tool reports `Model`
+/// and every drawn curve is undoable — with no change to the runner, which is
+/// the property `3.2` built for.
+///
+/// The variant stays because the *category* did not go away: D38 keeps
+/// `Session`'s active CPlane and `last_point` out of the ring, so the Phase 5
+/// `CPlane` command is a tool that changes drawing context and nothing else.
+/// It is the honest report that the thing a tool wrote is not in the ring —
+/// never a loophole for a tool that would rather not be undoable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Effect {
     /// The undoable model changed. The runner takes exactly one record.
@@ -238,7 +243,7 @@ pub enum ToolError {
         /// common case and the one worth saying out loud.
         candidates: Vec<String>,
     },
-    /// The tool consumes a drawn curve and the session has none.
+    /// The tool consumes a drawn curve and the document has none.
     NoCurveDrawn,
     /// A radius or diameter that is not a positive length, so it describes no
     /// circle. Carried as given rather than as a message, so the prompt can
@@ -348,9 +353,13 @@ pub struct Workspace<'a> {
     /// The undoable model: the semantic document and the topology its elements'
     /// handles point into. Writing here is what makes a command undoable, and
     /// what obliges the tool to report [`Effect::Model`].
+    ///
+    /// **Drawn curves are in here too** since `3.5` —
+    /// [`Document::add_curve`](crate::model::Document::add_curve) — which is
+    /// why this struct no longer carries a second, session-scoped store beside
+    /// it. A tool that drew a curve used to have two places to write and one
+    /// undo rule per place; now there is one of each.
     pub state: &'a mut Snapshot,
-    /// The session's drawn curves. Not in the undo ring — see [`Effect`].
-    pub curves: &'a mut CurveStore,
     /// The issuer of the [`FeatureId`](crate::kernel::topo::id::FeatureId) an
     /// extrusion derives its persistent names from. Borrowed, and deliberately
     /// **not** in the undo ring: see [`FeatureSeq`].

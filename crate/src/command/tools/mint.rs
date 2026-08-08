@@ -500,7 +500,6 @@ fn base_elevation(footprint: &[DVec3], height: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::command::history::Snapshot;
-    use crate::command::tools::curve::CurveStore;
     use crate::kernel::tol::Tolerance;
     use crate::model::{Level, Provenance};
 
@@ -509,7 +508,6 @@ mod tests {
     #[derive(Debug, Default)]
     struct Bench {
         state: Snapshot,
-        curves: CurveStore,
         features: FeatureSeq,
     }
 
@@ -518,7 +516,6 @@ mod tests {
             let tol = *self.state.document.tolerance();
             Workspace {
                 state: &mut self.state,
-                curves: &mut self.curves,
                 features: &mut self.features,
                 tol,
             }

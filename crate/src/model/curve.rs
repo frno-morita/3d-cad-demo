@@ -1,0 +1,480 @@
+//! Curves as **document objects**: what a drawing tool produces, held in the
+//! [`Document`](super::Document) and therefore in the undo ring. Task `3.5`,
+//! which lifts the limitation D48 stated when it put them in a session store.
+//!
+//! # Why a curve is a document object and not an `Element`
+//!
+//! `3.5` owned this question. The two candidates were an
+//! [`Element`](super::Element) whose geometry is a curve instead of a
+//! [`SolidId`](crate::kernel::topo::SolidId), and a second arena on the
+//! document beside the elements. **It is the second**, and the reason is what
+//! an `Element` means here rather than what it costs:
+//!
+//! - An `Element` is the **semantic** half of a building object — an
+//!   [`ElementClass`](super::ElementClass), a [`Level`](super::Level), a
+//!   [`Provenance`](super::Provenance), a [`Placement`](super::Placement),
+//!   [`PropertySet`](super::PropertySet)s, and a place in the relation store.
+//!   A construction line has none of those and answers to none of them: it is
+//!   not on a storey, it is not voided by an opening, and it is not in a
+//!   schedule. IFC agrees — free-standing geometry is an
+//!   `IfcGeometricCurveSet` or an annotation, not an `IfcElement`.
+//! - Making one an `Element` would put curves in
+//!   [`Document::element_count`](super::Document::element_count),
+//!   [`Document::elements_on_level`](super::Document::elements_on_level) and
+//!   every cardinality walk [`Document::validate`](super::Document::validate)
+//!   runs. Each of those would then need "unless it is a curve", which is the
+//!   shape of a type that has been asked to be two things.
+//!
+//! So a curve is its own arena with its own id space, exactly as levels are.
+//! **The bridge between the two is `ExtrudeCrv`**: a curve is drawing input,
+//! and running it through the kernel is what produces the `Element` a building
+//! is made of. That is Rhino's model too — a curve and a brep are both document
+//! objects, and only one of them is a wall.
+//!
+//! **D12 — the extension is the rest of Rhino's object table.** Points, meshes,
+//! text and dimensions are free-standing document geometry with no semantics
+//! either, and each becomes a sibling arena (or a variant here) rather than a
+//! change to `Element`.
+//!
+//! # What promoting them buys, and what it costs
+//!
+//! A [`DrawnCurve`] is in [`Snapshot::document`](crate::command::history::Snapshot),
+//! so:
+//!
+//! - **A drawn curve is undoable.** A tool that writes one reports
+//!   [`Effect::Model`](crate::command::tools::Effect::Model) and the runner
+//!   takes exactly one record — with no change to the runner, which is the
+//!   property `3.2` built for and D48 predicted.
+//! - **It survives for as long as the document does**, so it is a thing to
+//!   select, draw and save rather than a fact about the current session.
+//!
+//! The cost is stated so nobody has to find it: **`persist` does not write the
+//! curve arena yet**, so a save/load cycle drops every drawn curve. See
+//! [`Document::from_parts`](super::Document::from_parts) — `3.5` does not own
+//! `crate/src/persist`, and the row that fixes it is on the board.
+//!
+//! # D12 — exact arcs, which is why [`DrawnCurve`] is an enum
+//!
+//! Everything drawable today is a chain of straight segments, because
+//! [`extrude`](crate::kernel::ops::extrude::extrude) refuses a curved profile
+//! edge outright and sweeping an arc needs a cylindrical
+//! [`Surface`](crate::kernel::topo::Surface), which D17 records as unbuilt —
+//! `3.6`'s `Circle` chords itself for that reason. A *document* curve outlives
+//! that limit, though: it is saved, drawn and selected long before it is swept,
+//! and a circle stored as 64 corners is a lie about what the user drew.
+//!
+//! So the type is an enum with **one variant**, the shape
+//! [`Surface`](crate::kernel::topo::Surface) itself has, and
+//! [`Curve::Arc`](crate::kernel::topo::Curve::Arc) is the variant it is holding
+//! room for. The enum is the point: a reader has to name the variant it
+//! handles, so the day an arc is minted every consumer that cannot chord one is
+//! a **compile error** rather than a renderer quietly drawing a polygon. That
+//! is worth the one `match` it costs today — `ExtrudeCrv` is the only reader
+//! outside tests.
+
+use crate::kernel::tol::Tolerance;
+use glam::DVec3;
+use std::fmt;
+
+/// Why a curve was refused.
+///
+/// A `Result` rather than an `Option`, matching
+/// [`ExtrudeError`](crate::kernel::ops::extrude::ExtrudeError): these are
+/// failures a tool has to explain to the user ("those two points are the same
+/// point, 0.4 mm apart"), so each carries where it happened and, where there is
+/// one, the measured distance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CurveError {
+    /// Fewer than two points, so there is no segment.
+    TooFewPoints {
+        /// How many were given.
+        points: usize,
+    },
+    /// A point is not finite. Refused here rather than passed on: an infinity
+    /// that reaches the kernel surfaces as a `NaN` volume several operations
+    /// later, with nothing left pointing at the input that caused it.
+    NonFinitePoint {
+        /// Index of the offending point.
+        at: usize,
+    },
+    /// Two consecutive points are one point, so the segment between them has no
+    /// direction.
+    CoincidentPoints {
+        /// Index of the first of the pair.
+        at: usize,
+        /// Their separation, in metres.
+        distance: f64,
+    },
+    /// Fewer than three corners were offered as a **closed** ring. Two corners
+    /// closed is one segment drawn twice, not a ring — distinct from
+    /// [`CurveError::TooFewPoints`], which is the open curve's minimum.
+    RingTooShort {
+        /// How many were given.
+        points: usize,
+    },
+    /// A closed ring was given its first corner again as its last, so the
+    /// closing segment has no direction.
+    ///
+    /// Refused rather than quietly dropped, per D12: accepting the repeated
+    /// corner later is backwards-compatible, withdrawing that acceptance is not.
+    /// A closing corner is what [`Polyline::is_closed`] carries, so repeating it
+    /// is asking for a segment from a point to itself.
+    RingEndsWhereItStarts {
+        /// Separation of the first and last corner, in metres.
+        distance: f64,
+    },
+}
+
+impl fmt::Display for CurveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooFewPoints { points } => {
+                write!(f, "a curve needs two points, got {points}")
+            }
+            Self::NonFinitePoint { at } => write!(f, "point {at} is not a finite coordinate"),
+            Self::CoincidentPoints { at, distance } => write!(
+                f,
+                "points {at} and {next} are the same point, {distance} m apart",
+                next = at + 1
+            ),
+            Self::RingTooShort { points } => {
+                write!(f, "a closed curve needs three corners, got {points}")
+            }
+            Self::RingEndsWhereItStarts { distance } => write!(
+                f,
+                "a closed curve is closed for you: its last corner is its first, \
+                 {distance} m away"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CurveError {}
+
+/// A chain of straight segments through the given corners, in the order they
+/// were picked, open or closed.
+///
+/// **Closed is a flag, never a repeated corner** (`3.6`). The corners of a
+/// closed ring are stored exactly once and the closing segment runs from the
+/// last back to the first, which is the representation
+/// [`Profile::polygon`](crate::kernel::ops::extrude::Profile::polygon) already
+/// takes — a curve that stored its first corner twice would extrude to
+/// `CoincidentCorners` rather than to the shape that was drawn.
+///
+/// **Every value of this type has been checked**, which is what lets
+/// [`Document::add_curve`](super::Document::add_curve) take one without asking
+/// again: the fields are private and the only way in is
+/// [`DrawnCurve::polyline`] or [`DrawnCurve::closed_polyline`]. The same
+/// pattern as [`Tolerance`], and for the same reason — an invariant a
+/// constructor establishes cannot be bypassed by a struct literal.
+///
+/// Closedness lives here rather than on [`DrawnCurve`] because it is a fact
+/// about a *polyline*. A full circle is not "an arc with a flag set": its sweep
+/// says so, and a shared field would let the two disagree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Polyline {
+    points: Vec<DVec3>,
+    closed: bool,
+}
+
+impl Polyline {
+    /// The shared checks. One body so an open and a closed curve can never
+    /// disagree about what a usable segment is.
+    ///
+    /// Private: [`DrawnCurve`]'s two constructors are the way in, so no caller
+    /// has to name this type to build one — which also keeps `model::Polyline`
+    /// from colliding with the `Polyline` *tool* at any call site.
+    fn new(points: Vec<DVec3>, closed: bool, tol: &Tolerance) -> Result<Self, CurveError> {
+        let minimum = if closed { 3 } else { 2 };
+        if points.len() < minimum {
+            let points = points.len();
+            return Err(match closed {
+                true => CurveError::RingTooShort { points },
+                false => CurveError::TooFewPoints { points },
+            });
+        }
+        for (at, point) in points.iter().enumerate() {
+            if !point.is_finite() {
+                return Err(CurveError::NonFinitePoint { at });
+            }
+        }
+        for (at, pair) in points.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            if tol.points_join(a, b) {
+                return Err(CurveError::CoincidentPoints {
+                    at,
+                    distance: (a - b).length(),
+                });
+            }
+        }
+        // The closing segment, checked like every other one: `windows(2)` cannot
+        // see it, because it is the pair the wrap-around makes rather than a
+        // pair in the list.
+        if closed {
+            let (first, last) = (points[0], points[points.len() - 1]);
+            if tol.points_join(first, last) {
+                return Err(CurveError::RingEndsWhereItStarts {
+                    distance: (first - last).length(),
+                });
+            }
+        }
+        Ok(Self { points, closed })
+    }
+
+    /// The corners, in pick order. World coordinates, f64.
+    ///
+    /// A closed curve's first corner appears **once**: the closing segment is
+    /// [`Polyline::is_closed`], not a repeated point.
+    pub fn points(&self) -> &[DVec3] {
+        &self.points
+    }
+
+    /// Does the last corner join back to the first?
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// How many straight segments the curve has: one fewer than its corners when
+    /// open, and one per corner when closed.
+    pub fn segment_count(&self) -> usize {
+        match self.closed {
+            true => self.points.len(),
+            false => self.points.len() - 1,
+        }
+    }
+}
+
+/// A curve the user drew, as the document holds it.
+///
+/// One variant, and the module header says why it is an enum at all: an `Arc`
+/// is the extension this is holding room for, and a reader that would draw one
+/// as a polygon should be a compile error rather than a wrong picture.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrawnCurve {
+    /// Straight segments through picked corners.
+    Polyline(Polyline),
+    // `Arc(Arc)` is reserved, not forgotten: it needs the cylindrical
+    // `Surface` D17 records as unbuilt before anything can sweep one, and
+    // nothing mints one today. See the module header.
+}
+
+impl DrawnCurve {
+    /// An open polyline through `points`, refusing anything that has no shape.
+    ///
+    /// Three rules, and no more: at least one segment, every coordinate finite,
+    /// and no segment collapsed to a point. Everything else a profile has to
+    /// satisfy — that it closes, that it is planar, that it does not cross
+    /// itself, that a hole is inside its boundary —
+    /// [`extrude`](crate::kernel::ops::extrude::extrude) already checks at the
+    /// segment level (`0.4g`), and a second copy of a geometric predicate is
+    /// the defect `0.2b` was filed to remove. This checks what makes a *curve* a
+    /// curve; the kernel checks what makes a profile a solid.
+    ///
+    /// The coincidence band is [`Tolerance::points_join`], not `same_point`:
+    /// two corners that join are one vertex to the topology, which is the exact
+    /// test `extrude` applies before it refuses `CoincidentCorners`
+    /// (`kernel/ops/extrude.rs`). Using the finer `linear` band here would
+    /// accept a curve the kernel then rejects, moving the diagnostic from the
+    /// pick that caused it to an extrusion three commands later.
+    ///
+    /// ```
+    /// use aurora::kernel::tol::Tolerance;
+    /// use aurora::model::DrawnCurve;
+    /// use glam::DVec3;
+    ///
+    /// let tol = Tolerance::default();
+    /// let DrawnCurve::Polyline(line) =
+    ///     DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::X * 5.0], &tol).expect("two points");
+    /// assert_eq!(line.points().len(), 2);
+    /// assert!(DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::ZERO], &tol).is_err());
+    /// ```
+    pub fn polyline(points: Vec<DVec3>, tol: &Tolerance) -> Result<Self, CurveError> {
+        Polyline::new(points, false, tol).map(Self::Polyline)
+    }
+
+    /// A closed ring through `points`, with the closing segment running from the
+    /// last corner back to the first.
+    ///
+    /// The same three rules as [`DrawnCurve::polyline`] and two more that only a
+    /// ring can break: three corners at least, since two closed is one segment
+    /// drawn twice; and a last corner that is not the first again, since the
+    /// closing segment is implied and repeating the corner asks for one of zero
+    /// length. Both are measured at [`Tolerance::points_join`], the same band as
+    /// the open case, for the same reason — it is the band `extrude` refuses
+    /// `CoincidentCorners` at.
+    ///
+    /// ```
+    /// use aurora::kernel::tol::Tolerance;
+    /// use aurora::model::DrawnCurve;
+    /// use glam::DVec3;
+    ///
+    /// let tol = Tolerance::default();
+    /// let corners = vec![DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0), DVec3::Y];
+    /// let DrawnCurve::Polyline(square) =
+    ///     DrawnCurve::closed_polyline(corners.clone(), &tol).expect("a ring");
+    /// assert!(square.is_closed());
+    /// assert_eq!(square.points().len(), 4, "the corners, each stored once");
+    /// assert_eq!(square.segment_count(), 4, "and four sides, not three");
+    ///
+    /// // The first corner is not repeated: the ring closes itself.
+    /// let mut repeated = corners;
+    /// repeated.push(DVec3::ZERO);
+    /// assert!(DrawnCurve::closed_polyline(repeated, &tol).is_err());
+    /// ```
+    pub fn closed_polyline(points: Vec<DVec3>, tol: &Tolerance) -> Result<Self, CurveError> {
+        Polyline::new(points, true, tol).map(Self::Polyline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tol() -> Tolerance {
+        Tolerance::default()
+    }
+
+    /// The model bound D8 works to: coincidence has to be *measured* there, not
+    /// assumed away by a comparison that has run out of significant digits.
+    const MODEL_BOUND: f64 = 1.0e4;
+
+    /// The polyline inside a curve that is one. Every assertion below is about
+    /// a polyline, and the `match` is the price of the enum the module header
+    /// argues for.
+    fn polyline(curve: DrawnCurve) -> Polyline {
+        let DrawnCurve::Polyline(polyline) = curve;
+        polyline
+    }
+
+    #[test]
+    fn a_curve_needs_at_least_one_segment() {
+        let t = tol();
+        assert_eq!(
+            DrawnCurve::polyline(Vec::new(), &t),
+            Err(CurveError::TooFewPoints { points: 0 })
+        );
+        assert_eq!(
+            DrawnCurve::polyline(vec![DVec3::ZERO], &t),
+            Err(CurveError::TooFewPoints { points: 1 })
+        );
+    }
+
+    #[test]
+    fn a_two_point_curve_has_one_segment() {
+        let curve = polyline(
+            DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::X * 5.0], &tol()).expect("finite"),
+        );
+        assert_eq!(curve.segment_count(), 1);
+        assert_eq!(curve.points(), [DVec3::ZERO, DVec3::X * 5.0]);
+    }
+
+    /// Every non-finite form, at every position, in both components — an
+    /// infinity that reaches the kernel becomes a `NaN` volume with nothing
+    /// left pointing at the input.
+    #[test]
+    fn a_non_finite_coordinate_is_refused_wherever_it_sits() {
+        let t = tol();
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for at in 0..3 {
+                let mut points = vec![DVec3::ZERO, DVec3::X, DVec3::Y];
+                points[at].y = bad;
+                assert_eq!(
+                    DrawnCurve::polyline(points, &t),
+                    Err(CurveError::NonFinitePoint { at }),
+                    "{bad} at point {at}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_collapsed_segment_is_refused_and_says_which() {
+        let t = tol();
+        let points = vec![DVec3::ZERO, DVec3::X, DVec3::X, DVec3::Y];
+        match DrawnCurve::polyline(points, &t) {
+            Err(CurveError::CoincidentPoints { at, distance }) => {
+                assert_eq!(at, 1);
+                assert_eq!(distance, 0.0);
+            }
+            other => panic!("expected coincident points, got {other:?}"),
+        }
+    }
+
+    /// The band is `join`, the same one `extrude` refuses `CoincidentCorners`
+    /// at — so a curve this accepts is one the kernel will not reject for being
+    /// degenerate, and one it refuses is refused at the pick that caused it.
+    #[test]
+    fn the_coincidence_band_is_the_topological_one() {
+        let t = tol();
+        let inside = t.join() * 0.5;
+        let outside = t.join() * 2.0;
+        assert!(DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::X * inside], &t).is_err());
+        assert!(DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::X * outside], &t).is_ok());
+    }
+
+    /// Same rule at the far edge of the model, where an ulp is ~2e-12 m: a
+    /// separation of half the band is still refused and one of twice it is
+    /// still accepted, so nothing here depends on the coordinates being small.
+    #[test]
+    fn coincidence_is_measured_at_the_model_bound() {
+        let t = tol();
+        let far = DVec3::splat(MODEL_BOUND);
+        assert!(DrawnCurve::polyline(vec![far, far + DVec3::X * t.join() * 0.5], &t).is_err());
+        assert!(DrawnCurve::polyline(vec![far, far + DVec3::X * t.join() * 2.0], &t).is_ok());
+    }
+
+    /// A ring needs three corners: two closed is one segment drawn twice, and
+    /// the refusal says so in its own words rather than borrowing the open
+    /// curve's minimum.
+    #[test]
+    fn a_ring_needs_three_corners() {
+        let t = tol();
+        for corners in 0..3 {
+            let points: Vec<DVec3> = (0..corners).map(|i| DVec3::X * f64::from(i)).collect();
+            assert_eq!(
+                DrawnCurve::closed_polyline(points, &t),
+                Err(CurveError::RingTooShort {
+                    points: corners as usize
+                })
+            );
+        }
+        let triangle = vec![DVec3::ZERO, DVec3::X, DVec3::Y];
+        assert!(DrawnCurve::closed_polyline(triangle, &t).is_ok());
+    }
+
+    /// The closing segment is checked like every other one, at the same band —
+    /// `windows(2)` cannot see it, because it is the pair the wrap-around makes.
+    #[test]
+    fn the_closing_segment_is_measured_too() {
+        let t = tol();
+        let ring = |last: DVec3| vec![DVec3::ZERO, DVec3::X, DVec3::Y, last];
+        match DrawnCurve::closed_polyline(ring(DVec3::X * t.join() * 0.5), &t) {
+            Err(CurveError::RingEndsWhereItStarts { distance }) => {
+                assert!(distance <= t.join(), "{distance}");
+            }
+            other => panic!("expected a collapsed closing segment, got {other:?}"),
+        }
+        assert!(DrawnCurve::closed_polyline(ring(DVec3::X * t.join() * 2.0), &t).is_ok());
+    }
+
+    /// A closed ring has one segment per corner and an open curve one fewer, so
+    /// the four corners of a rectangle are four sides rather than three.
+    #[test]
+    fn a_ring_has_one_segment_per_corner() {
+        let t = tol();
+        let corners = vec![DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0), DVec3::Y];
+        let open = polyline(DrawnCurve::polyline(corners.clone(), &t).expect("a curve"));
+        let closed = polyline(DrawnCurve::closed_polyline(corners, &t).expect("a ring"));
+
+        assert!(!open.is_closed());
+        assert_eq!(open.segment_count(), 3);
+        assert!(closed.is_closed());
+        assert_eq!(closed.segment_count(), 4);
+        assert_eq!(
+            open.points(),
+            closed.points(),
+            "the same corners: closing adds a segment, not a point"
+        );
+        assert_ne!(open, closed, "and the two are not the same curve");
+    }
+}
