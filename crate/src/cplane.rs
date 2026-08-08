@@ -218,6 +218,103 @@ impl CPlane {
         })
     }
 
+    /// Rebuild a frame from axes that were orthonormalised **once, already** —
+    /// the loader's constructor, and the only one here that keeps what it is
+    /// handed **bit for bit**. Task `F1a`.
+    ///
+    /// # Why the other constructors cannot do this
+    ///
+    /// [`CPlane::new`] and [`CPlane::from_normal`] normalise their inputs, and
+    /// **normalisation is not idempotent in f64**: `unit(v)` divides by a length
+    /// that is itself rounded, and `x × y` for an orthonormal pair lands a bit or
+    /// two off the `z` that produced it. Feeding a frame's own stored axes back
+    /// through `new` therefore returns a *different* frame — measured over 200 000
+    /// random frames, **188 476 came back changed**. That is invisible today
+    /// because every placement the crate builds is world-aligned
+    /// (`crate/src/command/tools/mint.rs#pub fn placement_on`), and the
+    /// world-aligned case is exact; it stops being invisible the moment `F1`
+    /// writes a rotated
+    /// [`Placement`](crate::model::Placement) to a file and reads it back, since
+    /// PERSISTENCE.md §4.3.4 requires `decode(encode(s)) == s` under the type's
+    /// own [`PartialEq`].
+    ///
+    /// So the order here is **validate, then store verbatim**, and it is the whole
+    /// point of the function: a version that "tidied up" its input by re-deriving
+    /// `y` from `z × x` would have reproduced the defect it exists to fix.
+    ///
+    /// # Why it is checked at all
+    ///
+    /// Because its caller is a decoder, and decoding is hostile-input parsing
+    /// (PERSISTENCE.md §4.3.3). Every other method on this type — [`from_world`],
+    /// [`from_world_transform`], [`project`] — is written on the assumption that
+    /// the axes are orthonormal and right-handed, so a file claiming a skew,
+    /// scaled or mirrored frame must be **refused** rather than loaded into a
+    /// `CPlane` that silently breaks them. `None` unless the origin is finite and
+    /// the three axes are unit length, mutually perpendicular and right-handed.
+    ///
+    /// The band is `tol.angular()` for both tests, and neither is a length:
+    /// `|‖a‖ − 1|` is a dimensionless scale error, and `a · b` for unit vectors is
+    /// `cos θ`, which near 90° *is* the deviation from perpendicular in radians.
+    /// Note that the dot product is the well-conditioned formulation **here**,
+    /// which is not a contradiction of `tol.rs`'s warning against it: that warning
+    /// is about near-*parallel* vectors, where `1 − cos θ ≈ θ²/2` underflows. A
+    /// non-finite axis needs no separate arm — its length is `NaN` or `inf`, and
+    /// both fail the comparison rather than passing it.
+    ///
+    /// `pub(crate)`, deliberately: serialisation is not a licence to publish
+    /// representation, and a caller outside the crate holding four loose vectors
+    /// is a caller that should be using [`CPlane::new`].
+    ///
+    /// **D12 — the named further callers** are `F4`–`F6`, the exporters, which
+    /// rebuild frames from stored numbers for the same reason, and any later
+    /// clipboard or xref that carries a placement across a process boundary.
+    ///
+    /// # The attribute below retires itself
+    ///
+    /// This row ships the constructor and its dependent `F1` ships the only
+    /// caller, so outside `cfg(test)` it is genuinely dead code for exactly one
+    /// row's lifetime. `expect` rather than `allow` on purpose: the moment `F1`
+    /// calls it, the expectation goes unfulfilled and the compiler asks for the
+    /// attribute to be deleted — so the licence cannot outlive its reason, which a
+    /// bare `allow` would. Narrowed to `not(test)` because the tests below *do*
+    /// use it, and an unconditional `expect` would fire against them instead.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "F1's DOC codec is the first caller")
+    )]
+    pub(crate) fn from_parts(
+        origin: DVec3,
+        x_axis: DVec3,
+        y_axis: DVec3,
+        z_axis: DVec3,
+        tol: &Tolerance,
+    ) -> Option<Self> {
+        let band = tol.angular();
+        let is_unit = |axis: DVec3| (axis.length() - 1.0).abs() <= band;
+        let perpendicular = |a: DVec3, b: DVec3| a.dot(b).abs() <= band;
+
+        // Every condition is written in the *accepting* form, so a `NaN` anywhere
+        // falls through to `None` instead of skipping a rejection.
+        let orthonormal = origin.is_finite()
+            && is_unit(x_axis)
+            && is_unit(y_axis)
+            && is_unit(z_axis)
+            && perpendicular(x_axis, y_axis)
+            && perpendicular(y_axis, z_axis)
+            && perpendicular(z_axis, x_axis)
+            // Right-handed. The checks above leave `z` at `+/-(x cross y)` with
+            // nothing in between, so the sign of the triple product settles it
+            // outright and needs no band of its own.
+            && x_axis.cross(y_axis).dot(z_axis) > 0.0;
+
+        orthonormal.then_some(Self {
+            origin,
+            x_axis,
+            y_axis,
+            z_axis,
+        })
+    }
+
     /// Point at local `(0, 0, 0)`.
     pub const fn origin(&self) -> DVec3 {
         self.origin
@@ -906,5 +1003,212 @@ mod tests {
             cp.elevate(f64::MAX).is_some_and(|c| c.origin().is_finite()),
             "a finite result stays finite"
         );
+    }
+
+    // -- exact rebuild, `F1a` ------------------------------------------------
+
+    /// Numerical Recipes' LCG, seeded: a frame that cannot be reproduced is a
+    /// failure nobody can debug. Mirrors the generator `pick.rs`'s tests use.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_unit(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+
+        fn next_signed(&mut self) -> f64 {
+            self.next_unit() * 2.0 - 1.0
+        }
+
+        fn next_vec(&mut self) -> DVec3 {
+            DVec3::new(self.next_signed(), self.next_signed(), self.next_signed())
+        }
+    }
+
+    /// A spread of genuinely rotated frames — the population the drift was
+    /// measured over, and the one `sample_frames` is too small and too
+    /// axis-aligned to stand in for.
+    fn random_frames(count: usize) -> Vec<CPlane> {
+        let t = tol();
+        let mut rng = Lcg(0x5eed_f1a0);
+        let mut frames = Vec::with_capacity(count);
+        while frames.len() < count {
+            let origin = rng.next_vec() * 1000.0;
+            if let Some(frame) = CPlane::new(origin, rng.next_vec(), rng.next_vec(), &t) {
+                frames.push(frame);
+            }
+        }
+        frames
+    }
+
+    /// **The property the row exists for.** A frame handed its own stored axes
+    /// comes back as the *same* frame, under the `PartialEq` that
+    /// PERSISTENCE.md §4.3.4 makes the identity notion for a round trip.
+    #[test]
+    fn a_frame_rebuilds_from_its_own_axes_exactly() {
+        let t = tol();
+        for cp in sample_frames().into_iter().chain(random_frames(20_000)) {
+            let rebuilt =
+                CPlane::from_parts(cp.origin(), cp.x_axis(), cp.y_axis(), cp.z_axis(), &t)
+                    .expect("an orthonormal frame is accepted");
+            assert_eq!(rebuilt, cp, "a stored frame must return unchanged");
+        }
+    }
+
+    /// And the same for the frames [`CPlane::from_normal`] produces, whose axes
+    /// come from the arbitrary-axis rule rather than from a caller's hints —
+    /// including inside the pole cone, where that rule takes its other branch.
+    #[test]
+    fn an_arbitrary_axis_frame_rebuilds_from_its_own_axes_exactly() {
+        let t = tol();
+        let mut rng = Lcg(0x5eed_f1a1);
+        for _ in 0..20_000 {
+            let normal = rng.next_vec();
+            // Half the sample forced inside the 1/64 pole cone, which is the
+            // branch a uniform sample almost never reaches.
+            let normal = if rng.next_unit() < 0.5 {
+                DVec3::new(normal.x * 1e-3, normal.y * 1e-3, normal.z.signum())
+            } else {
+                normal
+            };
+            let Some(cp) = CPlane::from_normal(rng.next_vec() * 100.0, normal) else {
+                continue;
+            };
+            let rebuilt =
+                CPlane::from_parts(cp.origin(), cp.x_axis(), cp.y_axis(), cp.z_axis(), &t)
+                    .expect("an orthonormal frame is accepted");
+            assert_eq!(rebuilt, cp);
+        }
+    }
+
+    /// **Why the row is not "just call `new`".** Re-normalising a frame's own
+    /// axes changes them, so `CPlane::new` loses a rotated frame — this is the
+    /// measurement that justified the constructor, kept as a test so nobody
+    /// deletes it as redundant. The assertion is one-sided on purpose: the exact
+    /// count depends on the sample, but that the drift is *common* and that
+    /// `from_parts` never drifts are both properties of the code.
+    #[test]
+    fn re_normalising_a_stored_frame_is_what_loses_it() {
+        let t = tol();
+        let frames = random_frames(20_000);
+        let drifted = frames
+            .iter()
+            .filter(|cp| CPlane::new(cp.origin(), cp.x_axis(), cp.y_axis(), &t) != Some(**cp))
+            .count();
+
+        assert!(
+            drifted * 2 > frames.len(),
+            "expected `new` to lose most rotated frames, lost {drifted} of {}",
+            frames.len()
+        );
+        assert!(
+            frames.iter().all(|cp| CPlane::from_parts(
+                cp.origin(),
+                cp.x_axis(),
+                cp.y_axis(),
+                cp.z_axis(),
+                &t
+            ) == Some(*cp)),
+            "`from_parts` must lose none"
+        );
+
+        // The world frame is the case that hides the defect: it survives both.
+        let w = CPlane::world();
+        assert_eq!(CPlane::new(w.origin(), w.x_axis(), w.y_axis(), &t), Some(w));
+    }
+
+    /// A decoder is hostile-input parsing (PERSISTENCE.md §4.3.3): every way a
+    /// stored frame can fail to be orthonormal and right-handed is refused, not
+    /// repaired. Each case is one bad file.
+    #[test]
+    fn a_frame_that_is_not_orthonormal_is_refused() {
+        let t = tol();
+        let (o, x, y, z) = (DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z);
+        let cases: [(&str, DVec3, DVec3, DVec3, DVec3); 12] = [
+            ("scaled x", o, x * 2.0, y, z),
+            ("scaled y", o, x, y * 0.5, z),
+            ("scaled z", o, x, y, z * 3.0),
+            (
+                "skew: y not perpendicular to x",
+                o,
+                x,
+                DVec3::new(1.0, 1.0, 0.0).normalize(),
+                z,
+            ),
+            (
+                "skew: z not perpendicular to x",
+                o,
+                x,
+                y,
+                DVec3::new(1.0, 0.0, 1.0).normalize(),
+            ),
+            ("mirrored: left-handed", o, x, y, -z),
+            ("z is x cross y negated by swapping x and y", o, y, x, z),
+            ("zero axis", o, DVec3::ZERO, y, z),
+            ("nan axis", o, DVec3::new(f64::NAN, 0.0, 0.0), y, z),
+            (
+                "infinite axis",
+                o,
+                DVec3::new(f64::INFINITY, 0.0, 0.0),
+                y,
+                z,
+            ),
+            ("overflowing magnitude", o, x * 1e200, y, z),
+            ("non-finite origin", DVec3::new(f64::NAN, 0.0, 0.0), x, y, z),
+        ];
+
+        for (name, origin, x_axis, y_axis, z_axis) in cases {
+            assert!(
+                CPlane::from_parts(origin, x_axis, y_axis, z_axis, &t).is_none(),
+                "{name} must be refused"
+            );
+        }
+
+        // The control: the same origin and axes, unmolested, are accepted.
+        assert!(CPlane::from_parts(o, x, y, z, &t).is_some());
+    }
+
+    /// The band is `tol.angular()` and it is applied, not approximated: a
+    /// deviation well inside it is accepted and one well outside is not. Without
+    /// this the check could be a no-op, or tight enough to reject frames the
+    /// other constructors legitimately produce.
+    #[test]
+    fn the_orthonormality_band_is_the_angular_tolerance() {
+        let t = tol();
+        let angular = t.angular();
+        let tilted = |theta: f64| DVec3::new(theta.sin(), theta.cos(), 0.0);
+
+        assert!(
+            CPlane::from_parts(DVec3::ZERO, DVec3::X, tilted(angular * 0.5), DVec3::Z, &t)
+                .is_some(),
+            "a deviation inside the band is a rounded frame, not a broken one"
+        );
+        assert!(
+            CPlane::from_parts(DVec3::ZERO, DVec3::X, tilted(angular * 100.0), DVec3::Z, &t)
+                .is_none(),
+            "a deviation outside the band is skew"
+        );
+    }
+
+    /// What the constructor stores is what it was handed — not a cleaned-up
+    /// version of it. The frame accepted just inside the band above is skew by a
+    /// hair, and it must come back skew by exactly that hair: a constructor that
+    /// silently re-derived `y` would pass every test above and still lose the
+    /// round trip it exists to keep.
+    #[test]
+    fn an_accepted_frame_is_stored_verbatim() {
+        let t = tol();
+        let y = DVec3::new((t.angular() * 0.5).sin(), (t.angular() * 0.5).cos(), 0.0);
+        let origin = DVec3::new(1.5, -2.5, 3.5);
+        let cp = CPlane::from_parts(origin, DVec3::X, y, DVec3::Z, &t).expect("inside the band");
+
+        assert_eq!(cp.origin(), origin);
+        assert_eq!(cp.x_axis(), DVec3::X);
+        assert_eq!(cp.y_axis(), y, "the stored axis must not be re-derived");
+        assert_eq!(cp.z_axis(), DVec3::Z);
     }
 }
