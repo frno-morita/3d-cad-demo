@@ -140,15 +140,34 @@ impl TriangleHit {
 ///
 /// **The edge-on test is `|d . n_hat| <= angular`, not `|det| < EPSILON`.** The
 /// textbook determinant is `det = -d . n` where `n = (b - a) x (c - a)`, so it
-/// carries the triangle's area: it has units of m², and comparing it to an
-/// absolute constant makes the test *scale-dependent*. With the usual `1e-8`,
-/// every triangle smaller than about 1e-4 m on a side is declared edge-on from
-/// every direction and becomes permanently unpickable — a real case here, since
-/// tessellating an arc at `Tolerance::linear` produces exactly such slivers.
+/// carries the triangle's area: `|det| = 2 * area * |sin(ray, plane)|`, in m².
+/// Comparing that to an absolute constant does not test one angle — it tests
+/// `eps / (2 * area)`, a *different* angle for every triangle, and the spread is
+/// the spread of sizes in the model. With the usual `1e-8`: a triangle of a
+/// 10 m x 3 m wall panel is called edge-on below ~3e-10 rad, while a face a
+/// millimetre on a side — the end of a glazing bead, the cap of a mullion — is
+/// called edge-on below 1e-2 rad, which is 0.57°. Seven orders apart, straddling
+/// `Tolerance::DEFAULT_ANGULAR` in both directions, and neither is the tolerance
+/// the caller passed: the constant is stricter than asked on the large triangle
+/// and loose enough on the small one to swallow hits a user can see. Past about
+/// 1e-4 m on a side the implied threshold reaches 1 and the triangle is edge-on
+/// from every direction, i.e. unpickable outright — *that* end is defensive, but
+/// the silent rescaling above it is the live case.
+///
 /// Dividing by `|n|` leaves `|d . n_hat|`, which is the sine of the angle
 /// between the ray and the plane: dimensionless, scale-free, and comparable
 /// against `Tolerance::angular` — the tolerance whose job that is. This mirrors
 /// `tol::sin_angle_between`'s reason for normalising before the cross product.
+///
+/// Tessellation is **not** where the small triangles come from, whatever an
+/// earlier version of this comment said: a curved edge is chorded at
+/// [`ChordBudget`](crate::kernel::tess::ChordBudget) (**D47**), 1 mm of sagitta,
+/// which is 18 chords of ~87 mm on a 1 m quarter-arc and 4 of ~20 mm on the
+/// quadrant of a 50 mm fillet — centimetres, not slivers; and before that
+/// (`0.5b`) a curved edge did not tessellate at all, so it never was. The
+/// argument above rests on the arithmetic and on face sizes the model already
+/// carries, not on that example. Finding the example false is therefore not a
+/// reason to put a constant back.
 ///
 /// **Barycentric bounds are inclusive**, so a ray through the seam between two
 /// triangles hits both rather than neither, and picking's nearest-`t` choice
@@ -1046,11 +1065,20 @@ mod tests {
 
     #[test]
     fn a_millimetre_sliver_is_still_pickable_head_on() {
-        // The regression for an absolute determinant epsilon: this triangle's
-        // |det| is about 1e-12, so any `|det| < 1e-8` implementation calls a
-        // dead-on hit "edge-on" and the sliver becomes invisible to picking
-        // from every direction. Arc tessellation at `Tolerance::linear`
-        // produces triangles this thin routinely.
+        // The regression for an absolute determinant epsilon: this triangle is
+        // 1e-6 m on a side, so its |det| head-on is about 1e-12 and any
+        // `|det| < 1e-8` implementation calls a dead-on hit "edge-on" and the
+        // triangle becomes invisible to picking from every direction.
+        //
+        // The name states the reachable case, not this triangle's size: the
+        // faces that actually make an absolute epsilon misbehave are the
+        // millimetre-scale details `ray_triangle`'s notes work through, and this
+        // is their worst case rather than an example of one. Do NOT raise the
+        // scale to 1e-3 to match the name — |det| is then 1e-6, the textbook
+        // epsilon passes, and the regression asserts nothing. 1e-6 is chosen to
+        // be fatal to that implementation and irrelevant to a correct one: this
+        // ray is head-on, sin = 1, nine orders above `Tolerance::DEFAULT_ANGULAR`,
+        // so a scale-free test's verdict cannot turn on the triangle's size.
         let scale = 1e-6;
         let (a, b, c) = unit_triangle();
         let (a, b, c) = (a * scale, b * scale, c * scale);
