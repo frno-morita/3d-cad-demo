@@ -232,8 +232,34 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
 | `pnpm verify:supply-chain` | Assert the install-time hardening is in force |
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
+| `rustfmt --edition 2021 <your files>` | Reformat — per-file ONLY, never crate-wide `cargo fmt` (D35, below) |
 
 `~/.cargo/bin` must be on `PATH`.
+
+### Format per file, never crate-wide (D35)
+
+**`cargo fmt` takes no path argument.** It rewrites every file in the crate,
+including the ones other agents have dirty in this shared tree right now, so it
+is the one routine command that silently damages work you do not own. Reformat
+only what your claim owns:
+
+```sh
+rustfmt --edition 2021 crate/src/kernel/tess.rs   # the files from your claim
+```
+
+*Checking* is always safe — `pnpm lint:core` and `rustfmt --check` write
+nothing. It is the write that is banned crate-wide, and it has been run twice
+anyway: `0.4d`'s session recorded that a crate-wide run would have reformatted
+two other agents' dirty files (that record became D35), and on 2026-08-08 a
+session ran one with eight files across three live claims dirty. `task.sh done`
+prints this same advice, but only *after* its fmt leg fails — which is after the
+damage, and is why the rule is here instead.
+
+**One sharp edge, measured 2026-08-08:** `rustfmt` descends into the modules a
+file declares, so running it on a `mod.rs` you own also rewrites every child
+module, a neighbour's dirty file included (`--skip-children` is nightly-only;
+stable rustfmt 1.9 rejects it, and `--unstable-features` with it). Name the leaf
+files, and read `git status` afterwards.
 
 ### Never `npx`, `pnpm dlx`, or `npm install <pkg>` (D22)
 
