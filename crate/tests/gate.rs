@@ -31,19 +31,24 @@
 //! 2. **The render origin.** The offset has to be subtracted from the vertices
 //!    (`0.5b`), from the camera and from every placement (`GATE`) using **one**
 //!    value. When the halves disagree the model shifts by a constant: every
-//!    screenshot looks perfect and every pick is wrong. The composition
-//!    `renderer.rs` performs is reproduced here and measured against the f64
-//!    truth, in f32, which is the only place the difference shows.
+//!    screenshot looks perfect and every pick is wrong. Both halves are measured
+//!    against the f64 truth, in f32, which is the only place the difference
+//!    shows.
 //!
-//! **What this file cannot do**, stated plainly rather than left to be
-//! discovered: it does not execute `renderer.rs`. The matrix composition in
-//! `the_camera_and_the_vertices_agree_*` is written out a second time here, so it
-//! pins the *rule* and would not notice `renderer.rs` diverging from it. That is
-//! inherent to a wasm-gated renderer — `tests/shaders.rs` records the same limit
-//! — and the fix is to move the composition into a pure module that both can
-//! call. Filed as a follow-up rather than smuggled into this task's files.
+//! **What this file can and cannot do**, stated plainly rather than left to be
+//! discovered. It does not execute `renderer.rs`, and it never will: that module
+//! is `#[cfg(target_arch = "wasm32")]` and `tests/shaders.rs` records the same
+//! limit. What it *does* execute, since `0.7a`, is the arithmetic — the offset
+//! is folded by `uniforms::Globals::new` and the placement by
+//! `geometry::objects::RenderPlacement`, both pure, both called for real below.
+//! Until then the composition was written out a second time here, so this file
+//! pinned the *rule* while checking its own copy of it; a sign flipped in
+//! `renderer.rs` would have passed. What remains unpinned is narrow and worth
+//! naming: that `renderer.rs` calls these with the frame's own origin and passes
+//! a **model**-space camera to them.
 
 use aurora::camera::OrbitCamera;
+use aurora::geometry::objects::RenderPlacement;
 use aurora::geometry::seed;
 use aurora::geometry::MeshData;
 use aurora::kernel::ops::extrude::{extrude, Profile};
@@ -323,15 +328,32 @@ fn the_seed_scene_needs_no_render_offset_at_all() {
     );
 }
 
-/// Project a model-space point the way the GPU does: narrow the matrix and the
-/// position to f32 first, then multiply. Doing the product in f32 is the point —
+/// The uniform block `renderer.rs` uploads for a frame drawn at `origin`.
+///
+/// The camera is handed over in **model** space, exactly as `renderer.rs` hands
+/// it over: folding the offset is `Globals::new`'s job (`0.7a`), so calling it is
+/// how this file stops having its own copy of the formula.
+fn frame(camera: &OrbitCamera, aspect: f64, origin: RenderOrigin) -> Globals {
+    Globals::new(
+        camera.view_projection(aspect),
+        origin,
+        camera.eye(),
+        DVec3::Z,
+        [0.0; 4],
+    )
+}
+
+/// Project a vertex the way the GPU does: the uploaded (already f32) matrix
+/// against an already-narrowed position. Doing the product in f32 is the point —
 /// `view_proj * vertex` cancels two large numbers inside the shader, and that
 /// cancellation is what the render origin exists to prevent.
-fn ndc_as_the_gpu_would(view_proj: DMat4, position: DVec3) -> Vec3 {
-    let m = Mat4::from_cols_array_2d(
-        &Globals::new(view_proj, DVec3::ZERO, DVec3::Z, [0.0; 4]).view_proj,
-    );
-    let clip: Vec4 = m * position.as_vec3().extend(1.0);
+///
+/// `position` is whatever the vertex buffer holds, so a caller chooses the space
+/// deliberately; pairing a render-space vertex with a model-space `globals` is a
+/// case measured below, not an accident to be prevented by a type here.
+fn ndc_as_the_gpu_would(globals: &Globals, position: Vec3) -> Vec3 {
+    let m = Mat4::from_cols_array_2d(&globals.view_proj);
+    let clip: Vec4 = m * position.extend(1.0);
     clip.truncate() / clip.w
 }
 
@@ -362,40 +384,30 @@ fn the_camera_and_the_vertices_agree_and_the_offset_is_what_makes_them_accurate(
     };
     let aspect = 16.0 / 9.0;
 
-    // The composition `renderer.rs` performs: model -> clip, post-multiplied by
-    // render -> model. See the module header on why this line is a copy.
-    let view_proj_model = camera.view_projection(aspect);
-    let view_proj_render = view_proj_model * DMat4::from_translation(origin.offset());
+    // The two uniform blocks a frame could upload: the right one, and the one a
+    // renderer that forgot the origin would. Both come from the real
+    // `Globals::new`, which is what `0.7a` moved out of `renderer.rs`.
+    let offset_frame = frame(&camera, aspect, origin);
+    let no_offset_frame = frame(&camera, aspect, RenderOrigin::ZERO);
 
-    // In f64 the two paths are the same map, exactly as the offset being a pure
-    // translation requires. This is the "one value" half of the invariant.
     let corner = base + DVec3::new(4.0, 4.0, 3.0);
     let truth = {
-        let clip = view_proj_model * corner.extend(1.0);
+        let clip = camera.view_projection(aspect) * corner.extend(1.0);
         (clip.truncate() / clip.w).as_vec3()
     };
-    let folded = {
-        let clip = view_proj_render * origin.to_render(corner).extend(1.0);
-        (clip.truncate() / clip.w).as_vec3()
-    };
-    assert!(
-        (truth - folded).abs().max_element() < 1.0e-9,
-        "folding the offset changed the map: {truth:?} vs {folded:?}"
-    );
 
     // **A disagreement between the two halves is catastrophic, not subtle.**
-    // Render-space vertices under a model-space camera put this corner at NDC
-    // ~(30.6, 5.7) — thirty screens to the right, i.e. an empty viewport. Worth
-    // pinning, because the intuition the `0.5b` notes warn about is the opposite
-    // one: that a mismatched origin shifts the picture slightly. It does that only
+    // Render-space vertices — which is what `build` above produced — under a
+    // camera that never got the offset put this corner at NDC ~(30.6, 5.7):
+    // thirty screens to the right, i.e. an empty viewport. Worth pinning,
+    // because the intuition the `0.5b` notes warn about is the opposite one:
+    // that a mismatched origin shifts the picture slightly. It does that only
     // when the two origins are *close*; when one of them is zero the model is
     // simply gone.
-    let mismatched = {
-        let clip = view_proj_model * origin.to_render(corner).extend(1.0);
-        (clip.truncate() / clip.w).as_vec3()
-    };
+    let mismatched =
+        ndc_as_the_gpu_would(&no_offset_frame, origin.to_render(corner).as_vec3()).abs();
     assert!(
-        mismatched.abs().max_element() > 1.0,
+        mismatched.max_element() > 1.0,
         "a mismatched origin left the corner inside the NDC cube at {mismatched:?}, so this \
          fixture no longer demonstrates the failure"
     );
@@ -407,10 +419,11 @@ fn the_camera_and_the_vertices_agree_and_the_offset_is_what_makes_them_accurate(
     // *consistency* requirement, not a precision fix. The precision argument is
     // the vertex half's, where f32 storage quantises 1e4 m to ~1 mm — `0.5b`
     // measures that one.
-    let with_offset = (ndc_as_the_gpu_would(view_proj_render, origin.to_render(corner)) - truth)
+    let with_offset = (ndc_as_the_gpu_would(&offset_frame, origin.to_render(corner).as_vec3())
+        - truth)
         .abs()
         .max_element();
-    let without_offset = (ndc_as_the_gpu_would(view_proj_model, corner) - truth)
+    let without_offset = (ndc_as_the_gpu_would(&no_offset_frame, corner.as_vec3()) - truth)
         .abs()
         .max_element();
     assert!(
@@ -449,12 +462,16 @@ fn a_model_local_placement_carries_the_offset_the_camera_folded() {
         ..Default::default()
     };
     let aspect = 16.0 / 9.0;
-    let view_proj_render =
-        camera.view_projection(aspect) * DMat4::from_translation(origin.offset());
 
-    // `ObjectData::new` is the narrowing point, so the placement is compared
-    // through it rather than around it.
-    let placement = ObjectData::new(DMat4::from_translation(-origin.offset()), [1.0; 4]);
+    // Both halves through the real code: `RenderPlacement::from_model` is where
+    // the sign of a placement's offset is decided (`renderer.rs` builds the
+    // ground quad's placement with exactly this call), and `ObjectData::new` is
+    // the narrowing point, so the placement is compared through them rather than
+    // around them.
+    let placement = ObjectData::new(
+        RenderPlacement::from_model(origin, DMat4::IDENTITY).matrix(),
+        [1.0; 4],
+    );
     let model = Mat4::from_cols_array_2d(&placement.model);
 
     // A vertex of a model-local mesh: the corner of the ground quad, in metres
@@ -462,9 +479,7 @@ fn a_model_local_placement_carries_the_offset_the_camera_folded() {
     let local = Vec3::new(-2000.0, 2000.0, 0.0);
     let placed = model * local.extend(1.0);
     let through_placement = {
-        let clip = Mat4::from_cols_array_2d(
-            &Globals::new(view_proj_render, DVec3::ZERO, DVec3::Z, [0.0; 4]).view_proj,
-        ) * placed;
+        let clip = Mat4::from_cols_array_2d(&frame(&camera, aspect, origin).view_proj) * placed;
         clip.truncate() / clip.w
     };
     let truth = {

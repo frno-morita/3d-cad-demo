@@ -16,6 +16,12 @@ struct Globals {
     camera_pos: vec4<f32>,
     light_dir: vec4<f32>,
     grid: vec4<f32>,
+    // xyz = the render origin's offset: model = render + render_origin.xyz.
+    // Unused here -- overlay positions arrive in render space already -- but
+    // declared because one uniform buffer is bound to all three pipelines, and
+    // crate/tests/shaders.rs compares every declaration of this struct against
+    // the Rust `Globals` it is memcpy'd from, size included (0.7a).
+    render_origin: vec4<f32>,
 };
 
 struct ObjectData {

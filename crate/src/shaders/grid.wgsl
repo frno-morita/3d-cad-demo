@@ -1,11 +1,25 @@
 // Procedural ground grid, painted onto a large quad in the XY plane at z = 0.
 //
-// Lines are derived analytically from world coordinates and anti-aliased with
+// Lines are derived analytically from model coordinates and anti-aliased with
 // screen-space derivatives, so they stay one pixel wide at any zoom instead of
 // aliasing like line geometry would. Distance fade makes the finite quad read
 // as an infinite ground plane.
 //
 // Spacing is metric: 1 m minor, 10 m major (supplied via uniforms).
+//
+// # Model coordinates, in a pipeline that is otherwise render-space (0.7a)
+//
+// Everything the renderer submits is in *render* space -- model space minus the
+// document origin offset, which is what keeps f32 near zero at site scale
+// (AGENTS.md invariant 3). This shader is the one place that has to undo that:
+// a grid line and a red/green world axis mean nothing unless they are drawn at
+// *model* x and y. `globals.render_origin` carries the offset for exactly this,
+// and `fs_main` adds it back.
+//
+// Before that field existed the lines followed the render origin: the 1 m minor
+// lines survived (the origin snaps to 1024 m, an integer number of them) but the
+// 10 m major lines slipped by 0.4 m and the "world axes" were drawn wherever the
+// render origin happened to be.
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -13,6 +27,8 @@ struct Globals {
     light_dir: vec4<f32>,
     // x = minor spacing, y = major spacing, z = fade start, w = fade end.
     grid: vec4<f32>,
+    // xyz = the render origin's offset: model = render + render_origin.xyz.
+    render_origin: vec4<f32>,
 };
 
 struct ObjectData {
@@ -31,15 +47,19 @@ struct VertexInput {
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) world_position: vec3<f32>,
+    // Render space, not model space -- see the header. Kept small on purpose:
+    // the offset is added back in the fragment shader rather than here, so the
+    // value interpolated across a 4 km quad is metres rather than site
+    // coordinates and keeps its f32 precision.
+    @location(0) render_position: vec3<f32>,
 };
 
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    let world = object.model * vec4<f32>(in.position, 1.0);
-    out.world_position = world.xyz;
-    out.clip_position = globals.view_proj * world;
+    let render = object.model * vec4<f32>(in.position, 1.0);
+    out.render_position = render.xyz;
+    out.clip_position = globals.view_proj * render;
     return out;
 }
 
@@ -54,7 +74,11 @@ fn grid_coverage(p: vec2<f32>, spacing: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let p = in.world_position.xy;
+    // Back to model space, for the lines and the axes only. The offset is an
+    // exact multiple of 1024 m in f32 (uniforms.rs states why), so this adds no
+    // error beyond quantising p to the f32 spacing at site coordinates -- ~1 mm
+    // at 12 km, against a line one pixel wide.
+    let p = in.render_position.xy + globals.render_origin.xy;
 
     let minor_spacing = globals.grid.x;
     let major_spacing = globals.grid.y;
@@ -64,7 +88,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let minor = grid_coverage(p, minor_spacing);
     let major = grid_coverage(p, major_spacing);
 
-    let dist = length(globals.camera_pos.xyz - in.world_position);
+    // Both sides render-space: the eye is narrowed there too (uniforms.rs), and
+    // a distance is offset-invariant anyway.
+    let dist = length(globals.camera_pos.xyz - in.render_position);
     let fade = 1.0 - smoothstep(fade_start, fade_end, dist);
     // Minor lines drop out earlier to avoid moire when zoomed out.
     let minor_fade = 1.0 - smoothstep(fade_start * 0.15, fade_end * 0.45, dist);

@@ -433,6 +433,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
                 ("camera_pos", offset_of!(Globals, camera_pos)),
                 ("light_dir", offset_of!(Globals, light_dir)),
                 ("grid", offset_of!(Globals, grid)),
+                ("render_origin", offset_of!(Globals, render_origin)),
             ],
         },
         UniformLayout {

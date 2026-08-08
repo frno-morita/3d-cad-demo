@@ -13,6 +13,77 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`3.1` done (as `substorm.20260808-142417-96a`): drawing
+constraints exist, measured from the reference and never from the CPlane's
+origin.** `command::constraint::Constraints::apply(raw, reference, cplane,
+tol)`, pure, 19 tests. In the CPlane frame relative to the reference a point is
+`(du, dv, dw)`: **Ortho rewrites `(du, dv)`, Planar zeroes `dw`** — so the pair
+commutes, and neither toggle can kill the other. The tempting "project the
+point onto the axis *line*" reading zeroes `dw` as well, which *is* Planar;
+that is the defect this shape avoids. Only the axes are read, so it holds at
+±1e4 m. The 45° tie is an **angular** band resolved to X, and that is measured
+twice: a linear band's angular width varies with range, and deleting the band
+reddens `the_two_constraints_commute` (a bare `|du| >= |dv|` turns on the last
+bit of a dot product, and the two orders then land `|d|·sqrt(2)` apart).
+**Next agent (`3.4`):** `reference` is `Option<DVec3>` — hand it
+`Session::last_point`; `None` (the first point of any tool) means no constraint
+applies. Snap-beats-Ortho precedence is your loop's, not this module's. Six
+defects mutation-checked red, then reverted. Tests **784** (741 lib + 7 + 22 +
+7 + 7 doc); lint/fmt/wasm/citations clean.
+
+**2026-08-08** — **`0.4i` done (as `airglow.20260808-142728-b62`): a B-rep
+fixture can now be built somewhere other than the world origin.**
+`test_shapes.rs` gains `Placement` (`ORIGIN` / `at` / `far_corner(extent)`),
+`prism_placed` and `box_with_cavity(at, block, cavity)`; `topology.rs`'s local
+`prism_at` and `far_corner` are deleted and its three far-from-origin tests run
+on the shared ones. **Next agent:** `0.4j` and `0.8c` were both told to build
+their far-out fixture "under `0.4i`'s traps" — the traps are now executable, in
+`test_shapes.rs`'s header and in `fixture_placement_is_not_exact`; use
+`Placement::far_corner`, do not open-code 9999.9. `Placement` is opaque so a
+non-`+Z` sweep can be added without touching callers. One correction: with the
+world-origin fan simulated today, `0.4h`'s two cubes read **positive** (+1.08e-5,
++8.91e-5) — four orders wrong, not sign-flipped; the sign depends on summation
+order, so the `volume > 0.0` assertion stays but is no longer what fails first.
+784 tests.
+
+**2026-08-08** — **`0.7a` done (as `australis.20260808-142330-332`): `Globals`
+carries the render origin, and the folding is now host-testable.** `Globals::new`
+takes a `RenderOrigin` and does all three things with it — `view_proj *
+translate(+offset)`, the render-space eye, and a new **last** field
+`render_origin` (block is 128 B; every existing member keeps its offset).
+`renderer.rs` hands over a *model*-space camera and composes nothing;
+`grid.wgsl` adds the offset back for the lines and the red/green axes only, so
+they sit on model coordinates at any origin, while the camera fade stays
+render-space. `gate.rs` no longer writes the formula a second time: it calls the
+real `Globals::new` and `RenderPlacement::from_model`. **Next agent, three
+things.** (1) The row was **widened by the user** to `mesh.wgsl`, `overlay.wgsl`
+and `crate/tests/shaders.rs` — that gate compares *every* shader's `Globals`
+against `offset_of!`, size included, so a Rust field is three foreign one-liners;
+`TOOL-24` inherits `uniforms.rs` + `shaders.rs` and must keep `render_origin` in
+the layout table it moves. (2) The offset narrows to f32 **exactly** (1024 m
+snapping), asserted with `assert_eq!`, not a tolerance. (3) Sign mutations in all
+three folds were measured red and reverted. Tests **784**; clippy/fmt/wasm/
+citations clean.
+
+**2026-08-08** — **`0.8b` done (as `keogram.20260808-142156-162`): the overlay
+has a producer, and its space is a type.** Overlay positions are **render
+space**; `OverlayLines::wireframe` takes a `RenderPlacement`, so `IDEA-40`'s
+render-space mesh through a model-space `DMat4` no longer compiles, and the
+reserved "subtracted on the way in" note is replaced, not annotated. `renderer.rs`
+decided it before this row did — its overlay slot is the identity — and that file
+is `0.8`/`2.1`'s, so the alternative was never reachable. `wasm_api.rs` now
+outlines every drawable solid per frame behind `setWireframe` (off by default),
+reading the `TessCache`'s own `&MeshData`; one `SOLID_PLACEMENT` const feeds both
+the object and its outline so they cannot drift. **Next agent:** the fixture that
+pins this sits ~15 km out on purpose — at `RenderOrigin::ZERO` a double
+subtraction, a single one and none at all draw identically, so a test there
+asserts nothing (mutation-checked: the double moves it 17 km). Nothing in `src/`
+calls `setWireframe` yet — filed as `1.4`. Tests **784** (741 lib + 7 gate + 22
+purity + 7 shaders + 7 doc); clippy/fmt/wasm/citations clean. Note the lib count
+includes `0.4i`/`0.7a` work in flight beside mine; `done` refused once on
+`0.7a`'s red `uniforms.rs` and I waited it out rather than `--force`, verifying
+my two files green in a throwaway worktree at HEAD meanwhile (D35).
+
 **2026-08-08** — **`TOOL-11` done (as `australis.20260808-140301-610`): `done`'s
 gate is scoped to the finishing row's files (D23).** Seven legs now: the four
 Rust ones unchanged, `citations` always (it caught nothing today, but CI was its

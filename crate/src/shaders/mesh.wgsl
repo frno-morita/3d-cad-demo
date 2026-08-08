@@ -11,6 +11,12 @@ struct Globals {
     light_dir: vec4<f32>,
     // x = minor spacing, y = major spacing, z = fade start, w = fade end.
     grid: vec4<f32>,
+    // xyz = the render origin's offset: model = render + render_origin.xyz.
+    // Unused here -- this shader works entirely in render space -- but declared
+    // because one uniform buffer is bound to all three pipelines, and
+    // crate/tests/shaders.rs compares every declaration of this struct against
+    // the Rust `Globals` it is memcpy'd from, size included (0.7a).
+    render_origin: vec4<f32>,
 };
 
 struct ObjectData {

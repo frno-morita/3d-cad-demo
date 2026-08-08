@@ -30,12 +30,20 @@
 //!   and it is built through [`RenderPlacement::from_model`] so the sign of the
 //!   offset is written down in one place.
 //! * The grid in `grid.wgsl` derives its lines and its red/green axis highlight
-//!   from the position it receives, which is now render-space. With a non-zero
-//!   origin the 1 m minor lines still land on model metres ([`RenderOrigin::GRID`]
-//!   is 1024 m, an integer number of them) but the 10 m major lines slip by 0.4 m
-//!   and the "world axes" are drawn at the render origin instead of the model
-//!   origin. Fixing that needs the offset in `Globals` and an add-back in
-//!   `grid.wgsl`, neither of which `GATE` owns — see `PLAN.md`.
+//!   from the position it receives, which is render-space. It adds
+//!   `Globals::render_origin` back to recover model coordinates, so a 10 m line
+//!   and the world axes stay where the model says they are (`0.7a`). Until that
+//!   field existed the axes followed the render origin.
+//!
+//! # This file no longer composes the offset (`0.7a`)
+//!
+//! It hands [`Globals::new`] a **model**-space camera and the origin, and the
+//! folding — `view_proj * translate(+offset)`, the render-space eye, the offset
+//! the grid adds back — happens in `uniforms.rs`, which is pure. That is not
+//! tidiness: this module is `#[cfg(target_arch = "wasm32")]`, so while the
+//! composition lived here the only host test that could exist was a second copy
+//! of the formula in `crate/tests/gate.rs`, checking itself. The gate now calls
+//! the real one, and a mutated sign fails on the host.
 
 use glam::{DMat4, DVec3};
 use web_sys::HtmlCanvasElement;
@@ -463,7 +471,6 @@ impl Renderer {
         origin: RenderOrigin,
     ) -> Result<(), RenderError> {
         let aspect = self.aspect();
-        let offset = origin.offset();
 
         // Two reserved slots (ground, overlay) plus one per scene object. An
         // upper bound, not the exact count: `draw_order` may yield fewer than
@@ -472,21 +479,14 @@ impl Renderer {
         let object_count = scene.object_count() as u64 + FIRST_OBJECT_SLOT;
         self.ensure_object_capacity(object_count);
 
-        // Model -> clip is `view_projection`; this frame's vertices are in
-        // render space, so the matrix uploaded must be render -> clip. Composing
-        // in f64 and narrowing once is what makes the offset worth having: the
-        // product's translation column is measured from the render origin, so it
-        // is metres rather than site coordinates by the time it reaches f32.
-        //
-        // `translate(+offset)` is render -> model, the inverse of
-        // `RenderOrigin::to_render`. Pinned by `crate/tests/gate.rs`.
-        let view_proj = camera.view_projection(aspect) * DMat4::from_translation(offset);
+        // Model space in, render space out: `Globals::new` folds `origin` into
+        // the matrix and the eye, and carries the offset itself for `grid.wgsl`.
+        // Composing there rather than here is what puts the arithmetic somewhere
+        // `cargo test` can reach — see the module header and `crate/tests/gate.rs`.
         let globals = Globals::new(
-            view_proj,
-            // Render space too: `mesh.wgsl` and `grid.wgsl` both subtract this
-            // from an interpolated vertex position, so a model-space eye would
-            // make the specular highlight and the grid fade wrong by `offset`.
-            origin.to_render(camera.eye()),
+            camera.view_projection(aspect),
+            origin,
+            camera.eye(),
             // Key light from above and to one side.
             DVec3::new(0.35, -0.55, 0.75),
             [
