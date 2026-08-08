@@ -30,9 +30,16 @@
 //! are one-way, because a mesh is not a B-rep. See the `export` module header
 //! for the four decisions all three share.
 //!
+//! `F5` added the **drafting tier** beside them: [`export_dxf`] writes the
+//! document's *plan* — the projection onto XY of what faces downwards, plus the
+//! curves the user drew — as ASCII DXF, one layer per level or per element
+//! class. It shares the mesh tier's refusal discipline and none of its
+//! machinery: nothing is tessellated, nothing narrows to f32, and no section is
+//! cut, because a cut is solid ∩ plane and that is Phase 6's.
+//!
 //! Still outside: **nothing here crosses to JavaScript** (`F2`), nothing goes to
-//! storage (`F3`), and neither DXF nor IFC is written (`F5`–`F6`). What `F1`
-//! adds is one pure function each way, host-tested, with the properties below.
+//! storage (`F3`), and IFC is not written (`F6`). What `F1` adds is one pure
+//! function each way, host-tested, with the properties below.
 //!
 //! ## The four properties this module is built to have
 //!
@@ -165,6 +172,9 @@ mod tests;
 pub use chunk::{Chunk, ChunkId};
 pub use container::{Container, Writer, CONTAINER_VERSION, MAGIC};
 pub use error::{LoadError, Part, SaveError, WriteError};
-pub use export::{export_glb, export_obj, export_stl, export_stl_element, ExportError};
+pub use export::{
+    export_dxf, export_glb, export_obj, export_stl, export_stl_element, DxfOptions, ExportError,
+    LayerPolicy, PlanCoordinates,
+};
 pub use file::{decode, encode, DocumentFile, DOC, TOPO, VIEW};
 pub use head::{DocumentId, Head, RevisionHash, SchemaVersion, Timestamp, WriterVersion};

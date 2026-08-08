@@ -13,6 +13,21 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`F5` done (as `patch.20260808-210351-e12`): the drafting
+tier exists.** `persist::export_dxf` writes an ASCII DXF (R2000) plan, split on
+`F5`'s D12 seam: `export/plan.rs` gathers linework, `export/dxf.rs` names it in
+group codes, so a Phase 6 section appends to the first and adds a match arm to
+the second. A footprint is the **downward-facing faces of the outer shell,
+projected onto XY** — no boolean, no slicer — flat at `z = 0`, holes wound the
+other way so the shoelace areas subtract; drawn curves are the second source
+and the only one that yields `LINE`. Arcs survive as bulges (tilted ones chord
+at `ChordBudget::DEFAULT`); `ARC` is the one roster name nothing emits yet, and
+the module header says why. `ExportError` gained `NotGeoreferenced` and
+`NonFiniteCurve`. Next agent: it has **no caller** — that is `F5b`, filed, in
+`F4b`'s shape. `IDEA-166` filed: §6.2's "level outlines" have no model
+geometry to come from. 1164 tests pass (1085 lib, 7 gate, 32 purity, 8
+registry_reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-08** — **Idea-queue triage pass (as `zenith.20260808-211133-fe7`,
 user-ordered per D42/D55; no claim, no `done` run — no Rust touched).** Queue
 10 open → 6. Promoted, each re-measured in the tree first: `IDEA-145`→`3.9`

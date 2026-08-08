@@ -10611,7 +10611,7 @@ exactly like `session`.
 **D12 room.** Key the reservation store by family so a third id family is an
 argument, not a rewrite.
 
-### F5 — DXF plan export (filed 2026-08-08)
+### F5 — DXF plan export (filed 2026-08-08) … done 2026-08-08
 
 **Evidence.** PERSISTENCE.md §6.2.
 
@@ -10633,6 +10633,78 @@ Phase 6's sections arrive as a new source rather than a rewrite.
 tessellation — false since `0.5c`, which chords curves at the D47 budget and
 keeps `TessError::CurvedEdge` only as a 16384-chord ceiling. Where §6.2
 inherits that refusal language, design against chorded output instead.
+
+**Shipped** as `crate/src/persist/export/plan.rs` (the source) and
+`export/dxf.rs` (the format), split exactly along the D12 seam above:
+`plan.rs` yields `PlanShape`s in plan coordinates and `dxf.rs` names them in
+group codes, so a Phase 6 section appends to the first and adds a match arm to
+the second. Four decisions worth reading before extending it:
+
+- **The plan is flat.** Every entity is at `z = 0`, because §6.2's target is
+  the 2D ecosystem. Storeys therefore stack, and the layer is what separates
+  them — which is why `LayerPolicy::PerLevel` is the default. Adding a
+  `PlanElevation::True` option later is additive.
+- **A footprint is the downward-facing faces of the outer shell, projected**
+  — outward normal below horizontal by more than `Tolerance::angular`, one
+  entity per loop, holes wound the other way so the shoelace areas subtract.
+  Not the silhouette: a silhouette is a 2D union, and a union is Phase 6's
+  boolean. For every solid the kernel can build today the two agree.
+- **`ARC` is the one name on §6.2's roster that is not emitted**, and the
+  module header says so: every arc that reaches a plan today closes inside a
+  loop, where DXF's *bulge* carries it exactly and keeps the boundary one
+  hatchable entity. An open arc needs a source that produces one (a section
+  cutting a cylinder), and it lands as one variant plus one match arm. A
+  tilted arc projects to an ellipse, which no entity here names, so that one
+  is chorded at `ChordBudget::DEFAULT` — the D47 budget, not a second drawing
+  tolerance — and the bound survives the projection, since dropping `z` cannot
+  lengthen a distance.
+- **"Level outlines" (§6.2) shipped as layers, not as geometry.** A `Level` is
+  a name and an elevation (`crate/src/model/level.rs`) and has no boundary to
+  draw; the outline a plan wants is a `Space` or a site boundary, neither of
+  which the model mints yet. See `IDEA-166`.
+
+`ExportError` gained two variants for this tier: `NotGeoreferenced` (site
+coordinates asked for, no `MapConversion` — refused rather than handing local
+metres over as survey coordinates) and `NonFiniteCurve`, which is
+`NonFiniteGeometry` for the one source that is not an element.
+
+### F5b — the DXF export reaches the File menu (filed by `F5`, 2026-08-08)
+
+**Evidence.** `F5` shipped `crate/src/persist/export/dxf.rs#pub fn export_dxf`
+— pure, tested, and with **no caller**, exactly as `F4` left the mesh writers
+before `F4b`. Nothing in `crate/src/wasm_api.rs` exports it, so no user can
+produce a DXF. This row is `F4b` again for one more format, and `F4b` has
+already built everything it needs: `crate/src/wasm_api.rs#fn export` takes the
+writer as a `fn` pointer, `src/lib/aurora/state.svelte.ts#MESH_EXPORTS` is a
+table the menu iterates, and its `#exportDestination` is the download path.
+
+**What done looks like.** One `wasm_bindgen` export — `exportDxf`, returning
+the text as a `Uint8Array` so it travels the destination path `F4b` built for
+three formats rather than a fourth of its own — a row in the chrome's export
+table with a `.dxf` filter, and refusals crossing as `F2`'s save does: a thrown
+`Error` carrying the pure error's `Display` text. Two of those refusals are new
+and both are *user* conditions rather than bugs, so the message has to arrive
+intact: `NotGeoreferenced` (site coordinates asked for on a document with no
+`MapConversion`) and a `Tessellation` refusal naming the element.
+
+**The options are the interesting part.** `DxfOptions` carries a
+`LayerPolicy` (per level, per class) and a `PlanCoordinates` (local, site), and
+`F4b`'s brief explicitly excluded an export-options UI. Shipping
+`DxfOptions::default()` and nothing else is a legitimate first cut — but it
+makes site coordinates unreachable from the app, which is half of what §6's
+"offset choice at export" asks for. Decide and record: either the entry point
+takes the two options as arguments from a small dialog, or it takes them and
+the menu passes defaults until a dialog exists. Do not bake the defaults into
+`wasm_api.rs` in a way a dialog would have to unpick.
+
+**Must not.** No new formats, and do not touch `crate/src/persist` — `F5`'s
+writers are done and the directory belongs to the `F6`/`F7` chain. No section
+cuts and no plan-elevation option (both are `F5`'s notes above, and one of them
+is Phase 6's).
+
+**D12 room.** Keep the option surface separable from the byte path, so that a
+third option — a plan elevation, a per-level file split — is an argument rather
+than a second entry point.
 
 ### F6 — IFC4 export, the flagship (filed 2026-08-08)
 

@@ -1,10 +1,19 @@
-//! The mesh tier of the interchange exports: glTF 2.0 (`.glb`), OBJ and binary
-//! STL. Task `F4`; the design is PERSISTENCE.md §6.1.
+//! The interchange exports: the **mesh tier** — glTF 2.0 (`.glb`), OBJ and
+//! binary STL (task `F4`, PERSISTENCE.md §6.1) — and the **drafting tier**,
+//! ASCII DXF (task `F5`, §6.2).
 //!
-//! Three writers, one shared walk. Everything here is pure Rust over a
-//! [`Snapshot`], host-tested, with **no new dependency** — which is the reason
-//! this roster is the roster (P2): all three formats are plain text or simple
-//! binary generation.
+//! Four writers, two walks. Everything here is pure Rust over a [`Snapshot`],
+//! host-tested, with **no new dependency** — which is the reason this roster is
+//! the roster (P2): every format on it is plain text or simple binary
+//! generation.
+//!
+//! The two tiers share this module's error type and nothing else, because they
+//! answer different questions. The mesh tier tessellates: it asks the
+//! tessellator for triangles and inherits its refusals. The drafting tier
+//! projects: `dxf.rs` and `plan.rs` read the topology's faces and curves directly
+//! in f64 and never narrow to f32 at all, since DXF carries doubles and there is
+//! no GPU at the far end. The four decisions below are the mesh tier's; the
+//! drafting tier's are in `plan.rs`, which is where its walk lives.
 //!
 //! ## The walk is shared because the *decisions* are shared
 //!
@@ -77,6 +86,7 @@
 //! | glTF 2.0 binary | [`export_glb`] | names, class, IFC type, property sets, per-object nodes | f32 local + f64 node translation |
 //! | OBJ | [`export_obj`] | one `o` per element, normals | full-precision decimal, model space |
 //! | binary STL | [`export_stl`], [`export_stl_element`] | triangles and facet normals only | f32, model space |
+//! | ASCII DXF | [`export_dxf`] | plan linework, one layer per level or class | f64, model or site coordinates, flat |
 //!
 //! ```
 //! use aurora::command::history::Snapshot;
@@ -115,11 +125,14 @@
 //! assert_eq!(export_stl(&snapshot).expect("a box exports").len(), 84 + 50 * 12);
 //! ```
 
+mod dxf;
 mod gltf;
 mod json;
 mod obj;
+mod plan;
 mod stl;
 
+pub use dxf::{export_dxf, DxfOptions, LayerPolicy, PlanCoordinates};
 pub use gltf::export_glb;
 pub use obj::export_obj;
 pub use stl::{export_stl, export_stl_element};
@@ -127,17 +140,18 @@ pub use stl::{export_stl, export_stl_element};
 use crate::command::history::Snapshot;
 use crate::geometry::MeshData;
 use crate::kernel::tess::{solid_bounds, tessellate_solid, RenderOrigin, TessError};
-use crate::model::{Element, ElementClass, ElementId};
+use crate::model::{DrawnCurveId, Element, ElementClass, ElementId};
 use glam::DVec3;
 use std::fmt;
 
-/// Why a document could not be written to a foreign mesh format.
+/// Why a document could not be written to a foreign format.
 ///
-/// Every variant **names the element it is about**, which is the whole point:
-/// PERSISTENCE.md §6.1 requires a mesh-tier refusal to be per object rather than
-/// a silent omission, and an error a user cannot locate in their own model is one
-/// they cannot act on. [`ExportError::TooManyTriangles`] is the exception, and it
-/// is about the file rather than any one object.
+/// Almost every variant **names the thing it is about**, which is the whole
+/// point: PERSISTENCE.md §6.1 requires a refusal to be per object rather than a
+/// silent omission, and an error a user cannot locate in their own model is one
+/// they cannot act on. The exceptions are the three that are about the *file* or
+/// the *document* rather than any one object — [`ExportError::TooManyTriangles`],
+/// [`ExportError::TooLarge`] and [`ExportError::NotGeoreferenced`].
 ///
 /// Separate variants where the *user-visible meaning* differs, following
 /// [`LoadError`](super::LoadError)'s rule: "this object's geometry is broken" and
@@ -174,6 +188,24 @@ pub enum ExportError {
         /// The element whose bounds are unusable.
         element: ElementId,
     },
+    /// A drawn curve reaches coordinates that are not finite once the export's
+    /// coordinate frame has been applied.
+    ///
+    /// The same condition as [`ExportError::NonFiniteGeometry`], for the one
+    /// source that is not an element: `model/curve.rs` is explicit that a drawn
+    /// curve has no class, no level and no element id, so it needs its own
+    /// locator rather than a borrowed one.
+    NonFiniteCurve {
+        /// The curve whose coordinates are unusable.
+        curve: DrawnCurveId,
+    },
+    /// Site coordinates were asked for and the document has no georeference.
+    ///
+    /// Refused rather than falling back to local coordinates, which is the one
+    /// failure in this list that a user cannot see in the file they receive:
+    /// metres from an arbitrary origin and metres from a survey origin look
+    /// alike until somebody sets the drawing out.
+    NotGeoreferenced,
     /// [`export_stl_element`] was handed an id this document does not hold.
     UnknownElement {
         /// The id that did not resolve.
@@ -218,6 +250,15 @@ impl fmt::Display for ExportError {
                 f,
                 "element {} reaches coordinates no mesh format can hold",
                 Located(*element)
+            ),
+            Self::NonFiniteCurve { curve } => write!(
+                f,
+                "drawn curve {}/{} reaches coordinates this export cannot write",
+                curve.entity().index(),
+                curve.entity().generation()
+            ),
+            Self::NotGeoreferenced => f.write_str(
+                "this document has no georeference, so it has no site coordinates to export",
             ),
             Self::UnknownElement { element } => {
                 write!(
@@ -536,6 +577,17 @@ mod tests {
         }
     }
 
+    /// The first curve of a fresh document, which is slot `4`'s neighbour in
+    /// nobody's arena — a `DrawnCurveId` cannot be built outside `model`, so the
+    /// locator test below mints a real one.
+    fn curve_id_of_a_new_document() -> crate::model::DrawnCurveId {
+        let mut document = crate::model::Document::new();
+        let tol = *document.tolerance();
+        let curve = crate::model::DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::X], &tol)
+            .expect("two points");
+        document.add_curve(curve)
+    }
+
     /// Every refusal prints something, and prints the element it is about —
     /// `error.rs`'s rule, which exists because an error nobody can read is an
     /// error nobody can act on.
@@ -549,6 +601,10 @@ mod tests {
             },
             ExportError::NoGeometry { element },
             ExportError::NonFiniteGeometry { element },
+            ExportError::NonFiniteCurve {
+                curve: curve_id_of_a_new_document(),
+            },
+            ExportError::NotGeoreferenced,
             ExportError::UnknownElement { element },
             ExportError::TooManyTriangles { count: 9 },
             ExportError::TooLarge { bytes: 9 },
@@ -559,6 +615,14 @@ mod tests {
             match refusal {
                 ExportError::TooManyTriangles { .. } | ExportError::TooLarge { .. } => {
                     assert!(text.contains('9'), "{refusal:?} prints `{text}`");
+                }
+                // The one refusal about the document rather than a thing in it.
+                ExportError::NotGeoreferenced => {
+                    assert!(text.contains("georeference"), "prints `{text}`");
+                }
+                // Located, but in the curve arena rather than the element one.
+                ExportError::NonFiniteCurve { .. } => {
+                    assert!(text.contains("curve 0/0"), "prints `{text}`");
                 }
                 _ => assert!(text.contains("4/2"), "{refusal:?} prints `{text}`"),
             }
