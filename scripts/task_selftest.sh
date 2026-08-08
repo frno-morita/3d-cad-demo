@@ -48,6 +48,11 @@ trap 'rm -rf "$SANDBOX"' EXIT
 TASK="$SANDBOX/scripts/task.sh"
 CLAIMS="$SANDBOX/.aurora/claims"
 DONE_DIR="$SANDBOX/.aurora/done"
+# Where `session` records what it minted (TOOL-28). Sandboxed like everything
+# else: task.sh derives it from ROOT, so these cases cannot read or write the
+# real repo's records -- and, per IDEA-101's warning, cannot depend on whatever
+# the agent running the suite happens to have in its environment either.
+SESSIONS_DIR="$SANDBOX/.aurora/session"
 
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/.aurora" "$SANDBOX/crate/src"
 cp "$SCRIPT_UNDER_TEST" "$TASK"
@@ -184,6 +189,14 @@ EOF
 reset_state() {
   rm -rf "$CLAIMS" "$DONE_DIR"
   mkdir -p "$CLAIMS" "$DONE_DIR"
+}
+
+# Session records are NOT cleared by reset_state, deliberately: they outlive a
+# claim by design, and folding them in would have every existing case silently
+# depend on a thing it never mentions. The TOOL-28 section clears them itself,
+# before and after, so nothing downstream inherits one.
+reset_sessions() {
+  rm -rf "$SESSIONS_DIR"
 }
 
 WASM_READY=0
@@ -402,22 +415,22 @@ expect_out "no active claims" "mine says so when nothing is claimed"
 
 section "claim / release"
 
-run claim A tester
+run claim A corona
 expect_status 0 "claim an available task"
-expect_out "CLAIMED A by tester" "claim confirms ownership"
+expect_out "CLAIMED A by corona" "claim confirms ownership"
 expect_file "$CLAIMS/A.lock/owner" "claim writes the lock"
 
-run claim A someone-else
+run claim A keogram
 expect_status 1 "claim a task another agent holds"
 
-run claim B tester
+run claim B corona
 expect_status 1 "claim a blocked task"
 
-run claim C tester
+run claim C corona
 expect_status 0 "claim a second task with the same owner"
 expect_out "already holds" "claim warns about a duplicate owner name"
 
-run mine tester
+run mine corona
 expect_status 0 "mine with live claims"
 expect_out "A " "mine lists the first claim"
 expect_out "C " "mine lists the second claim"
@@ -513,6 +526,145 @@ reset_state
 run_as - claim C corona.20260807-142200-9ab
 expect_status 0 "a different stem claims cleanly"
 expect_no_out "already holds" "two different stems are two different agents"
+
+section "claim REFUSES an owner that names nobody (TOOL-28, D53). The owner"
+echo    "column has genuinely held 'deck-397636' -- claim's own whoami-and-pid"
+echo    "fallback, a string identifying no agent, which nothing ever refused"
+
+reset_state
+reset_sessions
+
+# Direction one: the exact string that started this. The exit code is the lesser
+# half -- what matters is that NO lock is left behind, because a claim owned by
+# nobody is what makes `mine`, the duplicate-stem warning and stale-claim
+# takeover useless all at once.
+run claim A deck-397636
+expect_status 2 "an owner matching neither accepted shape is refused"
+expect_no_file "$CLAIMS/A.lock" "and the board is untouched: no lock is created"
+expect_out "names no agent" "the refusal says what is wrong"
+expect_out "task.sh session" "and how to obtain an id that does name somebody"
+
+# The four names the skill has always told agents to avoid are precisely the ones
+# two agents pick independently, so they go the same way. Writing them down was
+# tried first and measured insufficient (D37): three of six vocabulary names were
+# reused inside one day with the rule in front of everybody.
+for bad_owner in me agent opencode tester; do
+  run claim A "$bad_owner"
+  expect_status 2 "the owner '$bad_owner' is refused"
+done
+
+# Direction two, and D33's trap: a BARE vocabulary stem stays legal. The suffix
+# must not become mandatory by the back door -- every existing claim, completion
+# marker and ideas.tsv row carries an unsuffixed name, and the migration case is
+# the common one, not an edge.
+reset_state
+run claim A airglow
+expect_status 0 "a BARE vocabulary stem is still accepted"
+expect_out "CLAIMED A by airglow" "and is recorded as given, not rewritten"
+
+# A minted id is accepted whatever its stem, which is the deliberate half of the
+# decision rather than an oversight: `session <stem>` mints for ANY stem, so a
+# claim refusing what `session` had just printed would be one tool arguing with
+# another -- and a minted id names a RUN, which is the property the owner column
+# actually needs. The vocabulary is a convenience, not a closed set.
+reset_state
+run claim A corona.20260807-124512-1f3
+expect_status 0 "a minted session id is accepted"
+reset_state
+run claim A notinthevocabulary.20260807-124512-1f3
+expect_status 0 "a minted id is accepted whatever its stem: it still names a run"
+
+# Non-vacuity for the shape half: something that merely LOOKS like an id is not
+# one. Stem unknown and the tag truncated, so neither rule can save it.
+reset_state
+run claim A nobody.20260807-124512
+expect_status 2 "an unknown stem with a malformed tag matches neither shape"
+expect_no_file "$CLAIMS/A.lock" "and claims nothing"
+
+# Direction three: nothing to resolve at all. This is the `deck-397636` path
+# itself -- no argument, no environment -- and the fallback that used to fill it
+# silently is gone rather than quietened.
+reset_state
+run_as - claim A
+expect_status 2 "no owner argument and no AURORA_AGENT is refused, not invented"
+expect_no_file "$CLAIMS/A.lock" "and again nothing is claimed"
+expect_out "session" "the refusal names the command that mints an id"
+
+section "the id survives WITHOUT an environment variable (D53's second half):"
+echo    "'session' records what it mints and 'claim' reads it back. Measured"
+echo    "three times now -- an export in one tool call is EMPTY in the next"
+
+reset_state
+reset_sessions
+
+MINTED="$(session_value - substorm)"
+expect_file "$SESSIONS_DIR/substorm" "session records the id it minted"
+expect_eq "$(cat "$SESSIONS_DIR/substorm")" "$MINTED" \
+  "and records exactly the string it printed on stdout"
+
+# The record directory ignores ITSELF. Five agents share this working tree; the
+# repo's .gitignore already excludes .aurora/claims/, but it belongs to no task's
+# `files:` column, so a new scratch path cannot rely on being added to it.
+expect_file "$SESSIONS_DIR/.gitignore" "the record directory ignores itself"
+OUT="$(cat "$SESSIONS_DIR/.gitignore")"; STATUS=0
+expect_out "*" "with a pattern covering everything it holds"
+
+# The claim that could not be made before this row.
+run_as - claim A
+expect_status 0 "claim with no owner and no environment resolves the record"
+expect_out "recorded today" "and says so, so a misattribution is visible in the output"
+OUT="$(cat "$CLAIMS/A.lock/owner")"; STATUS=0
+expect_eq "$OUT" "$MINTED" "the lock records the minted id, not a whoami fallback"
+
+# But NEVER a guess. Two stems recorded today is this repo's normal state -- five
+# agents were live while this was written -- and nothing on disk can say which is
+# yours, so claim refuses and lists them instead of attributing your work to
+# another agent.
+reset_state
+session_value - keogram >/dev/null
+run_as - claim A
+expect_status 2 "with two sessions recorded, claim refuses rather than choose"
+expect_out "$MINTED" "and lists the candidates, so the right one can be passed"
+expect_no_file "$CLAIMS/A.lock" "nothing is claimed while it is ambiguous"
+
+# Precedence, both directions: the file is the LAST resort, never a new source of
+# truth. An explicit argument outranks it, and so does the environment when the
+# harness happens to keep one.
+run_as - claim A keogram
+expect_status 0 "an explicit argument outranks the records"
+expect_out "CLAIMED A by keogram" "and is what gets recorded"
+
+reset_state
+run_as airglow.20260807-101500-1f3 claim A
+expect_status 0 "AURORA_AGENT still wins where it survives"
+OUT="$(cat "$CLAIMS/A.lock/owner")"; STATUS=0
+expect_eq "$OUT" "airglow.20260807-101500-1f3" "and the records are not consulted"
+
+# `session` reads the record back too: an agent whose export vanished can recover
+# its own id without knowing where the file lives.
+reset_state
+reset_sessions
+MINTED_B="$(session_value - borealis)"
+expect_eq "$(session_value -)" "$MINTED_B" \
+  "session with no stem and no environment echoes the one recorded id"
+
+# ...under the same refuse-rather-than-pick rule as claim, because it is the same
+# function answering both.
+session_value - keogram >/dev/null 2>&1
+run_as - session
+expect_status 2 "session refuses to pick between two recorded ids"
+expect_out "aurora vocabulary" "and still names the vocabulary rather than inventing one"
+
+# A record is not a claim. `session` creating no claim state is asserted further
+# up; this is the other half -- a recorded id must not make a task look taken.
+run_as - mine
+expect_out "no active claims" "a recorded session is not a claim"
+run next
+expect_status 0 "and the board still offers the work"
+expect_out "A  --  Alpha" "with the recorded stem's task still available"
+
+# Handed back, so nothing below inherits a record.
+reset_sessions
 
 # --------------------------------------------- done: the citations leg (TOOL-11)
 #
@@ -616,7 +768,7 @@ section "claim warns when a LIVE claim owns a file you are about to edit (TOOL-7
 echo    "a dep edge orders the ROWS, not the SESSIONS)"
 
 reset_state
-"$TASK" claim A neighbour >/dev/null 2>&1
+"$TASK" claim A substorm >/dev/null 2>&1
 
 # Stderr is captured SEPARATELY here on purpose. `claim` ends by calling `show`,
 # whose stdout already contains "files: crate/src/lib.rs" -- so a merged capture
@@ -625,27 +777,27 @@ reset_state
 # that the warning goes to stderr.
 CLAIM_ERR="$SANDBOX/claim-stderr"
 
-OUT="$("$TASK" claim D tester 2>"$CLAIM_ERR")"; STATUS=$?
+OUT="$("$TASK" claim D corona 2>"$CLAIM_ERR")"; STATUS=$?
 expect_status 0 "claim with a colliding live claim still succeeds (warn, not refuse)"
-expect_out "CLAIMED D by tester" "the claim itself goes through"
+expect_out "CLAIMED D by corona" "the claim itself goes through"
 
 OUT="$(cat "$CLAIM_ERR")"; STATUS=0
 expect_out "shares files with a LIVE claim" "claim warns about the collision, on stderr"
 expect_out "crate/src/lib.rs" "the warning names the shared file"
-expect_out "neighbour" "the warning names the other owner"
+expect_out "substorm" "the warning names the other owner"
 
 # Non-vacuity: the warning must be caused by the shared FILE, not merely by
 # another claim existing. C owns a file nobody else does.
-OUT="$("$TASK" claim C tester2 2>"$CLAIM_ERR")"; STATUS=$?
+OUT="$("$TASK" claim C australis 2>"$CLAIM_ERR")"; STATUS=$?
 expect_status 0 "claim a task with no shared files"
-expect_out "CLAIMED C by tester2" "the claim goes through"
+expect_out "CLAIMED C by australis" "the claim goes through"
 OUT="$(cat "$CLAIM_ERR")"; STATUS=0
 expect_no_out "shares files with a LIVE claim" "no collision warning when files are disjoint"
 
 # And it must be the LIVE claim that matters, not the static graph: with nothing
 # else claimed, the same row on the same graph must be silent.
 reset_state
-OUT="$("$TASK" claim D tester 2>"$CLAIM_ERR")"; STATUS=$?
+OUT="$("$TASK" claim D corona 2>"$CLAIM_ERR")"; STATUS=$?
 expect_status 0 "claim D with nothing else live"
 OUT="$(cat "$CLAIM_ERR")"; STATUS=0
 expect_no_out "shares files with a LIVE claim" "no warning when the overlapping row is unclaimed"
@@ -654,10 +806,10 @@ section "next -> exit 3 when nothing is available (a meaningful code:"
 echo    "flattening it to 0 makes an idle board look like work)"
 
 reset_state
-"$TASK" claim A a1 >/dev/null 2>&1
-"$TASK" claim C a2 >/dev/null 2>&1
-"$TASK" claim RECUR-X a3 >/dev/null 2>&1
-"$TASK" claim D a4 >/dev/null 2>&1
+"$TASK" claim A corona >/dev/null 2>&1
+"$TASK" claim C australis >/dev/null 2>&1
+"$TASK" claim RECUR-X keogram >/dev/null 2>&1
+"$TASK" claim D substorm >/dev/null 2>&1
 run next
 expect_status 3 "next with everything claimed or blocked"
 expect_out "NOTHING AVAILABLE" "next says so explicitly"
@@ -668,7 +820,7 @@ echo    "would have failed on before any verification leg even ran"
 
 reset_state
 write_crate green
-"$TASK" claim A tester >/dev/null 2>&1
+"$TASK" claim A corona >/dev/null 2>&1
 run "done" A
 expect_status 0 "done on a green tree"
 expect_out "tests      OK" "done ran the test leg"
@@ -699,7 +851,7 @@ expect_no_file "$CLAIMS/A.lock" "done releases the claim"
 
 if [[ -f "$DONE_DIR/A" ]]; then
   OUT="$(cat "$DONE_DIR/A")"; STATUS=0
-  expect_out "owner: tester" "marker records the owner"
+  expect_out "owner: corona" "marker records the owner"
   expect_out "finished: " "marker records the finish time"
   expect_no_out "forced: yes" "a clean completion is not marked forced"
 fi
@@ -718,7 +870,7 @@ expect_out "B  --  Beta" "completing A unblocked B"
 run "done" A
 expect_status 0 "done on an already-done task is a no-op"
 
-run claim A tester
+run claim A corona
 expect_status 1 "claim a completed task"
 
 section "done reports the OPEN ideas rows it may have just falsified (TOOL-25,"
@@ -740,7 +892,7 @@ write_sandbox_ideas \
   'IDEA-2|rejected|tester|also names A, but has already been triaged|no longer true' \
   'IDEA-3|open|tester|names crate/src/lib.rs, the file A owns|-' \
   'IDEA-4|open|tester|names neither, and must not appear|-'
-"$TASK" claim A tester >/dev/null 2>&1
+"$TASK" claim A corona >/dev/null 2>&1
 run "done" A
 expect_status 0 "done still succeeds with an ideas.tsv present"
 expect_out "may have just gone stale" "done reports the rows its completion may have falsified"
@@ -759,7 +911,7 @@ write_crate green
 write_sandbox_ideas \
   '# Synthetic idea queue.' \
   'IDEA-1|open|tester|names nothing this task owns|-'
-"$TASK" claim C tester >/dev/null 2>&1
+"$TASK" claim C corona >/dev/null 2>&1
 run "done" C
 expect_status 0 "done on a task no open idea names"
 expect_no_out "may have just gone stale" "prints nothing at all rather than a nothing-to-do line"
@@ -771,7 +923,7 @@ section "done, refusal paths -- one per verification leg"
 for mode in test_fail clippy_fail fmt_fail; do
   reset_state
   write_crate "$mode"
-  "$TASK" claim A tester >/dev/null 2>&1
+  "$TASK" claim A corona >/dev/null 2>&1
   run "done" A
   expect_status 1 "done refuses on $mode"
   expect_out "REFUSING to mark 'A' done" "$mode refusal is explicit"
@@ -784,7 +936,7 @@ echo    "(TOOL-3), so a refusal caused by a neighbour is attributable"
 
 reset_state
 write_crate clippy_fail
-"$TASK" claim A tester >/dev/null 2>&1
+"$TASK" claim A corona >/dev/null 2>&1
 run "done" A
 expect_out "Files named in the output:" "refusal lists offending files"
 expect_out "crate/src/lib.rs" "offending file is repo-relative, not manifest-relative"
@@ -792,10 +944,10 @@ expect_out "No other claims are live" "solo refusal is attributed to the reader"
 
 # The trap TOOL-3 hit three times: a completed task's claim is gone, so the
 # foreign claim must be on a DIFFERENT, still-claimed task.
-"$TASK" claim C neighbour >/dev/null 2>&1
+"$TASK" claim C substorm >/dev/null 2>&1
 run "done" A
 expect_out "Other agents hold claims right now:" "refusal names concurrent claims"
-expect_out "neighbour" "refusal names the other owner"
+expect_out "substorm" "refusal names the other owner"
 expect_out "crate/src/c.rs" "refusal names the other owner's files"
 
 section "wasm32 leg: host-green, wasm-red must still refuse (without this the"
@@ -809,7 +961,7 @@ if [[ "$WASM_READY" -eq 1 ]]; then
   else
     fail "host cargo test passes on the wasm-only breakage"
   fi
-  "$TASK" claim A tester >/dev/null 2>&1
+  "$TASK" claim A corona >/dev/null 2>&1
   run "done" A
   expect_status 1 "done refuses a breakage only the wasm32 build can see"
   expect_out "wasm32 build" "refusal identifies the wasm leg"
@@ -825,7 +977,7 @@ echo    "already broken a PLAN.md anchor, so it must go red on exactly that"
 reset_state
 write_crate green
 write_sandbox_plan broken
-"$TASK" claim C tester >/dev/null 2>&1
+"$TASK" claim C corona >/dev/null 2>&1
 run "done" C
 expect_status 1 "done refuses when a PLAN.md anchor no longer resolves"
 expect_out "citations" "the refusal identifies the citations leg"
@@ -835,7 +987,7 @@ expect_file "$CLAIMS/C.lock" "a broken citation keeps the claim"
 write_sandbox_plan clean
 reset_state
 write_crate green
-"$TASK" claim C tester >/dev/null 2>&1
+"$TASK" claim C corona >/dev/null 2>&1
 run "done" C
 expect_status 0 "and passes again once the anchor resolves"
 # C's fixture section has no checkbox, which is the shape every TOOL row has.
@@ -895,9 +1047,9 @@ EOF
 unblock_sh() {
   reset_state
   write_crate green
-  "$TASK" claim A tester >/dev/null 2>&1
+  "$TASK" claim A corona >/dev/null 2>&1
   "$TASK" "done" A >/dev/null 2>&1
-  "$TASK" claim SH tester >/dev/null 2>&1
+  "$TASK" claim SH corona >/dev/null 2>&1
 }
 
 if [[ "$SHELLCHECK_READY" -eq 1 ]]; then
@@ -972,9 +1124,9 @@ echo 'export const two = 2;' > "$SANDBOX/src/lib/fixture.ts"
 
 reset_state
 write_crate green
-"$TASK" claim A tester >/dev/null 2>&1
+"$TASK" claim A corona >/dev/null 2>&1
 "$TASK" "done" A >/dev/null 2>&1
-"$TASK" claim TS tester >/dev/null 2>&1
+"$TASK" claim TS corona >/dev/null 2>&1
 run "done" TS
 expect_status 1 "done refuses a row owning a .ts file when the web toolchain is not ready"
 expect_out ".svelte/.ts/tsconfig" "the refusal says WHY this row pays for the leg"
@@ -992,7 +1144,7 @@ write_fixture_script clean
 write_sandbox_selftest green
 reset_state
 write_crate green
-"$TASK" claim A tester >/dev/null 2>&1
+"$TASK" claim A corona >/dev/null 2>&1
 run "done" A
 expect_status 0 "a Rust-only row completes regardless of the shell toolchain"
 
@@ -1000,7 +1152,7 @@ section "--force: an escape hatch that cannot be used quietly"
 
 reset_state
 write_crate test_fail
-"$TASK" claim A tester >/dev/null 2>&1
+"$TASK" claim A corona >/dev/null 2>&1
 
 run "done" A --force
 expect_status 2 "--force without a reason"
@@ -1029,7 +1181,7 @@ echo    "would silently retire the row for good)"
 
 reset_state
 write_crate green
-"$TASK" claim RECUR-X tester >/dev/null 2>&1
+"$TASK" claim RECUR-X corona >/dev/null 2>&1
 run "done" RECUR-X
 expect_status 2 "done on a RECUR- task"
 expect_no_file "$DONE_DIR/RECUR-X" "RECUR- task gets no completion marker"
@@ -1739,7 +1891,7 @@ expect_out "Design notes for ZZ-1" "and the closing pointer is still printed"
 
 # One function, two consumers: `claim` ends by calling `show`, which is what puts
 # this in front of an agent at the moment it takes the task and has read nothing.
-OUT="$("$XREFBOX/scripts/task.sh" claim 0.4 tester 2>&1)"; STATUS=$?
+OUT="$("$XREFBOX/scripts/task.sh" claim 0.4 corona 2>&1)"; STATUS=$?
 expect_status 0 "claim a task in the xref fixture"
 expect_out "PLAN.md sections about 0.4" "claim surfaces the cross-references too"
 

@@ -16,8 +16,9 @@ non-negotiable. The task graph is `.aurora/tasks.tsv`.
 ## Start of every session
 
 ```sh
-./scripts/task.sh status     # the whole board
-./scripts/task.sh next       # what you may actually claim
+./scripts/task.sh session <stem>   # mint your id FIRST; keep the string it prints
+./scripts/task.sh status           # the whole board
+./scripts/task.sh next             # what you may actually claim
 ```
 
 **There are two queues, and you owe the second one a report.**
@@ -38,11 +39,13 @@ invitation to take a second.
 
 1. Pick one. `next` prints in priority order (the file is kept sorted, D41), so
    take the **topmost** row unless the user directs otherwise.
-2. Claim it before writing any code:
+2. Claim it before writing any code, passing the id `session` printed:
    ```sh
-   ./scripts/task.sh claim <id> <your-agent-name>
+   ./scripts/task.sh claim <id> <stem>.<session tag>
    ```
-   If this fails, another agent won the race. Re-run `next` and pick again.
+   If this fails, another agent won the race. Re-run `next` and pick again. If it
+   refuses the *owner*, you handed it a string naming nobody — see "Your agent
+   id" below; `claim` has not accepted those since D53.
 3. Read `PLAN.md` for that ID's design notes, and `AGENTS.md` for the invariants.
 4. Work **only inside the files the claim printed.** If you need a change in a
    file you do not own, stop and report it — do not edit it.
@@ -50,8 +53,10 @@ invitation to take a second.
    ```sh
    ./scripts/task.sh done <id>
    ```
-   This refuses unless `cargo test` and `clippy -D warnings` + `fmt --check` all
-   pass. Then mark the task done in `PLAN.md` — a phase row ticks its checkbox,
+   This refuses unless `cargo test`, `clippy -D warnings` + `fmt --check` and a
+   `cargo check --target wasm32-unknown-unknown` all pass (the wasm leg is
+   skipped, loudly, only when the target is not installed). Then mark the task
+   done in `PLAN.md` — a phase row ticks its checkbox,
    a `TOOL-*` row appends `… done YYYY-MM-DD` to its `###` heading — and add a
    **~10-line** entry at the top of `SESSIONS.md` (D42): what shipped, what the
    next agent must know, and the test total from your own `done` run, never a
@@ -120,19 +125,42 @@ Leave a note in `SESSIONS.md` describing how far you got and what blocked you.
 | --- | --- |
 | `./scripts/task.sh status` | Full board with states and owners |
 | `./scripts/task.sh next` | Claimable tasks; exit 3 if none |
-| `./scripts/task.sh claim <id> [who]` | Atomic claim |
-| `./scripts/task.sh done <id>` | Verify tests + clippy/fmt, then complete |
+| `./scripts/task.sh claim <id> [who]` | Atomic claim; refuses an owner naming nobody (D53) |
+| `./scripts/task.sh done <id>` | Verify tests + clippy/fmt + wasm32 check, then complete |
 | `./scripts/task.sh release <id>` | Abandon a claim |
 | `./scripts/task.sh show <id>` | Deps, files, state for one task |
 | `./scripts/task.sh mine [who]` | Active claims |
-| `./scripts/task.sh session [stem]` | Mint this session's `AURORA_AGENT`; no claim needed |
+| `./scripts/task.sh session [stem]` | Mint your id and record it; no claim needed. No stem: echo it back |
 | `./scripts/task.sh lint` | Check the coordination files; exit 1 on findings |
 
 ## Your agent id — mint it before you claim anything
 
 ```sh
-export AURORA_AGENT="$(./scripts/task.sh session borealis)"   # borealis.20260807-124512-1f3
+./scripts/task.sh session borealis          # prints borealis.20260807-124512-1f3
+./scripts/task.sh claim <id> borealis.20260807-124512-1f3   # pass it EXPLICITLY
 ```
+
+**Two commands, not an `export`, and that is the whole point of D53.** An
+`export AURORA_AGENT="$(./scripts/task.sh session <stem>)"` in one tool call has
+been measured **empty** in the next — three times now (2026-08-07 under
+`australis` and `borealis`, 2026-08-08 under `borealis` again, with `env` showing
+no `AURORA` variable at all and the shell pid changed in between). Some harnesses
+simply do not carry it. Export it if yours does; never *rely* on it.
+
+Two things follow, both enforced by `claim` rather than left to memory:
+
+- **`claim` refuses an owner that names nobody.** Not warns — refuses, with exit
+  2 and no lock created. An owner must be a vocabulary name (bare is fine) or an
+  id `session` minted. There is no `whoami`-and-pid fallback any more: it is what
+  recorded `deck-397636` as the owner of a real task, and a claim owned by
+  nobody makes `mine`, the duplicate-stem warning and stale-claim takeover
+  useless at once.
+- **`session` records what it mints**, in `.aurora/session/<stem>`. So the id is
+  recoverable without the environment: `./scripts/task.sh session` with no
+  argument echoes it back, and `claim` with no owner picks it up **when exactly
+  one session was recorded today**. With two or more it refuses and lists them
+  rather than attributing your claim to another agent — which is the normal case
+  here, so expect to pass the id explicitly.
 
 An id is `<stem>.<session tag>`. **The stem names the agent; the whole string
 names this run** (**D33**), and the two are used for different things:
@@ -151,17 +179,25 @@ names this run** (**D33**), and the two are used for different things:
 whether or not you end up claiming anything. The claimless `idea-capture` duty
 needs an id too, and that is exactly the case a claim-time mint would miss.
 
-Run with no argument and it echoes an `AURORA_AGENT` that already carries a tag,
-so re-reading your own id mid-session is safe. The suffix is optional and a bare
-name still works everywhere; you just lose the ability to tell your runs apart.
+Run with no argument and it echoes the id you already have — from `AURORA_AGENT`
+when the harness kept it, otherwise from the record `session` wrote — so
+re-reading your own id mid-session is safe. The suffix is optional and a bare
+vocabulary name still works everywhere; you just lose the ability to tell your
+runs apart.
 
 **Every concurrently running agent must use a different stem.** A suffix does
 *not* make a shared stem safe — the guards key on the stem, so two agents under
 one stem are one agent to all of them. Pick an unused name from the aurora
 vocabulary so they stay easy to tell apart: `borealis`, `australis`, `corona`,
-`airglow`, `substorm`, `keogram`. Avoid `opencode`, `agent`, `me`, and anything
-suffixed `-1` / `-a` — those are exactly the names two agents pick independently.
-Stems carry no dot, because that is the separator.
+`airglow`, `substorm`, `keogram`. `opencode`, `agent`, `me` and anything suffixed
+`-1` / `-a` are *refused* since D53, not merely discouraged — they are exactly the
+names two agents pick independently. Stems carry no dot, because that is the
+separator.
+
+A seventh name is not forbidden, just not free: `session seventh` mints
+`seventh.<tag>`, and `claim` accepts any minted id whatever its stem, because an
+id that came out of `session` names a run even when its stem is new. What is
+refused is a string that is neither — one that identifies nobody at all.
 
 `claim` warns when your stem already holds a live claim and names the holding
 session in full, so you can tell "me, an hour ago" from "someone else on my

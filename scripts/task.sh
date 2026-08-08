@@ -41,6 +41,12 @@ DONE="$ROOT/.aurora/done"
 IDEAS="$ROOT/.aurora/ideas.tsv"
 ARCH="$ROOT/.aurora/ideas-archive.tsv"
 PLAN="$ROOT/PLAN.md"
+# Where `session` records the id it minted, so `claim` can be handed a real one
+# in a harness where an exported AURORA_AGENT does not survive to the next
+# command (TOOL-28, D53). One file per STEM, written whole, never appended to.
+# Created on demand by record_session rather than here: `status` and `next` are
+# read-only and must stay that way.
+SESSIONS="$ROOT/.aurora/session"
 
 mkdir -p "$CLAIMS" "$DONE"
 
@@ -57,7 +63,11 @@ Claims:      .aurora/claims/<id>.lock/   (a directory -- mkdir is atomic)
 Completions: .aurora/done/<id>
 Agent id:    <stem>.<session tag>, e.g. corona.20260807-124512-1f3
              Ownership keys on the STEM, so a claim survives a new session.
-             The suffix is optional; a bare name works exactly as before.
+             The suffix is optional; a bare VOCABULARY name works as before.
+             `claim` REFUSES an owner that is neither (D53) -- there is no
+             whoami fallback, because it recorded owners naming nobody.
+Session ids: .aurora/session/<stem>, written by `session` and read by `claim`
+             when AURORA_AGENT did not survive to the next command.
 
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
@@ -229,6 +239,124 @@ session_tag() {
   local pid=$$ stamp
   stamp="$(date -u +%Y%m%d-%H%M%S)"
   printf '%s-%03x\n' "$stamp" "$(( pid % 4096 ))"
+}
+
+# The aurora vocabulary, in ONE place. `session`'s hint, `claim`'s refusal and
+# the shape check below all read this variable instead of spelling the six names
+# again -- a rule written twice is how `claim` and `lint` came to disagree about
+# what "shares a file" means (see awk_overlap_fns), and this one is now load
+# bearing rather than advisory.
+AURORA_STEMS="borealis australis corona airglow substorm keogram"
+
+# The shape `session` mints: <stem>.<8 digits>-<6 digits>-<3 hex>.
+#
+# In a variable because bash 3.2 requires the right-hand side of `=~` to be
+# UNQUOTED, and an inline brace-heavy regex there reads badly. Quoting it would
+# silently turn the match into a literal-string comparison, which is exactly the
+# class of failure this check exists to catch, so do not "tidy" it.
+SESSION_ID_RE='^[A-Za-z][A-Za-z0-9_-]*\.[0-9]{8}-[0-9]{6}-[0-9a-f]{3}$'
+
+# Does this owner string name SOMEBODY? (TOOL-28, D53.)
+#
+# Two accepted shapes, deliberately independent of each other:
+#   1. a vocabulary name, bare or suffixed -- D33 keeps the suffix OPTIONAL, so
+#      `airglow` stays as legal as `airglow.20260807-101500-1f3`;
+#   2. anything carrying a minted session tag, whatever its stem -- because
+#      `session <stem>` mints for any stem, and a `claim` that refused what
+#      `session` had just printed would be a tool arguing with itself. A minted
+#      id also names a RUN, which is the property the owner column needs.
+#
+# What is left over is the target: `deck-397636`, `me`, `agent`, `tester` --
+# strings that identify nobody and that nothing in this script refused before.
+# The vocabulary is therefore a convenience, not a cage: a seventh name is one
+# `session seventh` away from being claimable.
+owner_names_somebody() { # owner_names_somebody <owner-string>
+  local who="${1:-}" stem s
+  [[ -n "$who" ]] || return 1
+  [[ "$who" =~ $SESSION_ID_RE ]] && return 0
+  stem="$(stem_of "$who")"
+  for s in $AURORA_STEMS; do
+    [[ "$stem" == "$s" ]] && return 0
+  done
+  return 1
+}
+
+# Record the id `session` just minted, so a later `claim` can be handed a real
+# one without an environment variable surviving in between (TOOL-28, D53).
+#
+# The measurement this exists for, now made three times:
+# `export AURORA_AGENT="$(./scripts/task.sh session <stem>)"` in one tool call
+# reads EMPTY in the next (2026-08-07 twice, under australis and borealis;
+# 2026-08-08 again under borealis, with `env` showing no AURORA variable and the
+# shell pid changed between calls). The documented idiom cannot be complied with
+# in some harnesses, so the id has to survive on disk instead.
+#
+# One file per STEM, overwritten: the file count is bounded by the vocabulary
+# instead of growing with sessions, and two agents are required to use different
+# stems, so no two ever write the same path and there is no append race.
+#
+# The directory ignores ITSELF -- a `.gitignore` holding `*`, written when it is
+# created. A session record is per-working-tree scratch exactly like a claim
+# lock, which the repo's own .gitignore already excludes; but that file belongs
+# to no task's `files:` column, so this directory carries its own rather than
+# leaving every agent an untracked path in `git status` forever.
+record_session() { # record_session <session-id>
+  local id="${1:-}"
+  [[ -n "$id" ]] || return 0
+  mkdir -p "$SESSIONS" 2>/dev/null || return 0
+  [[ -f "$SESSIONS/.gitignore" ]] || printf '*\n' > "$SESSIONS/.gitignore"
+  printf '%s\n' "$id" > "$SESSIONS/$(stem_of "$id")"
+  return 0
+}
+
+# Session ids recorded TODAY (UTC), one per line. No ordering is claimed, and
+# none is needed: every caller either finds exactly one or refuses to choose.
+#
+# "Today" is a STRING comparison against the date the id already carries. An age
+# in hours would need `date -d` (GNU) or `date -j -f` (BSD) and this script has
+# never needed time arithmetic; bash 3.2 on macOS is the portability floor, so it
+# does not start needing it here. The cost is that crossing UTC midnight
+# mid-session drops back to passing the id explicitly -- which is what AGENTS.md
+# tells an agent to do anyway. It never degrades to a WRONG owner.
+live_sessions() {
+  local today f id
+  today="$(date -u +%Y%m%d)"
+  # An unquoted glob, so a directory that does not exist yields the literal
+  # pattern and the -f test below skips it. Dotfiles are not matched, which is
+  # how the .gitignore this directory carries stays out of the list.
+  for f in "$SESSIONS"/*; do
+    [[ -f "$f" ]] || continue
+    id="$(cat "$f")"
+    case "$id" in
+      *".$today-"*) printf '%s\n' "$id" ;;
+    esac
+  done
+  return 0
+}
+
+# How many, without a pipeline whose exit status `set -e` would inspect.
+count_lines() { # count_lines <text>
+  if [[ -z "${1:-}" ]]; then echo 0; else printf '%s\n' "$1" | wc -l | tr -d ' '; fi
+}
+
+# The advice both owner refusals end with. One copy: the two cases differ in
+# what went wrong, never in what to do about it.
+agent_id_help() {
+  local live id
+  echo "  Mint an id -- it needs no claim and creates none:" >&2
+  echo "    ./scripts/task.sh session <stem>" >&2
+  echo "  then pass the printed id to claim EXPLICITLY:" >&2
+  echo "    ./scripts/task.sh claim <id> <that id>" >&2
+  echo "  A bare vocabulary name is also accepted: $AURORA_STEMS." >&2
+  echo "  Two concurrent agents must not share one stem." >&2
+  live="$(live_sessions)"
+  if [[ -n "$live" ]]; then
+    echo "  Sessions recorded today (yours is one of these):" >&2
+    while IFS= read -r id; do
+      echo "    $id" >&2
+    done <<< "$live"
+  fi
+  return 0
 }
 
 owner_of() {
@@ -1281,9 +1409,55 @@ own_section_of() { # own_section_of <id>
 # ------------------------------------------- claim / done / release / show / mine
 
 cmd_claim() {
-  local id="${1:-}" who="${2:-${AURORA_AGENT:-$(whoami)-$$}}"
+  local id="${1:-}" who="${2:-${AURORA_AGENT:-}}"
   [[ -n "$id" ]] || { echo "usage: task.sh claim <id> [owner]" >&2; exit 2; }
   exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+
+  # ------------------------------------------------ who is claiming? (TOOL-28)
+  #
+  # In priority order: the explicit argument, then $AURORA_AGENT, then the ONE
+  # session recorded today. There is deliberately NO `$(whoami)-$$` fallback any
+  # more -- that is what wrote `deck-397636` into the owner column, a string
+  # naming no agent, which nothing anywhere refused (D37). A claim whose owner
+  # identifies nobody is worse than no claim: `mine` cannot find it, the
+  # duplicate-stem warning cannot fire on it, and stale-claim takeover has
+  # nobody to ask.
+  local live n
+  if [[ -z "$who" ]]; then
+    live="$(live_sessions)"
+    n="$(count_lines "$live")"
+    if [[ "$n" -eq 1 ]]; then
+      # The solo case, and the whole point of recording the mint: the agent ran
+      # `session`, the export did not survive, and there is exactly one id it
+      # could mean. Announced rather than assumed, so a misattribution is
+      # visible in the output instead of only in the lock file.
+      who="$live"
+      echo "note: no owner argument and AURORA_AGENT is unset; using the session" >&2
+      echo "      recorded today by 'task.sh session': $who" >&2
+    else
+      if [[ "$n" -eq 0 ]]; then
+        echo "error: no owner given, AURORA_AGENT is not set, and no session was" >&2
+        echo "  recorded today, so this claim would record nobody." >&2
+      else
+        echo "error: no owner given, AURORA_AGENT is not set, and $n sessions were" >&2
+        echo "  recorded today -- choosing between them would attribute your claim" >&2
+        echo "  to another agent, so name yours." >&2
+      fi
+      agent_id_help
+      exit 2
+    fi
+  fi
+
+  # The check itself (D53: REFUSE, not warn). It runs before the lock is created,
+  # so a refused claim leaves the board untouched.
+  if ! owner_names_somebody "$who"; then
+    echo "error: '$who' names no agent, so this claim would record nobody." >&2
+    echo "  An owner is either a name from the aurora vocabulary -- a bare stem" >&2
+    echo "  is fine, D33 keeps the suffix optional -- or an id minted by" >&2
+    echo "  'task.sh session', whose shape is <stem>.<date>-<time>-<pid>." >&2
+    agent_id_help
+    exit 2
+  fi
 
   if is_done "$id"; then
     echo "error: '$id' is already done" >&2; exit 1
@@ -1990,21 +2164,45 @@ cmd_mine() {
   return 0
 }
 
-# Mint (or echo) this session's AURORA_AGENT value. Creates NO claim state, and
-# that is a requirement rather than a happy accident -- see session_tag above.
+# Mint (or echo) this session's agent id. Creates NO claim state, and that is a
+# requirement rather than a happy accident -- see session_tag above. It DOES
+# record the id under .aurora/session/ (record_session), which is a different
+# directory for a different purpose: a claim says a task is taken, a record says
+# only "this id was minted here", and nothing reads it but `claim`'s
+# no-owner path and `session` itself.
 #
-# The value goes to STDOUT alone so both uses work:
-#   export AURORA_AGENT="$(./scripts/task.sh session corona)"
-#   ./scripts/task.sh session corona          # and read the hint on stderr
+# The value goes to STDOUT alone so all three uses work:
+#   ./scripts/task.sh session corona          # read it, hint on stderr
+#   ./scripts/task.sh session                 # read it BACK, later, no env
+#   export AURORA_AGENT="$(./scripts/task.sh session corona)"   # if it survives
 cmd_session() {
-  local stem="${1:-}" current="${AURORA_AGENT:-}"
+  local stem="${1:-}" current="${AURORA_AGENT:-}" live n id
   if [[ -z "$stem" ]]; then
     if [[ -z "$current" ]]; then
+      # No argument and no environment is EXACTLY the harness this row exists
+      # for, so read back what an earlier call recorded instead of refusing
+      # outright (TOOL-28, D53). Only when there is one: `live_sessions` never
+      # picks between two, here or in `claim`.
+      live="$(live_sessions)"
+      n="$(count_lines "$live")"
+      if [[ "$n" -eq 1 ]]; then
+        printf '%s\n' "$live"
+        echo "note: AURORA_AGENT is unset; echoed the one session recorded today" >&2
+        echo "      rather than minting a second. Pass it to claim explicitly." >&2
+        return 0
+      fi
       echo "error: no stem given and AURORA_AGENT is not set." >&2
+      if [[ "$n" -gt 1 ]]; then
+        echo "  $n sessions were recorded today and nothing here can tell which" >&2
+        echo "  is yours. Copy your own, or name a stem to mint a new one:" >&2
+        while IFS= read -r id; do
+          echo "    $id" >&2
+        done <<< "$live"
+      fi
       echo "usage: task.sh session [stem]" >&2
-      echo "  Pick an UNUSED name from the aurora vocabulary -- borealis," >&2
-      echo "  australis, corona, airglow, substorm, keogram -- and mint from it:" >&2
-      echo "    export AURORA_AGENT=\"\$(./scripts/task.sh session corona)\"" >&2
+      echo "  Pick an UNUSED name from the aurora vocabulary -- $AURORA_STEMS" >&2
+      echo "  -- and mint from it:" >&2
+      echo "    ./scripts/task.sh session corona" >&2
       exit 2
     fi
     # Already a session: echo it unchanged rather than minting a second one. A
@@ -2012,6 +2210,7 @@ cmd_session() {
     # an agent re-reading its own name mid-session is the ordinary case.
     if [[ "$current" == *.* ]]; then
       printf '%s\n' "$current"
+      record_session "$current"
       echo "note: AURORA_AGENT already names a session; echoed unchanged." >&2
       return 0
     fi
@@ -2030,16 +2229,22 @@ cmd_session() {
   local value
   value="$stem.$(session_tag)"
   printf '%s\n' "$value"
+  record_session "$value"
   echo >&2
-  echo "  export AURORA_AGENT=$value" >&2
+  echo "  ./scripts/task.sh claim <id> $value" >&2
   echo >&2
-  echo "  Set it once, before you claim anything, and keep it for the whole" >&2
-  echo "  session: it is what 'raised-by' in .aurora/ideas.tsv and the PLAN.md" >&2
-  echo "  session log record, and a name alone cannot tell two runs apart." >&2
+  echo "  Pass it EXPLICITLY, like that. An export is optional and in some" >&2
+  echo "  harnesses impossible: 'export AURORA_AGENT=\$(... session ...)' in one" >&2
+  echo "  tool call has been measured EMPTY in the next, three times (D37)." >&2
+  echo "  This id is also recorded in .aurora/session/$stem, so a later 'claim'" >&2
+  echo "  with no owner picks it up when it is the only session recorded today." >&2
+  echo "  Keep it for the whole session: it is what 'raised-by' in" >&2
+  echo "  .aurora/ideas.tsv and the PLAN.md session log record, and a name alone" >&2
+  echo "  cannot tell two runs apart." >&2
   echo "  Ownership still keys on the stem '$stem', so 'mine', 'release' and" >&2
   echo "  stale-claim takeover keep working on a claim an earlier session made." >&2
-  echo "  Stems come from the aurora vocabulary: borealis, australis, corona," >&2
-  echo "  airglow, substorm, keogram. Two concurrent agents must not share one." >&2
+  echo "  Stems come from the aurora vocabulary: $AURORA_STEMS." >&2
+  echo "  Two concurrent agents must not share one." >&2
   return 0
 }
 
