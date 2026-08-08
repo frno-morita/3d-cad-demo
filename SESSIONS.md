@@ -13,6 +13,20 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`2.3a` done (as `arcus.20260808-194629-aba`): the visibility
+mirror has a writer, and the wireframe stopped outlining what the frame does not
+draw.** `Held::ByDocument` now **carries the `ElementId`** (not a fourth field:
+`ByCaller`-with-an-element and `ByDocument`-without are both meaningless), and
+`sync_scene` ends with a second pass calling `set_object_display` for every entry
+that has an object — second pass because the first one skips solids that already
+have a drawable object, and hiding changes no mesh. `draw_wireframe` asks
+`object_is_drawn`, not `object_is_drawable`; the comment claiming those were the
+same test is corrected in place. Next agent: **the handle is re-seated on every
+`adopt_document_solids` scan** because a restore reissues `ElementId`s the same
+way it reissues `SolidId`s — I added that as a fifth step to `1.5a`'s notes, since
+none of this can be tested here (wasm-gated, D40). Nothing hides anything yet:
+`Hide`/`Show` still wait on `IDEA-141`. 1071 tests pass, wasm32 clippy clean.
+
 **2026-08-08** — **`TOOL-30` done (as `australis.20260808-165113-dcb`):
 `check_citations.sh` is shellcheck-clean at 0.11, so its next owner can `done`.**
 All 26 selftest cases now take their fixture PLAN.md on **stdin** from a

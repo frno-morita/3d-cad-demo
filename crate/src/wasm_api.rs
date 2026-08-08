@@ -139,12 +139,14 @@ use crate::command::tools::{
     BoxTool, Circle, Effect, ExtrudeCrv, FeatureSeq, Line, Outcome, Polyline, Rectangle,
     ToolContext, ToolRunner,
 };
+use crate::geometry::objects::DisplayMirror;
 use crate::geometry::seed;
 use crate::geometry::OverlayDepth;
 use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{validate_solid, SolidId};
+use crate::model::{Document, ElementId};
 use crate::renderer::Renderer;
 use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};
 use crate::snap;
@@ -584,10 +586,55 @@ fn command_registry() -> (Registry, ToolRunner) {
 struct DocumentSolid {
     solid: SolidId,
     label: String,
+    /// The colour of a solid with **no element behind it**, and the seed
+    /// [`ObjectDesc`] is created with.
+    ///
+    /// Not the resolved colour of a [`Held::ByDocument`] entry: that one's truth
+    /// is `Element::color_override` and it reaches the GPU through
+    /// [`DocumentSolid::display`], in the same [`App::sync_scene`] pass that
+    /// created the object, so no frame sees this value for it.
     color: [f32; 4],
     object: Option<ObjectId>,
-    /// What keeps this entry alive. See [`Held`].
+    /// What keeps this entry alive, and — for a solid the document holds — which
+    /// element says how it is drawn. See [`Held`].
     held: Held,
+}
+
+impl DocumentSolid {
+    /// What a frame should show for this solid: **every display channel, as one
+    /// value** (`2.3a`).
+    ///
+    /// One call rather than one per channel is `2.3`'s rule and the reason
+    /// [`DisplayMirror::from_element`] takes a whole
+    /// [`DisplayState`](crate::model::Element::display): a refresh that learned
+    /// visibility and left the colour behind would be a second reader of one
+    /// document fact, and `Lock` (D12) lands as a field there and a line here
+    /// rather than as a new call site.
+    ///
+    /// A [`Held::ByCaller`] solid resolves to [`DisplayMirror::shown`] and that
+    /// is not a default standing in for a missing element — `addBox` and friends
+    /// write nothing into the [`Document`], so being shown in the colour it was
+    /// created with is the whole truth about it.
+    fn display(&self, document: &Document) -> DisplayMirror {
+        let Held::ByDocument(element) = self.held else {
+            return DisplayMirror::shown(self.color);
+        };
+        match document.element(element) {
+            Some(element) => DisplayMirror::from_element(element.display(), DEFAULT_COLOR),
+            None => {
+                // [`App::adopt_document_solids`] re-seats this handle from the
+                // same scan that decides the entry survives at all, so a dead one
+                // means those two disagree — a defect here, not a state the
+                // document can present. Drawn, and said out loud: geometry that
+                // silently vanishes is the harder half to diagnose.
+                log::error!(
+                    "aurora: the {} names an element the document does not hold; drawing it shown",
+                    self.label
+                );
+                DisplayMirror::shown(self.color)
+            }
+        }
+    }
 }
 
 /// What keeps a solid on screen — and therefore what takes it off again.
@@ -599,7 +646,12 @@ struct DocumentSolid {
 /// * A solid a **tool** minted is the realised geometry of an
 ///   [`Element`](crate::model::Element). The document decides how long it is
 ///   drawn: the moment no element references it — an undo, a future `Delete` —
-///   it goes.
+///   it goes. The variant **carries that element** (`2.3a`), because the same
+///   fact answers a second question: how the solid is drawn. Visibility and
+///   colour live on the `Element` (`2.3`, `F0a`) and the render side keeps only
+///   a mirror, so without the handle there is nothing to refresh the mirror
+///   *from* — the entry's `label` and `color` are a cache with no element
+///   behind them, which is exactly what `F2` is to retire.
 /// * A solid the `add_*` boundary built has no element at all. `addBox`,
 ///   `addExtrusion` and `addPrism` put nothing in the
 ///   [`Document`](crate::model::Document), deliberately — see
@@ -613,8 +665,10 @@ struct DocumentSolid {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
     /// An `Element` in the document references this solid, and stops drawing it
-    /// the moment none does.
-    ByDocument,
+    /// the moment none does. The handle is that element — re-seated on every
+    /// [`App::adopt_document_solids`] scan, never assumed to outlive one, since
+    /// an undo restores the element arena's slots and generations too.
+    ByDocument(ElementId),
     /// The JS `add_*` boundary created it directly. It lives until
     /// [`Aurora::clear_objects`].
     ByCaller,
@@ -767,6 +821,14 @@ impl App {
     /// The loop is therefore over *solids missing a drawable object*, which
     /// covers both jobs at once: a freshly pushed solid has no object yet, and a
     /// rebuilt one has an object whose mesh went away.
+    ///
+    /// **The display mirror is refreshed afterwards, over every entry** (`2.3a`).
+    /// That is a second pass and not a line inside the loop above, because the
+    /// two answer different questions: the loop asks *does this solid have
+    /// geometry on the GPU*, and hiding an element changes neither the mesh nor
+    /// the object nor the [`ObjectId`]. Folded into the loop, a hide would reach
+    /// the frame only when something unrelated re-tessellated the solid — which
+    /// is the shape of bug where the model is right and the screen is not.
     fn sync_scene(&mut self) {
         if self.retarget_origin() {
             self.scene.clear_meshes();
@@ -820,6 +882,23 @@ impl App {
                     self.solids.remove(index);
                 }
             }
+        }
+
+        // Every entry that has an object, including the ones just created: an
+        // object is born [`DisplayMirror::shown`] in [`DEFAULT_COLOR`], and this
+        // is what makes a hidden element's object hidden — and an overridden
+        // colour its own — before the first frame that could show it otherwise.
+        let App {
+            scene,
+            state,
+            solids,
+            ..
+        } = self;
+        for entry in solids.iter() {
+            let Some(object) = entry.object else {
+                continue;
+            };
+            scene.set_object_display(object, entry.display(&state.document));
         }
     }
 
@@ -875,13 +954,24 @@ impl App {
         }
 
         for entry in solids.iter() {
-            // Only what is actually being drawn. `object_is_drawable` is false
-            // for the window between `clear_meshes` and the re-upload, and it is
-            // the same test `draw_order` applies, so the overlay cannot outline a
-            // solid the frame does not show.
+            // Only what the frame is actually drawing, asked through the one
+            // predicate that answers that question: `object_is_drawn` is false
+            // for the window between `clear_meshes` and the re-upload *and* for
+            // an element the document hides, and it agrees with `draw_order` by
+            // construction rather than by repeating its condition.
+            //
+            // This asked `object_is_drawable` until `2.3a`, under a comment
+            // claiming that was "the same test `draw_order` applies". True when
+            // `0.8b` wrote it, false the moment `2.3` made `draw_order`
+            // visibility-aware: a hidden solid was then shaded by nothing and
+            // outlined here, a wireframe ghost of an object that is not on
+            // screen. `object_is_drawable` is deliberately *not* visibility-aware
+            // — it is `sync_scene`'s "already set up" test, and inverting that
+            // would re-upload a hidden mesh every sync — so the fix belongs to
+            // this caller, not to it.
             if !entry
                 .object
-                .is_some_and(|object| scene.object_is_drawable(object))
+                .is_some_and(|object| scene.object_is_drawn(object))
             {
                 continue;
             }
@@ -1072,19 +1162,36 @@ impl App {
     fn adopt_document_solids(&mut self) {
         // One entry per *solid*, not per element: nothing stops two elements
         // naming one solid, and keying the other way would draw it twice and
-        // then remove it once.
-        let referenced: BTreeMap<SolidId, &'static str> = self
+        // then remove it once. When two do, the last in arena order wins — the
+        // map is built by insertion — and it wins *both* the label and the
+        // display it contributes, which is the point of carrying the two
+        // together: a solid drawn with one element's colour and another's name
+        // would be a shape no element in the document describes.
+        let referenced: BTreeMap<SolidId, (ElementId, &'static str)> = self
             .state
             .document
             .elements()
-            .filter_map(|(_, element)| Some((element.solid()?, element.class().ifc_type())))
+            .filter_map(|(id, element)| Some((element.solid()?, (id, element.class().ifc_type()))))
             .collect();
 
         // Drop first, so a command that replaced one solid with another does not
         // hold both for the width of this function.
         let App { scene, solids, .. } = self;
-        solids.retain(|entry| {
-            if entry.held == Held::ByCaller || referenced.contains_key(&entry.solid) {
+        solids.retain_mut(|entry| {
+            if let Some(&(element, _)) = referenced.get(&entry.solid) {
+                // Re-seated on every scan, not only at creation. An undo assigns
+                // a whole `Snapshot`, which restores the element arena's slots
+                // *and* its generations, so the element referencing this solid
+                // afterwards is a different `ElementId` than the one this entry
+                // was pushed with — and a stale handle resolves to nothing, which
+                // would strand the display mirror on the last value it happened
+                // to hold.
+                if matches!(entry.held, Held::ByDocument(_)) {
+                    entry.held = Held::ByDocument(element);
+                }
+                return true;
+            }
+            if entry.held == Held::ByCaller {
                 return true;
             }
             // The object goes with it. Left behind it would be a shape the user
@@ -1097,7 +1204,7 @@ impl App {
         });
 
         let drawn: BTreeSet<SolidId> = self.solids.iter().map(|entry| entry.solid).collect();
-        for (solid, label) in referenced {
+        for (solid, (element, label)) in referenced {
             if drawn.contains(&solid) {
                 continue;
             }
@@ -1108,9 +1215,11 @@ impl App {
                 // tessellation error, and both want a name that means the same
                 // thing next year.
                 label: label.to_owned(),
+                // A seed, not this entry's colour: `sync_scene` resolves the
+                // element's own in the pass below. See [`DocumentSolid::color`].
                 color: DEFAULT_COLOR,
                 object: None,
-                held: Held::ByDocument,
+                held: Held::ByDocument(element),
             });
         }
 

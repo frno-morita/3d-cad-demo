@@ -3285,7 +3285,7 @@ lives — settled first. **Until something sets the flag nothing changes today**
 which is also why the wireframe divergence is a latent defect rather than a live
 one.
 
-### 2.3a — the visibility mirror gets its one writer (filed by `2.3`, 2026-08-08)
+### 2.3a — the visibility mirror gets its one writer (filed by `2.3`, 2026-08-08) — done 2026-08-08
 
 **Evidence.** Two facts, both in `crate/src/wasm_api.rs`, which `2.3` does not
 own.
@@ -3332,6 +3332,32 @@ smaller version of one. Do not make `object_is_drawable` visibility-aware;
 land as fields on `DisplayState` and lines in `DisplayMirror::from_element`. A
 call site written as one `set_object_display` per solid inherits them; one
 written per channel does not.
+
+**Shipped 2026-08-08 as `arcus`, with three choices the brief left open.** The
+element handle went **into** `Held::ByDocument(ElementId)` rather than beside it
+as a fourth field: the two facts are the same fact — a solid the document holds
+is a solid some element describes — and a separate `Option<ElementId>` would have
+admitted `ByCaller` *with* an element and `ByDocument` *without* one, neither of
+which means anything. It is **re-seated on every `adopt_document_solids` scan**,
+not only when the entry is pushed: an undo restores the element arena's
+generations too, so the element referencing a surviving solid afterwards may be a
+different `ElementId`, and a stale one resolves to `None` — the mirror would then
+freeze on its last value with nothing reporting why. And the refresh is a
+**second pass over every entry**, not a line inside `sync_scene`'s loop, because
+that loop skips solids that already have a drawable object: hiding an element
+changes no mesh, so folding the two together would deliver a hide only when
+something unrelated re-tessellated the solid. `DocumentSolid::display` is the one
+reader of the document on the render side; a `ByCaller` solid resolves to
+`DisplayMirror::shown` and logs nothing, a `ByDocument` one whose handle is dead
+logs and draws.
+
+**Untested by construction, and it is worth knowing which half.** `wasm_api.rs`
+is `wasm32`-gated, so D40 bars a `#[cfg(test)]` module in it and `cargo check`
+would not compile one anyway: what `2.3a` adds is call-site wiring over
+`DisplayMirror`, which `geometry/objects.rs` already tests, plus the re-seat rule,
+which nothing tests. The *premise* of the re-seat rule is pure and testable
+without this file, and it is the same premise `1.5a` already exists to pin — so
+it was added to that row's notes rather than filed as a row of its own.
 
 ### 0.4b — extrusion: the operation `test_shapes.rs` is a stand-in for
 
@@ -5725,6 +5751,18 @@ died-and-came-back case, already asserted — keep it green).
   failing is not a reason to block a completion; it is a reason to say nothing.
 - `AGENTS.md` is nobody's file; if the warning needs documenting, say so in the
   report rather than editing it.
+
+**Save this file by replacing it, not by rewriting it in place** (measured by
+`arcus` while finishing `2.3a`, 2026-08-08). Bash reads a running script
+incrementally, by byte offset into the *open file*, so an in-place save while
+another agent is mid-`done` re-points that offset into the new text: my `done`
+printed `DONE 2.3a`, its PLAN/SESSIONS instructions and the newly-unblocked list,
+then died with ``syntax error near unexpected token `)' `` blamed on this file's
+very last line — the `esac` closing `scripts/task.sh#case "${1:-status}" in` —
+which is nowhere near anything that could have failed. The completion was real and complete; only the
+exit was noise, and the next agent to see it will not know that. `mv`ing a
+finished temp file over this one swaps the inode instead, and every already-open
+reader keeps the version it started with. Applies to `task_selftest.sh` equally.
 
 ### TOOL-47 — `done` cannot say whose breakage it is refusing (filed by `TOOL-31`, 2026-08-08)
 
@@ -8799,6 +8837,20 @@ hazard: `1.5` chose to drop the caches precisely because that is the change
 `0.5b` and D26 keep deferring, and it needs its own row and its own evidence.
 Do not test `Aurora::undo` — it cannot be reached from the host, which is the
 reason this row exists.
+
+**A second id space reuses too, and `2.3a` now leans on it** (added by `arcus`,
+2026-08-08). A `Snapshot` carries the `Document` as well as the `Topology`, so
+the restore reissues **`ElementId`s** on exactly the same terms: undo an element,
+mint another, and the new one takes the undone one's slot *and* generation.
+`2.3a` made that load-bearing — `crate/src/wasm_api.rs#fn adopt_document_solids`
+stores the `ElementId` that describes each drawn solid and re-seats it on every
+scan, because a handle kept across a restore either resolves to nothing (the
+mirror freezes on its last value) or resolves to a *different* element (the solid
+is drawn with someone else's colour). Add it as a fifth step, in the same style
+as step 3 and for the same reason — it is one `add_element` and one equality
+assertion on the restored `Document`, it needs nothing from `wasm_api.rs`, and it
+is what makes the re-seat rule falsifiable rather than folklore. The row's file
+list does not change.
 
 **D12 room.** None claimed. The named extension the row leaves alone is the
 revision stamp above, which `App::rebuild_overlay` and `adopt_document_solids`
