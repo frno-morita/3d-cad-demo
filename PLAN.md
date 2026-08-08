@@ -6026,6 +6026,38 @@ shape you pick, the leg that must answer "is this mine" from a `PLAN.md`
 line number is this one; the source-path comparison is only sound for the four
 Rust legs.
 
+### TOOL-50 — every `impl Tool` must be reachable from the registry (promoted from `IDEA-150`, 2026-08-08)
+
+**Evidence.** `crate/src/wasm_api.rs#fn command_registry` is the only place a
+tool becomes typeable, and it is wasm32-gated: no runner executes it (`cargo
+check` type-checks it at best), and D40 bars a `#[cfg(test)]` beside it. So a
+tool left out of the list fails **silently, with a fully green board** —
+measured, not hypothesized: `3.3`'s Box and ExtrudeCrv sat unreachable for a
+day until `TOOL-33`, found by chance. Today the function registers all six
+tools (`Line`, `Polyline`, `Rectangle`, `Circle`, `BoxTool`, `ExtrudeCrv`);
+this row is the regression guard for the seventh, in `TOOL-29`'s shape.
+
+**What done looks like.** A host-side source-scan test,
+`crate/tests/registry_reachability.rs`, pairing the two locations the way
+`crate/tests/shaders.rs` pairs each `.wgsl` with a pipeline (`TOOL-18`):
+
+- Discover implementors by scanning `crate/src/command/tools/*.rs` for
+  `impl Tool for <X>` (directory read, so a new tool file is covered the
+  moment it exists — `TOOL-18`'s property).
+- Require a matching `register::<X>` token in `crate/src/wasm_api.rs`.
+- Watch both failing directions against synthetic fixtures (`TOOL-2`'s rule —
+  a guard that has never failed is not a guard): an implemented-but-unregistered
+  tool must go red, and a registered-but-nonexistent type must go red.
+
+**What it must not do.** No proper Rust parsing — a token/regex scan over
+source text is the established, sufficient pattern (`crate/tests/purity.rs`,
+`crate/tests/shaders.rs`). Do not compile, link or execute `wasm_api.rs`. Do
+not assert registration *order* — the registry issues ids on insertion and
+matches names on lookup, so order is the reader's concern, not correctness.
+The test file is this row's only writable path: `wasm_api.rs` and
+`command/tools/` are read-only scans here, so the row stays clear of the
+queue on `wasm_api.rs` (`IDEA-159`/`IDEA-162`'s congestion).
+
 ### TOOL-49 — `done` demands a test total it does not print (filed by `TOOL-47`, 2026-08-08)
 
 **The evidence, and it is now two measurements apart.** D41/D42 require every
@@ -6063,6 +6095,26 @@ cannot pass vacuously.
 - **Do not touch the leg sequence.** `TOOL-47` moved it into
   `scripts/task.sh#run_verification`; adding a sixth output global is cheaper
   than restructuring it again.
+
+**Two riders, folded by the 2026-08-08 triage pass (`halo.20260808-202758-543`).
+Both live in this row's files and neither touches the leg sequence.**
+
+1. **`IDEA-151` — `session` must not clobber a live stem's record.**
+   `scripts/task.sh#record_session` overwrites `.aurora/session/<stem>`
+   unconditionally, which is exactly the recovery data D53 built it for:
+   measured 2026-08-08, `session substorm` clobbered the record of
+   `substorm.20260808-164746-5d5` **while that id held `F1` live**, so a later
+   claimless `session` or ownerless `claim` under the stem would have handed
+   the wrong agent its id (restored by hand). When the stem's current record
+   names a *different* id whose stem holds a live claim, refuse — or warn and
+   leave the record in place; either preserves the data. Selftest both
+   directions.
+2. **`IDEA-158` — the fmt advice names the descent.** The fmt leg's refusal
+   string (`rustfmt --edition 2021 <your files>`) gains the caveat AGENTS.md
+   carries since `TOOL-46`: `rustfmt` descends into a `mod.rs`'s declared
+   children — a neighbour's dirty file included (`--skip-children` is
+   nightly-only) — so name **leaf** files. One string, no behaviour change;
+   too small for its own row (`IDEA-7` precedent), which is why it rides.
 
 ### TOOL-28 — `claim` checks the owner it is handed (D37, promoted from `IDEA-100`, 2026-08-07) — done 2026-08-08
 
@@ -9209,7 +9261,7 @@ Filed as `1.5a`: the refusal predicate and the "what a restore invalidates" rule
 are the host-testable halves, and both want a pure module that this row could
 not create.
 
-### 3.8 — draw the document's curves (filed by `3.5`, 2026-08-08)
+### 3.8 — draw the document's curves (filed by `3.5`, 2026-08-08) — done 2026-08-08
 
 **Evidence.** `3.7` made a click place a point, so a user can draw a `Line`,
 `Polyline`, `Rectangle` or `Circle` end to end with the mouse and be shown
@@ -9242,6 +9294,40 @@ curve is a later row and needs `3.0`'s snap candidates extended to curves. No
 change to `model/` or `command/tools`: this row reads the document and draws.
 And it owns `wasm_api.rs`, which is contended — `TOOL-33`, `1.5` and `F2` are
 ahead of it in that queue, which is why the deps run through `F2`.
+
+**What shipped (2026-08-08).** `crate/src/wasm_api.rs#fn draw_curves`, the third
+producer, called between the wireframe and the preview. It walks
+`Document::curves` every frame, `windows(2)` over the corners, plus the
+wrap-around pair when `Polyline::is_closed` — so a rectangle draws four sides and
+a circle closes. Corners are model coordinates, so each goes through
+`RenderOrigin::to_render` here; a mesh does not, because `kernel::tess` already
+subtracted the offset. `OverlayDepth::Tested` in a new opaque `CURVE_COLOR`: a
+curve is model geometry, not UI, so a wall in front of it hides it, and it is
+opaque where the translucent wireframe is an annotation *over* a surface. Undo,
+`clearObjects`, `newDocument` and a load all work with no code: each replaces the
+`Snapshot`, and the producer re-reads it.
+
+**Order inside `rebuild_overlay` is now blend order, and that is recorded because
+it is invisible in the code.** The wireframe and the curves share the
+depth-tested bucket, `WIREFRAME_COLOR` is `0.85` alpha and `CURVE_COLOR` is
+opaque, so curves go second and paint over an outline crossing them rather than
+being tinted by it. The preview stays last and is `OnTop` regardless.
+
+**The one thing this row could not do is test itself, and D40 is why.** The
+closing-side rule is the whole of the logic, and it lives in a wasm32-gated file
+where no `#[cfg(test)]` module is ever compiled. It was verified by running the
+producer body verbatim against the pure `OverlayLines`, `Document` and
+`DrawnCurve` in a scratch crate outside the repo — 3 open + 4 closed + 1 line =
+8 segments, 16 vertices, all depth-tested, the ring's closing pair present
+exactly once, and the origin subtracted exactly once at a far render origin. That
+is a measurement, not a regression test: nothing in `pnpm test:core` would catch
+a future edit that dropped the `is_closed` arm. The answer is a pure
+`Polyline::segments()` in `model/curve.rs`, host-tested, leaving this producer a
+`for` loop over it — filed on the **idea** queue rather than as a task row, and
+for the same reason IDEA-162 was: the call-site swap needs `wasm_api.rs`, and
+ordering a new row against everything already queued on that file is the
+scheduling call IDEA-159 parks with the user. The brief also forbids changing
+`model/` from here.
 
 ### 1.5a — host-test the id reuse that forces undo to drop its caches (filed by `1.5`, 2026-08-08) — done 2026-08-08
 
@@ -9542,7 +9628,7 @@ as text. The shape and the reason are recorded under `3.3`, which owns
 widen this row's `files` to include that directory rather than round-tripping a
 `DVec3` through a string.
 
-### 1.4 — the wireframe view mode reaches the UI (filed by `0.8b`, 2026-08-08)
+### 1.4 — the wireframe view mode reaches the UI (filed by `0.8b`, 2026-08-08, done 2026-08-08)
 
 **Evidence.** `0.8b` exported `crate/src/wasm_api.rs#pub fn set_wireframe` and
 `crate/src/wasm_api.rs#pub fn is_wireframe`, and nothing under `src/` calls
@@ -9571,6 +9657,22 @@ surface turns out to be wrong, stop and report rather than widening into
 Both `1.3` and `3.4` restructure `state.svelte.ts` and `AppShell.svelte`, so
 wiring a toolbar button before them is rework — and it is a leaf either way, so
 nothing waits on it.
+
+**Shipped 2026-08-08** as written: `AuroraState.wireframe` mirrors the core,
+`setWireframe` writes then re-reads `isWireframe`, and `refreshViewMode` takes
+the initial value in `attach` beside `refreshPointerSettings`. The toolbar's
+`Wire` toggle is a standalone `Toggle`, not a third projection
+`ToggleGroup.Item`: the two are independent, and the group is single-select.
+
+Two facts the next reader needs. The mode is **additive** — `App::draw_wireframe`
+puts face-boundary edges *over* the shaded solids rather than replacing them, so
+this is not Rhino's Wireframe display mode and the tooltip says so; a row that
+adds real display modes should rename the control rather than overload it. And
+the flag is **app state, not document state**: neither `adopt_file` nor `reset`
+touches `App::wireframe`, so a load cannot change it and `refreshViewMode` is
+called once. The day the view mode joins the saved VIEW chunk, that call belongs
+in `#afterDocumentChange` beside the projection's read — which is there for
+exactly that reason, and the comment on `refreshViewMode` names it.
 
 ### The F-track — files: save/load and exchange formats (filed 2026-08-08, user-directed)
 
@@ -10030,7 +10132,7 @@ stop and file it.
 **D12 room.** The interface IS the named extension point (PERSISTENCE.md
 §7.4): a cloud backend later implements the same five methods.
 
-### F1b — the `DOC ` chunk must carry the curve arena (filed by `3.5`, 2026-08-08)
+### F1b — the `DOC ` chunk must carry the curve arena (filed by `3.5`, 2026-08-08) done 2026-08-08
 
 **Evidence, and it is a defect rather than a gap.** `3.5` gave `Document` a
 third arena (`crate/src/model/document.rs#pub fn add_curve`) and could **not**
@@ -10076,6 +10178,35 @@ constructor genuinely cannot reproduce the stored value (the `CPlane`/`Arc`
 case `F1a` records; a polyline is not one, because it stores what it is given).
 Do not put curves in the `TOPO` chunk: a drawn curve is model state and carries
 no topology.
+
+**Shipped as written, and it cost three files the row did not list**
+(`substorm.20260808-202757-351`, user-approved mid-session). Adding an arena to
+`DOC ` moves every byte after the element arena, which no amount of care keeps
+inside `doc.rs`:
+
+- `crate/src/persist/tests.rs` asserts an empty payload's exact length — six
+  arena counts now, not four — and is where the round-trip sweep's fixtures
+  live, so `wall_with_opening` gained an open polyline and a closed ring. It has
+  four new tests: the reserved kind tag, the three refusals a constructor makes
+  through a file, the closed flag as *data*, and a curve handle resolving after
+  a load.
+- `crate/src/persist/error.rs` gained `Part::Curves` and `Part::DrawnCurve`.
+  Reusing `Part::Curve` would have printed "an edge's curve" for a document
+  curve — two types, two tag tables, and a refusal that names the wrong one
+  sends a reader to the wrong half of the file. `LoadError::ReservedCurve` is
+  **shared** with `TOPO`'s arc, deliberately: one refusal, because neither arc
+  is constructible and the part is not what a reader needs.
+- `crate/src/persist/fixtures/v1.aurora` was **re-minted**, keeping schema 1.
+  PERSISTENCE.md §4.3.2 batches schema churn until the first release users store
+  work in, and there has been none — so a v2 with a migration path would have
+  been ceremony over a file nobody has. The licence expires with the first
+  shipped build, not with `F2`; the constant's doc comment in `tests.rs` says so
+  at the place the next agent will look.
+
+**What the next agent should know.** The curve arena's free list is written and
+checked but is always empty: `Document` has no `remove_curve` yet
+(`crate/src/model/document.rs#pub fn curves` says removal "exists to be added").
+The framing already carries it, so that row is a mutator and nothing here.
 
 ### F4 — mesh exporters: glTF, OBJ, STL (filed 2026-08-08, done 2026-08-08)
 
@@ -10206,6 +10337,12 @@ slicer for export.
 **D12 room.** Keep entity emission separate from geometry gathering, so
 Phase 6's sections arrive as a new source rather than a rewrite.
 
+**PERSISTENCE.md §6.1 is stale beside your section** (`IDEA-160`, noted by the
+2026-08-08 triage pass): it still says curved edges are *refused* by
+tessellation — false since `0.5c`, which chords curves at the D47 budget and
+keeps `TessError::CurvedEdge` only as a 16384-chord ceiling. Where §6.2
+inherits that refusal language, design against chorded output instead.
+
 ### F6 — IFC4 export, the flagship (filed 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §6.3. The mappings are pinned in code —
@@ -10233,6 +10370,11 @@ elements, later and additive. No `.ifczip`.
 **D12 room.** The SPF serializer is deliberately schema-agnostic under the
 IFC mapping: STEP AP242 later is the same Part 21 encoding with a
 different schema (PERSISTENCE.md §6.4).
+
+**PERSISTENCE.md §6.1 is stale beside your section** (`IDEA-160`, noted by the
+2026-08-08 triage pass): curved edges have been chorded, not refused, since
+`0.5c` — read §6.3's tessellation references against that, per the F5 note
+above.
 
 ### F7 — DXF import, the parser half (filed 2026-08-08)
 

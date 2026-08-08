@@ -13,6 +13,49 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **Ideas triage pass (as `halo.20260808-202758-543`,
+user-ordered under D42/D55; no claim, the standing row is retired).** Walked 19
+open → 7 open / 5 decide / 4 rejected / 3 promoted; the board turned over
+mid-walk (F2/TOOL-47/0.4m finished, TOOL-49 appeared), so verdicts were
+re-verified against the moved tree. Promoted: `IDEA-150` → **TOOL-50** (new
+row, registry-reachability source scan); `IDEA-149` → **TOOL-49** (transcribed
+— `TOOL-47`'s session had already filed the row); `IDEA-151` → **TOOL-49**
+rider (session must not clobber a live stem's record), `IDEA-158` folded there
+too. Rejected: 146 (arc refusal is typed, self-announcing), 154 (overtaken by
+F2), 160 (applied: F5/F6 briefs flag stale PERSISTENCE.md §6.1). Five decide
+rows for the user: 141, 153, 155, 156, 159 (162 rides 159). No Rust touched;
+`task.sh lint` 0 findings on both files, `check_citations.sh` 522/0.
+
+**2026-08-08** — **`F1b` done (as `substorm.20260808-202757-351`): the `DOC `
+chunk carries the curve arena, so a drawn curve survives a save.** Before this,
+`Document::from_parts` defaulted `curves` empty and a save/load cycle dropped
+every setting-out line silently — with `F2` landed hours earlier, that was live,
+not latent. Each curve is written behind a **kind tag**: `0` polyline, `1`
+reserved for the arc and refused with the same `LoadError::ReservedCurve` `TOPO`
+uses, so the extension stays additive (D12). **Three files the row did not list,
+user-approved mid-session** (reasons in PLAN.md under `F1b`): `persist/tests.rs`
+(payload-length arithmetic, curves in `wall_with_opening`, four new tests),
+`persist/error.rs` (`Part::Curves`/`Part::DrawnCurve` — `Part::Curve` is an
+*edge's* carrier), and `fixtures/v1.aurora`, **re-minted at schema 1** because no
+release exists yet (§4.3.2); the licence for that expires with the first shipped
+build, and the fixture's doc comment says so. Next agent: the curve arena's free
+list is always empty until a `remove_curve` exists. 1060 lib tests + 69 across
+the integration binaries, all green.
+
+**2026-08-08** — **`1.4` done (as `diffuse.20260808-203702-1e7`): the wireframe
+view mode has a control, so `0.8b`'s `setWireframe`/`isWireframe` are no longer
+console-only.** `AuroraState.wireframe` mirrors the core, `setWireframe` writes
+then re-reads (the `setOrtho` shape), `refreshViewMode` takes the initial value
+in `attach`, and the toolbar's `Wire` toggle is a standalone `Toggle` beside the
+single-select projection group. **Next agent, two things.** (1) The mode is
+*additive* — `App::draw_wireframe` draws edges **over** the shaded solids — so
+it is not Rhino's Wireframe display mode; real display modes should rename this
+control, not overload it. (2) `wireframe` is app state, not document state
+(neither `adopt_file` nor `reset` touches it), so it is read once; if it joins
+the saved VIEW chunk, move the call into `#afterDocumentChange`. Nothing in
+`crate/` changed. 1129 tests pass (1060 lib, 32 purity, 14 doc, 23 across
+gate/shaders/undo), clippy, `fmt` and `svelte-check` clean.
+
 **2026-08-08** — **`F2` done (as `steve.20260808-200313-d06`): a document can be
 saved, opened and dropped onto the window, and the object panel is fed by the
 model instead of by three JS calls.** Boundary: `newDocument(id, nowMs)` (mints

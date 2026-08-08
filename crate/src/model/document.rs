@@ -1086,6 +1086,11 @@ impl Document {
         &self.levels
     }
 
+    /// The drawn-curve arena, for the encoder's raw-parts read.
+    pub(crate) const fn curve_arena(&self) -> &Arena<DrawnCurve> {
+        &self.curves
+    }
+
     /// One half of the relation store, in `(kind, endpoint)` order.
     ///
     /// Deterministic without sorting, because the half is a `BTreeMap` — which is
@@ -1147,30 +1152,23 @@ impl Document {
     /// edges arrive through [`Document::link_half_unchecked`].
     ///
     /// Every value here has already been through its own checked constructor
-    /// ([`Tolerance::new`], [`Level::new`], [`MapConversion::new`]) or its arena's
+    /// ([`Tolerance::new`], [`Level::new`], [`MapConversion::new`],
+    /// [`DrawnCurve::polyline`](super::DrawnCurve::polyline)) or its arena's
     /// ([`Arena::from_raw_parts`]), which is what this constructor relies on
     /// instead of re-checking: this is the one place that lists every field, so
     /// a field added later is a compile error here rather than a value silently
     /// dropped on load.
     ///
-    /// # The curve arena is the one exception, and it is a known defect
-    ///
-    /// `3.5` added `curves` and **could not** add the parameter: the compile
-    /// error that guard produces lands in `crate/src/persist/doc.rs`, which
-    /// `3.5` does not own, and `AGENTS.md` forbids editing a file outside a
-    /// claim. So it is defaulted empty below and **a save/load cycle drops
-    /// every drawn curve** — silently, which is exactly what the paragraph
-    /// above promises cannot happen.
-    ///
-    /// Latent rather than live today: nothing outside `persist`'s own tests
-    /// calls [`encode`](crate::persist::encode) yet. The row that fixes it owns
-    /// this signature *and* the `DOC ` chunk, and it must write a **kind tag**
-    /// per curve rather than a bare point list — the file format is where the
-    /// arc extension (see [`curve`](super::curve)) becomes irreversible, and
-    /// D12 is about exactly that.
+    /// **No exceptions, again.** `3.5` had to default `curves` empty here —
+    /// the compile error the guard above produces lands in
+    /// `crate/src/persist/doc.rs`, which that row did not own — and the
+    /// consequence was a save/load cycle that dropped every drawn curve without
+    /// a word. `F1b` closed it: the arena is a parameter, so the sentence above
+    /// is true of the whole struct rather than of all of it but one field.
     pub(crate) const fn from_parts(
         elements: Arena<Element>,
         levels: Arena<Level>,
+        curves: Arena<DrawnCurve>,
         tolerance: Tolerance,
         display_unit: Unit,
         georef: Option<MapConversion>,
@@ -1178,7 +1176,7 @@ impl Document {
         Self {
             elements,
             levels,
-            curves: Arena::new(),
+            curves,
             relations: Relations {
                 forward: BTreeMap::new(),
                 backward: BTreeMap::new(),

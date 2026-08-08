@@ -28,8 +28,8 @@ use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::{Curve, SolidId, Topology};
 use crate::model::{
-    Document, ElementClass, ElementId, Level, MapConversion, Placement, ProjectedCrs, PropertySet,
-    PropertyValue, Unit,
+    Document, DrawnCurve, ElementClass, ElementId, Level, MapConversion, Placement, ProjectedCrs,
+    PropertySet, PropertyValue, Unit,
 };
 use glam::DVec3;
 
@@ -107,8 +107,9 @@ fn empty() -> Snapshot {
 }
 
 /// One wall with an opening in it: a level, a voiding relation, property sets of
-/// every value kind, a colour override, a **rotated** placement, and a
-/// georeference whose axis pair is deliberately not unit length.
+/// every value kind, a colour override, a **rotated** placement, a
+/// georeference whose axis pair is deliberately not unit length, and the two
+/// shapes a drawn curve comes in.
 fn wall_with_opening() -> Snapshot {
     let mut topology = Topology::new();
     let wall_solid = prism(&mut topology, &rectangle(4.0, 0.3), &[], 2.7, 1);
@@ -182,6 +183,36 @@ fn wall_with_opening() -> Snapshot {
     // element with nothing but a class as well as one with everything.
     let slab = document.add_element(ElementClass::Slab);
     assert!(document.assign_level(slab, Some(upper)));
+
+    // Setting-out geometry (`3.5`, carried by `F1b`): one open and one closed,
+    // because closedness is a stored flag and a codec that dropped it would
+    // round-trip the corners and lose a side. The ring's first corner is
+    // **not** repeated — that is what `closed` means — and both are off the
+    // world plane, so a decoder that rebuilt them flat would be caught.
+    let curve_tol = *document.tolerance();
+    document.add_curve(
+        DrawnCurve::polyline(
+            vec![
+                DVec3::new(-1.0, -1.0, 0.0),
+                DVec3::new(5.0, -1.0, 0.0),
+                DVec3::new(5.0, 2.5, 1.25),
+            ],
+            &curve_tol,
+        )
+        .expect("three distinct corners"),
+    );
+    document.add_curve(
+        DrawnCurve::closed_polyline(
+            vec![
+                DVec3::new(0.0, 0.0, 3.2),
+                DVec3::new(4.0, 0.0, 3.2),
+                DVec3::new(4.0, 0.3, 3.2),
+                DVec3::new(0.0, 0.3, 3.2),
+            ],
+            &curve_tol,
+        )
+        .expect("a ring of four"),
+    );
 
     Snapshot { document, topology }
 }
@@ -777,8 +808,9 @@ fn no_mutation_of_a_payload_can_panic_its_codec() {
 #[test]
 fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
     let mut payload = doc::encode(&Document::new()).expect("an empty document");
-    // tolerance (3 f64) | unit tag | georef flag | 4 counts, all zero
-    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 4 * 4 + 2 * 4);
+    // tolerance (3 f64) | unit tag | georef flag | 6 counts, all zero
+    // (slots and free list for each of the three arenas) | 2 relation halves
+    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4);
 
     let level_slots = 3 * 8 + 1 + 1;
     payload[level_slots..level_slots + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -810,6 +842,175 @@ fn a_variant_tag_this_build_does_not_know_is_refused() {
             tag: 6,
         })
     );
+}
+
+// -- drawn curves (`F1b`) ------------------------------------------------------
+
+/// A document holding one three-corner open polyline and **nothing else**, so
+/// every byte of the curve arena can be reached by arithmetic.
+fn one_curve() -> Document {
+    let mut document = Document::new();
+    let tol = *document.tolerance();
+    document.add_curve(
+        DrawnCurve::polyline(
+            vec![
+                DVec3::ZERO,
+                DVec3::new(3.0, 0.0, 0.0),
+                DVec3::new(3.0, 2.0, 0.0),
+            ],
+            &tol,
+        )
+        .expect("three distinct corners"),
+    );
+    document
+}
+
+/// Tolerance (3 f64), display unit tag, georef flag.
+const DOC_PREFIX: usize = 3 * 8 + 1 + 1;
+
+/// An arena with no slots and no free list: two zero counts.
+const EMPTY_ARENA: usize = 4 + 4;
+
+/// Where [`one_curve`]'s kind tag lands: the prefix, two empty arenas (levels,
+/// elements), then the curve arena's slot count, the slot's generation and its
+/// presence flag.
+const KIND_TAG: usize = DOC_PREFIX + 2 * EMPTY_ARENA + 4 + 4 + 1;
+
+/// And the three fields behind it: the closed flag, the corner count, the first
+/// corner.
+const CLOSED_FLAG: usize = KIND_TAG + 1;
+const CORNER_COUNT: usize = CLOSED_FLAG + 1;
+const FIRST_CORNER: usize = CORNER_COUNT + 4;
+
+/// The arc tag is **spent and refused**, on the document's curves exactly as on
+/// the topology's (`persist/topo.rs`). A build that took tag `1` for a polyline
+/// would read a future file's arc as a straight chord through its endpoints and
+/// say nothing.
+#[test]
+fn a_reserved_curve_kind_is_refused_rather_than_read_as_a_polyline() {
+    let mut payload = doc::encode(&one_curve()).expect("one curve");
+    assert_eq!(payload[KIND_TAG], 0, "the polyline tag is where it is said");
+
+    payload[KIND_TAG] = 1;
+    assert_eq!(doc::decode(&payload), Err(LoadError::ReservedCurve));
+
+    // And a kind neither this build nor the reservation knows is a refusal that
+    // names the drawn curve, not the edge carrier that shares the word.
+    payload[KIND_TAG] = 2;
+    assert_eq!(
+        doc::decode(&payload),
+        Err(LoadError::UnknownVariant {
+            part: Part::DrawnCurve,
+            tag: 2,
+        })
+    );
+}
+
+/// §4.3.3 where it bites hardest for this chunk: a file is **not** a way past
+/// `DrawnCurve`'s constructor. Each of these is a curve the drawing tool that
+/// minted it would have refused, and the refusal comes from the model type
+/// rather than from a second copy of its rule in the codec.
+#[test]
+fn a_curve_its_own_constructor_refuses_does_not_enter_through_a_file() {
+    let clean = doc::encode(&one_curve()).expect("one curve");
+    let second_corner = FIRST_CORNER + 3 * 8;
+
+    // Two corners in one place: a segment with no direction.
+    let mut collapsed = clean.clone();
+    collapsed.copy_within(FIRST_CORNER..FIRST_CORNER + 3 * 8, second_corner);
+    assert_eq!(
+        doc::decode(&collapsed),
+        Err(LoadError::Refused {
+            part: Part::DrawnCurve
+        })
+    );
+
+    // A coordinate that is not a coordinate.
+    let mut infinite = clean.clone();
+    infinite[FIRST_CORNER..FIRST_CORNER + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    assert_eq!(
+        doc::decode(&infinite),
+        Err(LoadError::Refused {
+            part: Part::DrawnCurve
+        })
+    );
+
+    // A count of one: below the minimum for either kind of polyline, and the
+    // trailing corners then read as the relation halves, which is why the
+    // constructor's refusal has to come first.
+    let mut single = clean;
+    single[CORNER_COUNT..CORNER_COUNT + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        doc::decode(&single),
+        Err(LoadError::Refused {
+            part: Part::DrawnCurve
+        })
+    );
+}
+
+/// Closedness is a **flag**, and it is data: the same four corners are two
+/// different curves depending on it, so the file has to carry it and a reader
+/// has to refuse a flag that is neither.
+#[test]
+fn closedness_is_stored_and_its_flag_is_checked() {
+    let corners = vec![
+        DVec3::ZERO,
+        DVec3::new(3.0, 0.0, 0.0),
+        DVec3::new(3.0, 2.0, 0.0),
+    ];
+    let build = |closed: bool| {
+        let mut document = Document::new();
+        let tol = *document.tolerance();
+        let curve = match closed {
+            true => DrawnCurve::closed_polyline(corners.clone(), &tol),
+            false => DrawnCurve::polyline(corners.clone(), &tol),
+        };
+        document.add_curve(curve.expect("three distinct corners"));
+        document
+    };
+
+    let open = build(false);
+    let closed = build(true);
+    assert_ne!(open, closed, "the flag is what distinguishes them");
+
+    for document in [&open, &closed] {
+        let payload = doc::encode(document).expect("one curve");
+        assert_eq!(&doc::decode(&payload).expect("its own bytes"), document);
+    }
+
+    // The flag itself is a tag, not a truthiness test: `2` is refused rather
+    // than taken for `true`, or two files would encode one document (§4.3.1).
+    let mut payload = doc::encode(&open).expect("one curve");
+    payload[CLOSED_FLAG] = 2;
+    assert_eq!(
+        doc::decode(&payload),
+        Err(LoadError::UnknownVariant {
+            part: Part::Boolean,
+            tag: 2,
+        })
+    );
+}
+
+/// A curve handle resolves to the same curve after a load, for the same reason
+/// an element handle does (§4.3.5): the arena's slot and generation are stored,
+/// not renumbered.
+#[test]
+fn a_curve_handle_still_resolves_after_a_load() {
+    let snapshot = wall_with_opening();
+    let before: Vec<_> = snapshot
+        .document
+        .curves()
+        .map(|(id, curve)| (id, curve.clone()))
+        .collect();
+    assert_eq!(before.len(), 2, "the fixture must carry curves");
+
+    let bytes = encode(&saved(snapshot)).expect("a document with curves");
+    let document = decode(&bytes).expect("its own bytes").snapshot.document;
+
+    assert_eq!(document.curve_count(), before.len());
+    for (id, curve) in before {
+        assert_eq!(document.curve(id), Some(&curve), "{id:?}");
+    }
 }
 
 /// A tolerance that is not a tolerance is refused by `Tolerance::new`, not by a
@@ -927,6 +1128,20 @@ fn a_solid_that_fails_validation_is_refused() {
 /// and that is a thing you find out from a test or from a user. The pre-release
 /// migration window (current and current−1) is narrow precisely because these
 /// exist to widen it later.
+///
+/// # Re-minted once, on 2026-08-08, and why that was allowed (`F1b`)
+///
+/// `F1b` put the curve arena in the `DOC ` chunk, which moves every byte after
+/// the element arena. The schema number did **not** move with it: §4.3.2 batches
+/// schema churn until the first release users store work in, and there has been
+/// none — `F2` put save behind a File menu hours earlier the same day, so the
+/// only `.aurora` files that exist are this one and the ones these tests build.
+/// It was regenerated from the new encoder rather than pinned beside a v2.
+///
+/// **That licence expires with the first shipped build**, not with `F2`. From
+/// then on this file is evidence rather than a convenience: a format change
+/// bumps [`SchemaVersion::CURRENT`], leaves this fixture untouched, and adds a
+/// v2 beside it.
 const FIXTURE_V1: &[u8] = include_bytes!("fixtures/v1.aurora");
 
 /// The oldest file this build can read still reads, and reads as the document it

@@ -71,6 +71,14 @@ pub enum Part {
     RelationKind,
     /// One half of the relation store.
     Relations,
+    /// The drawn-curve arena.
+    Curves,
+    /// A [`DrawnCurve`](crate::model::DrawnCurve) kind tag.
+    ///
+    /// Distinct from [`Part::Curve`], which is an *edge's* carrier: the two are
+    /// different types with different tag tables, and a refusal that named the
+    /// wrong one would send a reader to the wrong half of the file.
+    DrawnCurve,
     /// The vertex arena.
     Vertices,
     /// The edge arena.
@@ -127,6 +135,8 @@ impl Part {
             Self::PropertyValue => "a property value",
             Self::RelationKind => "a relation kind",
             Self::Relations => "the relation store",
+            Self::Curves => "the drawn-curve arena",
+            Self::DrawnCurve => "a drawn curve",
             Self::Vertices => "the vertex arena",
             Self::Edges => "the edge arena",
             Self::Loops => "the loop arena",
@@ -348,9 +358,16 @@ pub enum LoadError {
     /// will legitimately produce one is Phase 7's to add together with the codec
     /// arm that reads it.
     DerivedGeometry,
-    /// The file carries a [`Curve::Arc`](crate::kernel::topo::Curve::Arc), whose
-    /// tag is **reserved but not accepted** — see `Writer`'s counterpart,
-    /// [`SaveError::ReservedCurve`], for why.
+    /// The file carries an arc, whose tag is **reserved but not accepted** — see
+    /// `Writer`'s counterpart, [`SaveError::ReservedCurve`], for why.
+    ///
+    /// Both curve tables spend tag `1` on it and refuse it:
+    /// [`Curve::Arc`](crate::kernel::topo::Curve::Arc) in `TOPO`, and the arc
+    /// variant [`DrawnCurve`](crate::model::DrawnCurve) reserves in `DOC `
+    /// (`F1b`). One refusal for both, because a reader needs the same thing in
+    /// either case — this build cannot represent that curve — and the [`Part`]
+    /// that failed is not what distinguishes them, since neither is
+    /// constructible today.
     ReservedCurve,
     /// `HEAD`'s feature counter is not past every
     /// [`FeatureId`](crate::kernel::topo::id::FeatureId) in the file.
@@ -726,6 +743,8 @@ mod tests {
             Part::PropertyValue,
             Part::RelationKind,
             Part::Relations,
+            Part::Curves,
+            Part::DrawnCurve,
             Part::Vertices,
             Part::Edges,
             Part::Loops,

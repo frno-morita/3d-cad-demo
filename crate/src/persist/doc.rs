@@ -6,6 +6,7 @@
 //! georef             flag [ crs name | eastings | northings | height | ax | ay | scale ]
 //! levels             arena of { name | elevation }
 //! elements           arena of Element
+//! curves             arena of { kind tag | closed | corners }
 //! relations          forward half | backward half
 //! ```
 //!
@@ -35,6 +36,24 @@
 //! verbatim rebuild for the first; the second is reserved rather than accepted
 //! (see [`topo`](super::topo)).
 //!
+//! ## A drawn curve carries a kind tag, and tag `1` is spent on the arc
+//!
+//! The curve arena is written like the other two — raw parts, so slot index,
+//! generation and free list survive (§4.3.5) — but each curve is prefixed by a
+//! **kind tag** rather than being a bare list of corners. `0` is
+//! [`DrawnCurve::Polyline`]; `1` is the arc [`curve`](crate::model::curve)
+//! reserves, and [`take_drawn_curve`] refuses it with [`LoadError::ReservedCurve`],
+//! the same refusal [`topo`](super::topo) makes for a
+//! [`Curve::Arc`](crate::kernel::topo::Curve::Arc).
+//!
+//! This is the one decision here that cannot be taken back later. A point list
+//! with no tag cannot grow a second kind without a schema bump, so the tag is
+//! spent now while spending it is free (**D12**, `AGENTS.md` invariant 8:
+//! accepting a form is additive, withdrawing one is not). Nothing can *write* an
+//! arc — [`put_drawn_curve`] has one arm because the type has one variant, and
+//! the day a second lands, that `match` is a compile error rather than a curve
+//! written as a polygon.
+//!
 //! ## Both halves of the relation store are written
 //!
 //! [`Document::relations`] reads the forward half, which is the *definition* of
@@ -58,9 +77,9 @@ use crate::kernel::topo::{SolidId, TopoHandle};
 use crate::model::document::Direction;
 use crate::model::store::Arena;
 use crate::model::{
-    Document, Element, ElementClass, ElementId, GeometryError, Level, LevelId, MapConversion,
-    ModelIssue, Placement, ProjectedCrs, PropertySet, PropertyValue, Provenance, RelationKind,
-    Unit,
+    Document, DrawnCurve, Element, ElementClass, ElementId, GeometryError, Level, LevelId,
+    MapConversion, ModelIssue, Placement, ProjectedCrs, PropertySet, PropertyValue, Provenance,
+    RelationKind, Unit,
 };
 
 /// Bytes a generational handle occupies.
@@ -75,6 +94,9 @@ const PROPERTY_SET_BYTES: usize = 4 + 4;
 
 /// Fewest bytes one property can occupy: a key length and a value tag.
 const PROPERTY_BYTES: usize = 4 + 1;
+
+/// Bytes one curve corner occupies: three `f64`s.
+const POINT_BYTES: usize = 3 * 8;
 
 /// Encode a document.
 pub(super) fn encode(document: &Document) -> Result<Vec<u8>, SaveError> {
@@ -104,6 +126,15 @@ pub(super) fn encode(document: &Document) -> Result<Vec<u8>, SaveError> {
         elements.slots(),
         elements.free_list(),
         put_element,
+    )?;
+
+    let curves = document.curve_arena();
+    put_arena(
+        &mut out,
+        Part::Curves,
+        curves.slots(),
+        curves.free_list(),
+        put_drawn_curve,
     )?;
 
     for direction in [Direction::Forward, Direction::Backward] {
@@ -169,7 +200,17 @@ pub(super) fn decode(payload: &[u8]) -> Result<Document, LoadError> {
             part: Part::Elements,
         })?;
 
-    let mut document = Document::from_parts(elements, levels, tolerance, display_unit, georef);
+    // The document's own tolerance, decoded first, is what checks each curve —
+    // the same band `Document::add_curve`'s caller used to build one, so a file
+    // this build wrote is a file this build accepts.
+    let (curve_slots, curve_free) = take_arena(&mut reader, Part::Curves, |reader| {
+        take_drawn_curve(reader, &tolerance)
+    })?;
+    let curves = Arena::from_raw_parts(curve_slots, curve_free)
+        .ok_or(LoadError::MalformedArena { part: Part::Curves })?;
+
+    let mut document =
+        Document::from_parts(elements, levels, curves, tolerance, display_unit, georef);
 
     for (element, level) in assignments {
         let element = ElementId::from_entity(element);
@@ -515,6 +556,61 @@ fn take_property_value(reader: &mut Reader<'_>) -> Result<PropertyValue, LoadErr
         4 => PropertyValue::count(reader.i64()?),
         5 => PropertyValue::boolean(reader.present(Part::Boolean)?),
         _ => PropertyValue::text(take_text(reader)?),
+    })
+}
+
+// -- drawn curves -------------------------------------------------------------
+
+/// Write one drawn curve: kind tag, then the variant's own fields.
+///
+/// One arm, because [`DrawnCurve`] has one variant — and that is the guard, not
+/// a gap: the day an arc variant lands this stops compiling, which is the whole
+/// reason the model type is an enum (see [`curve`](crate::model::curve)). Tag
+/// `1` is the arc's and is **reserved**; the module header says why it is spent
+/// today.
+fn put_drawn_curve(out: &mut Vec<u8>, curve: &DrawnCurve) -> Result<(), SaveError> {
+    match curve {
+        DrawnCurve::Polyline(polyline) => {
+            put_u8(out, 0);
+            // Closedness is a flag and the first corner is stored **once**
+            // (`3.6`): a ring written with its first corner repeated reads back
+            // as a curve `Polyline::new` refuses.
+            put_present(out, polyline.is_closed());
+            put_count(out, Part::DrawnCurve, polyline.points().len())?;
+            for &point in polyline.points() {
+                put_dvec3(out, point);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Read one drawn curve, through [`DrawnCurve`]'s own constructors.
+///
+/// §4.3.3 again: a file is not a way past a check. Two corners a hair apart, a
+/// `NaN` coordinate or a two-corner "ring" are refused here exactly as the
+/// drawing tool that minted the curve would have refused them, and the band is
+/// the document's own tolerance rather than a literal.
+fn take_drawn_curve(
+    reader: &mut Reader<'_>,
+    tolerance: &Tolerance,
+) -> Result<DrawnCurve, LoadError> {
+    if reader.tag(Part::DrawnCurve, 2)? == 1 {
+        return Err(LoadError::ReservedCurve);
+    }
+    let closed = reader.present(Part::Boolean)?;
+    let count = take_len(reader, Part::DrawnCurve, POINT_BYTES)?;
+    let mut points = Vec::with_capacity(count);
+    for _ in 0..count {
+        points.push(reader.dvec3()?);
+    }
+
+    let curve = match closed {
+        true => DrawnCurve::closed_polyline(points, tolerance),
+        false => DrawnCurve::polyline(points, tolerance),
+    };
+    curve.map_err(|_| LoadError::Refused {
+        part: Part::DrawnCurve,
     })
 }
 

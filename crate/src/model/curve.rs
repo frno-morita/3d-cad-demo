@@ -48,10 +48,13 @@
 //! - **It survives for as long as the document does**, so it is a thing to
 //!   select, draw and save rather than a fact about the current session.
 //!
-//! The cost is stated so nobody has to find it: **`persist` does not write the
-//! curve arena yet**, so a save/load cycle drops every drawn curve. See
-//! [`Document::from_parts`](super::Document::from_parts) — `3.5` does not own
-//! `crate/src/persist`, and the row that fixes it is on the board.
+//! It is also **saved**: the `DOC ` chunk carries the curve arena beside the
+//! element and level arenas, in raw-parts form, so a drawn curve survives a
+//! save and its handle still resolves afterwards (`F1b`; `3.5` shipped without
+//! that, and until `F1b` a save/load cycle dropped every drawn curve
+//! silently). Each curve goes back in through the two constructors below rather
+//! than being assembled, so a file cannot be the way an unchecked curve enters
+//! the document.
 //!
 //! # D12 — exact arcs, which is why [`DrawnCurve`] is an enum
 //!
@@ -71,6 +74,15 @@
 //! a **compile error** rather than a renderer quietly drawing a polygon. That
 //! is worth the one `match` it costs today — `ExtrudeCrv` is the only reader
 //! outside tests.
+//!
+//! **The file format spends a tag on it now** (`F1b`). Every stored curve
+//! carries a kind tag, `0` is this variant's and `1` is the arc's: reserved,
+//! refused on load, and unwritable because no arm mints it. That is the one
+//! place the choice stops being reversible — a bare point list per curve could
+//! not later say "this one is an arc" without a schema bump — and it is the
+//! same trade `crate/src/persist/topo.rs` already makes for
+//! [`Curve::Arc`](crate::kernel::topo::Curve::Arc): accepting a form later is
+//! backwards-compatible, withdrawing one is not.
 
 use crate::kernel::tol::Tolerance;
 use glam::DVec3;
