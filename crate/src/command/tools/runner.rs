@@ -7,6 +7,7 @@
 //! than a convention each of Phase 3's six tools re-implements.
 
 use super::curve::CurveStore;
+use super::mint::FeatureSeq;
 use super::{Effect, Step, Tool, ToolError, Workspace};
 use crate::command::history::History;
 use crate::command::history::Snapshot;
@@ -29,6 +30,20 @@ pub struct ToolContext<'a> {
     pub state: &'a mut Snapshot,
     /// The undo ring.
     pub history: &'a mut History,
+    /// The app's one issuer of feature ids.
+    ///
+    /// **Borrowed from the app, not owned here, and there must be exactly one
+    /// per `Topology`** — [`FeatureSeq`] says why, and this is the field `3.4`
+    /// has to wire: `wasm_api.rs` already keeps a `next_feature` counter for its
+    /// own `addExtrusion` path, and that counter is the one to hand over
+    /// (`FeatureSeq::resuming_at`). A runner with its own would mint
+    /// `FeatureId(1)` into a topology that already has one, giving two
+    /// derivations the same
+    /// [`PersistentName`](crate::kernel::topo::id::PersistentName)s.
+    ///
+    /// Not in [`Snapshot`], and therefore not rolled back by undo, which is the
+    /// property that keeps a reissued name from ever naming different geometry.
+    pub features: &'a mut FeatureSeq,
 }
 
 /// What one event did.
@@ -71,7 +86,7 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
 /// use aurora::command::history::{History, Snapshot};
 /// use aurora::command::registry::Registry;
 /// use aurora::command::session::{CommandEvent, Mode, Session};
-/// use aurora::command::tools::{Line, ToolContext, ToolRunner};
+/// use aurora::command::tools::{FeatureSeq, Line, ToolContext, ToolRunner};
 ///
 /// let mut registry = Registry::new();
 /// let mut runner = ToolRunner::new();
@@ -80,12 +95,14 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
 /// let mut session = Session::new(registry);
 /// let mut state = Snapshot::default();
 /// let mut history = History::new(&state);
+/// let mut features = FeatureSeq::new();
 ///
 /// for input in ["Line", "0,0,0", "5,0,0"] {
 ///     let mut ctx = ToolContext {
 ///         session: &mut session,
 ///         state: &mut state,
 ///         history: &mut history,
+///         features: &mut features,
 ///     };
 ///     runner.handle(CommandEvent::Input(input.to_string()), &mut ctx);
 /// }
@@ -160,7 +177,7 @@ impl ToolRunner {
     /// | `Answered` | hand the answer over, ask the next question — or commit |
     /// | `Completed` | the session ended the command itself (Enter): commit what the tool has |
     /// | `Cancelled` | drop the tool. Nothing is applied and nothing is recorded |
-    /// | `OptionSet` | ignored — the seam described in the module docs |
+    /// | `OptionSet` | handed to the tool, which captures what it owns |
     /// | `Noop`, `Rejected` | nothing; a refusal leaves the prompt as it was |
     pub fn handle(&mut self, event: CommandEvent, ctx: &mut ToolContext<'_>) -> Outcome {
         let reply = ctx.session.handle(event);
@@ -174,9 +191,64 @@ impl ToolRunner {
                 self.active = None;
                 None
             }
-            Reply::Noop | Reply::OptionSet { .. } | Reply::Rejected(_) => None,
+            Reply::OptionSet { key, value } => {
+                // Setting an option does not answer the pending prompt, so there
+                // is no `Step` here and nothing to commit: the tool records it
+                // and the command carries on asking what it was asking.
+                if let Some(tool) = self.active.as_mut() {
+                    tool.set_option(key, value.as_deref());
+                }
+                None
+            }
+            Reply::Noop | Reply::Rejected(_) => None,
         };
         Outcome { reply, commit }
+    }
+
+    /// Answer the pending prompt with a point (or number, or keyword) that did
+    /// **not** come from the command line.
+    ///
+    /// This is the entry point `3.4`'s acquisition loop needs and could not add:
+    /// its pointer produces an already-snapped, already-constrained
+    /// [`Answer::Point`], and [`ToolRunner::handle`] takes a
+    /// [`CommandEvent`] — so without this the only route in is `format!` plus a
+    /// re-parse of the text just formatted. Exact for f64 in Rust, and still
+    /// absurd.
+    ///
+    /// Two things happen that a caller must not do by hand:
+    ///
+    /// - **[`Session::set_last_point`] is called for a point**, which is what
+    ///   keeps `r5,0` and Ortho's reference correct after a click. `session.rs`
+    ///   documents that setter as existing for exactly "a click, a snap, a
+    ///   gumball drag".
+    /// - **The advance/commit path is the same one a typed line takes**, so the
+    ///   one-undo-record rule and every refusal apply unchanged. A click that
+    ///   completes a command records exactly as typing the coordinates would.
+    ///
+    /// The session's own validation is bypassed — there is no text to parse and
+    /// no prompt to reject against — so the answer reaches the tool as given. A
+    /// tool is required to be total over [`Answer`] for precisely this reason
+    /// (see [`Tool::advance`]): the honest response to an answer it did not ask
+    /// for is to ask again, which is what `Line` does.
+    ///
+    /// [`Reply::Noop`] with no commit when no tool is running: there is no
+    /// question to answer, and starting one from a click is the acquisition
+    /// loop's decision, not this one's.
+    pub fn answer(&mut self, answer: &Answer, ctx: &mut ToolContext<'_>) -> Outcome {
+        if !self.is_running() {
+            return Outcome {
+                reply: Reply::Noop,
+                commit: None,
+            };
+        }
+        if let Answer::Point(point) = answer {
+            ctx.session.set_last_point(*point);
+        }
+        let commit = self.advance(answer, ctx);
+        Outcome {
+            reply: Reply::Answered(answer.clone()),
+            commit,
+        }
     }
 
     /// Build the tool for a command that just started. `None` — leaving the
@@ -245,6 +317,7 @@ impl ToolRunner {
         let result = tool.commit(&mut Workspace {
             state: &mut *ctx.state,
             curves: &mut self.curves,
+            features: &mut *ctx.features,
             tol,
         });
         let reply = ended.cloned().unwrap_or_else(|| ctx.session.finish());
@@ -260,6 +333,7 @@ mod tests {
     use super::*;
     use crate::command::registry::CommandSpec;
     use crate::command::session::{Key, Mode, Prompt};
+    use crate::command::tools::boxes::BoxTool;
     use crate::command::tools::line::Line;
     use crate::model::ElementClass;
     use glam::DVec3;
@@ -354,6 +428,7 @@ mod tests {
         session: Session,
         state: Snapshot,
         history: History,
+        features: FeatureSeq,
     }
 
     impl Bench {
@@ -365,6 +440,7 @@ mod tests {
             runner.register::<Instant>(&mut registry).expect("Instant");
             runner.register::<Marker>(&mut registry).expect("Marker");
             runner.register::<Endless>(&mut registry).expect("Endless");
+            runner.register::<BoxTool>(&mut registry).expect("Box");
             registry
                 .insert(CommandSpec::new("Wall"))
                 .expect("a command with no tool");
@@ -375,6 +451,7 @@ mod tests {
                 session: Session::new(registry),
                 state,
                 history,
+                features: FeatureSeq::new(),
             }
         }
 
@@ -383,8 +460,22 @@ mod tests {
                 session: &mut self.session,
                 state: &mut self.state,
                 history: &mut self.history,
+                features: &mut self.features,
             };
             self.runner.handle(event, &mut ctx)
+        }
+
+        /// Answer the pending prompt the way `3.4`'s acquisition loop will:
+        /// past the parser, with a point already resolved.
+        fn pick(&mut self, x: f64, y: f64, z: f64) -> Outcome {
+            let mut ctx = ToolContext {
+                session: &mut self.session,
+                state: &mut self.state,
+                history: &mut self.history,
+                features: &mut self.features,
+            };
+            self.runner
+                .answer(&Answer::Point(DVec3::new(x, y, z)), &mut ctx)
         }
 
         fn input(&mut self, text: &str) -> Outcome {
@@ -645,6 +736,204 @@ mod tests {
                 [DVec3::ZERO, DVec3::new(0.0, 9.0, 0.0)].as_slice(),
                 [DVec3::new(1.0, 0.0, 0.0), DVec3::new(1.0, 9.0, 0.0)].as_slice(),
             ]
+        );
+    }
+
+    /// The whole of `3.3` through the command line: a typed command, three
+    /// typed answers, one element with real geometry, and one undo record. The
+    /// browser is the only thing missing.
+    #[test]
+    fn a_box_typed_at_the_command_line_mints_one_undoable_element() {
+        let mut bench = Bench::new();
+        bench.input("Box");
+        bench.input("0,0,0");
+        bench.input("5,0.2,0");
+        let outcome = bench.input("3");
+
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)));
+        assert_eq!(bench.session.mode(), Mode::Idle);
+        assert_eq!(bench.elements(), 1);
+        assert_eq!(bench.history.undo_depth(), 1, "one command, one record");
+
+        let (_, element) = bench.state.document.elements().next().expect("one element");
+        assert_eq!(element.class(), ElementClass::Wall, "5 m x 200 mm x 3 m");
+        let solid = element.solid().expect("geometry");
+        let volume = bench.state.topology.solid_volume(solid).expect("a solid");
+        assert!((volume - 3.0).abs() < 1.0e-9, "{volume} m3");
+
+        // And the undo restores the topology with the document: `1.2a` put both
+        // in the ring precisely so a mint does not leak an unreferenced solid.
+        bench.history.undo(&mut bench.state).expect("one record");
+        assert_eq!(bench.elements(), 0);
+        assert_eq!(bench.state.topology.solids().len(), 0);
+    }
+
+    /// An option typed mid-command reaches the tool. The runner used to ignore
+    /// `OptionSet`, which is the seam `3.2` left and this closes.
+    #[test]
+    fn an_option_typed_mid_command_reaches_the_tool() {
+        let mut bench = Bench::new();
+        bench.input("Box");
+        bench.input("0,0,0");
+        let outcome = bench.input("Class=Column");
+
+        assert!(
+            matches!(&outcome.reply, Reply::OptionSet { key, .. } if key == "Class"),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.commit, None, "an option answers no question");
+        assert_eq!(
+            bench.session.mode(),
+            Mode::AwaitingPoint,
+            "the prompt is untouched"
+        );
+
+        bench.input("5,4,0");
+        bench.input("3");
+        let (_, element) = bench.state.document.elements().next().expect("one element");
+        assert_eq!(element.class(), ElementClass::Column);
+    }
+
+    /// An option abbreviates like every other name, and the tool receives the
+    /// canonical spelling rather than what was typed.
+    #[test]
+    fn an_abbreviated_option_reaches_the_tool_canonically() {
+        let mut bench = Bench::new();
+        bench.input("Box");
+        bench.input("C=Slab");
+        bench.input("0,0,0");
+        bench.input("5,4,0");
+        bench.input("3");
+
+        let (_, element) = bench.state.document.elements().next().expect("one element");
+        assert_eq!(
+            element.class(),
+            ElementClass::Slab,
+            "a 5x4x3 block, overridden"
+        );
+    }
+
+    /// A refused option leaves the command exactly as it was — no lost pick, no
+    /// half-set override.
+    #[test]
+    fn a_refused_option_leaves_the_command_alone() {
+        let mut bench = Bench::new();
+        bench.input("Box");
+        bench.input("0,0,0");
+        let outcome = bench.input("Colour=red");
+
+        assert!(matches!(outcome.reply, Reply::Rejected(_)), "{outcome:?}");
+        assert_eq!(bench.session.mode(), Mode::AwaitingPoint);
+        bench.input("5,4,0");
+        bench.input("3");
+        assert_eq!(bench.elements(), 1);
+    }
+
+    /// An option that names nothing is refused **at commit**, with nothing
+    /// minted: it is legal to type and only wrong once it has to resolve.
+    #[test]
+    fn an_option_naming_nothing_refuses_the_command_and_mints_nothing() {
+        let mut bench = Bench::new();
+        bench.input("Box");
+        bench.input("Class=Balustrade");
+        bench.input("0,0,0");
+        bench.input("5,4,0");
+        let outcome = bench.input("3");
+
+        assert!(
+            matches!(outcome.commit, Some(Err(ToolError::UnknownClass { .. }))),
+            "{outcome:?}"
+        );
+        assert_eq!(bench.elements(), 0);
+        assert_eq!(bench.state.topology.solids().len(), 0, "no orphan solid");
+        assert!(
+            !bench.history.can_undo(),
+            "a refused command records nothing"
+        );
+        assert_eq!(bench.session.mode(), Mode::Idle);
+    }
+
+    /// `3.4`'s entry point: a point that never went through the parser drives
+    /// the same command to the same result as typing it would.
+    #[test]
+    fn a_picked_point_answers_the_prompt_like_a_typed_one() {
+        let mut bench = Bench::new();
+        bench.input("Line");
+        let outcome = bench.pick(0.0, 0.0, 0.0);
+
+        assert_eq!(outcome.reply, Reply::Answered(Answer::Point(DVec3::ZERO)));
+        assert_eq!(outcome.commit, None, "one more point to go");
+        assert_eq!(bench.session.mode(), Mode::AwaitingPoint);
+
+        let outcome = bench.pick(5.0, 0.0, 0.0);
+        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
+        assert_eq!(curve.points(), [DVec3::ZERO, DVec3::new(5.0, 0.0, 0.0)]);
+        assert_eq!(bench.session.mode(), Mode::Idle);
+    }
+
+    /// The reason `answer` exists rather than a `format!` and a re-parse: it
+    /// sets `last_point`, so a typed relative coordinate after a click is
+    /// relative to **the click**. Without that call this reads `r5,0,0` against
+    /// the origin and draws the wrong line.
+    #[test]
+    fn a_picked_point_becomes_the_reference_a_relative_coordinate_uses() {
+        let mut bench = Bench::new();
+        bench.input("Line");
+        bench.pick(2.0, 3.0, 0.0);
+        bench.input("r5,0,0");
+
+        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
+        assert_eq!(
+            curve.points(),
+            [DVec3::new(2.0, 3.0, 0.0), DVec3::new(7.0, 3.0, 0.0)]
+        );
+    }
+
+    /// A pick that completes a command is recorded exactly once, the same as a
+    /// typed one: the entry point shares the commit path rather than copying it.
+    #[test]
+    fn a_command_finished_by_a_pick_takes_its_one_record() {
+        let mut bench = Bench::new();
+        bench.input("Marker");
+        let outcome = bench.pick(1.0, 1.0, 1.0);
+
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)));
+        assert_eq!(bench.elements(), 1);
+        assert_eq!(bench.history.undo_depth(), 1);
+    }
+
+    /// A pick with no command running is not a command starter. Deciding what a
+    /// click on empty space means is the acquisition loop's, not the runner's.
+    #[test]
+    fn a_pick_with_nothing_running_does_nothing() {
+        let mut bench = Bench::new();
+        let outcome = bench.pick(1.0, 2.0, 3.0);
+
+        assert_eq!(outcome.reply, Reply::Noop);
+        assert_eq!(outcome.commit, None);
+        assert_eq!(bench.session.mode(), Mode::Idle);
+        assert!(!bench.runner.is_running());
+    }
+
+    /// Two mints take two feature ids, and undoing between them does not hand
+    /// the second one the first's — the property that keeps two derivations from
+    /// sharing a `PersistentName`.
+    #[test]
+    fn feature_ids_do_not_roll_back_with_undo() {
+        let mut bench = Bench::new();
+        bench.input("Box");
+        bench.input("0,0,0");
+        bench.input("5,4,0");
+        bench.input("3");
+        let after_first = bench.features.peek();
+        assert!(after_first > 1, "one command spent one id");
+
+        bench.history.undo(&mut bench.state).expect("one record");
+        assert_eq!(
+            bench.features.peek(),
+            after_first,
+            "undo restores the model, never the name issuer"
         );
     }
 

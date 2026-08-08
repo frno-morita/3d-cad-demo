@@ -94,14 +94,16 @@ mod tests {
     use super::*;
     use crate::command::history::Snapshot;
     use crate::command::tools::curve::{CurveError, CurveStore};
+    use crate::command::tools::mint::FeatureSeq;
     use crate::kernel::tol::Tolerance;
 
     /// A workspace with nothing in it, and the pieces to build one. Held apart
-    /// from the `Workspace` itself because that borrows all three.
+    /// from the `Workspace` itself because that borrows all of them.
     #[derive(Debug, Default)]
     struct Bench {
         state: Snapshot,
         curves: CurveStore,
+        features: FeatureSeq,
     }
 
     impl Bench {
@@ -110,6 +112,7 @@ mod tests {
             Workspace {
                 state: &mut self.state,
                 curves: &mut self.curves,
+                features: &mut self.features,
                 tol,
             }
         }

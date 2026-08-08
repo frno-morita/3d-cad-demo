@@ -41,38 +41,45 @@
 //! a tool that cannot see where a point came from cannot be broken by one
 //! arriving from an inference line.
 //!
-//! # Options reach a tool as they are set, not at commit (a note for `3.3`)
+//! # Options reach a tool as they are set, not at commit
 //!
 //! [`Session::finish`](crate::command::session::Session::finish) takes the
 //! active command, and `Session::options` is empty once it has — including on
 //! the Enter-at-a-prompt path, where the session finishes *itself* before the
 //! runner sees anything. So a tool that needs `Height=3.2` must capture it when
 //! [`Reply::OptionSet`](crate::command::session::Reply::OptionSet) arrives, not
-//! read it back afterwards. The runner ignores that reply today because no tool
-//! here has an option to set; adding a `Tool` method for it is additive and is
-//! `3.3`'s to add, in this directory, when a tool needs one.
+//! read it back afterwards. [`Tool::set_option`] is that hook, added by `3.3`
+//! when `Class=` and `Level=` needed it; [`ElementOptions`](mint::ElementOptions)
+//! is the capture the minting tools share.
 //!
 //! # What is deliberately not here
 //!
 //! - **The acquisition loop** (pointer -> snap -> constraint -> point) is
-//!   `3.4`'s. Nothing here imports `snap` or `constraint`.
-//! - **A second tool.** The fan-out is `3.3`'s row; one proven tool is the point
-//!   of this one.
+//!   `3.4`'s. Nothing here imports `snap` or `constraint`. The *entry point* it
+//!   answers through is here — [`ToolRunner::answer`](runner::ToolRunner::answer)
+//!   — because `3.4` does not own this directory and could not add it.
 //! - **Any edit to `session.rs`, `history.rs`, `parser.rs` or `registry.rs`.**
 //!   This module extends them by consumption. `Session::finish` in particular is
 //!   called, never changed.
 
+pub mod boxes;
 pub mod curve;
+pub mod extrude_crv;
 pub mod line;
+pub mod mint;
 pub mod runner;
 
+pub use boxes::BoxTool;
 pub use curve::{CurveError, CurveStore, DrawnCurve, DrawnCurveId};
+pub use extrude_crv::ExtrudeCrv;
 pub use line::Line;
+pub use mint::{ElementOptions, FeatureSeq};
 pub use runner::{Outcome, ToolContext, ToolRunner};
 
 use crate::command::history::Snapshot;
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
+use crate::kernel::ops::extrude::ExtrudeError;
 use crate::kernel::tol::Tolerance;
 use std::fmt;
 
@@ -115,6 +122,27 @@ pub trait Tool: fmt::Debug {
     /// what the seam above allows — and the honest response to an answer a tool
     /// did not ask for is to ask again, not to guess.
     fn advance(&mut self, answer: &Answer) -> Step;
+
+    /// Take an `Option=value` the user set on this run.
+    ///
+    /// `key` is the registry's canonical spelling, never the abbreviation typed;
+    /// `value` is `None` for a bare `Key=`, which is an instruction ("no level")
+    /// rather than a missing argument, and each tool says what it means.
+    ///
+    /// **Called as the option is set, which is the whole reason it exists.** The
+    /// module docs above give the trap: by the time [`Tool::commit`] runs, the
+    /// session has taken the active command and its options with it, so an
+    /// option read back at commit is always absent. A tool that ignores its own
+    /// options is not obliged to implement this, which is why it defaults to
+    /// doing nothing — `Line` declares no options and does not.
+    ///
+    /// Setting an option does not answer a question: the pending prompt is
+    /// untouched, and this returns nothing for that reason. A tool whose next
+    /// question depends on an option asks it at the prompt after, which is where
+    /// it would have asked anyway.
+    fn set_option(&mut self, key: &str, value: Option<&str>) {
+        let _ = (key, value);
+    }
 
     /// Apply what was collected. Called exactly once, at the end of the run,
     /// whether the tool asked to commit or the user ended the command with
@@ -171,22 +199,77 @@ pub enum Effect {
 
 /// Why a tool refused to commit.
 ///
-/// One variant today because `Line` has one way to fail. It is an enum rather
-/// than a `CurveError` alias because the tools `3.3` adds fail in the kernel's
-/// terms — `ExtrudeError`, a defective solid — and widening a wrapper is
-/// additive where replacing an alias is not.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Every variant carries what the prompt has to *say*: the measurement for a
+/// geometric refusal, and the candidates for a name that resolved to nothing. A
+/// refusal a user cannot act on is barely better than none, which is the rule
+/// [`CurveError`] and [`ExtrudeError`] already follow.
+///
+/// **No longer [`Copy`] as of `3.3`**, because a rejected option has to quote
+/// what was typed. Nothing outside this module held one by value.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ToolError {
-    /// The curve the tool drew is not a curve. Carries the measurement, so the
-    /// prompt can say *why* rather than "invalid input".
+    /// The curve the tool drew is not a curve.
     Curve(CurveError),
+    /// The footprint cannot be swept into a solid.
+    Extrude(ExtrudeError),
+    /// The sweep succeeded and the B-rep it produced does not validate, so it
+    /// was removed again. The count, not the defects: a user acts on "that
+    /// outline does not make a solid", and the defects themselves are a kernel
+    /// diagnostic that belongs in the log.
+    InvalidSolid(usize),
+    /// `Class=` named no [`ElementClass`](crate::model::ElementClass).
+    UnknownClass {
+        /// What was typed.
+        typed: String,
+        /// What it could have been.
+        candidates: Vec<String>,
+    },
+    /// `Level=` named no level of this document.
+    UnknownLevel {
+        /// What was typed.
+        typed: String,
+        /// The levels the document has — empty when it has none, which is the
+        /// common case and the one worth saying out loud.
+        candidates: Vec<String>,
+    },
+    /// The tool consumes a drawn curve and the session has none.
+    NoCurveDrawn,
 }
 
 impl fmt::Display for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Curve(error) => error.fmt(f),
+            Self::Extrude(error) => error.fmt(f),
+            Self::InvalidSolid(defects) => {
+                write!(
+                    f,
+                    "the sweep produced an invalid solid, {defects} defect(s)"
+                )
+            }
+            Self::UnknownClass { typed, candidates } => {
+                write!(
+                    f,
+                    "no element class called {typed}; try {}",
+                    or_none(candidates)
+                )
+            }
+            Self::UnknownLevel { typed, candidates } => {
+                write!(f, "no level called {typed}; try {}", or_none(candidates))
+            }
+            Self::NoCurveDrawn => {
+                write!(f, "nothing has been drawn to extrude; draw a curve first")
+            }
         }
+    }
+}
+
+/// The candidate list as prose, or an honest "there are none".
+fn or_none(candidates: &[String]) -> String {
+    if candidates.is_empty() {
+        "one of none: this document has no levels".to_string()
+    } else {
+        candidates.join(", ")
     }
 }
 
@@ -195,6 +278,12 @@ impl std::error::Error for ToolError {}
 impl From<CurveError> for ToolError {
     fn from(error: CurveError) -> Self {
         Self::Curve(error)
+    }
+}
+
+impl From<ExtrudeError> for ToolError {
+    fn from(error: ExtrudeError) -> Self {
+        Self::Extrude(error)
     }
 }
 
@@ -212,6 +301,10 @@ pub struct Workspace<'a> {
     pub state: &'a mut Snapshot,
     /// The session's drawn curves. Not in the undo ring — see [`Effect`].
     pub curves: &'a mut CurveStore,
+    /// The issuer of the [`FeatureId`](crate::kernel::topo::id::FeatureId) an
+    /// extrusion derives its persistent names from. Borrowed, and deliberately
+    /// **not** in the undo ring: see [`FeatureSeq`].
+    pub features: &'a mut FeatureSeq,
     /// The working tolerance, copied out of
     /// [`Document::tolerance`](crate::model::Document::tolerance): D8 makes
     /// tolerance a document property, and `Tolerance` is `Copy`, so this is the
