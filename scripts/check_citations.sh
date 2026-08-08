@@ -100,10 +100,35 @@ if [[ "${1:-}" == "--selftest" ]]; then
   pass=0
   fail=0
 
-  case_() { # case_ <name> <expected-status> <expected-substring|-> <plan body...>
+  # The fixture body arrives on STDIN, from a heredoc quoted at its delimiter --
+  # not as single-quoted arguments. Every fixture line is markdown carrying a
+  # backticked citation, and as an argument each one read as SC2016 ("expressions
+  # don't expand in single quotes"): 19 findings under shellcheck 0.11 and none
+  # under the older build CI apt-installs, so the gate and the machine this repo
+  # is developed on disagreed about one file. That was a blocker rather than a
+  # nit, because TOOL-11 made `done` shellcheck the finishing row's own scripts:
+  # no future owner of this file could complete on 19 findings it did not write
+  # (TOOL-30). A quoted heredoc says "this is data" ONCE, at the delimiter, which
+  # is the fix TOOL-11 already applied to
+  # `scripts/task_selftest.sh#write_fixture_script`. A file-level SC2016 disable
+  # would have bought the same green run by giving up a real check everywhere in
+  # a file with ~19 places an author could genuinely mean an expansion.
+  #
+  # The heredoc bodies below are UNINDENTED on purpose, and the delimiter with
+  # them: the scanner anchors headings at `/^## /`, so indenting a fixture would
+  # change what it asserts, and `<<-` strips leading tabs only.
+  case_() { # case_ <name> <expected-status> <expected-substring|-> ; body on stdin
     local name="$1" want="$2" needle="$3"
-    shift 3
-    printf '%s\n' "$@" > "$tmp/PLAN.md"
+    # The one hazard the argument form did not have: a case written without its
+    # heredoc reads whatever stdin happens to be, which from a terminal is a hang
+    # with no message. Name it as a failure instead -- the fixture body is now
+    # invisible in the argument list, so this is the mistake to expect.
+    if [[ -t 0 ]]; then
+      printf '  FAIL  %s: no fixture heredoc -- the body goes on stdin (<<%s)\n' "$name" "'PLAN'"
+      fail=$((fail + 1))
+      return
+    fi
+    cat > "$tmp/PLAN.md"
     local out status=0
     out="$("$0" "$tmp/PLAN.md" 2>&1)" || status=$?
     if [[ "$status" -ne "$want" ]]; then
@@ -124,42 +149,50 @@ if [[ "${1:-}" == "--selftest" ]]; then
 
   echo "check_citations selftest"
 
-  case_ "a resolving anchor passes" 0 "0 findings" \
-    "## Parallel development" \
-    'The band is in `crate/src/kernel/tol.rs#pub fn near_zero`.'
+  case_ "a resolving anchor passes" 0 "0 findings" <<'PLAN'
+## Parallel development
+The band is in `crate/src/kernel/tol.rs#pub fn near_zero`.
+PLAN
 
-  case_ "a renamed or deleted item FAILS" 1 "does not contain" \
-    "## Parallel development" \
-    'Gone: `crate/src/kernel/tol.rs#fn a_name_that_is_not_in_that_file`.'
+  case_ "a renamed or deleted item FAILS" 1 "does not contain" <<'PLAN'
+## Parallel development
+Gone: `crate/src/kernel/tol.rs#fn a_name_that_is_not_in_that_file`.
+PLAN
 
-  case_ "a missing file FAILS" 1 "no such file" \
-    "## Parallel development" \
-    'Moved: `crate/src/no_such_module.rs#fn whatever`.'
+  case_ "a missing file FAILS" 1 "no such file" <<'PLAN'
+## Parallel development
+Moved: `crate/src/no_such_module.rs#fn whatever`.
+PLAN
 
-  case_ "a line number in a live section FAILS" 1 "cites a LINE NUMBER" \
-    "## Parallel development" \
-    'Old form: `crate/src/kernel/tol.rs:141`.'
+  case_ "a line number in a live section FAILS" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+Old form: `crate/src/kernel/tol.rs:141`.
+PLAN
 
-  case_ "a bare line continuation FAILS" 1 "bare line reference" \
-    "## Parallel development" \
-    'And also at `:142`.'
+  case_ "a bare line continuation FAILS" 1 "bare line reference" <<'PLAN'
+## Parallel development
+And also at `:142`.
+PLAN
 
   # The exemption is the half most likely to be "simplified" away later.
-  case_ "the same line number in the session log PASSES" 0 "0 findings" \
-    "## Session log" \
-    '**2026-08-05** — it was at `crate/src/kernel/tol.rs:141` that day.'
+  case_ "the same line number in the session log PASSES" 0 "0 findings" <<'PLAN'
+## Session log
+**2026-08-05** — it was at `crate/src/kernel/tol.rs:141` that day.
+PLAN
 
-  case_ "frozen exemption ends at the next section" 1 "cites a LINE NUMBER" \
-    "## Session log" \
-    'Dated: `crate/src/kernel/tol.rs:141`.' \
-    "## Parallel development" \
-    'Live: `crate/src/kernel/tol.rs:141`.'
+  case_ "frozen exemption ends at the next section" 1 "cites a LINE NUMBER" <<'PLAN'
+## Session log
+Dated: `crate/src/kernel/tol.rs:141`.
+## Parallel development
+Live: `crate/src/kernel/tol.rs:141`.
+PLAN
 
   # The anchor check is NOT scoped to live sections: an anchor claims something
   # exists now, wherever it is written.
-  case_ "a broken anchor in the session log still FAILS" 1 "does not contain" \
-    "## Session log" \
-    '**2026-08-05** — `crate/src/kernel/tol.rs#fn a_name_that_is_not_in_that_file`.'
+  case_ "a broken anchor in the session log still FAILS" 1 "does not contain" <<'PLAN'
+## Session log
+**2026-08-05** — `crate/src/kernel/tol.rs#fn a_name_that_is_not_in_that_file`.
+PLAN
 
   # Splitting on the FIRST `#` is what lets an anchor be arbitrary code -- the
   # anchor here opens with a second `#` and carries spaces, quotes and parens.
@@ -172,15 +205,17 @@ if [[ "${1:-}" == "--selftest" ]]; then
   # make a claim about the repo, so it should sit on the most stable literal
   # available rather than on whatever the current wave is rewriting. `lib.rs` is
   # the one file with a standing prohibition on edits (SETUP-1).
-  case_ "an anchor may contain # and spaces" 0 "0 findings" \
-    "## Parallel development" \
-    'The attribute: `crate/src/lib.rs##[cfg(target_arch = "wasm32")]`.'
+  case_ "an anchor may contain # and spaces" 0 "0 findings" <<'PLAN'
+## Parallel development
+The attribute: `crate/src/lib.rs##[cfg(target_arch = "wasm32")]`.
+PLAN
 
   # D12, measured rather than asserted: an opaque id anchor already validates,
   # so a stable-id scheme needs no change here the day someone wants one.
-  case_ "an opaque id anchor already validates (reserved GUID form)" 0 "0 findings" \
-    "## Parallel development" \
-    'Reserved: `scripts/check_citations.sh#D24`.'
+  case_ "an opaque id anchor already validates (reserved GUID form)" 0 "0 findings" <<'PLAN'
+## Parallel development
+Reserved: `scripts/check_citations.sh#D24`.
+PLAN
 
   # ------------------------------------------------------------------ TOOL-15
   #
@@ -192,43 +227,51 @@ if [[ "${1:-}" == "--selftest" ]]; then
   # would happily accept a matcher that was never wired up: a form is only
   # covered once something proves the gate can still fail on it.
 
-  case_ "a comma-separated line PAIR in a live section FAILS" 1 "cites a LINE NUMBER" \
-    "## Parallel development" \
-    'The measured case: `crate/src/camera.rs:21,30`.'
+  case_ "a comma-separated line PAIR in a live section FAILS" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+The measured case: `crate/src/camera.rs:21,30`.
+PLAN
 
-  case_ "a three-element line LIST FAILS" 1 "cites a LINE NUMBER" \
-    "## Parallel development" \
-    'Longer: `crate/src/kernel/tol.rs:141,152,163`.'
+  case_ "a three-element line LIST FAILS" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+Longer: `crate/src/kernel/tol.rs:141,152,163`.
+PLAN
 
-  case_ "a RANGE followed by a single line FAILS" 1 "cites a LINE NUMBER" \
-    "## Parallel development" \
-    'Mixed: `crate/src/kernel/tol.rs:141-144,163`.'
+  case_ "a RANGE followed by a single line FAILS" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+Mixed: `crate/src/kernel/tol.rs:141-144,163`.
+PLAN
 
-  case_ "a single line followed by a RANGE FAILS" 1 "cites a LINE NUMBER" \
-    "## Parallel development" \
-    'Mixed the other way: `src/lib/aurora/state.svelte.ts:26,74-76`.'
+  case_ "a single line followed by a RANGE FAILS" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+Mixed the other way: `src/lib/aurora/state.svelte.ts:26,74-76`.
+PLAN
 
-  case_ "a comma-SPACE separated list FAILS" 1 "cites a LINE NUMBER" \
-    "## Parallel development" \
-    'Spaced, as prose naturally is: `crate/src/camera.rs:21, 30`.'
+  case_ "a comma-SPACE separated list FAILS" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+Spaced, as prose naturally is: `crate/src/camera.rs:21, 30`.
+PLAN
 
-  case_ "a bare line-list continuation FAILS" 1 "bare line reference" \
-    "## Parallel development" \
-    'And also at `:36,41`.'
+  case_ "a bare line-list continuation FAILS" 1 "bare line reference" <<'PLAN'
+## Parallel development
+And also at `:36,41`.
+PLAN
 
   # The exemption has to cover the widened form too, or TOOL-15 quietly makes the
   # historical sections rewritable -- which is the one thing D24 refuses.
-  case_ "a line LIST in the session log PASSES" 0 "0 findings" \
-    "## Session log" \
-    '**2026-08-05** — both attributes sat at `crate/src/camera.rs:21,30` that day.'
+  case_ "a line LIST in the session log PASSES" 0 "0 findings" <<'PLAN'
+## Session log
+**2026-08-05** — both attributes sat at `crate/src/camera.rs:21,30` that day.
+PLAN
 
   # D12, and the reason the widening stops where it does: an anchor may contain a
   # colon followed by digits. `EPSG:25832` is a real literal in a real file, so
   # this is measured rather than planted. A pattern widened by matching ":digits"
   # anywhere inside the backticks would score this as a line citation.
-  case_ "an anchor containing a colon and digits still validates" 0 "0 findings" \
-    "## Parallel development" \
-    'A CRS name: `crate/src/model/georef.rs#EPSG:25832`.'
+  case_ "an anchor containing a colon and digits still validates" 0 "0 findings" <<'PLAN'
+## Parallel development
+A CRS name: `crate/src/model/georef.rs#EPSG:25832`.
+PLAN
 
   # ------------------------------------------------------------------ TOOL-19
   #
@@ -242,62 +285,70 @@ if [[ "${1:-}" == "--selftest" ]]; then
   # whitespace to break at -- which is why TOOL-15's widening is the precondition
   # for this one rather than an unrelated fix.
 
-  case_ "a WRAPPED broken anchor FAILS" 1 "does not contain" \
-    "## Parallel development" \
-    'Wrapped by the paragraph: `crate/src/kernel/tol.rs#fn' \
-    'a_name_that_is_not_in_that_file`.'
+  case_ "a WRAPPED broken anchor FAILS" 1 "does not contain" <<'PLAN'
+## Parallel development
+Wrapped by the paragraph: `crate/src/kernel/tol.rs#fn
+a_name_that_is_not_in_that_file`.
+PLAN
 
   # The count is half the failure: a wrapped citation was invisible to the
   # `grep -oE` that used to produce this number, so the headline understated the
   # checked surface. Asserting the total is what pins the counter to the matcher.
-  case_ "a WRAPPED resolving anchor is matched AND counted" 0 "1 anchored citation(s)" \
-    "## Parallel development" \
-    'The band is in `crate/src/kernel/tol.rs#pub' \
-    'fn near_zero`.'
+  case_ "a WRAPPED resolving anchor is matched AND counted" 0 "1 anchored citation(s)" <<'PLAN'
+## Parallel development
+The band is in `crate/src/kernel/tol.rs#pub
+fn near_zero`.
+PLAN
 
-  case_ "a WRAPPED comma-pair line citation FAILS" 1 "cites a LINE NUMBER" \
-    "## Parallel development" \
-    'The measured case, wrapped where prose wraps: `crate/src/camera.rs:21,' \
-    '30`.'
+  case_ "a WRAPPED comma-pair line citation FAILS" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+The measured case, wrapped where prose wraps: `crate/src/camera.rs:21,
+30`.
+PLAN
 
-  case_ "a WRAPPED bare line-list continuation FAILS" 1 "bare line reference" \
-    "## Parallel development" \
-    'And also at `:36,' \
-    '41`.'
+  case_ "a WRAPPED bare line-list continuation FAILS" 1 "bare line reference" <<'PLAN'
+## Parallel development
+And also at `:36,
+41`.
+PLAN
 
   # A reader handed the paragraph's first line, or the line the citation happens
   # to close on, cannot find the citation. The opening line is the only one that
   # locates it, and it is neither of the other two here.
-  case_ "the finding names the line the citation OPENS on" 1 "PLAN.md:4" \
-    "## Parallel development" \
-    'A paragraph whose first line carries no citation at all, so the' \
-    'buffer starts two lines above the thing being reported, and then it' \
-    'cites `crate/src/kernel/tol.rs#fn' \
-    'a_name_that_is_not_in_that_file` at the end.'
+  case_ "the finding names the line the citation OPENS on" 1 "PLAN.md:4" <<'PLAN'
+## Parallel development
+A paragraph whose first line carries no citation at all, so the
+buffer starts two lines above the thing being reported, and then it
+cites `crate/src/kernel/tol.rs#fn
+a_name_that_is_not_in_that_file` at the end.
+PLAN
 
   # The two limits on the join. Both fixtures would report a broken anchor if the
   # buffer ran on, so each fails loudly rather than silently if the join widens:
   # a paragraph that could cross a heading would make the frozen/live boundary
   # undecidable, and that boundary is the whole of D24's historical exemption.
-  case_ "a citation may not span a BLANK LINE" 0 "0 anchored citation(s)" \
-    "## Parallel development" \
-    'Opens here: `crate/src/kernel/tol.rs#fn' \
-    '' \
-    'a_name_that_is_not_in_that_file`.'
+  case_ "a citation may not span a BLANK LINE" 0 "0 anchored citation(s)" <<'PLAN'
+## Parallel development
+Opens here: `crate/src/kernel/tol.rs#fn
 
-  case_ "a citation may not span a ## HEADING" 0 "0 anchored citation(s)" \
-    "## Session log" \
-    '**2026-08-05** — opens here: `crate/src/kernel/tol.rs#fn' \
-    "## Parallel development" \
-    'a_name_that_is_not_in_that_file` closes here.'
+a_name_that_is_not_in_that_file`.
+PLAN
+
+  case_ "a citation may not span a ## HEADING" 0 "0 anchored citation(s)" <<'PLAN'
+## Session log
+**2026-08-05** — opens here: `crate/src/kernel/tol.rs#fn
+## Parallel development
+a_name_that_is_not_in_that_file` closes here.
+PLAN
 
   # The exemption has to survive the join too, for TOOL-15's reason: a widening
   # that quietly makes the historical sections rewritable is the one thing D24
   # refuses.
-  case_ "a WRAPPED line citation in the session log PASSES" 0 "0 findings" \
-    "## Session log" \
-    '**2026-08-05** — both attributes sat at `crate/src/camera.rs:21,' \
-    '30` that day.'
+  case_ "a WRAPPED line citation in the session log PASSES" 0 "0 findings" <<'PLAN'
+## Session log
+**2026-08-05** — both attributes sat at `crate/src/camera.rs:21,
+30` that day.
+PLAN
 
   echo
   echo "check_citations selftest: $pass passed, $fail failed"

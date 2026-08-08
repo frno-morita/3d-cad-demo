@@ -5223,7 +5223,7 @@ selftest**: `scripts/check_citations.sh#frozen exemption ends at the next sectio
 uses a section heading in its fixture, so confirm it does not depend on the
 removed entry specifically.
 
-### TOOL-30 — `check_citations.sh` is clean only on CI's shellcheck (filed by `TOOL-11`, 2026-08-08)
+### TOOL-30 — `check_citations.sh` is clean only on CI's shellcheck (filed by `TOOL-11`, 2026-08-08) — done 2026-08-08
 
 **The evidence, measured 2026-08-08 on the machine this repo is developed on.**
 `shellcheck 0.11.0` reports **19 SC2016 findings** in `scripts/check_citations.sh`,
@@ -5264,6 +5264,21 @@ that writes it.
 **One trap to carry over**, also from `TOOL-11`: a comment line that *opens* with
 `# shellcheck` parses as a directive, not prose (SC1073/SC1072). Keep the word
 mid-line when writing about the tool.
+
+**What shipped, 2026-08-08.** The recommended fix, applied to all 26 cases:
+`scripts/check_citations.sh#body on stdin` now takes the fixture PLAN.md on
+**stdin** from a `<<'PLAN'` heredoc instead of as trailing single-quoted
+arguments, so the quoting happens once at the delimiter and a backtick in a
+fixture is data rather than a candidate expansion. `shellcheck 0.11.0` exits 0 on
+the file (19 → 0), CI's older build is unaffected because the findings it never
+emitted are simply gone, and the selftest still reports **26 passed, 0 failed**
+with every case name and body byte-identical to before. Two notes for whoever
+edits these fixtures next, both written into the file: the heredoc bodies and
+their delimiters are **unindented on purpose** — the scanner anchors headings at
+`/^## /`, and `<<-` strips tabs only, never spaces — and `case_` now refuses with
+a named failure when stdin is a terminal, because the one hazard the argument
+form did not have is a case written without its heredoc, which otherwise blocks
+on stdin with no message. `.github/workflows/ci.yml` was not touched.
 
 ### TOOL-31 — clippy has never seen the JS boundary (filed by `2.1a`, 2026-08-08) — done 2026-08-08
 

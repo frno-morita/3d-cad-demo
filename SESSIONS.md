@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-30` done (as `australis.20260808-165113-dcb`):
+`check_citations.sh` is shellcheck-clean at 0.11, so its next owner can `done`.**
+All 26 selftest cases now take their fixture PLAN.md on **stdin** from a
+`<<'PLAN'` heredoc instead of trailing single-quoted arguments — the fix TOOL-11
+used in `task_selftest.sh` — which clears 19 SC2016 findings the older shellcheck
+CI installs never emitted. No blanket disable, no CI pin, `ci.yml` untouched.
+Case names and bodies are byte-identical, still 26 passed / 0 failed. Next agent
+editing those fixtures: the heredoc bodies and delimiters are **unindented on
+purpose** (the scanner anchors `/^## /`; `<<-` strips tabs only), and `case_`
+now fails by name when stdin is a terminal, so a case written without its
+heredoc says so instead of hanging. 1071 tests pass; `done` was refused ~35 min
+by F1's in-flight `persist/` and `store.rs` — waited it out, did not force.
+
 **2026-08-08** — **`1.5` done (as `airglow.20260808-164833-84c`): the undo ring
 can finally be spent.** `Aurora::undo`/`redo` cross, Ctrl+Z / Ctrl+Shift+Z /
 Ctrl+Y bind at `<svelte:window>` in `AppShell.svelte` (global on purpose — the
