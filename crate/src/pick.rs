@@ -34,10 +34,25 @@
 //! radius is compared against, so a correction applied to one and not the other
 //! makes the gumball and the snapper disagree about how far the pointer is from
 //! the same segment.
+//!
+//! # Retained geometry and the scene walk (`2.2`)
+//!
+//! [`PickMesh`] is the CPU copy of an uploaded mesh, [`ray_mesh`] finds the
+//! nearest triangle in one, [`ray_mesh_placed`] does it for a *placed* instance,
+//! and [`raycast`] walks a whole scene to the nearest [`ObjectId`].
+//!
+//! **All four are here rather than in `scene.rs`, and that is the point of the
+//! task.** `lib.rs` gates `mod scene` to `wasm32` and `cargo check` does not
+//! compile `#[cfg(test)]` at all (D39/D40), so an intersection loop written
+//! there would be asserted on by nothing. What `scene.rs` keeps is the part that
+//! genuinely names the GPU: build a [`PickMesh`] beside the vertex buffer, and
+//! hand this module an iterator over the objects a frame would draw.
 
 use crate::camera::Ray;
+use crate::geometry::objects::{ObjectId, RenderPlacement};
+use crate::geometry::MeshData;
 use crate::kernel::tol::Tolerance;
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 
 /// Where a ray met a triangle.
 ///
@@ -92,6 +107,26 @@ impl TriangleHit {
     /// has otherwise no reason to compute.
     pub const fn front_facing(&self) -> bool {
         self.front_facing
+    }
+
+    /// The same hit, re-expressed in a space related to this one by an affine
+    /// map: `t` rescaled to the other space's metres, and the reported side
+    /// flipped when the map reverses orientation.
+    ///
+    /// Private, and the only way a `TriangleHit` is built outside
+    /// [`ray_triangle`] — [`ray_mesh_placed`] is the caller and the reasoning is
+    /// there. `u` and `v` are carried through untouched because barycentric
+    /// coordinates are affine invariants: the hit is at the same point of the
+    /// same triangle whichever space it is named in.
+    const fn remapped(self, t: f64, flip_facing: bool) -> Self {
+        Self {
+            t,
+            u: self.u,
+            v: self.v,
+            // `!=` is xor on bools: an orientation-reversing map turns the front
+            // of a triangle into its back.
+            front_facing: self.front_facing != flip_facing,
+        }
     }
 }
 
@@ -415,6 +450,357 @@ pub fn ray_segment_nearest(ray: &Ray, a: DVec3, b: DVec3) -> (f64, DVec3) {
         if candidate.0 < best.0 {
             best = candidate;
         }
+    }
+    best
+}
+
+/// The CPU copy of an uploaded mesh, kept so that picking has geometry to run
+/// against: positions and triangles, and nothing else.
+///
+/// # Why a copy at all
+///
+/// The uploaded buffers cannot answer. `GpuMesh::upload` creates both with
+/// `VERTEX` / `INDEX` usage only, so reading one back needs `COPY_SRC`, a
+/// staging buffer and an async map — per pick, across the JS boundary, against
+/// invariant 6. The `&MeshData` it was handed is dropped at the end of
+/// `Scene::add_mesh`. So the choice is to retain a copy or to re-tessellate the
+/// solid on every click; retaining is what makes picking agree with what is on
+/// screen *by construction*, because both are built from one `&MeshData` in one
+/// statement and replaced together when the mesh is re-uploaded.
+///
+/// # Positions and indices, not a `MeshData` clone
+///
+/// Normals and vertex colours are for shading and picking never reads them, so
+/// a clone would retain 24 of every 36 bytes for nothing.
+///
+/// # f64, though it was widened from f32
+///
+/// No precision is recovered — the values arrive already quantised by the
+/// vertex buffer — but invariant 2 says model coordinates are not *stored* as
+/// f32, and this is kernel-side geometry that only f64 math consumes. Widening
+/// once here also keeps it out of the inner loop. The extension it leaves room
+/// for is named in this module's header and in `0.5c`: picking refines a
+/// tessellation hit to the exact surface, and the exact surface is f64
+/// throughout, so a producer that fills a `PickMesh` from the kernel rather than
+/// from `MeshData` needs no change to this type (D12).
+///
+/// # Space
+///
+/// Mesh-local, i.e. whatever space its vertex buffer is in — **render** space
+/// today, since `tess.rs` subtracts the render origin before upload and objects
+/// are placed with [`RenderPlacement`]. `PickMesh` itself names no space; the
+/// contract is only that a ray and a placement handed to [`raycast`] are in the
+/// same one as each other. That is why the offset cannot go stale here the way
+/// `PLAN.md` warned it could: nothing in this type is expressed relative to an
+/// origin it did not come packaged with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickMesh {
+    positions: Vec<DVec3>,
+    /// Kept as whole triples so a triangle's index is its index in the source
+    /// index buffer — see [`PickMesh::triangle`].
+    triangles: Vec<[u32; 3]>,
+    /// Local-space bounds, the broad phase for this mesh. `None` for an empty
+    /// mesh, and for one holding a non-finite position — in which case
+    /// [`ray_mesh`] tests every triangle rather than dropping the mesh, since
+    /// one bad vertex does not make the other triangles unpickable.
+    bounds: Option<Aabb>,
+}
+
+impl PickMesh {
+    /// Retain positions and an index buffer.
+    ///
+    /// Indices are **not** validated here. A triple naming a vertex that does
+    /// not exist is skipped at intersection time instead, so that dropping it
+    /// cannot renumber the triangles after it — the index is a key (see
+    /// [`PickMesh::triangle`]), and a key that shifts depending on the data is
+    /// not a key. A trailing partial triple is ignored.
+    pub fn new(positions: impl IntoIterator<Item = DVec3>, indices: &[u32]) -> Self {
+        let positions: Vec<DVec3> = positions.into_iter().collect();
+        Self {
+            bounds: Aabb::from_points(positions.iter().copied()),
+            triangles: indices
+                .chunks_exact(3)
+                .map(|t| [t[0], t[1], t[2]])
+                .collect(),
+            positions,
+        }
+    }
+
+    /// Retain the pickable half of a mesh on its way to the GPU.
+    ///
+    /// Constructed here rather than as a `MeshData` method because
+    /// `geometry/mod.rs` belongs to `0.8` and `2.2` may not edit it.
+    pub fn from_mesh(mesh: &MeshData) -> Self {
+        Self::new(
+            mesh.vertices
+                .iter()
+                .map(|v| Vec3::from_array(v.position).as_dvec3()),
+            &mesh.indices,
+        )
+    }
+
+    /// Triangles in the mesh, including any whose indices are out of range.
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.triangles.is_empty()
+    }
+
+    /// Local-space bounds, or `None` when there is nothing finite to bound.
+    pub const fn bounds(&self) -> Option<Aabb> {
+        self.bounds
+    }
+
+    /// The corners of one triangle, or `None` if `index` is past the end or the
+    /// triangle names a vertex that does not exist.
+    ///
+    /// **`index` is the same number `MeshHit::triangle` reports**, and it counts
+    /// triples of the index buffer this was built from. That is what makes it
+    /// usable as a key: sub-object selection (Phase 2) needs a triangle -> face
+    /// map, and the map is built from the same tessellation that filled this
+    /// buffer. Building the map is not this task's (D12: leave room, write
+    /// today's code); handing back the index it will be keyed on is, because
+    /// adding it later changes the return type at every call site.
+    pub fn triangle(&self, index: usize) -> Option<(DVec3, DVec3, DVec3)> {
+        let [a, b, c] = *self.triangles.get(index)?;
+        Some((
+            *self.positions.get(a as usize)?,
+            *self.positions.get(b as usize)?,
+            *self.positions.get(c as usize)?,
+        ))
+    }
+}
+
+/// Where a ray met a mesh: the [`TriangleHit`], plus which triangle it was.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct MeshHit {
+    triangle: usize,
+    hit: TriangleHit,
+}
+
+impl MeshHit {
+    /// Index of the triangle that was hit — see [`PickMesh::triangle`], which
+    /// resolves it back to corners.
+    pub const fn triangle(&self) -> usize {
+        self.triangle
+    }
+
+    /// The intersection itself. `t` is in the space of the ray that was passed
+    /// in, which for [`ray_mesh_placed`] and [`raycast`] is the caller's space
+    /// and not the mesh's.
+    pub const fn hit(&self) -> TriangleHit {
+        self.hit
+    }
+}
+
+/// Where a ray met a scene: a [`MeshHit`] and the object it belongs to.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ObjectHit {
+    object: ObjectId,
+    triangle: usize,
+    hit: TriangleHit,
+}
+
+impl ObjectHit {
+    /// The object that was hit, by generational handle (invariant 7). It names
+    /// the same object after any *other* object is removed, which a position in
+    /// a draw walk would not.
+    pub const fn object(&self) -> ObjectId {
+        self.object
+    }
+
+    /// Index of the triangle within that object's mesh.
+    pub const fn triangle(&self) -> usize {
+        self.triangle
+    }
+
+    /// The intersection, with `t` in the metres of the ray that was passed in.
+    pub const fn hit(&self) -> TriangleHit {
+        self.hit
+    }
+}
+
+/// Nearest triangle of `mesh` along `ray`, both in mesh-local space.
+///
+/// `None` for a miss, an empty mesh, or a mesh whose every triangle is
+/// degenerate. Back faces are hits, as [`ray_triangle`] decided and for the
+/// reason given there; `TriangleHit::front_facing` reports the side and the
+/// caller decides what to do with it.
+pub fn ray_mesh(ray: &Ray, mesh: &PickMesh, tol: &Tolerance) -> Option<MeshHit> {
+    ray_mesh_within(ray, mesh, tol, f64::INFINITY)
+}
+
+/// [`ray_mesh`], refusing to report a hit at or beyond `limit`.
+///
+/// The bound is what makes [`ray_aabb`]'s documented pruning real: with a hit at
+/// `limit` already in hand, a mesh whose whole box starts further away cannot
+/// improve on it and is skipped without touching a triangle. `limit` is in the
+/// same space as `ray`, so [`raycast`] converts before calling in.
+fn ray_mesh_within(ray: &Ray, mesh: &PickMesh, tol: &Tolerance, limit: f64) -> Option<MeshHit> {
+    if let Some(bounds) = mesh.bounds {
+        if ray_aabb(ray, &bounds)?.t_enter() >= limit {
+            return None;
+        }
+    }
+
+    let mut best: Option<MeshHit> = None;
+    let mut nearest = limit;
+    for triangle in 0..mesh.triangle_count() {
+        let Some((a, b, c)) = mesh.triangle(triangle) else {
+            continue; // an index naming a vertex that is not there
+        };
+        let Some(hit) = ray_triangle(ray, a, b, c, tol) else {
+            continue;
+        };
+        // Strict, so the first triangle of a tie wins and the walk stays
+        // deterministic. A tie is the common case, not an exotic one: a ray
+        // through the seam between two triangles hits both, which is exactly
+        // what `ray_triangle`'s inclusive barycentric bounds are for.
+        if hit.t() < nearest {
+            nearest = hit.t();
+            best = Some(MeshHit { triangle, hit });
+        }
+    }
+    best
+}
+
+/// Nearest triangle of a *placed* mesh, with `t` measured in the caller's
+/// metres along `ray`.
+///
+/// `None` for a miss, and for a placement that cannot be inverted — a scale
+/// collapsed to zero on some axis flattens the mesh to something with no
+/// interior to hit, which is a dropped candidate and not a panic.
+///
+/// # The ray moves, not the triangles
+///
+/// One matrix inverse per object per pick, against one matrix multiply per
+/// vertex per pick. It also leaves the retained geometry in the single
+/// mesh-local form that already feeds the GPU, so two instances of a mesh cost
+/// one copy of it.
+///
+/// **The `t` that comes back from mesh-local space is not a distance in the
+/// caller's metres**, and that is the trap this function exists to close.
+/// [`Ray`] normalises, so the local ray advances one *local* metre per unit `t`;
+/// under any scaled placement that is a different length from a caller-space
+/// metre, and a [`raycast`] that ranked candidates by the local number would
+/// prefer whichever object happened to be scaled up. Every scene the seeding
+/// path builds today is unscaled instances, where the bug is invisible.
+///
+/// The fix is a single factor. Writing `M` for the placement, `o` and `d` for
+/// the caller-space ray and `d_l` for the unit local direction, `M d_l` is
+/// parallel to `d` and points the same way, so a point at local `t` maps to
+/// `o + t |M d_l| d`: caller-space `t` is local `t` times `|M d_l|`, exactly,
+/// for any invertible affine `M`.
+///
+/// # Two things the local space does not change, and one it does
+///
+/// `u` and `v` are affine invariants and carry through untouched. The reported
+/// *side* does not: `(B - A) x (C - A)` picks up `det(M)`, so a placement that
+/// mirrors turns every front face into a back face and the flag is inverted to
+/// match — a hit is reported in the caller's terms, not the mesh's.
+///
+/// The **angular** tolerance is the one quantity that is genuinely evaluated in
+/// the wrong space. `ray_triangle`'s edge-on test measures the angle between the
+/// ray and the triangle's plane, and only a similarity — rotation, translation,
+/// uniform scale, mirror — preserves angles. Under a non-uniformly scaled
+/// placement the test therefore fires slightly early or late relative to the
+/// caller's space. Left as is deliberately: correcting it means transforming
+/// triangles into the caller's space, which is the per-vertex cost this whole
+/// design avoids, and it can only mis-classify hits that are already within
+/// `Tolerance::angular` of edge-on. Every placement the roadmap produces
+/// (`RenderPlacement::from_model` composing a translation with
+/// `Element::placement`) is a similarity, where the question does not arise.
+pub fn ray_mesh_placed(
+    ray: &Ray,
+    placement: RenderPlacement,
+    mesh: &PickMesh,
+    tol: &Tolerance,
+) -> Option<MeshHit> {
+    placed_hit_within(ray, placement, mesh, tol, f64::INFINITY)
+}
+
+/// [`ray_mesh_placed`] with [`ray_mesh_within`]'s bound, in the caller's metres.
+fn placed_hit_within(
+    ray: &Ray,
+    placement: RenderPlacement,
+    mesh: &PickMesh,
+    tol: &Tolerance,
+    limit: f64,
+) -> Option<MeshHit> {
+    let matrix = placement.matrix();
+    // Only for the orientation flip below; the *rejection* of a degenerate
+    // placement happens two statements down.
+    let determinant = matrix.determinant();
+
+    // A singular placement — a scale collapsed onto a plane — has no inverse,
+    // and glam does not signal that: it divides by a zero determinant, so every
+    // entry comes back infinite or NaN. `Ray::new` then refuses a non-finite
+    // origin or direction, which is precisely the answer this case needs, so
+    // there is no separate guard above.
+    //
+    // That is measured rather than assumed (`2.2`): an explicit
+    // `determinant == 0.0 || !inverse.is_finite()` early return *was* written
+    // here, and deleting it left `a_singular_placement_drops_its_object` green.
+    // It could not fail — for an exactly singular matrix every entry of the
+    // adjugate is divided by zero, so the non-finiteness is total — and a branch
+    // that cannot fail is a branch nothing keeps honest. The contract is pinned
+    // by that test either way, since it asserts the answer and not the route.
+    let inverse = matrix.inverse();
+    let local = Ray::new(
+        inverse.transform_point3(ray.origin()),
+        inverse.transform_vector3(ray.direction()),
+    )?;
+    // Caller-space metres per local metre along this ray. Direction-dependent
+    // under a non-uniform scale, which is why it is computed per ray rather than
+    // stored per object.
+    let scale = matrix.transform_vector3(local.direction()).length();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+
+    let hit = ray_mesh_within(&local, mesh, tol, limit / scale)?;
+    Some(MeshHit {
+        triangle: hit.triangle,
+        hit: hit.hit.remapped(hit.hit.t() * scale, determinant < 0.0),
+    })
+}
+
+/// Nearest object along `ray`, over placed instances of retained meshes.
+///
+/// This is the whole of picking's broad-to-narrow walk, and it is a free
+/// function over an iterator rather than a method on the scene so that it runs —
+/// and is tested — on the host. `Scene::raycast` in `scene.rs` is the adapter:
+/// it maps the store's draw walk to this iterator and nothing else.
+///
+/// Feeding it the **draw** walk is the intended use and has a consequence worth
+/// stating: an object is pickable exactly when it is drawable. An object whose
+/// mesh went away mid-rebuild is neither, and `2.3`'s visibility filter will
+/// make a hidden object neither, in one place, without this function learning
+/// what visibility is.
+///
+/// `ray` and every placement must be in one space — render space, for the
+/// scene. `t` comes back in that space's metres.
+///
+/// Ties go to the first object in iteration order, which for an `ObjectStore` is
+/// arena slot order and therefore deterministic across runs.
+pub fn raycast<'a, I>(ray: &Ray, objects: I, tol: &Tolerance) -> Option<ObjectHit>
+where
+    I: IntoIterator<Item = (ObjectId, RenderPlacement, &'a PickMesh)>,
+{
+    let mut best: Option<ObjectHit> = None;
+    let mut nearest = f64::INFINITY;
+    for (object, placement, mesh) in objects {
+        let Some(found) = placed_hit_within(ray, placement, mesh, tol, nearest) else {
+            continue;
+        };
+        nearest = found.hit().t();
+        best = Some(ObjectHit {
+            object,
+            triangle: found.triangle(),
+            hit: found.hit(),
+        });
     }
     best
 }
@@ -1040,6 +1426,559 @@ mod tests {
         assert!(
             hits > 50,
             "only {hits} triangle hits; test is not exercising"
+        );
+    }
+
+    // --- 2.2: retained geometry, placement, and the scene walk --------------
+    //
+    // `Scene::raycast` is three lines over `GpuMesh`, in a `wasm32`-gated file
+    // that `cargo test` never compiles. Everything it does is asserted here
+    // instead, against the same shapes: `store_raycast` below is that method
+    // verbatim over a mesh that is not on a GPU.
+
+    use crate::geometry::objects::{DrawableMesh, MeshId, ObjectDesc, ObjectStore};
+    use crate::kernel::tess::RenderOrigin;
+    use glam::{DMat4, DQuat};
+
+    /// A placement in the same space as the mesh. `RenderOrigin::ZERO` because
+    /// these tests are about the object transform; where the render origin goes
+    /// is `0.5b`'s subject and `RenderPlacement::from_model`'s test.
+    fn placed(matrix: DMat4) -> RenderPlacement {
+        RenderPlacement::from_model(RenderOrigin::ZERO, matrix)
+    }
+
+    fn triangle_mesh(a: DVec3, b: DVec3, c: DVec3) -> PickMesh {
+        PickMesh::new([a, b, c], &[0, 1, 2])
+    }
+
+    /// A closed axis-aligned box, every face wound outward: 8 corners, 12
+    /// triangles. Closed is the point — an open shell cannot answer "is a ray
+    /// from inside still a hit".
+    fn box_mesh(min: DVec3, max: DVec3) -> PickMesh {
+        let corner = |i: usize| {
+            DVec3::new(
+                if i & 1 == 0 { min.x } else { max.x },
+                if i & 2 == 0 { min.y } else { max.y },
+                if i & 4 == 0 { min.z } else { max.z },
+            )
+        };
+        // Each quad is counter-clockwise seen from outside the box.
+        let quads = [
+            [0, 2, 3, 1], // -Z
+            [4, 5, 7, 6], // +Z
+            [0, 4, 6, 2], // -X
+            [1, 3, 7, 5], // +X
+            [0, 1, 5, 4], // -Y
+            [2, 6, 7, 3], // +Y
+        ];
+        let mut indices = Vec::with_capacity(36);
+        for [p, q, r, s] in quads {
+            indices.extend_from_slice(&[p, q, r, p, r, s]);
+        }
+        PickMesh::new((0..8).map(corner), &indices)
+    }
+
+    /// A mesh the [`ObjectStore`] will accept, holding the CPU geometry a
+    /// `GpuMesh` holds beside its buffers.
+    struct Stub {
+        pick: PickMesh,
+    }
+
+    impl Stub {
+        fn new(pick: PickMesh) -> Self {
+            Self { pick }
+        }
+    }
+
+    impl DrawableMesh for Stub {
+        fn index_count(&self) -> u32 {
+            (self.pick.triangle_count() * 3) as u32
+        }
+
+        fn bounds(&self) -> (Vec3, Vec3) {
+            self.pick.bounds().map_or((Vec3::ZERO, Vec3::ZERO), |b| {
+                (b.min().as_vec3(), b.max().as_vec3())
+            })
+        }
+    }
+
+    /// `Scene::raycast`, verbatim. If this line and that one ever diverge, the
+    /// tests below stop covering the shipped path — which is the risk that comes
+    /// with the wasm gate, and the reason the adapter is kept to one expression.
+    fn store_raycast(store: &ObjectStore<Stub>, r: &Ray, tol: &Tolerance) -> Option<ObjectHit> {
+        raycast(
+            r,
+            store
+                .draw_order()
+                .map(|(id, object, mesh)| (id, object.placement, &mesh.pick)),
+            tol,
+        )
+    }
+
+    fn desc(mesh: MeshId, matrix: DMat4) -> ObjectDesc {
+        ObjectDesc {
+            mesh,
+            placement: placed(matrix),
+            color: [1.0; 4],
+        }
+    }
+
+    #[test]
+    fn a_placed_hit_is_the_world_hit_measured_in_world_metres() {
+        // The definition-of-done clause the local-`t` mutation fails. A rotated
+        // *and non-uniformly scaled* instance must answer with the same point,
+        // the same barycentrics and the same distance in metres as intersecting
+        // the world-space triangle directly.
+        let tol = tol();
+        let (a, b, c) = (
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 0.5),
+            DVec3::new(0.0, 3.0, -0.25),
+        );
+        let mesh = triangle_mesh(a, b, c);
+        let matrix = DMat4::from_scale_rotation_translation(
+            DVec3::new(4.0, 0.5, 2.5),
+            DQuat::from_axis_angle(DVec3::new(0.3, -0.7, 0.6).normalize(), 0.9),
+            DVec3::new(-6.0, 11.0, 3.0),
+        );
+        let world = |p: DVec3| matrix.transform_point3(p);
+        let target = world(a + (b - a) * 0.3 + (c - a) * 0.45);
+        let r = ray_at(target, DVec3::new(0.4, -0.9, 1.0), 25.0);
+
+        let direct = ray_triangle(&r, world(a), world(b), world(c), &tol).expect("world hit");
+        let hit = ray_mesh_placed(&r, placed(matrix), &mesh, &tol).expect("placed hit");
+
+        assert_eq!(hit.triangle(), 0);
+        assert!(
+            (hit.hit().t() - direct.t()).abs() < LOOSE,
+            "t was {} against {}",
+            hit.hit().t(),
+            direct.t()
+        );
+        assert!((r.at(hit.hit().t()) - target).length() < LOOSE);
+        assert!((hit.hit().u() - direct.u()).abs() < LOOSE);
+        assert!((hit.hit().v() - direct.v()).abs() < LOOSE);
+        assert_eq!(hit.hit().front_facing(), direct.front_facing());
+
+        // And the mesh-local number really is a different number, so the
+        // assertions above measure the correction rather than agreeing with it
+        // by luck.
+        let inverse = matrix.inverse();
+        let local = Ray::new(
+            inverse.transform_point3(r.origin()),
+            inverse.transform_vector3(r.direction()),
+        )
+        .expect("a usable local direction");
+        let local_hit = ray_mesh(&local, &mesh, &tol).expect("the same hit, locally");
+        assert!(
+            (local_hit.hit().t() - direct.t()).abs() > 1.0,
+            "local t {} is too close to world t {} for this test to bite",
+            local_hit.hit().t(),
+            direct.t()
+        );
+        // Same triangle, same point of it: only the parameterisation differs.
+        assert!((local_hit.hit().u() - direct.u()).abs() < LOOSE);
+        assert!((local_hit.hit().v() - direct.v()).abs() < LOOSE);
+    }
+
+    #[test]
+    fn the_nearer_object_wins_even_when_the_far_one_is_scaled_up() {
+        // The mutation this exists for: rank candidates by mesh-local `t`. The
+        // far object is scaled x100, so its local t is 0.1 where the near
+        // object's is 5 — a local-t ranking picks the far one, and does it from
+        // either insertion order, on a scene that renders identically.
+        let tol = tol();
+        let mesh = triangle_mesh(
+            DVec3::new(-1.0, -1.0, 0.0),
+            DVec3::new(1.0, -1.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        );
+        let r = ray(DVec3::ZERO, DVec3::Z);
+        let near = DMat4::from_translation(DVec3::new(0.0, 0.0, 5.0));
+        let far = DMat4::from_scale_rotation_translation(
+            DVec3::splat(100.0),
+            DQuat::IDENTITY,
+            DVec3::new(0.0, 0.0, 10.0),
+        );
+
+        // Each on its own, to pin what the two distances actually are.
+        let near_hit = ray_mesh_placed(&r, placed(near), &mesh, &tol).expect("near hit");
+        let far_hit = ray_mesh_placed(&r, placed(far), &mesh, &tol).expect("far hit");
+        assert!((near_hit.hit().t() - 5.0).abs() < LOOSE);
+        assert!((far_hit.hit().t() - 10.0).abs() < LOOSE);
+
+        for reversed in [false, true] {
+            let mut store = ObjectStore::<Stub>::new();
+            let shared = store.insert_mesh(Stub::new(triangle_mesh(
+                DVec3::new(-1.0, -1.0, 0.0),
+                DVec3::new(1.0, -1.0, 0.0),
+                DVec3::new(0.0, 1.0, 0.0),
+            )));
+            let (first, second) = if reversed { (far, near) } else { (near, far) };
+            let first_id = store.add_object(desc(shared, first));
+            let second_id = store.add_object(desc(shared, second));
+            let expected = if reversed { second_id } else { first_id };
+
+            let hit = store_raycast(&store, &r, &tol).expect("both are on the ray");
+            assert_eq!(hit.object(), expected, "reversed = {reversed}");
+            assert!((hit.hit().t() - 5.0).abs() < LOOSE, "t = {}", hit.hit().t());
+        }
+    }
+
+    #[test]
+    fn a_ray_from_inside_a_closed_solid_hits_its_back_face() {
+        // Standing in a room: every surface around you presents its back face,
+        // and picking one is how a wall gets selected from the inside.
+        let tol = tol();
+        let mesh = box_mesh(DVec3::ZERO, DVec3::new(4.0, 3.0, 2.0));
+
+        let inside = ray(DVec3::new(2.0, 1.5, 1.0), DVec3::X);
+        let hit = ray_mesh(&inside, &mesh, &tol).expect("the far wall is still a wall");
+        assert!((hit.hit().t() - 2.0).abs() < TIGHT, "t = {}", hit.hit().t());
+        assert!(
+            !hit.hit().front_facing(),
+            "seen from inside, that is a back face"
+        );
+
+        // From outside the same box, the near wall is hit on its front, which is
+        // what makes this about the side and not about the box.
+        let outside = ray(DVec3::new(-3.0, 1.5, 1.0), DVec3::X);
+        let hit = ray_mesh(&outside, &mesh, &tol).expect("hit from outside");
+        assert!((hit.hit().t() - 3.0).abs() < TIGHT);
+        assert!(hit.hit().front_facing());
+    }
+
+    #[test]
+    fn a_mirrored_placement_reports_the_side_the_caller_sees() {
+        // `(B - A) x (C - A)` picks up det(M): a mirroring placement turns every
+        // front face into a back face. Reported in the caller's terms, so the
+        // answer must match a direct intersection of the mirrored triangle.
+        let tol = tol();
+        // Symmetric about the mirror plane, so the *same* ray is over the
+        // triangle either way and only the winding changes.
+        let (a, b, c) = (
+            DVec3::new(-1.0, 0.0, 0.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        );
+        let mesh = triangle_mesh(a, b, c);
+        let matrix = DMat4::from_scale(DVec3::new(-1.0, 1.0, 1.0));
+        assert!(matrix.determinant() < 0.0, "this test needs a mirror");
+        let world = |p: DVec3| matrix.transform_point3(p);
+
+        let centroid = (world(a) + world(b) + world(c)) / 3.0;
+        let r = ray(centroid + DVec3::Z * 3.0, -DVec3::Z);
+        let direct = ray_triangle(&r, world(a), world(b), world(c), &tol).expect("world hit");
+        let hit = ray_mesh_placed(&r, placed(matrix), &mesh, &tol).expect("placed hit");
+
+        assert!((hit.hit().t() - direct.t()).abs() < LOOSE);
+        assert_eq!(hit.hit().front_facing(), direct.front_facing());
+        // Unmirrored, the very same ray strikes the other side — which is what
+        // makes the flag above a measurement and not a constant.
+        let plain = ray_mesh_placed(&r, RenderPlacement::IDENTITY, &mesh, &tol);
+        let plain = plain.expect("the unmirrored triangle is under the ray too");
+        assert_ne!(plain.hit().front_facing(), hit.hit().front_facing());
+    }
+
+    #[test]
+    fn a_singular_placement_drops_its_object_rather_than_the_pick() {
+        // A scale collapsed on an axis has no inverse; glam answers with
+        // infinities rather than a signal. The object must drop out quietly and
+        // take nothing else with it.
+        let tol = tol();
+        let mesh = box_mesh(DVec3::ZERO, DVec3::ONE);
+        let r = ray(DVec3::new(0.5, 0.5, -4.0), DVec3::Z);
+
+        for broken in [
+            DMat4::from_scale(DVec3::new(1.0, 1.0, 0.0)),
+            DMat4::ZERO,
+            DMat4::from_translation(DVec3::new(f64::NAN, 0.0, 0.0)),
+        ] {
+            assert!(
+                ray_mesh_placed(&r, placed(broken), &mesh, &tol).is_none(),
+                "an uninvertible placement is not a hit"
+            );
+        }
+
+        // A good object behind a broken one is still found, in either order.
+        let good = DMat4::from_translation(DVec3::new(0.0, 0.0, 2.0));
+        let broken = DMat4::from_scale(DVec3::new(0.0, 1.0, 1.0));
+        for reversed in [false, true] {
+            let mut store = ObjectStore::<Stub>::new();
+            let handle = store.insert_mesh(Stub::new(box_mesh(DVec3::ZERO, DVec3::ONE)));
+            let (first, second) = if reversed {
+                (good, broken)
+            } else {
+                (broken, good)
+            };
+            let first_id = store.add_object(desc(handle, first));
+            let second_id = store.add_object(desc(handle, second));
+            let expected = if reversed { first_id } else { second_id };
+            let hit = store_raycast(&store, &r, &tol).expect("the good object is on the ray");
+            assert_eq!(hit.object(), expected, "reversed = {reversed}");
+        }
+    }
+
+    #[test]
+    fn a_ray_that_misses_everything_is_none() {
+        let tol = tol();
+        let mut store = ObjectStore::<Stub>::new();
+        let mesh = store.insert_mesh(Stub::new(box_mesh(DVec3::ZERO, DVec3::ONE)));
+        store.add_object(desc(mesh, DMat4::IDENTITY));
+        store.add_object(desc(
+            mesh,
+            DMat4::from_translation(DVec3::new(9.0, 0.0, 0.0)),
+        ));
+
+        // Beside both boxes, and — the other half — aimed away from them.
+        let beside = ray(DVec3::new(0.5, -4.0, 3.0), DVec3::Y);
+        assert!(store_raycast(&store, &beside, &tol).is_none());
+        let behind = ray(DVec3::new(0.5, 0.5, -4.0), -DVec3::Z);
+        assert!(store_raycast(&store, &behind, &tol).is_none());
+        // Turned around, that one hits, so the scene is genuinely pickable.
+        let toward = ray(DVec3::new(0.5, 0.5, -4.0), DVec3::Z);
+        assert!(store_raycast(&store, &toward, &tol).is_some());
+        assert!(store_raycast(&ObjectStore::<Stub>::new(), &toward, &tol).is_none());
+    }
+
+    #[test]
+    fn the_hit_names_its_object_and_survives_an_unrelated_removal() {
+        // Invariant 7, which is why the hit carries an `ObjectId` and not a
+        // position in the draw walk: removing the object in front must not
+        // re-point a handle taken before it.
+        let tol = tol();
+        let mut store = ObjectStore::<Stub>::new();
+        let mesh = store.insert_mesh(Stub::new(box_mesh(DVec3::ZERO, DVec3::ONE)));
+        let near = store.add_object(desc(
+            mesh,
+            DMat4::from_translation(DVec3::new(0.0, 0.0, 2.0)),
+        ));
+        let far = store.add_object(desc(
+            mesh,
+            DMat4::from_translation(DVec3::new(0.0, 0.0, 8.0)),
+        ));
+        let aside = store.add_object(desc(
+            mesh,
+            DMat4::from_translation(DVec3::new(40.0, 0.0, 0.0)),
+        ));
+
+        let r = ray(DVec3::new(0.5, 0.5, -1.0), DVec3::Z);
+        let hit = store_raycast(&store, &r, &tol).expect("two boxes are on the ray");
+        assert_eq!(hit.object(), near);
+        assert!((hit.hit().t() - 3.0).abs() < LOOSE, "t = {}", hit.hit().t());
+
+        // Remove something that was never the answer: the answer must not move.
+        store.remove_object(aside);
+        assert_eq!(
+            store_raycast(&store, &r, &tol).map(|h| h.object()),
+            Some(near)
+        );
+
+        // Remove the winner, and the next one wins — by its *own* handle, taken
+        // before any of this happened.
+        store.remove_object(near);
+        let hit = store_raycast(&store, &r, &tol).expect("the far box remains");
+        assert_eq!(hit.object(), far);
+        assert!((hit.hit().t() - 9.0).abs() < LOOSE);
+    }
+
+    #[test]
+    fn an_object_that_is_not_drawable_is_not_pickable() {
+        // Not a property of `raycast` but of what it is fed: `draw_order` is the
+        // one walk, so an object mid-rebuild — live handle, dead mesh — is
+        // neither drawn nor picked, and `2.3`'s visibility filter will land in
+        // that same place.
+        let tol = tol();
+        let mut store = ObjectStore::<Stub>::new();
+        let mesh = store.insert_mesh(Stub::new(box_mesh(DVec3::ZERO, DVec3::ONE)));
+        let object = store.add_object(desc(mesh, DMat4::IDENTITY));
+        let r = ray(DVec3::new(0.5, 0.5, -4.0), DVec3::Z);
+        assert_eq!(
+            store_raycast(&store, &r, &tol).map(|h| h.object()),
+            Some(object)
+        );
+
+        store.clear_meshes();
+        assert_eq!(store.object_count(), 1, "the object outlives its mesh");
+        assert!(store_raycast(&store, &r, &tol).is_none());
+    }
+
+    #[test]
+    fn the_triangle_index_resolves_to_the_triangle_that_was_hit() {
+        // D12: sub-object selection keys a triangle -> face map on this number,
+        // so it has to be the index into the buffer the map is built from.
+        let tol = tol();
+        let mesh = box_mesh(DVec3::ZERO, DVec3::new(4.0, 3.0, 2.0));
+        let r = ray(DVec3::new(-3.0, 1.5, 1.0), DVec3::X);
+        let hit = ray_mesh(&r, &mesh, &tol).expect("the -X wall");
+
+        let (a, b, c) = mesh.triangle(hit.triangle()).expect("the index resolves");
+        // The barycentrics place the hit on *that* triangle, at the point the
+        // ray parameter reached.
+        let point = a + (b - a) * hit.hit().u() + (c - a) * hit.hit().v();
+        assert!((point - r.at(hit.hit().t())).length() < LOOSE);
+        // It is the -X face, not triangle 0, so the index is being carried and
+        // not defaulted.
+        assert!(hit.triangle() >= 4, "index was {}", hit.triangle());
+        for corner in [a, b, c] {
+            assert!((corner.x - 0.0).abs() < TIGHT, "not on the -X face");
+        }
+        assert!(hit.triangle() < mesh.triangle_count());
+    }
+
+    #[test]
+    fn a_broken_index_buffer_costs_its_own_triangle_and_no_more() {
+        // Indices are not validated at construction, because dropping a bad
+        // triple would renumber every triangle after it and the number is a key.
+        let tol = tol();
+        let (a, b, c) = unit_triangle();
+        // Two triples and a trailing partial one; the second names a vertex that
+        // does not exist.
+        let mesh = PickMesh::new([a, b, c], &[0, 1, 2, 0, 1, 9, 3]);
+        assert_eq!(
+            mesh.triangle_count(),
+            2,
+            "the partial triple is not a triangle"
+        );
+        assert!(mesh.triangle(0).is_some());
+        assert!(mesh.triangle(1).is_none());
+        assert!(mesh.triangle(2).is_none());
+
+        let centroid = (a + b + c) / 3.0;
+        let r = ray(centroid + DVec3::Z, -DVec3::Z);
+        let hit = ray_mesh(&r, &mesh, &tol).expect("the good triangle still answers");
+        assert_eq!(hit.triangle(), 0);
+
+        // Nothing at all is a miss, not a panic.
+        let empty = PickMesh::default();
+        assert!(empty.is_empty());
+        assert!(empty.bounds().is_none());
+        assert!(ray_mesh(&r, &empty, &tol).is_none());
+        assert!(ray_mesh(&r, &PickMesh::from_mesh(&MeshData::new()), &tol).is_none());
+    }
+
+    #[test]
+    fn from_mesh_carries_the_vertex_buffer_and_nothing_else() {
+        // The precision floor is the tessellation's, not the intersector's: what
+        // arrives here has already been quantised to f32 by the vertex buffer,
+        // and at the 1e4 m model bound that is ~1e-3 m. The same corners handed
+        // in as f64 resolve a thousand times finer, which is the difference a
+        // kernel-fed `PickMesh` would recover (this module's header).
+        let tol = tol();
+        let base = Vec3::new(9_000.0, -9_000.0, 30.0);
+        let mut data = MeshData::new();
+        data.push_quad(
+            base,
+            base + Vec3::X * 4.0,
+            base + Vec3::new(4.0, 4.0, 0.0),
+            base + Vec3::Y * 4.0,
+            Vec3::Z,
+            [1.0, 1.0, 1.0],
+        );
+        let mesh = PickMesh::from_mesh(&data);
+        assert_eq!(mesh.triangle_count(), 2, "a quad is two triangles");
+        assert_eq!(data.vertices.len(), 4);
+
+        let target = base.as_dvec3() + DVec3::new(1.0, 3.0, 0.0);
+        let r = ray_at(target, DVec3::new(0.1, 0.2, -1.0), 60.0);
+        let hit = ray_mesh(&r, &mesh, &tol).expect("straight at the quad");
+        let error = (r.at(hit.hit().t()) - target).length();
+        assert!(error < 1e-3, "off by {error} m, past f32 quantisation");
+
+        // The intersection itself is exact against the coordinates it was given:
+        // this is the same assertion with the f32 round trip taken out.
+        let (a, b, c) = mesh.triangle(hit.triangle()).expect("the index resolves");
+        let direct = ray_triangle(&r, a, b, c, &tol).expect("the same triangle");
+        assert!((direct.t() - hit.hit().t()).abs() < TIGHT);
+    }
+
+    #[test]
+    fn pruning_and_object_order_never_change_the_answer() {
+        // `raycast` skips a whole mesh once its box starts beyond the best hit
+        // so far, which is the only thing in this module whose result depends on
+        // the order candidates arrive in. Compared against a brute force that
+        // prunes nothing, over random rays and both orderings.
+        let tol = tol();
+        let mesh = box_mesh(DVec3::new(-1.0, -1.0, -1.0), DVec3::ONE);
+        let placements = [
+            DMat4::IDENTITY,
+            DMat4::from_translation(DVec3::new(0.0, 0.0, 4.0)),
+            DMat4::from_scale_rotation_translation(
+                DVec3::splat(2.5),
+                DQuat::from_axis_angle(DVec3::Z, 0.6),
+                DVec3::new(3.0, 1.0, 0.0),
+            ),
+            DMat4::from_scale_rotation_translation(
+                DVec3::new(0.4, 1.7, 0.9),
+                DQuat::from_axis_angle(DVec3::new(1.0, 1.0, 0.0).normalize(), 1.2),
+                DVec3::new(-2.5, -2.0, 1.0),
+            ),
+            DMat4::from_translation(DVec3::new(0.0, 6.0, 0.0)),
+        ];
+
+        let mut store = ObjectStore::<Stub>::new();
+        let mut reversed_store = ObjectStore::<Stub>::new();
+        let handle = store.insert_mesh(Stub::new(box_mesh(
+            DVec3::new(-1.0, -1.0, -1.0),
+            DVec3::ONE,
+        )));
+        let reversed_handle = reversed_store.insert_mesh(Stub::new(box_mesh(
+            DVec3::new(-1.0, -1.0, -1.0),
+            DVec3::ONE,
+        )));
+        let ids: Vec<_> = placements
+            .iter()
+            .map(|m| store.add_object(desc(handle, *m)))
+            .collect();
+        let reversed_ids: Vec<_> = placements
+            .iter()
+            .rev()
+            .map(|m| reversed_store.add_object(desc(reversed_handle, *m)))
+            .collect();
+
+        let mut rng = Lcg(0x2f0d_9a71);
+        let mut hits = 0;
+        for _ in 0..3_000 {
+            let Some(r) = Ray::new(rng.next_vec() * 10.0, rng.next_vec()) else {
+                continue;
+            };
+
+            // Brute force: every object, no bound, nearest wins, first on a tie.
+            let mut best: Option<(usize, f64)> = None;
+            for (index, matrix) in placements.iter().enumerate() {
+                let Some(hit) = ray_mesh_placed(&r, placed(*matrix), &mesh, &tol) else {
+                    continue;
+                };
+                if best.is_none_or(|(_, t)| hit.hit().t() < t) {
+                    best = Some((index, hit.hit().t()));
+                }
+            }
+
+            let found = store_raycast(&store, &r, &tol);
+            match (best, found) {
+                (None, None) => {}
+                (Some((index, t)), Some(hit)) => {
+                    hits += 1;
+                    assert_eq!(hit.object(), ids[index], "pruning changed the winner");
+                    assert!((hit.hit().t() - t).abs() < LOOSE, "pruning changed t");
+                    // The same scene built back to front agrees. Ties are the
+                    // only case that may legitimately differ, and a tie has the
+                    // same `t`, so `t` is what is asserted.
+                    let other =
+                        store_raycast(&reversed_store, &r, &tol).expect("the same ray hits");
+                    assert!((other.hit().t() - t).abs() < LOOSE, "order changed t");
+                    assert_eq!(
+                        other.object(),
+                        reversed_ids[placements.len() - 1 - index],
+                        "the two orderings named different objects"
+                    );
+                }
+                (a, b) => panic!("brute force said {a:?}, raycast said {:?}", b.is_some()),
+            }
+        }
+        assert!(
+            hits > 200,
+            "only {hits} of 3000 rays hit; test is not exercising"
         );
     }
 }
