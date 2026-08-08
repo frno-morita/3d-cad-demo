@@ -6,20 +6,57 @@
 //! joined by id, never by containment, so a rebuild of the geometry does not
 //! rewrite the semantics and a property edit does not invalidate a tessellation.
 //!
-//! The **voiding relation** (`Opening -> host`) is modelled here and now, as
-//! `PLAN.md` requires, even though the boolean that realises it geometrically is
-//! Phase 6. That ordering is deliberate: IFC keeps the relationship
+//! The **voiding relation** (`Opening -> host`) is modelled now, as `PLAN.md`
+//! requires, even though the boolean that realises it geometrically is Phase 6.
+//! That ordering is deliberate: IFC keeps the relationship
 //! (`IfcRelVoidsElement`) separate from the subtraction, so an opening is a
 //! first-class element with a position and properties whether or not the hole has
 //! been cut yet. Modelling it later would mean rewriting every element that had
 //! meanwhile been given an ad-hoc "has a hole" flag.
 //!
-//! The relation's *consistency* is [`super::Document`]'s responsibility, not this
-//! type's: [`Element::host`] and [`Element::openings`] are two views of one edge,
-//! and only the document can see both endpoints. That is why the setters are
-//! crate-private.
+//! **It is not stored here.** Until task `0.6d` an element carried the relation as
+//! two fields — `host` and `openings` — and only [`super::Document`] could write
+//! them, because an edge cannot be maintained from one end. That reasoning was
+//! right and its conclusion is stronger than the storage was: an edge is not a
+//! property of either endpoint, so it now lives in the document's
+//! [`Relations`](super::Relation) store, keyed by [`RelationKind`](super::RelationKind).
+//! What `element.rs` keeps is the *rule* — [`ElementClass::is_void`] and
+//! [`ElementClass::can_host_openings`] say which pairs may be joined, and
+//! `Document` asks them.
+//!
+//! The level reference is the one cross-reference still held here, and it stays:
+//! a [`super::LevelId`] is not an [`super::ElementId`], so it is not an edge the
+//! relation store can express. Its setter remains crate-private for the same
+//! reason the relation's was.
+//!
+//! ## Whose geometry is it? ([`Provenance`], task `0.6b`)
+//!
+//! Decision **D25** makes Aurora one product with two object kinds, and the whole
+//! of the difference lands on one question: is an element's solid *authored* by the
+//! user or *derived* by regeneration from parameters? [`Provenance`] records the
+//! answer, and [`Element::set_solid`] enforces it — an authored solid is the user's
+//! to edit, a derived one is regeneration's to replace wholesale, so a hand-edit of
+//! a derived solid would be silently discarded by the next rebuild. Refusing it is
+//! the only honest answer available before that rebuild exists.
+//!
+//! The parametric layer itself — element types, parameters, materials,
+//! regeneration — is **Phase 7** and none of it is here. This module stores the
+//! distinction and the rule; nothing in the crate mints a [`Provenance::Derived`]
+//! element yet, so nothing changes behaviour today.
+//!
+//! ## Where is it? ([`Placement`], task `0.6c`)
+//!
+//! The other half of D25's shape: a parametric element is defined in *its own*
+//! frame and *placed*. [`Placement`] is that frame, and it is the field IFC calls
+//! `IfcLocalPlacement`. As with [`Provenance`], the field lands before Phase 3's
+//! six drawing tools mint elements — added afterwards, all six get revisited —
+//! and as with [`Provenance`], **nothing applies it yet**: every element starts at
+//! [`Placement::identity`], so no stored coordinate moves.
 
-use crate::kernel::topo::id::EntityId;
+use glam::DVec3;
+
+use crate::cplane::CPlane;
+use crate::kernel::topo::SolidId;
 
 use super::property::PropertySet;
 
@@ -109,8 +146,216 @@ impl ElementClass {
     /// in a room, you bound it differently. An opening cannot host another opening
     /// either, which is what keeps the relation acyclic by construction rather than
     /// by a cycle check.
+    ///
+    /// This and [`ElementClass::is_void`] are the whole of the voiding relation's
+    /// legality rule, and the document's store reads them through one predicate —
+    /// see `RelationKind::permits` — so the rule is asked in exactly one place
+    /// whether the caller is voiding or validating.
     pub const fn can_host_openings(&self) -> bool {
         self.is_physical()
+    }
+}
+
+/// Who owns an element's geometry: the user, or regeneration (**D25**).
+///
+/// This is the single place Aurora's two object kinds differ. Everything else — the
+/// class, the level, the properties, the voiding relation — is identical for both,
+/// which is why the distinction is one field here rather than two parallel types.
+///
+/// The rule is asymmetric and that asymmetry is the point:
+///
+/// - [`Provenance::Authored`] geometry is the user's. It may be edited, replaced or
+///   detached at will, and nothing else will ever overwrite it. Every element the
+///   crate creates today is authored.
+/// - [`Provenance::Derived`] geometry is **regeneration's to replace wholesale**.
+///   A hand-edit of it survives exactly until the next rebuild, so
+///   [`Element::set_solid`] refuses one outright rather than accepting an edit it
+///   knows will be discarded. The write path that *does* belong to regeneration is
+///   Phase 7's to add, and adding it is additive; relaxing this refusal would not
+///   be, which is why it is a refusal and not a warning.
+///
+/// [`Element::explode`] converts `Derived` to `Authored`. **There is no inverse**,
+/// by construction: no method on [`Element`] sets this field back, and the only
+/// other way to obtain `Derived` is [`Element::derived`], which mints a *new*
+/// element rather than converting one.
+///
+/// **D12 — the extension is Phase 7's element types.** `Derived` carries no payload
+/// on purpose: the type and parameters it will eventually name are additive to the
+/// variant, whereas the `bool is_derived` this could have been would have to be
+/// replaced outright. A *third* variant is not reserved — if something needs one,
+/// that is Phase 7 arriving early and it should be reported, not added here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Provenance {
+    /// The user drew this solid and owns it. The default, and the only kind
+    /// anything in the crate creates today.
+    #[default]
+    Authored,
+    /// The solid was derived from parameters and belongs to regeneration.
+    Derived,
+}
+
+impl Provenance {
+    /// Whether the geometry belongs to regeneration rather than to the user.
+    ///
+    /// Written as an exhaustive `match` rather than the `matches!` clippy would
+    /// prefer, because a third variant must not compile: it would mean an object
+    /// kind D25 does not have. The `allow` is the guard, not an oversight.
+    #[allow(clippy::match_like_matches_macro)]
+    pub const fn is_derived(&self) -> bool {
+        match self {
+            Self::Authored => false,
+            Self::Derived => true,
+        }
+    }
+}
+
+/// Why a write to an element's geometry was refused.
+///
+/// An enum rather than a `bool` for [`VoidError`](super::VoidError)'s reason: a
+/// caller that cannot tell refusals apart cannot report anything useful, and this
+/// one has exactly one cause today and room for the ones Phase 7 will add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GeometryError {
+    /// The element is [`Provenance::Derived`], so its solid is regeneration's to
+    /// replace and not the caller's to write. [`Element::explode`] takes ownership
+    /// of the geometry first, and is the only way through.
+    Derived,
+}
+
+/// Where an element is: the frame its geometry is defined in, in model space
+/// (**D25**, task `0.6c`).
+///
+/// A parametric element is defined in *its own* frame and then *placed* — a door
+/// is 900 x 2100 about its own hinge line, and the wall it sits in decides where
+/// that frame lands. IFC says the same with `IfcLocalPlacement` /
+/// `IfcAxis2Placement3D`, and gives one to every element in the schema. [`Element`]
+/// had no transform at all before this.
+///
+/// # What it does not do yet
+///
+/// **Nothing applies it.** Tessellation, the renderer and [`super::Document`] are
+/// untouched, everything the crate creates sits at [`Placement::identity`], and an
+/// element's solid still holds model coordinates exactly as it has since `0.4`.
+/// Storing the frame is deliberately the whole of this change: applying it belongs
+/// to the regeneration Phase 7 adds, and applying it here would silently move
+/// every solid the seed data builds.
+///
+/// The contract a later consumer must implement is stated now, because stating it
+/// afterwards would be a behaviour change: **an element's solid is defined in its
+/// placement's frame**, so its model coordinates are `placement.to_model(local)`.
+/// At the identity those two readings coincide, which is why nothing changes
+/// today — and why [`Element::set_placement`] declares a frame rather than moving
+/// geometry into it.
+///
+/// # A rigid motion, right-handed by construction
+///
+/// The frame is a [`CPlane`]: an origin plus unit, mutually perpendicular,
+/// right-handed axes. So a placement rotates and translates and does nothing else
+/// — no scale, no shear, no mirror. Three consequences, all of them wanted:
+///
+/// - It is **invertible exactly**, by transposing the basis rather than by a
+///   general 3x3 inversion, so [`Placement::from_model`] is three dot products and
+///   gives back what [`Placement::to_model`] took.
+/// - It **preserves every length and angle**, so a tolerance means the same
+///   distance inside an element's frame as outside it. A placement carrying a
+///   scale would make `Tolerance::linear` a different physical length per element,
+///   which is the property `AGENTS.md` invariant 4 exists to keep.
+/// - A **mirrored placement cannot be constructed**. Every [`CPlane`] constructor
+///   derives its third axis from the cross product of the other two, so the
+///   determinant is `+1` always and no setter can break it afterwards. A
+///   left-handed frame would invert every face normal in the solid it placed, and
+///   nothing downstream — not tessellation, not `validate_solid` — checks for
+///   that.
+///
+/// Reusing [`CPlane`] rather than restating an orthonormal basis is the point:
+/// the "vector has no usable direction" band is one rule in one place as of task
+/// `0.1a`, and a third copy of it here is precisely what that row deleted. It is
+/// also the type Phase 3 will already be holding — a user draws *on* a
+/// construction plane, and that plane is the element's frame.
+///
+/// **D12 — the extension is instancing.** Two elements sharing one [`SolidId`]
+/// with different placements is what this makes expressible; 200 identical doors
+/// are 200 solids today. The second extension it leaves room for is the *scaled*
+/// mapped item (`IfcCartesianTransformationOperator3D`), which IFC keeps separate
+/// from placement for the reasons above: a newtype gains that as a second field
+/// additively, whereas a bare `DAffine3` would have accepted scale, shear and
+/// mirror from the first commit — and withdrawing an accepted form is the breaking
+/// change D12 says to avoid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    frame: CPlane,
+}
+
+impl Placement {
+    /// The element's frame *is* model space: no rotation, no offset.
+    ///
+    /// The default, and what every element anything creates today carries, which
+    /// is what makes this row observationally inert.
+    pub const fn identity() -> Self {
+        Self {
+            frame: CPlane::world(),
+        }
+    }
+
+    /// A world-aligned frame at `origin`: the translation-only case, and the one
+    /// a placed instance of an unrotated type wants.
+    ///
+    /// `None` if `origin` is not finite — a `NaN` origin would poison every
+    /// coordinate resolved through the frame, and the [`Placement::identity`] a
+    /// fallback would return is a different placement than the caller asked for.
+    ///
+    /// Built through [`CPlane::from_normal`] with a +Z normal rather than by
+    /// filling in axes here, so a world-aligned placement is the *same* frame the
+    /// arbitrary-axis rule produces for a horizontal plane. Two ways to spell one
+    /// frame is one too many.
+    pub fn at(origin: DVec3) -> Option<Self> {
+        CPlane::from_normal(origin, DVec3::Z).map(Self::from_frame)
+    }
+
+    /// Place the element in an existing frame — the general constructor.
+    ///
+    /// Infallible, and that is a property of [`CPlane`] rather than an omission:
+    /// every one of its constructors is itself fallible and yields a finite origin
+    /// with a unit, perpendicular, right-handed basis, so a `CPlane` that exists
+    /// is already everything a placement has to be. Validating it again here would
+    /// be a second opinion about an invariant that is not this module's to hold.
+    pub const fn from_frame(frame: CPlane) -> Self {
+        Self { frame }
+    }
+
+    /// The frame itself, for a caller that wants [`CPlane`]'s own operations —
+    /// notably `to_world_transform` for transforming a whole buffer at once.
+    pub const fn frame(&self) -> CPlane {
+        self.frame
+    }
+
+    /// Where the element's local origin sits in model space.
+    pub const fn origin(&self) -> DVec3 {
+        self.frame.origin()
+    }
+
+    /// The element's own coordinates to model coordinates.
+    ///
+    /// `to_model`, not `to_world`: [`CPlane`] speaks of world space because a
+    /// construction plane is a drafting frame, and in this layer that frame is
+    /// model space (D8's first frame, metres, f64). Renaming it at the boundary
+    /// keeps the three coordinate systems D8 separates from blurring into two.
+    pub fn to_model(&self, local: DVec3) -> DVec3 {
+        self.frame.to_world(local)
+    }
+
+    /// Model coordinates back to the element's own. The exact inverse of
+    /// [`Placement::to_model`] up to rounding.
+    pub fn from_model(&self, model: DVec3) -> DVec3 {
+        self.frame.from_world(model)
+    }
+}
+
+impl Default for Placement {
+    /// [`Placement::identity`] — see [`Element::placement`] for why that is the
+    /// only default this field can have.
+    fn default() -> Self {
+        Self::identity()
     }
 }
 
@@ -124,9 +369,9 @@ pub struct Element {
     class: ElementClass,
     name: Option<String>,
     level: Option<super::LevelId>,
-    solid: Option<EntityId>,
-    host: Option<super::ElementId>,
-    openings: Vec<super::ElementId>,
+    solid: Option<SolidId>,
+    provenance: Provenance,
+    placement: Placement,
     property_sets: Vec<PropertySet>,
 }
 
@@ -140,16 +385,41 @@ impl Element {
     /// level. A constructor demanding all of it would force every caller to invent
     /// placeholder values, which is how `"Unnamed"` and level `0.0` end up in a
     /// schedule.
+    ///
+    /// The element is [`Provenance::Authored`]: the geometry it is later given is
+    /// the user's. See [`Element::derived`] for the other kind.
     pub const fn new(class: ElementClass) -> Self {
+        Self::with_provenance(class, Provenance::Authored)
+    }
+
+    /// The one place every field is listed, so the two public constructors cannot
+    /// drift apart as fields are added. Private: choosing a provenance freely is
+    /// exactly what [`Element::derived`] explains must not be possible after birth.
+    const fn with_provenance(class: ElementClass, provenance: Provenance) -> Self {
         Self {
             class,
             name: None,
             level: None,
             solid: None,
-            host: None,
-            openings: Vec::new(),
+            provenance,
+            placement: Placement::identity(),
             property_sets: Vec::new(),
         }
+    }
+
+    /// An element whose geometry will be [`Provenance::Derived`] — regeneration's
+    /// to write and to replace.
+    ///
+    /// A separate constructor rather than a setter, because provenance is fixed at
+    /// birth in the only direction that matters: an element is *born* derived, and
+    /// [`Element::explode`] is the one-way exit. A `set_provenance` would be the
+    /// inverse D25 rules out, so it does not exist.
+    ///
+    /// Nothing in the crate calls this yet. It is here so that the rule
+    /// [`Element::set_solid`] enforces is reachable and testable rather than
+    /// aspirational; the regeneration that would use it in earnest is Phase 7.
+    pub const fn derived(class: ElementClass) -> Self {
+        Self::with_provenance(class, Provenance::Derived)
     }
 
     /// What kind of element this is.
@@ -180,29 +450,111 @@ impl Element {
 
     /// The kernel solid that realises this element, if it has geometry yet.
     ///
-    /// A raw [`EntityId`] rather than a newtype: this indexes task `0.4`'s solid
-    /// arena, whose id space the model deliberately does not resolve or validate. If
-    /// `0.4` introduces its own `SolidId` newtype, this field's type follows it —
-    /// that is an additive change on their side, not a decision this module should
-    /// pre-empt.
-    pub const fn solid(&self) -> Option<EntityId> {
+    /// A [`SolidId`] rather than the raw `EntityId` this held until task `0.6a`:
+    /// `0.4` has since introduced the newtype this field's docs said it would
+    /// follow. The model still does not resolve or validate the handle — that is
+    /// [`Topology`](crate::kernel::topo::Topology)'s to answer, and an element
+    /// outliving its geometry is ordinary — but it can no longer *confuse* it.
+    /// Counting the model's own two arenas there are eight `(u32, u32)` id spaces
+    /// in the crate, so a bare handle here would let a [`super::LevelId`], or a
+    /// face, be stored as an element's geometry and fail only as a lookup that
+    /// silently resolves to whatever occupies that slot.
+    pub const fn solid(&self) -> Option<SolidId> {
         self.solid
     }
 
-    /// Attach or detach the kernel solid.
-    pub fn set_solid(&mut self, solid: Option<EntityId>) {
+    /// Attach or detach the kernel solid **of an authored element**.
+    ///
+    /// The handle is one a [`Topology`](crate::kernel::topo::Topology) issued;
+    /// `model/` mints none itself, which is what keeps the two halves joined by id
+    /// and never by containment.
+    ///
+    /// Refused with [`GeometryError::Derived`] when the element's geometry belongs
+    /// to regeneration (**D25**). This is the whole enforcement of that rule, and
+    /// detaching is refused on the same terms as attaching: clearing a derived solid
+    /// by hand is as much a hand-edit as replacing it, and the next rebuild would
+    /// put it straight back. A caller that means it calls [`Element::explode`]
+    /// first, which is exactly the deliberate, irreversible step the product wants
+    /// there.
+    ///
+    /// **This is not the regeneration path and must not be widened into one.** The
+    /// setter regeneration will need — one that writes a derived solid *because* it
+    /// derived it — is Phase 7's, and adding a second method later is additive;
+    /// relaxing this refusal to accommodate it now would not be, because every
+    /// caller written in between would depend on the refusal not happening.
+    pub fn set_solid(&mut self, solid: Option<SolidId>) -> Result<(), GeometryError> {
+        if self.provenance.is_derived() {
+            return Err(GeometryError::Derived);
+        }
         self.solid = solid;
+        Ok(())
     }
 
-    /// The element this one voids, for an [`ElementClass::Opening`]. `None` for
-    /// everything else.
-    pub const fn host(&self) -> Option<super::ElementId> {
-        self.host
+    /// Whether this element's geometry is the user's or regeneration's (**D25**).
+    ///
+    /// There is no setter — see [`Element::derived`] and [`Element::explode`] for
+    /// the only two ways this value is ever established or changed.
+    pub const fn provenance(&self) -> Provenance {
+        self.provenance
     }
 
-    /// The openings voiding this element, in the order they were added.
-    pub fn openings(&self) -> &[super::ElementId] {
-        &self.openings
+    /// Take ownership of derived geometry: [`Provenance::Derived`] becomes
+    /// [`Provenance::Authored`]. Returns whether anything changed.
+    ///
+    /// **There is no inverse, and that is the load-bearing half of D25.** A derived
+    /// solid may be replaced wholesale by a regeneration, so the moment a user edits
+    /// it by hand the element cannot own it any more — the edit and the rebuild
+    /// cannot both win, and the product resolves that by letting the user win once,
+    /// permanently. Exploding is therefore a decision, not a mode: an element that
+    /// has been exploded is an ordinary authored object forever after.
+    ///
+    /// Exploding an already-authored element is a no-op returning `false`, not an
+    /// error. It is a question with a true answer — *is this geometry mine?* — and
+    /// the answer is already yes.
+    ///
+    /// Only the provenance moves. The solid, the class, the level, the
+    /// [`Placement`], the properties and the voiding relation are all untouched,
+    /// because none of them was ever the thing regeneration owned — the placement
+    /// least of all, since it is regeneration's *input* (see
+    /// [`Element::set_placement`]) and an exploded element keeps standing where it
+    /// stood. When Phase 7 gives an element a type and parameters, dropping
+    /// *those* belongs here too, and that is additive.
+    pub fn explode(&mut self) -> bool {
+        let was_derived = self.provenance.is_derived();
+        self.provenance = Provenance::Authored;
+        was_derived
+    }
+
+    /// The frame this element's geometry is defined in (**D25**, task `0.6c`).
+    ///
+    /// [`Placement::identity`] for everything the crate creates today, and the
+    /// reason this row changes no behaviour: at the identity, an element's local
+    /// coordinates *are* its model coordinates, which is the reading every solid
+    /// built so far was authored under.
+    pub const fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    /// Declare the frame this element's geometry is defined in.
+    ///
+    /// **This does not move geometry, and nothing reads it yet.** Task `0.6c`
+    /// stores the frame and stops there; the consumer that resolves a solid
+    /// through it is Phase 7's, and applying it in this setter would have moved
+    /// every solid already authored in model space. So a caller that sets a
+    /// non-identity placement on an element that already has a solid is asserting
+    /// that the solid's coordinates were local all along — which is exactly what
+    /// instancing means and exactly what nothing does yet.
+    ///
+    /// **Not refused for [`Provenance::Derived`]**, unlike [`Element::set_solid`],
+    /// and the asymmetry is the substance of D25 rather than an oversight. A
+    /// derived *solid* is regeneration's output, so a hand-edit of it is discarded
+    /// by the next rebuild and is refused instead. A placement is regeneration's
+    /// **input**: the rebuild derives geometry in this frame, so an edit here
+    /// survives it. Moving a parametric wall is not a hand-edit of its geometry,
+    /// and a product that made the user explode an element to move it would have
+    /// misread the rule as "a derived element is frozen".
+    pub fn set_placement(&mut self, placement: Placement) {
+        self.placement = placement;
     }
 
     /// The property sets attached to this element, in the order they were added.
@@ -237,32 +589,17 @@ impl Element {
         before - self.property_sets.len()
     }
 
-    // -- crate-private mutators for relations the document owns ---------------
+    // -- crate-private mutators for the one reference the document owns -------
     //
-    // The voiding relation and the level reference are edges between entities, and
-    // an edge cannot be maintained from one end. `Document` validates the other
-    // endpoint and keeps both directions in step; exposing these would make it
-    // possible to point an element at a level that does not exist, or to give an
-    // opening a host that has never heard of it.
+    // The level reference is an edge between entities, and an edge cannot be
+    // maintained from one end: `Document` validates the other endpoint, and
+    // exposing these would make it possible to point an element at a level that
+    // does not exist. The voiding relation used to be maintained here on the same
+    // grounds; task `0.6d` moved it into the document's relation store, where the
+    // pair of half-edges is a pair by construction rather than by convention.
 
     pub(super) fn set_level_unchecked(&mut self, level: Option<super::LevelId>) {
         self.level = level;
-    }
-
-    pub(super) fn set_host_unchecked(&mut self, host: Option<super::ElementId>) {
-        self.host = host;
-    }
-
-    pub(super) fn push_opening_unchecked(&mut self, opening: super::ElementId) {
-        self.openings.push(opening);
-    }
-
-    pub(super) fn remove_opening_unchecked(&mut self, opening: super::ElementId) {
-        self.openings.retain(|held| *held != opening);
-    }
-
-    pub(super) fn take_openings_unchecked(&mut self) -> Vec<super::ElementId> {
-        std::mem::take(&mut self.openings)
     }
 
     /// Drop every reference to a level that no longer exists. Called by the
@@ -287,9 +624,12 @@ mod tests {
         assert_eq!(wall.name(), None);
         assert_eq!(wall.level(), None);
         assert_eq!(wall.solid(), None);
-        assert_eq!(wall.host(), None);
-        assert!(wall.openings().is_empty());
+        assert_eq!(wall.provenance(), Provenance::Authored);
+        assert_eq!(wall.placement(), Placement::identity());
         assert!(wall.property_sets().is_empty());
+        // Its relations are not among its fields: an element does not know what it
+        // voids or what voids it, and since `0.6d` it does not store the answer
+        // either. `Document` does.
     }
 
     /// Exactly one class is a void, and it is the one the relation is written
@@ -403,26 +743,462 @@ mod tests {
         assert!(wall.property_set_mut("Pset_Missing").is_none());
     }
 
+    /// Two solids built in **one** topology, so the handles genuinely differ.
+    ///
+    /// A second `Topology` would reissue slot `(0, 0)` and the replacement
+    /// assertions below would then pass while comparing a handle with itself. The
+    /// solids are extruded rather than conjured with `SolidId::from_entity`
+    /// because that is how an element legitimately acquires one: the id space is
+    /// the arena's to issue, and `model/` builds no `EntityId` of its own.
+    fn two_solids() -> (SolidId, SolidId) {
+        use crate::kernel::ops::extrude::{extrude, Profile};
+        use crate::kernel::tol::Tolerance;
+        use crate::kernel::topo::id::FeatureId;
+        use crate::kernel::topo::Topology;
+        use glam::DVec3;
+
+        let tol = Tolerance::default();
+        let mut topo = Topology::new();
+        let square = [
+            DVec3::ZERO,
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        ];
+        let mut build = |feature: u32| {
+            extrude(
+                &mut topo,
+                &Profile::polygon(&square, &[]),
+                DVec3::Z,
+                FeatureId::new(feature),
+                &tol,
+            )
+            .expect("a closed square sweeps")
+        };
+        (build(1), build(2))
+    }
+
     /// Geometry is referenced, not owned: attaching or replacing a solid must not
     /// disturb the semantics, which is what lets the geometry be rebuilt without
     /// touching the model.
     #[test]
     fn attaching_geometry_leaves_the_semantics_untouched() {
+        let (first, second) = two_solids();
+        assert_ne!(first, second, "two extrusions must occupy two slots");
+
         let mut wall = Element::new(ElementClass::Wall);
         wall.set_name(Some("Party wall".to_string()));
         wall.add_property_set(PropertySet::new("Pset_WallCommon"));
         let before = wall.clone();
 
-        wall.set_solid(Some(EntityId::new(4, 0)));
-        assert_eq!(wall.solid(), Some(EntityId::new(4, 0)));
+        assert_eq!(wall.set_solid(Some(first)), Ok(()));
+        assert_eq!(wall.solid(), Some(first));
         // A regeneration hands back a different arena slot; nothing else moves.
-        wall.set_solid(Some(EntityId::new(11, 3)));
-        assert_eq!(wall.solid(), Some(EntityId::new(11, 3)));
+        assert_eq!(wall.set_solid(Some(second)), Ok(()));
+        assert_eq!(wall.solid(), Some(second));
         assert_eq!(wall.name(), before.name());
         assert_eq!(wall.class(), before.class());
         assert_eq!(wall.property_sets(), before.property_sets());
+        assert_eq!(wall.provenance(), Provenance::Authored);
 
-        wall.set_solid(None);
+        assert_eq!(wall.set_solid(None), Ok(()));
         assert_eq!(wall, before);
+    }
+
+    /// The point of the newtype: an element's geometry slot accepts a solid handle
+    /// and nothing else. A [`super::LevelId`] and a `FaceId` are byte-identical to
+    /// a `SolidId`, and before `0.6a` either would have been stored here without
+    /// complaint — the confusion would have surfaced as a `Topology::solid` lookup
+    /// resolving to whatever body happened to occupy that slot.
+    ///
+    /// Written as a compile-fail note rather than an assertion because there is no
+    /// run-time observation to make: `wall.set_solid(Some(level))` does not
+    /// compile, which is the whole guarantee.
+    #[test]
+    fn the_geometry_slot_takes_a_solid_handle_and_only_that() {
+        let (solid, _) = two_solids();
+        let mut wall = Element::new(ElementClass::Wall);
+        assert_eq!(wall.set_solid(Some(solid)), Ok(()));
+        assert_eq!(wall.solid().map(SolidId::entity), Some(solid.entity()));
+        // `wall.set_solid(Some(some_level_id))` would not compile — that is the
+        // guarantee, and it cannot be asserted any other way.
+    }
+
+    // -- provenance: D25's one difference between the two object kinds (`0.6b`) --
+
+    /// Authored is the default in both senses that matter: the enum's own
+    /// [`Default`], and what every constructor anything calls today produces. D25
+    /// requires that nothing in the crate changes behaviour, and this is the
+    /// measurement of it — the only way to obtain `Derived` is to ask by name.
+    #[test]
+    fn everything_is_authored_unless_it_asks_not_to_be() {
+        assert_eq!(Provenance::default(), Provenance::Authored);
+        assert!(!Provenance::Authored.is_derived());
+        assert!(Provenance::Derived.is_derived());
+
+        for class in ElementClass::ALL {
+            assert_eq!(
+                Element::new(class).provenance(),
+                Provenance::Authored,
+                "{class:?} from the ordinary constructor"
+            );
+            assert_eq!(
+                Element::derived(class).provenance(),
+                Provenance::Derived,
+                "{class:?} from the derived constructor"
+            );
+        }
+    }
+
+    /// The two constructors differ in exactly one field. A derived element is not a
+    /// different kind of object — it is the same object with a different owner for
+    /// its geometry — so if these ever diverge in anything else, D25 has been
+    /// misread as "two element types".
+    #[test]
+    fn derived_and_authored_differ_only_in_provenance() {
+        let mut derived = Element::derived(ElementClass::Wall);
+        assert!(derived.explode(), "it was derived");
+        assert_eq!(derived, Element::new(ElementClass::Wall));
+    }
+
+    /// The rule D25 exists to state: a derived solid is regeneration's to replace,
+    /// so a hand-edit of one is refused rather than accepted and silently discarded
+    /// by the next rebuild.
+    ///
+    /// Detaching is refused on the same terms as attaching. Clearing the field by
+    /// hand is not a smaller edit than replacing it — the rebuild puts it straight
+    /// back either way — and an exception for `None` would be the crack the rule
+    /// leaks through.
+    #[test]
+    fn derived_geometry_refuses_a_hand_edit() {
+        let (first, second) = two_solids();
+        let mut wall = Element::derived(ElementClass::Wall);
+
+        assert_eq!(wall.set_solid(Some(first)), Err(GeometryError::Derived));
+        assert_eq!(wall.solid(), None, "the refusal must not half-apply");
+        assert_eq!(wall.set_solid(None), Err(GeometryError::Derived));
+
+        // Explode is the way through, and then the same call succeeds.
+        assert!(wall.explode());
+        assert_eq!(wall.set_solid(Some(first)), Ok(()));
+        assert_eq!(wall.set_solid(Some(second)), Ok(()));
+        assert_eq!(wall.solid(), Some(second));
+    }
+
+    /// The refusal is scoped to *geometry* and nothing else. A derived element is
+    /// still an ordinary element semantically — it can be named, scheduled and
+    /// classified — and a reading of D25 that froze the whole object would break
+    /// every property edit on a parametric wall.
+    #[test]
+    fn a_derived_element_is_still_editable_everywhere_else() {
+        let mut wall = Element::derived(ElementClass::Wall);
+        wall.set_name(Some("Type A".to_string()));
+        wall.add_property_set(PropertySet::new("Pset_WallCommon"));
+        wall.set_level_unchecked(None);
+        wall.set_placement(Placement::at(DVec3::new(1.0, 2.0, 3.0)).expect("finite"));
+
+        assert_eq!(wall.name(), Some("Type A"));
+        assert_eq!(wall.property_sets().len(), 1);
+        assert_eq!(wall.remove_property_sets("Pset_WallCommon"), 1);
+        assert_eq!(
+            wall.provenance(),
+            Provenance::Derived,
+            "editing semantics must not explode the element by accident"
+        );
+    }
+
+    /// `Derived -> Authored` and **no way back** — the half of D25 that keeps the
+    /// one-way rule honest.
+    ///
+    /// The absence is enforced by the type, not by this test: `Element` exposes no
+    /// `set_provenance`, and [`Element::derived`] mints a new element rather than
+    /// converting one, so `wall.provenance = Provenance::Derived` does not compile
+    /// outside this module. What is asserted here is the reachable half — that no
+    /// sequence of public mutation returns an exploded element to `Derived`.
+    #[test]
+    fn explode_is_one_way() {
+        let (solid, _) = two_solids();
+        let mut wall = Element::derived(ElementClass::Wall);
+        assert!(wall.explode(), "the first explode changes something");
+        assert_eq!(wall.provenance(), Provenance::Authored);
+
+        // Idempotent, and a no-op reports itself as one: exploding an authored
+        // element asks a question whose answer is already yes.
+        assert!(!wall.explode());
+        assert!(!wall.explode());
+        assert_eq!(wall.provenance(), Provenance::Authored);
+
+        // Every other public mutator, in turn. None of them is a way back.
+        wall.set_name(Some("Exploded".to_string()));
+        assert_eq!(wall.set_solid(Some(solid)), Ok(()));
+        assert_eq!(wall.set_solid(None), Ok(()));
+        wall.add_property_set(PropertySet::new("Pset_WallCommon"));
+        wall.remove_property_sets("Pset_WallCommon");
+        wall.set_level_unchecked(None);
+        wall.set_placement(Placement::at(DVec3::new(0.0, 0.0, 3.0)).expect("finite"));
+        assert_eq!(wall.provenance(), Provenance::Authored);
+    }
+
+    /// Explode moves the provenance and nothing else. The solid it hands over is
+    /// the one that was already there — exploding is a change of ownership, not a
+    /// rebuild — and the semantics are untouched for the same reason
+    /// [`attaching_geometry_leaves_the_semantics_untouched`] holds.
+    #[test]
+    fn explode_hands_over_the_geometry_it_found() {
+        let (solid, _) = two_solids();
+
+        // Reach the state regeneration would leave: derived, with geometry. Only
+        // this module can write that field, which is precisely the point of the
+        // refusal in `set_solid`.
+        let mut wall = Element::derived(ElementClass::Wall);
+        wall.solid = Some(solid);
+        wall.set_name(Some("Party wall".to_string()));
+        wall.add_property_set(PropertySet::new("Pset_WallCommon"));
+        let placement = Placement::at(DVec3::new(4.0, 0.0, 3.0)).expect("finite");
+        wall.set_placement(placement);
+
+        let mut expected = wall.clone();
+        expected.provenance = Provenance::Authored;
+
+        assert!(wall.explode());
+        assert_eq!(wall.solid(), Some(solid), "the same solid, not a rebuild");
+        assert_eq!(
+            wall.placement(),
+            placement,
+            "an exploded element stands where it stood"
+        );
+        assert_eq!(wall, expected, "provenance moved and nothing else did");
+    }
+
+    // -- placement: the frame an element is defined in (`0.6c`, D25) ----------
+
+    /// Rounding slack for quantities that are unit or orthogonal **by
+    /// construction**. Deliberately not `Tolerance::linear` (1e-7 m), which would
+    /// let a genuinely skew or scaled frame pass: every claim below is about a
+    /// handful of dot products, which is a few ulps. Same constant and same
+    /// reasoning as `cplane.rs`'s own tests.
+    const PLACEMENT_EPS: f64 = 1e-14;
+
+    /// The identity, a pure translation, a tilted frame, and one built from a
+    /// normal inside the arbitrary-axis pole cone — the four shapes a placement
+    /// can take today. Every general property below is checked against all of
+    /// them.
+    fn sample_placements() -> Vec<Placement> {
+        let tol = crate::kernel::tol::Tolerance::default();
+        vec![
+            Placement::identity(),
+            Placement::at(DVec3::new(3.0, -4.0, 5.0)).expect("a finite origin"),
+            Placement::from_frame(
+                CPlane::new(
+                    DVec3::new(-12.5, 8.0, 2.25),
+                    DVec3::new(1.0, 1.0, 0.0),
+                    DVec3::new(-1.0, 1.0, 0.5),
+                    &tol,
+                )
+                .expect("two non-parallel directions span a frame"),
+            ),
+            Placement::from_frame(
+                CPlane::from_normal(DVec3::new(0.0, 0.0, 4.0), DVec3::new(0.001, -0.002, 1.0))
+                    .expect("a usable normal"),
+            ),
+        ]
+    }
+
+    fn local_points() -> [DVec3; 5] {
+        [
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::Y,
+            DVec3::new(0.9, 2.1, 0.0),
+            DVec3::new(-37.5, 82.25, 12.0),
+        ]
+    }
+
+    /// The measurement that this row changes no behaviour: everything starts at
+    /// the identity, and the identity is a no-op **in the bits**, not merely
+    /// within a tolerance. A placement that perturbed a coordinate by an ulp would
+    /// still have moved every solid in the document.
+    #[test]
+    fn every_element_starts_at_the_identity_and_the_identity_moves_nothing() {
+        assert_eq!(Placement::default(), Placement::identity());
+        assert_eq!(
+            Placement::at(DVec3::ZERO),
+            Some(Placement::identity()),
+            "a world-aligned frame at the origin is the identity, spelled twice"
+        );
+
+        for class in ElementClass::ALL {
+            assert_eq!(
+                Element::new(class).placement(),
+                Placement::identity(),
+                "{class:?} from the ordinary constructor"
+            );
+            assert_eq!(
+                Element::derived(class).placement(),
+                Placement::identity(),
+                "{class:?} from the derived constructor"
+            );
+        }
+
+        let identity = Placement::identity();
+        assert_eq!(identity.origin(), DVec3::ZERO);
+        for point in local_points() {
+            assert_eq!(identity.to_model(point), point);
+            assert_eq!(identity.from_model(point), point);
+        }
+    }
+
+    /// A placement rotates and translates and does nothing else: every distance
+    /// and every angle survives it, and it inverts exactly.
+    ///
+    /// This is what lets a tolerance stated in the element's own frame mean the
+    /// same physical distance in model space (`AGENTS.md` invariant 4). A
+    /// placement carrying a scale would break that per element, silently.
+    #[test]
+    fn a_placement_is_a_rigid_motion() {
+        for placement in sample_placements() {
+            let points = local_points();
+            for (i, &a) in points.iter().enumerate() {
+                let there = placement.to_model(a);
+                let back = placement.from_model(there);
+                assert!(
+                    back.distance(a) <= PLACEMENT_EPS * a.length().max(1.0),
+                    "{a} -> {there} -> {back}"
+                );
+                for &b in &points[i + 1..] {
+                    let local = (b - a).length();
+                    let model = (placement.to_model(b) - placement.to_model(a)).length();
+                    assert!(
+                        (model - local).abs() <= PLACEMENT_EPS * local.max(1.0),
+                        "distance {local} became {model}"
+                    );
+                }
+            }
+
+            let origin = placement.to_model(DVec3::ZERO);
+            assert_eq!(origin, placement.origin(), "local zero is the frame origin");
+            let arms = [
+                DVec3::X,
+                DVec3::Y,
+                DVec3::Z,
+                DVec3::new(1.0, 2.0, 3.0).normalize(),
+            ];
+            for (i, &u) in arms.iter().enumerate() {
+                for &v in &arms[i + 1..] {
+                    let before = u.angle_between(v);
+                    let after = (placement.to_model(u) - origin)
+                        .angle_between(placement.to_model(v) - origin);
+                    assert!((before - after).abs() <= 1e-12, "{before} != {after}");
+                }
+            }
+        }
+    }
+
+    /// No constructible placement is mirrored, and none carries a scale — the
+    /// property the row required, asserted directly rather than inferred from
+    /// [`CPlane`]'s documentation.
+    ///
+    /// A left-handed frame would invert every face normal in the solid it placed,
+    /// and nothing downstream would catch it: tessellation trusts the winding it
+    /// is given and `validate_solid` checks topology, not handedness.
+    #[test]
+    fn no_placement_can_be_mirrored_or_scaled() {
+        for placement in sample_placements() {
+            let frame = placement.frame();
+            let (x, y, z) = (frame.x_axis(), frame.y_axis(), frame.z_axis());
+            for (name, axis) in [("x", x), ("y", y), ("z", z)] {
+                assert!(axis.is_finite(), "{name} axis must be finite");
+                assert!(
+                    (axis.length() - 1.0).abs() <= PLACEMENT_EPS,
+                    "{name} axis is not unit: {}",
+                    axis.length()
+                );
+            }
+            assert!(x.dot(y).abs() <= PLACEMENT_EPS, "x . y != 0");
+            assert!(y.dot(z).abs() <= PLACEMENT_EPS, "y . z != 0");
+            assert!(z.dot(x).abs() <= PLACEMENT_EPS, "z . x != 0");
+            let determinant = x.cross(y).dot(z);
+            assert!(
+                (determinant - 1.0).abs() <= PLACEMENT_EPS,
+                "determinant {determinant}, must be +1"
+            );
+            assert!(placement.origin().is_finite());
+        }
+    }
+
+    /// Fail closed, like every other frame in the crate. A `NaN` origin would
+    /// poison every coordinate resolved through the placement, and falling back to
+    /// the identity would silently substitute a different frame than the caller
+    /// asked for.
+    #[test]
+    fn a_placement_with_no_usable_origin_or_direction_is_refused() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(Placement::at(DVec3::new(bad, 0.0, 0.0)).is_none(), "{bad}");
+            assert!(Placement::at(DVec3::new(0.0, bad, 0.0)).is_none(), "{bad}");
+            assert!(Placement::at(DVec3::new(0.0, 0.0, bad)).is_none(), "{bad}");
+        }
+
+        // The general path inherits every refusal `CPlane` makes, which is exactly
+        // why `from_frame` is infallible: a frame that does not exist cannot be
+        // placed, so there is nothing left here to validate a second time.
+        let tol = crate::kernel::tol::Tolerance::default();
+        assert!(CPlane::new(DVec3::ZERO, DVec3::X, DVec3::X, &tol).is_none());
+        assert!(CPlane::new(DVec3::ZERO, DVec3::X, DVec3::ZERO, &tol).is_none());
+        assert!(CPlane::new(DVec3::splat(f64::NAN), DVec3::X, DVec3::Y, &tol).is_none());
+        assert!(CPlane::from_normal(DVec3::ZERO, DVec3::ZERO).is_none());
+    }
+
+    /// The boundary this row must not cross: storing a frame is the whole change.
+    /// The solid handle is the one that was already there, every other field is
+    /// untouched, and restoring the identity restores the element exactly — so
+    /// nothing was moved *into* the frame.
+    #[test]
+    fn placing_an_element_frames_it_and_moves_nothing() {
+        let (solid, _) = two_solids();
+        let placement = Placement::at(DVec3::new(6.0, -2.5, 3.0)).expect("a finite origin");
+
+        let mut wall = Element::new(ElementClass::Wall);
+        wall.set_name(Some("Party wall".to_string()));
+        wall.add_property_set(PropertySet::new("Pset_WallCommon"));
+        assert_eq!(wall.set_solid(Some(solid)), Ok(()));
+        let before = wall.clone();
+
+        wall.set_placement(placement);
+        assert_eq!(wall.placement(), placement);
+        assert_eq!(
+            wall.solid(),
+            before.solid(),
+            "geometry is framed, not moved"
+        );
+        assert_eq!(wall.name(), before.name());
+        assert_eq!(wall.class(), before.class());
+        assert_eq!(wall.provenance(), before.provenance());
+        assert_eq!(wall.property_sets(), before.property_sets());
+
+        // Reversible, unlike `explode`: a placement is a value, not a decision.
+        wall.set_placement(Placement::identity());
+        assert_eq!(wall, before);
+    }
+
+    /// D25's asymmetry, which is the substance of this field rather than an
+    /// oversight: a derived element's **solid** is regeneration's output and a
+    /// hand-edit of it is refused, while its **placement** is regeneration's
+    /// input and survives every rebuild. Moving a parametric wall is not a
+    /// hand-edit of its geometry, and a product that made the user explode an
+    /// element to move it would have misread the rule as "derived means frozen".
+    #[test]
+    fn a_derived_element_can_be_moved_without_exploding_it() {
+        let placement = Placement::at(DVec3::new(0.0, 0.0, 3.0)).expect("a finite origin");
+        let mut wall = Element::derived(ElementClass::Wall);
+
+        assert_eq!(wall.set_solid(None), Err(GeometryError::Derived));
+        wall.set_placement(placement);
+
+        assert_eq!(wall.placement(), placement);
+        assert_eq!(
+            wall.provenance(),
+            Provenance::Derived,
+            "moving an element must not explode it"
+        );
     }
 }

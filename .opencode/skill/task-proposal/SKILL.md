@@ -40,18 +40,19 @@ Does **not** qualify:
 - Future-proofing that D12 does not cover. D12 needs a **named** extension
   already on the roadmap, not a hypothetical.
 
-**When in doubt, file it as an idea instead** — see the `idea-capture` skill and
-`.aurora/ideas.tsv`. That is the whole point of having two lists: the bar for
-capturing a thought is deliberately low, the bar for putting a claimable row on
-the board is deliberately high, and `RECUR-IDEAS` moves things from the first to
-the second once someone with clean context has judged them. A speculative row
-costs an agent a whole session building something nobody needed; a speculative
-idea costs one line.
+**When in doubt, do not file anything.** The idea list (`.aurora/ideas.tsv`,
+see `idea-capture`) takes only a defect, a blocker or a requirement with a
+named file and a stated consequence (D41), and no standing task shapes vague
+rows into work any more (D42) — a row nobody can act on just costs every
+future pass a read. A speculative task row is worse: it costs an agent a whole
+session building something nobody needed.
 
 ## Prefer editing an existing row
 
 If the work lands in a file another row already owns, **do not add a row** —
-widen that row's title and add the detail to its `PLAN.md` notes. Two rows
+add the detail to that row's `PLAN.md` notes (its claimer reads them: `show`
+prints the section at claim time, D42), touching the title only if its one
+line is now wrong. Two rows
 against one file are two agents queueing for one lock, and neither can be marked
 done while the other is mid-flight.
 
@@ -83,8 +84,11 @@ id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
 - **files** — every file or directory the task may edit, comma separated. A
   directory (`crate/src/model`) covers everything beneath it. `-` means the task
   edits no source (see `GATE`).
-- **title** — one line, imperative, specific enough to claim from. Say what the
-  task *is*, not what it is about.
+- **title** — one line, imperative, **~200 characters at most** (D42). Say what
+  the task *is*; the brief — evidence, definition of done, boundaries — goes in
+  the `PLAN.md` section, which `task.sh show` prints at claim time, so nothing
+  is lost by keeping the title short. (Titles written before D42 are longer;
+  they stand until their rows die, and are not the example to follow.)
 
 Position the row by how much it unblocks: critical path first, then most-
 unblocking, leaves last. A leaf is the right pick only for a surplus agent, so
@@ -96,34 +100,55 @@ putting one high misdirects the next agent.
 one, both are claimable at the same moment, both agents edit the same file, and
 the first to run `done` compiles the other's half-written code.
 
-Check before you commit to a row:
+Do not check this by hand. Run the checker, after every edit to a row:
 
 ```sh
-awk -F'\t' '!/^#/ && NF>=4 {n=split($4,f,","); for(i=1;i<=n;i++) if(f[i]!="-") print f[i]"\t"$1}' \
-  .aurora/tasks.tsv | sort \
-  | awk -F'\t' '{if($1==last) print "OVERLAP  "$1"  <-  "lastid" + "$2; last=$1; lastid=$2}'
+./scripts/task.sh lint
 ```
 
-Every overlap it prints must have a dependency path in one direction. Direct or
-transitive both count — `0.2` and `SETUP-2` share `geotrait.rs` and are ordered
-through `0.2 -> 0.1 -> SETUP-2`, while `0.8` depends on `0.7` directly because
-both own `renderer.rs`.
+`lint` (`TOOL-7`) reads the coordination files and tests **every** pair of rows
+that shares a file — including a directory containing another row's file, which
+no string comparison catches (`crate/src/model` against
+`crate/src/model/element.rs`) — and establishes the dependency path
+**transitively**, rather than leaving you to trace it. Direct or transitive both
+count: `0.2` and `SETUP-2` share `geotrait.rs` and are ordered through
+`0.2 -> 0.1 -> SETUP-2`, while `0.8` depends on `0.7` directly because both own
+`renderer.rs`. It checks the rest of the row format too — five fields, unique
+ids, `deps` naming rows that exist, a `wave` no lower than its dependencies', and
+cycles.
 
-One historical exception is still in the file: `TOOL-1` and `TOOL-3` both own
-`scripts/task.sh` with `deps` of `-`, so nothing ordered them. That only stayed
-safe because `TOOL-1` was wave 0 and happened to land first. **A wave difference
-is not enforcement** — `next` merely *prefers* lower waves, and any available task
-can be claimed by anyone. Do not copy that pattern.
+A clean run exits 0 and ends each section with **`0 finding(s)`**:
 
-The check compares exact strings, so it will not catch a directory containing
-another row's file (`crate/src/model` vs `crate/src/model/store.rs`). Read the
-`files` column yourself for containment.
+```
+graph lint: 60 rows, 4 waiver line(s), 4 finding(s) waived, 0 finding(s)
+OK: fields, ids, deps and waves check out, and every overlapping file pair is ordered by a dependency path.
+```
+
+**Read the last number, not the waived one.** Waived findings are recorded
+historical overlaps and grow as the board does — three when `lint` shipped, four
+now — so a fixed count is wrong within a fortnight. Anything other than `0` in
+the final position, or any `FINDING` line, is yours; `lint` prints what to do
+about each check as it exits.
+
+`lint` is **advisory**: `done` deliberately does not gate on it, because a graph
+defect is usually not the finishing agent's doing. Nothing else will run it for
+you.
+
+**Fix the row, not the lint.** Add the dep edge in the direction the work must
+happen, or narrow one row's `files` column. A **wave difference is not
+enforcement** — `next` merely *prefers* lower waves, and any available row can be
+claimed by anyone. Waiving is only for an overlap that is genuinely historical: a
+`# lint-waive: overlap <idA> <idB>  -- why` comment line in `.aurora/tasks.tsv`,
+never a retroactive dep edge onto an already-done row. The four properties of
+that syntax are recorded once, in `PLAN.md`'s `TOOL-7` section — read them there
+rather than re-deriving them.
 
 ## `PLAN.md` notes are mandatory
 
 A row with no design notes is a trap: the next agent claims it, cannot tell what
-"done" means, and either guesses or releases it. Add a section under the same id
-recording:
+"done" means, and either guesses or releases it. Since D42 the section IS the
+brief — `task.sh show` prints it in full at claim time, which is what lets the
+title stay one line. Add a section under the same id recording:
 
 1. **The evidence.** What you hit, in which file, at which line. This is what
    stops the row being re-litigated as speculation later.
@@ -139,6 +164,7 @@ Also tick nothing. The row is unstarted; the checkbox belongs to whoever does it
 ```sh
 ./scripts/task.sh done <your-id>     # first: finish what you were doing
 # ... read .aurora/tasks.tsv fresh, then edit it ...
+./scripts/task.sh lint               # fields, ids, deps, waves, cycles, overlaps
 ./scripts/task.sh show <new-id>      # parses? deps and files as intended?
 ./scripts/task.sh next               # appears where you expect in the order?
 ./scripts/task.sh status             # whole board still coherent?
@@ -146,13 +172,12 @@ Also tick nothing. The row is unstarted; the checkbox belongs to whoever does it
 
 Re-read `tasks.tsv` immediately before editing. In a shared working tree another
 agent may have added a row since you last looked, and a stale edit silently drops
-theirs.
+theirs — `lint` catches that on the idea queue, where ids are gapless, but a
+dropped *task* row leaves no hole to find.
 
-Verify the field count of anything you touched:
-
-```sh
-awk -F'\t' '!/^#/ && NF && NF!=5 {print "BAD ROW: "NR": "$0}' .aurora/tasks.tsv
-```
+`lint` covers the field count of everything you touched, so there is no by-hand
+check left to run. Two checks for one property is how the weaker one keeps
+getting used.
 
 ## Then stop
 

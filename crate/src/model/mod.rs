@@ -31,10 +31,12 @@
 //!    [`ElementId`] / [`LevelId`] newtypes over `EntityId` necessary rather than
 //!    decorative: the model's two arenas and the kernel's topology arenas are three
 //!    id spaces whose raw handles are indistinguishable.
-//! 3. **A relation is consistent or it is refused.** The voiding relation
-//!    (`Opening -> host`, IFC's `IfcRelVoidsElement`) is stored in both directions,
-//!    so only [`Document`] may edit it, and [`Document::validate`] proves the two
-//!    halves agree.
+//! 3. **A relation is consistent or it is refused.** Every edge between two
+//!    elements lives in one store on [`Document`], typed by [`RelationKind`] and
+//!    held in both directions, so only [`Document`] may edit it and
+//!    [`Document::validate`] proves the two halves agree. [`RelationKind::Voids`]
+//!    (IFC's `IfcRelVoidsElement`) is the one kind today; the store is what makes
+//!    the next four a variant rather than a rewrite.
 //!
 //! ## Module map
 //!
@@ -45,8 +47,19 @@
 //! | [`property`] | Typed `PropertyValue` / `PropertySet` |
 //! | [`georef`] | `MapConversion` / `ProjectedCrs` (D8) |
 //! | [`level`] | `Level`: a named horizontal datum |
-//! | [`element`] | `ElementClass`, `Element`, the IFC mapping |
-//! | [`document`] | `Document` root, the voiding relation, validation |
+//! | [`element`] | `ElementClass`, `Element`, `Provenance`, `Placement` |
+//! | [`document`] | `Document` root, the relation store, validation |
+//!
+//! ## What `use crate::model::…` reaches
+//!
+//! **Every public type of every module here**, which is the point of the list at
+//! the bottom of this file and was not true until task `0.6d`: `0.6b` added
+//! `Provenance` and `GeometryError` and `0.6c` added `Placement`, and neither row
+//! owned this file, so three of `element`'s five public types were reachable only
+//! as `crate::model::element::Placement` — a vocabulary that looked uniform and
+//! was not. Nothing was blocked by that; the cost was an error message for the
+//! Phase 3 tool author who guessed the obvious path. A new public type in any
+//! module below belongs in that list in the same commit.
 
 pub mod document;
 pub mod element;
@@ -56,8 +69,8 @@ pub mod property;
 pub mod store;
 pub mod unit;
 
-pub use document::{Document, ElementId, LevelId, ModelIssue, VoidError};
-pub use element::{Element, ElementClass};
+pub use document::{Document, ElementId, LevelId, ModelIssue, Relation, RelationKind, VoidError};
+pub use element::{Element, ElementClass, GeometryError, Placement, Provenance};
 pub use georef::{MapConversion, ProjectedCrs};
 pub use level::Level;
 pub use property::{PropertySet, PropertyValue};

@@ -113,28 +113,176 @@ pub enum FaceRole {
     },
 }
 
+/// Storage bound for [`FaceSet`]. Private because the array length is
+/// representation; [`FaceSet::MAX`] is the number callers may read.
+const FACE_SET_MAX: usize = 4;
+
+/// A canonical, bounded, allocation-free set of the faces that generate an
+/// entity (**D27**).
+///
+/// Canonical means sorted and distinct, so an entity discovered by two
+/// different traversal orders gets one set rather than two — the failure mode
+/// that makes a naming scheme quietly useless.
+///
+/// **Padding is representation, not identity.** The array is [`FaceSet::MAX`]
+/// long whatever the arity, and the slots at or past `len` hold whatever the
+/// constructor happened to leave there. Every identity trait below is therefore
+/// hand-written over [`FaceSet::generators`] — the used prefix — and **none is
+/// derived**. That is the whole of D27's future-proofing: a name built while
+/// `MAX` is 4 has the same equality, the same ordering and the same hash once
+/// `MAX` is 8, so raising the bound rewrites no stored name and invalidates no
+/// map keyed by one. A derive over the padded array would be silently correct
+/// today and silently wrong that day.
+#[derive(Clone, Copy)]
+pub struct FaceSet {
+    /// Sorted and distinct in `faces[..len]`. Slots from `len` on are padding
+    /// and carry no meaning — see the trait impls below.
+    faces: [FaceRole; FACE_SET_MAX],
+    /// How many leading slots are real. Never zero: a set with no generators
+    /// names nothing.
+    len: u8,
+}
+
+impl FaceSet {
+    /// The most faces one set can hold. Above this, construction refuses.
+    ///
+    /// Four, because it is the smallest value covering what is demonstrably
+    /// reachable in this kernel — a four-face vertex where two grid-aligned
+    /// solids meet exactly (**D25** makes that ordinary in architecture, not a
+    /// degeneracy), and a three-face non-manifold edge, both already
+    /// representable in `Topology`. It is deliberately **not** a prediction: no
+    /// fixed bound is total, since a pyramid apex has as many faces as its base
+    /// has edges. The design makes the guess cheap to revise instead — see the
+    /// type's own doc — so the first legitimate refusal is the evidence for
+    /// raising it, which is why `0.4f` reports the arity and this ceiling
+    /// rather than a bare rejection.
+    pub const MAX: usize = FACE_SET_MAX;
+
+    /// Canonicalise `faces` into a set: sorted, distinct, non-empty.
+    ///
+    /// `None` if `faces` is empty, holds a duplicate, or is longer than
+    /// [`FaceSet::MAX`]. **Refusing beats truncating**: a silently shortened set
+    /// would alias two different entities under one name, which is the exact
+    /// failure the scheme exists to prevent.
+    pub fn new(faces: &[FaceRole]) -> Option<Self> {
+        let len = faces.len();
+        if len == 0 || len > Self::MAX {
+            return None;
+        }
+        // The filler is arbitrary — it is never read — so reuse an input rather
+        // than inventing a `Default` that would suggest an empty set is a thing.
+        let mut buf = [faces[0]; FACE_SET_MAX];
+        buf[..len].copy_from_slice(faces);
+        buf[..len].sort_unstable();
+        if buf[..len].windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        Some(Self {
+            faces: buf,
+            len: len as u8,
+        })
+    }
+
+    /// The generating faces, in canonical order. Never empty.
+    pub fn generators(&self) -> &[FaceRole] {
+        &self.faces[..self.len as usize]
+    }
+
+    /// How many faces generate the entity. `0.4f`'s ceiling check reports this
+    /// alongside [`FaceSet::MAX`].
+    pub fn arity(&self) -> usize {
+        self.len as usize
+    }
+}
+
+// The five impls below are the row's whole point: each reads `generators()` and
+// none touches the padding. Slice `Hash` mixes the length in, so an edge's set
+// cannot hash-collide with a longer set sharing its prefix.
+
+impl PartialEq for FaceSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.generators() == other.generators()
+    }
+}
+
+impl Eq for FaceSet {}
+
+impl PartialOrd for FaceSet {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FaceSet {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.generators().cmp(other.generators())
+    }
+}
+
+impl std::hash::Hash for FaceSet {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.generators().hash(state);
+    }
+}
+
+impl std::fmt::Debug for FaceSet {
+    /// Also hand-written, for the same reason: a derived `Debug` would print
+    /// the padding, so two sets that are `Eq` could render differently and a
+    /// failing assertion would blame bytes that carry no meaning.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.generators()).finish()
+    }
+}
+
 /// What a named entity is, in terms of the faces that generate it.
 ///
-/// The arity carries the dimension, and this is the standard generating-face
-/// formulation rather than an invention: two faces meet in an edge, three meet
-/// in a vertex. Both are stored **canonically sorted** by their constructors, so
-/// an entity discovered by two different traversal orders gets one name rather
-/// than two — the failure mode that makes a naming scheme quietly useless.
+/// This is the standard generating-face formulation rather than an invention:
+/// faces meet in an edge, and faces meet at a vertex. The **variant** carries
+/// the dimension and the [`FaceSet`] carries the generators, so a three-face
+/// non-manifold edge and a three-face vertex are different names rather than
+/// one collision — which is what lets arity vary at all (**D27**).
 ///
-/// Vertices where four or more faces meet are non-generic (a degeneracy no
-/// extrusion produces) and are deliberately out of scope; when a boolean in
-/// Phase 6 first creates one, that needs a decision recorded in `PLAN.md`, not a
-/// guess made here.
+/// Four or more faces meeting at a vertex is therefore *nameable*. It is not
+/// thereby *valid*: `Defect::NonManifoldEdge` stands as validator policy
+/// (**D25**), and the arity ceiling in `validate.rs` is `0.4f`'s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NameRole {
     /// The solid a feature produces, as a whole.
     Body,
     /// A face, named by its own derivation.
     Face(FaceRole),
-    /// An edge, named by the unordered pair of faces that meet along it.
-    Edge([FaceRole; 2]),
-    /// A vertex, named by the unordered triple of faces that meet at it.
-    Vertex([FaceRole; 3]),
+    /// An edge, named by the unordered set of faces that meet along it — two
+    /// in the manifold case, more where the shell is pinched.
+    ///
+    /// A struct variant deliberately (**D12**). A canonical generator set is
+    /// not unique in general: in a non-convex configuration the same faces can
+    /// meet twice, which is why commercial naming schemes carry a
+    /// disambiguating ordinal. That ordinal is not built here and must not be —
+    /// but in this form it arrives later as `Edge { faces, ordinal }`, a field
+    /// addition, rather than as a change to the variant's shape and therefore
+    /// to every name already stored.
+    ///
+    /// **Both open questions here are cheap to reopen, and deliberately so.**
+    /// Raising [`FaceSet::MAX`] costs one constant, because identity is defined
+    /// over the generators present and `padding_is_not_identity` pins that.
+    /// Adding the ordinal costs this declaration and the constructors, because
+    /// every pattern match on these two variants is written `{ .. }` — see
+    /// `validate.rs`'s `check_edge_name`. Neither is a migration: no stored
+    /// name changes meaning, no map keyed by one needs rebuilding. If a later
+    /// task finds otherwise, that is a defect in this claim, not a reason to
+    /// live with the bound.
+    Edge {
+        /// The faces meeting along the edge.
+        faces: FaceSet,
+    },
+    /// A vertex, named by the unordered set of faces that meet at it — three in
+    /// the generic case, four where two grid-aligned solids meet exactly.
+    ///
+    /// Struct form for the same reason as [`NameRole::Edge`].
+    Vertex {
+        /// The faces meeting at the vertex.
+        faces: FaceSet,
+    },
 }
 
 impl NameRole {
@@ -144,12 +292,7 @@ impl NameRole {
     ///
     /// Argument order does not matter — `edge(a, b) == edge(b, a)`.
     pub fn edge(a: FaceRole, b: FaceRole) -> Option<Self> {
-        if a == b {
-            return None;
-        }
-        let mut faces = [a, b];
-        faces.sort_unstable();
-        Some(Self::Edge(faces))
+        Self::edge_of(&[a, b])
     }
 
     /// The vertex where `a`, `b` and `c` meet. `None` unless all three are
@@ -157,26 +300,50 @@ impl NameRole {
     ///
     /// Argument order does not matter: all six permutations produce one name.
     pub fn vertex(a: FaceRole, b: FaceRole, c: FaceRole) -> Option<Self> {
-        let mut faces = [a, b, c];
-        faces.sort_unstable();
-        if faces[0] == faces[1] || faces[1] == faces[2] {
+        Self::vertex_of(&[a, b, c])
+    }
+
+    /// The edge where an arbitrary set of faces meets — the general form of
+    /// [`NameRole::edge`], for the non-manifold case a boolean can produce.
+    ///
+    /// `None` unless the faces are distinct and number between two and
+    /// [`FaceSet::MAX`]. Fewer than two is not an edge: one face bounds no edge
+    /// against itself.
+    pub fn edge_of(faces: &[FaceRole]) -> Option<Self> {
+        if faces.len() < 2 {
             return None;
         }
-        Some(Self::Vertex(faces))
+        Some(Self::Edge {
+            faces: FaceSet::new(faces)?,
+        })
+    }
+
+    /// The vertex where an arbitrary set of faces meets — the general form of
+    /// [`NameRole::vertex`].
+    ///
+    /// `None` unless the faces are distinct and number between three and
+    /// [`FaceSet::MAX`]. Fewer than three is not a vertex: two faces meet in an
+    /// edge.
+    pub fn vertex_of(faces: &[FaceRole]) -> Option<Self> {
+        if faces.len() < 3 {
+            return None;
+        }
+        Some(Self::Vertex {
+            faces: FaceSet::new(faces)?,
+        })
     }
 
     /// The faces this derivation is built from, in canonical order. Empty for
     /// [`NameRole::Body`].
     ///
     /// `0.4`'s `validate.rs` is the intended caller: an edge's name must agree
-    /// with the two faces the topology actually records as adjacent to it, and
+    /// with the faces the topology actually records as adjacent to it, and
     /// checking that requires reading the generators back out.
     pub fn generators(&self) -> &[FaceRole] {
         match self {
             Self::Body => &[],
             Self::Face(role) => std::slice::from_ref(role),
-            Self::Edge(faces) => faces,
-            Self::Vertex(faces) => faces,
+            Self::Edge { faces } | Self::Vertex { faces } => faces.generators(),
         }
     }
 }
@@ -194,9 +361,11 @@ impl NameRole {
 /// in-memory currency of the arenas; names are the durable reference. Building
 /// only the arena is building the bug that hobbled FreeCAD.
 ///
-/// `Copy`, allocation-free and 32 bytes, since one is stored per topological
-/// entity. It holds no `String`: a name is structural data, and rendering it for
-/// a human is a separate concern that must not become the identity.
+/// `Copy` and allocation-free, since one is stored per topological entity —
+/// that is what lets a whole document's topology clone in a handful of
+/// allocations, and it is why **D27** refused a `Vec<FaceRole>` inside the
+/// name. It holds no `String` either: a name is structural data, and rendering
+/// it for a human is a separate concern that must not become the identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PersistentName {
     from: FeatureId,
@@ -224,7 +393,10 @@ impl PersistentName {
 #[cfg(test)]
 mod name_tests {
     use super::*;
+    use std::cmp::Ordering;
+    use std::collections::hash_map::DefaultHasher;
     use std::collections::{HashMap, HashSet};
+    use std::hash::{Hash, Hasher};
     use std::mem::size_of;
 
     const F: FeatureId = FeatureId::new(7);
@@ -237,11 +409,43 @@ mod name_tests {
         PersistentName::new(F, role)
     }
 
+    fn hash_of<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// All 24 orderings of four items, built without a dependency.
+    fn permutations_of_four(items: [FaceRole; 4]) -> Vec<[FaceRole; 4]> {
+        let mut out = Vec::new();
+        for a in 0..4 {
+            for b in 0..4 {
+                if b == a {
+                    continue;
+                }
+                for c in 0..4 {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    let d = 6 - a - b - c; // 0+1+2+3 == 6
+                    out.push([items[a], items[b], items[c], items[d]]);
+                }
+            }
+        }
+        out
+    }
+
     /// One name is stored per topological entity, so its size and `Copy`-ness
     /// are load-bearing rather than trivia.
+    ///
+    /// The budget was 32 bytes while an edge was `[FaceRole; 2]`; under D27 a
+    /// `FaceSet` of `MAX = 4` costs 12 more (`FeatureId` 4 + tag 4 +
+    /// `[FaceRole; 4]` 32 + `len`, padded). The ceiling is restated rather than
+    /// deleted: it is the reason the name stays inline, and D27 traded those
+    /// bytes for a revisable bound with its eyes open.
     #[test]
     fn persistent_name_is_copy_and_stays_small() {
-        assert!(size_of::<PersistentName>() <= 32);
+        assert!(size_of::<PersistentName>() <= 48);
         let a = name(NameRole::Body);
         let b = a; // a move here would fail to compile without `Copy`
         assert_eq!(a, b);
@@ -318,6 +522,129 @@ mod name_tests {
         assert!(NameRole::vertex(a, a, a).is_none());
         assert!(NameRole::edge(a, b).is_some());
         assert!(NameRole::vertex(a, b, FaceRole::Cap(CapEnd::Start)).is_some());
+    }
+
+    /// **This is the row.** Two sets with the same generators and different
+    /// trailing bytes are one value — equal, order-equal and hash-equal — at
+    /// every level a name is used at.
+    ///
+    /// Without this property `FaceSet::MAX` is a commitment: raising it would
+    /// change the padded representation of every name already stored, so every
+    /// map keyed by one would have to be rebuilt and every serialised name
+    /// re-derived. With it, the bound is an implementation detail. A derived
+    /// `PartialEq`/`Ord`/`Hash` passes every other test in this file and fails
+    /// this one, which is exactly why it is written out.
+    #[test]
+    fn padding_is_not_identity() {
+        let (a, b) = (wall(0), FaceRole::Cap(CapEnd::Start));
+        // Same two generators; deliberately different junk in the tail.
+        let one = FaceSet {
+            faces: [a, b, wall(97), wall(98)],
+            len: 2,
+        };
+        let two = FaceSet {
+            faces: [a, b, FaceRole::Cap(CapEnd::End), wall(4)],
+            len: 2,
+        };
+        assert_ne!(
+            one.faces, two.faces,
+            "the test is vacuous unless the padding really differs"
+        );
+
+        assert_eq!(one, two);
+        assert_eq!(one.cmp(&two), Ordering::Equal);
+        assert_eq!(hash_of(&one), hash_of(&two));
+
+        // And through both layers that wrap it.
+        let (role_one, role_two) = (NameRole::Edge { faces: one }, NameRole::Edge { faces: two });
+        assert_eq!(role_one, role_two);
+        assert_eq!(role_one.cmp(&role_two), Ordering::Equal);
+        assert_eq!(hash_of(&role_one), hash_of(&role_two));
+        assert_eq!(name(role_one), name(role_two));
+        assert_eq!(hash_of(&name(role_one)), hash_of(&name(role_two)));
+
+        let mut set = HashSet::new();
+        assert!(set.insert(name(role_one)));
+        assert!(
+            !set.insert(name(role_two)),
+            "padding must not make a second key"
+        );
+    }
+
+    /// Order independence is asserted for three faces above; it must not be an
+    /// accident of the fixed-arity sort, so assert it again at four — the arity
+    /// D27 exists to admit.
+    #[test]
+    fn order_independence_survives_widening() {
+        let faces = [
+            wall(3),
+            wall(4),
+            FaceRole::Cap(CapEnd::End),
+            FaceRole::Cap(CapEnd::Start),
+        ];
+        let canonical = NameRole::vertex_of(&faces).expect("four distinct faces");
+        let orderings = permutations_of_four(faces);
+        assert_eq!(orderings.len(), 24);
+        for ordering in orderings {
+            let role = NameRole::vertex_of(&ordering).expect("four distinct faces");
+            assert_eq!(
+                role, canonical,
+                "permutation {ordering:?} must not produce a second name"
+            );
+            assert_eq!(hash_of(&role), hash_of(&canonical));
+        }
+    }
+
+    /// Past the ceiling the constructor **refuses**. A truncated set would name
+    /// two different entities identically, which is the failure the whole
+    /// scheme exists to prevent — so refusing is the safe direction, and the
+    /// refusal is the evidence for raising `MAX` (`0.4f` reports it).
+    #[test]
+    fn the_ceiling_refuses_rather_than_truncates() {
+        let too_many: Vec<FaceRole> = (0..=FaceSet::MAX as u32).map(wall).collect();
+        assert_eq!(too_many.len(), FaceSet::MAX + 1);
+        assert!(FaceSet::new(&too_many).is_none());
+        assert!(NameRole::edge_of(&too_many).is_none());
+        assert!(NameRole::vertex_of(&too_many).is_none());
+
+        let at_ceiling = &too_many[..FaceSet::MAX];
+        let set = FaceSet::new(at_ceiling).expect("exactly MAX distinct faces fit");
+        assert_eq!(set.arity(), FaceSet::MAX);
+        assert_eq!(set.generators(), at_ceiling);
+    }
+
+    /// D27's reason the arity may vary at all: the variant carries the
+    /// dimension the arity used to imply, so a pinched (non-manifold) edge and
+    /// a vertex generated by the same three faces stay two names.
+    #[test]
+    fn a_non_manifold_edge_and_a_vertex_do_not_collide_on_the_same_faces() {
+        let faces = [wall(0), wall(1), FaceRole::Cap(CapEnd::Start)];
+        let edge = NameRole::edge_of(&faces).expect("three distinct faces");
+        let vertex = NameRole::vertex_of(&faces).expect("three distinct faces");
+        assert_ne!(edge, vertex);
+        assert_eq!(edge.generators(), vertex.generators());
+
+        let mut set = HashSet::new();
+        assert!(set.insert(name(edge)));
+        assert!(set.insert(name(vertex)));
+        assert_eq!(set.len(), 2);
+    }
+
+    /// The general forms keep the minimum arity the fixed forms enforced by
+    /// their signature: one face bounds no edge, and two faces meet in an edge
+    /// rather than at a vertex. An empty set names nothing at all.
+    #[test]
+    fn the_general_forms_still_require_a_minimum_arity() {
+        let (a, b, c) = (wall(0), wall(1), FaceRole::Cap(CapEnd::End));
+        assert!(FaceSet::new(&[]).is_none());
+        assert!(NameRole::edge_of(&[]).is_none());
+        assert!(NameRole::edge_of(&[a]).is_none());
+        assert!(NameRole::vertex_of(&[a, b]).is_none());
+        assert!(NameRole::edge_of(&[a, a]).is_none(), "duplicates refused");
+        assert!(NameRole::vertex_of(&[a, b, b]).is_none());
+
+        assert_eq!(NameRole::edge_of(&[a, b]), NameRole::edge(a, b));
+        assert_eq!(NameRole::vertex_of(&[a, b, c]), NameRole::vertex(a, b, c));
     }
 
     /// Names are scoped by feature: two extrusions of the same profile produce

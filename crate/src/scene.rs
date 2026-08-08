@@ -1,12 +1,39 @@
-//! Scene graph: uploaded meshes plus the objects that instance them.
+//! GPU-resident meshes, and the `wgpu` half of the scene graph. Owned by `0.7`,
+//! `2.1`, `2.1b`.
 //!
-//! Kept deliberately flat (a `Vec` of objects, each referencing a mesh by id)
-//! which is enough for architectural massing and keeps draw submission simple.
+//! **The object id space and the draw walk are not here.** They are pure — no
+//! `wgpu`, no device — and they moved to [`crate::geometry::objects`] so their
+//! tests could run (`2.1b`). `lib.rs` gates this module to `wasm32`, and
+//! `cargo check` does not compile `#[cfg(test)]` at all, so anything tested from
+//! here is tested nowhere. Keep that split: if a thing does not name `wgpu`, it
+//! does not belong in this file.
+//!
+//! What is left is what genuinely needs a device — [`GpuMesh`] and its upload,
+//! [`vertex_layout`], and [`Scene::add_mesh`] — plus the re-exports below, which
+//! are why `renderer.rs` and `wasm_api.rs` did not have to change when the rest
+//! moved.
 
-use glam::{DMat4, DVec3, Vec3};
+use glam::Vec3;
 use wgpu::util::DeviceExt;
 
+use crate::geometry::objects::{DrawableMesh, ObjectStore};
 use crate::geometry::{MeshData, Vertex};
+
+/// The names `renderer.rs` and `wasm_api.rs` import from here, kept working
+/// across `2.1b`'s move so neither had to be edited.
+///
+/// `Object` is deliberately absent: `mod scene` is **private** (`lib.rs`), so an
+/// unused re-export is a warning rather than an API, and nothing outside the
+/// pure module names the type — `draw_order`'s consumers destructure it. Reach
+/// for `crate::geometry::objects::Object` if that ever changes.
+pub use crate::geometry::objects::{MeshId, ObjectDesc, ObjectId, RenderPlacement};
+
+/// The scene graph: [`ObjectStore`] holding meshes that live on the GPU.
+///
+/// A type alias, not a newtype, so every method the store defines is reachable
+/// without a wrapper delegating to it — `2.1b` moved the bookkeeping without
+/// touching a single call site in `renderer.rs` or `wasm_api.rs`.
+pub type Scene = ObjectStore<GpuMesh>;
 
 /// Vertex buffer layout matching `geometry::Vertex` and the WGSL inputs.
 pub fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -49,80 +76,26 @@ impl GpuMesh {
     }
 }
 
-/// A placed instance of a mesh.
-///
-/// The transform is **f64**: where an object sits is a model coordinate, and
-/// invariant 2 keeps those out of f32. It narrows once, at `ObjectData::new`.
-/// The mesh it instances stays f32 — that is vertex data already resident on the
-/// GPU, not something the kernel will ever compare against.
-pub struct Object {
-    pub mesh_id: usize,
-    pub transform: DMat4,
-    pub color: [f32; 4],
-}
+/// The two questions [`ObjectStore`] asks of a mesh, answered from the uploaded
+/// buffers. Everything else about drawing an object is decided in the pure
+/// module, which is what makes it testable.
+impl DrawableMesh for GpuMesh {
+    fn index_count(&self) -> u32 {
+        self.index_count
+    }
 
-#[derive(Default)]
-pub struct Scene {
-    pub meshes: Vec<GpuMesh>,
-    pub objects: Vec<Object>,
+    fn bounds(&self) -> (Vec3, Vec3) {
+        self.bounds
+    }
 }
 
 impl Scene {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Upload a mesh and return its id.
-    pub fn add_mesh(&mut self, device: &wgpu::Device, label: &str, mesh: &MeshData) -> usize {
-        self.meshes.push(GpuMesh::upload(device, label, mesh));
-        self.meshes.len() - 1
-    }
-
-    /// Place a mesh in the world, returning the object index.
-    pub fn add_object(&mut self, mesh_id: usize, transform: DMat4, color: [f32; 4]) -> usize {
-        self.objects.push(Object {
-            mesh_id,
-            transform,
-            color,
-        });
-        self.objects.len() - 1
-    }
-
-    pub fn clear_objects(&mut self) {
-        self.objects.clear();
-    }
-
-    /// World-space bounds across every object, or `None` when the scene is empty.
+    /// Upload a mesh and return its handle.
     ///
-    /// Returned in f64 because the only consumer is `OrbitCamera::fit_bounds`.
-    /// The mesh-local bounds are widened rather than the placement narrowed: a
-    /// mesh spans metres, while its placement can sit at the 1e4 m model bound
-    /// where f32 rounds to the nearest millimetre.
-    pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
-        let mut min = DVec3::splat(f64::INFINITY);
-        let mut max = DVec3::splat(f64::NEG_INFINITY);
-        let mut any = false;
-
-        for object in &self.objects {
-            let (lo, hi) = self.meshes.get(object.mesh_id)?.bounds;
-            // Transform all 8 corners: the transform may include rotation.
-            for i in 0..8 {
-                let corner = Vec3::new(
-                    if i & 1 == 0 { lo.x } else { hi.x },
-                    if i & 2 == 0 { lo.y } else { hi.y },
-                    if i & 4 == 0 { lo.z } else { hi.z },
-                );
-                let world = object.transform.transform_point3(corner.as_dvec3());
-                min = min.min(world);
-                max = max.max(world);
-                any = true;
-            }
-        }
-
-        if any {
-            Some((min, max))
-        } else {
-            None
-        }
+    /// The only method on the store that needs a `wgpu::Device`, which is why it
+    /// is an inherent impl on the concrete instantiation rather than part of
+    /// [`ObjectStore`]. The bookkeeping half is `ObjectStore::insert_mesh`.
+    pub fn add_mesh(&mut self, device: &wgpu::Device, label: &str, mesh: &MeshData) -> MeshId {
+        self.insert_mesh(GpuMesh::upload(device, label, mesh))
     }
 }

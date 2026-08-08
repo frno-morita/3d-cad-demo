@@ -35,9 +35,11 @@ CLAIMS="$ROOT/.aurora/claims"
 DONE="$ROOT/.aurora/done"
 # Read-only inputs to `lint` (TOOL-8). IDEAS is the queue tasks.tsv is fed from;
 # PLAN is read for its decision log alone, so a `settled` idea can be checked
-# against the D<n> it cites. Neither is ever written here -- RECUR-IDEAS owns
-# ideas.tsv, and a lint that repairs its own input destroys the evidence.
+# against the D<n> it cites. ARCH is the frozen 2026-08-08 queue (D42), read for
+# its IDS alone so the gapless check spans the freeze. None is ever written
+# here -- a lint that repairs its own input destroys the evidence.
 IDEAS="$ROOT/.aurora/ideas.tsv"
+ARCH="$ROOT/.aurora/ideas-archive.tsv"
 PLAN="$ROOT/PLAN.md"
 
 mkdir -p "$CLAIMS" "$DONE"
@@ -53,8 +55,12 @@ Aurora task coordination for parallel agents.
 Task graph:  .aurora/tasks.tsv   (ids, deps, file ownership)
 Claims:      .aurora/claims/<id>.lock/   (a directory -- mkdir is atomic)
 Completions: .aurora/done/<id>
+Agent id:    <stem>.<session tag>, e.g. corona.20260807-124512-1f3
+             Ownership keys on the STEM, so a claim survives a new session.
+             The suffix is optional; a bare name works exactly as before.
 
 Usage:
+  scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
   scripts/task.sh status                    # full board
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh claim <id> [who]          # atomically claim a task
@@ -64,6 +70,7 @@ Usage:
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # tasks currently claimed
   scripts/task.sh lint                      # check the task graph and idea queue
+  scripts/task.sh lint --waivers            # ...and name every waiver in force
 
 Exit codes:
   0  success
@@ -139,10 +146,90 @@ files_of() { field "$1" 4; }
 title_of() { field "$1" 5; }
 wave_of()  { field "$1" 2; }
 
+# First-sentence-or-200-chars form of a title (D41, from IDEA-117). Titles are
+# BRIEFS -- folding an instruction into an unclaimed row's title is the one
+# channel that reaches its claimer (D36) -- so `status` and `next` printing them
+# in full made a session read thousands of characters before any code. The full
+# text still prints in `show`, which `claim` runs at the moment the brief
+# becomes the reader's business.
+brief_of() { # brief_of <title>
+  local t="$1"
+  if [[ "${#t}" -le 200 ]]; then printf '%s\n' "$t"; return 0; fi
+  local head="${t:0:200}" cut
+  cut="${head%%. *}"
+  # Cut at the first sentence when one ends inside the budget and is not
+  # degenerately short (an id like "0.4b." would otherwise be the whole brief).
+  if [[ "$cut" != "$head" && "${#cut}" -ge 40 ]]; then
+    printf '%s. [...]\n' "$cut"
+  else
+    printf '%s [...]\n' "$head"
+  fi
+  return 0
+}
+
 # ----------------------------------------------------------------- state logic
 
 is_done()    { [[ -f "$DONE/$1" ]]; }
 is_claimed() { [[ -d "$CLAIMS/$1.lock" ]]; }
+
+# ------------------------------------------------------------- agent sessions
+#
+# `AURORA_AGENT` names an AGENT; `raised-by` in .aurora/ideas.tsv and the PLAN.md
+# session log need to name a SESSION (D33). Six vocabulary names serve dozens of
+# sessions, so reuse is the norm rather than the accident: two `corona` sessions
+# and two `borealis` sessions ran on 2026-08-07 alone, and 18 ideas rows are
+# filed under `corona` against 14 under `borealis` with nothing distinguishing
+# which run wrote which.
+#
+# The shape is `<stem>.<tag>`, e.g. `corona.20260807-124512-1f3`:
+#   stem  one of the six vocabulary names -- and STILL the ownership key.
+#   tag   UTC date, UTC time, and three hex digits of the minting process's pid.
+#
+# Why all three parts of the tag, none of them decoration:
+#   date  so a reader of ideas.tsv can place a row without cross-referencing.
+#   time  because the failure being fixed is SAME-DAY reuse, measured above -- a
+#         bare date would not have separated either of those two pairs.
+#   pid   because two agents launched together start in the same second, which is
+#         D28's four-agent trigger and a real launch pattern rather than a
+#         lottery: two live processes cannot share a pid, so this separates them
+#         deterministically instead of probabilistically.
+#
+# The dot is RESERVED as the separator, which is why every vocabulary name is a
+# single word carrying none.
+
+# The ownership half of an agent string: everything before the first dot.
+#
+# This is the load-bearing half of D33 and it is not a formatting detail. Every
+# owner comparison in this script goes through here, because comparing the FULL
+# string -- which is what `owner_other_claims` did before D33 -- makes
+# `airglow.<tagA>` and `airglow.<tagB>` two different agents to the only
+# duplicate-name guard the repo has. Introducing the suffix without this would
+# therefore DELETE the warning the suffix was chosen to preserve.
+#
+# A bare `airglow` is its own stem, so a name with no suffix keeps behaving
+# exactly as it did before D33: no existing claim, done marker or PLAN.md entry
+# is reinterpreted, and the suffix stays optional.
+stem_of() { # stem_of <agent-string>
+  local s="${1:-}"
+  printf '%s\n' "${s%%.*}"
+}
+
+# A session tag: unique per invocation, minted with no state of any kind.
+#
+# No file, no counter and no claim -- deliberately. The `idea-capture` duty runs
+# claimless by design, which is exactly why `claim`'s duplicate warning stayed
+# silent while a second `corona` appended rows during the pass that re-reported
+# this problem, so a session id reachable only through `claim` would miss the
+# duty that most needs it.
+session_tag() {
+  # `$$` is this script's pid, not a subshell's, so two concurrent invocations
+  # get different values. Masked to 12 bits to keep the string readable; the
+  # time fields carry the rest of the separation. Bound to a plain name first so
+  # the arithmetic carries no `$`.
+  local pid=$$ stamp
+  stamp="$(date -u +%Y%m%d-%H%M%S)"
+  printf '%s-%03x\n' "$stamp" "$(( pid % 4096 ))"
+}
 
 owner_of() {
   if [[ -f "$CLAIMS/$1.lock/owner" ]]; then cat "$CLAIMS/$1.lock/owner"; else echo "unknown"; fi
@@ -197,13 +284,13 @@ cmd_status() {
     case "$state" in
       done)
         if was_forced "$id"; then
-          detail="[FORCED past a failing verify] $title"
+          detail="[FORCED past a failing verify] $(brief_of "$title")"
         else
-          detail="$title"
+          detail="$(brief_of "$title")"
         fi ;;
-      claimed)   detail="[$(owner_of "$id") since $(claimed_at "$id")] $title" ;;
+      claimed)   detail="[$(owner_of "$id") since $(claimed_at "$id")] $(brief_of "$title")" ;;
       blocked)   detail="waiting on: $(unmet_deps "$id")" ;;
-      available) detail="$title" ;;
+      available) detail="$(brief_of "$title")" ;;
     esac
     printf '%-11s %-5s %-10s %s\n' "$id" "$wave" "$state" "$detail"
   done < <(rows)
@@ -215,7 +302,7 @@ cmd_next() {
   while IFS=$'\t' read -r id _wave _deps files title; do
     if [[ "$(state_of "$id")" == "available" ]]; then
       found=1
-      echo "$id  --  $title"
+      echo "$id  --  $(brief_of "$title")"
       echo "        files: $files"
     fi
   done < <(rows)
@@ -338,6 +425,53 @@ function abbrev(s) { gsub(/\t/, "<TAB>", s); return substr(s, 1, 60) }
 
 function clip(s, n) { if (length(s) <= n) return s; return substr(s, 1, n) " [...]" }
 
+# D34's correction form, as one predicate so `open` and non-`open` rows cannot
+# drift apart on what a correction looks like.
+#
+# An outcome is ' || '-separated segments. `all_must_be` selects which rows are
+# being judged: an open row has no verdict, so EVERY segment must be a
+# correction; a row that left the queue keeps segment 1 as its verdict, because
+# the `promoted` and `settled` checks read the first token of the outcome and a
+# leading correction would hide the task id or the D<n> from them.
+#
+# A correction is `corrected <YYYY-MM-DD> by <agent>: <what changed>`. The date
+# and the agent are not decoration -- D33 established that a bare stem cannot say
+# WHICH run wrote something, and a correction whose author and date are unknown
+# is exactly the unattributable claim the form exists to replace. The text after
+# the colon must be non-empty for the same reason a rejection may not be blank.
+#
+# Returns "" when the outcome is well formed, or a human sentence naming the
+# first bad segment. Never returns a finding itself -- the caller decides which
+# check name it belongs to.
+function bad_correction(s, all_must_be,   n, seg, i, start, part, rest, at, pos) {
+  # Split on the LITERAL ' || ' with index(), never split()/regex: `|` is the
+  # alternation metacharacter, so `split(s, seg, " || ")` reads as "space, or
+  # empty, or space" and cuts the outcome at every word. Measured, not feared --
+  # it did exactly that on the first run and reported 32 segments for IDEA-3.
+  # Same reasoning `count_token` records for `.` a few hundred lines down.
+  n = 0; at = 1
+  while (1) {
+    pos = index(substr(s, at), " || ")
+    if (pos == 0) { seg[++n] = substr(s, at); break }
+    seg[++n] = substr(s, at, pos - 1)
+    at = at + pos + 3
+  }
+  start = all_must_be ? 1 : 2
+  for (i = start; i <= n; i++) {
+    part = trim(seg[i])
+    if (part == "")
+      return "segment " i " of " n " is empty"
+    if (substr(part, 1, 10) != "corrected ")
+      return "segment " i " of " n " does not begin `corrected ` (" clip(part, 40) ")"
+    rest = substr(part, 11)
+    if (rest !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] by /)
+      return "segment " i " of " n " does not carry `<YYYY-MM-DD> by ` after `corrected ` (" clip(part, 40) ")"
+    if (rest !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] by [^:]+: *[^ ]/)
+      return "segment " i " of " n " names no agent, or says nothing after the colon (" clip(part, 40) ")"
+  }
+  return ""
+}
+
 function first_token(s,   a) { split(trim(s), a, /[ \t]+/); return a[1] }
 
 # Word-wrap for the decide questions. They run to several hundred characters and
@@ -353,6 +487,34 @@ function wrap(s, indent, width,   n, w, i, line, out) {
   }
   if (line != "") out = out indent line "\n"
   return out
+}
+
+# `--waivers`: name every waiver that actually suppressed a finding, in
+# declaration order (IDEA-47, folded into TOOL-9).
+#
+# This exists so a test can assert WHICH findings are waived instead of HOW MANY.
+# `task_selftest.sh` used to pin the real board's total at 3; `0.3b` waived a
+# fourth overlap and the suite went red at 1 of 212 checks, in CI, for a change
+# that was correct -- and the obvious repair, bumping 3 to 4, re-arms the same
+# trap for the next legitimate waiver. A count cannot distinguish "one more
+# reasoned waiver" from "the lint now waives everything"; a list can, because
+# every entry names its key, its reason and the line that granted it.
+#
+# Only waivers in `used` are listed: a waiver matching nothing is stale, which is
+# already a finding of its own, and calling it "in force" would be a lie.
+function print_waivers(grp, label,   i, k, n) {
+  if (show_waivers + 0 == 0) return
+  n = 0
+  for (i = 1; i <= nwlist; i++) {
+    k = wlist[i]
+    if (wgrp[k] != grp || !(k in used)) continue
+    if (n == 0) printf "\n%s waivers in force:\n", label
+    n++
+    printf "  WAIVED  %s\n            granted at %s line %d -- %s\n",
+      k, wsrc[k], wline[k], waiver[k]
+  }
+  if (n == 0) printf "\n%s waivers in force: none\n", label
+  return
 }
 
 # Which section a finding belongs to. Not a `next` -- every rule below still
@@ -373,6 +535,21 @@ FILENAME == PLANF {
     dnum = substr($0, 3, RLENGTH - 4)
     gsub(/[ \t]/, "", dnum)
     dlog[dnum] = 1
+  }
+  next
+}
+
+# .aurora/ideas-archive.tsv (D42): the frozen queue. IDS ONLY, so the gapless
+# check keeps the archive's ceiling as its floor -- a live row dropped by a
+# stale whole-file write still leaves a hole. No other check runs here: the
+# archive is history, and linting history re-reads what it was frozen to stop
+# re-reading.
+FILENAME == ARCHF {
+  if ($0 ~ /^#/ || $0 ~ /^[ \t]*$/) next
+  if ($1 ~ /^IDEA-[0-9]+$/) {
+    anum = substr($1, 6) + 0
+    iseen[anum] = 1
+    if (anum > maxidea) maxidea = anum
   }
   next
 }
@@ -399,6 +576,10 @@ FILENAME == PLANF {
     next
   }
   key = fkey_of(wa[1], substr(args, length(wa[1]) + 1))
+  # Declaration order, so `--waivers` prints a stable list. `for (k in waiver)`
+  # walks an awk hash in an unspecified order, and a diagnostic that reorders
+  # itself between runs is one nobody can diff.
+  if (!(key in waiver)) { nwlist++; wlist[nwlist] = key }
   waiver[key] = reason
   wline[key] = FNR
   wsrc[key] = src
@@ -465,10 +646,27 @@ FILENAME == IDEASF {
   if (ist == "open") {
     nopen++
     if (topopen == "") topopen = iid
-    if (ioc != "-")
-      add("idea-outcome", iid, iid " is open but its outcome column is not '-': an open row has no outcome yet, and a half-filled one reads as triaged (" abbrev(ioc) ")")
+    # D34: an open row MAY carry corrections, and nothing else. The old rule was
+    # `must be '-'`, which is why a pass that found a row's premise spent had to
+    # eject the row to say so -- and why every later pass re-measured the same
+    # rot. What that rule was really protecting against is a half-filled VERDICT
+    # reading as triaged, so the narrowing keeps the verdict illegal and lets the
+    # correction through. `bad_correction` returns "" when every segment is well
+    # formed; an unstructured note is still a finding, on purpose.
+    if (ioc != "-") {
+      why = bad_correction(ioc, 1)
+      if (why != "")
+        add("idea-outcome", iid, iid " is open but its outcome is neither '-' nor a correction: " why ". An open row has no verdict yet, and a half-filled one reads as triaged -- a correction is `corrected <YYYY-MM-DD> by <agent>: <what changed>`, several joined by ' || ' (" abbrev(ioc) ")")
+    }
   } else if (ioc == "-" || ioc == "") {
     add("idea-outcome", iid, iid " is '" ist "' with an empty outcome -- a " ist " row carrying no reason is the one shape that brings the idea straight back next quarter")
+  } else {
+    # A row that LEFT the queue keeps any corrections it collected while open,
+    # but the verdict comes first: `promoted` and `settled` are checked by their
+    # outcome's FIRST token, so corrections may only trail.
+    why = bad_correction(ioc, 0)
+    if (why != "")
+      add("idea-outcome", iid, iid " is '" ist "' and its outcome carries a malformed correction: " why ". Corrections trail the verdict, never lead it -- the promoted/settled checks read the first token (" abbrev(ioc) ")")
   }
   if (ist == "decide") { ndecide++; decides[ndecide] = iid }
   next
@@ -581,6 +779,7 @@ END {
     nrow, nwaive, gwaived, gshown
   if (gshown == 0)
     print "OK: fields, ids, deps and waves check out, and every overlapping file pair is ordered by a dependency path."
+  print_waivers("graph", "graph")
 
   if (have_ideas) {
     print ""
@@ -599,6 +798,7 @@ END {
       nirow, niwaive + 0, iwaived, ishown
     if (ishown == 0)
       print "OK: five fields, ids unique and gapless, statuses in vocabulary, outcomes matching, and every promotion and decision cited exists."
+    print_waivers("ideas", "ideas")
 
     # The queue report. NOT gated on there being zero findings, and NOT gated on
     # the 15-row threshold: D18 makes the decide half unconditional, and this is
@@ -608,7 +808,7 @@ END {
     printf "\nidea queue: %d open, %d decide, %d promoted, %d rejected, %d settled\n",
       nopen, ndecide, icount["promoted"] + 0, icount["rejected"] + 0, icount["settled"] + 0
     if (nopen >= 15)
-      printf "  %d open is at or over the 15 AGENTS.md asks you to flag: recommend a RECUR-IDEAS pass in your final message.\n", nopen
+      printf "  %d open is at or over the 15 AGENTS.md asks you to flag: recommend a triage pass to the user in your final message (D42: no standing task runs one).\n", nopen
     if (topopen != "") {
       # File order is the priority signal (D13) and eyeballing five interleaved
       # statuses to find the top open row is how a pass silently violates it.
@@ -634,17 +834,28 @@ AWK
 }
 
 cmd_lint() {
-  local rc=0 have_ideas=0 have_plan=0
+  local rc=0 have_ideas=0 have_plan=0 show_waivers=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --waivers) show_waivers=1; shift ;;
+      *)
+        echo "error: unknown lint option '$1'" >&2
+        echo "usage: task.sh lint [--waivers]" >&2
+        exit 2 ;;
+    esac
+  done
   local -a inputs
   inputs=("$TASKS")
   # PLAN.md is only worth reading when there is an ideas.tsv to check against it.
   if [[ -f "$IDEAS" ]]; then
     have_ideas=1
     inputs+=("$IDEAS")
+    if [[ -f "$ARCH" ]]; then inputs+=("$ARCH"); fi
     if [[ -f "$PLAN" ]]; then have_plan=1; inputs+=("$PLAN"); fi
   fi
-  awk -v TASKSF="$TASKS" -v IDEASF="$IDEAS" -v PLANF="$PLAN" \
+  awk -v TASKSF="$TASKS" -v IDEASF="$IDEAS" -v ARCHF="$ARCH" -v PLANF="$PLAN" \
       -v have_ideas="$have_ideas" -v have_plan="$have_plan" \
+      -v show_waivers="$show_waivers" \
       "$(awk_overlap_fns)$(awk_lint_body)" "${inputs[@]}" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     echo >&2
@@ -658,13 +869,412 @@ cmd_lint() {
     echo "  idea-gap a HOLE in the IDEA-<n> sequence is a row a concurrent" >&2
     echo "           whole-file write dropped (IDEA-24). Recover it from git" >&2
     echo "           history; do NOT renumber, which destroys the evidence." >&2
-    echo "  idea-*   the rest are typos in .aurora/ideas.tsv. RECUR-IDEAS owns" >&2
+    echo "  idea-*   the rest are typos in .aurora/ideas.tsv. A triage pass owns" >&2
     echo "           that file -- this lint never writes it." >&2
     echo >&2
     echo "This is advisory: 'done' deliberately does not gate on it, because a" >&2
     echo "graph defect is usually not the finishing agent's doing." >&2
     return 1
   fi
+  return 0
+}
+
+# --------------------------------------------------------------- cross-references
+#
+# `show` used to print the row and then one sentence: "Design notes for <id> are
+# in PLAN.md." True and incomplete (TOOL-9). Design notes ADDRESSED TO an id are
+# scattered across other ids' sections and across ideas.tsv, and nothing pointed
+# at them. Measured instances: the `2.2` section is where RECUR-IDEAS is told how
+# to judge IDEA-8; a file-ownership fact for one row lives in another row's prose;
+# three deliberate corrections are parked inside `rejected` ideas rows, where
+# nothing will ever read them.
+#
+# `cmd_claim` calls `cmd_show`, so this prints at the exact moment an agent takes
+# a task and has not yet read anything. One function, two consumers.
+#
+# READ-ONLY, and that is the whole reason this row could be written at all: no
+# task may declare PLAN.md in its `files:` column without nominally forbidding the
+# session-log duty every agent has, so this buys the read and never the write.
+# It is also NOT wired into `lint`: a cross-reference is not a defect -- an id
+# named in nine sections is normal -- and a gate that fails permanently on a
+# healthy repo is a gate that gets ignored.
+
+awk_xref_fns() {
+  cat <<'AWK'
+# A token is delimited by anything OUTSIDE this set. Task ids are not prefix-free
+# -- `0.4` prefixes `0.4b`/`0.4c`/`0.4d`, `0.8` prefixes `0.8a`, `TOOL-1`
+# prefixes `TOOL-12` -- so a plain substring match reports four other tasks'
+# mentions as yours.
+#
+# Matching is done with index() and this predicate rather than with a regex,
+# because `.` is a regex metacharacter: `grep 0.4` also matches `0x4` and `0-4`.
+# Escaping it portably across mawk (CI), BSD awk (macOS) and gawk is more fragile
+# than not needing to, and a lint that quietly stops checking is this repo's
+# recurring failure shape.
+#
+# `/` is deliberately NOT in the set, and that is what lets one predicate serve
+# file paths too: a declared DIRECTORY `crate/src/kernel/ops` matches inside
+# `crate/src/kernel/ops/extrude.rs` (containment -- wanted, and the case `0.4g`
+# needs) but not inside `crate/src/kernel/ops_test.rs` or `ops.rs` (siblings --
+# not wanted). That is the same rule overlaps() applies to the `files:` column.
+function is_tokchar(c) { return (c != "" && c ~ /^[0-9A-Za-z._-]$/) }
+
+# Delimited occurrences of `tok` in `s`. Occurrences, not lines: "2.1 is named 32
+# times in PLAN.md" is the number that decides whether a section is worth opening.
+function count_token(s, tok,   n, at, pos, L, before) {
+  L = length(tok)
+  if (L == 0) return 0
+  n = 0; at = 1
+  while (1) {
+    pos = index(substr(s, at), tok)
+    if (pos == 0) return n
+    pos = at + pos - 1
+    before = (pos == 1) ? "" : substr(s, pos - 1, 1)
+    if (!is_tokchar(before) && !is_tokchar(substr(s, pos + L, 1))) n++
+    at = pos + 1
+  }
+}
+
+# "Which PLAN.md section does line N belong to" (D12). Written as a line->heading
+# primitive rather than a single-purpose grep pipeline because two other readers
+# already want it: a citation checker that has to say which section a bad ref sits
+# in, and a `show` that printed a task's own section inline.
+#
+# Level of a heading line, 0 when it is not one. `#` alone, or `#x`, is not a
+# heading -- ATX requires the space, and without that rule every `#!/bin/sh` and
+# `# comment` in a fenced example block becomes a section.
+function heading_level(s,   n, c) {
+  n = 0
+  while (substr(s, n + 1, 1) == "#") n++
+  if (n == 0 || n > 6) return 0
+  c = substr(s, n + 1, 1)
+  if (c != " " && c != "\t") return 0
+  return n
+}
+
+function heading_text(s,   t) {
+  t = s
+  sub(/^#+[ \t]+/, "", t)
+  sub(/[ \t]+$/, "", t)
+  return t
+}
+
+# A section is <id>'s OWN when its heading begins with <id> as a delimited token.
+# Match every heading, not the first: an id may have more than one section, and
+# `### 0.4b` must not read as `0.4`'s.
+function heading_is_own(t, id,   L) {
+  L = length(id)
+  if (substr(t, 1, L) != id) return 0
+  return !is_tokchar(substr(t, L + 1, 1))
+}
+
+function squash(s, n) {
+  gsub(/[ \t]+/, " ", s)
+  if (length(s) <= n) return s
+  return substr(s, 1, n) " [...]"
+}
+
+# The forms a prose row might name one declared path by, longest first.
+#
+# Matching the declared path verbatim finds almost nothing, which was measured
+# rather than assumed: of the four open rows about
+# `crate/src/kernel/topo/validate.rs`, one writes `kernel/topo/validate.rs` and
+# two write `validate.rs`. Nobody types a repo-relative path into a one-line
+# note. So every suffix at a COMPONENT boundary is a form.
+#
+# Two limits keep that from matching prose:
+#   - a bare last component with no dot (`ops`, `model`) is an ordinary English
+#     word, so a directory is never matched by its own name alone;
+#   - a bare BASENAME is a form only when it names exactly one distinct path in
+#     the whole graph. Five different rows declare a `mod.rs` and three a
+#     `SKILL.md`; `validate.rs` and `task.sh` name exactly one file each. A
+#     basename five paths share identifies no row, and attributing every mention
+#     of `mod.rs` to all five is worse than missing one.
+function path_forms(path, uniq_basename,   n, p, i, j, s) {
+  n = split(path, p, "/")
+  nform = 0
+  for (i = 1; i <= n; i++) {
+    s = p[i]
+    for (j = i + 1; j <= n; j++) s = s "/" p[j]
+    if (i == n) {
+      if (index(s, ".") == 0) continue
+      if (!uniq_basename) continue
+    }
+    nform++
+    formv[nform] = s
+  }
+  return nform
+}
+
+# `open` rows first, then the rest, each in FILE order -- row order in ideas.tsv
+# is the priority signal (D13) and must not be sorted away.
+function emit_rows(n, rid, rst, rtx, rvia, want_open, showvia,   i, isopen) {
+  for (i = 1; i <= n; i++) {
+    isopen = (rst[i] == "open")
+    if (want_open != isopen) continue
+    printf "  %-9s %-8s %s\n", rst[i], rid[i], squash(rtx[i], 74)
+    # Only worth a line when the task owns several files and the reader has to
+    # know WHICH one the row is about. For a single-file task it would repeat
+    # the block header once per row and double the height for no information.
+    if (showvia && rvia[i] != "") printf "  %-9s %-8s via %s\n", "", "", rvia[i]
+  }
+}
+AWK
+}
+
+awk_xref_body() {
+  cat <<'AWK'
+BEGIN {
+  FS = "\t"
+  nf = 0
+  if (XFILES != "" && XFILES != "-") {
+    nraw = split(XFILES, raw, ",")
+    for (i = 1; i <= nraw; i++) {
+      f = raw[i]
+      gsub(/^[ \t]+/, "", f); gsub(/[ \t]+$/, "", f)
+      if (f != "" && f != "-") { nf++; xfile[nf] = f }
+    }
+  }
+  # Section 0 is whatever precedes the first heading, so no mention is lost.
+  nsec = 0; cur = 0
+  sechead[0] = "(before the first heading)"
+  secown[0] = 0; seccnt[0] = 0; secfirst[0] = 0
+  nid = 0; nfl = 0; infence = 0; built = 0; stackn = 0
+}
+
+# tasks.tsv, read for ONE thing: which basenames name exactly one path in the
+# graph. Read first so path_forms() below has the answer before the first row of
+# ideas.tsv arrives. No row check happens here -- that is `lint`'s file.
+FILENAME == TASKSF {
+  if ($0 ~ /^#/ || $0 ~ /^[ \t]*$/ || NF != 5) next
+  n = split($4, dp, ",")
+  for (i = 1; i <= n; i++) {
+    d = dp[i]
+    gsub(/^[ \t]+/, "", d); gsub(/[ \t]+$/, "", d)
+    if (d == "" || d == "-" || (d in seenpath)) continue
+    seenpath[d] = 1
+    m = split(d, comp, "/")
+    basecount[comp[m]]++
+  }
+  next
+}
+
+FILENAME == PLANF {
+  # Fenced blocks are prose about syntax, not structure: PLAN.md documents the
+  # waiver syntax in a fence whose body starts with `#`, and treating that as a
+  # level-1 heading would split a live section in two.
+  if ($0 ~ /^[ \t]*```/) infence = 1 - infence
+  lvl = infence ? 0 : heading_level($0)
+  if (lvl > 0) {
+    txt = heading_text($0)
+    own = heading_is_own(txt, XID)
+    # Ownership is INHERITED by deeper headings: a `####` inside `### <id> -- ...`
+    # is still <id>'s own section, and reporting it back as a cross-reference
+    # would tell an agent to go and read itself.
+    #
+    # An explicit stack of enclosing headings rather than a level-indexed array:
+    # the array form has to INVALIDATE deeper levels when a shallower heading
+    # arrives, or `## Other` followed by `####` inherits from a `###` that closed
+    # two sections ago. Popping is the same rule with nothing to forget -- and it
+    # needs no `delete`, which is a gawk/mawk extension the one-true-awk this
+    # script targets does not have.
+    while (stackn > 0 && slvl[stackn] >= lvl) stackn--
+    if (!own && stackn > 0) own = sown[stackn]
+    stackn++
+    slvl[stackn] = lvl; sown[stackn] = own
+    nsec++
+    sechead[nsec] = txt; secown[nsec] = own
+    seccnt[nsec] = 0; secfirst[nsec] = 0
+    cur = nsec
+  }
+  c = count_token($0, XID)
+  if (c > 0) {
+    seccnt[cur] += c
+    if (secfirst[cur] == 0) secfirst[cur] = FNR
+  }
+  next
+}
+
+# ideas.tsv: id <TAB> status <TAB> raised-by <TAB> idea <TAB> outcome.
+# Malformed rows are skipped in silence -- reporting them is `lint`'s job, and a
+# second opinion here would be a second place to keep in sync.
+FILENAME == IDEASF {
+  if ($0 ~ /^#/ || $0 ~ /^[ \t]*$/ || NF < 5) next
+  if (!built) {
+    built = 1
+    for (i = 1; i <= nf; i++) {
+      m = split(xfile[i], comp, "/")
+      nfm[i] = path_forms(xfile[i], basecount[comp[m]] + 0 <= 1)
+      for (k = 1; k <= nfm[i]; k++) fform[i, k] = formv[k]
+    }
+  }
+  body = $4 "\t" $5
+  if (count_token(body, XID) > 0) {
+    nid++
+    idr[nid] = $1; ids[nid] = $2; idt[nid] = $4; idv[nid] = ""
+    next
+  }
+  # The majority case, and the one an id-keyed scan cannot see (IDEA-55): an
+  # agent who cannot find an owner writes down the FILE it could not place. Six
+  # open rows name wasm_api.rs; four name validate.rs; two name tess.rs. The
+  # row's own founding case is already spent -- it named topology.rs and 0.4e,
+  # and 0.4e came and went unwarned.
+  #
+  # Longest form first, and stop at the first hit, so `via` reports the most
+  # specific way the row actually named the file rather than the vaguest.
+  via = ""
+  for (i = 1; i <= nf; i++) {
+    for (k = 1; k <= nfm[i]; k++) {
+      if (count_token(body, fform[i, k]) == 0) continue
+      via = (via == "") ? fform[i, k] : via ", " fform[i, k]
+      break
+    }
+  }
+  if (via != "") {
+    nfl++
+    flr[nfl] = $1; fls[nfl] = $2; flt[nfl] = $4; flv[nfl] = via
+  }
+  next
+}
+
+END {
+  # ONLYOPEN is `done`'s view of the same scan (D34, TOOL-25). `claim` asks
+  # "what has been written about the row I am taking?" and wants everything;
+  # `done` asks the narrower question "whose premise did I just spend?", where
+  # only OPEN rows can still be wrong and a triaged one is noise at the worst
+  # possible moment. Same collection pass, two presentations -- the token and
+  # path rules are not written twice.
+  if (ONLYOPEN) {
+    # Count the OPEN rows per block, not the rows: emit_rows filters to open and
+    # a block gated on the unfiltered count prints a header with nothing under
+    # it. `0.4e` did exactly that on the first run -- every row naming its file
+    # was already triaged.
+    nid_open = 0; nfl_open = 0
+    for (i = 1; i <= nid; i++) if (ids[i] == "open") nid_open++
+    for (i = 1; i <= nfl; i++) if (fls[i] == "open") nfl_open++
+    nopen = nid_open + nfl_open
+    if (nopen == 0) exit 0
+    printf "\n%d open idea(s) may have just gone stale -- you are the last reader with the context to say:\n", nopen
+    if (nid_open > 0) {
+      printf "\n  naming %s:\n", XID
+      emit_rows(nid, idr, ids, idt, idv, 1, 0)
+    }
+    if (nfl_open > 0) {
+      printf "\n  naming a file %s owns (%s):\n", XID, squash(XFILES, 60)
+      emit_rows(nfl, flr, fls, flt, flv, 1, nf > 1)
+    }
+    print  ""
+    print  "  If one is now WRONG rather than merely done, append a correction to its"
+    print  "  outcome column and leave the status `open` (D34):"
+    print  ""
+    print  "    corrected <YYYY-MM-DD> by $AURORA_AGENT: what changed, and what is now true"
+    print  ""
+    print  "  Several are joined by ' || '. This is NOT triage -- do not set a status;"
+    print  "  a later triage pass still decides. You are recording a fact only you know."
+    exit 0
+  }
+
+  nx = 0; total = 0
+  for (i = 0; i <= nsec; i++) {
+    if (secown[i] || seccnt[i] == 0) continue
+    nx++; xsec[nx] = i; total += seccnt[i]
+  }
+  if (nx > 0) {
+    printf "\nPLAN.md sections about %s (%d section(s), %d mention(s)), excluding its own:\n",
+      XID, nx, total
+    for (k = 1; k <= nx; k++) {
+      i = xsec[k]
+      printf "  line %-5d x%-3d %s\n", secfirst[i], seccnt[i], squash(sechead[i], 72)
+    }
+  }
+
+  if (nid > 0) {
+    printf "\nideas.tsv rows naming %s:\n", XID
+    emit_rows(nid, idr, ids, idt, idv, 1, 0)
+    emit_rows(nid, idr, ids, idt, idv, 0, 0)
+  }
+
+  if (nfl > 0) {
+    printf "\nideas.tsv rows naming a file %s owns (%s):\n", XID, squash(XFILES, 60)
+    emit_rows(nfl, flr, fls, flt, flv, 1, nf > 1)
+    emit_rows(nfl, flr, fls, flt, flv, 0, nf > 1)
+  }
+}
+AWK
+}
+
+# Cross-references for <id>, or nothing at all when there are none. Silence is
+# the correct output for a task nobody has written about, and some tasks have no
+# id-prefixed PLAN.md section either -- `1.1` and `4.0` keep their notes under
+# their Phase heading, so for them every match IS the pointer to their real notes.
+# Neither case is a defect and neither is reported as one.
+xref_of() { # xref_of <id>
+  local id="$1" files
+  files="$(files_of "$id")"
+  local -a inputs
+  # tasks.tsv first: the basename-ambiguity table must be complete before the
+  # first ideas.tsv row is judged, and awk reads its arguments in order.
+  inputs=("$TASKS")
+  if [[ -f "$PLAN" ]]; then inputs+=("$PLAN"); fi
+  if [[ -f "$IDEAS" ]]; then inputs+=("$IDEAS"); fi
+  if [[ "${#inputs[@]}" -le 1 ]]; then return 0; fi
+  awk -v XID="$id" -v XFILES="$files" -v TASKSF="$TASKS" -v PLANF="$PLAN" -v IDEASF="$IDEAS" \
+    "$(awk_xref_fns)$(awk_xref_body)" "${inputs[@]}"
+  return 0
+}
+
+# The OPEN ideas rows that name <id> or one of its files, for `done` (D34).
+#
+# `xref_of` answers "what has been written about this row?" at claim time.
+# This answers the question only the FINISHING agent can: "which of those
+# premises did I just spend?" 41 of 45 open rows keyed a premise to a task id
+# when this was written, and the moment a premise dies -- that task reaching
+# done -- was a moment this script already owned and said nothing about, so the
+# rot surfaced weeks later in a triage pass that had to re-derive the session
+# that caused it. Since D42 the queue is small by rule, so most runs print
+# nothing.
+#
+# PLAN.md is deliberately NOT an input: its sections are prose about the task,
+# not claims that this task can falsify, and reading it here would cost the
+# scan's whole runtime for output nobody can act on.
+stale_ideas() { # stale_ideas <id>
+  local id="$1" files
+  [[ -f "$IDEAS" ]] || return 0
+  files="$(files_of "$id")"
+  awk -v XID="$id" -v XFILES="$files" -v TASKSF="$TASKS" -v PLANF="" -v IDEASF="$IDEAS" \
+    -v ONLYOPEN=1 "$(awk_xref_fns)$(awk_xref_body)" "$TASKS" "$IDEAS"
+  return 0
+}
+
+# The task's OWN PLAN.md section(s), printed in full (D42). `xref_of` prints
+# what OTHERS wrote about an id; this prints the id's own design notes, which is
+# what lets a NEW row's title stay one line -- the brief lives in PLAN.md and
+# still reaches the claimer, because `claim` runs `show` at the exact moment the
+# notes become the reader's business. Ownership is inherited by deeper headings,
+# exactly as in awk_xref_fns, and a fenced block never opens or closes a
+# section. Prints nothing for a task with no section, which is not a defect --
+# `1.1` and `4.0` keep their notes under their Phase heading.
+own_section_of() { # own_section_of <id>
+  [[ -f "$PLAN" ]] || return 0
+  awk -v XID="$1" "$(awk_xref_fns)"'
+    { if ($0 ~ /^[ \t]*```/) infence = 1 - infence
+      lvl = infence ? 0 : heading_level($0)
+      if (lvl > 0) {
+        txt = heading_text($0)
+        own = heading_is_own(txt, XID)
+        while (stackn > 0 && slvl[stackn] >= lvl) stackn--
+        if (!own && stackn > 0) own = sown[stackn]
+        stackn++; slvl[stackn] = lvl; sown[stackn] = own
+        inown = own
+      }
+      if (inown) {
+        if (nl == 0) printf "\n---- PLAN.md notes for %s ----\n", XID
+        nl++
+        print
+      }
+    }
+    END { if (nl > 0) printf "---- end PLAN.md notes for %s (%d line(s)) ----\n", XID, nl }
+  ' "$PLAN"
   return 0
 }
 
@@ -695,21 +1305,37 @@ cmd_claim() {
   date -u +"%Y-%m-%dT%H:%M:%SZ" > "$CLAIMS/$id.lock/started"
 
   echo "CLAIMED $id by $who"
+  echo
+  cmd_show "$id"
+
+  # The two warnings below print AFTER cmd_show (IDEA-107, D41): show writes up
+  # to ~45 lines to stdout, so warnings printed first scrolled off the top of a
+  # merged terminal at exactly the moment they mattered. Last is what a reader
+  # actually sees.
 
   # Duplicate owner names are the failure mode that cost real time once already:
   # two agents both defaulted to the same name, so a collision was
   # indistinguishable from the reader's own earlier claim, and `mine` and
   # stale-claim detection were both useless.
-  local dup
+  #
+  # Matched on the STEM (D33), so a session suffix does not slip past it, and
+  # each holder is printed with its FULL session id so the reader can tell which
+  # of the two cases below applies without guessing.
+  local dup did downer
   dup="$(owner_other_claims "$id" "$who")"
   if [[ -n "$dup" ]]; then
     echo >&2
-    echo "warning: '$who' already holds:$dup" >&2
-    echo "  If that is you, prefer one task at a time -- the critical path wants" >&2
-    echo "  undivided attention and a second claim blocks another agent." >&2
-    echo "  If it is a DIFFERENT agent using the same name, stop and set a" >&2
-    echo "  distinct AURORA_AGENT: duplicate names make 'mine', ownership and" >&2
-    echo "  stale-claim takeover meaningless." >&2
+    echo "warning: '$(stem_of "$who")' already holds:" >&2
+    while IFS=$'\t' read -r did downer; do
+      printf '  %-11s claimed by %s\n' "$did" "$downer" >&2
+    done <<< "$dup"
+    echo "  You are claiming as: $who" >&2
+    echo "  If those are your own earlier sessions, prefer one task at a time --" >&2
+    echo "  the critical path wants undivided attention and a second claim blocks" >&2
+    echo "  another agent." >&2
+    echo "  If a DIFFERENT agent is using your stem, stop and pick another name:" >&2
+    echo "  ownership, 'mine' and stale-claim takeover all key on the stem, so a" >&2
+    echo "  shared one makes all three meaningless however the suffixes differ." >&2
   fi
 
   # A dep edge orders the ROWS, not the SESSIONS. `lint` proves the static graph
@@ -725,8 +1351,13 @@ cmd_claim() {
   if [[ -n "$conflicts" ]]; then
     echo >&2
     echo "warning: '$id' shares files with a LIVE claim:" >&2
+    # Owner and files on separate lines rather than in adjacent columns: a
+    # session id is around twenty characters longer than a bare name (D33), so a
+    # padded owner column would push the files off the right of the terminal --
+    # and the files are the half the reader has to act on.
     while IFS=$'\t' read -r cid cowner cfiles; do
-      printf '  %-11s %-12s %s\n' "$cid" "$cowner" "$cfiles" >&2
+      printf '  %-11s claimed by %s\n' "$cid" "$cowner" >&2
+      printf '  %-11s files: %s\n' "" "$cfiles" >&2
     done <<< "$conflicts"
     echo "  A dependency edge orders the ROWS, not the SESSIONS: while both are" >&2
     echo "  live the tree carries both halves, so whoever reaches 'done' first" >&2
@@ -735,8 +1366,6 @@ cmd_claim() {
     echo "  If their claim is stale: 'task.sh release <id>' then re-claim." >&2
   fi
 
-  echo
-  cmd_show "$id"
   return 0
 }
 
@@ -803,15 +1432,25 @@ claim_file_conflicts() { # claim_file_conflicts <id>
   return 0
 }
 
-# Other live claims held by <who>, excluding <exclude-id>. Space separated.
+# Other live claims whose owner shares <who>'s STEM, excluding <exclude-id>.
+# One per line: <id><TAB><full owner string>.
+#
+# Keyed on the stem and DISPLAYED in full, and both halves are required (D33).
+# Comparing the full string would make two sessions of one agent read as two
+# different agents, which is the opposite of what this guard is for; printing
+# only the stem would hide the one thing that lets the reader tell "me, an hour
+# ago" from "somebody else using my name", which is the other thing it is for.
 owner_other_claims() { # owner_other_claims <exclude-id> <who>
-  local self="$1" who="$2" id out=""
+  local self="$1" stem id owner
+  stem="$(stem_of "$2")"
   while IFS=$'\t' read -r id _w _d _f _t; do
-    if [[ "$id" != "$self" ]] && is_claimed "$id" && [[ "$(owner_of "$id")" == "$who" ]]; then
-      out="$out $id"
+    if [[ "$id" != "$self" ]] && is_claimed "$id"; then
+      owner="$(owner_of "$id")"
+      if [[ "$(stem_of "$owner")" == "$stem" ]]; then
+        printf '%s\t%s\n' "$id" "$owner"
+      fi
     fi
   done < <(rows)
-  echo "$out"
   return 0
 }
 
@@ -999,12 +1638,16 @@ cmd_done() {
   rm -rf "$CLAIMS/$id.lock"
   echo "DONE $id"
   echo
-  echo "Now: tick the $id checkbox in PLAN.md and append to its Session log."
+  echo "Now: mark $id done in PLAN.md -- a phase row ticks its checkbox, a TOOL"
+  echo "row appends '... done YYYY-MM-DD' to its '###' heading -- and add a SHORT"
+  echo "entry at the top of SESSIONS.md (~10 lines, D42): what shipped, what the"
+  echo "next agent must know, and the test total from THIS run, never a delta."
+  stale_ideas "$id"
   echo
   echo "Newly unblocked:"
   local id2 any=0
   while IFS=$'\t' read -r id2 _w _d _f t; do
-    if [[ "$(state_of "$id2")" == "available" ]]; then any=1; echo "  $id2  --  $t"; fi
+    if [[ "$(state_of "$id2")" == "available" ]]; then any=1; echo "  $id2  --  $(brief_of "$t")"; fi
   done < <(rows)
   if [[ "$any" -eq 0 ]]; then
     echo "  (nothing -- ask the user what to do next)"
@@ -1041,24 +1684,86 @@ cmd_show() {
   if is_claimed "$id"; then
     echo "owner: $(owner_of "$id") since $(claimed_at "$id")"
   fi
+  own_section_of "$id"
+  xref_of "$id"
   echo
-  echo "Design notes for $id are in PLAN.md. Read AGENTS.md before editing."
+  echo "Design notes for $id are in PLAN.md (own section printed above when one exists). Read AGENTS.md before editing."
   return 0
 }
 
+# Filters on the STEM, prints the SESSION (D33). An agent that died and came back
+# under a fresh session id is the case this exists for: it must still be able to
+# find -- and then `release` or `done` -- the claim its previous session made.
+# `release` and `done` compare no owner at all and so accept it already; this is
+# the one place `mine` could have refused to show it.
 cmd_mine() {
   local who="${1:-${AURORA_AGENT:-}}"
-  local id any=0
+  local stem; stem="$(stem_of "$who")"
+  local id any=0 owner
   while IFS=$'\t' read -r id _w _d _f t; do
     if is_claimed "$id"; then
-      if [[ -z "$who" || "$(owner_of "$id")" == "$who" ]]; then
-        any=1; printf '%-11s %s (%s)\n' "$id" "$t" "$(owner_of "$id")"
+      owner="$(owner_of "$id")"
+      if [[ -z "$stem" || "$(stem_of "$owner")" == "$stem" ]]; then
+        any=1; printf '%-11s %s (%s)\n' "$id" "$t" "$owner"
       fi
     fi
   done < <(rows)
   if [[ "$any" -eq 0 ]]; then
     echo "no active claims${who:+ for $who}"
   fi
+  return 0
+}
+
+# Mint (or echo) this session's AURORA_AGENT value. Creates NO claim state, and
+# that is a requirement rather than a happy accident -- see session_tag above.
+#
+# The value goes to STDOUT alone so both uses work:
+#   export AURORA_AGENT="$(./scripts/task.sh session corona)"
+#   ./scripts/task.sh session corona          # and read the hint on stderr
+cmd_session() {
+  local stem="${1:-}" current="${AURORA_AGENT:-}"
+  if [[ -z "$stem" ]]; then
+    if [[ -z "$current" ]]; then
+      echo "error: no stem given and AURORA_AGENT is not set." >&2
+      echo "usage: task.sh session [stem]" >&2
+      echo "  Pick an UNUSED name from the aurora vocabulary -- borealis," >&2
+      echo "  australis, corona, airglow, substorm, keogram -- and mint from it:" >&2
+      echo "    export AURORA_AGENT=\"\$(./scripts/task.sh session corona)\"" >&2
+      exit 2
+    fi
+    # Already a session: echo it unchanged rather than minting a second one. A
+    # session id that changes when you ask for it twice identifies nothing, and
+    # an agent re-reading its own name mid-session is the ordinary case.
+    if [[ "$current" == *.* ]]; then
+      printf '%s\n' "$current"
+      echo "note: AURORA_AGENT already names a session; echoed unchanged." >&2
+      return 0
+    fi
+    stem="$current"
+  fi
+
+  # An explicit argument is a request to MINT, so a suffixed one is reduced to
+  # its stem rather than echoed -- otherwise `session corona.<old>` would hand
+  # back a stale session id.
+  stem="$(stem_of "$stem")"
+  if [[ -z "$stem" ]]; then
+    echo "error: '${1:-$current}' has no stem before its first '.'" >&2
+    exit 2
+  fi
+
+  local value
+  value="$stem.$(session_tag)"
+  printf '%s\n' "$value"
+  echo >&2
+  echo "  export AURORA_AGENT=$value" >&2
+  echo >&2
+  echo "  Set it once, before you claim anything, and keep it for the whole" >&2
+  echo "  session: it is what 'raised-by' in .aurora/ideas.tsv and the PLAN.md" >&2
+  echo "  session log record, and a name alone cannot tell two runs apart." >&2
+  echo "  Ownership still keys on the stem '$stem', so 'mine', 'release' and" >&2
+  echo "  stale-claim takeover keep working on a claim an earlier session made." >&2
+  echo "  Stems come from the aurora vocabulary: borealis, australis, corona," >&2
+  echo "  airglow, substorm, keogram. Two concurrent agents must not share one." >&2
   return 0
 }
 
@@ -1070,6 +1775,7 @@ case "${1:-status}" in
   release) shift; cmd_release "$@" ;;
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
+  session) shift; cmd_session "$@" ;;
   lint)    shift; cmd_lint "$@" ;;
   *)
     usage

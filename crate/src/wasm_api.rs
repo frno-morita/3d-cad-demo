@@ -9,12 +9,25 @@
 //! f64, so the old `f32` parameters narrowed every coordinate on the way in and
 //! bought nothing — TypeScript sees `number` either way, so widening them is
 //! invisible to the chrome. Positions then reach the f64 camera and the f64
-//! placement transform without a lossy hop.
+//! placement transform without a lossy hop. **There is no exception**, arrays
+//! included: `addExtrusion`'s footprint is a `Float64Array`, because narrowing on
+//! the way *in* — before the model-origin offset (invariant 3) that is the whole
+//! reason f32 is safe at the GPU — hands the kernel coordinates already quantised
+//! coarser than the `Tolerance` it then applies (`D30`).
 //!
-//! The one exception is `addExtrusion`'s footprint, which stays `&[f32]`
-//! (`Float32Array` in TS). Widening it would change the generated TypeScript
-//! type and break `state.svelte.ts:95`, a file this task does not own; the values
-//! are widened to f64 here instead, on the first line that touches them.
+//! # An object id is an opaque handle, not a position (`2.1`)
+//!
+//! `addBox` and friends return the id of the object they created, and that id is
+//! a generational handle: it keeps naming the same object after another object
+//! is deleted, and it never comes back to life naming the object that reused its
+//! slot. It used to be `scene.objects.len() - 1`, a `Vec` index, which the first
+//! deletion would have silently re-pointed (invariant 7).
+//!
+//! It crosses as a `number` like everything else here, so the handle is *packed*
+//! — see [`ObjectId::to_bits`], which also explains the one case that cannot
+//! cross and why the alternative needs a file this task does not own. Nothing in
+//! the chrome may do arithmetic on it, index with it, or assume it counts up:
+//! `objectCount` is the count, and this is identity.
 //!
 //! # Every shape here is a B-rep solid (`GATE`)
 //!
@@ -45,19 +58,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use glam::{DMat4, DVec3};
+use glam::DVec3;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
-use crate::camera::{OrbitCamera, Projection, StandardView};
+use crate::camera::{self, OrbitCamera};
 use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::FeatureId;
 use crate::kernel::topo::{validate_solid, SolidId, Topology};
 use crate::renderer::Renderer;
-use crate::scene::Scene;
+use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};
 
 /// Default colour applied to new objects (a neutral architectural grey).
 ///
@@ -70,17 +83,123 @@ const DEFAULT_COLOR: [f32; 4] = [0.72, 0.73, 0.76, 1.0];
 /// it can reschedule itself, which is what keeps it alive across frames.
 type FrameCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 
+// ---------------------------------------------------------------------------
+// Mirrors of pure types that cross to JS (D29)
+//
+// A pure module never carries `wasm_bindgen`, not even behind `cfg_attr`: the
+// invariant forbids the *dependency*, and a target-gated attribute still names
+// it (`crate/tests/purity.rs` reads the source text, so it sees the attribute on
+// both targets). But `wasm-bindgen` requires an annotated type wherever one
+// appears by value in an exported signature. So a type that must cross keeps its
+// plain Rust definition in the kernel and gains an annotated mirror here, with
+// the conversion written as `From` in both directions. `command/session.rs`
+// documents the same shape for `PromptState`.
+//
+// Two properties hold for every mirror below and are the reason to read this
+// note before editing one:
+//
+// * **The variants and their order are the JS ABI.** `wasm-bindgen` exports a
+//   C-like enum as its discriminants, so `Toolbar.svelte` sends
+//   `Projection.Orthographic` as the number 1. Renaming or reordering a variant
+//   here changes what the chrome means without changing a line of TypeScript.
+// * **Nothing checks that a mirror and its kernel type have not drifted**, and
+//   D29 accepts that for now rather than building a check for a single instance.
+//   The `From` impls are deliberately written as exhaustive matches with no
+//   wildcard arm, which converts the *one* drift the compiler can see — a
+//   variant added to the kernel enum — into a build failure here. A rename or a
+//   reorder is still silent.
+// ---------------------------------------------------------------------------
+
+/// JS-facing mirror of [`camera::Projection`].
+///
+/// The kernel enum is the truth; this is the boundary type.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Projection {
+    Perspective,
+    Orthographic,
+}
+
+impl From<camera::Projection> for Projection {
+    fn from(value: camera::Projection) -> Self {
+        match value {
+            camera::Projection::Perspective => Self::Perspective,
+            camera::Projection::Orthographic => Self::Orthographic,
+        }
+    }
+}
+
+impl From<Projection> for camera::Projection {
+    fn from(value: Projection) -> Self {
+        match value {
+            Projection::Perspective => Self::Perspective,
+            Projection::Orthographic => Self::Orthographic,
+        }
+    }
+}
+
+/// JS-facing mirror of [`camera::StandardView`].
+///
+/// The kernel enum is the truth; this is the boundary type.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StandardView {
+    Top,
+    Bottom,
+    Front,
+    Back,
+    Left,
+    Right,
+    Iso,
+}
+
+impl From<camera::StandardView> for StandardView {
+    fn from(value: camera::StandardView) -> Self {
+        match value {
+            camera::StandardView::Top => Self::Top,
+            camera::StandardView::Bottom => Self::Bottom,
+            camera::StandardView::Front => Self::Front,
+            camera::StandardView::Back => Self::Back,
+            camera::StandardView::Left => Self::Left,
+            camera::StandardView::Right => Self::Right,
+            camera::StandardView::Iso => Self::Iso,
+        }
+    }
+}
+
+impl From<StandardView> for camera::StandardView {
+    fn from(value: StandardView) -> Self {
+        match value {
+            StandardView::Top => Self::Top,
+            StandardView::Bottom => Self::Bottom,
+            StandardView::Front => Self::Front,
+            StandardView::Back => Self::Back,
+            StandardView::Left => Self::Left,
+            StandardView::Right => Self::Right,
+            StandardView::Iso => Self::Iso,
+        }
+    }
+}
+
 /// One solid the document holds, and how it is drawn.
 ///
 /// Kept alongside the scene rather than in it because the GPU side is derived:
-/// when the render origin moves, every mesh is rebuilt from this list, in order,
-/// which is what keeps the object ids handed to JavaScript stable across a
-/// rebuild. (`2.1` replaces those indices with real handles.)
+/// when the render origin moves every mesh is rebuilt, and this is the list the
+/// rebuild reads.
+///
+/// `object` is the *link* to the GPU side and is what makes an id handed to
+/// JavaScript stable (`2.1`). It used to be positional — `solids[i]` was drawn
+/// by `scene.objects[i]`, and a rebuild preserved ids only because it happened
+/// to walk this list in order. Now the handle is stored, the rebuild replaces
+/// meshes without touching objects, and the correspondence is a fact rather than
+/// a convention. `None` only between the push and the first successful
+/// tessellation.
 #[derive(Clone, Debug)]
 struct DocumentSolid {
     solid: SolidId,
     label: String,
     color: [f32; 4],
+    object: Option<ObjectId>,
 }
 
 struct App {
@@ -97,7 +216,8 @@ struct App {
     /// The document's modelling tolerance, passed explicitly everywhere
     /// (invariant 4).
     tol: Tolerance,
-    /// Solids in scene-object order: `solids[i]` is drawn by `scene.objects[i]`.
+    /// Every solid the document holds, each carrying the [`ObjectId`] that draws
+    /// it. Order here is creation order and is no longer load-bearing.
     solids: Vec<DocumentSolid>,
     /// Next feature id. Monotonic across `clearObjects`, so two solids never
     /// share a `PersistentName` derivation within one session.
@@ -141,26 +261,55 @@ impl App {
     /// Make the GPU scene match `self.solids`, re-deriving the render origin
     /// first.
     ///
-    /// The whole scene is rebuilt when the origin moves, because every uploaded
-    /// vertex buffer was built against the old one. `scene.meshes` is *cleared*
-    /// rather than appended to — leaving the old `GpuMesh`es in place would leak a
-    /// vertex and an index buffer per rebuild.
+    /// **Meshes are rebuilt; objects are not.** Every uploaded vertex buffer was
+    /// built against the old origin, so when the origin moves they all go — but
+    /// *which objects exist* has not changed, and dropping them would invalidate
+    /// every [`ObjectId`] already handed to JavaScript. So the origin move clears
+    /// [`Scene::clear_meshes`] only, each surviving object is re-pointed at its
+    /// new mesh, and the ids outlive the rebuild by construction.
+    ///
+    /// The loop is therefore over *solids missing a drawable object*, which
+    /// covers both jobs at once: a freshly pushed solid has no object yet, and a
+    /// rebuilt one has an object whose mesh went away.
     fn sync_scene(&mut self) {
         if self.retarget_origin() {
-            self.scene.clear_objects();
-            self.scene.meshes.clear();
+            self.scene.clear_meshes();
         }
-        while self.scene.objects.len() < self.solids.len() {
-            let index = self.scene.objects.len();
+        let mut index = 0;
+        while index < self.solids.len() {
             let entry = self.solids[index].clone();
+            if entry
+                .object
+                .is_some_and(|object| self.scene.object_is_drawable(object))
+            {
+                index += 1;
+                continue;
+            }
             match self.meshes.mesh(&self.topo, entry.solid, &self.tol) {
                 Ok(mesh) => {
                     let mesh_id = self
                         .scene
                         .add_mesh(&self.renderer.device, &entry.label, mesh);
-                    // Identity: the mesh already carries absolute coordinates
-                    // with the render origin subtracted (see the module header).
-                    self.scene.add_object(mesh_id, DMat4::IDENTITY, entry.color);
+                    match entry.object {
+                        // Re-point, never re-create: this is the rebuild path and
+                        // the handle is the thing being preserved.
+                        Some(object) => {
+                            self.scene.set_object_mesh(object, mesh_id);
+                        }
+                        None => {
+                            // Identity: the mesh already carries absolute
+                            // coordinates with the render origin subtracted (see
+                            // the module header), so there is nothing left to
+                            // place.
+                            let object = self.scene.add_object(ObjectDesc {
+                                mesh: mesh_id,
+                                placement: RenderPlacement::IDENTITY,
+                                color: entry.color,
+                            });
+                            self.solids[index].object = Some(object);
+                        }
+                    }
+                    index += 1;
                 }
                 Err(err) => {
                     // Unreachable for anything `extrude` can build — it refuses
@@ -170,9 +319,29 @@ impl App {
                         "aurora: {} could not be tessellated: {err}; dropping it",
                         entry.label
                     );
+                    if let Some(object) = entry.object {
+                        self.scene.remove_object(object);
+                    }
                     self.solids.remove(index);
                 }
             }
+        }
+    }
+}
+
+/// An [`ObjectId`] as JavaScript sees it: one `number`.
+///
+/// `None` — logged, and reported to the user as a failed creation — when the
+/// handle cannot cross without rounding. See [`ObjectId::to_bits`] for why that
+/// case exists and what it would take to reach it.
+fn js_object_id(id: ObjectId) -> Option<f64> {
+    match id.to_bits() {
+        // Exact by construction: `to_bits` refuses anything wider than the 53
+        // bits an f64 carries.
+        Some(bits) => Some(bits as f64),
+        None => {
+            log::error!("aurora: object handle {id:?} does not fit a JavaScript number");
+            None
         }
     }
 }
@@ -287,14 +456,25 @@ impl Aurora {
         self.inner.borrow_mut().camera.zoom(amount);
     }
 
+    /// Switch between perspective and orthographic.
+    ///
+    /// Takes the [`Projection`] mirror, not `camera::Projection`; the JS name
+    /// and the accepted values are unchanged.
     #[wasm_bindgen(js_name = setProjection)]
     pub fn set_projection(&self, projection: Projection) {
-        self.inner.borrow_mut().camera.set_projection(projection);
+        self.inner
+            .borrow_mut()
+            .camera
+            .set_projection(projection.into());
     }
 
+    /// Jump to a canonical viewpoint. Takes the [`StandardView`] mirror.
     #[wasm_bindgen(js_name = setStandardView)]
     pub fn set_standard_view(&self, view: StandardView) {
-        self.inner.borrow_mut().camera.set_standard_view(view);
+        self.inner
+            .borrow_mut()
+            .camera
+            .set_standard_view(view.into());
     }
 
     /// Frame the whole scene, or fall back to a sensible default when empty.
@@ -331,7 +511,7 @@ impl Aurora {
         width: f64,
         depth: f64,
         height: f64,
-    ) -> Option<usize> {
+    ) -> Option<f64> {
         // The footprint is centred on `(x, y)` — where the f32 mesh builder's
         // "centred on the local origin, then translated" put it, so the box
         // occupies the same space it always did. Nothing narrows on the way in any
@@ -349,11 +529,11 @@ impl Aurora {
     /// Extrude a footprint into a solid.
     ///
     /// `footprint` is a flat `[x0, y0, x1, y1, ...]` list of XY points in metres
-    /// (a `Float32Array`; see the module note on why this one stays f32);
-    /// winding does not matter. `height` extrudes along +Z from `base_z`.
+    /// (a `Float64Array`, like every other scalar here); winding does not matter.
+    /// `height` extrudes along +Z from `base_z`.
     /// Returns the new object's id, or `None` if the input was degenerate.
     #[wasm_bindgen(js_name = addExtrusion)]
-    pub fn add_extrusion(&self, footprint: &[f32], base_z: f64, height: f64) -> Option<usize> {
+    pub fn add_extrusion(&self, footprint: &[f64], base_z: f64, height: f64) -> Option<f64> {
         if footprint.len() < 6 || !footprint.len().is_multiple_of(2) {
             log::warn!(
                 "aurora: addExtrusion needs at least 3 XY pairs, got {} values",
@@ -361,12 +541,12 @@ impl Aurora {
             );
             return None;
         }
-        // Widened here, on the first line that reads them: everything downstream
-        // is f64. Winding is normalised by `extrude`, so a clockwise footprint
-        // still yields outward normals.
+        // Nothing widens here any more: the caller's `number`s arrive as the f64
+        // they always were. Winding is normalised by `extrude`, so a clockwise
+        // footprint still yields outward normals.
         let ring: Vec<DVec3> = footprint
             .chunks_exact(2)
-            .map(|c| DVec3::new(f64::from(c[0]), f64::from(c[1]), base_z))
+            .map(|c| DVec3::new(c[0], c[1], base_z))
             .collect();
 
         self.add_solid(
@@ -386,7 +566,7 @@ impl Aurora {
         radius: f64,
         sides: u32,
         height: f64,
-    ) -> Option<usize> {
+    ) -> Option<f64> {
         // Still an N-gon of straight edges, as the f32 builder drew it, so the
         // silhouette is unchanged. D9 wants a *cylinder* here eventually — an
         // exact `Arc` profile, which retires the 1% volume tolerance the mesh
@@ -407,8 +587,7 @@ impl Aurora {
     #[wasm_bindgen(js_name = clearObjects)]
     pub fn clear_objects(&self) {
         let mut app = self.inner.borrow_mut();
-        app.scene.clear_objects();
-        app.scene.meshes.clear();
+        app.scene.clear();
         app.solids.clear();
         // A fresh `Topology` reissues `SolidId(0, 0)`, so the cache has to go with
         // it: a cache fed from two topologies silently serves the first one's mesh
@@ -420,7 +599,7 @@ impl Aurora {
 
     #[wasm_bindgen(js_name = objectCount)]
     pub fn object_count(&self) -> usize {
-        self.inner.borrow().scene.objects.len()
+        self.inner.borrow().scene.object_count()
     }
 
     /// Extrude `profile` along `sweep`, validate the result, and draw it.
@@ -428,7 +607,7 @@ impl Aurora {
     /// `None` — with the reason logged — if the profile cannot be extruded or the
     /// solid does not validate. `state.svelte.ts` reports that to the user as
     /// "degenerate input", which is what the f32 path's empty mesh meant too.
-    fn add_solid(&self, label: &str, profile: &Profile, sweep: DVec3) -> Option<usize> {
+    fn add_solid(&self, label: &str, profile: &Profile, sweep: DVec3) -> Option<f64> {
         let mut app = self.inner.borrow_mut();
 
         let feature = FeatureId::new(app.next_feature);
@@ -462,12 +641,20 @@ impl Aurora {
             solid,
             label: label.to_owned(),
             color: DEFAULT_COLOR,
+            object: None,
         });
         app.sync_scene();
 
-        // `sync_scene` drops a solid it cannot tessellate, so an object exists
-        // only if the whole path succeeded.
-        (app.solids.len() == app.scene.objects.len()).then(|| app.scene.objects.len() - 1)
+        // `sync_scene` drops a solid it cannot tessellate, so the entry is still
+        // here — and carries an object — only if the whole path succeeded. Found
+        // by `SolidId` rather than by position: a comparison of two lengths
+        // could not tell "this one failed" from "an unrelated one did".
+        let object = app
+            .solids
+            .iter()
+            .find(|entry| entry.solid == solid)
+            .and_then(|entry| entry.object)?;
+        js_object_id(object)
     }
 }
 

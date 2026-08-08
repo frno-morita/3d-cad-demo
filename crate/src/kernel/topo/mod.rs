@@ -9,6 +9,7 @@
 //! | Module | Contents |
 //! | --- | --- |
 //! | [`id`] | `EntityId`, `FeatureId`, `PersistentName` (task `0.3`) |
+//! | [`name_index`] | [`name_index::NameIndex`]: `PersistentName` -> entity (task `0.3a`) |
 //! | [`handle`] | `VertexId` … `SolidId`: one id space per arena |
 //! | [`store`] | [`store::Arena`], the typed generational arena |
 //! | [`carrier`] | [`carrier::Curve`] / [`carrier::PCurve`] / [`carrier::Surface`], the geometry an entity carries |
@@ -49,6 +50,7 @@ pub mod carrier;
 pub mod entity;
 pub mod handle;
 pub mod id;
+pub mod name_index;
 pub mod store;
 #[cfg(test)]
 pub mod test_shapes;
@@ -58,5 +60,6 @@ pub mod validate;
 pub use carrier::{Curve, PCurve, Surface};
 pub use entity::{Edge, EdgeUse, Face, Loop, Orientation, Shell, Solid, Vertex};
 pub use handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, TopoHandle, VertexId};
+pub use name_index::{Collision, NameIndex};
 pub use topology::Topology;
-pub use validate::{validate_shell, validate_solid, Defect};
+pub use validate::{validate_shell, validate_solid, Defect, EntityRef};

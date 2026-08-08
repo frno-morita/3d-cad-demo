@@ -50,7 +50,7 @@ use crate::camera::{OrbitCamera, Ray};
 use crate::command::parser::Angle;
 use crate::cplane::CPlane;
 use crate::kernel::tol::Tolerance;
-use crate::pick::Aabb;
+use crate::pick::{ray_point_distance, ray_segment_nearest, Aabb};
 use glam::{DAffine3, DVec2, DVec3};
 
 /// Handle dimensions as fractions of [`Gumball::size_px`].
@@ -460,7 +460,7 @@ impl Gumball {
 
         for stroke in &shape.strokes {
             for pair in stroke.windows(2) {
-                let (distance, point) = ray_segment_distance(ray, pair[0], pair[1]);
+                let (distance, point) = ray_segment_nearest(ray, pair[0], pair[1]);
                 let replace = match best {
                     Some((current, _)) => distance < current,
                     None => true,
@@ -850,69 +850,6 @@ fn inside_convex_quad(corners: &[DVec3; 4], normal: DVec3, point: DVec3) -> bool
         let edge = corners[(i + 1) % 4] - corners[i];
         edge.cross(point - corners[i]).dot(normal) >= 0.0
     })
-}
-
-/// Distance from a ray to a point, in metres. The ray is a half-line, so a
-/// point behind the origin is measured from the origin.
-fn ray_point_distance(ray: &Ray, point: DVec3) -> f64 {
-    let t = (point - ray.origin()).dot(ray.direction()).max(0.0);
-    (ray.at(t) - point).length()
-}
-
-/// Distance from a point to a segment, and the closest point on it.
-fn point_segment_distance(point: DVec3, a: DVec3, b: DVec3) -> (f64, DVec3) {
-    let edge = b - a;
-    let length_squared = edge.length_squared();
-    let s = if length_squared > 0.0 {
-        ((point - a).dot(edge) / length_squared).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let closest = a + edge * s;
-    ((point - closest).length(), closest)
-}
-
-/// Distance between a ray (half-line) and a segment, and the closest point on
-/// the *segment* — which is what a hit reports, since that is the point on the
-/// drawn handle.
-///
-/// Exact, not sampled. The objective is a convex quadratic over
-/// `{t >= 0} x {s in [0, 1]}`, so either the unconstrained solution is feasible
-/// or the minimum lies on the boundary, whose three edges each reduce to a 1D
-/// clamped projection. Skew segments make the closest pair interior to both, so
-/// the endpoint-only shortcut a `min` over vertices would take is wrong here —
-/// and it is wrong in the direction that makes a handle silently unpickable.
-fn ray_segment_distance(ray: &Ray, a: DVec3, b: DVec3) -> (f64, DVec3) {
-    let (origin, direction) = (ray.origin(), ray.direction());
-    let edge = b - a;
-    let edge_squared = edge.length_squared();
-    let along = direction.dot(edge);
-    // |edge|^2 - (d . edge)^2 == |edge|^2 sin^2(d, edge): zero when the segment
-    // is parallel to the ray or has collapsed to a point.
-    let denominator = edge_squared - along * along;
-    let offset = origin - a;
-
-    if denominator > 0.0 {
-        let s = (offset.dot(edge) - offset.dot(direction) * along) / denominator;
-        let t = s * along - offset.dot(direction);
-        if (0.0..=1.0).contains(&s) && t >= 0.0 {
-            let closest = a + edge * s;
-            return ((ray.at(t) - closest).length(), closest);
-        }
-    }
-
-    // Boundary: the ray against each endpoint, and the ray's own origin against
-    // the segment.
-    let mut best = (ray_point_distance(ray, a), a);
-    for candidate in [
-        (ray_point_distance(ray, b), b),
-        point_segment_distance(origin, a, b),
-    ] {
-        if candidate.0 < best.0 {
-            best = candidate;
-        }
-    }
-    best
 }
 
 /// Wrap an angle into `(-pi, pi]`, so a rotation step across the seam reads as
@@ -1939,66 +1876,10 @@ mod tests {
     }
 
     // --- the geometric helpers ---------------------------------------------
-
-    #[test]
-    fn ray_segment_distance_is_exact_for_skew_segments() {
-        // The closest pair between a ray and a skew segment is interior to
-        // both, so the endpoint-only shortcut is wrong — and wrong in the
-        // direction that makes a handle silently unpickable. Checked against a
-        // dense sweep over the segment, with `t` solved exactly at each sample.
-        let cases = [
-            (
-                DVec3::new(-1.0, -0.5, 0.25),
-                DVec3::new(2.0, 1.5, -0.75),
-                DVec3::new(0.4, -3.0, 1.0),
-                DVec3::new(0.1, 1.0, -0.2),
-            ),
-            // Parallel to the ray, and offset from it.
-            (
-                DVec3::new(0.0, 1.0, 0.0),
-                DVec3::new(3.0, 1.0, 0.0),
-                DVec3::new(-5.0, 0.0, 0.0),
-                DVec3::X,
-            ),
-            // Collapsed to a point.
-            (
-                DVec3::new(1.0, 1.0, 1.0),
-                DVec3::new(1.0, 1.0, 1.0),
-                DVec3::new(-2.0, 0.0, 0.0),
-                DVec3::new(1.0, 0.2, 0.1),
-            ),
-            // Entirely behind the ray origin.
-            (
-                DVec3::new(-4.0, 0.0, 0.0),
-                DVec3::new(-4.0, 2.0, 0.0),
-                DVec3::ZERO,
-                DVec3::X,
-            ),
-        ];
-        for (a, b, origin, direction) in cases {
-            let pointer = ray(origin, direction);
-            let (distance, closest) = ray_segment_distance(&pointer, a, b);
-            let samples = 20_000;
-            let brute = (0..=samples)
-                .map(|i| {
-                    let s = i as f64 / samples as f64;
-                    ray_point_distance(&pointer, a + (b - a) * s)
-                })
-                .fold(f64::INFINITY, f64::min);
-            assert!(
-                distance <= brute + 1e-12,
-                "exact {distance} worse than sampled {brute}"
-            );
-            assert!(
-                (distance - brute).abs() < 1e-6,
-                "exact {distance} disagreed with sampled {brute}"
-            );
-            // The reported point is on the segment, and is the distance away.
-            let (on_segment, _) = point_segment_distance(closest, a, b);
-            assert!(on_segment < LOOSE, "closest point left the segment");
-            assert!((ray_point_distance(&pointer, closest) - distance).abs() < LOOSE);
-        }
-    }
+    //
+    // `ray_segment_nearest_is_exact_for_skew_segments` used to live here. It
+    // moved to `pick.rs` with the routine it tests (`3.0a`); what remains below
+    // is the math this module still owns.
 
     #[test]
     fn wrapping_maps_into_the_half_open_half_turn() {

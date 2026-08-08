@@ -92,7 +92,7 @@ export class AuroraState {
 
   /** Extrude an XY footprint (flat [x0,y0,x1,y1,...], metres) along +Z. */
   addExtrusion(footprint: number[], baseZ: number, height: number, label = "Extrusion"): void {
-    const id = this.#aurora?.addExtrusion(new Float32Array(footprint), baseZ, height);
+    const id = this.#aurora?.addExtrusion(new Float64Array(footprint), baseZ, height);
     this.#record(id, label, `${footprint.length / 2} pts, ${fmt(height)} m high`);
   }
 

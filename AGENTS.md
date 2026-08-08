@@ -9,9 +9,16 @@ Multiple agents work this repo in parallel. **Claim a task first** so two agents
 never take the same work:
 
 ```sh
-./scripts/task.sh next            # what is claimable right now
-./scripts/task.sh claim <id> me   # atomic; fails if another agent won the race
+./scripts/task.sh session corona           # mint a session id; pick an unused vocabulary stem
+./scripts/task.sh next                     # what is claimable right now
+./scripts/task.sh claim <id> corona.<tag>  # atomic; fails if another agent won the race
 ```
+
+Pass the minted id to `claim` as the explicit argument — some agent harnesses do
+not carry an exported `AURORA_AGENT` between commands, and a claim recorded under
+a shell fallback name identifies nobody (measured twice, D37). Ownership keys on
+the **stem** (everything before the first dot), so a claim from your earlier
+session is still yours. The naming rules live in the `task-coordination` skill.
 
 Load the **`task-coordination`** skill for the full workflow. The task graph is
 `.aurora/tasks.tsv`; per-task design notes are in `PLAN.md` under the same ID.
@@ -23,21 +30,27 @@ When you *finish*, two skills run in order before you report:
 1. **`task-proposal`** — work you discovered that is ready to claim (a seam you
    had to leave, a defect in a file you did not own, a requirement the next agent
    will hit) becomes a row in `.aurora/tasks.tsv`.
-2. **`idea-capture`** — everything else you noticed becomes a one-line entry in
-   `.aurora/ideas.tsv`. If you are about to write "worth noting…" in your closing
-   message, it belongs there first. The standing `RECUR-IDEAS` task later promotes
-   one of those, or rejects them, or marks them `decide` when only the user can
-   answer — then `settled`, citing a decision-log entry, once the user has answered
-   — with clean context. **Reporting the queue is not part of this skill**: see
-   "Report the queue, every session" under "Ending a session" below, which states
-   it unconditionally, so that an agent with nothing to file still repeats the
+2. **`idea-capture`** — a **defect**, a **blocker**, or a **requirement** — with
+   a named file and a stated consequence — becomes a one-line entry in
+   `.aurora/ideas.tsv`. Nothing else does (D41): an observation that changes
+   nothing anyone will build is not filed, a restatement of a recorded decision
+   is not filed, and advice addressed to one unclaimed row goes in that row's
+   title, where its claimer reads it. Most sessions file zero to two rows; the
+   queue reached 62 open in four days under the old "everything you noticed"
+   rule, and re-reading it cost more than the ideas were worth — it is archived
+   (D42), and there is no standing triage task: the queue is expected to stay
+   near empty, and the user orders a pass when it does not.
+   **Reporting the queue is not part of this skill**: see "Report the queue,
+   every session" under "Ending a session" below, which states it
+   unconditionally, so that an agent with nothing to file still repeats the
    open questions.
 
 Filing either is not starting it; the one-task-per-session rule below still ends
 the session.
 
 **One task per agent session. Stop after it.** Finish the task, `done` it, update
-`PLAN.md`, file any follow-up rows, report — then end. Do not claim a second task
+`PLAN.md` and `SESSIONS.md` (one ~10-line entry, D42), file any follow-up rows,
+report — then end. Do not claim a second task
 in the same session, even when `next` is full and the second task looks small —
 including a row you just filed yourself.
 
@@ -65,26 +78,22 @@ Corollaries:
 
 ### Report the queue, every session, whatever the task was (D18)
 
-**This is unconditional and it does not depend on any skill.** Three things, in
-the final message:
+**This is unconditional and it does not depend on any skill**, and since D41 it
+is mechanical, not composed by hand:
 
-1. **The `open` count** in `.aurora/ideas.tsv`. Flag it explicitly when it is 15
-   or more and recommend a `RECUR-IDEAS` pass — ideas arrive faster than they
-   drain and nothing else surfaces the depth.
-2. **Every `decide` row, as a one-line-each table.** Id plus the question
-   compressed to one line, options named but not spelled out. `decide` means only
-   the user can answer, so these are questions addressed to them and **nothing
-   else in the repo repeats them**.
-3. **One recommended question, when one is actually urgent** — that is, when an
-   *available* task will make the answer expensive if it lands first. Write that
-   one's options out in full underneath the table, and name the task. When nothing
-   is at risk, recommend nothing rather than manufacture a ranking.
-
-**Never report a `decide` row as a bare id.** `IDEA-11` tells the reader nothing
-and cannot be answered without opening a TSV. That is not hypothetical: the
-2026-08-06 re-report at `PLAN.md:779` listed five of six rows as bare ids, and of
-the ten rows that have ever reached `decide`, two have left — both in the single
-session where the user had the questions in front of them.
+1. Run `./scripts/task.sh lint` and paste its **`idea queue` block** — the open
+   count and every `decide` row with its question — into the final message
+   verbatim. That block exists precisely so this duty costs one command;
+   `decide` means only the user can answer, and nothing else in the repo
+   repeats those questions, so a bare id or a skipped block silences them
+   (measured: of the ten rows that ever reached `decide`, the only two exits
+   happened in the one session where the user had the questions in front of
+   them).
+2. When the open count is **15 or more**, say so and recommend the user order
+   a triage pass — since D42 no standing task runs one.
+3. **Recommend one question only when it is actually urgent** — an *available*
+   task will make the answer expensive if it lands first. Name that task. When
+   nothing is at risk, recommend nothing rather than manufacture a ranking.
 
 Do not restate this rule anywhere else. It was previously stated only inside the
 `idea-capture` skill, whose own description scopes it to *appending* rows, so the
@@ -130,6 +139,11 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
    `renderer.rs` / `scene.rs` / `wasm_api.rs` are `#[cfg(target_arch = "wasm32")]`.
    This is what keeps `cargo test` running on the host in ~1s without building
    the GPU stack. Protect it.
+
+   The converse holds too (**D40**): a wasm-gated module holds only code that
+   genuinely names the GPU/DOM stack, and never a `#[cfg(test)]` module — no
+   runner compiles one (`cargo check` does not build `#[cfg(test)]` at all), so
+   such tests silently do not exist. Logic and its tests go in a pure module.
 
 2. **f64 in the kernel, f32 at the GPU.** All geometry, topology, tolerance and
    camera math is f64 (`glam::DVec3` / `DMat4`). Conversion to f32 happens only

@@ -12,15 +12,17 @@
 //!    only because nothing in here is shared or self-referential: every
 //!    cross-reference is an id (`AGENTS.md` invariant 7), so a clone is a handful
 //!    of `Vec` copies with no graph walk and no cycles.
-//! 2. **Relations are consistent or they are absent.** The voiding relation
-//!    (`Opening -> host`) is stored in both directions for O(1) traversal either
-//!    way, so a partial edit could desynchronise it. Every mutator that touches it
-//!    maintains both ends, deletion cascades, and [`Document::validate`] exists to
-//!    prove it.
+//! 2. **Relations are consistent or they are absent.** Every relation between two
+//!    elements is an edge in one `Relations` store, held in both directions for
+//!    O(1) traversal either way, so a partial edit could desynchronise it. Only
+//!    this file can write a half-edge, every mutator that does writes both,
+//!    deletion cascades, and [`Document::validate`] exists to prove it.
 //! 3. **Georeferencing never moves a coordinate.** Setting, changing or clearing
 //!    the map conversion is bookkeeping on the document, not a transform of the
 //!    model. Same for the display unit. Both are pinned by tests, because both are
 //!    the kind of invariant that survives review and then quietly breaks.
+
+use std::collections::BTreeMap;
 
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::EntityId;
@@ -70,6 +72,384 @@ impl LevelId {
     }
 }
 
+/// Which relation an edge belongs to.
+///
+/// **One kind, and a store that can hold more** — that is task `0.6d`'s whole
+/// shape. D25 names four further relations that a BIM authoring model needs
+/// (hosting, wall joins, space boundaries, type assignment) and IFC objectifies
+/// each of them as a relationship entity rather than as a field on either
+/// participant. Adding one here is a variant plus the arms the `match`es below
+/// force; it is *not* a change to the storage, to [`Document`]'s snapshot shape,
+/// or to how consistency is proved.
+///
+/// **The four are deliberately not here.** A kind with no mutator, no legality
+/// rule and no consumer would be a guess about the cardinality and the class rules
+/// of a relation nobody has designed yet, and withdrawing an accepted kind is the
+/// breaking change D12 tells this row to avoid.
+///
+/// **D12 — the extension is `IfcRelConnectsPathElements`**, the wall-join relation
+/// the audit behind D25 identified as how every shipping BIM tool actually
+/// expresses "walls share geometry". It is also the reason [`Relation`] has
+/// private fields and accessors: that kind carries a connection type *at each
+/// end*, so an edge gains a payload additively, whereas a public `(kind, from, to)`
+/// triple would have frozen the edge at three fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RelationKind {
+    /// IFC `IfcRelVoidsElement`: `from` is the host and `to` is the
+    /// [`ElementClass::Opening`] that voids it.
+    ///
+    /// The direction is not arbitrary — it is the direction the relation is named
+    /// in, and [`Document::openings_of`] / [`Document::host_of`] are the forward
+    /// and backward readers of exactly this edge.
+    Voids,
+}
+
+/// How many counterparts **one endpoint** of a relation may have.
+///
+/// Private, like [`Finding`] and `RelationKind::permits`: the two consumers are
+/// [`Document::void`] and [`Document::validate`], both in this file, and a bound
+/// nothing outside can read is a bound nothing outside can enforce differently.
+/// Publishing it later is additive; unpublishing it would not be (D12).
+///
+/// Two variants and not a `usize`, because "at most 3 openings" is not a rule any
+/// relation in D25's list has, and a count would invite one to be invented. The
+/// question a kind actually answers is whether an endpoint names *one* counterpart
+/// or *a set of them*.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    /// At most one counterpart. [`Document::void`] refuses the second and
+    /// [`Document::validate`] reports it if one is there anyway.
+    AtMostOne,
+    /// Any number, zero included. Never exceeded, so it can never be a finding.
+    Any,
+}
+
+impl Limit {
+    /// Whether an endpoint holding `count` counterparts is within this bound.
+    ///
+    /// The mutator's question, asked with the count it is *about to* create.
+    const fn admits(self, count: usize) -> bool {
+        match self {
+            Self::AtMostOne => count <= 1,
+            Self::Any => true,
+        }
+    }
+
+    /// The counterparts beyond this bound: every one after the first, in stored
+    /// order, or nothing when the bound cannot be exceeded.
+    ///
+    /// The validator's question. It is the *later* ones that are excess because
+    /// the first is the one every reader already sees — [`Document::host_of`]
+    /// returns `.first()` — so this names precisely what a reader is not being
+    /// told about.
+    fn excess(self, counterparts: &[ElementId]) -> &[ElementId] {
+        match self {
+            Self::AtMostOne => counterparts.get(1..).unwrap_or_default(),
+            Self::Any => &[],
+        }
+    }
+}
+
+/// How many counterparts each end of one [`RelationKind`]'s edges may have.
+///
+/// Fields named for the direction they bound rather than positioned, because
+/// "the multiplicity at the `to` end" means the number of `to`s per `from` in UML
+/// and the reverse to half the people who read it. There is no ordering here to
+/// get backwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cardinality {
+    /// How many `to`s one `from` may name — how many openings a host may carry.
+    tos_per_from: Limit,
+    /// How many `from`s one `to` may name — how many hosts an opening may void.
+    froms_per_to: Limit,
+}
+
+/// What the generic edge walk found wrong, before [`RelationKind`] gives it a
+/// name.
+///
+/// Private, and it exists so that the walk in [`Document::validate`] is written
+/// **once** over the store rather than once per kind, while the [`ModelIssue`] it
+/// reports still says `DanglingHost` instead of something a reader would have to
+/// decode. The translation table is [`RelationKind::issue`], which is exhaustive
+/// over `(kind, finding)`: adding a kind therefore *cannot* compile until someone
+/// has decided how each of these six findings reads for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finding {
+    /// The edge's `from` endpoint does not resolve to a live element.
+    DanglingFrom,
+    /// The edge's `to` endpoint does not resolve to a live element.
+    DanglingTo,
+    /// Only one of the two halves is present.
+    Asymmetric,
+    /// One endpoint lists the same counterpart more than once.
+    Duplicate,
+    /// Both endpoints are live, and their classes may not be joined by this kind.
+    Illegal,
+    /// An endpoint has more counterparts than the kind's [`Cardinality`] allows,
+    /// and this edge is one of the ones beyond the bound.
+    ///
+    /// **It does not say which end overflowed, and it does not have to while no
+    /// kind bounds both.** Only a `Limit::AtMostOne` end can ever be exceeded, so
+    /// for every kind here the finding has exactly one reading, and giving it two
+    /// would force each kind to name a [`ModelIssue`] for a state its own
+    /// declaration calls legal — a variant that could never be reported, which is
+    /// worse documentation than none. The kind that bounds *both* ends must split
+    /// this variant first, and
+    /// `at_most_one_end_of_a_kind_is_bounded_while_one_finding_names_the_excess`
+    /// is what stops that being noticed after the fact.
+    Excess,
+}
+
+impl RelationKind {
+    /// Every kind, for tests and for any caller that has to sweep them.
+    ///
+    /// **This array is a convention and does not enforce itself**: a variant added
+    /// without being listed here leaves every test that iterates it passing, since
+    /// they iterate exactly this. [`ElementClass::ALL`] carries the same caveat and
+    /// its doc claims otherwise, which is a known and separately filed defect —
+    /// this one does not repeat the claim.
+    ///
+    /// What *does* force a new variant to be dealt with is the three exhaustive
+    /// `match`es below — `ifc_type`, `permits` and `issue`, none of which has a
+    /// wildcard arm. A kind that is not exported, not legality-checked and whose
+    /// findings have no names does not compile, which is the guarantee that
+    /// matters and the one an array of variants cannot give.
+    pub const ALL: [Self; 1] = [Self::Voids];
+
+    /// The IFC 4 relationship entity this kind exports as.
+    ///
+    /// Pinned beside the kind for the reason [`ElementClass::ifc_type`] is pinned
+    /// beside the class: the export, an import and any schema documentation all
+    /// have to agree on one mapping, and a mapping written at the call site is
+    /// written slightly differently each time.
+    pub const fn ifc_type(&self) -> &'static str {
+        match self {
+            Self::Voids => "IfcRelVoidsElement",
+        }
+    }
+
+    /// Whether an edge of this kind may join these two classes.
+    ///
+    /// **The one place the legality rule is asked**, by [`Document::void`] before
+    /// it stores an edge and by [`Document::validate`] when it re-reads one. Two
+    /// copies of this rule is how a validator ends up disagreeing with the mutator
+    /// it is supposed to be checking.
+    ///
+    /// For [`RelationKind::Voids`] it is IFC's own rule and it is what keeps the
+    /// relation **acyclic by construction**: an opening cannot host, so no chain of
+    /// hosts returns to its start and the store needs no cycle check. A kind that
+    /// permits a cycle would have to say so and bring its own check — that is a
+    /// design question for whoever adds the second kind, not a gap here.
+    const fn permits(&self, from: ElementClass, to: ElementClass) -> bool {
+        match self {
+            Self::Voids => from.can_host_openings() && to.is_void(),
+        }
+    }
+
+    /// How many counterparts each end of this kind's edges may have.
+    ///
+    /// **The one place the count rule is asked**, and it exists for the reason
+    /// [`RelationKind::permits`] does: until task `0.6e` this rule lived only
+    /// inside [`Document::void`], as the `AlreadyVoids` branch, so the mutator
+    /// refused a second host while [`Document::validate`] called a document
+    /// holding one **clean** — measured, and recorded in `PLAN.md` under `0.6e`.
+    /// A rule only the mutator knows is a rule that cannot be checked, and
+    /// `0.6d`'s own migration is what made the state representable: `Element::host`
+    /// was an `Option`, and a `Vec` per endpoint can hold two.
+    ///
+    /// For [`RelationKind::Voids`] the bound is IFC's: a host is perforated any
+    /// number of times, and an opening is a hole in *one* element. Two would leave
+    /// the Phase 6 boolean with no defined answer about which solid to subtract
+    /// from.
+    ///
+    /// **D12 — the extension is `IfcRelDefinesByType`.** Type assignment is many
+    /// instances to one type, so it needs this same declaration pointing the other
+    /// way (`tos_per_from: AtMostOne`), and `IfcRelConnectsPathElements` needs it
+    /// saying `Any` at both ends. That is why the count is data on the kind rather
+    /// than a second hardcoded branch in a mutator: the next kind sets two fields,
+    /// where the branch would have had to be found first.
+    const fn cardinality(&self) -> Cardinality {
+        match self {
+            Self::Voids => Cardinality {
+                tos_per_from: Limit::Any,
+                froms_per_to: Limit::AtMostOne,
+            },
+        }
+    }
+
+    /// How this kind reports one [`Finding`] about the edge `from -> to`.
+    ///
+    /// Exhaustive over the pair on purpose: the walk that produces findings is
+    /// generic, the vocabulary that names them is not, and a new kind must supply
+    /// six arms before it compiles. That is the forcing function — a kind whose
+    /// dangling edges had no name would validate silently.
+    const fn issue(&self, finding: Finding, from: ElementId, to: ElementId) -> ModelIssue {
+        match (self, finding) {
+            (Self::Voids, Finding::DanglingFrom) => ModelIssue::DanglingHost(to),
+            (Self::Voids, Finding::DanglingTo) => ModelIssue::DanglingOpening(from),
+            (Self::Voids, Finding::Asymmetric) => ModelIssue::AsymmetricVoid {
+                host: from,
+                opening: to,
+            },
+            (Self::Voids, Finding::Duplicate) => ModelIssue::DuplicateOpening(from),
+            (Self::Voids, Finding::Illegal) => ModelIssue::IllegalVoid {
+                host: from,
+                opening: to,
+            },
+            (Self::Voids, Finding::Excess) => ModelIssue::ExcessHost {
+                host: from,
+                opening: to,
+            },
+        }
+    }
+}
+
+/// One edge of the relation store: `from` stands in relation `kind` to `to`.
+///
+/// Private fields with accessors, not a public triple — see [`RelationKind`]'s
+/// D12 note. Copy and acyclic, so it costs nothing to hand out and nothing to
+/// snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Relation {
+    kind: RelationKind,
+    from: ElementId,
+    to: ElementId,
+}
+
+impl Relation {
+    const fn new(kind: RelationKind, from: ElementId, to: ElementId) -> Self {
+        Self { kind, from, to }
+    }
+
+    /// Which relation this edge belongs to.
+    pub const fn kind(&self) -> RelationKind {
+        self.kind
+    }
+
+    /// The element the relation is named *from* — the host, for
+    /// [`RelationKind::Voids`].
+    pub const fn from(&self) -> ElementId {
+        self.from
+    }
+
+    /// The element the relation is named *to* — the opening, for
+    /// [`RelationKind::Voids`].
+    pub const fn to(&self) -> ElementId {
+        self.to
+    }
+}
+
+/// One direction of the store: `(kind, endpoint) -> the counterparts, in
+/// insertion order`.
+///
+/// A `Vec` rather than a set, because insertion order is observable
+/// ([`Document::openings_of`] returns it) and because a duplicate has to be
+/// *representable* for [`Document::validate`] to be able to report one. A
+/// `BTreeMap` rather than a `HashMap`, because [`Document`] is compared, cloned
+/// for undo and will be serialised: hash order would make equal documents iterate
+/// unequally.
+type RelationHalf = BTreeMap<(RelationKind, ElementId), Vec<ElementId>>;
+
+/// Every relation between two elements, held in both directions.
+///
+/// This is the generalisation of the two `Element` fields — `host` and
+/// `openings` — that carried the voiding relation until task `0.6d`. The
+/// discipline is unchanged and its expression is tighter: a half-edge can only be
+/// written by [`Relations::push`] / [`Relations::detach`], which are private to
+/// this module, and the only callers that are not themselves private are
+/// [`Relations::link`] and [`Relations::unlink`], which always write **both**.
+/// An edge cannot be maintained from one end, so nothing outside this file is
+/// given one end to maintain.
+///
+/// Storage is many-to-many in both directions. Cardinality is *not* a property of
+/// the store: "an opening voids at most one host" is IFC's rule for
+/// [`RelationKind::Voids`], declared by `RelationKind::cardinality` and read from
+/// there by [`Document::void`] — which refuses the second as
+/// [`VoidError::AlreadyVoids`] — and by [`Document::validate`], which reports one
+/// as [`ModelIssue::ExcessHost`] if it is there anyway. Baking one-to-many into
+/// the storage would have made the wall-join relation — many-to-many by nature —
+/// a rewrite rather than a variant, and it would still not have covered the
+/// half-edge primitives below, which is the door the state actually arrives
+/// through.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Relations {
+    /// `(kind, from) -> tos`. The authoritative reading; [`Document::relations`]
+    /// walks this half and `validate` proves the other agrees.
+    forward: RelationHalf,
+    /// `(kind, to) -> froms`. Present so traversal is O(1) in the backward
+    /// direction too — [`Document::host_of`] is the reader.
+    backward: RelationHalf,
+}
+
+impl Relations {
+    /// Record `from -> to`, both halves. No checking: legality, cardinality and
+    /// liveness belong to the caller, which is the only way a *typed* relation's
+    /// rules can differ per kind.
+    fn link(&mut self, kind: RelationKind, from: ElementId, to: ElementId) {
+        Self::push(&mut self.forward, (kind, from), to);
+        Self::push(&mut self.backward, (kind, to), from);
+    }
+
+    /// Erase `from -> to`, both halves. Idempotent: erasing an edge that is not
+    /// there disturbs nothing.
+    fn unlink(&mut self, kind: RelationKind, from: ElementId, to: ElementId) {
+        Self::detach(&mut self.forward, (kind, from), to);
+        Self::detach(&mut self.backward, (kind, to), from);
+    }
+
+    /// Erase every edge of every kind that touches `element`, at either end.
+    ///
+    /// The generic half of deletion. What *cascades* from an erased edge is the
+    /// kind's own semantics and stays with the caller —
+    /// [`Document::remove_element`] takes an opening with its host because
+    /// `IfcRelVoidsElement` is an ownership relation, and a future kind will not
+    /// be.
+    fn forget_element(&mut self, element: ElementId) {
+        Self::forget(&mut self.forward, element);
+        Self::forget(&mut self.backward, element);
+    }
+
+    /// The counterparts of `endpoint` in `half`, or an empty slice.
+    fn counterparts(half: &RelationHalf, kind: RelationKind, endpoint: ElementId) -> &[ElementId] {
+        half.get(&(kind, endpoint)).map_or(&[], Vec::as_slice)
+    }
+
+    // -- half-edge primitives -------------------------------------------------
+    //
+    // Private, and the reason `link`/`unlink` exist above rather than being spelled
+    // out at each call site: a caller holding one of these holds half an edge, and
+    // half an edge is exactly the state `Document::validate` exists to report. The
+    // tests in this file reach them on purpose, to build states no public path can.
+
+    fn push(half: &mut RelationHalf, key: (RelationKind, ElementId), value: ElementId) {
+        half.entry(key).or_default().push(value);
+    }
+
+    /// Remove **every** occurrence of `value`, and drop the entry when it empties.
+    ///
+    /// Pruning is not tidiness: [`Document`] derives `PartialEq` and is the undo
+    /// snapshot unit, so a retained empty `Vec` would make a document that had
+    /// been voided and unvoided compare unequal to one that never was.
+    fn detach(half: &mut RelationHalf, key: (RelationKind, ElementId), value: ElementId) {
+        if let Some(counterparts) = half.get_mut(&key) {
+            counterparts.retain(|&held| held != value);
+            if counterparts.is_empty() {
+                half.remove(&key);
+            }
+        }
+    }
+
+    fn forget(half: &mut RelationHalf, element: ElementId) {
+        half.retain(|&(_, endpoint), counterparts| {
+            if endpoint == element {
+                return false;
+            }
+            counterparts.retain(|&held| held != element);
+            !counterparts.is_empty()
+        });
+    }
+}
+
 /// Why a voiding relation was refused.
 ///
 /// An enum rather than a `bool`, because these are five genuinely different
@@ -91,13 +471,29 @@ pub enum VoidError {
     /// one-to-one from the opening's side: an opening is a hole in *a* wall, and
     /// letting it be a hole in two would leave the Phase 6 boolean with no defined
     /// answer.
+    ///
+    /// The bound itself is `RelationKind::cardinality`, not this variant's name:
+    /// [`Document::validate`] reads the same declaration and reports
+    /// [`ModelIssue::ExcessHost`] for a document that holds the state anyway, so
+    /// refusing and reporting cannot drift apart.
     AlreadyVoids,
 }
 
 /// Something [`Document::validate`] found wrong. An empty report is the invariant.
+///
+/// Every variant below except [`ModelIssue::DanglingLevel`] names a `Finding`
+/// about a [`RelationKind::Voids`] edge. The *walk* that produces findings is
+/// generic over the store, so a second kind needs no new machinery — but it does
+/// need its own names, because "the host is not in the document" is a sentence
+/// about voiding and nothing else. `RelationKind::issue` is the table, and it is
+/// exhaustive, so the variants a new kind needs cannot be forgotten.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModelIssue {
     /// An element references a level that is not in the document.
+    ///
+    /// Not a relation-store edge: a level lives in a different arena and a
+    /// [`LevelId`] is not an [`ElementId`], so this reference stays a field on
+    /// [`Element`] and is checked separately.
     DanglingLevel(ElementId),
     /// An opening's host is not in the document.
     DanglingHost(ElementId),
@@ -121,6 +517,21 @@ pub enum ModelIssue {
     },
     /// An element lists the same opening more than once.
     DuplicateOpening(ElementId),
+    /// An opening voids more than one element, which
+    /// `RelationKind::cardinality` forbids: a hole is a hole in *one* thing.
+    ///
+    /// One issue per host beyond the first, so the report names every host a
+    /// reader is not being told about rather than merely announcing that a count
+    /// is wrong somewhere. [`Document::host_of`] returns the first, and this is
+    /// what makes that `Option` honest instead of lossy: the hosts it does not
+    /// return are exactly the ones reported here.
+    ExcessHost {
+        /// A host beyond the first — one [`Document::host_of`] does **not**
+        /// return.
+        host: ElementId,
+        /// The opening voiding more than one element.
+        opening: ElementId,
+    },
 }
 
 /// The semantic model of one building project.
@@ -128,6 +539,7 @@ pub enum ModelIssue {
 pub struct Document {
     elements: Arena<Element>,
     levels: Arena<Level>,
+    relations: Relations,
     tolerance: Tolerance,
     display_unit: Unit,
     georef: Option<MapConversion>,
@@ -139,6 +551,7 @@ impl Document {
         Self {
             elements: Arena::new(),
             levels: Arena::new(),
+            relations: Relations::default(),
             tolerance: Tolerance::default(),
             display_unit: Unit::default(),
             georef: None,
@@ -262,9 +675,10 @@ impl Document {
 
     /// Mutably borrow an element.
     ///
-    /// The relation fields are not reachable through this handle — `Element`'s
-    /// setters for them are crate-private, because an edge cannot be maintained
-    /// from one end. Use [`Document::assign_level`] and [`Document::void`].
+    /// No relation is reachable through this handle: since task `0.6d` an edge is
+    /// not stored on either endpoint at all, and the level reference keeps a
+    /// crate-private setter. An edge cannot be maintained from one end. Use
+    /// [`Document::assign_level`] and [`Document::void`].
     pub fn element_mut(&mut self, id: ElementId) -> Option<&mut Element> {
         self.elements.get_mut(id.entity())
     }
@@ -323,27 +737,45 @@ impl Document {
     /// - Removing an **opening** detaches it from its host's list, leaving the host
     ///   otherwise untouched.
     pub fn remove_element(&mut self, id: ElementId) -> bool {
-        let Some(element) = self.elements.get_mut(id.entity()) else {
+        if !self.elements.contains(id.entity()) {
             return false;
-        };
-        let host = element.host();
-        let openings = element.take_openings_unchecked();
-
-        if let Some(host) = host {
-            if let Some(host) = self.elements.get_mut(host.entity()) {
-                host.remove_opening_unchecked(id);
-            }
         }
+        let openings = self.openings_of(id).to_vec();
+        // Erase every edge touching this element **before** recursing, in both
+        // directions and of every kind. That ordering is what makes the cascade
+        // total rather than merely correct on today's data: an edge pointing back
+        // at `id` is already gone when the recursion reaches its other end, so the
+        // walk cannot re-enter this element, remove it from under itself, and
+        // report `false` for a removal that happened. `permits` makes such an edge
+        // unreachable through `void` — but the store is general, and a cascade that
+        // relies on its input being acyclic is the one that breaks when a kind that
+        // is not gets added.
+        self.relations.forget_element(id);
         for opening in openings {
-            // The opening's own host reference points at the element being
-            // removed; clearing it first keeps the recursion from trying to
-            // detach from a corpse.
-            if let Some(element) = self.elements.get_mut(opening.entity()) {
-                element.set_host_unchecked(None);
-            }
             self.remove_element(opening);
         }
         self.elements.remove(id.entity()).is_some()
+    }
+
+    // -- relations ------------------------------------------------------------
+
+    /// Every relation edge in the document, in `(kind, from, to)` order.
+    ///
+    /// The general reader over the store, and the only one: [`Document::host_of`]
+    /// and [`Document::openings_of`] below are [`RelationKind::Voids`]'s named
+    /// readers, and a second kind brings its own rather than making every caller
+    /// spell out a kind.
+    ///
+    /// Reads the forward half. That is not a choice about which half is true — it
+    /// is the definition of the edge set, and [`Document::validate`] is what proves
+    /// the backward half describes the same one.
+    pub fn relations(&self) -> impl Iterator<Item = Relation> + '_ {
+        self.relations
+            .forward
+            .iter()
+            .flat_map(|(&(kind, from), tos)| {
+                tos.iter().map(move |&to| Relation::new(kind, from, to))
+            })
     }
 
     // -- the voiding relation (IFC `IfcRelVoidsElement`) ----------------------
@@ -354,60 +786,85 @@ impl Document {
     /// `PLAN.md` is modelled now. Every refusal is a [`VoidError`] rather than a
     /// silent no-op, because a relation the boolean cannot later realise is worse
     /// than no relation.
+    ///
+    /// The three rules are asked in the order the errors are named, and the class
+    /// rule is asked through `RelationKind::permits` — the same predicate
+    /// [`Document::validate`] re-reads, so the mutator and the validator cannot
+    /// come to different conclusions about the same pair.
     pub fn void(&mut self, host: ElementId, opening: ElementId) -> Result<(), VoidError> {
         let host_class = self
             .element(host)
             .map(Element::class)
             .ok_or(VoidError::UnknownHost)?;
-        let opening_element = self.element(opening).ok_or(VoidError::UnknownOpening)?;
+        let opening_class = self
+            .element(opening)
+            .map(Element::class)
+            .ok_or(VoidError::UnknownOpening)?;
 
-        if !opening_element.class().is_void() {
+        if !opening_class.is_void() {
             return Err(VoidError::NotAnOpening);
         }
-        if opening_element.host().is_some() {
+        // The count rule, read off the kind rather than spelled here — the same
+        // declaration `validate` re-reads, for the same reason the class rule is
+        // asked through `permits`. Asked with the count this call would *create*,
+        // so re-voiding an existing pair is refused too and the host's list cannot
+        // accumulate duplicates.
+        let hosts =
+            Relations::counterparts(&self.relations.backward, RelationKind::Voids, opening).len();
+        if !RelationKind::Voids
+            .cardinality()
+            .froms_per_to
+            .admits(hosts + 1)
+        {
             return Err(VoidError::AlreadyVoids);
         }
         // Covers self-voiding as a special case of the class rule: an opening
         // cannot host, so `host == opening` is already refused above by
         // `AlreadyVoids` or here by `HostCannotBeVoided`.
-        if !host_class.can_host_openings() {
+        if !RelationKind::Voids.permits(host_class, opening_class) {
             return Err(VoidError::HostCannotBeVoided);
         }
 
-        self.elements
-            .get_mut(opening.entity())
-            .expect("checked live above")
-            .set_host_unchecked(Some(host));
-        self.elements
-            .get_mut(host.entity())
-            .expect("checked live above")
-            .push_opening_unchecked(opening);
+        self.relations.link(RelationKind::Voids, host, opening);
         Ok(())
     }
 
     /// Undo a voiding relation, leaving both elements in place. Returns `false` if
     /// `opening` was not voiding anything.
     pub fn unvoid(&mut self, opening: ElementId) -> bool {
-        let Some(host) = self.element(opening).and_then(Element::host) else {
+        let Some(host) = self.host_of(opening) else {
             return false;
         };
-        if let Some(host) = self.elements.get_mut(host.entity()) {
-            host.remove_opening_unchecked(opening);
-        }
-        if let Some(opening) = self.elements.get_mut(opening.entity()) {
-            opening.set_host_unchecked(None);
-        }
+        self.relations.unlink(RelationKind::Voids, host, opening);
         true
     }
 
     /// The element an opening voids.
+    ///
+    /// The backward reader of a [`RelationKind::Voids`] edge. It does not check
+    /// that either element is live, and does not need to: the store is the single
+    /// copy of the edge and [`Document::remove_element`] erases it, so an edge
+    /// naming a dead element is a `validate` finding rather than a state this
+    /// reader has to paper over.
+    ///
+    /// The `Option` is a bound, not a truncation. `RelationKind::cardinality`
+    /// declares that an opening voids at most one element, [`Document::void`]
+    /// refuses the second, and since task `0.6e` [`Document::validate`] reports
+    /// any that were stored anyway as [`ModelIssue::ExcessHost`] — so the first is
+    /// the only one in a valid document, and returning it is honest rather than
+    /// lossy.
     pub fn host_of(&self, opening: ElementId) -> Option<ElementId> {
-        self.element(opening)?.host()
+        Relations::counterparts(&self.relations.backward, RelationKind::Voids, opening)
+            .first()
+            .copied()
     }
 
-    /// The openings voiding an element.
+    /// The openings voiding an element, in the order they were voided.
+    ///
+    /// The forward reader of the same edge. See [`Document::host_of`] for why it
+    /// takes the store's word.
     pub fn openings_of(&self, host: ElementId) -> &[ElementId] {
-        self.element(host).map_or(&[], Element::openings)
+        Relations::counterparts(&self.relations.forward, RelationKind::Voids, host)
     }
 
     // -- validation -----------------------------------------------------------
@@ -420,6 +877,19 @@ impl Document {
     /// exists because "the mutators maintain it" is a claim, and an unverifiable
     /// claim about a relation stored in two directions is exactly how such a
     /// relation rots.
+    ///
+    /// **The relation half is generic over [`RelationKind`]** since task `0.6d`.
+    /// It walks the store rather than the elements, which is what lets it see an
+    /// edge whose *holder* has been removed — an element-driven walk could not,
+    /// because a dead element is not iterated. Levels, then edges, then endpoint
+    /// counts, each in `(kind, from, to)` order, so the report is deterministic.
+    ///
+    /// **Edges and endpoints are two passes because they are two questions.** An
+    /// edge is well-formed on its own and still one too many: the two-host state
+    /// task `0.6e` was filed for holds two edges that are symmetric, live and
+    /// class-legal, so nothing the edge walk asks about either of them is wrong.
+    /// What is wrong is a property of the *endpoint* they share, and only a walk
+    /// over endpoints can see it.
     pub fn validate(&self) -> Vec<ModelIssue> {
         let mut issues = Vec::new();
         for (id, element) in self.elements() {
@@ -429,36 +899,98 @@ impl Document {
             {
                 issues.push(ModelIssue::DanglingLevel(id));
             }
+        }
+        self.validate_relations(&mut issues);
+        self.validate_cardinality(&mut issues);
+        issues
+    }
 
-            if let Some(host) = element.host() {
-                match self.element(host) {
-                    None => issues.push(ModelIssue::DanglingHost(id)),
-                    Some(host_element) => {
-                        if !element.class().is_void() || !host_element.class().can_host_openings() {
-                            issues.push(ModelIssue::IllegalVoid { host, opening: id });
-                        }
-                        if !host_element.openings().contains(&id) {
-                            issues.push(ModelIssue::AsymmetricVoid { host, opening: id });
-                        }
-                    }
+    /// Every edge in the store, checked once.
+    ///
+    /// An edge is a *pair* of half-edges, so the walk visits the forward halves —
+    /// the definition of the edge set — and then only those backward halves with
+    /// no forward twin, which are the edges that exist in one direction alone.
+    /// Visiting a well-formed edge twice would report an illegal one twice.
+    fn validate_relations(&self, issues: &mut Vec<ModelIssue>) {
+        for (&(kind, from), tos) in &self.relations.forward {
+            for (position, &to) in tos.iter().enumerate() {
+                if tos[..position].contains(&to) {
+                    issues.push(kind.issue(Finding::Duplicate, from, to));
                 }
-            }
-
-            for (position, &opening) in element.openings().iter().enumerate() {
-                if element.openings()[..position].contains(&opening) {
-                    issues.push(ModelIssue::DuplicateOpening(id));
-                }
-                match self.element(opening) {
-                    None => issues.push(ModelIssue::DanglingOpening(id)),
-                    Some(opening_element) => {
-                        if opening_element.host() != Some(id) {
-                            issues.push(ModelIssue::AsymmetricVoid { host: id, opening });
-                        }
-                    }
-                }
+                let paired =
+                    Relations::counterparts(&self.relations.backward, kind, to).contains(&from);
+                self.check_edge(kind, from, to, paired, issues);
             }
         }
-        issues
+        for (&(kind, to), froms) in &self.relations.backward {
+            for &from in froms {
+                if Relations::counterparts(&self.relations.forward, kind, from).contains(&to) {
+                    continue;
+                }
+                self.check_edge(kind, from, to, false, issues);
+            }
+        }
+    }
+
+    /// Every endpoint in the store, against its kind's declared bound.
+    ///
+    /// Both halves, because a bound may be declared at either end and neither
+    /// half's key set contains the other's: `forward` is keyed by `from` and
+    /// bounds the `to`s it holds, `backward` is keyed by `to` and bounds the
+    /// `from`s. For [`RelationKind::Voids`] only the second can fire — the first
+    /// loop is what a kind bounding the other way (`IfcRelDefinesByType`) reads,
+    /// and writing one loop now would leave that kind's bound declared and
+    /// unchecked.
+    ///
+    /// It cannot be folded into [`Document::validate_relations`]: that walk skips
+    /// a backward half-edge whose forward twin exists, which is exactly what both
+    /// halves of a well-formed second edge do.
+    ///
+    /// One issue per counterpart beyond the bound, so three hosts report twice —
+    /// the report names what is excess rather than announcing that a count is
+    /// wrong somewhere.
+    fn validate_cardinality(&self, issues: &mut Vec<ModelIssue>) {
+        for (&(kind, from), tos) in &self.relations.forward {
+            for &to in kind.cardinality().tos_per_from.excess(tos) {
+                issues.push(kind.issue(Finding::Excess, from, to));
+            }
+        }
+        for (&(kind, to), froms) in &self.relations.backward {
+            for &from in kind.cardinality().froms_per_to.excess(froms) {
+                issues.push(kind.issue(Finding::Excess, from, to));
+            }
+        }
+    }
+
+    /// One edge: do both endpoints exist, do the halves agree, and may these two
+    /// classes be joined by this kind?
+    ///
+    /// A dangling endpoint reports **only** that. The other two questions are about
+    /// an element that is not there — its class cannot be read, and "the other half
+    /// is missing" is not news about an edge whose endpoint is missing.
+    fn check_edge(
+        &self,
+        kind: RelationKind,
+        from: ElementId,
+        to: ElementId,
+        paired: bool,
+        issues: &mut Vec<ModelIssue>,
+    ) {
+        let (Some(from_element), Some(to_element)) = (self.element(from), self.element(to)) else {
+            let finding = if self.contains_element(from) {
+                Finding::DanglingTo
+            } else {
+                Finding::DanglingFrom
+            };
+            issues.push(kind.issue(finding, from, to));
+            return;
+        };
+        if !kind.permits(from_element.class(), to_element.class()) {
+            issues.push(kind.issue(Finding::Illegal, from, to));
+        }
+        if !paired {
+            issues.push(kind.issue(Finding::Asymmetric, from, to));
+        }
     }
 }
 
@@ -971,11 +1503,12 @@ mod tests {
         let (mut document, _, wall, opening) = wall_with_opening();
         assert!(document.validate().is_empty());
 
-        // Break the host's half of the edge.
-        document
-            .element_mut(wall)
-            .expect("live")
-            .remove_opening_unchecked(opening);
+        // Break the forward half of the edge — the host's list.
+        Relations::detach(
+            &mut document.relations.forward,
+            (RelationKind::Voids, wall),
+            opening,
+        );
         assert_eq!(
             document.validate(),
             [ModelIssue::AsymmetricVoid {
@@ -984,12 +1517,13 @@ mod tests {
             }]
         );
 
-        // Break the opening's half instead.
+        // Break the backward half instead.
         let (mut document, _, wall, opening) = wall_with_opening();
-        document
-            .element_mut(opening)
-            .expect("live")
-            .set_host_unchecked(None);
+        Relations::detach(
+            &mut document.relations.backward,
+            (RelationKind::Voids, opening),
+            wall,
+        );
         assert_eq!(
             document.validate(),
             [ModelIssue::AsymmetricVoid {
@@ -1000,19 +1534,21 @@ mod tests {
 
         // A duplicate in the host's list.
         let (mut document, _, wall, opening) = wall_with_opening();
-        document
-            .element_mut(wall)
-            .expect("live")
-            .push_opening_unchecked(opening);
+        Relations::push(
+            &mut document.relations.forward,
+            (RelationKind::Voids, wall),
+            opening,
+        );
         assert_eq!(document.validate(), [ModelIssue::DuplicateOpening(wall)]);
 
         // A non-opening pointed at a host.
         let (mut document, _, wall, _) = wall_with_opening();
         let column = document.add_element(ElementClass::Column);
-        document
-            .element_mut(column)
-            .expect("live")
-            .set_host_unchecked(Some(wall));
+        Relations::push(
+            &mut document.relations.backward,
+            (RelationKind::Voids, column),
+            wall,
+        );
         let issues = document.validate();
         assert!(issues.contains(&ModelIssue::IllegalVoid {
             host: wall,
@@ -1037,10 +1573,11 @@ mod tests {
         let (mut document, _, wall, _) = wall_with_opening();
         let ghost = document.add_element(ElementClass::Opening);
         document.elements.remove(ghost.entity());
-        document
-            .element_mut(wall)
-            .expect("live")
-            .push_opening_unchecked(ghost);
+        Relations::push(
+            &mut document.relations.forward,
+            (RelationKind::Voids, wall),
+            ghost,
+        );
         assert!(document
             .validate()
             .contains(&ModelIssue::DanglingOpening(wall)));
@@ -1060,5 +1597,418 @@ mod tests {
         }
         let levels: Vec<LevelId> = document.levels().map(|(id, _)| id).collect();
         assert_eq!(levels, document.levels_by_elevation());
+    }
+
+    // -- the general relation store (`0.6d`) ----------------------------------
+
+    /// One kind today, named and mapped. The IFC mapping is asserted the way
+    /// [`ElementClass`]'s is — injectively — because a second kind exporting as an
+    /// existing entity would make a round trip lossy, and that is easier to get
+    /// wrong with four relationship entities than with one.
+    #[test]
+    fn every_relation_kind_maps_to_a_distinct_ifc_relationship() {
+        let mut seen = std::collections::HashSet::new();
+        for kind in RelationKind::ALL {
+            let ifc = kind.ifc_type();
+            assert!(ifc.starts_with("IfcRel"), "{kind:?} -> {ifc}");
+            assert!(seen.insert(ifc), "{ifc} claimed twice");
+        }
+        assert_eq!(seen.len(), RelationKind::ALL.len());
+        assert_eq!(RelationKind::Voids.ifc_type(), "IfcRelVoidsElement");
+    }
+
+    /// The migration's substance: voiding stores **one edge**, in the general
+    /// store, readable from either end — and `host_of` / `openings_of` are two
+    /// views of that single edge rather than two fields that happen to agree.
+    #[test]
+    fn a_voiding_relation_is_one_edge_in_the_general_store() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+
+        let edges: Vec<Relation> = document.relations().collect();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].kind(), RelationKind::Voids);
+        assert_eq!(edges[0].from(), wall, "the host is the `from` end");
+        assert_eq!(edges[0].to(), opening, "the opening is the `to` end");
+        assert_eq!(document.openings_of(edges[0].from()), [edges[0].to()]);
+        assert_eq!(document.host_of(edges[0].to()), Some(edges[0].from()));
+
+        // And unvoiding removes the edge itself, not one direction of it.
+        assert!(document.unvoid(opening));
+        assert_eq!(document.relations().count(), 0);
+        assert!(document.validate().is_empty());
+    }
+
+    /// Void and unvoid are exact inverses **on the whole document**, which is what
+    /// the store's pruning buys: a leftover empty counterpart list would make a
+    /// document that had been voided and unvoided compare unequal to one that never
+    /// was, and `Document` equality is how task `1.2` decides an undo restored
+    /// anything.
+    #[test]
+    fn voiding_and_unvoiding_leaves_the_document_exactly_as_it_was() {
+        let mut document = Document::new();
+        let wall = document.add_element(ElementClass::Wall);
+        let opening = document.add_element(ElementClass::Opening);
+        let before = document.clone();
+
+        document.void(wall, opening).expect("a wall can be voided");
+        assert_ne!(document, before);
+        assert!(document.unvoid(opening));
+        assert_eq!(document, before, "an empty store is one state, not two");
+
+        // Same for the deletion path, which erases edges through a different door.
+        document.void(wall, opening).expect("valid");
+        assert!(document.remove_element(opening));
+        assert_eq!(document.relations().count(), 0);
+        assert!(document.validate().is_empty());
+    }
+
+    /// `void` accepts a pair exactly when the kind's own predicate permits it —
+    /// for **every** class pair, not the handful the older test names. This is what
+    /// keeps the mutator and `validate` from drifting: both ask
+    /// `RelationKind::permits`, so a rule changed in one place cannot be enforced
+    /// in only one of them.
+    #[test]
+    fn void_accepts_exactly_the_class_pairs_the_kind_permits() {
+        for host_class in ElementClass::ALL {
+            for opening_class in ElementClass::ALL {
+                let mut document = Document::new();
+                let host = document.add_element(host_class);
+                let opening = document.add_element(opening_class);
+                let permitted = RelationKind::Voids.permits(host_class, opening_class);
+
+                assert_eq!(
+                    document.void(host, opening).is_ok(),
+                    permitted,
+                    "{host_class:?} <- {opening_class:?}"
+                );
+                assert_eq!(document.relations().count(), usize::from(permitted));
+                assert!(
+                    document.validate().is_empty(),
+                    "{host_class:?} <- {opening_class:?} left a partial edge"
+                );
+            }
+        }
+    }
+
+    /// Deletion is generic: every edge touching the element goes, from **both**
+    /// halves, whatever kind it belongs to and whichever end the element sits at.
+    /// A survivor in the backward half would be invisible to `openings_of` and
+    /// would surface later as an `AsymmetricVoid` nobody could explain.
+    #[test]
+    fn removing_an_element_erases_every_edge_that_touched_it() {
+        let mut document = Document::new();
+        let wall = document.add_element(ElementClass::Wall);
+        let slab = document.add_element(ElementClass::Slab);
+        let openings: Vec<ElementId> = (0..3)
+            .map(|_| {
+                let opening = document.add_element(ElementClass::Opening);
+                document.void(wall, opening).expect("valid");
+                opening
+            })
+            .collect();
+        let survivor = document.add_element(ElementClass::Opening);
+        document.void(slab, survivor).expect("valid");
+        assert_eq!(document.relations().count(), 4);
+
+        // Remove one opening: only its own edge goes (it is the `to` end).
+        assert!(document.remove_element(openings[1]));
+        assert_eq!(document.relations().count(), 3);
+        assert!(document.validate().is_empty());
+
+        // Remove the host: its remaining edges go with it, in both halves.
+        assert!(document.remove_element(wall));
+        assert_eq!(document.relations().count(), 1);
+        assert!(document
+            .relations
+            .backward
+            .keys()
+            .all(|&(_, to)| to != openings[0] && to != openings[2]));
+        assert_eq!(document.host_of(survivor), Some(slab));
+        assert!(document.validate().is_empty());
+    }
+
+    /// The deletion cascade is **total**: it terminates, removes each element
+    /// once, and reports what it did, even on an edge that points back.
+    ///
+    /// Such an edge cannot be built through [`Document::void`] —
+    /// `RelationKind::permits` refuses it, which is the whole of "acyclic by
+    /// construction" and this row is explicitly not allowed to add a cycle check
+    /// on top. What is pinned here is the weaker, cheaper property that survives a
+    /// kind for which that argument does *not* hold: erasing the element's edges
+    /// **before** recursing means the walk cannot re-enter the element, remove it
+    /// from under itself, and then report `false` for a removal that happened.
+    /// Doing the same work afterwards passes every other test in this file.
+    #[test]
+    fn the_deletion_cascade_terminates_on_an_edge_that_points_back() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        // The wall voids the opening, and — only a bug could store this — the
+        // opening voids the wall. Both halves, so the edge is well-formed and only
+        // its direction is absurd.
+        Relations::push(
+            &mut document.relations.forward,
+            (RelationKind::Voids, opening),
+            wall,
+        );
+        Relations::push(
+            &mut document.relations.backward,
+            (RelationKind::Voids, wall),
+            opening,
+        );
+
+        assert!(document.remove_element(wall), "removed once, reported once");
+        assert_eq!(document.element_count(), 0, "and the cascade reached both");
+        assert_eq!(document.relations().count(), 0);
+        assert!(document.validate().is_empty());
+    }
+
+    /// The generality the row bought, stated as the case the old walk could not
+    /// see: an edge whose **holder** is dead. `validate` used to iterate live
+    /// elements and read the relation off them, so an edge left behind by a
+    /// removal that bypassed the cascade vanished from the report along with the
+    /// element that held it. Walking the store finds it.
+    #[test]
+    fn validate_reports_an_edge_whose_endpoints_are_both_gone() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        document.elements.remove(wall.entity());
+        document.elements.remove(opening.entity());
+
+        assert_eq!(document.element_count(), 0, "no element is left to walk");
+        assert_eq!(document.relations().count(), 1, "the edge outlived both");
+        assert_eq!(document.validate(), [ModelIssue::DanglingHost(opening)]);
+    }
+
+    /// Edge order is a function of the contents, like every other iteration here:
+    /// the store is compared, cloned for undo and will be serialised, so a hash
+    /// order would make equal documents iterate unequally.
+    #[test]
+    fn relations_iterate_deterministically() {
+        let mut document = Document::new();
+        let hosts: Vec<ElementId> = (0..3)
+            .map(|_| document.add_element(ElementClass::Wall))
+            .collect();
+        for host in hosts.iter().rev() {
+            for _ in 0..2 {
+                let opening = document.add_element(ElementClass::Opening);
+                document.void(*host, opening).expect("valid");
+            }
+        }
+
+        let first: Vec<Relation> = document.relations().collect();
+        assert_eq!(first, document.relations().collect::<Vec<_>>());
+        assert_eq!(first.len(), 6);
+        // Keyed by `(kind, from)`, so edges group by host in host order however
+        // they were inserted — and within a host, in the order they were voided.
+        let froms: Vec<ElementId> = first.iter().map(Relation::from).collect();
+        let mut sorted = froms.clone();
+        sorted.sort_unstable();
+        assert_eq!(froms, sorted);
+        for host in hosts {
+            assert_eq!(document.openings_of(host).len(), 2);
+        }
+        assert!(document.validate().is_empty());
+    }
+
+    // -- cardinality (`0.6e`) -------------------------------------------------
+
+    /// Give `opening` one more host, as a **well-formed** edge in both directions.
+    ///
+    /// No public mutator can build this — [`Document::void`] refuses the second
+    /// host, which was the whole problem: the state was unreachable through the
+    /// front door and reported clean when it arrived through any other. So it is
+    /// built through the half-edge primitives, like every other deliberately
+    /// broken state in this file.
+    fn force_extra_host(
+        document: &mut Document,
+        opening: ElementId,
+        class: ElementClass,
+    ) -> ElementId {
+        let host = document.add_element(class);
+        Relations::push(
+            &mut document.relations.forward,
+            (RelationKind::Voids, host),
+            opening,
+        );
+        Relations::push(
+            &mut document.relations.backward,
+            (RelationKind::Voids, opening),
+            host,
+        );
+        host
+    }
+
+    /// The state `0.6e` exists for, and the exact measurement recorded in
+    /// `PLAN.md`: before this row it was **two** well-formed edges, `validate` →
+    /// `[]`, `host_of` → the first, and `void` → `Err(AlreadyVoids)`. The mutator
+    /// refused a state the validator called clean, which is a rule that cannot be
+    /// checked rather than a rule that is merely broken.
+    ///
+    /// Nothing about the *edges* is wrong here — both are symmetric, both name
+    /// live elements, both join classes the kind permits — so this is also the
+    /// case that pins why the count is an endpoint question.
+    #[test]
+    fn an_opening_with_two_hosts_is_reported_rather_than_validating_clean() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let slab = force_extra_host(&mut document, opening, ElementClass::Slab);
+
+        assert_eq!(document.relations().count(), 2, "both edges are stored");
+        assert_eq!(
+            document.validate(),
+            [ModelIssue::ExcessHost {
+                host: slab,
+                opening
+            }],
+            "measured as `[]` on 2026-08-07 -- the premise of `0.6e`"
+        );
+
+        // The mutator's answer is unchanged; what changed is that the validator
+        // now gives the same one about a document that already holds the state.
+        assert_eq!(document.void(slab, opening), Err(VoidError::AlreadyVoids));
+        assert_eq!(
+            document.host_of(opening),
+            Some(wall),
+            "the first, as before"
+        );
+
+        // And the report is actionable: it names a host, and dropping one host
+        // clears it. A count nobody can act on would be a worse report than none.
+        assert!(document.unvoid(opening));
+        assert_eq!(document.host_of(opening), Some(slab));
+        assert!(document.validate().is_empty());
+    }
+
+    /// One issue per host beyond the first, in stored order, so the report names
+    /// **every** host [`Document::host_of`] is not returning. Reporting the
+    /// endpoint once would say a count is wrong somewhere and leave the reader to
+    /// find the two edges themselves.
+    #[test]
+    fn every_host_beyond_the_first_is_named() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let slab = force_extra_host(&mut document, opening, ElementClass::Slab);
+        let column = force_extra_host(&mut document, opening, ElementClass::Column);
+
+        assert_eq!(
+            document.validate(),
+            [
+                ModelIssue::ExcessHost {
+                    host: slab,
+                    opening
+                },
+                ModelIssue::ExcessHost {
+                    host: column,
+                    opening
+                },
+            ]
+        );
+        assert_eq!(document.host_of(opening), Some(wall));
+        assert_eq!(document.relations().count(), 3);
+    }
+
+    /// The row's substance: **one declaration, read twice.** `void`'s refusal and
+    /// `validate`'s report are both derived here from
+    /// `RelationKind::cardinality`, so a bound changed in one place cannot be
+    /// enforced in only one of them — the same argument
+    /// `void_accepts_exactly_the_class_pairs_the_kind_permits` makes for classes,
+    /// which is the test this one is modelled on.
+    ///
+    /// Swept over the number of hosts already stored, because the disagreement was
+    /// not visible at zero or one: those are the counts the old inline branch and
+    /// the old (absent) check happened to agree about.
+    #[test]
+    fn the_mutator_and_the_validator_read_one_declaration() {
+        let bound = RelationKind::Voids.cardinality();
+        assert_eq!(
+            bound.froms_per_to,
+            Limit::AtMostOne,
+            "IFC: a hole is a hole in one element"
+        );
+        assert_eq!(
+            bound.tos_per_from,
+            Limit::Any,
+            "a host may be perforated as often as you like"
+        );
+
+        for hosts in 0..4 {
+            let mut document = Document::new();
+            let opening = document.add_element(ElementClass::Opening);
+            for _ in 0..hosts {
+                force_extra_host(&mut document, opening, ElementClass::Wall);
+            }
+            let next = document.add_element(ElementClass::Wall);
+
+            let admitted = bound.froms_per_to.admits(hosts + 1);
+            assert_eq!(
+                document.void(next, opening).is_ok(),
+                admitted,
+                "{hosts} host(s) already stored"
+            );
+
+            let stored = hosts + usize::from(admitted);
+            let issues = document.validate();
+            assert!(
+                issues
+                    .iter()
+                    .all(|issue| matches!(issue, ModelIssue::ExcessHost { .. })),
+                "{hosts} host(s): nothing but the count is wrong here -- {issues:?}"
+            );
+            assert_eq!(
+                issues.len(),
+                stored.saturating_sub(1),
+                "{hosts} host(s) already stored, {stored} after `void`"
+            );
+        }
+    }
+
+    /// `Finding::Excess` does not say *which* end overflowed, and this is what
+    /// keeps that legitimate: only a `Limit::AtMostOne` end can ever be exceeded,
+    /// so while no kind bounds both, the finding has exactly one reading per kind.
+    ///
+    /// The alternative — a finding per end — would force every kind to name a
+    /// [`ModelIssue`] for an overflow its own declaration calls impossible, and a
+    /// variant that can never be reported is worse documentation than none.
+    ///
+    /// **Failing here is the instruction, not a nuisance.** A kind that bounds
+    /// both ends (a one-to-one relation) must split `Finding::Excess` and give
+    /// each half its own issue *first*. Nothing else notices: the store, `void`
+    /// and the walk would all keep working while the report named the wrong end.
+    #[test]
+    fn at_most_one_end_of_a_kind_is_bounded_while_one_finding_names_the_excess() {
+        for kind in RelationKind::ALL {
+            let bound = kind.cardinality();
+            let bounded = usize::from(bound.tos_per_from == Limit::AtMostOne)
+                + usize::from(bound.froms_per_to == Limit::AtMostOne);
+            assert!(
+                bounded <= 1,
+                "{kind:?} bounds both ends: split `Finding::Excess` per end, and give \
+                 each half its own `ModelIssue`, before declaring this"
+            );
+        }
+    }
+
+    /// The bound itself, both arms, including the one no kind can reach end to
+    /// end today: `Limit::Any` is what `validate` asks of every *forward*
+    /// endpoint, and a kind bounded that way — `IfcRelDefinesByType` — is read by
+    /// that loop alone. A declaration checked in only one direction is the defect
+    /// this row is fixing, one level up.
+    #[test]
+    fn a_bound_admits_up_to_its_limit_and_calls_the_rest_excess() {
+        let mut document = Document::new();
+        let a = document.add_element(ElementClass::Wall);
+        let b = document.add_element(ElementClass::Wall);
+        let c = document.add_element(ElementClass::Wall);
+
+        assert!(Limit::AtMostOne.admits(0));
+        assert!(Limit::AtMostOne.admits(1));
+        assert!(!Limit::AtMostOne.admits(2));
+        assert!(Limit::Any.admits(0));
+        assert!(Limit::Any.admits(usize::MAX));
+
+        assert_eq!(Limit::AtMostOne.excess(&[]), []);
+        assert_eq!(Limit::AtMostOne.excess(&[a]), []);
+        assert_eq!(
+            Limit::AtMostOne.excess(&[a, b, c]),
+            [b, c],
+            "the first is the one every reader sees; the rest are what it hides"
+        );
+        assert_eq!(Limit::Any.excess(&[a, b, c]), []);
     }
 }

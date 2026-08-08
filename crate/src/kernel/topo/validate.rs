@@ -42,7 +42,8 @@
 //! | Euler-Poincare admits an integer genus | [`Defect::EulerInconsistent`] |
 //! | Each void lies inside the outer shell, and voids do not overlap | [`Defect::ShellNotContained`], [`Defect::ShellsOverlap`] |
 //! | A face's hole lies inside its outer boundary | [`Defect::LoopNotContained`] |
-//! | Names agree with the adjacency they claim | [`Defect::NameRoleMismatch`], [`Defect::NameAdjacencyMismatch`], [`Defect::NonGenericVertex`] |
+//! | Names agree with the adjacency they claim | [`Defect::NameRoleMismatch`], [`Defect::NameAdjacencyMismatch`] |
+//! | No more faces meet at a vertex than a name can record | [`Defect::UnnameableVertex`] |
 //!
 //! Every check returns *all* defects rather than the first, in a deterministic
 //! order: a broken solid usually has several, and fixing them one round trip at a
@@ -67,7 +68,7 @@
 //! hold", never as "this solid is sound in every respect".
 
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
-use super::id::{FaceRole, NameRole};
+use super::id::{FaceRole, FaceSet, NameRole};
 use super::topology::Topology;
 use crate::kernel::geotrait::{ParametricCurve, ParametricSurface, SearchNearestParameter};
 use crate::kernel::tol::Tolerance;
@@ -268,14 +269,32 @@ pub enum Defect {
         /// The counts that failed.
         counts: EulerCounts,
     },
-    /// More or fewer than three faces meet at a vertex. Not representable by
-    /// `0.3`'s naming scheme, which names a vertex by exactly three generating
-    /// faces, and non-generic geometry besides.
-    NonGenericVertex {
+    /// More faces meet at a vertex than a [`FaceSet`] can hold, so no name can
+    /// record what generates it (**D27**).
+    ///
+    /// **A ceiling, not a genericity rule** — which is the whole of `0.4f`.
+    /// This was `NonGenericVertex` and fired whenever the count was not
+    /// *exactly* three, because `0.3`'s scheme named a vertex by exactly three
+    /// faces. D25 makes four ordinary rather than degenerate: grid-aligned
+    /// architecture has two solids meeting exactly, so refusing four would mean
+    /// refusing legal buildings, and Phase 6's booleans would have to perturb
+    /// sound geometry to satisfy a naming scheme.
+    ///
+    /// So this reports a limit of *this kernel*, not a fault in the model, and
+    /// that is why it carries both numbers rather than pointing at the vertex
+    /// and stopping. Raising [`FaceSet::MAX`] costs one constant and rewrites no
+    /// stored name (D27 defines identity over the generators present), so the
+    /// first refusal reported here is the evidence for raising it — and evidence
+    /// has to say *how far* over the line the case was.
+    UnnameableVertex {
         /// The vertex.
         vertex: VertexId,
-        /// How many faces meet there.
+        /// How many faces meet there — the arity a name would have to record.
         faces: usize,
+        /// The most a name can record: [`FaceSet::MAX`] as it stood when the
+        /// check ran. Recorded rather than left to the reader to look up, so a
+        /// defect that outlives a raise still says which ceiling it hit.
+        ceiling: usize,
     },
     /// An entity's name uses a role of the wrong arity — a face named as an
     /// edge, a solid not named `Body`.
@@ -424,9 +443,13 @@ impl fmt::Display for Defect {
                 counts.rings,
                 counts.characteristic()
             ),
-            Self::NonGenericVertex { vertex, faces } => write!(
+            Self::UnnameableVertex {
+                vertex,
+                faces,
+                ceiling,
+            } => write!(
                 f,
-                "{faces} faces meet at {}, not 3",
+                "{faces} faces meet at {}, more than the {ceiling} a name can record",
                 EntityRef::Vertex(*vertex)
             ),
             Self::NameRoleMismatch(what) => write!(f, "{what} carries a name of the wrong kind"),
@@ -1133,7 +1156,11 @@ fn check_edge_name(
         return;
     };
     let name = edge.name().role();
-    if !matches!(name, NameRole::Edge(_)) {
+    // `{ .. }`, not `{ faces: _ }`: `NameRole::Edge` is a struct variant so that
+    // D27's named extension — a disambiguating ordinal, `Edge { faces, ordinal }`
+    // — arrives as a field addition, and a wildcard rest pattern is what makes
+    // that addition cost nothing at this site. Do not tighten it to name fields.
+    if !matches!(name, NameRole::Edge { .. }) {
         defects.push(Defect::NameRoleMismatch(EntityRef::Edge(edge_id)));
         return;
     }
@@ -1147,7 +1174,21 @@ fn check_edge_name(
     }
 }
 
-/// Likewise a vertex, named by the three faces meeting at it.
+/// Likewise a vertex, named by the set of faces meeting at it — three in the
+/// generic case, four where two grid-aligned solids meet exactly.
+///
+/// The only arity refused here is one **above** [`FaceSet::MAX`], where the
+/// generators cannot be recorded at all (**D27**, and see
+/// [`Defect::UnnameableVertex`] for why that is a ceiling rather than a
+/// genericity rule).
+///
+/// **Below three is not checked here, and is not thereby accepted.** A vertex
+/// touching fewer than three faces of a *closed* shell means the shell is not
+/// closed, which [`Defect::NonManifoldEdge`] has already reported against every
+/// edge involved; and its name needs three generators to exist at all, so the
+/// comparison below fires [`Defect::NameAdjacencyMismatch`] on the same vertex.
+/// An arity defect on top would be a third statement of one fault, which is the
+/// bury-the-real-one failure [`check_edge_name`] avoids two functions up.
 fn check_vertex_name(
     topo: &Topology,
     vertex_id: VertexId,
@@ -1158,14 +1199,20 @@ fn check_vertex_name(
         return;
     };
     let name = vertex.name().role();
-    if !matches!(name, NameRole::Vertex(_)) {
+    // A rest pattern for the same reason as `check_edge_name`.
+    if !matches!(name, NameRole::Vertex { .. }) {
         defects.push(Defect::NameRoleMismatch(EntityRef::Vertex(vertex_id)));
         return;
     }
-    if faces.len() != 3 {
-        defects.push(Defect::NonGenericVertex {
+    if faces.len() > FaceSet::MAX {
+        // Returning matters as much as the count: above the ceiling the name
+        // cannot be right — no `FaceSet` holds these generators — so reporting
+        // the mismatch as well would send the reader after a name that is not
+        // the fault. The ceiling is.
+        defects.push(Defect::UnnameableVertex {
             vertex: vertex_id,
             faces: faces.len(),
+            ceiling: FaceSet::MAX,
         });
         return;
     }
@@ -1297,6 +1344,141 @@ mod tests {
         topo.add_shell(swapped).expect("live faces")
     }
 
+    /// A pyramid over a regular `sides`-gon base, apex above its centre.
+    ///
+    /// The one fixture here whose vertex arity is not three, and it is D27's own
+    /// example of why no naming bound is total: **a pyramid apex meets one face
+    /// per base edge**, so `sides` alone moves the arity across
+    /// [`FaceSet::MAX`]. Every fixture in `test_shapes` is a prism, where a
+    /// vertex is always a cap and two walls, so nothing existing could exercise
+    /// this at all.
+    ///
+    /// `apex_name` overrides the name given to the apex, which is how a test
+    /// asks whether that name is still checked. `None` uses the canonical set of
+    /// every side face — **truncated** to [`FaceSet::MAX`] when the apex has
+    /// more, since a producer must supply some name for a vertex whose real one
+    /// cannot be built, and truncating is what it would reach for. The ceiling
+    /// defect must fire in place of the mismatch that leaves behind.
+    fn pyramid(sides: usize, apex_name: Option<NameRole>) -> (Topology, SolidId) {
+        assert!(sides >= 3, "a pyramid needs at least three base edges");
+        let tol = tol();
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(1), role);
+        let side = |j: usize| FaceRole::Sweep {
+            profile_edge: j as u32,
+        };
+        let previous = |j: usize| (j + sides - 1) % sides;
+        let next = |j: usize| (j + 1) % sides;
+
+        // A regular ring, anticlockwise seen from `+Z`, with the apex over its
+        // centre: every side plane is then distinct and no three base points are
+        // collinear, for any `sides`.
+        let base_point = |j: usize| {
+            let theta = 2.0 * PI * j as f64 / sides as f64;
+            DVec3::new(theta.cos(), theta.sin(), 0.0)
+        };
+        let apex_point = DVec3::Z;
+
+        let mut topo = Topology::new();
+        let base: Vec<VertexId> = (0..sides)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(side(previous(j)), side(j), FaceRole::Cap(CapEnd::Start))
+                        .expect("three distinct generating faces");
+                topo.add_vertex(base_point(j), name(role))
+            })
+            .collect();
+        let apex_role = apex_name.unwrap_or_else(|| {
+            let all: Vec<FaceRole> = (0..sides).map(side).collect();
+            NameRole::vertex_of(&all[..all.len().min(FaceSet::MAX)]).expect("distinct faces")
+        });
+        let apex = topo.add_vertex(apex_point, name(apex_role));
+
+        let straight = |topo: &Topology, a: VertexId, b: VertexId| {
+            Curve::Line(Line3::new(
+                topo.vertex(a).expect("just inserted").point(),
+                topo.vertex(b).expect("just inserted").point(),
+            ))
+        };
+
+        let mut base_edges: Vec<EdgeId> = Vec::with_capacity(sides);
+        let mut lateral: Vec<EdgeId> = Vec::with_capacity(sides);
+        for j in 0..sides {
+            let role =
+                NameRole::edge(side(j), FaceRole::Cap(CapEnd::Start)).expect("distinct faces");
+            let curve = straight(&topo, base[j], base[next(j)]);
+            base_edges.push(
+                topo.add_edge(base[j], base[next(j)], curve, name(role))
+                    .expect("live vertices"),
+            );
+
+            let role = NameRole::edge(side(previous(j)), side(j)).expect("distinct faces");
+            let curve = straight(&topo, base[j], apex);
+            lateral.push(
+                topo.add_edge(base[j], apex, curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+
+        // Sides. The loop runs base edge, up to the apex, back down — which is
+        // anticlockwise about `along x up`, the outward normal for an
+        // anticlockwise base ring.
+        let mut faces: Vec<FaceId> = Vec::with_capacity(sides + 1);
+        for j in 0..sides {
+            let origin = base_point(j);
+            let surface = Surface::Plane(
+                Plane::new(
+                    origin,
+                    base_point(next(j)) - origin,
+                    apex_point - origin,
+                    &tol,
+                )
+                .expect("a side has independent axes"),
+            );
+            let boundary = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_edges[j], Orientation::Forward),
+                    EdgeUse::new(lateral[next(j)], Orientation::Forward),
+                    EdgeUse::new(lateral[j], Orientation::Reversed),
+                ])
+                .expect("live edges");
+            faces.push(
+                topo.add_face(
+                    surface,
+                    Orientation::Forward,
+                    boundary,
+                    vec![],
+                    name(NameRole::Face(side(j))),
+                )
+                .expect("live loop"),
+            );
+        }
+
+        // The base, whose surface faces `+Z` and is therefore the reversed one —
+        // the same convention as a prism's start cap.
+        let boundary = topo
+            .add_loop(
+                base_edges
+                    .iter()
+                    .map(|&e| EdgeUse::new(e, Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        faces.push(
+            topo.add_face(
+                Surface::Plane(Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &tol).expect("valid")),
+                Orientation::Reversed,
+                boundary,
+                vec![],
+                name(NameRole::Face(FaceRole::Cap(CapEnd::Start))),
+            )
+            .expect("live loop"),
+        );
+
+        let shell = topo.add_shell(faces).expect("live faces");
+        let solid = topo.add_solid(shell, vec![], body()).expect("live shell");
+        (topo, solid)
+    }
+
     /// The headline case, and the shape the verification gate rebuilds: a box, a
     /// concave L-plan mass, a solid with an internal void and a genus-1 prism
     /// must all validate clean. A validator that reports nothing is worthless,
@@ -1392,11 +1574,22 @@ mod tests {
             "the hole has four edges: {}",
             report(&defects)
         );
+        // Its corners now touch two faces. That is *below* the naming ceiling,
+        // so `0.4f` reports no arity defect for it — the open shell above is the
+        // fault, said four times already. It is not silently accepted either:
+        // each corner's name still claims the three faces it was built from.
+        assert!(
+            !defects
+                .iter()
+                .any(|d| matches!(d, Defect::UnnameableVertex { .. })),
+            "two faces is under the ceiling, not over it: {}",
+            report(&defects)
+        );
         assert!(
             defects
                 .iter()
-                .any(|d| matches!(d, Defect::NonGenericVertex { faces: 2, .. })),
-            "its corners now touch two faces: {}",
+                .any(|d| matches!(d, Defect::NameAdjacencyMismatch(EntityRef::Vertex(_)))),
+            "but their names still claim a third face: {}",
             report(&defects)
         );
         assert!(
@@ -1743,15 +1936,27 @@ mod tests {
     }
 
     /// A defect must not be reported *because of* another one. The volume of a
-    /// shell that is not closed is arbitrary — here it comes out negative purely
-    /// because the box sits below z = 0 — and reporting "normals point the wrong
-    /// way" on top of "this shell has a hole in it" sends the reader after a
-    /// problem that does not exist.
+    /// shell that is not closed is arbitrary, and reporting "normals point the
+    /// wrong way" on top of "this shell has a hole in it" sends the reader after
+    /// a problem that does not exist.
+    ///
+    /// **The shell is built inverted, and that is what makes the fixture bite**
+    /// (`0.4h`, 2026-08-07). It used to be an ordinary outward box swept from
+    /// z = -5, measuring negative — as the comment here then said — *"purely
+    /// because the box sits below z = 0"*. That was a fact about the **world
+    /// origin**, and `0.4h` now fans each shell about a shell-local one, under
+    /// which the same open box measures **+1.0**: the missing cap lies in the
+    /// plane of the local origin and contributes nothing, so what is left is the
+    /// closed volume. At +1.0 an outer shell cannot trip `InvertedShell` even
+    /// with the suppression below removed, so the test would have gone on
+    /// passing while checking nothing. Inverting the faces makes it measure
+    /// -1.0 for a reason intrinsic to the shell rather than to where the origin
+    /// happens to sit.
     #[test]
     fn a_broken_shell_is_not_also_accused_of_facing_inward() {
         let mut topo = Topology::new();
         let square = rectangle(DVec2::ZERO, DVec2::ONE);
-        let parts = add_prism(&mut topo, &[&square], -5.0, 1.0, 1, false);
+        let parts = add_prism(&mut topo, &[&square], -5.0, 1.0, 1, true);
         let open: Vec<FaceId> = parts
             .faces
             .iter()
@@ -1974,6 +2179,97 @@ mod tests {
         let broken = topo.add_solid(broken_shell, vec![], body()).expect("live");
         assert!(validate_solid(&topo, broken, &tol())
             .contains(&Defect::NameRoleMismatch(EntityRef::Face(edge_named))),);
+    }
+
+    /// D27's ceiling from below, and the reversal `0.4f` exists for: four faces
+    /// meeting at a vertex is ordinary geometry, and the validator must not
+    /// refuse it. It did until this row — `NonGenericVertex` fired whenever the
+    /// count was not exactly three — which made every pyramid invalid and, under
+    /// D25's grid-aligned architecture, every exact meeting of two solids with
+    /// it.
+    ///
+    /// A square pyramid is the smallest case: its apex sits *at* `FaceSet::MAX`,
+    /// so this and `a_vertex_above_the_naming_ceiling_reports_its_arity_and_the_ceiling`
+    /// are one `sides` apart and bracket the ceiling from either side.
+    #[test]
+    fn a_four_face_vertex_is_valid() {
+        assert_eq!(
+            FaceSet::MAX,
+            4,
+            "the bracket below assumes where the line is"
+        );
+        let (topo, solid) = pyramid(FaceSet::MAX, None);
+        assert_valid(&topo, solid);
+    }
+
+    /// Accepting the arity must not stop checking the name, which is the way
+    /// this change could go wrong without any test noticing: lifting the guard
+    /// deletes the vertex-name cross-check for every arity above three if the
+    /// early `return` is left where it was. The same apex, named for three of
+    /// its four faces, is still a defect.
+    #[test]
+    fn a_four_face_vertex_still_has_its_name_checked() {
+        let three_of_the_four = NameRole::vertex(
+            FaceRole::Sweep { profile_edge: 0 },
+            FaceRole::Sweep { profile_edge: 1 },
+            FaceRole::Sweep { profile_edge: 2 },
+        )
+        .expect("distinct faces");
+        let (topo, solid) = pyramid(4, Some(three_of_the_four));
+
+        let defects = validate_solid(&topo, solid, &tol());
+        assert_eq!(
+            defects.len(),
+            1,
+            "the apex's name is the only fault: {}",
+            report(&defects)
+        );
+        assert!(
+            matches!(
+                defects[0],
+                Defect::NameAdjacencyMismatch(EntityRef::Vertex(_))
+            ),
+            "{}",
+            report(&defects)
+        );
+    }
+
+    /// Above the ceiling the defect fires — and reports **both** numbers, which
+    /// is the half that makes it useful. `FaceSet::MAX` is deliberately not a
+    /// prediction (D27: a pyramid apex has as many faces as its base has edges,
+    /// so no fixed bound is total), so the first legitimate refusal is the
+    /// evidence for raising it. "This vertex is wrong" is not evidence; "six
+    /// faces met where four fit" is.
+    ///
+    /// The apex is also carrying a *truncated* name here, and exactly one defect
+    /// may come back: the ceiling is the fault, and the name it made impossible
+    /// is not a second one.
+    #[test]
+    fn a_vertex_above_the_naming_ceiling_reports_its_arity_and_the_ceiling() {
+        let over = FaceSet::MAX + 1;
+        let (topo, solid) = pyramid(over, None);
+
+        let defects = validate_solid(&topo, solid, &tol());
+        assert_eq!(
+            defects.len(),
+            1,
+            "only the apex is over the ceiling: {}",
+            report(&defects)
+        );
+        let Defect::UnnameableVertex { faces, ceiling, .. } = &defects[0] else {
+            panic!("expected the arity ceiling: {}", report(&defects));
+        };
+        assert_eq!(*faces, over, "the arity found");
+        assert_eq!(*ceiling, FaceSet::MAX, "the ceiling it passed");
+
+        // Stated against the rendered message too: the numbers are evidence for
+        // a human raising a constant, so they have to survive being printed.
+        let message = defects[0].to_string();
+        assert!(
+            message.contains(&format!("{over} faces"))
+                && message.contains(&format!("{} a name", FaceSet::MAX)),
+            "both numbers must reach the reader: {message}"
+        );
     }
 
     /// Validation must survive being handed rubble: a handle into nothing, or a

@@ -514,8 +514,8 @@ impl Topology {
     /// Signed volume enclosed by `shell`, by the divergence theorem.
     ///
     /// `V = (1/3) * integral of (x . n) dA` over the boundary, evaluated exactly
-    /// for a polyhedron as the sum of signed tetrahedra from the origin over a
-    /// fan triangulation of each loop. Two properties make that valid here:
+    /// for a polyhedron as the sum of signed tetrahedra over a fan
+    /// triangulation of each loop. Two properties make that valid here:
     ///
     /// - A fan from *any* vertex of a planar simple polygon gives the correct
     ///   signed area even when the polygon is concave — the L-plan mass at the
@@ -528,17 +528,63 @@ impl Topology {
     /// **chord** volume for curved edges (see [`Topology::loop_polygon`]); with
     /// every Phase 0 face planar and every edge straight, it is exact.
     ///
+    /// **The tetrahedra are taken from a shell-local origin, not from the world
+    /// origin** (`0.4h`). The sum is translation-invariant in exact arithmetic —
+    /// the offset terms telescope to zero around a closed shell — but not in
+    /// floating point: with absolute coordinates each cross product is of order
+    /// `d²` for a shell `d` from the origin, while the answer is of order the
+    /// shell's own size, so the result is a difference of large near-equal terms.
+    /// Measured before this was changed, a 1 cm cube at 9999.9 m came back as
+    /// **-1.1e-4 m³** — five orders too large and the wrong *sign*, which
+    /// [`validate`](super::validate) duly reported as an inverted shell for a
+    /// correctly wound solid. Subtracting a local origin first costs one
+    /// subtraction per corner and makes the same case exact to ~1e-10 relative.
+    ///
+    /// The origin is the shell's first corner: O(1), no bounds walk, and stable
+    /// under refinement, which the alternative is not (**D12** — the day a
+    /// curved [`Surface`] variant exists the fan gains a refinement step per
+    /// face; a refined ring still contains its first corner, whereas a bounds
+    /// centre would move with the chords and make the two paths disagree by
+    /// construction).
+    ///
+    /// It must be one origin for the **whole shell**: translation invariance is
+    /// a property of the closed sum, so per-loop origins would not cancel and
+    /// would return a wrong answer rather than an imprecise one.
+    ///
     /// `None` if any handle in the shell is dead.
     pub fn signed_volume(&self, shell: ShellId) -> Option<f64> {
+        let faces = self.shell(shell)?.faces();
+        let origin = self.shell_origin(faces);
         let mut total = 0.0;
-        for &face_id in self.shell(shell)?.faces() {
+        for &face_id in faces {
             let face = self.face(face_id)?;
             let sign = face.orientation().sign();
             for loop_id in face.loops() {
-                total += sign * fan_volume(&self.loop_polygon(loop_id)?);
+                total += sign * fan_volume(&self.loop_polygon(loop_id)?, origin);
             }
         }
         Some(total / 6.0)
+    }
+
+    /// The point [`Topology::signed_volume`] fans about: the first corner of the
+    /// first face's outer loop.
+    ///
+    /// Falls back to the world origin when that corner cannot be read, which
+    /// keeps the choice of origin from deciding whether a dead handle is
+    /// reported: every face is walked below regardless, so a shell this cannot
+    /// resolve is one `signed_volume` returns `None` for anyway. Answering
+    /// `DVec3::ZERO` here rather than short-circuiting keeps that `None` coming
+    /// from the traversal, exactly as it did before the local origin existed.
+    fn shell_origin(&self, faces: &[FaceId]) -> DVec3 {
+        let Some(&first) = faces.first() else {
+            return DVec3::ZERO;
+        };
+        let Some(face) = self.face(first) else {
+            return DVec3::ZERO;
+        };
+        self.loop_polygon(face.outer())
+            .and_then(|points| points.first().copied())
+            .unwrap_or(DVec3::ZERO)
     }
 
     /// Signed volume of a whole solid: its outer shell less its voids.
@@ -579,16 +625,20 @@ struct Reachable {
     solids: BTreeSet<SolidId>,
 }
 
-/// Six times the signed volume of the cone from the origin over one polygon,
+/// Six times the signed volume of the cone from `origin` over one polygon,
 /// fan-triangulated from its first point.
-fn fan_volume(points: &[DVec3]) -> f64 {
+///
+/// `origin` is subtracted from every corner *before* the cross products, which
+/// is where the precision is won or lost: see [`Topology::signed_volume`], whose
+/// caller must pass one origin for a whole closed shell.
+fn fan_volume(points: &[DVec3], origin: DVec3) -> f64 {
     if points.len() < 3 {
         return 0.0;
     }
-    let apex = points[0];
+    let apex = points[0] - origin;
     points[1..]
         .windows(2)
-        .map(|w| apex.dot(w[0].cross(w[1])))
+        .map(|w| apex.dot((w[0] - origin).cross(w[1] - origin)))
         .sum()
 }
 
@@ -753,35 +803,200 @@ mod tests {
         assert_eq!(topo.shell_vertices(shell).expect("live").len(), 8);
     }
 
+    /// The L-plan mass from the verification gate: concave, so a fan
+    /// triangulation from an arbitrary corner is only correct because the
+    /// triangles falling outside cancel. The case that would expose a
+    /// convex-only implementation.
+    fn l_plan() -> Vec<DVec2> {
+        vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(6.0, 0.0),
+            DVec2::new(6.0, 2.0),
+            DVec2::new(2.0, 2.0),
+            DVec2::new(2.0, 5.0),
+            DVec2::new(0.0, 5.0),
+        ]
+    }
+
+    /// A prism over `profile` with `holes`, translated so its footprint sits at
+    /// `at` in XY and the sweep starts at `at.z`.
+    ///
+    /// `test_shapes::prism` builds at the world origin and only there, and
+    /// `0.4h` does not own that file — so the *moved* fixture, which is the
+    /// whole point of the test below, is assembled here from the same
+    /// `add_prism` builder rather than by widening the shared one.
+    fn prism_at(
+        at: DVec3,
+        profile: &[DVec2],
+        holes: &[&[DVec2]],
+        height: f64,
+    ) -> (Topology, SolidId) {
+        let shift = at.truncate();
+        let moved = |ring: &[DVec2]| -> Vec<DVec2> { ring.iter().map(|p| *p + shift).collect() };
+        let rings: Vec<Vec<DVec2>> = std::iter::once(moved(profile))
+            .chain(holes.iter().map(|ring| moved(ring)))
+            .collect();
+        let borrowed: Vec<&[DVec2]> = rings.iter().map(Vec::as_slice).collect();
+
+        let mut topo = Topology::new();
+        let parts = add_prism(&mut topo, &borrowed, at.z, height, 1, false);
+        let shell = topo.add_shell(parts.faces).expect("live faces");
+        let solid = topo.add_solid(shell, vec![], body()).expect("live shell");
+        (topo, solid)
+    }
+
+    /// The far corner of the model range for a body of size `extent`, placed so
+    /// the whole body stays inside ±1e4 m.
+    ///
+    /// **9999.9, and deliberately not a round 9000.** A base that is exactly
+    /// representable in binary makes the entire sum exact and the test blind to
+    /// the thing it is named for: with corners at 9000, 9001, … every cross
+    /// product is an integer well inside f64's 53 bits, so the pre-`0.4h`
+    /// world-origin fan passes below completely unchanged. Measured on
+    /// 2026-08-07 while writing that test, which is why this reads as a warning
+    /// rather than a preference. 9999.9 has no exact binary form — the ordinary
+    /// case, and the one worth testing.
+    fn far_corner(extent: DVec3) -> DVec3 {
+        DVec3::splat(9999.9) - extent
+    }
+
     /// The divergence theorem, which is the invariant this whole module is
     /// arranged around: volume comes from the boundary alone, is exact for a
     /// polyhedron, and is independent of where the origin sits.
+    ///
+    /// **`0.4h` made that last clause testable.** Every fixture here used to sit
+    /// *at* the origin — boxes at 0, the L-plan over `0..6` — so the property in
+    /// the name was claimed and never exercised. Each shape is now measured
+    /// twice, once at the origin and once at the far corner of the ±1e4 m model
+    /// range, and both must match the closed form to the same relative bound.
+    /// Against the world-origin fan this test fails on its first moved fixture.
     #[test]
     fn signed_volume_matches_the_closed_form_and_ignores_the_origin() {
         for (w, d, h) in [(1.0, 1.0, 1.0), (3.0, 5.0, 7.0), (0.25, 4.0, 0.5)] {
-            let (topo, solid) = box_solid(w, d, h);
+            let truth = w * d * h;
+            let footprint = rectangle(DVec2::ZERO, DVec2::new(w, d));
+            for at in [DVec3::ZERO, far_corner(DVec3::new(w, d, h))] {
+                let (topo, solid) = prism_at(at, &footprint, &[], h);
+                let volume = topo.solid_volume(solid).expect("live");
+                assert!(
+                    (volume - truth).abs() <= truth * 1e-12,
+                    "box {w}x{d}x{h} at {at} measured {volume}, truth {truth}"
+                );
+            }
+        }
+
+        let truth = (6.0 * 2.0 + 2.0 * 3.0) * 3.0;
+        for at in [DVec3::ZERO, far_corner(DVec3::new(6.0, 5.0, 3.0))] {
+            let (topo, solid) = prism_at(at, &l_plan(), &[], 3.0);
             let volume = topo.solid_volume(solid).expect("live");
             assert!(
-                (volume - w * d * h).abs() < 1e-12,
-                "box {w}x{d}x{h} measured {volume}"
+                (volume - truth).abs() <= truth * 1e-12,
+                "L-plan at {at} measured {volume}, truth {truth}"
             );
         }
 
-        // Concave: the L-plan mass from the verification gate. A fan
-        // triangulation from an arbitrary corner is only correct because the
-        // outside triangles cancel, so this is the case that would expose a
-        // convex-only implementation.
-        let l_plan = vec![
-            glam::DVec2::new(0.0, 0.0),
-            glam::DVec2::new(6.0, 0.0),
-            glam::DVec2::new(6.0, 2.0),
-            glam::DVec2::new(2.0, 2.0),
-            glam::DVec2::new(2.0, 5.0),
-            glam::DVec2::new(0.0, 5.0),
-        ];
-        let (topo, solid) = prism(&l_plan, &[], 3.0);
-        let expected = (6.0 * 2.0 + 2.0 * 3.0) * 3.0;
-        assert!((topo.solid_volume(solid).expect("live") - expected).abs() < 1e-12);
+        // The shared fixtures still agree with the moved ones, so this test
+        // keeps covering the builder the rest of the module uses.
+        let (topo, solid) = box_solid(3.0, 5.0, 7.0);
+        assert!((topo.solid_volume(solid).expect("live") - 105.0).abs() < 1e-12);
+        let (topo, solid) = prism(&l_plan(), &[], 3.0);
+        assert!((topo.solid_volume(solid).expect("live") - truth).abs() < 1e-12);
+    }
+
+    /// The measurement that made `0.4h` a defect rather than a tidy-up: a
+    /// **small** feature **far** from the origin. A metre-scale body out there
+    /// survives either way — `0.4b`'s far-from-origin prism is 1 m and was
+    /// exact before this changed — so the loss only shows when the answer is
+    /// small next to the coordinates it is computed from.
+    ///
+    /// Measured on 2026-08-07 with the world-origin fan, a 1 mm cube at
+    /// 9999.9 m came back as **-8.85e-5 m³** against a truth of 1e-9: eight
+    /// orders too large, and *negative*. A 1 cm cube gave -1.10e-4. The sign is
+    /// the part that escapes this module — `validate` reads it as
+    /// `Defect::InvertedShell` — so both solids, correctly wound, were rejected
+    /// outright by the validator. That is asserted below and was red.
+    ///
+    /// The surviving error is the *input*, not the sum: one ulp at 9999.9 m is
+    /// 2^-39 ≈ 1.8e-12 m, so a 1 mm edge held as the difference of two such
+    /// coordinates is itself only good to ~2e-9 relative, and a volume to
+    /// roughly three times that. No arithmetic over these points can do better
+    /// than ~1e-8, which is what the bound below says; the fan measures 6e-10.
+    #[test]
+    fn a_millimetre_feature_at_the_model_bound_keeps_its_volume_and_its_sign() {
+        let tol = Tolerance::default();
+        for side in [1e-2, 1e-3] {
+            let at = far_corner(DVec3::splat(side));
+            let (topo, solid) =
+                prism_at(at, &rectangle(DVec2::ZERO, DVec2::splat(side)), &[], side);
+            let truth = side * side * side;
+            let volume = topo.solid_volume(solid).expect("live");
+
+            assert!(
+                volume > 0.0,
+                "a {side} m cube at {at} measured {volume}: an outward shell must not read as inverted"
+            );
+            assert!(
+                (volume - truth).abs() <= truth * 1e-8,
+                "a {side} m cube at {at} measured {volume}, truth {truth}"
+            );
+            assert_eq!(
+                validate_solid(&topo, solid, &tol),
+                vec![],
+                "a {side} m cube at {at} is a valid solid wherever it sits"
+            );
+        }
+    }
+
+    /// `solid_volume` sums its shells, and each shell is fanned about **its
+    /// own** first corner — so a solid is a sum of numbers each computed in a
+    /// different local frame, and each has to be right on its own terms.
+    ///
+    /// The void here is a 1 mm cavity in a 2 m block, which is what makes the
+    /// per-shell part of "shell-local" load-bearing rather than decorative: the
+    /// block is large enough to survive a world-origin fan, the cavity is not,
+    /// and only a *per-shell* origin gets both. A single origin shared across
+    /// the solid — the block's corner, say — would leave the cavity measured
+    /// from 2 m away and back at the error this row exists to remove.
+    ///
+    /// It must not go finer than a shell. Translation invariance is a property
+    /// of the **closed** sum, so a per-loop or per-face origin would not
+    /// telescope away and would return a wrong answer rather than an imprecise
+    /// one — a much worse failure, and silent.
+    #[test]
+    fn every_shell_is_measured_about_its_own_origin() {
+        let at = far_corner(DVec3::splat(2.0));
+        let cavity = 1e-3;
+        let mut topo = Topology::new();
+        let outer = rectangle(at.truncate(), at.truncate() + DVec2::splat(2.0));
+        let inner_low = at.truncate() + DVec2::ONE;
+        let inner = rectangle(inner_low, inner_low + DVec2::splat(cavity));
+
+        let body_parts = add_prism(&mut topo, &[&outer], at.z, 2.0, 1, false);
+        let void_parts = add_prism(&mut topo, &[&inner], at.z + 1.0, cavity, 2, true);
+        let outer_shell = topo.add_shell(body_parts.faces).expect("live faces");
+        let void_shell = topo.add_shell(void_parts.faces).expect("live faces");
+        let solid = topo
+            .add_solid(outer_shell, vec![void_shell], body())
+            .expect("live shells");
+
+        let block = topo.signed_volume(outer_shell).expect("live");
+        let hole = topo.signed_volume(void_shell).expect("live");
+        let truth = cavity * cavity * cavity;
+
+        assert!((block - 8.0).abs() <= 8.0 * 1e-12, "block measured {block}");
+        assert!(
+            hole < 0.0,
+            "cavity measured {hole}: a void shell encloses negative volume"
+        );
+        assert!(
+            (hole + truth).abs() <= truth * 1e-8,
+            "cavity measured {hole}, truth {}",
+            -truth
+        );
+        assert!(
+            (topo.solid_volume(solid).expect("live") - (8.0 - truth)).abs() <= 1e-11,
+            "the solid is the block less the cavity"
+        );
     }
 
     /// A void encloses negative volume under the "normals point away from
@@ -826,11 +1041,20 @@ mod tests {
     /// contributes nothing rather than a `NaN`.
     #[test]
     fn degenerate_rings_contribute_no_volume() {
-        assert_eq!(fan_volume(&[]), 0.0);
-        assert_eq!(fan_volume(&[DVec3::X]), 0.0);
-        assert_eq!(fan_volume(&[DVec3::X, DVec3::Y]), 0.0);
-        // A triangle through the origin encloses no cone volume.
-        assert_eq!(fan_volume(&[DVec3::ZERO, DVec3::X, DVec3::Y]), 0.0);
+        let o = DVec3::ZERO;
+        assert_eq!(fan_volume(&[], o), 0.0);
+        assert_eq!(fan_volume(&[DVec3::X], o), 0.0);
+        assert_eq!(fan_volume(&[DVec3::X, DVec3::Y], o), 0.0);
+        // A triangle through the apex point encloses no cone volume.
+        assert_eq!(fan_volume(&[DVec3::ZERO, DVec3::X, DVec3::Y], o), 0.0);
+        // And that is a statement about the *fan origin*, not about the world
+        // origin: the same triangle taken from a point off its plane does
+        // enclose one, which is the term `signed_volume` relies on being
+        // measured locally.
+        assert_eq!(
+            fan_volume(&[DVec3::ZERO, DVec3::X, DVec3::Y], -DVec3::Z),
+            1.0
+        );
     }
 
     #[test]

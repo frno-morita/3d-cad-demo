@@ -9,8 +9,9 @@ Multiple agents work this repo in parallel. Task state lives on the filesystem,
 not in your head. **Never guess what to work on and never assume a task is
 free.** Claiming is atomic (`mkdir`-based), so the tool is the arbiter.
 
-Design notes for each task ID are in `PLAN.md`. Invariants are in `AGENTS.md`
-and are non-negotiable. The task graph is `.aurora/tasks.tsv`.
+Design notes for each task ID are in `PLAN.md`, and `claim`/`show` print the
+claimed id's own section (D42). Invariants are in `AGENTS.md` and are
+non-negotiable. The task graph is `.aurora/tasks.tsv`.
 
 ## Start of every session
 
@@ -35,8 +36,8 @@ only when an agent had something to file.
 agent session" in `AGENTS.md` for why. `next` listing five more tasks is not an
 invitation to take a second.
 
-1. Pick one. Prefer the **lowest wave number**; within a wave, prefer the task
-   marked critical path in `PLAN.md` (currently `0.1` -> `0.2` -> `0.4`).
+1. Pick one. `next` prints in priority order (the file is kept sorted, D41), so
+   take the **topmost** row unless the user directs otherwise.
 2. Claim it before writing any code:
    ```sh
    ./scripts/task.sh claim <id> <your-agent-name>
@@ -50,8 +51,12 @@ invitation to take a second.
    ./scripts/task.sh done <id>
    ```
    This refuses unless `cargo test` and `clippy -D warnings` + `fmt --check` all
-   pass. Then tick the checkbox in `PLAN.md` and append a line to its Session
-   log. Both are required — that is how the next session knows where things are.
+   pass. Then mark the task done in `PLAN.md` — a phase row ticks its checkbox,
+   a `TOOL-*` row appends `… done YYYY-MM-DD` to its `###` heading — and add a
+   **~10-line** entry at the top of `SESSIONS.md` (D42): what shipped, what the
+   next agent must know, and the test total from your own `done` run, never a
+   delta (D41). Both are required — that is how the next session knows where
+   things are.
 6. **Report the board to the user and stop.** Do not claim anything else.
 
 ## If `next` prints `NOTHING AVAILABLE` (exit 3)
@@ -67,7 +72,8 @@ Report the board to the user and ask what they want. Offer concretely:
   `./scripts/task.sh release <id>` and re-claim.
 - **Add a task** — if the user wants work not in the graph, add a row to
   `.aurora/tasks.tsv` with explicit deps and file ownership, and design notes to
-  `PLAN.md`, before starting.
+  `PLAN.md`, before starting. Run `./scripts/task.sh lint` on the result (rule 7
+  below); the `task-proposal` skill has the row format.
 - **Non-graph work** — review, docs, CI, or answering questions needs no claim.
 
 ## Abandoning work
@@ -78,7 +84,7 @@ If you cannot finish, release the claim so someone else can take it:
 ./scripts/task.sh release <id>
 ```
 
-Leave a note in `PLAN.md` describing how far you got and what blocked you.
+Leave a note in `SESSIONS.md` describing how far you got and what blocked you.
 
 ## Rules that cause real damage if broken
 
@@ -97,6 +103,16 @@ Leave a note in `PLAN.md` describing how far you got and what blocked you.
    for — it should be something already on the roadmap, not speculation — and
    record it. This never justifies exceeding your claimed files or adding a
    dependency.
+7. **A row you add or edit must leave `./scripts/task.sh lint` clean.** It reads
+   the coordination files and checks fields, ids, deps, waves, cycles, and that
+   every pair of rows sharing a file — a directory containing another row's file
+   included — is ordered by a transitive dependency path. Two rows over one file
+   with nothing ordering them means two agents editing it at once, and the first
+   to reach `done` compiles the other's half-written code. A clean run exits 0
+   and ends each section with **`0 finding(s)`**; read that last number, not the
+   waived count beside it, which grows legitimately as overlaps are recorded.
+   `done` does **not** gate on `lint` — see the `task-proposal` skill, which is
+   where the rest of this lives.
 
 ## Commands
 
@@ -105,25 +121,48 @@ Leave a note in `PLAN.md` describing how far you got and what blocked you.
 | `./scripts/task.sh status` | Full board with states and owners |
 | `./scripts/task.sh next` | Claimable tasks; exit 3 if none |
 | `./scripts/task.sh claim <id> [who]` | Atomic claim |
-| `./scripts/task.sh done <id>` | Verify tests+lint, then complete |
+| `./scripts/task.sh done <id>` | Verify tests + clippy/fmt, then complete |
 | `./scripts/task.sh release <id>` | Abandon a claim |
 | `./scripts/task.sh show <id>` | Deps, files, state for one task |
 | `./scripts/task.sh mine [who]` | Active claims |
+| `./scripts/task.sh session [stem]` | Mint this session's `AURORA_AGENT`; no claim needed |
+| `./scripts/task.sh lint` | Check the coordination files; exit 1 on findings |
 
-## Your agent name — set it before you claim anything
+## Your agent id — mint it before you claim anything
 
 ```sh
-export AURORA_AGENT=borealis    # then `claim <id>` needs no name argument
+export AURORA_AGENT="$(./scripts/task.sh session borealis)"   # borealis.20260807-124512-1f3
 ```
 
-**Every concurrently running agent must use a different name.** This is not
-cosmetic. Ownership, `mine`, and stale-claim takeover are all keyed on the name,
-so two agents sharing one makes a genuine collision indistinguishable from your
-own earlier claim — which has already happened once in this repo and cost real
-time. `claim` now warns when a name already holds another live claim; if you see
-that warning and it was not you, stop and rename.
+An id is `<stem>.<session tag>`. **The stem names the agent; the whole string
+names this run** (**D33**), and the two are used for different things:
 
-Pick an unused name from the aurora vocabulary so they stay easy to tell apart —
-`borealis`, `australis`, `corona`, `airglow`, `substorm`, `keogram`. Avoid
-`opencode`, `agent`, `me`, and anything suffixed `-1` / `-a`: those are exactly
-the names two agents pick independently. `mine` shows who holds what.
+- **Ownership keys on the stem.** `claim`, `mine`, `release` and stale-claim
+  takeover all split at the first dot, so a claim your *previous* session made is
+  still yours — an agent that died and came back is the case this exists for.
+- **Everything written down keeps the whole string.** `status`, `mine` and `show`
+  print it, the `done` marker records it, and it is what goes in `raised-by` and
+  in `PLAN.md`'s session log. That is the point: six names serve dozens of
+  sessions, so a bare name cannot say *which run* filed a row. It is already
+  unreadable in `.aurora/ideas.tsv` — 18 rows under `corona`, 14 under
+  `borealis`, spanning sessions nothing distinguishes.
+
+`session` needs no claim and creates none, so run it first — before `next`, and
+whether or not you end up claiming anything. The claimless `idea-capture` duty
+needs an id too, and that is exactly the case a claim-time mint would miss.
+
+Run with no argument and it echoes an `AURORA_AGENT` that already carries a tag,
+so re-reading your own id mid-session is safe. The suffix is optional and a bare
+name still works everywhere; you just lose the ability to tell your runs apart.
+
+**Every concurrently running agent must use a different stem.** A suffix does
+*not* make a shared stem safe — the guards key on the stem, so two agents under
+one stem are one agent to all of them. Pick an unused name from the aurora
+vocabulary so they stay easy to tell apart: `borealis`, `australis`, `corona`,
+`airglow`, `substorm`, `keogram`. Avoid `opencode`, `agent`, `me`, and anything
+suffixed `-1` / `-a` — those are exactly the names two agents pick independently.
+Stems carry no dot, because that is the separator.
+
+`claim` warns when your stem already holds a live claim and names the holding
+session in full, so you can tell "me, an hour ago" from "someone else on my
+stem". If it was not you, stop and rename. `mine` shows who holds what.

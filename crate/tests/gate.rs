@@ -10,12 +10,23 @@
 //! *are* pure:
 //!
 //! 1. **The shapes.** Each of the three seed shapes is built through
-//!    `kernel::ops::extrude` exactly as `wasm_api.rs` builds it, and compared
-//!    against the f32 mesh builder it replaced — `geometry::extrude` /
-//!    `geometry::primitives`, the D9 oracle — on volume, bounds and triangle
-//!    count. Those three together are what "looks the same" reduces to for an
-//!    opaque flat-shaded solid: same space occupied, same silhouette, same
-//!    tessellation density.
+//!    `kernel::ops::extrude` exactly as `wasm_api.rs` builds it, and measured on
+//!    volume, bounds and triangle count. Those three together are what "looks
+//!    the same" reduces to for an opaque flat-shaded solid: same space occupied,
+//!    same silhouette, same tessellation density.
+//!
+//!    **Those numbers are frozen literals, and that is a deliberate trade.**
+//!    They were read from the f32 mesh builders these solids replaced —
+//!    `geometry::extrude` / `geometry::primitives`, the D9 oracle — which `0.8a`
+//!    deleted on 2026-08-07 once D9's checklist was complete. A retired oracle
+//!    keeps its regression value and loses the ability to re-derive it, so every
+//!    literal below is written with the arithmetic that produces it: a footprint
+//!    area by the shoelace formula, an `n - 2` ear-clipped cap, a circumradius
+//!    that is a bound only because the ring has a vertex on each axis. **Do not
+//!    repair a failing assertion by pasting in the number the code now prints.**
+//!    Re-derive it, and if the derivation still gives the old number, the change
+//!    that moved it is the bug. That is the one thing this file exists to make
+//!    impossible, and the oracle used to enforce it for free.
 //! 2. **The render origin.** The offset has to be subtracted from the vertices
 //!    (`0.5b`), from the camera and from every placement (`GATE`) using **one**
 //!    value. When the halves disagree the model shifts by a constant: every
@@ -32,14 +43,14 @@
 //! call. Filed as a follow-up rather than smuggled into this task's files.
 
 use aurora::camera::OrbitCamera;
-use aurora::geometry::{extrude as legacy, primitives, MeshData};
+use aurora::geometry::MeshData;
 use aurora::kernel::ops::extrude::{extrude, Profile};
 use aurora::kernel::tess::{solid_bounds, tessellate_solid, RenderOrigin};
 use aurora::kernel::tol::Tolerance;
 use aurora::kernel::topo::id::FeatureId;
 use aurora::kernel::topo::{validate_solid, Topology};
 use aurora::uniforms::{Globals, ObjectData};
-use glam::{DMat4, DVec3, Mat4, Vec2, Vec3, Vec4};
+use glam::{DMat4, DVec3, Mat4, Vec3, Vec4};
 
 /// The seed scene, as `seedExampleScene` in
 /// `src/lib/aurora/state.svelte.ts:117` calls it. Repeated rather than parsed:
@@ -47,7 +58,12 @@ use glam::{DMat4, DVec3, Mat4, Vec2, Vec3, Vec4};
 /// these numbers must be changed with it.
 mod seed {
     /// The concave L-shaped floor plan, flat `[x0, y0, x1, y1, ...]` in metres.
-    pub const L_PLAN: [f32; 12] = [
+    ///
+    /// f64, like every other coordinate here and like the `number[]` the
+    /// TypeScript passes: this was `[f32; 12]` only so the deleted f32 oracle
+    /// could be handed it directly, and `0.7c` has since widened `addExtrusion`
+    /// itself to f64 (D30).
+    pub const L_PLAN: [f64; 12] = [
         0.0, 0.0, 12.0, 0.0, 12.0, 5.0, 5.0, 5.0, 5.0, 11.0, 0.0, 11.0,
     ];
     pub const L_PLAN_HEIGHT: f64 = 3.2;
@@ -57,23 +73,24 @@ mod seed {
     pub const PRISM: (f64, f64, f64, f64, u32, f64) = (-7.0, -5.0, 0.0, 0.4, 16, 3.2);
 }
 
-/// How far a B-rep measurement may sit from the f32 mesh it replaces.
+/// How far a measurement of the render mesh may sit from its frozen number.
 ///
 /// A tenth of a millimetre. Not a precision claim about the kernel — it is f64 —
-/// but about the *oracle*: `MeshData::signed_volume` accumulates f32 triple
-/// products, and the legacy prism placed its corners with f32 trigonometry, so
-/// the comparison is limited by the old path, not the new one.
+/// but about the *mesh*: `tess` narrows to f32 at the GPU boundary (invariant 2)
+/// and `MeshData::bounds` compares what came out of that narrowing, so the
+/// comparison is limited by the render format rather than by the B-rep behind
+/// it.
 const AGREEMENT_M: f32 = 1.0e-4;
-/// The same allowance for a volume, which is a sum of ~n³ terms rather than one
-/// coordinate: 0.01 m³ against the 288 m³ L-plan mass is 3e-5 relative.
+/// The same allowance for a volume, which `MeshData::signed_volume` accumulates
+/// as a sum of ~n³ f32 triple products rather than reading one coordinate:
+/// 0.01 m³ against the 288 m³ L-plan mass is 3e-5 relative.
 const AGREEMENT_M3: f32 = 1.0e-2;
 
-/// The L-plan footprint as the ring `wasm_api.rs` builds: f32 pairs widened to
-/// f64 at `base_z`.
+/// The L-plan footprint as the ring `wasm_api.rs` builds it, at `base_z`.
 fn l_plan_ring(base_z: f64) -> Vec<DVec3> {
     seed::L_PLAN
         .chunks_exact(2)
-        .map(|c| DVec3::new(f64::from(c[0]), f64::from(c[1]), base_z))
+        .map(|c| DVec3::new(c[0], c[1], base_z))
         .collect()
 }
 
@@ -112,15 +129,17 @@ fn build(ring: &[DVec3], sweep: DVec3, origin: RenderOrigin) -> (f64, MeshData) 
     (volume, mesh)
 }
 
-/// Assert two meshes occupy the same space, to `AGREEMENT_M`.
-fn assert_same_bounds(brep: &MeshData, legacy: &MeshData, shift: Vec3) {
-    let (b_min, b_max) = brep.bounds().expect("a solid mesh has bounds");
-    let (l_min, l_max) = legacy.bounds().expect("the oracle mesh has bounds");
-    for (a, b, what) in [(b_min, l_min + shift, "min"), (b_max, l_max + shift, "max")] {
-        let error = (a - b).abs().max_element();
+/// Assert `mesh` occupies exactly the box `min..max`, to `AGREEMENT_M`.
+///
+/// Both corners, not a centre and a size: a solid that has lost a face, or grown
+/// one, moves one corner and leaves the other where it was.
+fn assert_bounds(mesh: &MeshData, min: Vec3, max: Vec3) {
+    let (lo, hi) = mesh.bounds().expect("a solid mesh has bounds");
+    for (measured, frozen, what) in [(lo, min, "min"), (hi, max, "max")] {
+        let error = (measured - frozen).abs().max_element();
         assert!(
             error <= AGREEMENT_M,
-            "{what} corner moved by {error} m: B-rep {a:?} vs oracle {b:?}"
+            "{what} corner sits {error} m from the frozen {frozen:?}: measured {measured:?}"
         );
     }
 }
@@ -146,31 +165,37 @@ fn the_seed_l_plan_mass_is_a_valid_solid_of_the_footprints_volume() {
 }
 
 #[test]
-fn the_seed_l_plan_mass_agrees_with_the_f32_mesh_it_replaces() {
+fn the_seed_l_plan_mass_matches_its_frozen_render_numbers() {
     let (_, mesh) = build(
         &l_plan_ring(0.0),
         DVec3::Z * seed::L_PLAN_HEIGHT,
         RenderOrigin::ZERO,
     );
-    let ring: Vec<Vec2> = seed::L_PLAN
-        .chunks_exact(2)
-        .map(|c| Vec2::new(c[0], c[1]))
-        .collect();
-    let oracle = legacy::extrude_polygon(&ring, 0.0, seed::L_PLAN_HEIGHT as f32, [1.0; 3]);
 
-    // 6 walls of 2 triangles plus two 4-triangle caps. Equal counts mean the two
-    // paths triangulated the same concave outline the same way, which is what
-    // makes the silhouette argument below about geometry rather than about
-    // tessellation density.
+    // 6 walls of 2 triangles, plus two caps of 4: ear-clipping an n-gon yields
+    // n - 2 triangles and the L-plan is a hexagon. 12 + 8 = 20. This is the
+    // tessellation-density half of "no visible difference", and the number moves
+    // the moment a cap is triangulated differently or a wall is split.
     assert_eq!(mesh.triangle_count(), 20);
-    assert_eq!(mesh.triangle_count(), oracle.triangle_count());
-    assert_same_bounds(&mesh, &oracle, Vec3::ZERO);
-    let error = (mesh.signed_volume() - oracle.signed_volume()).abs();
-    assert!(error <= AGREEMENT_M3, "volumes differ by {error} m3");
+
+    // The footprint's own extremes, swept: x spans 0..12 and y spans 0..11, the
+    // notch at (5, 5) being interior, and the sweep is +Z by 3.2.
+    assert_bounds(&mesh, Vec3::ZERO, Vec3::new(12.0, 11.0, 3.2));
+
+    // 90 m² by the shoelace formula (12x11 less the 7x6 notch) x 3.2 m — the
+    // same truth the topological assertion above uses, measured here through the
+    // f32 mesh instead. Not redundant with it: a face wound inward, or dropped
+    // and re-added mirrored, keeps both the bounds and the triangle count and
+    // shows up only in a signed volume.
+    let error = (mesh.signed_volume() - 288.0).abs();
+    assert!(
+        error <= AGREEMENT_M3,
+        "the mesh measures {error} m3 from 288"
+    );
 }
 
 #[test]
-fn the_seed_box_agrees_with_the_f32_mesh_it_replaces() {
+fn the_seed_box_matches_its_frozen_render_numbers() {
     let (x, y, z, width, depth, height) = seed::BOX;
     let (hx, hy) = (width * 0.5, depth * 0.5);
     let ring = [
@@ -182,18 +207,34 @@ fn the_seed_box_agrees_with_the_f32_mesh_it_replaces() {
     let (volume, mesh) = build(&ring, DVec3::Z * height, RenderOrigin::ZERO);
     assert!((volume - width * depth * height).abs() < 1.0e-9);
 
-    // The oracle builds the box centred on its own origin and relies on a
-    // placement transform; the B-rep puts the footprint where the box goes. So
-    // the comparison has to carry that translation — and that difference is
-    // exactly why `wasm_api.rs` can place every solid with the identity.
-    let oracle = primitives::box_solid(width as f32, depth as f32, height as f32, [1.0; 3]);
+    // 6 quad faces of 2 triangles.
     assert_eq!(mesh.triangle_count(), 12);
-    assert_eq!(mesh.triangle_count(), oracle.triangle_count());
-    assert_same_bounds(&mesh, &oracle, Vec3::new(x as f32, y as f32, z as f32));
+
+    // `addBox` centres its 5 x 6 m footprint on (-7, 3) and rises from z = 0, so
+    // x spans -9.5..-4.5 and y spans 0..6, swept 6.5. **The literal is the
+    // placed box, not a local one** — the deleted oracle built its box about its
+    // own origin and needed a placement transform to land here, while the B-rep
+    // puts the footprint where the box goes. That difference is exactly why
+    // `wasm_api.rs` can place every solid with the identity, so freezing the
+    // placed corners pins the property rather than the old builder's convention.
+    assert_bounds(&mesh, Vec3::new(-9.5, 0.0, 0.0), Vec3::new(-4.5, 6.0, 6.5));
+
+    // 5 x 6 x 6.5 = 195 m³ through the f32 mesh, for the winding reason given on
+    // the L-plan above.
+    let error = (mesh.signed_volume() - 195.0).abs();
+    assert!(
+        error <= AGREEMENT_M3,
+        "the mesh measures {error} m3 from 195"
+    );
+    assert_eq!(
+        (x, y, z),
+        (-7.0, 3.0, 0.0),
+        "the frozen corners assume this"
+    );
 }
 
 #[test]
-fn the_seed_prism_agrees_with_the_f32_mesh_it_replaces() {
+fn the_seed_prism_matches_its_frozen_render_numbers() {
     let (x, y, z, radius, sides, height) = seed::PRISM;
     let ring = prism_ring(x, y, z, radius, sides);
     let (volume, mesh) = build(&ring, DVec3::Z * height, RenderOrigin::ZERO);
@@ -209,10 +250,30 @@ fn the_seed_prism_agrees_with_the_f32_mesh_it_replaces() {
         area * height
     );
 
-    let oracle = primitives::prism(radius as f32, sides, height as f32, [1.0; 3]);
+    // 16 walls of 2 triangles plus two caps of 14 (n - 2, n = 16): 32 + 28 = 60.
     assert_eq!(mesh.triangle_count(), 60);
-    assert_eq!(mesh.triangle_count(), oracle.triangle_count());
-    assert_same_bounds(&mesh, &oracle, Vec3::new(x as f32, y as f32, z as f32));
+
+    // The bounds are the **circumradius**, not the apothem, and only because
+    // `prism_ring` starts on +X and 16 is a multiple of 4: four of its vertices
+    // land exactly on the axes through the centre (-7, -5). A prism with an odd
+    // side count, or one rotated by half a step, would bound to r·cos(π/n) on two
+    // sides and this literal would be wrong for a shape that renders correctly.
+    assert_eq!(
+        sides % 4,
+        0,
+        "the frozen corners assume a vertex on each axis"
+    );
+    assert_bounds(
+        &mesh,
+        Vec3::new(-7.4, -5.4, 0.0),
+        Vec3::new(-6.6, -4.6, 3.2),
+    );
+    assert_eq!(
+        (x, y, z),
+        (-7.0, -5.0, 0.0),
+        "the frozen corners assume this"
+    );
+    assert!((radius - 0.4).abs() < 1.0e-12, "and this radius");
 }
 
 #[test]

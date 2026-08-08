@@ -547,11 +547,21 @@ impl Session {
 
     /// End the running command normally. [`Reply::Noop`] when idle.
     ///
-    /// **This is the undo seam.** One completed command is one undo record
-    /// (Rhino semantics), so `history` must be pushed from here — but `1.1` owns
-    /// this file and `1.2` owns `history.rs`, and neither may edit the other, so
-    /// the call cannot be written yet. `history.rs` is still empty; whoever
-    /// integrates Phase 1 owns both files and adds one line here.
+    /// **This is the undo seam, and the record is not taken here.** `1.1` left
+    /// this doc comment saying `history` must be pushed from inside this
+    /// function; `1.2` owns both files and found that it cannot be. This is the
+    /// only *producer* of [`Reply::Completed`], but not the only *path* to it —
+    /// `Session::input_active` calls it when Enter arrives at a prompt with no
+    /// default keyword, which is how every open-ended tool ends. On that path the
+    /// caller does not learn the command is over until [`Session::handle`]
+    /// returns, so a snapshot taken here is the document as it stood *before* the
+    /// command applied anything, and the last command would never be undoable.
+    ///
+    /// So the caller applies its change and then hands the reply and the document
+    /// to [`History::record`](super::history::History::record), which takes one
+    /// record for a completion and none for anything else. That keeps Rhino's
+    /// "one record per completed command" in one place and keeps the `Document`
+    /// out of `Session`, which is what makes this module testable without a model.
     pub fn finish(&mut self) -> Reply {
         match self.active.take() {
             Some(active) => {

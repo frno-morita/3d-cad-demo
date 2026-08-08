@@ -1,0 +1,652 @@
+//! The object id space and the draw walk: everything about *which objects
+//! exist and in what order they are drawn*, with no `wgpu` in it. Owned by
+//! task `2.1b`; the logic and the tests are `2.1`'s, moved.
+//!
+//! # Why this is not in `scene.rs`
+//!
+//! It was, and its seven tests never ran. `lib.rs` gates `mod scene` to
+//! `wasm32`, so `pnpm test:core` never compiles that file — and `done`'s wasm
+//! leg is a plain `cargo check`, which builds the lib target and therefore does
+//! **not** compile `#[cfg(test)]` **at all**. Not "compiles but does not run":
+//! does not compile. A deliberate type error inside those tests left every gate
+//! green (measured 2026-08-07, see `PLAN.md`'s `2.1b` section).
+//!
+//! Nothing here needs a GPU, which `2.1` had already noticed and worked around —
+//! its fixtures build no `GpuMesh` because that needs a `wgpu::Device`. So the
+//! tests were pure, and only their *address* was gated. Moving them to this
+//! module — whose parent already declares itself free of `wgpu`/`wasm-bindgen`
+//! precisely so it unit-tests on the host — is what makes them real.
+//!
+//! # What stayed behind
+//!
+//! `scene.rs` keeps [`GpuMesh`](crate::scene::GpuMesh), `vertex_layout`,
+//! `add_mesh` and the `DrawableMesh` impl — the parts that genuinely name
+//! `wgpu` — and re-exports every name here, so `renderer.rs` and `wasm_api.rs`
+//! are untouched by the split.
+//!
+//! # Handles are generational, not indices (`2.1`)
+//!
+//! Both collections are [`Arena`](crate::model::Arena)s and both hand out opaque
+//! handles — [`ObjectId`] and [`MeshId`], each a newtype over `EntityId` so one
+//! cannot be passed where the other belongs (`AGENTS.md` invariant 7). The arena
+//! is `0.6`'s and is deliberately *not* reimplemented here: a second slot table
+//! would be a second id space with its own stale-handle bugs.
+//!
+//! Two consequences are the whole reason `2.1` existed:
+//!
+//! * **Removing an object renumbers nothing.** Every other handle stays valid,
+//!   and a handle to the removed object resolves to `None` rather than to
+//!   whatever later reuses its slot. That is what makes a selection set, an undo
+//!   record or a JavaScript-side object list survive a `Delete`.
+//! * **Arena iteration is sparse, so an arena index is not a GPU slot.** The
+//!   per-object uniform buffer is addressed by *dynamic offset*, which must stay
+//!   dense; [`ObjectStore::draw_order`] is the single walk that assigns those
+//!   offsets, and its position — not the handle inside it — is the slot.
+
+use glam::{DMat4, DVec3, Vec3};
+
+use crate::kernel::tess::RenderOrigin;
+use crate::kernel::topo::id::EntityId;
+use crate::model::Arena;
+
+/// What [`ObjectStore`] needs to know about a mesh in order to decide whether an
+/// object is drawable and where it sits.
+///
+/// Two questions, both answerable without a GPU, which is what lets the store —
+/// and every one of its tests — live on the host. `scene.rs` implements this for
+/// `GpuMesh`; the tests implement it for a stub.
+///
+/// It is deliberately **not** a general mesh trait. `MeshData` already exists
+/// and is a different thing (CPU geometry, pre-upload); this is the narrow
+/// question "can this be drawn, and how big is it", asked of whatever the store
+/// happens to be holding.
+pub trait DrawableMesh {
+    /// Indices in the mesh. Zero means there is nothing to draw, which is a
+    /// legitimate transient state rather than an error — see
+    /// [`ObjectStore::clear_meshes`].
+    fn index_count(&self) -> u32;
+
+    /// Local-space bounds, used for framing the camera.
+    ///
+    /// f32 because it comes from mesh data, which is GPU-side by invariant 2.
+    /// [`ObjectStore::bounds`] widens to f64 before applying the placement, for
+    /// the reason given there.
+    fn bounds(&self) -> (Vec3, Vec3);
+}
+
+/// Handle to a mesh the store is holding.
+///
+/// A *separate id space* from [`ObjectId`]: both are `(index, generation)` pairs
+/// and would substitute for each other silently without the newtypes, exactly as
+/// `model/store.rs` argues for `ElementId` and `LevelId`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MeshId(EntityId);
+
+/// Handle to a placed object.
+///
+/// Stable across the removal of any *other* object, and across the full scene
+/// rebuild that a moving render origin forces (`wasm_api.rs`, `sync_scene`):
+/// that rebuild replaces meshes and leaves objects alone, so a handle handed out
+/// before it still names the same object after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(EntityId);
+
+impl ObjectId {
+    /// Generation bits the packed form carries. `index` takes the 32 below it,
+    /// so a packed handle is exactly 53 bits — see [`ObjectId::to_bits`].
+    const GENERATION_BITS: u32 = 21;
+
+    /// The handle as one integer, for a boundary that cannot carry a struct.
+    ///
+    /// The only such boundary is JavaScript, where an id has to arrive as a
+    /// `number`, i.e. an f64, which represents integers exactly up to 2^53 and
+    /// *silently rounds* above it. An `EntityId` is 64 bits, so no total,
+    /// lossless packing into a `number` exists; this one spends all 53 bits —
+    /// the full 32-bit slot index, and 21 bits of generation — and returns
+    /// `None` rather than round.
+    ///
+    /// `None` therefore means "this handle cannot cross to JavaScript", not
+    /// "invalid handle". It needs one slot to have been freed 2^21 times, which
+    /// is 2 million delete/recreate cycles landing on the same slot in one
+    /// session; the alternative to the cap is an opaque `#[wasm_bindgen]` class,
+    /// which changes the TypeScript type of every `addBox`-style return and so
+    /// needs `src/lib/aurora/state.svelte.ts`, a file `2.1` does not own.
+    pub const fn to_bits(self) -> Option<u64> {
+        let generation = self.0.generation();
+        if generation >> Self::GENERATION_BITS != 0 {
+            return None;
+        }
+        Some(((self.0.index() as u64) << Self::GENERATION_BITS) | generation as u64)
+    }
+}
+
+/// Where an object sits, in **render space**.
+///
+/// Render space is model space minus [`RenderOrigin::offset`] — the space every
+/// vertex the renderer receives is already in, and the space `renderer.rs`
+/// composes its view-projection for. A newtype rather than a bare `DMat4`
+/// because the two spaces differ by a translation of up to the 1e4 m model
+/// bound: a model-space matrix stored here compiles, draws, and puts the object
+/// one offset away from where it belongs, which is a defect no screenshot shows.
+/// `GATE` asked for this to be said in the type rather than in a comment, and
+/// this is that.
+///
+/// It stays **f64** for the same reason the model does (invariant 2). The
+/// narrowing happens once, at `ObjectData::new`.
+///
+/// **This is render state, which is why the store is in `geometry/` and not in
+/// `model/`** — D8 keeps render state out of the semantic model, and a type
+/// whose whole job is to name the render origin's offset is the clearest case
+/// of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderPlacement(DMat4);
+
+impl RenderPlacement {
+    /// A mesh whose vertices already carry the offset — everything `tess.rs`
+    /// produces — is placed with this.
+    pub const IDENTITY: Self = Self(DMat4::IDENTITY);
+
+    /// Move a model-space placement into render space.
+    ///
+    /// The one constructor that knows which direction the offset goes, so the
+    /// sign is written down once. `Element::placement` (`0.6c`) is the first
+    /// producer of a non-identity model-space placement; the ground quad in
+    /// `renderer.rs` is the worked example that exists today.
+    pub fn from_model(origin: RenderOrigin, placement: DMat4) -> Self {
+        Self(DMat4::from_translation(-origin.offset()) * placement)
+    }
+
+    /// The matrix, for the one consumer that has to narrow it to f32.
+    pub const fn matrix(self) -> DMat4 {
+        self.0
+    }
+}
+
+/// A placed instance of a mesh.
+///
+/// Read-only to everything outside this module: the fields are `pub` for the
+/// renderer's benefit, but the way to *change* one is
+/// [`ObjectStore::set_object_mesh`] and friends, so the arena stays the only
+/// thing that decides what is live.
+pub struct Object {
+    pub mesh: MeshId,
+    pub placement: RenderPlacement,
+    pub color: [f32; 4],
+}
+
+/// What it takes to place a mesh in the store.
+///
+/// A descriptor rather than positional arguments because `name`, `layer` and
+/// `visible` are all on the roadmap (`2.3`, from `IDEA-3`) and each would
+/// otherwise be a signature break at every call site (D12). Room, not the
+/// extension: a field lands here when it has a consumer, and `2.3` decided that
+/// the *truth* for visibility is `model::Element`, so what arrives here is a
+/// mirror refreshed on rebuild.
+pub struct ObjectDesc {
+    pub mesh: MeshId,
+    pub placement: RenderPlacement,
+    pub color: [f32; 4],
+}
+
+/// Meshes plus the objects that instance them.
+///
+/// Generic in the mesh payload so the bookkeeping can be tested without a GPU;
+/// `scene.rs` instantiates it as `Scene = ObjectStore<GpuMesh>` and adds the one
+/// method that needs a `wgpu::Device`.
+pub struct ObjectStore<M> {
+    meshes: Arena<M>,
+    objects: Arena<Object>,
+}
+
+/// Hand-written rather than derived: `#[derive(Default)]` on a generic struct
+/// bounds `M: Default`, and `GpuMesh` is not — it owns GPU buffers. The store is
+/// empty for every `M`, so the bound is an artefact of the derive, not a real
+/// requirement.
+impl<M> Default for ObjectStore<M> {
+    fn default() -> Self {
+        Self {
+            meshes: Arena::new(),
+            objects: Arena::new(),
+        }
+    }
+}
+
+impl<M> ObjectStore<M> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take ownership of a mesh and return its handle.
+    ///
+    /// The pure half of `Scene::add_mesh`, split out so the upload — the only
+    /// part that needs a `wgpu::Device` — stays in `scene.rs`.
+    pub fn insert_mesh(&mut self, mesh: M) -> MeshId {
+        MeshId(self.meshes.insert(mesh))
+    }
+
+    /// Drop every mesh, leaving the objects — and therefore every [`ObjectId`]
+    /// already handed out — alone.
+    ///
+    /// This is what a moving render origin needs: every vertex buffer was built
+    /// against the old origin and none of them can be reused, but *which objects
+    /// exist* has not changed. Between this call and the re-upload each object's
+    /// [`Object::mesh`] is dead, which [`ObjectStore::object_is_drawable`]
+    /// reports and [`ObjectStore::draw_order`] skips, so a frame landing in the
+    /// middle draws less rather than drawing garbage.
+    pub fn clear_meshes(&mut self) {
+        self.meshes = Arena::new();
+    }
+
+    /// Place a mesh in the store, returning a handle to the new object.
+    pub fn add_object(&mut self, desc: ObjectDesc) -> ObjectId {
+        ObjectId(self.objects.insert(Object {
+            mesh: desc.mesh,
+            placement: desc.placement,
+            color: desc.color,
+        }))
+    }
+
+    /// Point a live object at a different mesh.
+    ///
+    /// The replace half of the API `GATE` found missing: re-tessellating after
+    /// the render origin moves produces a new [`MeshId`] for an object that must
+    /// keep its old [`ObjectId`]. `false` if the handle is dead, in which case
+    /// nothing is disturbed.
+    pub fn set_object_mesh(&mut self, id: ObjectId, mesh: MeshId) -> bool {
+        match self.objects.get_mut(id.0) {
+            Some(object) => {
+                object.mesh = mesh;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove one object. Every other handle survives; `id` never resolves
+    /// again, not even after its slot is reused.
+    ///
+    /// The mesh it instanced is deliberately left in place: meshes are shared
+    /// between objects by design, so reclaiming one needs a reachability sweep
+    /// rather than a removal — the same argument `0.4e` (D26) settled for the
+    /// topology, and it has no caller here yet.
+    pub fn remove_object(&mut self, id: ObjectId) -> Option<Object> {
+        self.objects.remove(id.0)
+    }
+
+    /// Drop every object *and* every mesh.
+    ///
+    /// Both, always: clearing objects alone would strand a vertex and an index
+    /// buffer per object, which is the leak `GATE` avoided by reaching past the
+    /// old `clear_objects` into both fields directly.
+    pub fn clear(&mut self) {
+        self.meshes = Arena::new();
+        self.objects = Arena::new();
+    }
+
+    /// Number of live objects, drawable or not.
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+}
+
+impl<M: DrawableMesh> ObjectStore<M> {
+    /// Whether `object` is live *and* the mesh it instances is still held.
+    ///
+    /// The caller-facing form of the transient state
+    /// [`ObjectStore::clear_meshes`] creates: `false` here is the signal to
+    /// re-upload, and it is `false` both for a dead object handle and for a live
+    /// object whose mesh went away.
+    pub fn object_is_drawable(&self, object: ObjectId) -> bool {
+        self.draw_mesh(object).is_some()
+    }
+
+    /// The mesh a live object would be drawn with, if it has one worth drawing.
+    fn draw_mesh(&self, object: ObjectId) -> Option<&M> {
+        let object = self.objects.get(object.0)?;
+        let mesh = self.meshes.get(object.mesh.0)?;
+        (mesh.index_count() > 0).then_some(mesh)
+    }
+
+    /// The objects a frame draws, in the order it draws them.
+    ///
+    /// **One walk, one order, and the position in it is the GPU slot.** The
+    /// per-object uniform buffer is addressed by dynamic offset, so the offsets
+    /// have to be dense; arena iteration is *sparse* the moment anything is
+    /// removed, so an offset derived from the arena index would leave holes and
+    /// reserve capacity for every id ever issued. Enumerating this instead makes
+    /// the buffer cost the live object count.
+    ///
+    /// Both of `renderer.rs`'s loops — the uniform write and the draw call —
+    /// consume this, which is the point: a filter applied to one and not the
+    /// other misaligns every dynamic offset after the first skipped object.
+    /// `2.3`'s visibility flag is the filter on the roadmap and belongs *here*,
+    /// where both see it at once — and `2.3` can now test that it does, which
+    /// while this walk lived in a `wasm32`-gated module it could not.
+    ///
+    /// Order is arena slot order, which `model/store.rs` pins as deterministic,
+    /// so two walks of one unchanged store agree.
+    pub fn draw_order(&self) -> impl Iterator<Item = (ObjectId, &Object, &M)> {
+        self.objects.iter().filter_map(move |(id, object)| {
+            let mesh = self.meshes.get(object.mesh.0)?;
+            (mesh.index_count() > 0).then_some((ObjectId(id), object, mesh))
+        })
+    }
+
+    /// World-space bounds across every object a frame would draw, or `None` when
+    /// nothing would be.
+    ///
+    /// Returned in f64 because the only consumer is `OrbitCamera::fit_bounds`.
+    /// The mesh-local bounds are widened rather than the placement narrowed: a
+    /// mesh spans metres, while its placement can sit at the 1e4 m model bound
+    /// where f32 rounds to the nearest millimetre.
+    ///
+    /// Note this is **render**-space, like everything else the renderer sees;
+    /// `zoomToFit` widens back through `RenderOrigin::to_model`. It reads
+    /// [`ObjectStore::draw_order`] rather than every object so that framing
+    /// cannot diverge from drawing — the third consumer `2.3` names.
+    pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        let mut any = false;
+
+        for (_, object, mesh) in self.draw_order() {
+            let (lo, hi) = mesh.bounds();
+            // Transform all 8 corners: the transform may include rotation.
+            for i in 0..8 {
+                let corner = Vec3::new(
+                    if i & 1 == 0 { lo.x } else { hi.x },
+                    if i & 2 == 0 { lo.y } else { hi.y },
+                    if i & 4 == 0 { lo.z } else { hi.z },
+                );
+                let world = object
+                    .placement
+                    .matrix()
+                    .transform_point3(corner.as_dvec3());
+                min = min.min(world);
+                max = max.max(world);
+                any = true;
+            }
+        }
+
+        if any {
+            Some((min, max))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! `2.1`'s definition-of-done, which for two days ran nowhere.
+    //!
+    //! These were written in `scene.rs`, which `lib.rs` gates to `wasm32`. The
+    //! module's own note claimed `done`'s wasm leg "does type-check them"; it
+    //! does not — `cargo check` builds the lib target and skips `#[cfg(test)]`
+    //! entirely, so a deliberate type error here passed every gate in the repo.
+    //! They run on the host now, and `2.1b` reverified each one by mutation.
+    //!
+    //! [`StubMesh`] is what the move buys. `2.1` could build no mesh at all,
+    //! because `GpuMesh` needs a `wgpu::Device` — so every fixture had a *dead*
+    //! mesh handle, nothing was ever drawable, and the tests that care about
+    //! `draw_order` had to read the arena instead and said so in a comment. A
+    //! two-field stub makes the drawable path reachable, so those assertions now
+    //! measure the walk they are named after.
+
+    use super::*;
+
+    /// A mesh that is not on a GPU. Exactly the two questions
+    /// [`DrawableMesh`] asks, so the store cannot tell the difference.
+    struct StubMesh {
+        index_count: u32,
+        bounds: (Vec3, Vec3),
+    }
+
+    impl StubMesh {
+        /// A drawable unit cube at the origin.
+        fn unit() -> Self {
+            Self {
+                index_count: 36,
+                bounds: (Vec3::ZERO, Vec3::ONE),
+            }
+        }
+
+        /// Uploaded, but with nothing in it — the state a mesh built from an
+        /// empty `MeshData` is in, which must not be drawn.
+        fn empty() -> Self {
+            Self {
+                index_count: 0,
+                bounds: (Vec3::ZERO, Vec3::ZERO),
+            }
+        }
+    }
+
+    impl DrawableMesh for StubMesh {
+        fn index_count(&self) -> u32 {
+            self.index_count
+        }
+
+        fn bounds(&self) -> (Vec3, Vec3) {
+            self.bounds
+        }
+    }
+
+    type Store = ObjectStore<StubMesh>;
+
+    /// A handle to a mesh that was never inserted — what every `2.1` fixture
+    /// had to use, and what an object holds mid-rebuild.
+    fn dead_mesh() -> MeshId {
+        MeshId(EntityId::new(0, 0))
+    }
+
+    fn desc() -> ObjectDesc {
+        ObjectDesc {
+            mesh: dead_mesh(),
+            placement: RenderPlacement::IDENTITY,
+            color: [1.0; 4],
+        }
+    }
+
+    fn desc_with(mesh: MeshId) -> ObjectDesc {
+        ObjectDesc {
+            mesh,
+            placement: RenderPlacement::IDENTITY,
+            color: [1.0; 4],
+        }
+    }
+
+    /// `2.1`'s first definition-of-done clause: a handle taken before a removal
+    /// still names the same object after it. This is the whole of invariant 7 —
+    /// under the old `Vec`-index scheme removing `a` silently re-pointed `b`.
+    #[test]
+    fn removing_one_object_leaves_every_other_handle_alone() {
+        let mut scene = Store::new();
+        let a = scene.add_object(desc());
+        let b = scene.add_object(desc());
+        let c = scene.add_object(desc());
+
+        assert!(scene.remove_object(a).is_some());
+        assert_eq!(scene.object_count(), 2);
+        assert!(scene.objects.get(b.0).is_some());
+        assert!(scene.objects.get(c.0).is_some());
+    }
+
+    /// The second clause: a handle to a removed object resolves to `None`, and
+    /// keeps doing so once its slot has been handed to somebody else.
+    #[test]
+    fn a_removed_handle_never_resolves_to_its_successor() {
+        let mut scene = Store::new();
+        let doomed = scene.add_object(desc());
+        scene.remove_object(doomed);
+
+        let replacement = scene.add_object(desc());
+        assert_eq!(
+            replacement.0.index(),
+            doomed.0.index(),
+            "the slot must have been reused, or this test proves nothing"
+        );
+        assert_ne!(replacement, doomed);
+        assert!(scene.objects.get(doomed.0).is_none());
+        assert!(!scene.object_is_drawable(doomed));
+        assert!(scene.remove_object(doomed).is_none());
+    }
+
+    /// The dynamic offset an object gets is its *position* in `draw_order`, not
+    /// its arena index. Removing the first of three must renumber the survivors
+    /// to slots 0 and 1 — the mutation this catches is reusing the arena index,
+    /// which reads correct and leaves a permanent hole at slot 0.
+    ///
+    /// **This now asserts on `draw_order` itself.** `2.1` could not: with no
+    /// uploadable mesh nothing was ever drawable, so it read the arena directly
+    /// and left a comment saying the ordering property was still the subject.
+    /// The arena read is kept alongside, because the claim is that the two agree.
+    #[test]
+    fn draw_slots_are_dense_after_a_removal() {
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let a = scene.add_object(desc_with(mesh));
+        let b = scene.add_object(desc_with(mesh));
+        let c = scene.add_object(desc_with(mesh));
+        scene.remove_object(a);
+
+        let drawn: Vec<ObjectId> = scene.draw_order().map(|(id, _, _)| id).collect();
+        assert_eq!(drawn, vec![b, c], "draw_order must skip the removed slot");
+        // The slot is the *position* in that walk, so the survivors take 0 and 1
+        // even though b's arena index is 1 and c's is 2.
+        assert_eq!(drawn.len(), 2);
+        assert!(b.0.index() > 0, "b is not at slot 0 in the arena");
+
+        let order: Vec<ObjectId> = scene.objects.ids().map(ObjectId).collect();
+        assert_eq!(order, drawn, "the walk and the arena must not disagree");
+    }
+
+    /// An object whose mesh was dropped is not drawable and not in `draw_order`,
+    /// which is what makes a frame landing mid-rebuild draw less rather than
+    /// dereference a dead handle.
+    ///
+    /// Extended past `2.1`'s reach: it could only test the *dead handle* arm,
+    /// since it had no way to insert a mesh. The `index_count == 0` arm — a mesh
+    /// that is present but empty — is the other half of `draw_mesh`'s condition
+    /// and was never covered.
+    #[test]
+    fn an_object_without_an_uploaded_mesh_is_not_drawable() {
+        let mut scene = Store::new();
+        let object = scene.add_object(desc());
+        assert_eq!(scene.object_count(), 1);
+        assert!(!scene.object_is_drawable(object));
+        assert_eq!(scene.draw_order().count(), 0);
+        assert!(scene.bounds().is_none());
+
+        // Present but empty: live handle, live mesh, nothing to draw.
+        let empty = scene.insert_mesh(StubMesh::empty());
+        let hollow = scene.add_object(desc_with(empty));
+        assert!(!scene.object_is_drawable(hollow));
+        assert_eq!(scene.draw_order().count(), 0);
+
+        // And a real one is drawable, so this is about the mesh and not a
+        // blanket refusal.
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let drawable = scene.add_object(desc_with(mesh));
+        assert!(scene.object_is_drawable(drawable));
+        assert_eq!(scene.draw_order().count(), 1);
+        assert!(scene.bounds().is_some());
+    }
+
+    /// `clear_meshes` must not touch object identity: that is the property that
+    /// makes an id handed to JavaScript survive a render-origin rebuild by
+    /// construction rather than by `sync_scene` happening to rebuild in order.
+    #[test]
+    fn clearing_meshes_keeps_object_handles_alive() {
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let object = scene.add_object(desc_with(mesh));
+        assert!(scene.object_is_drawable(object));
+
+        scene.clear_meshes();
+        assert_eq!(scene.object_count(), 1);
+        assert!(scene.objects.get(object.0).is_some());
+        // The handle lives, the mesh does not, so the object is undrawable
+        // rather than gone — the transient state a rebuild passes through.
+        assert!(!scene.object_is_drawable(object));
+
+        scene.clear();
+        assert_eq!(scene.object_count(), 0);
+        assert!(scene.objects.get(object.0).is_none());
+    }
+
+    /// The packed form is injective over the range it accepts, and refuses
+    /// rather than rounds outside it. A JavaScript `number` carries 53 exact
+    /// bits; the packing spends exactly those.
+    #[test]
+    fn the_packed_handle_is_exact_or_absent() {
+        let max = ObjectId(EntityId::new(
+            u32::MAX,
+            (1 << ObjectId::GENERATION_BITS) - 1,
+        ));
+        let bits = max.to_bits().expect("the largest accepted handle packs");
+        assert_eq!(bits, (1u64 << 53) - 1);
+        assert_eq!(
+            bits as f64 as u64, bits,
+            "f64 must carry it without rounding"
+        );
+
+        // Distinct handles that share an index, and handles that share a
+        // generation, must not collide.
+        let a = ObjectId(EntityId::new(7, 1)).to_bits();
+        let b = ObjectId(EntityId::new(7, 2)).to_bits();
+        let c = ObjectId(EntityId::new(8, 1)).to_bits();
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+
+        assert_eq!(
+            ObjectId(EntityId::new(0, 1 << ObjectId::GENERATION_BITS)).to_bits(),
+            None,
+            "a generation past the cap must refuse, not wrap"
+        );
+    }
+
+    /// The offset goes in one direction and `RenderPlacement` is where that is
+    /// written down. A model point at the origin lands at `-offset` in render
+    /// space, matching `RenderOrigin::to_render`.
+    #[test]
+    fn a_model_placement_narrows_by_exactly_the_offset() {
+        let origin = RenderOrigin::for_bounds(
+            DVec3::new(9_000.0, 9_000.0, 0.0),
+            DVec3::new(9_010.0, 9_010.0, 3.0),
+        )
+        .expect("finite bounds");
+        let placement = RenderPlacement::from_model(origin, DMat4::IDENTITY);
+        let rendered = placement.matrix().transform_point3(DVec3::ZERO);
+        assert_eq!(rendered, origin.to_render(DVec3::ZERO));
+        assert_eq!(
+            RenderPlacement::from_model(RenderOrigin::ZERO, DMat4::IDENTITY),
+            RenderPlacement::IDENTITY
+        );
+    }
+
+    /// `bounds` is in render space and reads the *drawn* set, so a placement
+    /// moves it and an undrawable object contributes nothing.
+    ///
+    /// New with `2.1b`: `bounds` had no test at all, because with nothing ever
+    /// drawable in `2.1`'s fixtures the only reachable assertion was `is_none`.
+    #[test]
+    fn bounds_cover_the_drawn_objects_and_follow_the_placement() {
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        scene.add_object(desc_with(mesh));
+
+        let (min, max) = scene.bounds().expect("one drawable object");
+        assert_eq!(min, DVec3::ZERO);
+        assert_eq!(max, DVec3::ONE);
+
+        // A second object, translated, must widen the box by exactly its offset.
+        scene.add_object(ObjectDesc {
+            mesh,
+            placement: RenderPlacement(DMat4::from_translation(DVec3::new(5.0, 0.0, 0.0))),
+            color: [1.0; 4],
+        });
+        let (min, max) = scene.bounds().expect("two drawable objects");
+        assert_eq!(min, DVec3::ZERO);
+        assert_eq!(max, DVec3::new(6.0, 1.0, 1.0));
+    }
+}

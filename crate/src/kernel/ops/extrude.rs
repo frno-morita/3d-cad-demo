@@ -6,11 +6,14 @@
 //! was the `#[cfg(test)]` stand-in for this; its winding, naming and orientation
 //! conventions are the reference here, its code is not.
 //!
-//! Per decision **D9**, the eight invariants tested by the legacy
-//! `crate::geometry::extrude` must each gain a counterpart test here before that
-//! module is deleted at the Phase 0 gate. The checklist in `PLAN.md` *is* the
-//! deletion gate; all eight are ported in the test module below, plus a direct
-//! volume cross-check against the oracle itself.
+//! Per decision **D9**, the eight invariants tested by the legacy f32
+//! `crate::geometry::extrude` each had to gain a counterpart test here before
+//! that module could be deleted. The checklist in `PLAN.md` *was* the deletion
+//! gate; all eight are ported in the test module below, grouped under the
+//! `D9, item N` comments. **The module itself is gone** — `0.8a` deleted it on
+//! 2026-08-07, and took with it the ninth item, a direct volume cross-check
+//! against the oracle, which by construction could not outlive the oracle. The
+//! ported eight are the invariants; that one was the handover.
 //!
 //! # The interface, and the two extensions it leaves room for (D12)
 //!
@@ -54,14 +57,14 @@
 //!
 //! [`Solid`]: crate::kernel::topo::Solid
 
-use crate::kernel::geom::{Line3, Plane};
-use crate::kernel::tol::Tolerance;
+use crate::kernel::geom::{Line2, Line3, Plane};
+use crate::kernel::tol::{unit, Tolerance};
 use crate::kernel::topo::carrier::{Curve, Surface};
 use crate::kernel::topo::entity::{EdgeUse, Orientation};
 use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, SolidId, VertexId};
 use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::Topology;
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use std::fmt;
 
 /// A closed planar profile: one outer ring plus zero or more hole rings, each a
@@ -211,6 +214,100 @@ pub enum ExtrudeError {
         /// Their separation, in metres.
         distance: f64,
     },
+    /// A hole ring is not inside the outer boundary, so it removes material
+    /// that was never there. Built anyway it is a solid whose volume is its
+    /// footprint *minus a rectangle somewhere else*, which
+    /// [`Defect::LoopNotContained`](crate::kernel::topo::Defect::LoopNotContained)
+    /// reports and this operation must not emit.
+    HoleOutsideBoundary {
+        /// Which ring; never `0`, since the outer boundary bounds itself.
+        ring: usize,
+        /// `profile_edge` ordinal of the segment leaving the escaping corner.
+        corner: u32,
+    },
+    /// Two hole rings overlap: a corner of one lies inside the other. Whether
+    /// one is wholly nested in the other or the two merely interpenetrate, the
+    /// material is removed twice and the caps are no longer simple.
+    OverlappingHoles {
+        /// The ring the offending corner belongs to.
+        ring: usize,
+        /// The hole ring that corner is inside.
+        within: usize,
+        /// `profile_edge` ordinal of the segment leaving that corner.
+        corner: u32,
+    },
+    /// A ring crosses itself, so it is not a simple closed curve and encloses
+    /// no well-defined area: the caps would self-overlap and the winding number
+    /// its area is taken from counts the crossed lobes with opposite signs.
+    /// Measured 2026-08-07: the quadrilateral `(0,0) (4,0) (0,3) (5,3)` builds
+    /// a solid of 1.5 m³ — the *difference* of its two lobes — and
+    /// [`validate_solid`](crate::kernel::topo::validate_solid) reports nothing.
+    SelfIntersectingRing {
+        /// Which ring.
+        ring: usize,
+        /// `profile_edge` ordinal of one of the two crossing segments.
+        first: u32,
+        /// ...and of the other.
+        second: u32,
+    },
+    /// Two rings of the profile cross, so neither contains the other and the
+    /// material one removes is not the material the other bounds.
+    ///
+    /// Distinct from [`Self::HoleOutsideBoundary`] and [`Self::OverlappingHoles`]
+    /// by what the *corners* say: those two are reached when a corner is on the
+    /// wrong side, this one when every corner is on the right side and an edge
+    /// between them is not. Measured 2026-08-07: two hole rings crossing in a
+    /// plus sign inside a 10x10 boundary, with no corner of either inside the
+    /// other, build a solid of 88 m³ where the truth is 89 — the 1 m² of overlap
+    /// is removed twice — with no defect reported.
+    CrossingRings {
+        /// The ring the first segment belongs to.
+        ring: usize,
+        /// The ring the second belongs to.
+        other: usize,
+        /// `profile_edge` ordinal of the crossing segment in `ring`.
+        first: u32,
+        /// ...and of the one in `other`.
+        second: u32,
+    },
+    /// Two profile segments pass within `join` of each other without crossing
+    /// cleanly, so whether the profile self-intersects has no answer.
+    ///
+    /// The segment-level counterpart of [`Self::IndeterminateContainment`], and
+    /// reported for its reason: this is the band in which two edges graze, run
+    /// along one another, or meet end-on, and deciding it by arithmetic would
+    /// settle by luck what the tolerance says is undecidable. Two segments that
+    /// share a *corner* are excluded by construction — adjacent segments of a
+    /// ring meet there, and [`Self::CoincidentCorners`] has already refused every
+    /// other coincidence.
+    IndeterminateCrossing {
+        /// `profile_edge` ordinal of one segment.
+        first: u32,
+        /// ...and of the other.
+        second: u32,
+        /// Their separation, in metres: at most `join`, or `NaN` if the
+        /// arithmetic itself failed.
+        distance: f64,
+    },
+    /// A corner of one ring lies within `join` of another ring's boundary, so it
+    /// is neither inside it nor outside it and containment has no answer.
+    ///
+    /// Reported rather than guessed: this is the band in which a hole is about
+    /// to graze its boundary, and picking either side of it silently would decide
+    /// by arithmetic what the tolerance says is undecidable. A hole that shares a
+    /// *corner* with another ring is [`Self::CoincidentCorners`], which is
+    /// checked first and is the more precise diagnosis.
+    IndeterminateContainment {
+        /// The ring the corner belongs to.
+        ring: usize,
+        /// The ring it grazes.
+        other: usize,
+        /// `profile_edge` ordinal of the segment leaving that corner.
+        corner: u32,
+        /// Distance from the corner to `other`'s boundary, in metres: at most
+        /// `join`, or `NaN` if the arithmetic itself failed.
+        distance: f64,
+    },
     /// A [`Topology`] builder refused a handle this operation had just created.
     ///
     /// Unreachable by construction — every handle passed to a builder was issued
@@ -253,6 +350,58 @@ impl fmt::Display for ExtrudeError {
             } => write!(
                 f,
                 "the corners at profile edges {first} and {second} are {distance} m apart"
+            ),
+            Self::HoleOutsideBoundary { ring, corner } => write!(
+                f,
+                "ring {ring} is not inside the outer boundary: its corner at profile edge \
+                 {corner} lies outside"
+            ),
+            Self::OverlappingHoles {
+                ring,
+                within,
+                corner,
+            } => write!(
+                f,
+                "ring {ring} overlaps ring {within}: its corner at profile edge {corner} lies \
+                 inside it"
+            ),
+            Self::SelfIntersectingRing {
+                ring,
+                first,
+                second,
+            } => write!(
+                f,
+                "ring {ring} crosses itself: its segments at profile edges {first} and {second} \
+                 intersect"
+            ),
+            Self::CrossingRings {
+                ring,
+                other,
+                first,
+                second,
+            } => write!(
+                f,
+                "ring {ring} crosses ring {other}: their segments at profile edges {first} and \
+                 {second} intersect"
+            ),
+            Self::IndeterminateCrossing {
+                first,
+                second,
+                distance,
+            } => write!(
+                f,
+                "the segments at profile edges {first} and {second} pass {distance} m apart, too \
+                 close to call crossing or clear"
+            ),
+            Self::IndeterminateContainment {
+                ring,
+                other,
+                corner,
+                distance,
+            } => write!(
+                f,
+                "ring {ring} grazes ring {other}: its corner at profile edge {corner} is \
+                 {distance} m from the boundary, too close to call inside or outside"
             ),
             Self::BuilderRefusedHandle => {
                 write!(f, "a topology builder refused a freshly issued handle")
@@ -409,6 +558,19 @@ impl Plan {
         }
 
         check_coincident_corners(&rings, tol)?;
+        // Every ring is coplanar by now, so the two profile-wide questions are
+        // asked in one 2D frame taken from the outer ring's own first segment.
+        let flat = flatten_profile(&rings, normal)?;
+        // After the coincident-corner check, never before: a hole sharing a
+        // corner with the boundary sits exactly in the undecidable band below,
+        // and `CoincidentCorners` is the more precise diagnosis of it.
+        check_hole_containment(&rings, &flat, tol)?;
+        // ...and after containment, never before. The two checks overlap — a
+        // hole that escapes its boundary usually crosses it on the way out —
+        // and the corner-level diagnosis is the more specific one, naming the
+        // corner that left and the ring it left. `check_crossing_segments` is
+        // what catches the profiles whose corners are all where they should be.
+        check_crossing_segments(&rings, &flat, tol)?;
 
         // A cap lies in the profile's plane, not perpendicular to the sweep, so
         // an oblique sweep leaves both caps parallel. `u x (n x u) = n |u|^2`,
@@ -769,6 +931,433 @@ fn check_coincident_corners(rings: &[Ring], tol: &Tolerance) -> Result<(), Extru
     Ok(())
 }
 
+/// Where a point sits relative to a ring.
+///
+/// Three-valued, not `bool`: the whole point of the check below is that a point
+/// within `join` of the ring has no answer, and a two-valued predicate would
+/// have to invent one. Same contract as
+/// [`shell_contains_point`](crate::kernel::topo::validate::shell_contains_point)
+/// and its planar sibling in `validate.rs`, which return `Option<bool>` for the
+/// same reason; this carries the measured distance as well, because
+/// [`ExtrudeError`] has to tell the user *how close*.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Containment {
+    Inside,
+    Outside,
+    /// Within `join` of the ring, so neither.
+    Indeterminate {
+        /// Distance to the ring, or `NaN` if the arithmetic failed.
+        distance: f64,
+    },
+}
+
+/// Every ring's corners in one orthonormal 2D frame taken from the profile
+/// itself.
+///
+/// Every ring is coplanar with unit `normal` by the time this runs, so the two
+/// profile-wide questions — containment and crossing — are both plane geometry,
+/// and both want the same projection. Computed once here rather than twice so
+/// that the two checks cannot drift onto different frames and disagree about
+/// where a corner is.
+///
+/// The frame comes from the outer ring's own first segment rather than from a
+/// world axis so that the numbers stay the profile's own: a footprint drawn on a
+/// tilted CPlane in Phase 5 projects with no axis-alignment luck to lose.
+///
+/// Named for the profile rather than for its rings because
+/// [`crate::geometry::triangulate::flatten_rings`] is a different operation —
+/// concatenating rings into one vertex list — and two functions with one name
+/// doing two things is how a reader ends up assuming the wrong contract.
+fn flatten_profile(rings: &[Ring], normal: DVec3) -> Result<Vec<Vec<DVec2>>, ExtrudeError> {
+    let origin = rings[0].corners[0];
+    // Non-degenerate: a collapsed segment is already `DegenerateProfileEdge`,
+    // and `Plane::new` accepts this very pair a few lines later.
+    let right =
+        unit(rings[0].corners[1] - origin).ok_or(ExtrudeError::DegenerateRing { ring: 0 })?;
+    let up = normal.cross(right);
+    if !up.is_finite() {
+        return Err(ExtrudeError::DegenerateRing { ring: 0 });
+    }
+    let flatten = |p: DVec3| DVec2::new((p - origin).dot(right), (p - origin).dot(up));
+    Ok(rings
+        .iter()
+        .map(|ring| ring.corners.iter().map(|&p| flatten(p)).collect())
+        .collect())
+}
+
+/// Every hole must lie inside the outer boundary, and no two holes may overlap.
+///
+/// The one profile question that is not local to a single ring, and the reason
+/// this function exists at all: every other check in [`Plan::new`] can be
+/// answered by looking at one ring, so leaving containment out left `extrude`
+/// able to build a 4x4 slab with a 1x1 "hole" six metres away from it — a solid
+/// measuring 30 m³ where the truth is 32 (`PLAN.md`, `0.4d`).
+///
+/// # How
+///
+/// A winding number over the flattened rings. No solid angle, no ray, and no
+/// direction to choose — the reason `0.4c` prefers winding over ray casting
+/// applies here and more strongly, because in the plane a crossing count would
+/// need tie-breaking rules at every vertex level with the point.
+///
+/// # What it does not catch, and what does (`0.4g`, 2026-08-07)
+///
+/// Containment is decided from **corners**, which bound a ring only because
+/// every profile edge here is straight — [`ExtrudeError::CurvedProfileEdge`] is
+/// the guard, rejected in [`ring_corners`] long before this runs, and it is
+/// what keeps a corner-wise answer exact rather than approximate. That guard is
+/// load-bearing (**D12**): the moment `Curve::Arc` becomes sweepable, a ring's
+/// corners no longer bound it and this predicate must move to the ring's
+/// segments in the same change, or it becomes silently wrong instead of merely
+/// incomplete. `an_arc_reaches_the_curved_edge_guard_before_containment` is the
+/// test that ties the two together.
+///
+/// Three families of profile are invisible from the corners alone, and every one
+/// of them is now refused by [`check_crossing_segments`], which runs straight
+/// after this and is where the reasoning lives:
+///
+/// - a ring that crosses **itself**;
+/// - two rings that interpenetrate with **no corner of either inside the
+///   other** — two crossed rectangles, say;
+/// - a hole whose corners are all inside a **concave** boundary but whose edges
+///   leave it through the reflex notch.
+///
+/// This check is **not** redundant now that the segment one exists, and must not
+/// be folded into it. It is the cheaper of the two, it runs first, and it
+/// produces the more specific diagnosis: a hole wholly outside its boundary
+/// crosses nothing at all, so only a corner test can see it, and a hole that
+/// escapes through an edge is better reported as the corner that left than as
+/// the two segments that happened to intersect.
+fn check_hole_containment(
+    rings: &[Ring],
+    flat: &[Vec<DVec2>],
+    tol: &Tolerance,
+) -> Result<(), ExtrudeError> {
+    if rings.len() < 2 {
+        return Ok(());
+    }
+    for (index, ring) in rings.iter().enumerate().skip(1) {
+        for (j, &corner) in flat[index].iter().enumerate() {
+            let corner_ordinal = ring.ordinals[j];
+            match ring_contains_point(&flat[0], corner, tol) {
+                Containment::Inside => {}
+                Containment::Outside => {
+                    return Err(ExtrudeError::HoleOutsideBoundary {
+                        ring: index,
+                        corner: corner_ordinal,
+                    })
+                }
+                Containment::Indeterminate { distance } => {
+                    return Err(ExtrudeError::IndeterminateContainment {
+                        ring: index,
+                        other: 0,
+                        corner: corner_ordinal,
+                        distance,
+                    })
+                }
+            }
+            // Quadratic in the holes, matching `check_coincident_corners` and
+            // for its reason: the profiles Phase 0 extrudes have tens of
+            // corners, and an index would be a second tolerance to keep in step
+            // with `join`. Checking every corner rather than one catches a
+            // partial overlap as well as full nesting, at no extra cost.
+            for other in (1..rings.len()).filter(|&other| other != index) {
+                match ring_contains_point(&flat[other], corner, tol) {
+                    Containment::Outside => {}
+                    Containment::Inside => {
+                        return Err(ExtrudeError::OverlappingHoles {
+                            ring: index,
+                            within: other,
+                            corner: corner_ordinal,
+                        })
+                    }
+                    Containment::Indeterminate { distance } => {
+                        return Err(ExtrudeError::IndeterminateContainment {
+                            ring: index,
+                            other,
+                            corner: corner_ordinal,
+                            distance,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where `p` sits relative to the 2D ring, by the **signed angle sum**.
+///
+/// The turn accumulated walking the ring as seen from `p` is `±2π` when `p` is
+/// enclosed and `0` when it is not, whatever the ring's winding and whether or
+/// not it is convex — so the test is `|turn| > π`, comfortably clear of both.
+/// The band check runs first and returns early, which is what keeps every
+/// `atan2` term away from its singularity at `p` on the ring.
+fn ring_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Containment {
+    for (index, &from) in ring.iter().enumerate() {
+        let distance = segment_distance(from, ring[(index + 1) % ring.len()], p);
+        if !distance.is_finite() || distance <= tol.join() {
+            return Containment::Indeterminate { distance };
+        }
+    }
+    let mut turned = 0.0;
+    for (index, &from) in ring.iter().enumerate() {
+        let (a, b) = (from - p, ring[(index + 1) % ring.len()] - p);
+        turned += a.perp_dot(b).atan2(a.dot(b));
+    }
+    if !turned.is_finite() {
+        // Unreachable: every term is finite once the band check above has
+        // passed. Kept because `NaN > PI` is false, which would report an
+        // escaped hole as safely outside — the failure this whole function
+        // exists to prevent.
+        return Containment::Indeterminate { distance: f64::NAN };
+    }
+    if turned.abs() > std::f64::consts::PI {
+        Containment::Inside
+    } else {
+        Containment::Outside
+    }
+}
+
+/// Distance from `p` to the segment `from -> to`, clamped to its ends. `NaN` for
+/// non-finite input, which fails every `<=` and so cannot silence a check.
+fn segment_distance(from: DVec2, to: DVec2, p: DVec2) -> f64 {
+    let along = to - from;
+    let length_squared = along.length_squared();
+    if !length_squared.is_finite() || length_squared <= 0.0 {
+        return (p - from).length();
+    }
+    let t = ((p - from).dot(along) / length_squared).clamp(0.0, 1.0);
+    (p - (from + along * t)).length()
+}
+
+/// One profile edge, projected into the profile's own 2D frame.
+///
+/// An enum over a single variant, and deliberately so (**D12**). The traversal
+/// in [`check_crossing_segments`] asks one question — "do these two edges
+/// cross?" — of every pair of edges, and routes it through [`edges_cross`].
+/// When [`ExtrudeError::CurvedProfileEdge`] is lifted and a swept arc becomes
+/// legal, an in-plane arc arrives here as a second variant and the pairwise
+/// dispatch grows a `(Segment, Arc)` and an `(Arc, Arc)` arm. The traversal, the
+/// pair enumeration, the adjacency rule and the diagnoses are untouched by that
+/// change, which is the property this shape exists for; a bare [`Line2`] here
+/// would put the arc case in the traversal instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FlatEdge {
+    Segment(Line2),
+}
+
+/// Whether two profile edges cross.
+///
+/// Three-valued for [`Containment`]'s reason: two edges within `join` of each
+/// other but not cleanly crossing have no answer, and a two-valued predicate
+/// would have to invent one — in the direction that lets a bad profile through,
+/// since "not crossing" is the permissive reply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Crossing {
+    /// Further apart than `join` everywhere, so they cannot meet.
+    Clear,
+    /// They intersect, unambiguously: each edge's ends are clear of the other's
+    /// carrier line by more than `join`, on opposite sides.
+    Crosses,
+    /// Within `join` of one another without crossing cleanly.
+    Indeterminate {
+        /// Their separation, or `NaN` if the arithmetic failed.
+        distance: f64,
+    },
+}
+
+/// No two profile edges may cross.
+///
+/// # Why this exists beside [`check_hole_containment`]
+///
+/// Containment reads **corners**, and a corner-wise answer is blind to a ring
+/// whose corners are all where they should be and whose *edges* are not. Three
+/// families of profile live in that blind spot, and all three were measured on
+/// 2026-08-07 rather than argued: each built a solid, each reported a plausible
+/// volume, and for each
+/// [`validate_solid`](crate::kernel::topo::validate_solid) returned **no
+/// defects at all**.
+///
+/// | Profile | Built | Truth |
+/// | --- | --- | --- |
+/// | L-plan with a triangular hole spanning its reflex notch | 2.7 m³ | 3.2 m³ |
+/// | 10x10 slab, two hole rings crossing in a plus sign | 88 m³ | 89 m³ |
+/// | the self-crossing quadrilateral `(0,0) (4,0) (0,3) (5,3)` | 1.5 m³ | no solid exists |
+///
+/// The last column is the point of the row: nothing downstream disagreed.
+/// `0.4c`'s `check_loop_containment` in `validate.rs` tests a hole loop's
+/// corners against its boundary exactly as `check_hole_containment` does, so the
+/// producer and the validator share this gap rather than covering for each
+/// other — the usual "`extrude` promises never to build one, `validate_solid`
+/// catches whoever does anyway" division does not hold, because both halves were
+/// written from corners.
+///
+/// # How
+///
+/// Every pair of profile edges that does not share a corner, which is the
+/// quadratic form and matches the reasoning already recorded for
+/// [`check_coincident_corners`]: the profiles Phase 0 extrudes have tens of
+/// corners, and a sweep line would be a second set of degenerate cases to keep
+/// in step with `join`.
+///
+/// Adjacent edges of a ring are skipped because meeting at a shared corner is
+/// what a ring *is*. Nothing else is skipped: two edges of one ring are as able
+/// to cross as two edges of different rings, and every other coincidence between
+/// corners has already been refused by [`check_coincident_corners`], so a pair
+/// reaching here shares no endpoint by construction.
+fn check_crossing_segments(
+    rings: &[Ring],
+    flat: &[Vec<DVec2>],
+    tol: &Tolerance,
+) -> Result<(), ExtrudeError> {
+    let mut edges: Vec<ProfileEdge> = Vec::new();
+    for (index, (ring, corners)) in rings.iter().zip(flat).enumerate() {
+        let n = corners.len();
+        for j in 0..n {
+            edges.push(ProfileEdge {
+                ring: index,
+                index: j,
+                ordinal: ring.ordinals[j],
+                geometry: FlatEdge::Segment(Line2::new(corners[j], corners[(j + 1) % n])),
+            });
+        }
+    }
+
+    for (position, first) in edges.iter().enumerate() {
+        for second in &edges[position + 1..] {
+            if first.ring == second.ring
+                && adjacent(first.index, second.index, flat[first.ring].len())
+            {
+                continue;
+            }
+            match edges_cross(first.geometry, second.geometry, tol) {
+                Crossing::Clear => {}
+                Crossing::Crosses if first.ring == second.ring => {
+                    return Err(ExtrudeError::SelfIntersectingRing {
+                        ring: first.ring,
+                        first: first.ordinal,
+                        second: second.ordinal,
+                    })
+                }
+                Crossing::Crosses => {
+                    return Err(ExtrudeError::CrossingRings {
+                        ring: first.ring,
+                        other: second.ring,
+                        first: first.ordinal,
+                        second: second.ordinal,
+                    })
+                }
+                Crossing::Indeterminate { distance } => {
+                    return Err(ExtrudeError::IndeterminateCrossing {
+                        first: first.ordinal,
+                        second: second.ordinal,
+                        distance,
+                    })
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One profile edge, with everything needed to name it in a diagnosis.
+///
+/// `index` is the position within its ring — traversal order, so adjacency is a
+/// question about it — while `ordinal` is the input-wire `profile_edge` the
+/// diagnosis quotes. The two differ whenever a ring was reoriented, and reporting
+/// the wrong one would name a segment the user never drew.
+struct ProfileEdge {
+    ring: usize,
+    index: usize,
+    ordinal: u32,
+    geometry: FlatEdge,
+}
+
+/// Whether edges `i` and `j` of an `n`-edge ring meet at a corner.
+fn adjacent(i: usize, j: usize, n: usize) -> bool {
+    (i + 1) % n == j || (j + 1) % n == i
+}
+
+/// Whether two profile edges cross, dispatched on what they are.
+///
+/// The single point where edge geometry is interpreted, so that lifting the
+/// curved-profile guard adds arms here rather than anywhere else — see
+/// [`FlatEdge`].
+fn edges_cross(a: FlatEdge, b: FlatEdge, tol: &Tolerance) -> Crossing {
+    match (a, b) {
+        (FlatEdge::Segment(a), FlatEdge::Segment(b)) => segments_cross(a, b, tol),
+    }
+}
+
+/// Whether two 2D segments cross, by the **straddle test**, tolerance-scaled.
+///
+/// Two segments intersect exactly when each straddles the other's carrier line,
+/// which is the textbook predicate. What is not textbook is the margin: an
+/// endpoint is required to clear the other carrier by more than `join` before
+/// its side counts, so `Crosses` is only ever returned for a crossing that
+/// survives being nudged by the distance at which two points are one point.
+/// Everything closer than that falls through to the band test below and is
+/// reported as undecidable rather than resolved by the sign of a float.
+///
+/// The order matters: a genuine crossing has separation zero, so asking
+/// "do they straddle?" first and "how far apart are they?" second is what keeps
+/// a clean crossing out of the undecidable band it would otherwise land in.
+fn segments_cross(a: Line2, b: Line2, tol: &Tolerance) -> Crossing {
+    let join = tol.join();
+    if straddles(a, b, join) && straddles(b, a, join) {
+        return Crossing::Crosses;
+    }
+    // Two segments that do not cross are nearest at an endpoint of one of them,
+    // so four point-to-segment distances are the whole minimum.
+    let distances = [
+        segment_distance(b.start, b.end, a.start),
+        segment_distance(b.start, b.end, a.end),
+        segment_distance(a.start, a.end, b.start),
+        segment_distance(a.start, a.end, b.end),
+    ];
+    if distances.iter().any(|d| !d.is_finite()) {
+        // Unreachable: a non-finite corner already made its own segment
+        // `DegenerateProfileEdge`. Kept because `inf > join` is *true*, which
+        // would report the pair as safely clear — the permissive answer, and the
+        // failure this whole function exists to prevent.
+        return Crossing::Indeterminate { distance: f64::NAN };
+    }
+    let distance = distances.into_iter().fold(f64::INFINITY, f64::min);
+    if distance > join {
+        Crossing::Clear
+    } else {
+        Crossing::Indeterminate { distance }
+    }
+}
+
+/// True when `other`'s two ends lie on opposite sides of `line`'s carrier, each
+/// more than `clearance` away from it.
+fn straddles(line: Line2, other: Line2, clearance: f64) -> bool {
+    let (start, end) = (
+        side_distance(line, other.start),
+        side_distance(line, other.end),
+    );
+    start.abs() > clearance && end.abs() > clearance && (start < 0.0) != (end < 0.0)
+}
+
+/// Signed perpendicular distance from `p` to `line`'s carrier, in metres,
+/// positive to the left of `start -> end`.
+///
+/// A distance rather than the bare cross product, because `clearance` is in
+/// metres: comparing an area against a length is the category error `validate.rs`
+/// warns about, and it would make the margin depend on how long the segment
+/// happens to be. `NaN` when the segment has no direction, which fails every
+/// comparison in [`straddles`] and so can only make it answer `false`.
+fn side_distance(line: Line2, p: DVec2) -> f64 {
+    let along = line.end - line.start;
+    let length = along.length();
+    if !length.is_finite() || length <= 0.0 {
+        return f64::NAN;
+    }
+    along.perp_dot(p - line.start) / length
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,7 +1366,7 @@ mod tests {
     use crate::kernel::topo::id::NameRole;
     use crate::kernel::topo::validate::{euler_counts, validate_solid};
     use crate::kernel::topo::Face;
-    use glam::{DVec2, Vec2};
+    use glam::DVec2;
 
     fn tol() -> Tolerance {
         Tolerance::default()
@@ -921,28 +1510,16 @@ mod tests {
         assert_eq!(topo.solid_volume(solid), Some(15.0));
     }
 
-    /// D9 keeps `geometry/extrude.rs` until the gate as a **cross-check
-    /// oracle**: the B-rep extrude must agree with it on volume for the same
-    /// footprint. This is that check, and it is why the module may then go.
-    #[test]
-    fn volume_agrees_with_the_legacy_oracle_it_replaces() {
-        let (topo, solid) = prism(&l_plan(), &[], DVec3::Z * 3.0);
-        let footprint: Vec<Vec2> = l_plan()
-            .iter()
-            .map(|p| Vec2::new(p.x as f32, p.y as f32))
-            .collect();
-        let legacy = crate::geometry::extrude::extrude_polygon(&footprint, 0.0, 3.0, [0.5; 3]);
-        let (exact, approximate) = (
-            topo.solid_volume(solid).expect("live solid"),
-            f64::from(legacy.signed_volume()),
-        );
-        // The oracle is f32 and triangulated; 1e-5 relative is its resolution,
-        // not ours.
-        assert!(
-            (exact - approximate).abs() < 1e-5 * exact,
-            "B-rep {exact} m3 vs mesh {approximate} m3"
-        );
-    }
+    // `volume_agrees_with_the_legacy_oracle_it_replaces` stood here: it built
+    // the same L-plan through `geometry::extrude::extrude_polygon` and required
+    // the two volumes to agree to 1e-5 relative. `0.8a` deleted it with the
+    // module it called, as D9 says it should be — an oracle test is the one kind
+    // that cannot be kept when the oracle goes, and freezing its number would
+    // have frozen an f32 mesh's answer rather than a fact about extrusion. What
+    // it measured is not lost: the volume of this exact footprint is asserted
+    // against arithmetic in `concave_footprint_volume_is_correct` above and in
+    // `crate/tests/gate.rs`, which is the stronger form — the oracle shared this
+    // module's triangulator, so agreement never ruled out a shared bug.
 
     // -- D9, item 5: unit-length normals ----------------------------------
 
@@ -993,7 +1570,8 @@ mod tests {
 
     // -- D9, item 8: rectangle centring -----------------------------------
 
-    /// The legacy `extrude_rect` centred its rectangle on the origin itself.
+    /// The legacy `geometry::extrude::extrude_rect` — deleted by `0.8a` —
+    /// centred its rectangle on the origin itself.
     /// The B-rep counterpart of that invariant is that extrusion moves nothing:
     /// the profile's coordinates are reproduced exactly, so a caller that wants
     /// a centred box centres its profile and gets one.
@@ -1228,6 +1806,69 @@ mod tests {
                 Profile::polygon(&[DVec3::ZERO, DVec3::X, DVec3::X * 2.0], &[]),
                 DVec3::Z,
             ),
+            // Containment is the last check and the one most likely to be
+            // written after the arenas have been touched, so it is the one this
+            // invariant most needs to cover. One profile per new variant.
+            (
+                Profile::polygon(
+                    &rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0),
+                    &[&rectangle(DVec2::splat(10.0), DVec2::splat(11.0), 0.0)],
+                ),
+                DVec3::Z,
+            ),
+            (
+                Profile::polygon(
+                    &rectangle(DVec2::ZERO, DVec2::splat(10.0), 0.0),
+                    &[
+                        &rectangle(DVec2::ONE, DVec2::splat(8.0), 0.0),
+                        &rectangle(DVec2::splat(3.0), DVec2::splat(5.0), 0.0),
+                    ],
+                ),
+                DVec3::Z,
+            ),
+            (
+                Profile::polygon(
+                    &rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0),
+                    &[&rectangle(DVec2::new(0.0, 2.0), DVec2::new(1.0, 3.0), 0.0)],
+                ),
+                DVec3::Z,
+            ),
+            // `0.4g`'s three, and for the same reason: the crossing check is
+            // now the *last* one, so it is the one an arena-touching draft
+            // would break first.
+            (
+                Profile::polygon(
+                    &[
+                        DVec3::new(0.0, 0.0, 0.0),
+                        DVec3::new(4.0, 0.0, 0.0),
+                        DVec3::new(0.0, 3.0, 0.0),
+                        DVec3::new(5.0, 3.0, 0.0),
+                    ],
+                    &[],
+                ),
+                DVec3::Z,
+            ),
+            (
+                Profile::polygon(
+                    &rectangle(DVec2::ZERO, DVec2::splat(10.0), 0.0),
+                    &[
+                        &rectangle(DVec2::new(2.0, 4.0), DVec2::new(8.0, 5.0), 0.0),
+                        &rectangle(DVec2::new(4.0, 2.0), DVec2::new(5.0, 8.0), 0.0),
+                    ],
+                ),
+                DVec3::Z,
+            ),
+            (
+                Profile::polygon(
+                    &l_plan(),
+                    &[&[
+                        DVec3::new(0.2, 0.5, 0.0),
+                        DVec3::new(2.5, 0.5, 0.0),
+                        DVec3::new(0.5, 2.5, 0.0),
+                    ]],
+                ),
+                DVec3::Z,
+            ),
         ] {
             assert!(extrude(&mut topo, &profile, sweep, F, &tol()).is_err());
             assert_eq!(topo, before, "a rejected extrusion must add nothing");
@@ -1373,10 +2014,67 @@ mod tests {
                 second: 4,
                 distance: 0.0,
             },
+            ExtrudeError::HoleOutsideBoundary { ring: 1, corner: 5 },
+            ExtrudeError::OverlappingHoles {
+                ring: 2,
+                within: 1,
+                corner: 9,
+            },
+            ExtrudeError::IndeterminateContainment {
+                ring: 1,
+                other: 0,
+                corner: 5,
+                distance: 1e-6,
+            },
+            ExtrudeError::SelfIntersectingRing {
+                ring: 0,
+                first: 1,
+                second: 3,
+            },
+            ExtrudeError::CrossingRings {
+                ring: 1,
+                other: 2,
+                first: 6,
+                second: 11,
+            },
+            ExtrudeError::IndeterminateCrossing {
+                first: 2,
+                second: 7,
+                distance: 1e-6,
+            },
             ExtrudeError::BuilderRefusedHandle,
         ] {
             assert!(!format!("{error}").is_empty());
         }
+        // The containment errors have to name the ring that offended and the
+        // one it offended against, or a Phase 3 tool cannot highlight anything.
+        let rendered = format!(
+            "{}",
+            ExtrudeError::OverlappingHoles {
+                ring: 2,
+                within: 1,
+                corner: 9,
+            }
+        );
+        assert!(
+            rendered.contains("ring 2") && rendered.contains("ring 1"),
+            "{rendered}"
+        );
+        // The crossing errors name both segments, since neither one alone is
+        // the fault: a Phase 3 tool has to highlight the pair.
+        let rendered = format!(
+            "{}",
+            ExtrudeError::CrossingRings {
+                ring: 1,
+                other: 2,
+                first: 6,
+                second: 11,
+            }
+        );
+        assert!(
+            rendered.contains('6') && rendered.contains("11"),
+            "{rendered}"
+        );
     }
 
     // -- The maths the module rests on -------------------------------------
@@ -1422,5 +2120,676 @@ mod tests {
         // A 1 km sliver 1 nm wide: area 1e-6 m² again, and collapsed.
         let sliver = rectangle(DVec2::ZERO, DVec2::new(1e3, 1e-9), 0.0);
         assert!(unit_normal(&sliver, vector_area(&sliver), &tol()).is_none());
+    }
+
+    // -- Hole containment: the legitimate cases first ----------------------
+    //
+    // The likely failure of a containment check is a false positive that makes
+    // `extrude` unusable, so the profiles that must keep building come before
+    // the ones that must stop. `a_hole_wound_like_a_boundary_is_reoriented_too`
+    // and `hole_walls_continue_the_outer_rings_numbering` above are part of this
+    // guard and must stay green.
+
+    /// A winding number is signed, so a check written as "positive turn" instead
+    /// of "|turn| > pi" would reject exactly the holes `extrude` reorients —
+    /// which is every hole, since they are wound clockwise about the normal.
+    #[test]
+    fn a_hole_inside_the_boundary_still_builds_either_way_round() {
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0);
+        let anticlockwise = rectangle(DVec2::ONE, DVec2::splat(3.0), 0.0);
+        let mut clockwise = anticlockwise.clone();
+        clockwise.reverse();
+        let mut reversed_outer = outer.clone();
+        reversed_outer.reverse();
+        for boundary in [outer, reversed_outer] {
+            for hole in [anticlockwise.clone(), clockwise.clone()] {
+                let (topo, solid) = prism(&boundary, &[&hole], DVec3::Z * 2.0);
+                assert_eq!(topo.solid_volume(solid), Some(24.0));
+            }
+        }
+    }
+
+    /// Two disjoint holes are the ordinary case for a wall with two openings,
+    /// and they are what a hole-versus-hole check gets wrong first.
+    #[test]
+    fn two_disjoint_holes_both_build() {
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(10.0), 0.0);
+        let left = rectangle(DVec2::ONE, DVec2::splat(3.0), 0.0);
+        let right = rectangle(DVec2::splat(6.0), DVec2::splat(8.0), 0.0);
+        let (topo, solid) = prism(&outer, &[&left, &right], DVec3::Z);
+        assert_eq!(topo.solid_volume(solid), Some(100.0 - 4.0 - 4.0));
+    }
+
+    /// A concave boundary is where a convexity assumption would show: the
+    /// winding number handles the reflex corner, a half-plane test would not.
+    #[test]
+    fn a_hole_inside_a_concave_boundary_builds() {
+        // Inside the L-plan's bottom leg, which spans x 0..3 by y 0..1.
+        let hole = rectangle(DVec2::new(1.5, 0.25), DVec2::new(2.5, 0.75), 0.0);
+        let (topo, solid) = prism(&l_plan(), &[&hole], DVec3::Z * 3.0);
+        // Area 5 m² less a 1.0 x 0.5 opening, times 3 m.
+        let volume = topo.solid_volume(solid).expect("live solid");
+        assert!((volume - 13.5).abs() < 1e-12, "{volume}");
+    }
+
+    /// `join` is 10 um. A millimetre of masonry between an opening and the edge
+    /// of its wall is a hundred times that and must not be called ambiguous.
+    #[test]
+    fn a_hole_a_millimetre_from_the_boundary_builds() {
+        let outer = rectangle(DVec2::ZERO, DVec2::ONE, 0.0);
+        let hole = rectangle(DVec2::splat(1e-3), DVec2::splat(1.0 - 1e-3), 0.0);
+        let (topo, solid) = prism(&outer, &[&hole], DVec3::Z);
+        let expected = 1.0 - (1.0 - 2e-3) * (1.0 - 2e-3);
+        let volume = topo.solid_volume(solid).expect("live solid");
+        assert!((volume - expected).abs() < 1e-12, "{volume} vs {expected}");
+    }
+
+    /// The projection is taken from the profile's own frame, not from a world
+    /// axis, so a footprint on a tilted plane — the Phase 5 CPlane case — must
+    /// give the same answers. Neither ring is axis-aligned here and the sweep is
+    /// along the profile normal.
+    #[test]
+    fn containment_holds_on_a_plane_with_no_axis_alignment() {
+        let e1 = DVec3::new(1.0, 1.0, 0.0).normalize();
+        let e2 = DVec3::new(-1.0, 1.0, 1.0).normalize();
+        assert!(e1.dot(e2).abs() < 1e-15, "the frame must be orthonormal");
+        let base = DVec3::new(-7.0, 3.0, 11.0);
+        let place = |ring: &[DVec3]| -> Vec<DVec3> {
+            ring.iter().map(|p| base + e1 * p.x + e2 * p.y).collect()
+        };
+        let outer = place(&rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0));
+        let sweep = e1.cross(e2) * 2.0;
+
+        let inside = place(&rectangle(DVec2::ONE, DVec2::splat(3.0), 0.0));
+        let (topo, solid) = prism(&outer, &[&inside], sweep);
+        let volume = topo.solid_volume(solid).expect("live solid");
+        assert!((volume - 24.0).abs() < 1e-12, "{volume}");
+
+        // ...and the escaping hole is still caught once tilted.
+        let escaped = place(&rectangle(DVec2::splat(10.0), DVec2::splat(11.0), 0.0));
+        let mut topo = Topology::new();
+        assert!(matches!(
+            extrude(
+                &mut topo,
+                &Profile::polygon(&outer, &[&escaped]),
+                sweep,
+                F,
+                &tol()
+            ),
+            Err(ExtrudeError::HoleOutsideBoundary { ring: 1, .. })
+        ));
+    }
+
+    // -- Hole containment: the profiles that must now be refused ------------
+
+    /// The measured case from `PLAN.md`: a 4x4 slab with a 1x1 "hole" six metres
+    /// clear of it. `extrude` built it, `solid_volume` reported **30 m³** where
+    /// the truth is 32, and `0.4c` now reports two `LoopNotContained` for it.
+    /// The producer must refuse it outright.
+    #[test]
+    fn a_hole_outside_the_boundary_is_rejected() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0);
+        let hole = rectangle(DVec2::splat(10.0), DVec2::splat(11.0), 0.0);
+        assert!(matches!(
+            extrude(
+                &mut topo,
+                &Profile::polygon(&outer, &[&hole]),
+                DVec3::Z * 2.0,
+                F,
+                &tol()
+            ),
+            Err(ExtrudeError::HoleOutsideBoundary { ring: 1, .. })
+        ));
+        assert_eq!(topo, Topology::new(), "and nothing was built on the way");
+    }
+
+    /// Straddling is the case a "one corner inside means contained" shortcut
+    /// would wave through: half this hole's corners are inside the boundary.
+    #[test]
+    fn a_hole_straddling_the_boundary_is_rejected() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0);
+        let hole = rectangle(DVec2::new(2.0, 1.0), DVec2::new(6.0, 3.0), 0.0);
+        assert!(matches!(
+            extrude(
+                &mut topo,
+                &Profile::polygon(&outer, &[&hole]),
+                DVec3::Z,
+                F,
+                &tol()
+            ),
+            Err(ExtrudeError::HoleOutsideBoundary { ring: 1, .. })
+        ));
+    }
+
+    /// A hole inside another hole removes material that is already gone.
+    #[test]
+    fn a_hole_nested_in_another_hole_is_rejected() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(10.0), 0.0);
+        let big = rectangle(DVec2::ONE, DVec2::splat(8.0), 0.0);
+        let small = rectangle(DVec2::splat(3.0), DVec2::splat(5.0), 0.0);
+        assert!(matches!(
+            extrude(
+                &mut topo,
+                &Profile::polygon(&outer, &[&big, &small]),
+                DVec3::Z,
+                F,
+                &tol()
+            ),
+            // Ring 2 is inside ring 1; both are inside the boundary.
+            Err(ExtrudeError::OverlappingHoles {
+                ring: 2,
+                within: 1,
+                ..
+            })
+        ));
+        assert_eq!(topo, Topology::new());
+    }
+
+    /// Partial overlap, which full-nesting-only logic would miss: two openings
+    /// that share a corner region, each with corners inside the other.
+    #[test]
+    fn two_partly_overlapping_holes_are_rejected() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(10.0), 0.0);
+        let left = rectangle(DVec2::ONE, DVec2::splat(5.0), 0.0);
+        let right = rectangle(DVec2::splat(4.0), DVec2::splat(8.0), 0.0);
+        assert!(matches!(
+            extrude(
+                &mut topo,
+                &Profile::polygon(&outer, &[&left, &right]),
+                DVec3::Z,
+                F,
+                &tol()
+            ),
+            Err(ExtrudeError::OverlappingHoles { .. })
+        ));
+    }
+
+    /// A hole corner landing *on* a boundary edge, away from any boundary
+    /// corner, so `CoincidentCorners` cannot see it. Neither inside nor
+    /// outside, and reported as such rather than resolved by arithmetic.
+    #[test]
+    fn a_hole_corner_on_the_boundary_is_reported_as_undecidable() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0);
+        // Corners at x = 0 sit on the boundary's left edge, between its corners.
+        let hole = rectangle(DVec2::new(0.0, 2.0), DVec2::new(1.0, 3.0), 0.0);
+        let error = extrude(
+            &mut topo,
+            &Profile::polygon(&outer, &[&hole]),
+            DVec3::Z,
+            F,
+            &tol(),
+        )
+        .expect_err("a grazing hole has no containment answer");
+        let ExtrudeError::IndeterminateContainment {
+            ring,
+            other,
+            distance,
+            ..
+        } = error
+        else {
+            panic!("{error} should be indeterminate containment")
+        };
+        assert_eq!((ring, other), (1, 0));
+        assert!(distance <= tol().join(), "{distance} m is not in the band");
+    }
+
+    /// A hole sharing a *corner* with the boundary is in the same band, but
+    /// `CoincidentCorners` names it precisely and runs first. Ordering, not
+    /// preference: this is `a_hole_touching_the_boundary_is_rejected`'s profile.
+    #[test]
+    fn a_shared_corner_is_still_diagnosed_as_coincident_not_undecidable() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0);
+        let hole = rectangle(DVec2::ZERO, DVec2::splat(2.0), 0.0);
+        assert!(matches!(
+            extrude(
+                &mut topo,
+                &Profile::polygon(&outer, &[&hole]),
+                DVec3::Z,
+                F,
+                &tol()
+            ),
+            Err(ExtrudeError::CoincidentCorners { .. })
+        ));
+    }
+
+    /// **D12's guard, made a test.** Containment reads corners, which bound a
+    /// ring only while every edge is straight. An arc must therefore never
+    /// reach it: `CurvedProfileEdge` is raised in `ring_corners`, before any
+    /// question about the whole profile is asked. If this ever reports
+    /// containment instead, corner-wise containment has become silently wrong
+    /// and must move to the ring's segments.
+    #[test]
+    fn an_arc_reaches_the_curved_edge_guard_before_containment() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0);
+        // A hole ring far outside the boundary *and* curved: both faults at
+        // once, so the assertion is about which one is reported.
+        let far = rectangle(DVec2::splat(10.0), DVec2::splat(11.0), 0.0);
+        let mut ring = polygon_ring(&far);
+        ring[0] = Curve::Arc(
+            Arc::from_three_points(
+                DVec3::new(10.0, 10.0, 0.0),
+                DVec3::new(10.5, 9.8, 0.0),
+                DVec3::new(11.0, 10.0, 0.0),
+                &tol(),
+            )
+            .expect("three non-collinear points"),
+        );
+        assert_eq!(
+            extrude(
+                &mut topo,
+                &Profile::new(polygon_ring(&outer), vec![ring]),
+                DVec3::Z,
+                F,
+                &tol()
+            ),
+            Err(ExtrudeError::CurvedProfileEdge { ring: 1, edge: 0 })
+        );
+    }
+
+    // -- Crossing segments: the three profiles corners cannot see ----------
+    //
+    // Each of the three built a solid before `0.4g`, each reported a plausible
+    // volume, and for each `validate_solid` reported nothing at all. The
+    // measured numbers are in every test below, because "it is rejected now" is
+    // only half the record — the other half is what used to come out instead.
+
+    /// The self-crossing case. Corner-wise checks cannot see it at all: there is
+    /// one ring, so containment does not even run.
+    ///
+    /// The ring is deliberately asymmetric. A symmetric bowtie has two lobes of
+    /// equal area and opposite winding, so its vector area vanishes and
+    /// `DegenerateRing` catches it for an unrelated reason — which would make
+    /// this test pass without the check it is written for.
+    ///
+    /// Measured 2026-08-07: this profile built a solid of **1.5 m³**, the
+    /// difference of its two lobes, with **no defects reported**. There is no
+    /// right answer to compare that against; a self-crossing outline bounds no
+    /// solid.
+    #[test]
+    fn a_ring_that_crosses_itself_is_rejected() {
+        let twisted = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(4.0, 0.0, 0.0),
+            DVec3::new(0.0, 3.0, 0.0),
+            DVec3::new(5.0, 3.0, 0.0),
+        ];
+        let mut reversed = twisted;
+        reversed.reverse();
+        for ring in [twisted, reversed] {
+            let mut topo = Topology::new();
+            let error = extrude(
+                &mut topo,
+                &Profile::polygon(&ring, &[]),
+                DVec3::Z,
+                F,
+                &tol(),
+            )
+            .expect_err("a ring crossing itself bounds nothing");
+            let ExtrudeError::SelfIntersectingRing {
+                ring: which,
+                first,
+                second,
+            } = error
+            else {
+                panic!("{error} should be a self-intersecting ring")
+            };
+            assert_eq!(which, 0);
+            // Segments 1 and 3 of the *input* are the crossing pair, and they
+            // are still 1 and 3 when the ring is drawn the other way round:
+            // ordinals name input curves, not traversal positions.
+            assert_eq!(
+                [first.min(second), first.max(second)],
+                [1, 3],
+                "the ordinals must name the input curves that cross"
+            );
+            assert_eq!(topo, Topology::new(), "and nothing was built on the way");
+        }
+    }
+
+    /// Two rings interpenetrating with **no corner of either inside the other**
+    /// — the case a corner test cannot reach by construction, not merely one it
+    /// happens to miss.
+    ///
+    /// Two hole rings crossing in a plus sign: every corner of each sits in the
+    /// arm of the other's cross, outside it. Measured 2026-08-07: **88 m³**
+    /// where the truth is 89, the 1 m² of overlap removed twice, and **no
+    /// defects reported**.
+    #[test]
+    fn two_rings_that_cross_with_no_corner_inside_either_are_rejected() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(10.0), 0.0);
+        let across = rectangle(DVec2::new(2.0, 4.0), DVec2::new(8.0, 5.0), 0.0);
+        let down = rectangle(DVec2::new(4.0, 2.0), DVec2::new(5.0, 8.0), 0.0);
+        // The premise, asserted rather than assumed: containment has nothing to
+        // say about this profile, so the segment check is the only thing that
+        // can refuse it.
+        for (ring, other) in [(&across, &down), (&down, &across)] {
+            for corner in ring.iter() {
+                let flat: Vec<DVec2> = other.iter().map(|p| DVec2::new(p.x, p.y)).collect();
+                assert_eq!(
+                    ring_contains_point(&flat, DVec2::new(corner.x, corner.y), &tol()),
+                    Containment::Outside,
+                    "no corner of either ring is inside the other"
+                );
+            }
+        }
+        let error = extrude(
+            &mut topo,
+            &Profile::polygon(&outer, &[&across, &down]),
+            DVec3::Z,
+            F,
+            &tol(),
+        )
+        .expect_err("two crossing holes remove the same material twice");
+        assert!(
+            matches!(
+                error,
+                ExtrudeError::CrossingRings {
+                    ring: 1,
+                    other: 2,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(topo, Topology::new());
+    }
+
+    /// The measured case `0.4d` named and `0.4g` was filed for: a triangular
+    /// hole with **all three corners inside** the L-plan but spanning its reflex
+    /// notch, so part of it lies outside the material.
+    ///
+    /// Measured 2026-08-07: `solid_volume` reported **2.7 m³** against a truth
+    /// of 3.2 — the hole's area is 2.3 m², of which 0.5 m² is outside the L —
+    /// and `validate_solid` returned **`[]`**.
+    #[test]
+    fn a_hole_spanning_a_reflex_notch_is_rejected() {
+        let mut topo = Topology::new();
+        let notch = [
+            DVec3::new(0.2, 0.5, 0.0),
+            DVec3::new(2.5, 0.5, 0.0),
+            DVec3::new(0.5, 2.5, 0.0),
+        ];
+        // Every corner is inside the boundary, which is why containment passes
+        // it and why this profile needs the segment check at all.
+        let flat: Vec<DVec2> = l_plan().iter().map(|p| DVec2::new(p.x, p.y)).collect();
+        for corner in &notch {
+            assert_eq!(
+                ring_contains_point(&flat, DVec2::new(corner.x, corner.y), &tol()),
+                Containment::Inside
+            );
+        }
+        let error = extrude(
+            &mut topo,
+            &Profile::polygon(&l_plan(), &[&notch]),
+            DVec3::Z,
+            F,
+            &tol(),
+        )
+        .expect_err("a hole may not leave the material through a notch");
+        assert!(
+            matches!(
+                error,
+                ExtrudeError::CrossingRings {
+                    ring: 0,
+                    other: 1,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(topo, Topology::new());
+    }
+
+    /// Containment runs **first**, and keeps the more specific diagnosis where
+    /// both checks can see a fault.
+    ///
+    /// A hole straddling its boundary both escapes it and crosses it, so the two
+    /// checks disagree about what to call it. The corner-level answer names the
+    /// corner that left and the ring it left, which is what a Phase 3 tool can
+    /// highlight; the segment-level one would name two intersecting edges. This
+    /// is `a_hole_straddling_the_boundary_is_rejected`'s profile, asserted here
+    /// for the ordering rather than the refusal.
+    #[test]
+    fn a_fault_both_checks_can_see_is_reported_by_the_corner_check() {
+        let mut topo = Topology::new();
+        let outer = rectangle(DVec2::ZERO, DVec2::splat(4.0), 0.0);
+        let straddling = rectangle(DVec2::new(2.0, 1.0), DVec2::new(6.0, 3.0), 0.0);
+        assert!(matches!(
+            extrude(
+                &mut topo,
+                &Profile::polygon(&outer, &[&straddling]),
+                DVec3::Z,
+                F,
+                &tol()
+            ),
+            Err(ExtrudeError::HoleOutsideBoundary { .. })
+        ));
+    }
+
+    // -- The 2D predicates themselves --------------------------------------
+
+    /// The straddle test is symmetric in its arguments and indifferent to each
+    /// segment's own direction — four spellings of one crossing, which is the
+    /// property a hand-rolled orientation test gets wrong first.
+    #[test]
+    fn a_crossing_is_seen_from_either_side_and_either_direction() {
+        let a = Line2::new(DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0));
+        let b = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, 1.0));
+        for first in [a, Line2::new(a.end, a.start)] {
+            for second in [b, Line2::new(b.end, b.start)] {
+                assert_eq!(segments_cross(first, second, &tol()), Crossing::Crosses);
+                assert_eq!(segments_cross(second, first, &tol()), Crossing::Crosses);
+            }
+        }
+    }
+
+    /// A segment stopping short of another does not cross it, however nearly it
+    /// does: the straddle test must read the *segment*, not its carrier line.
+    #[test]
+    fn a_segment_stopping_short_of_another_is_clear_of_it() {
+        let a = Line2::new(DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0));
+        let short = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, -0.5));
+        assert_eq!(segments_cross(a, short, &tol()), Crossing::Clear);
+        // ...and the same segment extended past the crossing does cross.
+        let through = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, 0.5));
+        assert_eq!(segments_cross(a, through, &tol()), Crossing::Crosses);
+    }
+
+    /// The undecidable band is `join` wide, symmetric, and carries the measured
+    /// separation out — the same contract `ring_contains_point` has, because it
+    /// is the same tolerance question one dimension up.
+    #[test]
+    fn the_crossing_band_is_join_wide_and_carries_its_distance() {
+        let join = tol().join();
+        let a = Line2::new(DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0));
+        for gap in [-join * 0.5, 0.0, join * 0.5] {
+            // A T-junction: `b` ends on `a`, give or take half the band. It
+            // neither crosses cleanly nor clears.
+            let b = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, gap));
+            assert!(
+                matches!(
+                    segments_cross(a, b, &tol()),
+                    Crossing::Indeterminate { distance } if distance <= join
+                ),
+                "a segment ending {gap} m from another is undecidable"
+            );
+        }
+        // Ten times the band is decided, and decided both ways.
+        let clear = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, -join * 10.0));
+        assert_eq!(segments_cross(a, clear, &tol()), Crossing::Clear);
+        let crossing = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, join * 10.0));
+        assert_eq!(segments_cross(a, crossing, &tol()), Crossing::Crosses);
+    }
+
+    /// Collinear overlap has no crossing point to find and no side to be on, so
+    /// the straddle test answers `false` for the right reason and the band test
+    /// catches it. Answering `Clear` here would let a hole edge run along a
+    /// boundary edge.
+    #[test]
+    fn collinear_overlapping_segments_are_undecidable() {
+        let a = Line2::new(DVec2::ZERO, DVec2::new(2.0, 0.0));
+        let b = Line2::new(DVec2::new(1.0, 0.0), DVec2::new(3.0, 0.0));
+        assert!(matches!(
+            segments_cross(a, b, &tol()),
+            Crossing::Indeterminate { distance } if distance == 0.0
+        ));
+        // Collinear and disjoint is genuinely clear, and must stay so.
+        let apart = Line2::new(DVec2::new(3.0, 0.0), DVec2::new(4.0, 0.0));
+        assert_eq!(segments_cross(a, apart, &tol()), Crossing::Clear);
+    }
+
+    /// A non-finite segment must never be answered `Clear`, which is the reply
+    /// that lets a bad profile through. `inf > join` is *true*, so the guard is
+    /// not the same one `NaN` needs.
+    #[test]
+    fn a_non_finite_segment_is_never_reported_clear() {
+        let a = Line2::new(DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let b = Line2::new(DVec2::new(0.0, -1.0), DVec2::new(0.0, bad));
+            assert!(
+                matches!(
+                    segments_cross(a, b, &tol()),
+                    Crossing::Indeterminate { .. } | Crossing::Crosses
+                ),
+                "a segment reaching {bad} is not clear of anything"
+            );
+        }
+    }
+
+    /// Adjacency is a ring question and wraps: edge `n - 1` meets edge `0`. Off
+    /// by one here and every ring reports itself self-intersecting at its own
+    /// closing corner.
+    #[test]
+    fn adjacency_wraps_around_the_ring() {
+        assert!(adjacent(0, 1, 4) && adjacent(1, 0, 4));
+        assert!(adjacent(3, 0, 4) && adjacent(0, 3, 4));
+        assert!(!adjacent(0, 2, 4) && !adjacent(1, 3, 4));
+        // A triangle is adjacent everywhere, so it can never self-cross.
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            assert!(adjacent(i, j, 3));
+        }
+    }
+
+    /// The straddle margin is a distance in metres, not a cross product in m².
+    /// A long segment scales its cross products with its length, so an area
+    /// compared against `join` would make the margin depend on how far away the
+    /// other end of the edge happens to be.
+    #[test]
+    fn the_straddle_margin_is_a_distance_not_an_area() {
+        let join = tol().join();
+        // 1 km long, and a point half `join` off its carrier: inside the band,
+        // whose cross product is 1e3 * 5e-6 = 5e-3, five hundred times `join`.
+        let long = Line2::new(DVec2::ZERO, DVec2::new(1e3, 0.0));
+        let near = DVec2::new(500.0, join * 0.5);
+        assert!(
+            side_distance(long, near).abs() < join,
+            "{near} is in the band"
+        );
+        let clear = DVec2::new(500.0, join * 2.0);
+        assert!(side_distance(long, clear).abs() > join, "{clear} is not");
+        // Sign follows the left of `start -> end`, and flips with the segment.
+        assert!(side_distance(long, near) > 0.0);
+        assert!(side_distance(Line2::new(long.end, long.start), near) < 0.0);
+    }
+
+    // -- The 2D containment predicate --------------------------------------
+
+    /// The winding number is indifferent to the ring's own winding: a hole is
+    /// wound clockwise about the normal and must still report its interior as
+    /// inside.
+    #[test]
+    fn ring_containment_ignores_the_rings_winding() {
+        let square = [
+            DVec2::ZERO,
+            DVec2::new(4.0, 0.0),
+            DVec2::splat(4.0),
+            DVec2::new(0.0, 4.0),
+        ];
+        let mut reversed = square;
+        reversed.reverse();
+        for ring in [square, reversed] {
+            assert_eq!(
+                ring_contains_point(&ring, DVec2::splat(2.0), &tol()),
+                Containment::Inside
+            );
+            assert_eq!(
+                ring_contains_point(&ring, DVec2::splat(9.0), &tol()),
+                Containment::Outside
+            );
+        }
+    }
+
+    /// Concave, so a point can be outside the ring while inside its bounding
+    /// box, and a point can see the ring's edges in both rotational senses.
+    #[test]
+    fn ring_containment_handles_a_reflex_corner() {
+        let l: Vec<DVec2> = l_plan().iter().map(|p| DVec2::new(p.x, p.y)).collect();
+        // In the notch: inside the bounding box, outside the polygon.
+        assert_eq!(
+            ring_contains_point(&l, DVec2::splat(2.0), &tol()),
+            Containment::Outside
+        );
+        assert_eq!(
+            ring_contains_point(&l, DVec2::new(0.5, 0.5), &tol()),
+            Containment::Inside
+        );
+    }
+
+    /// The band is `join` wide and symmetric about the ring, and a point in it
+    /// carries its measured distance out.
+    #[test]
+    fn the_undecidable_band_is_join_wide_on_both_sides() {
+        let square = [
+            DVec2::ZERO,
+            DVec2::new(4.0, 0.0),
+            DVec2::splat(4.0),
+            DVec2::new(0.0, 4.0),
+        ];
+        let join = tol().join();
+        for offset in [-join * 0.5, 0.0, join * 0.5] {
+            let p = DVec2::new(offset, 2.0);
+            assert!(
+                matches!(
+                    ring_contains_point(&square, p, &tol()),
+                    Containment::Indeterminate { distance } if distance <= join
+                ),
+                "{p} should be undecidable"
+            );
+        }
+        // Ten times the band is decided, and decided correctly on both sides.
+        assert_eq!(
+            ring_contains_point(&square, DVec2::new(join * 10.0, 2.0), &tol()),
+            Containment::Inside
+        );
+        assert_eq!(
+            ring_contains_point(&square, DVec2::new(-join * 10.0, 2.0), &tol()),
+            Containment::Outside
+        );
+    }
+
+    /// A non-finite point must not be answered "outside", which is the reply
+    /// that lets a bad hole through. It has no answer at all.
+    #[test]
+    fn a_non_finite_point_is_never_reported_outside() {
+        let square = [
+            DVec2::ZERO,
+            DVec2::new(4.0, 0.0),
+            DVec2::splat(4.0),
+            DVec2::new(0.0, 4.0),
+        ];
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                ring_contains_point(&square, DVec2::new(bad, 2.0), &tol()),
+                Containment::Indeterminate { .. }
+            ));
+        }
     }
 }

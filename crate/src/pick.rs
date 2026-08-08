@@ -13,10 +13,27 @@
 //! coordinates to ~1e4 m where f32 resolves only ~1e-3 m — a hundred times
 //! coarser than `Tolerance::DEFAULT_JOIN`.
 //!
-//! Both entry points return `Option`, matching `ray_from_ndc` / `world_to_ndc`:
-//! a miss and a degenerate input are the same answer to a caller that is
-//! looking for the nearest hit, and neither has a sentinel that cannot also be
-//! a legitimate result.
+//! Both *intersection* entry points return `Option`, matching `ray_from_ndc` /
+//! `world_to_ndc`: a miss and a degenerate input are the same answer to a caller
+//! that is looking for the nearest hit, and neither has a sentinel that cannot
+//! also be a legitimate result.
+//!
+//! # Proximity, and why it is total where intersection is partial
+//!
+//! [`ray_point_distance`], [`point_segment_nearest`] and [`ray_segment_nearest`]
+//! answer *how near*, not *whether*, and so return no `Option`. A non-empty
+//! segment always has a nearest point — a collapsed one included, where it is
+//! the point — so there is no case for `None` to report, and adding one would
+//! only push an `.expect()` into every caller. That is the distinction, not an
+//! inconsistency: the four routines above cannot say where a ray met a triangle
+//! it missed.
+//!
+//! They live here because `gumball.rs` and `snap.rs` held a copy each (task
+//! `3.0a`). The duplication was deliberate — `3.0` owned one file and
+//! `gumball.rs` belongs to `4.0` — but both copies feed a distance that a pick
+//! radius is compared against, so a correction applied to one and not the other
+//! makes the gumball and the snapper disagree about how far the pointer is from
+//! the same segment.
 
 use crate::camera::Ray;
 use crate::kernel::tol::Tolerance;
@@ -185,6 +202,13 @@ pub fn ray_triangle(
 /// an inverted box is not a small box, it is a box that reports *every* ray as
 /// a miss, and a broad phase that silently drops candidates is the hardest kind
 /// of picking bug to see.
+///
+/// **It stays in `pick.rs`, decided by `3.0a` rather than inherited.** `2.0`
+/// left it here "for now" and named a second consumer as the trigger to move
+/// it; that consumer has arrived (`Gumball::at_bounds_centre`). It *imports*
+/// rather than copies, which is the thing `2.0`'s note was actually guarding
+/// against, and the reasoning is in `PLAN.md`'s `3.0a` section — read it before
+/// moving the type, not this line alone.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Aabb {
     min: DVec3,
@@ -317,6 +341,82 @@ pub fn ray_aabb(ray: &Ray, aabb: &Aabb) -> Option<AabbHit> {
     }
 
     Some(AabbHit { t_enter, t_exit })
+}
+
+/// Distance from a ray to a point, in metres.
+///
+/// The ray is a half-line, so a point behind the origin is measured from the
+/// origin — the same discipline as [`ray_aabb`]'s `t_enter` clamped to 0, and
+/// for the same reason: there is no negative part of a ray to measure against.
+pub fn ray_point_distance(ray: &Ray, point: DVec3) -> f64 {
+    let t = (point - ray.origin()).dot(ray.direction()).max(0.0);
+    (ray.at(t) - point).length()
+}
+
+/// Distance from a point to segment `a`-`b`, and the closest point on it.
+///
+/// A segment collapsed to a point answers with `a`, which is the whole segment.
+pub fn point_segment_nearest(point: DVec3, a: DVec3, b: DVec3) -> (f64, DVec3) {
+    let edge = b - a;
+    let length_squared = edge.length_squared();
+    let s = if length_squared > 0.0 {
+        ((point - a).dot(edge) / length_squared).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let closest = a + edge * s;
+    ((point - closest).length(), closest)
+}
+
+/// Distance between a ray (half-line) and segment `a`-`b`, and the closest point
+/// **on the segment**.
+///
+/// Exact, not sampled. The objective is a convex quadratic over
+/// `{t >= 0} x {s in [0, 1]}`, so either the unconstrained solution is feasible
+/// or the minimum lies on the boundary, whose three edges each reduce to a 1D
+/// clamped projection. Skew segments make the closest pair interior to both, so
+/// the endpoint-only shortcut a `min` over vertices would take is wrong here —
+/// and it is wrong in the direction that makes a handle silently unpickable.
+///
+/// **Both quantities are returned, and that is what lets one routine serve two
+/// callers.** `Gumball::hit_test` ranks handles by the distance and then draws
+/// the point; `Snapper`'s `Near` wants the point on the curve and lets its own
+/// pixel ranking supply the comparison. Returning only the distance would force
+/// `snap.rs` to re-derive the point and reintroduce this duplication one level
+/// down; returning only the point would do the same to `gumball.rs`. Neither
+/// caller's clamp lives here — a pick radius is a screen-space quantity, and
+/// this module stays camera-free (see [`ray_aabb`]).
+pub fn ray_segment_nearest(ray: &Ray, a: DVec3, b: DVec3) -> (f64, DVec3) {
+    let (origin, direction) = (ray.origin(), ray.direction());
+    let edge = b - a;
+    let edge_squared = edge.length_squared();
+    let along = direction.dot(edge);
+    // |edge|^2 - (d . edge)^2 == |edge|^2 sin^2(d, edge): zero when the segment
+    // is parallel to the ray or has collapsed to a point.
+    let denominator = edge_squared - along * along;
+    let offset = origin - a;
+
+    if denominator > 0.0 {
+        let s = (offset.dot(edge) - offset.dot(direction) * along) / denominator;
+        let t = s * along - offset.dot(direction);
+        if (0.0..=1.0).contains(&s) && t >= 0.0 {
+            let closest = a + edge * s;
+            return ((ray.at(t) - closest).length(), closest);
+        }
+    }
+
+    // Boundary: the ray against each endpoint, and the ray's own origin against
+    // the segment.
+    let mut best = (ray_point_distance(ray, a), a);
+    for candidate in [
+        (ray_point_distance(ray, b), b),
+        point_segment_nearest(origin, a, b),
+    ] {
+        if candidate.0 < best.0 {
+            best = candidate;
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -758,6 +858,148 @@ mod tests {
             hits > 50,
             "only {hits} of 2000 rays hit; test is not exercising"
         );
+    }
+
+    // --- proximity ----------------------------------------------------------
+    //
+    // Moved here verbatim from `gumball.rs` by `3.0a`, with the routine it
+    // tests. It never belonged to the widget: it exercises the quadratic solve
+    // and its three boundary cases, which is what both callers now share.
+
+    #[test]
+    fn ray_segment_nearest_is_exact_for_skew_segments() {
+        // The closest pair between a ray and a skew segment is interior to
+        // both, so the endpoint-only shortcut is wrong — and wrong in the
+        // direction that makes a handle silently unpickable. Checked against a
+        // dense sweep over the segment, with `t` solved exactly at each sample.
+        let cases = [
+            (
+                DVec3::new(-1.0, -0.5, 0.25),
+                DVec3::new(2.0, 1.5, -0.75),
+                DVec3::new(0.4, -3.0, 1.0),
+                DVec3::new(0.1, 1.0, -0.2),
+            ),
+            // Parallel to the ray, and offset from it.
+            (
+                DVec3::new(0.0, 1.0, 0.0),
+                DVec3::new(3.0, 1.0, 0.0),
+                DVec3::new(-5.0, 0.0, 0.0),
+                DVec3::X,
+            ),
+            // Collapsed to a point.
+            (
+                DVec3::new(1.0, 1.0, 1.0),
+                DVec3::new(1.0, 1.0, 1.0),
+                DVec3::new(-2.0, 0.0, 0.0),
+                DVec3::new(1.0, 0.2, 0.1),
+            ),
+            // Entirely behind the ray origin.
+            (
+                DVec3::new(-4.0, 0.0, 0.0),
+                DVec3::new(-4.0, 2.0, 0.0),
+                DVec3::ZERO,
+                DVec3::X,
+            ),
+        ];
+        for (a, b, origin, direction) in cases {
+            let pointer = ray(origin, direction);
+            let (distance, closest) = ray_segment_nearest(&pointer, a, b);
+            let samples = 20_000;
+            let brute = (0..=samples)
+                .map(|i| {
+                    let s = i as f64 / samples as f64;
+                    ray_point_distance(&pointer, a + (b - a) * s)
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                distance <= brute + 1e-12,
+                "exact {distance} worse than sampled {brute}"
+            );
+            assert!(
+                (distance - brute).abs() < 1e-6,
+                "exact {distance} disagreed with sampled {brute}"
+            );
+            // The reported point is on the segment, and is the distance away.
+            let (on_segment, _) = point_segment_nearest(closest, a, b);
+            assert!(on_segment < LOOSE, "closest point left the segment");
+            assert!((ray_point_distance(&pointer, closest) - distance).abs() < LOOSE);
+        }
+    }
+
+    #[test]
+    fn the_distance_and_the_point_are_the_same_answer() {
+        // The property that lets one routine serve both callers: `gumball.rs`
+        // reads the distance and `snap.rs` reads the point, so a change that
+        // kept one correct while breaking the other would pass both modules'
+        // own suites. Asserted over random rays, in all three boundary branches
+        // as well as the interior one.
+        let mut rng = Lcg(0x5e91_0a3d);
+        for _ in 0..2_000 {
+            let (a, b) = (rng.next_vec() * 4.0, rng.next_vec() * 4.0);
+            let Some(r) = Ray::new(rng.next_vec() * 6.0, rng.next_vec()) else {
+                continue;
+            };
+            let (distance, point) = ray_segment_nearest(&r, a, b);
+            let (off_segment, _) = point_segment_nearest(point, a, b);
+            assert!(off_segment < LOOSE, "reported point left the segment");
+            assert!(
+                (ray_point_distance(&r, point) - distance).abs() < LOOSE,
+                "distance {distance} is not the distance to the reported point"
+            );
+        }
+    }
+
+    #[test]
+    fn a_half_line_measures_what_is_behind_it_from_the_origin() {
+        // Shared by all three routines and relied on by both callers: a handle
+        // or an edge behind the pointer must report a *large* distance, not a
+        // negative parameter that ranks it first.
+        let r = ray(DVec3::ZERO, DVec3::X);
+        let behind = DVec3::new(-3.0, 0.0, 0.0);
+        assert!((ray_point_distance(&r, behind) - 3.0).abs() < TIGHT);
+        let (distance, point) = ray_segment_nearest(&r, behind, behind + DVec3::Y * 4.0);
+        assert!((distance - 3.0).abs() < TIGHT, "distance was {distance}");
+        assert!((point - behind).length() < TIGHT);
+    }
+
+    #[test]
+    fn the_boundary_includes_the_rays_own_origin_against_the_segment() {
+        // The third edge of the feasible boundary, and the one an endpoint-only
+        // fallback silently drops: the segment lies behind the pointer, so the
+        // interior solution is infeasible, and the nearest point is interior to
+        // the *segment* rather than at either end.
+        //
+        // Neither inherited copy pinned this — measured by mutation while
+        // consolidating them (`3.0a`): deleting the `point_segment_nearest`
+        // candidate from the fallback left the whole suite green. It reports
+        // ~11% too far here, which is the difference between a handle inside a
+        // pick radius and a handle outside it.
+        let r = ray(DVec3::ZERO, DVec3::X);
+        let (a, b) = (DVec3::new(-4.0, -2.0, 1.0), DVec3::new(-4.0, 2.0, 1.0));
+        let (distance, point) = ray_segment_nearest(&r, a, b);
+        assert!(
+            (point - DVec3::new(-4.0, 0.0, 1.0)).length() < TIGHT,
+            "got {point:?}"
+        );
+        assert!((distance - 17.0_f64.sqrt()).abs() < TIGHT, "{distance}");
+        // Both endpoints are strictly further, which is what makes it bite.
+        assert!(distance < ray_point_distance(&r, a) - LOOSE);
+        assert!(distance < ray_point_distance(&r, b) - LOOSE);
+    }
+
+    #[test]
+    fn a_collapsed_segment_is_its_own_nearest_point() {
+        // `denominator > 0.0` is false here, so this is the branch that would
+        // divide by zero if the guard were dropped.
+        let p = DVec3::new(1.0, 2.0, 3.0);
+        let r = ray(DVec3::ZERO, DVec3::X);
+        let (distance, point) = ray_segment_nearest(&r, p, p);
+        assert!((point - p).length() < TIGHT);
+        assert!((distance - ray_point_distance(&r, p)).abs() < TIGHT);
+
+        let (d, closest) = point_segment_nearest(DVec3::ZERO, p, p);
+        assert!((closest - p).length() < TIGHT);
+        assert!((d - p.length()).abs() < TIGHT);
     }
 
     // --- the two together ---------------------------------------------------

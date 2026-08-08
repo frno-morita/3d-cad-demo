@@ -200,6 +200,15 @@ jobs:
       - name: task.sh selftest
         run: ./scripts/task_selftest.sh
 
+      # The REAL task graph and idea queue, as their own step (D41, was TOOL-17):
+      # before this, a genuine board defect surfaced only inside the selftest's
+      # "the real file must pass" assertion, as "1 of N checks FAILED" with the
+      # FINDING lines buried in an indented dump under the harness's name. lint
+      # already exits nonzero on an unwaived finding, so this is a step, not a
+      # new checker, and it fails under the name of the thing that is broken.
+      - name: task graph and idea queue lint
+        run: ./scripts/task.sh lint
+
       # PLAN.md's code citations (D24). Two gates in one script: every
       # `file#anchor` still resolves, and no live design section has gone back to
       # citing line numbers. Both are pure text over files already checked out,

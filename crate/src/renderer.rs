@@ -21,12 +21,14 @@
 //!
 //! Two consequences worth stating, because neither is visible in a screenshot:
 //!
-//! * A [`Scene`] object's `transform` is a **render-space** placement — its
-//!   caller subtracts the offset, exactly as `ObjectData::new` documents. The
-//!   objects `wasm_api.rs` builds today are all tessellated solids carrying
-//!   absolute coordinates, so their placements are the identity and the
-//!   subtraction has nothing to bite on yet; the ground quad below is the worked
-//!   example of the non-identity case.
+//! * A [`Scene`] object's placement is a [`RenderPlacement`], which is the
+//!   render-space claim above written into the type rather than into a comment
+//!   (`2.1`). The objects `wasm_api.rs` builds today are all tessellated solids
+//!   carrying absolute coordinates, so their placements are
+//!   [`RenderPlacement::IDENTITY`] and the subtraction has nothing to bite on
+//!   yet; the ground quad below is the worked example of the non-identity case,
+//!   and it is built through [`RenderPlacement::from_model`] so the sign of the
+//!   offset is written down in one place.
 //! * The grid in `grid.wgsl` derives its lines and its red/green axis highlight
 //!   from the position it receives, which is now render-space. With a non-zero
 //!   origin the 1 m minor lines still land on model metres ([`RenderOrigin::GRID`]
@@ -41,7 +43,7 @@ use web_sys::HtmlCanvasElement;
 use crate::camera::OrbitCamera;
 use crate::geometry::{primitives, LineVertex, OverlayLines};
 use crate::kernel::tess::RenderOrigin;
-use crate::scene::{vertex_layout, GpuMesh, Scene};
+use crate::scene::{vertex_layout, GpuMesh, RenderPlacement, Scene};
 use crate::uniforms::{align_to, Globals, ObjectData};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -68,6 +70,16 @@ const GROUND_SLOT: u64 = 0;
 /// convention and the identity is what it needs.
 const OVERLAY_SLOT: u64 = 1;
 /// Scene objects start here; the two slots above are reserved.
+///
+/// # A slot is a position in [`Scene::draw_order`], never a handle (`2.1`)
+///
+/// Objects live in a generational arena, so their handles are sparse — after one
+/// removal the ids have holes in them. A dynamic offset derived from a handle
+/// would leave the same holes in the uniform buffer, which reads correct and
+/// silently reserves capacity for every id the scene has ever issued. So the
+/// slot is the object's *ordinal* in `Scene::draw_order`, and that one walk
+/// feeds both the uniform write and the draw call: an object filtered out of one
+/// and not the other would misalign every offset after it.
 const FIRST_OBJECT_SLOT: u64 = 2;
 /// How many overlay line vertices fit before the buffer grows. Two per segment;
 /// the wireframe of a 12-edge box is 48, so this covers a modest scene without
@@ -453,8 +465,11 @@ impl Renderer {
         let aspect = self.aspect();
         let offset = origin.offset();
 
-        // Two reserved slots (ground, overlay) plus one per scene object.
-        let object_count = scene.objects.len() as u64 + FIRST_OBJECT_SLOT;
+        // Two reserved slots (ground, overlay) plus one per scene object. An
+        // upper bound, not the exact count: `draw_order` may yield fewer than
+        // `object_count` objects, and reserving for the maximum keeps the buffer
+        // from resizing when a hidden or mid-rebuild object comes back.
+        let object_count = scene.object_count() as u64 + FIRST_OBJECT_SLOT;
         self.ensure_object_capacity(object_count);
 
         // Model -> clip is `view_projection`; this frame's vertices are in
@@ -488,11 +503,13 @@ impl Renderer {
 
         // The ground quad is built about the *model* origin, so its placement is
         // where the offset shows up in a transform: `translate(-offset)` puts
-        // model z = 0 at render z = 0.
+        // model z = 0 at render z = 0. Expressed as the narrowing it is, rather
+        // than as a matrix that happens to carry the right sign.
+        let ground_placement = RenderPlacement::from_model(origin, DMat4::IDENTITY);
         self.queue.write_buffer(
             &self.object_buffer,
             GROUND_SLOT * self.object_stride,
-            bytemuck::bytes_of(&ObjectData::new(DMat4::from_translation(-offset), [1.0; 4])),
+            bytemuck::bytes_of(&ObjectData::new(ground_placement.matrix(), [1.0; 4])),
         );
         // The overlay slot stays the identity: overlay positions arrive in render
         // space (see `OVERLAY_SLOT`).
@@ -501,13 +518,16 @@ impl Renderer {
             OVERLAY_SLOT * self.object_stride,
             bytemuck::bytes_of(&ObjectData::new(DMat4::IDENTITY, [1.0; 4])),
         );
-        for (i, object) in scene.objects.iter().enumerate() {
+        // Slot = position in the walk; see `FIRST_OBJECT_SLOT`. The draw loop
+        // below enumerates the same iterator, so the two agree by construction
+        // rather than by both happening to skip the same objects.
+        for (position, (_, object, _)) in scene.draw_order().enumerate() {
             // Already a render-space placement; see the module header.
-            let slot = (i as u64 + FIRST_OBJECT_SLOT) * self.object_stride;
+            let slot = (position as u64 + FIRST_OBJECT_SLOT) * self.object_stride;
             self.queue.write_buffer(
                 &self.object_buffer,
                 slot,
-                bytemuck::bytes_of(&ObjectData::new(object.transform, object.color)),
+                bytemuck::bytes_of(&ObjectData::new(object.placement.matrix(), object.color)),
             );
         }
 
@@ -598,14 +618,10 @@ impl Renderer {
 
             // Opaque solids first so the blended grid can depth-test against them.
             pass.set_pipeline(&self.mesh_pipeline);
-            for (i, object) in scene.objects.iter().enumerate() {
-                let Some(mesh) = scene.meshes.get(object.mesh_id) else {
-                    continue;
-                };
-                if mesh.index_count == 0 {
-                    continue;
-                }
-                let slot = ((i as u64 + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
+            // The same walk that wrote the uniforms above, in the same order, so
+            // `position` names the same slot in both.
+            for (position, (_, _, mesh)) in scene.draw_order().enumerate() {
+                let slot = ((position as u64 + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
                 pass.set_bind_group(1, &self.object_bind_group, &[slot]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);

@@ -5,7 +5,7 @@
 //! convention (Revit/AutoCAD/Rhino). Footprints are drawn in the XY plane and
 //! extruded along +Z. One unit equals **one metre**.
 
-pub mod extrude;
+pub mod objects;
 pub mod primitives;
 pub mod triangulate;
 
@@ -292,10 +292,59 @@ impl OverlayLines {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec2;
+    use crate::kernel::ops::extrude::{extrude, Profile};
+    use crate::kernel::tess::{tessellate_solid, RenderOrigin};
+    use crate::kernel::tol::Tolerance;
+    use crate::kernel::topo::id::FeatureId;
+    use crate::kernel::topo::Topology;
+    use glam::DVec2;
 
     const COLOR: [f32; 3] = [0.6, 0.6, 0.6];
     const RGBA: [f32; 4] = [1.0, 0.5, 0.25, 1.0];
+
+    /// A prism over `footprint` (XY metres, rising from `z = 0`), meshed the way
+    /// the application meshes model geometry: `kernel::ops::extrude` to a B-rep,
+    /// then `kernel::tess`.
+    ///
+    /// `0.8a` deleted the f32 `geometry::extrude` builders these fixtures used
+    /// to call, and this is deliberately the *surviving producer* rather than a
+    /// test-only copy of the deleted one — a copy would be the deletion in name
+    /// only, and would pin a mesh layout nothing in the application produces.
+    /// The two properties the tests below rely on are `tess`'s and were the old
+    /// builders' too: one vertex per corner **per face**, so flat-shaded faces
+    /// never share a vertex; and cap triangles indexing those shared corners, so
+    /// a triangulation diagonal inside a cap is used twice and `edges()` drops
+    /// it.
+    fn prism_mesh(footprint: &[DVec2], height: f64) -> MeshData {
+        let tol = Tolerance::default();
+        let mut topo = Topology::new();
+        let ring: Vec<DVec3> = footprint.iter().map(|p| p.extend(0.0)).collect();
+        let solid = extrude(
+            &mut topo,
+            &Profile::polygon(&ring, &[]),
+            DVec3::Z * height,
+            FeatureId::new(1),
+            &tol,
+        )
+        .expect("a closed footprint extrudes");
+        tessellate_solid(&topo, solid, RenderOrigin::ZERO, &tol)
+            .expect("a straight-edged solid meshes")
+    }
+
+    /// The cuboid the deleted `primitives::box_solid` built: centred on the
+    /// origin in XY, rising from `z = 0`.
+    fn cuboid(width_x: f64, depth_y: f64, height_z: f64) -> MeshData {
+        let (hx, hy) = (width_x * 0.5, depth_y * 0.5);
+        prism_mesh(
+            &[
+                DVec2::new(-hx, -hy),
+                DVec2::new(hx, -hy),
+                DVec2::new(hx, hy),
+                DVec2::new(-hx, hy),
+            ],
+            height_z,
+        )
+    }
 
     /// Collapse index edges to *positional* edges, so coincident copies produced
     /// by flat shading can be counted. Positions here are exact small binary
@@ -344,7 +393,7 @@ mod tests {
 
     #[test]
     fn edges_are_canonical_sorted_and_unique() {
-        let mesh = primitives::box_solid(2.0, 3.0, 4.0, COLOR);
+        let mesh = cuboid(2.0, 3.0, 4.0);
         let edges = mesh.edges();
         assert!(edges.iter().all(|[a, b]| a < b), "not canonical: {edges:?}");
         assert!(edges.windows(2).all(|w| w[0] < w[1]), "not sorted/unique");
@@ -354,7 +403,7 @@ mod tests {
     fn a_box_wireframe_is_the_twelve_edges_of_a_cuboid() {
         // Faces are flat-shaded and so own their vertices: each of the 12 real
         // corners is contributed once by each of the two faces meeting there.
-        let mesh = primitives::box_solid(2.0, 3.0, 4.0, COLOR);
+        let mesh = cuboid(2.0, 3.0, 4.0);
         let counts = positional_edges(&mesh);
         assert_eq!(counts.len(), 12, "a cuboid has 12 edges");
         assert!(counts.values().all(|&c| c == 2), "{counts:?}");
@@ -367,14 +416,14 @@ mod tests {
         // wireframe has exactly 3n edges for an n-gon prism: n top, n bottom,
         // n vertical -- no more, whatever the triangulator chose.
         let l = [
-            Vec2::new(0.0, 0.0),
-            Vec2::new(3.0, 0.0),
-            Vec2::new(3.0, 1.0),
-            Vec2::new(1.0, 1.0),
-            Vec2::new(1.0, 3.0),
-            Vec2::new(0.0, 3.0),
+            DVec2::new(0.0, 0.0),
+            DVec2::new(3.0, 0.0),
+            DVec2::new(3.0, 1.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(1.0, 3.0),
+            DVec2::new(0.0, 3.0),
         ];
-        let mesh = extrude::extrude_polygon(&l, 0.0, 2.5, COLOR);
+        let mesh = prism_mesh(&l, 2.5);
         let counts = positional_edges(&mesh);
         assert_eq!(counts.len(), 18, "6-gon prism: 6 + 6 + 6");
         assert!(counts.values().all(|&c| c == 2), "{counts:?}");
@@ -456,7 +505,7 @@ mod tests {
 
     #[test]
     fn a_wireframe_places_every_edge_through_the_object_transform() {
-        let mesh = primitives::box_solid(2.0, 2.0, 2.0, COLOR);
+        let mesh = cuboid(2.0, 2.0, 2.0);
         let offset = DVec3::new(10.0, -4.0, 1.0);
         let mut lines = OverlayLines::new();
         lines.wireframe(

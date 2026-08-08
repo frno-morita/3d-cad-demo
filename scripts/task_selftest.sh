@@ -199,6 +199,52 @@ run() { # run <args...>   -- captures merged output in OUT, exit code in STATUS
   STATUS=$?
 }
 
+# As `run`, with AURORA_AGENT controlled explicitly. `-` unsets it.
+#
+# The session checks (D33) read AURORA_AGENT, so leaving it to whatever the
+# invoking agent happens to have exported would make them pass or fail depending
+# on who ran the suite -- and the agent most likely to run it is the one with it
+# set.
+run_as() { # run_as <agent|-> <args...>
+  local agent="$1"; shift
+  if [[ "$agent" == "-" ]]; then
+    OUT="$(env -u AURORA_AGENT "$TASK" "$@" 2>&1)"
+  else
+    OUT="$(env AURORA_AGENT="$agent" "$TASK" "$@" 2>&1)"
+  fi
+  STATUS=$?
+}
+
+# `session`'s STDOUT alone. Separate from run_as on purpose: the minted value is
+# meant to be captured with $(...), so anything that reaches stdout beside it is
+# a defect, and a merged capture could not see that.
+session_value() { # session_value <agent|-> [stem]
+  local agent="$1"; shift
+  if [[ "$agent" == "-" ]]; then
+    env -u AURORA_AGENT "$TASK" session "$@" 2>/dev/null
+  else
+    env AURORA_AGENT="$agent" "$TASK" session "$@" 2>/dev/null
+  fi
+}
+
+expect_eq() { # expect_eq <got> <want> <description>
+  if [[ "$1" == "$2" ]]; then
+    pass "$3"
+  else
+    OUT="$1"; STATUS=0
+    fail "$3 (wanted: $2)"
+  fi
+}
+
+expect_ne() { # expect_ne <got> <not-want> <description>
+  if [[ "$1" != "$2" ]]; then
+    pass "$3"
+  else
+    OUT="$1"; STATUS=0
+    fail "$3 (both were: $2)"
+  fi
+}
+
 pass() {
   CHECKS=$((CHECKS + 1))
   printf '  ok    %s\n' "$1"
@@ -250,6 +296,14 @@ expect_no_out() { # expect_no_out <fixed-string> <description>
   fi
 }
 
+expect_no_out_re() { # expect_no_out_re <ERE> <description>
+  if printf '%s\n' "$OUT" | grep -qE -- "$1"; then
+    fail "$2 (a line matches: $1)"
+  else
+    pass "$2"
+  fi
+}
+
 expect_file() { # expect_file <path> <description>
   if [[ -e "$1" ]]; then pass "$2"; else fail "$2 (missing: $1)"; fi
 }
@@ -273,6 +327,7 @@ run bogus-subcommand
 expect_status 2 "unknown subcommand"
 expect_out "Usage:" "unknown subcommand prints usage"
 expect_out "scripts/task.sh claim <id> [who]" "usage lists claim"
+expect_out "scripts/task.sh session [stem]" "usage lists session"
 expect_out "Exit codes:" "usage documents exit codes"
 expect_out "3  \`next\` found nothing available" "usage documents exit 3"
 expect_no_out "#!/usr/bin/env bash" "usage does not bleed the shebang"
@@ -310,6 +365,10 @@ expect_out "files: crate/src/lib.rs" "next prints file ownership"
 run show A
 expect_status 0 "show a known task"
 expect_out "state: available" "show reports state"
+# This sandbox has no PLAN.md and no ideas.tsv. TOOL-9's cross-reference scan
+# must be silent rather than erroring, which is also what makes every assertion
+# above independent of it.
+expect_no_out "PLAN.md sections about" "cross-references are silent with no PLAN.md to read"
 run show B
 expect_out "unmet: A" "show reports unmet deps"
 
@@ -348,6 +407,135 @@ expect_status 0 "release a held claim"
 run release C
 expect_status 0 "release an already-released claim is not an error"
 expect_no_file "$CLAIMS/C.lock" "release removes the lock"
+
+section "session ids: raised-by names a SESSION, not an agent (TOOL-21, D33)."
+echo    "Six names serve dozens of sessions, so the suffix is what makes a"
+echo    "raised-by value mean one run -- while OWNERSHIP still keys on the stem"
+
+reset_state
+
+run_as - session
+expect_status 2 "session with no stem and no AURORA_AGENT refuses"
+expect_out "aurora vocabulary" "and names the vocabulary rather than inventing a stem"
+
+SESSION_A="$(session_value - corona)"
+OUT="$SESSION_A"; STATUS=0
+expect_out_re '^corona\.[0-9]{8}-[0-9]{6}-[0-9a-f]{3}$' \
+  "session mints <stem>.<utc date>-<utc time>-<pid>"
+expect_no_out "export AURORA_AGENT" \
+  "the export hint goes to stderr, so \$(task.sh session) captures the value alone"
+
+# The non-vacuity check for the whole row. These two are minted back to back and
+# therefore share a UTC second, so the ONLY thing that can separate them is the
+# pid field -- which is the same-second case a bare date, and a date plus a
+# time, would both have collided on. Two live processes cannot share a pid, so
+# this is deterministic rather than a 1-in-N gamble.
+SESSION_B="$(session_value - corona)"
+expect_ne "$SESSION_A" "$SESSION_B" \
+  "two mints in the same second differ (a bare date was measured insufficient: two corona and two borealis sessions ran on 2026-08-07)"
+
+SESSION_ECHO="$(session_value corona.20200101-000000-abc)"
+expect_eq "$SESSION_ECHO" "corona.20200101-000000-abc" \
+  "an AURORA_AGENT that already names a session is echoed, not re-minted"
+
+OUT="$(session_value airglow)"; STATUS=0
+expect_out_re '^airglow\.[0-9]{8}-' "a bare AURORA_AGENT is the stem to mint from"
+
+SESSION_REMINT="$(session_value - corona.20200101-000000-abc)"
+OUT="$SESSION_REMINT"; STATUS=0
+expect_out_re '^corona\.[0-9]{8}-' "an explicit stem argument is reduced to its stem"
+expect_ne "$SESSION_REMINT" "corona.20200101-000000-abc" \
+  "and re-minted rather than echoed, so it cannot hand back a stale session id"
+
+# Mintable with NO claim, which is a requirement rather than an accident: the
+# idea-capture duty runs claimless by design, so a session id reachable only
+# through `claim` would miss the duty that most needs it.
+reset_state
+session_value - corona >/dev/null
+run_as - mine
+expect_out "no active claims" "session creates no claim state"
+CLAIM_LEFTOVERS="$(find "$CLAIMS" -mindepth 1 2>/dev/null)"
+if [[ -z "$CLAIM_LEFTOVERS" ]]; then
+  pass "session writes nothing into .aurora/claims"
+else
+  OUT="$CLAIM_LEFTOVERS"; STATUS=0
+  fail "session writes nothing into .aurora/claims"
+fi
+
+section "the duplicate-owner guard keys on the STEM (D33's load-bearing half:"
+echo    "comparing the full owner string would make two sessions of one agent"
+echo    "read as two agents, DELETING the warning the suffix exists to preserve)"
+
+reset_state
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_as - claim C airglow.20260807-142200-9ab
+expect_status 0 "a second session of one stem still claims (warn, not refuse)"
+expect_out "already holds" "two SESSIONS of one stem still trip the duplicate guard"
+expect_out "airglow.20260807-101500-1f3" \
+  "and the warning names the other SESSION in full, so 'me, earlier' is distinguishable from 'someone else'"
+
+# The migration case, and it is the common one: every existing claim, done marker
+# and ideas.tsv row carries a BARE stem, so a suffixed session must recognise an
+# unsuffixed one as itself.
+reset_state
+"$TASK" claim A airglow >/dev/null 2>&1
+run_as - claim C airglow.20260807-142200-9ab
+expect_out "already holds" "a bare name and a session of that stem are ONE agent"
+
+# The other direction, and the reason this is a stem match rather than a prefix
+# match: two different stems must stay two different agents.
+reset_state
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_as - claim C corona.20260807-142200-9ab
+expect_status 0 "a different stem claims cleanly"
+expect_no_out "already holds" "two different stems are two different agents"
+
+section "mine / release / done accept a claim made by ANOTHER SESSION of the"
+echo    "same stem -- an agent that died and came back is the case, not an edge"
+
+reset_state
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+
+run_as - mine airglow
+expect_status 0 "mine <stem> finds a claim made by a session of that stem"
+expect_out "airglow.20260807-101500-1f3" "and prints the SESSION that holds it, not the stem"
+
+run_as - mine airglow.20260807-142200-9ab
+expect_out "A " "mine <another session of the stem> finds it too"
+
+run_as - mine corona.20260807-142200-9ab
+expect_out "no active claims" "a different stem is still filtered out"
+
+# AURORA_AGENT is read when no argument is given, and it must be split the same
+# way -- otherwise the no-argument form, which is the one an agent actually
+# types, would be the one place the stem rule did not apply.
+run_as airglow.20260807-142200-9ab mine
+expect_out "airglow.20260807-101500-1f3" "mine with no argument splits AURORA_AGENT too"
+
+run_as - release A
+expect_status 0 "release accepts a claim another session of the stem made"
+expect_no_file "$CLAIMS/A.lock" "and the lock is gone"
+
+reset_state
+write_crate green
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run_as - "done" A
+expect_status 0 "done accepts a claim another session of the stem made"
+if [[ -f "$DONE_DIR/A" ]]; then
+  OUT="$(cat "$DONE_DIR/A")"; STATUS=0
+  expect_out "owner: airglow.20260807-101500-1f3" \
+    "the completion marker records WHICH SESSION finished it (D33's room for IDEA-70/D28)"
+fi
+
+section "display keeps the FULL session -- printing only the stem would discard"
+echo    "exactly what the suffix was added for"
+
+reset_state
+"$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
+run status
+expect_out "airglow.20260807-101500-1f3" "status prints the full session id"
+run show A
+expect_out "owner: airglow.20260807-101500-1f3" "show prints the full session id"
 
 section "claim warns when a LIVE claim owns a file you are about to edit (TOOL-7:"
 echo    "a dep edge orders the ROWS, not the SESSIONS)"
@@ -443,6 +631,51 @@ expect_status 0 "done on an already-done task is a no-op"
 
 run claim A tester
 expect_status 1 "claim a completed task"
+
+section "done reports the OPEN ideas rows it may have just falsified (TOOL-25,"
+echo    "D34). Every case above ran with NO ideas.tsv in the sandbox, which is"
+echo    "also the assertion that the scan is skipped cleanly when the file is"
+echo    "absent -- the whole done suite would have gone red otherwise"
+
+# The sandbox gains an ideas.tsv only for these cases, and gives it back after,
+# so nothing below inherits it.
+write_sandbox_ideas() { # write_sandbox_ideas <line>...
+  printf '%s\n' "$@" | tr '|' '\t' > "$SANDBOX/.aurora/ideas.tsv"
+}
+
+reset_state
+write_crate green
+write_sandbox_ideas \
+  '# Synthetic idea queue.' \
+  'IDEA-1|open|tester|a premise keyed to A, which is about to be done|-' \
+  'IDEA-2|rejected|tester|also names A, but has already been triaged|no longer true' \
+  'IDEA-3|open|tester|names crate/src/lib.rs, the file A owns|-' \
+  'IDEA-4|open|tester|names neither, and must not appear|-'
+"$TASK" claim A tester >/dev/null 2>&1
+run "done" A
+expect_status 0 "done still succeeds with an ideas.tsv present"
+expect_out "may have just gone stale" "done reports the rows its completion may have falsified"
+expect_out "IDEA-1" "an OPEN row naming the finished id is reported"
+expect_out "IDEA-3" "an OPEN row naming a FILE the finished task owns is reported"
+expect_no_out "IDEA-2" "a row that has already been triaged is NOT reported -- it cannot go stale"
+expect_no_out "IDEA-4" "a row naming neither the id nor its files is not reported"
+expect_out "corrected <YYYY-MM-DD>" "and the report states D34's correction form"
+expect_out "do not set a status" "and says this is not triage"
+
+# Silence is the correct output, not a cheerful nothing-to-do line: `done`
+# already prints four verification legs and the unblocked list, and a fifth
+# always-on block is what makes agents stop reading the ones that matter.
+reset_state
+write_crate green
+write_sandbox_ideas \
+  '# Synthetic idea queue.' \
+  'IDEA-1|open|tester|names nothing this task owns|-'
+"$TASK" claim C tester >/dev/null 2>&1
+run "done" C
+expect_status 0 "done on a task no open idea names"
+expect_no_out "may have just gone stale" "prints nothing at all rather than a nothing-to-do line"
+
+rm -f "$SANDBOX/.aurora/ideas.tsv"
 
 section "done, refusal paths -- one per verification leg"
 
@@ -568,16 +801,37 @@ OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
 expect_status 0 "lint on the real .aurora/tasks.tsv"
 expect_out "OK:" "real board reports OK"
 expect_no_out "FINDING" "real board has no unwaived finding"
-# The real board's three findings are waived, so a lint that silently waived
-# EVERYTHING would also pass above. Pin the count.
+# The real board's historical overlaps are waived, so a lint that silently waived
+# EVERYTHING would also pass above. That property does need asserting -- but NOT
+# as a count, which is how it was written until TOOL-9.
 #
-# This deliberately couples one assertion to the live graph: adding a fourth
-# `# lint-waive:` line to .aurora/tasks.tsv turns this red. That is the intent --
-# a waiver should cost a conversation -- but the cost lands in a file the
-# waiver-adder may not own, so if you are here because of that: the honest fix is
-# to remove the waiver you just added by ordering the rows, and if the waiver is
-# genuinely right, update the number here and say why in PLAN.md.
-expect_out "3 finding(s) waived" "real board's historical overlaps are waived, not invisible"
+# The count form was `expect_out "3 finding(s) waived"`. 0.3b then waived a fourth
+# overlap -- a correct change, reasoned in its own session log -- and this suite
+# went red in CI at 1 of 212 checks, in a file 0.3b did not own. The obvious
+# repair, 3 -> 4, re-arms the identical trap for the next legitimate waiver, so
+# `lint --waivers` names every waiver in force instead and both numbers below are
+# DERIVED from the live file rather than written down here (IDEA-47).
+#
+# What each assertion buys, since they look similar and are not:
+#   listed == declared   nothing appears in the list that no `# lint-waive:` line
+#                        granted, so the list cannot be padded.
+#   waived == declared   every SUPPRESSED FINDING is attributable to one of those
+#                        lines. This is the "cannot silently waive everything"
+#                        property: a lint waiving findings nobody granted would
+#                        report more findings waived than there are waiver lines.
+OUT="$("$LINTBOX/scripts/task.sh" lint --waivers 2>&1)"; STATUS=$?
+expect_status 0 "lint --waivers on the real board"
+expect_out "waivers in force" "the waiver list is printed on request"
+expect_out "granted at tasks.tsv line" "each waiver names the line that granted it"
+
+WAIVE_DECLARED="$(grep -cE '^#[[:space:]]*lint-waive:' "$REPO_ROOT/.aurora/tasks.tsv")"
+WAIVE_LISTED="$(printf '%s\n' "$OUT" | grep -c 'WAIVED  ')"
+WAIVE_COUNTED="$(printf '%s\n' "$OUT" |
+  sed -n 's/^graph lint:.*, \([0-9][0-9]*\) finding(s) waived.*/\1/p')"
+expect_eq "$WAIVE_LISTED" "$WAIVE_DECLARED" \
+  "every waiver the real board declares is named in the list, and none is invented"
+expect_eq "$WAIVE_COUNTED" "$WAIVE_DECLARED" \
+  "and the findings suppressed are exactly those waivers -- nothing is waived unaccounted for"
 
 section "lint: an unordered overlap must FAIL (a pass-only test would accept a"
 echo    "lint that can never fail -- TOOL-2's lesson, and TOOL-1's bug class)"
@@ -676,6 +930,52 @@ lint_graph \
 expect_status 1 "a waiver that matches nothing is stale"
 expect_out "stale waiver" "a stale waiver is reported so it can be deleted"
 
+section "lint --waivers: WHICH findings are suppressed, not how many. The real"
+echo    "board is asserted against this above; here is the content, against"
+echo    "fixtures, so nothing in it can rot when someone waives a fifth overlap"
+
+lint_graph \
+  '# fixture' \
+  '# lint-waive: overlap B A  -- historical, both done' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|crate/src/x.rs|Beta'
+expect_status 0 "a waived overlap passes with the flag off"
+expect_no_out "WAIVED" "and the list is silent unless it is asked for"
+
+OUT="$("$LINTBOX/scripts/task.sh" lint --waivers 2>&1)"; STATUS=$?
+expect_status 0 "the same graph with --waivers"
+# `overlap B A` in the file, `overlap A B` in the list: the key is normalised, so
+# a waiver cannot depend on which order the lint happened to walk the rows in --
+# and an assertion on the list cannot either.
+expect_out "WAIVED  overlap A B" "the waiver is named by its normalised key"
+expect_out "historical, both done" "with the reason that granted it"
+expect_out "granted at tasks.tsv line 2" "and the line it was granted on"
+
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|A|crate/src/x.rs|Beta'
+OUT="$("$LINTBOX/scripts/task.sh" lint --waivers 2>&1)"; STATUS=$?
+expect_status 0 "a graph with no waiver at all"
+expect_out "waivers in force: none" "says so, rather than printing an empty heading"
+
+# A stale waiver suppresses nothing, so calling it "in force" would be a lie --
+# and it is the one case where the list and the waiver-line count legitimately
+# disagree, which is why the real-board assertion above is only sound on a lint
+# that exits 0.
+lint_graph \
+  '# fixture' \
+  '# lint-waive: overlap A B  -- nothing to waive any more' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|A|crate/src/x.rs|Beta'
+OUT="$("$LINTBOX/scripts/task.sh" lint --waivers 2>&1)"; STATUS=$?
+expect_status 1 "a stale waiver is still a finding with the flag on"
+expect_out "waivers in force: none" "and a waiver suppressing nothing is not listed as in force"
+
+OUT="$("$LINTBOX/scripts/task.sh" lint --nonsense 2>&1)"; STATUS=$?
+expect_status 2 "an unknown lint option is a usage error, not a silently ignored flag"
+expect_out "usage: task.sh lint" "and says what the option should have been"
+
 section "lint: rows themselves -- fields, ids, deps, waves, cycles"
 
 lint_graph \
@@ -760,16 +1060,24 @@ echo    "historical waiver, so the number is zero rather than zero-after-waivers
 
 cp "$REPO_ROOT/.aurora/tasks.tsv" "$LINTBOX/.aurora/tasks.tsv"
 cp "$REPO_ROOT/.aurora/ideas.tsv" "$LINTBOX/.aurora/ideas.tsv"
+# The frozen queue (D42): the live file's gapless check keys on the archive's
+# ids as its floor, so linting the real file without it reports every archived
+# id as a hole.
+if [[ -f "$REPO_ROOT/.aurora/ideas-archive.tsv" ]]; then
+  cp "$REPO_ROOT/.aurora/ideas-archive.tsv" "$LINTBOX/.aurora/ideas-archive.tsv"
+fi
 cp "$REPO_ROOT/PLAN.md" "$LINTBOX/PLAN.md"
 OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
 expect_status 0 "lint on the real .aurora/ideas.tsv"
 expect_out "ideas lint:" "the ideas section runs at all"
 expect_out "0 finding(s) waived, 0 finding(s)" "no ideas finding, and none waived either"
 expect_out "idea queue:" "the queue depth is reported"
-expect_out "next up" "the topmost open row is named (IDEA-31: file order is the priority signal)"
-expect_out "decide row(s)" "decide rows are surfaced"
-expect_out "QUESTION:" "a decide row prints its QUESTION, not just its id (D18)"
-expect_out "AGENTS.md, D18" "and points at the duty it is the backstop for"
+# What the queue CONTAINS is not asserted here: since D42 the live file is
+# expected to sit near empty, so next-up and decide output are pinned on the
+# fixture below, whose shape this suite controls -- pinning them on the real
+# file is the IDEA-47 trap (a count that is correct today and a red suite the
+# day the queue legitimately changes).
+rm -f "$LINTBOX/.aurora/ideas-archive.tsv"
 
 section "lint: an id GAP must FAIL -- the load-bearing check, because it is the"
 echo    "only trace the IDEA-24 append/rewrite race leaves behind"
@@ -788,9 +1096,15 @@ lint_ideas \
   '# fixture' \
   'IDEA-1|open|tester|first|-' \
   'IDEA-2|open|tester|second|-' \
-  'IDEA-3|open|tester|third|-'
+  'IDEA-3|open|tester|third|-' \
+  'IDEA-4|decide|tester|a question only the user can answer|QUESTION: which colour? (a) red (b) blue.'
 expect_status 0 "a contiguous sequence passes"
 expect_out "0 finding(s) waived, 0 finding(s)" "a gapless file is silent"
+expect_out "next up" "the topmost open row is named (IDEA-31: file order is the priority signal)"
+expect_out "IDEA-1  first" "and it is the FIRST open row, not the first row"
+expect_out "decide row(s)" "decide rows are surfaced"
+expect_out "QUESTION: which colour?" "a decide row prints its QUESTION, not just its id (D18)"
+expect_out "AGENTS.md, D18" "and points at the duty it is the backstop for"
 
 section "lint: the rest of the ideas.tsv row checks, each shown FAILING (a"
 echo    "pass-only suite would accept a checker that was never wired up -- every"
@@ -946,6 +1260,221 @@ expect_status 1 "a graph finding alone still fails the run"
 expect_out "FINDING  overlap" "the graph finding is reported"
 expect_out "ideas lint: 1 rows, 0 waiver line(s), 0 finding(s) waived, 0 finding(s)" \
   "and the clean ideas file is reported clean in its own summary"
+
+# --------------------------------------- lint: the D34 correction form (TOOL-25)
+#
+# `lint_ideas` uses `|` as its tab placeholder, so a fixture cannot type the
+# ' || ' correction separator through it. `lint_ideas_raw` takes lines that are
+# already tab-separated instead. Two helpers rather than a marker substitution
+# because a marker would have to be chosen so as never to appear in a fixture,
+# and that is a constraint on every future case rather than on these.
+lint_ideas_raw() { # lint_ideas_raw <tab-separated line>...
+  printf '%s\n' \
+    '# Synthetic graph for the ideas fixtures.' \
+    'A|0|-|crate/src/x.rs|Alpha, the task a promoted row may name' \
+    | tr '|' '\t' > "$LINTBOX/.aurora/tasks.tsv"
+  printf '%s\n' '| D7 | A decision a settled row may cite | because |' > "$LINTBOX/PLAN.md"
+  printf '%s\n' "$@" > "$LINTBOX/.aurora/ideas.tsv"
+  OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"
+  STATUS=$?
+}
+
+section "lint: D34 lets an OPEN row carry a correction, and nothing else"
+echo    "(before TOOL-25 the rule was 'outcome must be -', so a pass that found a"
+echo    "premise spent had to EJECT the row to say so -- which is why every later"
+echo    "pass re-measured the same rot. Each case is shown in the direction that"
+echo    "must FAIL as well as the one that must pass)"
+
+lint_ideas_raw '# fixture' \
+  "$(printf 'IDEA-1\topen\ttester\ta row whose premise moved\tcorrected 2026-08-07 by borealis.20260807-165522-0a6: 0.4e shipped remove_solid, so the ownership premise is spent')"
+expect_status 0 "an open row carrying one well-formed correction"
+
+lint_ideas_raw '# fixture' \
+  "$(printf 'IDEA-1\topen\ttester\tcorrected twice\tcorrected 2026-08-07 by a.1: first || corrected 2026-08-08 by b.2: second')"
+expect_status 0 "an open row carrying two corrections joined by ' || '"
+
+# The check this narrows, still firing. If this ever goes green the row is worse
+# than useless: a half-filled verdict reads as triaged and the queue loses a row.
+lint_ideas_raw '# fixture' \
+  "$(printf 'IDEA-1\topen\ttester\ta half-filled verdict\tTOOL-9')"
+expect_status 1 "an open row whose outcome is a bare VERDICT is still a finding"
+expect_out "FINDING  idea-outcome" "tagged idea-outcome"
+expect_out "neither '-' nor a correction" "and says which of the two forms it wanted"
+
+lint_ideas_raw '# fixture' \
+  "$(printf 'IDEA-1\topen\ttester\tan undated note\tcorrected by someone: no date at all')"
+expect_status 1 "a correction with no ISO date"
+expect_out "does not carry" "the finding names the missing part"
+
+lint_ideas_raw '# fixture' \
+  "$(printf 'IDEA-1\topen\ttester\tsays nothing\tcorrected 2026-08-07 by a.1:')"
+expect_status 1 "a correction that says nothing after the colon"
+
+lint_ideas_raw '# fixture' \
+  "$(printf 'IDEA-1\topen\ttester\tone good one bad\tcorrected 2026-08-07 by a.1: fine || just a note')"
+expect_status 1 "a second segment that is not a correction"
+expect_out "segment 2 of 2" "the finding names WHICH segment is malformed"
+
+# A row that LEFT the queue keeps the corrections it collected, but the verdict
+# leads: `promoted` and `settled` are checked by the outcome's FIRST token.
+lint_ideas_raw '# fixture' \
+  "$(printf 'IDEA-1\tpromoted\ttester\tleft the queue carrying its history\tA -- promoted || corrected 2026-08-07 by a.1: and the premise moved after')"
+expect_status 0 "a promoted row whose verdict leads and whose correction trails"
+
+lint_ideas_raw '# fixture' \
+  "$(printf 'IDEA-1\tpromoted\ttester\tverdict hidden behind a correction\tcorrected 2026-08-07 by a.1: note || A -- promoted')"
+expect_status 1 "a promoted row whose correction LEADS, hiding the task id"
+expect_out "never lead it" "the finding says why the order matters"
+
+# ------------------------------------------------ show: cross-references (TOOL-9)
+#
+# A third sandbox, and SYNTHETIC fixtures rather than assertions against the real
+# PLAN.md. Asserting "0.4 is mentioned in eight sections" would encode today's
+# headings and line numbers and rot on the next session-log entry -- which is
+# IDEA-26's failure mode, and is precisely what this suite must not reintroduce
+# while adding a feature that reads PLAN.md.
+
+XREFBOX="$SANDBOX/xrefbox"
+mkdir -p "$XREFBOX/scripts" "$XREFBOX/.aurora"
+cp "$SCRIPT_UNDER_TEST" "$XREFBOX/scripts/task.sh"
+chmod +x "$XREFBOX/scripts/task.sh"
+
+# Two rows own a `mod.rs` on purpose: a basename several declared paths share
+# identifies no row, and is the one form that must NOT match.
+printf '%s\n' \
+  '# Synthetic graph for the cross-reference fixtures.' \
+  '0.4|0|-|crate/src/kernel/topo/validate.rs|Topology and validate' \
+  '0.4b|1|0.4|crate/src/kernel/ops|Extrusion, owning a DIRECTORY' \
+  '0.9|1|-|crate/src/kernel/topo/mod.rs|Owns a mod.rs' \
+  '1.9|1|-|crate/src/model/mod.rs|Owns the OTHER mod.rs' \
+  'ZZ-1|1|-|-|A row nothing anywhere mentions' \
+  | tr '|' '\t' > "$XREFBOX/.aurora/tasks.tsv"
+
+cat > "$XREFBOX/PLAN.md" <<'EOF'
+# Fixture plan
+
+## Session log
+
+An entry mentioning 0.4 exactly once. None of these is a mention of it: 0.4b,
+0.4c, 0x4, 0-4, 10.4, v0.4 -- the prefix cases, and the two that a regex would
+match because `.` is a metacharacter.
+
+```
+# a fenced example whose first line looks like an ATX heading
+```
+
+Still inside the session log, after that fence: 0.4 for the second time.
+
+### 0.4 -- the task's own section
+
+Its own section says 0.4 twice: 0.4.
+
+#### a nested heading under it
+
+Nested, so this mention of 0.4 is still the task talking to itself.
+
+### 0.4b -- a different task, which tells 0.4 something
+
+This is where an instruction addressed to 0.4 is parked.
+EOF
+
+printf '%s\n' \
+  '# Synthetic idea queue for the cross-reference fixtures.' \
+  'IDEA-1|rejected|tester|a rejected row where a correction addressed to 0.4 is parked|closed, and the instruction to 0.4 is still sitting in here' \
+  'IDEA-2|open|tester|an open row naming 0.4 by id|-' \
+  'IDEA-3|open|tester|a row naming kernel/topo/validate.rs and no id at all|-' \
+  'IDEA-4|open|tester|a row naming 0.4b and nothing else|-' \
+  'IDEA-5|open|tester|a row naming crate/src/kernel/ops/extrude.rs, a path inside a declared directory|-' \
+  'IDEA-6|open|tester|a row naming ops_test.rs and kernel/opsy, siblings sharing a prefix with one|-' \
+  'IDEA-7|open|tester|a row naming mod.rs, a basename two declared paths share|-' \
+  'IDEA-8|open|tester|a row naming validate.rs, a basename exactly one declared path has|-' \
+  'IDEA-9|open|tester|a row naming kernel/topo/mod.rs, that same shared basename with one parent|-' \
+  | tr '|' '\t' > "$XREFBOX/.aurora/ideas.tsv"
+
+xref_show() { # xref_show <id>
+  OUT="$("$XREFBOX/scripts/task.sh" show "$1" 2>&1)"
+  STATUS=$?
+}
+
+section "show surfaces what OTHER sections say about a task (TOOL-9): an"
+echo    "instruction addressed to one id lives inside another id's section, and"
+echo    "until now nothing pointed at it"
+
+xref_show 0.4
+expect_status 0 "show with cross-references present"
+expect_out "2 section(s)" "only the sections that are not the task's own are counted"
+expect_out "4 mention(s)" "and mentions are counted, not lines"
+expect_out_re 'x2 +Session log' "a section is one line with a count, not one line per mention"
+expect_out "a different task, which tells 0.4 something" \
+  "another task's section that mentions this one is reported"
+
+section "...and the suppressions, each of which would be a wrong answer rather"
+echo    "than a noisy one"
+
+# Since D42 `show` prints the task's OWN section as a notes block -- that is
+# the channel that lets a new row's title stay one line -- so "own" now means:
+# in the notes block, and NEVER in the cross-reference LIST, whose lines carry
+# the `line N  xM  <heading>` shape asserted against here.
+expect_out "PLAN.md notes for 0.4" "the task's own section IS printed, as its notes block (D42)"
+expect_out "Its own section says 0.4 twice" "with its body text"
+expect_out "Nested, so this mention" "and a nested heading's body -- ownership is inherited into the block"
+expect_no_out_re 'x[0-9]+ +0\.4 -- the task' \
+  "but the own section is not COUNTED as a cross-reference"
+expect_no_out_re 'x[0-9]+ +a nested heading' \
+  "nor is a NESTED heading inside it -- inherited ownership suppresses it from the list"
+expect_no_out "an ATX heading" \
+  "a fenced example whose first line starts with # does not become a section"
+expect_no_out "IDEA-4" \
+  "0.4b is not 0.4: ids are not prefix-free, and a substring match reports four other tasks"
+
+section "ideas.tsv rows, including the rejected ones -- three deliberate"
+echo    "corrections are parked inside rejected rows today, where nothing reads them"
+
+expect_out "IDEA-2" "an open row naming the id is reported"
+expect_out "IDEA-1" "and a REJECTED row naming it is too"
+ID_ORDER="$(printf '%s\n' "$OUT" \
+  | sed -n '/^ideas.tsv rows naming 0\.4:$/,/^$/p' \
+  | sed -n 's/^ *[a-z][a-z]*  *\(IDEA-[0-9][0-9]*\) .*/\1/p' \
+  | tr '\n' ' ' | sed 's/ *$//')"
+expect_eq "$ID_ORDER" "IDEA-2 IDEA-1" \
+  "open rows come first, and file order (the priority signal, D13) is kept inside each group"
+
+section "ideas.tsv rows naming one of the task's FILES and no id at all"
+echo    "(IDEA-55) -- the majority case, because an agent who cannot find an owner"
+echo    "writes down the file it could not place"
+
+expect_out "IDEA-3" "a row naming the file by a path suffix is found"
+expect_out "IDEA-8" "and by a bare basename, when exactly one declared path has it"
+
+# The pair that makes the rule non-vacuous: ONE task, ONE file, two ways of
+# naming it. `kernel/topo/mod.rs` resolves to a single row and is found; bare
+# `mod.rs` is shared by two declared paths and is found by neither, because
+# attributing every mention of it to both is worse than missing one.
+xref_show 0.9
+expect_out "IDEA-9" "a shared basename still matches once it carries a parent component"
+expect_no_out "IDEA-7" \
+  "but bare, a basename TWO declared paths share matches neither: it identifies no row"
+
+xref_show 0.4b
+expect_out "IDEA-5" "a declared DIRECTORY matches a path beneath it (containment)"
+expect_no_out "IDEA-6" \
+  "but not a sibling sharing its prefix -- the same rule lint's overlaps() applies"
+expect_out "IDEA-4" "and the id half still works for a task whose id is another's prefix"
+
+section "silence is the right answer when there is nothing to say -- some tasks"
+echo    "have no id-prefixed PLAN.md section at all and that is not a defect"
+
+xref_show ZZ-1
+expect_status 0 "show on a task nothing mentions"
+expect_no_out "PLAN.md sections about" "no PLAN.md block"
+expect_no_out "ideas.tsv rows naming" "no ideas block"
+expect_out "Design notes for ZZ-1" "and the closing pointer is still printed"
+
+# One function, two consumers: `claim` ends by calling `show`, which is what puts
+# this in front of an agent at the moment it takes the task and has read nothing.
+OUT="$("$XREFBOX/scripts/task.sh" claim 0.4 tester 2>&1)"; STATUS=$?
+expect_status 0 "claim a task in the xref fixture"
+expect_out "PLAN.md sections about 0.4" "claim surfaces the cross-references too"
 
 # ------------------------------------------------------------------ report
 
