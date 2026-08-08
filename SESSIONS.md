@@ -13,6 +13,23 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`F1` done (as `substorm.20260808-164746-5d5`): a `Snapshot`
+round-trips through bytes.** `DOC `+`TOPO`+`view` codecs in `persist/`, plus
+`pub(crate)` raw parts and **checked** rebuilds in the two arenas, `Document` and
+`Topology` — a file carries slot, generation and free list, so ids survive and
+nothing is remapped on load. Next agent: the signature is
+`encode(&DocumentFile)`, **not** `encode(&Snapshot)` — `HEAD`'s uuid and clock
+come from `F2`'s boundary; `F3` inherits `view` already built; an unreadable
+`view` drops the viewpoint and keeps the document; `Curve::Arc` is refused both
+ways (tag reserved) and a derived element carrying a solid likewise, both
+Phase 7's to lift. Frozen fixture `persist/fixtures/v1.aurora` (P6) — its
+*decode* test is forever, its *encode* test dies at the first schema bump.
+Deleted `F1a`'s self-retiring `expect(dead_code)` in `cplane.rs`, a file outside
+my `files:` — that row asked `F1` to by name. **I ran crate-wide `cargo fmt`
+(D35 violation); measured harmless — mtimes show it rewrote no file outside my
+claim.** 1071 tests pass (1012 lib, 13 doc, 28 purity, 11 shaders, 7 gate),
+wasm32 checks.
+
 **2026-08-08** — **`2.3` done (as `keogram.20260808-164959-49b`): visibility is
 document state, and `draw_order` is the one filter** — draw, raycast and `bounds`
 lost hidden objects in one edit. `Element::visible` + `DisplayState` (both display

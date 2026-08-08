@@ -269,19 +269,14 @@ impl CPlane {
     /// rebuild frames from stored numbers for the same reason, and any later
     /// clipboard or xref that carries a placement across a process boundary.
     ///
-    /// # The attribute below retires itself
+    /// # The dead-code licence retired itself, as designed
     ///
-    /// This row ships the constructor and its dependent `F1` ships the only
-    /// caller, so outside `cfg(test)` it is genuinely dead code for exactly one
-    /// row's lifetime. `expect` rather than `allow` on purpose: the moment `F1`
-    /// calls it, the expectation goes unfulfilled and the compiler asks for the
-    /// attribute to be deleted — so the licence cannot outlive its reason, which a
-    /// bare `allow` would. Narrowed to `not(test)` because the tests below *do*
-    /// use it, and an unconditional `expect` would fire against them instead.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "F1's DOC codec is the first caller")
-    )]
+    /// `F1a` shipped this constructor a row before its only caller and marked it
+    /// `#[cfg_attr(not(test), expect(dead_code, …))]` rather than `allow`,
+    /// precisely so the compiler would ask for the attribute back the moment
+    /// somebody used it. `F1`'s DOC codec is that caller
+    /// (`crate/src/persist/doc.rs#fn take_element`), so the attribute is gone and
+    /// the licence did not outlive its reason.
     pub(crate) fn from_parts(
         origin: DVec3,
         x_axis: DVec3,

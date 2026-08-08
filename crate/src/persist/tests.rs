@@ -1,0 +1,965 @@
+//! What PERSISTENCE.md §9 asks of a document format, measured. Task `F1`.
+//!
+//! The five properties, and where each one is:
+//!
+//! | §9 | Here |
+//! | --- | --- |
+//! | Round-trip `decode(encode(s)) == s` | [`every_representative_document_round_trips`] |
+//! | Determinism, `a == b` implies equal bytes | [`equal_snapshots_encode_identically`] |
+//! | Id stability across a load | [`ids_survive_a_load_and_stale_ones_still_miss`] |
+//! | Migration fixtures | [`the_frozen_v1_fixture_still_decodes`] |
+//! | Hostile input, typed refusals, never a panic | [`no_single_bit_of_damage_can_panic_a_decode`] and below |
+//!
+//! Two of §9's cases are pinned one layer down rather than here, because that is
+//! the layer where they are reachable at all: a **retired** arena slot needs a
+//! generation of `u32::MAX`, which no public mutator can reach in the four
+//! billion steps it would take, so `model/store.rs` and `kernel/topo/store.rs`
+//! each drive one directly and prove their raw parts carry it. The wire framing
+//! carries such a slot too ([`wire`](super::wire)'s own tests). What is here is
+//! everything a document can actually be built into.
+
+use super::*;
+use crate::camera::{OrbitCamera, Projection};
+use crate::command::history::Snapshot;
+use crate::cplane::CPlane;
+use crate::kernel::geom::Line3;
+use crate::kernel::ops::extrude::{extrude, Profile};
+use crate::kernel::tol::Tolerance;
+use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
+use crate::kernel::topo::{Curve, SolidId, Topology};
+use crate::model::{
+    Document, ElementClass, ElementId, Level, MapConversion, Placement, ProjectedCrs, PropertySet,
+    PropertyValue, Unit,
+};
+use glam::DVec3;
+
+// -- fixtures -----------------------------------------------------------------
+
+fn tol() -> Tolerance {
+    Tolerance::default()
+}
+
+/// A header with distinguishable values in every field the writer does not
+/// choose. The id and the clock come from the boundary (`F2`), so a test is
+/// exactly as entitled to invent them as `wasm_api` will be.
+fn head() -> Head {
+    Head {
+        revision: 3,
+        parent: RevisionHash::from_bytes([0x5a; 32]),
+        next_feature: 9,
+        modified: Timestamp::from_millis(1_775_000_999_999),
+        ..Head::new(
+            DocumentId::from_bytes([
+                0x67, 0xe5, 0x50, 0x44, 0x10, 0xb1, 0x42, 0x6f, 0x9a, 0x47, 0x24, 0x9b, 0xc5, 0xf9,
+                0x53, 0x24,
+            ]),
+            Timestamp::from_millis(1_775_000_000_000),
+        )
+    }
+}
+
+fn saved(snapshot: Snapshot) -> DocumentFile {
+    DocumentFile::new(head(), snapshot)
+}
+
+/// The whole-file refusal, for the tests that assert one. [`DocumentFile`] holds
+/// an [`OrbitCamera`], which has no `PartialEq`, so a `Result` carrying one
+/// cannot be compared directly.
+fn refusal(bytes: &[u8]) -> LoadError {
+    decode(bytes).expect_err("these bytes must be refused")
+}
+
+fn rectangle(width: f64, depth: f64) -> [DVec3; 4] {
+    [
+        DVec3::ZERO,
+        DVec3::new(width, 0.0, 0.0),
+        DVec3::new(width, depth, 0.0),
+        DVec3::new(0.0, depth, 0.0),
+    ]
+}
+
+/// A prism, built the way production builds one: through
+/// [`extrude`](crate::kernel::ops::extrude::extrude), so the
+/// [`PersistentName`]s in the file are the ones a real document carries.
+fn prism(
+    topology: &mut Topology,
+    outer: &[DVec3],
+    holes: &[&[DVec3]],
+    height: f64,
+    feature: u32,
+) -> SolidId {
+    extrude(
+        topology,
+        &Profile::polygon(outer, holes),
+        DVec3::Z * height,
+        FeatureId::new(feature),
+        &tol(),
+    )
+    .expect("a closed ring sweeps")
+}
+
+/// The empty document: no elements, no levels, no geometry, no georeference.
+///
+/// The case that is easiest to get wrong by accident and impossible to notice —
+/// a "new document" that will not save is a product with no first five minutes.
+fn empty() -> Snapshot {
+    Snapshot::default()
+}
+
+/// One wall with an opening in it: a level, a voiding relation, property sets of
+/// every value kind, a colour override, a **rotated** placement, and a
+/// georeference whose axis pair is deliberately not unit length.
+fn wall_with_opening() -> Snapshot {
+    let mut topology = Topology::new();
+    let wall_solid = prism(&mut topology, &rectangle(4.0, 0.3), &[], 2.7, 1);
+    let opening_solid = prism(&mut topology, &rectangle(0.9, 0.3), &[], 2.1, 2);
+
+    let mut document = Document::new();
+    document.set_display_unit(Unit::Millimetre);
+    document.set_tolerance(Tolerance::new(1e-7, 1e-9, 2e-5).expect("join above linear"));
+    document.set_georef(Some(
+        // `(3, 4)` rather than `(0.6, 0.8)`: IFC's axis attributes are
+        // components, `georef.rs` stores them verbatim, and a codec that
+        // normalised on the way through would scale the site by five.
+        MapConversion::new(
+            ProjectedCrs::from_epsg(25832),
+            512_345.678,
+            6_179_876.543,
+            42.5,
+            3.0,
+            4.0,
+            0.999_6,
+        )
+        .expect("a realistic georeference"),
+    ));
+
+    let ground = document.add_level(Level::new("Ground Floor", 0.0).expect("finite"));
+    let upper = document.add_level(Level::new("Level 2", 3.2).expect("finite"));
+
+    let wall = document.add_element(ElementClass::Wall);
+    assert!(document.assign_level(wall, Some(ground)));
+    let frame = CPlane::new(
+        DVec3::new(1.5, -2.25, 0.75),
+        DVec3::new(1.0, 2.0, 3.0),
+        DVec3::new(-2.0, 1.0, 0.5),
+        &tol(),
+    )
+    .expect("independent directions");
+    {
+        let element = document.element_mut(wall).expect("just added");
+        element.set_name(Some("Party wall".to_string()));
+        element.set_solid(Some(wall_solid)).expect("authored");
+        element.set_color_override(Some([0x2e, 0x9f, 0x4a, 0xff]));
+        element.set_placement(Placement::from_frame(frame));
+
+        let mut common = PropertySet::new("Pset_WallCommon");
+        common.set("IsExternal", PropertyValue::boolean(true));
+        common.set("LoadBearing", PropertyValue::boolean(false));
+        common.set(
+            "ThermalTransmittance",
+            PropertyValue::number(0.18).expect("finite"),
+        );
+        common.set("Reference", PropertyValue::text("W-01"));
+        common.set("Width", PropertyValue::length(0.3).expect("finite"));
+        common.set("GrossArea", PropertyValue::area(10.8).expect("valid"));
+        common.set("NetVolume", PropertyValue::volume(3.24).expect("valid"));
+        common.set("LayerCount", PropertyValue::count(-3));
+        element.add_property_set(common);
+        // Two sets with one name: IFC permits it, so the file must keep both.
+        element.add_property_set(PropertySet::new("Pset_WallCommon"));
+    }
+
+    let opening = document.add_element(ElementClass::Opening);
+    {
+        let element = document.element_mut(opening).expect("just added");
+        // The empty name is a name, and distinct from no name at all.
+        element.set_name(Some(String::new()));
+        element.set_solid(Some(opening_solid)).expect("authored");
+    }
+    document.void(wall, opening).expect("a wall hosts openings");
+
+    // An unnamed, unplaced element on the upper level, so the file carries an
+    // element with nothing but a class as well as one with everything.
+    let slab = document.add_element(ElementClass::Slab);
+    assert!(document.assign_level(slab, Some(upper)));
+
+    Snapshot { document, topology }
+}
+
+/// A document whose arenas have all been **worked**: elements, levels and a
+/// whole solid removed, so every free list is non-empty and generations have
+/// advanced.
+///
+/// This is the fixture §4.3.5 is really about. A codec that stored only live
+/// values would round-trip its contents and quietly renumber every id in it.
+fn worked_free_lists() -> Snapshot {
+    let mut topology = Topology::new();
+    let kept = prism(&mut topology, &rectangle(2.0, 2.0), &[], 1.0, 1);
+    let doomed = prism(&mut topology, &rectangle(1.0, 1.0), &[], 1.0, 2);
+    assert!(topology.remove_solid(doomed), "the second solid was live");
+    assert!(
+        !topology.vertices().free_list().is_empty(),
+        "a worked arena"
+    );
+
+    let mut document = Document::new();
+    let scratch = document.add_level(Level::new("Scratch", -1.0).expect("finite"));
+    let ground = document.add_level(Level::new("Ground Floor", 0.0).expect("finite"));
+    assert!(document.remove_level(scratch));
+
+    let discarded = document.add_element(ElementClass::Generic);
+    let column = document.add_element(ElementClass::Column);
+    assert!(document.remove_element(discarded));
+    assert!(document.assign_level(column, Some(ground)));
+    document
+        .element_mut(column)
+        .expect("just added")
+        .set_solid(Some(kept))
+        .expect("authored");
+
+    // Re-fill one freed slot, so the file carries a generation past zero on a
+    // *live* value as well as on an empty one.
+    let beam = document.add_element(ElementClass::Beam);
+    assert_ne!(
+        beam.entity().generation(),
+        0,
+        "the test needs a recycled slot"
+    );
+
+    Snapshot { document, topology }
+}
+
+/// A prism with a **through hole**: a face with an inner loop, and the extra
+/// ring of walls it sweeps.
+fn through_hole() -> Snapshot {
+    let mut topology = Topology::new();
+    let hole = [
+        DVec3::new(1.0, 1.0, 0.0),
+        DVec3::new(1.0, 2.0, 0.0),
+        DVec3::new(2.0, 2.0, 0.0),
+        DVec3::new(2.0, 1.0, 0.0),
+    ];
+    let holed = prism(&mut topology, &rectangle(3.0, 3.0), &[&hole], 1.0, 1);
+
+    let mut document = Document::new();
+    let slab = document.add_element(ElementClass::Slab);
+    document
+        .element_mut(slab)
+        .expect("just added")
+        .set_solid(Some(holed))
+        .expect("authored");
+
+    Snapshot { document, topology }
+}
+
+/// A solid with a **void shell** — a cavity inside a block. The only shape whose
+/// `Solid::voids` is non-empty, so it is the only one that proves the codec
+/// carries more than a solid's outer boundary.
+fn void_shell() -> Snapshot {
+    let (topology, cavity) = crate::kernel::topo::test_shapes::box_with_void();
+    assert!(
+        !topology
+            .solid(cavity)
+            .expect("just built")
+            .voids()
+            .is_empty(),
+        "the fixture must have a void, or this proves nothing"
+    );
+
+    let mut document = Document::new();
+    let mass = document.add_element(ElementClass::Generic);
+    document
+        .element_mut(mass)
+        .expect("just added")
+        .set_solid(Some(cavity))
+        .expect("authored");
+
+    Snapshot { document, topology }
+}
+
+/// Every document the round-trip and determinism tests sweep.
+fn representative() -> Vec<(&'static str, Snapshot)> {
+    vec![
+        ("empty", empty()),
+        ("wall with an opening", wall_with_opening()),
+        ("worked free lists", worked_free_lists()),
+        ("a through hole", through_hole()),
+        ("a void shell", void_shell()),
+    ]
+}
+
+// -- round trip ---------------------------------------------------------------
+
+/// §4.3.4 and §9's first line: `decode(encode(s)) == s`, under the same
+/// `PartialEq` undo already relies on — so the equality's meaning is pinned by
+/// something other than this test.
+#[test]
+fn every_representative_document_round_trips() {
+    for (name, snapshot) in representative() {
+        let bytes = encode(&saved(snapshot.clone())).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let back = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        assert_eq!(
+            back.snapshot.document, snapshot.document,
+            "{name}: document"
+        );
+        assert_eq!(
+            back.snapshot.topology, snapshot.topology,
+            "{name}: topology"
+        );
+        assert_eq!(back.snapshot, snapshot, "{name}");
+        assert_eq!(back.head, head(), "{name}: header");
+    }
+}
+
+/// The georeference is document state and travels **as stored** — including the
+/// axis pair's length, which IFC allows to be anything and which `georef.rs`
+/// keeps verbatim so an export writes back what an import read.
+#[test]
+fn a_georeference_survives_with_its_axis_pair_unnormalised() {
+    let snapshot = wall_with_opening();
+    let bytes = encode(&saved(snapshot)).expect("a georeferenced document");
+    let georef = decode(&bytes)
+        .expect("its own bytes")
+        .snapshot
+        .document
+        .georef()
+        .cloned()
+        .expect("the georeference was set");
+
+    assert_eq!(georef.x_axis_abscissa(), 3.0);
+    assert_eq!(georef.x_axis_ordinate(), 4.0);
+    assert_eq!(georef.scale(), 0.999_6);
+    assert_eq!(georef.target_crs().epsg(), Some(25832));
+    // And a document without one still says so, rather than acquiring a null
+    // conversion that would look like a georeference at the origin.
+    let plain = encode(&saved(empty())).expect("an empty document");
+    assert!(!decode(&plain)
+        .expect("its own bytes")
+        .snapshot
+        .document
+        .is_georeferenced());
+}
+
+/// `F1a`'s whole reason, at the level that motivated it: a **rotated** frame
+/// comes back bit for bit. Rebuilt through `CPlane::new` instead, this fails —
+/// measured at 188 476 of 200 000 random frames before the row landed.
+#[test]
+fn a_rotated_placement_survives_bit_for_bit() {
+    let snapshot = wall_with_opening();
+    let before: Vec<Placement> = snapshot
+        .document
+        .elements()
+        .map(|(_, element)| element.placement())
+        .collect();
+    assert!(
+        before
+            .iter()
+            .any(|placement| *placement != Placement::identity()),
+        "the fixture must carry a rotated frame or this proves nothing"
+    );
+
+    let bytes = encode(&saved(snapshot)).expect("a placed document");
+    let after: Vec<Placement> = decode(&bytes)
+        .expect("its own bytes")
+        .snapshot
+        .document
+        .elements()
+        .map(|(_, element)| element.placement())
+        .collect();
+
+    assert_eq!(after, before);
+}
+
+// -- determinism --------------------------------------------------------------
+
+/// §4.3.1, and the property §7.2 stakes content addressing on. Twice over:
+/// encoding one document twice, and encoding two documents that are equal but
+/// were **built differently** — which is the version that would fail if any map
+/// in the model iterated in hash order.
+#[test]
+fn equal_snapshots_encode_identically() {
+    for (name, snapshot) in representative() {
+        let once = encode(&saved(snapshot.clone())).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let twice = encode(&saved(snapshot)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(once, twice, "{name}");
+    }
+
+    // Two property sets with the same contents, filled in opposite orders. The
+    // documents are equal, so the bytes must be.
+    let build = |keys: [&str; 3]| {
+        let mut document = Document::new();
+        let wall = document.add_element(ElementClass::Wall);
+        let mut set = PropertySet::new("Pset_WallCommon");
+        for key in keys {
+            set.set(key, PropertyValue::boolean(true));
+        }
+        document
+            .element_mut(wall)
+            .expect("just added")
+            .add_property_set(set);
+        Snapshot {
+            document,
+            topology: Topology::new(),
+        }
+    };
+    let forwards = build(["IsExternal", "LoadBearing", "FireRating"]);
+    let backwards = build(["FireRating", "LoadBearing", "IsExternal"]);
+    assert_eq!(forwards, backwards, "the fixtures must be equal documents");
+    assert_eq!(
+        encode(&saved(forwards)).expect("a small document"),
+        encode(&saved(backwards)).expect("a small document")
+    );
+}
+
+/// P4, in bytes: the camera is written and **is not part of model identity**, so
+/// a camera move must leave the critical chunks — the ones a revision hash and
+/// every skip-write comparison are computed over — byte for byte unchanged.
+#[test]
+fn a_camera_move_changes_no_critical_chunk() {
+    let mut still = saved(wall_with_opening());
+    still.view = Some(OrbitCamera::default());
+    let mut moved = still.clone();
+    let camera = moved.view.as_mut().expect("just set");
+    camera.yaw += 0.5;
+    camera.projection = Projection::Orthographic;
+
+    let still_bytes = encode(&still).expect("a document");
+    let moved_bytes = encode(&moved).expect("a document");
+    assert_ne!(still_bytes, moved_bytes, "the view chunk did change");
+
+    let critical = |bytes: &[u8]| -> Vec<u8> {
+        let container = Container::read(bytes, &[DOC, TOPO]).expect("a written file");
+        let mut out = container.payload(DOC).expect("DOC").to_vec();
+        out.extend_from_slice(container.payload(TOPO).expect("TOPO"));
+        out
+    };
+    assert_eq!(critical(&still_bytes), critical(&moved_bytes));
+}
+
+// -- ids and the feature counter ----------------------------------------------
+
+/// §4.3.5. Live handles resolve to the same entities, **stale ones still miss**,
+/// and the next allocation lands in the slot it would have landed in without the
+/// save — which is the half that a codec storing only live values gets wrong
+/// while passing every equality test.
+#[test]
+fn ids_survive_a_load_and_stale_ones_still_miss() {
+    let mut snapshot = worked_free_lists();
+
+    // A handle deliberately killed before the save.
+    let doomed = snapshot.document.add_element(ElementClass::Generic);
+    assert!(snapshot.document.remove_element(doomed));
+
+    let live: Vec<ElementId> = snapshot.document.elements().map(|(id, _)| id).collect();
+    let solids: Vec<SolidId> = snapshot.topology.solids().ids().collect();
+    assert!(!live.is_empty() && !solids.is_empty());
+
+    let bytes = encode(&saved(snapshot.clone())).expect("a worked document");
+    let mut back = decode(&bytes).expect("its own bytes").snapshot;
+
+    for id in &live {
+        assert_eq!(
+            back.document.element(*id).map(crate::model::Element::class),
+            snapshot
+                .document
+                .element(*id)
+                .map(crate::model::Element::class),
+            "{id:?} did not survive"
+        );
+    }
+    for id in &solids {
+        assert!(back.topology.solid(*id).is_some(), "{id:?} did not survive");
+    }
+    assert!(
+        back.document.element(doomed).is_none(),
+        "a handle dead before the save must stay dead after it"
+    );
+
+    // No remap-on-load: the next id minted is the one the un-saved document
+    // would have minted, slot and generation both.
+    assert_eq!(
+        back.document.add_element(ElementClass::Beam),
+        snapshot.document.add_element(ElementClass::Beam)
+    );
+}
+
+/// §2's silent corruption, refused: the counter that outlives the session has to
+/// be past every feature in the file, and minting after a load must not produce
+/// a [`PersistentName`] the topology already holds.
+#[test]
+fn the_feature_counter_continues_without_minting_a_duplicate_name() {
+    let snapshot = wall_with_opening();
+    let highest = topo::highest_feature(&snapshot.topology).expect("the fixture is extruded");
+
+    let mut source = saved(snapshot);
+    source.head.next_feature = highest + 1;
+    let bytes = encode(&source).expect("a document");
+    let mut back = decode(&bytes).expect("its own bytes");
+
+    // Mint the next feature the way the app would, and check the names it
+    // produces are new to this topology.
+    let minted = FeatureId::new(back.head.next_feature);
+    back.head.next_feature += 1;
+    let existing: Vec<PersistentName> = back
+        .snapshot
+        .topology
+        .faces()
+        .iter()
+        .map(|(_, face)| face.name())
+        .collect();
+    let fresh = PersistentName::new(minted, NameRole::Face(FaceRole::Cap(CapEnd::Start)));
+    assert!(
+        !existing.contains(&fresh),
+        "the counter minted a name the file already carries"
+    );
+    assert!(
+        existing.iter().all(|name| name.from().get() <= highest),
+        "the fixture's names must all be behind the counter"
+    );
+}
+
+/// And the file that would cause it is refused rather than loaded.
+#[test]
+fn a_feature_counter_behind_the_file_is_refused() {
+    let snapshot = wall_with_opening();
+    let highest = topo::highest_feature(&snapshot.topology).expect("the fixture is extruded");
+
+    let mut source = saved(snapshot);
+    source.head.next_feature = highest;
+    let bytes = encode(&source).expect("a document");
+
+    assert_eq!(
+        refusal(&bytes),
+        LoadError::FeatureCounterBehind {
+            next: highest,
+            found: highest,
+        }
+    );
+
+    // One past is the boundary, and it loads.
+    source.head.next_feature = highest + 1;
+    assert!(decode(&encode(&source).expect("a document")).is_ok());
+}
+
+// -- the reserved arc ---------------------------------------------------------
+
+/// The tag is spent and the variant is refused, on **both** sides. Encoding one
+/// is a typed refusal rather than a file that saves and comes back changed;
+/// decoding the tag is a typed refusal rather than an arc rebuilt through a
+/// constructor that re-derives its own basis.
+#[test]
+fn an_arc_is_reserved_on_both_sides() {
+    use crate::kernel::geom::Arc;
+    use std::f64::consts::FRAC_PI_2;
+
+    let mut topology = Topology::new();
+    let name = PersistentName::new(FeatureId::new(1), NameRole::Body);
+    let start = topology.add_vertex(DVec3::new(2.0, 0.0, 0.0), name);
+    let end = topology.add_vertex(DVec3::new(0.0, 2.0, 0.0), name);
+    let arc = Arc::new(
+        DVec3::ZERO,
+        2.0,
+        DVec3::X,
+        DVec3::Z,
+        (0.0, FRAC_PI_2),
+        &tol(),
+    )
+    .expect("a quarter circle");
+    topology
+        .add_edge(start, end, Curve::Arc(arc), name)
+        .expect("both vertices are live");
+
+    let snapshot = Snapshot {
+        document: Document::new(),
+        topology,
+    };
+    assert_eq!(
+        encode(&saved(snapshot)),
+        Err(SaveError::ReservedCurve),
+        "an arc must not be written as something it is not"
+    );
+
+    // The decode side, reached by putting the reserved tag where a straight
+    // edge's tag is.
+    let mut lined = Topology::new();
+    let start = lined.add_vertex(DVec3::ZERO, name);
+    let end = lined.add_vertex(DVec3::X, name);
+    lined
+        .add_edge(
+            start,
+            end,
+            Curve::Line(Line3::new(DVec3::ZERO, DVec3::X)),
+            name,
+        )
+        .expect("both vertices are live");
+
+    let mut payload = topo::encode(&lined).expect("a straight edge");
+    // The vertex arena — count, two slots of `generation | present | point |
+    // name`, an empty free list — then the edge arena's count, its one slot's
+    // generation and presence flag, and the two vertex handles.
+    let vertex_slot = 4 + 1 + 3 * 8 + BODY_NAME_BYTES;
+    let tag = 4 + 2 * vertex_slot + 4 + 4 + 4 + 1 + 8 + 8;
+    assert_eq!(
+        payload[tag], 0,
+        "a line's tag is 0, or this hits the wrong byte"
+    );
+
+    payload[tag] = 1;
+    assert_eq!(
+        topo::decode(&payload, &tol()),
+        Err(LoadError::ReservedCurve)
+    );
+}
+
+/// Bytes a `NameRole::Body` name occupies: a feature id and the role tag.
+const BODY_NAME_BYTES: usize = 4 + 1;
+
+// -- the camera ---------------------------------------------------------------
+
+/// The viewpoint round-trips, and its absence is a state of its own — a file
+/// saved without one must not come back with a default camera pretending to be
+/// the one the user left.
+#[test]
+fn the_view_chunk_round_trips_and_its_absence_is_not_a_default() {
+    let mut source = saved(wall_with_opening());
+    let camera = OrbitCamera {
+        target: DVec3::new(1.5, -2.0, 0.75),
+        yaw: 0.9,
+        pitch: -0.4,
+        distance: 42.0,
+        fov_y: 0.7,
+        projection: Projection::Orthographic,
+        z_near: 0.25,
+        z_far: 900.0,
+    };
+    source.view = Some(camera.clone());
+
+    let back = decode(&encode(&source).expect("a document")).expect("its own bytes");
+    let read = back.view.expect("the view chunk was written");
+    assert_eq!(read.target, camera.target);
+    assert_eq!(
+        [
+            read.yaw,
+            read.pitch,
+            read.distance,
+            read.fov_y,
+            read.z_near,
+            read.z_far
+        ],
+        [
+            camera.yaw,
+            camera.pitch,
+            camera.distance,
+            camera.fov_y,
+            camera.z_near,
+            camera.z_far
+        ]
+    );
+    assert_eq!(read.projection, camera.projection);
+
+    source.view = None;
+    assert!(decode(&encode(&source).expect("a document"))
+        .expect("its own bytes")
+        .view
+        .is_none());
+}
+
+/// **An unreadable `view` costs the viewpoint, never the document.** Both ways
+/// it can be unreadable: a projection tag from a newer Aurora, and a pose that
+/// is not a pose. Refusing either would make an ancillary chunk critical for the
+/// person whose drawing will not open — which is the one thing the case bit
+/// exists to prevent.
+#[test]
+fn an_unreadable_view_costs_the_viewpoint_not_the_document() {
+    let mut source = saved(wall_with_opening());
+    source.view = Some(OrbitCamera::default());
+    let document = decode(&encode(&source).expect("a document"))
+        .expect("its own bytes")
+        .snapshot;
+
+    for damage in [
+        // A projection this build has never heard of.
+        |payload: &mut Vec<u8>| payload[3 * 8 + 4 * 8] = 7,
+        // A yaw that is not a number.
+        |payload: &mut Vec<u8>| payload[3 * 8..3 * 8 + 8].copy_from_slice(&f64::NAN.to_le_bytes()),
+        // A payload from a newer Aurora that grew a field.
+        |payload: &mut Vec<u8>| payload.push(0),
+        // Or one from an older one that had fewer.
+        |payload: &mut Vec<u8>| {
+            payload.pop();
+        },
+    ] {
+        let mut payload = view::encode(&OrbitCamera::default());
+        damage(&mut payload);
+
+        let mut writer = Writer::new(&head());
+        writer
+            .push(DOC, &doc::encode(&document.document).expect("a document"))
+            .expect("a fresh id");
+        writer
+            .push(TOPO, &topo::encode(&document.topology).expect("a topology"))
+            .expect("a fresh id");
+        writer.push(VIEW, &payload).expect("a fresh id");
+        let bytes = writer.finish();
+
+        let back = decode(&bytes).expect("the document must still open");
+        assert!(back.view.is_none(), "an unreadable pose must be dropped");
+        assert_eq!(back.snapshot, document);
+    }
+}
+
+// -- hostile input ------------------------------------------------------------
+
+/// **No prefix of a document is a document.** A save cut short by a crash, a
+/// quota or a closed tab is refused wherever it stopped, typed rather than by
+/// panicking.
+#[test]
+fn no_prefix_of_a_document_is_a_document() {
+    let bytes = encode(&saved(through_hole())).expect("a document");
+    for cut in 0..bytes.len() {
+        assert!(
+            decode(&bytes[..cut]).is_err(),
+            "accepted the first {cut} of {} bytes",
+            bytes.len()
+        );
+    }
+    assert!(decode(&bytes).is_ok());
+}
+
+/// **Nothing a decoder is handed can panic it** (§4.3.3). Every byte of a whole
+/// file, flipped two ways: the container's checksums catch the damage, and the
+/// point of the sweep is that the *decode path* survives being asked.
+#[test]
+fn no_single_bit_of_damage_can_panic_a_decode() {
+    let clean = encode(&saved(wall_with_opening())).expect("a document");
+    for byte in 0..clean.len() {
+        for bit in [0x01u8, 0x80] {
+            let mut damaged = clean.clone();
+            damaged[byte] ^= bit;
+            assert!(
+                decode(&damaged).is_err(),
+                "byte {byte} bit {bit:#04x} passed the checksum"
+            );
+        }
+    }
+}
+
+/// And the same sweep **inside** a chunk, where the checksum cannot help. This
+/// is the one that exercises the payload codecs themselves: every mutation is
+/// either a value the constructors accept or a typed refusal, and never a panic,
+/// an unchecked index, or an allocation on a number out of the file.
+#[test]
+fn no_mutation_of_a_payload_can_panic_its_codec() {
+    let snapshot = wall_with_opening();
+    let document = doc::encode(&snapshot.document).expect("a document");
+    let topology = topo::encode(&snapshot.topology).expect("a topology");
+
+    for byte in 0..document.len() {
+        for bit in [0x01u8, 0x40, 0x80] {
+            let mut damaged = document.clone();
+            damaged[byte] ^= bit;
+            let _ = doc::decode(&damaged);
+        }
+    }
+    for byte in 0..topology.len() {
+        for bit in [0x01u8, 0x40, 0x80] {
+            let mut damaged = topology.clone();
+            damaged[byte] ^= bit;
+            let _ = topo::decode(&damaged, &tol());
+        }
+    }
+}
+
+/// The allocation guard, at the level a chunk checksum would not catch: an empty
+/// document's `DOC ` payload has a known shape, so its counts can be reached by
+/// offset and made hostile.
+#[test]
+fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
+    let mut payload = doc::encode(&Document::new()).expect("an empty document");
+    // tolerance (3 f64) | unit tag | georef flag | 4 counts, all zero
+    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 4 * 4 + 2 * 4);
+
+    let level_slots = 3 * 8 + 1 + 1;
+    payload[level_slots..level_slots + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    assert_eq!(
+        doc::decode(&payload),
+        Err(LoadError::ImplausibleCount {
+            part: Part::Levels,
+            declared: u32::MAX,
+            each: 5,
+            available: payload.len() - level_slots - 4,
+        })
+    );
+}
+
+/// A tag from a newer Aurora is refused, not taken for the last variant this
+/// build knows. The display unit is the cheapest place to say so and the worst
+/// place to get it wrong: a document silently reinterpreted from millimetres is
+/// a drawing that is off by a thousand.
+#[test]
+fn a_variant_tag_this_build_does_not_know_is_refused() {
+    let mut payload = doc::encode(&Document::new()).expect("an empty document");
+    payload[3 * 8] = 6;
+
+    assert_eq!(
+        doc::decode(&payload),
+        Err(LoadError::UnknownVariant {
+            part: Part::DisplayUnit,
+            tag: 6,
+        })
+    );
+}
+
+/// A tolerance that is not a tolerance is refused by `Tolerance::new`, not by a
+/// second copy of its rule here. Same for the values below it: the decoder asks
+/// the type.
+#[test]
+fn a_value_its_own_constructor_refuses_is_refused() {
+    let clean = doc::encode(&Document::new()).expect("an empty document");
+
+    for (offset, value) in [
+        (0, f64::NAN), // linear
+        (0, -1.0),     // linear, non-positive
+        (8, 0.0),      // angular, zero
+        (16, 1e-12),   // join below linear
+        (16, f64::INFINITY),
+    ] {
+        let mut payload = clean.clone();
+        payload[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(
+            doc::decode(&payload),
+            Err(LoadError::Refused {
+                part: Part::Tolerance
+            }),
+            "tolerance field at {offset} set to {value}"
+        );
+    }
+}
+
+/// A file whose relation halves disagree is refused by `Document::validate` —
+/// the model's own walk, not a check the codec invented. This is §4.3.3's rule
+/// in its sharpest form: the two halves are written independently *because* they
+/// are then checked against each other.
+#[test]
+fn a_document_whose_relation_halves_disagree_is_refused() {
+    let snapshot = wall_with_opening();
+    let payload = doc::encode(&snapshot.document).expect("a document");
+
+    // The backward half is the last thing in the payload, and its last four
+    // bytes are its one counterpart's generation. Moving that on leaves the
+    // forward half naming an edge the backward half no longer agrees about.
+    let mut damaged = payload;
+    let at = damaged.len() - 4;
+    damaged[at..].copy_from_slice(&9u32.to_le_bytes());
+    let asymmetric = doc::decode(&damaged).expect("structurally sound");
+    assert!(
+        !asymmetric.validate().is_empty(),
+        "the halves must disagree, or this proves nothing"
+    );
+
+    // And through the whole file, where the refusal is the one a user sees.
+    let mut writer = Writer::new(&head());
+    writer.push(DOC, &damaged).expect("a fresh id");
+    writer
+        .push(TOPO, &topo::encode(&snapshot.topology).expect("a topology"))
+        .expect("a fresh id");
+    let bytes = writer.finish();
+
+    assert!(matches!(refusal(&bytes), LoadError::InvalidDocument(_)));
+}
+
+/// An element naming a level that is not in the file is refused, and by the
+/// model's rule: `Document::assign_level` is the checked path a decoder is made
+/// to go through, so the answer here and the answer to a user doing it by hand
+/// are the same answer.
+#[test]
+fn an_element_on_a_level_that_is_not_there_is_refused() {
+    let mut document = Document::new();
+    let level = document.add_level(Level::new("Ground Floor", 0.0).expect("finite"));
+    let wall = document.add_element(ElementClass::Wall);
+    assert!(document.assign_level(wall, Some(level)));
+    let payload = doc::encode(&document).expect("a document");
+
+    // Move the level's slot on: the element's stored handle then names a
+    // generation the arena does not have.
+    let level_generation = 3 * 8 + 1 + 1 + 4;
+    let mut damaged = payload;
+    damaged[level_generation..level_generation + 4].copy_from_slice(&9u32.to_le_bytes());
+
+    assert!(matches!(
+        doc::decode(&damaged),
+        Err(LoadError::InvalidDocument(
+            crate::model::ModelIssue::DanglingLevel(_)
+        ))
+    ));
+}
+
+/// A topology that does not validate does not enter the app through a file
+/// (§4.3.3). The damage is a face deleted out from under a shell, which is
+/// exactly the state `Defect::Dangling` exists to report — and it is built with
+/// the topology's own test-only remover rather than by patching bytes, so the
+/// file being refused is a file this codec would happily have written.
+#[test]
+fn a_solid_that_fails_validation_is_refused() {
+    use crate::kernel::topo::validate::EntityRef;
+
+    let mut snapshot = through_hole();
+    let face = snapshot
+        .topology
+        .faces()
+        .ids()
+        .next()
+        .expect("the fixture has faces");
+    snapshot.topology.remove_for_test(EntityRef::Face(face));
+
+    let bytes = encode(&saved(snapshot)).expect("the arenas are still coherent");
+    assert!(matches!(refusal(&bytes), LoadError::InvalidTopology { .. }));
+}
+
+// -- the frozen fixture (P6) --------------------------------------------------
+
+/// The bytes of the first schema version, committed on the day it shipped.
+///
+/// P6: **every version bump commits a frozen fixture, from v0 either way.** A
+/// fixture that stops decoding is a released user's file that stopped opening,
+/// and that is a thing you find out from a test or from a user. The pre-release
+/// migration window (current and current−1) is narrow precisely because these
+/// exist to widen it later.
+const FIXTURE_V1: &[u8] = include_bytes!("fixtures/v1.aurora");
+
+/// The oldest file this build can read still reads, and reads as the document it
+/// was written from.
+///
+/// The assertions are about *content*, not about bytes: a later schema version
+/// will legitimately encode this document differently, and the promise P6 makes
+/// is that the old file still opens — not that the new writer reproduces it.
+#[test]
+fn the_frozen_v1_fixture_still_decodes() {
+    let file = decode(FIXTURE_V1).expect("v1 must keep opening forever");
+
+    assert_eq!(file.head.schema, SchemaVersion::new(1));
+    assert_eq!(file.snapshot, wall_with_opening());
+    assert_eq!(file.view.as_ref().map(|camera| camera.distance), Some(42.0));
+    assert!(!file.head.document.is_nil());
+}
+
+/// The fixture is not a snapshot of whatever the encoder happened to do: it is
+/// the document [`wall_with_opening`] describes, and this build still writes
+/// exactly those bytes. When a schema bump makes that false, **this** assertion
+/// is the one to delete — [`the_frozen_v1_fixture_still_decodes`] stays.
+#[test]
+fn this_build_still_writes_the_frozen_fixture() {
+    let mut source = saved(wall_with_opening());
+    source.view = Some(OrbitCamera {
+        distance: 42.0,
+        ..OrbitCamera::default()
+    });
+
+    assert_eq!(
+        encode(&source).expect("the fixture document"),
+        FIXTURE_V1,
+        "the encoder changed without a schema bump and a new fixture"
+    );
+}

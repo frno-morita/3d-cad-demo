@@ -160,6 +160,71 @@ impl<I: TopoHandle, T> Arena<I, T> {
     pub fn ids(&self) -> impl Iterator<Item = I> + '_ {
         self.iter().map(|(id, _)| id)
     }
+
+    // -- raw parts, for `persist` only (task `F1`) ----------------------------
+    //
+    // The same three accessors `model/store.rs` grows, for the same reason and
+    // with the same reasoning behind each check — PERSISTENCE.md §4.3.5 requires
+    // a file to preserve slot index, generation and free list exactly, and
+    // `iter` expresses none of the three because it skips empty slots. The
+    // duplication is this module's existing one (see the header): the two arenas
+    // differ in the id space they issue into, and merging them would invert the
+    // `kernel` -> `model` layering.
+
+    /// Every slot in slot order as `(generation, value)`, **empty slots
+    /// included**.
+    pub(crate) fn slots(&self) -> impl ExactSizeIterator<Item = (u32, Option<&T>)> + '_ {
+        self.slots
+            .iter()
+            .map(|slot| (slot.generation, slot.value.as_ref()))
+    }
+
+    /// The free list, in the order [`Arena::insert`] consumes it — the last
+    /// entry is the next slot reused.
+    pub(crate) fn free_list(&self) -> &[u32] {
+        &self.free
+    }
+
+    /// Rebuild an arena from [`Arena::slots`] and [`Arena::free_list`].
+    ///
+    /// **Checked**, because the caller is a decoder and decoding is
+    /// hostile-input parsing (PERSISTENCE.md §4.3.3). `None` unless the parts
+    /// describe an arena this type could have reached: no more slots than an
+    /// [`EntityId`] can address, every free index in range and listed once and
+    /// naming an empty slot, and every empty slot either free or **retired** at
+    /// `u32::MAX`. Those are the only two states [`Arena::remove`] leaves
+    /// behind. `len` is recomputed rather than trusted.
+    pub(crate) fn from_raw_parts(slots: Vec<(u32, Option<T>)>, free: Vec<u32>) -> Option<Self> {
+        u32::try_from(slots.len()).ok()?;
+
+        let mut listed = vec![false; slots.len()];
+        for &index in &free {
+            let entry = listed.get_mut(index as usize)?;
+            if *entry || slots[index as usize].1.is_some() {
+                return None;
+            }
+            *entry = true;
+        }
+
+        let mut len = 0;
+        for (index, (generation, value)) in slots.iter().enumerate() {
+            match value {
+                Some(_) => len += 1,
+                None if !listed[index] && *generation != u32::MAX => return None,
+                None => {}
+            }
+        }
+
+        Some(Self {
+            slots: slots
+                .into_iter()
+                .map(|(generation, value)| Slot { generation, value })
+                .collect(),
+            free,
+            len,
+            handle: PhantomData,
+        })
+    }
 }
 
 impl<I: TopoHandle, T> Default for Arena<I, T> {
@@ -280,6 +345,66 @@ mod tests {
         assert!(arena
             .get(FaceId::from_entity(EntityId::new(0, 0)))
             .is_none());
+    }
+
+    // -- raw parts (`F1`) ------------------------------------------------------
+
+    /// PERSISTENCE.md §4.3.5's property, in the arena that holds the geometry:
+    /// the parts carry slot, generation and free list, so the rebuilt arena
+    /// allocates its next handle exactly where the original would have — and a
+    /// handle held across a removal stays dead through the round trip.
+    #[test]
+    fn raw_parts_preserve_slots_generations_and_the_free_list() {
+        let (mut arena, ids) = arena_of(["a", "b", "c"]);
+        let stale = ids[1];
+        arena.remove(stale);
+
+        let slots: Vec<(u32, Option<String>)> = arena
+            .slots()
+            .map(|(generation, value)| (generation, value.cloned()))
+            .collect();
+        let mut rebuilt =
+            Arena::<VertexId, String>::from_raw_parts(slots, arena.free_list().to_vec())
+                .expect("its own parts");
+
+        assert_eq!(rebuilt, arena);
+        assert!(rebuilt.get(stale).is_none(), "a stale handle stays stale");
+        assert_eq!(
+            rebuilt.insert("d".to_string()),
+            arena.insert("d".to_string())
+        );
+        assert_eq!(rebuilt, arena);
+    }
+
+    /// Parts the arena itself could never have produced are refused: the caller
+    /// is a decoder reading somebody else's bytes.
+    #[test]
+    fn incoherent_raw_parts_are_refused() {
+        type A = Arena<VertexId, u8>;
+
+        assert!(
+            A::from_raw_parts(vec![(0, Some(1))], vec![9]).is_none(),
+            "out of range"
+        );
+        assert!(
+            A::from_raw_parts(vec![(1, None), (1, None)], vec![0, 0]).is_none(),
+            "twice"
+        );
+        assert!(
+            A::from_raw_parts(vec![(0, Some(1))], vec![0]).is_none(),
+            "live yet free"
+        );
+        assert!(
+            A::from_raw_parts(vec![(3, None)], vec![]).is_none(),
+            "neither free nor retired"
+        );
+
+        assert!(A::from_raw_parts(vec![(3, None)], vec![0]).is_some());
+        assert!(
+            A::from_raw_parts(vec![(u32::MAX, None)], vec![]).is_some(),
+            "retired"
+        );
+        assert_eq!(A::from_raw_parts(vec![], vec![]).expect("empty"), A::new());
     }
 
     /// Exhaustion must retire the slot rather than wrap: wrapping reissues a

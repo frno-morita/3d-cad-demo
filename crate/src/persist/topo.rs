@@ -1,0 +1,486 @@
+//! The `TOPO` chunk: the six B-rep arenas. Task `F1`, PERSISTENCE.md §4.2.
+//!
+//! ```text
+//! vertices  arena of { point | name }
+//! edges     arena of { start | end | curve | name }
+//! loops     arena of [ edge | orientation | pcurve? ]
+//! faces     arena of { surface | orientation | outer | inners | name }
+//! shells    arena of [ face ]
+//! solids    arena of { outer | voids | name }
+//! ```
+//!
+//! Downward order, the order [`entity`](crate::kernel::topo::entity) declares
+//! and the order a reader of the file wants: a handle is always defined before
+//! the entities that hold it. Nothing *depends* on that — the arenas are
+//! assembled whole and their handles are resolved by
+//! [`validate_solid`](crate::kernel::topo::validate_solid) afterwards — but a
+//! format whose declaration order contradicts its own type's is a format
+//! somebody eventually reads backwards.
+//!
+//! ## The arc is reserved, not stored
+//!
+//! Every curve goes through [`put_curve`] / [`take_curve`], one function each
+//! way, and both **refuse** [`Curve::Arc`]. That is not an oversight and it is
+//! not "not implemented yet":
+//!
+//! - `Arc::new` re-derives its own basis, so an arc written today would not
+//!   compare equal to the arc read back, and §4.3.4's `decode(encode(s)) == s`
+//!   would be false for a file that saved without a word. Measured before this
+//!   row: 184 869 of 200 000 random arcs came back changed (`PLAN.md`, `F1`).
+//! - No production path can put one in a `Topology` anyway. The only two
+//!   `Topology::add_edge` calls outside tests are in
+//!   `crate/src/kernel/ops/extrude.rs`, and both take their curve from `chord`,
+//!   which returns `Curve::Line` unconditionally for caps and laterals alike; a
+//!   drawn curve lives as a point list in `CurveStore` and never reaches
+//!   topology.
+//!
+//! So the tag is spent and the variant is refused, which is the
+//! backwards-compatible direction (`AGENTS.md` invariant 8): *accepting* a form
+//! later is additive, withdrawing one is not. Whichever row first makes an arc
+//! reachable — a curved profile edge, a Circle tool that mints topology — lands
+//! the exact rebuild in `crate/src/kernel/geom/arc.rs` and this codec arm
+//! together.
+
+use super::bytes::{put_dvec2, put_dvec3, put_present, put_u32, put_u8, Reader};
+use super::error::{LoadError, Part, SaveError};
+use super::wire::{
+    put_arena, put_count, put_entities, put_entity, take_arena, take_count, take_entities,
+    take_entity, take_len,
+};
+use crate::kernel::geom::{Line2, Line3, Plane};
+use crate::kernel::tol::Tolerance;
+use crate::kernel::topo::entity::{Edge, EdgeUse, Face, Loop, Orientation, Shell, Solid, Vertex};
+use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, VertexId};
+use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
+use crate::kernel::topo::store::Arena;
+use crate::kernel::topo::{Curve, PCurve, Surface, TopoHandle, Topology};
+
+/// Fewest bytes one edge use can occupy: an edge handle, an orientation tag and
+/// a pcurve presence flag.
+const EDGE_USE_BYTES: usize = 4 + 4 + 1 + 1;
+
+/// Fewest bytes one [`FaceRole`] can occupy: its tag, plus the smallest payload
+/// any variant has (a [`CapEnd`] tag).
+const FACE_ROLE_BYTES: usize = 1 + 1;
+
+/// Encode a topology.
+pub(super) fn encode(topology: &Topology) -> Result<Vec<u8>, SaveError> {
+    let mut out = Vec::new();
+
+    let vertices = topology.vertices();
+    put_arena(
+        &mut out,
+        Part::Vertices,
+        vertices.slots(),
+        vertices.free_list(),
+        put_vertex,
+    )?;
+
+    let edges = topology.edges();
+    put_arena(
+        &mut out,
+        Part::Edges,
+        edges.slots(),
+        edges.free_list(),
+        put_edge,
+    )?;
+
+    let loops = topology.loops();
+    put_arena(
+        &mut out,
+        Part::Loops,
+        loops.slots(),
+        loops.free_list(),
+        put_loop,
+    )?;
+
+    let faces = topology.faces();
+    put_arena(
+        &mut out,
+        Part::Faces,
+        faces.slots(),
+        faces.free_list(),
+        put_face,
+    )?;
+
+    let shells = topology.shells();
+    put_arena(
+        &mut out,
+        Part::Shells,
+        shells.slots(),
+        shells.free_list(),
+        put_shell,
+    )?;
+
+    let solids = topology.solids();
+    put_arena(
+        &mut out,
+        Part::Solids,
+        solids.slots(),
+        solids.free_list(),
+        put_solid,
+    )?;
+
+    Ok(out)
+}
+
+/// Decode a topology, structurally.
+///
+/// `tolerance` is the decoded document's, and it reaches here for one reason:
+/// [`Plane::new`] is a checked constructor and takes one (invariant 4). It
+/// stores the axes it was given, so a plane rebuilt through it is the plane that
+/// was saved.
+pub(super) fn decode(payload: &[u8], tolerance: &Tolerance) -> Result<Topology, LoadError> {
+    let mut reader = Reader::new(payload);
+
+    let vertices = take_typed_arena(&mut reader, Part::Vertices, take_vertex)?;
+    let edges = take_typed_arena(&mut reader, Part::Edges, take_edge)?;
+    let loops = take_typed_arena(&mut reader, Part::Loops, take_loop)?;
+    let faces = take_typed_arena(&mut reader, Part::Faces, |reader| {
+        take_face(reader, tolerance)
+    })?;
+    let shells = take_typed_arena(&mut reader, Part::Shells, take_shell)?;
+    let solids = take_typed_arena(&mut reader, Part::Solids, take_solid)?;
+
+    if reader.remaining() != 0 {
+        return Err(LoadError::TrailingBytes {
+            part: Part::Topology,
+            extra: reader.remaining(),
+        });
+    }
+
+    Ok(Topology::from_arenas(
+        vertices, edges, loops, faces, shells, solids,
+    ))
+}
+
+/// The largest [`FeatureId`] any name in this topology carries, or `None` if it
+/// holds no named entity.
+///
+/// `HEAD`'s feature counter is cross-checked against this on load: a counter
+/// behind the file mints a [`PersistentName`] that already names something, and
+/// that is a silent corruption of the one reference that survives a
+/// regeneration (PERSISTENCE.md §2).
+pub(super) fn highest_feature(topology: &Topology) -> Option<u32> {
+    let vertices = topology.vertices().iter().map(|(_, v)| v.name());
+    let edges = topology.edges().iter().map(|(_, e)| e.name());
+    let faces = topology.faces().iter().map(|(_, f)| f.name());
+    let solids = topology.solids().iter().map(|(_, s)| s.name());
+    vertices
+        .chain(edges)
+        .chain(faces)
+        .chain(solids)
+        .map(|name| name.from().get())
+        .max()
+}
+
+/// Read one arena and rebuild it, reporting which one failed.
+fn take_typed_arena<I: TopoHandle, T>(
+    reader: &mut Reader<'_>,
+    part: Part,
+    value: impl FnMut(&mut Reader<'_>) -> Result<T, LoadError>,
+) -> Result<Arena<I, T>, LoadError> {
+    let (slots, free) = take_arena(reader, part, value)?;
+    Arena::from_raw_parts(slots, free).ok_or(LoadError::MalformedArena { part })
+}
+
+// -- entities -----------------------------------------------------------------
+
+fn put_vertex(out: &mut Vec<u8>, vertex: &Vertex) -> Result<(), SaveError> {
+    put_dvec3(out, vertex.point());
+    put_name(out, vertex.name());
+    Ok(())
+}
+
+fn take_vertex(reader: &mut Reader<'_>) -> Result<Vertex, LoadError> {
+    let point = reader.dvec3()?;
+    Ok(Vertex::new(point, take_name(reader)?))
+}
+
+fn put_edge(out: &mut Vec<u8>, edge: &Edge) -> Result<(), SaveError> {
+    put_entity(out, edge.start().entity());
+    put_entity(out, edge.end().entity());
+    put_curve(out, edge.curve())?;
+    put_name(out, edge.name());
+    Ok(())
+}
+
+fn take_edge(reader: &mut Reader<'_>) -> Result<Edge, LoadError> {
+    let start = VertexId::from_entity(take_entity(reader)?);
+    let end = VertexId::from_entity(take_entity(reader)?);
+    let curve = take_curve(reader)?;
+    Ok(Edge::new(start, end, curve, take_name(reader)?))
+}
+
+fn put_loop(out: &mut Vec<u8>, cycle: &Loop) -> Result<(), SaveError> {
+    put_count(out, Part::Loops, cycle.uses().len())?;
+    for edge_use in cycle.uses() {
+        put_entity(out, edge_use.edge().entity());
+        put_u8(out, orientation_tag(edge_use.orientation()));
+        put_present(out, edge_use.pcurve().is_some());
+        if let Some(pcurve) = edge_use.pcurve() {
+            put_pcurve(out, pcurve);
+        }
+    }
+    Ok(())
+}
+
+fn take_loop(reader: &mut Reader<'_>) -> Result<Loop, LoadError> {
+    let count = take_len(reader, Part::Loops, EDGE_USE_BYTES)?;
+    let mut uses = Vec::with_capacity(count);
+    for _ in 0..count {
+        let edge = EdgeId::from_entity(take_entity(reader)?);
+        let orientation = take_orientation(reader)?;
+        uses.push(if reader.present(Part::Optional)? {
+            EdgeUse::with_pcurve(edge, orientation, take_pcurve(reader)?)
+        } else {
+            EdgeUse::new(edge, orientation)
+        });
+    }
+    Ok(Loop::new(uses))
+}
+
+fn put_face(out: &mut Vec<u8>, face: &Face) -> Result<(), SaveError> {
+    put_surface(out, face.surface());
+    put_u8(out, orientation_tag(face.orientation()));
+    put_entity(out, face.outer().entity());
+    put_entities(out, Part::Faces, face.inners().iter().map(|id| id.entity()))?;
+    put_name(out, face.name());
+    Ok(())
+}
+
+fn take_face(reader: &mut Reader<'_>, tolerance: &Tolerance) -> Result<Face, LoadError> {
+    let surface = take_surface(reader, tolerance)?;
+    let orientation = take_orientation(reader)?;
+    let outer = LoopId::from_entity(take_entity(reader)?);
+    let inners = take_entities(reader, Part::Faces)?
+        .into_iter()
+        .map(LoopId::from_entity)
+        .collect();
+    Ok(Face::new(
+        surface,
+        orientation,
+        outer,
+        inners,
+        take_name(reader)?,
+    ))
+}
+
+fn put_shell(out: &mut Vec<u8>, shell: &Shell) -> Result<(), SaveError> {
+    put_entities(
+        out,
+        Part::Shells,
+        shell.faces().iter().map(|id| id.entity()),
+    )
+}
+
+fn take_shell(reader: &mut Reader<'_>) -> Result<Shell, LoadError> {
+    Ok(Shell::new(
+        take_entities(reader, Part::Shells)?
+            .into_iter()
+            .map(FaceId::from_entity)
+            .collect(),
+    ))
+}
+
+fn put_solid(out: &mut Vec<u8>, solid: &Solid) -> Result<(), SaveError> {
+    put_entity(out, solid.outer().entity());
+    put_entities(
+        out,
+        Part::Solids,
+        solid.voids().iter().map(|id| id.entity()),
+    )?;
+    put_name(out, solid.name());
+    Ok(())
+}
+
+fn take_solid(reader: &mut Reader<'_>) -> Result<Solid, LoadError> {
+    let outer = ShellId::from_entity(take_entity(reader)?);
+    let voids = take_entities(reader, Part::Solids)?
+        .into_iter()
+        .map(ShellId::from_entity)
+        .collect();
+    Ok(Solid::new(outer, voids, take_name(reader)?))
+}
+
+// -- orientation --------------------------------------------------------------
+
+const fn orientation_tag(orientation: Orientation) -> u8 {
+    match orientation {
+        Orientation::Forward => 0,
+        Orientation::Reversed => 1,
+    }
+}
+
+fn take_orientation(reader: &mut Reader<'_>) -> Result<Orientation, LoadError> {
+    Ok(if reader.tag(Part::Orientation, 2)? == 0 {
+        Orientation::Forward
+    } else {
+        Orientation::Reversed
+    })
+}
+
+// -- carriers -----------------------------------------------------------------
+
+/// Write an edge's curve. Tag `1` is [`Curve::Arc`]'s and is **reserved** — see
+/// the module header for the measurement behind that.
+fn put_curve(out: &mut Vec<u8>, curve: &Curve) -> Result<(), SaveError> {
+    match curve {
+        Curve::Line(line) => {
+            put_u8(out, 0);
+            put_dvec3(out, line.start);
+            put_dvec3(out, line.end);
+            Ok(())
+        }
+        Curve::Arc(_) => Err(SaveError::ReservedCurve),
+    }
+}
+
+fn take_curve(reader: &mut Reader<'_>) -> Result<Curve, LoadError> {
+    if reader.tag(Part::Curve, 2)? == 1 {
+        return Err(LoadError::ReservedCurve);
+    }
+    let start = reader.dvec3()?;
+    let end = reader.dvec3()?;
+    Ok(Curve::Line(Line3::new(start, end)))
+}
+
+fn put_pcurve(out: &mut Vec<u8>, pcurve: &PCurve) {
+    match pcurve {
+        PCurve::Line(line) => {
+            put_u8(out, 0);
+            put_dvec2(out, line.start);
+            put_dvec2(out, line.end);
+        }
+    }
+}
+
+fn take_pcurve(reader: &mut Reader<'_>) -> Result<PCurve, LoadError> {
+    reader.tag(Part::PCurve, 1)?;
+    let start = reader.dvec2()?;
+    let end = reader.dvec2()?;
+    Ok(PCurve::Line(Line2::new(start, end)))
+}
+
+fn put_surface(out: &mut Vec<u8>, surface: &Surface) {
+    match surface {
+        Surface::Plane(plane) => {
+            put_u8(out, 0);
+            put_dvec3(out, plane.origin());
+            put_dvec3(out, plane.u_axis());
+            put_dvec3(out, plane.v_axis());
+        }
+    }
+}
+
+/// Rebuild a face's surface through [`Plane::new`], which stores the axes it is
+/// given — skew and unequal lengths included, because a face's parameterisation
+/// is its own (see `geom/plane.rs`). What it refuses is a plane with no usable
+/// direction, which is the only reading of those nine numbers that is not a
+/// plane at all.
+fn take_surface(reader: &mut Reader<'_>, tolerance: &Tolerance) -> Result<Surface, LoadError> {
+    reader.tag(Part::Surface, 1)?;
+    let origin = reader.dvec3()?;
+    let u_axis = reader.dvec3()?;
+    let v_axis = reader.dvec3()?;
+    let plane = Plane::new(origin, u_axis, v_axis, tolerance)
+        .ok_or(LoadError::Refused { part: Part::Plane })?;
+    Ok(Surface::Plane(plane))
+}
+
+// -- persistent names ---------------------------------------------------------
+
+fn put_name(out: &mut Vec<u8>, name: PersistentName) {
+    put_u32(out, name.from().get());
+    match name.role() {
+        NameRole::Body => put_u8(out, 0),
+        NameRole::Face(role) => {
+            put_u8(out, 1);
+            put_face_role(out, role);
+        }
+        NameRole::Edge { faces } => {
+            put_u8(out, 2);
+            put_face_set(out, faces.generators());
+        }
+        NameRole::Vertex { faces } => {
+            put_u8(out, 3);
+            put_face_set(out, faces.generators());
+        }
+    }
+}
+
+/// Read a name, rebuilding an edge's or a vertex's generator set through
+/// [`NameRole::edge_of`] / [`NameRole::vertex_of`].
+///
+/// Those are the checked constructors, and going through them is what keeps a
+/// decoded name **canonical**: they sort, and they refuse a duplicate, an arity
+/// below the dimension's minimum, or one past [`FaceSet::MAX`]. A stored set is
+/// already sorted, so sorting it again is the identity — which is exactly why
+/// the round trip is exact rather than merely close.
+fn take_name(reader: &mut Reader<'_>) -> Result<PersistentName, LoadError> {
+    let feature = FeatureId::new(reader.u32()?);
+    let role = match reader.tag(Part::NameRole, 4)? {
+        0 => NameRole::Body,
+        1 => NameRole::Face(take_face_role(reader)?),
+        2 => NameRole::edge_of(&take_face_set(reader)?).ok_or(LoadError::Refused {
+            part: Part::FaceSet,
+        })?,
+        _ => NameRole::vertex_of(&take_face_set(reader)?).ok_or(LoadError::Refused {
+            part: Part::FaceSet,
+        })?,
+    };
+    Ok(PersistentName::new(feature, role))
+}
+
+fn put_face_role(out: &mut Vec<u8>, role: FaceRole) {
+    match role {
+        FaceRole::Cap(end) => {
+            put_u8(out, 0);
+            put_u8(
+                out,
+                match end {
+                    CapEnd::Start => 0,
+                    CapEnd::End => 1,
+                },
+            );
+        }
+        FaceRole::Sweep { profile_edge } => {
+            put_u8(out, 1);
+            put_u32(out, profile_edge);
+        }
+    }
+}
+
+fn take_face_role(reader: &mut Reader<'_>) -> Result<FaceRole, LoadError> {
+    Ok(if reader.tag(Part::FaceRole, 2)? == 0 {
+        FaceRole::Cap(if reader.tag(Part::CapEnd, 2)? == 0 {
+            CapEnd::Start
+        } else {
+            CapEnd::End
+        })
+    } else {
+        FaceRole::Sweep {
+            profile_edge: reader.u32()?,
+        }
+    })
+}
+
+fn put_face_set(out: &mut Vec<u8>, generators: &[FaceRole]) {
+    // A `u8` count, not the format's usual `u32`: `FaceSet::MAX` is 4, the
+    // constructor refuses anything past it, and raising that constant must not
+    // need a schema bump — 255 is room D27 will not exhaust.
+    put_u8(out, generators.len() as u8);
+    for &role in generators {
+        put_face_role(out, role);
+    }
+}
+
+fn take_face_set(reader: &mut Reader<'_>) -> Result<Vec<FaceRole>, LoadError> {
+    let declared = reader.u8()?;
+    let count = take_count(reader, Part::FaceSet, u32::from(declared), FACE_ROLE_BYTES)?;
+    let mut faces = Vec::with_capacity(count);
+    for _ in 0..count {
+        faces.push(take_face_role(reader)?);
+    }
+    Ok(faces)
+}

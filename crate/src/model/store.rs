@@ -154,6 +154,86 @@ impl<T> Arena<T> {
     pub fn ids(&self) -> impl Iterator<Item = EntityId> + '_ {
         self.iter().map(|(id, _)| id)
     }
+
+    // -- raw parts, for `persist` only (task `F1`) ----------------------------
+    //
+    // PERSISTENCE.md §4.3.5 requires a saved file to preserve **slot index,
+    // generation and free list exactly**: every `ElementId` and `LevelId` a
+    // document holds is an index+generation into this arena, so a load that
+    // rebuilt the arena by replaying inserts would renumber every id in the
+    // file. [`Arena::iter`] cannot express any of the three — it skips empty
+    // slots, and an empty slot's generation is precisely what keeps a stale
+    // handle dead.
+    //
+    // So the three below exist, and they are `pub(crate)` and no wider:
+    // serialization is not a licence to publish representation (PERSISTENCE.md
+    // §3, layer A). The read side is deliberately split into two narrow
+    // accessors rather than one `&Slot` view, so `Slot` itself stays private.
+
+    /// Every slot in slot order as `(generation, value)`, **empty slots
+    /// included**.
+    pub(crate) fn slots(&self) -> impl ExactSizeIterator<Item = (u32, Option<&T>)> + '_ {
+        self.slots
+            .iter()
+            .map(|slot| (slot.generation, slot.value.as_ref()))
+    }
+
+    /// The free list, in the order [`Arena::insert`] consumes it — **the last
+    /// entry is the next slot reused**.
+    ///
+    /// Order is data, not incidental: LIFO reuse is what makes the next
+    /// allocation after a load land in the same slot it would have without one.
+    pub(crate) fn free_list(&self) -> &[u32] {
+        &self.free
+    }
+
+    /// Rebuild an arena from [`Arena::slots`] and [`Arena::free_list`].
+    ///
+    /// **Checked**, because the caller is a decoder and decoding is
+    /// hostile-input parsing (PERSISTENCE.md §4.3.3). `None` unless the parts
+    /// describe an arena this type could actually have reached:
+    ///
+    /// - no more slots than an [`EntityId`] can address;
+    /// - every free index in range, listed once, and naming an **empty** slot —
+    ///   a free list pointing at a live value would hand the next `insert` a
+    ///   slot that is already occupied, silently overwriting an entity;
+    /// - every empty slot either free or **retired** at `u32::MAX`. Those are
+    ///   the only two states [`Arena::remove`] can leave behind, and a third
+    ///   would be a slot no `insert` ever reuses — a leak that grows with every
+    ///   save/load cycle rather than an error anyone would trace.
+    ///
+    /// `len` is recomputed rather than trusted: it is derived state, and a file
+    /// that carried it could disagree with the slots it also carried.
+    pub(crate) fn from_raw_parts(slots: Vec<(u32, Option<T>)>, free: Vec<u32>) -> Option<Self> {
+        u32::try_from(slots.len()).ok()?;
+
+        let mut listed = vec![false; slots.len()];
+        for &index in &free {
+            let entry = listed.get_mut(index as usize)?;
+            if *entry || slots[index as usize].1.is_some() {
+                return None;
+            }
+            *entry = true;
+        }
+
+        let mut len = 0;
+        for (index, (generation, value)) in slots.iter().enumerate() {
+            match value {
+                Some(_) => len += 1,
+                None if !listed[index] && *generation != u32::MAX => return None,
+                None => {}
+            }
+        }
+
+        Some(Self {
+            slots: slots
+                .into_iter()
+                .map(|(generation, value)| Slot { generation, value })
+                .collect(),
+            free,
+            len,
+        })
+    }
 }
 
 impl<T> Default for Arena<T> {
@@ -348,6 +428,88 @@ mod tests {
         assert_eq!(next_generation(0), Some(1));
         assert_eq!(next_generation(u32::MAX - 1), Some(u32::MAX));
         assert_eq!(next_generation(u32::MAX), None);
+    }
+
+    // -- raw parts (`F1`) ------------------------------------------------------
+
+    /// Collect the raw parts the way `persist` does, so the tests below read as
+    /// one round trip rather than as two halves of an encoding.
+    fn raw_parts(arena: &Arena<String>) -> (Vec<(u32, Option<String>)>, Vec<u32>) {
+        (
+            arena
+                .slots()
+                .map(|(generation, value)| (generation, value.cloned()))
+                .collect(),
+            arena.free_list().to_vec(),
+        )
+    }
+
+    /// The property PERSISTENCE.md §4.3.5 is about: the parts carry **slot,
+    /// generation and free list**, so the rebuilt arena is not merely equal but
+    /// allocates its next slot exactly where the original would have. An arena
+    /// rebuilt by replaying `insert` passes an equality test on its live values
+    /// and fails this one.
+    #[test]
+    fn raw_parts_preserve_the_slot_the_next_insert_lands_in() {
+        let (mut arena, ids) = arena_of(["a", "b", "c"]);
+        arena.remove(ids[0]);
+        arena.remove(ids[2]);
+
+        let (slots, free) = raw_parts(&arena);
+        let mut rebuilt = Arena::from_raw_parts(slots, free).expect("its own parts");
+        assert_eq!(rebuilt, arena);
+        assert_eq!(rebuilt.len(), 1);
+
+        let expected = arena.insert("d".to_string());
+        assert_eq!(rebuilt.insert("d".to_string()), expected);
+        assert_eq!(rebuilt, arena);
+    }
+
+    /// A stale handle stays stale across the rebuild, and a retired slot stays
+    /// retired — the two halves of "ids survive" (§4.3.5) that an empty slot's
+    /// generation carries and nothing else does.
+    #[test]
+    fn raw_parts_keep_dead_handles_dead() {
+        let (mut arena, ids) = arena_of(["a", "b", "c"]);
+        let stale = ids[1];
+        arena.remove(stale);
+        // Drive a second slot past its last generation, so it is empty, absent
+        // from the free list, and must stay that way.
+        arena.slots[ids[2].index() as usize].generation = u32::MAX;
+        let exhausted = EntityId::new(ids[2].index(), u32::MAX);
+        arena.remove(exhausted);
+
+        let (slots, free) = raw_parts(&arena);
+        let rebuilt = Arena::from_raw_parts(slots, free).expect("its own parts");
+
+        assert!(rebuilt.get(stale).is_none());
+        assert!(rebuilt.get(exhausted).is_none());
+        assert_eq!(rebuilt.get(ids[0]).map(String::as_str), Some("a"));
+        assert_eq!(rebuilt.free_list(), [stale.index()]);
+    }
+
+    /// Every parts combination the arena itself cannot reach is refused, since
+    /// the caller is a decoder reading somebody else's bytes.
+    #[test]
+    fn incoherent_raw_parts_are_refused() {
+        let live = |value: &str| (0u32, Some(value.to_string()));
+        let freed = |generation: u32| (generation, None);
+
+        // A free index past the end.
+        assert!(Arena::from_raw_parts(vec![live("a")], vec![7]).is_none());
+        // The same slot freed twice: `insert` would hand it out twice.
+        assert!(Arena::<String>::from_raw_parts(vec![freed(1), freed(1)], vec![0, 0]).is_none());
+        // A free list naming a live slot: the next `insert` would overwrite it.
+        assert!(Arena::from_raw_parts(vec![live("a")], vec![0]).is_none());
+        // An empty slot that is neither free nor retired: a slot no `insert`
+        // ever reuses.
+        assert!(Arena::<String>::from_raw_parts(vec![freed(3)], vec![]).is_none());
+
+        // And the two states that *are* reachable both rebuild.
+        assert!(Arena::<String>::from_raw_parts(vec![freed(3)], vec![0]).is_some());
+        assert!(Arena::<String>::from_raw_parts(vec![freed(u32::MAX)], vec![]).is_some());
+        let empty = Arena::<String>::from_raw_parts(vec![], vec![]).expect("an empty arena");
+        assert_eq!(empty, Arena::new());
     }
 
     /// And the arena acts on that: a slot that cannot advance is dropped from the

@@ -230,6 +230,8 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D51 | **A stored element colour is `Element::color_override`: non-premultiplied 8-bit RGBA whose components are sRGB-encoded with a LINEAR alpha, and `None` is the absence of an override rather than a stored default** | Taken by `F0a` 2026-08-08. **P5** settled the storage — model-side, per element, bytes not floats, an override channel — and left two things unstated that no consumer can avoid deciding. **(1) What the bytes mean.** Unstated, each consumer guesses: the render mirror (`2.3`) hands the GPU floats through an sRGB *surface*, so a shader value is linear light and a naive `/255.0` would darken every colour, while every source these bytes arrive from — a picker, a hex triple, a DXF true colour — is sRGB. The same file would then round-trip through two different colours depending on who read it. Eight bits is also *why* the encoding is perceptual rather than linear: 8 bits of linear light bands visibly in the shadows, which is what byte colour is sRGB-encoded for everywhere it appears. Alpha is linear because coverage is not a perceptual quantity. **(2) The name.** D20 requires that a stored per-element display value is not *named*, documented or serialized as the final authority, so the accessor is `color_override`, not `color`: Phase 7's resolution over material, layer and override is a **different function with a different name**, so adding it changes no existing call site. `None` stays distinguishable from a stored default for the same reason — only a colour the user actually chose should survive a change of the default the consumer resolves. Invariant 2 does not apply: colour is not geometry, so no f64 kernel value is being narrowed. **The type stays exactly P5's `Option<[u8; 4]>`** and is deliberately not a newtype: the argument for one is real (a bare array cannot carry the encoding this row had to write into a doc comment instead), but `Option<[u8;4]>` is cited by name in `PERSISTENCE.md` §2 and §11, which `F0a` does not own — and invariant 8 says in terms that future-proofing which widens file ownership is a violation with a nicer excuse. **D12 — the extension is Phase 7's layered appearance**; this is one channel of it and its doc says so. |
 | D52 | **A right click in the viewport is Enter, and only when the pointer did not travel past a click slop; a right DRAG still orbits** | Taken by `3.7` 2026-08-08, which the brief required to decide this deliberately because accepting a gesture is backwards-compatible and withdrawing one is not (D12). Rhino's convention, and it is *two* rules that are usually quoted as one: the secondary button repeats/ends by click and orbits by drag, and a tool that adopts only the first half takes the button away from the camera. The alternative considered was a dedicated key or a chrome button, and both fail the same way — a CAD user finishing a `Polyline` has one hand on the mouse and reaches for the button under it. **What makes it safe to adopt now** is that it is additive: nothing read button 2 before, `contextmenu` was already suppressed, and the gesture routes to `commandInput("")`, which *is* Enter, so there is one behaviour and not a second copy of it that could drift. **The slop is load-bearing and is the part that is easy to get wrong.** An exact press-equals-release test fails on a mouse that moves a pixel under the force of its own click and on every trackpad, and it fails silently — as an orbit by a hair where the user expected a point. Four CSS pixels, named at `src/lib/components/Viewport.svelte#CLICK_SLOP_PX`; the same test is what lets the LEFT button pick without taking orbit away from it. **D12 — the extension is `2.3`'s selection click and `4.1`'s gumball drag**, which arrive on the same two buttons and must reuse this slop rather than re-deriving one: two disagreeing click thresholds in one canvas is a viewport where picking and dragging mean different things depending on which handler saw the event. |
 | D53 | **`claim` REFUSES an owner naming nobody — it does not warn — and `session` RECORDS what it mints in `.aurora/session/<stem>`, so the id survives without an environment variable** | Taken by `TOOL-28` 2026-08-08, which D37 required to settle refuse-vs-flag deliberately and record it. **Refuse, because flag is option (b) re-run.** D37 already rejected "a nudge in `claim`'s output" as a message an agent cannot act on; a warning that still writes `deck-397636` into the owner column leaves the exact defect the row exists to remove, because the damage is not a missing nudge but the *recorded* owner — `mine` cannot find that claim, the duplicate-stem warning cannot fire on it, and stale-claim takeover has nobody to ask. Refusal is affordable only because half two exists: the escape hatch is one command (`session <stem>`), it works for any stem, so nothing is ever unclaimable. Exit 2, checked before the `mkdir`, so a refused claim leaves the board untouched. **Two accepted shapes, deliberately independent.** A vocabulary name, bare or suffixed — D33 keeps the suffix optional, and the migration case (every existing claim, marker and ideas row carries a bare stem) is the common one — *or* anything carrying a minted tag, whatever its stem, because `session` mints for any stem and a `claim` refusing what `session` had just printed would be one tool arguing with another. The vocabulary is therefore a convenience, not a closed set: a seventh name costs one `session seventh` (D12 — the extension named is a vocabulary the user grows, not a rewrite). What is left over is the target: `deck-397636`, `me`, `agent`, `opencode`, `tester`. **The durable half, and what it deliberately does NOT do.** `session` writes the minted id to `.aurora/session/<stem>` — one file per stem, overwritten, so the count is bounded by the vocabulary and no two agents write one path. `claim` with no owner uses it only when exactly ONE session was recorded today; with two or more it refuses and lists them, because five agents share this tree and guessing would attribute one agent's claim to another. Recency is a string compare against the date the id already carries — no `date -d` / `date -j -f`, neither of which is portable to the bash 3.2 floor — so crossing UTC midnight degrades to passing the id explicitly, never to a wrong owner. `$PPID` was measured stable across tool calls (unlike `$$`) and is deliberately NOT keyed on: it is harness-specific, and a shared supervisor would misattribute in silence. The directory carries its own `.gitignore` holding `*`, because the repo `.gitignore` belongs to no row's `files:` column and five agents do not need a permanent untracked path. **Evidence:** the export failure is now measured three times, the third in this row's own session — a variable exported in one tool call read empty in the next, with `env` showing no `AURORA` variable at all. |
+| D54 | **Commits go by pathspec — `git commit -m "<id>: …" -- <own files>` — and `git add` leaves the recipe entirely: the commit takes the working-tree content of exactly the named paths and disregards the index** | Settles `IDEA-142`, user choice **(a)** 2026-08-08, over (b) a mkdir commit-lock and (c) status quo. D45's stage-then-commit form breaks on the one index every agent shares, in BOTH directions: between one agent's `git add` and its `git commit` a neighbour's `git add` lands and is swept (measured: 321491f, GATE-1's commit, carried keogram's staged `TOOL-29` files), and an index snapshot staged before a neighbour's commit silently reverts that neighbour at the tip when committed after it (nearly measured the same day: `2.3`'s close-out sat fully staged across another session's commit while this decision was being written). Pathspec commits remove both races by construction — nothing is ever in the index — where (b) merely serialises the window and needs `task.sh` support plus a stale-lock recovery story, which D53's own history prices as days of repair. Two residues, named rather than hidden: two simultaneous `git commit` calls can collide on `index.lock` — benign, retry — and a SHARED file (`PLAN.md`, `SESSIONS.md`, the TSVs) is still committed whole, so a foreign hunk still rides along and D45's "name the sweep or leave it out, silence is not acceptable" still binds for those files. `opencode.json`'s allowlist is unchanged (`git add` stays permitted by config, unused by the recipe). |
+| D55 | **Ideas-queue triage passes run ONLY on a Fable-family model, and a pass may promote up to THREE rows, not one** | User-directed 2026-08-08, revising D13's cap; implemented in the ordering session itself (`drapery.20260808-165511-a9c`) at the user's explicit override of one-task-per-session — D33/D34's same-session precedent. The model restriction is enforced the only place it can be, by refusal at the agent: the running model names itself in its own context while `task.sh` cannot see it, so a non-Fable session ordered to run a pass DECLINES and reports, and the order falls to a Fable session. What does not change at three: D14's ordering still binds — cheap outcomes over the whole list first, promotions last, taken in file order among surviving rows that warrant one — each promotion still carries full task-proposal rigor (claimable row, real deps and files, a PLAN.md brief, `lint` clean), a pass still never judges rows its own session raised, and one pass is still one session, ended after the report. The context-residue risk D13 recorded does not vanish at three; the user accepts it for throughput — the queue was measured outliving one-promotion passes (9 open this morning, 6 of them promotable-shaped, drained by 1). If triple-promotion passes start shipping half-checked rows, that evidence belongs here and the cap comes back down. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -900,6 +902,16 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       `0.7b` landed: `command/session.rs` is pure and invariant 1 forbids it
       naming `wasm-bindgen` in any form. Still no `serde`. UI **pulls** after
       each input; Rust has no push channel.
+  - [x] **`1.5` the ring can be spent** — `wasm_api.rs`, `state.svelte.ts`,
+        `AppShell.svelte`. Done 2026-08-08. `undo()`/`redo()` cross, Ctrl+Z /
+        Ctrl+Shift+Z / Ctrl+Y reach them from anywhere in the app, and a
+        refusal arrives in `PromptState::error` where `CommandLine` already
+        renders one. Two rules the row had to settle rather than inherit: a
+        restore drops **both** mesh caches, because a restored `Snapshot`
+        restores the arena generations and the next mint reuses the undone
+        `SolidId`; and the `add_*`/`clearObjects` paths rebase the ring, because
+        they change `state.topology` without taking a record. See the `1.5`
+        section.
 - [x] `src/lib/components/CommandLine.svelte` — docked top (Rhino convention).
       Done 2026-08-08 (`1.3`): the boundary plus a line the user can type into.
       The autocomplete dropdown, ArrowUp history, clickable option chips and
@@ -952,10 +964,13 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
         a `#[wasm_bindgen]` class, which is a pointer wrapper with a `free()`
         and is *moved* when passed back — so the cap and its `None` arm are
         deleted rather than raised
-- [ ] Object visibility (task `2.3`) — `Element::visible` behind `Hide` / `Show`,
-      because `1.2` snapshots the `Document` and a flag kept in `Scene` would not
-      undo; draw, raycast and `bounds` must read one predicate or hidden geometry
-      stays clickable
+- [x] Object visibility (task `2.3`, done 2026-08-08) — `Element::visible` is
+      document state, because `1.2` snapshots the `Document` and a flag kept in
+      `Scene` would not undo; draw, raycast and `bounds` all read
+      `crate/src/geometry/objects.rs#pub fn draw_order`, and the filter is inside
+      it, so hidden geometry is not clickable. **The commands are not wired**:
+      `Hide` / `Show` and the `sync_scene` refresh that spends
+      `crate/src/geometry/objects.rs#pub fn set_object_display` are `2.3a`
 - [ ] Sub-object selection (face/edge/vertex) — now natural because topology
       exists
 - [ ] Rhino semantics: click replaces, Shift adds, Ctrl removes, empty-click
@@ -1432,9 +1447,15 @@ rows in four days and was frozen into `.aurora/ideas-archive.tsv`; the
 `RECUR-IDEAS` row is deleted from the board, the filing bar is now
 defect/blocker/requirement only, and a triage pass runs **only when the user
 orders one** — following the procedure below, minus the claim (the row no
-longer exists to claim; state your session id in the report instead). The
-rest of this section stands as the record of how the mechanism worked and why
-each rule exists; read it before running a user-ordered pass.
+longer exists to claim; state your session id in the report instead). Two
+amendments under **D55** (2026-08-08): a pass runs **only on a Fable-family
+model** — the running model names itself in its own context, and a non-Fable
+session ordered to run one declines and reports — and step 3's promotion cap
+is **three**, not one, taken after the walk in file order among surviving rows
+that warrant it, with D14's cheap-outcomes-first ordering and the full
+task-proposal rigor per promotion unchanged. The rest of this section stands
+as the record of how the mechanism worked and why each rule exists; read it
+before running a user-ordered pass.
 
 `.aurora/ideas.tsv` holds work that is **not yet a task**: something an agent
 noticed but could not turn into a row on the spot. `RECUR-IDEAS` was the
@@ -3214,6 +3235,103 @@ second attribute lands additively on both sides, and there are now two of them,
 so do not thread a bare `visible: bool`. `D51` states what the colour bytes mean
 (non-premultiplied sRGB, linear alpha) — the GPU wants **linear** floats, so the
 mirror converts rather than dividing by 255.
+
+**What shipped, 2026-08-08 (`keogram`), and the four things the next agent must
+know.**
+
+1. **The row's `files:` column was stale and was widened (user-directed).** It
+   named `element.rs`, `scene.rs`, `renderer.rs` — written before `2.1b` moved
+   `Object`, `ObjectDesc` and `draw_order` out of `scene.rs`, which is where this
+   row's own notes above say the filter belongs. `Scene` is a *type alias* for
+   `ObjectStore<GpuMesh>`, so the field cannot be added nor `draw_order` shadowed
+   from `scene.rs`, and anything stored there is `wasm32`-gated and therefore
+   untestable. `crate/src/geometry/objects.rs` was added to the column with one
+   `# lint-waive: overlap 2.1a 2.3` line — `2.1b` is already ordered via
+   `2.3 -> 2.2 -> 2.1b`; `2.1a` is done, so the waiver follows the
+   `overlap 0.3b 0.4c` precedent rather than adding a retroactive dep edge.
+2. **The colour rides the same mirror** — that is this row's answer to the `F0a`
+   note above, and it is one type, not two channels. `DisplayState`
+   (`crate/src/model/element.rs#pub struct DisplayState`) is what an element
+   publishes; `DisplayMirror`
+   (`crate/src/geometry/objects.rs#pub struct DisplayMirror`) is what the frame
+   reads, built by `DisplayMirror::from_element` in **one** call so a refresh
+   cannot learn visibility and forget colour. The mirror is also where the
+   sRGB→linear conversion lives (D51): the model stores bytes and does not own
+   the default, the consumer passes one in. `Lock` (D12) is a field on
+   `DisplayState` and a line in `from_element`, and every call site inherits it.
+3. **`ObjectDesc` gained no field, deliberately, and the descriptor's own
+   rationale is now qualified in its doc.** A new field on it *is* a break at
+   every call site — Rust struct literals are exhaustive, and both callers
+   (`wasm_api.rs`, `pick.rs`'s tests, neither owned here) write one. Visibility
+   is not a creation parameter anyway: it arrives from the document and changes
+   without the object being recreated. So an object is seeded shown and refreshed
+   through `crate/src/geometry/objects.rs#pub fn set_object_display`, the split
+   `set_object_mesh` already uses.
+4. **`object_is_drawable` still ignores visibility, and inverting that would be a
+   defect.** Its caller is `sync_scene`, which reads it as *is this already set
+   up*; a hidden object reporting `false` would be re-tessellated and re-uploaded
+   every sync. Hiding keeps the mesh, which is what makes `Show` free. The
+   question "will a frame draw this" is the new
+   `crate/src/geometry/objects.rs#pub fn object_is_drawn`.
+
+**The three consumers are four.** `wasm_api.rs`'s `draw_wireframe` arrived with
+`0.8b` after this section was written, and it filters on `object_is_drawable`
+under a comment claiming that is "the same test `draw_order` applies" — true
+until this row, false now: the wireframe would outline a hidden solid. That file
+is not this row's, so it is filed as `2.3a` together with the `sync_scene`
+refresh that has to spend `set_object_display`. The `Hide` / `Show` commands are
+**not** in that row: they need `IDEA-141`'s question — where the selection set
+lives — settled first. **Until something sets the flag nothing changes today**,
+which is also why the wireframe divergence is a latent defect rather than a live
+one.
+
+### 2.3a — the visibility mirror gets its one writer (filed by `2.3`, 2026-08-08)
+
+**Evidence.** Two facts, both in `crate/src/wasm_api.rs`, which `2.3` does not
+own.
+
+1. **Nothing calls `set_object_display`.** `crate/src/wasm_api.rs#fn sync_scene`
+   builds each `ObjectDesc` from a `DocumentSolid`, which carries a `label` and a
+   `color` and **no `ElementId`** — `F0a` already recorded that this pair is a
+   cache with no element behind it. So the mirror `2.3` built is never refreshed
+   from the document, and `Element::visible` reaches no frame.
+2. **`draw_wireframe` will disagree with the frame.**
+   `crate/src/wasm_api.rs#fn draw_wireframe` skips a solid unless
+   `object_is_drawable`, under a comment stating that this is "the same test
+   `draw_order` applies". That was true when `0.8b` wrote it and is **false since
+   `2.3`**: `draw_order` now also tests visibility, `object_is_drawable`
+   deliberately does not (it is `sync_scene`'s "already set up" test, and making
+   it visibility-aware would re-upload a hidden object's mesh every sync). The
+   overlay would therefore outline a solid the frame does not draw — the exact
+   divergence `2.3`'s single-walk rule exists to stop, in the one consumer that
+   arrived after `2.3`'s brief was written.
+
+**What done looks like.** `sync_scene` resolves each solid's element and calls
+`crate/src/geometry/objects.rs#pub fn set_object_display` with
+`DisplayMirror::from_element(element.display(), DEFAULT_COLOR)`, so both display
+channels are refreshed in one call; and `draw_wireframe` tests
+`crate/src/geometry/objects.rs#pub fn object_is_drawn` instead, with its comment
+corrected rather than left to mislead the next reader. A hidden element is then
+neither shaded nor outlined, and the two cannot drift because both read one
+predicate.
+
+Resolving the element is the substantive part, not the call: `DocumentSolid`
+needs an `ElementId` beside its `SolidId`, which is also what lets `F0a`'s
+`label` and `color` stop being a parallel cache. `Held::ByDocument` already
+distinguishes a solid an element references from one the `add_*` boundary built,
+and the latter has no element and keeps `DisplayMirror::shown` — that is why the
+seed scene does not need one invented for it.
+
+**What it must not do.** No `Hide` / `Show` command, and no selection: those need
+`IDEA-141`'s question settled first, and a command with no target is not a
+smaller version of one. Do not make `object_is_drawable` visibility-aware;
+`2.3`'s notes above give the measurement. Do not widen past `wasm_api.rs` —
+`geometry/objects.rs` and `element.rs` already expose everything this needs.
+
+**D12 — the extension is `Lock`** and Phase 7's layered appearance, both of which
+land as fields on `DisplayState` and lines in `DisplayMirror::from_element`. A
+call site written as one `set_object_display` per solid inherits them; one
+written per channel does not.
 
 ### 0.4b — extrusion: the operation `test_shapes.rs` is a stand-in for
 
@@ -5147,16 +5265,18 @@ that writes it.
 `# shellcheck` parses as a directive, not prose (SC1073/SC1072). Keep the word
 mid-line when writing about the tool.
 
-### TOOL-31 — clippy has never seen the JS boundary (filed by `2.1a`, 2026-08-08)
+### TOOL-31 — clippy has never seen the JS boundary (filed by `2.1a`, 2026-08-08) — done 2026-08-08
 
 **The evidence, measured 2026-08-08.** `pnpm lint:core` runs
 `cargo clippy --manifest-path crate/Cargo.toml --all-targets` on the **host**,
 where `renderer.rs`, `scene.rs` and `wasm_api.rs` are not compiled at all —
 `lib.rs` gates all three to `wasm32`, which is the same fact `crate/tests/purity.rs`
 exists because of. The wasm leg that *does* compile them, in
-`.github/workflows/ci.yml#cargo check (wasm32)` and in `scripts/task.sh`, is
-`cargo check`, which runs no lints. So **no lint has ever run over those three
+`.github/workflows/ci.yml#cargo clippy (wasm32)` and in `scripts/task.sh`, was
+`cargo check`, which runs no lints. So **no lint had ever run over those three
 files**, including every `#[wasm_bindgen]` signature the chrome talks to.
+(The CI step is cited under its post-`done` name; before this row it was
+`cargo check (wasm32)`.)
 
 Not inferred: `2.1a` wrote `const OBJECT_HANDLE_TS: &'static str` — a plain
 `clippy::redundant_static_lifetimes` — and `pnpm lint:core` passed clean. It was
@@ -5167,6 +5287,31 @@ repo does.
 `rust` job is `cargo clippy --manifest-path crate/Cargo.toml --target
 wasm32-unknown-unknown -- -D warnings` instead of `cargo check`. Clippy implies
 a check, so this is a strict widening and the leg keeps its current meaning.
+
+**What shipped, 2026-08-08.** Exactly that, in both places: `scripts/task.sh#wasm32 build or lint`
+and `.github/workflows/ci.yml#cargo clippy (wasm32)`. Re-measured immediately
+before the change on this tree — **zero** warnings, 2.4 s warm — so the third
+confirmation cost nothing either.
+
+**The widening was shown to bite, not assumed to.** "Clippy implies a check" says
+the new leg is no weaker; it does not show it is stronger, and a leg that gained
+nothing measurable is not worth a row. So `2.1a`'s exact defect —
+`pub const HANDLE_TS: &'static str` behind `#[cfg(target_arch = "wasm32")]` — was
+put in a throwaway crate outside this repo and both commands run against it:
+`cargo check --target wasm32-unknown-unknown` **exit 0**, `cargo clippy --target
+wasm32-unknown-unknown -- -D warnings` **exit 101**, naming
+`clippy::redundant_static_lifetimes`. That is the whole row in two numbers. It
+was done in `/tmp`, not by editing a crate file, because this row owns no Rust
+file and a gate test must not need one.
+
+Two strings in the leg are load-bearing and
+were kept deliberately: `scripts/task_selftest.sh` asserts the green line
+`wasm       OK` and asserts that the refusal contains `wasm32 build`, so the
+label and that prefix are a contract with a file this row does not own. The
+refusal now reads `wasm32 build or lint`, which keeps the prefix and names what
+actually widened. The selftest's `wasm_fail` fixture is a type error, which
+clippy reports as readily as `check` did, so both directions of that case still
+prove what they claim.
 
 **Adoption is free today, and that is why the row is worth taking now.**
 `cargo clippy --target wasm32-unknown-unknown` was run on 2026-08-08 and emitted
@@ -5189,21 +5334,26 @@ package, at which point this leg becomes `-p aurora-wasm` rather than
 not wait for it — and `SETUP-3` gained a dependency on this row so the two land
 in that order.
 
-**A second hole in the same leg, found by `3.7`, 2026-08-08 — `done` never
-typechecks the chrome, and its wasm leg cannot.** `done` runs `cargo test`,
-clippy/fmt and `cargo check --target wasm32`; nothing runs `pnpm typecheck`, so a
-row owning a `src/lib/**` file can complete with the TypeScript not compiling and
-CI is the first to say so. Measured here: adding `pointerClick` to
-`crate/src/wasm_api.rs` and calling it from
-`src/lib/aurora/state.svelte.ts` failed `svelte-check` with "Property
-'pointerClick' does not exist on type 'Aurora'", and **no leg of `done` reports
-it**. The half that makes this this row's rather than a chrome row's is *why* it
-failed: `cargo check` does not run `wasm-bindgen`, so `pkg/aurora.d.ts` is
-whatever the last `pnpm build:wasm*` left, and the chrome typechecks against a
-stale copy of the boundary — passing when it should fail just as readily. So a
-`typecheck` leg is only honest if the wasm build that feeds it runs first, which
-is a slower leg than `cargo check` and is the trade to decide here. Three rows
-queued on `state.svelte.ts` (`1.5`, `F2`, `1.4`) will each hit this.
+**The "second hole" `3.7` recorded here was already closed when it was written —
+checked before acting on it, 2026-08-08.** The note said `done` runs no
+`pnpm typecheck`, so a row owning a `src/lib/**` file can complete with the
+TypeScript broken, and asked this row to decide whether a `typecheck` leg is
+worth the wasm build it needs to be honest. It is not this row's to decide:
+`TOOL-11` had already shipped exactly that leg — `scripts/task.sh#row_owns_web_input`
+gates it, and it runs `pnpm build:wasm:dev` **before** `pnpm typecheck` for
+precisely the stale-`pkg/aurora.d.ts` reason the note gives. The dates settle
+it rather than the reading: `TOOL-11`'s marker is 14:22:21Z and `3.7`'s is
+16:33:05Z, two hours later, and `3.7` owns `src/lib/aurora/state.svelte.ts`, so
+the predicate was true and the leg ran on its own `done`. So the trade named
+here is decided and paid: the leg exists, is scoped, and costs minutes only to
+rows that own a web input. Nothing was changed for it, and the three rows queued
+on `state.svelte.ts` (`1.5`, `F2`, `1.4`) are already covered.
+
+What the episode does show is a coordination failure worth naming, because it is
+cheap to repeat: a finished row wrote a defect into an **unclaimed** row's design
+notes from a premise it never re-read against the tree, and the next agent to
+claim that row inherits it as an instruction. `show`/`claim` print the section,
+so the cost lands on the claimer. Re-measure a note before implementing it.
 
 ### TOOL-32 — `pick.rs` justifies a live design decision with evidence `0.5c` retired (filed by `0.5c`, 2026-08-08)
 
@@ -5265,6 +5415,34 @@ this into "the screen-adaptive budget" — that is a different *value*, and
 **D12 room.** A public `segments_for` is exactly the entry point the
 screen-adaptive budget on the roadmap will want, since it takes the budget as an
 argument rather than reading a default.
+
+### TOOL-46 — D35's fmt boundary is invisible until after the damage (promoted from `IDEA-143`, triage pass 2026-08-08)
+
+**The evidence.** D35 records the rule — in the shared tree, crate-wide
+`cargo fmt` reformats other agents' dirty in-flight files — but only in the
+decision table and the worktree notes, which nothing makes an agent read before
+formatting. What an agent does read first, `AGENTS.md#Commands`, lists only
+`pnpm lint:core` (check-only, safe), and `scripts/task.sh` prints its per-file
+rustfmt advice (`TOOL-5`'s fix) only *after* a fmt leg has failed. The cost is
+measured twice: `0.4d`'s session recorded that a crate-wide fmt would have
+reformatted two other agents' dirty files (that record became D35), and on
+2026-08-08 a session ran one with 8 dirty files belonging to three live claims
+(`IDEA-143`). The correction on `IDEA-143` confirms the gap is unowned:
+`TOOL-22`, which owned `AGENTS.md`, was cut under D41, and `TOOL-28`/`TOOL-29`
+shipped without touching the file.
+
+**What done looks like.** The rule sits where an agent reads before acting:
+`AGENTS.md#Commands` carries a table row or a short paragraph beside the table
+stating that formatting in the shared tree is per-file only — `cargo fmt --`
+on files your claim owns, never crate-wide — and citing D35. A reader who has
+loaded only `AGENTS.md` knows the rule before the session's first format.
+
+**What it must not do.** `AGENTS.md` is the entire file set. Do not touch
+`scripts/task.sh` — `TOOL-31`, `TOOL-40` and `SETUP-3` queue on it, and its
+post-failure advice already names offending files. Do not add a checker or a
+lint leg: D41 cut process tooling, and the failure here is pre-action
+ignorance, not missed detection. Do not restate D35's worktree escape hatch —
+cite it, the way D41 left it recorded (the technique is by-hand now).
 
 ### TOOL-13 — row order is the priority signal and nothing checks it (promoted from `IDEA-46`, 2026-08-06)
 
@@ -8422,7 +8600,7 @@ could not insert would be red there. That is evidence about the names, not about
 this call site, and the distinction is the reason `3.3`'s two tools sat
 unreachable for a day with a green board.
 
-### 1.5 — undo/redo reaches the user (promotes `IDEA-144`, filed by `3.7`, 2026-08-08)
+### 1.5 — undo/redo reaches the user (promotes `IDEA-144`, filed by `3.7`, 2026-08-08) — done 2026-08-08
 
 **Evidence.** `1.2` built the ring, `1.2a` put the `Topology` in it so an undone
 mint leaks nothing, and `3.4` made `ToolRunner` its only caller — so a record is
@@ -8458,6 +8636,63 @@ logged" — safe, but wrong-looking. Seed the ring **after** the starter scene.
 record with the command that took it — is the extension. `History` stores no
 name today, so do not export an index or a count that a later named-list API
 would have to contradict.
+
+**What landed (done 2026-08-08 by `airglow.20260808-164833-84c`).** Two exports,
+`Aurora::undo` and `Aurora::redo`, both returning a `PromptState` — a pull like
+every other export (D1), and the field a refusal lands in is `error`, which
+`CommandLine.svelte` has rendered since `1.3`. A success says nothing: the model
+visibly changes, and the only other channel is `message`, which the widget
+renders as the prompt *label*, so writing "Undo" into it would replace `Command`
+until the next input. `AppShell.svelte` binds the chords at the window, not at a
+component that can lose focus.
+
+Three things the brief did not name, each of which is a decision:
+
+- **A restore drops both mesh caches, and this is correctness, not hygiene.** A
+  `SolidId` is an arena slot plus a generation, and a restored `Snapshot`
+  restores the free list and the generation counters with it — so a solid minted
+  after an undo takes the `SolidId` the undone one had. `TessCache` is keyed by
+  `SolidId` and scoped to one topology (`0.5b` says so on the type), so keeping
+  it serves the undone solid's mesh for the new one: draw a box, undo, draw a
+  cylinder, get a box, with nothing logged anywhere. The GPU meshes go too and
+  must go in the same place, because `sync_scene` rebuilds only solids *missing
+  a drawable object* and a survivor keeps its old vertex buffer. `Scene::
+  clear_meshes` keeps the objects, so every `ObjectId` already handed to
+  JavaScript outlives the restore.
+- **The `add_*` and `clearObjects` paths rebase the ring** (`App::
+  rebase_history`). This is the brief's trap, generalised: it is not that
+  `History::new` runs before `seed()`, it is that *every* caller-driven write
+  changes `state.topology` without taking a record, so the ring's floor comes to
+  predate `Held::ByCaller` solids `App::solids` still holds. Seeding the ring
+  after the starter scene would fix the three seed shapes and leave a later
+  `addBox` broken in the same way. Rebasing discards what the ring held, which
+  is the only move the `History` API allows — there is no way to rewrite a
+  ring's floor in place — so it is logged when anything was actually discarded.
+  Nothing in the chrome calls `add_*` outside `seed()` today, so the discard is
+  currently unreachable in practice.
+- **Undo is refused while a command is running**, naming the command. A
+  mid-flight tool holds no borrow into the snapshot — `commit` is the only method
+  handed a `Workspace` — so this is not a soundness fix; it is D12. `3.6`'s
+  `Polyline` already spells `Undo` as a prompt keyword meaning "drop the last
+  point", and one chord meaning that during `Polyline` and "drop the last
+  command" everywhere else is a chord whose effect nobody can predict. Accepting
+  Ctrl+Z mid-command later is additive; withdrawing it would not be.
+
+**And `clearObjects` is now unundoable *past*, which the brief's "must not" does
+not forbid — it requires it.** The note on that method used to accept that "an
+undo returns to a state this button discarded", a statement that cost nothing
+while nothing could undo. The moment Ctrl+Z worked it became half a
+resurrection: the document's elements come back and are re-adopted, while the
+`Held::ByCaller` solids the clear dropped from `App::solids` do not. So the clear
+rebases too. That is the opposite of making it undoable, which is what `2.3`'s
+`Delete` is for.
+
+**No test covers any of this, and that is not a choice.** `wasm_api.rs` is
+wasm32-gated, D40 forbids a `#[cfg(test)]` module inside one, and this row owns
+no pure module to put logic in. `pnpm test:core` is unchanged at 1024 passing.
+Filed as `1.5a`: the refusal predicate and the "what a restore invalidates" rule
+are the host-testable halves, and both want a pure module that this row could
+not create.
 
 ### 3.5 — drawn curves become document objects (filed by `3.2`, 2026-08-08)
 
@@ -8844,7 +9079,7 @@ later clipboard or xref. This row does **not** cover the same defect in
 `crate/src/kernel/geom/arc.rs#pub struct Arc` — see `F1`'s notes below for why
 that one is reserved rather than fixed.
 
-### F1 — the Snapshot round-trips through bytes (filed 2026-08-08)
+### F1 — the Snapshot round-trips through bytes (filed 2026-08-08, done 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §4. The save unit is
 `crate/src/command/history.rs#pub struct Snapshot`, and both arena types
@@ -8911,6 +9146,52 @@ Four findings, all of which change what the next claimer builds.
    exactly today. The file can stay in `files` as a no-op or be dropped by
    whoever claims the row.
 
+**Shipped 2026-08-08** (`substorm.20260808-164746-5d5`). All four measurements
+above held; `tol.rs` was indeed untouched. Six judgement calls the rows after
+this one inherit rather than re-decide:
+
+1. **The signature is `encode(&DocumentFile)`, not `encode(&Snapshot)`** —
+   `crate/src/persist/file.rs#pub struct DocumentFile` bundles the `Head`, the
+   `Snapshot` and the camera. It could not be the brief's shape: `HEAD` carries
+   a `DocumentId` and two timestamps and `persist` can mint neither (`F0`), so a
+   `Snapshot`-only signature would have had to *invent* the identity §4.3.6
+   exists to preserve. `F2` supplies both — `crypto.randomUUID()` once per
+   document and kept, `Date.now()` per save.
+2. **`view` shipped here, so `F3` inherits it built.** The brief put the camera
+   in this row and `F3`'s brief lists "VIEW chunk"; the chunk, its codec and its
+   tests are done, and what is left for `F3` is deciding *when* to write one.
+3. **An unreadable `view` costs the viewpoint, never the document**
+   (`crate/src/persist/view.rs`). Any payload this build cannot interpret — an
+   unknown projection tag, a non-finite pose, a length from another version —
+   yields `view: None` and the document opens. Refusing instead would make an
+   ancillary chunk critical for the one person the case bit exists to protect.
+4. **A chunk with bytes past its own values is refused**
+   (`LoadError::TrailingBytes`), for the reason the container refuses bytes after
+   `END`: what a decoder did not read, it did not check.
+5. **A `Provenance::Derived` element carrying a solid is refused on load**
+   (`LoadError::DerivedGeometry`) and cannot be written at all — no `Document`
+   can hold a derived element today, since `Document::add_element` builds an
+   authored one and there is no other door. The provenance *tag* is written
+   anyway, because the field is part of `Element`'s equality. Phase 7's
+   regeneration setter lands the codec arm together with the write path.
+6. **`crate/src/cplane.rs` lost four lines that were `F1a`'s to give.** That
+   row shipped `from_parts` with `#[cfg_attr(not(test), expect(dead_code, …))]`
+   and documented the expectation as self-retiring the moment `F1` called it.
+   `crate/src/persist/doc.rs#fn take_element` is that caller, so the attribute
+   and its paragraph are gone. The file was outside this row's `files:` list;
+   the deletion is the one `F1a` asked for by name, and nothing else in it moved.
+
+**What `F4`–`F6` should read first.** `crate/src/persist/wire.rs` is the shared
+codec vocabulary — counted lists that refuse a length `u32` cannot name, arena
+framing that carries slots *and* free lists, and `take_count`, which is the
+allocation guard below `OversizedChunk`. The exporters need the first and the
+third; they do not need the second, because an export is not identity-preserving.
+
+**The frozen fixture is `crate/src/persist/fixtures/v1.aurora`** (P6), pinned by
+two tests with different lifetimes: `the_frozen_v1_fixture_still_decodes` must
+pass **forever**, and `this_build_still_writes_the_frozen_fixture` is the one to
+delete at the first schema bump — together with committing `v2.aurora` beside it.
+
 ### F2 — first user-visible save/load (filed 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §5. Blocked on `1.3` (the app must hold the
@@ -8962,6 +9243,16 @@ kept** — re-minting per save forks the lineage §4.3.6 exists to track. A nil 
 encodes without complaint and is refused on *load*, so getting this wrong
 surfaces as a file that saved fine and will not open.
 
+**The signature `F1` actually shipped** (2026-08-08). Not `encode(&Snapshot)`:
+`crate/src/persist/file.rs#pub fn encode` takes a
+`crate/src/persist/file.rs#pub struct DocumentFile` — a `Head`, a `Snapshot` and
+an optional `OrbitCamera` — precisely *because* of the paragraph above, and
+`decode` returns one. So this row's boundary carries three things across, not
+one: the head it minted, the snapshot the app holds, and the camera. Two typed
+refusals cross with them, `LoadError` and `SaveError`; the second is new and has
+exactly one reachable variant today (a document containing an arc, which nothing
+can build). Both `impl Display`, and that string is what the chrome shows.
+
 ### F3 — local-first complete: autosave, recovery, DocumentStore (filed 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §5 (the P8 policy) and §7.4 (the storage
@@ -8975,6 +9266,13 @@ hash is unchanged (P4); the last 10 autosave revisions plus the last
 explicit save retained, oldest evicted first under quota pressure; a
 recovery prompt on boot when OPFS holds a revision newer than the last
 explicit save; Web Locks so two tabs cannot autosave one document.
+
+**The VIEW chunk is already built** (`F1`, 2026-08-08). The brief above lists it
+because the F-track table did; the chunk, its codec and its tests shipped with
+`F1` — `crate/src/persist/view.rs`, written whenever `DocumentFile::view` is
+`Some`. What is left here is *policy*: deciding when the app fills that field,
+and knowing that an unreadable `view` yields `None` and opens the document
+anyway, so a recovery path must not treat a missing viewpoint as a failure.
 
 **Must not.** No server, no sync, no cloud backend — the interface exists
 precisely so that backend is additive later (F8+). No Rust changes:

@@ -54,6 +54,18 @@ impl ElementId {
     pub(super) const fn new(id: EntityId) -> Self {
         Self(id)
     }
+
+    /// Adopt a stored handle. `persist` only (task `F1`).
+    ///
+    /// The counterpart of [`ElementId::entity`], and it exists because
+    /// PERSISTENCE.md §4.3.5 forbids remapping ids on load: a decoder has to be
+    /// able to put back the exact handle a file carried, and every other way in
+    /// mints a *new* one. `pub(crate)` and no wider — a caller outside the crate
+    /// holding a raw `(index, generation)` pair has nothing to build one from,
+    /// which is the whole point of the newtype.
+    pub(crate) const fn from_entity(id: EntityId) -> Self {
+        Self(id)
+    }
 }
 
 /// Handle to a [`Level`] in a [`Document`]. See [`ElementId`] for why this is a
@@ -68,6 +80,11 @@ impl LevelId {
     }
 
     pub(super) const fn new(id: EntityId) -> Self {
+        Self(id)
+    }
+
+    /// Adopt a stored handle. `persist` only — see [`ElementId::from_entity`].
+    pub(crate) const fn from_entity(id: EntityId) -> Self {
         Self(id)
     }
 }
@@ -448,6 +465,22 @@ impl Relations {
             !counterparts.is_empty()
         });
     }
+}
+
+/// Which direction of the relation store a raw read or write is about (`F1`).
+///
+/// `pub(crate)`, and it exists only because a *file* has to carry both halves.
+/// Every other caller reads the store through [`Document::relations`],
+/// [`Document::host_of`] or [`Document::openings_of`], none of which needs to
+/// know that there are two: an edge is written by [`Relations::link`], which
+/// always writes both, and that is the discipline this type deliberately does
+/// **not** relax for anyone but the codec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    /// `(kind, from) -> tos`. The definition of the edge set.
+    Forward,
+    /// `(kind, to) -> froms`. Present so backward traversal is O(1).
+    Backward,
 }
 
 /// Why a voiding relation was refused.
@@ -959,6 +992,119 @@ impl Document {
             for &from in kind.cardinality().froms_per_to.excess(froms) {
                 issues.push(kind.issue(Finding::Excess, from, to));
             }
+        }
+    }
+
+    // -- raw parts, for `persist` only (task `F1`) ----------------------------
+    //
+    // A save is "encode one `Snapshot`" (PERSISTENCE.md §2), and a document's
+    // arenas cannot be encoded through the accessors above: [`Document::elements`]
+    // skips empty slots, and §4.3.5 requires the file to preserve slot index,
+    // generation and free list exactly. The relation store cannot be encoded
+    // through them either — [`Document::relations`] reads the forward half, which
+    // is the *definition* of the edge set but not the whole of the state that
+    // [`Document`]'s own `PartialEq` compares.
+    //
+    // Everything below is `pub(crate)` and no wider (PERSISTENCE.md §3, layer A:
+    // serialization is not a licence to publish representation), and none of it
+    // relaxes a rule: the arenas hand out their own checked rebuild, and
+    // [`Document::link_half_unchecked`] writes **one** half precisely so a
+    // decoded file's two halves are checked against each other by
+    // [`Document::validate`] rather than assumed to agree.
+
+    /// The element arena, for the encoder's raw-parts read.
+    pub(crate) const fn element_arena(&self) -> &Arena<Element> {
+        &self.elements
+    }
+
+    /// The level arena, for the encoder's raw-parts read.
+    pub(crate) const fn level_arena(&self) -> &Arena<Level> {
+        &self.levels
+    }
+
+    /// One half of the relation store, in `(kind, endpoint)` order.
+    ///
+    /// Deterministic without sorting, because the half is a `BTreeMap` — which is
+    /// what makes "equal documents encode to identical bytes" (§4.3.1) a property
+    /// of the store rather than of the encoder.
+    pub(crate) fn relation_half(
+        &self,
+        direction: Direction,
+    ) -> impl Iterator<Item = (RelationKind, ElementId, &[ElementId])> + '_ {
+        let half = match direction {
+            Direction::Forward => &self.relations.forward,
+            Direction::Backward => &self.relations.backward,
+        };
+        half.iter()
+            .map(|(&(kind, endpoint), counterparts)| (kind, endpoint, counterparts.as_slice()))
+    }
+
+    /// Store one endpoint's counterparts in one half, checking only what the
+    /// *store's own shape* requires. Returns `false` and changes nothing
+    /// otherwise.
+    ///
+    /// Refused for an empty list, because [`Relations::detach`] prunes emptied
+    /// entries and a retained one would make a decoded document compare unequal
+    /// to the one that was saved. Refused for a repeated key, because a file
+    /// carrying an endpoint twice has no defined reading and guessing which entry
+    /// wins is the kind of accepted-then-unwithdrawable behaviour `AGENTS.md`
+    /// invariant 8 warns about.
+    ///
+    /// What it deliberately does **not** check is everything a relation means:
+    /// liveness, class legality, cardinality, and whether the other half agrees.
+    /// A decoder cannot ask those yet — the two halves arrive one at a time — and
+    /// it does not need to, because [`Document::validate`] asks all four
+    /// afterwards over the assembled document, which is the same walk that proves
+    /// the mutators above maintain them.
+    pub(crate) fn link_half_unchecked(
+        &mut self,
+        direction: Direction,
+        kind: RelationKind,
+        endpoint: ElementId,
+        counterparts: Vec<ElementId>,
+    ) -> bool {
+        if counterparts.is_empty() {
+            return false;
+        }
+        let half = match direction {
+            Direction::Forward => &mut self.relations.forward,
+            Direction::Backward => &mut self.relations.backward,
+        };
+        match half.entry((kind, endpoint)) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(counterparts);
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    /// A document from decoded parts, with an **empty** relation store — the
+    /// edges arrive through [`Document::link_half_unchecked`].
+    ///
+    /// Every value here has already been through its own checked constructor
+    /// ([`Tolerance::new`], [`Level::new`], [`MapConversion::new`]) or its arena's
+    /// ([`Arena::from_raw_parts`]), which is what this constructor relies on
+    /// instead of re-checking: this is the one place that lists every field, so
+    /// a field added later is a compile error here rather than a value silently
+    /// dropped on load.
+    pub(crate) const fn from_parts(
+        elements: Arena<Element>,
+        levels: Arena<Level>,
+        tolerance: Tolerance,
+        display_unit: Unit,
+        georef: Option<MapConversion>,
+    ) -> Self {
+        Self {
+            elements,
+            levels,
+            relations: Relations {
+                forward: BTreeMap::new(),
+                backward: BTreeMap::new(),
+            },
+            tolerance,
+            display_unit,
+            georef,
         }
     }
 

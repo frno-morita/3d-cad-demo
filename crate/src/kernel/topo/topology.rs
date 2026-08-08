@@ -240,6 +240,42 @@ impl Topology {
         &self.solids
     }
 
+    /// Assemble a topology from six decoded arenas. `persist` only (task `F1`).
+    ///
+    /// The counterpart of the six accessors above, and the reason it can be this
+    /// plain: **the arenas are already checked** — each came out of
+    /// [`Arena::from_raw_parts`], which refuses any slot/generation/free-list
+    /// state this type could not have reached — and everything *between* them is
+    /// [`validate`](super::validate)'s, which is where it has lived since `0.4`.
+    ///
+    /// So this is deliberately not a builder. It cannot be: the builders above
+    /// refuse a handle that does not resolve, and they issue **new** handles, so
+    /// replaying a document through them would renumber every id in the file —
+    /// the one thing PERSISTENCE.md §4.3.5 forbids. A decoder therefore hands the
+    /// arenas over as they were stored and calls
+    /// [`validate_solid`](super::validate::validate_solid) afterwards, which is
+    /// the same check the builders could never have performed anyway.
+    ///
+    /// `pub(crate)`: serialization is not a licence to publish representation,
+    /// and a caller inside the crate that wants a *new* solid wants `add_solid`.
+    pub(crate) const fn from_arenas(
+        vertices: Arena<VertexId, Vertex>,
+        edges: Arena<EdgeId, Edge>,
+        loops: Arena<LoopId, Loop>,
+        faces: Arena<FaceId, Face>,
+        shells: Arena<ShellId, Shell>,
+        solids: Arena<SolidId, Solid>,
+    ) -> Self {
+        Self {
+            vertices,
+            edges,
+            loops,
+            faces,
+            shells,
+            solids,
+        }
+    }
+
     /// Delete `solid` and everything only it could reach.
     ///
     /// **Mark and sweep over the roots** (**D26**). The entities reachable from

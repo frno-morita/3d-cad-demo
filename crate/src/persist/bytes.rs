@@ -15,11 +15,21 @@
 //!   is the only way persist reads, so "the decoder cannot panic on a short file"
 //!   is a property of this type rather than of every call site.
 //!
-//! Floats have no accessor here yet. They arrive with the DOC/TOPO codecs
-//! (`F1`), which is where `f64::to_le_bytes` will land — this row's format
-//! carries no coordinates at all.
+//! Floats and text arrived with the DOC/TOPO codecs (`F1`). Two notes on them,
+//! because both are places a format loses information quietly:
+//!
+//! - **An `f64` is its eight IEEE-754 bytes, not a printed number** (§4.1). That
+//!   is what makes invariant 2 survive a save: a coordinate read back is the
+//!   coordinate written, bit for bit, with no printer/parser pair in between and
+//!   no dependence on either one's rounding.
+//! - **Text is length-prefixed UTF-8, never NUL-terminated.** A name may
+//!   legitimately contain anything the user typed, the empty string included —
+//!   `crate/src/model/element.rs#pub fn set_name` stores it verbatim and
+//!   distinguishes `None` from `Some("")` — so the length has to be data rather
+//!   than a scan for a sentinel.
 
-use super::error::LoadError;
+use super::error::{LoadError, Part};
+use glam::{DVec2, DVec3};
 
 /// A cursor over a byte string that refuses to run off the end.
 ///
@@ -75,6 +85,35 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    /// The next byte.
+    pub(super) fn u8(&mut self) -> Result<u8, LoadError> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    /// The next byte as a variant tag of `part`, given how many variants this
+    /// build knows.
+    ///
+    /// The one place a discriminant is turned into a number a `match` may trust,
+    /// so "a tag from a newer Aurora is refused rather than silently taken for
+    /// the last variant" is a property of this function instead of a habit at
+    /// twenty call sites.
+    pub(super) fn tag(&mut self, part: Part, known: u8) -> Result<u8, LoadError> {
+        let tag = self.u8()?;
+        if tag >= known {
+            return Err(LoadError::UnknownVariant { part, tag });
+        }
+        Ok(tag)
+    }
+
+    /// The next byte as a flag: `0` absent, `1` present, anything else a refusal.
+    ///
+    /// Not `!= 0`, which would accept `2` as `true` and make two files encoding
+    /// one document differ while both loading — exactly the ambiguity §4.3.1's
+    /// determinism rests on not having.
+    pub(super) fn present(&mut self, part: Part) -> Result<bool, LoadError> {
+        Ok(self.tag(part, 2)? == 1)
+    }
+
     /// The next little-endian `u16`.
     pub(super) fn u16(&mut self) -> Result<u16, LoadError> {
         Ok(u16::from_le_bytes(self.array()?))
@@ -98,6 +137,52 @@ impl<'a> Reader<'a> {
     pub(super) fn i64(&mut self) -> Result<i64, LoadError> {
         Ok(i64::from_le_bytes(self.array()?))
     }
+
+    /// The next `f64`, from its raw IEEE-754 bits.
+    ///
+    /// **Not filtered for finiteness here.** A `NaN` coordinate is a refusal the
+    /// *value's* own constructor makes — `Level::new`, `Tolerance::new`,
+    /// `CPlane::from_parts` and `MapConversion::new` all fail closed on one —
+    /// and a filter at this level would report "the file ended early" for a
+    /// problem that is neither structural nor located anywhere a reader could
+    /// act on.
+    pub(super) fn f64(&mut self) -> Result<f64, LoadError> {
+        Ok(f64::from_le_bytes(self.array()?))
+    }
+
+    /// The next three `f64`s as a point or a direction.
+    pub(super) fn dvec3(&mut self) -> Result<DVec3, LoadError> {
+        Ok(DVec3::new(self.f64()?, self.f64()?, self.f64()?))
+    }
+
+    /// The next two `f64`s as a parameter-space point.
+    pub(super) fn dvec2(&mut self) -> Result<DVec2, LoadError> {
+        Ok(DVec2::new(self.f64()?, self.f64()?))
+    }
+
+    /// The next length-prefixed UTF-8 string, still borrowed from the input.
+    ///
+    /// The declared length is checked against the bytes that remain by
+    /// [`Reader::take`] before anything is taken on it, and the bytes are then
+    /// checked to be UTF-8 rather than transmuted: a `String` built from
+    /// arbitrary bytes is undefined behaviour, and lossy replacement would
+    /// silently change a name a user typed.
+    pub(super) fn text(&mut self) -> Result<&'a str, LoadError> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).map_err(|_| LoadError::MalformedText)
+    }
+}
+
+/// Append one byte — a variant tag, or a presence flag.
+pub(super) fn put_u8(out: &mut Vec<u8>, value: u8) {
+    out.push(value);
+}
+
+/// Append a presence flag: `1` for a value that is there, `0` for one that is
+/// not. Paired with [`Reader::present`].
+pub(super) fn put_present(out: &mut Vec<u8>, present: bool) {
+    out.push(u8::from(present));
 }
 
 /// Append a little-endian `u16`.
@@ -118,6 +203,34 @@ pub(super) fn put_u64(out: &mut Vec<u8>, value: u64) {
 /// Append a little-endian `i64`.
 pub(super) fn put_i64(out: &mut Vec<u8>, value: i64) {
     out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Append an `f64` as its raw IEEE-754 bits (§4.1: exact, and no printer in the
+/// loop).
+pub(super) fn put_f64(out: &mut Vec<u8>, value: f64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Append a point or a direction, `x` then `y` then `z`.
+pub(super) fn put_dvec3(out: &mut Vec<u8>, value: DVec3) {
+    put_f64(out, value.x);
+    put_f64(out, value.y);
+    put_f64(out, value.z);
+}
+
+/// Append a parameter-space point, `x` then `y`.
+pub(super) fn put_dvec2(out: &mut Vec<u8>, value: DVec2) {
+    put_f64(out, value.x);
+    put_f64(out, value.y);
+}
+
+/// Append the raw bytes of an already length-prefixed value.
+///
+/// The prefix is written by [`put_count`](super::wire::put_count), which is where
+/// the "does this length fit the format's `u32`" refusal lives; splitting it that
+/// way keeps every `put_*` here infallible.
+pub(super) fn put_raw(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend_from_slice(value);
 }
 
 #[cfg(test)]

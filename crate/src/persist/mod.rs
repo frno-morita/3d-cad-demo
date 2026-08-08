@@ -10,19 +10,22 @@
 //!
 //! ## What is here, and what is not
 //!
-//! This row builds the **container**: magic, framing, checksums, the `HEAD`
-//! chunk, and the version gate.
-//!
 //! ```text
-//! "AURORA\0" · container version · HEAD · … · END
+//! "AURORA\0" · container version · HEAD · DOC · TOPO · view · END
 //! ```
 //!
-//! There is **no model content yet**. `DOC` (the semantic
-//! [`Document`](crate::model::Document)) and `TOPO` (the
-//! [`Topology`](crate::kernel::topo::Topology)) are `F1`'s, and they arrive as
-//! payload chunks pushed through [`Writer::push`] — the container does not change
-//! to receive them. Nothing here crosses to JavaScript either; that boundary is
-//! `F2`'s.
+//! `F0` built the **container**: magic, framing, checksums, the `HEAD` chunk and
+//! the version gate. `F1` added the **content** — [`encode`] and [`decode`] over
+//! a [`DocumentFile`], carrying the semantic
+//! [`Document`](crate::model::Document) in `DOC `, the
+//! [`Topology`](crate::kernel::topo::Topology) its handles resolve into in
+//! `TOPO`, and the camera pose in the ancillary `view`. They arrived as payload
+//! chunks pushed through [`Writer::push`]; the container did not change to
+//! receive them, which was the point of building it first.
+//!
+//! Still outside: **nothing here crosses to JavaScript** (`F2`), nothing goes to
+//! storage (`F3`), and no foreign format is written (`F4`–`F6`). What `F1` adds
+//! is one pure function each way, host-tested, with the properties below.
 //!
 //! ## The four properties this module is built to have
 //!
@@ -46,6 +49,13 @@
 //!    file ever saved already has the fields. The named extension is §7's cloud
 //!    sync, which is on the roadmap rather than speculation, which is what
 //!    `AGENTS.md` invariant 8 asks before a design leaves room for anything.
+//! 5. **Ids survive** (§4.3.5, `F1`, invariant 7). The file preserves each
+//!    arena's slot index, generation and free list **exactly**, so after a load
+//!    every stored handle resolves to the same entity, stale generations still
+//!    miss, and the next allocation reuses the slot it would have reused anyway.
+//!    There is no remap-on-load: the moment ids are rewritten, anything outside
+//!    the file that held one — a clipboard, a future xref, a future server-side
+//!    reference — breaks.
 //!
 //! ## Purity (invariant 1, P1)
 //!
@@ -66,7 +76,32 @@
 //!   opaque byte arrays, which is why the whole export roster ahead of this row
 //!   needs no crate either.
 //!
-//! ## Writing and reading one
+//! ## Saving and opening a document
+//!
+//! ```
+//! use aurora::command::history::Snapshot;
+//! use aurora::model::{ElementClass, Level};
+//! use aurora::persist::{decode, encode, DocumentFile, DocumentId, Head, Timestamp};
+//!
+//! let mut snapshot = Snapshot::default();
+//! let level = snapshot.document.add_level(Level::new("Ground Floor", 0.0).expect("finite"));
+//! let wall = snapshot.document.add_element(ElementClass::Wall);
+//! snapshot.document.assign_level(wall, Some(level));
+//!
+//! // The id and the clock come from the boundary — `persist` can mint neither.
+//! let head = Head::new(
+//!     DocumentId::from_bytes([0x42; 16]),
+//!     Timestamp::from_millis(1_775_000_000_000),
+//! );
+//! let bytes = encode(&DocumentFile::new(head, snapshot.clone())).expect("a plain document");
+//!
+//! let opened = decode(&bytes).expect("the file just written");
+//! assert_eq!(opened.snapshot, snapshot);
+//! // Ids survive: the handle held before the save still resolves after it.
+//! assert!(opened.snapshot.document.element(wall).is_some());
+//! ```
+//!
+//! ## Writing and reading a container by hand
 //!
 //! ```
 //! use aurora::persist::{ChunkId, Container, DocumentId, Head, Timestamp, Writer};
@@ -108,10 +143,19 @@ mod bytes;
 mod chunk;
 mod container;
 mod crc;
+mod doc;
 mod error;
+mod file;
 mod head;
+mod topo;
+mod view;
+mod wire;
+
+#[cfg(test)]
+mod tests;
 
 pub use chunk::{Chunk, ChunkId};
 pub use container::{Container, Writer, CONTAINER_VERSION, MAGIC};
-pub use error::{LoadError, WriteError};
+pub use error::{LoadError, Part, SaveError, WriteError};
+pub use file::{decode, encode, DocumentFile, DOC, TOPO, VIEW};
 pub use head::{DocumentId, Head, RevisionHash, SchemaVersion, Timestamp, WriterVersion};
