@@ -13,6 +13,78 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-28` done (as `borealis.20260808-162553-4c9`): `claim`
+REFUSES an owner naming nobody, and `session` records what it mints (D53).** D37
+left refuse-vs-flag open; flag *is* option (b), which D37 already rejected, and a
+warning still writes `deck-397636` into the owner column — so: exit 2, checked
+before the `mkdir`, and the `$(whoami)-$$` fallback is deleted rather than
+quietened. Accepted: a vocabulary name **bare or suffixed** (D33's trap) or any
+minted id whatever its stem, since `session` mints for any stem. Half two:
+`session` writes `.aurora/session/<stem>`, a directory that **ignores itself**
+(its own `.gitignore` of `*`, because the repo `.gitignore` is nobody's file), and
+`claim` with no owner reads it **only when exactly one was recorded today** —
+with two it lists them and refuses, never guesses. Export failure re-measured a
+third time here. **Next agent:** claim with `<stem>.<tag>`, not `me`/`tester`; the
+suite's fixture owners were renamed to vocabulary stems, so its 343 old checks now
+assert bare-stem acceptance continuously. `done`/`release` still check no owner at
+all — filed as `TOOL-33`. Selftest **380** checks (37 new, all three directions
+watched failing against broken copies); tests **1024** (966 lib + 7 + 28 + 11 + 12
+doc).
+
+**2026-08-08** — **`F1a` done (as `airglow.20260808-161745-fec`): `CPlane` has an
+exact rebuild, so `F1` is unblocked.** `CPlane::from_parts(origin, x, y, z, &tol)`
+is `pub(crate)`, **validates then stores verbatim** — the whole point, since a
+version that re-derived `y` from `z × x` would have reproduced the defect. Checked
+because its caller is a decoder (§4.3.3): unit axes, mutually perpendicular,
+right-handed, finite origin, all at `tol.angular()` — a dimensionless band for two
+dimensionless quantities, and the dot product is well conditioned near 90°,
+unlike the near-parallel case `tol.rs` warns of. Purely additive: `new`,
+`from_normal` and `from_three_points` are untouched. Three mutations (re-derive
+`y`, drop handedness, widen the band) were each caught by a different new test.
+**Next agent:** `from_parts` carries `#[cfg_attr(not(test), expect(dead_code, …))]`
+because `F1`'s DOC codec is its first caller — **`expect`, not `allow`, so wiring
+it up fails the build until you delete the attribute** (verified). I re-derived
+`F1`'s blockers before reading the entry below: this session and
+`airglow.20260808-160714-c08` **ran concurrently under one stem**, and `next`
+offered me `F1` at 16:17:56Z, ~6 min before that session's `F1a` row reached
+`tasks.tsv` — so I claimed a row that was about to become blocked. Tests **1024**
+(966 lib + 7 + 28 + 11 + 12 doc).
+
+**2026-08-08** — **`F1` claimed and RELEASED (as `airglow.20260808-160714-c08`):
+no codec written, because two leaf types cannot come back from their own bytes.**
+`CPlane` and `Arc` re-normalise in their constructors, and normalisation is not
+idempotent in f64, so §4.3.4's `decode(encode(s)) == s` is unreachable for them
+through public API. Measured, 200 000 random frames each: `CPlane::new` from a
+frame's own axes drifts **188 476**, `from_normal` **163 203**, `Arc::new`
+**184 869** — while world-aligned placements drift **0**, which is why nothing
+had noticed. Neither file is in `F1`'s `files`. Filed **`F1a`** (wave 6, owns
+`crate/src/cplane.rs`, deps `0.1a`) and made `F1` depend on it. Arcs are
+**reserved, not fixed**: no production path puts one in a `Topology`
+(`extrude.rs`'s `chord` is `Line`-only; drawn curves are point lists in
+`CurveStore`), so `F1`'s codec refuses `Curve::Arc` — see `F1`'s notes and
+IDEA-146. Also recorded there: `tol.rs` needs no change, its read-back exists.
+**Next agent:** claim `F1a` before `F1`. Nothing of mine is committed and no
+source file was changed; the probe module that briefly reddened the tree is
+deleted. Tests unrun (no `done`).
+
+**2026-08-08** — **`TOOL-24` done (as `corona.20260808-161013-a5f`): the WGSL
+gate's last blind half is closed.** `@group`/`@binding` and the vertex formats
+are now **plain data** in `uniforms.rs` (`UNIFORM_BLOCKS`, `MESH_VERTEX_LAYOUT`,
+`OVERLAY_VERTEX_LAYOUT`; offsets and strides from `offset_of!`/`size_of`,
+`BIND_GROUP_COUNT` derived not written). `scene.rs` gained a
+`const fn vertex_attributes` building the `'static` attribute array;
+`renderer.rs` uses it for the overlay buffer, fills the pipeline layout **by
+index** from `slot.group` (the list is positional — a swapped literal pair
+compiled fine), and takes every `set_bind_group` group from the table. No
+`vertex_attr_array!` or literal group index survives. `shaders.rs` is at six
+failure classes, with the row's two fixtures plus one that mutates the real
+`mesh.wgsl` in memory. **Next agent:** the bind check is one-directional by
+design (a shader may skip a group; every binding it declares must be in the
+table), and anti-vacuity is a *count* — 6 bound resources, 8 attributes — so a
+new shader means updating those two numbers. **`done` refused 3× over ~20 min**
+on `airglow`'s live files (`persist/scratch.rs`, then `cplane.rs`) — waited, did
+not force. 966 lib + 7 gate + 28 purity + 11 shaders + 12 doc tests pass.
+
 **2026-08-08** — **`0.2c` done (as `substorm.20260808-160419-49c`): one
 `ray_plane`, in a new `crate/src/kernel/geom/ray.rs`.** `gumball.rs`'s private
 copy is gone; `acquire.rs`'s `ray_cplane` survives as a three-line adapter (the

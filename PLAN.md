@@ -228,6 +228,8 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D49 | **A drawing tool authors its solid in MODEL coordinates, and `Element::placement` states where that authoring frame sits relative to the element's level — the identity with no level, and a world-aligned frame at `(0, 0, -elevation)` with one** | Taken by `3.3` 2026-08-08, the pairing D43 left to the first minting tool. D43 fixed the chain (`world = level ∘ placement`) but not which half holds the geometry, and the two readings are not interchangeable. **(a) author level-relative, placement = identity** and **(b) author in model space, placement = the level's translation inverted** compose to the same world pose, so D12 is decided by what each costs *before* the consumer exists — and nothing applies the chain yet: `Element::set_placement` says so in writing, and Phase 7's regeneration is what will. Under (a) a wall drawn on a 3 m storey renders 3 m low from the moment levels are used, because tessellation reads the solid and not the chain; under (b) the composed transform is the identity, so nothing renders differently today and nothing has to move when Phase 7 lands. (b) is also the honest statement rather than a cancelling trick: the element's local frame *is* model space, and `(0, 0, -e)` is where model space sits measured from the level. D43's stated behaviour falls out — re-elevating from `e` to `e'` shifts the element by exactly `e' - e` — and it is asserted as arithmetic in `crate/src/command/tools/mint.rs`, not as prose. **`model/` is untouched**, which is the other half of why (b) is available: declaring a frame is not moving geometry, which is what `set_placement` already documents. **D12 — the extension is instancing**, the one `Placement`'s own docs name: an element whose geometry is authored in its own frame (200 doors, one solid) differs only in what its placement holds and needs no change here, because this is the rule for tools that author in model space and not a rule about placements in general. **The cost is stated**: an element's placement is not where the element *is*, so a reader wanting that must compose the chain — `crate/src/command/tools/mint.rs#pub fn placement_on` is the one place it is written. |
 | D50 | **A swept footprint's `ElementClass` is read from its plan THICKNESS and LENGTH — `2A/P` and `P/2 - 2A/P` — against the sweep: `Slab` when thickness ≥ 2×height, `Wall` when height ≥ 2×thickness AND length ≥ 4×thickness, `Generic` otherwise; `Class=` overrides it** | Taken by `3.3` 2026-08-08, the context rule the Phase 3 checklist has demanded since it was written ("a typed `Wall`/`Slab` element by context"). Measured from area and perimeter rather than from a bounding box because a box is **not invariant under rotation**: a 5 m × 200 mm wall drawn at 45° has a nearly square box and would class as a block, while `2A/P` gives 192 mm whichever way it was drawn. Both are exact for a rectangle (`l × w` gives `lw/(l+w) ≈ w` and `≈ l`), and `length` is positive for every ring by the isoperimetric inequality, so the wall ratio never divides by a negative. **The two rules cannot both hold** — `t ≥ 2h` and `h ≥ 2t` give `t ≥ 4t` — so the order they are tested in decides nothing, which is what stops the rule's meaning from living in an `if`/`else` chain. **`Generic` is a real answer, not a fallback**: a 5 × 4 m block 3 m tall is neither a wall nor a slab, a square-plan prism is a column this rule declines to guess at, and `ElementClass::Generic` is documented as the class for the unclassified precisely so nothing has to invent one. **D12 — this is the seam Phase 7's element types replace**: it is one named function (`crate/src/command/tools/mint.rs#pub fn classify`) taking measurements and returning a class, so swapping a guess for a chosen wall type is one edit, and `Column`/`Beam` — which want a square plan and a horizontal sweep — are additions to that body and to nothing else. The `Class=` override is the user-facing half of the same seam and outranks the heuristic unconditionally; it is not second-guessed, because a user who names a class knows something the shape does not say. |
 | D51 | **A stored element colour is `Element::color_override`: non-premultiplied 8-bit RGBA whose components are sRGB-encoded with a LINEAR alpha, and `None` is the absence of an override rather than a stored default** | Taken by `F0a` 2026-08-08. **P5** settled the storage — model-side, per element, bytes not floats, an override channel — and left two things unstated that no consumer can avoid deciding. **(1) What the bytes mean.** Unstated, each consumer guesses: the render mirror (`2.3`) hands the GPU floats through an sRGB *surface*, so a shader value is linear light and a naive `/255.0` would darken every colour, while every source these bytes arrive from — a picker, a hex triple, a DXF true colour — is sRGB. The same file would then round-trip through two different colours depending on who read it. Eight bits is also *why* the encoding is perceptual rather than linear: 8 bits of linear light bands visibly in the shadows, which is what byte colour is sRGB-encoded for everywhere it appears. Alpha is linear because coverage is not a perceptual quantity. **(2) The name.** D20 requires that a stored per-element display value is not *named*, documented or serialized as the final authority, so the accessor is `color_override`, not `color`: Phase 7's resolution over material, layer and override is a **different function with a different name**, so adding it changes no existing call site. `None` stays distinguishable from a stored default for the same reason — only a colour the user actually chose should survive a change of the default the consumer resolves. Invariant 2 does not apply: colour is not geometry, so no f64 kernel value is being narrowed. **The type stays exactly P5's `Option<[u8; 4]>`** and is deliberately not a newtype: the argument for one is real (a bare array cannot carry the encoding this row had to write into a doc comment instead), but `Option<[u8;4]>` is cited by name in `PERSISTENCE.md` §2 and §11, which `F0a` does not own — and invariant 8 says in terms that future-proofing which widens file ownership is a violation with a nicer excuse. **D12 — the extension is Phase 7's layered appearance**; this is one channel of it and its doc says so. |
+| D52 | **A right click in the viewport is Enter, and only when the pointer did not travel past a click slop; a right DRAG still orbits** | Taken by `3.7` 2026-08-08, which the brief required to decide this deliberately because accepting a gesture is backwards-compatible and withdrawing one is not (D12). Rhino's convention, and it is *two* rules that are usually quoted as one: the secondary button repeats/ends by click and orbits by drag, and a tool that adopts only the first half takes the button away from the camera. The alternative considered was a dedicated key or a chrome button, and both fail the same way — a CAD user finishing a `Polyline` has one hand on the mouse and reaches for the button under it. **What makes it safe to adopt now** is that it is additive: nothing read button 2 before, `contextmenu` was already suppressed, and the gesture routes to `commandInput("")`, which *is* Enter, so there is one behaviour and not a second copy of it that could drift. **The slop is load-bearing and is the part that is easy to get wrong.** An exact press-equals-release test fails on a mouse that moves a pixel under the force of its own click and on every trackpad, and it fails silently — as an orbit by a hair where the user expected a point. Four CSS pixels, named at `src/lib/components/Viewport.svelte#CLICK_SLOP_PX`; the same test is what lets the LEFT button pick without taking orbit away from it. **D12 — the extension is `2.3`'s selection click and `4.1`'s gumball drag**, which arrive on the same two buttons and must reuse this slop rather than re-deriving one: two disagreeing click thresholds in one canvas is a viewport where picking and dragging mean different things depending on which handler saw the event. |
+| D53 | **`claim` REFUSES an owner naming nobody — it does not warn — and `session` RECORDS what it mints in `.aurora/session/<stem>`, so the id survives without an environment variable** | Taken by `TOOL-28` 2026-08-08, which D37 required to settle refuse-vs-flag deliberately and record it. **Refuse, because flag is option (b) re-run.** D37 already rejected "a nudge in `claim`'s output" as a message an agent cannot act on; a warning that still writes `deck-397636` into the owner column leaves the exact defect the row exists to remove, because the damage is not a missing nudge but the *recorded* owner — `mine` cannot find that claim, the duplicate-stem warning cannot fire on it, and stale-claim takeover has nobody to ask. Refusal is affordable only because half two exists: the escape hatch is one command (`session <stem>`), it works for any stem, so nothing is ever unclaimable. Exit 2, checked before the `mkdir`, so a refused claim leaves the board untouched. **Two accepted shapes, deliberately independent.** A vocabulary name, bare or suffixed — D33 keeps the suffix optional, and the migration case (every existing claim, marker and ideas row carries a bare stem) is the common one — *or* anything carrying a minted tag, whatever its stem, because `session` mints for any stem and a `claim` refusing what `session` had just printed would be one tool arguing with another. The vocabulary is therefore a convenience, not a closed set: a seventh name costs one `session seventh` (D12 — the extension named is a vocabulary the user grows, not a rewrite). What is left over is the target: `deck-397636`, `me`, `agent`, `opencode`, `tester`. **The durable half, and what it deliberately does NOT do.** `session` writes the minted id to `.aurora/session/<stem>` — one file per stem, overwritten, so the count is bounded by the vocabulary and no two agents write one path. `claim` with no owner uses it only when exactly ONE session was recorded today; with two or more it refuses and lists them, because five agents share this tree and guessing would attribute one agent's claim to another. Recency is a string compare against the date the id already carries — no `date -d` / `date -j -f`, neither of which is portable to the bash 3.2 floor — so crossing UTC midnight degrades to passing the id explicitly, never to a wrong owner. `$PPID` was measured stable across tool calls (unlike `$$`) and is deliberately NOT keyed on: it is harness-specific, and a shared supervisor would misattribute in silence. The directory carries its own `.gitignore` holding `*`, because the repo `.gitignore` belongs to no row's `files:` column and five agents do not need a permanent untracked path. **Evidence:** the export failure is now measured three times, the third in this row's own session — a variable exported in one tool call read empty in the next, with `env` showing no `AURORA` variable at all. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -982,7 +984,7 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       section for the two measurements behind that. SmartTrack (the stretch) is
       unbuilt; its seam is the `reference` parameter. Nothing calls this yet:
       the acquisition loop, and Rhino's snap-beats-Ortho precedence, are `3.4`'s
-- [ ] `crate/src/command/tools/` — `Line`, `Polyline` (Close/Undo options),
+- [x] `crate/src/command/tools/` — `Line`, `Polyline` (Close/Undo options),
       `Rectangle` (2pt/3pt/Center), `Circle` (Center-Radius/Diameter/3pt),
       `Box`, `ExtrudeCrv` (task `3.2` proves the contract with `Line`; fan the
       other five out only after it, per the parallelism note). **The contract and
@@ -992,7 +994,10 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       landed with `3.3`, 2026-08-08**, together with `Tool::set_option` (the
       option-capture hook `3.2` left as a note) and
       `ToolRunner::answer` (the entry point `3.4` acquires points through).
-      `Polyline`, `Rectangle` and `Circle` are the fan-out row `3.3` left behind
+      **`Polyline`, `Rectangle` and `Circle` landed with `3.6`, 2026-08-08**,
+      with them the first prompts to carry *keywords* and the first closed
+      `DrawnCurve`s. The six tools are complete; registering them with the app
+      is `TOOL-33`, because `wasm_api.rs` is not this directory's to edit
 - [x] `kernel/ops/extrude.rs` — creating a typed `Wall`/`Slab` element by
       context. The kernel half landed as `0.4b` (wire -> real `Solid`); the
       *element* decision landed as `3.3`, 2026-08-08, in
@@ -5166,6 +5171,9 @@ a check, so this is a strict widening and the leg keeps its current meaning.
 `cargo clippy --target wasm32-unknown-unknown` was run on 2026-08-08 and emitted
 **zero** warnings, so the change goes in without a cleanup pass attached. The
 cost grows with every line written into those three files unlinted.
+Re-measured the same day by `TOOL-24`, which rewrote the descriptor construction
+in `renderer.rs` and `scene.rs` and added a `const fn` to the latter: still zero,
+still free — but that is the second confirmation, not a standing property.
 
 **What it must not do.** Do not add `--all-targets` to the wasm leg: `crate/tests`
 are host tests and `cargo check` does not build `#[cfg(test)]` on that target
@@ -5435,7 +5443,64 @@ gained the dependency when this row was filed.
 so a step that runs `lint` needs no change when they land. Naming the step after
 the *files* it gates rather than after today's rule list is what keeps that true.
 
-### TOOL-28 — `claim` checks the owner it is handed (D37, promoted from `IDEA-100`, 2026-08-07)
+### TOOL-33 — `done` and `release` compare no owner (filed by `TOOL-28`, 2026-08-08)
+
+**The evidence, and it is now an asymmetry rather than a gap.** Since D53
+`claim` refuses an owner naming nobody, while `cmd_done` and `cmd_release` in
+`scripts/task.sh` read **no owner at all** — neither takes a `who`, neither
+compares one. `task_selftest.sh` says so in a comment beside the D33 cases:
+*"`release` and `done` compare no owner at all and so accept it already."* That
+was deliberate for the case it names (an agent that died and came back under a
+fresh session id must still finish its own claim), but the consequence is
+unguarded in the other direction: a mistyped id finishes **another agent's**
+task, releasing their lock and writing a completion marker under your name, and
+nothing says a word. `TOOL-28` could not fix it — its brief reads "No new
+checker. `claim` gains a check; nothing else does."
+
+**What done looks like.** `done` and `release` resolve the caller the way `claim`
+now does (argument, `AURORA_AGENT`, then the one session recorded today) and
+print a warning to stderr when the resolved stem differs from the lock's owner,
+naming both. Both still succeed. A selftest case per direction: a different stem
+warns, the same stem under a *different session* stays silent (D33's
+died-and-came-back case, already asserted — keep it green).
+
+**What it must not do.**
+
+- **Never refuse on a mismatch.** Stale-claim takeover is the documented recovery
+  path in `AGENTS.md` and the `task-coordination` skill — "confirm with the user,
+  then `release` and re-claim" — and it is by definition performed by an agent
+  that does not own the lock. A refusal here breaks the repo's only recovery.
+- **No new checker, and do not touch `next`/`status` output** (`IDEA-105`,
+  `IDEA-117` pull that in opposite directions).
+- **Do not make the owner argument mandatory** on either command. Resolution
+  failing is not a reason to block a completion; it is a reason to say nothing.
+- `AGENTS.md` is nobody's file; if the warning needs documenting, say so in the
+  report rather than editing it.
+
+### TOOL-28 — `claim` checks the owner it is handed (D37, promoted from `IDEA-100`, 2026-08-07) — done 2026-08-08
+
+**Shipped, and the call D37 left open is recorded as D53: `claim` REFUSES.** The
+reasoning, the two accepted shapes and the durable-id design are in that row of
+the decision log rather than repeated here. What the reader of this section needs
+beyond it:
+
+- **`$(whoami)-$$` is gone from `cmd_claim`, not quietened.** Owner resolution is
+  now: explicit argument, then `AURORA_AGENT`, then the one session recorded
+  today, then refusal. Nothing manufactures a name.
+- **The suite renamed its fixture owners** (`tester` → `corona`, `neighbour` →
+  `substorm`, `tester2` → `australis`, `someone-else` → `keogram`, `a1..a4` → four
+  distinct stems). That is not cosmetic: the bulk of the 343 pre-existing checks
+  now run through a **bare vocabulary stem**, so D33's "the suffix stays optional"
+  is asserted continuously by the whole suite rather than by one case.
+- **37 new checks, and all three directions were watched failing** against
+  deliberately broken copies of `task.sh`: guard disabled → 10 red (the refusals);
+  vocabulary half removed → the bare-stem acceptance red; `record_session`
+  neutered → 8 red (the durable half). 380 checks pass, 1 skipped.
+- **`IDEA-101` was not folded in.** The new cases all drive `run_as -`, which
+  unsets `AURORA_AGENT`, so none of them reads the invoking agent's environment.
+- **A follow-up this row could not take:** `done` and `release` still compare no
+  owner at all, so a *valid-shaped* agent can still finish another agent's task.
+  That is a wider change than "claim gains a check" and is left to the board.
 
 **This row exists because the user answered a question, not because an agent
 found a defect.** `IDEA-100` reached `decide`, was re-reported under D18, and the
@@ -5651,10 +5716,10 @@ pipeline can reach it.
 
 **One thing worse than `IDEA-28` claimed, found while re-checking it.** The
 orphan does not merely go unnoticed — it is actively **mis-verified**.
-`crate/tests/shaders.rs#"overlay.wgsl" => ("geometry::LineVertex", &line_vertex)`
-selects the expected vertex buffer by file name with a `_` fallback arm to
-`geometry::Vertex`, so any shader that is not literally `overlay.wgsl` is
-asserted to match the mesh vertex struct. A new orphan therefore reports
+`crate/tests/shaders.rs#fn bound_vertex_layout` (then an inline `match`, moved
+to its own function by `TOOL-24`) selects the expected vertex buffer by file
+name, and carried a `_` fallback arm to `geometry::Vertex`, so any shader that
+was not literally `overlay.wgsl` was asserted to match the mesh vertex struct. A new orphan therefore reports
 **green** against a buffer nothing binds, rather than being skipped. The gate
 says more than it knows.
 
@@ -6055,7 +6120,7 @@ sit on opposite sides of the same chain.
 this subcommand implements is the piece per-agent isolation needs anyway — so the
 extension is named and already on the roadmap rather than speculative.
 
-### TOOL-24 — the shader gate's last blind half: `@group`/`@binding` and vertex formats (D31, promoted from `IDEA-27`, 2026-08-07)
+### TOOL-24 — the shader gate's last blind half: `@group`/`@binding` and vertex formats (D31, promoted from `IDEA-27`, 2026-08-07) — done 2026-08-08
 
 **The evidence is a sentence in the gate's own header.**
 `crate/tests/shaders.rs` lists four failure classes it covers and then names the
@@ -6071,8 +6136,9 @@ precisely the failure `TOOL-6` exists to prevent, surviving in the half `TOOL-6`
 could not reach.
 
 **It is not hypothetical drift, because the table is already written down twice
-and compared never.** `crate/src/uniforms.rs#/// Per-frame data shared by every draw call. Bound at group 0.`
-states the group index as **prose** in the pure module. The same index is spelled
+and compared never.** The doc line above `crate/src/uniforms.rs#pub struct Globals`
+stated the group index as **prose** in the pure module — *"Bound at group 0."*,
+until point 1 below replaced it with the value. The same index is spelled
 again as a `wgpu` value in `crate/src/renderer.rs#label: Some("aurora-globals-layout")`
 and a third time in each of the three shaders, all of which declare
 `@group(0) @binding(0)` for `globals` and `@group(1) @binding(0)` for `object`.
@@ -6154,6 +6220,49 @@ is `include_str!`'d and turned into a module but handed to no `create_pipeline`
 still pairs clean) is one level further in and stays open. So does a new file
 under `crate/tests`, which is `SETUP-3`'s. Do not widen `uniforms.rs` into a
 general GPU-constants module: two bind groups and two vertex tables, named.
+
+**Shipped 2026-08-08 (`corona.20260808-161013-a5f`), all four points, with three
+decisions worth the next reader's time.**
+
+*The table.* `crate/src/uniforms.rs#pub const UNIFORM_BLOCKS` pairs a WGSL struct
+**name** with a `BindSlot`, and `crate/src/uniforms.rs#pub const MESH_VERTEX_LAYOUT` /
+`OVERLAY_VERTEX_LAYOUT` pair a `location` and a `VertexFormat` with an `offset`
+taken from `offset_of!`. Only the **formats** are hand-written — offsets and
+strides derive from the Rust structs — so only the formats can drift, and
+`crate/src/uniforms.rs#fn packing_findings` is what checks them: it requires
+*exact* packing against the stride, which is legitimate only because both vertex
+structs are `#[repr(C)]` all-f32 and so cannot acquire padding while invariant 2
+holds. `BIND_GROUP_COUNT` is **derived** from the block list in a `const` block;
+a literal would have been the third copy this row exists to delete.
+
+*`VertexFormat` has two variants, not the f32 family.* Invariant 2 puts f32 at
+this boundary and the gate already refuses a non-f32 vertex input, so `Float32`
+and `Float32x2` would be code for nobody. D12 does not ask for them: adding an
+enum variant is backwards-compatible, so there is nothing to reserve. The
+`match` in `crate/src/scene.rs#pub const fn vertex_attributes` is exhaustive by
+hand precisely so that adding one is a build failure rather than a fallback.
+
+*The consumer half is the part to keep honest.* `scene.rs` gained a
+`const fn` that translates a table into the `'static` attribute array a
+`VertexBufferLayout` borrows, and `renderer.rs` uses the same one for the
+overlay buffer; the pipeline layout's list is now **filled by index** from
+`slot.group` rather than written in order, because that list is positional and a
+swapped pair of literals compiled fine. Every `set_bind_group` takes its group
+from the table.
+
+*What the gate can and cannot see.* `crate/tests/shaders.rs` now has six failure
+classes; classes 5 and 6 are new. The bind check runs **one direction** — every
+binding a shader declares must be in the table with the same struct type; a
+shader need not use every group — so an overlay-only shader added later stays
+clean without being told to bind a uniform it does not read. Anti-vacuity is a
+count, not a boolean: 6 bound resources and 8 vertex attributes across the three
+shaders. Beside the two synthetic fixtures the row asked for there is a third
+test that mutates the **real** `mesh.wgsl` text in memory and requires the
+finding, since a fixture proves the comparison works and not that the gate is
+pointed at the tree. The one link no assertion covers is that `renderer.rs` and
+`scene.rs` genuinely build from the table; that is held by construction and by
+`crate/tests/purity.rs`, and it is stated in the test file's header rather than
+left implied.
 
 ### 0.4c — shell containment in `validate_solid` (promoted from `IDEA-21`, 2026-08-06)
 
@@ -7983,7 +8092,57 @@ over via `FeatureSeq::resuming_at`; a runner with its own would collide with it.
 **Closed by `3.4` the same afternoon**: `App` holds one `FeatureSeq`, and
 `add_solid` issues from it, so `addExtrusion` and the tools share an issuer.
 
-### 3.6 — Phase 3's last three tools (filed by `3.3`, 2026-08-08)
+### 3.6 — Phase 3's last three tools (filed by `3.3`, 2026-08-08, done 2026-08-08)
+
+**What shipped** (2026-08-08). `Polyline`, `Rectangle` and `Circle` in
+`crate/src/command/tools/`, all three registered through the one
+`ToolRunner::register` call and all three writing a `DrawnCurve` for
+`Effect::Context`, so the undo rule is untouched. Phase 3's six tools are
+complete. Four decisions worth reading before the next row touches this
+directory:
+
+- **A closed curve is a flag, never a repeated corner.** `DrawnCurve` gained
+  `crate/src/command/tools/curve.rs#pub fn closed_polyline` and `is_closed`, the
+  extension that type named when `3.2` built it open-only. A ring stores each
+  corner once and `segment_count` counts the closing side; storing the first
+  corner twice instead would reach `extrude` as `CoincidentCorners`, and the
+  open *reading* of a four-corner rectangle draws three of its sides — which is
+  exactly what `3.7` (drawing curves) and `3.5` (promoting them to document
+  objects) must not have to guess. Two refusals came with it,
+  `CurveError::RingTooShort` (two corners closed is one segment drawn twice) and
+  `CurveError::RingEndsWhereItStarts` (the closing segment is implied, so
+  repeating the corner asks for one of zero length); the second is refused
+  rather than dropped, per D12, because accepting it later is
+  backwards-compatible and withdrawing acceptance is not.
+- **`ThreePoint`, not Rhino's `3Point`.** A bare word may not begin with a digit
+  (`crate/src/command/parser.rs#pub fn is_command_word`), so `3Point` would be a
+  keyword the chip row shows and nobody can type. Same D12 direction: accepting
+  `3Point` too, the day the parser reads it back, is additive.
+- **`Circle`'s chord count is D47's bound, evaluated now rather than deferred.**
+  `crate/src/command/tools/circle.rs#fn chord_count` is
+  `n = ceil(span * sqrt(max|r''| / (8 * b)))` with a circle's own `span = 2 * PI`
+  and `|r''| = radius`, at `ChordBudget::DEFAULT` — so a drawn circle is chorded
+  exactly as `tess.rs` would chord the arc it stands in for, and the polygon is
+  true to a millimetre. A circle past `ChordBudget::MAX_SEGMENTS` (radius ~54 km,
+  five times the model bound) is **refused** — `ToolError::RadiusTooLarge` —
+  rather than drawn coarser than promised, which is D47's own rule and also the
+  guard that stops a typed `1e9` radius allocating a hundred megabytes of
+  corners. That the tool has to restate the formula rather than call `tess.rs`'s
+  private `segment_count` is the one seam this row leaves; see `TOOL-34`.
+- **`Rectangle` and `Box` share one ring builder.**
+  `crate/src/command/tools/rectangle.rs#pub(super) fn axis_aligned` is where "go
+  round, not across" is written down, and `BoxTool::footprint` now calls it — a
+  box's base *is* an axis-aligned rectangle, and one copy is what stops one tool
+  getting the winding right while another gets it wrong (`0.2b`'s rule).
+  `ThreePoint` reads its third pick through
+  `crate/src/kernel/geom/intersect.rs#pub fn side_distance` for the same reason.
+
+The `Endless` fixture in `runner.rs` was not deleted outright but narrowed to
+`EndlessMint`, and the reason is worth knowing: `Polyline` is the real
+Enter-ended tool now, but it writes drawing *context*, and every model-writing
+tool asks to commit — so no real tool reaches "the session ended it **and** a
+record is owed", which is the runner behaviour that assertion guards. The
+fixture's doc comment says exactly that.
 
 **Evidence.** The Phase 3 checklist lists six tools; `3.2` built `Line` and
 `3.3` built `Box` and `ExtrudeCrv`, both saying in writing that the rest are "the
@@ -8030,7 +8189,86 @@ user-visible work.
 `DrawnCurve` is constructed only through its own constructors and gaining a
 segment representation beside `points` is additive.
 
-### 3.7 — close the tool path at the boundary (filed by `3.4`, 2026-08-08)
+### 3.7 — close the tool path at the boundary (filed by `3.4`, 2026-08-08, done 2026-08-08)
+
+**What shipped** (2026-08-08). A left click answers a point prompt through
+`crate/src/wasm_api.rs#pub fn pointer_click`, which resolves the pointer exactly
+as the preview does and hands the result to
+`crate/src/command/tools/runner.rs#pub fn answer` — so no tool can tell a click
+from a typed coordinate, the one-undo-record rule and every refusal apply
+unchanged, and `r5,0` after a click is relative to the click. A right click is
+Enter (**D52**). And every solid an `Element` references is drawn:
+`crate/src/wasm_api.rs#fn adopt_document_solids` runs after any commit reporting
+`Effect::Model`, so `3.3`'s `Box` reaches the GPU.
+
+**A third half the brief did not name, and the row is meaningless without it:
+nothing registered `3.3`'s tools.** `command_registry` held `Line` and
+`ZoomExtents` only, so `Box` and `ExtrudeCrv` — complete, tested and merged since
+`3.3` — were untypeable, and "a solid a tool mints gets drawn" had no tool that
+could mint one. Same ownership fact as `3.4`'s unlanded pick, one level up:
+`3.3` owned `command/tools` and this file is not in it. Both are registered now.
+**The seam is open again for `3.6`**, whose three tools land in the same
+directory and whose line here is `TOOL-33`.
+
+**Decisions this row took.**
+
+- **A right click is Enter, and only when the pointer did not travel** (**D52**,
+  in the decision log). Rhino's convention, both halves of it: right *drag*
+  still orbits.
+- **A click and a drag are told apart by a slop radius**, four CSS pixels, in
+  `src/lib/components/Viewport.svelte#CLICK_SLOP_PX`. An exact test fails on a
+  mouse that moves under its own click and on every trackpad. The press
+  therefore decides nothing and `clearPointer` moved off it onto the first move
+  *past* the slop — on the press it blinked the rubber band off under every
+  click, including the ones that then placed a point on it. The brief's "the
+  drag path must keep clearing the preview" holds: a drag still clears, one
+  event later.
+- **Adoption is a scan, as the brief preferred**, and idempotent — it recomputes
+  the drawn set from the document rather than applying a difference. That is
+  what makes undo work here with no second call site: `History::undo` assigns a
+  whole `Snapshot`, and the scan re-derives from whatever it left.
+- **`DocumentSolid` gained `held: Held`**, and this is a correctness marker, not
+  bookkeeping. `addBox`/`addExtrusion`/`addPrism` mint **no** `Element`, so
+  "drop what the document no longer references" would have deleted the entire
+  starter scene the first time a tool committed. The flag is what lets the scan
+  tell *nothing references this any more* from *nothing ever did*.
+- **`clearObjects` now clears the `Document` too**, which this file's own note
+  deferred to "the row that mints elements". Once elements reach the screen the
+  old behaviour is not conservative but wrong: the scan draws what the document
+  references, so a clear that left the elements standing would put every shape
+  back at the next completed command. A button the next command silently
+  reverses is worse than either honest answer.
+- **A click outside `AwaitingPoint` does nothing.** `AwaitingNumber` would need
+  a rule for turning a screen position into a distance and an idle click is
+  `2.3`'s selection; accepting either later is additive, so neither is guessed
+  at now (D12).
+
+**Three things the next row here must know.**
+
+- **An adopted solid is drawn at `SOLID_PLACEMENT`, the identity, and that is
+  correct only because of D49.** A tool authors its solid in *model*
+  coordinates, so there is nothing to place; the day Phase 7 applies
+  `world = level ∘ placement`, this scan is one of the readers that has to
+  start composing the chain, and `SOLID_PLACEMENT`'s own doc names the other.
+- **Every class is drawn, `Opening` and `Space` included.** No tool mints either
+  today — `Box` and `ExtrudeCrv` produce `Wall`, `Slab` and `Column` by D50 — so
+  a filter here would be code no test could falsify. The row that first mints a
+  void owns deciding whether a void is drawn, and how.
+- **Undo interacts with the seed scene and nobody has hit it yet**, because undo
+  is still unreachable from the UI (`IDEA-144`). `History::new` takes its first
+  snapshot in `create`, *before* `seed()` runs, so unwinding all the way to it
+  restores a `Topology` with no seed solids in it while `App::solids` still
+  holds them as `Held::ByCaller`. They degrade to "cannot tessellate, dropped,
+  logged" rather than to anything unsafe — but the row that wires Ctrl+Z should
+  seed the ring after the scene, not before.
+
+**What this row did NOT do, deliberately.** A drawn curve is still invisible —
+`Line` and `ExtrudeCrv` commit `Effect::Context`, nothing renders a
+`DrawnCurve`, and `3.5` above says in terms that drawing curves is separate and
+unfiled. It is filed now, as `TOOL-34`. The chrome's object list is also still
+seeded-objects-only, so a `Box` drawn by command does not appear in it and the
+Clear button stays disabled next to a viewport with something in it —
+`TOOL-35`.
 
 **Evidence, measured this session.** Two halves of the tool path stop one call
 short of the user, and both are in `wasm_api.rs`:
@@ -8078,6 +8316,69 @@ preview, or the band swings with the orbit.
 click will use; nothing here may assume the answer came from a *pointer*, only
 that it did not come from the command line.
 
+### TOOL-33 — register `3.6`'s three tools at the boundary (filed by `3.7`, 2026-08-08)
+
+**Evidence, measured by `3.7`.** `command_registry` in
+`crate/src/wasm_api.rs#fn command_registry` is the only place a tool becomes a
+name the user can type, and it is not in `crate/src/command/tools`. So `3.3`
+shipped `Box` and `ExtrudeCrv` complete, tested and merged, and **neither was
+typeable**: `3.7` found the registry still holding `Line` and `ZoomExtents`
+only, a day later, and registering them was work its own brief had not
+anticipated needing. `3.6` builds `Polyline`, `Rectangle` and `Circle` into the
+same directory and hits the same wall.
+
+**What done looks like.** Each of the three is registered through
+`crate/src/command/tools/runner.rs#pub fn register`, beside the three already
+there, and typing its name at the command line starts it. That is the whole
+row — it is three lines and a doc-comment update, and it is filed as a row only
+because no other row may edit this file.
+
+**Must not.** Do not register a name whose tool is not merged: a spec in the
+registry with nothing behind it is a command that starts, asks nothing and never
+ends, which is the failure `register` takes both halves in one call to prevent.
+If `3.6` shipped only two of the three, register two. Do not touch anything else
+in `wasm_api.rs`; `1.5` is queued behind this row for the same file.
+
+**D12 room.** None needed — a registered name is an accepted input, and
+accepting one is the backwards-compatible direction.
+
+### 1.5 — undo/redo reaches the user (promotes `IDEA-144`, filed by `3.7`, 2026-08-08)
+
+**Evidence.** `1.2` built the ring, `1.2a` put the `Topology` in it so an undone
+mint leaks nothing, and `3.4` made `ToolRunner` its only caller — so a record is
+taken for every completed command and **has been since 2026-08-07**. Nothing
+spends one: `crate/src/wasm_api.rs` exports no undo and no redo, and
+`History::undo` has no call site outside `command/`'s own tests. `IDEA-144`
+filed this while it was still theoretical, on the grounds that it would bite
+"the moment `3.3`'s `Box` mints geometry and `3.7` draws it". Both have now
+happened: a user draws a wall, presses Ctrl+Z, and nothing at all occurs.
+
+**What done looks like.** `undo`/`redo` cross the boundary, assign over
+`App::state`, and then put the scene back in step — which is one call, not new
+logic: `crate/src/wasm_api.rs#fn adopt_document_solids` is idempotent and
+recomputes the drawn set from whatever the restored `Snapshot` holds, which is
+exactly what an undo leaves behind. A key binding reaches them (Ctrl+Z /
+Ctrl+Shift+Z or Ctrl+Y), and `HistoryError` reaches the user as a message rather
+than as silence, since "nothing to undo" and "the ring dropped it" mean
+different things to someone who has just lost work.
+
+**Must not.** Do not take a record here — `History::record` has exactly one
+caller in the crate and that property is `3.4`'s, restated by D48. Do not give
+`App` a second `Snapshot`. Do not make `clearObjects` undoable as part of this:
+it is not a command, `3.7` says why in `Aurora::clear_objects`, and turning it
+into one is `2.3`'s `Delete`.
+
+**The trap, and it is in this row's own files.** `History::new` takes its first
+snapshot inside `create`, *before* `seed()` runs, so unwinding to the bottom of
+the ring restores a `Topology` with no seed solids while `App::solids` still
+holds them as `Held::ByCaller`. They degrade to "cannot tessellate, dropped,
+logged" — safe, but wrong-looking. Seed the ring **after** the starter scene.
+
+**D12 room.** The undo stack as a *list* the UI can show — Rhino names each
+record with the command that took it — is the extension. `History` stores no
+name today, so do not export an index or a count that a later named-list API
+would have to contradict.
+
 ### 3.5 — drawn curves become document objects (filed by `3.2`, 2026-08-08)
 
 **Evidence.** `D48` put drawn curves in a session-scoped `CurveStore` and stated
@@ -8108,6 +8409,20 @@ No renderer work: drawing curves is separate and unfiled.
 refuses a curved profile edge and a swept arc needs a cylindrical `Surface`,
 which D17 records as unbuilt; a document curve should not foreclose one, so give
 it a representation that can carry `Curve::Arc` even if nothing mints one yet.
+
+**Added by `3.7`, 2026-08-08 — "drawing curves is separate and unfiled" is still
+true, and now it is also visible.** `3.7` made a click place points, so a user
+can draw a `Line` end to end with the mouse and be shown **nothing**: the rubber
+band is the preview and it vanishes at commit, because nothing renders a
+`DrawnCurve`. The producer seam is ready and cheap — `App::rebuild_overlay` in
+`crate/src/wasm_api.rs` clears once and calls one function per producer, and its
+own doc says a third is added by adding a call. It is deliberately **not** filed
+as a row, because this row changes what a curve *is*: once curves are document
+objects, the thing to draw is the document's curves, and a renderer written
+against `CurveStore` first would be written twice. Whoever claims this should
+either extend it to cover the drawing (say so here) or file the render row
+depending on it — and either way that row owns `wasm_api.rs`, which is a
+contended file with a queue: see `TOOL-33` and `1.5`.
 
 ### 3.4 — Phase 3 reaches the app (filed 2026-08-08, done 2026-08-08)
 
@@ -8385,6 +8700,51 @@ whether the second display channel rides the same descriptor — it is one
 mirror refresh, and a refresh that learns one channel and not the other is
 the duplicate-record bug `2.3` exists to avoid.
 
+### F1a — a CPlane survives a save (filed 2026-08-08, done 2026-08-08)
+
+**Evidence.** `F1` has to write an element's frame and read it back
+unchanged: `crate/src/model/element.rs#pub const fn from_frame` stores a
+whole `CPlane`, and PERSISTENCE.md §4.3.4 requires `decode(encode(s)) == s`.
+The only public way to rebuild one is `crate/src/cplane.rs#pub fn new`,
+which re-normalises its inputs (`let x_axis = unit(x_dir)?;`), and
+normalisation is not idempotent in f64. Measured 2026-08-08 by the session
+that released `F1`, 200 000 random frames each: rebuilding a frame from its
+own stored axes through `CPlane::new` came back **changed 188 476 times**,
+and through `crate/src/cplane.rs#pub fn from_normal` from its own `z_axis`
+163 203 times. The world-aligned case is exact — 0 of 200 000 — which is why
+nothing has noticed yet: every placement production code builds today is
+`identity()` or a pure translation, from
+`crate/src/command/tools/mint.rs#pub fn placement_on`. A rotated frame is one
+`Placement::from_frame` call away, and Phase 5's CPlanes are on the roadmap.
+
+**What done looks like.** One `pub(crate)` constructor on `CPlane` taking the
+four stored vectors and returning the frame **bit for bit**, or `None`. The
+order matters and is the whole point: **validate, then store verbatim.** A
+constructor that re-derives `y` from `z × x` to "clean up" its input has
+reproduced the defect. Checked, because a decoder is hostile-input parsing
+(§4.3.3) and a file claiming a skewed or mirrored frame must be refused, not
+loaded into a `CPlane` whose orthonormality the rest of the kernel assumes:
+finite origin, three axes of unit length, mutually perpendicular, and
+right-handed. Those three comparisons need a band, so the signature takes
+`&Tolerance` like every other constructor in the file (invariant 4) — never a
+literal. No read-back accessor is needed: `origin()`, `x_axis()`, `y_axis()`
+and `z_axis()` are already public. Pin it with a test that pushes the frames
+`new` and `from_normal` produce — the sample that measured the drift — through
+the new constructor and compares with `==`.
+
+**Must not.** Do not change `CPlane::new`, `from_normal` or
+`from_three_points`: normalising is correct for callers handing in user input,
+and the arbitrary-axis rule is pinned by tests. Do not make the constructor
+`pub` — serialisation is not a licence to publish representation. Do not
+touch `crate/src/kernel/tol.rs#pub(crate) fn unit`, which `0.1a` made the one
+copy of that rule.
+
+**D12 room.** `F1`'s DOC codec is the first caller; the named others are the
+exporters (`F4`–`F6`), which rebuild frames from stored numbers too, and any
+later clipboard or xref. This row does **not** cover the same defect in
+`crate/src/kernel/geom/arc.rs#pub struct Arc` — see `F1`'s notes below for why
+that one is reserved rather than fixed.
+
 ### F1 — the Snapshot round-trips through bytes (filed 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §4. The save unit is
@@ -8420,6 +8780,38 @@ exports (`F2`). No new deps (P2).
 as the next field — so build the DOC codec so a new field is a version
 bump, not a redesign.
 
+**Measured 2026-08-08, by a session that claimed this row and released it.**
+Four findings, all of which change what the next claimer builds.
+
+1. **A leaf type is only round-trippable if its constructor stores raw.**
+   `Plane`, `Line3`, `Line2`, `MapConversion`, `ProjectedCrs`, `Level` and
+   `PersistentName` all validate and then store what they were given, so they
+   rebuild exactly through their public constructors. `CPlane` and `Arc` do
+   not — they normalise — and neither file is in this row's `files` list.
+   Check this property before writing a codec arm; do not assume it.
+2. **`CPlane` is now `F1a`**, a dependency of this row. See its section above
+   for the measurement.
+3. **`Curve::Arc` is reserved, not supported.** `Arc::new` drifts the same way
+   (184 869 of 200 000), but **no production path can put an arc in a
+   `Topology`**: the only two production `Topology::add_edge` calls take their
+   curve from `crate/src/kernel/ops/extrude.rs#fn chord`, which returns
+   `Curve::Line` unconditionally for cap *and* lateral edges, and a drawn curve
+   lives as a point list in
+   `crate/src/command/tools/curve.rs#pub struct CurveStore`, never in topology.
+   So the TOPO codec routes every curve through **one** function that writes
+   the variant tag and refuses `Curve::Arc` with a typed error, on both the
+   encode and the decode side. That reserves the tag without accepting a form
+   that cannot come back (D12: adding an accepted form later is
+   backwards-compatible, removing one is not). The exact `Arc` rebuild belongs
+   in `crate/src/kernel/geom/arc.rs#pub struct Arc`, which `0.2c` owned at the
+   time; whichever row first makes an arc reachable — a curved profile edge, a
+   Circle tool that mints topology — lands it together with this codec arm.
+4. **`crate/src/kernel/tol.rs` needs no change.** This section says `Tolerance`
+   "currently exposes no read-back"; it has `linear()`, `angular()` and
+   `join()`, and with `crate/src/kernel/tol.rs#pub fn new` it round-trips
+   exactly today. The file can stay in `files` as a no-op or be dropped by
+   whoever claims the row.
+
 ### F2 — first user-visible save/load (filed 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §5. Blocked on `1.3` (the app must hold the
@@ -8428,6 +8820,21 @@ because `crate/src/wasm_api.rs` and this chrome are single-owner files that
 `3.4`, `4.1` and `SETUP-3` already queue for; the dep orders the rows and
 takes nothing from them, and `4.1`/`1.4` gained a dep on this row for the
 same reason in the other direction.
+
+**Added by `3.7`, 2026-08-08 — `listObjects` has a second caller, and it is not
+a load.** This row's brief already carries "listObjects re-sync"; what `3.7`
+measured is that the re-sync is needed *without any file being opened*. The
+chrome's `objects` list in `src/lib/aurora/state.svelte.ts` is appended to only
+by the three `add_*` calls, and since `3.7` a solid can also arrive from a
+**command** — `crate/src/wasm_api.rs#fn adopt_document_solids` draws every solid
+an `Element` references. So a `Box` typed or clicked into existence is on screen
+and not in the panel, `objectCount()` disagrees with `aurora.objects.length`,
+and the Clear button in `Toolbar.svelte` — disabled on
+`aurora.objects.length === 0` — stays greyed out beside a viewport with a wall
+in it. Whatever shape `listObjects` takes, make the document the source for the
+panel rather than the `add_*` return values, and the load case falls out of it.
+`3.7` did not fix this: naming and reconciling the list is a design this row
+owns, and it owns both files.
 
 **What done looks like.** `saveDocument() -> Uint8Array` /
 `loadDocument(bytes)` with typed refusals crossing by the D29 mirror

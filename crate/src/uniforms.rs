@@ -38,13 +38,43 @@
 //! * `render_origin` carries the offset itself, for the one consumer that has to
 //!   undo all of this: `grid.wgsl` draws lines and world axes at *model*
 //!   coordinates, and adds it back.
+//!
+//! # The layout table lives here too (`TOOL-24`)
+//!
+//! Field offsets were never the only thing the two sides had to agree on. A
+//! `@group(1)` written where the pipeline binds group 0, or a four-component
+//! vertex attribute declared for a `vec3<f32>` input, is the same class of
+//! defect — legal on both sides, caught by nothing, first seen as a blank
+//! canvas. It was unchecked for the same reason the offsets nearly were:
+//! `renderer.rs` and `scene.rs` are `#[cfg(target_arch = "wasm32")]`, so no host
+//! test can read a vertex buffer layout or a bind group layout out of them.
+//!
+//! So the table is **plain data, here**: [`UNIFORM_BLOCKS`] for the bind
+//! indices, [`MESH_VERTEX_LAYOUT`] and [`OVERLAY_VERTEX_LAYOUT`] for the vertex
+//! attributes. `renderer.rs` and `scene.rs` *build* their descriptors from it —
+//! that half is not optional, since a table nothing binds would let the gate
+//! compare shaders against a declaration no pipeline uses and report green — and
+//! `crate/tests/shaders.rs` asserts every shader against the same values. It is
+//! data rather than a `wgpu` type because invariant 1 forbids this module naming
+//! the GPU stack in any form, which `crate/tests/purity.rs` enforces.
+//!
+//! Three links, each checked somewhere that runs on the host:
+//!
+//! | Link | Checked by |
+//! | --- | --- |
+//! | table -> `geometry::Vertex` / `LineVertex` | `the_declared_vertex_layouts_pack_their_rust_structs` below |
+//! | table -> the descriptors the GPU receives | construction: the descriptors are built from it |
+//! | table -> WGSL | `crate/tests/shaders.rs` |
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec3};
 
+use core::mem::{offset_of, size_of};
+
+use crate::geometry::{LineVertex, Vertex};
 use crate::kernel::tess::RenderOrigin;
 
-/// Per-frame data shared by every draw call. Bound at group 0.
+/// Per-frame data shared by every draw call. Bound at [`GLOBALS_BLOCK`].
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct Globals {
@@ -112,7 +142,7 @@ impl Globals {
     }
 }
 
-/// Per-object data, bound at group 1 through a dynamic offset.
+/// Per-object data, bound at [`OBJECT_BLOCK`] through a dynamic offset.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct ObjectData {
@@ -147,6 +177,183 @@ pub fn align_to(size: u64, alignment: u64) -> u64 {
     (size + alignment - 1) & !(alignment - 1)
 }
 
+// ---------------------------------------------------------------------------
+// The layout table (`TOOL-24`)
+//
+// See the module header for why it is here, why it is data rather than a
+// descriptor, and what checks each of its three links.
+// ---------------------------------------------------------------------------
+
+/// Where a pipeline finds one bound resource.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BindSlot {
+    /// `@group(n)` in WGSL, and the **position** of the layout in the pipeline
+    /// layout's list — the list is positional, so a group index is an array
+    /// index on the Rust side rather than a field.
+    pub group: u32,
+    /// `@binding(n)` in WGSL, and the entry's binding number in the bind group
+    /// layout and the bind group.
+    pub binding: u32,
+}
+
+/// One uniform block, as both sides of the boundary must agree on it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UniformBlock {
+    /// The WGSL struct declared at this slot. A **name**, because the far side
+    /// of the comparison is shader text: `crate/tests/shaders.rs` reads the
+    /// declared type of every bound global variable and looks it up here.
+    pub wgsl_type: &'static str,
+    /// The group and binding indices, written once for all three shaders.
+    pub slot: BindSlot,
+}
+
+/// [`Globals`]: per-frame, shared by every draw call, no dynamic offset.
+pub const GLOBALS_BLOCK: UniformBlock = UniformBlock {
+    wgsl_type: "Globals",
+    slot: BindSlot {
+        group: 0,
+        binding: 0,
+    },
+};
+
+/// [`ObjectData`]: per-object, addressed by a dynamic offset into one buffer.
+pub const OBJECT_BLOCK: UniformBlock = UniformBlock {
+    wgsl_type: "ObjectData",
+    slot: BindSlot {
+        group: 1,
+        binding: 0,
+    },
+};
+
+/// Every bound resource the pipelines in this crate declare.
+///
+/// The gate reads this list in the direction that matters: **every** binding a
+/// shader declares must appear here, with the same declared type. The converse
+/// is deliberately not required — a shader need not use every group — so adding
+/// a shader that binds only [`GLOBALS_BLOCK`] stays clean.
+///
+/// A dynamic offset is not a field of this table: WGSL cannot express one, so
+/// it is not something the two sides could disagree about, and a field the gate
+/// cannot check is a field that drifts.
+pub const UNIFORM_BLOCKS: [UniformBlock; 2] = [GLOBALS_BLOCK, OBJECT_BLOCK];
+
+/// How many bind groups a pipeline layout declares.
+///
+/// **Derived from [`UNIFORM_BLOCKS`], never written down.** A literal here
+/// would be a third copy of the group indices, which is the defect this whole
+/// table exists to remove. A second binding added to an existing group does not
+/// raise it; a block in a new group does.
+pub const BIND_GROUP_COUNT: usize = {
+    let mut highest = 0u32;
+    let mut i = 0;
+    while i < UNIFORM_BLOCKS.len() {
+        if UNIFORM_BLOCKS[i].slot.group > highest {
+            highest = UNIFORM_BLOCKS[i].slot.group;
+        }
+        i += 1;
+    }
+    highest as usize + 1
+};
+
+/// The type of one vertex attribute, as the pipeline declares it.
+///
+/// **f32 only, and that is the invariant rather than an omission.** Invariant 2
+/// puts the f64 -> f32 narrowing at this boundary and nothing crosses it as
+/// anything else; `crate/tests/shaders.rs` already refuses a WGSL vertex input
+/// that is not a 32-bit float, and `crate/tests/purity.rs` refuses a widened
+/// export. There is nothing to reserve for a later integer format either:
+/// adding a variant is backwards-compatible, so D12 does not ask for one to be
+/// written before it is needed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VertexFormat {
+    Float32x3,
+    Float32x4,
+}
+
+impl VertexFormat {
+    /// How many f32 components the format carries. This is the number the WGSL
+    /// side is compared against: `vec3<f32>` has three.
+    pub const fn components(self) -> usize {
+        match self {
+            Self::Float32x3 => 3,
+            Self::Float32x4 => 4,
+        }
+    }
+
+    /// Size in bytes.
+    pub const fn size(self) -> u64 {
+        self.components() as u64 * 4
+    }
+}
+
+/// One vertex attribute: which `@location` it feeds, what it is, and where in
+/// the vertex it starts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VertexAttribute {
+    /// `@location(n)` in WGSL, and `shader_location` in the descriptor.
+    pub location: u32,
+    pub format: VertexFormat,
+    /// Byte offset into the vertex. Taken from `offset_of!` at every
+    /// declaration below rather than transcribed, so it cannot drift from the
+    /// struct it describes.
+    pub offset: u64,
+}
+
+/// One vertex buffer: its stride and the attributes read out of it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VertexLayout {
+    /// Byte stride, always `size_of` of the Rust vertex struct.
+    pub stride: u64,
+    /// In `@location` order, which for these buffers is also declaration order.
+    pub attributes: &'static [VertexAttribute],
+}
+
+/// The mesh vertex buffer: [`crate::geometry::Vertex`], read by `mesh.wgsl` and
+/// `grid.wgsl`.
+pub const MESH_VERTEX_LAYOUT: VertexLayout = VertexLayout {
+    stride: size_of::<Vertex>() as u64,
+    attributes: &[
+        VertexAttribute {
+            location: 0,
+            format: VertexFormat::Float32x3,
+            offset: offset_of!(Vertex, position) as u64,
+        },
+        VertexAttribute {
+            location: 1,
+            format: VertexFormat::Float32x3,
+            offset: offset_of!(Vertex, normal) as u64,
+        },
+        VertexAttribute {
+            location: 2,
+            format: VertexFormat::Float32x3,
+            offset: offset_of!(Vertex, color) as u64,
+        },
+    ],
+};
+
+/// The overlay vertex buffer: [`crate::geometry::LineVertex`], read by
+/// `overlay.wgsl`.
+///
+/// A different table rather than a second entry in the one above because it is
+/// a different buffer with a different stride — the overlay pipelines are the
+/// only consumers, which is also why the descriptor built from it lives in
+/// `renderer.rs` rather than beside the mesh one in `scene.rs`.
+pub const OVERLAY_VERTEX_LAYOUT: VertexLayout = VertexLayout {
+    stride: size_of::<LineVertex>() as u64,
+    attributes: &[
+        VertexAttribute {
+            location: 0,
+            format: VertexFormat::Float32x3,
+            offset: offset_of!(LineVertex, position) as u64,
+        },
+        VertexAttribute {
+            location: 1,
+            format: VertexFormat::Float32x4,
+            offset: offset_of!(LineVertex, color) as u64,
+        },
+    ],
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +376,144 @@ mod tests {
             "the fixture must move the origin"
         );
         origin
+    }
+
+    /// Where a declared [`VertexLayout`] disagrees with the bytes a vertex
+    /// actually supplies. One message per finding; empty is clean.
+    ///
+    /// A pure function of the table so the fixtures below can provoke each
+    /// direction with a synthetic layout rather than by breaking the real one —
+    /// a check that has never once failed is how `TOOL-2` first shipped.
+    ///
+    /// **Exact packing is required, not merely non-overlap.** Both vertex
+    /// structs are `#[repr(C)]` with nothing but f32 arrays in them, so neither
+    /// can acquire padding while invariant 2 holds; a gap therefore means the
+    /// table claims a component the struct does not supply, or a stride wider
+    /// than the data. If a vertex struct ever genuinely needs padding, this rule
+    /// is what forces that to be a recorded decision rather than an absorbed
+    /// one.
+    fn packing_findings(name: &str, layout: &VertexLayout) -> Vec<String> {
+        let mut findings = Vec::new();
+        if layout.attributes.is_empty() {
+            findings.push(format!("{name} declares no attributes at all"));
+            return findings;
+        }
+
+        let mut cursor = 0u64;
+        for (index, attribute) in layout.attributes.iter().enumerate() {
+            if attribute.location as usize != index {
+                findings.push(format!(
+                    "{name}: attribute {index} is at location {}, but locations must \
+                     be 0..n in order -- the buffer supplies them consecutively",
+                    attribute.location
+                ));
+            }
+            if attribute.offset != cursor {
+                findings.push(format!(
+                    "{name}: location {} starts at byte {}, but the attributes \
+                     before it end at byte {cursor}",
+                    attribute.location, attribute.offset
+                ));
+            }
+            cursor = attribute.offset + attribute.format.size();
+        }
+
+        if cursor != layout.stride {
+            findings.push(format!(
+                "{name}: the declared attributes span {cursor} bytes, but the \
+                 stride is {} -- one of the formats disagrees with the struct",
+                layout.stride
+            ));
+        }
+        findings
+    }
+
+    #[test]
+    fn the_declared_vertex_layouts_pack_their_rust_structs() {
+        // The first of the table's three links: what the descriptors are built
+        // from must describe the bytes the vertex buffer actually holds.
+        // Offsets and strides come from `offset_of!` / `size_of`, so only the
+        // formats are hand-written -- and this is what checks them.
+        for (name, layout) in [
+            ("MESH_VERTEX_LAYOUT", &MESH_VERTEX_LAYOUT),
+            ("OVERLAY_VERTEX_LAYOUT", &OVERLAY_VERTEX_LAYOUT),
+        ] {
+            let findings = packing_findings(name, layout);
+            assert!(findings.is_empty(), "{}", findings.join("\n"));
+        }
+    }
+
+    #[test]
+    fn a_format_that_disagrees_with_the_struct_is_a_finding() {
+        // The failing fixture, in the direction the row was filed for: the
+        // colour of a `Vertex` is three f32s, and a table declaring four reads
+        // 4 bytes past the end of every vertex. Nothing about it is illegal --
+        // it is a legal descriptor over a legal struct.
+        const TOO_WIDE: VertexLayout = VertexLayout {
+            stride: size_of::<Vertex>() as u64,
+            attributes: &[
+                VertexAttribute {
+                    location: 0,
+                    format: VertexFormat::Float32x3,
+                    offset: 0,
+                },
+                VertexAttribute {
+                    location: 1,
+                    format: VertexFormat::Float32x4,
+                    offset: 12,
+                },
+                VertexAttribute {
+                    location: 2,
+                    format: VertexFormat::Float32x3,
+                    offset: 24,
+                },
+            ],
+        };
+        let findings = packing_findings("TOO_WIDE", &TOO_WIDE);
+        assert!(
+            findings.iter().any(|f| f.contains("starts at byte 24")),
+            "a widened attribute did not displace the one after it: {findings:?}"
+        );
+
+        // A location out of order, which `vertex_attr_array!` assigns
+        // consecutively and a shader therefore cannot see.
+        const SWAPPED: VertexLayout = VertexLayout {
+            stride: 24,
+            attributes: &[
+                VertexAttribute {
+                    location: 1,
+                    format: VertexFormat::Float32x3,
+                    offset: 0,
+                },
+                VertexAttribute {
+                    location: 0,
+                    format: VertexFormat::Float32x3,
+                    offset: 12,
+                },
+            ],
+        };
+        assert!(packing_findings("SWAPPED", &SWAPPED)
+            .iter()
+            .any(|f| f.contains("locations must be 0..n")));
+    }
+
+    #[test]
+    fn no_two_uniform_blocks_share_a_slot() {
+        // The gate resolves a shader's `@group`/`@binding` by looking it up in
+        // `UNIFORM_BLOCKS`, so two blocks at one slot would make the first
+        // silently shadow the second and the second unverifiable.
+        for (i, a) in UNIFORM_BLOCKS.iter().enumerate() {
+            for b in &UNIFORM_BLOCKS[i + 1..] {
+                assert_ne!(
+                    a.slot, b.slot,
+                    "`{}` and `{}` are both declared at {:?}",
+                    a.wgsl_type, b.wgsl_type, a.slot
+                );
+            }
+        }
+        // Derived, so this is the check that it derives the value the pipeline
+        // layout must have rather than merely some value.
+        assert_eq!(BIND_GROUP_COUNT, 2);
     }
 
     #[test]

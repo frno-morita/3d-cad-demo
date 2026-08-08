@@ -24,9 +24,10 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::Ray;
 use crate::geometry::objects::{DrawableMesh, ObjectStore};
-use crate::geometry::{MeshData, Vertex};
+use crate::geometry::MeshData;
 use crate::kernel::tol::Tolerance;
 use crate::pick::{ObjectHit, PickMesh};
+use crate::uniforms::{self, MESH_VERTEX_LAYOUT};
 
 /// The names `renderer.rs` and `wasm_api.rs` import from here, kept working
 /// across `2.1b`'s move so neither had to be edited.
@@ -44,12 +45,60 @@ pub use crate::geometry::objects::{MeshId, ObjectDesc, ObjectId, RenderPlacement
 /// touching a single call site in `renderer.rs` or `wasm_api.rs`.
 pub type Scene = ObjectStore<GpuMesh>;
 
-/// Vertex buffer layout matching `geometry::Vertex` and the WGSL inputs.
+/// Translate one pure [`uniforms::VertexLayout`] into the `wgpu` array a
+/// [`wgpu::VertexBufferLayout`] borrows (`TOOL-24`).
+///
+/// **The direction matters.** The table in `uniforms.rs` is the declaration
+/// `crate/tests/shaders.rs` compares every shader against, and a table nothing
+/// binds would let that gate report green over a pipeline built from something
+/// else — `TOOL-18`'s defect, one level up. So the descriptors are derived from
+/// it here rather than written beside it.
+///
+/// `const` because a `VertexBufferLayout<'static>` borrows its attributes: each
+/// call site declares a `const` array of the table's own length and hands over a
+/// reference. `N` is asserted against the table rather than trusted, since a
+/// call site that wrote the wrong length would otherwise silently drop or invent
+/// an attribute.
+///
+/// It lives in this file because it names `wgpu`, which is the only rule about
+/// where anything in this module belongs (D40, module header).
+pub const fn vertex_attributes<const N: usize>(
+    table: &uniforms::VertexLayout,
+) -> [wgpu::VertexAttribute; N] {
+    assert!(
+        N == table.attributes.len(),
+        "the const array length must be the table's attribute count"
+    );
+    let mut attributes = [wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    }; N];
+    let mut i = 0;
+    while i < N {
+        let attribute = &table.attributes[i];
+        attributes[i] = wgpu::VertexAttribute {
+            // Exhaustive by hand: adding a format to the pure enum must be a
+            // build failure here, not a fallback to a plausible one.
+            format: match attribute.format {
+                uniforms::VertexFormat::Float32x3 => wgpu::VertexFormat::Float32x3,
+                uniforms::VertexFormat::Float32x4 => wgpu::VertexFormat::Float32x4,
+            },
+            offset: attribute.offset,
+            shader_location: attribute.location,
+        };
+        i += 1;
+    }
+    attributes
+}
+
+/// Vertex buffer layout for [`uniforms::MESH_VERTEX_LAYOUT`] — `geometry::Vertex`,
+/// read by `mesh.wgsl` and `grid.wgsl`.
 pub fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRS: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
+    const ATTRS: [wgpu::VertexAttribute; MESH_VERTEX_LAYOUT.attributes.len()] =
+        vertex_attributes(&MESH_VERTEX_LAYOUT);
     wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+        array_stride: MESH_VERTEX_LAYOUT.stride,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &ATTRS,
     }

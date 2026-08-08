@@ -49,10 +49,13 @@ use glam::{DMat4, DVec3};
 use web_sys::HtmlCanvasElement;
 
 use crate::camera::OrbitCamera;
-use crate::geometry::{primitives, LineVertex, OverlayLines};
+use crate::geometry::{primitives, OverlayLines};
 use crate::kernel::tess::RenderOrigin;
-use crate::scene::{vertex_layout, GpuMesh, RenderPlacement, Scene};
-use crate::uniforms::{align_to, Globals, ObjectData};
+use crate::scene::{vertex_attributes, vertex_layout, GpuMesh, RenderPlacement, Scene};
+use crate::uniforms::{
+    align_to, Globals, ObjectData, BIND_GROUP_COUNT, GLOBALS_BLOCK, OBJECT_BLOCK,
+    OVERLAY_VERTEX_LAYOUT,
+};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const PREFERRED_SAMPLE_COUNT: u32 = 4;
@@ -93,7 +96,9 @@ const FIRST_OBJECT_SLOT: u64 = 2;
 /// the wireframe of a 12-edge box is 48, so this covers a modest scene without
 /// a single reallocation.
 const INITIAL_OVERLAY_CAPACITY: u64 = 4_096;
-const LINE_VERTEX_SIZE: u64 = std::mem::size_of::<LineVertex>() as u64;
+/// Bytes per overlay vertex — the stride the overlay pipelines bind, taken from
+/// the layout table rather than from `size_of` a second time (`TOOL-24`).
+const LINE_VERTEX_SIZE: u64 = OVERLAY_VERTEX_LAYOUT.stride;
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -212,7 +217,14 @@ impl Renderer {
         let depth_view = create_depth_view(&device, width, height, sample_count);
         let msaa_view = create_msaa_view(&device, format, width, height, sample_count);
 
-        // --- Bind group 0: per-frame globals ---
+        // --- `GLOBALS_BLOCK`: per-frame globals ---
+        //
+        // Every group and binding index below comes from the table in
+        // `uniforms.rs`, which is what `crate/tests/shaders.rs` compares the
+        // three shaders against (`TOOL-24`). A literal written here instead
+        // would put the index in a `wasm32`-gated file, where no host test can
+        // read it -- which is how a `@group` mismatch reached a blank canvas
+        // through four green `done` legs.
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("aurora-globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -223,7 +235,7 @@ impl Renderer {
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("aurora-globals-layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
+                binding: GLOBALS_BLOCK.slot.binding,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
@@ -238,12 +250,12 @@ impl Renderer {
             label: Some("aurora-globals-bind-group"),
             layout: &globals_layout,
             entries: &[wgpu::BindGroupEntry {
-                binding: 0,
+                binding: GLOBALS_BLOCK.slot.binding,
                 resource: globals_buffer.as_entire_binding(),
             }],
         });
 
-        // --- Bind group 1: per-object, addressed by dynamic offset ---
+        // --- `OBJECT_BLOCK`: per-object, addressed by dynamic offset ---
         let object_stride = align_to(
             std::mem::size_of::<ObjectData>() as u64,
             device.limits().min_uniform_buffer_offset_alignment as u64,
@@ -253,7 +265,7 @@ impl Renderer {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("aurora-object-layout"),
                 entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
+                    binding: OBJECT_BLOCK.slot.binding,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -287,9 +299,19 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/overlay.wgsl").into()),
         });
 
+        // The pipeline layout's list is **positional**: index n is `@group(n)`.
+        // Filled by index from the table rather than written in order, so the
+        // group number a shader declares is the one its layout lands on -- a
+        // reordered literal pair here is exactly the swap the gate now refuses,
+        // and it would have compiled.
+        let mut bind_group_layouts: [Option<&wgpu::BindGroupLayout>; BIND_GROUP_COUNT] =
+            [None; BIND_GROUP_COUNT];
+        bind_group_layouts[GLOBALS_BLOCK.slot.group as usize] = Some(&globals_layout);
+        bind_group_layouts[OBJECT_BLOCK.slot.group as usize] = Some(&object_bind_group_layout);
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aurora-pipeline-layout"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&object_bind_group_layout)],
+            bind_group_layouts: &bind_group_layouts,
             immediate_size: 0,
         });
 
@@ -614,7 +636,7 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_bind_group(GLOBALS_BLOCK.slot.group, &self.globals_bind_group, &[]);
 
             // Opaque solids first so the blended grid can depth-test against them.
             pass.set_pipeline(&self.mesh_pipeline);
@@ -622,7 +644,7 @@ impl Renderer {
             // `position` names the same slot in both.
             for (position, (_, _, mesh)) in scene.draw_order().enumerate() {
                 let slot = ((position as u64 + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
-                pass.set_bind_group(1, &self.object_bind_group, &[slot]);
+                pass.set_bind_group(OBJECT_BLOCK.slot.group, &self.object_bind_group, &[slot]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -631,7 +653,7 @@ impl Renderer {
             // Ground grid last: alpha-blended, no depth write.
             pass.set_pipeline(&self.grid_pipeline);
             pass.set_bind_group(
-                1,
+                OBJECT_BLOCK.slot.group,
                 &self.object_bind_group,
                 &[(GROUND_SLOT * self.object_stride) as u32],
             );
@@ -650,7 +672,7 @@ impl Renderer {
                 // reordering the passes cannot silently tint — or, now that the
                 // ground carries `-offset`, silently translate — every overlay.
                 pass.set_bind_group(
-                    1,
+                    OBJECT_BLOCK.slot.group,
                     &self.object_bind_group,
                     &[(OVERLAY_SLOT * self.object_stride) as u32],
                 );
@@ -698,15 +720,19 @@ struct PipelineOptions {
     cull_back: bool,
 }
 
-/// Vertex buffer layout matching `geometry::LineVertex` and `overlay.wgsl`.
+/// Vertex buffer layout for [`OVERLAY_VERTEX_LAYOUT`] — `geometry::LineVertex`,
+/// read by `overlay.wgsl`.
 ///
 /// It lives here rather than beside `vertex_layout` in `scene.rs` because only
 /// the overlay pipelines consume it; nothing uploads a `LineVertex` as a mesh.
+/// The *table* it is built from lives in `uniforms.rs` beside the mesh one, so
+/// the split between these two files does not put half the declaration
+/// somewhere `crate/tests/shaders.rs` cannot read (`TOOL-24`).
 fn overlay_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRS: [wgpu::VertexAttribute; 2] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+    const ATTRS: [wgpu::VertexAttribute; OVERLAY_VERTEX_LAYOUT.attributes.len()] =
+        vertex_attributes(&OVERLAY_VERTEX_LAYOUT);
     wgpu::VertexBufferLayout {
-        array_stride: LINE_VERTEX_SIZE as wgpu::BufferAddress,
+        array_stride: OVERLAY_VERTEX_LAYOUT.stride,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &ATTRS,
     }
@@ -850,7 +876,7 @@ fn create_object_buffer(
         label: Some("aurora-object-bind-group"),
         layout,
         entries: &[wgpu::BindGroupEntry {
-            binding: 0,
+            binding: OBJECT_BLOCK.slot.binding,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &buffer,
                 offset: 0,
