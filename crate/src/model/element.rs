@@ -72,8 +72,22 @@
 //! whole of its contract: it is **one input to appearance, never the resolved
 //! answer**. That is D20's rule for `visible` applied to the second channel, and
 //! it is what lets Phase 7's materials — and any later layer — resolve *over* it
-//! additively instead of fighting it. Nothing resolves anything today, and
-//! nothing reads the field at all: the render mirror is `2.3`'s.
+//! additively instead of fighting it. Nothing resolves anything today.
+//!
+//! ## Can it be seen? ([`DisplayState`], task `2.3`)
+//!
+//! Visibility is **document state**, not scene state, and the argument is not
+//! about tidiness. `scene.rs` and `renderer.rs` are `#[cfg(target_arch =
+//! "wasm32")]`, so a flag stored there is invisible to `cargo test` — this repo's
+//! guarantees live in the host suite. And `1.2` records undo as one `Snapshot`
+//! per completed command, so a hide that lived only in the scene would be
+//! silently skipped by Ctrl-Z: invisible until a user hides something and undoes
+//! it. Rhino restores hidden state on undo, and the flag being a field of a
+//! `Clone + PartialEq` element is the whole of what makes that work.
+//!
+//! [`DisplayState`] is the *bundle* the render mirror reads, and it exists so
+//! that a mirror refresh cannot learn one display channel and forget the other —
+//! see its own documentation.
 
 use glam::DVec3;
 
@@ -381,6 +395,33 @@ impl Default for Placement {
     }
 }
 
+/// Every display channel an element publishes, as one value (task `2.3`).
+///
+/// **This is a bundle rather than a pair of accessors for one reason, and it is
+/// the reason the `2.3` row exists.** The render side keeps a mirror of these
+/// fields, and a refresh that learns *one* channel and not the other is a second
+/// filter over one document fact — which is exactly the divergence between draw,
+/// pick and framing that this row was written to prevent. Reading them through
+/// one value makes "refresh the mirror" a single call that cannot be half done,
+/// and makes adding a channel a change to this struct and its one producer
+/// instead of a new argument at every call site.
+///
+/// **D12 — the extension is `Lock`**, named on the same Phase 2 command list, and
+/// after it Phase 7's layered appearance. Both land here additively.
+///
+/// Note what is *not* here: the resolved colour. `color_override` crosses exactly
+/// as [`Element::color_override`] stores it — sRGB bytes, `None` meaning "no
+/// override" (**D51**) — because resolving it needs a default the model does not
+/// have and a conversion the model must not do (D8 keeps render state out of
+/// `model/`). The mirror resolves; see `geometry::objects::DisplayMirror`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayState {
+    /// [`Element::visible`].
+    pub visible: bool,
+    /// [`Element::color_override`].
+    pub color_override: Option<[u8; 4]>,
+}
+
 /// A building element: the semantics of one object.
 ///
 /// Everything an element points at is an id (`AGENTS.md` invariant 7), so the whole
@@ -394,6 +435,7 @@ pub struct Element {
     solid: Option<SolidId>,
     provenance: Provenance,
     placement: Placement,
+    visible: bool,
     color_override: Option<[u8; 4]>,
     property_sets: Vec<PropertySet>,
 }
@@ -426,6 +468,12 @@ impl Element {
             solid: None,
             provenance,
             placement: Placement::identity(),
+            // Visible, and this is the only defensible default: an element the
+            // user has just committed to must appear. `false` would make every
+            // drawing tool responsible for un-hiding what it drew, and the first
+            // one that forgot would look like a broken tool rather than a
+            // wrongly-defaulted field.
+            visible: true,
             color_override: None,
             property_sets: Vec::new(),
         }
@@ -596,6 +644,50 @@ impl Element {
     /// misread the rule as "a derived element is frozen".
     pub fn set_placement(&mut self, placement: Placement) {
         self.placement = placement;
+    }
+
+    /// Whether this element is shown (task `2.3`).
+    ///
+    /// **A document fact, and the single predicate every render consumer reads
+    /// through the mirror** — the draw walk, the raycast and the camera framing.
+    /// The three used to be three loops that could each grow their own filter,
+    /// which is how a click selects an object the user cannot see; they now read
+    /// `geometry::objects::ObjectStore::draw_order`, and the filter is inside it.
+    ///
+    /// `true` for a new element, and hiding is **not** deleting: the element, its
+    /// [`super::ElementId`], its solid and its properties are all untouched, so
+    /// showing it again restores it rather than rebuilding it.
+    pub const fn visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Hide or show this element. Returns whether anything changed.
+    ///
+    /// The `bool` is what `Hide`/`Show` needs and is not decoration: `1.2` takes
+    /// one undo snapshot per completed command, and a `Hide` of an element that
+    /// was already hidden would push a snapshot identical to the last — costing
+    /// the user a Ctrl-Z that visibly does nothing. `explode` returns the same
+    /// answer for the same reason.
+    ///
+    /// **Not refused for [`Provenance::Derived`]**, on the grounds
+    /// [`Element::set_color_override`] gives: visibility is not geometry, so no
+    /// rebuild overwrites it and no hand-edit of it is discarded. Hiding a
+    /// parametric wall must not explode it.
+    pub fn set_visible(&mut self, visible: bool) -> bool {
+        let changed = self.visible != visible;
+        self.visible = visible;
+        changed
+    }
+
+    /// Every display channel at once, for the render mirror (task `2.3`).
+    ///
+    /// The single read a mirror refresh performs — see [`DisplayState`] for why
+    /// it is one call and not one per channel.
+    pub const fn display(&self) -> DisplayState {
+        DisplayState {
+            visible: self.visible,
+            color_override: self.color_override,
+        }
     }
 
     /// The colour the user pinned on this element, if any (**P5**, task `F0a`).
@@ -1473,6 +1565,127 @@ mod tests {
             wall.provenance(),
             Provenance::Derived,
             "recolouring must not explode the element"
+        );
+    }
+
+    /// Everything the user commits to is visible, whichever constructor made it.
+    ///
+    /// The mutation this catches is a `false` default, which would look like six
+    /// broken drawing tools rather than one wrong field.
+    #[test]
+    fn a_new_element_is_visible() {
+        for class in ElementClass::ALL {
+            assert!(Element::new(class).visible(), "{class:?} authored");
+            assert!(Element::derived(class).visible(), "{class:?} derived");
+        }
+    }
+
+    /// **Hiding is not deleting.** The class, the name, the level reference, the
+    /// solid, the placement, the provenance and the properties all survive, and
+    /// showing again restores the element *exactly* — `==` to what it was, which
+    /// is the strongest form of "without re-adding it".
+    #[test]
+    fn hiding_an_element_keeps_everything_but_the_flag() {
+        let (solid, _) = two_solids();
+        let mut wall = Element::new(ElementClass::Wall);
+        wall.set_name(Some("Party wall".to_string()));
+        wall.add_property_set(PropertySet::new("Pset_WallCommon"));
+        assert_eq!(wall.set_solid(Some(solid)), Ok(()));
+        wall.set_placement(Placement::at(DVec3::new(6.0, -2.5, 3.0)).expect("finite"));
+        wall.set_color_override(Some([0x2e, 0x9f, 0x4a, 0xff]));
+        let shown = wall.clone();
+
+        assert!(wall.set_visible(false));
+        assert!(!wall.visible());
+        assert_eq!(wall.name(), shown.name());
+        assert_eq!(wall.class(), shown.class());
+        assert_eq!(wall.solid(), shown.solid(), "the geometry is still there");
+        assert_eq!(wall.placement(), shown.placement());
+        assert_eq!(wall.provenance(), shown.provenance());
+        assert_eq!(wall.color_override(), shown.color_override());
+        assert_eq!(wall.property_sets(), shown.property_sets());
+
+        assert!(wall.set_visible(true));
+        assert_eq!(wall, shown, "showing restores; it does not rebuild");
+    }
+
+    /// Hiding changes the element in the `PartialEq` sense, and the change
+    /// survives a clone — which together are the whole of "visibility is
+    /// undoable".
+    ///
+    /// `1.2` records undo as one whole-`Document` snapshot per completed command,
+    /// and a snapshot is a `Clone` compared with `==`. A `visible` that lived in
+    /// `Scene` would be outside that snapshot and Ctrl-Z would silently skip a
+    /// `Hide`; a `visible` that did not affect equality would push a snapshot
+    /// identical to the last and cost the user a Ctrl-Z that does nothing. This
+    /// pins both halves at the level the ring actually reads.
+    #[test]
+    fn hiding_is_visible_to_a_snapshot() {
+        let shown = Element::new(ElementClass::Slab);
+        let mut hidden = shown.clone();
+        assert!(hidden.set_visible(false));
+        assert_ne!(shown, hidden, "a snapshot cannot see the hide");
+
+        let restored = hidden.clone();
+        assert!(!restored.visible(), "the flag did not survive the clone");
+        assert_eq!(restored, hidden);
+    }
+
+    /// `set_visible` answers *did anything change*, so a `Hide` of an already
+    /// hidden element can decline to take an undo record rather than pushing a
+    /// snapshot identical to the last one.
+    #[test]
+    fn set_visible_reports_whether_anything_changed() {
+        let mut wall = Element::new(ElementClass::Wall);
+        assert!(!wall.set_visible(true), "already shown");
+        assert!(wall.set_visible(false));
+        assert!(!wall.set_visible(false), "already hidden");
+        assert!(wall.set_visible(true));
+    }
+
+    /// The mirror reads **one** value carrying **every** channel, so a refresh
+    /// cannot learn visibility and forget colour. That is `2.3`'s correction to
+    /// `F0a`, and the mutation it catches is a `display()` that hardcodes one
+    /// field instead of reading it.
+    #[test]
+    fn display_carries_every_channel() {
+        let mut wall = Element::new(ElementClass::Wall);
+        assert_eq!(
+            wall.display(),
+            DisplayState {
+                visible: true,
+                color_override: None,
+            }
+        );
+
+        wall.set_color_override(Some([1, 2, 3, 4]));
+        wall.set_visible(false);
+        assert_eq!(
+            wall.display(),
+            DisplayState {
+                visible: false,
+                color_override: Some([1, 2, 3, 4]),
+            }
+        );
+        // Each accessor agrees with the bundle, so the two readings of one fact
+        // cannot drift.
+        assert_eq!(wall.display().visible, wall.visible());
+        assert_eq!(wall.display().color_override, wall.color_override());
+    }
+
+    /// A derived element hides without exploding, on colour's grounds and not
+    /// geometry's: visibility is not geometry, so no rebuild overwrites it.
+    #[test]
+    fn a_derived_element_can_be_hidden_without_exploding_it() {
+        let mut wall = Element::derived(ElementClass::Wall);
+        assert_eq!(wall.set_solid(None), Err(GeometryError::Derived));
+
+        assert!(wall.set_visible(false));
+        assert!(!wall.visible());
+        assert_eq!(
+            wall.provenance(),
+            Provenance::Derived,
+            "hiding must not explode the element"
         );
     }
 }

@@ -180,10 +180,13 @@ impl Scene {
     /// `t` is in render-space metres, which are model metres: the two spaces
     /// differ by a translation.
     ///
-    /// The walk is [`ObjectStore::draw_order`], so *pickable* and *drawable* are
-    /// the same set by construction rather than by two filters agreeing. All of
-    /// the work is [`crate::pick::raycast`]'s; the only thing this method knows
-    /// that the pure module cannot is where a `GpuMesh` keeps its CPU copy.
+    /// The walk is [`ObjectStore::draw_order`], so *pickable* and *drawn* are the
+    /// same set by construction rather than by two filters agreeing. Since `2.3`
+    /// that includes visibility: a hidden object is not returned here, because
+    /// the walk skips it — picking geometry the user cannot see is the classic
+    /// form of the divergence this composition prevents. All of the work is
+    /// [`crate::pick::raycast`]'s; the only thing this method knows that the pure
+    /// module cannot is where a `GpuMesh` keeps its CPU copy.
     ///
     /// The whole of `2.2`'s definition-of-done is asserted against this shape in
     /// `pick.rs`'s tests, over a stub mesh and a real `ObjectStore`, because

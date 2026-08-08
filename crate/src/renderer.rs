@@ -549,7 +549,13 @@ impl Renderer {
             self.queue.write_buffer(
                 &self.object_buffer,
                 slot,
-                bytemuck::bytes_of(&ObjectData::new(object.placement.matrix(), object.color)),
+                bytemuck::bytes_of(&ObjectData::new(
+                    object.placement.matrix(),
+                    // Already linear: `DisplayMirror` converted it from the
+                    // element's sRGB bytes (`2.3`, D51), so nothing here decodes
+                    // a colour space.
+                    object.display.color(),
+                )),
             );
         }
 

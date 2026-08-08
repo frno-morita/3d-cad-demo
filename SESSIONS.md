@@ -13,6 +13,24 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`2.3` done (as `keogram.20260808-164959-49b`): visibility is
+document state, and `draw_order` is the one filter** — draw, raycast and `bounds`
+lost hidden objects in one edit. `Element::visible` + `DisplayState` (both display
+channels in one value); `DisplayMirror` mirrors it render-side and is where
+sRGB→linear happens, which answers `F0a`'s open question: colour rides the same
+refresh. **The row's `files:` was stale — widened user-directed** to
+`geometry/objects.rs`, where `2.1b` had moved `draw_order` out of `wasm32`-gated
+`scene.rs`; one `lint-waive: overlap 2.1a 2.3` on the `0.3b/0.4c` precedent.
+Next agent: **`ObjectDesc` gained no field on purpose** (literals are exhaustive,
+both callers are others' files) — refresh via `set_object_display`; and
+**`object_is_drawable` still ignores visibility**, because `sync_scene` reads it
+as "already set up" and hiding must keep the mesh — ask `object_is_drawn`.
+Nothing sets the flag yet: filed `2.3a` for the `sync_scene` refresh and
+`draw_wireframe` (its "same test as `draw_order`" comment is now false);
+`Hide`/`Show` wait on `IDEA-141`. 1042 tests pass (984 lib, 12 doc, 28 purity,
+11 shaders, 7 gate), wasm32 checks; **`done` FORCED** — `-D warnings` red only in
+`F1`'s six live-claimed files, none mine.
+
 **2026-08-08** — **Ideas pass, user-ordered under D42 (as
 `drapery.20260808-165511-a9c`): queue 9 → 7 open.** Promoted the topmost row
 that warranted it: `IDEA-143` → **`TOOL-46`** (wave-6 leaf, files `AGENTS.md`

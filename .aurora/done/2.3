@@ -1,0 +1,5 @@
+owner: keogram.20260808-164959-49b
+finished: 2026-08-08T17:08:47Z
+forced: yes
+forced_failure: clippy (pnpm lint:core)
+reason: clippy -D warnings is red ONLY in F1's six live-claimed files (persist/bytes.rs, persist/error.rs, model/store.rs, model/document.rs, kernel/topo/store.rs, kernel/topo/topology.rs) -- dead-code on pub(crate) accessors whose callers F1 has not written yet. Zero findings in this row's four files; 1042 tests pass and cargo check --target wasm32-unknown-unknown is clean.

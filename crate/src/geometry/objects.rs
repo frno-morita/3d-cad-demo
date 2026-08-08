@@ -47,6 +47,7 @@ use glam::{DMat4, DVec3, Vec3};
 
 use crate::kernel::tess::RenderOrigin;
 use crate::kernel::topo::id::EntityId;
+use crate::model::element::DisplayState;
 use crate::model::Arena;
 
 /// What [`ObjectStore`] needs to know about a mesh in order to decide whether an
@@ -174,6 +175,104 @@ impl RenderPlacement {
     }
 }
 
+/// The render-side mirror of an element's display state (`2.3`).
+///
+/// **A cache of a document fact, not a second record of one.** The truth for
+/// both channels is [`Element`](crate::model::Element) — `visible` and
+/// `color_override` — because `scene.rs` is `wasm32`-gated (so state there is
+/// untestable) and because `1.2` snapshots the `Document` for undo (so state
+/// outside it is silently un-undoable). What lives here is what the *frame*
+/// needs, refreshed from the document by [`ObjectStore::set_object_display`].
+///
+/// Two things it does that the document deliberately does not:
+///
+/// * it **resolves** the colour, applying the caller's default where the element
+///   has no override — the model stores the absence of one and must not invent a
+///   default it does not own (**D51**);
+/// * it **converts** those bytes from sRGB to the linear floats the shader wants.
+///   The surface is `Srgb`, so a shader value is linear light; a naive `/ 255.0`
+///   would darken every colour the user picked.
+///
+/// The fields are private for exactly that second reason: a `[f32; 4]` that
+/// reached the GPU without passing through [`DisplayMirror::from_element`] would
+/// be a plausible-looking colour in the wrong space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayMirror {
+    visible: bool,
+    color: [f32; 4],
+}
+
+impl DisplayMirror {
+    /// A shown object of a colour that is already linear.
+    ///
+    /// The seed [`ObjectStore::add_object`] uses, and the one path for a caller
+    /// with no element behind it — `wasm_api.rs`'s `add_*` boundary builds solids
+    /// the [`Document`](crate::model::Document) knows nothing about, and there is
+    /// no display state to mirror for those.
+    pub const fn shown(color: [f32; 4]) -> Self {
+        Self {
+            visible: true,
+            color,
+        }
+    }
+
+    /// Learn **every** display channel from one element, in one call.
+    ///
+    /// One function rather than one per channel is the whole of `2.3`'s
+    /// correction to `F0a`: a refresh that picked up `visible` and left the
+    /// colour behind would be a second reader of one document fact, which is the
+    /// divergence the single-walk rule exists to stop. Adding `Lock` (D12) is a
+    /// field on [`DisplayState`] and a line here, and every call site inherits it.
+    ///
+    /// `default_color` is what an element with no override resolves to — today
+    /// `wasm_api.rs`'s `DEFAULT_COLOR` grey. It is an argument and not a constant
+    /// because "the default" is the *consumer's* to choose, and Phase 7 resolves
+    /// it from material and layer before this is reached.
+    pub fn from_element(state: DisplayState, default_color: [f32; 4]) -> Self {
+        Self {
+            visible: state.visible,
+            color: state
+                .color_override
+                .map_or(default_color, srgb_bytes_to_linear),
+        }
+    }
+
+    /// Whether a frame draws this object. See [`ObjectStore::draw_order`], which
+    /// is the only thing that should be asking.
+    pub const fn visible(self) -> bool {
+        self.visible
+    }
+
+    /// The object's colour, **linear**, ready for `ObjectData`.
+    pub const fn color(self) -> [f32; 4] {
+        self.color
+    }
+}
+
+/// sRGB-encoded bytes (**D51**) to the linear floats a shader multiplies with.
+///
+/// The IEC 61966-2-1 transfer function, not the `x^2.2` approximation: the linear
+/// segment near black is where the difference is visible, and this conversion is
+/// applied to colours a user picked and will compare against another application.
+/// Alpha is **not** converted — coverage is not a perceptual quantity, so D51
+/// stores it linear already.
+fn srgb_bytes_to_linear(bytes: [u8; 4]) -> [f32; 4] {
+    fn channel(byte: u8) -> f32 {
+        let encoded = f32::from(byte) / 255.0;
+        if encoded <= 0.040_45 {
+            encoded / 12.92
+        } else {
+            ((encoded + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    [
+        channel(bytes[0]),
+        channel(bytes[1]),
+        channel(bytes[2]),
+        f32::from(bytes[3]) / 255.0,
+    ]
+}
+
 /// A placed instance of a mesh.
 ///
 /// Read-only to everything outside this module: the fields are `pub` for the
@@ -183,7 +282,9 @@ impl RenderPlacement {
 pub struct Object {
     pub mesh: MeshId,
     pub placement: RenderPlacement,
-    pub color: [f32; 4],
+    /// What the document says about how this object is shown. Replaced whole by
+    /// [`ObjectStore::set_object_display`]; never edited a channel at a time.
+    pub display: DisplayMirror,
 }
 
 /// What it takes to place a mesh in the store.
@@ -194,9 +295,24 @@ pub struct Object {
 /// extension: a field lands here when it has a consumer, and `2.3` decided that
 /// the *truth* for visibility is `model::Element`, so what arrives here is a
 /// mirror refreshed on rebuild.
+///
+/// **`2.3` deliberately added no field here, and the reason is worth stating
+/// because it is the opposite of what the paragraph above predicts.** A new
+/// field on this struct is *still* a break at every call site — Rust struct
+/// literals are exhaustive, and both existing callers write one — so the
+/// descriptor buys nothing over positional arguments unless a `Default` or a
+/// builder arrives with it. Visibility is not a *creation* parameter anyway: it
+/// arrives from the document, changes without the object being recreated, and
+/// must land on the two channels together. So it is seeded here (every new
+/// object is [`DisplayMirror::shown`]) and refreshed through
+/// [`ObjectStore::set_object_display`] — the same split
+/// [`ObjectStore::set_object_mesh`] already uses for the mesh handle.
 pub struct ObjectDesc {
     pub mesh: MeshId,
     pub placement: RenderPlacement,
+    /// The object's colour, **linear**, for a caller with no element behind it.
+    /// One built from an element goes through [`DisplayMirror::from_element`],
+    /// which is where sRGB is converted.
     pub color: [f32; 4],
 }
 
@@ -250,12 +366,37 @@ impl<M> ObjectStore<M> {
     }
 
     /// Place a mesh in the store, returning a handle to the new object.
+    ///
+    /// The object starts **shown**. A hidden element's object is created shown
+    /// and hidden by the same `sync_scene` pass, before any frame runs, so there
+    /// is no window in which it appears — see [`ObjectDesc`] for why the flag is
+    /// not a creation parameter.
     pub fn add_object(&mut self, desc: ObjectDesc) -> ObjectId {
         ObjectId(self.objects.insert(Object {
             mesh: desc.mesh,
             placement: desc.placement,
-            color: desc.color,
+            display: DisplayMirror::shown(desc.color),
         }))
+    }
+
+    /// Refresh a live object's mirror of its element's display state (`2.3`).
+    ///
+    /// `false` if the handle is dead, in which case nothing is disturbed —
+    /// [`ObjectStore::set_object_mesh`]'s contract, for the same reason.
+    ///
+    /// **Whole-value, and there is deliberately no `set_object_visible`.** The
+    /// caller reads [`Element::display`](crate::model::Element::display) and
+    /// writes the result; a per-channel setter is how a refresh comes to update
+    /// visibility and not colour, which is the divergence `2.3` exists to
+    /// prevent. It is also what makes `Lock` (D12) cost nothing here.
+    pub fn set_object_display(&mut self, id: ObjectId, display: DisplayMirror) -> bool {
+        match self.objects.get_mut(id.0) {
+            Some(object) => {
+                object.display = display;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Point a live object at a different mesh.
@@ -308,8 +449,35 @@ impl<M: DrawableMesh> ObjectStore<M> {
     /// [`ObjectStore::clear_meshes`] creates: `false` here is the signal to
     /// re-upload, and it is `false` both for a dead object handle and for a live
     /// object whose mesh went away.
+    ///
+    /// # This is "has geometry", not "is drawn" (`2.3`)
+    ///
+    /// **It ignores visibility on purpose, and inverting that would be a real
+    /// defect rather than a stricter answer.** Its caller is `wasm_api.rs`'s
+    /// `sync_scene`, which reads it as *is this object already set up* and
+    /// uploads a mesh when it is not: a hidden object reporting `false` here
+    /// would be re-tessellated and re-uploaded on every sync, growing the mesh
+    /// arena for as long as it stayed hidden. Hiding is not deleting — the mesh
+    /// is **kept**, which is what makes showing again free.
+    ///
+    /// The question "will a frame draw this" is [`ObjectStore::object_is_drawn`].
     pub fn object_is_drawable(&self, object: ObjectId) -> bool {
         self.draw_mesh(object).is_some()
+    }
+
+    /// Whether a frame draws `object`: it is live, its mesh is held and has
+    /// something in it, and the document says it is visible (`2.3`).
+    ///
+    /// **The one predicate a consumer asking "is this on screen" should call.**
+    /// It agrees with [`ObjectStore::draw_order`] by construction rather than by
+    /// repeating its condition — an overlay producer, a selection filter or a
+    /// status readout that answers this question differently is precisely the
+    /// divergence between drawing and picking that `2.3` was written to end.
+    pub fn object_is_drawn(&self, object: ObjectId) -> bool {
+        self.objects
+            .get(object.0)
+            .is_some_and(|object| object.display.visible())
+            && self.object_is_drawable(object)
     }
 
     /// The mesh a live object would be drawn with, if it has one worth drawing.
@@ -331,14 +499,21 @@ impl<M: DrawableMesh> ObjectStore<M> {
     /// Both of `renderer.rs`'s loops — the uniform write and the draw call —
     /// consume this, which is the point: a filter applied to one and not the
     /// other misaligns every dynamic offset after the first skipped object.
-    /// `2.3`'s visibility flag is the filter on the roadmap and belongs *here*,
-    /// where both see it at once — and `2.3` can now test that it does, which
-    /// while this walk lived in a `wasm32`-gated module it could not.
+    /// `2.3`'s visibility filter **is now the first line of the closure**, which
+    /// is the whole point: the uniform write, the draw call, `Scene::raycast` and
+    /// [`ObjectStore::bounds`] all consume this walk, so hiding an object removes
+    /// it from drawing, picking and camera framing in one edit. Adding the same
+    /// test to any of those loops instead would be the defect this paragraph has
+    /// warned about since `2.1` — and `2.3` can test it here, which while this
+    /// walk lived in a `wasm32`-gated module it could not.
     ///
     /// Order is arena slot order, which `model/store.rs` pins as deterministic,
     /// so two walks of one unchanged store agree.
     pub fn draw_order(&self) -> impl Iterator<Item = (ObjectId, &Object, &M)> {
         self.objects.iter().filter_map(move |(id, object)| {
+            if !object.display.visible() {
+                return None;
+            }
             let mesh = self.meshes.get(object.mesh.0)?;
             (mesh.index_count() > 0).then_some((ObjectId(id), object, mesh))
         })
@@ -355,7 +530,10 @@ impl<M: DrawableMesh> ObjectStore<M> {
     /// Note this is **render**-space, like everything else the renderer sees;
     /// `zoomToFit` widens back through `RenderOrigin::to_model`. It reads
     /// [`ObjectStore::draw_order`] rather than every object so that framing
-    /// cannot diverge from drawing — the third consumer `2.3` names.
+    /// cannot diverge from drawing — the third consumer `2.3` names, and the
+    /// reason zoom-extents frames what can be *seen*: with everything hidden this
+    /// is `None`, which `OrbitCamera::fit_bounds` already handles, rather than a
+    /// degenerate box at the origin.
     pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
         let mut min = DVec3::splat(f64::INFINITY);
         let mut max = DVec3::splat(f64::NEG_INFINITY);
@@ -464,6 +642,19 @@ mod tests {
             mesh,
             placement: RenderPlacement::IDENTITY,
             color: [1.0; 4],
+        }
+    }
+
+    /// The identity in `mesh.wgsl`'s `in.color * object.color.rgb`, and already
+    /// linear — so a `2.3` test that fails is failing about visibility or about
+    /// the sRGB curve, never about the fallback.
+    const WHITE: [f32; 4] = [1.0; 4];
+
+    /// An element the user has hidden and not recoloured.
+    fn hidden() -> DisplayState {
+        DisplayState {
+            visible: false,
+            color_override: None,
         }
     }
 
@@ -669,5 +860,233 @@ mod tests {
         let (min, max) = scene.bounds().expect("two drawable objects");
         assert_eq!(min, DVec3::ZERO);
         assert_eq!(max, DVec3::new(6.0, 1.0, 1.0));
+    }
+
+    // ---- `2.3`: visibility -------------------------------------------------
+
+    /// Hide an object and it leaves drawing, picking and camera framing at once,
+    /// because all three read [`ObjectStore::draw_order`] and the filter is
+    /// inside it.
+    ///
+    /// **The picking half is proven by composition rather than restated here.**
+    /// `Scene::raycast` is `pick::raycast(ray, draw_order().map(..), tol)` — one
+    /// expression, copied verbatim into `pick.rs`'s `store_raycast` so the wasm
+    /// gate cannot hide a divergence. This test pins that a hidden object is not
+    /// in what that map is fed; `pick.rs`'s
+    /// `an_object_that_is_not_drawable_is_not_pickable` pins that an empty feed
+    /// answers `None`. Together: a hidden object is not pickable.
+    #[test]
+    fn a_hidden_object_is_not_drawn_not_picked_and_not_framed() {
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let object = scene.add_object(desc_with(mesh));
+        assert!(scene.object_is_drawn(object), "a new object is shown");
+        assert_eq!(scene.draw_order().count(), 1);
+        assert!(scene.bounds().is_some());
+
+        assert!(scene.set_object_display(object, DisplayMirror::from_element(hidden(), WHITE)));
+
+        assert!(!scene.object_is_drawn(object));
+        assert_eq!(scene.draw_order().count(), 0, "still drawn");
+        // Exactly what `Scene::raycast` maps over. Empty means nothing to hit.
+        let raycast_feed: Vec<(ObjectId, RenderPlacement)> = scene
+            .draw_order()
+            .map(|(id, object, _)| (id, object.placement))
+            .collect();
+        assert!(
+            raycast_feed.is_empty(),
+            "the raycast feed still contains it: {raycast_feed:?}"
+        );
+        assert!(
+            scene.bounds().is_none(),
+            "zoom-extents must frame what can be seen, not a hidden object"
+        );
+
+        // Hiding is not deleting: the handle resolves, the count is unchanged,
+        // and showing restores the object rather than re-adding it.
+        assert_eq!(scene.object_count(), 1);
+        assert!(scene.set_object_display(object, DisplayMirror::shown(WHITE)));
+        assert!(scene.object_is_drawn(object));
+        assert_eq!(
+            scene.draw_order().map(|(id, _, _)| id).collect::<Vec<_>>(),
+            vec![object]
+        );
+        assert!(scene.bounds().is_some());
+    }
+
+    /// Hiding the **middle** object renumbers the survivors, and that is the
+    /// defect the single walk exists to prevent.
+    ///
+    /// The dynamic uniform offset is the *position* in `draw_order`, and
+    /// `renderer.rs` enumerates that same walk twice — once to write the uniform,
+    /// once to draw. A filter applied to one loop and not the other would leave
+    /// the third object drawing the second object's transform and colour. Here
+    /// the survivors take slots 0 and 1 with no hole where `b` was.
+    #[test]
+    fn hiding_the_middle_object_keeps_the_draw_slots_dense() {
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let a = scene.add_object(desc_with(mesh));
+        let b = scene.add_object(desc_with(mesh));
+        let c = scene.add_object(desc_with(mesh));
+
+        scene.set_object_display(b, DisplayMirror::from_element(hidden(), WHITE));
+
+        let drawn: Vec<ObjectId> = scene.draw_order().map(|(id, _, _)| id).collect();
+        assert_eq!(drawn, vec![a, c], "the walk must skip the hidden object");
+        // The slot is the position in the walk, so `c` moves from 2 to 1 while
+        // its arena index stays 2 — the two must not be confused.
+        assert_eq!(drawn.iter().position(|id| *id == c), Some(1));
+        assert_eq!(c.index(), 2, "c's arena index did not move");
+
+        // And the two enumerations `renderer.rs` runs agree, which is the
+        // property that a per-loop filter would break.
+        let uniforms: Vec<(usize, ObjectId)> = scene
+            .draw_order()
+            .enumerate()
+            .map(|(position, (id, _, _))| (position, id))
+            .collect();
+        let draws: Vec<(usize, ObjectId)> = scene
+            .draw_order()
+            .enumerate()
+            .map(|(position, (id, _, _))| (position, id))
+            .collect();
+        assert_eq!(uniforms, draws);
+    }
+
+    /// With everything hidden there is nothing to frame, and `bounds` says so
+    /// rather than returning a degenerate box at the origin.
+    #[test]
+    fn framing_a_fully_hidden_scene_has_no_answer() {
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let objects: Vec<ObjectId> = (0..3).map(|_| scene.add_object(desc_with(mesh))).collect();
+        assert!(scene.bounds().is_some());
+
+        for object in &objects {
+            scene.set_object_display(*object, DisplayMirror::from_element(hidden(), WHITE));
+        }
+        assert!(scene.bounds().is_none());
+        assert_eq!(scene.draw_order().count(), 0);
+        assert_eq!(scene.object_count(), 3, "framing nothing is not deleting");
+    }
+
+    /// **Hidden keeps its mesh**, which is what makes showing again free — and
+    /// what stops `sync_scene` from re-uploading one every frame.
+    ///
+    /// `object_is_drawable` answers *has geometry*, not *is drawn*. Its caller
+    /// reads it as "already set up"; if hiding made it `false` the object would
+    /// be re-tessellated and re-uploaded on every sync, growing the mesh arena
+    /// for as long as it stayed hidden. This pins the distinction between the two
+    /// predicates in both directions.
+    #[test]
+    fn hiding_keeps_the_mesh_so_showing_again_is_free() {
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let object = scene.add_object(desc_with(mesh));
+
+        scene.set_object_display(object, DisplayMirror::from_element(hidden(), WHITE));
+        assert!(
+            scene.object_is_drawable(object),
+            "the mesh must be retained while hidden"
+        );
+        assert!(!scene.object_is_drawn(object));
+
+        // The other direction: no mesh means neither, whatever the flag says.
+        scene.clear_meshes();
+        assert!(!scene.object_is_drawable(object));
+        assert!(!scene.object_is_drawn(object));
+        scene.set_object_display(object, DisplayMirror::shown(WHITE));
+        assert!(
+            !scene.object_is_drawn(object),
+            "visible but nothing to draw"
+        );
+
+        // A dead handle refuses the refresh instead of resurrecting anything.
+        scene.remove_object(object);
+        assert!(!scene.set_object_display(object, DisplayMirror::shown(WHITE)));
+        assert!(!scene.object_is_drawn(object));
+    }
+
+    /// One call learns **every** channel. A refresh that picked up visibility and
+    /// left the colour behind would be a second reader of one document fact,
+    /// which is the divergence `2.3` exists to end (`F0a`'s open question).
+    #[test]
+    fn the_mirror_learns_both_channels_in_one_call() {
+        let state = DisplayState {
+            visible: false,
+            color_override: Some([255, 255, 255, 128]),
+        };
+        let mirror = DisplayMirror::from_element(state, WHITE);
+        assert!(!mirror.visible());
+        assert_eq!(mirror.color(), [1.0, 1.0, 1.0, 128.0 / 255.0]);
+
+        // No override resolves to the caller's default, and `None` is therefore
+        // not a stored colour: the default is the consumer's to choose (D51).
+        let grey = [0.25, 0.25, 0.25, 1.0];
+        let plain = DisplayMirror::from_element(
+            DisplayState {
+                visible: true,
+                color_override: None,
+            },
+            grey,
+        );
+        assert!(plain.visible());
+        assert_eq!(plain.color(), grey);
+
+        // The store takes the whole value, so the two channels land together.
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let object = scene.add_object(desc_with(mesh));
+        scene.set_object_display(object, mirror);
+        let stored = scene.objects.get(object.0).expect("live").display;
+        assert_eq!(stored, mirror);
+    }
+
+    /// The bytes are **sRGB** (D51) and the shader wants **linear**, so the
+    /// mirror converts. A naive `/ 255.0` would darken every colour a user picked
+    /// — the mutation this catches, and one no assertion on `visible` could.
+    #[test]
+    fn an_element_colour_reaches_the_gpu_linear_not_encoded() {
+        let linear = |bytes: [u8; 4]| {
+            DisplayMirror::from_element(
+                DisplayState {
+                    visible: true,
+                    color_override: Some(bytes),
+                },
+                WHITE,
+            )
+            .color()
+        };
+
+        // The two fixed points are exact in both encodings, so they pin the
+        // endpoints without pinning the curve.
+        assert_eq!(linear([0, 0, 0, 255]), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(linear([255, 255, 255, 255]), [1.0, 1.0, 1.0, 1.0]);
+
+        // Mid-grey is where the two disagree: sRGB 128 is ~0.216 of the light,
+        // not 0.502. That gap is the whole reason this conversion exists.
+        let mid = linear([128, 128, 128, 255])[0];
+        assert!((mid - 0.215_86).abs() < 1e-4, "{mid}");
+        assert!(
+            (mid - 128.0 / 255.0).abs() > 0.25,
+            "the naive division would pass this test"
+        );
+
+        // Below the knee the transfer function is linear, not a power: at byte 1
+        // the two differ by a factor of ~12.9.
+        let toe = linear([1, 1, 1, 255])[0];
+        assert!((toe - (1.0 / 255.0) / 12.92).abs() < 1e-9, "{toe}");
+
+        // Alpha is coverage, not light, so it is stored linear and stays linear —
+        // it must NOT go through the curve.
+        for alpha in [0u8, 1, 128, 254, 255] {
+            assert_eq!(linear([0, 0, 0, alpha])[3], f32::from(alpha) / 255.0);
+        }
+
+        // Channels do not permute or bleed.
+        assert_eq!(linear([255, 0, 0, 0]), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(linear([0, 255, 0, 0]), [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(linear([0, 0, 255, 0]), [0.0, 0.0, 1.0, 0.0]);
     }
 }
