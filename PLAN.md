@@ -3,7 +3,7 @@
 Living document. Update the checklists and the decision log as work lands.
 Durable rules live in `AGENTS.md`.
 
-Last updated: 2026-08-07
+Last updated: 2026-08-08
 Baseline commit: `d283600 [WIP]: Initial commit.`
 
 ## You are here
@@ -34,10 +34,11 @@ flat-shaded `MeshData` in render space, and the whole path from a footprint to a
 vertex buffer is host-testable. Since `GATE`, that path is also the one the
 running app uses.
 
-Coordination tooling is settled, so the next sessions should be pure substrate
-work. Before starting two or three agents in parallel, read the **collision-risk
-table** under "Parallel development" — it says which tasks are safe to run
-concurrently in one working tree, and which will make each other's `done` fail.
+Coordination tooling is settled. Before starting two or three agents in
+parallel, read the **collision-risk table** under "Parallel development" — it
+says which tasks are safe to run concurrently in one working tree, and which
+will make each other's `done` fail. What to work on next is the board's call,
+not this section's: `next`'s topmost row is the pick.
 
 The repo renders correctly but is not yet a drawing tool. It can display
 geometry created programmatically (`seedExampleScene` in
@@ -98,7 +99,8 @@ path. The ideas half checks five fields, ids that are unique **and gapless** (a 
 is a row a concurrent whole-file write dropped, `IDEA-24`), the five-word status
 vocabulary, outcome-versus-status, and that every `promoted` row names a real task
 and every `settled` row cites a real `D<n>`. It is expected to print **zero**
-findings on both, and three waived ones on the graph; anything else is yours. The
+findings on both; the *waived* count beside them grows legitimately as
+historical overlaps are recorded, so read the final number, not that one. The
 `awk` one-liners the `task-proposal` skill still documents saw 18 of the 64 real
 overlaps, so do not substitute them.
 
@@ -135,12 +137,6 @@ the two are right for different reasons), kind priority is compared before dista
 because `Near` would otherwise win every query, and `reference` is the last picked
 point — without it `Perpendicular` and `Tangent` produce nothing rather than
 falling back to an origin.
-
-`0.7` is done, so **`0.8`** (overlay lines), **`4.0`** (gumball) and **`3.0`**
-(snaps, which also needs `0.4`) are unblocked. `0.8` and `0.7` both own
-`renderer.rs`, which is why they had to serialise; `renderer.rs`, `scene.rs` and
-`wasm_api.rs` are unowned again now, so a task touching them must take ownership
-in `tasks.tsv` first.
 
 Read the `0.7` entry before consuming the camera: `ray_from_ndc`, `world_to_ndc`
 and `pixels_per_metre_at` all return `Option`, `Ray` normalises its direction so
@@ -223,6 +219,10 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D40 | **Pure logic does not live in a `wasm32`-gated module. A gated module holds only code that genuinely names the GPU or DOM stack; anything else moves to a pure module so it can be tested, rather than the repo buying a runner to reach it where it sits** | **Answers `IDEA-114`**, which D39 deliberately narrowed without answering ("this **narrows rather than answers** — that row stays `decide`"). User-directed 2026-08-07, choosing option **(d)** — the fourth option, which nobody listed when the row was filed: it was surfaced by `airglow.20260807-174337-197`'s measurement and demonstrated by `2.1b` before it was ever offered as a choice. **What it decides beyond D39.** D39 recorded one instance and its measurement; this makes it the rule, in the direction that matters for code not yet written. It is the **converse of invariant 1**: invariant 1 says a pure module may not name the GPU stack, and D40 says a gated module may not hold anything that does not. The two together mean the gate boundary is exactly the GPU boundary, in both directions. **What it rejects, and on what evidence rather than taste.** Option (b), `wasm-bindgen-test` plus a headless runner, stays refused for D39's reason and it is a measurement, not a preference: **zero** tests in this repo require a GPU, `renderer.rs` and `wasm_api.rs` have none between them, and `2.1`'s trapped tests built no `GpuMesh` by their own admission because that needs a `wgpu::Device`. Buying a browser to run tests that need no browser is the wrong trade, and under D22 it is also a new dependency. Option (c), bringing `SETUP-3`'s crate split forward, is refused as premature for the same reason D39 gives — the split is a *packaging* answer to an *addressing* problem, and (d) shrinks what it would have to cover. Option (a) was refused as **unwritable in its own words**: it proposed recording that gated modules are "covered by `cargo check` plus `GATE`", and `cargo check` does not compile `#[cfg(test)]` at all, so (a) would have written the false belief down as policy — the precise failure `IDEA-114`'s own correction found in two places. **This needs work and therefore a row, which is why `IDEA-114` stays `decide` for now.** Two things are outstanding and neither is done here: the rule needs a home an agent actually obeys, which is `AGENTS.md`'s invariant list rather than this table — note that file is `TOOL-22`'s and is now ordered behind `TOOL-28` — and it wants a guard, since this repo's own record (`TOOL-12`, `TOOL-23`, `TOOL-2` shipping green-but-broken) is that an unguarded rule is violated silently, and `crate/tests/purity.rs` already reads source text for exactly this class. A `#[cfg(test)]` module inside a gated file is mechanically detectable. D13 caps promotion at one per pass and `corona.20260807-214742-9c9` had spent it on `TOOL-28`, so the answer is recorded here and in the row's outcome column, and the next `RECUR-IDEAS` pass promotes it first — the same deferral D37 used, which worked: that instruction is what this session executed. |
 | D41 | **Process overhead is capped (user-directed 2026-08-08): the idea bar rises to defect/blocker/requirement with a named file and consequence; triage verdicts and corrections are bounded at ~300 chars and rejection needs no premise re-measurement; new idea columns cap at ~500 chars; six process rows (`TOOL-13/16/17/22/26/27`) leave the board; `tasks.tsv` file order IS the priority list with done rows sunk to the bottom; the D18 queue report becomes a verbatim paste of `lint`'s `idea queue` block; session-log entries state the absolute test total from the writer's own `done` run, never a delta; and "You are here" carries no counts or id lists** | The user's instruction — runs take longer every day and too much time goes to ideas, not progress — checked out on every axis measured. Completions ran 19 → 13 → 25 → 5 across the four days while day 4 ran multiple triage/correction sessions; `ideas.tsv` reached 140 rows / 193 KB with **62 open** (4x the flag threshold) and mean triaged-outcome prose near 800 chars; `tasks.tsv` titles averaged 699 chars with 25 rows over 1000; `PLAN.md` reached 892 KB of which ~11.7k of 12.7k lines are session log plus process notes; and 8 of the 23 remaining rows were coordination plumbing. The loop was self-feeding: D34's correction channel plus the "everything you noticed" bar meant every `done` invited more idea-file writes, whose weight made every later pass slower — filing was uncapped while promotion is capped at one, so the queue could only grow. The cuts: `TOOL-16`, `TOOL-17` and `TOOL-22` were **implemented directly** in this session (idea-capture points at `lint`; CI runs `task.sh lint` as its own step; `AGENTS.md` quickstart mints a session id and invariant 1 carries D40's converse). `TOOL-13` is replaced by the one-time reorder plus the standing rule that the file is the priority list — a lint check on ordering gated nothing an agent could not see in `next`. `TOOL-26` is dropped, **reversing D35's mechanism half**: the worktree technique stays recorded (D35, `0.4d`) and may be done by hand, but a subcommand with two-direction selftests was more coordination bash for a case whose own record says waiting cleared it in ~20 s. `TOOL-27` is dropped: the caps land as header conventions — a lint check enforcing prose budgets is more process to police process. D13/D34 are narrowed, not reversed: promotion stays capped at one, corrections stay in the outcome column, but a correction is written only when a premise **flips** — "re-verified, unchanged" stamps are noise (settles `IDEA-121`) — and a rejection may rest on the row's own text (re-measure only what you promote). Settles `IDEA-98` as (a) and `IDEA-122` as absolute-total-at-own-done. `IDEA-46/52/53/70` become `settled` here: their mechanisms were cut or absorbed. Presentation fixes from `IDEA-117`/`IDEA-107` applied in `task.sh` (`next`/`status` clip titles to a first-sentence form, full text still in `show`; `claim` prints its warnings after `show` so they land last on a merged terminal). **What this deliberately does not change**: one-task-per-session stands (its context argument is sound — the fix is cutting fixed overhead, not lengthening sessions); the one-promotion cap stands; `PLAN.md` stays nameable by no row (D32); the sign-off stands; product `decide` rows (`IDEA-44`, `IDEA-77`) stay open for the user. |
 | D42 | **The idea queue is archived and no standing triage task remains. `.aurora/ideas.tsv` restarts at the D41 bar holding only the live `decide` rows; the 140-row history is frozen in `.aurora/ideas-archive.tsv` — greppable, never linted, never triaged — and a triage pass runs only when the user asks for one. The session log moves to `SESSIONS.md` with entries capped at ~10 lines. `show` (and therefore `claim`) prints a task's own PLAN.md section, so a NEW row's title stays one line (~200 chars) with the brief in PLAN.md** | User-directed 2026-08-08 ("do ALL necessary changes"), extending D41's tap-narrowing to the structural half. Triage was the sink D41 only narrowed: 59 open rows at ~1 promotion per pass is standing work with no end condition, so the queue is closed rather than drained — accepting that a real defect gets rediscovered at the code site, which costs less than the queue's carrying cost. One row was promoted at freeze (`IDEA-129` → `0.8c`, the gate-oracle f32 defect, re-verified in `geometry/mod.rs` first); everything else is history unless re-hit, and `lint`'s gapless-id check reads the archive's ids as its floor so the `IDEA-24` race stays detectable across the freeze. The session-log move is D32's baseline precedent applied to the other 5,945-line history block: `PLAN.md` drops from 12.7k to ~6.7k lines, and what a fresh session re-reads is now the durable record. The `show` change is what makes the title cap workable — D36 kept titles unbounded because the title was the only channel reaching a claimer; printing the id's own section at claim time IS that channel, so the brief moves to PLAN.md where prose belongs. Existing long titles stand until their rows die; only NEW rows carry the cap. `RECUR-IDEAS` is deleted from the board. D13's one-promotion cap, D34's correction grammar and D41's caps all still bind any pass the user requests. |
+| D43 | **An element's `placement` is RELATIVE to its level's frame: world pose = the level's frame (a translation by `(0, 0, elevation)` today) composed with `placement`; an element with no level reads its placement as model-absolute; moving a level moves the elements on it** | Settles `IDEA-77` as **(b)**. User-directed 2026-08-08. It is Revit's behaviour and IFC's `IfcLocalPlacement` chain, and it is what D25's parametric hosting would otherwise re-invent. The D12 asymmetry decided the direction: every placement in the tree is the identity today, so (b) costs nothing now, and (b)→(a) is a non-breaking reinterpretation later while (a)→(b) migrates every stored placement. Constrains Phase 3's tools — the first code that mints elements assigns the level and stores the level-relative pose (`3.3` carries the rule) — and Phase 5's Level/CPlane unification: a level is a datum elements hang from, not a filter derived from a z band. No code changes here; nothing conflicts until the first minting tool, which now has its rule. |
+| D44 | **The seed scene lives in Rust: pure data in `crate/src/geometry/seed.rs`, one exported `seed()` in `wasm_api.rs`, and both the chrome and the gate read that single source** | Settles `IDEA-44` as **(a)**, promoted as `GATE-1`. User-directed 2026-08-08. Invariant 6 argues example content does not belong in the chrome, and the measured trap — `crate/tests/gate.rs` `mod seed` duplicating `seedExampleScene`'s constants with nothing pairing them, so a TS edit silently invalidates every "no visible difference" number the gate asserts — dies only when one copy is the source. The gate is a HOST test and `wasm_api.rs` is wasm-gated, which is why the data must live in a pure module both sides can read rather than in the export itself. Ordered BEFORE the surface-rewrite chain (`0.8b` → `2.1a` → `1.3`) for D29's reason: the export surface is rewritten once, against the final form. Option (d) — delete the seed once Phase 3 tools can draw a scene — remains the eventual end state; until then the single source stands and (d) shrinks to deleting one module. |
+| D45 | **Every session commits its own work when its task completes: after `done` and the PLAN.md/SESSIONS.md updates, `git add` ONLY the files the session touched (claimed files plus the coordination files) and `git commit` with the task id leading the message. Never push, never amend, never rebase — the user owns the remote** | User-directed 2026-08-08. Four days of work produced ten `[WIP]` mega-commits (~35k lines): no bisect, no per-task revert, and the D41 session had to flag "66 files / ~15k insertions uncommitted" as a hazard in prose because nothing bounded it. Disjoint file ownership is exactly what makes per-task commits safe in a shared tree — two live claims stage different paths. The known seam is the shared docs (`PLAN.md`, `SESSIONS.md`, the `.aurora` TSVs): staging them whole can sweep a concurrent session's uncommitted hunks into your commit. Accepted: commits stay local, content is preserved, and the rule is to check `git status` first and name the sweep in the message when it happens. Agent-side git-write permission is granted repo-locally in `opencode.json` because the user's global opencode config denies git writes; the same file denies push/amend/rebase so the boundary is enforced, not remembered. The full step lives in `AGENTS.md` under "Ending a session". |
+| D46 | **No browser/pixel-level test exists and none is added until `1.3` lands. Accepted and recorded so it stops being re-filed; the agent that finishes `1.3` must put the question back to the user** | User accepted the recommendation 2026-08-08. Every guard is host-side — the wasm legs are `cargo check` only — so a blank canvas is the one failure every gate misses; that is a known, bounded risk rather than an oversight, and the archived queue already carries its shape (`IDEA-99`, pipeline reachability). Deferred rather than closed because the chrome worth driving does not exist until `1.3` puts the command line in the app, and a headless-browser harness is a new dev-dependency: under D22 that is a user decision with a supply-chain cost, and spending it now would guard UI that `1.3`/`3.4` are about to rewrite. REVISIT AT `1.3` DONE: that session's final report must offer the choice — one Playwright-or-equivalent smoke test (canvas non-blank, one command round-trip) versus continued manual checks. Until then, re-filing this gap is a restatement of a recorded decision and does not clear the D41 bar. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -840,9 +840,11 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
         it — which is the drift argument arriving early. `Aabb` stays here, and
         the reasons are in the Session log and on the type, not inherited by
         accident
-- [ ] CPU pick geometry + `Scene::raycast` (task `2.2`) — `add_mesh` drops its
+- [x] CPU pick geometry + `Scene::raycast` (task `2.2`) — `add_mesh` drops its
       `MeshData` today, so `pick.rs` has nothing to intersect. The loop lives in
-      `pick.rs` because `scene.rs` is wasm-gated and no host test can reach it
+      `pick.rs` because `scene.rs` is wasm-gated and no host test can reach it.
+      Done 2026-08-08: `PickMesh` is retained beside the vertex buffer it copies,
+      and `Scene::raycast` is three lines over `pick::raycast`
   - [x] **`2.1b` the scene tests actually run** — `geometry/objects.rs`,
         `geometry/mod.rs`, `scene.rs`. Done 2026-08-07 (D39, user-directed).
         `2.1`'s seven tests were written in a `wasm32`-gated module and compiled
@@ -881,10 +883,12 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       once per query — see the Session log for why that is the decision this
       module was most likely to get wrong. `Int` is not built; the room left for
       it is named in the module docs
-- [ ] Constraints: Ortho + Planar in v1; SmartTrack inference lines as a stretch
+- [ ] Constraints: Ortho + Planar in v1; SmartTrack inference lines as a
+      stretch (task `3.1`)
 - [ ] `crate/src/command/tools/` — `Line`, `Polyline` (Close/Undo options),
       `Rectangle` (2pt/3pt/Center), `Circle` (Center-Radius/Diameter/3pt),
-      `Box`, `ExtrudeCrv`
+      `Box`, `ExtrudeCrv` (task `3.2` proves the contract with `Line`; fan the
+      other five out only after it, per the parallelism note)
 - [ ] `kernel/ops/extrude.rs` — creating a typed `Wall`/`Slab` element by
       context. The kernel half landed as `0.4b` (wire -> real `Solid`); what is
       left here is the *element* decision, which is a tool's job and needs
@@ -893,9 +897,11 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       every tool after it. Do not start it until `0.6b`, `0.6c` and `0.6d` are
       done — and when you do, every element a tool creates is
       `Provenance::Authored`, because the parametric layer that would create a
-      derived one is Phase 7
-- [ ] Rubber-band preview + snap marker as overlay
-- [ ] `SnapBar.svelte` + status bar Ortho/Planar/Grid toggles
+      derived one is Phase 7. (Task `3.3`: all three preconditions are done as
+      of 2026-08-08, and D43 adds the level-relative placement rule it must
+      honour)
+- [ ] Rubber-band preview + snap marker as overlay (task `3.4`)
+- [ ] `SnapBar.svelte` + status bar Ortho/Planar/Grid toggles (task `3.4`)
 
 ### Phase 4 — Gumball
 
@@ -2733,7 +2739,20 @@ not only as a return value — a shape that can only be produced by Rust and nev
 parsed from JS would need a second type the first time the chrome asks to hide
 something.
 
-### 2.2 — CPU pick geometry and `Scene::raycast` (promoted from `IDEA-2`, 2026-08-05)
+**There is a fourth caller now, not three** (added by `GATE-1`, 2026-08-08).
+`wasm_api.rs` exports `seed()`, which builds the starter scene and returns
+`Vec<f64>` — the same `to_bits` packing, once per object, because the three
+`add_*` methods it drives are where the ids come from. It is the *plural* case
+this row has not had to think about: the handle type must survive being returned
+as a **list**, which a `#[wasm_bindgen]` class makes noticeably worse (three
+pointer wrappers with three `free()`s, handed straight into a reactive Svelte
+list at first load) and a plain `{index, generation}` object does not. On the
+chrome side the call site is `seedExampleScene`, which pairs the returned ids
+positionally with `SEED_OBJECTS` and passes each to `#record` — so it changes
+with `#record`'s signature and needs nothing else. Both files are already in
+this row's `files` list.
+
+### 2.2 — CPU pick geometry and `Scene::raycast` (promoted from `IDEA-2`, 2026-08-05) done 2026-08-08
 
 `GpuMesh::upload` (`crate/src/scene.rs#fn upload`) keeps three buffers, an index count and an
 f32 local bounds box; the `&MeshData` it was handed is dropped at the end of
@@ -2819,6 +2838,48 @@ this task's broad phase — the 8-corner widening it describes already exists
 inline at `crate/src/scene.rs#fn bounds` for camera framing. Whoever takes `2.2` will need it
 per object; `RECUR-IDEAS` should judge `IDEA-8` against what `2.2` actually
 lands rather than promoting it blind.
+
+**As built (2026-08-08).** Three things came out differently from the brief
+above, and each is a correction to it rather than a compromise:
+
+- **The whole walk is in `pick.rs`, `ObjectId` included.** The brief forbade
+  naming `Object`/`ObjectId` here because they lived in wasm-gated `scene.rs`;
+  `2.1b` has since moved that id space to pure `geometry/objects.rs`, so the
+  prohibition expired with its reason. `crate/src/pick.rs#pub fn raycast` is a
+  free function over `impl IntoIterator<Item = (ObjectId, RenderPlacement,
+  &PickMesh)>` and `crate/src/scene.rs#pub fn raycast` is one expression mapping
+  `draw_order` into it — which is what let the definition-of-done be asserted on
+  the host, over a real `ObjectStore` and a stub mesh, instead of nowhere.
+- **Retained geometry is mesh-local/render-space, not model-space.** The brief
+  preferred model space to avoid holding an offset that can move. Unreachable
+  without widening the claim: the offset is only known to `wasm_api.rs`, and
+  `add_mesh` was to keep its signature. It is *safe* for a reason the brief did
+  not have — `crate/src/pick.rs#pub struct PickMesh` is built from the same
+  `&MeshData` in the same statement as the upload, so the retained copy and the
+  vertex buffer are replaced together by `clear_meshes` + re-upload and cannot
+  disagree about which origin they were built under. A `PickMesh` names no
+  space; the contract is only that ray and placement share one.
+- **`IDEA-8` is answered, not needed.** No per-object world AABB was built. The
+  ray goes into mesh-local space anyway for the narrow phase, so the broad phase
+  runs against the mesh's own local `Aabb` there — exact, needing no 8-corner
+  widening and no invalidation when a placement moves. Cross-object pruning is a
+  scalar: `t` converts between the two spaces by one factor, so the current best
+  is passed down as a bound (`crate/src/pick.rs#fn ray_mesh_within`). Note the
+  8-corner widening `IDEA-8` refers to is now `ObjectStore::bounds` in
+  `geometry/objects.rs`, not `scene.rs`.
+
+**For the next reader, two properties worth not re-deriving.** A mesh-local `t`
+is not a distance — `Ray` renormalises, so under a scaled placement the local
+parameter counts local metres, and ranking candidates by it prefers whatever is
+scaled up. It is corrected by exactly one factor, `|M d_local|`. And the
+reported *side* flips with `det(M) < 0`, because `(B-A) x (C-A)` carries the
+determinant, so a mirrored instance's front faces are back faces in the
+caller's terms. Both are pinned by tests that fail when the correction is
+removed. The one thing knowingly left approximate is the **angular** tolerance,
+which `ray_triangle` evaluates in mesh-local space: only a similarity preserves
+angles, so under a non-uniform scale the edge-on test fires slightly early or
+late. Correcting it costs a per-vertex transform, which is the cost this design
+exists to avoid, and every placement the roadmap produces is a similarity.
 
 ### 2.3 — object visibility as document state (promoted from `IDEA-3`, 2026-08-05)
 
@@ -3634,7 +3695,7 @@ reading `BOUNDARY_MODULES` alone is sound only while no other module may name
 scanner deliberately cannot see are in that file's module header and in this
 file's Session log; they are not restated here.
 
-### TOOL-29 — a test inside a gated module runs nowhere, so D40 forbids it living there (D40, promoted from `IDEA-114`, 2026-08-08)
+### TOOL-29 — a test inside a gated module runs nowhere, so D40 forbids it living there (D40, promoted from `IDEA-114`, 2026-08-08) — done 2026-08-08
 
 **Where this row came from, because the route is the unusual part.** `IDEA-114`
 was marked `decide` on 2026-08-07 — every remedy it could see was above an
@@ -3705,6 +3766,34 @@ once the kernel is its own package — the constant's own doc says so. Leg 2 mus
 therefore read `lib.rs` *through* that same constant rather than building a
 second list beside it, so the replacement stays one edit and the two checks can
 never disagree about where the boundary is.
+
+**Shipped 2026-08-08 (`keogram.20260808-140134-b51`), with two choices the brief
+left open.** Both legs landed as written — `crate/tests/purity.rs#fn no_gated_module_holds_a_test`
+and `crate/tests/purity.rs#fn boundary_modules_are_exactly_the_modules_lib_rs_gates`,
+the second reading `lib.rs` through `BOUNDARY_MODULES` as the D12 note requires.
+(1) **`#[test]` is a finding beside `#[cfg(test)]`**: a bare `#[test] fn` in a
+gated module is the same defect with the wrapper removed, so checking only the
+`#[cfg(test)]` spelling would have left the shorter way of writing it undetected,
+and neither attribute has a legitimate use there. (2) **`not(...)` is read by
+scope, not by adjacency** (`crate/tests/purity.rs#fn negated_at`): the first
+attempt tested the bytes before the token, which is right for `not(test)` and
+wrong for `#[cfg(not(target_arch = "wasm32"))] mod host_only;`, where the `not(`
+is four tokens away and the module is host code. Both gates were then **measured
+red** by mutation before shipping — leg 1 named all three real boundary modules,
+leg 2 named the module dropped from the constant. Known gap, stated in the file's
+header: an attribute is recognised where it *begins a line*, so a hand-formatted
+mid-line `#[test]` evades it; `cargo fmt --check` is a `done` leg and the module
+case is caught by its `#[cfg(test)]` regardless.
+
+**Correction to the bullet above: D40 has no outstanding half.** This row's
+"`AGENTS.md` is not this row's file" bullet routes the rule's other obligation to
+`TOOL-22` — but D41 **dropped** `TOOL-22` from the board and implemented it
+directly, so `AGENTS.md`'s invariant 1 already carries the converse ("a
+wasm-gated module holds only code that genuinely names the GPU/DOM stack, and
+never a `#[cfg(test)]` module"). With this row done, both of D40's obligations —
+a home an agent reads, and a guard — are discharged. `TOOL-28`'s title still
+names `TOOL-22` as `AGENTS.md`'s owner; the instruction it carries ("not yours")
+is still right, the row behind it is gone.
 
 ### 0.7a — `Globals` should carry the render origin (filed by `GATE`, 2026-08-06)
 
@@ -4643,6 +4732,10 @@ removed entry specifically.
 
 ### TOOL-13 — row order is the priority signal and nothing checks it (promoted from `IDEA-46`, 2026-08-06)
 
+*Cut from the board 2026-08-08 under D41 — replaced by a one-time reorder plus
+the standing rule that `tasks.tsv` file order IS the priority list. Not
+claimable; the brief below is kept in case it is ever re-filed.*
+
 `.aurora/tasks.tsv#There is no priority column` states the scheduling rule: there is no priority column,
 **wave** is the priority band, and `status`/`next` print rows in **file order**
 (`rows()` is a plain `grep` — it does not sort), so within a wave rows are ordered
@@ -4808,6 +4901,10 @@ the successor this note predicted.
 
 ### TOOL-17 — CI runs `task.sh lint` as its own step (D31, promoted from `IDEA-52`, 2026-08-07)
 
+*Cut from the board 2026-08-08 under D41 — implemented directly in that
+session: CI runs `./scripts/task.sh lint` as its own step. Not claimable; the
+brief below is kept as the record.*
+
 **The evidence.** `.github/workflows/ci.yml#run: ./scripts/task_selftest.sh` is the
 only thing in CI that reaches `.aurora/tasks.tsv` or `.aurora/ideas.tsv`, and it
 reaches them **transitively**: `scripts/task_selftest.sh#real board has no unwaived finding`
@@ -4934,6 +5031,12 @@ Verify with `Read`, never by re-loading.
   is how `TOOL-2` first shipped broken.
 
 ### TOOL-22 — the front door still hands out a name that identifies nobody (filed by `TOOL-21`, 2026-08-07)
+
+*Cut from the board 2026-08-08 under D41 — implemented directly in that
+session: the `AGENTS.md` quickstart now mints a session id and passes it to
+`claim` explicitly, and invariant 1 carries D40's converse. Not claimable; the
+brief below is kept as the record. The `claim`-side validation half lives on as
+`TOOL-28`.*
 
 **The evidence is one line, and it is in the file every session begins with.**
 `AGENTS.md`'s claim quickstart reads `./scripts/task.sh claim <id> me`. `me` is
@@ -5206,6 +5309,10 @@ exactly what cannot be owned.
 
 ### TOOL-16 — `idea-capture` still teaches by-hand checks `lint` subsumes (filed by `TOOL-10`, 2026-08-07)
 
+*Cut from the board 2026-08-08 under D41 — implemented directly in that
+session: the `idea-capture` skill now points at `task.sh lint` and forbids
+hand-rolled counts. Not claimable; the brief below is kept as the record.*
+
 **Evidence.** `TOOL-10` cleaned the two skills it owned and named this one as the
 next instance, and it is worse than a duplicate check. The skill's "Verify before
 you finish" block runs three shell lines against `.aurora/ideas.tsv`: a
@@ -5244,6 +5351,11 @@ with `0 finding(s)`.
   `IDEA-24`'s mitigation and is unrelated to this change — leave it.
 
 ### TOOL-27 — which columns are scannable and which are records (D36, promoted from `IDEA-53`, 2026-08-07)
+
+*Cut from the board 2026-08-08 under D41 — dropped: the caps landed as header
+conventions in `.aurora/ideas.tsv` rather than a lint check (a lint enforcing
+prose budgets is more process to police process). Not claimable; the brief
+below is kept as the record.*
 
 **The row asked whether the `outcome` column gets a length cap. Measuring the
 file answered a different question and inverted the premise.**
@@ -5378,6 +5490,10 @@ write `-`, so `.opencode/skill/idea-capture/SKILL.md` needed no edit and
 lives (D15) — the outcome column carries what changed, never the rule.
 
 ### TOOL-26 — the detached-worktree escape hatch becomes a subcommand (D35, resolves `IDEA-70`, 2026-08-07)
+
+*Cut from the board 2026-08-08 under D41 — dropped, reversing D35's mechanism
+half: the worktree technique stays recorded (D35, `0.4d`) and is done by hand.
+Not claimable; the brief below is kept as the record.*
 
 **The evidence is two sessions, and the second one is why the scope is narrow.**
 
@@ -6740,6 +6856,203 @@ bare `pnpm typecheck` reads whatever generated `pkg/*.d.ts` is on disk — `0.7c
 measured both directions of that being wrong. Run `pnpm build:wasm:dev` **then**
 `pnpm typecheck`, in that order.
 
+### GATE-1 — the seed scene becomes one source (D44, promoted from `IDEA-44`, 2026-08-08) — done 2026-08-08
+
+**Evidence.** `crate/tests/gate.rs` `mod seed` repeats the footprint, box and
+prism arguments from `src/lib/aurora/state.svelte.ts#seedExampleScene` as Rust
+constants — re-verified exact at promotion: `[0,0,12,0,12,5,5,5,5,11,0,11]`,
+height `3.2`, box `(-7,3,0,5,6,6.5)`, prism `(-7,-5,0,0.4,16,3.2)` — because a
+host test cannot reach TypeScript. Nothing pairs the two copies, so editing
+`seedExampleScene` silently invalidates every "no visible difference" number
+the gate asserts, including the `RenderOrigin::ZERO` claim that makes the
+comparison exact.
+
+**What done looks like.**
+
+1. `crate/src/geometry/seed.rs` holds the scene as plain `f64` data with a doc
+   header naming itself the ONE source. `geometry/` is the home because its
+   module header already declares itself free of `wgpu`/`wasm-bindgen` (D40),
+   so the wasm export and the host gate can both read it. Register the module
+   in `geometry/mod.rs`.
+2. `wasm_api.rs` exports `seed()`, building the three objects through the SAME
+   `add_extrusion`/`add_box`/`add_prism` paths the chrome drives today — same
+   order, because object ids and slots feed the gate. Numbers in, existing
+   results out: no new exported types, so D29's mirror question does not arise.
+3. `seedExampleScene` in `state.svelte.ts` becomes one call to `seed()`.
+4. `gate.rs` deletes its `mod seed` and reads `crate::geometry::seed`. The
+   oracle numbers DO NOT CHANGE: this row moves data, it does not touch the
+   scene. A shifted gate number means you changed the scene — stop and find
+   out why.
+
+**Must not.** No `renderer.rs`/`scene.rs` edits; do not reorder or "clean up"
+the three creations. Deleting `mod seed` may kill PLAN.md anchors into
+`gate.rs` — run `./scripts/check_citations.sh` before and after, and follow
+`0.8a`'s convention (quote the deleted text, name this row and the date) if
+one breaks.
+
+**D12 room.** `IDEA-44`'s option (d) — delete the seed once Phase 3 tools can
+draw a scene — shrinks to deleting one module and one export. Do not build
+scene variants or parameters; one scene, verbatim.
+
+**As built** (2026-08-08). All four numbers moved verbatim and every gate
+literal held — confirmed the hard way as well as the easy one: setting
+`L_PLAN_HEIGHT` to 3.3 fails two gate tests with "measured 297 m3, not 288" and
+"max corner sits 0.0999 m from the frozen", which is the pairing this row
+exists to create. `L_PLAN_BASE_Z` is new: the base plane was a bare `0` in the
+chrome and a bare `0.0` in `gate.rs`, so it was the one seed number with *no*
+copy anywhere and is now data like the rest.
+
+**The brief did not say who names the objects, and the answer is a boundary,
+not a detail.** `seedExampleScene` fed the chrome's `ObjectPanel` list through
+`#record`, whose `detail` strings — "5 x 6 x 6.5 m", "6 pts, 3.2 m high" — are
+*derived from the seed numbers*, so leaving them would have kept a second copy
+in exactly the form this row removes: one that goes on reading plausibly after
+the scene beneath it changes. The split taken is **numbers in Rust, names in
+the chrome**: `seed()` returns only the ids (a `Float64Array`, no new exported
+type, so D29's mirror question stays shut), and `SEED_OBJECTS` in
+`state.svelte.ts` carries three kind/detail pairs that state no dimension —
+"Concave floor plan, extruded", not a measurement. Positional pairing is safe
+because `seed()` **stops at the first shape it cannot build**, so the ids are
+always a prefix of the seed's order; a short return sets `errorMessage`, which
+is the user-visible signal `#record(undefined, …)` used to give. Seed shapes
+are fixed data the gate proves valid, so that path is a kernel disagreement,
+not user input, and the `add_*` method logs the reason.
+
+**For (d), the deletion list is now exactly:** `geometry/seed.rs`, `seed()` and
+its header section in `wasm_api.rs`, `SEED_OBJECTS` + `seedExampleScene`, and
+the `use` plus the four `seed::` reads in `gate.rs`.
+
+### 3.1 — Ortho + Planar constraints (Phase 3 groundwork, filed 2026-08-08)
+
+**Evidence.** The Phase 3 checklist requires "Ortho + Planar in v1". Every
+tool acquires points; `3.0` deliberately scoped constraints out of `snap.rs`,
+and no module owns them.
+
+**What done looks like.** `crate/src/command/constraint.rs`, pure: a
+`Constraints` state (Ortho on/off, Planar on/off) and one application function
+taking the raw world point, the reference point (last picked), the active
+`CPlane` and `&Tolerance`, returning the constrained point. Ortho projects
+onto the nearest CPlane axis THROUGH THE REFERENCE — Rhino semantics: relative
+to the last point, in the CPlane, not world axes — and the 45° boundary is
+decided by the angular band, not `==`. Planar holds the point at the
+reference's CPlane elevation. Define and TEST the composition order (Planar
+then Ortho, both in the CPlane frame, so the pair cannot disagree). Host tests
+per the repo standard: axis-selection boundaries, far-from-origin placement
+(`0.4h`'s lesson), mutation-checked.
+
+**Must not.** No `session.rs`, `snap.rs` or tool edits — the policy question
+"does a snap hit override Ortho?" (Rhino: yes) is ACQUISITION policy and
+belongs to `3.4`'s loop, not this module. This row builds the pure function
+and registers the module in `command/mod.rs`, nothing else.
+
+**D12 room.** SmartTrack inference lines (the checklist's named stretch): the
+reference-point parameter is the seam — an inference engine supplies candidate
+references and the constraint math is unchanged. Named, not built.
+
+### 3.2 — the tool contract, proven by `Line` (Phase 3, filed 2026-08-08)
+
+**Evidence.** Phase 3 lists six tools sharing one contract, and the
+parallelism note orders ONE first: "Parallelise only *after* one tool is
+complete and the pattern is proven." `1.1`'s session is a coroutine the caller
+advances; `1.2` proved the undo record is taken by the caller after it applies
+its change, via `crate/src/command/history.rs#pub fn record` — a tool is that
+caller.
+
+**What done looks like.**
+
+1. `crate/src/command/tools/` with a `Tool` contract: a tool declares its
+   `CommandSpec`, consumes the session's answers (points arrive snap-resolved
+   and constraint-filtered by the acquisition loop — the loop itself is
+   `3.4`'s wiring; here tests drive it with scripted `CommandEvent`s), mutates
+   a `Snapshot`, and completes with exactly one history record per finished
+   command.
+2. `Line` implemented against it, host-tested end to end: two points in,
+   geometry landed, one undo record, Esc cancels cleanly at every prompt.
+   Mutation-checked.
+3. **The decision this row owns — record it here when taken: where a drawn
+   curve lives.** `model/` has NO curve representation (measured 2026-08-08:
+   no Wire/Curve type in `model/*.rs`; `Element` geometry is a `SolidId`). The
+   cheap answer is a SESSION-SCOPED profile store — drawn curves are drawing
+   context that `ExtrudeCrv` (`3.3`) consumes, not document objects — which
+   needs no `model/` edit and matches this row's ownership. Document-resident
+   curves (Rhino semantics) are the alternative; choosing them requires
+   `model/` surgery this row DOES NOT OWN — if the claimer concludes they are
+   necessary now, STOP and report rather than edit. If session-scoped is
+   chosen, document-resident curves are the named D12 extension, reachable
+   later by promoting the store's entries.
+
+**Must not.** No `session.rs`/`history.rs`/`parser.rs`/`registry.rs` edits
+(all done and owned elsewhere — extend by consumption, not modification;
+`Session::finish` in particular stays untouched, per `1.2`). No second tool,
+however small it looks — fan-out is a separate filing after this row proves
+the shape.
+
+**D12 room.** The contract must let a tool ask for a point, a number or a
+keyword without knowing how the answer is produced — that is the seam `3.4`
+wires to the real pointer and `SnapBar`, and the same seam a scripted test
+drives. Name it in the contract's docs.
+
+### 3.3 — `ExtrudeCrv` and `Box` mint typed elements (Phase 3, filed 2026-08-08)
+
+**Evidence.** The Phase 3 bullet this row implements is why wave 2.5 exists
+(D25): "it is the first code that mints an `Element`, so it freezes
+`Element`'s shape for every tool after it." Its stated precondition —
+`0.6b`, `0.6c`, `0.6d` done — is now met, and D43 has since added the
+vertical rule.
+
+**What done looks like.** Two commands against `3.2`'s contract. `Box` from
+the existing prompts; `ExtrudeCrv` consumes a profile per `3.2`'s curve
+decision. Each mints an `Element` with: a real `SolidId` (via
+`kernel::ops::extrude`, refused on defects exactly as `wasm_api` refuses them
+today); a class chosen BY CONTEXT with an explicit `Class=` option to
+override — decide and RECORD the context rule here (the obvious one: a closed
+profile swept vertically with height dominating footprint reads `Wall`, a
+footprint swept a storey or less reads `Slab`;
+`crate/src/model/element.rs#pub enum ElementClass` holds the vocabulary);
+`Provenance::Authored` (D25 — the parametric layer that mints `Derived` is
+Phase 7); a level and a LEVEL-RELATIVE placement per D43 — decide and RECORD
+where the active level comes from (a `Level=` option against the document's
+levels is the minimum; a session-held active level is `3.4`-adjacent UI). One
+history record per completed command.
+
+**Must not.** No `model/` file edits — `0.6b`/`0.6c`/`0.6d` built the fields
+this row reads, and if the API genuinely does not suffice, stop and report
+(that finding is board work, not scope creep). No `kernel/ops` edits
+(`0.4b`/`0.4g` own that behaviour). No element type system, no layers, no
+regeneration — Phase 7.
+
+**D12 room.** The `Class=` override is the seam Phase 7's type system
+replaces; the context heuristic must be a named function so replacing it is
+one edit.
+
+### 3.4 — Phase 3 reaches the app (filed 2026-08-08)
+
+**Evidence.** `1.3` builds the command line and the app's `Registry`; without
+this row the tools of `3.2`/`3.3` join the pure, unreachable subsystems the
+board keeps having to wire afterwards (`0.8b`'s overlay, `1.3`'s Phase 1,
+`4.1`'s gumball). `0.8b` settles the overlay's coordinate space and its
+producer seam — this row is a CONSUMER of that seam.
+
+**What done looks like.** The app `Registry` includes the Phase 3 tool specs;
+the acquisition loop runs pointer input through snap (`3.0`) then constraints
+(`3.1`), per Rhino's precedence (a snap hit wins over Ortho — record it where
+the loop lives); a rubber-band line from the reference to the live point and a
+snap-marker glyph draw through the overlay path `0.8b` established (WORLD
+space, offset subtracted at its one narrowing point); `SnapBar.svelte` (new
+file) mounted in `AppShell.svelte`, with per-kind osnap toggles and
+Ortho/Planar toggles whose state crosses by the D29 mirror pattern — the UI
+pulls after input, and no per-frame work crosses the boundary (invariant 6:
+the preview rides the pointer events that already cross).
+
+**Must not.** `renderer.rs`/`scene.rs`/`overlay.wgsl` are NOT owned: if
+`0.8b`'s producer API cannot express the rubber-band or the marker, that is a
+finding about `0.8b`'s API — stop and file it, do not widen this row.
+`CommandLine.svelte` is `1.3`'s; do not restyle it.
+
+**D12 room.** SmartTrack: the overlay channel and the reference-point seam
+(named in `3.1`/`3.2`) are where inference lines arrive; nothing here may
+hardcode "exactly one rubber-band segment" into the producer calls it makes.
+
 ### Rules for every agent
 
 1. **Read `AGENTS.md` first.** It is auto-loaded, but the f64-kernel rule and the
@@ -6755,8 +7068,9 @@ measured both directions of that being wrong. Run `pnpm build:wasm:dev` **then**
    handing back.
 6. **Tests assert mathematical invariants**, per `AGENTS.md`. No shape-of-data
    assertions.
-7. **Append to the Session log** and tick your checkbox in this file when done.
-   That is how the next session knows where things stand.
+7. **Add a ~10-line entry at the top of `SESSIONS.md`** (D42) and tick your
+   checkbox — or date your `###` heading, for a `TOOL-*` row — in this file when
+   done. That is how the next session knows where things stand.
 8. **One task per session, then stop.** Hold one claim, finish it, report the
    board, end. A second task in the same session works from the residue of the
    first instead of a clean read of the code, which is where half-remembered
@@ -6775,4 +7089,7 @@ measured both directions of that being wrong. Run `pnpm build:wasm:dev` **then**
 - [x] **Q1 Units / tolerance / georeferencing** — resolved 2026-08-05 as **D8**.
 - [x] **Q2 Fate of `geometry/extrude.rs`** — resolved 2026-08-05 as **D9**.
 
-None currently open.
+Those two founding questions are closed, and no new ones are added here: an
+open question now lives as a `decide` row in `.aurora/ideas.tsv`, which
+`./scripts/task.sh lint` prints in full and every session's final message
+re-reports (D18).

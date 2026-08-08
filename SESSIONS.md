@@ -13,6 +13,79 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-29` done (as `keogram.20260808-140134-b51`): D40 is a
+test now.** Two checks in `crate/tests/purity.rs`, a third and fourth reader of
+the one `BOUNDARY_MODULES` constant: no gated module holds a test, and that
+constant *is* the set `lib.rs` gates (read as text — the gate is on the `mod`
+line, not in the gated file, so without it a fourth gated module is invisible).
+`#[test]` counts beside `#[cfg(test)]`: same defect, wrapper removed. `not(...)`
+is read by paren scope, not adjacency — `not(target_arch = "wasm32")` puts the
+`not(` four tokens from the token it flips. Both gates measured red by mutation,
+then reverted; the tree is clean, so they are regression guards. `lib.rs`
+untouched. **D40 is now fully discharged**: this row's brief sends the
+`AGENTS.md` half to `TOOL-22`, but D41 dropped that row and wrote the converse
+into invariant 1 directly — nothing is outstanding, and `TOOL-28`'s title still
+cites `TOOL-22` as AGENTS.md's owner, which its claimer should read as "not
+yours" without a row behind it. Tests **757** (715 lib + 22 + 7 + 7 + 6);
+lint/fmt/wasm/citations clean.
+
+**2026-08-08** — **`2.2` done (as `substorm.20260808-140217-0ae`): picking has
+geometry, and the whole walk is host-tested.** `PickMesh` is retained inside
+`GpuMesh` from the same `&MeshData` as the upload, so pick and render geometry
+are replaced together and cannot disagree. `pick::raycast` is a free function
+over `(ObjectId, RenderPlacement, &PickMesh)`; `Scene::raycast` is one
+expression mapping `draw_order` into it — so *pickable == drawable* by
+construction, which is where `2.3`'s visibility filter belongs. Two corrections
+to the brief, both in PLAN.md `2.2` "As built": `pick.rs` may name `ObjectId`
+now that `2.1b` moved it to pure `geometry/objects.rs`, and retained geometry is
+render-space (the offset is `wasm_api.rs`'s; `add_mesh` kept its signature).
+Mutation-checked traps: a mesh-local `t` is not a distance (correct by
+`|M d_local|`), and `det(M) < 0` flips the reported face side. `IDEA-8` is
+answered without building it — the broad phase is the mesh's own local box.
+Hits carry a triangle index, the key sub-object selection will need. Tests
+**757** (715 lib + 22 + 7 + 7 + 6); lint/fmt/wasm/citations clean.
+
+**2026-08-08** — **`GATE-1` done (as `airglow.20260808-140013-322`): the seed
+scene has one source.** `crate/src/geometry/seed.rs` holds the four items
+(`L_PLAN`, new `L_PLAN_BASE_Z`, `L_PLAN_HEIGHT`, `BOX`, `PRISM`) as pure f64
+data; `wasm_api.rs` gains `seed()`, which drives the existing
+`add_extrusion`/`add_box`/`add_prism` and returns only ids (`Float64Array`, no
+new exported type); `gate.rs` lost its `mod seed` and reads the crate; the
+chrome lost every seed number. **Numbers are Rust's, names are the chrome's** —
+`SEED_OBJECTS` in `state.svelte.ts` carries kind/detail with no dimension in
+them, because a "5 x 6 x 6.5 m" detail line would be the copy this row removed.
+`seed()` stops at the first shape it cannot build, so ids are always a prefix
+and positional naming is exact. Gate literals unmoved, and verified to bite:
+`L_PLAN_HEIGHT = 3.3` fails two gate tests. **`done` refused ~7 min on
+`pick.rs` rustfmt (`2.2`, live) — waited, did not force.** 757 tests pass
+(715 + 7 + 22 + 7 + 6), citations 317/0, typecheck 0/0.
+
+**2026-08-08** — **D43–D46 + Phase 3 filed (as `airglow.20260808-133817-67d`,
+user-directed, second pass): the user answered both `decide` rows and set two
+policies.** D43: placement is level-relative (IDEA-77 → settled). D44: seed
+scene becomes one Rust source (IDEA-44 → promoted as `GATE-1`, ordered AHEAD
+of `0.8b`/`0.7a` so the surface is rewritten once). D45: per-task commits —
+step in `AGENTS.md`, git add/commit allowed via new repo-local
+`opencode.json` (user's global denies git writes; push/amend/rebase stay
+denied; opencode restart needed to load it). D46: browser smoke test deferred
+until `1.3`, whose finisher re-asks. Phase 3 filed: `3.1` constraints (avail),
+`3.2` contract+Line, `3.3` Wall/Slab minting (carries D43), `3.4` app wiring
+(ahead of `4.1`, now wave 8); fan-out of the other five tools waits for
+`3.2`. Queue now 0 open / 0 decide. Verified: lint 0+0, citations 317/0,
+selftest 310, board 83 rows.
+
+**2026-08-08** — **Coordination audit (as `airglow.20260808-133817-67d`,
+user-directed, no claim): third pass over the setup; mechanism healthy, docs
+carried rot.** Verified at this run: selftest 310, graph+ideas lint 0
+findings, citations 314/0, 737 host tests, CI four-layer, board 78 rows / 61
+done / 0 claims. Fixes, all prose: `PLAN.md` "You are here" stale layers
+removed (the `0.7`-unblocks paragraph, the "three waived" pin, the stale
+date, "pure substrate work" steering), the six D41-cut `TOOL-*` sections now
+carry a *cut, not claimable* marker naming each fate, "Open questions" points
+at the `decide`-row mechanism instead of claiming none open, rules item 7
+names `SESSIONS.md`, and the `task-coordination` skill now names `done`'s
+wasm32 leg. No board rows or code touched; nothing filed.
+
 **2026-08-08** — **D42 (as `keogram.20260808-053247-626`, user-directed,
 second pass): the idea queue is archived and the session log moved here.**
 `ideas.tsv` → `ideas-archive.tsv` (140 rows frozen; live file = 2 `decide`
