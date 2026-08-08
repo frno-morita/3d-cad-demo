@@ -473,6 +473,51 @@ fn block_with_cavity(at: Placement, block: f64, cavity: f64, shift: DVec2) -> (T
     (topo, solid)
 }
 
+/// A `block` m cube with a **full-height shaft**: a void spanning the block's
+/// own base and top planes, its `shaft` m square footprint placed with its low
+/// corner at `corner` in the block's own XY frame, both built at `at`.
+///
+/// The fixture for a containment check that must not read *undetermined* as
+/// *innocent* (`0.4j`). Because the shaft runs the whole height, **every one of
+/// its eight corners lies on one of the block's cap planes** — so a predicate
+/// that refuses near a face's unbounded surface refuses all eight, and the two
+/// cases below arrive at the caller as one answer:
+///
+/// - `corner` outside the block's footprint: a body whose cavity is not in it.
+///   Every shell is still sound, `solid_volume` still answers `block³ - shaft²
+///   * block`, and only [`Defect::ShellNotContained`] can say otherwise.
+/// - `corner` flush against a wall: a legitimate shaft, which must stay silent.
+///   Its corners are then on a *wall* plane as well, and on that face's trimmed
+///   boundary, where refusing is the correct answer and this fixture is the
+///   regression guard for it.
+///
+/// [`Defect::ShellNotContained`]: super::validate::Defect::ShellNotContained
+pub fn block_with_shaft(
+    at: Placement,
+    block: f64,
+    shaft: f64,
+    corner: DVec2,
+) -> (Topology, SolidId) {
+    let outer = at.ring(&rectangle(DVec2::ZERO, DVec2::splat(block)));
+    let inner = at.ring(&rectangle(corner, corner + DVec2::splat(shaft)));
+
+    let mut topo = Topology::new();
+    let base = at.translation().z;
+    let block_parts = add_prism(&mut topo, &[&outer], base, block, 1, false);
+    let shaft_parts = add_prism(&mut topo, &[&inner], base, block, 2, true);
+
+    let outer_shell = topo.add_shell(block_parts.faces).expect("live faces");
+    let shaft_shell = topo.add_shell(shaft_parts.faces).expect("live faces");
+    let solid = topo
+        .add_solid(
+            outer_shell,
+            vec![shaft_shell],
+            PersistentName::new(FeatureId::new(1), NameRole::Body),
+        )
+        .expect("live shells");
+    (topo, solid)
+}
+
 /// A 3 m cubic box with two 1 m cubic voids, each placed with its low corner at
 /// the given point — so the caller decides whether they are disjoint or
 /// interpenetrating, which is the only difference between the two cases a
@@ -627,6 +672,38 @@ mod tests {
             assert!(
                 from.distance(*to) > 1.0,
                 "corner {from} did not move: the placement was ignored"
+            );
+        }
+    }
+
+    /// The shaft's whole job is that **every one of its corners lies on a cap
+    /// plane of the block**, which is what makes a containment test that refuses
+    /// near an unbounded surface refuse all eight probes.
+    ///
+    /// A later edit that shortened the shaft, or started it above the base,
+    /// would leave `validate.rs`'s `0.4j` test green and testing an ordinary
+    /// floating void — so the property is asserted here rather than assumed from
+    /// the two `block` arguments being the same variable.
+    #[test]
+    fn the_shaft_spans_both_cap_planes_of_its_block() {
+        let at = Placement::far_corner(DVec3::new(3.5, 2.0, 2.0));
+        let (topo, solid) = block_with_shaft(at, 2.0, 0.5, DVec2::new(3.0, 0.5));
+        let (base, top) = (at.translation().z, at.translation().z + 2.0);
+
+        let shaft = topo.solid(solid).expect("live solid").voids()[0];
+        let corners: Vec<DVec3> = topo
+            .shell_vertices(shaft)
+            .expect("live shell")
+            .into_iter()
+            .map(|v| topo.vertex(v).expect("live").point())
+            .collect();
+
+        assert_eq!(corners.len(), 8, "a square shaft has eight corners");
+        for corner in corners {
+            assert!(
+                corner.z == base || corner.z == top,
+                "corner {corner} is on neither cap plane ({base}, {top}): \
+                 the fixture no longer spans the block"
             );
         }
     }

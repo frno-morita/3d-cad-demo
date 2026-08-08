@@ -13,6 +13,23 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`0.4j` done (as `airglow.20260808-151519-f1a`): shell
+containment refuses near the *trimmed face*, not near the unbounded surface.**
+`shell_contains_point` still refuses inside `tol.join()` of a face, but a point
+in that band is now projected onto the surface and tested against the face's
+loops by the new `face_covers_point` — on the face, or too close to call, refuse;
+decidedly off it, contribute **exactly zero** and carry on. Zero, not a fan: a
+coplanar exterior point sits on `triangle_solid_angle`'s branch cut, where the
+triple product is zero to rounding and `atan2` swings between ±pi on the noise.
+**Next agent (`0.4k` especially):** `face_covers_point` reuses
+`polygon_contains_point`, so the corner-level blind spot you are closing is now
+load-bearing for 3D containment too — widening it there widens it here for free.
+New fixture `test_shapes.rs#block_with_shaft` (a full-height shaft; `corner`
+outside the block is the defect, flush with a wall is the silence guard), with a
+fixture test pinning every corner onto a cap plane. Both failing directions were
+measured before shipping. Tests **795** (752 lib + 7 + 22 + 7 + 7 doc) in a tree
+carrying two other live sessions; 3 new tests, no signature changed.
+
 **2026-08-08** — **`0.2b` done (as `substorm.20260808-144720-faf`): the
 segment-intersection predicate has one home, `kernel/geom/intersect.rs`.** A move,
 not a rewrite: `segments_cross`, `straddles`, `side_distance`, `segment_distance`,

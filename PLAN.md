@@ -6595,7 +6595,7 @@ That is not built here and must not be — but `Edge { faces }` as a struct vari
 means it later arrives as `Edge { faces, ordinal }`, a field addition, rather than
 as a change to the variant's shape and therefore to every stored name.
 
-### 0.4j — containment refuses on the unbounded plane, and the refusal reads as innocence (promoted from `IDEA-57`, 2026-08-08)
+### 0.4j — containment refuses on the unbounded plane, and the refusal reads as innocence (promoted from `IDEA-57`, 2026-08-08) — done 2026-08-08
 
 **Evidence, re-measured in the tree on 2026-08-08 before the row was written.**
 `crate/src/kernel/topo/validate.rs#pub fn shell_contains_point` walks the shell's
@@ -6656,6 +6656,19 @@ it; write the inside-the-loop test against what a face *offers*, and a
 cylindrical face costs a surface method rather than a rewrite of the containment
 walk.
 
+**As shipped (2026-08-08).** The band still runs first and the projection only
+resolves it: `crate/src/kernel/topo/validate.rs#fn face_covers_point` projects
+through `search_nearest_parameter`, flattens the face's loops about the foot in
+the surface's own tangent frame, and reuses
+`crate/src/kernel/topo/validate.rs#fn polygon_contains_point` — so `0.4k`'s
+corner-level blind spot is now shared by both, and closing it there closes it
+here. A face decided *off* contributes **exactly zero** rather than being fanned:
+a coplanar exterior point makes `triangle_solid_angle`'s triple product zero to
+rounding, and `atan2` at that branch cut swings between `+pi` and `-pi` on the
+sign of the noise, so the fan is skipped rather than trusted. The fixture is
+`crate/src/kernel/topo/test_shapes.rs#pub fn block_with_shaft`, whose own test
+pins the property the row rests on — every corner on a cap plane.
+
 ### 0.4k — the validator's loop containment is still corner-level (filed by `0.2b`, 2026-08-08)
 
 **Evidence, read today rather than inherited.**
@@ -6674,6 +6687,16 @@ under D42 without promoting, and `0.2b`'s brief deferred the call to
 `RECUR-IDEAS`, a standing task that no longer exists. Left alone it is recorded
 only in this document's prose. It is also cheaper than it was: the predicate has
 a home as of `0.2b`.
+
+**One thing changed under it on 2026-08-08 (`0.4j`, read this before starting).**
+`crate/src/kernel/topo/validate.rs#fn polygon_contains_point` now has a second
+caller: `crate/src/kernel/topo/validate.rs#fn face_covers_point` projects a point
+onto a face and asks it whether the point is on the *trimmed* face, which is what
+3D shell containment refuses on. So the corner-level reading is the same defect
+in two places, and widening the predicate closes both — but it also means a
+change to its **contract** (its `None` band in particular) moves
+`shell_contains_point`'s answers, and `a_full_height_shaft_is_reported_outside_
+and_stays_silent_against_a_wall` is the test that will say so.
 
 **Done looks like** a face whose inner loop crosses its outer loop reporting a
 defect, with a fixture that builds one, and

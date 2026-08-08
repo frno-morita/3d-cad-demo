@@ -63,6 +63,16 @@
 //! - a face's hole overlapping *another hole* on the same face (only
 //!   hole-against-boundary is checked).
 //!
+//! They are also *refusal* limited, which is a second thing and narrower since
+//! `0.4j`: [`shell_contains_point`] answers `None` near a face, `probe_vertices`
+//! reads `None` as no evidence, so a shell every one of whose vertices lands on
+//! a face of the other is reported clean whatever it does elsewhere. The band is
+//! against the **trimmed** face now rather than the unbounded surface, so a
+//! coplanar point off the face is decided and the family that motivated `0.4j` —
+//! a full-height shaft, refused at every corner because the corners are on the
+//! host's cap *planes* — is caught. Sampling more than the corners is the
+//! remaining move, and it is Phase 6's for the same reason as the three above.
+//!
 //! A validator that is honest about its blind spots is worth more than one that
 //! implies it has none: a caller may read "no defects" as "these invariants
 //! hold", never as "this solid is sound in every respect".
@@ -622,13 +632,34 @@ fn boxes_apart((min_a, max_a): (DVec3, DVec3), (min_b, max_b): (DVec3, DVec3)) -
 /// Is `p` inside the region `shell` bounds?
 ///
 /// `None` means **undetermined**, not "no": the answer is refused whenever `p`
-/// is within `tol.join()` of any of the shell's surfaces, which is this module's
-/// one tolerance rule applied to a point rather than to a pair of vertices. A
-/// void may legitimately touch the wall of its solid, and `loop_polygon` returns
-/// a *chord* polygon, so a shell bounded by arcs is approximated — refusing to
-/// answer near the surface is what keeps both of those from being reported as
-/// defects. Over-refusing is the safe direction; a caller must treat `None` as
-/// "do not report anything".
+/// is within `tol.join()` of one of the shell's **trimmed faces**, which is this
+/// module's one tolerance rule applied to a point rather than to a pair of
+/// vertices. A void may legitimately touch the wall of its solid, and
+/// `loop_polygon` returns a *chord* polygon, so a shell bounded by arcs is
+/// approximated — refusing to answer near a face is what keeps both of those
+/// from being reported as defects. Over-refusing is the safe direction; a caller
+/// must treat `None` as "do not report anything".
+///
+/// **The band is against the trimmed face, not against the unbounded surface**
+/// (`0.4j`). The cheap form — refuse the moment any face's *surface* comes
+/// within `tol.join()` — refuses every point coplanar with any face's plane
+/// however far away it is, and the callers above read that refusal as no
+/// evidence: a full-height shaft, a void spanning its host's own base and top
+/// planes and placed entirely outside the material, has every one of its probe
+/// vertices on a cap plane, so a body whose cavity is not in it validated
+/// **clean**. So a point in the band of a face's surface is projected onto that
+/// surface and tested against the face's loops ([`face_covers_point`]): on the
+/// face, or too close to call, and the answer is still refused; decidedly off
+/// it, and the point is *decided* instead of abstained on.
+///
+/// A face contributes exactly zero to the sum below in that second case — a
+/// planar region subtends no solid angle at a point in its own plane and outside
+/// it — so the face is skipped rather than fanned. That is not an optimisation:
+/// evaluating the fan there would sample [`triangle_solid_angle`] at its branch
+/// cut, where a coplanar triangle's scalar triple product is zero to rounding
+/// and `atan2` swings between `+pi` and `-pi` on the sign of the noise. The
+/// substituted zero is the solid angle at `p`'s *projection*, which differs from
+/// `p` by at most `tol.join()` — the band this predicate answers within anyway.
 ///
 /// **Winding number by solid angle, not by ray casting.** Sum the signed solid
 /// angles of the shell's triangles (Van Oosterom-Strackee): `|Omega|` is `4*pi`
@@ -665,19 +696,19 @@ pub fn shell_contains_point(
         return None;
     }
     let faces = topo.shell(shell)?.faces();
-    for &face_id in faces {
-        // The *surface*, not the trimmed face: the cheap band. It calls some
-        // far-away points ambiguous that a projection-inside-the-loop test would
-        // resolve, and that costs nothing but a `None` where a `Some(false)` was
-        // available.
-        if topo.face(face_id)?.surface().distance_to_point(p, tol)? <= tol.join() {
-            return None;
-        }
-    }
-
     let mut omega = 0.0;
     for &face_id in faces {
         let face = topo.face(face_id)?;
+        // The surface is unbounded, so being in its band is only half a
+        // question; the trimmed face answers the other half.
+        if face.surface().distance_to_point(p, tol)? <= tol.join() {
+            if face_covers_point(topo, face_id, p, tol)? {
+                return None;
+            }
+            // Coplanar with this face's extension and off the face itself: zero
+            // solid angle, exactly, and the walk carries on to the next face.
+            continue;
+        }
         let sign = face.orientation().sign();
         for loop_id in face.loops() {
             omega += sign * fan_solid_angle(&topo.loop_polygon(loop_id)?, p);
@@ -686,6 +717,62 @@ pub fn shell_contains_point(
     omega
         .is_finite()
         .then_some(omega.abs() > 2.0 * std::f64::consts::PI)
+}
+
+/// Does the **trimmed** face cover `p` — is `p`'s projection onto the face's
+/// surface inside the outer loop and outside every hole?
+///
+/// Only asked of a point already within `tol.join()` of the surface, and only by
+/// [`shell_contains_point`], which reads the three answers as: `Some(true)`
+/// refuse, `Some(false)` this face subtends nothing, `None` refuse. The middle
+/// one is what `0.4j` bought — the point is on the face's *plane* and off the
+/// *face*.
+///
+/// **Through the surface, never through an assumed plane** (**D12**). The
+/// projection is [`SearchNearestParameter`], the frame is the surface's own
+/// normal at the foot, and the boundary is whatever [`Topology::loop_polygon`]
+/// returns — so the extension already on the roadmap twice (`0.5c` refines
+/// arc-sided faces, D17 puts a cylinder in Phase 6) costs a surface method and
+/// a finer polygon here, not a rewrite of the containment walk. The flattening
+/// is an isometry for a plane and a tangent approximation for anything else,
+/// which is the same standing this module's other loop tests already have.
+///
+/// Holes are excluded rather than ignored: a point projecting into a face's hole
+/// is not on the face, and in a closed shell the faces bounding that hole get
+/// their own turn in the walk. `None` when a handle is dead, the frame is
+/// unusable, or the projection lands within `tol.join()` of a loop — the last
+/// being [`polygon_contains_point`]'s own refusal, which is the boundary case
+/// this predicate must not decide.
+fn face_covers_point(topo: &Topology, face_id: FaceId, p: DVec3, tol: &Tolerance) -> Option<bool> {
+    let face = topo.face(face_id)?;
+    let surface = face.surface();
+    let (u, v) = surface.search_nearest_parameter(p, None, tol, 32)?;
+    let foot = surface.subs(u, v);
+    let (right, up) = tangent_frame(surface.normal(u, v))?;
+    // `p` itself flattens to the origin by construction: `foot` is its nearest
+    // point on the surface, so what is left of `p - foot` is along the normal,
+    // which this frame drops. Flattening it would only add rounding.
+    let ring = |id: LoopId| -> Option<Vec<DVec2>> {
+        Some(
+            topo.loop_polygon(id)?
+                .iter()
+                .map(|&q| {
+                    let offset = q - foot;
+                    DVec2::new(offset.dot(right), offset.dot(up))
+                })
+                .collect(),
+        )
+    };
+
+    if !polygon_contains_point(&ring(face.outer())?, DVec2::ZERO, tol)? {
+        return Some(false);
+    }
+    for &inner in face.inners() {
+        if polygon_contains_point(&ring(inner)?, DVec2::ZERO, tol)? {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// Solid angle subtended at `p` by one loop's polygon, fan-triangulated from its
@@ -1266,8 +1353,8 @@ mod tests {
     use crate::kernel::topo::handle::TopoHandle;
     use crate::kernel::topo::id::{CapEnd, EntityId, FaceRole, FeatureId, PersistentName};
     use crate::kernel::topo::test_shapes::{
-        add_prism, box_solid, box_with_two_voids, box_with_void, box_with_void_shifted, hole,
-        holed_prism, outer_shell, prism, rectangle,
+        add_prism, block_with_shaft, box_solid, box_with_two_voids, box_with_void,
+        box_with_void_shifted, hole, holed_prism, outer_shell, prism, rectangle, Placement,
     };
     use glam::{DAffine3, DVec2, DVec3};
     use std::f64::consts::PI;
@@ -2490,9 +2577,12 @@ mod tests {
 
     /// Fail open, never invent a defect. A void may legitimately touch the wall
     /// of its solid and `loop_polygon` only approximates an arc, so the answer
-    /// is *refused* within `join` of the surface rather than guessed — and the
-    /// band is against the unbounded surface, which is the cheap form and
-    /// refuses some far-away points a trimmed test would answer.
+    /// is *refused* within `join` of a face rather than guessed.
+    ///
+    /// The band is against the **trimmed face** (`0.4j`): the last assertion
+    /// here is a point in the plane of the base and 97 m off the end of it,
+    /// which the earlier surface-only band called ambiguous and which is plainly
+    /// outside the box.
     #[test]
     fn point_in_shell_refuses_to_answer_near_the_surface() {
         let (topo, solid) = box_solid(3.0, 5.0, 7.0);
@@ -2519,8 +2609,15 @@ mod tests {
         );
         assert_eq!(
             shell_contains_point(&topo, shell, DVec3::new(100.0, 2.5, 0.0), &t),
+            Some(false),
+            "in the plane of the base, but 97 m off the end of the base itself"
+        );
+        // ...and the refusal survives where it is load bearing: a point on the
+        // base plane and *over* the base is still on the boundary of the solid.
+        assert_eq!(
+            shell_contains_point(&topo, shell, DVec3::new(2.999, 2.5, 0.0), &t),
             None,
-            "far away, but in the plane of the base"
+            "inside the trimmed base, band or no band"
         );
 
         // Rubble is undetermined, never `false`: a defect must not follow from
@@ -2537,6 +2634,37 @@ mod tests {
                 &t
             ),
             None
+        );
+    }
+
+    /// A point in the plane of a cap and in the middle of the through hole is
+    /// **outside** the material, and saying so needs the hole excluded from the
+    /// trimmed face rather than the outer loop taken as the whole of it.
+    ///
+    /// The other half of `0.4j`'s projection test, and the only exercise of the
+    /// `inners()` branch: read the cap as its outer loop alone and this point is
+    /// on the face, refused, and indistinguishable from a real boundary point.
+    #[test]
+    fn point_in_shell_decides_a_point_inside_a_through_hole() {
+        let (topo, solid) = holed_prism();
+        let shell = outer_shell(&topo, solid);
+        let t = tol();
+
+        // The hole runs 1..3 in x and y; the prism is 4x4x2.
+        assert_eq!(
+            shell_contains_point(&topo, shell, DVec3::new(2.0, 2.0, 2.0), &t),
+            Some(false),
+            "in the top cap's plane, but in the hole rather than on the cap"
+        );
+        assert_eq!(
+            shell_contains_point(&topo, shell, DVec3::new(2.0, 2.0, 1.0), &t),
+            Some(false),
+            "and the same column halfway down is still hole, not material"
+        );
+        assert_eq!(
+            shell_contains_point(&topo, shell, DVec3::new(0.5, 2.0, 2.0), &t),
+            None,
+            "while the cap's own material at that height is still refused"
         );
     }
 
@@ -2601,6 +2729,64 @@ mod tests {
             validate_solid(&topo, solid, &tol()),
             "same defects, same order, across runs"
         );
+    }
+
+    /// The building case `0.4j` was filed for: a **full-height shaft** outside
+    /// its host. Every corner of the void lies on one of the host's own cap
+    /// planes, so a containment test that refuses near a face's *unbounded*
+    /// surface refuses all eight probes — and `probe_vertices` reads a refusal
+    /// as no evidence, so the solid validated clean.
+    ///
+    /// Both directions, and the silent one first for the same reason as
+    /// [`a_void_outside_its_solid_is_reported`]: the likely failure of a
+    /// projection test is a false positive on a shaft that legitimately runs up
+    /// against a wall, whose corners sit on that wall's *trimmed* face and must
+    /// still be refused.
+    #[test]
+    fn a_full_height_shaft_is_reported_outside_and_stays_silent_against_a_wall() {
+        // Flush with the x = 0 wall, so every corner is on a cap plane and four
+        // are on the wall's own face. Legitimate, and it must stay quiet.
+        let (topo, solid) = block_with_shaft(Placement::ORIGIN, 2.0, 0.5, DVec2::new(0.0, 0.75));
+        assert_valid(&topo, solid);
+
+        // Flush against the *outside* of the far wall: the hard case for a
+        // vertex-sampled probe, since four of the eight corners are on that
+        // wall's trimmed face and stay refused. The other four are on the cap
+        // planes and half a metre off the caps, which is exactly the answer this
+        // row bought — one decided vertex is all `probe_vertices` needs.
+        let (topo, solid) = block_with_shaft(Placement::ORIGIN, 2.0, 0.5, DVec2::new(2.0, 0.75));
+        let defects = validate_solid(&topo, solid, &tol());
+        assert!(
+            matches!(defects[..], [Defect::ShellNotContained { .. }]),
+            "a shaft outside the wall it touches removes no material: {}",
+            report(&defects)
+        );
+
+        // The same shaft a metre past the block: no material anywhere near it.
+        let outside = DVec2::new(3.0, 0.5);
+        for at in [
+            Placement::ORIGIN,
+            Placement::far_corner(DVec3::new(3.5, 2.0, 2.0)),
+        ] {
+            let (topo, solid) = block_with_shaft(at, 2.0, 0.5, outside);
+            let shaft = topo.solid(solid).expect("live").voids()[0];
+            let defects = validate_solid(&topo, solid, &tol());
+            assert_eq!(defects.len(), 1, "at {at:?}: {}", report(&defects));
+            assert!(
+                matches!(defects[0], Defect::ShellNotContained { shell, .. } if shell == shaft),
+                "at {at:?}: {}",
+                report(&defects)
+            );
+            assert!(
+                (topo.solid_volume(solid).expect("live") - 7.5).abs() < 1e-9,
+                "the symptom: 8 - 0.5 m3 for a block whose shaft is not in it"
+            );
+            assert_eq!(
+                defects,
+                validate_solid(&topo, solid, &tol()),
+                "same defects, same order, across runs"
+            );
+        }
     }
 
     /// Two voids removing the same material remove it twice. Disjoint ones are
