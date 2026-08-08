@@ -73,6 +73,7 @@ use web_sys::HtmlCanvasElement;
 
 use crate::camera::{self, OrbitCamera};
 use crate::geometry::seed;
+use crate::geometry::OverlayDepth;
 use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
@@ -87,6 +88,26 @@ use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};
 /// `mesh.wgsl` computes `in.color * object.color.rgb`, so this is the same grey
 /// the f32 mesh builders used to bake into every vertex.
 const DEFAULT_COLOR: [f32; 4] = [0.72, 0.73, 0.76, 1.0];
+
+/// Colour of the wireframe overlay: a dark, slightly transparent grey.
+///
+/// Darker than [`DEFAULT_COLOR`] because it is drawn *over* it — an overlay the
+/// same value as the surface behind it is invisible on every lit face and
+/// visible only on the silhouette, which reads as a broken wireframe rather than
+/// as a subtle one.
+const WIREFRAME_COLOR: [f32; 4] = [0.15, 0.16, 0.18, 0.85];
+
+/// Where a solid this file creates sits, in render space.
+///
+/// The identity, and **the one place that says so**: the mesh already carries
+/// absolute model coordinates with the render origin subtracted (see the module
+/// header), so there is nothing left to place. Both consumers read this constant
+/// — [`App::sync_scene`] writes it into the object, [`App::rebuild_overlay`]
+/// places the wireframe with it — so the wireframe cannot drift from the solid
+/// it outlines by one of the two being updated alone. `Element::placement`
+/// (`0.6c`) is what eventually makes this a per-solid value rather than a
+/// constant, and that change is then one edit with both readers visible from it.
+const SOLID_PLACEMENT: RenderPlacement = RenderPlacement::IDENTITY;
 
 /// The `requestAnimationFrame` closure's own slot. It holds an `Rc` to this so
 /// it can reschedule itself, which is what keeps it alive across frames.
@@ -231,6 +252,12 @@ struct App {
     /// Next feature id. Monotonic across `clearObjects`, so two solids never
     /// share a `PersistentName` derivation within one session.
     next_feature: u32,
+    /// Whether every drawn solid gets its face-boundary edges outlined.
+    ///
+    /// **Off by default**, which is why the field exists rather than the
+    /// producer simply always running: a wireframe over a shaded model is a view
+    /// mode, not the default appearance.
+    wireframe: bool,
 }
 
 impl App {
@@ -306,13 +333,9 @@ impl App {
                             self.scene.set_object_mesh(object, mesh_id);
                         }
                         None => {
-                            // Identity: the mesh already carries absolute
-                            // coordinates with the render origin subtracted (see
-                            // the module header), so there is nothing left to
-                            // place.
                             let object = self.scene.add_object(ObjectDesc {
                                 mesh: mesh_id,
-                                placement: RenderPlacement::IDENTITY,
+                                placement: SOLID_PLACEMENT,
                                 color: entry.color,
                             });
                             self.solids[index].object = Some(object);
@@ -334,6 +357,73 @@ impl App {
                     self.solids.remove(index);
                 }
             }
+        }
+    }
+
+    /// Refill the renderer's overlay for the frame about to be drawn.
+    ///
+    /// **Rebuilt from scratch every frame, and deliberately not cached.** The
+    /// overlay is one buffer shared by every producer the roadmap names —
+    /// wireframe, selection outline, gumball, snap markers — and only a full
+    /// rebuild keeps that composition honest: a cache would need to know when
+    /// *any* of them changed, and `Topology` carries no revision stamp to hang
+    /// that on. What this does read is the mesh [`TessCache`] already holds, in
+    /// the same frame `sync_scene` obtained it, so there is no second copy of the
+    /// geometry and nothing that can go stale independently.
+    ///
+    /// The cost is one [`MeshData::edges`](crate::geometry::MeshData::edges)
+    /// pass per drawn solid per frame, and it is paid only while the toggle is
+    /// on. If that ever shows up in a profile, the answer is a revision stamp on
+    /// `Topology` — not a copy of the lines here.
+    fn rebuild_overlay(&mut self) {
+        // Destructured because the overlay lives in `renderer` while the meshes
+        // live in `meshes`, and both are needed mutably at once.
+        let App {
+            renderer,
+            scene,
+            topo,
+            meshes,
+            tol,
+            solids,
+            wireframe,
+            ..
+        } = self;
+
+        // Unconditionally, before the toggle is read: the previous frame's lines
+        // are still in there, so an early return without this leaves a wireframe
+        // on screen after it is switched off.
+        renderer.overlay.clear();
+        if !*wireframe {
+            return;
+        }
+
+        for entry in solids.iter() {
+            // Only what is actually being drawn. `object_is_drawable` is false
+            // for the window between `clear_meshes` and the re-upload, and it is
+            // the same test `draw_order` applies, so the overlay cannot outline a
+            // solid the frame does not show.
+            if !entry
+                .object
+                .is_some_and(|object| scene.object_is_drawable(object))
+            {
+                continue;
+            }
+            // A cache hit for every solid that reached here: `sync_scene` built
+            // this mesh and dropped the solid outright if it could not. Skipped
+            // rather than logged because this runs once a frame, and a producer
+            // that fills the console at 60 Hz costs more than the missing lines.
+            let Ok(mesh) = meshes.mesh(topo, entry.solid, tol) else {
+                continue;
+            };
+            renderer.overlay.wireframe(
+                mesh,
+                SOLID_PLACEMENT,
+                WIREFRAME_COLOR,
+                // Occluded by the solids in front of it: a wireframe that shows
+                // through walls reads as an x-ray of the model rather than as an
+                // outline of it.
+                OverlayDepth::Tested,
+            );
         }
     }
 }
@@ -384,6 +474,7 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             tol: Tolerance::default(),
             solids: Vec::new(),
             next_feature: 1,
+            wireframe: false,
         })),
     })
 }
@@ -411,6 +502,9 @@ impl Aurora {
         *scheduler.borrow_mut() = Some(Closure::new(move || {
             {
                 let mut app = app.borrow_mut();
+                // Before the draw, and every frame: the overlay is a per-frame
+                // rebuild, not retained state (see `rebuild_overlay`).
+                app.rebuild_overlay();
                 let App {
                     renderer,
                     scene,
@@ -484,6 +578,27 @@ impl Aurora {
             .borrow_mut()
             .camera
             .set_standard_view(view.into());
+    }
+
+    /// Outline every drawn solid with its face-boundary edges. Off by default.
+    ///
+    /// A view mode, so it is a setter and not a per-frame argument: the next
+    /// frame reads the flag, and nothing crosses this boundary while the render
+    /// loop runs (invariant 6). What "an edge" means is
+    /// [`MeshData::edges`](crate::geometry::MeshData::edges) — face boundaries,
+    /// not the triangulation.
+    #[wasm_bindgen(js_name = setWireframe)]
+    pub fn set_wireframe(&self, on: bool) {
+        self.inner.borrow_mut().wireframe = on;
+    }
+
+    /// Whether the wireframe overlay is on.
+    ///
+    /// The chrome could hold its own copy of the flag, and then two things claim
+    /// to know the view mode; this makes the app the one that does.
+    #[wasm_bindgen(js_name = isWireframe)]
+    pub fn is_wireframe(&self) -> bool {
+        self.inner.borrow().wireframe
     }
 
     /// Frame the whole scene, or fall back to a sensible default when empty.

@@ -13,7 +13,9 @@ pub mod triangulate;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DMat4, DVec3, Vec3};
+use glam::{DVec3, Vec3};
+
+use self::objects::RenderPlacement;
 
 /// A single vertex. `normal` is required for lighting; faces are flat-shaded,
 /// so vertices are not shared between faces with differing normals.
@@ -170,7 +172,7 @@ impl MeshData {
     }
 }
 
-/// A vertex of the overlay line list: world-space position plus RGBA.
+/// A vertex of the overlay line list: render-space position plus RGBA.
 ///
 /// Colour is per-vertex rather than per-draw so that every overlay in a frame —
 /// wireframe, selection outline, gumball axes, snap marker — batches into one
@@ -205,9 +207,44 @@ pub enum OverlayDepth {
 /// **This is an f64 -> f32 narrowing point** (invariant 2), for the same reason
 /// as `ObjectData::new`: WebGPU has no f64, and these positions are headed
 /// straight for a vertex buffer. Inputs are `DVec3` so callers never do overlay
-/// arithmetic in f32. Positions are world-space, so at the 1e4 m model bound f32
-/// resolves ~1 mm — the document-origin offset of invariant 3 belongs here too
-/// when it lands, subtracted on the way in, with no signature change.
+/// arithmetic in f32.
+///
+/// # Overlay positions are in RENDER space (`0.8b`)
+///
+/// Render space is model space minus the document-origin offset of invariant 3
+/// — [`RenderOrigin`](crate::kernel::tess::RenderOrigin) — and it is the space
+/// every vertex the renderer receives is already in. The offset is subtracted
+/// **exactly once**, and it happens *before* a point reaches this type:
+/// [`kernel::tess`](crate::kernel::tess) subtracts it for anything derived from
+/// a mesh, and a caller holding model coordinates subtracts it with
+/// [`RenderOrigin::to_render`](crate::kernel::tess::RenderOrigin::to_render),
+/// which is what `renderer.rs` already does for the camera eye. **Nothing here
+/// subtracts it again.** [`RenderPlacement`] is the type that says so at the one
+/// call that takes a transform.
+///
+/// This doc used to reserve the opposite — world-space in, subtracted here, "with
+/// no signature change" — and `0.8b` replaced that note rather than leaving it
+/// standing, because the first producer could not be written safely under both.
+/// Three things chose the direction:
+///
+/// * `renderer.rs` draws the overlay through a uniform slot whose object
+///   transform is the identity, so render space is the only space the GPU
+///   accepts from here. Reversing that is a change to a file `0.8` deliberately
+///   closed.
+/// * Subtracting here means holding a `RenderOrigin`: either as state that can
+///   fall out of step with the [`TessCache`](crate::kernel::tess::TessCache)
+///   that built the frame's meshes — the exact defect
+///   [`TessCache::set_origin`](crate::kernel::tess::TessCache::set_origin)
+///   exists to prevent — or as a parameter on every method, which is the
+///   signature change the old note promised to avoid.
+/// * The meshes a producer reaches for are already render-space. Widening one
+///   back to model space so this type could narrow it again is a round trip that
+///   is not exact in f64, to reach the value it started from.
+///
+/// Precision is *why* the offset comes first rather than a cost of it: at the
+/// 1e4 m model bound f32 resolves ~1 mm, and at the ~887 m the render origin
+/// leaves it resolves ~0.05 mm. A doubly-subtracted overlay is not imprecise —
+/// it is a whole offset away from the solid it outlines, with no error anywhere.
 #[derive(Clone, Debug, Default)]
 pub struct OverlayLines {
     depth_tested: Vec<LineVertex>,
@@ -242,7 +279,10 @@ impl OverlayLines {
         &self.on_top
     }
 
-    /// Append one world-space segment.
+    /// Append one segment, its endpoints in **render space** (see the type's
+    /// docs). A caller holding model coordinates passes them through
+    /// [`RenderOrigin::to_render`](crate::kernel::tess::RenderOrigin::to_render)
+    /// first.
     pub fn line(&mut self, a: DVec3, b: DVec3, color: [f32; 4], depth: OverlayDepth) {
         let bucket = match depth {
             OverlayDepth::Tested => &mut self.depth_tested,
@@ -257,8 +297,8 @@ impl OverlayLines {
         }
     }
 
-    /// Append `points` as a connected run of segments. Fewer than two points
-    /// emits nothing.
+    /// Append `points` — render space, as everywhere here — as a connected run
+    /// of segments. Fewer than two points emits nothing.
     pub fn polyline(&mut self, points: &[DVec3], color: [f32; 4], depth: OverlayDepth) {
         for pair in points.windows(2) {
             self.line(pair[0], pair[1], color, depth);
@@ -266,17 +306,27 @@ impl OverlayLines {
     }
 
     /// Append the face-boundary edges of `mesh` (see [`MeshData::edges`]),
-    /// transformed from mesh-local space into the world by `transform`.
+    /// placed by `placement`.
     ///
-    /// `transform` is the same `DMat4` the object carries, so a wireframe lines
-    /// up with the solid it outlines to the precision of the shared narrowing.
+    /// **[`RenderPlacement`], not a bare `DMat4`, is the whole of `0.8b`'s space
+    /// decision expressed where it can be checked.** It is the same placement
+    /// the object carries, so a wireframe lands on the solid it outlines to the
+    /// precision of the shared narrowing — and because the type names render
+    /// space, a model-space matrix cannot reach here by being the right shape.
+    /// Feeding a render-space mesh through a model-space transform is precisely
+    /// what this signature used to allow, and the result draws perfectly at a
+    /// zero origin and one full offset away at any other.
+    ///
+    /// A mesh straight from [`kernel::tess`](crate::kernel::tess) already
+    /// carries the offset, so its placement is [`RenderPlacement::IDENTITY`].
     pub fn wireframe(
         &mut self,
         mesh: &MeshData,
-        transform: &DMat4,
+        placement: RenderPlacement,
         color: [f32; 4],
         depth: OverlayDepth,
     ) {
+        let transform = placement.matrix();
         for [a, b] in mesh.edges() {
             let pa = Vec3::from_array(mesh.vertices[a as usize].position);
             let pb = Vec3::from_array(mesh.vertices[b as usize].position);
@@ -298,7 +348,7 @@ mod tests {
     use crate::kernel::tol::Tolerance;
     use crate::kernel::topo::id::FeatureId;
     use crate::kernel::topo::Topology;
-    use glam::DVec2;
+    use glam::{DMat4, DVec2};
 
     const COLOR: [f32; 3] = [0.6, 0.6, 0.6];
     const RGBA: [f32; 4] = [1.0, 0.5, 0.25, 1.0];
@@ -317,6 +367,14 @@ mod tests {
     /// a triangulation diagonal inside a cap is used twice and `edges()` drops
     /// it.
     fn prism_mesh(footprint: &[DVec2], height: f64) -> MeshData {
+        prism_mesh_at(footprint, height, RenderOrigin::ZERO)
+    }
+
+    /// [`prism_mesh`] against an explicit render origin, for the one test that
+    /// is *about* the offset. Everything else takes `RenderOrigin::ZERO`, where
+    /// model space and render space coincide and the distinction cannot be
+    /// measured.
+    fn prism_mesh_at(footprint: &[DVec2], height: f64, origin: RenderOrigin) -> MeshData {
         let tol = Tolerance::default();
         let mut topo = Topology::new();
         let ring: Vec<DVec3> = footprint.iter().map(|p| p.extend(0.0)).collect();
@@ -328,8 +386,16 @@ mod tests {
             &tol,
         )
         .expect("a closed footprint extrudes");
-        tessellate_solid(&topo, solid, RenderOrigin::ZERO, &tol)
-            .expect("a straight-edged solid meshes")
+        tessellate_solid(&topo, solid, origin, &tol).expect("a straight-edged solid meshes")
+    }
+
+    /// Axis-aligned bounds of a run of overlay vertices, or `None` when empty.
+    fn line_bounds(vertices: &[LineVertex]) -> Option<(Vec3, Vec3)> {
+        let first = Vec3::from_array(vertices.first()?.position);
+        Some(vertices.iter().fold((first, first), |(lo, hi), v| {
+            let p = Vec3::from_array(v.position);
+            (lo.min(p), hi.max(p))
+        }))
     }
 
     /// The cuboid the deleted `primitives::box_solid` built: centred on the
@@ -511,7 +577,10 @@ mod tests {
         let mut lines = OverlayLines::new();
         lines.wireframe(
             &mesh,
-            &DMat4::from_translation(offset),
+            // A model-space placement at a zero origin, which is what
+            // `from_model` reduces to there — the mesh is `RenderOrigin::ZERO`'s,
+            // so the two spaces coincide and this stays a pure transform test.
+            RenderPlacement::from_model(RenderOrigin::ZERO, DMat4::from_translation(offset)),
             RGBA,
             OverlayDepth::Tested,
         );
@@ -528,6 +597,53 @@ mod tests {
                 "{p} escaped the mesh bounds"
             );
             assert_eq!(v.color, RGBA);
+        }
+    }
+
+    #[test]
+    fn a_wireframe_coincides_with_its_mesh_under_a_moved_render_origin() {
+        // `0.8b`'s invariant: the render origin is subtracted exactly once on the
+        // path from a solid to a line vertex. At `RenderOrigin::ZERO` a wireframe
+        // that subtracts twice, once, or never all land in the same place, so a
+        // fixture at the origin would assert nothing — the vacuity trap `TOOL-2`
+        // and `TOOL-18` both hit. This one sits ~15 km out and derives the origin
+        // the application would derive for it.
+        let footprint = [
+            DVec2::new(12345.6789, -9876.54321),
+            DVec2::new(12355.6789, -9876.54321),
+            DVec2::new(12355.6789, -9866.54321),
+            DVec2::new(12345.6789, -9866.54321),
+        ];
+        let model_lo = DVec3::new(12345.6789, -9876.54321, 0.0);
+        let model_hi = DVec3::new(12355.6789, -9866.54321, 3.0);
+        let origin = RenderOrigin::for_bounds(model_lo, model_hi).expect("finite bounds");
+        assert!(
+            origin.offset().length() > 1.0e3,
+            "the fixture must actually move the origin, or this test is vacuous"
+        );
+
+        let mesh = prism_mesh_at(&footprint, 3.0, origin);
+        let mut lines = OverlayLines::new();
+        lines.wireframe(&mesh, RenderPlacement::IDENTITY, RGBA, OverlayDepth::Tested);
+
+        let (mesh_lo, mesh_hi) = mesh.bounds().expect("the prism has bounds");
+        let (lo, hi) = line_bounds(lines.depth_tested()).expect("the wireframe has bounds");
+        // Exactly, not within a tolerance: an identity placement carries an f32
+        // mesh position out to f64 and back unchanged, so "the wireframe outlines
+        // the solid" is equality here and any drift is a real second operation.
+        assert_eq!((lo, hi), (mesh_lo, mesh_hi), "the wireframe left its mesh");
+
+        // ...and the space they share is *render* space. Widening back through
+        // the origin lands on the model box, which is what rules out the other
+        // failure: an overlay that never had the offset subtracted would sit at
+        // the model coordinates already, and one that had it subtracted twice
+        // would sit ~15 km the other side of the render origin.
+        for (line, model) in [(lo, model_lo), (hi, model_hi)] {
+            let widened = origin.to_model(line.as_dvec3());
+            assert!(
+                (widened - model).length() < 1.0e-3,
+                "{widened} is not {model} widened back through the origin"
+            );
         }
     }
 

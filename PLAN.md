@@ -7250,8 +7250,13 @@ producer seam — this row is a CONSUMER of that seam.
 the acquisition loop runs pointer input through snap (`3.0`) then constraints
 (`3.1`), per Rhino's precedence (a snap hit wins over Ortho — record it where
 the loop lives); a rubber-band line from the reference to the live point and a
-snap-marker glyph draw through the overlay path `0.8b` established (WORLD
-space, offset subtracted at its one narrowing point); `SnapBar.svelte` (new
+snap-marker glyph draw through the overlay path `0.8b` established (**RENDER
+space** — corrected by `0.8b`, 2026-08-08: this line was written against the
+answer that row was expected to take and it took the other one. `OverlayLines`
+does *not* subtract the offset; a producer holding model-space points — which
+the acquisition loop's are — converts with `RenderOrigin::to_render` on the way
+in, or the rubber band and the marker draw one offset away from the cursor with
+no error anywhere); `SnapBar.svelte` (new
 file) mounted in `AppShell.svelte`, with per-kind osnap toggles and
 Ortho/Planar toggles whose state crosses by the D29 mirror pattern — the UI
 pulls after input, and no per-frame work crosses the boundary (invariant 6:
@@ -7274,6 +7279,36 @@ constraint applies" — so the loop passes it straight through.
 **D12 room.** SmartTrack: the overlay channel and the reference-point seam
 (named in `3.1`/`3.2`) are where inference lines arrive; nothing here may
 hardcode "exactly one rubber-band segment" into the producer calls it makes.
+
+### 1.4 — the wireframe view mode reaches the UI (filed by `0.8b`, 2026-08-08)
+
+**Evidence.** `0.8b` exported `crate/src/wasm_api.rs#pub fn set_wireframe` and
+`crate/src/wasm_api.rs#pub fn is_wireframe`, and nothing under `src/` calls
+either — `Toolbar.svelte` reaches the app through
+`src/lib/aurora/state.svelte.ts#setProjection(projection: Projection)` and its
+neighbours, and there is no such wrapper for this one. So the mode works and is
+reachable only from the browser console. That is a *smaller* version of the
+defect `0.8b` was promoted to fix (a shipped subsystem with no caller), and it
+is left rather than fixed because `0.8b` owns no chrome file.
+
+**What done looks like.** A toggle in `src/lib/components/Toolbar.svelte`,
+beside the projection and standard-view controls, driving a `setWireframe`
+wrapper on the `aurora` object in `state.svelte.ts` — the same one-line
+pass-through shape `setProjection` and `zoomToFit` already use. It reads its
+initial state from `isWireframe` rather than assuming `false`, which is why
+that getter exists: the app owns the view mode and the chrome must not keep a
+second copy of it (the bug pattern `2.1` fixed for object ids).
+
+**What it must not do.** Not a render-settings panel, not a per-object
+wireframe, and **not a second producer** — selection outline and rubber band are
+Feature 2/3 and belong to no row. Nothing in `crate/` is this row's: if the wasm
+surface turns out to be wrong, stop and report rather than widening into
+`wasm_api.rs`, which `1.3`, `3.4`, `4.1` and `SETUP-3` all queue for.
+
+**Ordering.** Deliberately behind `3.4`, the last row that rewrites this chrome.
+Both `1.3` and `3.4` restructure `state.svelte.ts` and `AppShell.svelte`, so
+wiring a toolbar button before them is rework — and it is a leaf either way, so
+nothing waits on it.
 
 ### Rules for every agent
 
