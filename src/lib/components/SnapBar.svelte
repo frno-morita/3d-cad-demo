@@ -1,0 +1,78 @@
+<!--
+  The status bar: object snaps on the left, drawing constraints on the right.
+
+  Rhino's layout, and Rhino's semantics — every button here is a *modeless*
+  toggle. It changes what the next pick means and never runs a command, which is
+  why nothing in this file touches the command line.
+
+  **The core owns every one of these toggles.** This renders `aurora.ortho`,
+  `aurora.planar` and `aurora.snapKinds`, which are read back from Rust after
+  each call rather than set optimistically here: a copy of a toggle in the
+  chrome disagrees with the core the first time anything but a click changes it,
+  and the disagreement is invisible until a pick lands somewhere unexpected.
+-->
+<script lang="ts">
+  import { aurora, SNAP_KINDS } from "$lib/aurora/state.svelte";
+  import { Separator } from "$lib/components/ui/separator";
+  import { Toggle } from "$lib/components/ui/toggle";
+</script>
+
+<footer
+  class="bg-card text-muted-foreground flex h-8 shrink-0 items-center gap-1 border-t px-3 text-xs"
+  data-slot="snapbar"
+>
+  <span class="mr-1 font-medium tracking-wide uppercase">Osnap</span>
+
+  {#each SNAP_KINDS as snap (snap.kind)}
+    <Toggle
+      size="sm"
+      class="h-6 px-2 font-mono text-[11px]"
+      pressed={aurora.snapKinds[snap.kind] ?? false}
+      onPressedChange={(pressed) => aurora.setSnapKind(snap.kind, pressed)}
+      disabled={!aurora.ready}
+      title={snap.title}
+      aria-label={snap.title}
+    >
+      {snap.label}
+    </Toggle>
+  {/each}
+
+  <Separator orientation="vertical" class="mx-2 !h-4" />
+
+  <Toggle
+    size="sm"
+    class="h-6 px-2 text-[11px]"
+    pressed={aurora.ortho}
+    onPressedChange={(pressed) => aurora.setOrtho(pressed)}
+    disabled={!aurora.ready}
+    title="Constrain the next point to a construction plane axis through the last one"
+    aria-label="Ortho constraint"
+  >
+    Ortho
+  </Toggle>
+
+  <Toggle
+    size="sm"
+    class="h-6 px-2 text-[11px]"
+    pressed={aurora.planar}
+    onPressedChange={(pressed) => aurora.setPlanar(pressed)}
+    disabled={!aurora.ready}
+    title="Hold the next point at the last point's height above the construction plane"
+    aria-label="Planar constraint"
+  >
+    Planar
+  </Toggle>
+
+  <div class="flex-1"></div>
+
+  <!--
+    Grid is listed in the Phase 3 checklist beside Ortho and Planar, and is
+    deliberately absent rather than shown disabled: there is no grid snap in the
+    core, so a button here would be a control that does nothing. Adding one when
+    it exists is additive; withdrawing a toggle a user has come to rely on is
+    not.
+  -->
+  <span class="font-mono">
+    {aurora.ortho || aurora.planar ? "constrained" : "free"}
+  </span>
+</footer>

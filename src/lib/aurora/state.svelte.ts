@@ -24,7 +24,7 @@ import type { ObjectHandle, PromptState } from "../../../pkg/aurora.js";
 // so this adds a named binding rather than an edge. `bridge.ts` re-exports
 // `Projection` and `StandardView` and would be the tidier door, but it is not
 // this row's file.
-import { PromptKey, PromptMode } from "../../../pkg/aurora.js";
+import { PromptKey, PromptMode, SnapKind } from "../../../pkg/aurora.js";
 
 export type Status = "idle" | "initializing" | "ready" | "unsupported" | "error";
 
@@ -76,6 +76,27 @@ const SEED_OBJECTS: ReadonlyArray<{ kind: string; detail: string }> = [
 
 /** Used when the seed grows a shape before this list learns its name. */
 const UNNAMED_SEED_OBJECT = { kind: "Object", detail: "Seed scene" } as const;
+
+/**
+ * The object snaps the snap bar offers, in the core's own priority order.
+ *
+ * **The order and the membership are the core's, not a choice made here**: this
+ * is `SnapKind::ALL`, and the enum is imported rather than re-spelled, so a kind
+ * added in Rust fails to type-check here until it is listed. Only the labels are
+ * the chrome's — Rhino's abbreviations, which is what a CAD user is scanning for.
+ *
+ * Which of them are *armed* is not here and must not be: that is core state, and
+ * `AuroraState.snapKinds` reads it back.
+ */
+export const SNAP_KINDS: ReadonlyArray<{ kind: SnapKind; label: string; title: string }> = [
+  { kind: SnapKind.End, label: "End", title: "Snap to an edge endpoint" },
+  { kind: SnapKind.Mid, label: "Mid", title: "Snap to an edge midpoint" },
+  { kind: SnapKind.Center, label: "Cen", title: "Snap to an arc centre" },
+  { kind: SnapKind.Quadrant, label: "Quad", title: "Snap to an arc quadrant" },
+  { kind: SnapKind.Perpendicular, label: "Perp", title: "Snap perpendicular from the last point" },
+  { kind: SnapKind.Tangent, label: "Tan", title: "Snap tangent from the last point" },
+  { kind: SnapKind.Near, label: "Near", title: "Snap to the nearest point on an edge" },
+];
 
 /**
  * The command prompt as the widget sees it: a plain value, with no `free()` and
@@ -168,6 +189,17 @@ export class AuroraState {
    * why the three `command*` methods below all end the same way.
    */
   prompt = $state<Prompt>(idlePrompt());
+  /**
+   * The drawing constraints and object snaps, as the core holds them.
+   *
+   * Mirrors of core state, refreshed after every call that could change one —
+   * never a second source of truth. The core is asked on mount
+   * (`refreshPointerSettings`) rather than initialised to a guess here, so the
+   * bar shows what is actually armed even though the defaults live in Rust.
+   */
+  ortho = $state(false);
+  planar = $state(false);
+  snapKinds = $state<Record<SnapKind, boolean>>({} as Record<SnapKind, boolean>);
 
   #aurora: Aurora | null = null;
 
@@ -192,6 +224,7 @@ export class AuroraState {
       this.status = "ready";
       this.seedExampleScene();
       this.refreshPrompt();
+      this.refreshPointerSettings();
     } catch (error) {
       this.status = "error";
       this.errorMessage = error instanceof Error ? error.message : String(error);
@@ -282,12 +315,91 @@ export class AuroraState {
   /**
    * Re-read the prompt without submitting anything.
    *
-   * What the widget renders on mount. It is also the read for anything that
-   * changes the prompt without input — a tool asking its next question, once
-   * Phase 3's tool contract lands.
+   * What the widget renders on mount, and the read for anything that changes
+   * the prompt without input — a tool asking its next question, which since
+   * `3.4` is every drawing command.
    */
   refreshPrompt(): void {
     this.prompt = readPrompt(this.#aurora?.commandState());
+  }
+
+  /**
+   * Tell the core where the pointer is, in **device pixels** within the canvas
+   * — the same units `resize` takes.
+   *
+   * The core decides what that means: it snaps to model geometry, or falls back
+   * to the construction plane with Ortho and Planar applied, and draws the
+   * rubber band and snap marker itself on its next frame. Nothing comes back,
+   * and nothing needs to: the preview is drawn in Rust, so this crosses the
+   * boundary once per pointer event rather than once per frame (invariant 6).
+   *
+   * Cheap when idle — the core skips the whole query unless a command is
+   * actually asking for a point.
+   */
+  pointerMove(xDevicePx: number, yDevicePx: number): void {
+    this.#aurora?.pointerMove(xDevicePx, yDevicePx);
+  }
+
+  /**
+   * Forget where the pointer was: it left the canvas, or a camera drag started.
+   *
+   * Without it the last rubber band stays on screen anchored to a cursor that
+   * is no longer there, and swings around the model while orbiting as though it
+   * were geometry.
+   */
+  clearPointer(): void {
+    this.#aurora?.clearPointer();
+  }
+
+  /**
+   * Switch a drawing constraint on or off, and re-read what the core now holds.
+   *
+   * **Read back rather than assumed.** The core owns the toggle (the same rule
+   * `isWireframe` follows), so this assigns from `is*` rather than from the
+   * argument: two copies of a toggle disagree the first time anything but a
+   * click changes one.
+   */
+  setOrtho(on: boolean): void {
+    this.#aurora?.setOrtho(on);
+    this.#readConstraints();
+  }
+
+  setPlanar(on: boolean): void {
+    this.#aurora?.setPlanar(on);
+    this.#readConstraints();
+  }
+
+  /**
+   * Arm or disarm one kind of object snap.
+   *
+   * Per kind, because that is what a snap bar is: `End` on and `Near` off is
+   * the state the core ships, and no boolean expresses it. Every kind off *is*
+   * snapping off — there is no separate flag.
+   */
+  setSnapKind(kind: SnapKind, on: boolean): void {
+    this.#aurora?.setSnapKind(kind, on);
+    this.#readSnapKinds();
+  }
+
+  /** Re-read every pointer setting the core holds. What the snap bar mounts on. */
+  refreshPointerSettings(): void {
+    this.#readConstraints();
+    this.#readSnapKinds();
+  }
+
+  #readConstraints(): void {
+    this.ortho = this.#aurora?.isOrtho() ?? false;
+    this.planar = this.#aurora?.isPlanar() ?? false;
+  }
+
+  #readSnapKinds(): void {
+    const aurora = this.#aurora;
+    // A fresh object, not a mutation: `$state` tracks the assignment, and
+    // writing into the old one would leave a bar that only updates when
+    // something else happens to re-render it.
+    this.snapKinds = Object.fromEntries(
+      SNAP_KINDS.map(({ kind }) => [kind, aurora?.isSnapKind(kind) ?? false]),
+    ) as Record<SnapKind, boolean>;
   }
 
   /**
@@ -345,4 +457,4 @@ function fmt(value: number): string {
 }
 
 export const aurora = new AuroraState();
-export { Projection, PromptMode, StandardView };
+export { Projection, PromptMode, SnapKind, StandardView };

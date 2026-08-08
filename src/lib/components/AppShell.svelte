@@ -1,6 +1,7 @@
 <script lang="ts">
   import CommandLine from "./CommandLine.svelte";
   import ObjectPanel from "./ObjectPanel.svelte";
+  import SnapBar from "./SnapBar.svelte";
   import Toolbar from "./Toolbar.svelte";
   import Viewport from "./Viewport.svelte";
 </script>
@@ -18,4 +19,10 @@
     </div>
     <ObjectPanel />
   </main>
+  <!--
+    Below the viewport, which is where Rhino puts the snap bar: it reports and
+    changes what the *next pick* will mean, so it belongs beside the drawing
+    area rather than up with the view controls.
+  -->
+  <SnapBar />
 </div>

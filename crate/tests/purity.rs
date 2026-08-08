@@ -2066,7 +2066,7 @@ struct MirrorPair {
 /// made it an imported TypeScript interface over a plain JS object rather than a
 /// Rust type, so there is no second declaration to drift from. Its shape is
 /// pinned where it is written, in `wasm_api.rs`'s `typescript_custom_section`.
-const MIRRORS: [MirrorPair; 4] = [
+const MIRRORS: [MirrorPair; 5] = [
     MirrorPair {
         file: "camera.rs",
         pure: "pub enum Projection",
@@ -2086,6 +2086,11 @@ const MIRRORS: [MirrorPair; 4] = [
         file: "command/session.rs",
         pure: "pub struct PromptState",
         mirror: "pub struct PromptState",
+    },
+    MirrorPair {
+        file: "snap.rs",
+        pure: "pub enum SnapKind",
+        mirror: "pub enum SnapKind",
     },
 ];
 

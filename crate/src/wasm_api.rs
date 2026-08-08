@@ -110,18 +110,22 @@ use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
 use crate::camera::{self, OrbitCamera};
+use crate::command::acquire::{
+    marker_ring, ndc_from_pixels, screen_axes, Acquire, Acquired, PointerView,
+};
 use crate::command::history::{History, Snapshot};
 use crate::command::registry::{CommandId, CommandSpec, Registry};
 use crate::command::session::{self, CommandEvent, Reply, Session};
+use crate::command::tools::{FeatureSeq, Line, ToolContext, ToolRunner};
 use crate::geometry::seed;
 use crate::geometry::OverlayDepth;
 use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
-use crate::kernel::topo::id::FeatureId;
 use crate::kernel::topo::{validate_solid, SolidId, Topology};
 use crate::renderer::Renderer;
 use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};
+use crate::snap;
 
 /// Default colour applied to new objects (a neutral architectural grey).
 ///
@@ -137,6 +141,28 @@ const DEFAULT_COLOR: [f32; 4] = [0.72, 0.73, 0.76, 1.0];
 /// visible only on the silhouette, which reads as a broken wireframe rather than
 /// as a subtle one.
 const WIREFRAME_COLOR: [f32; 4] = [0.15, 0.16, 0.18, 0.85];
+
+/// Colour of the rubber-band line from the last picked point to the pointer.
+///
+/// Drawn [`OverlayDepth::OnTop`], unlike the wireframe: a preview is not part of
+/// the model and must not be hidden by the model it is being drawn against —
+/// half a rubber band disappearing behind a wall reads as the tool having lost
+/// the pick.
+const RUBBER_BAND_COLOR: [f32; 4] = [0.98, 0.76, 0.24, 0.9];
+
+/// Colour of the object-snap marker. Deliberately not
+/// [`RUBBER_BAND_COLOR`]: the marker is the answer to "what will this click
+/// take?", and a user scanning for it should not have to distinguish it from the
+/// line it sits on the end of.
+const SNAP_MARKER_COLOR: [f32; 4] = [0.24, 0.84, 0.98, 1.0];
+
+/// Half-width of the snap marker, in device pixels.
+///
+/// Converted to metres per frame through
+/// [`OrbitCamera::pixels_per_metre_at`], so the glyph is a constant size on
+/// screen at any zoom — the rule `4.0`'s gumball follows, and the only one that
+/// makes a marker readable at both 1 m and 1 km.
+const SNAP_MARKER_HALF_PX: f64 = 6.0;
 
 /// Where a solid this file creates sits, in render space.
 ///
@@ -397,41 +423,105 @@ impl From<PromptState> for session::PromptState {
     }
 }
 
-/// The canonical name of the one command this build performs.
+/// JS-facing mirror of [`snap::SnapKind`]: one kind of object snap, as the snap
+/// bar's checkboxes name them.
+///
+/// **An enum rather than the bitset itself**, for the reason [`PromptKey`] is an
+/// enum rather than a key string. [`SnapKindSet`](crate::snap::SnapKindSet) is a `u32` whose bit positions
+/// are `SnapKind`'s discriminants, and crossing it as a number would put a
+/// second copy of that encoding in TypeScript — the chrome would have to know
+/// that `End` is bit 0, and a variant reordered in Rust would silently re-point
+/// every checkbox. Crossing the *kind* instead means the encoding never leaves
+/// this crate.
+///
+/// The variants and their order are the JS ABI — see the note above the other
+/// mirrors, and `crate/tests/purity.rs`, which fails if this list and
+/// `snap.rs`'s stop matching.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SnapKind {
+    End,
+    Mid,
+    Center,
+    Quadrant,
+    Perpendicular,
+    Tangent,
+    Near,
+}
+
+impl From<snap::SnapKind> for SnapKind {
+    fn from(value: snap::SnapKind) -> Self {
+        match value {
+            snap::SnapKind::End => Self::End,
+            snap::SnapKind::Mid => Self::Mid,
+            snap::SnapKind::Center => Self::Center,
+            snap::SnapKind::Quadrant => Self::Quadrant,
+            snap::SnapKind::Perpendicular => Self::Perpendicular,
+            snap::SnapKind::Tangent => Self::Tangent,
+            snap::SnapKind::Near => Self::Near,
+        }
+    }
+}
+
+impl From<SnapKind> for snap::SnapKind {
+    fn from(value: SnapKind) -> Self {
+        match value {
+            SnapKind::End => Self::End,
+            SnapKind::Mid => Self::Mid,
+            SnapKind::Center => Self::Center,
+            SnapKind::Quadrant => Self::Quadrant,
+            SnapKind::Perpendicular => Self::Perpendicular,
+            SnapKind::Tangent => Self::Tangent,
+            SnapKind::Near => Self::Near,
+        }
+    }
+}
+
+/// The canonical name of the one command the **app itself** performs.
 ///
 /// A constant because [`command_registry`] registers it and [`App::perform`]
 /// dispatches on it, and a command registered under a name nothing performs is
 /// a mode the user can enter and not leave.
 const ZOOM_EXTENTS: &str = "ZoomExtents";
 
-/// The application's one [`Registry`].
+/// The application's one [`Registry`], and the [`ToolRunner`] that drives the
+/// tools in it.
 ///
-/// **Short on purpose, and short because of `D12` rather than because Phase 1 is
-/// unfinished.** A registered name is an accepted input, and accepting one is
-/// backwards-compatible while withdrawing one is not — so this holds only what
-/// the app can actually carry out today. Everything else on the roadmap is
-/// already owned: `Delete`, `SelAll`, `SelNone`, `Hide`, `Show` and `Lock` are
-/// Phase 2's (`2.3`), and the six drawing tools are Phase 3's — `3.4`'s brief
-/// says in as many words that it is the row which "includes the Phase 3 tool
-/// specs" in this registry. Registering those names here would hand the user six
-/// commands that start, ask nothing and end.
+/// **Two halves, and only one of them is a list of names.** A drawing tool is
+/// registered through [`ToolRunner::register`], which puts the spec in the
+/// registry and the factory in the runner in one call — so a command cannot
+/// reach the user with no behaviour behind it by someone forgetting a line
+/// (`3.2` built it that way for exactly this call site). `ZoomExtents` is the
+/// other half: the app performs it directly, because it moves the camera and a
+/// camera is not something a `Tool` may write.
 ///
-/// `ZoomExtents` qualifies on all three counts: the app performs it today
-/// ([`App::zoom_to_fit`]), it belongs to no later row, and it is Rhino's own
-/// name for the operation, so it is not a coinage that has to be walked back.
+/// **Still short, and still because of `D12`.** A registered name is an accepted
+/// input; accepting one is backwards-compatible and withdrawing one is not, so
+/// this holds only what the app can carry out today. `Delete`, `SelAll`,
+/// `SelNone`, `Hide`, `Show` and `Lock` are `2.3`'s. Of Phase 3's six tools only
+/// `Line` exists — `ExtrudeCrv` and `Box` are `3.3`'s and the remaining three
+/// are the fan-out row after it — and registering their names here before their
+/// tools exist would hand the user commands that start, ask nothing and never
+/// end.
 ///
-/// A refused insert is logged and skipped rather than panicking: `insert`
-/// refuses a name the parser cannot read back as a bare word, which is a
-/// programming error in this function, and taking the whole renderer down at
-/// startup for it would trade a missing command for a blank page.
-fn command_registry() -> Registry {
+/// A refused registration is logged and skipped rather than panicking: `insert`
+/// refuses a duplicate name or one the parser cannot read back as a bare word,
+/// which is a programming error in this function, and taking the whole renderer
+/// down at startup for it would trade a missing command for a blank page.
+fn command_registry() -> (Registry, ToolRunner) {
     let mut registry = Registry::new();
+    let mut runner = ToolRunner::new();
+
+    if let Err(error) = runner.register::<Line>(&mut registry) {
+        log::error!("aurora: tool not registered: {error}");
+    }
     for spec in [CommandSpec::new(ZOOM_EXTENTS).alias("ze")] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
         }
     }
-    registry
+
+    (registry, runner)
 }
 
 /// One solid the document holds, and how it is drawn.
@@ -481,7 +571,16 @@ struct App {
     solids: Vec<DocumentSolid>,
     /// Next feature id. Monotonic across `clearObjects`, so two solids never
     /// share a `PersistentName` derivation within one session.
-    next_feature: u32,
+    ///
+    /// **One issuer per `Topology`, and this is it** — `3.3`'s
+    /// [`FeatureSeq`](crate::command::tools::FeatureSeq) says why and names this
+    /// field as the one to hand over. The app's own `add_solid` path and every
+    /// minting tool draw from the same counter, because two issuers would both
+    /// mint `FeatureId(1)` into one topology and give two derivations the same
+    /// [`PersistentName`](crate::kernel::topo::id::PersistentName). It is
+    /// deliberately **not** in the [`Snapshot`], so undo cannot rewind it and
+    /// reissue a name over different geometry.
+    features: FeatureSeq,
     /// Whether every drawn solid gets its face-boundary edges outlined.
     ///
     /// **Off by default**, which is why the field exists rather than the
@@ -492,9 +591,42 @@ struct App {
     /// input resolution and the prompt text; owns no geometry, which is what
     /// keeps `command/` testable on the host with no document and no browser.
     session: Session,
-    /// The undo ring. Fed by [`App::dispatch`] and by nothing else, so "one
-    /// record per completed command" holds without any call site knowing it.
+    /// The undo ring. Fed by [`ToolRunner`] and by nothing else since `3.4`, so
+    /// "one record per completed command" holds without any call site knowing
+    /// it.
     history: History,
+    /// The drawing tools, and the session-scoped curves they write.
+    ///
+    /// Beside the [`Session`] rather than inside it: `1.1`'s session owns
+    /// modality and input resolution and deliberately runs nothing, and the
+    /// runner is what turns a reply into a tool step.
+    runner: ToolRunner,
+    /// Pointer settings: which snaps are armed and which constraints are on.
+    ///
+    /// **Here because `Session` holds neither** (`D38`, and `3.1` says so): the
+    /// session carries the active CPlane and the last point, and constraint
+    /// state is the status bar's. `Acquire` is `Copy` and holds no borrow, so
+    /// this costs a field.
+    acquire: Acquire,
+    /// The point under the pointer, as of the last pointer event, or `None` when
+    /// nothing is being drawn.
+    ///
+    /// **State, and deliberately so, in a file that otherwise keeps none.** The
+    /// preview is redrawn every frame from the render loop while the pointer
+    /// events that produce it arrive at their own rate, so the last acquired
+    /// point has to survive between them. Invariant 6 is not strained by this:
+    /// nothing crosses the boundary per frame, and this is written by the
+    /// pointer events that already cross.
+    preview: Option<Acquired>,
+    /// Viewport size in device pixels, as [`Aurora::resize`] was last given it.
+    ///
+    /// Kept because the pointer path needs it and the renderer publishes only
+    /// its aspect ratio: an NDC conversion needs the width, and the snap radius
+    /// and the marker size are both measured against the height. Device pixels,
+    /// which is the unit `resize` is called in and the unit
+    /// [`snap::Snapper::radius_px`] is documented in — there is one pixel space
+    /// at this boundary and this is it.
+    viewport_px: (f64, f64),
 }
 
 impl App {
@@ -615,7 +747,24 @@ impl App {
     /// pass per drawn solid per frame, and it is paid only while the toggle is
     /// on. If that ever shows up in a profile, the answer is a revision stamp on
     /// `Topology` — not a copy of the lines here.
+    ///
+    /// **The producers are separate functions and the clear is not one of
+    /// them.** There are two now — the wireframe view mode and `3.4`'s drawing
+    /// preview — and they are independent: a rubber band must not vanish because
+    /// the wireframe is off. Clearing once here, and never inside a producer, is
+    /// what lets a third be added by adding a call.
     fn rebuild_overlay(&mut self) {
+        // Unconditionally, before any producer runs: the previous frame's lines
+        // are still in there, so a producer that returns early would otherwise
+        // leave its last frame on screen after it stopped drawing.
+        self.renderer.overlay.clear();
+        self.draw_wireframe();
+        self.draw_preview();
+    }
+
+    /// Outline every drawn solid with its face-boundary edges, if the view mode
+    /// is on. Does not clear: see [`App::rebuild_overlay`].
+    fn draw_wireframe(&mut self) {
         // Destructured because the overlay lives in `renderer` while the meshes
         // live in `meshes`, and both are needed mutably at once.
         let App {
@@ -630,10 +779,6 @@ impl App {
         } = self;
         let topo = &state.topology;
 
-        // Unconditionally, before the toggle is read: the previous frame's lines
-        // are still in there, so an early return without this leaves a wireframe
-        // on screen after it is switched off.
-        renderer.overlay.clear();
         if !*wireframe {
             return;
         }
@@ -695,58 +840,70 @@ impl App {
         }
     }
 
-    /// Feed one event to the session and act on what it replies.
+    /// Feed one event to the command line, through the tool runner.
     ///
-    /// **This is the coroutine's caller**, and it is deliberately the only one:
-    /// `command/session.rs` reports what happened and leaves the next move to
-    /// whoever owns the geometry, which is this file.
+    /// **The runner is the caller of the session's coroutine, and this is the
+    /// caller of the runner.** `3.2` wrote the ask/answer/commit loop once so
+    /// that no tool has to remember the undo rule; routing every event through
+    /// it is what makes that true of the *application* and not only of the
+    /// tests. `Session::handle` is called inside [`ToolRunner::handle`] and no
+    /// longer here — two callers would be two state machines.
     ///
-    /// The only move it makes today is the one `session.rs` documents for a
-    /// command that asks nothing — run it and [`Session::finish`] it in the same
-    /// turn. That is not a simplification of the general case, it is the whole
-    /// of what this build can do: `CommandSpec` carries no execution closure, so
-    /// a command that *asks* something needs the tool contract `3.2` owns, and
-    /// inventing a second one here is what that row exists to prevent. When it
-    /// lands, the `Started` arm below is where a tool's first
-    /// [`Prompt`](session::Prompt) is asked instead.
+    /// **There is now exactly one caller of [`History::record`] in the whole
+    /// crate, and it is not this one** (**D48**). This function used to gate a
+    /// record on a `bool` returned by `App::perform`, meaning "did this change
+    /// the `Snapshot`" — the ring holds `Snapshot`s, so a command that changed
+    /// something outside one would push a snapshot identical to the last and
+    /// cost the user a Ctrl+Z that appears to do nothing. The runner states that
+    /// same rule with a type, [`Effect::Model`](crate::command::tools::Effect),
+    /// and `1.3` recorded in writing that the type is the one that survives. So
+    /// the `bool` is gone, and with it the second call site `1.2` put in one
+    /// place.
     ///
-    /// Every reply goes through [`History::record`], which reads the reply and
-    /// takes a record only for a completion. So a cancelled command records
-    /// nothing without this function knowing that rule.
-    ///
-    /// **Two conditions gate a record, and they are not the same condition**
-    /// (**D48**, taken by `3.2` on the tool path the same day). `record` decides
-    /// whether the *reply* is a completion, which keeps Rhino's rule in `1.2`'s
-    /// file; this function decides whether there is anything to record at all,
-    /// because the ring holds [`Snapshot`]s and a command that changed something
-    /// outside one would push a snapshot identical to the last — a Ctrl+Z that
-    /// appears to do nothing. `ZoomExtents` moves the camera, which is not in a
-    /// `Snapshot` and which Rhino does not undo either.
-    ///
-    /// `command/tools/runner.rs` states the same rule with a type,
-    /// `Effect::Model`, and that is the one that survives: when `3.4` routes
-    /// commands through the runner, [`App::perform`] and its `bool` go with it.
+    /// The one thing left for this function is the command the runner has no
+    /// tool for. `ToolRunner::handle` deliberately leaves such a command
+    /// *running* — it belongs to whoever else drives the session, which is this
+    /// file — so [`App::perform`] carries it out and ends it.
     fn dispatch(&mut self, event: CommandEvent) {
-        let reply = self.session.handle(event);
-        if let Reply::Started(id) = reply {
-            let touched_model = self.perform(id);
-            let finished = self.session.finish();
-            if touched_model {
-                self.history.record(&finished, &self.state);
-            }
-            return;
+        let App {
+            session,
+            state,
+            history,
+            runner,
+            features,
+            ..
+        } = self;
+        let outcome = runner.handle(
+            event,
+            &mut ToolContext {
+                session,
+                state,
+                history,
+                features,
+            },
+        );
+
+        // A tool that refuses to commit says why in the kernel's own terms
+        // (`ToolError`), and the command has already ended by the time it does.
+        // Logged rather than surfaced in the prompt: `PromptState::error` is the
+        // session's field for a *refused input*, and writing a commit failure
+        // into it would need `Session::ask` on a command that is over.
+        if let Some(Err(error)) = &outcome.commit {
+            log::warn!("aurora: the command could not be completed: {error}");
         }
-        // Unreachable as a `Completed` in this build -- every command here
-        // starts and ends inside the arm above, so nothing is ever left running
-        // for Enter to end. It is written as the general case because that is
-        // the path a prompting tool ends on, and `record` ignores every other
-        // reply.
-        self.history.record(&reply, &self.state);
+
+        // Three states are distinguishable here and only one of them is ours: a
+        // tool asked a question (the runner is running), a tool ran and
+        // committed (`commit` is `Some`), or no tool exists for the command —
+        // which is the only case this file performs.
+        if let Reply::Started(id) = outcome.reply {
+            if !self.runner.is_running() && outcome.commit.is_none() {
+                self.perform(id);
+            }
+        }
     }
 
-    /// Carry out a command that has just started, and report whether it changed
-    /// the [`Snapshot`] the undo ring holds — which is what decides whether a
-    /// record is taken (**D48**; see [`App::dispatch`]).
+    /// Carry out a command that has no tool behind it, and end it.
     ///
     /// Dispatch is on the **canonical name**, not on the [`CommandId`]: an id is
     /// opaque and scoped to the registry that issued it, so there is nothing
@@ -754,30 +911,123 @@ impl App {
     /// the registry as an owned `String` because performing the command needs
     /// `&mut self` and the borrow of the spec would still be live.
     ///
-    /// The fallback arm is not dead code: it fires if
-    /// [`command_registry`] ever registers a name this match does not answer,
-    /// which would otherwise leave the user in a mode with no way out but
-    /// Escape.
-    fn perform(&mut self, id: CommandId) -> bool {
-        let Some(name) = self
+    /// **No undo record, on any path** — see [`App::dispatch`]. `ZoomExtents`
+    /// moves the camera, which is not in a [`Snapshot`] and which Rhino does not
+    /// undo either; anything here that *did* change the model would be a command
+    /// that should have been a `Tool`, since that is the only route to a record.
+    ///
+    /// The fallback arm is not dead code: it fires if [`command_registry`] ever
+    /// registers a name that neither a tool nor this match answers, which would
+    /// otherwise leave the user in a mode with no way out but Escape. It still
+    /// finishes the command, for that reason.
+    fn perform(&mut self, id: CommandId) {
+        let name = self
             .session
             .registry()
             .get(id)
-            .map(|spec| spec.name().to_owned())
-        else {
-            log::error!("aurora: a command started that its own registry cannot name");
-            return false;
-        };
-        match name.as_str() {
-            ZOOM_EXTENTS => {
-                self.zoom_to_fit();
-                false
-            }
-            other => {
+            .map(|spec| spec.name().to_owned());
+        match name.as_deref() {
+            Some(ZOOM_EXTENTS) => self.zoom_to_fit(),
+            Some(other) => {
                 log::error!("aurora: `{other}` is registered but nothing performs it");
-                false
+            }
+            None => {
+                log::error!("aurora: a command started that its own registry cannot name");
             }
         }
+        self.session.finish();
+    }
+
+    /// Resolve a pointer position, in device pixels within the viewport, to the
+    /// point a pick there would take.
+    ///
+    /// Everything this does that is not DOM-shaped is
+    /// [`crate::command::acquire`]'s, which is where the snap-beats-Ortho
+    /// precedence is written down and tested. What is left here is what only
+    /// this file can do: read the viewport it was resized to, cast the ray from
+    /// the camera it owns, and name the solids that are actually drawn.
+    ///
+    /// `None` when the pointer resolves to nothing — the pointer is above the
+    /// horizon with no snap in range — which is a state the preview renders as
+    /// "no rubber band" rather than as a point somewhere arbitrary.
+    fn acquire_at(&self, x_px: f64, y_px: f64) -> Option<Acquired> {
+        let (width_px, height_px) = self.viewport_px;
+        let ndc = ndc_from_pixels(x_px, y_px, width_px, height_px)?;
+        let ray = self.camera.ray_from_ndc(ndc, self.renderer.aspect())?;
+        // What the pointer may snap to is what the document draws, which is this
+        // list — not everything the `Topology` happens to hold. A solid dropped
+        // for failing to tessellate is not on screen, and snapping to a shape
+        // nobody can see is indistinguishable from a snap misfiring.
+        let solids: Vec<SolidId> = self.solids.iter().map(|entry| entry.solid).collect();
+        self.acquire.point(
+            &self.state.topology,
+            &solids,
+            &PointerView {
+                ray: &ray,
+                camera: &self.camera,
+                viewport_height_px: height_px,
+            },
+            self.session.cplane(),
+            self.session.last_point(),
+            &self.tol,
+        )
+    }
+
+    /// Draw the rubber band and the snap marker for the point under the pointer.
+    ///
+    /// **Render space, and the conversion is the whole of the care needed
+    /// here.** `0.8b` settled that [`OverlayLines`](crate::geometry::OverlayLines)
+    /// does *not* subtract the render origin, and an acquired point is in model
+    /// space — so every point below goes through
+    /// [`RenderOrigin::to_render`]. Skipping it draws the preview one full
+    /// offset away from the cursor with no error reported anywhere, which is the
+    /// failure `0.8b` corrected this row's brief to prevent.
+    ///
+    /// **`OnTop`, unlike the wireframe**: a preview that is occluded by the
+    /// model reads as the tool having lost the pick.
+    ///
+    /// Nothing here hardcodes "exactly one segment": the band is a call per
+    /// segment against the same producer, which is the room `D12` asks to be
+    /// left for SmartTrack's inference lines.
+    fn draw_preview(&mut self) {
+        let Some(preview) = self.preview else {
+            return;
+        };
+        let origin = self.meshes.origin();
+        let live = origin.to_render(preview.point());
+
+        // From the last picked point, which is the session's — not a copy this
+        // file keeps. `None` is the first pick of a command, where a rubber band
+        // would have nothing to stretch from.
+        if let Some(reference) = self.session.last_point() {
+            self.renderer.overlay.line(
+                origin.to_render(reference),
+                live,
+                RUBBER_BAND_COLOR,
+                OverlayDepth::OnTop,
+            );
+        }
+
+        if !preview.is_snapped() {
+            return;
+        }
+        // Constant screen size: metres per pixel *at the marked point*, so the
+        // glyph is the same size whether it is on the near corner or the far one.
+        let (_, height_px) = self.viewport_px;
+        let Some(per_metre) = self
+            .camera
+            .pixels_per_metre_at(preview.point(), height_px)
+            .filter(|scale| *scale > 0.0)
+        else {
+            return;
+        };
+        let Some((right, up)) = screen_axes(&self.camera) else {
+            return;
+        };
+        let ring = marker_ring(live, SNAP_MARKER_HALF_PX / per_metre, right, up);
+        self.renderer
+            .overlay
+            .polyline(&ring, SNAP_MARKER_COLOR, OverlayDepth::OnTop);
     }
 }
 
@@ -895,6 +1145,9 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
 
     log::info!("aurora: initializing WebGPU renderer");
 
+    // Read before the canvas is moved into the renderer, which takes it by
+    // value.
+    let (canvas_width, canvas_height) = (canvas.width(), canvas.height());
     let renderer = Renderer::new(canvas).await.map_err(js_err)?;
     let camera = OrbitCamera::default();
 
@@ -903,6 +1156,11 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
     // original as its live state, which is the shape `1.2a` settled on.
     let state = Snapshot::default();
     let history = History::new(&state);
+    let (registry, runner) = command_registry();
+    // What the canvas already is, so the pointer works before the first resize.
+    // `Renderer::new` configured its surface from these, and a zero here would
+    // make every pointer event refuse until the `ResizeObserver` first fires.
+    let viewport_px = (f64::from(canvas_width), f64::from(canvas_height));
 
     Ok(Aurora {
         inner: Rc::new(RefCell::new(App {
@@ -914,10 +1172,14 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             meshes: TessCache::new(RenderOrigin::ZERO),
             tol: Tolerance::default(),
             solids: Vec::new(),
-            next_feature: 1,
+            features: FeatureSeq::new(),
             wireframe: false,
-            session: Session::new(command_registry()),
+            session: Session::new(registry),
             history,
+            runner,
+            acquire: Acquire::new(),
+            preview: None,
+            viewport_px,
         })),
     })
 }
@@ -981,8 +1243,16 @@ impl Aurora {
     }
 
     /// Match the render targets to a new canvas size, in device pixels.
+    ///
+    /// The size is also kept, because the pointer path needs it: the renderer
+    /// publishes its aspect ratio and not its dimensions, while an NDC
+    /// conversion needs the width and the snap radius needs the height. This is
+    /// the call that defines what a "pixel" means everywhere on this boundary —
+    /// [`Aurora::pointer_move`] is in the same units.
     pub fn resize(&self, width: u32, height: u32) {
-        self.inner.borrow_mut().renderer.resize(width, height);
+        let mut app = self.inner.borrow_mut();
+        app.renderer.resize(width, height);
+        app.viewport_px = (f64::from(width), f64::from(height));
     }
 
     /// Orbit the camera. Deltas are in radians.
@@ -1092,6 +1362,127 @@ impl Aurora {
     #[wasm_bindgen(js_name = commandState)]
     pub fn command_state(&self) -> PromptState {
         self.inner.borrow().session.prompt_state().into()
+    }
+
+    /// Tell the core where the pointer is, in **device pixels** within the
+    /// viewport — the same units [`Aurora::resize`] takes.
+    ///
+    /// This is the acquisition loop's entry point: the ray is cast, object snaps
+    /// are ranked, and — if nothing snapped — the point on the construction
+    /// plane is pulled onto whatever Ortho and Planar allow. What comes of it is
+    /// the rubber band and the snap marker the next frame draws.
+    ///
+    /// **Only while a point is being asked for.** Outside `AwaitingPoint` there
+    /// is no reference to stretch a band from and no pick to preview, so the
+    /// work is skipped and any previous preview is dropped. That is also what
+    /// keeps this cheap: pointer moves are frequent, and orbiting the camera
+    /// with no command running does no snap query at all.
+    ///
+    /// **Returns nothing, deliberately.** A `boolean` "did it snap" is the
+    /// obvious extra and is exactly what `D12` says to reserve rather than
+    /// spend: the marker is drawn on the Rust side where the point already is,
+    /// and the useful answer later is *which kind* it snapped to, which a `bool`
+    /// would have to be widened to carry. Adding a return value to a `void`
+    /// function breaks no caller; changing one does.
+    ///
+    /// Invariant 6 holds: this rides the pointer events that already cross, and
+    /// nothing here runs per frame.
+    #[wasm_bindgen(js_name = pointerMove)]
+    pub fn pointer_move(&self, x_px: f64, y_px: f64) {
+        let mut app = self.inner.borrow_mut();
+        if app.session.mode() != session::Mode::AwaitingPoint {
+            app.preview = None;
+            return;
+        }
+        app.preview = app.acquire_at(x_px, y_px);
+    }
+
+    /// Forget where the pointer was: the cursor left the canvas, or a camera
+    /// drag started.
+    ///
+    /// Without it the last rubber band stays on screen, anchored to a cursor
+    /// that is no longer there — and while orbiting it would swing around the
+    /// model as though it were geometry.
+    #[wasm_bindgen(js_name = clearPointer)]
+    pub fn clear_pointer(&self) {
+        self.inner.borrow_mut().preview = None;
+    }
+
+    /// Switch the Ortho constraint on or off.
+    ///
+    /// Ortho pulls the point onto the construction plane axis through the last
+    /// picked point that it is nearest to — the plane's axes, not the world's.
+    /// It does nothing before the first pick of a command, and it never moves a
+    /// point an object snap produced (`crate/src/command/acquire.rs`).
+    #[wasm_bindgen(js_name = setOrtho)]
+    pub fn set_ortho(&self, on: bool) {
+        self.inner
+            .borrow_mut()
+            .acquire
+            .constraints_mut()
+            .set_ortho(on);
+    }
+
+    /// Is Ortho on?
+    ///
+    /// A getter rather than a flag the chrome keeps, for the reason
+    /// [`Aurora::is_wireframe`] is one: two copies of a toggle disagree the first
+    /// time anything but a click changes it.
+    #[wasm_bindgen(js_name = isOrtho)]
+    pub fn is_ortho(&self) -> bool {
+        self.inner.borrow().acquire.constraints().ortho()
+    }
+
+    /// Switch the Planar constraint on or off.
+    ///
+    /// Planar holds the point at the last picked point's height above the
+    /// construction plane. It commutes with Ortho — `3.1` proved it — so the two
+    /// toggles are independent and neither makes the other redundant.
+    #[wasm_bindgen(js_name = setPlanar)]
+    pub fn set_planar(&self, on: bool) {
+        self.inner
+            .borrow_mut()
+            .acquire
+            .constraints_mut()
+            .set_planar(on);
+    }
+
+    /// Is Planar on?
+    #[wasm_bindgen(js_name = isPlanar)]
+    pub fn is_planar(&self) -> bool {
+        self.inner.borrow().acquire.constraints().planar()
+    }
+
+    /// Arm or disarm one kind of object snap.
+    ///
+    /// Per kind rather than one master switch because that is what a snap bar
+    /// is: `End` on and `Near` off is the state Rhino ships, and it is not
+    /// expressible with a boolean. Turning every kind off *is* snapping off —
+    /// there is no separate flag ([`SnapKindSet::EMPTY`](crate::snap::SnapKindSet::EMPTY)).
+    #[wasm_bindgen(js_name = setSnapKind)]
+    pub fn set_snap_kind(&self, kind: SnapKind, on: bool) {
+        let mut app = self.inner.borrow_mut();
+        let kinds = app.acquire.snap_kinds();
+        let kind = kind.into();
+        app.acquire.set_snap_kinds(if on {
+            kinds.with(kind)
+        } else {
+            kinds.without(kind)
+        });
+        // The armed kinds changed under a stationary pointer, so what it would
+        // snap to changed too. Dropped rather than recomputed: this call has no
+        // pointer position, and the next move re-acquires.
+        app.preview = None;
+    }
+
+    /// Is this kind of object snap armed?
+    #[wasm_bindgen(js_name = isSnapKind)]
+    pub fn is_snap_kind(&self, kind: SnapKind) -> bool {
+        self.inner
+            .borrow()
+            .acquire
+            .snap_kinds()
+            .contains(kind.into())
     }
 
     /// Add a box whose base sits at `(x, y, z)`; `height` rises along +Z.
@@ -1251,8 +1642,7 @@ impl Aurora {
     fn add_solid(&self, label: &str, profile: &Profile, sweep: DVec3) -> Option<ObjectHandle> {
         let mut app = self.inner.borrow_mut();
 
-        let feature = FeatureId::new(app.next_feature);
-        app.next_feature += 1;
+        let feature = app.features.issue();
         // Copied out of the `RefMut`: `Tolerance` is `Copy`, and borrowing it in
         // place would hold a shared borrow of the whole `App` across the `&mut`
         // that `extrude` needs.

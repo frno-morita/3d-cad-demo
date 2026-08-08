@@ -58,17 +58,44 @@
     return event.button === 1 || event.shiftKey ? "pan" : "orbit";
   }
 
+  /**
+   * Where the pointer is on the canvas, in **device pixels**.
+   *
+   * The core is resized in device pixels and its snap radius is documented in
+   * them, so this is the one conversion the chrome owes it: CSS pixels from the
+   * event, minus the canvas origin, times the device pixel ratio. Passing CSS
+   * pixels straight through would work perfectly on a 1x display and snap to
+   * the wrong place on every other one.
+   */
+  function devicePixels(event: PointerEvent): [number, number] {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    return [(event.clientX - rect.left) * dpr, (event.clientY - rect.top) * dpr];
+  }
+
   function onPointerDown(event: PointerEvent) {
     if (!aurora.ready) return;
     dragMode = modeFor(event);
     lastX = event.clientX;
     lastY = event.clientY;
     canvas.setPointerCapture(event.pointerId);
+    // A camera drag is not a pick, and the preview must not follow it: the
+    // rubber band would swing around the model as though it were geometry.
+    aurora.clearPointer();
     event.preventDefault();
   }
 
   function onPointerMove(event: PointerEvent) {
-    if (!dragMode) return;
+    if (!dragMode) {
+      // Not dragging: this is the acquisition path. The core decides whether
+      // there is anything to do — it skips the whole query unless a command is
+      // asking for a point — so this is cheap while merely hovering.
+      if (aurora.ready) {
+        const [x, y] = devicePixels(event);
+        aurora.pointerMove(x, y);
+      }
+      return;
+    }
     const dx = event.clientX - lastX;
     const dy = event.clientY - lastY;
     lastX = event.clientX;
@@ -93,6 +120,16 @@
     }
   }
 
+  /**
+   * The cursor left the canvas: drop the preview.
+   *
+   * Without this the last rubber band stays on screen anchored to a cursor that
+   * is somewhere else entirely — over the snap bar, or outside the window.
+   */
+  function onPointerLeave() {
+    aurora.clearPointer();
+  }
+
   function onWheel(event: WheelEvent) {
     if (!aurora.ready) return;
     event.preventDefault();
@@ -109,6 +146,7 @@
     onpointermove={onPointerMove}
     onpointerup={endDrag}
     onpointercancel={endDrag}
+    onpointerleave={onPointerLeave}
     onwheel={onWheel}
     oncontextmenu={(e) => e.preventDefault()}
   ></canvas>
