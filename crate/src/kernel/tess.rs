@@ -30,21 +30,34 @@
 //!   semantic model. A colour argument here would also have to become part of
 //!   the [`TessCache`] key, for a value the shader multiplies out anyway.
 //!
-//! # A curved edge is refused, not chorded
+//! # A curved edge is refined, and the budget for it is not `Tolerance`
 //!
-//! [`Topology::loop_polygon`] returns a **chord** polygon, so tessellating an arc
-//! edge through it would silently draw a straight line where the model has a
-//! curve. Following `0.4b`, which rejects an arc in an extrusion profile for the
-//! same reason (**D12**): accepting an input form later is backwards-compatible,
-//! changing what an accepted form *means* is not. So a non-line edge is
-//! [`TessError::CurvedEdge`] today.
+//! `0.5b` refused a non-line edge outright, because
+//! [`Topology::loop_polygon`] returns a **chord** polygon and drawing one would
+//! silently put a straight line where the model has a curve. `0.5c` lifts that
+//! by walking the edges' curves here instead — the caller's job by that method's
+//! own contract — and it takes the decision `0.5b` deliberately left: **the
+//! chord budget for rendering is [`ChordBudget`], not `Tolerance`**. A tolerance
+//! answers "are these two things the same"; a budget answers "how good should
+//! this look", and at `Tolerance::linear` a 1 m quarter-arc wants 1756 segments
+//! against 18 at [`ChordBudget::DEFAULT`].
 //!
-//! The refinement that lifts that restriction is why `&Tolerance` is already a
-//! parameter (invariant 4) and why `0.2` exposes second derivatives — see the
-//! `geotrait`, `line.rs` and `arc.rs` notes on curvature. It needs one decision
-//! this task deliberately does not take: the chord budget for *rendering* is not
-//! `Tolerance::linear` (1e-7 m would put ~1700 segments on a 1 m quarter-arc),
-//! it is a render-quality tolerance, and inventing one here would freeze it.
+//! The refinement is why `0.2` exposes second derivatives — see the `geotrait`,
+//! `line.rs` and `arc.rs` notes on curvature. It reads them **through the trait**
+//! rather than matching on [`Curve`]'s variants, so the rule is one theorem
+//! rather than one formula per carrier: see [`segment_count`]. A straight carrier
+//! has `der2 == 0` and so takes exactly one chord, which is why every polygonal
+//! model tessellates to the mesh it did before refinement existed.
+//!
+//! What does **not** follow automatically is that a uniform-parameter sampling of
+//! `der2` sees the whole of a carrier that does not exist yet. That is the
+//! obligation on whoever adds the next [`Curve`] variant (`carrier.rs` names
+//! NURBS and ellipses): check the estimate against that parameterisation, and if
+//! a cusp or a rational weight can hide from nine probes, refine adaptively
+//! rather than widening the probe count. [`TessError::CurvedEdge`] is the
+//! fail-closed channel meanwhile — it is what an edge gets when its curve cannot
+//! be polylined within the budget at all (**D12**: refusing reserves the
+//! meaning of an accepted input, accepting later is additive).
 //!
 //! # The render origin, and the half of it that is not here
 //!
@@ -67,7 +80,7 @@ use glam::{DVec3, Vec2};
 
 use crate::geometry::triangulate::{triangulate_with_holes, TriangulationError};
 use crate::geometry::{MeshData, Vertex as MeshVertex};
-use crate::kernel::geotrait::ParametricSurface;
+use crate::kernel::geotrait::{ParametricCurve, ParametricSurface};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::carrier::Curve;
 use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId};
@@ -154,6 +167,78 @@ impl RenderOrigin {
     }
 }
 
+/// How far a chord may deviate from the curve it replaces, in metres: the
+/// **render** quality knob.
+///
+/// Deliberately not a field of [`Tolerance`], and not a value derived from one.
+/// `Tolerance` is "when are two things the same" and every kernel algorithm takes
+/// it (invariant 4), so a display setting living there would mean changing what
+/// "the same point" means in order to draw a smoother arc. This is a separate
+/// quantity with a separate unit-of-judgement, and it is a newtype rather than a
+/// bare `f64` for [`RenderOrigin`]'s reason (**D12**, invariant 8): the entry
+/// point below already takes several scalars, and "how good should this look"
+/// must not be confusable with "how close is close".
+///
+/// The value is **metric**, not screen-space, and that is what leaves room for
+/// the extension already named in `PLAN.md`: a screen-adaptive budget derived
+/// per frame from `Camera::pixels_per_metre_at` is a different *value* passed to
+/// the same argument, so it needs no signature change here and no dependency on
+/// `renderer.rs` from a pure module.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct ChordBudget(f64);
+
+impl ChordBudget {
+    /// One millimetre — what [`tessellate_solid`] and [`TessCache`] use.
+    ///
+    /// It is the drawing tolerance of the domain: AEC dimensions are quoted to
+    /// the millimetre, so a curve that is true to within one is true to the
+    /// document. It is also sub-pixel wherever a whole storey is on screen (at
+    /// ~500 px/m, 1 mm is half a pixel), and it keeps segment counts in the range
+    /// a mesh can carry — 18 chords on a 1 m quarter-arc, 4 on the quadrant of a
+    /// 50 mm fillet, against 1756 at `Tolerance::linear`. A user zoomed into a
+    /// 100 mm detail *will* see facets; that is the case the screen-adaptive
+    /// budget above answers, and not a reason to spend 1756 segments everywhere.
+    pub const DEFAULT: Self = Self(1.0e-3);
+
+    /// Ceiling on the chords one edge may be refined into.
+    ///
+    /// Not a quality knob but a bound on the vertex buffer: the count below
+    /// grows with the square root of curvature times length, both of which are
+    /// model data. An edge that would need more is **refused**
+    /// ([`TessError::CurvedEdge`]) rather than drawn coarser than the budget
+    /// promises — silently missing the budget is the same class of lie as
+    /// silently chording an arc, which is what `0.5b` refused.
+    ///
+    /// It is set where the refusal cannot reach real geometry: at
+    /// [`ChordBudget::DEFAULT`] a *full circle* needs `2 * PI * sqrt(r / 8e-3)`
+    /// chords, so this is the whole circumference of a **54 km** circle. Nothing
+    /// at building or site scale comes near it.
+    pub const MAX_SEGMENTS: usize = 16_384;
+
+    /// A budget of exactly `sagitta` metres.
+    ///
+    /// `None` unless it is finite and strictly positive: zero would demand an
+    /// infinite polyline, and a negative or `NaN` one has no meaning that the
+    /// count below could act on.
+    pub fn new(sagitta: f64) -> Option<Self> {
+        (sagitta.is_finite() && sagitta > 0.0).then_some(Self(sagitta))
+    }
+
+    /// The budget in metres — the greatest distance a chord may fall from the
+    /// curve it replaces.
+    pub const fn sagitta(self) -> f64 {
+        self.0
+    }
+}
+
+/// Parameters at which [`segment_count`] samples a curve's second derivative.
+///
+/// Exact for every carrier that exists: `Line`'s `der2` is zero everywhere and
+/// `Arc`'s has constant magnitude `radius`, so one probe would do and nine cost
+/// nothing. They are here for the carrier that does not exist yet, and they are
+/// **not** a guarantee for it — see the module header.
+const CURVATURE_PROBES: usize = 9;
+
 /// Why a solid could not be tessellated.
 ///
 /// Every variant names the face it happened on, except [`TessError::DeadHandle`]
@@ -177,8 +262,13 @@ pub enum TessError {
         /// The offending face.
         face: FaceId,
     },
-    /// An edge is not a straight segment. Reserved rather than unsupported — see
-    /// the module header.
+    /// An edge's curve could not be turned into a polyline within the
+    /// [`ChordBudget`]: either it needs more than [`ChordBudget::MAX_SEGMENTS`]
+    /// chords, or its second derivative could not be measured at all.
+    ///
+    /// Unreachable for a `Line` (never curved) and for an `Arc` at any budget a
+    /// building-scale radius can meet. It stays as the fail-closed channel for
+    /// the carrier `carrier.rs` gains next — see the module header.
     CurvedEdge {
         /// The face being tessellated.
         face: FaceId,
@@ -211,8 +301,9 @@ impl fmt::Display for TessError {
             }
             Self::CurvedEdge { face, edge } => write!(
                 f,
-                "edge {edge:?} of face {face:?} is not straight, and curved edges are not \
-                 tessellated yet"
+                "edge {edge:?} of face {face:?} needs more than {} chords to stay within the \
+                 render chord budget",
+                ChordBudget::MAX_SEGMENTS
             ),
             Self::Untriangulable { face, source } => write!(f, "face {face:?}: {source}"),
             Self::Overflow { face } => {
@@ -273,6 +364,22 @@ pub fn tessellate_solid(
     origin: RenderOrigin,
     tol: &Tolerance,
 ) -> Result<MeshData, TessError> {
+    tessellate_solid_with(topo, solid, origin, ChordBudget::DEFAULT, tol)
+}
+
+/// [`tessellate_solid`] with an explicit chord budget for its curved edges.
+///
+/// The budget is an **argument**, not a constant this module reads, so the
+/// screen-adaptive refinement named in [`ChordBudget`]'s notes lands as a
+/// different value at this call site rather than as a signature change or a
+/// dependency on the render side (**D12**).
+pub fn tessellate_solid_with(
+    topo: &Topology,
+    solid: SolidId,
+    origin: RenderOrigin,
+    budget: ChordBudget,
+    tol: &Tolerance,
+) -> Result<MeshData, TessError> {
     let shells: Vec<ShellId> = topo
         .solid(solid)
         .ok_or(TessError::DeadHandle)?
@@ -282,7 +389,7 @@ pub fn tessellate_solid(
     for shell in shells {
         let faces = topo.shell(shell).ok_or(TessError::DeadHandle)?.faces();
         for &face in faces {
-            append_face(&mut mesh, topo, face, origin, tol)?;
+            append_face(&mut mesh, topo, face, origin, budget, tol)?;
         }
     }
     Ok(mesh)
@@ -330,6 +437,13 @@ pub fn solid_bounds(topo: &Topology, solid: SolidId) -> Option<(DVec3, DVec3)> {
 ///
 /// A failed tessellation is not cached: the error is returned and the next call
 /// tries again.
+///
+/// Every mesh here is built at [`ChordBudget::DEFAULT`]. A cache that carried a
+/// budget would have to drop its meshes when it moved, exactly as
+/// [`TessCache::set_origin`] does and for the same reason — two budgets in one
+/// frame is two levels of detail on one model — and adding that is additive the
+/// day a caller wants a second budget. Today none does, so the field would be a
+/// second dirty rule to keep in step for no reader.
 #[derive(Clone, Debug)]
 pub struct TessCache {
     origin: RenderOrigin,
@@ -471,6 +585,7 @@ fn append_face(
     topo: &Topology,
     face_id: FaceId,
     origin: RenderOrigin,
+    budget: ChordBudget,
     tol: &Tolerance,
 ) -> Result<(), TessError> {
     let face = topo.face(face_id).ok_or(TessError::DeadHandle)?;
@@ -481,7 +596,7 @@ fn append_face(
     let frame = Frame::new(normal, face.surface().uder(0.0, 0.0), tol)
         .ok_or(TessError::DegenerateSurface { face: face_id })?;
 
-    let outer = ring_points(topo, face.outer(), face_id, origin)?;
+    let outer = ring_points(topo, face.outer(), face_id, origin, budget)?;
     let reference = *outer.first().ok_or(TessError::Untriangulable {
         face: face_id,
         source: TriangulationError::DegenerateOuter,
@@ -491,7 +606,7 @@ fn append_face(
     let mut holes: Vec<Vec<DVec3>> = Vec::with_capacity(face.inners().len());
     let mut holes_2d: Vec<Vec<Vec2>> = Vec::with_capacity(face.inners().len());
     for &inner in face.inners() {
-        let ring = ring_points(topo, inner, face_id, origin)?;
+        let ring = ring_points(topo, inner, face_id, origin, budget)?;
         holes_2d.push(ring.iter().map(|&p| frame.project(p, reference)).collect());
         holes.push(ring);
     }
@@ -523,24 +638,119 @@ fn append_face(
     Ok(())
 }
 
-/// One loop's corner points, in traversal order and in render space.
+/// One loop's boundary as a polyline, in traversal order and in render space:
+/// each edge use's starting **vertex**, then the interior points its curve needs
+/// to stay within `budget`.
 ///
-/// Rejects a non-line edge rather than taking its chord — see the module header.
+/// This walks the edges rather than calling [`Topology::loop_polygon`], which is
+/// that method's own instruction ("a caller that needs the curved boundary must
+/// walk the edges' curves itself") and leaves the chord polygon correct for the
+/// volume check it exists for.
+///
+/// **Corners come from the vertices, interiors from the curve.** A vertex is what
+/// two edges share, so taking it from the topology keeps the ring exactly closed
+/// and keeps neighbouring faces meeting at the same point, whatever the carrier's
+/// endpoint evaluates to.
 fn ring_points(
     topo: &Topology,
     loop_id: LoopId,
     face: FaceId,
     origin: RenderOrigin,
+    budget: ChordBudget,
 ) -> Result<Vec<DVec3>, TessError> {
+    let mut points = Vec::new();
     for edge_use in topo.edge_loop(loop_id).ok_or(TessError::DeadHandle)?.uses() {
         let edge = edge_use.edge();
+        let (from, _) = topo.use_vertices(edge_use).ok_or(TessError::DeadHandle)?;
+        let corner = topo.vertex(from).ok_or(TessError::DeadHandle)?.point();
+        points.push(origin.to_render(corner));
+
         let curve = topo.edge(edge).ok_or(TessError::DeadHandle)?.curve();
-        if !matches!(curve, Curve::Line(_)) {
-            return Err(TessError::CurvedEdge { face, edge });
+        let interior = curve_interior(curve, budget).ok_or(TessError::CurvedEdge { face, edge })?;
+        // Always sampled in the curve's own direction and *reversed* for a
+        // reversed use, never sampled backwards: the two loops that walk a shared
+        // edge then hold bit-identical points, so the faces either side of an arc
+        // meet exactly rather than to within a rounding of the parameterisation.
+        if edge_use.orientation().is_reversed() {
+            points.extend(interior.iter().rev().map(|&p| origin.to_render(p)));
+        } else {
+            points.extend(interior.iter().map(|&p| origin.to_render(p)));
         }
     }
-    let polygon = topo.loop_polygon(loop_id).ok_or(TessError::DeadHandle)?;
-    Ok(polygon.into_iter().map(|p| origin.to_render(p)).collect())
+    Ok(points)
+}
+
+/// The interior points of the polyline that approximates `curve` within
+/// `budget`, in the curve's own direction and in **model** space.
+///
+/// Endpoints are excluded — [`ring_points`] takes those from the vertices — so
+/// this is empty for a straight carrier, and a polygonal model therefore
+/// tessellates to precisely the mesh it did before refinement existed.
+///
+/// `None` when the curve cannot be polylined: see [`segment_count`], or a sample
+/// that does not evaluate finitely.
+fn curve_interior(curve: &Curve, budget: ChordBudget) -> Option<Vec<DVec3>> {
+    let (start, end) = curve.parameter_range();
+    let segments = segment_count(curve, budget)?;
+    let span = end - start;
+    let steps = segments as f64;
+    (1..segments)
+        .map(|i| {
+            let point = curve.subs(start + span * (i as f64 / steps));
+            point.is_finite().then_some(point)
+        })
+        .collect()
+}
+
+/// How many equal-parameter chords `curve` must be cut into before none of them
+/// falls further than `budget` from it, or `None` if that is more than
+/// [`ChordBudget::MAX_SEGMENTS`] or cannot be measured.
+///
+/// **The rule is the linear-interpolation error bound, not a formula per
+/// carrier.** A chord joining a C² curve's values at the ends of a parameter
+/// interval of width `h` deviates from it by at most `h^2 * max|r''| / 8`
+/// anywhere inside, so `n` chords over a span `s` honour a budget `b` as soon as
+/// `(s / n)^2 * max|r''| / 8 <= b`, i.e.
+///
+/// ```text
+/// n = ceil(s * sqrt(max|r''| / (8 * b)))
+/// ```
+///
+/// That reads `der2` through [`ParametricCurve`] and never names a variant,
+/// which is the D12 room this module leaves: a NURBS or elliptical carrier gets
+/// a segment count from the same three lines. For an arc it is not an
+/// approximation — `|r''|` is exactly the radius and the bound is conservative
+/// against the true sagitta `r * (1 - cos(theta / 2))` at every angle — so a
+/// 1 m quarter-arc comes out at 18 chords whose worst deviation is 0.95 mm.
+///
+/// A straight carrier has `max|r''| == 0` and takes one chord, which is the
+/// answer, not a special case.
+fn segment_count(curve: &Curve, budget: ChordBudget) -> Option<usize> {
+    let (start, end) = curve.parameter_range();
+    let span = end - start;
+    if !span.is_finite() || span <= 0.0 {
+        return None;
+    }
+    let steps = (CURVATURE_PROBES - 1) as f64;
+    let mut sharpest = 0.0f64;
+    for probe in 0..CURVATURE_PROBES {
+        let acceleration = curve.der2(start + span * (probe as f64 / steps)).length();
+        if !acceleration.is_finite() {
+            return None;
+        }
+        sharpest = sharpest.max(acceleration);
+    }
+    if sharpest <= 0.0 {
+        return Some(1);
+    }
+    let exact = span * (sharpest / (8.0 * budget.sagitta())).sqrt();
+    if !exact.is_finite() {
+        return None;
+    }
+    // A float-to-int cast saturates, so an absurd count lands above the ceiling
+    // and is refused rather than wrapping round to a plausible small one.
+    let count = exact.ceil() as usize;
+    (count <= ChordBudget::MAX_SEGMENTS).then_some(count.max(1))
 }
 
 #[cfg(test)]
@@ -554,6 +764,7 @@ mod tests {
     use crate::kernel::topo::validate::EntityRef;
     use crate::kernel::topo::{test_shapes, validate_solid, Surface};
     use glam::{DAffine3, DVec2, Vec3};
+    use std::f64::consts::{FRAC_PI_2, TAU};
 
     fn tol() -> Tolerance {
         Tolerance::default()
@@ -1017,10 +1228,322 @@ mod tests {
     /// for the rest of the session.
     #[test]
     fn a_failed_tessellation_is_not_cached() {
-        let (topo, solid) = arc_edged_solid();
+        let (topo, solid, _) = collapsed_plane_solid();
         let mut cache = TessCache::new(RenderOrigin::ZERO);
         assert!(cache.mesh(&topo, solid, &tol()).is_err());
         assert!(cache.is_empty());
+    }
+
+    // -- curved edges --------------------------------------------------------
+
+    /// The quarter-circle **segment** face at `height`: the arc of `radius` from
+    /// `(r, 0)` round to `(0, r)`, closed by its chord, wound counter-clockwise
+    /// seen from `+Z` so its area is positive.
+    ///
+    /// Hand-built because `extrude` refuses an arc profile (`0.4b`), and a
+    /// *closed* solid with an arc edge is not expressible at all until `Surface`
+    /// gains a cylinder — the two faces either side of an arc cannot both be
+    /// planar. One face is enough here: the divergence sum over a planar face at
+    /// `height` is `area * height / 3`, so this fixture measures an area.
+    fn arc_segment_face(radius: f64, height: f64) -> (Topology, SolidId, FaceId, Arc) {
+        let center = DVec3::new(0.0, 0.0, height);
+        let arc = Arc::new(center, radius, DVec3::X, DVec3::Z, (0.0, FRAC_PI_2), &tol())
+            .expect("a quarter circle");
+        let corners = [arc.front(), arc.back()];
+        let curves = vec![
+            Curve::Arc(arc),
+            Curve::Line(Line3::new(corners[1], corners[0])),
+        ];
+        let (topo, solid, face) = single_face_solid(&corners, curves, plane_at(height));
+        (topo, solid, face, arc)
+    }
+
+    /// The polyline `tessellate_solid` builds for a face's outer loop, in f64 and
+    /// unoffset — the ring before it is narrowed and triangulated.
+    fn outer_ring(topo: &Topology, face: FaceId, budget: ChordBudget) -> Vec<DVec3> {
+        let outer = topo.face(face).expect("live face").outer();
+        ring_points(topo, outer, face, RenderOrigin::ZERO, budget).expect("the ring refines")
+    }
+
+    /// Twice the signed area of a ring projected on XY. Used where the fixture
+    /// sits at `z = 0` and the divergence trick would measure zero.
+    fn double_area_xy(ring: &[DVec3]) -> f64 {
+        (0..ring.len())
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                a.x * b.y - b.x * a.y
+            })
+            .sum()
+    }
+
+    /// The property the budget names, measured against the exact circle rather
+    /// than against another approximation: no chord of a refined arc falls
+    /// further from it than the budget allows. Both bounds matter — the upper one
+    /// is the promise, and the lower one is what keeps a wildly over-refined
+    /// implementation from passing, which the single chord `0.5b` drew instead
+    /// (293 mm off) would fail from the other side.
+    #[test]
+    fn no_chord_of_a_refined_arc_falls_further_than_the_budget() {
+        let (radius, budget) = (1.0, ChordBudget::DEFAULT);
+        let (topo, _, face, arc) = arc_segment_face(radius, 0.0);
+        let ring = outer_ring(&topo, face, budget);
+
+        // Start corner, 17 interior points, end corner. The pair that closes the
+        // ring is the straight chord, and `windows` does not visit it.
+        assert_eq!(ring.len(), 19);
+        assert_eq!(ring[0], arc.front(), "the corner is the vertex, exactly");
+        assert_eq!(ring[18], arc.back());
+
+        let mut worst = 0.0f64;
+        for chord in ring.windows(2) {
+            let midpoint = (chord[0] + chord[1]) * 0.5;
+            // Every ring point is on the circle and every chord lies in its
+            // plane, so the sagitta is exactly what the midpoint falls short of
+            // the radius by.
+            worst = worst.max(radius - (midpoint - arc.center()).length());
+        }
+        assert!(worst > 0.0, "a chord that deviates by nothing is a line");
+        assert!(worst <= budget.sagitta(), "{worst} m against a 1 mm budget");
+        assert!(
+            worst > budget.sagitta() * 0.5,
+            "{worst} m leaves so much budget unspent that the count is wrong"
+        );
+        assert!(
+            radius * (1.0 - (arc.sweep() * 0.5).cos()) > 0.29,
+            "the unrefined chord this replaces must be visibly wrong"
+        );
+
+        for point in &ring {
+            let off_circle = ((*point - arc.center()).length() - radius).abs();
+            assert!(off_circle < 1e-12, "{point} is {off_circle} m off the arc");
+        }
+    }
+
+    /// The count is the linear-interpolation error bound rather than a constant
+    /// fitted to circles: `ceil(span * sqrt(max|r''| / (8 * budget)))`. Asserted
+    /// against the closed form for four arcs, and then against the *true* sagitta
+    /// of a circle, which the bound must never undercut.
+    #[test]
+    fn the_segment_count_is_the_interpolation_bound() {
+        for (radius, sweep, sagitta) in [
+            (1.0, FRAC_PI_2, 1.0e-3),
+            (1.0, FRAC_PI_2, 5.0e-4),
+            (0.05, FRAC_PI_2, 1.0e-3),
+            (12.0, TAU, 2.0e-3),
+        ] {
+            let arc = Arc::new(
+                DVec3::ZERO,
+                radius,
+                DVec3::X,
+                DVec3::Z,
+                (0.0, sweep),
+                &tol(),
+            )
+            .expect("a valid arc");
+            let budget = ChordBudget::new(sagitta).expect("positive");
+            let count = segment_count(&Curve::Arc(arc), budget).expect("an arc refines");
+
+            // `|r''|` is the radius for an arc, so the bound is closed form here.
+            assert_eq!(
+                count,
+                (sweep * (radius / (8.0 * sagitta)).sqrt()).ceil() as usize
+            );
+            let true_sagitta = radius * (1.0 - (sweep / (2.0 * count as f64)).cos());
+            assert!(
+                true_sagitta <= sagitta,
+                "r={radius} sweep={sweep}: {count} chords miss by {true_sagitta} m"
+            );
+        }
+
+        // A straight carrier has no second derivative to spend segments on, at
+        // any budget: one chord *is* the curve.
+        let straight = Curve::Line(Line3::new(DVec3::ZERO, DVec3::X * 1.0e6));
+        let tight = ChordBudget::new(1.0e-12).expect("positive");
+        assert_eq!(segment_count(&straight, tight), Some(1));
+        assert_eq!(curve_interior(&straight, tight), Some(vec![]));
+    }
+
+    /// An inscribed polyline under-measures, so the error has a **sign**: the
+    /// tessellated area approaches the analytic one from below and never past it.
+    /// That is an invariant rather than a tolerance, which is why it is asserted
+    /// as an inequality — and the deficit is bounded by the budget, not by a
+    /// number read off a passing run.
+    #[test]
+    fn a_refined_arc_face_measures_the_analytic_area_from_inside() {
+        let (radius, height) = (1.0, 1.0);
+        let (topo, solid, _, arc) = arc_segment_face(radius, height);
+        let mesh = mesh_of(&topo, solid, RenderOrigin::ZERO);
+
+        // One planar face at `height`: the divergence sum is the volume of the
+        // cone from the origin over it, `area * height / 3`.
+        let area = 3.0 * f64::from(mesh.signed_volume()) / height;
+        let sweep = arc.sweep();
+        let exact = 0.5 * radius * radius * (sweep - sweep.sin());
+        assert!(
+            area < exact,
+            "an inscribed polygon cannot measure {area} against {exact}"
+        );
+        let deficit = exact - area;
+        assert!(
+            deficit < arc.arc_length() * ChordBudget::DEFAULT.sagitta(),
+            "{deficit} m2 is more than the budget can account for"
+        );
+
+        // Pinned exactly, which is what makes the inequality above non-vacuous:
+        // the inscribed polygon of `n` equal chords, less the triangle the
+        // closing chord cuts off.
+        let n = (mesh.vertices.len() - 1) as f64;
+        let polygon = 0.5 * radius * radius * (n * (sweep / n).sin() - sweep.sin());
+        assert!(
+            (area - polygon).abs() < 1.0e-5,
+            "{area} is not the {n}-chord inscribed polygon {polygon}"
+        );
+
+        // The wireframe survives refinement: one boundary segment per ring edge,
+        // and a simple polygon triangulates into `len - 2` triangles.
+        assert_eq!(mesh.edges().len(), mesh.vertices.len());
+        assert_eq!(mesh.triangle_count(), mesh.vertices.len() - 2);
+    }
+
+    /// A mixed ring, with the arc from `Arc::from_three_points` so its frame is
+    /// nothing the sampler could be accidentally aligned to. The arc bulges
+    /// *out* of its chord, so a refinement that walked the curve the wrong way or
+    /// sampled the wrong side would lose area rather than gain it.
+    #[test]
+    fn an_arc_between_two_straight_edges_refines_in_place() {
+        let (topo, _, face, arc) = arc_edged_solid();
+        let ring = outer_ring(&topo, face, ChordBudget::DEFAULT);
+        assert!(ring.len() > 3, "the arc contributed nothing: {ring:?}");
+
+        let corners = 0.5 * double_area_xy(&[ring[0], ring[ring.len() - 2], ring[ring.len() - 1]]);
+        let area = 0.5 * double_area_xy(&ring);
+        let sweep = arc.sweep();
+        let bulge = 0.5 * arc.radius() * arc.radius() * (sweep - sweep.sin());
+        assert!(area > corners, "the bulge is outward: {area} vs {corners}");
+        assert!(
+            area < corners + bulge,
+            "{area} exceeds the exact {} it is inscribed in",
+            corners + bulge
+        );
+        assert!(
+            corners + bulge - area < arc.arc_length() * ChordBudget::DEFAULT.sagitta(),
+            "the deficit is more than the budget can account for"
+        );
+    }
+
+    /// Two faces meeting at one arc must meet at the *same* points, or a shell
+    /// that is watertight in the topology has a slit in the mesh. They do because
+    /// the curve is always sampled in its own direction and the samples reversed
+    /// for a reversed use — never sampled backwards, which would agree only to
+    /// within a rounding of the parameterisation.
+    #[test]
+    fn the_two_uses_of_one_arc_edge_hold_the_same_points() {
+        let arc = Arc::new(
+            DVec3::ZERO,
+            2.0,
+            DVec3::X,
+            DVec3::Z,
+            (0.0, FRAC_PI_2),
+            &tol(),
+        )
+        .expect("a quarter circle");
+        let (from, to) = (arc.front(), arc.back());
+
+        let mut topo = Topology::new();
+        let name = PersistentName::new(FeatureId::new(1), NameRole::Body);
+        let (a, b) = (topo.add_vertex(from, name), topo.add_vertex(to, name));
+        let curved = topo
+            .add_edge(a, b, Curve::Arc(arc), name)
+            .expect("live vertices");
+        let chord = topo
+            .add_edge(b, a, Curve::Line(Line3::new(to, from)), name)
+            .expect("live vertices");
+        let front = topo
+            .add_loop(vec![
+                EdgeUse::new(curved, Orientation::Forward),
+                EdgeUse::new(chord, Orientation::Forward),
+            ])
+            .expect("live edges");
+        let back = topo
+            .add_loop(vec![
+                EdgeUse::new(chord, Orientation::Reversed),
+                EdgeUse::new(curved, Orientation::Reversed),
+            ])
+            .expect("live edges");
+        let upper = topo
+            .add_face(plane_at(0.0), Orientation::Forward, front, vec![], name)
+            .expect("live loop");
+        let lower = topo
+            .add_face(plane_at(0.0), Orientation::Reversed, back, vec![], name)
+            .expect("live loop");
+
+        let one = outer_ring(&topo, upper, ChordBudget::DEFAULT);
+        let other = outer_ring(&topo, lower, ChordBudget::DEFAULT);
+        // The second loop starts at the same corner and walks the arc the other
+        // way, so it is the first with everything after that corner reversed —
+        // bit for bit, not to within a tolerance.
+        let mirrored: Vec<DVec3> = std::iter::once(one[0])
+            .chain(one[1..].iter().rev().copied())
+            .collect();
+        assert_eq!(other, mirrored);
+
+        let shell = topo.add_shell(vec![upper, lower]).expect("live faces");
+        let solid = topo.add_solid(shell, vec![], name).expect("live shell");
+        let mesh = mesh_of(&topo, solid, RenderOrigin::ZERO);
+        assert_eq!(mesh.vertices.len(), 2 * one.len(), "both faces meshed");
+    }
+
+    /// The ceiling bounds the vertex buffer, and an edge that would exceed it is
+    /// refused rather than drawn coarser than the budget promises — the same
+    /// class of lie as the silent chord `0.5b` refused to draw.
+    #[test]
+    fn an_edge_that_cannot_meet_its_budget_is_refused_rather_than_drawn_coarse() {
+        let (topo, solid, face, _) = arc_segment_face(1.0, 0.0);
+        let unmeetable = ChordBudget::new(1.0e-9).expect("positive");
+
+        let error = tessellate_solid_with(&topo, solid, RenderOrigin::ZERO, unmeetable, &tol())
+            .expect_err("a nanometre budget wants ~17600 chords on this arc");
+        let TessError::CurvedEdge { face: named, .. } = error else {
+            panic!("expected a refusal to refine, got {error}");
+        };
+        assert_eq!(named, face, "the refusal must name the face");
+        assert!(format!("{error}").contains("chords"), "{error}");
+
+        // The same refusal reached from model data rather than a caller's budget:
+        // a full circle whose circumference outruns the ceiling at the default.
+        let vast = Arc::circle(DVec3::ZERO, 6.0e4, DVec3::X, DVec3::Z, &tol()).expect("valid");
+        assert_eq!(segment_count(&Curve::Arc(vast), ChordBudget::DEFAULT), None);
+
+        // ... while the default budget meshes the same face without complaint.
+        assert!(tessellate_solid(&topo, solid, RenderOrigin::ZERO, &tol()).is_ok());
+    }
+
+    /// A budget is a length, and it must be positive: zero asks for an infinite
+    /// polyline and the rest cannot be acted on at all. Fail closed, as
+    /// `RenderOrigin` does.
+    #[test]
+    fn a_budget_must_be_a_positive_length() {
+        assert!(ChordBudget::new(0.0).is_none());
+        assert!(ChordBudget::new(-1.0e-3).is_none());
+        assert!(ChordBudget::new(f64::NAN).is_none());
+        assert!(ChordBudget::new(f64::INFINITY).is_none());
+        assert_eq!(ChordBudget::new(1.0e-3), Some(ChordBudget::DEFAULT));
+        assert_eq!(ChordBudget::DEFAULT.sagitta(), 1.0e-3);
+    }
+
+    /// Refinement must be invisible to a polygonal model. Every Phase 0 solid is
+    /// one, so this is the regression that says `0.5c` changed no existing mesh:
+    /// a line's second derivative is zero, so no budget can add a point to it.
+    #[test]
+    fn a_straight_edged_solid_meshes_identically_at_any_budget() {
+        let (topo, solid) = box_prism();
+        let plain = mesh_of(&topo, solid, RenderOrigin::ZERO);
+        for sagitta in [1.0e-9, 1.0] {
+            let budget = ChordBudget::new(sagitta).expect("positive");
+            let refined = tessellate_solid_with(&topo, solid, RenderOrigin::ZERO, budget, &tol())
+                .expect("a polygonal solid meshes at any budget");
+            assert_eq!(refined, plain, "a budget of {sagitta} m moved a polygon");
+        }
     }
 
     // -- what it refuses -----------------------------------------------------
@@ -1069,12 +1592,15 @@ mod tests {
             .collect()
     }
 
-    fn xy_plane() -> Surface {
-        Surface::Plane(Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &tol()).expect("valid"))
+    /// The plane `z = height`, normal `+Z`.
+    fn plane_at(height: f64) -> Surface {
+        Surface::Plane(
+            Plane::new(DVec3::new(0.0, 0.0, height), DVec3::X, DVec3::Y, &tol()).expect("valid"),
+        )
     }
 
     /// A triangular face whose first edge is an arc bulging out of the chord.
-    fn arc_edged_solid() -> (Topology, SolidId) {
+    fn arc_edged_solid() -> (Topology, SolidId, FaceId, Arc) {
         let corners = [
             DVec3::ZERO,
             DVec3::new(2.0, 0.0, 0.0),
@@ -1085,35 +1611,27 @@ mod tests {
                 .expect("three non-collinear points");
         let mut curves = line_ring(&corners);
         curves[0] = Curve::Arc(arc);
-        let (topo, solid, _) = single_face_solid(&corners, curves, xy_plane());
-        (topo, solid)
+        let (topo, solid, face) = single_face_solid(&corners, curves, plane_at(0.0));
+        (topo, solid, face, arc)
     }
 
-    /// Chording an arc would draw a straight line where the model has a curve,
-    /// silently. `0.4b` refuses an arc in an extrusion profile for the same
-    /// reason; refusing is what keeps the meaning of an accepted input fixed
-    /// (**D12**).
-    #[test]
-    fn a_curved_edge_is_refused_rather_than_chorded() {
-        let (topo, solid) = arc_edged_solid();
-        let error = tessellate_solid(&topo, solid, RenderOrigin::ZERO, &tol())
-            .expect_err("an arc edge must not chord silently");
-        assert!(matches!(error, TessError::CurvedEdge { .. }), "{error}");
-    }
-
-    /// Only reachable through a singular transform, since `Plane::new` refuses
-    /// axes that do not span a plane — but a `NaN` frame would otherwise reach
-    /// the vertex buffer as a `NaN` normal, which blanks the lighting.
-    #[test]
-    fn a_face_with_no_usable_frame_is_refused() {
+    /// A one-face solid whose surface has no usable tangent frame. Only
+    /// reachable through a singular transform, since `Plane::new` refuses axes
+    /// that do not span a plane.
+    fn collapsed_plane_solid() -> (Topology, SolidId, FaceId) {
         let corners = [DVec3::ZERO, DVec3::X, DVec3::Y];
         let collapsed = Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &tol())
             .expect("valid")
             .transformed(DAffine3::from_scale(DVec3::new(1.0, 0.0, 1.0)));
         assert!(collapsed.is_degenerate(&tol()));
-        let (topo, solid, face) =
-            single_face_solid(&corners, line_ring(&corners), Surface::Plane(collapsed));
+        single_face_solid(&corners, line_ring(&corners), Surface::Plane(collapsed))
+    }
 
+    /// A `NaN` frame would otherwise reach the vertex buffer as a `NaN` normal,
+    /// which blanks the lighting.
+    #[test]
+    fn a_face_with_no_usable_frame_is_refused() {
+        let (topo, solid, face) = collapsed_plane_solid();
         assert_eq!(
             tessellate_solid(&topo, solid, RenderOrigin::ZERO, &tol()),
             Err(TessError::DegenerateSurface { face })
@@ -1189,7 +1707,7 @@ mod tests {
     #[test]
     fn a_coordinate_that_cannot_narrow_is_refused() {
         let corners = [DVec3::ZERO, DVec3::X, DVec3::Y];
-        let (topo, solid, face) = single_face_solid(&corners, line_ring(&corners), xy_plane());
+        let (topo, solid, face) = single_face_solid(&corners, line_ring(&corners), plane_at(0.0));
 
         let out_of_plane = RenderOrigin::new(DVec3::new(0.0, 0.0, -1.0e39)).expect("finite in f64");
         assert_eq!(
