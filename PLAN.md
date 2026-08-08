@@ -5215,6 +5215,40 @@ conclusion is a behaviour change nobody has asked for. Do not touch
 `kernel/tess.rs` (`0.5c`'s, and done) or `crate/src/gumball.rs` / `crate/src/snap.rs`
 (`3.0a`'s): the claim is only in `pick.rs`.
 
+### TOOL-45 — D47's chord bound is written twice (filed by `3.6`, 2026-08-08)
+
+**The evidence.** `crate/src/command/tools/circle.rs#fn chord_count` computes
+`n = ceil(TAU * sqrt(radius / (8 * b)))`, which is D47's own bound
+`n = ceil(span * sqrt(max|r''| / (8 * b)))` specialised to a circle. The
+tessellator computes the same thing at `crate/src/kernel/tess.rs#fn segment_count`,
+and `3.6` could not call it: it is private, and it takes a `Curve` — a *carrier*,
+which a drawing tool does not have, because the drawn circle is a chorded polygon
+precisely because no `Surface::Cylinder` exists yet (D17). So the formula that
+D47 froze now lives in two files, and the two must agree: the whole point of
+chording a drawn circle at `ChordBudget::DEFAULT` is that it matches the arc the
+tessellator would draw in its place. A change to one is silent in the other.
+
+**What done looks like.** One public entry point on the budget itself — the
+shape suggested by D47's wording is `ChordBudget::segments_for(span, max_der2)`,
+returning `Option<usize>` with the same `MAX_SEGMENTS` refusal
+`segment_count` already applies — with `segment_count` calling it and
+`chord_count` deleted in favour of it. `circle.rs`'s tests that pin the count
+(`the_polygon_stays_within_the_chord_budget`, `the_chord_count_is_not_generous`)
+must still pass unchanged: they assert the *property*, not the formula, which is
+what makes this a safe refactor rather than a rewrite.
+
+**What it must not do.** Do not change the bound, the default, or
+`MAX_SEGMENTS` — D47 is settled, and this row is about where the arithmetic
+lives. Do not make `Circle` build a kernel `Curve` to reach the existing
+signature: that is a carrier the drawing layer has no business constructing, and
+it would put `Arc` in a tool that D17 says cannot yet extrude one. Do not widen
+this into "the screen-adaptive budget" — that is a different *value*, and
+`ChordBudget`'s notes already say it needs no signature change.
+
+**D12 room.** A public `segments_for` is exactly the entry point the
+screen-adaptive budget on the roadmap will want, since it takes the budget as an
+argument rather than reading a default.
+
 ### TOOL-13 — row order is the priority signal and nothing checks it (promoted from `IDEA-46`, 2026-08-06)
 
 *Cut from the board 2026-08-08 under D41 — replaced by a one-time reorder plus
@@ -5443,7 +5477,12 @@ gained the dependency when this row was filed.
 so a step that runs `lint` needs no change when they land. Naming the step after
 the *files* it gates rather than after today's rule list is what keeps that true.
 
-### TOOL-33 — `done` and `release` compare no owner (filed by `TOOL-28`, 2026-08-08)
+### TOOL-40 — `done` and `release` compare no owner (filed by `TOOL-28`, 2026-08-08)
+
+*Numbered 40 rather than 34–37: four attempts at `max+1` collided with a
+concurrent session allocating by the same rule, inside seconds each time. Task
+ids need only be unique — gaplessness is an `IDEA-*` rule (`lint`'s ideas
+section), because a hole there is a row a whole-file write dropped.*
 
 **The evidence, and it is now an asymmetry rather than a gap.** Since D53
 `claim` refuses an owner naming nobody, while `cmd_done` and `cmd_release` in
@@ -8128,7 +8167,7 @@ directory:
   rather than drawn coarser than promised, which is D47's own rule and also the
   guard that stops a typed `1e9` radius allocating a hundred megabytes of
   corners. That the tool has to restate the formula rather than call `tess.rs`'s
-  private `segment_count` is the one seam this row leaves; see `TOOL-34`.
+  private `segment_count` is the one seam this row leaves; see `TOOL-45`.
 - **`Rectangle` and `Box` share one ring builder.**
   `crate/src/command/tools/rectangle.rs#pub(super) fn axis_aligned` is where "go
   round, not across" is written down, and `BoxTool::footprint` now calls it — a
@@ -8262,13 +8301,17 @@ directory and whose line here is `TOOL-33`.
   logged" rather than to anything unsafe — but the row that wires Ctrl+Z should
   seed the ring after the scene, not before.
 
-**What this row did NOT do, deliberately.** A drawn curve is still invisible —
-`Line` and `ExtrudeCrv` commit `Effect::Context`, nothing renders a
-`DrawnCurve`, and `3.5` above says in terms that drawing curves is separate and
-unfiled. It is filed now, as `TOOL-34`. The chrome's object list is also still
-seeded-objects-only, so a `Box` drawn by command does not appear in it and the
-Clear button stays disabled next to a viewport with something in it —
-`TOOL-35`.
+**What this row did NOT do, deliberately, and where each is now written down.**
+A drawn curve is still invisible: `Line` and `ExtrudeCrv` commit
+`Effect::Context`, nothing renders a `DrawnCurve`, and `3.5` says in terms that
+drawing curves is separate and unfiled — so the note went into `3.5`'s section
+rather than becoming a row, because that row changes what a curve *is* and a
+renderer written against `CurveStore` first would be written twice. The chrome's
+object list is still seeded-objects-only, so a `Box` drawn by command is on
+screen and not in the panel and the Clear button stays disabled beside a
+viewport with a wall in it — that went into `F2`, whose brief already carries
+`listObjects` re-sync and which owns both files. Neither is a new row on
+`wasm_api.rs`: two are queued for it already.
 
 **Evidence, measured this session.** Two halves of the tool path stop one call
 short of the user, and both are in `wasm_api.rs`:
@@ -8423,6 +8466,25 @@ against `CurveStore` first would be written twice. Whoever claims this should
 either extend it to cover the drawing (say so here) or file the render row
 depending on it — and either way that row owns `wasm_api.rs`, which is a
 contended file with a queue: see `TOOL-33` and `1.5`.
+
+**Added by `3.6`, 2026-08-08 — a curve is now open OR closed, and the document
+representation must carry that.** `3.6` gave `DrawnCurve` a `closed` flag
+(`crate/src/command/tools/curve.rs#pub fn closed_polyline`): `Rectangle` and
+`Circle` produce rings, `Polyline`'s `Close` produces one, and the corners of a
+ring are stored **once** — the closing segment is the flag, not a repeated
+point. Two consequences for this row, both cheap if known in advance and
+expensive if not:
+
+- **The model curve type needs the same distinction.** Dropping it on the way
+  into the document turns every rectangle back into three sides plus a gap, and
+  `segment_count` would start lying. It also composes with the D12 note above: a
+  representation that can carry `Curve::Arc` should carry closedness too, since
+  a closed arc is the circle this row will eventually want.
+- **`ExtrudeCrv` does not care, and must keep not caring.**
+  `Profile::polygon` closes every ring it is given, so an open and a closed curve
+  extrude identically today. That is why `3.6` did not need to touch it — but it
+  means nothing will fail loudly if the flag is dropped here, so the check is
+  yours to make rather than the test suite's.
 
 ### 3.4 — Phase 3 reaches the app (filed 2026-08-08, done 2026-08-08)
 

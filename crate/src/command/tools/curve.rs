@@ -35,8 +35,10 @@
 //! which `3.2` does not own.
 //!
 //! **Exact arcs.** An entry is a list of *points*, so a `Circle` or `Arc` tool
-//! would have to chord itself to store one — and that is the right shape today
-//! rather than a shortcut, because the kernel cannot consume the alternative:
+//! has to chord itself to store one — `3.6`'s `Circle` does, at
+//! [`ChordBudget::DEFAULT`](crate::kernel::tess::ChordBudget::DEFAULT) — and
+//! that is the right shape today rather than a shortcut, because the kernel
+//! cannot consume the alternative:
 //! [`extrude`](crate::kernel::ops::extrude::extrude) refuses a curved profile
 //! edge outright (`ExtrudeError::CurvedProfileEdge`, "reserved, not
 //! unsupported"), since sweeping an arc needs a cylindrical `Surface` and
@@ -97,6 +99,24 @@ pub enum CurveError {
         /// Their separation, in metres.
         distance: f64,
     },
+    /// Fewer than three corners were offered as a **closed** ring. Two corners
+    /// closed is one segment drawn twice, not a ring — distinct from
+    /// [`CurveError::TooFewPoints`], which is the open curve's minimum.
+    RingTooShort {
+        /// How many were given.
+        points: usize,
+    },
+    /// A closed ring was given its first corner again as its last, so the
+    /// closing segment has no direction.
+    ///
+    /// Refused rather than quietly dropped, per D12: accepting the repeated
+    /// corner later is backwards-compatible, withdrawing that acceptance is not.
+    /// A closing corner is what [`DrawnCurve::is_closed`] carries, so repeating
+    /// it is asking for a segment from a point to itself.
+    RingEndsWhereItStarts {
+        /// Separation of the first and last corner, in metres.
+        distance: f64,
+    },
 }
 
 impl fmt::Display for CurveError {
@@ -111,6 +131,14 @@ impl fmt::Display for CurveError {
                 "points {at} and {next} are the same point, {distance} m apart",
                 next = at + 1
             ),
+            Self::RingTooShort { points } => {
+                write!(f, "a closed curve needs three corners, got {points}")
+            }
+            Self::RingEndsWhereItStarts { distance } => write!(
+                f,
+                "a closed curve is closed for you: its last corner is its first, \
+                 {distance} m away"
+            ),
         }
     }
 }
@@ -118,18 +146,26 @@ impl fmt::Display for CurveError {
 impl std::error::Error for CurveError {}
 
 /// A curve as a drawing tool produced it: a chain of straight segments through
-/// the given points, in the order they were picked.
+/// the given points, in the order they were picked, open or closed.
 ///
-/// **Open, always.** There is no closed flag, because no tool can produce one
-/// yet — `Polyline`'s `Close` keyword and `Rectangle` are `3.3`'s fan-out — and
-/// a flag whose only value is `false` is a convention to remember rather than a
-/// fact to read. Adding it later is additive in both directions: the field is
-/// private, every construction goes through a constructor, and
-/// [`Profile::polygon`](crate::kernel::ops::extrude::Profile::polygon) closes
-/// the ring itself, so a consumer that wants a ring already gets one.
+/// **Closed is a flag, never a repeated corner** (`3.6`). The corners of a
+/// closed ring are stored exactly once and the closing segment runs from the
+/// last back to the first, which is the representation
+/// [`Profile::polygon`](crate::kernel::ops::extrude::Profile::polygon) already
+/// takes — a curve that stored its first corner twice would extrude to
+/// `CoincidentCorners` rather than to the shape that was drawn.
+///
+/// The flag was the extension this type named when `3.2` built it open-only,
+/// and `3.6` is the row that needed it: `Rectangle` and `Circle` are rings, and
+/// `Polyline`'s `Close` keyword makes one. It is a *fact* rather than a
+/// convention now that a value other than `false` is reachable — the open
+/// reading of a four-corner rectangle draws three sides of it, which is the
+/// thing a consumer must not have to guess (`3.7` draws curves, `3.5` promotes
+/// them to document objects).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawnCurve {
     points: Vec<DVec3>,
+    closed: bool,
 }
 
 impl DrawnCurve {
@@ -163,9 +199,50 @@ impl DrawnCurve {
     /// assert!(DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::ZERO], &tol).is_err());
     /// ```
     pub fn polyline(points: Vec<DVec3>, tol: &Tolerance) -> Result<Self, CurveError> {
-        if points.len() < 2 {
-            return Err(CurveError::TooFewPoints {
-                points: points.len(),
+        Self::build(points, false, tol)
+    }
+
+    /// A closed ring through `points`, with the closing segment running from the
+    /// last corner back to the first.
+    ///
+    /// The same three rules as [`DrawnCurve::polyline`] and two more that only a
+    /// ring can break: three corners at least, since two closed is one segment
+    /// drawn twice; and a last corner that is not the first again, since the
+    /// closing segment is implied and repeating the corner asks for one of zero
+    /// length. Both are measured at [`Tolerance::points_join`], the same band as
+    /// the open case, for the same reason — it is the band `extrude` refuses
+    /// `CoincidentCorners` at.
+    ///
+    /// ```
+    /// use aurora::command::tools::curve::DrawnCurve;
+    /// use aurora::kernel::tol::Tolerance;
+    /// use glam::DVec3;
+    ///
+    /// let tol = Tolerance::default();
+    /// let corners = vec![DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0), DVec3::Y];
+    /// let square = DrawnCurve::closed_polyline(corners.clone(), &tol).expect("a ring");
+    /// assert!(square.is_closed());
+    /// assert_eq!(square.points().len(), 4, "the corners, each stored once");
+    /// assert_eq!(square.segment_count(), 4, "and four sides, not three");
+    ///
+    /// // The first corner is not repeated: the ring closes itself.
+    /// let mut repeated = corners;
+    /// repeated.push(DVec3::ZERO);
+    /// assert!(DrawnCurve::closed_polyline(repeated, &tol).is_err());
+    /// ```
+    pub fn closed_polyline(points: Vec<DVec3>, tol: &Tolerance) -> Result<Self, CurveError> {
+        Self::build(points, true, tol)
+    }
+
+    /// The shared checks. One body so an open and a closed curve can never
+    /// disagree about what a usable segment is.
+    fn build(points: Vec<DVec3>, closed: bool, tol: &Tolerance) -> Result<Self, CurveError> {
+        let minimum = if closed { 3 } else { 2 };
+        if points.len() < minimum {
+            let points = points.len();
+            return Err(match closed {
+                true => CurveError::RingTooShort { points },
+                false => CurveError::TooFewPoints { points },
             });
         }
         for (at, point) in points.iter().enumerate() {
@@ -182,17 +259,40 @@ impl DrawnCurve {
                 });
             }
         }
-        Ok(Self { points })
+        // The closing segment, checked like every other one: `windows(2)` cannot
+        // see it, because it is the pair the wrap-around makes rather than a
+        // pair in the list.
+        if closed {
+            let (first, last) = (points[0], points[points.len() - 1]);
+            if tol.points_join(first, last) {
+                return Err(CurveError::RingEndsWhereItStarts {
+                    distance: (first - last).length(),
+                });
+            }
+        }
+        Ok(Self { points, closed })
     }
 
     /// The corners, in pick order. World coordinates, f64.
+    ///
+    /// A closed curve's first corner appears **once**: the closing segment is
+    /// [`DrawnCurve::is_closed`], not a repeated point.
     pub fn points(&self) -> &[DVec3] {
         &self.points
     }
 
-    /// How many straight segments the curve has: one fewer than its points.
+    /// Does the last corner join back to the first?
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// How many straight segments the curve has: one fewer than its corners when
+    /// open, and one per corner when closed.
     pub fn segment_count(&self) -> usize {
-        self.points.len() - 1
+        match self.closed {
+            true => self.points.len(),
+            false => self.points.len() - 1,
+        }
     }
 }
 
@@ -332,6 +432,61 @@ mod tests {
         let far = DVec3::splat(MODEL_BOUND);
         assert!(DrawnCurve::polyline(vec![far, far + DVec3::X * t.join() * 0.5], &t).is_err());
         assert!(DrawnCurve::polyline(vec![far, far + DVec3::X * t.join() * 2.0], &t).is_ok());
+    }
+
+    /// A ring needs three corners: two closed is one segment drawn twice, and
+    /// the refusal says so in its own words rather than borrowing the open
+    /// curve's minimum.
+    #[test]
+    fn a_ring_needs_three_corners() {
+        let t = tol();
+        for corners in 0..3 {
+            let points: Vec<DVec3> = (0..corners).map(|i| DVec3::X * f64::from(i)).collect();
+            assert_eq!(
+                DrawnCurve::closed_polyline(points, &t),
+                Err(CurveError::RingTooShort {
+                    points: corners as usize
+                })
+            );
+        }
+        let triangle = vec![DVec3::ZERO, DVec3::X, DVec3::Y];
+        assert!(DrawnCurve::closed_polyline(triangle, &t).is_ok());
+    }
+
+    /// The closing segment is checked like every other one, at the same band —
+    /// `windows(2)` cannot see it, because it is the pair the wrap-around makes.
+    #[test]
+    fn the_closing_segment_is_measured_too() {
+        let t = tol();
+        let ring = |last: DVec3| vec![DVec3::ZERO, DVec3::X, DVec3::Y, last];
+        match DrawnCurve::closed_polyline(ring(DVec3::X * t.join() * 0.5), &t) {
+            Err(CurveError::RingEndsWhereItStarts { distance }) => {
+                assert!(distance <= t.join(), "{distance}");
+            }
+            other => panic!("expected a collapsed closing segment, got {other:?}"),
+        }
+        assert!(DrawnCurve::closed_polyline(ring(DVec3::X * t.join() * 2.0), &t).is_ok());
+    }
+
+    /// A closed ring has one segment per corner and an open curve one fewer, so
+    /// the four corners of a rectangle are four sides rather than three.
+    #[test]
+    fn a_ring_has_one_segment_per_corner() {
+        let t = tol();
+        let corners = vec![DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0), DVec3::Y];
+        let open = DrawnCurve::polyline(corners.clone(), &t).expect("a curve");
+        let closed = DrawnCurve::closed_polyline(corners, &t).expect("a ring");
+
+        assert!(!open.is_closed());
+        assert_eq!(open.segment_count(), 3);
+        assert!(closed.is_closed());
+        assert_eq!(closed.segment_count(), 4);
+        assert_eq!(
+            open.points(),
+            closed.points(),
+            "the same corners: closing adds a segment, not a point"
+        );
+        assert_ne!(open, closed, "and the two are not the same curve");
     }
 
     #[test]

@@ -13,6 +13,50 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`3.6` done (as `keogram.20260808-160606-e95`): Phase 3's six
+drawing tools are complete.** `Polyline` (Close/Undo), `Rectangle`
+(2pt/3pt/Center) and `Circle` (Center-Radius/Diameter/3pt), all writing
+`Effect::Context`, so the undo rule is untouched. **The one thing to know:
+`DrawnCurve` is open *or* closed now** — a ring stores each corner **once** and
+`closed` is a flag, because a repeated first corner reaches `extrude` as
+`CoincidentCorners`, and reading a rectangle as open draws three of its four
+sides. `3.5` must carry that into the document (noted in its section);
+`ExtrudeCrv` needs no change, which is exactly why nothing would fail loudly if
+it were dropped. Keywords are spelt `ThreePoint`, never Rhino's `3Point`: a bare
+word may not start with a digit, so the parser could never read it back.
+`Circle`'s chord count is D47's bound at `ChordBudget::DEFAULT`, and a circle
+past `MAX_SEGMENTS` (~54 km) is refused rather than drawn coarse — that formula
+is now written twice, filed as `TOOL-45`. Registering the three with the app is
+`TOOL-33`; `wasm_api.rs` was not mine. The `Endless` fixture narrowed to
+`EndlessMint` rather than vanishing: no *real* tool is both Enter-ended and
+model-writing, which is the runner path it guards. 960 lib tests pass, plus 12
+doc, 28 purity, 11 shaders. `done` refused twice on two stale PLAN.md citations
+into `TOOL-24`'s in-flight files and passed on the third try once `corona` fixed
+them — waiting beat `--force`.
+
+**2026-08-08** — **`3.7` done (as `australis.20260808-160630-4ad`): the mouse
+draws, and what a tool mints reaches the GPU (D52).** A left click answers a
+point prompt through `ToolRunner::answer`, so no tool can tell a click from a
+typed coordinate — one undo record, same refusals, `r5,0` relative to the click.
+A right click is Enter, Rhino's convention, and a right *drag* still orbits: the
+two are separated by a 4 CSS-px slop in `Viewport.svelte`, which is also what
+lets the left button pick without taking orbit away from it. `clearPointer`
+moved off the press onto the first move past that slop — on the press it blinked
+the band off under every click. Second half: `App::adopt_document_solids` scans
+the document after any `Effect::Model` and draws every solid an `Element`
+references, idempotently, so undo will need no second call site. **Third half the
+brief did not name:** nothing registered `3.3`'s tools — `Box` and `ExtrudeCrv`
+had been untypeable since they merged, because `command/tools` cannot edit
+`wasm_api.rs`. Registered now; `3.6` lands into the same seam, filed as
+`TOOL-33`. `DocumentSolid` gained `held: Held` — `addBox` mints no `Element`, so
+"drop what the document no longer references" would have deleted the starter
+scene. `clearObjects` now clears the `Document` too, or the next command puts
+everything back. **Next agent:** undo is now reachable-shaped but unreachable —
+filed as `1.5` (promotes `IDEA-144`); a drawn `Line` is still invisible (noted in
+`3.5`); the object panel does not list tool-minted solids (noted in `F2`). Suite
+**1024** tests green at `done` (966 lib + 7 + 28 + 11 doc/integration + 12
+doctests); wasm32 `cargo check` and `svelte-check` both clean.
+
 **2026-08-08** — **`TOOL-28` done (as `borealis.20260808-162553-4c9`): `claim`
 REFUSES an owner naming nobody, and `session` records what it mints (D53).** D37
 left refuse-vs-flag open; flag *is* option (b), which D37 already rejected, and a
@@ -27,7 +71,7 @@ with two it lists them and refuses, never guesses. Export failure re-measured a
 third time here. **Next agent:** claim with `<stem>.<tag>`, not `me`/`tester`; the
 suite's fixture owners were renamed to vocabulary stems, so its 343 old checks now
 assert bare-stem acceptance continuously. `done`/`release` still check no owner at
-all — filed as `TOOL-33`. Selftest **380** checks (37 new, all three directions
+all — filed as `TOOL-40`. Selftest **380** checks (37 new, all three directions
 watched failing against broken copies); tests **1024** (966 lib + 7 + 28 + 11 + 12
 doc).
 

@@ -69,21 +69,15 @@ impl BoxTool {
         }
     }
 
-    /// The base rectangle, counter-clockwise from the first corner, in the first
-    /// corner's plane.
+    /// The base rectangle, in the first corner's plane.
     ///
-    /// Winding is not this tool's problem — `extrude` normalises it — but going
-    /// round rather than criss-crossing is: a ring visiting the corners in
-    /// diagonal order is a bow tie, which is a self-intersection the kernel
-    /// would have to catch instead of a rectangle.
+    /// A box's base *is* an axis-aligned rectangle, so the ring comes from
+    /// [`rectangle::axis_aligned`](super::rectangle::axis_aligned) rather than
+    /// from a second copy of it here (`3.6`): that is where the reason it goes
+    /// round rather than across is written down, and one copy is what stops one
+    /// tool getting the winding right while another gets it wrong.
     fn footprint(first: DVec3, other: DVec3) -> [DVec3; 4] {
-        let z = first.z;
-        [
-            DVec3::new(first.x, first.y, z),
-            DVec3::new(other.x, first.y, z),
-            DVec3::new(other.x, other.y, z),
-            DVec3::new(first.x, other.y, z),
-        ]
+        super::rectangle::axis_aligned(first, other)
     }
 }
 

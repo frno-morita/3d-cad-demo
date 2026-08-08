@@ -334,7 +334,11 @@ mod tests {
     use crate::command::registry::CommandSpec;
     use crate::command::session::{Key, Mode, Prompt};
     use crate::command::tools::boxes::BoxTool;
+    use crate::command::tools::circle::Circle;
+    use crate::command::tools::extrude_crv::ExtrudeCrv;
     use crate::command::tools::line::Line;
+    use crate::command::tools::polyline::Polyline;
+    use crate::command::tools::rectangle::Rectangle;
     use crate::model::ElementClass;
     use glam::DVec3;
 
@@ -390,17 +394,25 @@ mod tests {
         }
     }
 
-    /// A tool that never asks to commit, so only Enter can end it — `Polyline`'s
-    /// shape, and the path on which the session finishes itself before the
-    /// runner sees the reply.
+    /// A tool that only Enter can end **and** that writes the model — the one
+    /// combination no real tool has, which is why this outlived `3.6`.
+    ///
+    /// `Polyline` is the real endless tool now (the `Endless` fixture this
+    /// replaces stood in for it until `3.6` shipped it), but a polyline writes
+    /// drawing context, so it takes no undo record; and every model-writing tool
+    /// asks to commit, so none of them reaches the session-ended path. Without
+    /// this fixture the assertion below — that the runner passes the session's
+    /// own `Completed` through instead of calling `finish` a second time, which
+    /// would return `Noop` and quietly cost the command its record — has nothing
+    /// to run on.
     #[derive(Debug, Default)]
-    struct Endless {
+    struct EndlessMint {
         points: Vec<DVec3>,
     }
 
-    impl Tool for Endless {
+    impl Tool for EndlessMint {
         fn spec() -> CommandSpec {
-            CommandSpec::new("Endless")
+            CommandSpec::new("EndlessMint")
         }
         fn begin(&mut self) -> Step {
             Step::Ask(Prompt::point("Next point"))
@@ -439,8 +451,20 @@ mod tests {
             runner.register::<Line>(&mut registry).expect("Line");
             runner.register::<Instant>(&mut registry).expect("Instant");
             runner.register::<Marker>(&mut registry).expect("Marker");
-            runner.register::<Endless>(&mut registry).expect("Endless");
+            runner
+                .register::<EndlessMint>(&mut registry)
+                .expect("EndlessMint");
             runner.register::<BoxTool>(&mut registry).expect("Box");
+            runner
+                .register::<Polyline>(&mut registry)
+                .expect("Polyline");
+            runner
+                .register::<Rectangle>(&mut registry)
+                .expect("Rectangle");
+            runner.register::<Circle>(&mut registry).expect("Circle");
+            runner
+                .register::<ExtrudeCrv>(&mut registry)
+                .expect("ExtrudeCrv");
             registry
                 .insert(CommandSpec::new("Wall"))
                 .expect("a command with no tool");
@@ -631,7 +655,7 @@ mod tests {
     #[test]
     fn a_command_the_session_ends_is_committed_and_recorded() {
         let mut bench = Bench::new();
-        bench.input("Endless");
+        bench.input("EndlessMint");
         bench.input("1,0,0");
         bench.input("2,0,0");
         let outcome = bench.input("");
@@ -641,6 +665,137 @@ mod tests {
         assert_eq!(bench.elements(), 1);
         assert_eq!(bench.history.undo_depth(), 1);
         assert_eq!(bench.history.current().document.element_count(), 1);
+    }
+
+    /// The whole of `Polyline` through the command line: it asks again after
+    /// every pick, Enter ends it, and the curve is the corners that were typed.
+    /// This is the real tool on the path `Endless` stood in for until `3.6`.
+    #[test]
+    fn a_polyline_typed_at_the_command_line_ends_on_enter() {
+        let mut bench = Bench::new();
+        bench.input("Polyline");
+        for corner in ["0,0,0", "4,0,0", "4,3,0"] {
+            let outcome = bench.input(corner);
+            assert_eq!(outcome.commit, None, "{corner}: still asking");
+            assert_eq!(bench.session.mode(), Mode::AwaitingPoint);
+        }
+
+        let outcome = bench.input("");
+        assert!(matches!(outcome.reply, Reply::Completed(_)));
+        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(bench.session.mode(), Mode::Idle);
+
+        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
+        assert!(!curve.is_closed());
+        assert_eq!(
+            curve.points(),
+            [
+                DVec3::ZERO,
+                DVec3::new(4.0, 0.0, 0.0),
+                DVec3::new(4.0, 3.0, 0.0)
+            ]
+        );
+        assert!(
+            !bench.history.can_undo(),
+            "a drawn curve is not model state"
+        );
+    }
+
+    /// A keyword typed at a prompt reaches the tool in the prompt's canonical
+    /// spelling, abbreviated the same way a command name is — the path no tool
+    /// exercised before `3.6`, since every earlier prompt took a point or a
+    /// number and nothing else.
+    #[test]
+    fn an_abbreviated_keyword_answers_the_prompt_and_ends_the_command() {
+        let mut bench = Bench::new();
+        bench.input("Polyline");
+        for corner in ["0,0,0", "4,0,0", "4,3,0"] {
+            bench.input(corner);
+        }
+
+        let outcome = bench.input("c");
+        assert_eq!(
+            outcome.reply,
+            Reply::Answered(Answer::Keyword("Close".to_string()))
+        );
+        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(bench.session.mode(), Mode::Idle);
+
+        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
+        assert!(curve.is_closed());
+        assert_eq!(curve.points().len(), 3, "each corner stored once");
+    }
+
+    /// A keyword the prompt does not carry is refused by the session, and the
+    /// refusal costs the tool nothing: `Close` is not offered until there are
+    /// three corners.
+    #[test]
+    fn a_keyword_the_prompt_does_not_offer_is_refused_without_losing_a_pick() {
+        let mut bench = Bench::new();
+        bench.input("Polyline");
+        bench.input("0,0,0");
+        bench.input("4,0,0");
+
+        let outcome = bench.input("Close");
+        assert!(matches!(outcome.reply, Reply::Rejected(_)), "{outcome:?}");
+        assert_eq!(bench.session.mode(), Mode::AwaitingPoint);
+        assert!(bench.runner.is_running());
+
+        bench.input("4,3,0");
+        bench.input("");
+        let (_, curve) = bench.runner.curves().iter().next().expect("one curve");
+        assert_eq!(curve.points().len(), 3, "no pick was lost");
+    }
+
+    /// `Rectangle` and `Circle` end themselves, so the mode keyword and the
+    /// picks after it are the whole command — two closed curves from six typed
+    /// lines, with no undo record between them.
+    #[test]
+    fn a_rectangle_and_a_circle_typed_at_the_command_line_draw_closed_curves() {
+        let mut bench = Bench::new();
+        bench.input("Rectangle");
+        bench.input("0,0,0");
+        let outcome = bench.input("5,4,0");
+        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+
+        bench.input("Circle");
+        bench.input("Three");
+        bench.input("1,0,0");
+        bench.input("0,1,0");
+        let outcome = bench.input("-1,0,0");
+        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(bench.session.mode(), Mode::Idle);
+
+        let drawn: Vec<_> = bench.runner.curves().iter().collect();
+        assert_eq!(drawn.len(), 2);
+        assert!(drawn.iter().all(|(_, curve)| curve.is_closed()));
+        assert_eq!(drawn[0].1.points().len(), 4, "four corners");
+        assert!(!bench.history.can_undo(), "curves are not model state");
+    }
+
+    /// A rectangle drawn as a curve is a profile the element-minting tool can
+    /// consume: `Rectangle` then `ExtrudeCrv` is Rhino's two-step, and the
+    /// volume is the one the picks describe. It is also the assertion that a
+    /// closed ring stores each corner **once** — a repeated first corner would
+    /// reach `extrude` as coincident corners and refuse.
+    #[test]
+    fn a_drawn_rectangle_extrudes_to_the_volume_its_picks_describe() {
+        let mut bench = Bench::new();
+        bench.input("Rectangle");
+        bench.input("0,0,0");
+        bench.input("5,4,0");
+
+        // The curve lives in the runner that drew it, and `ExtrudeCrv` reads the
+        // last one drawn — one runner, which is how the app holds it.
+        bench.input("ExtrudeCrv");
+        let outcome = bench.input("3");
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)), "{outcome:?}");
+        assert_eq!(bench.history.undo_depth(), 1, "one command, one record");
+
+        let (_, element) = bench.state.document.elements().next().expect("one element");
+        let solid = element.solid().expect("geometry");
+        let volume = bench.state.topology.solid_volume(solid).expect("a solid");
+        assert!((volume - 60.0).abs() < 1.0e-9, "{volume} m3");
     }
 
     /// The same path with nothing collected: the command ends, the tool builds

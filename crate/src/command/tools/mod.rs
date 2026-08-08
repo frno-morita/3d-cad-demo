@@ -63,17 +63,23 @@
 //!   called, never changed.
 
 pub mod boxes;
+pub mod circle;
 pub mod curve;
 pub mod extrude_crv;
 pub mod line;
 pub mod mint;
+pub mod polyline;
+pub mod rectangle;
 pub mod runner;
 
 pub use boxes::BoxTool;
+pub use circle::Circle;
 pub use curve::{CurveError, CurveStore, DrawnCurve, DrawnCurveId};
 pub use extrude_crv::ExtrudeCrv;
 pub use line::Line;
 pub use mint::{ElementOptions, FeatureSeq};
+pub use polyline::Polyline;
+pub use rectangle::Rectangle;
 pub use runner::{Outcome, ToolContext, ToolRunner};
 
 use crate::command::history::Snapshot;
@@ -234,6 +240,35 @@ pub enum ToolError {
     },
     /// The tool consumes a drawn curve and the session has none.
     NoCurveDrawn,
+    /// A radius or diameter that is not a positive length, so it describes no
+    /// circle. Carried as given rather than as a message, so the prompt can
+    /// quote the number that was typed.
+    DegenerateRadius {
+        /// The radius asked for, in metres.
+        radius: f64,
+    },
+    /// A circle too large to chord within
+    /// [`ChordBudget::DEFAULT`](crate::kernel::tess::ChordBudget::DEFAULT):
+    /// staying true to it would need more than
+    /// [`ChordBudget::MAX_SEGMENTS`](crate::kernel::tess::ChordBudget::MAX_SEGMENTS)
+    /// corners.
+    ///
+    /// **Refused rather than drawn coarser than promised**, which is D47's rule
+    /// and `tess.rs`'s: silently missing the budget is the same class of lie as
+    /// silently chording an arc. Unreachable at site scale — the threshold is a
+    /// radius of ~54 km, against a model bounded to ~1e4 m.
+    RadiusTooLarge {
+        /// The radius asked for, in metres.
+        radius: f64,
+    },
+    /// Three points that fix no circle: they lie on one line, or two of them are
+    /// one point, which is the same thing measured.
+    NoCircleThrough {
+        /// How far the three are from lying on one line, in metres. Zero when a
+        /// pick was repeated: the line through the remaining pair holds all
+        /// three.
+        deviation: f64,
+    },
 }
 
 impl fmt::Display for ToolError {
@@ -260,6 +295,21 @@ impl fmt::Display for ToolError {
             Self::NoCurveDrawn => {
                 write!(f, "nothing has been drawn to extrude; draw a curve first")
             }
+            Self::DegenerateRadius { radius } => {
+                write!(f, "a circle needs a positive radius, got {radius} m")
+            }
+            Self::RadiusTooLarge { radius } => write!(
+                f,
+                "a circle of radius {radius} m cannot be drawn to within {budget} m: it would \
+                 need more than {max} corners",
+                budget = crate::kernel::tess::ChordBudget::DEFAULT.sagitta(),
+                max = crate::kernel::tess::ChordBudget::MAX_SEGMENTS
+            ),
+            Self::NoCircleThrough { deviation } => write!(
+                f,
+                "no circle passes through those three points: they are within {deviation} m of \
+                 one line"
+            ),
         }
     }
 }
