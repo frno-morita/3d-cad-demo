@@ -13,6 +13,22 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-50` done (as `cusp.20260808-210455-9af`): a tool built
+but never registered is red now, not green.** `crate/tests/registry_reachability.rs`
+reads `command/tools/` as a directory, pairs every `impl Tool for X` with a
+`register::<X>` in `wasm_api.rs`, and separates the two directions — `TOOL-18`'s
+shape over two files it may only read. **What the brief did not name:**
+`runner.rs` declares three tools inside `#[cfg(test)] mod tests`, so those
+regions are skipped by a formatter-shaped rule (attribute to the lone `}` in its
+own column), not a brace count, which would need `purity.rs`'s literal lexer
+copied. That exclusion is the one way a real tool could be lost, so it is
+counted per file (3 in `runner.rs`, 0 elsewhere) and all of `crate/src` is
+walked for an `impl Tool` outside the scan. The floor is a *subset* of today's
+six names: a seventh tool does not fail this file while it is registered. 1140
+tests pass (1062 lib, 7 gate, 32 purity, 8 registry_reachability, 11 shaders, 5
+undo, 15 doc), clippy/fmt/wasm/citations clean — `fmt` sat red ~2.5 min on
+`F4b`'s dirty `wasm_api.rs`; `done --wait` rode it out.
+
 **2026-08-08** — **`TOOL-49` done (as `electrojet.20260808-204007-c08`): the
 number this file demands is printed by the gate that measures it.** A green
 `done` prints `1132 tests pass (1062 lib, 7 gate, …)` on the `tests` leg line
