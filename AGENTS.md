@@ -50,7 +50,7 @@ the session.
 
 **One task per agent session. Stop after it.** Finish the task, `done` it, update
 `PLAN.md` and `SESSIONS.md` (one ~10-line entry, D42), file any follow-up rows,
-report — then end. Do not claim a second task
+commit your own work (D45, below), report — then end. Do not claim a second task
 in the same session, even when `next` is full and the second task looks small —
 including a row you just filed yourself.
 
@@ -75,6 +75,40 @@ Corollaries:
   next task is obvious.
 
 ## Ending a session
+
+### Commit your work (D45; mechanics revised by D54)
+
+After `done`, the `PLAN.md`/`SESSIONS.md` updates and any follow-up filings —
+and before the final report — commit what YOUR session touched, **by pathspec,
+without staging anything**:
+
+```sh
+git status --short          # know what is yours before committing anything
+git commit -m "<id>: <what shipped, one line>" -- <your claimed files> PLAN.md SESSIONS.md .aurora/tasks.tsv .aurora/ideas.tsv .aurora/done/<id>
+```
+
+- **Name paths after `--`; do not use `git add` at all** (D54). The index is
+  ONE object shared by every agent, so stage-then-commit races in both
+  directions: what you stage can be swept into a neighbour's commit landing in
+  your window, and what you staged before a neighbour's commit silently
+  *reverts them at the tip* when you commit after. A pathspec commit reads the
+  working tree for exactly the paths you name and disregards the index, which
+  removes both races by construction. Name only files from your claim's
+  `files:` list plus the coordination files you actually edited (skip any you
+  did not touch). Never `-A`, `.`, `-u`, and never a bare `git commit`.
+- **If `git commit` fails on `index.lock`, another agent is committing at this
+  moment.** Benign — wait a moment and retry.
+- **The shared docs are still a seam** (D45): a pathspec commit takes the WHOLE
+  working-tree file, so if `git status` shows `PLAN.md`/`SESSIONS.md`/TSV hunks
+  you did not write, another session is mid-flight. Either leave that file out
+  of your pathspec and say so in your report, or commit it and name the sweep
+  in the commit message. Both are acceptable; silence is not.
+- **Never push, amend, or rebase, and do not touch the remote.** The user
+  reviews and pushes. These are also denied by config: the repo-local
+  `opencode.json` allows exactly `git add` and `git commit` (`git add` stays
+  permitted by config; the recipe no longer uses it).
+- A **released** (not completed) claim commits nothing — leave the tree as your
+  `SESSIONS.md` note describes it, unless the user asks otherwise.
 
 ### Report the queue, every session, whatever the task was (D18)
 

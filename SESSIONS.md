@@ -48,6 +48,18 @@ Nothing sets the flag yet: filed `2.3a` for the `sync_scene` refresh and
 11 shaders, 7 gate), wasm32 checks; **`done` FORCED** — `-D warnings` red only in
 `F1`'s six live-claimed files, none mine.
 
+**2026-08-08** — **User-override follow-up (same session,
+`drapery.20260808-165511-a9c`): D54 and D55 recorded and implemented.**
+`IDEA-142` settled as **(a)**: commits go by **pathspec** — `git commit -m "…"
+-- <own files>`, no `git add` — because the one shared index races in both
+directions; AGENTS.md's D45 recipe is rewritten (D54). Triage passes now run
+**only on a Fable-family model** and may promote **up to three** rows per pass
+(D55, raising D13's one; D14 ordering and task-proposal rigor unchanged) —
+recorded in the decision log, the pass preamble, and the ideas.tsv header.
+Same-session implementation at the user's explicit override (D33 precedent).
+While writing this, `2.3`'s close-out sat fully staged and uncommitted — the
+D45 race live in the tree; this commit itself goes by pathspec around it.
+
 **2026-08-08** — **Ideas pass, user-ordered under D42 (as
 `drapery.20260808-165511-a9c`): queue 9 → 7 open.** Promoted the topmost row
 that warranted it: `IDEA-143` → **`TOOL-46`** (wave-6 leaf, files `AGENTS.md`
