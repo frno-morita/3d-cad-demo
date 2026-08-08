@@ -23,9 +23,16 @@
 //! chunks pushed through [`Writer::push`]; the container did not change to
 //! receive them, which was the point of building it first.
 //!
+//! `F4` added the first **foreign** formats beside it: [`export_glb`],
+//! [`export_obj`] and [`export_stl`] write the document's geometry as glTF 2.0,
+//! Wavefront OBJ and binary STL. They share nothing with the container above —
+//! an export is somebody else's format, not ours framed differently — and they
+//! are one-way, because a mesh is not a B-rep. See the `export` module header
+//! for the four decisions all three share.
+//!
 //! Still outside: **nothing here crosses to JavaScript** (`F2`), nothing goes to
-//! storage (`F3`), and no foreign format is written (`F4`–`F6`). What `F1` adds
-//! is one pure function each way, host-tested, with the properties below.
+//! storage (`F3`), and neither DXF nor IFC is written (`F5`–`F6`). What `F1`
+//! adds is one pure function each way, host-tested, with the properties below.
 //!
 //! ## The four properties this module is built to have
 //!
@@ -145,6 +152,7 @@ mod container;
 mod crc;
 mod doc;
 mod error;
+mod export;
 mod file;
 mod head;
 mod topo;
@@ -157,5 +165,6 @@ mod tests;
 pub use chunk::{Chunk, ChunkId};
 pub use container::{Container, Writer, CONTAINER_VERSION, MAGIC};
 pub use error::{LoadError, Part, SaveError, WriteError};
+pub use export::{export_glb, export_obj, export_stl, export_stl_element, ExportError};
 pub use file::{decode, encode, DocumentFile, DOC, TOPO, VIEW};
 pub use head::{DocumentId, Head, RevisionHash, SchemaVersion, Timestamp, WriterVersion};

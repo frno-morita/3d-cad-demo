@@ -205,6 +205,19 @@ pub(super) fn put_i64(out: &mut Vec<u8>, value: i64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+/// Append an `f32` as its raw IEEE-754 bits.
+///
+/// **Nothing in the `.aurora` format uses this**, and nothing should: invariant 2
+/// puts f32 at the GPU boundary and a document is not one, so a coordinate stored
+/// this way would lose in the file what the kernel keeps in memory. It is here
+/// for the *foreign* formats, where the choice is not ours — glTF mandates f32
+/// buffers and binary STL has no other float — and it is here rather than in
+/// [`export`](super::export) so that "the format's bytes do not inherit the
+/// host's endianness" stays a property of this one file (§4.3.1).
+pub(super) fn put_f32(out: &mut Vec<u8>, value: f32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
 /// Append an `f64` as its raw IEEE-754 bits (§4.1: exact, and no printer in the
 /// loop).
 pub(super) fn put_f64(out: &mut Vec<u8>, value: f64) {
@@ -270,6 +283,15 @@ mod tests {
         let mut out = Vec::new();
         put_u32(&mut out, 0x0403_0201);
         assert_eq!(out, vec![0x01, 0x02, 0x03, 0x04]);
+    }
+
+    /// The same, for the width only the foreign formats use. `1.0f32` is
+    /// `0x3f800000`, so the bytes say both "four of them" and "low one first".
+    #[test]
+    fn an_f32_is_four_little_endian_bytes() {
+        let mut out = Vec::new();
+        put_f32(&mut out, 1.0);
+        assert_eq!(out, vec![0x00, 0x00, 0x80, 0x3f]);
     }
 
     /// No read past the end, at any width, from any starting position — and the
