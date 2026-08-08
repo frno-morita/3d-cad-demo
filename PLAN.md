@@ -2287,7 +2287,7 @@ off. The full argument, the three mutations that prove the gate fires, and the
 two deliberate asymmetries in the scanner are in the Session log — read that
 before changing the allow-list or adding a second `KNOWN` entry.
 
-### TOOL-11 — scope `done`'s gate to the task's own files (D23, 2026-08-06)
+### TOOL-11 — scope `done`'s gate to the task's own files (D23, 2026-08-06, done 2026-08-08)
 
 **The rule is D23**; this row implements it. Read that entry first — it records
 why both simpler answers were refused, and the npm `shellcheck` measurement, so
@@ -2369,6 +2369,42 @@ all.
 `../../../pkg` and `tsconfig.app.json` includes `pkg/*.d.ts` — `.github/workflows/ci.yml#Build the WASM package`
 explains exactly this. That is ~1-2 minutes, paid only by a task that owns a
 front-end file.
+
+**As built (2026-08-08).** Seven legs, in cost order: `tests`, `clippy`, `fmt`,
+`wasm`, `citations`, then `shellcheck` + `selftest`, then `pkg` + `typecheck`.
+Selection reads `files:` through `scripts/task.sh#owned_shell_scripts` and
+`scripts/task.sh#row_owns_web_input`, both of which resolve a declared
+**directory** as well as a file — the same containment rule `overlaps()` applies,
+so a future row owning `scripts` is gated rather than exempt.
+
+Four decisions the brief left open:
+
+- **`pnpm install` is refused, not run.** Item 2 needs `node_modules`, but a gate
+  that fetches packages on an agent's behalf is the shape D22 exists to prevent,
+  three-day quarantine or not. An absent `node_modules` is a missing prerequisite
+  and takes the item-4 path like any other.
+- **A declared script that is not on disk refuses too.** Checking only the
+  scripts that happen to exist is item 4's silent skip one level down: a row
+  whose `files:` column has drifted would gate on its neighbours and report OK.
+- **The install command is chosen from the package manager actually present** —
+  `brew`, `apt-get`, `pacman`, `dnf` — because the brief's two examples name
+  neither of the two systems this repo has run on. Never npm, and the refusal
+  cites D22 so the reader can check why.
+- **The closing message reports, and does not rule.** It prints the *unticked
+  checkbox* line and/or the row's own `###` heading line, whichever PLAN.md
+  actually has, with line numbers. Most rows have only a heading; `2.2` has both;
+  a row with neither is told so rather than sent looking.
+
+**A missing tool is provable in only one direction per machine**, so
+`task_selftest.sh` asserts both and skips the one it cannot run: with shellcheck
+present the legs are exercised for real (clean script passes, unclean refuses,
+red suite refuses), without it the refusal-not-skip path is. CI has shellcheck;
+agent machines mostly do not. Neither direction is ever silently untested.
+
+**One trap, met while writing this row:** a comment line that *opens* with
+`# shellcheck` is parsed as a directive, so an ordinary wrapped sentence became
+SC1073/SC1072 — an error, in the file that implements the check. Keep the word
+mid-line.
 
 ### SETUP-3 — split the crate: a kernel whose manifest cannot reach the GPU (2026-08-06, user-directed)
 
@@ -4729,6 +4765,48 @@ finding — so there is no hurry between the two, only a direction. **Check the
 selftest**: `scripts/check_citations.sh#frozen exemption ends at the next section`
 uses a section heading in its fixture, so confirm it does not depend on the
 removed entry specifically.
+
+### TOOL-30 — `check_citations.sh` is clean only on CI's shellcheck (filed by `TOOL-11`, 2026-08-08)
+
+**The evidence, measured 2026-08-08 on the machine this repo is developed on.**
+`shellcheck 0.11.0` reports **19 SC2016 findings** in `scripts/check_citations.sh`,
+all of them in the `--selftest` fixtures, all the same shape: a single-quoted
+fixture line containing a backticked citation, e.g. the argument on
+`scripts/check_citations.sh#The band is in`. CI apt-installs whatever
+`ubuntu-latest` ships and emits none of them, so
+`.github/workflows/ci.yml#shellcheck scripts/*.sh` is green while a local run is
+not — the gate and the machine disagree about the same file.
+
+**Why it is a blocker and not a nit.** `TOOL-11` made `done` shellcheck the
+finishing row's own scripts, so **no future row that owns
+`scripts/check_citations.sh` can be completed** until these are cleared: it would
+refuse on 19 findings the claimer did not write. `TOOL-11` itself was unaffected
+only because it owns `task.sh` and `task_selftest.sh`, which are clean at 0.11.
+The second cost is dated rather than hypothetical: the finding set grows with the
+runner image, so CI turns red one day for a change nobody made.
+
+**What done looks like.** `shellcheck scripts/check_citations.sh` exits 0 on
+0.11, `--selftest` still passes unchanged, and the fixtures still assert exactly
+what they assert now. The mechanical fix is the one `TOOL-11` already applied to
+`scripts/task_selftest.sh#write_fixture_script`: build a fixture body from a
+**quoted heredoc** rather than from single-quoted `printf` arguments, so a
+fixture that must contain `$` or a backtick is not read as a defect in the file
+that writes it.
+
+**What it must not do.**
+
+- **Do not silence this with a blanket `# shellcheck disable=SC2016`.** The
+  finding is real for ordinary code and the file has ~19 places where an author
+  could genuinely mean an expansion; a file-level disable buys the clean run by
+  giving up the check everywhere in it.
+- **Do not pin CI's shellcheck to an old version.** That reverses which of the
+  two readers is authoritative and leaves every agent machine red instead.
+- Do not touch `.github/workflows/ci.yml`: nothing there is wrong, and the row's
+  `files` column is deliberately one file.
+
+**One trap to carry over**, also from `TOOL-11`: a comment line that *opens* with
+`# shellcheck` parses as a directive, not prose (SC1073/SC1072). Keep the word
+mid-line when writing about the tool.
 
 ### TOOL-13 — row order is the priority signal and nothing checks it (promoted from `IDEA-46`, 2026-08-06)
 

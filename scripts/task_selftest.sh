@@ -66,6 +66,12 @@ chmod +x "$TASK"
 #            fixture for the CLAIM checks, not a specimen of a coherent graph --
 #            `lint` is exercised against its own fixtures further down, and
 #            against the real board.
+#   SH       owns a SHELL SCRIPT, and
+#   TS       owns a TYPESCRIPT file, so the two scoped legs D23 added each have a
+#            row to fire on (TOOL-11). Both depend on A purely so that they are
+#            BLOCKED until the section that needs them unblocks it: the
+#            "next -> exit 3" check below claims every available row by name, and
+#            an extra available row would have made that assertion mean nothing.
 printf '%s\n' \
   '# Synthetic graph for scripts/task_selftest.sh. Not the real board.' \
   '' \
@@ -74,6 +80,8 @@ printf '%s\n' \
   "C	1	-	crate/src/c.rs	Gamma, an independent leaf" \
   "RECUR-X	1	-	.aurora/ideas.tsv	RECURRING -- never done" \
   "D	1	-	crate/src/lib.rs	Delta, shares Alpha's file on purpose" \
+  "SH	1	A	scripts/fixture.sh	Sigma, owns a shell script on purpose" \
+  "TS	1	A	src/lib/fixture.ts	Tau, owns a TypeScript file on purpose" \
   > "$SANDBOX/.aurora/tasks.tsv"
 
 cat > "$SANDBOX/crate/Cargo.toml" <<'EOF'
@@ -182,6 +190,22 @@ WASM_READY=0
 if command -v rustup >/dev/null 2>&1 &&
    rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
   WASM_READY=1
+fi
+
+# The shell legs (TOOL-11, D23) are asserted in BOTH directions, and which one
+# this machine can prove depends on whether shellcheck is installed:
+#
+#   present  the legs really run, and a broken script really refuses
+#   absent   `done` REFUSES and names the sanctioned install command -- never
+#            SKIPPED, which is the failure TOOL-4's wasm leg shipped
+#
+# CI's `scripts` job apt-installs shellcheck, so the first direction is always
+# proved there; agent machines mostly have it absent (checked), so the second is
+# proved where it actually bites. Neither direction is ever silently untested:
+# the case that cannot run prints `skip` and says which one it was.
+SHELLCHECK_READY=0
+if command -v shellcheck >/dev/null 2>&1; then
+  SHELLCHECK_READY=1
 fi
 
 # ------------------------------------------------------------------ assertions
@@ -490,6 +514,57 @@ run_as - claim C corona.20260807-142200-9ab
 expect_status 0 "a different stem claims cleanly"
 expect_no_out "already holds" "two different stems are two different agents"
 
+# --------------------------------------------- done: the citations leg (TOOL-11)
+#
+# `done` runs scripts/check_citations.sh on EVERY completion (D23 item 6), so
+# from here on the sandbox needs both the checker and a PLAN.md for it to read.
+# It is installed HERE, immediately before the first `done` that reaches a
+# verification leg, rather than at sandbox setup: `show`'s cross-reference scan
+# is asserted silent with no PLAN.md present, and that assertion would have been
+# satisfied for the wrong reason if a fixture plan had existed from the start.
+#
+# The REAL checker is copied in rather than stubbed. A stub would prove the
+# wiring and nothing else, and the wiring is the cheap half -- what has to be
+# true is that a broken anchor in this sandbox's PLAN.md actually reddens `done`.
+cp "$REPO_ROOT/scripts/check_citations.sh" "$SANDBOX/scripts/check_citations.sh"
+chmod +x "$SANDBOX/scripts/check_citations.sh"
+
+# `clean` carries no citation at all, so it passes whatever write_crate last
+# wrote; `broken` adds one anchor naming a symbol the fixture crate does not
+# contain. Coupling the clean fixture to a real symbol would have made the
+# citations leg pass or fail depending on which crate mode a previous case left
+# behind, which is a fixture that tests the wrong thing intermittently.
+#
+# The headings also give the closing message something to name: `A` has BOTH a
+# checkbox and its own section (the phase-row shape), `C` has only a section (the
+# TOOL-row shape). No section names another row's id as a delimited token, so the
+# cross-reference scan stays out of these assertions.
+write_sandbox_plan() { # write_sandbox_plan clean|broken
+  cat > "$SANDBOX/PLAN.md" <<'EOF'
+# Fixture PLAN.md for scripts/task_selftest.sh. Not the real plan.
+
+## Parallel development
+
+Prose with no citation in it, so the always-on leg passes by default.
+
+### A -- alpha, whose completion is recorded by a checkbox
+
+- [ ] **A** -- tick this when alpha lands.
+
+### C -- gamma, whose section carries no checkbox at all
+
+This is the shape every TOOL row has: a dated heading, and no box.
+EOF
+  if [[ "$1" == "broken" ]]; then
+    cat >> "$SANDBOX/PLAN.md" <<'EOF'
+
+A renamed symbol: `crate/src/lib.rs#fn not_a_symbol_in_the_fixture`.
+EOF
+  fi
+}
+
+write_sandbox_plan clean
+
 section "mine / release / done accept a claim made by ANOTHER SESSION of the"
 echo    "same stem -- an agent that died and came back is the case, not an edge"
 
@@ -599,7 +674,21 @@ expect_status 0 "done on a green tree"
 expect_out "tests      OK" "done ran the test leg"
 expect_out "clippy     OK" "done ran the clippy leg"
 expect_out "fmt        OK" "done ran the fmt leg"
+expect_out "citations  OK" "done ran the citations leg (D23 item 6: always on)"
 expect_out "DONE A" "done confirms completion"
+
+# A is a Rust-only row, so the SCOPED legs must not have fired. Asserted on the
+# leg labels rather than the words: the closing message and the unblocked list
+# both name SH, whose title contains the word "shell".
+expect_no_out_re '^  shellcheck ' "a Rust-only row does not run the shellcheck leg"
+expect_no_out_re '^  selftest ' "a Rust-only row does not run the selftest leg"
+expect_no_out_re '^  typecheck ' "a Rust-only row does not run the typecheck leg"
+expect_no_out "node_modules" "a Rust-only completion never mentions Node (D23 item 3)"
+
+# The closing message names the convention that EXISTS for this id (IDEA-97).
+# `A` has both a checkbox and a section, so both are named, with their lines.
+expect_out "tick the checkbox at PLAN.md:" "closing message names A's checkbox"
+expect_out "to the heading at PLAN.md:" "closing message names A's own section"
 if [[ "$WASM_READY" -eq 1 ]]; then
   expect_out "wasm       OK" "done ran the wasm32 leg"
 else
@@ -728,6 +817,184 @@ if [[ "$WASM_READY" -eq 1 ]]; then
 else
   skip "wasm32 target not installed: cannot test the wasm leg"
 fi
+
+section "the citations leg is NON-VACUOUS (TOOL-11, D23 item 6): the leg exists"
+echo    "because 0.6a's done printed four OKs while a mid-flight rename had"
+echo    "already broken a PLAN.md anchor, so it must go red on exactly that"
+
+reset_state
+write_crate green
+write_sandbox_plan broken
+"$TASK" claim C tester >/dev/null 2>&1
+run "done" C
+expect_status 1 "done refuses when a PLAN.md anchor no longer resolves"
+expect_out "citations" "the refusal identifies the citations leg"
+expect_no_file "$DONE_DIR/C" "a broken citation writes no completion marker"
+expect_file "$CLAIMS/C.lock" "a broken citation keeps the claim"
+
+write_sandbox_plan clean
+reset_state
+write_crate green
+"$TASK" claim C tester >/dev/null 2>&1
+run "done" C
+expect_status 0 "and passes again once the anchor resolves"
+# C's fixture section has no checkbox, which is the shape every TOOL row has.
+# Naming a checkbox here is the defect IDEA-97 recorded: the instruction had no
+# referent for a third of the board.
+expect_out "to the heading at PLAN.md:" "closing message names C's dated-heading convention"
+expect_no_out "tick the checkbox" "and does NOT invent a checkbox C has not got"
+
+section "the shell legs are SCOPED to the finishing row's own files (TOOL-11,"
+echo    "D23). A owns only Rust and must not pay for them; SH owns a script and"
+echo    "must not be able to complete without them"
+
+# The sandbox gains the two scripts the SH row's legs read. The stub stands in
+# for the real suite deliberately: `done` on a row owning a script RUNS
+# task_selftest.sh, and pointing that at the real one would make this suite
+# invoke itself.
+#
+# Both fixture bodies are written from QUOTED heredocs, the same way write_crate
+# writes its Rust: a fixture that must contain an unquoted expansion cannot be
+# built out of single-quoted printf arguments without shellcheck reading the
+# fixture as a defect in this file.
+write_fixture_script() { # write_fixture_script clean|broken
+  if [[ "$1" == "clean" ]]; then
+    cat > "$SANDBOX/scripts/fixture.sh" <<'EOF'
+#!/usr/bin/env bash
+# Fixture script for scripts/task_selftest.sh. shellcheck-clean.
+set -euo pipefail
+echo "${1:-}"
+EOF
+  else
+    cat > "$SANDBOX/scripts/fixture.sh" <<'EOF'
+#!/usr/bin/env bash
+# Deliberately unclean: the unquoted expansion below is SC2086, a warning
+# shellcheck has emitted for as long as it has existed.
+set -euo pipefail
+target=${1:-}
+echo $target
+EOF
+  fi
+  chmod +x "$SANDBOX/scripts/fixture.sh"
+}
+
+write_sandbox_selftest() { # write_sandbox_selftest green|red
+  local code=1
+  if [[ "$1" == "green" ]]; then code=0; fi
+  cat > "$SANDBOX/scripts/task_selftest.sh" <<'EOF'
+#!/usr/bin/env bash
+# Stand-in for the real suite, so the selftest leg has something to run that is
+# not this file. Its exit code is the whole fixture.
+set -euo pipefail
+EOF
+  echo "exit $code" >> "$SANDBOX/scripts/task_selftest.sh"
+  chmod +x "$SANDBOX/scripts/task_selftest.sh"
+}
+
+# SH is blocked on A, so A goes first in every case below.
+unblock_sh() {
+  reset_state
+  write_crate green
+  "$TASK" claim A tester >/dev/null 2>&1
+  "$TASK" "done" A >/dev/null 2>&1
+  "$TASK" claim SH tester >/dev/null 2>&1
+}
+
+if [[ "$SHELLCHECK_READY" -eq 1 ]]; then
+  write_fixture_script clean
+  write_sandbox_selftest green
+  unblock_sh
+  run "done" SH
+  expect_status 0 "done on a row owning a clean script"
+  expect_out "shellcheck OK" "the shellcheck leg ran for a row that owns a script"
+  expect_out "selftest   OK" "the selftest leg ran for a row that owns a script"
+  expect_out "scripts/task_selftest.sh" "the row's own script is checked alongside the suite"
+
+  write_fixture_script broken
+  write_sandbox_selftest green
+  unblock_sh
+  run "done" SH
+  expect_status 1 "done refuses when the row's own script is unclean"
+  expect_out "shellcheck" "the refusal identifies the shellcheck leg"
+  expect_no_file "$DONE_DIR/SH" "an unclean script writes no completion marker"
+
+  write_fixture_script clean
+  write_sandbox_selftest red
+  unblock_sh
+  run "done" SH
+  expect_status 1 "done refuses when the coordination suite is red"
+  expect_out "task_selftest.sh" "the refusal identifies the selftest leg"
+
+  # The missing-prerequisite path, reachable on a machine that HAS shellcheck:
+  # the row declares a script that is not on disk. Same machinery as the
+  # missing-tool refusal below -- refuse, explain, dump no log.
+  write_sandbox_selftest green
+  rm -f "$SANDBOX/scripts/fixture.sh"
+  unblock_sh
+  run "done" SH
+  expect_status 1 "done refuses when a declared script is not on disk"
+  expect_out "not on disk" "the refusal says which half is wrong"
+  # Anchored on the leg's own label: the wasm leg legitimately prints SKIPPED on
+  # a machine without the target, so a bare search for the word would assert
+  # something about a different leg entirely.
+  expect_no_out_re '^  shellcheck +SKIPPED' "a missing input is REFUSED, never skipped (TOOL-4's failure)"
+  write_fixture_script clean
+else
+  skip "shellcheck not installed: cannot prove the shell legs run"
+fi
+
+if [[ "$SHELLCHECK_READY" -eq 0 ]]; then
+  # The other direction, and the one D23 calls out by name: a leg the finishing
+  # row OWNS must never degrade to SKIPPED. TOOL-4's wasm leg did exactly that,
+  # and PLAN.md records the consequence -- every task marked done before it was
+  # noticed had been verified with the gate silently disabled.
+  write_fixture_script clean
+  write_sandbox_selftest green
+  unblock_sh
+  run "done" SH
+  expect_status 1 "done refuses a row owning a script when shellcheck is absent"
+  expect_out "shellcheck" "the refusal names the missing tool"
+  expect_no_out_re '^  shellcheck +SKIPPED' "a missing tool is REFUSED, never skipped (TOOL-4's failure)"
+  expect_out "install" "the refusal names an install route"
+  expect_out "D22" "and cites the decision that forbids fetching it from npm"
+  expect_no_file "$DONE_DIR/SH" "a missing tool writes no completion marker"
+  expect_file "$CLAIMS/SH.lock" "a missing tool keeps the claim"
+else
+  skip "shellcheck installed: cannot prove the missing-tool refusal here (CI does)"
+fi
+
+section "the web leg is scoped the same way, and its prerequisites REFUSE"
+echo    "rather than skip: this sandbox has no node_modules, which is exactly"
+echo    "the state an agent machine is in until it has paid for one"
+
+mkdir -p "$SANDBOX/src/lib"
+echo 'export const two = 2;' > "$SANDBOX/src/lib/fixture.ts"
+
+reset_state
+write_crate green
+"$TASK" claim A tester >/dev/null 2>&1
+"$TASK" "done" A >/dev/null 2>&1
+"$TASK" claim TS tester >/dev/null 2>&1
+run "done" TS
+expect_status 1 "done refuses a row owning a .ts file when the web toolchain is not ready"
+expect_out ".svelte/.ts/tsconfig" "the refusal says WHY this row pays for the leg"
+expect_out "install" "the refusal names an install route"
+# The scoped leg must not degrade to a skip either. Anchored on the leg's own
+# label for the same reason as the shellcheck case: the wasm leg legitimately
+# prints SKIPPED on a machine without the target.
+expect_no_out_re '^  typecheck +SKIPPED' "a missing web prerequisite is REFUSED, never skipped"
+expect_no_file "$DONE_DIR/TS" "an unmet web prerequisite writes no completion marker"
+expect_file "$CLAIMS/TS.lock" "an unmet web prerequisite keeps the claim"
+
+# A row owning only Rust must still complete on a machine with no shellcheck at
+# all, which is the property D23 turns on: scope, not volume.
+write_fixture_script clean
+write_sandbox_selftest green
+reset_state
+write_crate green
+"$TASK" claim A tester >/dev/null 2>&1
+run "done" A
+expect_status 0 "a Rust-only row completes regardless of the shell toolchain"
 
 section "--force: an escape hatch that cannot be used quietly"
 

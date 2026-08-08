@@ -13,6 +13,21 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`TOOL-11` done (as `australis.20260808-140301-610`): `done`'s
+gate is scoped to the finishing row's files (D23).** Seven legs now: the four
+Rust ones unchanged, `citations` always (it caught nothing today, but CI was its
+only reader), and `shellcheck` + `selftest` / `pkg` + `typecheck` only when the
+row owns a `.sh` / a `.svelte`·`.ts`. A pure-Rust row still pays no Node and ~1 s.
+A missing tool **refuses** and names the install command for the package manager
+present — never `SKIPPED`, never npm. `pnpm install` is refused rather than run.
+The closing message now prints the checkbox line and/or the `###` heading line
+PLAN.md actually has, with line numbers, instead of reciting both conventions.
+**Next agent, two things.** (1) `shellcheck` is now installed here (user-approved
+`pacman`), so a row owning a script gates for real. (2) `scripts/check_citations.sh`
+has **19 SC2016 findings under shellcheck 0.11** that CI's older Ubuntu build
+does not emit — filed as `TOOL-30`; until it lands, a row owning that file cannot
+`done`. Tests **757**; selftest **343** (1 skipped); lint/fmt/wasm/citations clean.
+
 **2026-08-08** — **`TOOL-29` done (as `keogram.20260808-140134-b51`): D40 is a
 test now.** Two checks in `crate/tests/purity.rs`, a third and fourth reader of
 the one `BOUNDARY_MODULES` constant: no gated module holds a test, and that

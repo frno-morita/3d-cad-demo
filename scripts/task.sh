@@ -64,7 +64,7 @@ Usage:
   scripts/task.sh status                    # full board
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh claim <id> [who]          # atomically claim a task
-  scripts/task.sh done <id>                 # verify then mark complete
+  scripts/task.sh done <id>                 # verify (D23-scoped legs) then complete
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
   scripts/task.sh release <id>              # abandon a claim
   scripts/task.sh show <id>                 # deps, files, title, state
@@ -1483,6 +1483,151 @@ blame_context() {
   return 0
 }
 
+# ------------------------------------------------- done: leg selection (D23)
+#
+# `done`'s gate is SCOPED to the finishing row's own `files:` column: the Rust
+# legs always, plus a non-Rust leg only when the row owns that leg's inputs.
+# D23 records why both simpler answers were refused. The short version: running
+# everything CI runs would pull Node, `node_modules` and a built `pkg/` into the
+# completion of a pure-Rust task, contradicting the boundary `ci.yml` splits its
+# jobs along; running only the Rust legs leaves the tool that implements `done`
+# ungated, which is how TOOL-1's exit codes and TOOL-5's `mktemp` template both
+# shipped. For a pure-Rust row the scoped gate is the Rust-only gate.
+#
+# Selection reads the DECLARED files, never the diff. `files:` is what `claim`
+# printed and what `lint` orders the graph by; a diff-driven gate would quietly
+# change which checks ran whenever an agent edited less than it claimed.
+
+# The row's declared paths, one per line. `-` (owns nothing) yields nothing.
+owned_paths() { # owned_paths <id>
+  files_of "$1" | awk -F',' '{
+    for (i = 1; i <= NF; i++) {
+      p = $i
+      gsub(/^[ \t]+/, "", p)
+      gsub(/[ \t]+$/, "", p)
+      if (p != "" && p != "-") print p
+    }
+  }'
+  return 0
+}
+
+# Shell scripts the row owns: a declared `*.sh`, plus any `*.sh` under a declared
+# DIRECTORY. The directory case is handled because the `files:` column already
+# uses directory ownership elsewhere (`crate/src/kernel/ops`, `crate/src/model`)
+# and `overlaps()` treats containment as ownership -- a row declaring `scripts`
+# owns every script in it, and a suffix-only test would silently gate nothing.
+owned_shell_scripts() { # owned_shell_scripts <id>
+  local path
+  while IFS= read -r path; do
+    if [[ "$path" == *.sh ]]; then
+      printf '%s\n' "$path"
+    elif [[ -d "$ROOT/$path" ]]; then
+      ( cd "$ROOT" && find "$path" -type f -name '*.sh' )
+    fi
+  done < <(owned_paths "$1") | sort -u
+  return 0
+}
+
+# True when the row owns an input to `pnpm typecheck`: a Svelte component, a
+# TypeScript file, or a tsconfig. Same directory rule as above.
+row_owns_web_input() { # row_owns_web_input <id>
+  local path
+  while IFS= read -r path; do
+    case "$path" in
+      *.svelte|*.ts|tsconfig*|*/tsconfig*) return 0 ;;
+    esac
+    if [[ -d "$ROOT/$path" ]]; then
+      if ( cd "$ROOT" && find "$path" -type f \
+             \( -name '*.svelte' -o -name '*.ts' -o -name 'tsconfig*' \) ) \
+           | grep -q .; then
+        return 0
+      fi
+    fi
+  done < <(owned_paths "$1")
+  return 1
+}
+
+# The sanctioned install command for a missing tool, on THIS machine.
+#
+# Never an npm package, and this is the one place the temptation is real: the
+# `npx shellcheck@latest` form looks like an answer and is the exact command
+# that caused D22 -- it reads none of pnpm's guards (quarantine, build
+# allowlist, lockfile pinning) and the binary is not even in the package. A
+# system package manager the user controls is the only route (D22, D23).
+#
+# A comment line here must never OPEN with the tool's name: shellcheck parses
+# `# shellcheck ...` as a directive, so a wrapped sentence that happens to break
+# there is a parse error in this file rather than prose. Measured, on this very
+# paragraph -- which is why the mention above is mid-line.
+install_advice() { # install_advice <tool>
+  case "$1" in
+    shellcheck)
+      if command -v brew >/dev/null 2>&1; then
+        echo "brew install shellcheck"
+      elif command -v apt-get >/dev/null 2>&1; then
+        echo "sudo apt-get install -y shellcheck"
+      elif command -v pacman >/dev/null 2>&1; then
+        echo "sudo pacman -S --needed shellcheck"
+      elif command -v dnf >/dev/null 2>&1; then
+        echo "sudo dnf install -y ShellCheck"
+      else
+        echo "install shellcheck with your SYSTEM package manager"
+      fi
+      echo "Never from npm: that package ships no binary and reads none of pnpm's guards (D22)"
+      ;;
+    pnpm)
+      echo "corepack enable pnpm    # or your usual node toolchain"
+      ;;
+    wasm-pack)
+      echo "cargo install wasm-pack --locked"
+      ;;
+    node_modules)
+      echo "pnpm install            # quarantined + lockfile-pinned; never npm install"
+      ;;
+    *) echo "install $1 with your system package manager" ;;
+  esac
+  return 0
+}
+
+# How to record <id> as done in PLAN.md, naming the convention that EXISTS for
+# THIS id (IDEA-97). The old text recited both conventions and left the reader to
+# guess: a third of the board is `TOOL-*` rows, which have no checkbox at all --
+# PLAN.md's only unticked boxes are phase bullets and GATE acceptance criteria --
+# so "tick the checkbox" was an instruction with no referent.
+#
+# This reports what is in the file; it does NOT decide which convention is right.
+# A row with a checkbox gets the checkbox's line, a row with only its own `###`
+# heading gets the heading's line, one with both gets both, one with neither is
+# told so plainly rather than sent looking for a marker that is not there.
+plan_done_convention() { # plan_done_convention <id>
+  [[ -f "$PLAN" ]] || return 0
+  awk -v XID="$1" "$(awk_xref_fns)"'
+    { if ($0 ~ /^[ \t]*```/) infence = 1 - infence
+      if (infence) next
+      if (!boxn && $0 ~ /^[ \t]*- \[[ ]\]/ && count_token($0, XID) > 0) {
+        boxn = FNR; boxt = squash($0, 64)
+      }
+      if (!headn && heading_level($0) > 0) {
+        t = heading_text($0)
+        if (heading_is_own(t, XID)) { headn = FNR; headt = squash(t, 64) }
+      }
+    }
+    END {
+      if (boxn) {
+        printf "  tick the checkbox at PLAN.md:%d\n", boxn
+        printf "    %s\n", boxt
+      }
+      if (headn) {
+        printf "  append \"... done %s\" to the heading at PLAN.md:%d\n", DATE, headn
+        printf "    %s\n", headt
+      }
+      if (!boxn && !headn)
+        printf "  PLAN.md has neither a checkbox nor a \"### %s\" heading for this id.\n", XID
+    }
+  ' DATE="$(date -u +%Y-%m-%d)" "$PLAN"
+  return 0
+}
+
 cmd_done() {
   local id="${1:-}"
   [[ -n "$id" ]] || { echo "usage: task.sh done <id> [--force <reason>]" >&2; exit 2; }
@@ -1542,7 +1687,12 @@ cmd_done() {
   # template works on both, and getting this wrong is not a small bug --
   # `set -euo pipefail` aborts the function before the first check runs, so every
   # task on a GNU system refused with a message that looked like a check failure.
-  local log failed="" manifest="$ROOT/crate/Cargo.toml"
+  #
+  # `advice` is set INSTEAD of a log dump, and only by the missing-prerequisite
+  # branches: when the tool never ran there is no output to show, and `$log`
+  # still holds the PREVIOUS leg's -- printing that would attribute a green
+  # leg's text to a refusal nobody can act on.
+  local log failed="" advice="" manifest="$ROOT/crate/Cargo.toml"
   log="$(mktemp "${TMPDIR:-/tmp}/aurora-verify.XXXXXX")"
 
   if [[ -z "$failed" ]]; then
@@ -1592,10 +1742,135 @@ cmd_done() {
     fi
   fi
 
+  # PLAN.md's citations (D24), and the ONE leg here that is deliberately NOT
+  # scoped by `files:`. The document it protects is PLAN.md, which every row
+  # edits (the session-log duty) and no row owns, so ownership cannot select it;
+  # worse, the citing prose and the cited symbol are in different files by
+  # construction, so a scoped version would be blind in exactly the case that
+  # matters. Measured 2026-08-07: `0.6a`'s `done` printed four OKs while a
+  # mid-flight rename in `id.rs` had already broken an anchor, and only CI --
+  # after the push -- could see it.
+  #
+  # Free by D23's own test: pure awk/grep over files already on disk, ~0.1 s, no
+  # Node. A pure-Rust task keeps the property item 3 protects.
+  if [[ -z "$failed" ]]; then
+    local citations="$ROOT/scripts/check_citations.sh"
+    if [[ ! -x "$citations" ]]; then
+      failed="citations -- scripts/check_citations.sh is missing or not executable"
+      advice="This leg is not optional and has no scoped form (D23): it is the only
+gate that sees a rename break a PLAN.md anchor before the push. Restore
+the script rather than working around it."
+    elif "$citations" >"$log" 2>&1; then
+      echo "  citations  OK"
+    else
+      failed="PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)"
+    fi
+  fi
+
+  # The shell legs, scoped: they fire only when the finishing row owns a script.
+  # `task_selftest.sh` is checked alongside the row's own scripts even when the
+  # row does not declare it, because it is the harness that proves the others
+  # work -- a change to `task.sh` that breaks the suite is exactly the failure
+  # this leg exists for, and CI's `scripts` job is otherwise the only gate on the
+  # coordination mechanism.
+  local shell_scripts sc_list sc_one sc_shown selftest="$ROOT/scripts/task_selftest.sh"
+  shell_scripts="$(owned_shell_scripts "$id")"
+
+  if [[ -z "$failed" && -n "$shell_scripts" ]]; then
+    # Every DECLARED script must be on disk. Checking only the ones that happen
+    # to exist would be the same silent skip this leg refuses to do, one level
+    # down: a row whose `files:` column has drifted would gate on its neighbours
+    # and report OK.
+    sc_missing=""
+    while IFS= read -r sc_one; do
+      if [[ ! -f "$ROOT/$sc_one" ]]; then sc_missing="$sc_missing $sc_one"; fi
+    done <<< "$shell_scripts"
+
+    sc_list=()
+    sc_shown=""
+    while IFS= read -r sc_one; do
+      if [[ -f "$ROOT/$sc_one" ]]; then
+        sc_list+=("$ROOT/$sc_one")
+        sc_shown="$sc_shown $sc_one"
+      fi
+    done < <(printf '%s\n' "$shell_scripts" "scripts/task_selftest.sh" | sort -u)
+
+    if [[ -n "$sc_missing" ]]; then
+      failed="shellcheck -- '$id' declares a script that is not on disk:$sc_missing"
+      advice="Either the file moved, or the row's files: column is wrong. Fix one.
+Gating on the scripts that happen to exist would report OK for a row
+whose declared ownership no longer matches the tree."
+    elif ! command -v shellcheck >/dev/null 2>&1; then
+      # REFUSES; never SKIPPED. TOOL-4's wasm leg printed SKIPPED when the target
+      # was absent, and PLAN.md records the consequence: every task marked done
+      # before that session was verified with the gate silently disabled. A leg a
+      # task OWNS must not be optional on the machine that owns it.
+      failed="shellcheck is not installed, and '$id' owns a shell script"
+      advice="$(printf 'This machine can install it with:\n  %s\n' "$(install_advice shellcheck)")"
+    elif [[ "${#sc_list[@]}" -eq 0 ]]; then
+      failed="shellcheck -- '$id' owns no script that is on disk"
+      advice="Nothing to check, which for a row that declares a script is a defect."
+    elif shellcheck "${sc_list[@]}" >"$log" 2>&1; then
+      echo "  shellcheck OK  --$sc_shown"
+    else
+      failed="shellcheck --$sc_shown"
+    fi
+  fi
+
+  if [[ -z "$failed" && -n "$shell_scripts" ]]; then
+    if [[ ! -x "$selftest" ]]; then
+      failed="selftest -- scripts/task_selftest.sh is missing or not executable"
+      advice="'$id' owns a shell script, so the suite that drives it end to end must run.
+It is the check TOOL-5's mktemp bug -- which refused EVERY task for a whole
+session -- would have failed on before any verification leg ran."
+    elif "$selftest" >"$log" 2>&1; then
+      echo "  selftest   OK"
+    else
+      failed="task_selftest.sh -- the coordination suite is red"
+    fi
+  fi
+
+  # The web leg, scoped, and the only one that costs minutes. `pnpm typecheck`
+  # builds nothing: svelte-check reads the GENERATED pkg/*.d.ts that
+  # tsconfig.app.json includes, so running it bare compares the chrome against
+  # whatever WASM surface happens to be on disk. Both directions of that are
+  # wrong and were measured on 0.7c: widening addExtrusion to f64 is a TYPE
+  # ERROR against a stale .d.ts (a correct change refused), and a Rust-only
+  # signature change PASSES against it (a green leg that compared nothing).
+  # CI's web job already does the two steps in this order and says why.
+  #
+  # `pnpm install` is NOT run for you: it is a network fetch with a three-day
+  # quarantine to honour, and a gate that installs packages behind an agent's
+  # back is the shape D22 exists to prevent. Missing deps refuse, like any other
+  # missing prerequisite.
+  if [[ -z "$failed" ]] && row_owns_web_input "$id"; then
+    if ! command -v pnpm >/dev/null 2>&1; then
+      failed="pnpm is not installed, and '$id' owns a .svelte/.ts/tsconfig file"
+      advice="$(printf 'This machine can install it with:\n  %s\n' "$(install_advice pnpm)")"
+    elif [[ ! -d "$ROOT/node_modules" ]]; then
+      failed="node_modules is absent, and '$id' owns a .svelte/.ts/tsconfig file"
+      advice="$(printf 'svelte-check cannot run without it:\n  %s\n' "$(install_advice node_modules)")"
+    elif ! command -v wasm-pack >/dev/null 2>&1; then
+      failed="wasm-pack is not installed, so pkg/*.d.ts cannot be regenerated"
+      advice="$(printf 'typecheck without a fresh pkg/ compares nothing:\n  %s\n' "$(install_advice wasm-pack)")"
+    elif ! ( cd "$ROOT" && pnpm build:wasm:dev ) >"$log" 2>&1; then
+      failed="pnpm build:wasm:dev -- typecheck reads the GENERATED pkg/*.d.ts, so this must succeed first"
+    elif ( cd "$ROOT" && pnpm typecheck ) >"$log" 2>&1; then
+      echo "  typecheck  OK"
+    else
+      failed="pnpm typecheck (svelte-check) -- the chrome does not agree with the WASM surface just built"
+    fi
+  fi
+
   if [[ -n "$failed" ]]; then
     echo >&2
     echo "FAILED: $failed" >&2
-    show_log "$log"
+    if [[ -n "$advice" ]]; then
+      echo >&2
+      printf '%s\n' "$advice" >&2
+    else
+      show_log "$log"
+    fi
 
     # Name the files before naming the other claimants: "which file broke" is
     # what makes "is it mine?" answerable (TOOL-5).
@@ -1638,10 +1913,11 @@ cmd_done() {
   rm -rf "$CLAIMS/$id.lock"
   echo "DONE $id"
   echo
-  echo "Now: mark $id done in PLAN.md -- a phase row ticks its checkbox, a TOOL"
-  echo "row appends '... done YYYY-MM-DD' to its '###' heading -- and add a SHORT"
-  echo "entry at the top of SESSIONS.md (~10 lines, D42): what shipped, what the"
-  echo "next agent must know, and the test total from THIS run, never a delta."
+  echo "Now: record $id as done in PLAN.md --"
+  plan_done_convention "$id"
+  echo "-- and add a SHORT entry at the top of SESSIONS.md (~10 lines, D42): what"
+  echo "shipped, what the next agent must know, and the test total from THIS run,"
+  echo "never a delta."
   stale_ideas "$id"
   echo
   echo "Newly unblocked:"
