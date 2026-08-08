@@ -313,6 +313,23 @@ export class AuroraState {
   }
 
   /**
+   * Enter, from the viewport rather than from the command line.
+   *
+   * A right click in the viewport is Enter — Rhino's convention, and the
+   * gesture Aurora adopted in `3.7`. It ends the running command with what it
+   * has, and repeats the last command when idle, because that is what Enter
+   * already does; `""` is Enter, so this is deliberately the *same* call the
+   * command line makes rather than a second path that could come to differ.
+   *
+   * Named for what the gesture means rather than for the button, for the reason
+   * `cancelCommand` is not called `escape`: which input produces it is the
+   * caller's business.
+   */
+  enterCommand(): void {
+    this.commandInput("");
+  }
+
+  /**
    * Re-read the prompt without submitting anything.
    *
    * What the widget renders on mount, and the read for anything that changes
@@ -338,6 +355,29 @@ export class AuroraState {
    */
   pointerMove(xDevicePx: number, yDevicePx: number): void {
     this.#aurora?.pointerMove(xDevicePx, yDevicePx);
+  }
+
+  /**
+   * Pick: answer the pending point prompt with the point under the pointer, in
+   * **device pixels** within the canvas — the same units `pointerMove` takes.
+   *
+   * The core resolves the position exactly as the preview did — object snaps
+   * first, then the construction plane with Ortho and Planar applied — and
+   * hands the result to the running tool. A click and a typed coordinate are
+   * indistinguishable by the time a tool sees one, so a command finished by a
+   * click takes the same single undo record, and a relative coordinate typed
+   * afterwards is relative to the click.
+   *
+   * Does nothing unless a command is actually asking for a point, and nothing
+   * when the pointer resolves to no point at all — the core decides, and says
+   * so by returning the prompt as it now stands.
+   *
+   * The prompt comes back because a pick usually changes the question, and it
+   * is assigned here for the same reason `commandInput` assigns it: state is
+   * pulled from the core, never pushed by it (D1).
+   */
+  pointerClick(xDevicePx: number, yDevicePx: number): void {
+    this.prompt = readPrompt(this.#aurora?.pointerClick(xDevicePx, yDevicePx));
   }
 
   /**

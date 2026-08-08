@@ -102,6 +102,7 @@
 //! to the widget, not to the boundary.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use glam::DVec3;
@@ -115,14 +116,16 @@ use crate::command::acquire::{
 };
 use crate::command::history::{History, Snapshot};
 use crate::command::registry::{CommandId, CommandSpec, Registry};
-use crate::command::session::{self, CommandEvent, Reply, Session};
-use crate::command::tools::{FeatureSeq, Line, ToolContext, ToolRunner};
+use crate::command::session::{self, Answer, CommandEvent, Reply, Session};
+use crate::command::tools::{
+    BoxTool, Effect, ExtrudeCrv, FeatureSeq, Line, Outcome, ToolContext, ToolRunner,
+};
 use crate::geometry::seed;
 use crate::geometry::OverlayDepth;
 use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
-use crate::kernel::topo::{validate_solid, SolidId, Topology};
+use crate::kernel::topo::{validate_solid, SolidId};
 use crate::renderer::Renderer;
 use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};
 use crate::snap;
@@ -498,11 +501,17 @@ const ZOOM_EXTENTS: &str = "ZoomExtents";
 /// **Still short, and still because of `D12`.** A registered name is an accepted
 /// input; accepting one is backwards-compatible and withdrawing one is not, so
 /// this holds only what the app can carry out today. `Delete`, `SelAll`,
-/// `SelNone`, `Hide`, `Show` and `Lock` are `2.3`'s. Of Phase 3's six tools only
-/// `Line` exists — `ExtrudeCrv` and `Box` are `3.3`'s and the remaining three
-/// are the fan-out row after it — and registering their names here before their
-/// tools exist would hand the user commands that start, ask nothing and never
-/// end.
+/// `SelNone`, `Hide`, `Show` and `Lock` are `2.3`'s. Of Phase 3's six tools three
+/// exist — `Line` (`3.2`), `Box` and `ExtrudeCrv` (`3.3`) — and the remaining
+/// three are `3.6`'s fan-out. Registering a name here before its tool exists
+/// would hand the user a command that starts, asks nothing and never ends.
+///
+/// **`3.3`'s two tools are registered by `3.7` and not by `3.3`**, which is the
+/// seam this row closes rather than a delay anyone chose: `3.3` owned
+/// `command/tools` and this file is not in it, so the tools it built were
+/// unreachable from the browser — a `Box` nobody could type is a `Box` whose
+/// solid could not fail to be drawn. The same seam is open again for `3.6`: its
+/// three tools land in `command/tools` and their line here is a follow-up row.
 ///
 /// A refused registration is logged and skipped rather than panicking: `insert`
 /// refuses a duplicate name or one the parser cannot read back as a bare word,
@@ -512,8 +521,16 @@ fn command_registry() -> (Registry, ToolRunner) {
     let mut registry = Registry::new();
     let mut runner = ToolRunner::new();
 
-    if let Err(error) = runner.register::<Line>(&mut registry) {
-        log::error!("aurora: tool not registered: {error}");
+    // Evaluated in order, each borrow ending with its call, so this is three
+    // registrations and one error path rather than three copies of it.
+    for registration in [
+        runner.register::<Line>(&mut registry),
+        runner.register::<BoxTool>(&mut registry),
+        runner.register::<ExtrudeCrv>(&mut registry),
+    ] {
+        if let Err(error) = registration {
+            log::error!("aurora: tool not registered: {error}");
+        }
     }
     for spec in [CommandSpec::new(ZOOM_EXTENTS).alias("ze")] {
         if let Err(error) = registry.insert(spec) {
@@ -543,6 +560,38 @@ struct DocumentSolid {
     label: String,
     color: [f32; 4],
     object: Option<ObjectId>,
+    /// What keeps this entry alive. See [`Held`].
+    held: Held,
+}
+
+/// What keeps a solid on screen — and therefore what takes it off again.
+///
+/// Two lifetimes meet in `App::solids` as of `3.7`, and they are **not** the
+/// same rule, so each entry says which it is rather than leaving a reader to
+/// infer it from whether some element happens to name it:
+///
+/// * A solid a **tool** minted is the realised geometry of an
+///   [`Element`](crate::model::Element). The document decides how long it is
+///   drawn: the moment no element references it — an undo, a future `Delete` —
+///   it goes.
+/// * A solid the `add_*` boundary built has no element at all. `addBox`,
+///   `addExtrusion` and `addPrism` put nothing in the
+///   [`Document`](crate::model::Document), deliberately — see
+///   [`Aurora::clear_objects`] — so applying the document's rule to one would
+///   drop the entire starter scene the first time a tool reported
+///   [`Effect::Model`].
+///
+/// So this is a **correctness** marker rather than bookkeeping: without it
+/// [`App::adopt_document_solids`] cannot tell "nothing references this any more"
+/// from "nothing ever did".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// An `Element` in the document references this solid, and stops drawing it
+    /// the moment none does.
+    ByDocument,
+    /// The JS `add_*` boundary created it directly. It lives until
+    /// [`Aurora::clear_objects`].
+    ByCaller,
 }
 
 struct App {
@@ -882,7 +931,52 @@ impl App {
                 features,
             },
         );
+        self.settle(outcome);
+    }
 
+    /// Answer the pending prompt with something that did not come from the
+    /// command line, and settle what came of it.
+    ///
+    /// The counterpart to [`App::dispatch`], and deliberately the *only* other
+    /// way into the runner from this file:
+    /// [`ToolRunner::answer`](crate::command::tools::ToolRunner::answer) shares
+    /// the advance/commit path a typed line takes, so a command finished by a
+    /// click records exactly once, refuses on the same terms, and sets
+    /// `last_point` for the relative coordinate that may follow.
+    ///
+    /// **Takes an [`Answer`], not a point** (`D12`). The one caller today is
+    /// [`App::click`], but a gumball drag and a `2.3` selection click answer the
+    /// same way, and `Answer::Number` is what a future "pick the height" would
+    /// send — a `DVec3` parameter would have to be widened for each of them.
+    fn answer(&mut self, answer: &Answer) {
+        let App {
+            session,
+            state,
+            history,
+            runner,
+            features,
+            ..
+        } = self;
+        let outcome = runner.answer(
+            answer,
+            &mut ToolContext {
+                session,
+                state,
+                history,
+                features,
+            },
+        );
+        self.settle(outcome);
+    }
+
+    /// Act on what one event did: report a refusal, redraw what the model now
+    /// holds, and carry out a command no tool answers to.
+    ///
+    /// **Shared by both routes into the runner, and that is the point.** A typed
+    /// line and a click produce the same [`Outcome`], so anything keyed on one —
+    /// the undo record, the adoption below — must be keyed in one place or the
+    /// two routes drift the first time either grows a step.
+    fn settle(&mut self, outcome: Outcome) {
         // A tool that refuses to commit says why in the kernel's own terms
         // (`ToolError`), and the command has already ended by the time it does.
         // Logged rather than surfaced in the prompt: `PromptState::error` is the
@@ -890,6 +984,13 @@ impl App {
         // into it would need `Session::ask` on a command that is over.
         if let Some(Err(error)) = &outcome.commit {
             log::warn!("aurora: the command could not be completed: {error}");
+        }
+
+        // The one effect that touches the `Snapshot` is the one that can change
+        // which solids the document references — which is the same condition the
+        // runner takes its undo record on, and for the same reason.
+        if matches!(outcome.commit, Some(Ok(Effect::Model))) {
+            self.adopt_document_solids();
         }
 
         // Three states are distinguishable here and only one of them is ours: a
@@ -901,6 +1002,123 @@ impl App {
                 self.perform(id);
             }
         }
+    }
+
+    /// Draw exactly the solids the document's elements reference, and stop
+    /// drawing the ones they no longer do.
+    ///
+    /// This is the second half of the boundary `3.7` closed: a tool writes an
+    /// `Element` with a [`SolidId`] into `state.topology`, and until this existed
+    /// nothing joined that to `App::solids` — so `3.3`'s `Box` built a correct,
+    /// validated B-rep that never reached the GPU.
+    ///
+    /// **A scan of the document, not a signal from the tool.** The alternative
+    /// was for [`Workspace`](crate::command::tools::Workspace) to report what it
+    /// created, and it was rejected on both counts that matter: it is a change to
+    /// `command/tools`, which this row does not own, and it puts the rule "what
+    /// is drawn is what the document references" in the tools rather than here,
+    /// where the only two things that can break it — undo assigning a whole
+    /// `Snapshot`, and a future `Delete` — are already visible. The cost is one
+    /// pass over the elements per completed *command*, not per frame; if that
+    /// ever measures badly the answer is a revision stamp on `Document`, not a
+    /// second list to keep in step.
+    ///
+    /// **Idempotent, and that is what makes undo work with no extra call.**
+    /// `History::undo` assigns over the whole `Snapshot`, so the difference
+    /// between the document before and after is exactly what this recomputes
+    /// from scratch.
+    fn adopt_document_solids(&mut self) {
+        // One entry per *solid*, not per element: nothing stops two elements
+        // naming one solid, and keying the other way would draw it twice and
+        // then remove it once.
+        let referenced: BTreeMap<SolidId, &'static str> = self
+            .state
+            .document
+            .elements()
+            .filter_map(|(_, element)| Some((element.solid()?, element.class().ifc_type())))
+            .collect();
+
+        // Drop first, so a command that replaced one solid with another does not
+        // hold both for the width of this function.
+        let App { scene, solids, .. } = self;
+        solids.retain(|entry| {
+            if entry.held == Held::ByCaller || referenced.contains_key(&entry.solid) {
+                return true;
+            }
+            // The object goes with it. Left behind it would be a shape the user
+            // can see and nothing in the document can name, so no future
+            // selection, edit or delete could reach it.
+            if let Some(object) = entry.object {
+                scene.remove_object(object);
+            }
+            false
+        });
+
+        let drawn: BTreeSet<SolidId> = self.solids.iter().map(|entry| entry.solid).collect();
+        for (solid, label) in referenced {
+            if drawn.contains(&solid) {
+                continue;
+            }
+            self.solids.push(DocumentSolid {
+                solid,
+                // The IFC entity name, which is the one label for a class that is
+                // pinned rather than chosen: this reaches a GPU debug label and a
+                // tessellation error, and both want a name that means the same
+                // thing next year.
+                label: label.to_owned(),
+                color: DEFAULT_COLOR,
+                object: None,
+                held: Held::ByDocument,
+            });
+        }
+
+        // Tessellates what is new, re-points what survived, and re-derives the
+        // render origin — the same call the `add_*` path makes, so there is one
+        // route from "the document changed" to "the GPU knows".
+        //
+        // It also drops anything it cannot tessellate, which the next completed
+        // command will re-adopt and drop again. Left that way deliberately: the
+        // element still references the solid, so quietly forgetting it would
+        // make the scan disagree with the document, and `extrude` builds nothing
+        // that reaches that arm anyway (see `sync_scene`).
+        self.sync_scene();
+    }
+
+    /// Answer a point prompt with the point under the pointer, in device pixels.
+    ///
+    /// **Only while a point is being asked for.** Outside `AwaitingPoint` a
+    /// click resolves to nothing this file may act on: `AwaitingNumber` would
+    /// need a rule for turning a position into a distance, and an idle click is
+    /// `2.3`'s selection. Both are additive and neither is guessed at here
+    /// (`D12`) — the runner agrees, and answers a pick with nothing running by
+    /// doing nothing at all.
+    ///
+    /// The preview is re-acquired rather than kept: [`App::answer`] has just
+    /// moved `last_point`, so the rubber band's anchor and any Ortho pull are
+    /// derived from a different reference than the one that produced the
+    /// preview still on screen. Dropped outright when the pick ended the
+    /// command, since there is then nothing left to preview.
+    fn click(&mut self, x_px: f64, y_px: f64) {
+        if self.session.mode() != session::Mode::AwaitingPoint {
+            return;
+        }
+        // Re-acquired here rather than read out of `self.preview`: a click may
+        // arrive with no pointer move before it — a stylus tap, or a pointer
+        // that entered the canvas already down — and answering with a stale
+        // point would drop it where the cursor last *was*.
+        let Some(acquired) = self.acquire_at(x_px, y_px) else {
+            // The pointer is above the horizon with nothing in snap range. A
+            // refusal, not a guess: any substitute is a point the user did not
+            // indicate.
+            return;
+        };
+        self.answer(&Answer::Point(acquired.point()));
+
+        self.preview = if self.session.mode() == session::Mode::AwaitingPoint {
+            self.acquire_at(x_px, y_px)
+        } else {
+            None
+        };
     }
 
     /// Carry out a command that has no tool behind it, and end it.
@@ -1397,6 +1615,38 @@ impl Aurora {
         app.preview = app.acquire_at(x_px, y_px);
     }
 
+    /// Pick: answer the pending point prompt with the point under the pointer,
+    /// in **device pixels** — the same units [`Aurora::resize`] and
+    /// [`Aurora::pointer_move`] take.
+    ///
+    /// This is the call that made every Phase 3 tool usable with a mouse. Before
+    /// it, `3.4` resolved the pointer to a snapped, constrained world point and
+    /// drew it as a rubber band, and nothing consumed it: the user watched the
+    /// preview follow the cursor and still had to type the coordinates.
+    ///
+    /// **A click and a typed line are the same event by the time a tool sees
+    /// one.** Both go through
+    /// [`ToolRunner`](crate::command::tools::ToolRunner), so a command finished
+    /// by a click takes exactly one undo record, a tool refuses a picked point
+    /// on the same terms as a typed one, and `r5,0` after a click is relative to
+    /// **the click**. No tool can tell the two apart, which is the seam `3.2`
+    /// documented and this row is the first caller of.
+    ///
+    /// **Returns the [`PromptState`] the click left behind**, for the reason
+    /// [`Aurora::command_input`] does: a pick usually changes the question, and
+    /// the widget would ask for the new one immediately. Still a pull, not a
+    /// push (**D1**).
+    ///
+    /// Does nothing outside `AwaitingPoint`, and nothing when the pointer
+    /// resolves to no point at all — see [`App::click`]. The prompt still comes
+    /// back, so a caller needs no second call to find out.
+    #[wasm_bindgen(js_name = pointerClick)]
+    pub fn pointer_click(&self, x_px: f64, y_px: f64) -> PromptState {
+        let mut app = self.inner.borrow_mut();
+        app.click(x_px, y_px);
+        app.session.prompt_state().into()
+    }
+
     /// Forget where the pointer was: the cursor left the canvas, or a camera
     /// drag started.
     ///
@@ -1611,22 +1861,45 @@ impl Aurora {
         ids
     }
 
+    /// Empty the scene: every drawn solid, and the model behind it.
+    ///
+    /// **The whole [`Snapshot`] goes, document included, and `3.7` is the row
+    /// that had to decide that** — the note here used to say the `Document` was
+    /// deliberately untouched because nothing put an `Element` in it yet, and
+    /// named the element-minting row as the one to settle it. That row has
+    /// landed, and once elements exist the old behaviour is not conservative but
+    /// wrong: [`App::adopt_document_solids`] draws what the document references,
+    /// so a clear that left the elements standing would put every shape back on
+    /// screen at the next completed command. A button whose effect the next
+    /// command silently reverses is worse than either honest answer.
+    ///
+    /// A fresh [`Topology`](crate::kernel::topo::Topology) reissues
+    /// `SolidId(0, 0)`, so the [`TessCache`] goes
+    /// with it: a cache fed from two topologies silently serves the first one's
+    /// mesh for the second one's solid — which `0.5b` found with a test, not by
+    /// reading.
+    ///
+    /// **Not undoable and not recorded**, because it is not a command: `1.2`
+    /// takes a record per completed *command*, and the ring still holds the
+    /// snapshots the commands before this one left, so an undo returns to a
+    /// state this button discarded. That is the same behaviour as before, now
+    /// with more in the snapshot; making the clear itself a command is `2.3`'s
+    /// `Delete` and its own row.
+    ///
+    /// [`App::features`] is deliberately *not* reset: it is one issuer per
+    /// session, so two solids never share a `PersistentName` derivation across a
+    /// clear.
     #[wasm_bindgen(js_name = clearObjects)]
     pub fn clear_objects(&self) {
         let mut app = self.inner.borrow_mut();
         app.scene.clear();
         app.solids.clear();
-        // A fresh `Topology` reissues `SolidId(0, 0)`, so the cache has to go with
-        // it: a cache fed from two topologies silently serves the first one's mesh
-        // for the second one's solid — which `0.5b` found with a test, not by
-        // reading.
-        //
-        // The `Document` beside it is deliberately untouched: nothing puts an
-        // `Element` in it yet, and clearing the drawn solids is not the same
-        // operation as discarding the semantic model. The row that mints
-        // elements (`3.2`/`3.4`) owns deciding what this button means then.
-        app.state.topology = Topology::new();
+        app.state = Snapshot::default();
         app.meshes = TessCache::new(RenderOrigin::ZERO);
+        // The pointer may have been snapped to geometry that no longer exists.
+        // Dropped rather than recomputed: this call has no pointer position, and
+        // the next move re-acquires.
+        app.preview = None;
     }
 
     #[wasm_bindgen(js_name = objectCount)]
@@ -1673,6 +1946,10 @@ impl Aurora {
             label: label.to_owned(),
             color: DEFAULT_COLOR,
             object: None,
+            // Nothing in the `Document` references it — this path mints no
+            // `Element` — so the document's lifetime rule must not be applied to
+            // it. See [`Held`].
+            held: Held::ByCaller,
         });
         app.sync_scene();
 

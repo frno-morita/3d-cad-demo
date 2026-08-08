@@ -11,8 +11,31 @@
   /** Zoom units per wheel notch. */
   const ZOOM_SENSITIVITY = 0.0016;
 
+  /** `PointerEvent.button` for the primary and secondary buttons. */
+  const LEFT_BUTTON = 0;
+  const RIGHT_BUTTON = 2;
+
+  /**
+   * How far the pointer may travel between press and release and still count as
+   * a click rather than a camera drag, in CSS pixels.
+   *
+   * **Not zero.** A mouse moves a pixel or two under the force of its own
+   * click, and a trackpad tap reports more, so an exact test would make picking
+   * fail on the hardware most people use — and fail *silently*, as a click that
+   * orbits by a hair instead of placing a point. Not large either: past a few
+   * pixels the user is aiming the camera, and stealing that as a pick would drop
+   * a point where they were not looking.
+   */
+  const CLICK_SLOP_PX = 4;
+
   type DragMode = "orbit" | "pan";
   let dragMode: DragMode | null = null;
+  /** Which button opened the current gesture, so its release can be read. */
+  let dragButton = LEFT_BUTTON;
+  /** Has this gesture left {@link CLICK_SLOP_PX}? Once true it stays true. */
+  let dragMoved = false;
+  let downX = 0;
+  let downY = 0;
   let lastX = 0;
   let lastY = 0;
 
@@ -73,15 +96,28 @@
     return [(event.clientX - rect.left) * dpr, (event.clientY - rect.top) * dpr];
   }
 
+  /**
+   * A press opens a gesture whose kind is not known yet.
+   *
+   * **Nothing is decided here, and that is the change `3.7` made.** Press and
+   * release at the same place is a click — a pick, or Enter — while press and
+   * travel is a camera drag, and the two are told apart in `onPointerMove` by
+   * {@link CLICK_SLOP_PX}. So this no longer clears the preview: doing it on
+   * press made the rubber band blink off under every click, including the ones
+   * that then placed a point on it.
+   */
   function onPointerDown(event: PointerEvent) {
     if (!aurora.ready) return;
     dragMode = modeFor(event);
+    dragButton = event.button;
+    dragMoved = false;
+    downX = event.clientX;
+    downY = event.clientY;
     lastX = event.clientX;
     lastY = event.clientY;
     canvas.setPointerCapture(event.pointerId);
-    // A camera drag is not a pick, and the preview must not follow it: the
-    // rubber band would swing around the model as though it were geometry.
-    aurora.clearPointer();
+    // Also keeps focus where it is, so the command line stays typeable across a
+    // click in the viewport.
     event.preventDefault();
   }
 
@@ -101,6 +137,16 @@
     lastX = event.clientX;
     lastY = event.clientY;
 
+    if (!dragMoved) {
+      // Still within the slop, so this may yet be a click: the camera does not
+      // move at all, and the deltas above are discarded rather than banked.
+      if (Math.hypot(event.clientX - downX, event.clientY - downY) < CLICK_SLOP_PX) return;
+      dragMoved = true;
+      // A camera gesture has begun, and the preview must not follow it: the
+      // rubber band would swing around the model as though it were geometry.
+      aurora.clearPointer();
+    }
+
     if (dragMode === "orbit") {
       // Drag right turns the model right; drag up raises the eye.
       aurora.orbit(-dx * ORBIT_SENSITIVITY, dy * ORBIT_SENSITIVITY);
@@ -112,11 +158,40 @@
     }
   }
 
-  function endDrag(event: PointerEvent) {
+  /**
+   * Close the gesture, and act on it if it turned out to be a click.
+   *
+   * `acted` is false for `pointercancel`, which is the OS taking the pointer
+   * away — a gesture that never finished must not place a point or end a
+   * command, and it reaches here having moved no distance at all, which is
+   * exactly what a click looks like.
+   *
+   * The two clicks, and why these two buttons (`3.7`, D52):
+   *
+   * - **Left click picks.** It answers the pending point prompt with whatever
+   *   the preview was already showing, so what the user aimed at is what is
+   *   taken.
+   * - **Right click is Enter**, which is Rhino's convention: it ends the
+   *   running command with what it has, and repeats the last command when idle.
+   *   Right *drag* still orbits, which is also Rhino's, and the slop test is
+   *   what separates them.
+   */
+  function endDrag(event: PointerEvent, acted: boolean) {
     if (!dragMode) return;
+    const wasClick = !dragMoved;
+    const button = dragButton;
     dragMode = null;
+    dragMoved = false;
     if (canvas.hasPointerCapture(event.pointerId)) {
       canvas.releasePointerCapture(event.pointerId);
+    }
+    if (!acted || !wasClick || !aurora.ready) return;
+
+    if (button === RIGHT_BUTTON) {
+      aurora.enterCommand();
+    } else if (button === LEFT_BUTTON) {
+      const [x, y] = devicePixels(event);
+      aurora.pointerClick(x, y);
     }
   }
 
@@ -128,6 +203,17 @@
    */
   function onPointerLeave() {
     aurora.clearPointer();
+  }
+
+  /**
+   * Keep the browser menu off the canvas.
+   *
+   * Load-bearing since `3.7`, not cosmetic: the secondary button is Enter here,
+   * and a context menu opening over the viewport on every right click would put
+   * the gesture out of reach.
+   */
+  function suppressContextMenu(event: MouseEvent) {
+    event.preventDefault();
   }
 
   function onWheel(event: WheelEvent) {
@@ -144,11 +230,11 @@
     class:cursor-grabbing={dragMode !== null}
     onpointerdown={onPointerDown}
     onpointermove={onPointerMove}
-    onpointerup={endDrag}
-    onpointercancel={endDrag}
+    onpointerup={(event) => endDrag(event, true)}
+    onpointercancel={(event) => endDrag(event, false)}
     onpointerleave={onPointerLeave}
     onwheel={onWheel}
-    oncontextmenu={(e) => e.preventDefault()}
+    oncontextmenu={suppressContextMenu}
   ></canvas>
 
   {#if aurora.status !== "ready"}
@@ -179,7 +265,8 @@
     <div
       class="text-muted-foreground/70 pointer-events-none absolute bottom-2 left-3 font-mono text-[11px]"
     >
-      Z-up · grid 1 m / 10 m · drag orbit · shift+drag pan · wheel zoom
+      Z-up · grid 1 m / 10 m · click picks · right click enter · drag orbit · shift+drag
+      pan · wheel zoom
     </div>
   {/if}
 </div>
