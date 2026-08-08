@@ -13,6 +13,18 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **Ideas pass, user-ordered under D42 (as
+`drapery.20260808-165511-a9c`): queue 9 → 7 open.** Promoted the topmost row
+that warranted it: `IDEA-143` → **`TOOL-46`** (wave-6 leaf, files `AGENTS.md`
+alone): D35's never-crate-wide-fmt rule becomes visible *before* an agent
+formats. `IDEA-142` → `decide` — D45 stage-by-name breaks on the one shared git
+index; the options (pathspec commit / commit-lock / status quo) are in the row.
+`IDEA-148` corrected in place: the duplicate `TOOL-33` is repaired, the
+id-allocation gap stands. Re-measured and holding: `Scene::raycast` still has
+no caller (`IDEA-141`); `Curve::Arc` still unreachable from tools (`IDEA-146`).
+No rejections — the other six rows survive open. No claim held, nothing
+implemented; both lints 0 findings.
+
 **2026-08-08** — **`TOOL-33` done (as `corona.20260808-164601-058`): all six of
 Phase 3's drawing tools are typeable.** Three lines in
 `command_registry` — `Polyline`, `Rectangle`, `Circle` — plus the doc update, and
