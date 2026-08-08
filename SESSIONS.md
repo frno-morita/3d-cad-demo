@@ -58,12 +58,10 @@ own `Completed` through rather than calling `finish` twice — the second call
 returns `Noop` and would cost that command its record. **Next agent (`3.3`):**
 `session.options()` is EMPTY once a command completes, on every path, so capture
 an option when `Reply::OptionSet` arrives; the runner ignores it today and the
-`Tool` method for it is yours to add. A tool reports what it changed — `Model`
-records, `Context` (the curve store) and `Nothing` do not — so a `Line` is not
-undoable, which is D48's stated cost and `3.5` lifts it. Tests **832** (781 lib +
-7 + 28 + 7 + 9 doc) in a tree carrying `1.3` live; 31 new, 12 mutations caught.
-`done` refused once on a PLAN.md citation into `wasm_api.rs`, which `1.3` is
-mid-rewrite of — not mine, and it cleared when they landed.
+`Tool` method for it is yours to add, with the click entry point `3.4` needs
+(both in your section). A tool reports what it changed — only `Model` records —
+so a `Line` is not undoable: D48's stated cost, lifted by `3.5`. Tests **832**
+(781 lib + 7 + 28 + 7 + 9 doc); 31 new, 12 mutations caught.
 
 **2026-08-08** — **`0.2b` done (as `substorm.20260808-144720-faf`): the
 segment-intersection predicate has one home, `kernel/geom/intersect.rs`.** A move,

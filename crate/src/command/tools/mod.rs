@@ -1,0 +1,221 @@
+//! Drawing tools: the contract every Phase 3 tool implements, and the runner
+//! that drives one. Task `3.2`; [`Line`](line::Line) is the tool that proves the
+//! shape, and the other five fan out only after it.
+//!
+//! # The shape: the session is a coroutine, and a tool is what advances it
+//!
+//! `1.1` built a modal state machine that owns modality, input resolution and
+//! prompt text, and deliberately does **not** run commands — `CommandSpec` is
+//! data, with no execution closure. `1.2` then found that the undo record is
+//! taken by whoever applies the change, after applying it. A tool is that
+//! caller, and this module is where the two halves meet:
+//!
+//! ```text
+//! event -> Session::handle -> Reply::Started(id)   -> Tool::begin   -> Step::Ask -> Session::ask
+//! event -> Session::handle -> Reply::Answered(a)   -> Tool::advance -> Step::Ask -> Session::ask
+//! event -> Session::handle -> Reply::Answered(a)   -> Tool::advance -> Step::Commit
+//!                                                  -> Tool::commit  -> Session::finish -> History::record
+//! ```
+//!
+//! [`ToolRunner`](runner::ToolRunner) is that loop, written once. Every tool
+//! therefore gets "exactly one undo record per completed command" structurally,
+//! rather than by each tool remembering to take one — which is the same reason
+//! [`History::record`](crate::command::history::History::record) reads the reply
+//! instead of trusting its caller to know which replies count.
+//!
+//! # D12 — the seam: a tool asks for an answer and never learns how it was made
+//!
+//! A tool asks with a [`Prompt`](crate::command::session::Prompt) and receives
+//! an [`Answer`](crate::command::session::Answer) — a point, a number or a
+//! keyword. **Nothing in this module can tell whether that point was typed as
+//! `5,0`, clicked, snapped to an endpoint or pulled onto an Ortho axis**, and no
+//! tool may ask. That is the seam `3.4` wires to the real pointer, `3.0`'s snaps
+//! and `3.1`'s constraints, in that order and with Rhino's precedence — and it
+//! is the same seam a scripted `CommandEvent` drives in a test with no viewport,
+//! no renderer and no browser. `Answer::Point` is documented as world
+//! coordinates, fully resolved, and points arrive here already snapped and
+//! constrained; the loop that does that is `3.4`'s, not a tool's.
+//!
+//! The extension this leaves room for is SmartTrack (the Phase 3 stretch): an
+//! inference engine proposes a *reference* to `3.1`'s `Constraints::apply`, and
+//! a tool that cannot see where a point came from cannot be broken by one
+//! arriving from an inference line.
+//!
+//! # Options reach a tool as they are set, not at commit (a note for `3.3`)
+//!
+//! [`Session::finish`](crate::command::session::Session::finish) takes the
+//! active command, and `Session::options` is empty once it has — including on
+//! the Enter-at-a-prompt path, where the session finishes *itself* before the
+//! runner sees anything. So a tool that needs `Height=3.2` must capture it when
+//! [`Reply::OptionSet`](crate::command::session::Reply::OptionSet) arrives, not
+//! read it back afterwards. The runner ignores that reply today because no tool
+//! here has an option to set; adding a `Tool` method for it is additive and is
+//! `3.3`'s to add, in this directory, when a tool needs one.
+//!
+//! # What is deliberately not here
+//!
+//! - **The acquisition loop** (pointer -> snap -> constraint -> point) is
+//!   `3.4`'s. Nothing here imports `snap` or `constraint`.
+//! - **A second tool.** The fan-out is `3.3`'s row; one proven tool is the point
+//!   of this one.
+//! - **Any edit to `session.rs`, `history.rs`, `parser.rs` or `registry.rs`.**
+//!   This module extends them by consumption. `Session::finish` in particular is
+//!   called, never changed.
+
+pub mod curve;
+pub mod line;
+pub mod runner;
+
+pub use curve::{CurveError, CurveStore, DrawnCurve, DrawnCurveId};
+pub use line::Line;
+pub use runner::{Outcome, ToolContext, ToolRunner};
+
+use crate::command::history::Snapshot;
+use crate::command::registry::CommandSpec;
+use crate::command::session::{Answer, Prompt};
+use crate::kernel::tol::Tolerance;
+use std::fmt;
+
+/// One drawing command's behaviour: what it is called, what it asks, and what it
+/// builds.
+///
+/// An instance is **one run of one command**. The runner builds a fresh one when
+/// the command starts and drops it when it commits or is cancelled, so a tool
+/// cannot leak half-collected state from a cancelled run into the next one — the
+/// failure mode a long-lived tool object invites.
+///
+/// [`fmt::Debug`] is a supertrait so that the runner holding a
+/// `Box<dyn Tool>` stays printable; every other state machine in this crate
+/// derives it, and a test that cannot print the machine it is driving is a test
+/// that reports "assertion failed" and nothing else.
+pub trait Tool: fmt::Debug {
+    /// The command this tool answers to: its name, aliases and option names.
+    ///
+    /// Taken without an instance so that
+    /// [`ToolRunner::register`](runner::ToolRunner::register) can put the spec in
+    /// the [`Registry`](crate::command::registry::Registry) and the factory in
+    /// the runner in one call. Registering a name without the behaviour behind
+    /// it is then not something a caller can do by forgetting a line.
+    fn spec() -> CommandSpec
+    where
+        Self: Sized;
+
+    /// The first question, asked as soon as the command starts.
+    ///
+    /// [`Step::Commit`] is legal here and means a command that asks nothing —
+    /// the session's `Mode::Running` case, run and finished in the same turn.
+    fn begin(&mut self) -> Step;
+
+    /// Take one answer to the question just asked, and say what comes next.
+    ///
+    /// The answer matches the pending prompt's
+    /// [`Expect`](crate::command::session::Expect): the session refuses anything
+    /// else before it becomes an `Answer`. A tool still has to be total over the
+    /// variants — answering by some route other than the command line is exactly
+    /// what the seam above allows — and the honest response to an answer a tool
+    /// did not ask for is to ask again, not to guess.
+    fn advance(&mut self, answer: &Answer) -> Step;
+
+    /// Apply what was collected. Called exactly once, at the end of the run,
+    /// whether the tool asked to commit or the user ended the command with
+    /// Enter — so a tool that does not have everything it needs reports
+    /// [`Effect::Nothing`] rather than building half a thing.
+    ///
+    /// The return value drives undo: see [`Effect`].
+    fn commit(&mut self, workspace: &mut Workspace<'_>) -> Result<Effect, ToolError>;
+}
+
+/// What a tool wants next.
+///
+/// Two variants, named rather than an `Option<Prompt>` whose `None` would mean
+/// "commit now" by convention. A third — ask again while keeping the same
+/// prompt pending, for a tool that refuses an answer without ending the
+/// command — is additive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Ask this, then hand the answer to [`Tool::advance`].
+    Ask(Prompt),
+    /// Everything needed is collected: end the command and commit.
+    Commit,
+}
+
+/// What a committed tool changed, and therefore whether the command is undoable.
+///
+/// **This is what the runner keys the undo record on**, and the split exists
+/// because Aurora has two kinds of state a tool can write and the undo ring
+/// holds only one of them (**D48**):
+///
+/// | Effect | What changed | Recorded? |
+/// | --- | --- | --- |
+/// | [`Model`](Effect::Model) | the [`Snapshot`]: document, topology, or both | yes, one record |
+/// | [`Context`](Effect::Context) | session-scoped drawing context — the [`CurveStore`] | no |
+/// | [`Nothing`](Effect::Nothing) | nothing | no |
+///
+/// `Context` is not a loophole for a tool that would rather not be undoable: it
+/// is the honest report that the thing it wrote is not in the ring, which is
+/// the same line D38 draws around `Session`'s `cplane` and `last_point`. When
+/// curves become document objects — the D12 extension named in
+/// [`curve`] — `Line` returns `Model` and undo starts working with no change to
+/// the runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Effect {
+    /// The undoable model changed. The runner takes exactly one record.
+    Model,
+    /// Only session-scoped drawing context changed. The ring does not hold it,
+    /// so recording would push a snapshot identical to the last — an undo step
+    /// that appears to do nothing.
+    Context,
+    /// Nothing changed: the command ended before the tool had what it needed.
+    Nothing,
+}
+
+/// Why a tool refused to commit.
+///
+/// One variant today because `Line` has one way to fail. It is an enum rather
+/// than a `CurveError` alias because the tools `3.3` adds fail in the kernel's
+/// terms — `ExtrudeError`, a defective solid — and widening a wrapper is
+/// additive where replacing an alias is not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ToolError {
+    /// The curve the tool drew is not a curve. Carries the measurement, so the
+    /// prompt can say *why* rather than "invalid input".
+    Curve(CurveError),
+}
+
+impl fmt::Display for ToolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Curve(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+impl From<CurveError> for ToolError {
+    fn from(error: CurveError) -> Self {
+        Self::Curve(error)
+    }
+}
+
+/// Everything a tool may write when it commits.
+///
+/// A struct rather than three parameters, for the reason
+/// [`Profile`](crate::kernel::ops::extrude::Profile) gives: the next thing a
+/// tool needs — the active `CPlane`, for `3.3`'s `Box` — is then a field here
+/// and not a change to [`Tool::commit`]'s signature at every implementation.
+#[derive(Debug)]
+pub struct Workspace<'a> {
+    /// The undoable model: the semantic document and the topology its elements'
+    /// handles point into. Writing here is what makes a command undoable, and
+    /// what obliges the tool to report [`Effect::Model`].
+    pub state: &'a mut Snapshot,
+    /// The session's drawn curves. Not in the undo ring — see [`Effect`].
+    pub curves: &'a mut CurveStore,
+    /// The working tolerance, copied out of
+    /// [`Document::tolerance`](crate::model::Document::tolerance): D8 makes
+    /// tolerance a document property, and `Tolerance` is `Copy`, so this is the
+    /// document's value and not a second opinion. Passed explicitly because
+    /// `AGENTS.md` invariant 4 forbids reaching for a global one.
+    pub tol: Tolerance,
+}
