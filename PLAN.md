@@ -5188,6 +5188,22 @@ package, at which point this leg becomes `-p aurora-wasm` rather than
 not wait for it — and `SETUP-3` gained a dependency on this row so the two land
 in that order.
 
+**A second hole in the same leg, found by `3.7`, 2026-08-08 — `done` never
+typechecks the chrome, and its wasm leg cannot.** `done` runs `cargo test`,
+clippy/fmt and `cargo check --target wasm32`; nothing runs `pnpm typecheck`, so a
+row owning a `src/lib/**` file can complete with the TypeScript not compiling and
+CI is the first to say so. Measured here: adding `pointerClick` to
+`crate/src/wasm_api.rs` and calling it from
+`src/lib/aurora/state.svelte.ts` failed `svelte-check` with "Property
+'pointerClick' does not exist on type 'Aurora'", and **no leg of `done` reports
+it**. The half that makes this this row's rather than a chrome row's is *why* it
+failed: `cargo check` does not run `wasm-bindgen`, so `pkg/aurora.d.ts` is
+whatever the last `pnpm build:wasm*` left, and the chrome typechecks against a
+stale copy of the boundary — passing when it should fail just as readily. So a
+`typecheck` leg is only honest if the wasm build that feeds it runs first, which
+is a slower leg than `cargo check` and is the trade to decide here. Three rows
+queued on `state.svelte.ts` (`1.5`, `F2`, `1.4`) will each hit this.
+
 ### TOOL-32 — `pick.rs` justifies a live design decision with evidence `0.5c` retired (filed by `0.5c`, 2026-08-08)
 
 **The evidence.** Two comments in `crate/src/pick.rs` argue for the scale-free
