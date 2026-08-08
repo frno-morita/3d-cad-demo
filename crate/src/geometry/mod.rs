@@ -160,12 +160,55 @@ impl MeshData {
     /// Signed volume via the divergence theorem. Positive for a closed mesh
     /// whose triangles are wound counter-clockwise when seen from outside, so
     /// this doubles as an orientation check in tests.
+    ///
+    /// **The tetrahedra are taken from a mesh-local origin, not from the render
+    /// origin** (`0.8c`) — this is
+    /// [`Topology::signed_volume`](crate::kernel::topo::Topology::signed_volume)'s
+    /// `0.4h` fix one level down and in f32, and the argument is the same one.
+    /// The sum is translation-invariant in exact arithmetic, because the offset
+    /// terms telescope to zero around a closed mesh, but not in floating point:
+    /// with absolute coordinates each triple product is of order `d³` for a mesh
+    /// `d` from the origin while the answer is of order the mesh's own size, so
+    /// the result is a difference of large near-equal terms. Subtracting a local
+    /// origin first costs one subtraction per corner and changes nothing about
+    /// the answer — only how much of it survives.
+    ///
+    /// **Invariant 3 does not already cover this, which is why the fix is needed
+    /// here too.** The render origin removes the *document* offset, but it snaps
+    /// to a [`RenderOrigin::GRID`](crate::kernel::tess::RenderOrigin::GRID) of
+    /// 1024 m and centres on the whole scene, so a small feature at the far end
+    /// of a site is still hundreds of metres out in render space — and f32 is a
+    /// quarter of the mantissa `0.4h` was working in. Measured before this was
+    /// changed, a 5 cm detail 952 m from the render origin came back as
+    /// **-7.19e-4 m³** against a truth of 1.25e-4: five times too large and the
+    /// wrong *sign*, which `crate/tests/gate.rs` reads as a mesh wound inward —
+    /// `mesh.wgsl` culls back faces, so that renders as a hole in the world.
+    ///
+    /// It must be one origin for the **whole mesh**: translation invariance is a
+    /// property of the closed sum, so a per-triangle origin would not cancel and
+    /// would return a wrong answer rather than an imprecise one.
+    ///
+    /// The origin is the first vertex: O(1) and no second pass over the buffer,
+    /// where a bounds centre needs one (**D12** — and `0.5c` now refines curved
+    /// edges into this mesh, which moves a bounds centre as the chords change
+    /// while any vertex of the mesh remains a point of the mesh).
+    ///
+    /// What is left over is the **input**, not the sum: the vertices are already
+    /// f32, so a coordinate at 952 m is quantised to ~6e-5 m before this sees it
+    /// and a 5 cm feature keeps ~3 digits whatever is done here. Fixing that
+    /// would mean measuring the B-rep instead —
+    /// [`Topology::solid_volume`](crate::kernel::topo::Topology::solid_volume) is
+    /// the f64 answer and `crate/tests/gate.rs` asserts both.
     pub fn signed_volume(&self) -> f32 {
+        let Some(first) = self.vertices.first() else {
+            return 0.0;
+        };
+        let origin = Vec3::from_array(first.position);
         let mut total = 0.0;
         for tri in self.indices.chunks_exact(3) {
-            let a = Vec3::from_array(self.vertices[tri[0] as usize].position);
-            let b = Vec3::from_array(self.vertices[tri[1] as usize].position);
-            let c = Vec3::from_array(self.vertices[tri[2] as usize].position);
+            let a = Vec3::from_array(self.vertices[tri[0] as usize].position) - origin;
+            let b = Vec3::from_array(self.vertices[tri[1] as usize].position) - origin;
+            let c = Vec3::from_array(self.vertices[tri[2] as usize].position) - origin;
             total += a.dot(b.cross(c));
         }
         total / 6.0
@@ -427,6 +470,24 @@ mod tests {
         counts
     }
 
+    /// The absolute-coordinate fan `0.8c` replaced, kept as the *premise guard*
+    /// of the far-from-origin test below rather than as history: a fixture that
+    /// drifts toward the render origin makes both forms agree, and the test
+    /// would then pass while asserting nothing — the vacuity trap
+    /// `a_wireframe_coincides_with_its_mesh_under_a_moved_render_origin` names
+    /// one function up. Asserting that *this* form still fails is what keeps the
+    /// fixture honest.
+    fn absolute_origin_signed_volume(mesh: &MeshData) -> f32 {
+        let mut total = 0.0;
+        for tri in mesh.indices.chunks_exact(3) {
+            let a = Vec3::from_array(mesh.vertices[tri[0] as usize].position);
+            let b = Vec3::from_array(mesh.vertices[tri[1] as usize].position);
+            let c = Vec3::from_array(mesh.vertices[tri[2] as usize].position);
+            total += a.dot(b.cross(c));
+        }
+        total / 6.0
+    }
+
     #[test]
     fn an_empty_mesh_has_no_edges() {
         assert!(MeshData::new().edges().is_empty());
@@ -534,6 +595,108 @@ mod tests {
         let clean = mesh.edges();
         mesh.push_indices(0, 1, 1);
         assert_eq!(mesh.edges(), clean);
+    }
+
+    #[test]
+    fn signed_volume_keeps_the_sign_and_size_of_a_small_feature_far_from_the_render_origin() {
+        // `0.8c`. Three things let this fixture see the defect at all, and each
+        // is one of `0.4h`/`0.4i`'s measured traps:
+        //
+        // * **The origin is derived the way the application derives it**, from a
+        //   site's bounds — so what is measured here is what invariant 3 leaves
+        //   behind, not a case where nobody applied it. `RenderOrigin` snaps to a
+        //   1024 m grid and centres the *whole* site, so a detail at one corner
+        //   of a 1.5 x 2.5 km site still sits ~950 m out in render space.
+        // * **The feature is small next to that distance** (trap 2): 5 cm at
+        //   952 m. A metre-scale body out there still measures to ~1e-5
+        //   relative even about the world origin, which is why this went unseen.
+        // * **The coordinates are deliberately not round** (trap 1): an exactly
+        //   representable base can leave the broken form exact by luck.
+        const SIZE: f64 = 0.05;
+        let origin = RenderOrigin::for_bounds(
+            DVec3::new(12000.0, 8000.0, 0.0),
+            DVec3::new(13500.0, 10500.0, 12.0),
+        )
+        .expect("finite site bounds");
+        assert_eq!(
+            origin.offset(),
+            DVec3::new(12288.0, 9216.0, 0.0),
+            "the render coordinates below are stated against this snap"
+        );
+
+        let (x, y) = (12288.0 + 702.7714, 9216.0 + 642.1213);
+        let footprint = [
+            DVec2::new(x, y),
+            DVec2::new(x + SIZE, y),
+            DVec2::new(x + SIZE, y + SIZE),
+            DVec2::new(x, y + SIZE),
+        ];
+        let mesh = prism_mesh_at(&footprint, SIZE, origin);
+
+        // The fixture is what it claims to be, in render space.
+        let (lo, hi) = mesh.bounds().expect("the cube has bounds");
+        assert!(
+            lo.length() > 500.0,
+            "{lo:?} is not far from the render origin, so this test is vacuous"
+        );
+        assert!(
+            (hi - lo).max_element() < 0.1,
+            "the feature is not small next to that distance: {:?}",
+            hi - lo
+        );
+
+        // 5 cm cubed. Within 1%, not exactly: the vertices reach here already
+        // narrowed to f32, where one ulp at 952 m is ~6e-5 m, so a 5 cm edge is
+        // quantised to ~3 digits before this function sees it. The measured
+        // residual is 7e-4 relative and it is the *input*, not the sum.
+        let truth = 1.25e-4_f32;
+        let measured = mesh.signed_volume();
+        assert!(
+            measured > 0.0,
+            "an outward-wound mesh measured {measured} m3: `gate.rs` reads this sign, \
+             and `mesh.wgsl` culls back faces, so a negative one is a hole in the world"
+        );
+        assert!(
+            (measured - truth).abs() <= truth * 0.01,
+            "measured {measured} m3 against {truth}"
+        );
+
+        // The premise, so the fixture cannot rot into agreement: the world-origin
+        // fan this replaced fails one or both of the assertions above. Measured
+        // 2026-08-08 it fails both, at **-7.19e-4 m3** — five times the size and
+        // the wrong sign.
+        let absolute = absolute_origin_signed_volume(&mesh);
+        assert!(
+            absolute <= 0.0 || (absolute - truth).abs() > truth * 0.01,
+            "the world-origin fan measured {absolute} m3, near enough {truth} that \
+             this fixture no longer distinguishes the two forms"
+        );
+
+        // And the property that makes the subtraction legal, asserted rather than
+        // argued: the same cube at a zero origin — where render space is metres
+        // from (0, 0, 0) — measures the same. That is the translation invariance
+        // the closed sum has in exact arithmetic and the absolute form loses.
+        let near = prism_mesh(
+            &[
+                DVec2::ZERO,
+                DVec2::new(SIZE, 0.0),
+                DVec2::splat(SIZE),
+                DVec2::new(0.0, SIZE),
+            ],
+            SIZE,
+        );
+        assert!(
+            (near.signed_volume() - measured).abs() <= truth * 0.01,
+            "the same cube measured {} at the origin and {measured} at 952 m",
+            near.signed_volume()
+        );
+    }
+
+    #[test]
+    fn an_empty_mesh_has_no_volume_rather_than_a_panic() {
+        // The local origin is read from the first vertex, so the empty case is
+        // now a `None` to answer rather than a loop that never runs.
+        assert_eq!(MeshData::new().signed_volume(), 0.0);
     }
 
     #[test]

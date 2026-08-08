@@ -1243,8 +1243,17 @@ mod tests {
     /// Hand-built because `extrude` refuses an arc profile (`0.4b`), and a
     /// *closed* solid with an arc edge is not expressible at all until `Surface`
     /// gains a cylinder — the two faces either side of an arc cannot both be
-    /// planar. One face is enough here: the divergence sum over a planar face at
-    /// `height` is `area * height / 3`, so this fixture measures an area.
+    /// planar. One face is enough here, because a single planar face's area can
+    /// be measured from its triangles directly: see [`mesh_double_area_xy`].
+    ///
+    /// It used to be measured as `3 * signed_volume / height` — the volume of
+    /// the cone from the **world** origin over the face — and `height` existed
+    /// to give that cone something to stand on. `0.8c` fans
+    /// [`MeshData::signed_volume`] about a mesh-local origin instead, which puts
+    /// the apex *in* the face's plane and flattens that cone to nothing, so the
+    /// trick now measures 0 for any face at any height. The fixture keeps its
+    /// `height` parameter regardless: the callers at `z = 0` and `z = 1` are
+    /// what show that the measurement no longer depends on where the face sits.
     fn arc_segment_face(radius: f64, height: f64) -> (Topology, SolidId, FaceId, Arc) {
         let center = DVec3::new(0.0, 0.0, height);
         let arc = Arc::new(center, radius, DVec3::X, DVec3::Z, (0.0, FRAC_PI_2), &tol())
@@ -1263,6 +1272,30 @@ mod tests {
     fn outer_ring(topo: &Topology, face: FaceId, budget: ChordBudget) -> Vec<DVec3> {
         let outer = topo.face(face).expect("live face").outer();
         ring_points(topo, outer, face, RenderOrigin::ZERO, budget).expect("the ring refines")
+    }
+
+    /// Twice the signed area of a **mesh** of coplanar triangles, projected on
+    /// XY: the same shoelace sum as [`double_area_xy`] one step further along the
+    /// pipeline, over the triangles rather than the ring they were cut from.
+    ///
+    /// Origin-free by construction — every term is a difference of two corners of
+    /// one triangle — which is the property it is here for (`0.8c`). Signed
+    /// rather than a sum of magnitudes, so a triangle wound backwards subtracts
+    /// instead of quietly adding; that is what the cone volume it replaced also
+    /// did, and it is half of what the caller asserts.
+    ///
+    /// The narrowing is the mesh's own: positions arrive as f32 and are widened
+    /// back to f64 here, so this measures **the mesh**, not the B-rep behind it.
+    fn mesh_double_area_xy(mesh: &MeshData) -> f64 {
+        mesh.indices
+            .chunks_exact(3)
+            .map(|tri| {
+                let corner =
+                    |i: u32| Vec3::from_array(mesh.vertices[i as usize].position).as_dvec3();
+                let (a, b, c) = (corner(tri[0]), corner(tri[1]), corner(tri[2]));
+                (b - a).cross(c - a).z
+            })
+            .sum()
     }
 
     /// Twice the signed area of a ring projected on XY. Used where the fixture
@@ -1374,9 +1407,13 @@ mod tests {
         let (topo, solid, _, arc) = arc_segment_face(radius, height);
         let mesh = mesh_of(&topo, solid, RenderOrigin::ZERO);
 
-        // One planar face at `height`: the divergence sum is the volume of the
-        // cone from the origin over it, `area * height / 3`.
-        let area = 3.0 * f64::from(mesh.signed_volume()) / height;
+        // One planar face, measured from its own triangles. This used to be
+        // `3 * signed_volume / height`, the cone from the world origin over the
+        // face; `0.8c` moved that fan to a mesh-local origin, which is a strictly
+        // better volume and a flat cone, so the area came back 0. The shoelace
+        // sum is what the fixture wanted all along — it needs no origin, and it
+        // no longer cares that the face sits at `height` rather than at 0.
+        let area = mesh_double_area_xy(&mesh) / 2.0;
         let sweep = arc.sweep();
         let exact = 0.5 * radius * radius * (sweep - sweep.sin());
         assert!(
