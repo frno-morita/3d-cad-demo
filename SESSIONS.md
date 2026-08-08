@@ -13,6 +13,22 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-08** — **`0.2c` done (as `substorm.20260808-160419-49c`): one
+`ray_plane`, in a new `crate/src/kernel/geom/ray.rs`.** `gumball.rs`'s private
+copy is gone; `acquire.rs`'s `ray_cplane` survives as a three-line adapter (the
+`CPlane` unpacking is the caller's job — that is *why* the shared signature takes
+a point and a normal), as `plane_uv` is on the gumball side. Both bands moved
+unchanged, no caller test was edited. **The brief left the ray half of the
+signature open: it is `ray_origin`/`ray_direction` as bare `DVec3`, not
+`&camera::Ray`** — `kernel/` imports outside itself in exactly one place
+(`tess.rs` → `geometry`), and D21 refused an upward dependency at the cost of
+~100 duplicated lines; the price is unit-length as a documented precondition, not
+a type. Keeps ray/surface (`0.5c`'s cylinders) landable beside it without the
+kernel naming a camera. Separate module from `intersect.rs` on purpose:
+3D/two-valued vs 2D/three-valued. **Next agent:** the tree was red mid-session
+under `F1`'s in-flight `persist/probe.rs` and went green ~90 s later with no edit
+of mine — wait for the window. Tests **962** (908 lib + 7 + 28 + 7 + 12 doc).
+
 **2026-08-08** — **`0.4k` done (as `airglow.20260808-154343-c0c`): a hole that
 leaves its face between two corners is now a defect.** `check_loop_containment`
 runs the corner test first and, **only where it found nothing**, asks the new

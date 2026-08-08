@@ -50,6 +50,7 @@ use glam::{DVec2, DVec3};
 use crate::camera::{OrbitCamera, Ray};
 use crate::command::constraint::Constraints;
 use crate::cplane::CPlane;
+use crate::kernel::geom::ray::ray_plane;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{SolidId, Topology};
 use crate::snap::{SnapHit, SnapKindSet, Snapper};
@@ -226,29 +227,33 @@ impl Acquire {
 
 /// Where the pointer ray meets the construction plane.
 ///
-/// The plane's normal is [`CPlane::z_axis`], which is unit by construction, so
-/// `direction . normal` **is** the sine of the angle between ray and plane and
-/// `tol.angular()` is the scale-free band to refuse at. `gumball.rs` has a
-/// private `ray_plane` with exactly this body and exactly this reasoning; the
-/// two should share one home, which is filed rather than done here because
-/// `gumball.rs` belongs to another row.
+/// The arithmetic is
+/// [`kernel::geom::ray::ray_plane`](crate::kernel::geom::ray::ray_plane) and no
+/// longer lives here: `0.2c` gave it one home once `gumball.rs` was found to
+/// carry the same body and the same band, which is what this doc comment used
+/// to say was still outstanding. What remains is the adaptation, and it is the
+/// reason the shared routine takes a point and a normal rather than a frame —
+/// unpacking a `CPlane` is one line here, while the gumball has no `CPlane` to
+/// unpack and would have had to build one per drag.
+///
+/// The unit preconditions the shared band needs are both met by construction:
+/// [`CPlane::z_axis`] is unit because `CPlane` guarantees an orthonormal frame,
+/// and [`Ray`]'s constructor normalises its direction. So
+/// `direction . normal` **is** the sine of the angle between ray and plane, and
+/// `tol.angular()` is a scale-free band on it.
 ///
 /// `None` for an edge-on ray and for a plane behind the pointer: under
 /// perspective everything past the vanishing line maps to negative `t`, and
 /// accepting it would put the point on the opposite side of the model from the
 /// cursor.
 fn ray_cplane(ray: &Ray, cplane: &CPlane, tol: &Tolerance) -> Option<DVec3> {
-    let normal = cplane.z_axis();
-    let denominator = ray.direction().dot(normal);
-    if !denominator.is_finite() || denominator.abs() <= tol.angular() {
-        return None;
-    }
-    let t = (cplane.origin() - ray.origin()).dot(normal) / denominator;
-    if !t.is_finite() || t < 0.0 {
-        return None;
-    }
-    let point = ray.at(t);
-    point.is_finite().then_some(point)
+    ray_plane(
+        ray.origin(),
+        ray.direction(),
+        cplane.origin(),
+        cplane.z_axis(),
+        tol,
+    )
 }
 
 /// The camera's right and up directions in world space, for anything that must

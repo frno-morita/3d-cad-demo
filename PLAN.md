@@ -6543,15 +6543,17 @@ declared by no live row now that `0.4f` is done. It stays where it is rather
 than becoming a second task row from this session — promoting it is
 `RECUR-IDEAS`'s call, and it is the *consumer*, where `0.2b` is about the *home*.
 
-### 0.2c — `ray_plane` gets the same shared home (filed by `3.4`, 2026-08-08)
+### 0.2c — `ray_plane` gets the same shared home (filed by `3.4`, 2026-08-08) — done 2026-08-08
 
-**Evidence.** Ray/plane intersection is now written twice, with the same
-tolerance band and the same refusals, in two files that cannot see each other:
-`crate/src/gumball.rs#fn ray_plane` (private, `4.0`) and
-`crate/src/command/acquire.rs#fn ray_cplane` (`3.4`). Both refuse an edge-on ray
-at `tol.angular()` on `direction . normal` — sound only because the normal is
-unit, which both rely on and each states separately — and both refuse `t < 0`
-so that a plane behind the eye cannot be picked under perspective.
+**Evidence.** Ray/plane intersection was written twice, with the same tolerance
+band and the same refusals, in two files that cannot see each other: a private
+`ray_plane` in `crate/src/gumball.rs` (`4.0`) and
+`crate/src/command/acquire.rs#fn ray_cplane` (`3.4`) — the first of those two
+anchors is gone because this row is what removed it, and the one home is now
+`crate/src/kernel/geom/ray.rs#pub fn ray_plane`. Both refused an edge-on ray at
+`tol.angular()` on `direction . normal` — sound only because the normal is
+unit, which both relied on and each stated separately — and both refused
+`t < 0` so that a plane behind the eye cannot be picked under perspective.
 
 `3.4` wrote the second copy knowingly and could not avoid it: `gumball.rs`
 belongs to another row, and the alternative was a `pub` reach into it or an
@@ -6575,6 +6577,44 @@ tolerance change hidden inside a move is unreviewable.
 **D12 room.** `Surface`-carrying faces (`0.5c` left cylinders unbuilt) will want
 ray/surface intersection; a free function over a point and a normal is what that
 generalises from, a method on `CPlane` is not.
+
+**What shipped, and the one thing the brief left open.** The brief fixed the
+*plane* half of the signature and said nothing about the *ray* half, and the two
+obvious spellings are not equivalent. `crate::camera::Ray` is the type both
+callers hold, so taking one would have been a two-argument function and a
+one-line move — but it would also have been the **first import from `kernel/`
+into a module above it**: measured, `kernel/` reaches outside itself in exactly
+one place today, `crate/src/kernel/tess.rs` into `crate::geometry`, at the GPU
+boundary that module exists to cross. **D21** is the standing precedent and it
+refused an upward dependency at the cost of duplicating ~100 lines of prism
+builder; the cost of refusing one here is one extra argument. So the shared
+routine takes `ray_origin` and `ray_direction` as bare `DVec3`, and
+`crate/src/kernel/geom/ray.rs` carries the unit-length precondition in its module
+header — the one thing this loses, since `Ray`'s constructor enforces it in the
+type and a doc comment does not. `camera.rs` calling `Ray` "a viewing construct"
+in its own docs is the same judgement from the other side.
+
+That is also what makes the D12 room above real rather than nominal: ray/surface
+lands in the same module, and `SETUP-3`'s stated goal of a kernel that is
+"independently consumable — a CLI, a headless geometry service" is not served by
+a geometry routine that must name a camera to be called.
+
+**Two consequences worth stating.** `ray.rs` is a **new module beside**
+`intersect.rs`, not an addition to it: `intersect` is 2D, three-valued and about
+two bounded curves in one plane, and folding a 3D two-valued query in would have
+meant rewriting `0.2b`'s carefully argued header to accommodate a different
+question. And `ray_cplane` **stays** in `acquire.rs` as a three-line adapter
+rather than being deleted — it is not a second copy of the arithmetic, it is the
+`CPlane` unpacking the shared signature deliberately refuses to do, and keeping
+it is what leaves `Acquire::point` reading as one line. `gumball.rs`'s `plane_uv`
+is the same adapter on the other side.
+
+Behaviour is unchanged, as required: no test in either caller was edited, and
+neither band moved. The four refusals `ray.rs` now pins with tests of its own —
+edge-on scale-freedom across three orders of magnitude of distance, `t == 0` as a
+hit while `t < 0` is not, normal-sign invariance, and non-finite input in any of
+the four vectors — were previously asserted only indirectly, through two callers'
+drag and acquisition tests.
 
 ### 0.2b — the segment-intersection primitive gets its shared home (filed by `0.4g`, 2026-08-07) — done 2026-08-08
 

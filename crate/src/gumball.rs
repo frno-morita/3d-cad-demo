@@ -49,6 +49,7 @@
 use crate::camera::{OrbitCamera, Ray};
 use crate::command::parser::Angle;
 use crate::cplane::CPlane;
+use crate::kernel::geom::ray::ray_plane;
 use crate::kernel::tol::Tolerance;
 use crate::pick::{ray_point_distance, ray_segment_nearest, Aabb};
 use glam::{DAffine3, DVec2, DVec3};
@@ -447,7 +448,9 @@ impl Gumball {
         // and `ray_plane` refuses.
         if let Some(corners) = shape.region {
             let (_, _, normal) = basis(&self.frame, shape.handle.axis());
-            if let Some(point) = ray_plane(ray, self.origin(), normal, tol) {
+            if let Some(point) =
+                ray_plane(ray.origin(), ray.direction(), self.origin(), normal, tol)
+            {
                 if inside_convex_quad(&corners, normal, point) {
                     return Some((0.0, point));
                 }
@@ -815,32 +818,20 @@ fn axis_param(ray: &Ray, frame: &CPlane, axis: Axis, tol: &Tolerance) -> Option<
 
 /// Where the ray meets the plane through the frame origin perpendicular to
 /// `axis`, in that plane's `(u, v)` coordinates in metres.
+///
+/// The intersection itself is
+/// [`kernel::geom::ray::ray_plane`](crate::kernel::geom::ray::ray_plane), which
+/// is where this file's private copy of that edge-on band went (`0.2c`); the
+/// `Axis`-derived frame and the `(u, v)` projection are what stays here, because
+/// they are about the widget rather than about geometry. `CPlane` guarantees an
+/// orthonormal frame, so `normal` satisfies that function's unit precondition,
+/// and `Ray` guarantees the direction does.
 fn plane_uv(ray: &Ray, frame: &CPlane, axis: Axis, tol: &Tolerance) -> Option<DVec2> {
     let (u, v, normal) = basis(frame, axis);
-    let point = ray_plane(ray, frame.origin(), normal, tol)?;
+    let point = ray_plane(ray.origin(), ray.direction(), frame.origin(), normal, tol)?;
     let offset = point - frame.origin();
     let uv = DVec2::new(offset.dot(u), offset.dot(v));
     uv.is_finite().then_some(uv)
-}
-
-/// Ray/plane intersection. `normal` must be unit length, which makes
-/// `direction . normal` the sine of the angle between ray and plane — the same
-/// scale-free edge-on test as [`axis_param`].
-///
-/// `None` for an edge-on ray and for an intersection behind the pointer: under
-/// perspective the far side of the vanishing line maps to negative `t`, and
-/// accepting it would mirror the drag.
-fn ray_plane(ray: &Ray, origin: DVec3, normal: DVec3, tol: &Tolerance) -> Option<DVec3> {
-    let denominator = ray.direction().dot(normal);
-    if !denominator.is_finite() || denominator.abs() <= tol.angular() {
-        return None;
-    }
-    let t = (origin - ray.origin()).dot(normal) / denominator;
-    if !t.is_finite() || t < 0.0 {
-        return None;
-    }
-    let point = ray.at(t);
-    point.is_finite().then_some(point)
 }
 
 /// Inclusive inside test for a convex quad wound counter-clockwise about
