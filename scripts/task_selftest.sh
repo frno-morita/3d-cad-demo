@@ -1835,11 +1835,26 @@ cp "$REPO_ROOT/.aurora/ideas.tsv" "$LINTBOX/.aurora/ideas.tsv"
 if [[ -f "$REPO_ROOT/.aurora/ideas-archive.tsv" ]]; then
   cp "$REPO_ROOT/.aurora/ideas-archive.tsv" "$LINTBOX/.aurora/ideas-archive.tsv"
 fi
+# And the mint records with them (TOOL-52). A same-day reservation COUNTS AS
+# filling its slot -- the mint-to-append window is the workflow, not a defect --
+# but that exemption reads `.aurora/ids/`, which this copy did not bring across
+# until TOOL-55. Without it the check went red whenever ANOTHER agent had
+# minted an id and not yet filed its row, which is a normal state on a board
+# with live claims and has nothing to do with the file under test (measured
+# 2026-08-09: IDEA-174, minted 11:33, reported as a row lost to IDEA-24).
+if [[ -d "$REPO_ROOT/.aurora/ids" ]]; then
+  cp -R "$REPO_ROOT/.aurora/ids" "$LINTBOX/.aurora/ids"
+fi
 cp "$REPO_ROOT/PLAN.md" "$LINTBOX/PLAN.md"
 OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
 expect_status 0 "lint on the real .aurora/ideas.tsv"
 expect_out "ideas lint:" "the ideas section runs at all"
-expect_out "0 finding(s) waived, 0 finding(s)" "no ideas finding, and none waived either"
+# ZERO findings. Not "zero waivers": the live file carries waive lines since
+# 2026-08-09, when three ids (IDEA-171/172/173) were minted, burned and
+# re-filed under later numbers -- a burned id is permanent, so its waive line
+# is too, and asserting their absence would make an honest record fail. The
+# number that matters is the LAST one, exactly as on the graph half.
+expect_out "0 finding(s)" "no ideas finding survives the waivers the file declares"
 expect_out "idea queue:" "the queue depth is reported"
 # What the queue CONTAINS is not asserted here: since D42 the live file is
 # expected to sit near empty, so next-up and decide output are pinned on the
@@ -2458,6 +2473,292 @@ expect_status 0 "a landed id stays landed past the pipe buffer"
 expect_no_out "TOOL-7 was minted" "no mint-stale accusation against a filed row"
 expect_no_out "unfiled reservation" "and no pending listing either"
 rm -rf "$MINTBOX/.aurora/ids/TOOL-7" "$MINTBOX/.aurora/ideas-archive.tsv"
+
+# ------------------------------------------------------------------- id box
+#
+# Row lookup is by `$1 "" == id ""`, and the empty strings are the test.
+# A field and a `-v` variable are both strnum in awk, so `$1 == id` compares
+# NUMERICALLY and `3.1` answers for `3.10`. Measured 2026-08-09: `claim 3.10`
+# printed `3.1`'s title, wave, deps and files interleaved with its own, telling
+# an agent it owned a file belonging to another row. Every purely numeric id
+# with a trailing-zero neighbour collides, and the phases are filling.
+#
+# Its own box because the ids have to be numeric AND adjacent, which the main
+# fixture's A/B/C graph cannot express without changing what every case above
+# means.
+
+IDBOX="$SANDBOX/idbox"
+mkdir -p "$IDBOX/scripts" "$IDBOX/.aurora"
+cp "$SCRIPT_UNDER_TEST" "$IDBOX/scripts/task.sh"
+chmod +x "$IDBOX/scripts/task.sh"
+
+printf '%s\n' \
+  '# Synthetic graph for the id-lookup fixtures.' \
+  '2.1|0|-|crate/src/two_one.rs|Two-one, whose 2.10 does not exist' \
+  '3.1|0|-|crate/src/three_one.rs|Three-one, the row that used to answer for 3.10' \
+  '3.10|0|3.1|crate/src/three_ten.rs|Three-ten, a distinct row with a distinct file' \
+  | tr '|' '\t' > "$IDBOX/.aurora/tasks.tsv"
+
+id_run() { # id_run <args...>
+  OUT="$(env -u AURORA_AGENT "$IDBOX/scripts/task.sh" "$@" 2>&1)"
+  STATUS=$?
+}
+
+section "ids are matched as STRINGS: 3.1 must not answer for 3.10 (awk compares"
+echo    "two strnum operands numerically, which made one row impersonate another)"
+
+id_run show 3.10
+expect_status 0 "show 3.10"
+expect_out "crate/src/three_ten.rs" "prints its own file"
+expect_no_out "crate/src/three_one.rs" "and NOT 3.1's -- the interleaving that told an agent it owned another row's file"
+expect_no_out "Three-one" "nor 3.1's title"
+
+id_run show 3.1
+expect_status 0 "show 3.1"
+expect_out "crate/src/three_one.rs" "prints its own file"
+expect_no_out "crate/src/three_ten.rs" "and not 3.10's, in the other direction"
+
+id_run show 2.10
+expect_status 2 "show 2.10, which is not a row although 2.1 is -> unknown task"
+expect_out "unknown task" "existence is a string question too"
+
+# 3.10 depends on 3.1 (the fixture's cycle-check bait, below), so 3.1 has to be
+# done before the claim is legal -- which also proves the DEP was read as a
+# string: a numeric match here would have made 3.10 depend on itself.
+mkdir -p "$IDBOX/.aurora/done"
+: > "$IDBOX/.aurora/done/3.1"
+id_run claim 3.10 corona.20260809-000000-aaa
+expect_status 0 "claim 3.10"
+expect_out "crate/src/three_ten.rs" "the claim names its own file"
+expect_no_out "crate/src/three_one.rs" "and never the neighbour's -- this is the pathspec commit builds from"
+
+id_run lint
+expect_no_out "depends on itself" \
+  "3.10 depending on 3.1 is not a self-dependency: the cycle check compares as strings too"
+
+# ----------------------------------------------------------------- commit box
+#
+# TOOL-55 (promotes IDEA-163, absorbs IDEA-157, mechanizes D59): the finishing
+# commit is a command, not a recipe. fe095c8 published another agent's
+# half-written file at HEAD eight minutes after a compliant `done`, so the
+# check has to live where the pathspec is built.
+#
+# A THIRD box, and a git repository this time: every case here is about what
+# git ends up holding, which the other two fixtures cannot express. Identity
+# comes from GIT_* environment variables rather than `git config` so the box
+# needs no writable global config and inherits none of the runner's.
+
+COMMITBOX="$SANDBOX/commitbox"
+
+if ! command -v git >/dev/null 2>&1; then
+  section "commit: SKIPPED -- git is not installed, so nothing here can run"
+  skip "the whole commit section (TOOL-55) needs a git repository"
+else
+
+mkdir -p "$COMMITBOX/scripts" "$COMMITBOX/.aurora/done" "$COMMITBOX/crate/src"
+cp "$SCRIPT_UNDER_TEST" "$COMMITBOX/scripts/task.sh"
+chmod +x "$COMMITBOX/scripts/task.sh"
+
+# One row per case, and two DELIBERATE overlaps (D shares A's file, E shares
+# B's) so a live foreign claim can be held over a file the finishing row also
+# owns -- which is the whole of D59 in one fixture.
+printf '%s\n' \
+  '# Synthetic graph for the commit fixtures.' \
+  'A|0|-|crate/src/a.rs|Alpha, the green path' \
+  'B|0|-|crate/src/b.rs|Beta, whose file a live claim also holds' \
+  'C|0|-|crate/src/c.rs|Gamma, finished by another stem' \
+  'D|0|-|crate/src/a.rs|Delta shares Alpha file on purpose' \
+  'E|0|-|crate/src/b.rs|Epsilon shares Beta file on purpose' \
+  'F|0|-|crate/src/f.rs|Phi, finished by its own owner' \
+  'N|0|-|crate/src/new.rs|Nu owns a file that does not exist yet' \
+  'S|0|-|.aurora/ideas.tsv|Sigma owns a SHARED doc on purpose' \
+  'Z|0|-|crate/src/z.rs|Zeta, never edited' \
+  | tr '|' '\t' > "$COMMITBOX/.aurora/tasks.tsv"
+
+for f in a b c f z; do printf 'original %s\n' "$f" > "$COMMITBOX/crate/src/$f.rs"; done
+printf '# plan\n' > "$COMMITBOX/PLAN.md"
+printf '# sessions\n' > "$COMMITBOX/SESSIONS.md"
+printf 'IDEA-1\topen\ttester\tan idea\t-\n' > "$COMMITBOX/.aurora/ideas.tsv"
+printf '%s\n' '.aurora/claims/' '.aurora/session/' > "$COMMITBOX/.gitignore"
+
+# The box's git environment, in one place. HOME points INTO the box and system
+# config is off, so the runner's own ~/.gitconfig -- commit signing, hooks, a
+# default branch name, an autocrlf setting -- cannot decide whether these cases
+# pass. The identity has to come from somewhere once global config is gone, so
+# it comes from here rather than from `git config`, which writes a file this
+# suite would then own.
+cenv() { # cenv <command...>
+  env -u AURORA_AGENT HOME="$COMMITBOX" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_AUTHOR_NAME=selftest GIT_AUTHOR_EMAIL=selftest@example.invalid \
+    GIT_COMMITTER_NAME=selftest GIT_COMMITTER_EMAIL=selftest@example.invalid \
+    "$@"
+}
+
+# `git -C`, so no case depends on the shell's working directory.
+cgit() { cenv git -C "$COMMITBOX" "$@"; }
+
+# task.sh in the commit box, under that same environment: the `commit` path
+# shells out to `git commit`, and AURORA_AGENT is stripped for IDEA-101's
+# reason -- the agent most likely to run this suite is the one with it set.
+cbox() { # cbox <args...>
+  OUT="$(cenv "$COMMITBOX/scripts/task.sh" "$@" 2>&1)"
+  STATUS=$?
+}
+
+# What the tip commit touched, one path per line.
+tip_files() { cgit show --name-only --format= HEAD; }
+
+expect_in_tip() { # expect_in_tip <path> <description>
+  if tip_files | grep -qx -- "$1"; then pass "$2"; else
+    OUT="$(tip_files)"; STATUS=0; fail "$2 (not in the tip commit: $1)"
+  fi
+}
+
+expect_not_in_tip() { # expect_not_in_tip <path> <description>
+  if tip_files | grep -qx -- "$1"; then
+    OUT="$(tip_files)"; STATUS=0; fail "$2 (unexpectedly in the tip commit: $1)"
+  else pass "$2"; fi
+}
+
+cgit init -q . >/dev/null 2>&1
+cgit add -A >/dev/null 2>&1
+cgit commit -qm "fixtures" >/dev/null 2>&1
+
+section "commit: usage errors refuse before touching the repository"
+
+cbox commit
+expect_status 2 "commit with no id"
+expect_out 'task.sh commit <id> [who] -m' "and says what it wanted"
+cbox commit NO-SUCH -m "x"
+expect_status 2 "commit of an unknown id"
+cbox commit A tester.20260809-000000-aaa
+expect_status 2 "commit with no message"
+expect_out "a commit message is required" "the missing message is named"
+cbox commit A --nonsense -m "x"
+expect_status 2 "an unknown flag is a usage error, never a caller"
+cbox commit A one two -m "x"
+expect_status 2 "a second bare word is refused (the caller slot is single)"
+
+section "commit: the green path -- the pathspec is the claim's files plus the"
+echo    "coordination files that CHANGED, and the marker is staged for you (D56)"
+
+printf 'edited by A\n' >> "$COMMITBOX/crate/src/a.rs"
+printf 'a plan line\n' >> "$COMMITBOX/PLAN.md"
+printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/A"
+cbox commit A corona.20260809-000000-aaa -m "alpha shipped"
+expect_status 0 "the finishing commit lands"
+expect_out "COMMITTED" "and says so"
+expect_in_tip "crate/src/a.rs" "the claim's own file is committed"
+expect_in_tip "PLAN.md" "a changed coordination file rides along"
+expect_in_tip ".aurora/done/A" "the marker is staged and committed (D56: git add, once, for this)"
+expect_not_in_tip "SESSIONS.md" "an UNCHANGED coordination file is not named"
+expect_not_in_tip "crate/src/c.rs" "and a file this row does not own is never named"
+expect_eq "$(cgit log -1 --format=%s)" "A: alpha shipped" \
+  "the id prefixes the subject (D45's convention, applied not remembered)"
+
+printf 'more from A\n' >> "$COMMITBOX/crate/src/a.rs"
+cbox commit A corona.20260809-000000-aaa -m "A: already prefixed"
+expect_status 0 "a second commit, message already carrying the id"
+expect_eq "$(cgit log -1 --format=%s)" "A: already prefixed" "the prefix is not doubled"
+
+section "commit: a source path a LIVE FOREIGN claim holds is HELD BACK -- the"
+echo    "rest of the commit still lands, which is why the marker survives (D59)"
+
+cbox claim E keogram.20260809-000000-eee
+expect_status 0 "a neighbour claims E, which owns B's file"
+printf 'edited by B\n' >> "$COMMITBOX/crate/src/b.rs"
+printf 'a sessions line\n' >> "$COMMITBOX/SESSIONS.md"
+printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/B"
+cbox commit B corona.20260809-000000-aaa -m "beta shipped"
+expect_status 0 "the commit still lands"
+expect_out "HELD BACK" "and the drop is reported LOUDLY"
+expect_out "crate/src/b.rs" "naming the path"
+expect_out "keogram.20260809-000000-eee" "and the live owner it belongs to"
+expect_not_in_tip "crate/src/b.rs" "the held file is NOT at HEAD -- fe095c8 in one assertion"
+expect_in_tip ".aurora/done/B" "but the marker is, so the board's ground truth is committed"
+expect_in_tip "SESSIONS.md" "and so is the session log"
+OUT="$(cgit status --porcelain -- crate/src/b.rs)"; STATUS=0
+expect_out "crate/src/b.rs" "the edit is not lost -- it stays dirty in the working tree"
+
+section "commit: the refusal is for SOURCE files only -- a shared doc a live"
+echo    "claim owns is still committed whole, under D45's name-the-sweep duty"
+
+cbox claim S substorm.20260809-000000-sss
+expect_status 0 "a neighbour claims S, which owns .aurora/ideas.tsv"
+printf 'IDEA-2\topen\ttester\tanother idea\t-\n' >> "$COMMITBOX/.aurora/ideas.tsv"
+printf 'edited by C\n' >> "$COMMITBOX/crate/src/c.rs"
+printf 'owner: keogram.20260809-000000-eee\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/C"
+cbox commit C corona.20260809-000000-aaa -m "gamma shipped"
+expect_status 0 "the commit lands"
+expect_in_tip ".aurora/ideas.tsv" \
+  "the shared doc is committed although a live claim owns it (D59 scopes the drop to source)"
+expect_out "SHARED DOCS committed WHOLE" "and the sweep is named, with the live claims listed"
+expect_out "substorm.20260809-000000-sss" "naming who is mid-flight"
+
+section "commit: finished-by -- the marker credits the LOCK's owner, so a"
+echo    "takeover has to record who actually finished it (IDEA-157)"
+
+expect_out "finished-by" "the takeover is reported"
+expect_eq "$(sed -n 's/^finished-by: //p' "$COMMITBOX/.aurora/done/C")" \
+  "corona.20260809-000000-aaa" "and written into the marker that was just committed"
+
+printf 'edited by F\n' >> "$COMMITBOX/crate/src/f.rs"
+printf 'owner: corona.20260809-111111-bbb\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/F"
+cbox commit F corona.20260809-000000-aaa -m "phi shipped"
+expect_status 0 "an agent finishing its OWN claim (same stem, different session)"
+expect_no_out "finished-by" "records no finished-by: the stem is the ownership key (D33)"
+expect_eq "$(grep -c 'finished-by' "$COMMITBOX/.aurora/done/F")" "0" \
+  "and the marker stays as done wrote it"
+
+section "commit: an UNTRACKED path is dropped from the pathspec and reported --"
+echo    "naming one aborts the WHOLE commit, so this is what keeps a new file"
+echo    "from stranding the marker with it"
+
+printf 'brand new\n' > "$COMMITBOX/crate/src/new.rs"
+printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/N"
+cbox commit N corona.20260809-000000-aaa -m "nu shipped"
+expect_status 0 "the commit lands rather than dying on the pathspec"
+expect_out "NOT COMMITTED" "the untracked file is reported"
+expect_out "crate/src/new.rs" "by name"
+expect_in_tip ".aurora/done/N" "and the marker still reaches HEAD"
+expect_not_in_tip "crate/src/new.rs" "the untracked file is not committed: nothing but the marker is staged"
+
+section "commit: nothing to commit is refused HERE, not left to git's own"
+echo    "message, which advises the bare 'git add' D54 bans"
+
+cbox commit Z corona.20260809-000000-aaa -m "zeta shipped"
+expect_status 1 "a row whose file never changed, with no marker"
+expect_out "nothing to commit" "said in this script's own words"
+expect_no_out "no changes added to commit" "git's advice never reaches the reader"
+
+section "commit: index.lock is a NEIGHBOUR committing, so it is retried rather"
+echo    "than refused on the first try (D54's named residue, mechanized)"
+
+printf 'locked edit\n' >> "$COMMITBOX/crate/src/a.rs"
+: > "$COMMITBOX/.git/index.lock"
+cbox commit A corona.20260809-000000-aaa -m "contended"
+expect_status 1 "an index.lock that never clears still ends in a refusal"
+expect_out "index.lock held" "having said what it was waiting for"
+expect_out "REFUSING" "and refused explicitly rather than silently"
+rm -f "$COMMITBOX/.git/index.lock"
+
+section "commit: outside a git repository it refuses instead of reporting a"
+echo    "success nobody can find"
+
+if git -C "$SANDBOX" rev-parse --git-dir >/dev/null 2>&1; then
+  skip "the main sandbox is inside a git repository on this machine"
+else
+  run commit A corona.20260809-000000-aaa -m "x"
+  expect_status 1 "commit where there is no repository"
+  expect_out "not a git repository" "and says why"
+fi
+
+fi  # git available
 
 # ------------------------------------------------------------------ report
 

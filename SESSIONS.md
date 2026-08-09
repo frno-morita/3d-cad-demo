@@ -13,6 +13,36 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-55` done (as `onset.20260809-112414-c3a`): the
+finishing commit is a command.** `task.sh commit <id> [who] -m "…"` builds the
+pathspec from the claim's `files:` plus whichever coordination doc changed,
+stages only `.aurora/done/<id>` (D56), and **drops** — decided in-row, not
+refuses — a source path a live foreign claim holds, printing `HELD BACK`: a
+whole-commit refusal would leave the marker uncommitted, so every clone would
+read finished work as claimable. Untracked paths are dropped too, because one
+aborts the entire commit — so a row that CREATES a file leaves it out of HEAD
+(`TOOL-58` filed to decide whether D56's exception widens). `finished-by:`
+lands in the marker on a takeover; `index.lock` is retried. **Fixed first, per
+the note folded into the brief:** `field()`/`exists()` compared ids as *strnum*,
+so `3.1` answered for `3.10` — now `$1 "" == id ""`, cycle check included.
+`IDEA-171/172/173` were burned and re-filed as 175-177: waive lines record
+that, and the PLAN/SESSIONS citations now name the live rows. 1209 tests (1121
+lib, 7 gate, 32 purity, 16 registry_reachability, 11 shaders, 5 undo, 17 doc).
+
+**2026-08-09** — **`F6` done (as `airglow.20260809-112217-ba3`): the flagship
+IFC4 RV export ships.** `export_ifc(&Snapshot, DocumentId) -> String` in
+`crate/src/persist/export/ifc.rs`, over a schema-agnostic Part 21 writer in
+`spf.rs` (the §6.4 seam: AP242 later reuses it). Exact f64
+`IfcPolygonalFaceSet` (voids in the same set, so file volume = kernel volume,
+tested from the text); full spatial structure; psets; georef written back
+verbatim; GlobalIds splitmix64-derived from `DocumentId` + arena identity —
+**the mixer is frozen**: changing it churns every consumer diff. Refusals:
+`CurvedEdge` (unmintable today; becomes D47 chording later), and
+`NoDocumentIdentity` on a nil id — the wiring row (`F6b`, filed) must pass the
+real document id. Schema arity checked against IFC4 Add2 TC1, 2026-08-09. 1209
+tests (1121 lib, 7 gate, 32 purity, 16 registry_reachability, 11 shaders, 5
+undo, 17 doc).
+
 **2026-08-09** — **`TOOL-53` done (as `brightening.20260809-112439-023`): a wasm
 export with no chrome caller is now a test failure.**
 `crate/tests/registry_reachability.rs` gains `TOOL-50`'s pairing one seam out —
@@ -38,7 +68,7 @@ to know: `modified` can no longer double as P8's skip-write, so the chrome
 tracks `#dirtySinceAutosave` beside it, raised only in `#afterModelChange`;
 `AutosaveScheduler.noteClean` is now `noteSettled`, and nothing re-arms the
 timers but a change. `AppShell.svelte`'s beforeunload comment is stale
-(`IDEA-172`); a recovered autosave still opens clean (`IDEA-173`). 1173 tests
+(`IDEA-176`); a recovered autosave still opens clean (`IDEA-177`). 1173 tests
 (1094 lib, 7 gate, 32 purity, 8 registry_reachability, 11 shaders, 5 undo, 16
 doc).
 

@@ -11075,11 +11075,11 @@ schedules itself.
 **Left for another row.** `src/lib/components/AppShell.svelte#onbeforeunload`
 is correct (it warns on `modified || autosavePending`) but its comment still
 explains itself with "Since `F3` an autosave is a save" — a file this row does
-not own; filed as `IDEA-172`. Recovering an autosave still opens *clean*,
+not own; filed as `IDEA-176`. Recovering an autosave still opens *clean*,
 because `loadDocument` marks saved for every adopt: the user's file is behind
 the restored work with no dot to say so. That is the same family as this row
 and needs a boundary call this row's brief does not authorise — filed as
-`IDEA-173`.
+`IDEA-177`.
 
 ### TOOL-56 — split `wasm_api.rs`: the pure half moves out (filed from the 2026-08-09 general evaluation pass)
 
@@ -11179,7 +11179,7 @@ source (a truly burned number) must still be reported, today's behaviour. Do
 not delete or hand-edit `.aurora/ids/` records to make the finding go away. Do
 not touch the graph half of `lint` or the waiver machinery.
 
-### TOOL-55 — `task.sh commit`: the finishing commit stops sweeping live claims (D59, promoted from `IDEA-163`; absorbs `IDEA-157`)
+### TOOL-55 — `task.sh commit`: the finishing commit stops sweeping live claims (D59, promoted from `IDEA-163`; absorbs `IDEA-157`) — done 2026-08-09
 
 **Evidence.** D59's: fe095c8 (F2) swept `1.4`'s half-written
 `state.svelte.ts` to HEAD **8 minutes** after F2's `done`, both sessions fully
@@ -11208,27 +11208,91 @@ duty — the refusal is for source files only. No `git add` beyond the marker
 allow (`git add`, `git commit`). No push/amend/rebase. No commit lock — D54
 already rejected serialising the window (its option (b)).
 
+**Decided in-row (2026-08-09): DROP AND REPORT, not refuse.** D59 left the
+choice here and named D53's refuse precedent; the invariant D56 protects
+settles it the other way. A whole-commit refusal would leave `.aurora/done/<id>`
+uncommitted — the board's ground truth, so finished work reads as claimable in
+every clone — and would send the agent back to hand-rolling the command this
+row replaces, which is the mechanism D59 rejected as option (a). D53's
+precedent is about a *durable record naming nobody*; here the durable damage is
+publishing a neighbour's half-written file, and dropping the path prevents that
+just as completely while the marker, the session log and the rest of the claim
+still land. The cost is the one D59 named at decision time and is now printed
+at the moment it applies: a `HELD BACK` block naming the path, the live claim
+and its owner, and telling the agent to name it in the session report.
+
+Two seams the implementation found and did not widen. **Untracked paths are
+dropped too**: `git commit -- <path>` fails outright on a path git has never
+seen (measured), so a row that CREATES a file — `TOOL-53`'s new test file is
+the next one — would otherwise strand the marker and the session log with it.
+They are reported in a `NOT COMMITTED` block, because staging them is exactly
+the `git add` the Must-not above forbids; `TOOL-58` proposes the extension.
+**The shared docs are exempt from the drop by id, not by convention**: a row
+may own one (`RECUR-*` owns `.aurora/ideas.tsv`), and dropping it would hold
+every session's idea-capture hostage to a live claim.
+
 **D12 room.** The session log's parallel-agent ceiling (one shared working
 tree; worktrees break `.aurora/claims/`) is recorded under "Parallel
 development" — if worktrees or a commit-at-done reordering ever land, they
 land inside this one command without retraining any agent.
 
-**Fix this first, in the same row — the id lookup matches the wrong row**
-(measured by `3.10`'s session, 2026-08-09). `field()` and `exists()`
-(`scripts/task.sh:125,128`) select with awk `$1 == id`, where **both** sides
-are *strnum*, so awk compares them NUMERICALLY: `"3.1" == "3.10"` is true, and
-every purely numeric id whose neighbour differs by a trailing zero collides
-(`1.1`/`1.10`, `2.1`/`2.10` arrive as the phases fill). Measured effect:
-`claim 3.10` printed `3.1`'s title, wave, deps and **files** interleaved with
-`3.10`'s, i.e. it told an agent it owned `crate/src/command/constraint.rs`.
-This row cannot ship without it — `commit <id>` derives its pathspec from
-exactly this lookup, so `commit 3.10` would name a *different* task's source
-files and commit whatever a neighbour has dirty in them, which is the sweep
-D59 exists to stop. The fix is one anchor per comparison: force a string
-compare (`$1 "" == id ""`, or `-v id=` read through a string-typed variable) in
-`field`, `exists` and every other `$1 == id` in the file, and cover it in
-`scripts/task_selftest.sh` with a `3.1`/`3.10`-shaped pair — the selftest is
-already this row's file.
+**Fixed first, in the same row — the id lookup matched the wrong row**
+(measured by `3.10`'s session, 2026-08-09; folded into this brief before the
+work started). `scripts/task.sh#field()` and `scripts/task.sh#exists()`
+selected with awk `$1 == id`, where **both** sides are *strnum*, so awk
+compared them NUMERICALLY: `"3.1" == "3.10"` is true, and every purely numeric
+id whose neighbour differs by a trailing zero collides (`1.1`/`1.10`,
+`2.1`/`2.10` arrive as the phases fill). Measured effect: `claim 3.10` printed
+`3.1`'s title, wave, deps and **files** interleaved with `3.10`'s, i.e. it told
+an agent it owned `crate/src/command/constraint.rs`. This row could not ship
+without it — `commit <id>` derives its pathspec from exactly this lookup, so
+`commit 3.10` would have named a *different* task's source files and committed
+whatever a neighbour had dirty in them, which is the sweep D59 exists to stop.
+Both comparisons are now `$1 "" == id ""`, and so is the cycle check's
+`dep == id`, which read `3.10 depends on 3.1` as a self-dependency. Covered by
+an id-lookup fixture box in `scripts/task_selftest.sh` carrying `2.1`, `3.1`
+and `3.10`: `show`/`claim` must print only the asked-for row's file, `2.10`
+must be an unknown task although `2.1` exists, and the dep must not read as a
+cycle.
+
+### TOOL-58 — `task.sh commit` and the file your task CREATED (filed by `TOOL-55`'s session, 2026-08-09)
+
+**Evidence.** Measured while building `TOOL-55`: `git commit -- <path>` fails
+outright — `error: pathspec ... did not match any file(s) known to git`, exit 1,
+nothing committed — when any named path is untracked. The helper therefore
+filters untracked paths out of the pathspec and prints a `NOT COMMITTED` block,
+because staging them is the one thing D56 scoped to the marker alone. The
+consequence is not hypothetical: `TOOL-53`, available on the board right now,
+creates `crate/tests/registry_reachability.rs`, and its finishing session will
+be told its whole task is absent from HEAD. The same gap exists in the prose
+recipe D54/D56 left behind — this row makes it visible rather than new.
+
+**What done looks like.** A decision, recorded here, between: (a) widen D56's
+exception to a path the finishing claim's own `files:` column names, which is
+new, content-final, unique to the task, and already refused when a live foreign
+claim holds it — the four properties D56 gave for the marker; (b) leave the
+staging rule alone and make the report actionable instead (name the exact
+two-command remedy, and say who is allowed to run it); (c) something else the
+claimer argues for. Whichever wins, `scripts/task_selftest.sh` gains a case for
+a row that owns a path git has never seen — the `N` row in the commit box is
+already that fixture — and `AGENTS.md`'s "Commit your work" bullet on untracked
+files says the same thing as the code.
+
+**Must not.** Do not reach for `git add -A`, `.`, `-u` or a bare `git commit`;
+D54's index races are not reopened by this row. Do not stage a path outside the
+finishing claim's own `files:` list, and do not stage one a live foreign claim
+holds — that is D59's whole point, and `TOOL-55` already computes the answer.
+Anything wider than (a) needs a decision-log row, not a helper flag.
+
+**While you are in the file** (found by `TOOL-55`'s own session, which then hit
+it committing): the `SHARED DOCS committed WHOLE` caution keys on LIVE claims,
+so the neighbour it most needs to name is invisible to it — an agent who has
+just run `done` holds no lock, and their doc edits sit uncommitted for minutes
+(fe095c8: eight of them). Measured 2026-08-09: `TOOL-55` committed `PLAN.md`,
+`SESSIONS.md` and both TSVs carrying `F6`'s entries with no warning printed,
+because `F6`'s claim had ended. An untracked `.aurora/done/<id>` for another
+row is the available signal, and `git status --porcelain -- .aurora/done` is
+the whole query.
 
 ### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
@@ -11474,7 +11538,7 @@ is Phase 6's).
 third option — a plan elevation, a per-level file split — is an argument rather
 than a second entry point.
 
-### F6 — IFC4 export, the flagship (filed 2026-08-08)
+### F6 — IFC4 export, the flagship (filed 2026-08-08) … done 2026-08-09
 
 **Evidence.** PERSISTENCE.md §6.3. The mappings are pinned in code —
 `crate/src/model/element.rs#pub const fn ifc_type`,
@@ -11506,6 +11570,70 @@ different schema (PERSISTENCE.md §6.4).
 2026-08-08 triage pass): curved edges have been chorded, not refused, since
 `0.5c` — read §6.3's tessellation references against that, per the F5 note
 above.
+
+**Shipped** as `crate/src/persist/export/spf.rs` (the encoding) and
+`export/ifc.rs` (the schema), split exactly along the §6.4 seam: `spf.rs` is a
+STEP Part 21 writer that knows no schema at all — instance numbering, string
+escaping by code point (`\X2\`/`\X4\`), reals that round-trip the exact f64 —
+so AP242 later is a second consumer, not a fork. Five decisions worth reading
+before extending it:
+
+- **GlobalIds** are splitmix64-mixed from `DocumentId` + a namespace tag + the
+  entity's arena identity (`ifc.rs#struct GuidSpace`). Stability is load-bearing
+  and tested three ways: two exports byte-identical, a save/load round-trip
+  byte-identical (arena slots survive, §4.3.5), a different `DocumentId`
+  different ids. **Changing the mixer orphans every consumer diff** — treat it
+  as frozen as the wire format. A nil id is refused (`NoDocumentIdentity`).
+- **The composed placement is the identity**, spelled storey-relative: the
+  storey sits at `(0, 0, elevation)` under the building and the element's
+  relative frame subtracts it, so the `IfcPolygonalFaceSet` carries exact
+  model-space f64 and still reads storey-relative to a consumer.
+- **One face set per solid, voids included**: a void shell's faces keep their
+  material-away winding, so the file's divergence volume is outer − voids =
+  `Topology::solid_volume`, asserted to 1e-9 relative from the *text*.
+- **A curved solid edge is refused** (`ExportError::CurvedEdge`), not chorded —
+  no producer can mint one today, and a chord would quietly break the volume
+  promise. When curved carriers land, that refusal becomes chording under the
+  shared `ChordBudget` (D47), and `IfcExtrudedAreaSolid` for Derived elements
+  is additive beside it (D25).
+- **IfcSpace aggregates** (into its storey, or the *site* when level-less — the
+  schema's own parent list; the building is not on it); hosted openings live
+  through `IfcRelVoidsElement` alone; everything else is contained in its
+  storey, or the building when level-less. Elements without solids still export
+  — name, class, psets are BIM data — with `$` representation; hidden elements
+  are omitted like every other consumer walk.
+
+Schema arity for all 33 emitted entities was transcribed from IFC4 Add2 TC1
+(buildingSMART's published EXPRESS, checked 2026-08-09, `IfcProject.HasName`
+and `IfcCartesianPointList3D`'s single attribute included) and is pinned by
+`every_instance_matches_the_schema_arity`, which also fails on any entity
+*outside* the table. §6.3's "periodic manual verification in reference
+viewers" remains a user-side duty — no validator binary exists in this repo,
+and D22 forbids fetching one.
+
+### F6b — the IFC export reaches the File menu (filed by `F6`, 2026-08-09)
+
+**Evidence.** `F6` shipped `crate/src/persist/export/ifc.rs#pub fn export_ifc`
+and nothing calls it: the flagship export is unreachable from the app, exactly
+the seam `F4b` closed for the mesh tier and `F5b` for DXF. `F6`'s claim did not
+own `wasm_api.rs` or the chrome, so the wiring is this row.
+
+**What done looks like.** An `exportIfc` binding in `wasm_api.rs` returning the
+`.ifc` text (or its typed refusal, D29-mirrored like `exportDxf`'s), a File-menu
+entry and a `Destination` download in `F4b`'s shape, extension `.ifc`.
+
+**The one real decision: where the `DocumentId` comes from.** `export_ifc`
+refuses `DocumentId::NIL` (`NoDocumentIdentity`) because GlobalIds derive from
+that id and must differ across documents. The boundary already holds a `Head`
+for save/load (`F2`) and autosave (`F3`) — pass **that** document's id, and
+decide what a never-saved document does: mint-and-keep the id at first export
+(so a later save shares it), or refuse with the error's own sentence ("save it
+to mint one"). Do not invent a per-export random id — two exports of one
+unsaved document would then diff as two different buildings, which is the exact
+workflow GlobalId stability exists to protect.
+
+**Must not.** No changes under `crate/src/persist` — `F7` owns that directory
+for the DXF importer, and the export surface is complete. No `.ifczip`.
 
 ### F7 — DXF import, the parser half (filed 2026-08-08)
 

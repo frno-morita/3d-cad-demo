@@ -94,6 +94,7 @@ Usage:
   scripts/task.sh done <id> --wait [secs]   # re-verify while the break is a NEIGHBOUR's
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
   scripts/task.sh release <id> [who]        # abandon a claim
+  scripts/task.sh commit <id> [who] -m "..." # the finishing commit (D59)
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # tasks currently claimed
   scripts/task.sh lint                      # check the task graph and idea queue
@@ -121,11 +122,25 @@ rows() {
   grep -v '^#' "$TASKS" | grep -v '^[[:space:]]*$'
 }
 
+# Row lookup by id. The `""` concatenations are LOAD BEARING, not noise.
+#
+# A field read off input and a `-v` variable are both *strnum* in awk: when the
+# text looks like a number, `==` compares them NUMERICALLY. So `$1 == id` makes
+# `3.1` and `3.10` the same row -- and every numeric id whose neighbour differs
+# by a trailing zero (`1.1`/`1.10`, `2.1`/`2.10`) as the phases fill. Measured
+# 2026-08-09 by `3.10`'s session: `claim 3.10` printed `3.1`'s title, wave,
+# deps and FILES interleaved with its own, telling an agent it owned
+# `crate/src/command/constraint.rs`. Concatenating the empty string forces both
+# operands to be strings, which is the only comparison this file ever wants.
+#
+# This is the lookup `commit` builds its pathspec from, so the same bug there
+# would name a DIFFERENT task's source files and commit whatever a neighbour
+# has dirty in them -- the exact sweep D59 exists to stop.
 field() { # field <id> <n>
-  rows | awk -F'\t' -v id="$1" -v n="$2" '$1 == id { print $n; found=1 } END { exit !found }'
+  rows | awk -F'\t' -v id="$1" -v n="$2" '$1 "" == id "" { print $n; found=1 } END { exit !found }'
 }
 
-exists() { rows | awk -F'\t' -v id="$1" '$1 == id { found=1 } END { exit !found }'; }
+exists() { rows | awk -F'\t' -v id="$1" '$1 "" == id "" { found=1 } END { exit !found }'; }
 
 # The file-ownership overlap rule, in awk, written ONCE and shared by `lint`
 # (which checks every pair of ROWS in the graph) and `claim` (which checks the
@@ -972,7 +987,10 @@ END {
         add("dep", id " " dep, id " depends on " dep ", which is not a row in the graph")
         continue
       }
-      if (dep == id) { add("cycle", id, id " depends on itself"); continue }
+      # `"" ==`, for field()'s reason: both sides are strnum, so a plain
+      # comparison would read `3.10 depends on 3.1` as a self-dependency and
+      # report a cycle that is not there.
+      if (dep "" == id "") { add("cycle", id, id " depends on itself"); continue }
       reach[id, dep] = 1
       if (wave[id] + 0 < wave[dep] + 0)
         add("wave", id " " dep, id " is wave " wave[id] " but depends on " dep " in wave " wave[dep] "; a task cannot run before its own dependency")
@@ -2728,6 +2746,13 @@ cmd_done() {
     echo "its output could not be parsed. Say that in SESSIONS.md. A number from"
     echo "another run, or another tree, is worse than no number."
   fi
+  # The next step of the ritual, printed where the agent is looking (TOOL-55).
+  # Hand-rolling it is what swept a live claim's half-written file to HEAD
+  # eight minutes after a `done` exactly like this one (D59).
+  echo
+  echo "Then commit -- this builds the pathspec, stages the marker and refuses"
+  echo "to publish a file another live claim is mid-edit in:"
+  echo "  ./scripts/task.sh commit $id ${who:-<your session id>} -m \"<what shipped, one line>\""
   stale_ideas "$id"
   echo
   echo "Newly unblocked:"
@@ -2755,6 +2780,331 @@ cmd_release() {
   else
     echo "'$id' was not claimed"
   fi
+  return 0
+}
+
+# ------------------------------------------------- commit (TOOL-55, D59)
+#
+# The finishing commit, as a command instead of a recipe an agent retypes.
+#
+# What it is for. D54 made commits go by pathspec because the INDEX is one
+# object shared by every agent; D59 measured the half that pathspecs do not
+# fix. fe095c8 (F2) committed `src/lib/aurora/state.svelte.ts` while `1.4` held
+# that file and was mid-edit, publishing another agent's half-written work at
+# HEAD under F2's message -- eight minutes AFTER F2's `done`, inside a fully
+# compliant ending ritual. Nobody broke a rule, so no rule change fixes it: the
+# window is built into the ending, because dependents unblock at the marker,
+# which `done` writes minutes before any commit can land. The pathspec is the
+# only place the check can live, and this is the only moment the pathspec
+# exists.
+#
+# Held back, not refused (this is the choice D59 delegated to TOOL-55, recorded
+# in PLAN.md under that id). A source path a live foreign claim holds is
+# DROPPED from the pathspec and reported loudly; the rest of the commit lands.
+# Refusing the whole commit was the alternative and it loses on the invariant
+# D56 exists for: the done marker is the board's ground truth, so a refusal
+# would leave finished work reading as claimable in every clone -- and it would
+# leave the agent hand-rolling the very command this replaces, which is the
+# mechanism D59 rejected as (a). The cost is the one D59 named at decision
+# time: your finished edits to that file ride the neighbour's later commit, an
+# attribution smear in the harmless direction (no half-written HEAD, no wrongly
+# blamed CI), reported here so it can be named in the session report.
+
+# Files every finishing session may touch and that no row owns exclusively.
+# They are committed WHOLE under D45's name-the-sweep duty and are NEVER
+# dropped for a foreign claim -- D59 scopes the refusal to source files, and
+# dropping these would break the ending ritual for everyone at once (a live
+# `RECUR-*` row owning .aurora/ideas.tsv would otherwise hold every session's
+# idea-capture hostage).
+SHARED_DOCS=".aurora/tasks.tsv .aurora/ideas.tsv PLAN.md SESSIONS.md"
+
+is_shared_doc() { # is_shared_doc <path>
+  local p="$1" d
+  for d in $SHARED_DOCS; do
+    if [[ "$p" == "$d" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# Does git already know this path? PREDICATE (see was_forced): the trailing
+# status is the return value.
+#
+# `ls-files` answers for a DIRECTORY too -- it lists the tracked files beneath
+# one -- which matters because the `files:` column owns directories as readily
+# as files. Measured 2026-08-09: naming an untracked path in a pathspec commit
+# is not a partial success but a hard `error: pathspec ... did not match any
+# file(s) known to git` that aborts the WHOLE commit, so this filter is what
+# keeps one new file from stranding the marker and the session log with it.
+path_known_to_git() { # path_known_to_git <path>
+  [[ -n "$(git -C "$ROOT" ls-files -- "$1" 2>/dev/null)" ]]
+}
+
+path_dirty() { # path_dirty <path>
+  [[ -n "$(git -C "$ROOT" status --porcelain -- "$1" 2>/dev/null)" ]]
+}
+
+# Untracked paths at or under <path>, one per line.
+untracked_under() { # untracked_under <path>
+  git -C "$ROOT" status --porcelain -- "$1" 2>/dev/null | sed -n 's/^?? //p'
+  return 0
+}
+
+# Live claims other than <id>: "<id><TAB><owner>" per line.
+other_live_claims() { # other_live_claims <id>
+  local self="$1" id
+  while IFS=$'\t' read -r id _w _d _f _t; do
+    if [[ "$id" != "$self" ]] && is_claimed "$id"; then
+      printf '%s\t%s\n' "$id" "$(owner_of "$id")"
+    fi
+  done < <(rows)
+  return 0
+}
+
+# Two agents can reach `git commit` in the same instant; the loser sees
+# `index.lock` and, per D54's named residue, has only to wait. Retried here so
+# that a benign collision is not a refusal an agent has to interpret.
+COMMIT_LOCK_TRIES=4
+COMMIT_LOCK_WAIT=2
+
+# A git command that takes the index lock, retried while the lock is somebody
+# else's. Output lands in GIT_LOCKED_OUT; the return value is git's.
+#
+# BOTH writing commands go through here, and that is the point: `git add` takes
+# the same lock as `git commit`, so retrying only the commit meant a contended
+# index failed at the marker instead -- one refusal earlier, with none of the
+# waiting the retry exists for. Caught by the selftest case for exactly this,
+# which is why it holds the lock rather than mocking it.
+git_locked() { # git_locked <git args...>
+  local attempt=0 rc
+  while :; do
+    attempt=$(( attempt + 1 ))
+    rc=0
+    GIT_LOCKED_OUT="$(git -C "$ROOT" "$@" 2>&1)" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then return 0; fi
+    if [[ "$attempt" -ge "$COMMIT_LOCK_TRIES" ]]; then return "$rc"; fi
+    if ! printf '%s\n' "$GIT_LOCKED_OUT" | grep -q 'index\.lock'; then return "$rc"; fi
+    echo "  index.lock held -- another agent is committing right now; retrying in ${COMMIT_LOCK_WAIT}s" >&2
+    sleep "$COMMIT_LOCK_WAIT"
+  done
+}
+GIT_LOCKED_OUT=""
+
+commit_usage() {
+  echo 'usage: task.sh commit <id> [who] -m "<what shipped, one line>"' >&2
+  echo "  The finishing commit (D59): the pathspec is built from the claim's" >&2
+  echo "  files: column plus whichever of $SHARED_DOCS" >&2
+  echo "  actually changed, and .aurora/done/<id> is staged for you (D56)." >&2
+  return 0
+}
+
+cmd_commit() {
+  local id="${1:-}" who="" msg="" have_msg=0
+  [[ -n "$id" ]] || { commit_usage; exit 2; }
+  case "$id" in -*) commit_usage; exit 2 ;; esac
+  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  shift || true
+
+  # Same shape as `done <id> [who] [--flag]`: a bare word is the caller, and an
+  # unknown flag is a usage error rather than something that falls through into
+  # the caller slot.
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -m|--message)
+        msg="${2:-}"
+        have_msg=1
+        if [[ -z "$msg" ]]; then
+          echo "error: -m requires a message" >&2
+          commit_usage
+          exit 2
+        fi
+        shift 2 ;;
+      -*)
+        echo "error: unexpected option '$1'" >&2
+        commit_usage
+        exit 2 ;;
+      *)
+        if [[ -n "$who" ]]; then
+          echo "error: unexpected argument '$1' (the caller is already '$who')" >&2
+          commit_usage
+          exit 2
+        fi
+        who="$1"
+        shift ;;
+    esac
+  done
+
+  if [[ "$have_msg" -eq 0 ]]; then
+    echo "error: a commit message is required -- D45 wants '<id>: <what shipped>'" >&2
+    commit_usage
+    exit 2
+  fi
+
+  if ! git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    echo "error: $ROOT is not a git repository, so there is nothing to commit to" >&2
+    exit 1
+  fi
+
+  # Advisory, exactly as in `done` (TOOL-40): an unresolvable caller costs the
+  # finished-by line below and nothing else.
+  who="$(resolve_caller "$who")"
+
+  # ------------------------------------------------------------- the marker
+  #
+  # `finished-by:` (IDEA-157). The marker records the LOCK's owner, so a
+  # stale-claim takeover -- the recovery AGENTS.md documents -- credits the
+  # agent that ABANDONED the row, permanently and in the committed record.
+  # Written here rather than in `done` because the lock is gone by now and the
+  # marker's own `owner:` line is what survives to compare against.
+  local marker="$DONE/$id" marker_rel=".aurora/done/$id" marker_owner="" credited="" staged_marker=0
+  if [[ -f "$marker" ]]; then
+    marker_owner="$(sed -n 's/^owner: //p' "$marker" | head -1)"
+    if [[ -n "$who" && -n "$marker_owner" && "$marker_owner" != "unknown" ]] &&
+       [[ "$(stem_of "$marker_owner")" != "$(stem_of "$who")" ]] &&
+       ! grep -q '^finished-by: ' "$marker"; then
+      printf 'finished-by: %s\n' "$who" >> "$marker"
+      credited="$who"
+    fi
+    # The D56 exception, and the ONLY `git add` this command runs: a pathspec
+    # commit refuses a path git has never seen, and the marker is always new.
+    if ! git_locked add -- "$marker_rel"; then
+      echo >&2
+      printf '%s\n' "$GIT_LOCKED_OUT" >&2
+      echo >&2
+      echo "REFUSING: could not stage $marker_rel, so nothing was committed." >&2
+      echo "  The marker is the board's ground truth (D56): a commit without it" >&2
+      echo "  leaves finished work reading as claimable in every clone." >&2
+      exit 1
+    fi
+    staged_marker=1
+  else
+    echo "warning: '$id' has no completion marker, so this is not a finishing" >&2
+    echo "  commit. Run 'task.sh done $id' first unless you meant to commit" >&2
+    echo "  work in progress." >&2
+  fi
+
+  # ------------------------------------------------------------- the pathspec
+  local paths=() held="" untracked="" swept="" p u hit
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    # A row may own a shared doc (`RECUR-*` owns .aurora/ideas.tsv). Handled
+    # with the other coordination files below, so it is never dropped and never
+    # listed twice.
+    if is_shared_doc "$p"; then continue; fi
+    if hit="$(claim_owning_path "$id" "$p")"; then
+      held="$held$p"$'\t'"$hit"$'\n'
+      continue
+    fi
+    u="$(untracked_under "$p")"
+    if [[ -n "$u" ]]; then untracked="$untracked$u"$'\n'; fi
+    if path_known_to_git "$p"; then paths+=("$p"); fi
+  done < <(owned_paths "$id")
+
+  local d
+  for d in $SHARED_DOCS; do
+    if path_dirty "$d"; then
+      paths+=("$d")
+      swept="$swept$d"$'\n'
+    fi
+  done
+
+  if [[ -f "$marker" ]]; then paths+=("$marker_rel"); fi
+
+  # Nothing to say, said HERE rather than left to git. A pathspec naming only
+  # unchanged paths makes git print "no changes added to commit (use git add)"
+  # -- advice this repo forbids (D54) and which reads as though the commit was
+  # rejected for the wrong reason. The staged marker counts as a change, so a
+  # real finishing commit never reaches this.
+  local hp hid howner
+  if [[ "${#paths[@]}" -eq 0 ]] ||
+     [[ -z "$(git -C "$ROOT" status --porcelain -- "${paths[@]}" 2>/dev/null)" ]]; then
+    echo "error: nothing to commit for '$id'." >&2
+    echo "  Every path this command would name is unchanged, untracked, or held" >&2
+    echo "  by a live claim, and no coordination file differs from HEAD." >&2
+    if [[ -n "$held" ]]; then
+      echo "  Held by a live claim, so deliberately not named (D59):" >&2
+      while IFS=$'\t' read -r hp hid howner; do
+        [[ -n "$hp" ]] || continue
+        printf '    %-44s %s  (%s)\n' "$hp" "$hid" "$howner" >&2
+      done <<< "$held"
+    fi
+    exit 1
+  fi
+
+  # D45's convention, applied rather than remembered.
+  case "$msg" in
+    "$id:"*) ;;
+    *) msg="$id: $msg" ;;
+  esac
+
+  if ! git_locked commit -m "$msg" -- "${paths[@]}"; then
+    echo >&2
+    printf '%s\n' "$GIT_LOCKED_OUT" >&2
+    echo >&2
+    echo "REFUSING: git commit failed, so nothing landed." >&2
+    if [[ "$staged_marker" -eq 1 ]]; then
+      echo "  $marker_rel stays staged, which is where D56 leaves it; the rest of" >&2
+      echo "  the tree is untouched." >&2
+    fi
+    exit 1
+  fi
+
+  echo "COMMITTED $(git -C "$ROOT" rev-parse --short HEAD)  $msg"
+  echo
+  git -C "$ROOT" show --name-status --format= HEAD | sed 's/^/  /'
+  if [[ -n "$credited" ]]; then
+    echo
+    echo "finished-by: $credited -- the marker credited $marker_owner, who held the"
+    echo "lock; you finished it. Both names are now in the committed record."
+  fi
+
+  # Warnings LAST (D41/IDEA-107): the block above is long enough that anything
+  # printed before it scrolls off exactly when it matters.
+  local cid cowner any
+  if [[ -n "$held" ]]; then
+    echo >&2
+    echo "HELD BACK -- yours to edit, but a LIVE claim holds them too, so" >&2
+    echo "committing them would publish another agent's work in progress (D59):" >&2
+    while IFS=$'\t' read -r hp hid howner; do
+      [[ -n "$hp" ]] || continue
+      printf '  %-44s %s  (%s)\n' "$hp" "$hid" "$howner" >&2
+    done <<< "$held"
+    echo "  Your edits stay in the working tree and will ride that claim's own" >&2
+    echo "  commit -- an attribution smear, not a lost change. NAME IT in your" >&2
+    echo "  session report: D45 accepts either answer and refuses silence." >&2
+  fi
+
+  if [[ -n "$untracked" ]]; then
+    echo >&2
+    echo "NOT COMMITTED -- untracked, and git commits only paths it already knows:" >&2
+    while IFS= read -r p; do
+      [[ -n "$p" ]] || continue
+      printf '  %s\n' "$p" >&2
+    done <<< "$untracked"
+    echo "  This command stages nothing but the done marker (D54/D56), so a NEW" >&2
+    echo "  file your task created is not in this commit and not at HEAD. Say so" >&2
+    echo "  in your report and let the user decide -- do not widen the staging" >&2
+    echo "  rule on your own." >&2
+  fi
+
+  if [[ -n "$swept" ]]; then
+    any="$(other_live_claims "$id")"
+    if [[ -n "$any" ]]; then
+      echo >&2
+      echo "SHARED DOCS committed WHOLE (D45) while these claims are live:" >&2
+      while IFS=$'\t' read -r cid cowner; do
+        [[ -n "$cid" ]] || continue
+        printf '  %-11s %s\n' "$cid" "$cowner" >&2
+      done <<< "$any"
+      echo "  A pathspec takes the whole file, so any hunk in" >&2
+      while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        printf '  %s\n' "  $p" >&2
+      done <<< "$swept"
+      echo "  that you did not write has just been committed under your message." >&2
+      echo "  Name the sweep in your report -- silence is not acceptable (D45)." >&2
+    fi
+  fi
+
   return 0
 }
 
@@ -3045,6 +3395,7 @@ case "${1:-status}" in
   claim)   shift; cmd_claim "$@" ;;
   done)    shift; cmd_done "$@" ;;
   release) shift; cmd_release "$@" ;;
+  commit)  shift; cmd_commit "$@" ;;
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
   session) shift; cmd_session "$@" ;;

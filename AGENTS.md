@@ -101,42 +101,51 @@ dropped by the harness and several sessions recorded today, the tool cannot
 work out who you are and says nothing rather than guess. You just lose the one
 check, on the command where losing it costs the most.
 
-### Commit your work (D45; mechanics revised by D54, marker exception D56)
+### Commit your work (D45; mechanics D54/D56, run by `task.sh commit` since D59)
 
 After `done`, the `PLAN.md`/`SESSIONS.md` updates and any follow-up filings —
-and before the final report — commit what YOUR session touched, **by pathspec,
-staging exactly one thing first**:
+and before the final report — commit what YOUR session touched, with the
+command that builds the pathspec for you:
 
 ```sh
 git status --short          # know what is yours before committing anything
-git add .aurora/done/<id>   # D56: your OWN new done marker, and nothing else
-git commit -m "<id>: <what shipped, one line>" -- <your claimed files> PLAN.md SESSIONS.md .aurora/tasks.tsv .aurora/ideas.tsv .aurora/done/<id>
+./scripts/task.sh commit <id> corona.<tag> -m "<what shipped, one line>"
 ```
 
-- **The `git add` is for the marker alone** (D56). `git commit -- <path>`
-  refuses a pathspec git has never seen, and the marker is always new — without
-  the `add` the documented commit exits 1 for every finishing agent, which is
-  how eight markers went uncommitted in one evening. The marker cannot race the
-  index: it is new, content-final, unique to your task, and named by no other
-  agent's pathspec. Nothing else earns this: staging any *shared* file
-  re-creates the sweep races D54 removed.
-- **Name paths after `--`; use `git add` for nothing but the marker** (D54,
-  D56). The index is ONE object shared by every agent, so stage-then-commit
-  races in both directions: what you stage can be swept into a neighbour's
-  commit landing in your window, and what you staged before a neighbour's
-  commit silently *reverts them at the tip* when you commit after. A pathspec
-  commit reads the working tree for exactly the paths you name and disregards
-  the index, which removes both races by construction. Name only files from
-  your claim's `files:` list plus the coordination files you actually edited
-  (skip any you did not touch). Never `-A`, `.`, `-u`, and never a bare
+That is the whole recipe. Do not hand-roll the `git add` / `git commit` pair
+any more: the helper does what D54, D56 and D59 each had to be written down for,
+at the one moment the pathspec exists.
+
+- **What it names.** Your claim's `files:` list, plus whichever of `PLAN.md`,
+  `SESSIONS.md`, `.aurora/tasks.tsv` and `.aurora/ideas.tsv` actually changed,
+  plus `.aurora/done/<id>` — which it stages first, because `git commit --
+  <path>` refuses a pathspec git has never seen and the marker is always new
+  (D56; eight markers went uncommitted in one evening without it). That
+  `git add` is the only one it runs, and the only one you should run.
+- **What it refuses to name** (D59). A source file of yours that a LIVE claim
+  also holds is dropped from the commit and reported. This is not fussiness:
+  fe095c8 published another agent's half-written `state.svelte.ts` at HEAD
+  eight minutes after a completely compliant `done`, because dependents unblock
+  at the marker and the neighbour was already editing. Your edits to a dropped
+  file stay in the working tree and ride that claim's own commit — an
+  attribution smear, not a lost change. **Name it in your report.**
+- **Untracked files are dropped too, and reported.** Naming one aborts the
+  whole commit, so a new file your task created does not reach HEAD. Say so;
+  do not widen the staging rule on your own.
+- **Why a pathspec at all** (D54). The index is ONE object shared by every
+  agent, so stage-then-commit races in both directions: what you stage can be
+  swept into a neighbour's commit landing in your window, and what you staged
+  before a neighbour's commit silently *reverts them at the tip* when you
+  commit after. A pathspec commit reads the working tree for exactly the paths
+  named and disregards the index. Never `-A`, `.`, `-u`, and never a bare
   `git commit`.
-- **If `git commit` fails on `index.lock`, another agent is committing at this
-  moment.** Benign — wait a moment and retry.
-- **The shared docs are still a seam** (D45): a pathspec commit takes the WHOLE
-  working-tree file, so if `git status` shows `PLAN.md`/`SESSIONS.md`/TSV hunks
-  you did not write, another session is mid-flight. Either leave that file out
-  of your pathspec and say so in your report, or commit it and name the sweep
-  in the commit message. Both are acceptable; silence is not.
+- **`index.lock` is a neighbour committing right now.** The helper waits and
+  retries; if it still refuses, nothing landed and you can simply run it again.
+- **The shared docs are still a seam** (D45): they are committed WHOLE and are
+  never dropped, so if `git status` shows `PLAN.md`/`SESSIONS.md`/TSV hunks you
+  did not write, another session is mid-flight and your commit takes them with
+  it. The helper lists the live claims when this can happen; name the sweep in
+  your report. Silence is not acceptable.
 - **Never push, amend, or rebase, and do not touch the remote.** The user
   reviews and pushes. These are also denied by config: the repo-local
   `opencode.json` allows exactly `git add` and `git commit`, and it is
@@ -144,6 +153,12 @@ git commit -m "<id>: <what shipped, one line>" -- <your claimed files> PLAN.md S
   about here.
 - A **released** (not completed) claim commits nothing — leave the tree as your
   `SESSIONS.md` note describes it, unless the user asks otherwise.
+
+If the helper cannot run (no git, or a repo state it refuses), fall back to the
+pathspec form it replaces — `git add .aurora/done/<id>` then
+`git commit -m "<id>: …" -- <your files> PLAN.md SESSIONS.md .aurora/tasks.tsv
+.aurora/ideas.tsv .aurora/done/<id>` — and check the live claims yourself with
+`./scripts/task.sh status` before naming a source path.
 
 ### Report the queue, every session, whatever the task was (D18)
 
