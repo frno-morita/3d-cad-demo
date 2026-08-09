@@ -119,14 +119,21 @@ app: the state a command mutates is a `Snapshot`, not a document and a topology
 in separate fields, and a restore needs the GPU-side mirror re-synced afterwards.
 Read the `1.2a` session-log entry before either.
 
-**`4.0` is done, so the gumball exists and is invisible.** Nothing consumes
-`HandleShape`, so drawing it is `4.1`, which must follow `2.1` — both own
-`renderer.rs`. Read the `4.0` entry before either: the widget's scale is taken
-**once, at its origin**, and passing a per-point scale would shear it; hit testing
-ranks by kind before distance, with `Rotate` deliberately last so edge-on arcs
-cannot steal an axis arrow in a plan view; `Drag` is not `Copy` because rotation
-accumulates; and `Drag::transform` returns a `DAffine3`, so a caller holding a
-`DMat4` placement converts with `DMat4::from`.
+**`4.1` is done, so the gumball is on screen and a drag is not yet a model
+edit.** Clicking an object while no command is running selects it and the widget
+appears at its bounds centre; the four `gumball*` exports carry the pointer.
+**Two seams are open and both are filed**: `4.2` routes a `pointerdown` in
+`Viewport.svelte` to `gumballDragBegin` before the camera takes it (until then no
+mouse can drag), and `4.3` gives the kernel a rigid transform of a `Solid` so a
+drag stops being view-only — today it moves what is drawn, picked and framed,
+while a save, an object snap and undo all still see the authored coordinates.
+Read the `4.1` section before either. Read the `4.0` entry before touching the
+widget itself: its scale is taken **once, at its origin**, and passing a
+per-point scale would shear it; hit testing ranks by kind before distance, with
+`Rotate` deliberately last so edge-on arcs cannot steal an axis arrow in a plan
+view; `Drag` is not `Copy` because rotation accumulates; and `Drag::transform`
+returns a `DAffine3`, so a caller holding a `DMat4` placement converts with
+`DMat4::from`.
 
 **`3.0` is done, so object snaps exist and nothing calls them.** `Snapper` takes a
 `&Topology`, a pointer `Ray` and a camera, and returns a `SnapHit`; wiring it to
@@ -1055,9 +1062,12 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       needs the widget drawn first
 - [x] Placed at selection bbox centre, oriented to the CPlane
       (`Gumball::at_bounds_centre`, taking `pick::Aabb`)
-- [ ] Draw it and wire it up: nothing consumes `HandleShape` yet, so the widget
-      is complete and invisible. That is `4.1`, which must follow `2.1` because
-      both own `renderer.rs`
+- [x] Draw it and wire it up (`4.1`, 2026-08-08): the widget draws into the `0.8`
+      overlay for the selected object, highlights the handle under the pointer,
+      and `gumballHitTest` / `gumballDragBegin` / `gumballDragTo` /
+      `gumballDragEnd` carry the pointer. Two things it left: the press is not
+      routed to it yet (`4.2`, `Viewport.svelte`), and a drag moves the *drawn*
+      object only — the model has no transform to write to (`4.3`)
 
 ### Phase 5 — Named CPlanes
 
@@ -2643,7 +2653,7 @@ amendment — has been made and executed by some row**, whether that is this one
 a smaller one carved out of it. If you release, say in the session log which row
 you are leaving `KNOWN`'s entry to. Nothing else in the repo will ask.
 
-### 4.1 — draw the gumball and wire it up (filed by `4.0`, 2026-08-06)
+### 4.1 — draw the gumball and wire it up (filed by `4.0`, 2026-08-06, done 2026-08-08)
 
 **The evidence.** `4.0` landed the whole widget and **nothing consumes it**.
 `gumball.rs` hands out `HandleShape` (per-handle stroke polylines, one filled quad
@@ -2690,6 +2700,147 @@ and the typed path must not diverge), Alt-drag copy applies the same transform t
 a duplicate, and "align to Object / CPlane / World" is `Gumball::align_to` with a
 different `CPlane`. If this row finds itself adding a second way to compute any of
 those, that is the signal it has drifted out of plumbing.
+
+#### What shipped (2026-08-08), and the three things it could not have
+
+The plumbing is as the brief asked: `crate/src/wasm_api.rs#fn draw_gumball` takes
+one screen scale from `Gumball::world_per_pixel`, passes it whole to `shapes`,
+converts every point with `RenderOrigin::to_render` on the way to the overlay,
+and draws nothing at all when the scale is `None`. `HandleShape::region` is not
+filled — the overlay is a `LineList` pipeline, and the region's outline is
+already in `strokes` for exactly that reason — so the region is what the *hit
+test* uses and the square the user sees is its outline. The pointer path is four
+exports: `gumballHitTest`, `gumballDragBegin`, `gumballDragTo`, `gumballDragEnd`,
+with the hit test's radius still `4.0`'s `DEFAULT_PICK_RADIUS_PX`, converted by
+`hit_test` and not reinterpreted here.
+
+Three things the brief assumed existed did not, and each is recorded because the
+next Phase 4 row inherits it:
+
+1. **There was no selection anywhere in the crate.** `2.3` gave the *document*
+   visibility and stopped there. So this row minted the smallest thing a widget
+   can hang on: `App::selection` is one `ObjectId`, set by a click while the
+   session is `Idle` (`crate/src/wasm_api.rs#fn click`) and cleared by a click on
+   nothing. That click is `2.2`'s **first** caller — `Scene::raycast` had none —
+   and it exposed a wrong doc there: the method claimed its ray was "the space
+   `OrbitCamera::ray_from_ndc` produces", but the camera is model-space and the
+   store is render-space, so the ray needs `to_render` first
+   (`crate/src/scene.rs#pub fn raycast`, corrected). A set — `SelAll`, shift-click,
+   window select — arrives as a new export rather than a changed one (D12).
+2. **An object's placement had no setter**, so nothing in the three files the row
+   claimed could move an object at all. `geometry/objects.rs` was co-declared for
+   it (D31, user-directed 2026-08-08): `ObjectStore::set_object_placement` and
+   `RenderPlacement::for_render_mesh`, both host-tested. The second is the one
+   with a trap in it — `from_model` is for a mesh authored about the *model*
+   origin (the ground quad), while a tessellated solid has already had the offset
+   subtracted, so a model transform on one is `T(-o)·M·T(+o)`. Use the wrong
+   constructor and it draws perfectly at a zero render origin and one whole
+   offset out at any other.
+3. **A drag moves what is drawn, picked and framed — and nothing else.**
+   `DocumentSolid::transform` is a model-space `DAffine3` the app holds, narrowed
+   to the object's `RenderPlacement` by
+   `crate/src/wasm_api.rs#fn solid_placement` (one derivation, read by both the
+   shaded draw and the wireframe). It is **not** in the document: a save does not
+   carry it, an object snap still snaps where the solid was authored, and undo
+   does not step it. That is not an oversight — there is nowhere to write a model
+   move yet. `Topology` has no transform operation, and `Element::set_placement`
+   documents itself as *declaring a frame* rather than moving geometry, with no
+   consumer before Phase 7; it is also a rigid motion, so a scale drag could not
+   go there either. Closing it is a kernel row (`4.3` below), with this file as
+   its caller.
+
+**What is still not reachable with a mouse.** The drag entry points have no
+caller: `src/lib/components/Viewport.svelte` decides on `pointerdown` whether a
+press orbits, and it is not this row's file — the same seam `3.4` and `F4b`
+crossed for their own phases. `4.2` below is that row, and it is small: ask
+`gumballDragBegin` first, and orbit only when it says no. Until it lands the
+widget draws, highlights under the cursor and hit-tests, and the drag is
+API-only.
+
+### 4.2 — the gumball reaches the viewport (filed by `4.1`, 2026-08-08)
+
+**The evidence.** `4.1` exported `gumballDragBegin` / `gumballDragTo` /
+`gumballDragEnd` and **nothing calls them**.
+`src/lib/components/Viewport.svelte#function onPointerDown` opens a camera
+gesture on every press — `dragMode = modeFor(event)` — so a press on an arrow
+orbits the model, and there is no way for the core to be asked first. The widget
+is therefore drawn, highlighted and grabbable-in-principle, with no mouse able to
+grab it: `4.0`'s "complete and invisible" one layer up.
+
+**What done looks like.** Pressing on a handle and dragging moves the object;
+releasing leaves it there; pressing anywhere else orbits or pans exactly as it
+does now; a right drag still orbits (D52).
+
+**What it must not do.**
+
+- **Ask once, on the press.** `gumballDragBegin` reports whether it took the
+  press, and that answer decides the gesture. Hit testing on every move to
+  decide "am I still over the handle" is the bug this shape prevents — a fast
+  drag leaves the pointer off the handle it grabbed.
+- **No geometry, no hit testing and no drag math in TypeScript** (invariant 6,
+  D1). The four exports are the whole surface; the handle's identity comes back
+  from `gumballHitTest` if a cursor or a status readout wants it.
+- **Reuse `CLICK_SLOP_PX`, do not re-derive one.** D52 settled that the slop is
+  what tells a click from a drag, and named this row as the extension that must
+  share it. Two thresholds in one canvas is a viewport where picking and
+  dragging disagree.
+- **`pointercancel` ends the drag** through `gumballDragEnd`, like the camera
+  path's `endDrag(event, false)`: a gesture the OS takes away must not leave a
+  drag live, and the export is idempotent so calling it twice is safe.
+- Selection already works through `pointerClick` and needs nothing here.
+
+**A stale comment to fix while in the file.**
+`src/lib/components/Viewport.svelte#function onPointerMove` says the core "skips
+the whole query unless a command is asking for a point". Since `4.1` a hover
+also hit-tests the gumball, which is cheap and bounded but no longer nothing.
+
+### 4.3 — a rigid transform of a `Solid`, and the drag becomes a model edit (filed by `4.1`, 2026-08-08)
+
+**The evidence.** `4.1`'s drag moves `crate/src/wasm_api.rs#fn solid_placement`'s
+input — a model-space `DAffine3` the app holds per solid — so what moves is what
+is **drawn, picked and framed**, and nothing else. A save writes the `Document`
+and the `Topology`, where the solid still has its authored coordinates; an object
+snap reads those same vertices, so a wall dragged 5 m still snaps where it was
+drawn; and undo holds `Snapshot`s, which this is not in. The reason is that there
+is nowhere to write a model move: `crate/src/kernel/topo/topology.rs` has no
+transform operation at all, and `crate/src/model/element.rs#pub fn set_placement`
+says in its own doc that it does not move geometry and has no consumer before
+Phase 7 — and it is a rigid motion, so a scale drag could not go there either.
+
+**What done looks like.** Dragging an object and saving reopens with the object
+where it was left; an object snap snaps to where it now is; Ctrl+Z puts it back.
+The kernel gains one operation — a `Solid` transformed by a `DAffine3`, with
+every vertex, every `Curve` and every `Surface` carrier transformed together —
+and `validate_solid` reports the same (empty) defect list afterwards, with
+`solid_volume` scaled by exactly `det`.
+
+**What it must not do.**
+
+- **Do not transform vertices and leave carriers behind.** A `Face` carries a
+  `Surface::Plane` and an `Edge` a `Curve`; moving the points alone leaves a
+  solid whose faces validate against the planes they no longer lie in, which
+  `validate.rs` will report and which is worse than not moving at all.
+- **Names survive.** A moved solid is the same solid: `PersistentName` is
+  derivation-based (`0.3`) and a rigid motion derives nothing, so no name may be
+  reminted.
+- **Refuse a singular transform** rather than collapsing a solid into a plane —
+  `4.0` already clamps a scale drag to `MIN_SCALE_FACTOR` for this reason, so the
+  kernel's refusal is a second line of defence and not the only one.
+- **Take the undo record through the one caller that exists** (D48): `1.3`
+  recorded that `ToolRunner` is the sole caller of `History::record`, so this row
+  either commits the drag through the runner (a `Move` the gumball answers, which
+  also gives numeric entry a home) or states in writing why a drag is not a
+  command. It must not add a second `record` call site.
+- The app-side `DocumentSolid::transform` is what this **replaces**: once the
+  model holds the move, the drag applies the transform to the solid and the
+  per-solid placement goes back to the identity. Leaving both is two records of
+  one fact.
+
+**The extension it leaves room for (D12).** Alt-drag copy is the same transform
+applied to a *duplicated* solid, and numeric entry mid-drag is `Drag::transform`
+fed a `DragDelta` the command line built — both are callers of this operation, so
+it takes a `DAffine3` and a `SolidId` and returns a new solid or transforms in
+place, never a "move by dx" convenience that the two would then diverge over.
 
 ### 2.1 — stable object handles (promoted from `IDEA-1`, 2026-08-05)
 
@@ -3887,10 +4038,11 @@ object `object_is_drawable`, reading the `&MeshData` the `TessCache` already
 holds. `crate/src/wasm_api.rs#pub fn set_wireframe` is the toggle, **off by
 default**, with `isWireframe` beside it so the app owns the view mode rather than
 the chrome keeping a second copy. Both the object's placement and the
-wireframe's come from one `crate/src/wasm_api.rs#const SOLID_PLACEMENT`, so the
-outline cannot drift from the solid by one of the two being updated alone —
-`0.6c`'s per-element placement is the change that makes it a value, and it is
-then one edit with both readers in view.
+wireframe's come from one `crate/src/wasm_api.rs#fn solid_placement`, so the
+outline cannot drift from the solid by one of the two being updated alone. It
+was `const SOLID_PLACEMENT` until `4.1`, which predicted its own successor: a
+gumball drag gives a solid a model-space transform, so the identity became a
+derivation, and — as promised — that was one edit with both readers in view.
 
 *The test that is not vacuous.* `a_wireframe_coincides_with_its_mesh_under_a_moved_render_origin`
 puts the footprint ~15 km out, derives the origin the application would derive,

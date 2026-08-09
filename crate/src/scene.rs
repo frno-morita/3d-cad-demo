@@ -175,10 +175,24 @@ impl Scene {
 
     /// Nearest object along `ray`, or `None` if it hits nothing.
     ///
-    /// `ray` is in **render** space — the space `OrbitCamera::ray_from_ndc`
-    /// produces and every [`RenderPlacement`] is expressed in — and the returned
-    /// `t` is in render-space metres, which are model metres: the two spaces
-    /// differ by a translation.
+    /// `ray` is in **render** space — the space every [`RenderPlacement`] is
+    /// expressed in, and the space this store's meshes were uploaded in — and
+    /// the returned `t` is in render-space metres, which are model metres: the
+    /// two spaces differ by a translation.
+    ///
+    /// **A camera ray is not already in it, and this line used to say it was**
+    /// (corrected by `4.1`, the method's first caller). `OrbitCamera` is a
+    /// *model*-space camera: `renderer.rs` hands `Globals::new` a model-space
+    /// view-projection and the origin, and `uniforms.rs` folds
+    /// `translate(+offset)` in there — so `OrbitCamera::ray_from_ndc` inverts a
+    /// model-space matrix and yields a model-space ray. A caller passes it
+    /// through
+    /// [`RenderOrigin::to_render`](crate::kernel::tess::RenderOrigin::to_render)
+    /// first, exactly as the overlay producers do with their points. Skipping
+    /// that picks nothing at all once a document sits far enough from the world
+    /// origin for `RenderOrigin::for_bounds` to move it, and picks perfectly
+    /// until then — which is why the claim survived from `2.2` until something
+    /// called it.
     ///
     /// The walk is [`ObjectStore::draw_order`], so *pickable* and *drawn* are the
     /// same set by construction rather than by two filters agreeing. Since `2.3`

@@ -13,6 +13,24 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`4.1` done (as `spiral.20260808-212142-bfb`): the gumball is
+on screen.** A click while idle selects (`2.2`'s **first** caller — and its ray
+doc was wrong: `ray_from_ndc` is *model* space, `Scene::raycast` wants render
+space, corrected in `scene.rs`), the widget draws into the `0.8` overlay at the
+selection's bounds centre with `4.0`'s single screen scale, highlights the
+handle under the cursor, and `gumballHitTest`/`gumballDragBegin`/`DragTo`/
+`DragEnd` carry the pointer. **User-directed (D31): `geometry/objects.rs`
+co-declared**, because an object's placement had no setter, so nothing in the
+three claimed files could move anything — added `set_object_placement` and
+`RenderPlacement::for_render_mesh` (`T(-o)·M·T(+o)`; `from_model` is for
+model-origin meshes and is one whole offset wrong for a tessellated one). Next
+agent: **a drag moves only what is drawn, picked and framed** — save, snap and
+undo still see authored coordinates, because the kernel has no transform op and
+`Element::set_placement` is not one (`4.3`, filed); and **no mouse can drag
+yet**, since the press is `Viewport.svelte`'s (`4.2`, filed). 1166 tests pass
+(1087 lib, 7 gate, 32 purity, 8 registry_reachability, 11 shaders, 5 undo, 16
+doc).
+
 **2026-08-09** — **`TOOL-52` done (as `birkeland.20260808-212258-1d7`): ids are
 allocated, not read.** `task.sh mint <task|idea> [who]` reserves the next
 `TOOL-<n>`/`IDEA-<n>` by mkdir on `.aurora/ids/<id>` (gitignored scratch); the

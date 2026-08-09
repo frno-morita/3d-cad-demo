@@ -205,12 +205,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use glam::DVec3;
+use glam::{DAffine3, DMat4, DVec3};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
-use crate::camera::{self, OrbitCamera};
+use crate::camera::{self, OrbitCamera, Ray};
 use crate::command::acquire::{
     marker_ring, ndc_from_pixels, screen_axes, Acquire, Acquired, PointerView,
 };
@@ -224,6 +224,7 @@ use crate::command::tools::{
 use crate::geometry::objects::DisplayMirror;
 use crate::geometry::seed;
 use crate::geometry::OverlayDepth;
+use crate::gumball::{self, Axis, Drag, Gumball, Handle, HandleHit, HandleKind};
 use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
@@ -232,6 +233,7 @@ use crate::model::{Document, DrawnCurve, ElementId};
 use crate::persist::{
     self, decode, encode, DocumentFile, DocumentId, ExportError, Head, Timestamp,
 };
+use crate::pick::Aabb;
 use crate::renderer::Renderer;
 use crate::scene::{ObjectDesc, ObjectId, RenderPlacement, Scene};
 use crate::snap;
@@ -286,17 +288,60 @@ const SNAP_MARKER_COLOR: [f32; 4] = [0.24, 0.84, 0.98, 1.0];
 /// makes a marker readable at both 1 m and 1 km.
 const SNAP_MARKER_HALF_PX: f64 = 6.0;
 
-/// Where a solid this file creates sits, in render space.
+/// The three axis colours of the gumball: X red, Y green, Z blue.
 ///
-/// The identity, and **the one place that says so**: the mesh already carries
-/// absolute model coordinates with the render origin subtracted (see the module
-/// header), so there is nothing left to place. Both consumers read this constant
-/// — [`App::sync_scene`] writes it into the object, [`App::rebuild_overlay`]
-/// places the wireframe with it — so the wireframe cannot drift from the solid
-/// it outlines by one of the two being updated alone. `Element::placement`
-/// (`0.6c`) is what eventually makes this a per-solid value rather than a
-/// constant, and that change is then one edit with both readers visible from it.
-const SOLID_PLACEMENT: RenderPlacement = RenderPlacement::IDENTITY;
+/// The convention every CAD gumball uses, and it is a convention worth keeping
+/// rather than a palette choice — a user who has used Rhino, Revit or Blender
+/// reads which arrow is which without a legend. Slightly desaturated so a
+/// handle over a lit surface is a widget rather than a highlight, and opaque:
+/// these are drawn [`OverlayDepth::OnTop`], where transparency would let the
+/// model tint a control the user is aiming at.
+const GUMBALL_AXIS_COLORS: [[f32; 4]; 3] = [
+    [0.93, 0.29, 0.31, 1.0],
+    [0.42, 0.80, 0.35, 1.0],
+    [0.33, 0.55, 0.96, 1.0],
+];
+
+/// Colour of the handle under the pointer, or the one being dragged.
+///
+/// One colour for both states on purpose: "this is what you are about to grab"
+/// and "this is what you have grabbed" are the same claim about the same
+/// handle, and a second highlight colour would have to be told apart mid-drag,
+/// when the pointer is moving and the widget is not what the user is looking at.
+const GUMBALL_ACTIVE_COLOR: [f32; 4] = [1.0, 0.85, 0.25, 1.0];
+
+/// Half-width of the square drawn at a scale handle's marker point, in device
+/// pixels.
+///
+/// **Converted through the widget's own metres-per-pixel, not through
+/// [`OrbitCamera::pixels_per_metre_at`] at the marker's position.** That is
+/// `4.0`'s single-scale rule: every dimension of the widget is a fraction of one
+/// conversion taken at the gumball origin, and a glyph scaled at its own depth
+/// would swell on the near axis and shrink on the far one while the arrows
+/// stayed put. The snap marker is the opposite case and is right to be — it
+/// marks a point in the model, not part of a rigid widget.
+const GUMBALL_MARKER_HALF_PX: f64 = 4.0;
+
+/// Where a solid this file draws sits, in render space.
+///
+/// **Was a constant identity until `4.1`, and the comment it carried predicted
+/// exactly this change**: the mesh carries absolute model coordinates with the
+/// render origin already subtracted (see the module header), so a solid nobody
+/// has moved is placed by the identity and there was nothing to store. A gumball
+/// drag gives a solid a model-space transform, and this is the one function that
+/// narrows it — both consumers call it ([`App::sync_scene`] writes the object's
+/// placement, [`App::draw_wireframe`] places the outline), so the wireframe
+/// cannot drift from the solid it outlines by one of the two being updated
+/// alone.
+///
+/// [`RenderPlacement::for_render_mesh`] rather than `from_model`, and that
+/// distinction is a whole offset: see its own docs. The transform is applied in
+/// model space, so it is the same number whatever the render origin currently
+/// is, which is what lets `sync_scene` re-derive every placement after the
+/// origin moves instead of trying to correct the old ones.
+fn solid_placement(origin: RenderOrigin, transform: DAffine3) -> RenderPlacement {
+    RenderPlacement::for_render_mesh(origin, DMat4::from(transform))
+}
 
 /// The `requestAnimationFrame` closure's own slot. It holds an `Rc` to this so
 /// it can reschedule itself, which is what keeps it alive across frames.
@@ -599,6 +644,69 @@ impl From<SnapKind> for snap::SnapKind {
     }
 }
 
+/// One grabbable part of the gumball, as JavaScript sees it: what the handle
+/// does and which frame axis it does it on, as one value (`4.1`).
+///
+/// # This is a composition, not a mirror, and that is why it is not in `MIRRORS`
+///
+/// [`Handle`](crate::gumball::Handle) is a *pair* —
+/// [`HandleKind`](crate::gumball::HandleKind) and
+/// [`Axis`](crate::gumball::Axis) — so there is no single pure declaration for
+/// `crate/tests/purity.rs`'s mirror check to compare this against; it is
+/// `ObjectSummary`'s case rather than `SnapKind`'s. Two mirrors and a plain
+/// `{kind, axis}` object would have been the other shape, and it was refused for
+/// a reason that outlives the ownership of a test file: **the flat enum cannot
+/// drift, because the compiler checks it.** [`From<Handle>`] below is an
+/// exhaustive match over both pairs, so a fifth `HandleKind` — or a renamed
+/// `Axis` variant — is a build failure here, which is the drift the mirror check
+/// exists to catch and the *one* of its four cases the compiler can see. What it
+/// gives up is the axis and the kind as separately readable values in TypeScript,
+/// which no caller wants yet and which arrives, if it ever does, as an additive
+/// second export.
+///
+/// The variant order is the JS ABI: a `wasm_bindgen` C-like enum crosses as its
+/// discriminant, and the generated `.d.ts` names them, so the chrome switches on
+/// `GumballHandle.TurnZ` rather than on a number.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GumballHandle {
+    MoveX,
+    MoveY,
+    MoveZ,
+    PlaneX,
+    PlaneY,
+    PlaneZ,
+    TurnX,
+    TurnY,
+    TurnZ,
+    ScaleX,
+    ScaleY,
+    ScaleZ,
+}
+
+impl From<Handle> for GumballHandle {
+    fn from(handle: Handle) -> Self {
+        // For the planar and rotation handles the axis is the plane's
+        // **normal** (`4.0`), so `PlaneZ` slides in the frame's XY plane and
+        // `TurnZ` turns about Z. Named for what the user does, not for what the
+        // widget is made of.
+        match (handle.kind(), handle.axis()) {
+            (HandleKind::Translate, Axis::X) => Self::MoveX,
+            (HandleKind::Translate, Axis::Y) => Self::MoveY,
+            (HandleKind::Translate, Axis::Z) => Self::MoveZ,
+            (HandleKind::PlanarTranslate, Axis::X) => Self::PlaneX,
+            (HandleKind::PlanarTranslate, Axis::Y) => Self::PlaneY,
+            (HandleKind::PlanarTranslate, Axis::Z) => Self::PlaneZ,
+            (HandleKind::Rotate, Axis::X) => Self::TurnX,
+            (HandleKind::Rotate, Axis::Y) => Self::TurnY,
+            (HandleKind::Rotate, Axis::Z) => Self::TurnZ,
+            (HandleKind::Scale, Axis::X) => Self::ScaleX,
+            (HandleKind::Scale, Axis::Y) => Self::ScaleY,
+            (HandleKind::Scale, Axis::Z) => Self::ScaleZ,
+        }
+    }
+}
+
 /// The canonical name of the one command the **app itself** performs.
 ///
 /// A constant because [`command_registry`] registers it and [`App::perform`]
@@ -693,6 +801,40 @@ struct DocumentSolid {
     /// created the object, so no frame sees this value for it.
     color: [f32; 4],
     object: Option<ObjectId>,
+    /// Where a gumball drag has put this solid, in **model** space (`4.1`).
+    ///
+    /// [`DAffine3::IDENTITY`] for every solid the crate creates: a solid is
+    /// authored where it belongs, so until something moves it this is the
+    /// identity and the object is placed exactly as it was before this field
+    /// existed.
+    ///
+    /// # This is view state, and the document does not hold it (`4.1`)
+    ///
+    /// Said here rather than discovered later, because it is the one thing about
+    /// the gumball a reader must know. A drag changes what is **drawn, picked
+    /// and framed** — all three read the object's
+    /// [`RenderPlacement`], which [`solid_placement`] derives from this — and it
+    /// changes nothing else:
+    ///
+    /// * **A save does not carry it.** `persist` writes the `Document` and the
+    ///   `Topology`, and the moved solid's coordinates in the topology are the
+    ///   ones it was authored with, so re-opening the file puts it back.
+    /// * **A snap does not see it.** [`App::acquire_at`] hands
+    ///   [`crate::command::acquire`] a list of `SolidId`s and the snapper reads
+    ///   their vertices out of the topology, so an object dragged 5 m away still
+    ///   snaps where it was drawn.
+    /// * **Undo does not step it.** The ring holds `Snapshot`s and this is not
+    ///   in one.
+    ///
+    /// The reason is that a *model* move has nowhere to be written yet:
+    /// `Topology` has no transform operation, and `Element::set_placement`
+    /// documents itself as declaring a frame rather than moving geometry, with
+    /// no consumer before Phase 7 — and it is a rigid motion, so a scale drag
+    /// could not go there either. Closing that is a kernel row (a rigid
+    /// transform of a `Solid`, names and validity preserved) with this file as
+    /// its caller; until it lands, a drag is honest about being a view of the
+    /// model rather than an edit of it.
+    transform: DAffine3,
     /// What keeps this entry alive, and — for a solid the document holds — which
     /// element says how it is drawn. See [`Held`].
     held: Held,
@@ -903,6 +1045,57 @@ struct App {
     /// [`snap::Snapper::radius_px`] is documented in — there is one pixel space
     /// at this boundary and this is it.
     viewport_px: (f64, f64),
+    /// What the gumball is attached to, or `None` for nothing selected (`4.1`).
+    ///
+    /// **One object, and the boundary is shaped so that a set is additive.**
+    /// Nothing in the crate had a notion of selection before this row — `2.3`
+    /// gave the document visibility and stopped there — so this is the smallest
+    /// thing the widget can hang on rather than a selection *model*. The
+    /// roadmap's `SelAll`/`SelNone`, shift-click and window select all want a
+    /// set, and every export below is written so that one arrives as a new call
+    /// (`selectMore`, say) rather than as a changed signature: `selection`
+    /// already answers with a handle the caller must not do arithmetic on, and
+    /// [`Gumball::at_bounds_centre`] takes an [`Aabb`], which is a union away
+    /// from covering several objects (D12).
+    ///
+    /// An [`ObjectId`], not an index or a `SolidId`: it is the handle the pick
+    /// returns and the one JavaScript already holds, and it survives another
+    /// object being removed (invariant 7).
+    selection: Option<ObjectId>,
+    /// The gumball handle under the pointer, as of the last pointer move.
+    ///
+    /// Drawing state, kept for [`App::draw_preview`]'s reason: the widget is
+    /// redrawn every frame while pointer events arrive at their own rate, so the
+    /// highlight has to survive between them. Cleared when the pointer resolves
+    /// to no handle, so a stale highlight cannot outlive the cursor that made it.
+    hover: Option<Handle>,
+    /// The drag in progress, or `None` when nothing is being dragged.
+    drag: Option<HandleDrag>,
+}
+
+/// One gumball drag in progress: `4.0`'s [`Drag`], plus what it is moving.
+///
+/// **The [`Drag`] holds the frame the gumball had when the drag began, so the
+/// widget may be re-derived every frame without the anchor chasing it** — which
+/// it does, since [`App::gumball`] recomputes the widget from the object's
+/// current bounds. That is `4.0`'s stated reason for a drag being a separate
+/// value rather than state on the `Gumball`, and it is what makes "the object
+/// follows the pointer and the widget follows the object" safe.
+struct HandleDrag {
+    /// `4.0`'s drag: the handle, its frame, and the anchor the delta is measured
+    /// from. Not `Copy`, because a rotation accumulates.
+    drag: Drag,
+    /// The object being transformed. Re-read at every step rather than resolved
+    /// once, so a drag whose object is deleted mid-gesture moves nothing instead
+    /// of moving whatever took its place.
+    object: ObjectId,
+    /// The object's transform when the drag began.
+    ///
+    /// **The delta is composed with this, never with the object's current
+    /// transform.** A drag reports its total displacement from the anchor, so
+    /// accumulating step by step would apply the whole of every intermediate
+    /// move again and send the object off at a multiple of the pointer's speed.
+    start: DAffine3,
 }
 
 impl App {
@@ -991,7 +1184,7 @@ impl App {
                         None => {
                             let object = self.scene.add_object(ObjectDesc {
                                 mesh: mesh_id,
-                                placement: SOLID_PLACEMENT,
+                                placement: solid_placement(self.meshes.origin(), entry.transform),
                                 color: entry.color,
                             });
                             self.solids[index].object = Some(object);
@@ -1019,17 +1212,30 @@ impl App {
         // object is born [`DisplayMirror::shown`] in [`DEFAULT_COLOR`], and this
         // is what makes a hidden element's object hidden — and an overridden
         // colour its own — before the first frame that could show it otherwise.
+        //
+        // The placement is refreshed in the same pass, and for a reason the
+        // display half does not have: it is *derived from the render origin*
+        // (`solid_placement`), which the `retarget_origin` above may just have
+        // moved. A dragged object whose placement was written once would be
+        // correct until the document grew past the origin's threshold and then
+        // shift by the whole offset — the failure `RenderPlacement` exists to
+        // make impossible, arriving through the one door that is not a
+        // constructor. Re-deriving from the model-space transform costs a matrix
+        // multiply per object per sync, which is per completed command.
         let App {
             scene,
             state,
             solids,
+            meshes,
             ..
         } = self;
+        let origin = meshes.origin();
         for entry in solids.iter() {
             let Some(object) = entry.object else {
                 continue;
             };
             scene.set_object_display(object, entry.display(&state.document));
+            scene.set_object_placement(object, solid_placement(origin, entry.transform));
         }
     }
 
@@ -1068,6 +1274,10 @@ impl App {
         self.draw_wireframe();
         self.draw_curves();
         self.draw_preview();
+        // Last, so the widget paints over anything it overlaps within its depth
+        // class: it is the one overlay the user aims a pointer at, and a rubber
+        // band drawn across a handle would hide the thing being grabbed.
+        self.draw_gumball();
     }
 
     /// Outline every drawn solid with its face-boundary edges, if the view mode
@@ -1090,6 +1300,11 @@ impl App {
         if !*wireframe {
             return;
         }
+
+        // Read before the loop: `meshes.mesh` borrows the cache for as long as
+        // the `&MeshData` it returns is alive, and the origin is a `Copy` scalar
+        // pair that the loop cannot change.
+        let origin = meshes.origin();
 
         for entry in solids.iter() {
             // Only what the frame is actually drawing, asked through the one
@@ -1122,7 +1337,11 @@ impl App {
             };
             renderer.overlay.wireframe(
                 mesh,
-                SOLID_PLACEMENT,
+                // The same derivation `sync_scene` wrote into the object, from
+                // the same model-space transform: a dragged solid's outline
+                // moves with its shaded faces, and there is one place that knows
+                // how (`solid_placement`).
+                solid_placement(origin, entry.transform),
                 WIREFRAME_COLOR,
                 // Occluded by the solids in front of it: a wireframe that shows
                 // through walls reads as an x-ray of the model rather than as an
@@ -1428,6 +1647,9 @@ impl App {
                 // element's own in the pass below. See [`DocumentSolid::color`].
                 color: DEFAULT_COLOR,
                 object: None,
+                // Authored where it belongs; a drag is what makes this anything
+                // else. See [`DocumentSolid::transform`].
+                transform: DAffine3::IDENTITY,
                 held: Held::ByDocument(element),
             });
         }
@@ -1809,8 +2031,20 @@ impl App {
     /// preview still on screen. Dropped outright when the pick ended the
     /// command, since there is then nothing left to preview.
     fn click(&mut self, x_px: f64, y_px: f64) {
-        if self.session.mode() != session::Mode::AwaitingPoint {
-            return;
+        match self.session.mode() {
+            session::Mode::AwaitingPoint => {}
+            // Nothing is being asked for, so the click is a **selection**
+            // (`4.1`): Rhino's rule, and the one the gumball needs, since the
+            // widget has to attach to something. A click on nothing clears it.
+            session::Mode::Idle => {
+                let object = self.object_at(x_px, y_px);
+                self.select(object);
+                return;
+            }
+            // A command is running and wants a number or a keyword. A click
+            // answers neither, and selecting mid-command would change what the
+            // running tool is about to operate on — so it does nothing at all.
+            _ => return,
         }
         // Re-acquired here rather than read out of `self.preview`: a click may
         // arrive with no pointer move before it — a stylus tap, or a pointer
@@ -1956,6 +2190,329 @@ impl App {
         self.renderer
             .overlay
             .polyline(&ring, SNAP_MARKER_COLOR, OverlayDepth::OnTop);
+    }
+
+    // --- the gumball (`4.1`) ------------------------------------------------
+    //
+    // Everything geometric below is `4.0`'s and is called, not restated: the
+    // widget's handles, its hit test and its drag math all live in
+    // `crate::gumball`, where they are host-tested. What is this file's is the
+    // plumbing `4.0` could not have — a selection to attach the widget to, the
+    // camera and viewport to scale it by, the overlay to draw it into, and the
+    // pointer events to feed it (invariant 6, D1).
+
+    /// The entry for the selected object, if the selection still names one.
+    ///
+    /// **Every gumball read goes through this, which is what makes a stale
+    /// selection harmless.** An [`ObjectId`] is generational, so a selection
+    /// held across a `clearObjects`, an undo or a load resolves to nothing
+    /// rather than to whatever took its slot (invariant 7) — and the widget then
+    /// simply is not drawn, instead of appearing on an unrelated object.
+    fn selected_entry(&self) -> Option<&DocumentSolid> {
+        let selection = self.selection?;
+        self.solids
+            .iter()
+            .find(|entry| entry.object == Some(selection))
+    }
+
+    /// The selection's bounds in **model** space, with its drag transform
+    /// applied.
+    ///
+    /// Model space, not render space, because that is the space the widget's
+    /// frame, its hit test and its drag deltas are all in — the render origin
+    /// enters exactly once, on the way to the overlay ([`App::draw_gumball`]).
+    ///
+    /// **Eight corners through the transform, not two.** Transforming `min` and
+    /// `max` alone is right only for a translation: a rotated box's extremes are
+    /// not the images of the old extremes, so the two-corner shortcut puts the
+    /// widget off-centre the moment anything is turned, and does it silently.
+    fn selection_bounds(&self) -> Option<Aabb> {
+        let entry = self.selected_entry()?;
+        let (min, max) = solid_bounds(&self.state.topology, entry.solid)?;
+        let corners = [
+            DVec3::new(min.x, min.y, min.z),
+            DVec3::new(max.x, min.y, min.z),
+            DVec3::new(min.x, max.y, min.z),
+            DVec3::new(max.x, max.y, min.z),
+            DVec3::new(min.x, min.y, max.z),
+            DVec3::new(max.x, min.y, max.z),
+            DVec3::new(min.x, max.y, max.z),
+            DVec3::new(max.x, max.y, max.z),
+        ];
+        Aabb::from_points(corners.map(|corner| entry.transform.transform_point3(corner)))
+    }
+
+    /// The widget for the current selection, or `None` when nothing is selected.
+    ///
+    /// **Derived every time it is needed rather than stored**, for the reason
+    /// `4.0` gives for a `Gumball` being stateless with respect to dragging: the
+    /// widget is a function of the selection's bounds and the active CPlane, and
+    /// a stored copy would be a second record of both, to be invalidated by
+    /// every undo, load, hide and drag. A live [`HandleDrag`] carries the frame
+    /// it started from, so re-deriving mid-drag cannot make the anchor chase the
+    /// object it is measuring.
+    ///
+    /// Oriented to the session's construction plane, which is the Phase 4
+    /// placement rule; "align to Object / World" is
+    /// [`Gumball::align_to`] with a different [`CPlane`](crate::cplane::CPlane)
+    /// and is the checklist item after this row.
+    fn gumball(&self) -> Option<Gumball> {
+        let bounds = self.selection_bounds()?;
+        Gumball::at_bounds_centre(&bounds, self.session.cplane(), &self.tol)
+    }
+
+    /// The pointer as a ray in **model** space, from device pixels.
+    ///
+    /// The camera is model-space — `renderer.rs` folds the render origin into
+    /// the view-projection, and `zoom_to_fit` widens `Scene::bounds` back
+    /// through the origin before handing it over — so this is what
+    /// [`OrbitCamera::ray_from_ndc`] produces, and it is the space the gumball
+    /// and the snapper both want. [`App::object_at`] is the one caller that
+    /// needs the other space and converts there.
+    fn pointer_ray(&self, x_px: f64, y_px: f64) -> Option<Ray> {
+        let (width_px, height_px) = self.viewport_px;
+        let ndc = ndc_from_pixels(x_px, y_px, width_px, height_px)?;
+        self.camera.ray_from_ndc(ndc, self.renderer.aspect())
+    }
+
+    /// The widget, the pointer ray and the handle under it — everything a hit
+    /// test or a drag start needs, resolved once.
+    ///
+    /// `None` when nothing is selected, when the widget has no screen scale (its
+    /// origin is at or behind the eye), or when the pointer is further than
+    /// [`gumball::DEFAULT_PICK_RADIUS_PX`] from every handle. The radius is
+    /// converted from pixels by `hit_test` itself, which is why it is an
+    /// argument there and not a widget dimension.
+    fn gumball_pick(&self, x_px: f64, y_px: f64) -> Option<(Gumball, Ray, HandleHit)> {
+        let gumball = self.gumball()?;
+        let (_, height_px) = self.viewport_px;
+        let world_per_pixel = gumball.world_per_pixel(&self.camera, height_px)?;
+        let ray = self.pointer_ray(x_px, y_px)?;
+        let hit = gumball.hit_test(
+            &ray,
+            world_per_pixel,
+            gumball::DEFAULT_PICK_RADIUS_PX,
+            &self.tol,
+        )?;
+        Some((gumball, ray, hit))
+    }
+
+    /// The handle drawn highlighted: the one being dragged, else the one under
+    /// the pointer.
+    ///
+    /// The drag wins, and it matters at exactly the moment it is easiest to get
+    /// wrong — a fast drag leaves the pointer off the handle it grabbed, and a
+    /// highlight that followed the *pointer* would go out while the user was
+    /// still dragging.
+    fn active_handle(&self) -> Option<Handle> {
+        self.drag
+            .as_ref()
+            .map(|state| state.drag.handle())
+            .or(self.hover)
+    }
+
+    /// Draw the gumball for the current selection. Does not clear: see
+    /// [`App::rebuild_overlay`].
+    ///
+    /// **One screen scale for the whole widget** (`4.0`'s rule, and the detail
+    /// it says most implementations get wrong): `world_per_pixel` is taken once,
+    /// at the widget's origin, and passed whole to `shapes` — which is what
+    /// makes the widget's image identical at every camera distance rather than
+    /// merely similar. A per-point scale would shear it as it turned toward the
+    /// viewer. The same number sizes the scale-handle marker below.
+    ///
+    /// **`None` from `world_per_pixel` draws nothing**, rather than falling back
+    /// to some size: the origin is at or behind the eye, where every alternative
+    /// is a widget drawn inside out.
+    ///
+    /// **`OnTop`**, unlike the wireframe: this is UI, and a handle you cannot
+    /// see is a handle you cannot grab — the case `OverlayDepth::OnTop`
+    /// documents itself with.
+    ///
+    /// **[`HandleShape::region`](crate::gumball::HandleShape::region) is not
+    /// drawn as a fill, and nothing is missing.** The overlay is a `LineList`
+    /// pipeline (`0.8`), so there is no filled primitive to draw it with — and
+    /// the region's outline is already in
+    /// [`strokes`](crate::gumball::HandleShape::strokes) precisely so a
+    /// line-only consumer still draws the handle. The region is what the *hit
+    /// test* uses, so a planar handle is grabbable anywhere inside the square it
+    /// outlines, which is more forgiving than it looks rather than less.
+    fn draw_gumball(&mut self) {
+        let Some(gumball) = self.gumball() else {
+            return;
+        };
+        let (_, height_px) = self.viewport_px;
+        let Some(world_per_pixel) = gumball.world_per_pixel(&self.camera, height_px) else {
+            return;
+        };
+        let Some(shapes) = gumball.shapes(world_per_pixel) else {
+            return;
+        };
+        // Model space to render space, subtracted exactly once and by the
+        // caller — `OverlayLines` never offsets what it is given (invariant 3).
+        let origin = self.meshes.origin();
+        let active = self.active_handle();
+        let screen = screen_axes(&self.camera);
+
+        for shape in &shapes {
+            let color = if Some(shape.handle()) == active {
+                GUMBALL_ACTIVE_COLOR
+            } else {
+                axis_color(shape.handle().axis())
+            };
+            for stroke in shape.strokes() {
+                let points: Vec<DVec3> = stroke.iter().map(|p| origin.to_render(*p)).collect();
+                self.renderer
+                    .overlay
+                    .polyline(&points, color, OverlayDepth::OnTop);
+            }
+            // A scale handle is a point, and a point is not a line: it is drawn
+            // as a small screen-facing square, the same glyph the snap marker
+            // uses. Sized by the widget's own scale, not by the depth of the
+            // marker — see `GUMBALL_MARKER_HALF_PX`.
+            if let (Some(marker), Some((right, up))) = (shape.marker(), screen) {
+                let ring = marker_ring(
+                    origin.to_render(marker),
+                    world_per_pixel * GUMBALL_MARKER_HALF_PX,
+                    right,
+                    up,
+                );
+                self.renderer
+                    .overlay
+                    .polyline(&ring, color, OverlayDepth::OnTop);
+            }
+        }
+    }
+
+    /// The object under the pointer, or `None` for a click on nothing.
+    ///
+    /// **The one place the pointer ray crosses into render space**, and the
+    /// conversion is the whole of the care needed: `Scene::raycast` intersects
+    /// the CPU copies of the *uploaded* vertices through each object's
+    /// [`RenderPlacement`], and those carry the render origin — while the camera
+    /// this ray came from is model-space. Skipping the conversion picks nothing
+    /// at all once a document sits far enough from the world origin to move the
+    /// render origin, and picks perfectly until then.
+    ///
+    /// This is `2.2`'s first caller. The walk is `draw_order`, so what can be
+    /// selected is exactly what is drawn — a hidden object is not pickable
+    /// because it is not in the walk, rather than because a second filter agrees
+    /// with the first.
+    fn object_at(&self, x_px: f64, y_px: f64) -> Option<ObjectId> {
+        let ray = self.pointer_ray(x_px, y_px)?;
+        let origin = self.meshes.origin();
+        let ray = Ray::new(origin.to_render(ray.origin()), ray.direction())?;
+        self.scene.raycast(&ray, &self.tol).map(|hit| hit.object())
+    }
+
+    /// Select whatever is under the pointer, or clear the selection when the
+    /// click lands on nothing.
+    ///
+    /// Clearing on a miss is Rhino's rule and the one users rely on to *stop*
+    /// operating on something; a click that only ever adds leaves the widget on
+    /// screen with no way to dismiss it but a command.
+    fn select(&mut self, object: Option<ObjectId>) {
+        self.selection = object;
+        // Both are about the *old* selection: a highlight for a widget that no
+        // longer exists, and a drag on an object that is no longer the subject.
+        self.hover = None;
+        self.drag = None;
+    }
+
+    /// Start a drag on the handle under the pointer. `false` if there is no
+    /// handle there, or the grab is degenerate.
+    ///
+    /// The refusals are `4.0`'s and are refusals rather than substitutions: a
+    /// ray down the axis it is dragging, or one grabbing the frame origin where
+    /// a scale has no length to measure against, has no well-defined anchor, and
+    /// every substitute for one moves geometry in a direction the user did not
+    /// point at.
+    fn begin_gumball_drag(&mut self, x_px: f64, y_px: f64) -> bool {
+        let Some((gumball, ray, hit)) = self.gumball_pick(x_px, y_px) else {
+            return false;
+        };
+        let (Some(object), Some(entry)) = (self.selection, self.selected_entry()) else {
+            return false;
+        };
+        let start = entry.transform;
+        let Some(drag) = gumball.begin_drag(hit.handle(), &ray, &self.tol) else {
+            return false;
+        };
+        self.hover = Some(hit.handle());
+        self.drag = Some(HandleDrag {
+            drag,
+            object,
+            start,
+        });
+        true
+    }
+
+    /// Measure the live drag at a new pointer position and move the object to
+    /// match. `false` when nothing is being dragged, or the pointer is somewhere
+    /// the drag cannot be measured from.
+    ///
+    /// **A refusal holds the last good position rather than snapping back**,
+    /// which is `4.0`'s instruction to its callers: `None` from
+    /// `delta_from_ray` means the ray is momentarily parallel to the axis or
+    /// lying in the rotation plane, and treating that as a zero delta would jump
+    /// the object back to where the drag started.
+    fn drag_gumball_to(&mut self, x_px: f64, y_px: f64) -> bool {
+        let Some(ray) = self.pointer_ray(x_px, y_px) else {
+            return false;
+        };
+        // Destructured so the drag can be measured (`&mut`) while the tolerance
+        // is read, then dropped before the object is moved.
+        let (object, moved) = {
+            let App { drag, tol, .. } = self;
+            let Some(state) = drag.as_mut() else {
+                return false;
+            };
+            let Some(delta) = state.drag.delta_from_ray(&ray, tol) else {
+                return false;
+            };
+            let Some(transform) = state.drag.transform(delta) else {
+                return false;
+            };
+            // Composed with where the object stood when the drag *began*: a
+            // delta is measured from the anchor, so composing with the current
+            // transform would re-apply every step and send the object off at a
+            // multiple of the pointer's speed.
+            (state.object, transform * state.start)
+        };
+        self.move_object(object, moved)
+    }
+
+    /// Put one object at a model-space transform, and place the drawn object to
+    /// match. `false` if the object is no longer in the document.
+    ///
+    /// The one writer of [`DocumentSolid::transform`], so the app's record and
+    /// the GPU's placement are written in the same statement rather than by two
+    /// callers that have to agree.
+    fn move_object(&mut self, object: ObjectId, transform: DAffine3) -> bool {
+        let origin = self.meshes.origin();
+        let Some(entry) = self
+            .solids
+            .iter_mut()
+            .find(|entry| entry.object == Some(object))
+        else {
+            return false;
+        };
+        entry.transform = transform;
+        self.scene
+            .set_object_placement(object, solid_placement(origin, transform))
+    }
+}
+
+/// The colour of one gumball axis. See [`GUMBALL_AXIS_COLORS`].
+///
+/// A match rather than an index, because [`Axis`] is deliberately not a number
+/// (`4.0`, invariant 7's reasoning applied to the frame) and turning it into one
+/// here would be the same mistake one level down.
+fn axis_color(axis: Axis) -> [f32; 4] {
+    match axis {
+        Axis::X => GUMBALL_AXIS_COLORS[0],
+        Axis::Y => GUMBALL_AXIS_COLORS[1],
+        Axis::Z => GUMBALL_AXIS_COLORS[2],
     }
 }
 
@@ -2176,6 +2733,9 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             head: Head::new(DocumentId::NIL, Timestamp::from_millis(0)),
             saved,
             viewport_px,
+            selection: None,
+            hover: None,
+            drag: None,
         })),
     })
 }
@@ -2452,6 +3012,13 @@ impl Aurora {
     #[wasm_bindgen(js_name = pointerMove)]
     pub fn pointer_move(&self, x_px: f64, y_px: f64) {
         let mut app = self.inner.borrow_mut();
+        // The gumball highlight tracks the pointer whatever the session is
+        // doing, and before the early return below: the widget is on screen
+        // while a command runs, and a handle that does not light up under the
+        // cursor reads as one that cannot be grabbed. Costs a hit test against
+        // twelve handles, and only while something is selected.
+        let hover = app.gumball_pick(x_px, y_px).map(|(_, _, hit)| hit.handle());
+        app.hover = hover;
         if app.session.mode() != session::Mode::AwaitingPoint {
             app.preview = None;
             return;
@@ -2500,6 +3067,115 @@ impl Aurora {
     #[wasm_bindgen(js_name = clearPointer)]
     pub fn clear_pointer(&self) {
         self.inner.borrow_mut().preview = None;
+    }
+
+    /// Which gumball handle is under the pointer, in **device pixels** — the
+    /// units every pointer export here takes (`4.1`).
+    ///
+    /// `undefined` when nothing is selected, when the widget has no screen scale
+    /// (its origin is at or behind the eye, where `4.0` says to draw nothing),
+    /// or when the pointer is more than the pick radius from every handle.
+    ///
+    /// **A read, and the drag does not depend on it.** The chrome does not have
+    /// to hit test before pressing: [`Aurora::gumball_drag_begin`] answers the
+    /// same question and starts the drag in one call, which is what a
+    /// `pointerdown` handler wants — asking twice would let the pointer move
+    /// between the two. This exists for what happens *without* a press: the
+    /// cursor shape, and a status readout naming the handle.
+    ///
+    /// The highlight is not the caller's job either: the widget draws the handle
+    /// under the pointer in [`GUMBALL_ACTIVE_COLOR`] from
+    /// [`Aurora::pointer_move`], on the Rust side, where the geometry already is
+    /// (invariant 6).
+    #[wasm_bindgen(js_name = gumballHitTest)]
+    pub fn gumball_hit_test(&self, x_px: f64, y_px: f64) -> Option<GumballHandle> {
+        self.inner
+            .borrow()
+            .gumball_pick(x_px, y_px)
+            .map(|(_, _, hit)| GumballHandle::from(hit.handle()))
+    }
+
+    /// Grab the gumball handle under the pointer and start dragging it, in
+    /// **device pixels**. `false` if there is no handle there.
+    ///
+    /// **This is the call a `pointerdown` makes before deciding to orbit**, and
+    /// the `false` is what makes the two gestures share one button: the viewport
+    /// starts a camera drag only when the gumball did not take the press. That
+    /// ordering is the whole protocol, and it is the caller's because only the
+    /// caller knows which button was pressed and whether the modifier keys say
+    /// pan (D52 settles the click slop the same handler already applies).
+    ///
+    /// Refuses a degenerate grab rather than substituting one: a ray straight
+    /// down the axis it would drag, or one grabbing the frame origin where a
+    /// scale has no length to measure against, has no anchor, and `4.0` refuses
+    /// those precisely so a caller cannot move geometry in a direction the user
+    /// did not point at.
+    #[wasm_bindgen(js_name = gumballDragBegin)]
+    pub fn gumball_drag_begin(&self, x_px: f64, y_px: f64) -> bool {
+        self.inner.borrow_mut().begin_gumball_drag(x_px, y_px)
+    }
+
+    /// Continue the live drag at a new pointer position, in **device pixels**,
+    /// moving the object with it. `false` when nothing is being dragged, or the
+    /// pointer is momentarily somewhere the drag cannot be measured from.
+    ///
+    /// **A `false` mid-drag is not an error and needs no handling**: the object
+    /// keeps the last position the drag could measure, which is `4.0`'s
+    /// instruction — treating an unmeasurable pointer as a zero delta would snap
+    /// the object back to where the drag started.
+    ///
+    /// # What a drag moves, and what it does not (`4.1`)
+    ///
+    /// It moves what is **drawn, picked and framed**. It does **not** change the
+    /// document: a save does not carry it, an object snap still snaps where the
+    /// solid was drawn, and undo does not step it. The reason is that a model
+    /// move has nowhere to be written yet — see
+    /// [`DocumentSolid::transform`] — and it is stated on the boundary because
+    /// the chrome must not present a drag as an edit until it is one.
+    #[wasm_bindgen(js_name = gumballDragTo)]
+    pub fn gumball_drag_to(&self, x_px: f64, y_px: f64) -> bool {
+        self.inner.borrow_mut().drag_gumball_to(x_px, y_px)
+    }
+
+    /// End the live drag, leaving the object where it was dragged.
+    ///
+    /// Idempotent, and safe to call for a `pointercancel` as well as a
+    /// `pointerup`: a drag that is not running ends as a no-op. There is
+    /// deliberately no "cancel and put it back" — that is Escape's job and it
+    /// belongs with undo, which does not step a drag yet (see
+    /// [`Aurora::gumball_drag_to`]).
+    #[wasm_bindgen(js_name = gumballDragEnd)]
+    pub fn gumball_drag_end(&self) {
+        self.inner.borrow_mut().drag = None;
+    }
+
+    /// The selected object, or `undefined` when nothing is selected (`4.1`).
+    ///
+    /// Selection happens through [`Aurora::pointer_click`]: while no command is
+    /// running, a click selects what is under it and a click on nothing clears
+    /// it. This is the read that follows, for a chrome that wants to show which
+    /// row of the object panel is current.
+    ///
+    /// A handle that no longer names a live object is reported as `undefined`
+    /// rather than handed back: an [`ObjectId`] is generational, so a selection
+    /// held across an undo or a `clearObjects` resolves to nothing rather than
+    /// to whatever reused its slot.
+    #[wasm_bindgen(js_name = selection)]
+    pub fn selection(&self) -> Option<ObjectHandle> {
+        self.inner
+            .borrow()
+            .selected_entry()
+            .and_then(|entry| entry.object)
+            .map(ObjectHandle::from)
+    }
+
+    /// Deselect everything, taking the gumball off screen.
+    ///
+    /// Escape's other job, and the one call the chrome needs to make a command
+    /// button or a panel click mean "start again".
+    #[wasm_bindgen(js_name = clearSelection)]
+    pub fn clear_selection(&self) {
+        self.inner.borrow_mut().select(None);
     }
 
     /// Switch the Ortho constraint on or off.
@@ -2756,6 +3432,11 @@ impl Aurora {
         // Dropped rather than recomputed: this call has no pointer position, and
         // the next move re-acquires.
         app.preview = None;
+        // Nothing is left to be selected. A stale selection is already harmless
+        // — a generational handle resolves to nothing after its object is gone —
+        // but a live *drag* would keep measuring against a widget the frame no
+        // longer draws, so both go here rather than being left to expire.
+        app.select(None);
         // Last, so the floor of the ring is the state this call leaves, not the
         // one it found.
         app.rebase_history();
@@ -2977,6 +3658,7 @@ impl Aurora {
             label: label.to_owned(),
             color: DEFAULT_COLOR,
             object: None,
+            transform: DAffine3::IDENTITY,
             // Nothing in the `Document` references it — this path mints no
             // `Element` — so the document's lifetime rule must not be applied to
             // it. See [`Held`].

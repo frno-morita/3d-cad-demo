@@ -169,6 +169,32 @@ impl RenderPlacement {
         Self(DMat4::from_translation(-origin.offset()) * placement)
     }
 
+    /// A model-space transform applied to a mesh whose vertices are **already**
+    /// render-space — everything `kernel::tess` produces (`4.1`).
+    ///
+    /// **Not [`RenderPlacement::from_model`], and the difference is a whole
+    /// offset.** That constructor is for a mesh authored about the *model*
+    /// origin — the ground quad — where `translate(-offset) * placement` is
+    /// exactly right. A tessellated solid has had the offset subtracted already,
+    /// so its vertex is `v = m - offset`; to land the point at `T(m) - offset`
+    /// the offset has to be added back before `T` and taken off after, which is
+    /// the conjugation below. Passing such a mesh through `from_model` instead
+    /// draws it at `T(v) - offset`, i.e. one full offset out of place, and at a
+    /// zero render origin the two agree — so the mistake is invisible until a
+    /// document sits far enough from the world origin for
+    /// [`RenderOrigin::for_bounds`](crate::kernel::tess::RenderOrigin::for_bounds)
+    /// to move it, which is the failure mode the newtype exists to catch.
+    ///
+    /// `transform` is in model space and stays f64 (invariant 2): it is composed
+    /// with the offset, which reaches 1e4 m.
+    pub fn for_render_mesh(origin: RenderOrigin, transform: DMat4) -> Self {
+        Self(
+            DMat4::from_translation(-origin.offset())
+                * transform
+                * DMat4::from_translation(origin.offset()),
+        )
+    }
+
     /// The matrix, for the one consumer that has to narrow it to f32.
     pub const fn matrix(self) -> DMat4 {
         self.0
@@ -413,6 +439,45 @@ impl<M> ObjectStore<M> {
             }
             None => false,
         }
+    }
+
+    /// Move a live object, by replacing where it sits (`4.1`).
+    ///
+    /// `false` if the handle is dead, in which case nothing is disturbed —
+    /// [`ObjectStore::set_object_mesh`]'s contract, and for the same reason: an
+    /// id that named a removed object must not silently move whatever reused its
+    /// slot.
+    ///
+    /// **The gumball's drag is what this exists for, and the placement it writes
+    /// is derived, not authored.** The caller holds the object's transform in
+    /// *model* space and narrows it here through
+    /// [`RenderPlacement::for_render_mesh`], because a placement stored against
+    /// the wrong render origin is wrong by exactly the offset the moment
+    /// [`ObjectStore::clear_meshes`] and a re-upload move it. So this is called
+    /// again after every origin move, from the same pass that re-points the
+    /// meshes, rather than once at the end of a drag.
+    ///
+    /// Whole-value, like `set_object_display`: there is no "translate by" here,
+    /// because two callers accumulating into one matrix is how a widget comes to
+    /// drift from the geometry it is measuring against.
+    pub fn set_object_placement(&mut self, id: ObjectId, placement: RenderPlacement) -> bool {
+        match self.objects.get_mut(id.0) {
+            Some(object) => {
+                object.placement = placement;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Where a live object sits, or `None` if the handle is dead.
+    ///
+    /// The read half of [`ObjectStore::set_object_placement`]. `4.1`'s overlay
+    /// needs it: a wireframe is drawn from the mesh's own vertices and has to be
+    /// placed by the same matrix the shaded draw uses, and reading it back from
+    /// the one owner is what stops the two from being two records of one fact.
+    pub fn object_placement(&self, id: ObjectId) -> Option<RenderPlacement> {
+        self.objects.get(id.0).map(|object| object.placement)
     }
 
     /// Remove one object. Every other handle survives; `id` never resolves
@@ -833,6 +898,98 @@ mod tests {
         assert_eq!(
             RenderPlacement::from_model(RenderOrigin::ZERO, DMat4::IDENTITY),
             RenderPlacement::IDENTITY
+        );
+    }
+
+    /// The offset is added back before a model transform and taken off after it,
+    /// so a mesh that already carries the offset lands where the model says
+    /// (`4.1`).
+    ///
+    /// This is the assertion that separates the two constructors: at a non-zero
+    /// render origin `from_model` would put the same point one whole offset out,
+    /// and at `RenderOrigin::ZERO` the two agree — which is why the mistake is
+    /// invisible until a document moves away from the world origin.
+    #[test]
+    fn a_transform_on_an_offset_mesh_lands_where_the_model_says() {
+        let origin = RenderOrigin::for_bounds(
+            DVec3::new(9_000.0, 9_000.0, 0.0),
+            DVec3::new(9_010.0, 9_010.0, 3.0),
+        )
+        .expect("finite bounds");
+        // A rigid move: 2 m along X and a quarter turn about Z, about the model
+        // origin — the shape of transform a gumball drag produces.
+        let transform = DMat4::from_translation(DVec3::new(2.0, 0.0, 0.0))
+            * DMat4::from_rotation_z(std::f64::consts::FRAC_PI_2);
+        let placement = RenderPlacement::for_render_mesh(origin, transform);
+
+        for model in [
+            DVec3::new(9_000.0, 9_000.0, 0.0),
+            DVec3::new(9_005.0, 9_010.0, 3.0),
+            DVec3::ZERO,
+        ] {
+            // What the vertex buffer holds for that model point, then what the
+            // placed draw makes of it.
+            let vertex = origin.to_render(model);
+            let drawn = placement.matrix().transform_point3(vertex);
+            let expected = origin.to_render(transform.transform_point3(model));
+            assert!(
+                (drawn - expected).length() < 1e-9,
+                "{model} drew at {drawn}, expected {expected}"
+            );
+            // And the wrong constructor really is wrong, by the whole offset.
+            let mistaken = RenderPlacement::from_model(origin, transform)
+                .matrix()
+                .transform_point3(vertex);
+            assert!((mistaken - expected).length() > 1.0);
+        }
+
+        // At a zero origin it degenerates to the transform itself, which is the
+        // reason the two constructors cannot be told apart by a test that never
+        // moves the origin.
+        assert_eq!(
+            RenderPlacement::for_render_mesh(RenderOrigin::ZERO, DMat4::IDENTITY),
+            RenderPlacement::IDENTITY
+        );
+    }
+
+    /// Moving an object replaces where it sits and disturbs nothing else, and a
+    /// dead handle moves nothing at all (`4.1`).
+    #[test]
+    fn a_placement_can_be_replaced_and_a_dead_handle_moves_nothing() {
+        let mut scene = Store::new();
+        let mesh = scene.insert_mesh(StubMesh::unit());
+        let moved = scene.add_object(desc_with(mesh));
+        let still = scene.add_object(desc_with(mesh));
+
+        let placement = RenderPlacement::for_render_mesh(
+            RenderOrigin::ZERO,
+            DMat4::from_translation(DVec3::new(5.0, 0.0, 0.0)),
+        );
+        assert!(scene.set_object_placement(moved, placement));
+        assert_eq!(scene.object_placement(moved), Some(placement));
+        // The neighbour is untouched: one object moving is one object moving.
+        assert_eq!(
+            scene.object_placement(still),
+            Some(RenderPlacement::IDENTITY)
+        );
+        // And the drawn box follows it, which is what makes the move visible to
+        // framing and picking as well as to the shaded draw.
+        let (min, max) = scene.bounds().expect("two drawable objects");
+        assert_eq!(min, DVec3::ZERO);
+        assert_eq!(max, DVec3::new(6.0, 1.0, 1.0));
+
+        let doomed = scene.add_object(desc_with(mesh));
+        scene.remove_object(doomed);
+        assert!(!scene.set_object_placement(doomed, RenderPlacement::IDENTITY));
+        assert_eq!(scene.object_placement(doomed), None);
+        // A reused slot is not the same object, so it must not be moved by the
+        // handle that used to name it.
+        let heir = scene.add_object(desc_with(mesh));
+        assert_eq!(heir.index(), doomed.index());
+        assert!(!scene.set_object_placement(doomed, placement));
+        assert_eq!(
+            scene.object_placement(heir),
+            Some(RenderPlacement::IDENTITY)
         );
     }
 
