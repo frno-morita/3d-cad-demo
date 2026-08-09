@@ -29,6 +29,21 @@ so `3.1` answered for `3.10` — now `$1 "" == id ""`, cycle check included.
 that, and the PLAN/SESSIONS citations now name the live rows. 1209 tests (1121
 lib, 7 gate, 32 purity, 16 registry_reachability, 11 shaders, 5 undo, 17 doc).
 
+**2026-08-09** — **session-exit fixed for real (as
+`airglow.20260809-112217-ba3`, user-ordered): `/tui/execute-command` can not
+say "exit".** Read from the installed 1.18.13 ELF, not theorised: that
+endpoint maps its payload through the keybind map `{session_*, messages_*,
+agent_cycle}` — no `app_exit`/`app.exit` entry — so every variant to date
+published `command=undefined`: HTTP 200, "dispatched" logged, nothing to
+match. Four idle windows at 15:40Z all died identically, which corrects
+IDEA-169's mid-turn-absorption theory (outcome updated, D34).
+`.opencode/plugins/session-exit.ts` now posts `/tui/publish` with the raw
+event (`tui.command.execute` / `app.exit` — the palette id `/exit` runs) and
+passes `directory` on publish AND toast, because the TUI drops events whose
+workspace is not its own (`if (workspace !== current()) return`). The toast is
+the canary: toast-but-no-exit and neither now point at different suspects.
+Needs an opencode restart to load; verify in the log (`service=session-exit`).
+
 **2026-08-09** — **`F6` done (as `airglow.20260809-112217-ba3`): the flagship
 IFC4 RV export ships.** `export_ifc(&Snapshot, DocumentId) -> String` in
 `crate/src/persist/export/ifc.rs`, over a schema-agnostic Part 21 writer in

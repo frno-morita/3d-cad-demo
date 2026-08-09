@@ -4,65 +4,86 @@ import { type Plugin, tool } from "@opencode-ai/plugin"
 //
 // Purpose: the end-of-run menus in .opencode/run-mode.md close with an "Exit"
 // choice, and picking it should actually close opencode rather than leave the
-// user to press ctrl+c themselves. The TUI already has an "app.exit" command
-// (what ctrl+c's `app_exit` keybind runs, and what `/exit` names), and the
-// server relays commands to the TUI via /tui/execute-command — so "exit" is
-// one executeCommand away. This plugin hands the agent that call as a tool.
+// user to press ctrl+c themselves. The TUI's own exit is the palette command
+// `{name: "app.exit", title: "Exit the app", slashName: "exit"}` — what /exit
+// runs — and the server can hand the TUI a command over its event bus. This
+// plugin gives the agent that dispatch as a tool.
 //
-// Shape notes, measured against the 1.18.13 bundle rather than guessed
-// (2026-08-09, after the first live exit silently did nothing, twice):
+// Route notes, measured against the installed 1.18.13 ELF (dd + grep of the
+// embedded bundle, 2026-08-09, after EVERY prior variant was a silent no-op —
+// eight "dispatched" log lines across four windows, zero exits, zero errors):
 //
-// - The command id is "app.exit", NOT "app_exit". `app_exit` is the KEYBIND
-//   name (tui.json); the TUI translates it through an internal map
-//   (`{app_exit: "app.exit", ...}`) and its bus handler dispatches
-//   /tui/execute-command payloads BY COMMAND ID:
-//   `on("tui.command.execute", ... dispatchCommand(properties.command))`.
-//   The palette entry is `{name: "app.exit", title: "Exit the app",
-//   slashName: "exit"}` — what `/exit` runs. Sending the keybind name is a
-//   200-OK dispatch that matches no command and does nothing, which is why
-//   the failure produced no error for `.catch` to see.
+// - /tui/execute-command CANNOT SAY "exit" AT ALL. Its handler translates the
+//   payload through a keybind-name map before publishing:
+//   `executeCommand(z){ return m(OX[z.payload.command]) }` with
+//   `OX = {session_new, session_share, session_interrupt, session_compact,
+//   messages_*, agent_cycle}` — and NO app_exit/app.exit entry. Both spellings
+//   this plugin ever sent hit `OX[cmd] === undefined`, publishing
+//   `{command: undefined}`: HTTP 200, "dispatched" in the log, nothing for the
+//   TUI to match. (IDEA-169's "absorbed mid-turn" theory is corrected by this:
+//   the four 15:40Z dispatches came from idle windows and died the same way.)
+//
+// - /tui/publish forwards the event UNmapped:
+//   `if (payload.type === CommandExecute.type) publish(CommandExecute,
+//   payload.properties)` — so the COMMAND id "app.exit" reaches the TUI's
+//   `dispatchCommand`, whose palette entry runs the real exit. The event
+//   schema accepts any command string, so this stays valid if ids move.
+//
+// - The TUI DROPS events for another workspace — its subscriber is
+//   `on("tui.command.execute", (e, {workspace}) => { if (workspace !==
+//   current()) return; dispatchCommand(...) })`, toasts identically — and the
+//   TUI stamps `directory` + `workspace` query params on its own calls. So
+//   every call here passes the plugin's `directory`, letting the server
+//   resolve the same workspace the TUI sits in rather than a default.
 //
 // - The exit is DELAYED (EXIT_DELAY_MS) and the tool returns immediately.
-//   Firing the exit inline would kill the TUI mid-turn: the tool result, the
-//   turn's completion, and the rendering of the sign-off the agent just wrote
-//   would all race the shutdown. Scheduling lets the turn end cleanly and the
-//   reader see the closing message before the window goes. The timer lives in
-//   the server process, which survives until the exit lands. A second,
-//   idempotent dispatch fires at RETRY_DELAY_MS in case the first races the
-//   TUI's event subscription: if the TUI already exited, nobody is listening.
+//   Firing inline would kill the TUI mid-turn: the tool result, the turn's
+//   completion, and the rendering of the sign-off would all race the
+//   shutdown. The timer lives in the server process, which survives until the
+//   exit lands. A second, idempotent dispatch fires at RETRY_DELAY_MS — and
+//   it is not only a race guard: an open modal can OVERRIDE app.exit (the
+//   permission-rejection dialog rebinds it to "Cancel permission rejection"),
+//   in which case the first dispatch closes the modal and the second exits.
 //
 // - Failures are LOGGED (client.app.log, service "session-exit"), never
-//   swallowed bare: two live calls failed invisibly because every error path
-//   here was `.catch(() => {})`. Headless degradation stands (`opencode run`,
-//   `opencode serve`: the dispatch reaches no TUI and nothing exits — a stray
-//   call must not take down a server other clients may be using), but it now
-//   leaves a log line instead of silence.
+//   swallowed bare. Headless degradation stands (`opencode run` /
+//   `opencode serve`: no TUI subscribes, nothing exits, and a stray call must
+//   not take down a server other clients may be using) — it leaves a log line
+//   instead of silence. The toast doubles as the visible canary: it rides the
+//   same workspace-guarded channel, so "toast but no exit" and "neither"
+//   point at different suspects.
 
-const EXIT_COMMAND = "app.exit" // the COMMAND id; `app_exit` is its keybind's name
+const EXIT_COMMAND = "app.exit" // the palette command id (/exit); NOT for /tui/execute-command, which only speaks its keybind map
 const EXIT_DELAY_MS = 900
 const RETRY_DELAY_MS = 3000
 
-export const SessionExit: Plugin = async ({ client }) => {
+export const SessionExit: Plugin = async ({ client, directory }) => {
   const log = (level: "info" | "warn", message: string) =>
     client.app.log({ body: { service: "session-exit", level, message } }).catch(() => {})
 
   const fireExit = (attempt: number) =>
     client.tui
-      .executeCommand({ body: { command: EXIT_COMMAND } })
+      .publish({
+        directory,
+        body: {
+          type: "tui.command.execute",
+          properties: { command: EXIT_COMMAND },
+        },
+      })
       .then((result) => {
         // Default responseStyle is "fields": an HTTP-level failure arrives
-        // HERE as { error }, not in .catch — the branch that was silent.
+        // HERE as { error }, not in .catch — the branch that was once silent.
         const error = (result as { error?: unknown } | undefined)?.error
         if (error !== undefined && error !== null) {
           return log(
             "warn",
-            `executeCommand ${EXIT_COMMAND} rejected (attempt ${attempt}): ${JSON.stringify(error)}`,
+            `publish ${EXIT_COMMAND} rejected (attempt ${attempt}): ${JSON.stringify(error)}`,
           )
         }
-        return log("info", `dispatched ${EXIT_COMMAND} (attempt ${attempt})`)
+        return log("info", `published ${EXIT_COMMAND} (attempt ${attempt})`)
       })
       .catch((error) =>
-        log("warn", `executeCommand ${EXIT_COMMAND} failed (attempt ${attempt}): ${String(error)}`),
+        log("warn", `publish ${EXIT_COMMAND} failed (attempt ${attempt}): ${String(error)}`),
       )
 
   return {
@@ -79,6 +100,7 @@ export const SessionExit: Plugin = async ({ client }) => {
         async execute() {
           await client.tui
             .showToast({
+              directory,
               body: { message: "Session complete — closing opencode…", variant: "info" },
             })
             .catch(() => {})
