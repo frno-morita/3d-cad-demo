@@ -1,0 +1,30 @@
+---
+description: >-
+  Recurring ideas pass — triage .aurora/ideas.tsv on a Fable-family model
+  (D42/D55). Invoking this command IS the user ordering the pass.
+model: anthropic/claude-fable-5
+---
+
+Run a triage pass over `.aurora/ideas.tsv` now. D42 says the user orders these
+passes; this invocation is that order. D55's model gate is satisfied — this
+command pins a Fable-family model.
+
+The authoritative rules are the ideas.tsv header comment and PLAN.md decisions
+D13/D14/D41/D42/D55, plus the `idea-capture` and `task-proposal` skills for row
+and promotion mechanics. Read them; in brief:
+
+- Mint a session id first (`./scripts/task.sh session <unused stem>`). The
+  pass runs claimless.
+- Judge every open row; never a row your own session raised. Reject on the
+  row's own text where it suffices; re-measure only what you promote.
+- Promote at most three (D55), cheap outcomes first (D14), each promotion with
+  full task-proposal rigor (ordering, `files:` overlap, `task.sh lint` clean).
+- `decide` rows belong to the user: re-report them verbatim, never answer
+  them.
+- Write by append or targeted edit, never a whole-file rewrite (IDEA-24);
+  `./scripts/task.sh lint` must be clean after.
+- End with the normal session ritual: SESSIONS.md entry, D54/D56 pathspec
+  commit of exactly the files you touched, and the D18 queue block in your
+  final message.
+
+This pass is the session's one task. Claim nothing, and stop after it.
