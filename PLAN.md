@@ -11670,7 +11670,7 @@ files from this row. `TOOL-58` is ordered behind this row so its claimer
 never meets the refusal its brief warns about; if the refusal still fires
 after this row, that is a regression here, not queue state to wait out.
 
-### TOOL-63 — a directory pathspec is dropped whole (filed by `F4a`, 2026-08-09)
+### TOOL-63 — a directory pathspec is dropped whole (filed by `F4a`, 2026-08-09) … done 2026-08-09
 
 **Evidence.** Measured in this tree, with a commit to point at. `F7`'s claim
 owned exactly one path, the directory `crate/src/persist`. Its finishing

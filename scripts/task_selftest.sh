@@ -403,6 +403,7 @@ expect_out "scripts/task.sh mint <task|idea> [who]" "usage lists mint (TOOL-52)"
 expect_out "Exit codes:" "usage documents exit codes"
 expect_out "3  \`next\` found nothing available" "usage documents exit 3"
 expect_out "4  \`done\` refused, but the break is NOT yours" "usage documents exit 4 (TOOL-47)"
+expect_out "5  \`done\` refused red in NOBODY'S files" "usage documents exit 5 (TOOL-63)"
 expect_out "scripts/task.sh done <id> --wait [secs]" "usage lists the wait flag"
 expect_no_out "#!/usr/bin/env bash" "usage does not bleed the shebang"
 expect_no_out "set -euo pipefail" "usage does not bleed source lines"
@@ -1270,14 +1271,25 @@ expect_status 1 "a breakage in a file the row OWNS still refuses exactly as befo
 expect_no_out "NOT YOUR BREAK" "and is never excused, even with a live claim over the same file"
 expect_out "REFUSING to mark 'A' done" "the refusal is the unchanged one"
 
-# No live claim owns the broken file: an edit by an agent that has since
-# released, or a path that no longer exists, is not evidence of anything.
+# No live claim owns the broken file (TOOL-63's rider): still a refusal --
+# absence of a claimant proves nothing, so no marker and no NOT-YOUR-BREAK
+# affirmation -- but said DISTINCTLY from "your own work is red", because the
+# recovery differs. F4a measured the old shape: red in a DONE row's test file
+# while a live neighbour's in-flight edit was the cause, exit 1, and the only
+# printed way out was the --force that forges an overridden-gate marker.
 reset_state
 write_crate clippy_fail
 "$TASK" claim C corona >/dev/null 2>&1
 run "done" C
-expect_status 1 "an unowned breakage is NOT excused -- absence of a claimant proves nothing"
+expect_status 5 "an unowned breakage refuses with its OWN code -- not excused, not 'yours' either"
+expect_out "RED OUTSIDE EVERY LIVE CLAIM" "and says which case this is"
+expect_out_re "^RED OUTSIDE EVERY LIVE CLAIM" "on the FIRST line, where TOOL-47 put the verdict"
+expect_out_re "crate/src/lib\.rs +\(no live claim\)" "naming the file and its unheld state"
 expect_no_out "NOT YOUR BREAK" "and claims no attribution it cannot support"
+expect_out "--wait" "the wait is offered -- a neighbour's in-flight tree is one of the two readings"
+expect_out "Do NOT --force this" "and the override is refused for it, which was the whole complaint"
+expect_no_file "$DONE_DIR/C" "an unheld breakage writes no completion marker"
+expect_file "$CLAIMS/C.lock" "and keeps the claim"
 
 section "--wait: the supported way through, and it waits on nothing else"
 
@@ -1321,6 +1333,23 @@ if [[ -f "$DONE_DIR/C" ]]; then
   OUT="$(cat "$DONE_DIR/C")"; STATUS=0
   expect_no_out "forced: yes" "carrying no forced flag -- waiting is not overriding"
 fi
+
+# The same, for a break in NOBODY'S files (TOOL-63's rider): F4a's measured
+# case was cleared by the neighbour landing, but `--wait` looped only while
+# the attribution was PROVABLE, so it returned immediately and left --force as
+# the printed recovery. No claim covers lib.rs here, and the wait must poll
+# anyway -- the safety property is unchanged, because it still keys on the
+# blamed file being outside the finishing row's own column.
+reset_state
+write_crate clippy_fail
+"$TASK" claim C corona >/dev/null 2>&1
+( sleep 5; write_crate green ) &
+WAIT_FIXER=$!
+run "done" C --wait 120
+wait "$WAIT_FIXER" 2>/dev/null || true
+expect_status 0 "--wait polls an UNHELD break too, and completes when it clears"
+expect_out_re '^  waiting ' "having actually waited on a file no live claim holds"
+expect_file "$DONE_DIR/C" "with an ordinary marker"
 
 section "attribution is claimed ONLY where it is sound: the citations leg names"
 echo    "PLAN.md lines, and 0.4l was refused on four anchors pointing at a path"
@@ -2663,6 +2692,9 @@ printf '%s\n' \
   'S|0|-|.aurora/ideas.tsv|Sigma owns a SHARED doc on purpose' \
   'Z|0|-|crate/src/z.rs|Zeta, never edited' \
   'DIR|0|-|crate/src/dir|Delta-dir owns a DIRECTORY git has never seen' \
+  'DL|0|-|crate/src/dir/leaf.rs|Delta-leaf holds one file inside DIR on purpose (TOOL-63)' \
+  'DH|0|-|crate/src/dh|Delta-held owns a directory whose only change is held' \
+  'DHL|0|-|crate/src/dh/held.rs|Delta-held-leaf holds the only changed file inside DH on purpose' \
   'U|0|-|crate/src/unreadable|Upsilon owns a directory whose new file cannot be added' \
   'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor' \
   | tr '|' '\t' > "$COMMITBOX/.aurora/tasks.tsv"
@@ -2868,6 +2900,44 @@ cbox commit A corona.20260809-000000-aaa -m "alpha again"
 expect_status 1 "with A's only file held, A has nothing of its own to commit"
 expect_out "Held by a live claim" "and says which claim holds it"
 cbox release D keogram.20260809-000000-ddd
+
+section "commit: a DIRECTORY entry with a held file inside narrows to PATHS --"
+echo    "the held file is withheld, the rest of the module lands (TOOL-63: the"
+echo    "entry-level drop cost F7 its whole import module while its marker landed)"
+
+cbox claim DL australis.20260809-000000-lll
+expect_status 0 "a neighbour claims DL, one file inside DIR's directory"
+printf 'edited by DIR\n' >> "$COMMITBOX/crate/src/dir/mod.rs"
+printf 'neighbour in-flight edit\n' >> "$COMMITBOX/crate/src/dir/leaf.rs"
+printf 'third file, brand new\n' > "$COMMITBOX/crate/src/dir/third.rs"
+cbox commit DIR corona.20260809-000000-aaa -m "dir narrowed"
+expect_status 0 "the commit lands"
+expect_in_tip "crate/src/dir/mod.rs" "the dirty unheld file lands -- the entry-level drop lost exactly this"
+expect_in_tip "crate/src/dir/third.rs" "a NEW unheld file under the directory is staged and lands"
+expect_not_in_tip "crate/src/dir/leaf.rs" "while the held path does NOT land (D59, unchanged in both directions)"
+expect_out "HELD BACK" "the withholding is still reported loudly"
+expect_out_re "crate/src/dir/leaf\.rs +DL" "naming the held PATH and its row, not the directory entry"
+OUT="$(cgit status --porcelain -- crate/src/dir/leaf.rs)"; STATUS=0
+expect_out "crate/src/dir/leaf.rs" "and the held edit stays dirty in the working tree, not lost"
+
+# Every changed path under the directory held: the expansion contributes
+# nothing, and the MARKER still lands -- refusing here would strand it, which
+# is the failure the helper exists to prevent (TOOL-63's must-not).
+mkdir -p "$COMMITBOX/crate/src/dh"
+printf 'only change, and held\n' > "$COMMITBOX/crate/src/dh/held.rs"
+cbox claim DHL australis.20260809-000000-hhh
+expect_status 0 "a neighbour claims DHL, the only changed file under DH's directory"
+printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/DH"
+cbox commit DH corona.20260809-000000-aaa -m "delta-held shipped"
+expect_status 0 "the commit lands with everything under the directory held"
+expect_in_tip ".aurora/done/DH" "carrying the marker -- never stranded for a held source file"
+expect_not_in_tip "crate/src/dh/held.rs" "and not the held file"
+expect_out "HELD BACK" "which is reported"
+OUT="$(cgit status --porcelain -- crate/src/dh/held.rs)"; STATUS=0
+expect_out "?? crate/src/dh/held.rs" "the held NEW file is not even staged (D59: never staged, never named)"
+cbox release DL australis.20260809-000000-lll
+cbox release DHL australis.20260809-000000-hhh
 
 section "commit: a new file that CANNOT be staged is dropped and reported, and"
 echo    "the commit still lands -- the marker is never stranded for a source file"

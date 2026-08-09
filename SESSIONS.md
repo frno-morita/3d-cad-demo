@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-63` done (as `magnetotail.20260809-191200-6e2`).**
+`task.sh commit` withholds per PATH, not per `files:` entry: a directory entry
+containing a live-held file expands via `changed_under` to the concrete changed
+paths, only the held ones are withheld, and an expanded new file enters the
+pathspec itself (no parent entry to ride). When everything under the entry is
+held, the marker still lands. Rider: `done` gains **exit 5** — red only in
+files NO live claim holds (F4a's measured shape) says so distinctly, offers
+`--wait` (which now polls this case too), and keeps `--force` discouraged; the
+selftest's "unowned breakage" case asserts the new contract, 638 checks. Before
+claiming, this session also hand-landed F7's stranded source as `7982902`
+(TOOL-63's incident). 1245 tests pass (1156 lib, 7 gate, 32 purity, 16
+registry_reachability, 11 shaders, 5 undo, 18 doc).
+
 **2026-08-09** — **`TOOL-61` done (as `gegenschein.20260809-185422-3b1`).** The
 TUI header can now name the work: `.opencode/plugins/session-title.ts` gives
 every opencode session a `session_title` tool (`task` + `summary` →

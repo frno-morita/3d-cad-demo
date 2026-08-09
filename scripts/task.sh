@@ -91,7 +91,7 @@ Usage:
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh claim <id> [who]          # atomically claim a task
   scripts/task.sh done <id> [who]           # verify (D23-scoped legs) then complete
-  scripts/task.sh done <id> --wait [secs]   # re-verify while the break is a NEIGHBOUR's
+  scripts/task.sh done <id> --wait [secs]   # re-verify while the break is outside your claim
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
   scripts/task.sh release <id> [who]        # abandon a claim
   scripts/task.sh commit <id> [who] -m "..." # the finishing commit (D59)
@@ -109,6 +109,10 @@ Exit codes:
      failing leg belongs to another LIVE claim. Wait it out with --wait, or
      loop on this code. Never --force it -- that marker means an overridden
      red gate, not bad timing (TOOL-47).
+  5  `done` refused red in NOBODY'S files: every file the failing leg names
+     is outside your claim AND outside every live claim, so it is either a
+     neighbour's in-flight tree or your own cross-file break -- read the
+     log. --wait covers the first; --force covers neither (TOOL-63).
 EOF
   return 0
 }
@@ -1995,6 +1999,40 @@ foreign_breakage() { # foreign_breakage <id> <blamed-files>
   return 0
 }
 
+# Exits 0, printing the blamed paths one per line, only when the breakage lies
+# in files NOBODY holds: the log named at least one file, none is inside
+# <self>'s own column, and none is inside any LIVE claim. TOOL-63's rider,
+# measured on F4a: its gate went red in `crate/tests/registry_reachability.rs`
+# -- a DONE row's file -- while the cause was F5b's live in-flight edit to
+# wasm_api.rs. `foreign_breakage` above rightly refused the attribution (a file
+# in no live claim must never read as "not mine"), but the refusal then fell
+# through to the same words as "your own work is red", whose printed recovery
+# is `--force` -- a marker that means an overridden red gate forever, spent on
+# bad timing.
+#
+# This function does NOT claim the break is somebody else's -- your own edit
+# can break a test file you do not own, and a released agent's abandoned edit
+# sits in no claim at all. It claims exactly what it checks: no file the leg
+# names is yours to fix, and none can be attributed to a live neighbour. The
+# caller says so distinctly and offers the wait; the moment any named file is
+# <self>'s own, this returns 1 and the refusal stays the plain "your work is
+# red" one.
+unheld_breakage() { # unheld_breakage <id> <blamed-files>
+  local self="$1" blamed="$2" own path out=""
+  [[ -n "$blamed" ]] || return 1
+  own="$(files_of "$self")"
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    if [[ "$own" != "-" && -n "$(shared_files "$path" "$own")" ]]; then return 1; fi
+    if claim_owning_path "$self" "$path" >/dev/null; then return 1; fi
+    out="$out$path
+"
+  done <<< "$blamed"
+  [[ -n "$out" ]] || return 1
+  printf '%s' "$out"
+  return 0
+}
+
 # ------------------------------------------------- done: leg selection (D23)
 #
 # `done`'s gate is SCOPED to the finishing row's own `files:` column: the Rust
@@ -2599,13 +2637,17 @@ cmd_done() {
   log="$(mktemp "${TMPDIR:-/tmp}/aurora-verify.XXXXXX")"
 
   # The gate runs once -- or repeatedly under --wait, for as long as the failure
-  # is PROVABLY a neighbour's (TOOL-47). The attribution is recomputed on every
+  # names NO file this row owns (TOOL-47; widened by TOOL-63's rider). Two
+  # verdicts qualify: every blamed file inside a live neighbour's claim
+  # (PROVABLY theirs), and every blamed file inside no live claim at all --
+  # which is how a neighbour's in-flight edit breaks a shared test owned by a
+  # DONE row, the case F4a measured. The attribution is recomputed on every
   # attempt because it is the loop's own condition and the answer changes as
-  # neighbours land; and because it gates the sleep, `--wait` can never spin on a
-  # failure in a file this row owns. That property is why the flag is safe to
+  # neighbours land; and because it gates the sleep, `--wait` can never spin on
+  # a failure in a file this row owns. That property is why the flag is safe to
   # pass by habit: on your own break it costs one extra line of output and
   # refuses exactly as it does today.
-  local blamed="" foreign="" attempt=0 started elapsed
+  local blamed="" foreign="" unheld="" attempt=0 started elapsed
   started="$(date +%s)"
 
   while :; do
@@ -2622,11 +2664,15 @@ cmd_done() {
 
     blamed="$(offending_files "$log")"
     foreign=""
+    unheld=""
     if [[ -z "$advice" ]] && leg_is_attributable "$leg"; then
       foreign="$(foreign_breakage "$id" "$blamed")" || foreign=""
+      if [[ -z "$foreign" ]]; then
+        unheld="$(unheld_breakage "$id" "$blamed")" || unheld=""
+      fi
     fi
 
-    if [[ "$wait_mode" -eq 0 || -z "$foreign" ]]; then break; fi
+    if [[ "$wait_mode" -eq 0 ]] || [[ -z "$foreign" && -z "$unheld" ]]; then break; fi
     elapsed=$(( $(date +%s) - started ))
     if [[ "$elapsed" -ge "$wait_secs" ]]; then break; fi
     echo "  waiting ${WAIT_POLL_SECS}s -- $leg is red only in files you do not own"
@@ -2640,7 +2686,7 @@ cmd_done() {
     # of TOOL-47's complaint: this attribution was already printed, five lines
     # down, under the other claims -- after the reader had spent the refusal
     # deciding whether to go and "fix" a file it does not own.
-    local is_foreign=0 f_path f_id f_owner
+    local is_foreign=0 is_unheld=0 f_path f_id f_owner u_path
     if [[ -n "$foreign" ]]; then
       is_foreign=1
       echo "NOT YOUR BREAK -- every file the failing leg names is outside '$id'" >&2
@@ -2649,6 +2695,19 @@ cmd_done() {
         [[ -n "$f_path" ]] || continue
         printf '  %-40s %s  (%s)\n' "$f_path" "$f_id" "$f_owner" >&2
       done <<< "$foreign"
+      echo >&2
+    elif [[ -n "$unheld" ]]; then
+      is_unheld=1
+      echo "RED OUTSIDE EVERY LIVE CLAIM -- no file the failing leg names is" >&2
+      echo "'$id''s to fix, and none is a live neighbour's either (TOOL-63):" >&2
+      while IFS= read -r u_path; do
+        [[ -n "$u_path" ]] || continue
+        printf '  %-40s %s\n' "$u_path" "(no live claim)" >&2
+      done <<< "$unheld"
+      echo "Either a neighbour's in-flight tree broke a file it does not hold" >&2
+      echo "(measured: F4a went red in a DONE row's test while F5b's live edit was" >&2
+      echo "the cause), or your own change broke a file you do not own. Read the" >&2
+      echo "failure above before picking a recovery." >&2
       echo >&2
     fi
 
@@ -2682,14 +2741,20 @@ cmd_done() {
       echo "so '$id' cannot be cleared or blamed automatically here. Read the output." >&2
     fi
 
-    blame_context "$id" "$is_foreign"
+    blame_context "$id" "$(( is_foreign || is_unheld ))"
 
-    if [[ "$force" -eq 0 && "$is_foreign" -eq 1 ]]; then
+    if [[ "$force" -eq 0 && ( "$is_foreign" -eq 1 || "$is_unheld" -eq 1 ) ]]; then
       echo >&2
       if [[ "$wait_mode" -eq 1 ]]; then
         echo "WAITED $(( $(date +%s) - started ))s over $attempt attempts and it is still red." >&2
         echo "Ask for longer -- the ceiling is ${WAIT_MAX_SECS}s:" >&2
         echo "  ./scripts/task.sh done $id --wait $WAIT_MAX_SECS" >&2
+        if [[ "$is_unheld" -eq 1 ]]; then
+          echo "A wait no live claim can end is evidence in itself: if nobody is" >&2
+          echo "mid-flight, the break is real -- your own cross-file edit, or debris" >&2
+          echo "someone left. Fix your own files, or stop and REPORT it. Do not edit" >&2
+          echo "the named file, which is not yours, and do not --force." >&2
+        fi
       else
         echo "Wait it out instead of retyping this command (TOOL-47):" >&2
         echo "  ./scripts/task.sh done $id --wait            # up to ${WAIT_DEFAULT_SECS}s" >&2
@@ -2701,8 +2766,12 @@ cmd_done() {
       echo "Do NOT --force this. That marker means 'someone overrode a red gate' and" >&2
       echo "spending it on bad timing is what makes the signal useless." >&2
       echo >&2
-      echo "REFUSING to mark '$id' done -- exit 4, not your break." >&2
-      exit 4
+      if [[ "$is_foreign" -eq 1 ]]; then
+        echo "REFUSING to mark '$id' done -- exit 4, not your break." >&2
+        exit 4
+      fi
+      echo "REFUSING to mark '$id' done -- exit 5, red in files no live claim holds." >&2
+      exit 5
     fi
 
     if [[ "$force" -eq 0 ]]; then
@@ -2812,6 +2881,20 @@ cmd_release() {
 # attribution smear in the harmless direction (no half-written HEAD, no wrongly
 # blamed CI), reported here so it can be named in the session report.
 #
+# Held back per PATH, not per `files:` entry (TOOL-63). The first version
+# withheld the whole entry, and at directory granularity that is not a smear
+# but a lost feature: F7's only entry was the directory `crate/src/persist`,
+# F4a's live claim held one file inside it, and ba2439c therefore carried F7's
+# marker with none of its source -- the entire new import module missed HEAD
+# while dependents unblocked against it. A directory entry whose tree contains
+# a held file is now expanded to the concrete paths `git status` reports under
+# it, each tested alone: held ones are withheld (never staged, never named,
+# exactly as before), the rest land as file pathspecs. The directory itself is
+# never named in that case, so the held file is neither named nor contained by
+# anything committed. When every changed path under the entry is held, the
+# expansion contributes nothing and the marker still lands -- refusing would
+# strand it, which is the failure this command exists to prevent.
+#
 # The file your task CREATED (TOOL-58, widening D56's exception; the argument
 # is in PLAN.md under that id). `git commit -- <path>` does not merely skip an
 # untracked path, it ABORTS on one, so the first version of this command
@@ -2877,6 +2960,18 @@ path_dirty() { # path_dirty <path>
 untracked_under() { # untracked_under <path>
   git -C "$ROOT" status --porcelain --untracked-files=all -- "$1" 2>/dev/null |
     sed -n 's/^?? //p'
+  return 0
+}
+
+# Every path `git status` reports at or under <path> -- tracked-and-dirty plus
+# untracked, one per line (TOOL-63). This is the expansion of a directory
+# entry: exactly the paths a `git commit -- <dir>` would pick up, as concrete
+# files a per-path hold test can run against. The second expression takes the
+# post-arrow half of a staged rename's `old -> new` form, which is the path
+# that exists in the working tree.
+changed_under() { # changed_under <path>
+  git -C "$ROOT" status --porcelain --untracked-files=all -- "$1" 2>/dev/null |
+    sed -e 's/^...//' -e 's/^.* -> //'
   return 0
 }
 
@@ -3056,9 +3151,35 @@ cmd_commit() {
     # listed twice.
     if is_shared_doc "$p"; then continue; fi
     # BEFORE the untracked scan, deliberately: a path a live foreign claim
-    # holds is dropped whole, so nothing under it is staged either (D59).
+    # holds is withheld, so nothing under it is staged either (D59). Since
+    # TOOL-63 the drop is per PATH, not per `files:` entry: a FILE entry is
+    # one path and is withheld whole exactly as before, but a DIRECTORY entry
+    # containing a held file is expanded to the concrete changed paths under
+    # it and only the held ones are withheld -- the entry-level drop cost F7
+    # its entire import module (ba2439c carried the marker and no source,
+    # because F4a held one file elsewhere in crate/src/persist).
     if hit="$(claim_owning_path "$id" "$p")"; then
-      held="$held$p"$'\t'"$hit"$'\n'
+      if [[ ! -d "$ROOT/$p" ]]; then
+        held="$held$p"$'\t'"$hit"$'\n'
+        continue
+      fi
+      while IFS= read -r u; do
+        [[ -n "$u" ]] || continue
+        if hit="$(claim_owning_path "$id" "$u")"; then
+          # Held, so never staged and never named -- an untracked held path
+          # stays untracked, a dirty one stays dirty (D59, both directions).
+          held="$held$u"$'\t'"$hit"$'\n'
+        elif path_known_to_git "$u"; then
+          owned+=("$u")
+        else
+          # Both lists, deliberately: `fresh` is what gets staged and reported
+          # NEW, but -- unlike a plain entry, whose fresh files ride their
+          # parent directory into the pathspec -- an expanded path has no
+          # parent in the pathspec to ride, so it must enter `owned` itself.
+          fresh+=("$u")
+          owned+=("$u")
+        fi
+      done < <(changed_under "$p")
       continue
     fi
     owned+=("$p")
