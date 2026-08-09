@@ -2776,6 +2776,14 @@ API-only.
 
 ### 4.2 — the gumball reaches the viewport (filed by `4.1`, 2026-08-08)
 
+**Re-chained 2026-08-09, user-ordered (usability evaluation, `1.6`'s
+session).** Deps were `4.1,3.9,F5b`; now `4.1,3.9`, with `F5b` taking a dep
+on this row instead — same ordering over the shared `state.svelte.ts`, opposite
+direction. The old position queued the app's most misleading behaviour (a
+handle drag orbits the camera) behind DXF-menu wiring and zoom-extents; the
+evaluation ranked that its #2 risk, and nothing in this row's code depends on
+either of those. Chain is now `3.9 -> {2.4, 4.2} -> F5b -> 4.3 -> 2.6`.
+
 **The evidence.** `4.1` exported `gumballDragBegin` / `gumballDragTo` /
 `gumballDragEnd` and **nothing calls them**.
 `src/lib/components/Viewport.svelte#function onPointerDown` opens a camera
