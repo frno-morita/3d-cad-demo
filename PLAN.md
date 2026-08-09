@@ -11679,8 +11679,9 @@ family, out of this row's scope — filed as `4.4`.
 ratio and named this family in its brief. The gumball's two constants did not
 move: `crate/src/wasm_api.rs#fn gumball_hit_test` passes
 `crate/src/gumball.rs#DEFAULT_PICK_RADIUS_PX` (10.0) into `Gumball::hit_test`
-unscaled, and the widget draw converts `wasm_api.rs#GUMBALL_MARKER_HALF_PX`
-(4.0) through the widget's world-per-pixel unscaled — so on a 2x display the
+unscaled, and the widget draw converts
+`crate/src/wasm_api.rs#GUMBALL_MARKER_HALF_PX` (4.0) through the widget's
+world-per-pixel unscaled — so on a 2x display the
 handles capture at 5 screen px and the scale-handle squares draw at half
 size, while the snap marker beside them is now full size. Hover highlighting
 already runs on every pointer move, and the mis-feel turns grab-critical the
@@ -11690,9 +11691,9 @@ moment `4.2` gives the drag exports a caller.
 `acquire.device_pixel_ratio()` — `3.9`'s stored, validated ratio, already
 refreshed at construction and every resize; read it, do not store a second
 copy. `gumball.rs` redocuments `DEFAULT_PICK_RADIUS_PX` as screen px the way
-`snap.rs#DEFAULT_RADIUS_PX` now is (its `hit_test` radius *argument* stays
-unit-agnostic — the argument-not-derived design at `gumball.rs:99` is exactly
-what makes this a caller-side fix). The pure scaling arithmetic is `3.9`'s
+`crate/src/snap.rs#DEFAULT_RADIUS_PX` now is (the radius stays an argument of
+`crate/src/gumball.rs#fn hit_test`, whose own doc justifies argument-not-derived
+— exactly what makes this a caller-side fix). The pure scaling arithmetic is `3.9`'s
 and already pinned in `acquire.rs`; what is testable here is only docs and
 two call sites, so expect no new host test (D40 gates `wasm_api.rs`).
 
