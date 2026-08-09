@@ -51,8 +51,12 @@ invitation to take a second.
    file you do not own, stop and report it — do not edit it.
 5. When finished:
    ```sh
-   ./scripts/task.sh done <id>
+   ./scripts/task.sh done <id> <stem>.<session tag>
    ```
+   Name yourself in `claim`'s position (TOOL-40, AGENTS.md "Finish the
+   claim"): it is what lets the tool tell the claim you hold from an id you
+   mistyped, and a mistyped id completes someone else's task silently. The
+   check warns, never refuses, so a deliberate stale takeover still works.
    This refuses unless `cargo test`, `clippy -D warnings` + `fmt --check` and a
    `cargo check --target wasm32-unknown-unknown` all pass (the wasm leg is
    skipped, loudly, only when the target is not installed). Then mark the task
@@ -83,10 +87,11 @@ Report the board to the user and ask what they want. Offer concretely:
 
 ## Abandoning work
 
-If you cannot finish, release the claim so someone else can take it:
+If you cannot finish, release the claim so someone else can take it, naming
+yourself the way `done` does — same position, same reason (TOOL-40):
 
 ```sh
-./scripts/task.sh release <id>
+./scripts/task.sh release <id> <stem>.<session tag>
 ```
 
 Leave a note in `SESSIONS.md` describing how far you got and what blocked you.
@@ -126,8 +131,8 @@ Leave a note in `SESSIONS.md` describing how far you got and what blocked you.
 | `./scripts/task.sh status` | Full board with states and owners |
 | `./scripts/task.sh next` | Claimable tasks; exit 3 if none |
 | `./scripts/task.sh claim <id> [who]` | Atomic claim; refuses an owner naming nobody (D53) |
-| `./scripts/task.sh done <id>` | Verify tests + clippy/fmt + wasm32 check, then complete |
-| `./scripts/task.sh release <id>` | Abandon a claim |
+| `./scripts/task.sh done <id> [who]` | Verify tests + clippy/fmt + wasm32 check, then complete; warns on another's claim (TOOL-40) |
+| `./scripts/task.sh release <id> [who]` | Abandon a claim; same owner check as `done` |
 | `./scripts/task.sh show <id>` | Deps, files, state for one task |
 | `./scripts/task.sh mine [who]` | Active claims |
 | `./scripts/task.sh session [stem]` | Mint your id and record it; no claim needed. No stem: echo it back |

@@ -9,7 +9,7 @@ Multiple agents work this repo in parallel. **Claim a task first** so two agents
 never take the same work:
 
 ```sh
-./scripts/task.sh session corona           # mint a session id; pick an unused vocabulary stem
+./scripts/task.sh session corona           # mint a session id; any UNUSED single-word stem (the six-name vocabulary is a convenience, not a closed set -- D53; 33 stems served one day)
 ./scripts/task.sh next                     # what is claimable right now
 ./scripts/task.sh claim <id> corona.<tag>  # atomic; fails if another agent won the race
 ```
