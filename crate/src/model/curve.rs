@@ -254,6 +254,54 @@ impl Polyline {
             false => self.points.len() - 1,
         }
     }
+
+    /// Every straight segment as its two endpoints, in draw order: each
+    /// consecutive corner pair, then — when [`Polyline::is_closed`] — the
+    /// closing side from the last corner back to the first.
+    ///
+    /// **This is the one definition of what the curve covers** (`2.4`, folding
+    /// `IDEA-164`). Until it existed, `draw_curves` in `wasm_api.rs` was the
+    /// only code that knew a closed ring draws its closing side, in a
+    /// wasm-gated body no test runner compiles (D40) — an edit dropping that
+    /// arm would have drawn three sides of every rectangle and a gap in every
+    /// circle, silently, on a green board. The wrap-around is stated here
+    /// once, host-tested, and yields exactly [`Polyline::segment_count`]
+    /// items.
+    pub fn segments(&self) -> impl Iterator<Item = (DVec3, DVec3)> + '_ {
+        // The closing side is the pair the wrap-around makes rather than a
+        // pair in the list, so `windows(2)` cannot see it. A slice pattern
+        // rather than indexing: a closed ring is refused below three corners,
+        // so both ends are always there, and the pattern says so without a
+        // panic path.
+        let closing = match (self.closed, self.points.as_slice()) {
+            (true, [first, .., last]) => Some((*last, *first)),
+            _ => None,
+        };
+        self.points
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .chain(closing)
+    }
+
+    /// The axis-aligned box around the curve — componentwise `(min, max)` over
+    /// the corners, in model space, always finite and never empty because the
+    /// constructors refuse a curve with no corners or a non-finite one.
+    ///
+    /// The corners are enough: a straight segment cannot leave the box of its
+    /// two endpoints, so the closing side adds extent no corner has — the
+    /// tests pin that by checking every [`Polyline::segments`] endpoint
+    /// against this box, closed and open, so framing cannot drift from
+    /// drawing. Zoom Extents is the consumer (`2.4`); the union over the whole
+    /// arena is [`Document::curve_bounds`](super::Document::curve_bounds).
+    pub fn bounds(&self) -> (DVec3, DVec3) {
+        let mut min = self.points[0];
+        let mut max = self.points[0];
+        for &point in &self.points {
+            min = min.min(point);
+            max = max.max(point);
+        }
+        (min, max)
+    }
 }
 
 /// A curve the user drew, as the document holds it.
@@ -335,6 +383,19 @@ impl DrawnCurve {
     /// ```
     pub fn closed_polyline(points: Vec<DVec3>, tol: &Tolerance) -> Result<Self, CurveError> {
         Polyline::new(points, true, tol).map(Self::Polyline)
+    }
+
+    /// The axis-aligned box around the curve, in model space.
+    ///
+    /// A `match` for the module header's reason: the day
+    /// [`Curve::Arc`](crate::kernel::topo::Curve::Arc)'s variant lands here, a
+    /// box measured from an arc's defining points would under-report its bulge
+    /// and Zoom Extents would crop it — that must be a compile error for
+    /// whoever adds the variant, not a camera that quietly frames too tight.
+    pub fn bounds(&self) -> (DVec3, DVec3) {
+        match self {
+            Self::Polyline(polyline) => polyline.bounds(),
+        }
     }
 }
 
@@ -467,6 +528,105 @@ mod tests {
             other => panic!("expected a collapsed closing segment, got {other:?}"),
         }
         assert!(DrawnCurve::closed_polyline(ring(DVec3::X * t.join() * 2.0), &t).is_ok());
+    }
+
+    /// `2.4` / `IDEA-164`: the closing side is a segment like every other, and
+    /// this walk — not a renderer loop nobody compiles — is where that is
+    /// stated. The open chain yields its consecutive pairs in pick order;
+    /// closing the same corners appends exactly `(last, first)`.
+    #[test]
+    fn segments_walk_the_corners_in_order_and_close_the_ring() {
+        let t = tol();
+        let corners = vec![DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0), DVec3::Y];
+        let open = polyline(DrawnCurve::polyline(corners.clone(), &t).expect("a curve"));
+        let closed = polyline(DrawnCurve::closed_polyline(corners.clone(), &t).expect("a ring"));
+
+        let open_segments: Vec<_> = open.segments().collect();
+        assert_eq!(
+            open_segments,
+            vec![
+                (corners[0], corners[1]),
+                (corners[1], corners[2]),
+                (corners[2], corners[3]),
+            ]
+        );
+
+        let closed_segments: Vec<_> = closed.segments().collect();
+        assert_eq!(
+            closed_segments[..3],
+            open_segments[..],
+            "closing changes no segment that was already there"
+        );
+        assert_eq!(
+            closed_segments[3],
+            (corners[3], corners[0]),
+            "the closing side runs from the last corner back to the first"
+        );
+    }
+
+    /// [`Polyline::segment_count`] states the arithmetic and
+    /// [`Polyline::segments`] is the walk; asserting they agree — at the
+    /// minimum size of each shape too — is what keeps them one definition.
+    #[test]
+    fn segments_yield_exactly_segment_count_items() {
+        let t = tol();
+        let corners = vec![DVec3::ZERO, DVec3::X, DVec3::Y];
+        let two = polyline(DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::X], &t).expect("a curve"));
+        let open = polyline(DrawnCurve::polyline(corners.clone(), &t).expect("a curve"));
+        let closed = polyline(DrawnCurve::closed_polyline(corners, &t).expect("a ring"));
+
+        for curve in [&two, &open, &closed] {
+            assert_eq!(curve.segments().count(), curve.segment_count());
+        }
+    }
+
+    /// The box is the corners' componentwise extremes — not the first and last
+    /// corner, and not sensitive to closing, because a straight segment cannot
+    /// leave the box of its own endpoints.
+    #[test]
+    fn bounds_are_the_componentwise_extremes_of_the_corners() {
+        let t = tol();
+        let corners = vec![
+            DVec3::new(-3.0, 2.0, 5.0),
+            DVec3::new(4.0, -1.0, 0.5),
+            DVec3::new(0.0, 7.0, -2.0),
+        ];
+        let open = polyline(DrawnCurve::polyline(corners.clone(), &t).expect("a curve"));
+        let closed = DrawnCurve::closed_polyline(corners, &t).expect("a ring");
+
+        let (min, max) = open.bounds();
+        assert_eq!(min, DVec3::new(-3.0, -1.0, -2.0));
+        assert_eq!(max, DVec3::new(4.0, 7.0, 5.0));
+        assert_eq!(
+            closed.bounds(),
+            (min, max),
+            "closing adds a segment, not extent — and `DrawnCurve` delegates"
+        );
+    }
+
+    /// Framing agrees with drawing by construction: every endpoint `segments`
+    /// yields is inside `bounds`, closed or open, at the model bound as at the
+    /// origin — the invariant Zoom Extents actually needs (`2.4`).
+    #[test]
+    fn every_segment_endpoint_is_inside_bounds() {
+        let t = tol();
+        let far = DVec3::splat(MODEL_BOUND);
+        let curves = [
+            DrawnCurve::polyline(vec![far, far + DVec3::X, far - DVec3::Y * 2.0], &t),
+            DrawnCurve::closed_polyline(vec![far, far + DVec3::X, far + DVec3::Y], &t),
+        ];
+        for curve in curves {
+            let line = polyline(curve.expect("finite, distinct corners"));
+            let (min, max) = line.bounds();
+            for (start, end) in line.segments() {
+                for point in [start, end] {
+                    assert!(
+                        point.cmpge(min).all() && point.cmple(max).all(),
+                        "{point} outside {min}..{max}"
+                    );
+                }
+            }
+        }
     }
 
     /// A closed ring has one segment per corner and an open curve one fewer, so

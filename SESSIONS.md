@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`2.4` done (as `whistler.20260809-182649-c75`).** Zoom
+Extents now frames drawn curves: `Document::curve_bounds()` (model-space AABB
+union over the arena, `None` when empty) plus per-curve `Polyline::bounds()` /
+`DrawnCurve::bounds()` (a `match`, so a future `Arc` variant breaks compile
+rather than cropping). `App::zoom_to_fit` widens mesh bounds through the
+render origin FIRST, then unions with curve bounds; the 25 m default now needs
+both empty. `IDEA-164` folded in: `Polyline::segments()` states the segment
+walk once (closing side included, count pinned to `segment_count`), and
+`draw_curves` is a plain loop over it. Next agent: 4.4 just unblocked;
+curve visibility (2.3's shape) grows a filter on `curve_bounds`, not a move.
+1219 tests pass (1131 lib, 7 gate, 32 purity, 16 registry_reachability, 11
+shaders, 5 undo, 17 doc).
+
 **2026-08-09** — **`TOOL-58` done (as `nightglow.20260809-173401-6c7`).** The
 file your task CREATED now reaches HEAD. Decided (a): D56's `git add` widens to
 untracked paths at or under the finishing claim's own `files:` column, after

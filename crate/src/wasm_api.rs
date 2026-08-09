@@ -1480,41 +1480,26 @@ impl App {
             // its defining polygon is the silent wrongness the enum exists to
             // prevent, and chording one belongs to whoever adds the variant.
             let DrawnCurve::Polyline(polyline) = curve;
-            let points = polyline.points();
 
-            for pair in points.windows(2) {
+            // A plain loop over the one definition of the curve's segments,
+            // closing side included (`2.4`, folding `IDEA-164`). The wrap-around
+            // used to be restated here, in a wasm-gated body no runner compiles
+            // (D40), where dropping it would have drawn three sides of every
+            // rectangle on a green board; `Polyline::segments` states it once,
+            // host-tested.
+            for (start, end) in polyline.segments() {
                 renderer.overlay.line(
-                    origin.to_render(pair[0]),
-                    origin.to_render(pair[1]),
+                    origin.to_render(start),
+                    origin.to_render(end),
                     CURVE_COLOR,
                     OverlayDepth::Tested,
                 );
             }
-
-            // The closing side, which `windows(2)` cannot see: it is the pair
-            // the wrap-around makes rather than a pair in the list.
-            // `Polyline::is_closed` is a flag and the first corner is stored
-            // exactly once (`3.6`), so a producer that skipped this would draw
-            // three sides of every rectangle and leave a gap in every circle.
-            //
-            // A slice pattern rather than an index: a closed `Polyline` is
-            // refused below three corners, so both ends are always there, and
-            // saying that with a pattern cannot panic in a function that runs
-            // once a frame.
-            if polyline.is_closed() {
-                if let [first, .., last] = points {
-                    renderer.overlay.line(
-                        origin.to_render(*last),
-                        origin.to_render(*first),
-                        CURVE_COLOR,
-                        OverlayDepth::Tested,
-                    );
-                }
-            }
         }
     }
 
-    /// Frame the whole scene, or fall back to a sensible default when empty.
+    /// Frame everything the document can show — meshes and drawn curves — or
+    /// fall back to a sensible default when there is nothing at all.
     ///
     /// On [`App`] rather than only on [`Aurora`] because it has two callers now:
     /// the exported [`Aurora::zoom_to_fit`] and the `ZoomExtents` command. A
@@ -1527,13 +1512,28 @@ impl App {
         // space, while the camera lives in model space. Widening back through the
         // origin is the whole of the difference; skipping it would aim the camera
         // one offset away from the model and look, from inside the viewport,
-        // exactly like an empty scene.
+        // exactly like an empty scene. It happens HERE, before the union below,
+        // because the curves' box has never been through the origin subtraction —
+        // unioning across the two spaces would frame that same one-offset-away
+        // nowhere for every far-from-origin document.
         let origin = self.meshes.origin();
-        match self.scene.bounds() {
-            Some((min, max)) => {
-                self.camera
-                    .fit_bounds(origin.to_model(min), origin.to_model(max), aspect)
-            }
+        let meshes = self
+            .scene
+            .bounds()
+            .map(|(min, max)| (origin.to_model(min), origin.to_model(max)));
+        // The curves' box, straight from the document and already model space
+        // (`2.4`): a drawn curve is not in the scene — the scene mirrors meshes
+        // (`2.3`) and [`App::draw_curves`] reads the document every frame — so
+        // before this union a curves-only document took the empty arm below,
+        // and an outlying curve stayed off screen with nothing able to
+        // navigate to it.
+        let curves = self.state.document.curve_bounds();
+        let framed = match (meshes, curves) {
+            (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => Some((a_lo.min(b_lo), a_hi.max(b_hi))),
+            (one, None) | (None, one) => one,
+        };
+        match framed {
+            Some((min, max)) => self.camera.fit_bounds(min, max, aspect),
             None => {
                 self.camera.target = DVec3::ZERO;
                 self.camera.distance = 25.0;
@@ -3358,7 +3358,8 @@ impl Aurora {
         self.inner.borrow().wireframe
     }
 
-    /// Frame the whole scene, or fall back to a sensible default when empty.
+    /// Frame the whole document — meshes and drawn curves — or fall back to a
+    /// sensible default when it is empty.
     ///
     /// The same operation the `ZoomExtents` command runs, through the same
     /// [`App::zoom_to_fit`], so the toolbar button and the typed command cannot

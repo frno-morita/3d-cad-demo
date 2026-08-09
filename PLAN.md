@@ -11773,7 +11773,7 @@ not. Do not add a ratio field anywhere; `Acquire` owns it. Ordered into the
 `wasm_api.rs` chain as `2.4 -> 4.4 -> F5b` (dep edge added on `F5b`), so it
 follows the user-ordered chain head rather than jumping it.
 
-### 2.4 — Zoom Extents unions the document's curves (promoted from `IDEA-165`, 2026-08-08)
+### 2.4 — Zoom Extents unions the document's curves (promoted from `IDEA-165`, 2026-08-08) — done 2026-08-09
 
 **Evidence.** `crate/src/wasm_api.rs#fn zoom_to_fit` matches on
 `self.scene.bounds()` alone, and `crate/src/geometry/objects.rs#fn bounds`

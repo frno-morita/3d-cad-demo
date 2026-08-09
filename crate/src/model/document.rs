@@ -24,6 +24,8 @@
 
 use std::collections::BTreeMap;
 
+use glam::DVec3;
+
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::EntityId;
 
@@ -852,6 +854,33 @@ impl Document {
     /// Number of drawn curves.
     pub const fn curve_count(&self) -> usize {
         self.curves.len()
+    }
+
+    /// The axis-aligned box around every drawn curve, in **model space**, or
+    /// `None` when there are none.
+    ///
+    /// Zoom Extents' curve half (`2.4`): solids reach the camera through the
+    /// scene's bounds, which measure uploaded meshes in render space and
+    /// cannot see a curve — the scene is the GPU mirror of meshes (`2.3`), and
+    /// curves are drawn straight from this document every frame. The union of
+    /// the two boxes happens at that caller, in model space, after the
+    /// render-origin widening; `None` is what lets it tell "no curves" from a
+    /// degenerate box at the origin, so the 25 m default stays reserved for a
+    /// document with nothing to frame at all.
+    ///
+    /// **D12 room:** curves have no hide/show yet. When curve visibility lands
+    /// (`2.3`'s shape), this helper grows the same visibility filter the
+    /// scene's `draw_order` walk got, so framing keeps agreeing with drawing.
+    pub fn curve_bounds(&self) -> Option<(DVec3, DVec3)> {
+        let mut bounds: Option<(DVec3, DVec3)> = None;
+        for (_, curve) in self.curves() {
+            let (lo, hi) = curve.bounds();
+            bounds = Some(match bounds {
+                Some((min, max)) => (min.min(lo), max.max(hi)),
+                None => (lo, hi),
+            });
+        }
+        bounds
     }
 
     // -- relations ------------------------------------------------------------
@@ -2346,5 +2375,35 @@ mod tests {
         assert_eq!(document.curve(curve), Some(&drawn), "untouched by both");
         assert_eq!(document.curve_count(), 1);
         assert!(document.validate().is_empty());
+    }
+
+    /// `2.4`: the box Zoom Extents unions with the scene's, in model space.
+    /// Empty is `None`, not a degenerate box at the origin — the caller's 25 m
+    /// default is for a document with nothing to frame, and a curves-only
+    /// document must not fall into it.
+    #[test]
+    fn curve_bounds_union_every_curve_and_are_none_when_there_are_none() {
+        let mut document = Document::new();
+        assert_eq!(document.curve_bounds(), None);
+
+        document.add_curve(line(&document, DVec3::ZERO, DVec3::new(1.0, 2.0, 3.0)));
+        assert_eq!(
+            document.curve_bounds(),
+            Some((DVec3::ZERO, DVec3::new(1.0, 2.0, 3.0))),
+            "one curve: its own box"
+        );
+
+        // An outlying curve — the defect's shape: drawn far from everything
+        // else, it must widen the frame rather than stay off screen.
+        document.add_curve(line(
+            &document,
+            DVec3::new(-50.0, -1.0, 0.0),
+            DVec3::new(-49.0, 0.0, 4.0),
+        ));
+        assert_eq!(
+            document.curve_bounds(),
+            Some((DVec3::new(-50.0, -1.0, 0.0), DVec3::new(1.0, 2.0, 4.0))),
+            "two curves: the union, not the last one"
+        );
     }
 }
