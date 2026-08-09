@@ -1083,9 +1083,10 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] Draw it and wire it up (`4.1`, 2026-08-08): the widget draws into the `0.8`
       overlay for the selected object, highlights the handle under the pointer,
       and `gumballHitTest` / `gumballDragBegin` / `gumballDragTo` /
-      `gumballDragEnd` carry the pointer. Two things it left: the press is not
-      routed to it yet (`4.2`, `Viewport.svelte`), and a drag moves the *drawn*
-      object only — the model has no transform to write to (`4.3`)
+      `gumballDragEnd` carry the pointer. Two things it left: the press
+      routing, closed by `4.2` (2026-08-09, `Viewport.svelte` asks
+      `gumballDragBegin` before opening a camera gesture), and a drag moves the
+      *drawn* object only — the model has no transform to write to (`4.3`)
 
 ### Phase 5 — Named CPlanes
 
@@ -2775,7 +2776,7 @@ crossed for their own phases. `4.2` below is that row, and it is small: ask
 widget draws, highlights under the cursor and hit-tests, and the drag is
 API-only.
 
-### 4.2 — the gumball reaches the viewport (filed by `4.1`, 2026-08-08)
+### 4.2 — the gumball reaches the viewport (filed by `4.1`, 2026-08-08) — done 2026-08-09
 
 **Re-chained 2026-08-09, user-ordered (usability evaluation, `1.6`'s
 session).** Deps were `4.1,3.9,F5b`; now `4.1,3.9`, with `F5b` taking a dep

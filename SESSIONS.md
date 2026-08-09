@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`4.2` done (as `conjugate.20260809-182738-3dd`).** A press
+offers itself to the gumball first: `Viewport.svelte#onPointerDown` asks
+`gumballDragBegin` (plain left press only — right stays orbit/Enter, middle
+and shift stay pan, D52) and opens a camera gesture only on `false`. New
+"gumball" `DragMode`: moves feed `gumballDragTo` in device px; release and
+`pointercancel` both end through the idempotent `gumballDragEnd`;
+`CLICK_SLOP_PX` is shared, so inside the slop nothing moves and a click on a
+handle still picks. `state.svelte.ts` adds the three thin wrappers; both files'
+stale "skips the whole query" hover comments now name `4.1`'s hit test. Next
+agent: a drag is still not a document edit — save, snap and undo see authored
+coordinates; that is `4.3`. 1219 tests pass (1131 lib, 7 gate, 32 purity, 16
+registry_reachability, 11 shaders, 5 undo, 17 doc).
+
 **2026-08-09** — **`2.4` done (as `whistler.20260809-182649-c75`).** Zoom
 Extents now frames drawn curves: `Document::curve_bounds()` (model-space AABB
 union over the arena, `None` when empty) plus per-curve `Polyline::bounds()` /

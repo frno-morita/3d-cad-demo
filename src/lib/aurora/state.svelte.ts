@@ -983,8 +983,10 @@ export class AuroraState {
    * and nothing needs to: the preview is drawn in Rust, so this crosses the
    * boundary once per pointer event rather than once per frame (invariant 6).
    *
-   * Cheap when idle — the core skips the whole query unless a command is
-   * actually asking for a point.
+   * Cheap when idle — the snap query runs only while a command is asking for
+   * a point, and the one other thing a hover does (`4.1`, the gumball's
+   * hover highlight) is a bounded hit test that exists only while something
+   * is selected.
    */
   pointerMove(xDevicePx: number, yDevicePx: number): void {
     this.#aurora?.pointerMove(xDevicePx, yDevicePx);
@@ -1023,6 +1025,46 @@ export class AuroraState {
    */
   clearPointer(): void {
     this.#aurora?.clearPointer();
+  }
+
+  /**
+   * Grab the gumball handle under the pointer and start dragging it, in
+   * **device pixels** — the same units `pointerMove` takes. `false` when no
+   * handle is there, or the grab is degenerate and the core refused it.
+   *
+   * `false` is the viewport's cue to open a camera gesture instead: the core
+   * is asked once, on the press, and the answer decides the whole gesture
+   * (`4.2`). The hit test and the drag math live in Rust with the widget's
+   * geometry (invariant 6); nothing on this side knows where the handles are.
+   */
+  gumballDragBegin(xDevicePx: number, yDevicePx: number): boolean {
+    return this.#aurora?.gumballDragBegin(xDevicePx, yDevicePx) ?? false;
+  }
+
+  /**
+   * Measure the live gumball drag at a new pointer position, in **device
+   * pixels**, moving the grabbed object to match.
+   *
+   * The `false` needs no handling, per the boundary's own contract: it means
+   * nothing is being dragged, or the pointer is momentarily somewhere the drag
+   * cannot be measured from — the object holds the last measurable position
+   * rather than snapping back to where the drag started.
+   */
+  gumballDragTo(xDevicePx: number, yDevicePx: number): boolean {
+    return this.#aurora?.gumballDragTo(xDevicePx, yDevicePx) ?? false;
+  }
+
+  /**
+   * End the live gumball drag, leaving the object where it was dragged.
+   * Idempotent, so `pointerup` and `pointercancel` can both land here.
+   *
+   * Deliberately no `#afterModelChange`: a drag moves what is drawn, not the
+   * document — the boundary states that a save does not carry it and undo does
+   * not step it — so the object list and the dirty flag have nothing to
+   * re-read.
+   */
+  gumballDragEnd(): void {
+    this.#aurora?.gumballDragEnd();
   }
 
   /**

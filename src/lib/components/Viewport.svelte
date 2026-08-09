@@ -28,7 +28,11 @@
    */
   const CLICK_SLOP_PX = 4;
 
-  type DragMode = "orbit" | "pan";
+  /**
+   * What the open gesture steers: the camera, or the gumball's live drag
+   * (`4.2`). Decided once, on the press, and never re-decided mid-gesture.
+   */
+  type DragMode = "orbit" | "pan" | "gumball";
   let dragMode: DragMode | null = null;
   /** Which button opened the current gesture, so its release can be read. */
   let dragButton = LEFT_BUTTON;
@@ -123,18 +127,36 @@
   }
 
   /**
-   * A press opens a gesture whose kind is not known yet.
+   * A press opens a gesture, and the gumball is offered it first (`4.2`).
    *
-   * **Nothing is decided here, and that is the change `3.7` made.** Press and
-   * release at the same place is a click — a pick, or Enter — while press and
-   * travel is a camera drag, and the two are told apart in `onPointerMove` by
-   * {@link CLICK_SLOP_PX}. So this no longer clears the preview: doing it on
-   * press made the rubber band blink off under every click, including the ones
-   * that then placed a point on it.
+   * **The core is asked once, on the press, and its answer decides the
+   * gesture.** `gumballDragBegin` both answers "is a handle there" and starts
+   * the drag, so a fast drag that leaves the pointer off the handle it grabbed
+   * keeps dragging that handle — re-hit-testing on every move is the bug this
+   * shape prevents. Only the plain left press asks: a right drag must stay an
+   * orbit and a right click Enter (D52), and middle or shift+drag say pan —
+   * deliberate camera gestures the widget must not steal. Only this side knows
+   * the button and the modifiers, which is why the gate is here and not in the
+   * core.
+   *
+   * **Click-vs-drag is still not decided here, and that is the change `3.7`
+   * made.** Press and release at the same place is a click — a pick, or Enter
+   * — while press and travel is a drag, and the two are told apart in
+   * `onPointerMove` by {@link CLICK_SLOP_PX}. So this does not clear the
+   * preview: doing it on press made the rubber band blink off under every
+   * click, including the ones that then placed a point on it. A grabbed handle
+   * moves nothing inside the slop either — `gumballDragTo` is fed only past it
+   * — so a click on a handle still picks instead of nudging the object by a
+   * pixel.
    */
   function onPointerDown(event: PointerEvent) {
     if (!aurora.ready) return;
-    dragMode = modeFor(event);
+    const mode = modeFor(event);
+    const [x, y] = devicePixels(event);
+    dragMode =
+      event.button === LEFT_BUTTON && mode === "orbit" && aurora.gumballDragBegin(x, y)
+        ? "gumball"
+        : mode;
     dragButton = event.button;
     dragMoved = false;
     downX = event.clientX;
@@ -150,8 +172,11 @@
   function onPointerMove(event: PointerEvent) {
     if (!dragMode) {
       // Not dragging: this is the acquisition path. The core decides whether
-      // there is anything to do — it skips the whole query unless a command is
-      // asking for a point — so this is cheap while merely hovering.
+      // there is anything to do — the snap query runs only while a command is
+      // asking for a point, and since `4.1` a hover also hit-tests the gumball
+      // for its highlight, work that is bounded (a dozen handles) and exists
+      // only while something is selected — so this stays cheap while merely
+      // hovering.
       if (aurora.ready) {
         const [x, y] = devicePixels(event);
         aurora.pointerMove(x, y);
@@ -164,16 +189,26 @@
     lastY = event.clientY;
 
     if (!dragMoved) {
-      // Still within the slop, so this may yet be a click: the camera does not
-      // move at all, and the deltas above are discarded rather than banked.
+      // Still within the slop, so this may yet be a click: neither the camera
+      // nor a grabbed object moves at all, and the deltas above are discarded
+      // rather than banked.
       if (Math.hypot(event.clientX - downX, event.clientY - downY) < CLICK_SLOP_PX) return;
       dragMoved = true;
-      // A camera gesture has begun, and the preview must not follow it: the
-      // rubber band would swing around the model as though it were geometry.
+      // A drag has begun, and the preview must not follow it: under a camera
+      // gesture the rubber band would swing around the model as though it were
+      // geometry, and under a gumball drag it would sit frozen at the press
+      // point, because the hover path above no longer runs.
       aurora.clearPointer();
     }
 
-    if (dragMode === "orbit") {
+    if (dragMode === "gumball") {
+      // The press already chose the handle; each move only measures the drag
+      // at the new pointer, in the same device pixels the press used. The core
+      // holds the last measurable position on a momentary refusal, so the
+      // return value needs no handling here.
+      const [x, y] = devicePixels(event);
+      aurora.gumballDragTo(x, y);
+    } else if (dragMode === "orbit") {
       // Drag right turns the model right; drag up raises the eye.
       aurora.orbit(-dx * ORBIT_SENSITIVITY, dy * ORBIT_SENSITIVITY);
     } else {
@@ -205,9 +240,16 @@
   function endDrag(event: PointerEvent, acted: boolean) {
     if (!dragMode) return;
     const wasClick = !dragMoved;
+    const wasGumball = dragMode === "gumball";
     const button = dragButton;
     dragMode = null;
     dragMoved = false;
+    // However the gesture ends — a release, or the OS taking the pointer away
+    // (`pointercancel`) — a live gumball drag must not outlive it; the export
+    // is idempotent, and the object stays where the drag left it. A grab that
+    // never crossed the slop moved nothing, and ending it before the click
+    // dispatch below keeps a click on a handle a plain pick.
+    if (wasGumball) aurora.gumballDragEnd();
     if (canvas.hasPointerCapture(event.pointerId)) {
       canvas.releasePointerCapture(event.pointerId);
     }
