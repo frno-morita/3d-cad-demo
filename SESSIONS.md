@@ -13,6 +13,20 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **Ideas triage pass (as `twilight.20260809-161236-79d`,
+user-ordered via the run-mode menu per D42/D55; claimless, no `done` run — no
+Rust touched).** Queue 15 -> 8 open, 0 decide. Promoted three (D55 cap, file
+order): `IDEA-152` -> **`F1c`** (persist `dump` + example, dep F4a),
+`IDEA-164` -> folded into **`2.4`** (host-tested `Polyline::segments()`),
+`IDEA-170` -> **`2.5a`** (Toolbar Clear confirm — available now, no deps).
+Rejected four: 166 (applied in passing: PERSISTENCE.md §6.2 now says
+layers-not-outlines), 169 and 175 (fixed before triage, per their recorded
+corrections), 176 (too small; rider in `2.7`'s brief). Advice rider in
+`TOOL-58`'s brief: IDEA-178's live-queue selftest trap bites its claimer's
+own `done`. Still open: 147, 162, 167, 177, 178, 179, 180, 181 — the last
+three warrant rows and hit the cap; `IDEA-174` is an unfiled reservation,
+minter unknown. Lint clean both halves.
+
 **2026-08-09** — **`TOOL-59` done (as `flicker.20260809-160457-f6e`): the
 evaluation pass gains an Innovation area.** User-ordered via the run-mode
 menu's custom answer; row filed and claimed in-session per the "Add a task"

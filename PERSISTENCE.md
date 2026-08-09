@@ -382,8 +382,13 @@ must surface it as a per-object export error, not a silent omission.
 ASCII DXF (R2000-generation), hand-written: `LWPOLYLINE`/`LINE`/`ARC`/
 `CIRCLE` entities, one layer per level or per element class (a DXF layer is
 an export artefact — D20's "no model Layer entity" is untouched). First
-deliverable is **plan output**: element footprints and level outlines into
-the 2D ecosystem (consultant handoff, site plans). True cut **sections**
+deliverable is **plan output**: element footprints into the 2D ecosystem
+(consultant handoff, site plans), shipped by `F5`. A level reaches the DXF
+as its **layer**, not as an outline: `crate/src/model/level.rs` is a name
+and an elevation with no boundary geometry, so a level outline becomes
+drawable only when Space geometry exists (§6.3's IfcSpace — corrected
+2026-08-09, `IDEA-166`; the earlier text promised "level outlines" the
+model cannot mint). True cut **sections**
 are solid∩plane, which is Phase 6's planar-boolean machinery — the DXF
 writer meets it when it exists; do not build a second slicer for export.
 DWG is *not* on the roster: proprietary, and every practical writer is a

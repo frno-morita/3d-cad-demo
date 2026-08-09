@@ -10589,6 +10589,38 @@ document and `export_stl_element` is §6.1's per-solid default, one file per
 object. `ExportError` implements `Display`, and every variant names the element
 it is about — that string is what the chrome shows.
 
+### F1c — the `dump` dev command PERSISTENCE.md promises (promoted from `IDEA-152`, 2026-08-09)
+
+**Evidence.** PERSISTENCE.md §4.1 justifies the binary container with
+"debuggability is recovered instead by a `dump` dev command that prints a
+decoded snapshot" — and `crate/src/persist/` contains no such command, module
+or helper (checked 2026-08-09). With `F1`–`F6` shipped, the only way to
+inspect an `.aurora` that will not open is a hex editor, and every future
+refusal report (`FeatureCounterBehind`, a solid failing validation) names an
+entity nobody can look at. `IDEA-152` parked this on the F4–F7 chain's
+wholesale ownership of `crate/src/persist`; that chain is done through `F6`,
+so a dep on `F4a` orders the row cleanly (transitively vs `F7` and every done
+persist row).
+
+**What done looks like.** A pure `dump` module in `crate/src/persist` taking
+bytes and returning a human-readable `String` — head fields, per-chunk
+id/length/checksum status, and a decoded document summary (levels, elements,
+curves, feature counter) — plus a thin `crate/examples/dump.rs` wrapper
+(`cargo run --example dump <file>`) so it runs outside tests. A refusal
+prints the typed error AND everything decodable before the refusal point,
+never a panic: the whole value is output on files that do NOT load. Host
+tests cover a round-tripped document and the fixture refusals; `cargo test`
+stays the runner.
+
+**Must not.** No new deps, no serde (P2 stands), no wasm export — dev tool,
+not app surface (the app's refusal path stays F2's typed errors). Do not
+touch `crate/src/persist/export/` (F4a's area) beyond `mod.rs` registration.
+`crate/examples/` is a NEW path: `task.sh commit` drops untracked files and
+reports them (`TOOL-58`'s subject), so expect to name it in your report.
+
+**D12 room.** §7's future chunks (op-log, thumbnails) arrive as new arms in
+the per-chunk walk printing unknown-chunk lines; nothing else is reserved.
+
 ### F4a — glTF carries the element's colour (filed by `F4`, 2026-08-08)
 
 **Evidence.** `F4` shipped `crate/src/persist/export/gltf.rs` with no
@@ -10781,6 +10813,32 @@ is one object by design and `4.1` documents the additive path (`selectMore`).
 **D12 room.** `SelAll` over a filter (class, level) arrives as arguments to an
 existing command, not new commands — reserve nothing else.
 
+### 2.5a — Toolbar Clear asks first (promoted from `IDEA-170`, 2026-08-09)
+
+**Evidence.** `src/lib/components/Toolbar.svelte`'s Clear button is
+`onclick={() => aurora.clear()}` — one un-confirmable click. `2.5` decided
+Clear keeps its label's promise (`clear_objects` rebases the undo ring, so
+Ctrl+Z cannot recover), and `F3`'s blur autosave then writes the emptied
+model over the OPFS recovery copy (`state.svelte.ts#autosaveNow`).
+`IDEA-170`'s measured chain: a mis-click plus a tab switch permanently
+destroys unsaved work with no path back — the autosave interaction is what
+`2.5` did not weigh.
+
+**What done looks like.** A confirmation between the click and
+`aurora.clear()`: `window.confirm` is acceptable, a two-step armed button
+equally so — claimer's call. Cancel leaves the model, the ring and the
+autosave state exactly as they were; confirm behaves exactly as today's
+Clear. Observable: no single pointer event reaches `clear()`.
+
+**Must not.** Do not make Clear undoable — `2.5`'s brief records that as a
+decision deliberately not taken in passing, and a confirm does not reopen
+it. Do not touch `state.svelte.ts`, the autosave scheduler, or the recovery
+semantics (`F3a`'s account stands). `Toolbar.svelte` only — and mind its own
+comment that the row already fills a 1440 px window: add no button.
+
+**D12 room.** A future in-app modal system replaces `window.confirm` at this
+one call site; nothing else is reserved.
+
 ### 2.6 — the ObjectPanel shows and sets the selection (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
 
 **Evidence.** `crate/src/wasm_api.rs#pub fn selection` and `clearSelection`
@@ -10952,6 +11010,16 @@ gain only the focus handle this needs; its in-field Escape stands.
 
 **D12 room.** A future keymap table (Rhino aliases file) arrives as data over
 this same dispatch point; binding more chords today is not the row.
+
+**Folded 2026-08-09 (`IDEA-176`, triage pass).** While in `AppShell.svelte`:
+the `onbeforeunload` comment's premise — "Since `F3` an autosave is a save,
+so `modified` alone would go quiet the moment one is *encoded*" — flipped at
+`F3a`, which made autosave encode read-only and leave `modified` up. The
+guard (`modified || autosavePending`) is correct and stays; rewrite that one
+paragraph to the F3a account (`modified` = differs from the user's file;
+`autosavePending` = an encode/write to the recovery copy still in flight),
+so the file stops telling its next editor the opposite of what the code
+does.
 
 ### 1.7 — bare numbers read in the display unit (seam left by `1.6`, 2026-08-09)
 
@@ -11333,6 +11401,16 @@ because `F6`'s claim had ended. An untracked `.aurora/done/<id>` for another
 row is the available signal, and `git status --porcelain -- .aurora/done` is
 the whole query.
 
+**Second while-you-are-in-there, from the 2026-08-09 triage pass
+(`IDEA-178`, left open — not this row's scope):** your own `done` will run
+`scripts/task_selftest.sh`, which asserts the LIVE `.aurora/ideas.tsv` lints
+clean — so a neighbour's same-day mint reservation or a freshly burned id
+refuses YOUR completion (measured twice finishing `TOOL-55`, 2026-08-09).
+If that happens it is queue state you do not own: wait for the reservation
+to file, or ask the user. Do not edit `ideas.tsv` to get through, and do not
+widen this row to fix the selftest — `IDEA-178`/`IDEA-180` hold that defect
+for a future pass.
+
 ### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
 **Evidence.** `TOOL-50` guards exactly one seam — every `impl Tool` is
@@ -11429,6 +11507,17 @@ widening. Do not touch `crate/src/persist` or the tools.
 **D12 room.** Curves have no hide/show yet; when curve visibility lands (`2.3`'s
 shape), a bounds helper that takes the arena (not the whole `Document`) grows a
 filter argument instead of moving.
+
+**Folded 2026-08-09 (`IDEA-164`, triage pass).** While in `curve.rs` and this
+row's `wasm_api.rs`: `crate/src/wasm_api.rs#fn draw_curves` is the only code
+that knows a closed `Polyline` draws its closing side, and no runner compiles
+it (D40) — an edit dropping the `is_closed()` arm draws three sides of every
+rectangle and a gap in every circle, silently, on a green board. Add a pure,
+host-tested `Polyline::segments()` in `crate/src/model/curve.rs` (every
+straight segment, including the closing one when `is_closed()`;
+`segment_count` already states the arithmetic) and make `draw_curves` a plain
+loop over it. The curve-bounds helper this row adds may share the same walk.
+Same files, no scope beyond the hoist.
 
 ### TOOL-52 — `task.sh` mints ids, so filings stop colliding (promoted from `IDEA-148`, 2026-08-08) … done 2026-08-09
 
