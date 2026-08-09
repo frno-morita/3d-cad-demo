@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **Ideas triage pass (as `polaris.20260809-163103-8f7`,
+user-ordered via the run-mode menu per D42/D55; claimless, no `done` run, no
+Rust touched).** Queue 8 -> 4 open, 0 decide. Promoted three (D55 cap):
+`IDEA-177` -> **`F3b`** (recovery adopts as MODIFIED; dep edge puts it ahead
+of `3.9`), `IDEA-178`+`IDEA-180` -> **`TOOL-60`** (one row: the selftest
+stops asserting the live queue, lint's landed filter row-anchored; ordered
+ahead of `TOOL-58`). Rejected `IDEA-181` — too small; fix is `TOOL-58`'s
+third rider (`commit` re-runs the citations leg, warn not refuse). Two live
+confirmations mid-pass: prose-naming today's unfiled reservation went false
+idea-gap (IDEA-180's defect, token removed), and yesterday's claimless pass
+left a dead `2.5a` anchor no gate had seen (repaired — IDEA-181's shape).
+Open: 147, 162, 167, 179. Lint and citations clean.
+
 **2026-08-09** — **Ideas triage pass (as `twilight.20260809-161236-79d`,
 user-ordered via the run-mode menu per D42/D55; claimless, no `done` run — no
 Rust touched).** Queue 15 -> 8 open, 0 decide. Promoted three (D55 cap, file

@@ -10819,7 +10819,7 @@ existing command, not new commands — reserve nothing else.
 `onclick={() => aurora.clear()}` — one un-confirmable click. `2.5` decided
 Clear keeps its label's promise (`clear_objects` rebases the undo ring, so
 Ctrl+Z cannot recover), and `F3`'s blur autosave then writes the emptied
-model over the OPFS recovery copy (`state.svelte.ts#autosaveNow`).
+model over the OPFS recovery copy (`src/lib/aurora/state.svelte.ts#autosaveNow`).
 `IDEA-170`'s measured chain: a mis-click plus a tab switch permanently
 destroys unsaved work with no path back — the autosave interaction is what
 `2.5` did not weigh.
@@ -11149,6 +11149,46 @@ the restored work with no dot to say so. That is the same family as this row
 and needs a boundary call this row's brief does not authorise — filed as
 `IDEA-177`.
 
+### F3b — a recovered autosave adopts as MODIFIED (promoted from `IDEA-177`, 2026-08-09)
+
+**Evidence.** Every byte source funnels through `#adopt` in
+`src/lib/aurora/state.svelte.ts`, which calls `loadDocument`;
+`crate/src/wasm_api.rs#fn adopt_file` then calls `mark_saved`. Right for the
+File-open picker — the on-disk file IS the just-loaded bytes. Wrong for
+`#recoverFromStore`: the recovery offer exists precisely because the autosave
+is NEWER than the last explicit save (`findRecovery`'s rule), yet the restored
+document boots with no dirty dot and a quiet `beforeunload` — the exact
+failure `F3a` closed for the live session, reproduced one boot later. The
+function already records the half of it it could see: "Restored bytes carry
+no writable handle; the next Save asks where to put them" — Save-as works,
+but nothing tells the user a Save is owed. Drag-drop (the `#adopt({ name,
+bytes })` call in the drop handler) is the secondary case: bytes with no
+writable handle either.
+
+**What done looks like.** A recovery-accepted document reports
+`isModified() == true` from boot — dot up, `beforeunload` armed — until the
+next explicit save. The boundary gains adopt-as-modified: an argument on
+`loadDocument`, or a separate `markModified` export; decide and record which
+(a new export needs a `src/` caller or `TOOL-53`'s reachability test fails —
+the recovery branch IS that caller). `#adopt` takes a per-source flag;
+`#recoverFromStore` passes modified; the picker path keeps adopting clean.
+Decide the drag-drop source deliberately and record it: no-handle argues
+modified, bytes-match-the-dropped-file argues clean — `F2`'s brief holds the
+drop semantics.
+
+**Must not.** Do not just skip `mark_saved`: `saved` would then baseline
+against the PREVIOUS document's state, and `isModified` must read true for
+the honest reason — there is no known-saved state to compare against — not by
+diffing garbage; a flag beside the baseline is the likely shape. Do not touch
+`#storageId`, the lock, or recovery's newest-wins rule (`IDEA-167`'s
+territory, still open). Do not touch `crate/src/persist` or autosave
+semantics — both stay `F3a`'s. Ordered ahead of `3.9` (dep edge there), so
+the data-integrity fix does not queue behind a HiDPI radius.
+
+**D12 room.** `IDEA-167`'s `documentId()` accessor lands beside this seam
+later; keep the adopt path's signature change minimal so a second boundary
+fact can cross without a rewrite. Nothing else claimed.
+
 ### TOOL-59 — the evaluation pass gains an Innovation area (user-ordered 2026-08-09) — done 2026-08-09
 
 **Evidence.** User order, given through the run-mode menu's custom answer on
@@ -11362,6 +11402,55 @@ and `3.10`: `show`/`claim` must print only the asked-for row's file, `2.10`
 must be an unknown task although `2.1` exists, and the dep must not read as a
 cycle.
 
+### TOOL-60 — `done` stops gating on the live queue, and the landed filter reads rows (promoted from `IDEA-178` and `IDEA-180`, 2026-08-09)
+
+**Evidence.** Two couplings, one consequence, both measured finishing
+`TOOL-55` (2026-08-09: its `done` was refused twice for queue state it did
+not own). (1) `scripts/task_selftest.sh` asserts the LIVE coordination files
+pass: its "the real board must pass" section copies `.aurora/tasks.tsv` into
+the lintbox, and "the real .aurora/ideas.tsv must pass" copies the queue, the
+archive, `.aurora/ids` and `PLAN.md` — and `done` runs the selftest for every
+row owning a `scripts/*.sh` (`TOOL-11`), so a neighbour's same-day mint or a
+freshly burned id refuses an UNRELATED completion. The section has already
+been patched once for exactly this shape (`TOOL-55` brought `.aurora/ids`
+across after a same-day reservation went false-red; the selftest's own
+comment names the id at the copy site); the coupling is the defect, not the
+missing directory. CI lints the real board and queue as its own named step
+(D41), so the selftest's copy is the redundant half. (2)
+`scripts/task.sh#scan_filed_sources` feeds `lint`'s landed filter, which
+counts ANY token mention as a filing: a reserved-but-unfiled id flips from
+the pending listing to a false `idea-gap` FINDING the moment `PLAN.md` prose
+names it (measured 2026-08-09 on `IDEA-178`'s own filing), and a genuinely
+burned id is silently forgiven by one passing reference. It fired AGAIN
+while this brief was being written: the first draft named today's live
+reservation, and that one prose token flipped it to a false `idea-gap`
+finding until the token was removed — the filter cannot be prose-proofed,
+which is the point. The comment above `scan_filed_sources` already states
+the asymmetry: over-counting is CORRECT for `mint`'s floor and wrong for the
+landed check.
+
+**What done looks like.** (1) The two real-file sections leave
+`task_selftest.sh`; fixture coverage stays, and CI's own step keeps the
+real-file gate — after this row, a queue defect raised by another session
+cannot red a finishing `done`, because the selftest asserts `task.sh`'s
+BEHAVIOUR, never the repo's current data. (2) `lint`'s landed filter — only
+it; `next_free_number` and `scan_id_sources` keep over-counting on purpose —
+anchors on rows: the first field of a TSV line in tasks/ideas/archive, or a
+`.aurora/done/<id>` marker name. Prose neither lands an id nor forgives a
+burn. One selftest box per direction: a reserved id named only in fixture
+prose stays a pending reservation, and a fixture burn with no waiver is
+reported. Expect previously-forgiven real burns to surface at the first live
+run — waiving them with the recorded syntax is the filter working, not a
+regression.
+
+**Must not.** Do not weaken the waiver-accounting property (listed ==
+declared == counted) — re-home those assertions onto fixtures rather than
+delete them. Do not touch `mint`'s floor: reissuing a number is the defect
+`TOOL-52` ended, and burning one is free. Do not edit the live `.aurora` data
+files from this row. `TOOL-58` is ordered behind this row so its claimer
+never meets the refusal its brief warns about; if the refusal still fires
+after this row, that is a regression here, not queue state to wait out.
+
 ### TOOL-58 — `task.sh commit` and the file your task CREATED (filed by `TOOL-55`'s session, 2026-08-09)
 
 **Evidence.** Measured while building `TOOL-55`: `git commit -- <path>` fails
@@ -11401,15 +11490,34 @@ because `F6`'s claim had ended. An untracked `.aurora/done/<id>` for another
 row is the available signal, and `git status --porcelain -- .aurora/done` is
 the whole query.
 
+**Third rider, from the 2026-08-09 triage pass (`IDEA-181`, rejected as
+too-small; this paragraph is its fix):** `done`'s citations leg runs BEFORE
+the finishing session writes its `PLAN.md` section — the ritual is
+done-then-write-up — so a citation added in the write-up is first checked by
+the NEXT session's gate, which goes red for a line it did not write and
+cannot attribute (measured 2026-08-09 TWICE: `F6`'s post-done anchor into
+`crate/src/persist/export/ifc.rs` failed `TOOL-59`'s verify — one token, one
+wasted cycle — and the triage pass that wrote this rider then found a dead
+`2.5a` anchor from the previous day's claimless pass, which runs no gate at
+all, so the token sat unchecked until the next by-hand run). Since `commit`
+already commits `PLAN.md`
+whole, re-run the cheap citations leg inside `commit` when `PLAN.md` is in
+the pathspec, and WARN rather than refuse on a finding — a refused commit
+strands the done marker, which is the exact failure D59's helper exists to
+avoid; the point is that the author sees the broken anchor while the section
+is still theirs, not that the commit becomes a second gate. A selftest box:
+a commit whose `PLAN.md` carries a dead anchor still lands and says so.
+
 **Second while-you-are-in-there, from the 2026-08-09 triage pass
-(`IDEA-178`, left open — not this row's scope):** your own `done` will run
-`scripts/task_selftest.sh`, which asserts the LIVE `.aurora/ideas.tsv` lints
-clean — so a neighbour's same-day mint reservation or a freshly burned id
-refuses YOUR completion (measured twice finishing `TOOL-55`, 2026-08-09).
-If that happens it is queue state you do not own: wait for the reservation
-to file, or ask the user. Do not edit `ideas.tsv` to get through, and do not
-widen this row to fix the selftest — `IDEA-178`/`IDEA-180` hold that defect
-for a future pass.
+(`IDEA-178` — promoted since into `TOOL-60`, which this row now follows):**
+your own `done` runs `scripts/task_selftest.sh`, which asserted the LIVE
+`.aurora/ideas.tsv` lints clean — so a neighbour's same-day mint reservation
+or a freshly burned id refused an unrelated completion (measured twice
+finishing `TOOL-55`, 2026-08-09). `TOOL-60` owns that defect and is a dep of
+this row, so by the time this row is claimable the refusal should be
+impossible; if you still see it, that is a `TOOL-60` regression to report,
+not queue state to wait out. Either way: do not edit `ideas.tsv` to get
+through, and do not widen this row to fix the selftest.
 
 ### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
