@@ -13,6 +13,21 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-53` done (as `brightening.20260809-112439-023`): a wasm
+export with no chrome caller is now a test failure.**
+`crate/tests/registry_reachability.rs` gains `TOOL-50`'s pairing one seam out —
+every `js_name`/`pub fn` under a `#[wasm_bindgen]` item in `wasm_api.rs` must be
+named in code under repo-root `src/`, with `KNOWN_DARK` carrying a one-line
+reason per exception. **Chrome comments are stripped before matching**, which is
+what makes it bite: it found `objectCount` and `seed` named only in prose,
+beside the six the evaluation counted (`selection`, `clearSelection`, the four
+`gumballDrag*`). Eight allowlisted; wire one up and just delete its entry — a
+stale entry is deliberately NOT a failure, since the row that wires it owns the
+chrome, not this test file. **`done` was FORCED**: the citation leg is red on
+`PLAN.md:11218` inside `TOOL-55`'s brief (`scripts/task.sh:125,128`, D24), which
+predates this session and belongs to a live claim. 1181 tests (1094 lib, 7 gate,
+32 purity, 16 registry_reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-09** — **`F3a` done (as `riometer.20260809-112326-29c`): an autosave
 is no longer a save.** The boundary gains `snapshotDocument(now_ms)` — the same
 bytes `saveDocument` writes, `&self`, no `mark_saved`, no bumped `revision`

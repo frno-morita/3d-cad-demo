@@ -1,0 +1,5 @@
+owner: brightening.20260809-112439-023
+finished: 2026-08-09T11:36:18Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citation leg red on PLAN.md:11218 (scripts/task.sh:125,128) inside TOOL-55's brief -- committed before this session, section owned by the live claim onset.20260809-112414-c3a, not mine to edit. Every other leg green: cargo test 1181 passed, clippy --all-targets -D warnings clean, fmt --check clean, wasm32 check clean.

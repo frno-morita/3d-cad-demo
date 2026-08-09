@@ -1,5 +1,18 @@
-//! Every `impl Tool` must be reachable from the command registry (`TOOL-50`,
-//! promoted from `IDEA-150`).
+//! Two gates over one seam: something the crate *builds* is made *reachable* by
+//! a different file, owned by a different row, so it ships dark.
+//!
+//! - **`TOOL-50`, the first half of this file** — every `impl Tool` under
+//!   `command/tools/` is registered in `command_registry`, or the user cannot
+//!   type it.
+//! - **`TOOL-53`, the second half** — every `#[wasm_bindgen]` export in
+//!   `wasm_api.rs` is named somewhere in the chrome under `src/`, or nothing
+//!   can call it.
+//!
+//! Both scans read source text from the host, for the same reason, and both
+//! carry their own fixtures. The `TOOL-53` half has its own header above its
+//! code; everything below here to the end of this comment is `TOOL-50`.
+//!
+//! # A tool nothing registered (`TOOL-50`, promoted from `IDEA-150`)
 //!
 //! A tool becomes typeable in exactly one place: `command_registry` in
 //! `crate/src/wasm_api.rs`, which calls `runner.register::<X>` once per tool.
@@ -542,6 +555,16 @@ fn the_scan_reads_every_file_in_the_tools_directory() {
 
 /// Every `*.rs` under `root`, recursively.
 fn rust_sources(root: &Path) -> Vec<PathBuf> {
+    files_under(root, &["rs"])
+}
+
+/// Every file under `root` whose extension is in `extensions`, recursively.
+///
+/// Shared by both halves of this file: `TOOL-50` walks `crate/src` for `.rs`,
+/// `TOOL-53` walks the repo's `src/` for chrome sources. A directory read
+/// rather than a list is the property both gates are built on — a new file is
+/// covered the moment it exists, without an agent remembering to name it.
+fn files_under(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
     let mut stack = vec![root.to_path_buf()];
     let mut files = Vec::new();
 
@@ -552,7 +575,10 @@ fn rust_sources(root: &Path) -> Vec<PathBuf> {
             let path = entry.expect("cannot read a directory entry").path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
+            } else if path
+                .extension()
+                .is_some_and(|found| extensions.iter().any(|want| found == *want))
+            {
                 files.push(path);
             }
         }
@@ -798,4 +824,692 @@ fn the_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
     let pairing = pair_tools(&mutated, &wasm_api);
     assert_eq!(pairing.unregistered, ["Ray"]);
     assert_eq!(pairing.unimplemented, ["Line"]);
+}
+
+// ===========================================================================
+// `TOOL-53` — the same pairing, one seam further out: an export nothing calls
+//
+// A `#[wasm_bindgen]` export is *built* by a row that owns `wasm_api.rs` and
+// *called* by a row that owns the chrome under `src/`, and — exactly as with a
+// tool and its registration — no row owns both. So an export ships, appears in
+// the generated `pkg/aurora.d.ts`, and no user can reach it.
+//
+// **Measured, and repeatedly.** At the 2026-08-09 usability evaluation six
+// exports had zero callers: `selection` and `clearSelection` (built for the
+// object panel, never read) and the four gumball drag entry points (`4.1`
+// built them, `4.2` is the row that wires them). `1.4` shipped wireframe
+// console-only for a day, and `IDEA-150` — the row above this one — is the
+// same defect one layer in. Writing this gate found two more nobody had
+// counted: `objectCount` and `seed` are named in the chrome only inside
+// *comments*.
+//
+// # Why no other gate sees it
+//
+// - `cargo test` does not compile `wasm_api.rs` at all (it is
+//   `#[cfg(target_arch = "wasm32")]`).
+// - `cargo check --target wasm32-unknown-unknown` type-checks the export
+//   perfectly. "Nobody calls this" is not a type error; `pub` items are not
+//   dead code.
+// - `svelte-check` type-checks the calls the chrome *makes*. It has nothing to
+//   say about the ones it does not.
+// - `pkg/aurora.d.ts` lists every export, and it is generated *from* them, so
+//   it agrees with the crate by construction and is not read here.
+//
+// # Which way each judgement fails
+//
+// | Case | Read as | If the reading is wrong |
+// | --- | --- | --- |
+// | a name inside a `//`, `/* */` or `<!-- -->` comment | prose, not a caller | the export reports dark: red, not green |
+// | a `//` inside a string literal (a URL) | a comment, rest of line dropped | a real caller is lost — the export reports dark: red again |
+// | a chrome identifier that merely shares the name | a caller | a dark export passes — see "what this does not do" |
+//
+// The comment strip is what makes this bite: without it, `seed` and
+// `objectCount` pass on a sentence *about* them. It is a scanner, not a
+// lexer, so it can only ever remove *more* than it should, and removing more
+// reports an export dark. That is the loud direction.
+//
+// # What this does not do
+//
+// - **No bindgen or build-step introspection.** A text scan is this repo's
+//   pattern (`purity.rs`, `shaders.rs`, and the half of this file above), and
+//   it keeps the check on the host at zero build cost.
+// - **It does not check *how* an export is called** — arity, argument types,
+//   or that the call is live rather than behind a dead branch. One mention in
+//   chrome code satisfies it. A chrome variable that happens to share a name
+//   therefore satisfies it too, and that is accepted: the question this gate
+//   answers is "does this name appear in the product at all", which is the
+//   question that was measurably wrong six times over.
+// - **It does not fail on a *stale* allowlist entry** — an export listed as
+//   dark that the chrome has since started calling. The entry becomes a line
+//   of history rather than an error, deliberately: this file belongs to
+//   `TOOL-53`, and the row that finally wires `selection` into the panel owns
+//   the chrome, not this test. A gate that turns red on the agent doing
+//   exactly the right thing, in a file they may not edit, is a gate that gets
+//   forced past. The dead-entry check below is the other direction, and costs
+//   nobody anything: an entry naming an export that does not exist at all.
+// ===========================================================================
+
+/// The chrome: repo-root `src/`, beside `crate/`.
+///
+/// Read as text like everything else here — there is no Rust in it to link,
+/// and no JS runtime in `cargo test` to ask.
+const CHROME_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../src");
+
+/// What counts as a chrome source. `.css` and `.svg` cannot call an export.
+const CHROME_EXTENSIONS: [&str; 3] = ["js", "svelte", "ts"];
+
+/// Exports that are known to have no chrome caller, each with the reason.
+///
+/// **An entry is a declaration that the darkness is deliberate**, which is what
+/// keeps landing core-first legal: a row that owns `wasm_api.rs` and not the
+/// chrome adds its export and a line here naming the row that will call it.
+/// The reason is not decoration — it is the whole value of the list, because a
+/// bare name here is indistinguishable from an oversight nobody dares delete.
+const KNOWN_DARK: [DarkExport; 8] = [
+    DarkExport {
+        export: "clearSelection",
+        reason: "`4.1`'s deselect. No panel click or button means \"start again\" yet; \
+                 `2.5` registers the typed `SelNone` that will.",
+    },
+    DarkExport {
+        export: "gumballDragBegin",
+        reason: "`4.1` built the drag; `4.2` is the row that wires it into \
+                 Viewport.svelte, and its title says these four have no caller.",
+    },
+    DarkExport {
+        export: "gumballDragEnd",
+        reason: "`4.2`, with `gumballDragBegin`.",
+    },
+    DarkExport {
+        export: "gumballDragTo",
+        reason: "`4.2`, with `gumballDragBegin`.",
+    },
+    DarkExport {
+        export: "gumballHitTest",
+        reason: "`4.2`, with `gumballDragBegin`: the press test that decides \
+                 whether a drag moves the gumball or the camera.",
+    },
+    DarkExport {
+        export: "objectCount",
+        reason: "The panel counts `listObjects`' rows, which is the same number \
+                 with the list attached. Kept as the cheap count for a caller \
+                 that does not want the list; nothing on the board wires it.",
+    },
+    DarkExport {
+        export: "seed",
+        reason: "`D44`: the starter scene is reached in the browser through \
+                 `newDocument`, which calls it. It stays exported so a caller \
+                 can ask for the shapes without minting a document identity, \
+                 and withdrawing an accepted export is the breaking direction.",
+    },
+    DarkExport {
+        export: "selection",
+        reason: "`4.1`'s read half. Nothing in the object panel shows which row \
+                 is current yet.",
+    },
+];
+
+/// Exports that must be found *and* reached, as an anti-vacuity floor.
+///
+/// Both scans go quiet the same way `TOOL-50`'s do: one that stops matching
+/// reports no exports and no findings, which reads exactly like a clean tree.
+/// These five are the load-bearing calls of the command line, the file menu and
+/// the boot path — if any of them looks dark, a scan has broken, not the
+/// product.
+const KNOWN_REACHED: [&str; 5] = [
+    "commandInput",
+    "create",
+    "listObjects",
+    "saveDocument",
+    "setProjection",
+];
+
+/// The surface is 48 exports today. A floor, not a count: an export added by a
+/// row that owns `wasm_api.rs` must not fail this file while it is correctly
+/// called, for the reason `KNOWN_TOOLS` above is a subset assertion.
+const EXPORT_FLOOR: usize = 40;
+
+/// One export that has no caller, and why that is intended.
+struct DarkExport {
+    /// The name as JavaScript sees it: the `js_name`, or the Rust ident when
+    /// there is no rename.
+    export: &'static str,
+    /// One line: why nothing calls it, and what would.
+    reason: &'static str,
+}
+
+/// The [`KNOWN_DARK`] entry for `export`, if it has one.
+fn allowed_dark(export: &str) -> Option<&'static DarkExport> {
+    KNOWN_DARK.iter().find(|entry| entry.export == export)
+}
+
+// ---------------------------------------------------------------------------
+// Reading the two sides
+// ---------------------------------------------------------------------------
+
+/// Which lines of `source` sit inside an item carrying a `#[wasm_bindgen]`
+/// attribute.
+///
+/// Formatter-shaped, like `test_region_lines` above and for the same reason:
+/// `cargo fmt --check` is a leg of `scripts/task.sh done`, so a top-level item
+/// in this tree starts in column 0 and closes with a `}` in column 0. Nested
+/// braces are not counted, which is what keeps this from needing a string
+/// lexer — and the one place that costs anything is a raw string holding
+/// TypeScript (`typescript_custom_section`), whose own `}` ends the region
+/// early. Ending early can only *drop* exports the region would have found;
+/// dropping an export the chrome does call is invisible, and dropping one it
+/// does not is caught by [`KNOWN_REACHED`] and the dead-entry check the moment
+/// it touches anything real.
+fn wasm_bindgen_items(source: &str) -> Vec<bool> {
+    let mut inside = Vec::new();
+    let mut annotated = false;
+    let mut exported = false;
+
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        let top_level = !trimmed.is_empty() && line.len() == trimmed.len();
+
+        if top_level {
+            if trimmed.starts_with("#[") {
+                annotated = annotated || trimmed.starts_with("#[wasm_bindgen");
+                inside.push(false);
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                // A doc comment or a note above the item it belongs to. It
+                // neither starts an item nor cancels the attribute above.
+                inside.push(exported);
+                continue;
+            }
+            if trimmed == "}" {
+                exported = false;
+                inside.push(false);
+                continue;
+            }
+            // Anything else in column 0 begins an item, and the attribute run
+            // that led to it decides whether that item is exported.
+            exported = annotated;
+            annotated = false;
+        }
+
+        inside.push(exported);
+    }
+
+    inside
+}
+
+/// The name in a `js_name = ...` attribute, quoted or bare.
+fn js_name(attribute: &str) -> Option<&str> {
+    let at = attribute.find("js_name")?;
+    let rest = attribute[at + "js_name".len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// The identifier of a `pub fn` / `pub async fn` declaration on this line.
+///
+/// `pub` is the whole test for exportedness *within* a `#[wasm_bindgen]` item:
+/// a private helper beside the exports (`Aurora::add_solid`) does not cross,
+/// and `pub(crate)` is not `pub `.
+fn exported_fn(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix("pub ")?.trim_start();
+    let rest = match rest.strip_prefix("async ") {
+        Some(after) => after.trim_start(),
+        None => rest,
+    };
+    let rest = rest.strip_prefix("fn ")?.trim_start();
+    let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// Every name `wasm_api.rs` exports to JavaScript.
+///
+/// A `js_name` *is* the exported name, so it is recorded on sight and suppresses
+/// the Rust identifier below it — recording both would demand a chrome caller
+/// for `set_projection`, which does not exist in JavaScript and never will.
+fn exported_names(source: &str) -> BTreeSet<String> {
+    let exported = wasm_bindgen_items(source);
+    let mut names = BTreeSet::new();
+    let mut renamed = false;
+
+    for (index, line) in source.lines().enumerate() {
+        if !exported[index] {
+            renamed = false;
+            continue;
+        }
+
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+            continue;
+        }
+
+        if trimmed.starts_with("#[") {
+            if let Some(name) = js_name(trimmed) {
+                names.insert(name.to_owned());
+                renamed = true;
+            }
+            continue;
+        }
+
+        if let Some(ident) = exported_fn(trimmed) {
+            if !renamed {
+                names.insert(ident.to_owned());
+            }
+            renamed = false;
+            continue;
+        }
+
+        if !trimmed.is_empty() {
+            renamed = false;
+        }
+    }
+
+    names
+}
+
+/// `source` with every `//`, `/* */` and `<!-- -->` comment blanked out.
+///
+/// Comments are removed because a *sentence about* an export is not a caller,
+/// and two of the eight dark exports below were found only once this ran. See
+/// the failure table in the header: this is a scanner, so a `//` inside a
+/// string literal takes the rest of that line with it, and the worst it can do
+/// is report a real caller missing.
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("/*") {
+            let end = after.find("*/").map_or(after.len(), |at| at + 2);
+            out.push(' ');
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after.find("-->").map_or(after.len(), |at| at + 3);
+            out.push(' ');
+            rest = &after[end..];
+        } else if rest.starts_with("//") {
+            let end = rest.find('\n').unwrap_or(rest.len());
+            out.push(' ');
+            rest = &rest[end..];
+        } else {
+            let ch = rest.chars().next().expect("rest is not empty");
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+
+    out
+}
+
+/// A JavaScript identifier character. `$` is one, and `pointerMove$` is a
+/// different name from `pointerMove`.
+fn is_js_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Does `name` appear in `text` as a whole identifier?
+///
+/// Whole-word, so `pan` is not found inside `panel` and `zoom` is not found
+/// inside `zoomToFit` — the two most common exports to imagine reached by
+/// accident.
+fn mentions(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + name.len()..].chars().next();
+        !before.is_some_and(is_js_ident_char) && !after.is_some_and(is_js_ident_char)
+    })
+}
+
+/// Every chrome source, as `(path from the repo root, text)`, sorted.
+fn chrome_sources() -> Vec<(String, String)> {
+    let dir = PathBuf::from(CHROME_DIR);
+    let mut sources: Vec<(String, String)> = files_under(&dir, &CHROME_EXTENSIONS)
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            let name = path.strip_prefix(&dir).map_or_else(
+                |_| path.display().to_string(),
+                |rest| format!("src/{}", rest.display()),
+            );
+            (name, text)
+        })
+        .collect();
+    sources.sort();
+
+    // Anti-vacuity: an empty chrome would report the whole export surface dark,
+    // which is loud -- but a *moved* chrome would too, and the message should
+    // say which of the two happened.
+    assert!(
+        !sources.is_empty(),
+        "no chrome sources found under {} -- the repo's src/ is where every \
+         caller lives, so this gate has lost its other half",
+        dir.display()
+    );
+    sources
+}
+
+/// The chrome as one blob of code, comments removed.
+fn chrome_code(sources: &[(String, String)]) -> String {
+    sources
+        .iter()
+        .map(|(_, text)| strip_comments(text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The exports of `wasm_api` that `chrome` never names. Pure in both, so both
+/// directions are provoked with real sources below.
+fn dark_exports(wasm_api: &str, chrome: &str) -> Vec<String> {
+    exported_names(wasm_api)
+        .into_iter()
+        .filter(|name| !mentions(chrome, name))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_wasm_export_has_a_caller_in_the_chrome() {
+    let wasm_api = wasm_api_source();
+    let exports = exported_names(&wasm_api);
+    let sources = chrome_sources();
+    let chrome = chrome_code(&sources);
+
+    assert!(
+        exports.len() >= EXPORT_FLOOR,
+        "the export scan found only {} name(s) in {WASM_API_SRC}, and the \
+         surface has not shrunk to that -- the scan has stopped matching, and \
+         a scan that matches nothing passes this gate vacuously",
+        exports.len()
+    );
+    for known in KNOWN_REACHED {
+        assert!(
+            exports.contains(known),
+            "`{known}` is an export this gate is known to cover and the scan \
+             did not find it. If it was genuinely renamed or withdrawn, update \
+             `KNOWN_REACHED`; otherwise the export scan is now vacuous."
+        );
+        assert!(
+            mentions(&chrome, known),
+            "`{known}` is called by the chrome and the chrome scan did not see \
+             it. Either the comment strip is eating code, or {CHROME_DIR} is \
+             no longer where the callers live -- both make every other export \
+             below look dark for the wrong reason."
+        );
+    }
+
+    let dark = dark_exports(&wasm_api, &chrome);
+    let unexplained: Vec<&String> = dark
+        .iter()
+        .filter(|name| allowed_dark(name).is_none())
+        .collect();
+
+    assert!(
+        unexplained.is_empty(),
+        "{} wasm export(s) are named nowhere in the chrome:\n\n{}\n\n\
+         An export with no caller is not a feature -- it compiles, it appears \
+         in pkg/aurora.d.ts, it passes every leg of `task.sh done`, and no \
+         user can reach it. That is measured, not hypothesised: `selection`, \
+         `clearSelection` and the four gumball drag entry points all shipped \
+         this way. Either call it from something under src/, or add a \
+         `DarkExport` entry to `KNOWN_DARK` in this file with a one-line \
+         reason naming the row that will -- landing core-first is legal, \
+         landing core-first silently is what this catches.",
+        unexplained.len(),
+        unexplained
+            .iter()
+            .map(|name| format!("  {name} (exported from crate/src/wasm_api.rs)"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // The other way this can go quiet: a `mentions` that answers *yes* to
+    // everything reports nothing dark, and every check above still passes.
+    // A floor rather than an equality, because an allowlisted export becoming
+    // reachable is progress and must not turn this red -- see the header.
+    assert!(
+        !dark.is_empty(),
+        "not one of the {} allowlisted exports reads as dark. Either the chrome \
+         genuinely calls all of them -- in which case delete the entries -- or \
+         the chrome scan is matching everything and this gate now excuses the \
+         whole surface.",
+        KNOWN_DARK.len()
+    );
+
+    let dead: Vec<&str> = KNOWN_DARK
+        .iter()
+        .map(|entry| entry.export)
+        .filter(|export| !exports.contains(*export))
+        .collect();
+    assert!(
+        dead.is_empty(),
+        "`KNOWN_DARK` excuses {dead:?}, which {WASM_API_SRC} does not export at \
+         all. An entry naming nothing is an entry that will silently excuse the \
+         next export to take that name -- delete it, or fix the spelling."
+    );
+}
+
+#[test]
+fn the_chrome_scan_reads_every_source_under_src() {
+    let sources = chrome_sources();
+    let names: Vec<&str> = sources.iter().map(|(name, _)| name.as_str()).collect();
+
+    // The three files that actually hold calls today: the loader, the one
+    // wrapper every component goes through, and the canvas.
+    for expected in [
+        "src/lib/aurora/bridge.ts",
+        "src/lib/aurora/state.svelte.ts",
+        "src/lib/components/Viewport.svelte",
+        "src/main.ts",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "`{expected}` is not in the scanned set -- the walk is missing an \
+             extension or a subdirectory: {names:?}"
+        );
+    }
+    assert!(
+        names.len() >= 10,
+        "found only {} chrome source(s) under {CHROME_DIR}",
+        names.len()
+    );
+}
+
+#[test]
+fn every_known_dark_export_carries_a_reason() {
+    // The list's value is the reasons, so an empty one is a bare name with
+    // extra syntax. Checked here rather than trusted, because the failure it
+    // prevents is a reader deleting an entry they cannot evaluate.
+    for entry in &KNOWN_DARK {
+        assert!(
+            entry.reason.len() > 30,
+            "`{}` is allowlisted with no usable reason: {:?}",
+            entry.export,
+            entry.reason
+        );
+    }
+
+    // Sorted and unique, so two entries for one export cannot disagree.
+    let names: Vec<&str> = KNOWN_DARK.iter().map(|entry| entry.export).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        names, sorted,
+        "`KNOWN_DARK` is not sorted, or repeats a name"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests of the gate itself
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_export_scan_reads_bindgen_items_and_not_prose() {
+    let source = "\
+//! `pub fn documented` is not an export.
+
+use wasm_bindgen::prelude::*;
+
+pub fn free_and_unexported() {}
+
+#[wasm_bindgen]
+impl Aurora {
+    /// A doc comment naming `pub fn ghost`.
+    pub fn start(&self) {}
+
+    #[wasm_bindgen(js_name = setProjection)]
+    pub fn set_projection(&self, on: bool) {}
+
+    #[wasm_bindgen(js_name = \"quoted\")]
+    pub fn quoted_name(&self) {}
+
+    fn private_helper(&self) {}
+
+    pub(crate) fn crate_visible(&self) {}
+}
+
+impl Aurora {
+    pub fn not_exported(&self) {}
+}
+";
+    let found: Vec<String> = exported_names(source).into_iter().collect();
+    assert_eq!(found, ["quoted", "setProjection", "start"]);
+}
+
+#[test]
+fn a_bindgen_free_function_and_a_bindgen_struct_are_read_correctly() {
+    let source = "\
+#[wasm_bindgen]
+pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
+    Ok(Aurora {})
+}
+
+#[wasm_bindgen(getter_with_clone)]
+#[derive(Clone, Debug)]
+pub struct PromptState {
+    pub message: String,
+}
+
+#[wasm_bindgen]
+extern \"C\" {
+    #[wasm_bindgen(typescript_type = \"ObjectHandle\")]
+    pub type ObjectHandle;
+}
+";
+    // The async free function crosses; a field and an imported type are not
+    // functions, and `typescript_type` is not `js_name`.
+    let found: Vec<String> = exported_names(source).into_iter().collect();
+    assert_eq!(found, ["create"]);
+}
+
+#[test]
+fn the_chrome_scan_reads_code_and_not_comments() {
+    let stripped = strip_comments(
+        "// aurora.selection() is what the panel will read.\n\
+         const handle = aurora.listObjects();\n\
+         /* aurora.seed() seeds a new document.\n\
+            aurora.objectCount() counts it. */\n\
+         <!-- aurora.undo() -->\n\
+         aurora.redo();\n",
+    );
+
+    for prose in ["selection", "seed", "objectCount", "undo"] {
+        assert!(
+            !mentions(&stripped, prose),
+            "`{prose}` was named only in a comment and survived the strip: \
+             {stripped:?}"
+        );
+    }
+    for call in ["listObjects", "redo"] {
+        assert!(
+            mentions(&stripped, call),
+            "`{call}` is code and the strip ate it: {stripped:?}"
+        );
+    }
+
+    // An unterminated block comment takes the rest of the file, which is the
+    // conservative direction: everything after it reports dark.
+    assert!(!mentions(&strip_comments("/* aurora.pan()"), "pan"));
+}
+
+#[test]
+fn a_mention_is_a_whole_identifier() {
+    assert!(mentions("aurora.pan(dx, dy);", "pan"));
+    assert!(mentions(
+        "import { create } from \"../../pkg/aurora.js\";",
+        "create"
+    ));
+
+    // The near misses that would make this gate lie: a longer export
+    // containing a shorter one, and a chrome word containing an export.
+    assert!(!mentions("aurora.zoomToFit();", "zoom"));
+    assert!(!mentions("const panel = 1;", "pan"));
+    assert!(!mentions("state.selection$ = null;", "selection"));
+    assert!(!mentions("this.#preSeed();", "Seed"));
+}
+
+#[test]
+fn the_wasm_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
+    // Fixtures prove the comparison works; they do not prove it is pointed at
+    // the tree. Both mutations are in memory and neither is written to disk.
+    let wasm_api = wasm_api_source();
+    let sources = chrome_sources();
+    let chrome = chrome_code(&sources);
+
+    // One: an export added by a row that owns `wasm_api.rs` and stops there --
+    // the exact shape of every defect in the header.
+    let ghost = wasm_api.replace(
+        "impl Aurora {",
+        "impl Aurora {\n    #[wasm_bindgen(js_name = ghostExport)]\n    pub fn ghost_export(&self) {}\n",
+    );
+    assert_ne!(
+        ghost, wasm_api,
+        "the insertion matched nothing -- crate/src/wasm_api.rs no longer \
+         declares `impl Aurora {{`, so this mutation measured nothing"
+    );
+    let dark = dark_exports(&ghost, &chrome);
+    assert!(
+        dark.contains(&"ghostExport".to_owned()),
+        "a freshly added export with no caller was not reported: {dark:?}"
+    );
+    assert!(
+        allowed_dark("ghostExport").is_none(),
+        "the allowlist would have excused it, so this proved nothing"
+    );
+
+    // Two: the chrome stops calling something it calls today. This is what
+    // deleting a component looks like from here, and the export must go dark
+    // rather than stay reachable through the crate's own text.
+    let quiet = chrome.replace("commandInput", "renamedInTheChromeOnly");
+    assert_ne!(
+        quiet, chrome,
+        "the substitution matched nothing -- the chrome no longer calls \
+         `commandInput`, so this mutation measured nothing"
+    );
+    let dark = dark_exports(&wasm_api, &quiet);
+    assert!(
+        dark.contains(&"commandInput".to_owned()),
+        "the chrome stopped calling `commandInput` and the gate did not \
+         notice: {dark:?}"
+    );
+
+    // ...and the unmutated tree reports exactly what `KNOWN_DARK` says it
+    // does, so the list is measured against the tree rather than trusted.
+    let dark = dark_exports(&wasm_api, &chrome);
+    let excused: Vec<&str> = dark
+        .iter()
+        .filter(|name| allowed_dark(name).is_some())
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        dark.len(),
+        excused.len(),
+        "the real tree has dark exports outside the allowlist: {dark:?}"
+    );
 }

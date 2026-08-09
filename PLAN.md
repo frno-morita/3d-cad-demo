@@ -11230,7 +11230,7 @@ compare (`$1 "" == id ""`, or `-v id=` read through a string-typed variable) in
 `scripts/task_selftest.sh` with a `3.1`/`3.10`-shaped pair — the selftest is
 already this row's file.
 
-### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
 **Evidence.** `TOOL-50` guards exactly one seam — every `impl Tool` is
 registered in `command_registry` — and the repo's measured recurring failure
