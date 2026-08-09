@@ -998,7 +998,7 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [ ] Rhino semantics: click replaces, Shift adds, Ctrl removes, empty-click
       deselects; drag L->R = window (enclosed), R->L = crossing — the gesture
       map for that drag is decided (D60): left-drag-on-empty becomes the
-      marquee, orbit keeps its existing right-drag home
+      marquee, orbit keeps its existing right-drag home (task `2.12`)
 - [ ] Selection outlines via the 0.8 overlay pipeline (task `2.10`)
 - [x] Commands: `Delete`, `SelAll`, `SelNone`, `Hide`, `Show` — plus typed
       `Undo`/`Redo` (task `2.5`, done 2026-08-09). Performed in `App::perform`
@@ -1011,7 +1011,11 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       refuses several, naming the count — the one-slot selection (`4.1`) is
       the boundary, and the refusal becomes a selection when `selectMore`
       lands
-- [ ] `ObjectPanel.svelte` -> two-way selectable list
+- [x] `ObjectPanel.svelte` -> two-way selectable list (task `2.6`, done
+      2026-08-09) — rows highlight from `selection()` and click through the new
+      `selectObject`; the highlighted row's click deselects. One slot, one
+      truth: the core referees, so a hidden or stale row **clears** (the
+      click-on-nothing rule) rather than selecting what the pick could not
 
 ### Phase 3 — Snaps + drawing tools
 
@@ -11069,7 +11073,7 @@ in the armed state. The sentence names the count (`Delete all 14 objects? This
 cannot be undone.`), which is what tells a mis-click from an intended wipe; the
 tooltip now says it cannot be undone. Clear stays non-undoable.
 
-### 2.6 — the ObjectPanel shows and sets the selection (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+### 2.6 — the ObjectPanel shows and sets the selection (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
 **Evidence.** `crate/src/wasm_api.rs#pub fn selection` and `clearSelection`
 were built "for a chrome that wants to show which row of the object panel is
@@ -11106,6 +11110,27 @@ D12 note's territory.
    therefore dead, which is harmless (generational) but means the highlight must
    come from `selection()` *after* the drag ends, not from a value cached when
    the row was clicked.
+
+**Shipped 2026-08-09.** The panel highlights and toggles the selection, and
+both `4.3` seams above are closed. The pieces, for whoever builds on them:
+
+- **The chrome's one copy is `state.svelte.ts`'s `selection` mirror**, written
+  only by `refreshSelection()`, which `#afterModelChange` calls — so every
+  path that can change the selection (click, typed command, undo, load, drag
+  end) re-reads it, and the panel derives its highlight from the mirror's
+  string key. `gumballDragEnd` now spends the boolean `4.3` shipped: `true`
+  runs `#afterModelChange` (extents, dirty flag, re-seated selection),
+  `false` re-reads nothing.
+- **`selectObject` resolves by search, not construction.** The handle's pair
+  is read back by `crate/src/wasm_api.rs#fn get_u32` (the reading mirror of
+  `set_u32` — exact-`u32`-or-`None`, so a mangled handle selects nothing) and
+  matched against live entries; `geometry/objects.rs`'s deliberate "no
+  parts-to-id constructor" stance is untouched, because finding the entry *is*
+  the liveness check a constructor would still owe.
+- **What is selectable is what is drawn** — `App::select_all`'s rule, applied
+  by `crate/src/wasm_api.rs#fn select_by_handle`: a hidden row's click clears,
+  exactly like a viewport click on nothing. The panel does not yet *say* a row
+  is hidden — that presentation seam is noted in `2.8`'s brief below.
 
 ### 3.10 — Toolbar buttons for the six drawing tools (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
@@ -11329,6 +11354,13 @@ added, ordering this row behind the `F6b -> 2.9 -> 2.10 -> 4.5` tranche on
 `wasm_api.rs` — the evaluation ranked IFC reachability, curve deletion,
 selection feedback and copy above rename. Contention order only; nothing
 here reads their work.
+
+**A seam `2.6` leaves this row** (2026-08-09): the panel lists hidden
+objects with no visual distinction, and since `2.6` a hidden row's click
+*clears* the selection (drawn-only selectability, `App::select_all`'s rule)
+— correct, but unexplained on screen. This row rebuilds the panel rows for
+rename; give a hidden row a muted/"hidden" treatment in the same pass so
+the clear reads as "not selectable" rather than as a broken click.
 
 ### F3a — autosave stops clearing the dirty flag (promotes `IDEA-168`, user-ordered 2026-08-09) — done 2026-08-09
 
@@ -12705,6 +12737,173 @@ in a future layer/type appearance chain — so the panel verb reads as
 "override", and the boundary call takes `Option<[u8;4]>` rather than a bare
 colour, exactly `crate/src/model/element.rs#pub fn set_color_override`'s
 existing shape.
+
+### 1.8 — levels get a producer (filed from the 2026-08-09 usability evaluation, "Do now", user-accepted)
+
+**The evidence.** `crate/src/model/document.rs#pub fn add_level` and
+`crate/src/model/document.rs#pub fn levels` have zero callers outside
+document.rs's own tests — no wasm export, no command, no seed. The
+consequences compound: the `crate/src/command/tools/mint.rs#Level=` option
+that `Box`/`ExtrudeCrv` advertise resolves against the document's level list,
+so in the shipping app every typed `Level=Name` refuses against an empty
+candidate set; D43's level-relative placement machinery runs against a
+permanent empty list; and `F6`'s IFC storey structure is built "from Levels",
+so `F6b` would put the flagship export's button on a document that can only
+ever produce a level-less building — which is why `F6b` now deps this row.
+Shipped-but-unreachable, at the semantic layer that is the product's stated
+differentiator.
+
+**What done looks like.** A typed `Level` command in `1.6`'s Units shape (a
+performed command that prompts — `crate/src/wasm_api.rs#fn ask_display_unit`
+is the precedent): it lists the document's levels and creates one from a name
+and an elevation (typed after `1.7`, so the elevation reads in the display
+unit), as one `History::push` (the 1.6/F4c precedent for a non-tool document
+change). The ObjectPanel shows the document's levels with elevations in the
+display unit. End to end: create `Ground` at 0, draw a `Box` with
+`Level=Ground`, and the minted element carries the level (mint.rs already
+does, given candidates) and an IFC export carries the storey.
+
+**What it must not do.** No rename, re-elevation or deletion — each needs an
+occupancy answer (what happens to hosted elements) that should be decided on
+evidence, and D43 already states the re-elevation semantics a later row
+implements. No plan-view filtering, no Level/CPlane unification (Phase 5's,
+named by D43). Do not touch `crate/src/persist`: `F1` encodes the `Document`
+whole, so verify the level list round-trips a save and file a defect if it
+does not — the 1.6 posture.
+
+**D12 room.** Rename/re-elevate/delete arrive as additional keywords on the
+same command (additive, D12); `F5`'s one-layer-per-level DXF export and any
+future storey filter read the same `levels()` list; nothing here decides
+storey *assignment* rules beyond what `Level=` already does.
+
+### 0.7d — wheel zoom dollies toward the cursor (filed from the 2026-08-09 usability evaluation, "Do now", user-accepted)
+
+**The evidence.** `crate/src/camera.rs#pub fn zoom` scales only `distance` to
+the orbit target, and the chrome passes nothing but the notch
+(`src/lib/components/Viewport.svelte#onwheel`, "Zoom units per wheel notch") —
+so wheel zoom is pivot-centred. Every seat this product courts (Rhino,
+AutoCAD, Revit) zooms at the cursor; on a site-scale model, inspecting a
+corner is zoom-then-pan-then-zoom. Felt in the first minute of the first
+session.
+
+**What done looks like.** The world point under the cursor stays under the
+cursor through a wheel step: build the cursor ray
+(`crate/src/camera.rs#pub fn ray_from_ndc`), anchor it on the model (nearest
+raycast hit, else a stated fallback — ground plane or current pivot depth;
+decide and record here), and shift `target` toward the anchor as `distance`
+scales, keeping the existing clamps. The math is pure camera.rs, host-tested
+on the invariant that the anchor's NDC is preserved by a zoom step (within
+tolerance) and that the clamp still holds. The chrome's only change is
+passing the cursor position, crossed once at the boundary with `3.9`'s dpr
+discipline. Decide and record whether `zoom(amount)` widens or a second
+export lands beside it.
+
+**What it must not do.** No orbit/pan changes — the D52/D60 gesture map is
+untouched. No per-frame work and no camera state in the chrome (invariant 6:
+the event crosses, Rust owns the camera). No behaviour change when no cursor
+is available (programmatic zoom keeps today's meaning).
+
+**D12 room.** The anchored dolly is one pure function; Zoom Selected and any
+future walk-through mode reuse the same anchor solve rather than growing a
+second one.
+
+### 4.6 — Move and Copy as typed commands (filed from the 2026-08-09 usability evaluation, "Do now", user-accepted)
+
+**The evidence.** `crate/src/wasm_api.rs#fn command_registry` holds the six
+drawing tools, `2.5`'s tranche (`Delete`/`Hide`/`Show`/`SelAll`/`SelNone`,
+typed `Undo`/`Redo`) and `Units` — no transform verb at all. `4.5`'s brief
+above says in writing that "the command tranche is its own future row"; this
+is that row's first slice. The kernel half shipped with `4.3`
+(`crate/src/kernel/ops/transform.rs#pub fn transform_solid`), the gesture
+half is `4.5`'s; what is missing is precision: an architect does not drag a
+wall roughly into place, they type `Move`, pick a base point, and place by
+snap or typed coordinate.
+
+**What done looks like.** `Move` against `3.2`'s tool contract: base point,
+second point — both through the existing acquisition path, so osnaps, Ortho,
+typed absolute/relative/polar coordinates and (after `1.7`) unit-scaled
+numbers all work unchanged — displacing the current selection as one
+`History::push`, through `4.3`'s re-seat discipline (mesh cache, selection
+follow). `Copy` is the same acquisition sharing `4.5`'s factored clone step,
+source untouched. Both verbs walk *the selection* generically — one-slot
+solid-or-curve when this row lands — so `2.12`'s set arrives without editing
+these tools; a selected curve moves too (translating its points is pure model
+math), because refusing curves would reintroduce the asymmetry `2.9` closes.
+
+**What it must not do.** No Rotate/Scale/Mirror/Array — each is its own row
+when evidence demands, on this row's pattern. No gumball changes, no
+selection-storage changes (`2.12`'s), no edits under `crate/src/kernel` —
+`0.4n` owns `transform.rs`, and `4.3`'s surface is sufficient.
+
+**D12 room.** Base-point-plus-displacement is the acquisition shape
+Rotate/Scale/Mirror reuse — keep it a named, reusable step in the tool
+contract rather than Move-private code. Distance-locked-to-cursor-direction
+entry (Rhino's mid-drag numeric distance) is the named extension left open.
+
+### 2.13 — retire the ObjectPanel dev cards (filed from the 2026-08-09 usability evaluation, "Do now", user-accepted)
+
+**The evidence.** `src/lib/components/ObjectPanel.svelte#function addBox` and
+the footprint textarea submit through `src/lib/aurora/state.svelte.ts#addBox`
+/ `addExtrusion` straight to `crate/src/wasm_api.rs#pub fn add_box` and
+friends: no prompts, no snaps, no `Class=`/`Level=`, minting `ByCaller`
+generics — while the typed `Box`/`ExtrudeCrv` tools mint typed, provenanced
+elements through the whole semantic pipeline. Two competing ways to make a
+box, one of which bypasses the machinery the other honours; the panel's own
+header says `2.6` "inherits" the simplicity, but `2.6`'s brief above is
+selection-only. First-session confusion, and a standing invitation to build
+on the wrong path.
+
+**What done looks like.** The cards and the textarea are gone; the
+`add_box`/`add_extrusion`/`add_prism` exports and their state.svelte.ts
+wrappers are deleted — deleted, not allowlisted, because `TOOL-53`'s
+export-caller test reddens the moment the cards stop calling them and the
+typed tools cover the need. The purity.rs join-detection marker that pins the
+`crate/tests/purity.rs#Aurora::add_box` signature is repointed at another
+multi-line export *without weakening the f32 scan* (2.1a's own instruction),
+and any registry_reachability allowlist entries for the three go with them.
+The seed scene is unaffected (`GATE-1`'s path is the internal `add_solid`).
+
+**What it must not do.** Do not remove `add_solid`. Do not touch `gate.rs`
+oracles. Do not weaken the purity or reachability scans. Do not build
+replacement UI — a future inspector goes through the tool pipeline, and is
+not this row.
+
+**D12 room.** Deleting the bypass is what keeps a future inspector /
+parametric editor single-path: it will drive the same command pipeline the
+toolbar does, not a second boundary API.
+
+### 2.12 — marquee and modified click: selection grows to many (filed from the 2026-08-09 usability evaluation, "Do now", user-accepted)
+
+**The evidence.** `crate/src/wasm_api.rs#SelAll` selects only a *sole* drawn
+object and refuses two-plus naming the count — its own doc calls additive
+selection the D12 extension. D60 reserved the gesture (left-drag-on-empty:
+L->R window, R->L crossing; orbit's home is the right-drag that already
+performs it) and states "the marquee row cites this entry instead of
+re-deciding it" — this is that row. The Phase 2 checklist has carried
+Shift-add / Ctrl-remove / marquee unticked with no task id. "Select these six
+columns and delete them" is a first-day request that is unbuildable today.
+
+**What done looks like.** Selection storage becomes a set in one core-side
+home (widening the enum decision `2.9` records — the panel, outline and verbs
+all read it). Shift-click adds, Ctrl-click removes (record the exact modifier
+scheme here; D60 left it to this row). Unmodified left-drag on empty space
+stops orbiting and becomes window/crossing select per D60. The rect test is
+pure and host-tested in `pick.rs` — screen-projected object extents against
+the rect, window = fully enclosed, crossing = any intersection. `SelAll`
+selects all. `2.10`'s outline draws every member; `Delete`/`Hide`/`Show`
+walk the set as one `History::push` each; the gumball's multi-selection
+behaviour (one pivot at the set's centre, or hidden) is decided and recorded
+here.
+
+**What it must not do.** No lasso/fence. No sub-object marquee and no
+drag-ON-object meaning — D60 explicitly leaves those undecided; only
+left-drag-on-*empty* is spoken for. No touch gestures, no selection-set /
+filter UI.
+
+**D12 room.** A set-valued selection is what group selection, layer
+selection and multi-edit panel operations (`2.8`/`2.11`'s patterns applied to
+many) read later; keep membership queries on the core so those arrive as
+readers, not as second stores.
 
 ### Rules for every agent
 

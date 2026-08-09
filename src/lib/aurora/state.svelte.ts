@@ -678,6 +678,19 @@ export class AuroraState {
   wireframe = $state(false);
   objects = $state<ObjectEntry[]>([]);
   /**
+   * The selected object's handle, or `undefined` when nothing is selected.
+   *
+   * A mirror of the core's `selection()` (`2.6`), pulled after every call that
+   * can change it — a viewport or panel click, a typed command, undo, a load,
+   * a finished gumball drag — and never a second source of truth. Holding a
+   * copy anywhere else is exactly what `4.3` made wrong: a completed drag
+   * re-seats the selection onto the moved solid's *new* handle, so a value
+   * cached at click time is stale one drag later. The handle is a plain
+   * `{index, generation}` object with no `free()`, so parking it in `$state`
+   * keeps nothing wasm-owned alive.
+   */
+  selection = $state<ObjectHandle | undefined>(undefined);
+  /**
    * The command prompt, re-read after every input.
    *
    * **Pulled, never pushed.** Rust has no channel into JS (D1), so this is only
@@ -1067,6 +1080,31 @@ export class AuroraState {
   }
 
   /**
+   * Select the object a panel row names (`2.6`).
+   *
+   * The core applies its own rules — a stale, hidden or malformed handle
+   * clears instead, its click-on-nothing rule — so the selection is re-read
+   * rather than assumed from the argument (D1: pull, never push). Selection
+   * is view state, not a model edit: the object list and the dirty flag have
+   * nothing to re-read, so only the selection is pulled.
+   */
+  selectObject(id: ObjectHandle): void {
+    this.#aurora?.selectObject(id);
+    this.refreshSelection();
+  }
+
+  /**
+   * Deselect everything, taking the gumball off screen.
+   *
+   * A panel click on the already-highlighted row lands here: the core's own
+   * doc names this the call that makes a panel click mean "start again".
+   */
+  clearSelection(): void {
+    this.#aurora?.clearSelection();
+    this.refreshSelection();
+  }
+
+  /**
    * Grab the gumball handle under the pointer and start dragging it, in
    * **device pixels** — the same units `pointerMove` takes. `false` when no
    * handle is there, or the grab is degenerate and the core refused it.
@@ -1097,13 +1135,17 @@ export class AuroraState {
    * End the live gumball drag, leaving the object where it was dragged.
    * Idempotent, so `pointerup` and `pointercancel` can both land here.
    *
-   * Deliberately no `#afterModelChange`: a drag moves what is drawn, not the
-   * document — the boundary states that a save does not carry it and undo does
-   * not step it — so the object list and the dirty flag have nothing to
-   * re-read.
+   * Since `4.3` a completed drag **is a model edit**: the core answers `true`
+   * when it took an undo record — the solid replaced, the selection re-seated
+   * onto the new handle — and `false` when nothing changed (nothing was being
+   * dragged, the pointer never produced a measurable move, or the move was
+   * refused and logged). `true` is the cue to re-read what a model edit can
+   * alter: the panel's extents, the dirty flag, and the re-seated selection.
+   * `false` deliberately re-reads nothing, so a click that merely grazed a
+   * handle does not churn the panel.
    */
   gumballDragEnd(): void {
-    this.#aurora?.gumballDragEnd();
+    if (this.#aurora?.gumballDragEnd()) this.#afterModelChange();
   }
 
   /**
@@ -1692,6 +1734,12 @@ export class AuroraState {
     // formats one refresh behind.
     this.refreshDisplayUnit();
     this.refreshObjects();
+    // The selection rides every one of these paths too: a click selects, a
+    // typed command can select (`SelAll`) or delete the selected object, undo
+    // can drop one, a load replaces it, and a finished drag re-seats it onto
+    // a new handle (`4.3`). One re-read here keeps the panel highlight honest
+    // on all of them (`2.6`).
+    this.refreshSelection();
     this.modified = this.#aurora?.isModified() ?? false;
     // The autosave clock reads the same answer (P8's triggers are edits, not
     // keystrokes): each dirty read restarts the idle timer, the first arms
@@ -1736,6 +1784,17 @@ export class AuroraState {
       kind: capitalize(summary.label),
       detail: extentText(summary.extent, this.displayUnit, this.displayUnitScale),
     }));
+  }
+
+  /**
+   * Re-read which object is selected from the core.
+   *
+   * The one write to `selection`, so the mirror can only ever hold what the
+   * core last answered — see the field's declaration for why a cached copy is
+   * wrong the moment a drag ends.
+   */
+  refreshSelection(): void {
+    this.selection = this.#aurora?.selection();
   }
 
   /** Re-read the display-unit mirrors. See their declaration for the rules. */

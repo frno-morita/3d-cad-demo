@@ -3009,6 +3009,27 @@ impl App {
         self.cancel_drag();
     }
 
+    /// Select the drawn object a `{index, generation}` pair names — the panel
+    /// row's click (`2.6`), arriving through [`Aurora::select_object`].
+    ///
+    /// Resolution is a search of the live entries rather than a constructed
+    /// [`ObjectId`]: the pair came from JavaScript, so it may be stale by an
+    /// undo, a load or a slot reuse, and `geometry/objects.rs` deliberately
+    /// offers no parts-to-id constructor while a search answers the question —
+    /// finding the entry *is* the liveness check a constructor would still owe.
+    /// A pair that resolves to no live entry — or to one that is not drawn,
+    /// which is the selectability rule [`App::select_all`] states — clears the
+    /// selection instead: the viewport's own click-on-nothing rule.
+    fn select_by_handle(&mut self, index: u32, generation: u32) {
+        let target = self
+            .solids
+            .iter()
+            .filter_map(|entry| entry.object)
+            .find(|object| object.index() == index && object.generation() == generation)
+            .filter(|&object| self.scene.object_is_drawn(object));
+        self.select(target);
+    }
+
     /// Abandon a live drag, putting the object back where the model has it.
     ///
     /// **The one way a drag ends without becoming an edit**, and the reason
@@ -3382,6 +3403,31 @@ impl ObjectSummary {
 /// cross where one 64-bit number could not.
 fn set_u32(object: &js_sys::Object, key: &str, value: u32) {
     set_value(object, key, &JsValue::from_f64(f64::from(value)));
+}
+
+/// Read one `u32` field back off a plain object, refusing anything that is not
+/// exactly a `u32`: missing, non-numeric, `NaN`, negative, fractional, or out
+/// of range.
+///
+/// The reading mirror of [`set_u32`], for the *argument* direction of
+/// [`ObjectHandle`]. Refusal is `None` rather than a clamp because a mangled
+/// handle must resolve to nothing, never to whatever object a rounded or
+/// wrapped index happens to name.
+fn get_u32(object: &JsValue, key: &str) -> Option<u32> {
+    let value = js_sys::Reflect::get(object, &JsValue::from_str(key)).ok()?;
+    let number = value.as_f64()?;
+    let exact = number.trunc() == number && (0.0..=f64::from(u32::MAX)).contains(&number);
+    exact.then_some(number as u32)
+}
+
+/// The two fields of an [`ObjectHandle`], or `None` if either is malformed.
+///
+/// Malformed includes a handle-shaped object from the wrong place: this is the
+/// one spot the chrome's `{index, generation}` values re-enter Rust, so the
+/// checks live here and every consumer downstream sees only a real pair.
+fn handle_parts(handle: &ObjectHandle) -> Option<(u32, u32)> {
+    let handle: &JsValue = handle.as_ref();
+    Some((get_u32(handle, "index")?, get_u32(handle, "generation")?))
 }
 
 /// Write one field of any type onto a plain object under construction.
@@ -3955,6 +4001,29 @@ impl Aurora {
     #[wasm_bindgen(js_name = clearSelection)]
     pub fn clear_selection(&self) {
         self.inner.borrow_mut().select(None);
+    }
+
+    /// Select the object a panel row names, from the handle that row holds.
+    ///
+    /// The write that pairs with [`Aurora::selection`], and the object panel's
+    /// click (`2.6`) — the first call to send an [`ObjectHandle`] *into* the
+    /// boundary, the argument direction the handle's module header reserved
+    /// room for. Selecting here is exactly a viewport click on the object: the
+    /// gumball attaches, and a hover or live drag about the old selection is
+    /// discarded ([`App::select`]).
+    ///
+    /// A handle that is malformed, no longer names a live object, or names one
+    /// that is hidden **clears the selection** instead — the click-on-nothing
+    /// rule, and [`App::select_all`]'s "what is selectable is what is drawn".
+    /// The chrome re-reads [`Aurora::selection`] afterwards rather than
+    /// assuming the argument took (D1: pull, never push).
+    #[wasm_bindgen(js_name = selectObject)]
+    pub fn select_object(&self, id: ObjectHandle) {
+        let mut app = self.inner.borrow_mut();
+        match handle_parts(&id) {
+            Some((index, generation)) => app.select_by_handle(index, generation),
+            None => app.select(None),
+        }
     }
 
     /// Switch the Ortho constraint on or off.

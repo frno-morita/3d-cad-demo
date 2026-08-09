@@ -13,6 +13,23 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`2.6` done + second usability "Do now" filing tranche (as
+`keogram.20260809-214201-709`).** The panel shows and sets the selection:
+rows highlight from the core's `selection()` via a `state.svelte.ts` mirror
+only `refreshSelection()` writes (called in `#afterModelChange`, so click /
+command / undo / load / drag-end all re-read); a row click selects through
+new `selectObject`, the highlighted row's click deselects. Handle re-entry is
+`wasm_api.rs#get_u32` (exact-u32-or-`None`) + a live-entry *search* —
+`objects.rs`'s no-constructor stance untouched; hidden/stale rows **clear**
+(`select_all`'s drawn-only rule; presentation seam noted in `2.8`'s brief).
+`gumballDragEnd` now spends `4.3`'s bool: `true` → `#afterModelChange`.
+Filed per the evaluation, user-accepted: `1.8` Levels producer (F6b deps it —
+IFC needs real storeys), `0.7d` zoom-at-cursor, `4.6` Move/Copy, `2.13` dev-
+card retirement, `2.12` marquee/multi-select; chain rewired `1.7 -> 1.8 ->
+F6b -> 2.9 -> 0.7d`, `4.5 -> 4.6 -> 2.8`, `2.11 -> 2.13 -> 2.12 -> TOOL-56`;
+three waivers went stale as real paths and were deleted. 1257 tests
+(1168 lib, 7 gate, 32 purity, 18 reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-09** — **Usability evaluation pass + user-ordered "Do now" (as
 `borealis.20260809-210729-90f`, no claim, docs only).** Report relayed in
 full; the user then ordered the filings. Four rows woven into the

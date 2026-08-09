@@ -63,6 +63,13 @@
     const scale = aurora.displayUnitScale;
     aurora.addExtrusion(footprint.map((v) => v * scale), 0, extrudeHeight * scale);
   }
+
+  // The selected row's key, from the core's answer and nothing else (`2.6`):
+  // `aurora.selection` is re-pulled after every event that can change it —
+  // including a gumball drag, which re-seats the selection onto the moved
+  // object's *new* handle — so deriving from it here is what keeps the
+  // highlight honest where a value cached at click time would go stale.
+  const selectedKey = $derived(aurora.selection ? objectKey(aurora.selection) : undefined);
 </script>
 
 <aside class="bg-card flex w-72 shrink-0 flex-col gap-3 overflow-y-auto border-l p-3">
@@ -136,14 +143,31 @@
           Keyed on the handle's string form, not on the handle: an object id is
           a `{index, generation}` value since `2.1a`, and two of them naming one
           object are `!==`, so keying on the value itself would make the key
-          identity rather than identity the key.
+          identity rather than identity the key. The highlight compares the
+          same string form, for the same reason.
+
+          A row click selects; clicking the highlighted row deselects — the
+          panel's "start again", per `clearSelection`'s own doc. The core is
+          the referee (`2.6`): a hidden or stale row clears instead of
+          selecting, exactly like a viewport click on nothing.
         -->
         {#each aurora.objects as object (objectKey(object.id))}
-          <li class="bg-muted/40 rounded-md px-2 py-1.5 text-xs">
-            <span class="font-medium">{object.kind}</span>
-            <span class="text-muted-foreground block font-mono text-[11px]">
-              {object.detail}
-            </span>
+          {@const key = objectKey(object.id)}
+          {@const selected = key === selectedKey}
+          <li>
+            <button
+              type="button"
+              class="w-full rounded-md px-2 py-1.5 text-left text-xs transition-colors {selected
+                ? 'bg-primary/15 ring-primary/50 ring-1'
+                : 'bg-muted/40 hover:bg-muted/70'}"
+              title={selected ? "Deselect" : "Select"}
+              onclick={() => (selected ? aurora.clearSelection() : aurora.selectObject(object.id))}
+            >
+              <span class="font-medium">{object.kind}</span>
+              <span class="text-muted-foreground block font-mono text-[11px]">
+                {object.detail}
+              </span>
+            </button>
           </li>
         {/each}
       </ul>
