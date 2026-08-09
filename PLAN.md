@@ -253,6 +253,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D57 | **The selection set lives in session/app state, not in the `Document`** | User-directed 2026-08-08, answering `IDEA-141` as (a) over (b) document-state. Clicks are not commands: a Document-side set either dirties the one-record-per-command undo ring (`1.2`) or resurrects a stale selection when a snapshot restores, and the CAD convention (Rhino) is that undo never replays selection. `2.3`'s visibility argument does not transfer — Hide/Show ARE commands mutating document state; selecting is the gesture that precedes one. The set keys generational `ObjectId`s and is pruned against the document on every model change, so a restored snapshot cannot leave it pointing at dead or reissued ids (`1.5a` is the reuse evidence). The four Phase-2 selection features (click-replaces/Shift-adds, Delete/SelAll/Hide-selected, outlines, two-way ObjectPanel) remain unfiled by choice; whoever files them reads this row first. |
 | D58 | **`PERSISTENCE.md` and `opencode.json` are tracked. What AGENTS.md cites as enforced must be in the repository, and a design record no row owns is still the repo's to keep** | User-directed 2026-08-08, answering `IDEA-153` and `IDEA-155` as commit-both. Both files were untracked since creation: one `git clean -fd` would have destroyed the F-track's only design record (~40 doc-comment citations from `crate/src/persist` point at it), and the push/amend/rebase denial AGENTS.md presents as config-enforced existed only in this working copy. Committed by the triage session the user ordered it of; `opencode.json` was read before committing — permission patterns only, no secrets. Neither file gains an owning row: PERSISTENCE.md stays editable the way PLAN.md is (D32's rule), and opencode.json changes are the user's. |
 | D59 | **Finishing commits go through a `task.sh commit` helper that refuses (or drops and reports — `TOOL-55` decides and records which) any SOURCE path a live foreign claim holds; the D56 marker `git add` and `IDEA-157`'s `finished-by:` line move inside it** | Settles `IDEA-163`, user choice **(c)** 2026-08-09, over (a) prose-only and (b) commit-at-done. The evidence that reshaped the options: `.aurora/done/F2` says `finished: 2026-08-08T20:31:44Z` and fe095c8 landed 20:39:37Z — the sweep of `1.4`'s half-written `state.svelte.ts` happened **8 minutes** after `done`, inside a fully compliant ending ritual, and `1.4`'s session (minted 20:37:02Z) had claimed and begun editing the moment F2's marker unblocked the row. So (b) cannot close the window by construction — dependents unblock at the marker, which `done` writes minutes before any commit can land, and no rule was broken so no rule change fixes it. (a) names the correct *behaviour* through the mechanism that measurably fails: prose duties under load are how D35 was violated twice after being written down and how D45's recipe was broken by every finishing agent until D56. (c) is (a) mechanized at the only moment it binds — the helper builds the pathspec from the claim's `files:` plus the coordination files that actually changed, refuses a source path another live claim holds, runs the D56 marker `git add` itself, and writes `finished-by:` when the resolved caller's stem differs from the lock's. The shared docs stay committed whole under D45's name-the-sweep duty — the refusal is for source files only. Caveat named at decision time: a refused path means your finished edits to it ride the neighbour's later commit, an attribution smear in the harmless direction (no half-written HEAD, no wrongly blamed CI), documented by the report line D54 already requires. |
+| D60 | **The viewport gesture map is Rhino's: when Phase 2's marquee lands, an unmodified left-drag on empty space becomes window/crossing select (L->R window, R->L crossing), and orbit's home is the right-drag that already performs it — until then left-drag keeps orbiting as a placeholder** | Recorded from the 2026-08-09 usability evaluation, user-directed, because gestures are the one accepted-input surface with no registry to reserve forms in: D12's "reserve rather than accept" is enforced mechanically for typed syntax (`parser.rs` reserves `@`), while a drag mapping is only whatever `src/lib/components/Viewport.svelte#function modeFor` returns that day, so every 2.x row that ships builds muscle memory on the current mapping with nothing recording that it is provisional. Today an unmodified left-drag orbits, and the Phase 2 checklist promises "drag L->R = window (enclosed), R->L = crossing" — two statements that collide the day marquee lands, and the collision was on course to be resolved silently by whoever built it. Resolving it toward Rhino now costs nothing: v0 has no installed base, and the orbit's destination already exists — `src/lib/components/Viewport.svelte#Right *drag* still orbits`, recorded at D52 as Rhino's own convention — so the change is a deletion of one placeholder meaning, not a relocation. Resolving it later is a primary-gesture behaviour change after habits and docs accrete. What this does NOT decide: drag starting ON an object (sub-object marquee vs a future direct-drag-move), touch gestures, and the modifier scheme for add/remove during a marquee — those belong to the marquee row's design, bounded by this entry only in that left-drag-on-empty is spoken for. Constrains no live row: `2.9`/`2.10`/`4.5`/`2.11` leave `modeFor` alone, and the marquee row cites this entry instead of re-deciding it. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -995,8 +996,10 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [ ] Sub-object selection (face/edge/vertex) — now natural because topology
       exists
 - [ ] Rhino semantics: click replaces, Shift adds, Ctrl removes, empty-click
-      deselects; drag L->R = window (enclosed), R->L = crossing
-- [ ] Selection outlines via the 0.8 overlay pipeline
+      deselects; drag L->R = window (enclosed), R->L = crossing — the gesture
+      map for that drag is decided (D60): left-drag-on-empty becomes the
+      marquee, orbit keeps its existing right-drag home
+- [ ] Selection outlines via the 0.8 overlay pipeline (task `2.10`)
 - [x] Commands: `Delete`, `SelAll`, `SelNone`, `Hide`, `Show` — plus typed
       `Undo`/`Redo` (task `2.5`, done 2026-08-09). Performed in `App::perform`
       behind a finish-first reorder, each model-changing arm taking its own
@@ -1076,7 +1079,7 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] Constant screen size via `pixels_per_metre_at` (perspective depends on
       distance to gumball origin; ortho is constant) — the detail most
       implementations get wrong
-- [ ] Numeric entry mid-drag, Alt-drag copy, relocate, align to
+- [ ] Numeric entry mid-drag, Alt-drag copy (task `4.5`), relocate, align to
       Object/CPlane/World — `relocate` and `align_to` landed with `4.0`, and
       numeric entry has its seam (`Drag::transform` takes a `DragDelta` the
       pointer and the command line both build); what is left is the *UI*, which
@@ -11321,6 +11324,12 @@ for levels needs level UI that does not exist.
 **D12 room.** The same export shape serves the future properties panel
 (`PropertySet` editing) — one set-by-element-id pattern, not a per-field API.
 
+**Dep widened 2026-08-09 (usability evaluation, user-directed):** `4.5`
+added, ordering this row behind the `F6b -> 2.9 -> 2.10 -> 4.5` tranche on
+`wasm_api.rs` — the evaluation ranked IFC reachability, curve deletion,
+selection feedback and copy above rename. Contention order only; nothing
+here reads their work.
+
 ### F3a — autosave stops clearing the dirty flag (promotes `IDEA-168`, user-ordered 2026-08-09) — done 2026-08-09
 
 **Evidence.** `crate/src/wasm_api.rs#fn save` is the boundary's only encoder
@@ -11633,6 +11642,11 @@ carry.
 
 **D12 room.** The named extension is `PERF-1`: the skip-on-revision-stamp
 logic lands in the moved producers, host-testable, instead of in the monolith.
+
+**Dep widened 2026-08-09 (usability evaluation, user-directed):** `2.11`
+added — the usability tranche (`F6b`, `2.9`, `2.10`, `4.5`, `2.8`, `2.11`)
+lands on `wasm_api.rs` before this split so the move carries the finished
+producers, and `F6b` no longer waits on `PERF-1`. Contention order only.
 
 ### PERF-1 — a revision stamp, so an idle frame stops paying O(model) (filed from the 2026-08-09 general evaluation pass)
 
@@ -12500,6 +12514,20 @@ workflow GlobalId stability exists to protect.
 **Must not.** No changes under `crate/src/persist` — `F7` owns that directory
 for the DXF importer, and the export surface is complete. No `.ifczip`.
 
+**Resequenced 2026-08-09 (usability evaluation, user-directed).** The
+`PERF-1` dep was contention ordering, not semantics — nothing here reads the
+revision stamp — and it queued the flagship export behind a refactor
+(`TOOL-56`) and a perf row. Deps are now `F6, 2.7, 1.7`: IFC reaches the menu
+straight after the first-hour keyboard/units fixes, and the rest of the
+`wasm_api.rs` chain (`2.9 -> 2.10 -> 4.5 -> 2.8 -> 2.11 -> TOOL-56 ->
+PERF-1`) orders itself behind this row instead. **Rider from the same
+evaluation (finding 11):** if this row grows an export-options dialog, surface
+`exportDxf`'s two hardcoded options in it too —
+`src/lib/aurora/state.svelte.ts#LayerPolicy.PerLevel` passes constants and
+`FileMenu.svelte`'s comment documents the missing dialog — but a plain menu
+entry in `F4b`'s shape owes no dialog and stays the cheaper right answer
+until a second option-taking format exists.
+
 ### F7 — DXF import, the parser half (filed 2026-08-08) … done 2026-08-09
 
 **Evidence.** PERSISTENCE.md §6.5: DXF in is the first importer —
@@ -12552,6 +12580,131 @@ the named extension — `import_dxf` records the declared unit rather than
 consuming it, so the override is an additive parameter when the chrome asks
 for it. Underlay display later replaces curve-minting for reference-only
 imports; the neutral `DxfDrawing` is built for exactly that consumer.
+
+**Dep widened 2026-08-09 (usability evaluation, user-directed):** `PERF-1`
+added explicitly. It was transitive through `F6b` until F6b resequenced ahead
+of the `wasm_api.rs` chain, and without it this row would race `TOOL-56` and
+`PERF-1` on that file. Import stays at the tail deliberately — the same
+evaluation ranked IFC reachability (F6b) above import, and nothing here is
+blocked on semantics.
+
+### 2.9 — drawn curves join the pick (filed from the 2026-08-09 usability evaluation, user-ordered)
+
+**The evidence.** `crate/src/scene.rs#pub fn raycast` intersects meshes only,
+and `crate/src/wasm_api.rs#fn delete_selection` deletes through the
+solid-backed selection — while `crate/src/wasm_api.rs#fn draw_curves` draws
+every document curve each frame. So a drawn curve is visible, saved (`F1b`),
+zoomed-to (`2.4`), and neither selectable nor deletable: a mis-drawn polyline
+exits only via Undo past the good work that followed it, or the
+Clear-everything wipe. The sharpest data-loss edge the evaluation found. The
+primitive already exists: `crate/src/pick.rs#pub fn ray_segment_nearest`,
+consolidated by `3.0a` for exactly this kind of caller.
+
+**What done looks like.** A click's ray tests document curves beside meshes —
+nearest hit wins across both kinds, pixel-ranked against the pick radius the
+way snaps rank — and a selected curve reaches typed `Delete` (and `2.7`'s
+Delete key, which lands earlier in the chain) as one `History::push`, so
+Ctrl+Z restores exactly the curve. Curve hit-testing lives in `pick.rs` where
+the host tests it (D40). **The one design decision, made in the open:** where
+a selected curve lives — the one-slot selection widening to an enum over
+solid/curve, or a parallel slot — decides how `2.10`'s outline and the
+gumball read "selected"; record the choice in this section when taken.
+
+**What it must not do.** No gumball on curves: a curve transform is not
+`4.3`'s `transform_solid`, so selecting a curve shows no gumball rather than
+a broken one. No multi-select (one-slot until `selectMore`). No edits to
+`2.7`'s chrome files — the key binding arrives there; this row makes the
+typed path and the click path work.
+
+**D12 room.** The hit result should name curve id + segment index, not just a
+point — per-segment osnaps and a future curve-edit tool read the same answer.
+
+### 2.10 — selection outline: the overlay's promised fourth producer (filed from the 2026-08-09 usability evaluation, user-ordered)
+
+**The evidence.** `crate/src/wasm_api.rs#fn rebuild_overlay`'s header names
+four intended producers — the line reads "wireframe, selection outline,
+gumball, snap markers" (`crate/src/wasm_api.rs#selection outline`) — and
+three exist. PLAN.md's Phase 2 checklist carries the unticked "Selection
+outlines via the 0.8 overlay pipeline". Click an object today and the only
+feedback is a gumball at its pivot: in a dense scene nothing says *which*
+object answered. Rhino's highlight is reflex-level feedback.
+
+**What done looks like.** The selected solid's edges draw in a highlight
+colour through the existing overlay path — `crate/src/wasm_api.rs#fn
+draw_wireframe` filtered to the selection is the pattern — depth-tested like
+the wireframe, distinct from `CURVE_COLOR`, gone on deselect, and still
+legible with wireframe mode on.
+
+**What it must not do.** No new pipeline (the 0.8b overlay path takes it), no
+change to selection semantics, and no pre-building `PERF-1`'s skip logic —
+the stamp is that row's, later in the chain (D12's bound: leave room, do not
+build it).
+
+**D12 room.** One highlight-colour constant beside the existing overlay
+colours, so a later theme and `2.11`'s colour work find one home; Phase 2
+sub-object selection wants face/edge subsets of the same walk — filter the
+producer, do not fork it.
+
+### 4.5 — Copy exists: Alt-drag lands the gumball drag on a clone (filed from the 2026-08-09 usability evaluation, user-ordered)
+
+**The evidence.** The registry holds no Move, Copy, Rotate, Scale, Mirror or
+Array — the gumball is the only transform in the product — and the Phase 4
+checklist has carried "Alt-drag copy" unticked with no row. A house has
+repeated elements (columns, identical walls); each is redrawn from prompts
+today, which is the workflow gap that most separates demo from tool. The
+kernel half shipped with `4.3`: `crate/src/kernel/ops/transform.rs#pub fn
+transform_solid` builds a transformed image fresh, and
+`crate/src/wasm_api.rs#fn end_gumball_drag` is the working template for "a
+gesture lands as one undoable edit".
+
+**What done looks like.** Alt held at the press — only the chrome knows
+buttons and modifiers (`src/lib/components/Viewport.svelte#function modeFor`'s
+side), so `gumballDragBegin` grows a clone flag the chrome passes — duplicates
+the selected element with its solid, and the drag lands on the *clone* as one
+`History::push`; the source never moves. The clone's metadata follows `4.3`'s
+re-seat discipline (mesh cache, selection move to the clone); a refusal
+(singular, mirror, arc under non-similarity) leaves no half-clone. Decide and
+record here: whether the clone keeps the source's name verbatim or clears it
+(`2.8` gives names a producer earlier in the chain; a silently duplicated
+name is a labelling defect in exports).
+
+**What it must not do.** No typed `Copy`/`Move` command — the command tranche
+is its own future row against `3.2`'s tool contract; this row is the gesture
+only. No multi-select. No edits under `crate/src/kernel` — `0.4n` owns
+`transform.rs`, and the kernel surface `4.3` shipped is sufficient.
+
+**D12 room.** Factor "duplicate an element with its solid" so the typed
+command tranche calls the same step — the gesture and the command must not
+grow two clone paths.
+
+### 2.11 — colour gets a producer (filed from the 2026-08-09 usability evaluation, user-ordered)
+
+**The evidence.** `crate/src/model/element.rs#pub fn set_color_override` has
+zero callers outside tests, while the whole read side shipped: `F4a` carries
+the override to glTF (`crate/src/persist/export/gltf.rs#color_override`), DXF
+and IFC read it, `F1` round-trips it, and the viewport resolves it into
+`ObjectData` already (`crate/src/geometry/objects.rs#pub fn from_element`).
+This is the repo's recurring failure shape — shipped-but-unreachable — one
+level up: reachable by no *write* path. `F4a`'s work is invisible to every
+user until something can set a colour.
+
+**What done looks like.** The ObjectPanel row sets and clears the override
+(`2.8`'s rename pattern: panel edit -> boundary call -> `History::push` gated
+on *changed* -> mirror refresh), undoably, visible in the viewport
+immediately through the existing sync path. Clearing is a first-class action
+returning the element to the class default, not a set-to-white.
+
+**What it must not do.** Override channel only — never final authority (F0a's
+posture; D20's later layer/type inheritance resolves *under* it, additively).
+No colour-picker dependency (D22: no new packages — a small fixed palette or
+a hex field). No per-frame colour uploads: a change rides the same dirty path
+the rename does.
+
+**D12 room.** F0a already names the extension — the override is one channel
+in a future layer/type appearance chain — so the panel verb reads as
+"override", and the boundary call takes `Option<[u8;4]>` rather than a bare
+colour, exactly `crate/src/model/element.rs#pub fn set_color_override`'s
+existing shape.
 
 ### Rules for every agent
 

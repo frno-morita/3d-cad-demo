@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **Usability evaluation pass + user-ordered "Do now" (as
+`borealis.20260809-210729-90f`, no claim, docs only).** Report relayed in
+full; the user then ordered the filings. Four rows woven into the
+`wasm_api.rs` chain: `2.9` curves join the pick/Delete, `2.10` selection
+outline, `4.5` Alt-drag copy, `2.11` colour producer. `F6b` resequenced off
+`PERF-1` to `F6,2.7,1.7` (user choice: flagship IFC lands straight after the
+first-hour fixes); `F7a` gains `PERF-1` explicitly, `2.8` += `4.5`, `TOOL-56`
++= `2.11`, `2.9` += done `TOOL-32` (pick.rs), one spent waiver deleted. D60
+records the Rhino gesture map: left-drag-on-empty is the future marquee,
+orbit keeps its shipped right-drag home. Chain now: `2.6 -> 2.7/1.7 -> F6b ->
+2.9 -> 2.10 -> 4.5 -> 2.8 -> 2.11 -> TOOL-56 -> PERF-1 -> F7a`. 1257 tests
+(1168 lib, 7 gate, 32 purity, 18 reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-09** — **`4.3` done (as `substorm.20260809-194704-4c3`).** A gumball
 drag is a model edit: `kernel/ops/transform.rs#transform_solid` maps every
 vertex **and carrier** of a `Solid` through a `DAffine3`, and
