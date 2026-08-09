@@ -37,6 +37,16 @@
 //! machinery: nothing is tessellated, nothing narrows to f32, and no section is
 //! cut, because a cut is solid ∩ plane and that is Phase 6's.
 //!
+//! `F7` added the first **importer** beside the exporters: [`import_dxf`]
+//! parses foreign ASCII DXF into a neutral [`DxfDrawing`] — model-space f64
+//! linework in metres — whose closed boundaries [`DxfDrawing::footprints`]
+//! hands to the drawing tools as flat rings. It follows this module's loading
+//! posture, not its writing one: the bytes are hostile (§4.3.3), every refusal
+//! is a typed [`DxfImportError`], and what cannot be carried is either refused
+//! by name (curves beyond the kernel) or skipped *on the record* — see the
+//! `import` module header for the rule. The app hook (open/drag-drop,
+//! `History::push`) is a separate filing on `F2`'s surface.
+//!
 //! Still outside: **nothing here crosses to JavaScript** (`F2`), nothing goes to
 //! storage (`F3`), and IFC is not written (`F6`). What `F1` adds is one pure
 //! function each way, host-tested, with the properties below.
@@ -162,6 +172,7 @@ mod error;
 mod export;
 mod file;
 mod head;
+mod import;
 mod topo;
 mod view;
 mod wire;
@@ -178,3 +189,7 @@ pub use export::{
 };
 pub use file::{decode, encode, DocumentFile, DOC, TOPO, VIEW};
 pub use head::{DocumentId, Head, RevisionHash, SchemaVersion, Timestamp, WriterVersion};
+pub use import::{
+    import_dxf, ChainVertex, DxfDrawing, DxfEntity, DxfGeometry, DxfImportError, DxfUnit,
+    Footprint, FootprintError, SkippedEntities,
+};
