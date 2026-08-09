@@ -24,8 +24,13 @@ form. Session ran the user-ordered orchestration evaluation first: filed
 `TOOL-55` (D59 — IDEA-163 resolved (c), a `task.sh commit` helper refusing
 live-claimed source paths, absorbing IDEA-157's `finished-by:`), fixed the
 callerless `done`/`release` in the task-coordination skill (IDEA-161), and
-opened AGENTS.md's stem vocabulary (D53's wording). 1166 tests pass (1087 lib,
-7 gate, 32 purity, 8 registry_reachability, 11 shaders, 5 undo, 16 doc).
+opened AGENTS.md's stem vocabulary (D53's wording). Post-sign-off (user
+report "opencode didnt exit"): the session-exit plugin dispatched the KEYBIND
+name `app_exit` where the TUI executes the COMMAND id `app.exit` (measured in
+the 1.18.13 bundle: keybind→command map, palette entry, verbatim dispatch),
+a silent 200-OK no-op — fixed with failure logging and a +3s retry; loads
+next launch. 1166 tests pass (1087 lib, 7 gate, 32 purity,
+8 registry_reachability, 11 shaders, 5 undo, 16 doc).
 
 **2026-08-09** — **`F4c` done (as `substorm.20260809-083120-c16`): every solid
 is a document element.** `add_solid` now routes through `mint.rs`'s
