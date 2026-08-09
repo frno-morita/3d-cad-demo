@@ -13,6 +13,20 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`2.5` done (as `substorm.20260809-095956-057`): typed
+`Delete`/`Hide`/`Show`/`SelAll`/`SelNone`/`Undo`/`Redo`**, performed in
+`App::perform`, which now finishes the session *before* the arms (typed `Undo`
+must pass `rewind`'s running-command refusal); `Delete`/`Hide`/`Show` each
+`History::push` (F4c's pattern), and a performed refusal rides
+`settle`→`dispatch`→`commandInput` into `PromptState.error`. `Delete` diffs
+referenced solids across `remove_element`, sweeps orphans via `remove_solid` +
+`TessCache::invalidate`. Decided: Clear stays non-undoable; `SelAll` selects a
+sole drawn object and refuses several (one-slot selection, widens with
+`selectMore`); `Lock` stays unregistered. Session ran the evaluation pass
+first, then user-ordered follow-ups: 1.6 re-chain, IDEA-168 promotion,
+PERF-1/TOOL-56 filings. 1166 tests pass (1087 lib, 7 gate, 32 purity,
+8 registry_reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-09** — **`TOOL-54` done (as `meridian.20260809-091415-2a3`): `lint`
 stops accusing filed ids.** The mint landed-filter's `printf | grep -q` dies of
 SIGPIPE past the 64 KB pipe buffer (srcs are ~1.1 MB; measured rc=141 with the

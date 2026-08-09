@@ -43,12 +43,13 @@ not this section's: `next`'s topmost row is the pick.
 The repo is a working v0 drawing tool, typed-first like Rhino: six drawing
 commands (`Line`, `Polyline`, `Rectangle`, `Circle`, `Box`, `ExtrudeCrv`) with
 osnaps, Ortho/Planar constraints and rubber-band preview; click selection with
-a gumball that draws (its drag reaches the model only at `4.3`); undo/redo;
+a gumball that draws (its drag reaches the model only at `4.3`); undo/redo,
+typed and chorded, plus per-object `Delete`/`Hide`/`Show` since `2.5`;
 save/load/autosave with recovery; and glTF/OBJ/STL export. Since `F4c` every
 solid — the starter scene included — is a typed document element, so what is
 on screen is what exports and what a save round-trips. What it is *not* yet:
-graphical tool discovery (`3.10`), per-object delete/hide (`2.5`), or any
-Phase 5-7 modelling beyond extrusion.
+graphical tool discovery (`3.10`), or any Phase 5-7 modelling beyond
+extrusion.
 
 Everything the renderer receives is now in **render space**: vertices from
 `tess.rs`, `view_proj` and `camera_pos` folded in `renderer.rs`, and
@@ -992,7 +993,17 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [ ] Rhino semantics: click replaces, Shift adds, Ctrl removes, empty-click
       deselects; drag L->R = window (enclosed), R->L = crossing
 - [ ] Selection outlines via the 0.8 overlay pipeline
-- [ ] Commands: `Delete`, `SelAll`, `SelNone`, `Hide`, `Show`, `Lock`
+- [x] Commands: `Delete`, `SelAll`, `SelNone`, `Hide`, `Show` — plus typed
+      `Undo`/`Redo` (task `2.5`, done 2026-08-09). Performed in `App::perform`
+      behind a finish-first reorder, each model-changing arm taking its own
+      `History::push` (F4c's pattern); refusals ride `PromptState.error`
+      through `commandInput`. Clear stays non-undoable — the decision that row
+      was assigned, taken deliberately. `Lock` stays unregistered: `Element`
+      has no lock field yet, and a registered name with nothing behind it is a
+      mode the user cannot use. `SelAll` selects a *sole* drawn object and
+      refuses several, naming the count — the one-slot selection (`4.1`) is
+      the boundary, and the refusal becomes a selection when `selectMore`
+      lands
 - [ ] `ObjectPanel.svelte` -> two-way selectable list
 
 ### Phase 3 — Snaps + drawing tools
@@ -10829,6 +10840,112 @@ storage. No per-element or per-field units. Do not touch `crate/src/persist`.
 unit variants and parse-table entries, not as new architecture — name the
 variant, add the format arm, done.
 
+**Re-chained 2026-08-09, user-ordered (general evaluation pass).** This row's
+old position — last, behind `2.6 <- 4.2/4.3 <- 2.4/F5b <- 3.9` — was
+wasm_api.rs file-overlap accounting, not logic, and it parked the worst
+first-contact defect at the end of the wave. Deps are now `2.5,1.0`, so it is
+the chain's head; `3.9` follows it (via `F3a`). The `F3 + 1.6` waiver in
+`tasks.tsv` records the state.svelte.ts ordering this re-chain retired.
+
+### F3a — autosave stops clearing the dirty flag (promotes `IDEA-168`, user-ordered 2026-08-09)
+
+**Evidence.** `crate/src/wasm_api.rs#fn save` is the boundary's only encoder
+and unconditionally calls `crate/src/wasm_api.rs#fn mark_saved`; `F3`'s
+autosave (`src/lib/aurora/state.svelte.ts`, `autosaveNow`) uses it, and its
+own comment records the trade — "an autosave is a save … this row may not
+change Rust". So the FileMenu dot and the `beforeunload` guard now mean "not
+yet in any durable copy" rather than "differs from your file": a user who
+opened `tower.aurora`, edited, and sees no dirty dot can close believing the
+on-disk file is current when only OPFS is. Data-loss-shaped, on exactly the
+file-based seat architects live in.
+
+**What done looks like.** The boundary gains a read-only encode — same bytes,
+no `mark_saved`, no head mutation (the revision bump is `save`'s; an autosave
+that bumped `revision` would fork lineage semantics) — and `autosaveNow` calls
+it. `isModified` then answers "differs from the last *explicit* save/load",
+the dot reappears after an autosave-only session, and `beforeunload` warns
+again. The `AutosaveScheduler`'s stand-down rules in
+`src/lib/aurora/persistence.ts` are re-read against the new meaning of clean
+(a document continuously dirty across autosaves must not re-arm the ceiling
+forever — that is why the scheduler file is in this row's list).
+
+**Must not.** Do not make autosave a second header-writing save path; do not
+touch `crate/src/persist` (encode is already pure — the change is which
+boundary caller marks saved); do not change recovery's "autosave newer than
+explicit save" rule, which this row makes *more* often true, not differently
+true.
+
+**D12 room.** None claimed beyond `IDEA-168`'s own: a later "snapshot to
+service" caller wants exactly this read-only encode, and it arrives as a new
+caller of the same export.
+
+### TOOL-56 — split `wasm_api.rs`: the pure half moves out (filed from the 2026-08-09 general evaluation pass)
+
+**Evidence.** `crate/src/wasm_api.rs` is ~3,700 lines and named by seven of
+the eight rows in the current blocked chain — the chain *is* file contention,
+not logic (measured in the 2026-08-09 evaluation). It is also the one module
+no host runner compiles (D40), so its logic accumulates untested: `IDEA-162`
+(save-head composition) and `IDEA-164` (`draw_curves`' closing side) both name
+specific stranded lines. `2.1b` set the precedent and the destination pattern:
+pure bookkeeping moved to `crate/src/geometry/objects.rs`, `scene.rs` kept the
+GPU half, callers changed by zero lines.
+
+**What done looks like.** `App`'s geometry-shaped pure logic — the overlay
+producers (`crate/src/wasm_api.rs#fn rebuild_overlay` and the three `draw_*`
+functions' math), the `DocumentSolid` sync/adoption bookkeeping, selection
+resolution — lives in a host-compiled module under `crate/src/geometry`
+(claimer names the file; `lib.rs` stays closed, so the module registers
+through `geometry/mod.rs`), with `#[cfg(test)]` beside it and `IDEA-164`'s
+closing-side rule pinned by a test. `wasm_api.rs` keeps `#[wasm_bindgen]`
+shims, the `RefCell` plumbing, and everything that genuinely names the
+DOM/GPU. Future wasm_api rows shrink their footprint accordingly.
+
+**Must not.** Do not move persistence-shaped logic (`IDEA-162`'s head
+composition) into `geometry/` — wrong layer; it stays put and its idea row
+stays open until `crate/src/persist` is uncontended. Do not re-open `lib.rs`
+(that is `SETUP-3`'s alone). Do not change any exported signature — this is a
+move, and the chrome must not notice it. `SETUP-3`'s crate split is
+complementary, not this row: it moves the *manifest* boundary; this row moves
+*logic* across the existing one, and doing it first shrinks what SETUP-3 must
+carry.
+
+**D12 room.** The named extension is `PERF-1`: the skip-on-revision-stamp
+logic lands in the moved producers, host-testable, instead of in the monolith.
+
+### PERF-1 — a revision stamp, so an idle frame stops paying O(model) (filed from the 2026-08-09 general evaluation pass)
+
+**Evidence.** Three per-frame costs run whether or not anything changed, and
+two of them name their own mitigation in writing:
+`crate/src/wasm_api.rs#fn rebuild_overlay` rebuilds every overlay line each
+frame and says "if that ever shows up in a profile, the answer is a revision
+stamp on `Topology`"; the `TessCache` header in `crate/src/kernel/tess.rs`
+records the same missing stamp; and `crate/src/renderer.rs` rewrites every
+object's uniform block and issues one draw call per object per frame. At
+today's tens of objects this is unmeasurable; at the roadmap's thousands of
+objects the wireframe toggle alone is an O(triangles) CPU pass at 60 Hz. The
+consequence of leaving it: the first big imported model is the profiler
+session, under user-contact pressure.
+
+**What done looks like.** `Topology` (in
+`crate/src/kernel/topo/topology.rs`) carries a monotonically bumped revision;
+`crate/src/kernel/tess.rs#pub fn invalidate`'s callers can then be driven by
+it, the overlay rebuild skips when no producer's input changed (stamp, camera,
+selection, hover, preview all unchanged), and the per-object uniform writes
+skip for placements that did not move. **Measured before and after with a
+~2k-object scene**, numbers in the session entry — a skip that saves nothing
+measurable is complexity with no buyer, and the row's own evidence names the
+scale at which it must pay.
+
+**Must not.** No caching of overlay *lines* (the rebuild-from-scratch
+composition rule in `rebuild_overlay`'s doc stands — the stamp decides
+*whether* to rebuild, never *what*); no second copy of geometry; no stamp
+consulted from JS (invariant 6 — the frame loop stays in Rust); the stamp is
+not persisted (a save carries geometry, not cache state).
+
+**D12 room.** A `Document` revision stamp for `adopt_document_solids` is the
+same shape one level up; leave the field name room (`topology_revision`, not
+`revision`) so the pair can coexist.
+
 ### TOOL-54 — `lint`'s mint landed-filter inverts at repo scale (filed from the 2026-08-09 orchestration evaluation) … done 2026-08-09
 
 **Evidence.** The mint scan in `scripts/task.sh` decides "this reservation
@@ -10955,6 +11072,12 @@ free; do not introduce a second scaled constant.
 **D12 room.** Rhino exposes a user-configurable snap radius; keep the screen-px
 radius one stored value with a default so a settings row later changes a source,
 not call sites.
+
+**Deps re-chained 2026-08-09 (user-ordered, general evaluation pass):** `2.5`
+became `F3a` — this row now follows `2.5 -> 1.6 -> F3a`, because the chain
+order was wasm_api.rs overlap accounting and the user moved units (`1.6`) and
+the dirty-flag fix (`F3a`) ahead of it. Nothing about this row's content
+changed.
 
 ### 2.4 — Zoom Extents unions the document's curves (promoted from `IDEA-165`, 2026-08-08)
 

@@ -115,10 +115,14 @@
 //!   merely stale.
 //! * **A running command refuses.** See [`App::rewind`]; `Polyline` already
 //!   spells `Undo` as a prompt keyword meaning something else.
-//! * **The caller-driven paths rebase the ring** ([`App::rebase_history`]). The
-//!   `add_*` boundary and [`clearObjects`](Aurora::clear_objects) change
-//!   `state.topology` without taking a record, so the ring's floor would
-//!   otherwise predate solids [`App::solids`] still holds.
+//! * **One caller-driven path still rebases the ring** ([`App::rebase_history`]):
+//!   [`clearObjects`](Aurora::clear_objects) changes `state.topology` without
+//!   taking a record, so the ring's floor would otherwise predate solids
+//!   [`App::solids`] still holds. It is the only one left — the `add_*`
+//!   boundary has taken a [`History::push`] since `F4c`, and `2.5`'s performed
+//!   commands (`Delete`, `Hide`, `Show`, and the typed `Undo`/`Redo` that share
+//!   [`App::rewind`] with the exports below) follow that pattern rather than
+//!   this one.
 //!
 //! What is deliberately **not** here: no autocomplete, no line history, no
 //! clickable option chips. Those are affordances over `PromptState` and belong
@@ -341,6 +345,19 @@ const GUMBALL_MARKER_HALF_PX: f64 = 4.0;
 /// origin moves instead of trying to correct the old ones.
 fn solid_placement(origin: RenderOrigin, transform: DAffine3) -> RenderPlacement {
     RenderPlacement::for_render_mesh(origin, DMat4::from(transform))
+}
+
+/// Every solid the document's elements reference, as a set.
+///
+/// [`App::delete_selection`]'s before-and-after read: the difference across a
+/// removal is exactly what that removal orphaned, cascaded openings included,
+/// while a solid still referenced by *any* surviving element — two elements may
+/// name one solid — is in both sets and therefore kept.
+fn referenced_solids(document: &Document) -> BTreeSet<SolidId> {
+    document
+        .elements()
+        .filter_map(|(_, element)| element.solid())
+        .collect()
 }
 
 /// The `requestAnimationFrame` closure's own slot. It holds an `Rc` to this so
@@ -714,6 +731,25 @@ impl From<Handle> for GumballHandle {
 /// a mode the user can enter and not leave.
 const ZOOM_EXTENTS: &str = "ZoomExtents";
 
+/// The selection, visibility and history commands the app performs (`2.5`).
+///
+/// Constants for [`ZOOM_EXTENTS`]'s reason: each name is written twice — once
+/// registered, once matched — and a literal that drifts between the two is a
+/// command the user can start and the app cannot answer.
+const DELETE: &str = "Delete";
+/// See [`DELETE`].
+const HIDE: &str = "Hide";
+/// See [`DELETE`].
+const SHOW: &str = "Show";
+/// See [`DELETE`].
+const SEL_ALL: &str = "SelAll";
+/// See [`DELETE`].
+const SEL_NONE: &str = "SelNone";
+/// See [`DELETE`].
+const UNDO: &str = "Undo";
+/// See [`DELETE`].
+const REDO: &str = "Redo";
+
 /// The application's one [`Registry`], and the [`ToolRunner`] that drives the
 /// tools in it.
 ///
@@ -727,8 +763,12 @@ const ZOOM_EXTENTS: &str = "ZoomExtents";
 ///
 /// **Still short, and still because of `D12`.** A registered name is an accepted
 /// input; accepting one is backwards-compatible and withdrawing one is not, so
-/// this holds only what the app can carry out today. `Delete`, `SelAll`,
-/// `SelNone`, `Hide`, `Show` and `Lock` are `2.3`'s. Phase 3's six drawing tools
+/// this holds only what the app can carry out today. The selection, visibility
+/// and history names — `Delete`, `Hide`, `Show`, `SelAll`, `SelNone`, `Undo`,
+/// `Redo` — are `2.5`'s, performed by [`App::perform`]; `Lock` stays
+/// unregistered, because [`Element`](crate::model::Element) has no lock field
+/// yet and a name with nothing behind it is exactly what this paragraph
+/// refuses. Phase 3's six drawing tools
 /// are all here as of `TOOL-33` — `Line` (`3.2`), `Box` and `ExtrudeCrv`
 /// (`3.3`), `Polyline`, `Rectangle` and `Circle` (`3.6`). Registering a name
 /// here before its tool exists would hand the user a command that starts, asks
@@ -766,7 +806,20 @@ fn command_registry() -> (Registry, ToolRunner) {
             log::error!("aurora: tool not registered: {error}");
         }
     }
-    for spec in [CommandSpec::new(ZOOM_EXTENTS).alias("ze")] {
+    // Performed commands (`App::perform`), not tools: no alias beyond Rhino's
+    // `ze`, because prefix matching already resolves `d`, `h`, `sh`, `sela`,
+    // `seln`, `u` and `red`, and an alias once accepted cannot be withdrawn
+    // (D12).
+    for spec in [
+        CommandSpec::new(ZOOM_EXTENTS).alias("ze"),
+        CommandSpec::new(DELETE),
+        CommandSpec::new(HIDE),
+        CommandSpec::new(SHOW),
+        CommandSpec::new(SEL_ALL),
+        CommandSpec::new(SEL_NONE),
+        CommandSpec::new(UNDO),
+        CommandSpec::new(REDO),
+    ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
         }
@@ -1018,12 +1071,14 @@ struct App {
     /// Nothing in the crate had a notion of selection before this row — `2.3`
     /// gave the document visibility and stopped there — so this is the smallest
     /// thing the widget can hang on rather than a selection *model*. The
-    /// roadmap's `SelAll`/`SelNone`, shift-click and window select all want a
-    /// set, and every export below is written so that one arrives as a new call
-    /// (`selectMore`, say) rather than as a changed signature: `selection`
-    /// already answers with a handle the caller must not do arithmetic on, and
+    /// roadmap's shift-click and window select want a set, and every export
+    /// below is written so that one arrives as a new call (`selectMore`, say)
+    /// rather than as a changed signature: `selection` already answers with a
+    /// handle the caller must not do arithmetic on, and
     /// [`Gumball::at_bounds_centre`] takes an [`Aabb`], which is a union away
-    /// from covering several objects (D12).
+    /// from covering several objects (D12). `2.5`'s `SelAll`/`SelNone` write
+    /// this same slot — which is why `SelAll` selects only a *sole* drawn
+    /// object and refuses several, saying so ([`App::select_all`]).
     ///
     /// An [`ObjectId`], not an index or a `SolidId`: it is the handle the pick
     /// returns and the one JavaScript already holds, and it survives another
@@ -1439,8 +1494,10 @@ impl App {
     /// The one thing left for this function is the command the runner has no
     /// tool for. `ToolRunner::handle` deliberately leaves such a command
     /// *running* — it belongs to whoever else drives the session, which is this
-    /// file — so [`App::perform`] carries it out and ends it.
-    fn dispatch(&mut self, event: CommandEvent) {
+    /// file — so [`App::perform`] carries it out and ends it. What comes back is
+    /// what `perform` refused with, if it did — see [`App::settle`] for why the
+    /// refusal rides the return value rather than the session.
+    fn dispatch(&mut self, event: CommandEvent) -> Option<String> {
         let App {
             session,
             state,
@@ -1458,7 +1515,7 @@ impl App {
                 features,
             },
         );
-        self.settle(outcome);
+        self.settle(outcome)
     }
 
     /// Answer the pending prompt with something that did not come from the
@@ -1493,7 +1550,11 @@ impl App {
                 features,
             },
         );
-        self.settle(outcome);
+        // `settle`'s return is a *performed* command's refusal, and a performed
+        // command starts from a typed name: `ToolRunner::answer` can only answer
+        // a command already running, never start one, so there is no refusal to
+        // carry on this route and nothing to hand the caller.
+        let _ = self.settle(outcome);
     }
 
     /// Act on what one event did: report a refusal, redraw what the model now
@@ -1503,7 +1564,15 @@ impl App {
     /// line and a click produce the same [`Outcome`], so anything keyed on one —
     /// the undo record, the adoption below — must be keyed in one place or the
     /// two routes drift the first time either grows a step.
-    fn settle(&mut self, outcome: Outcome) {
+    ///
+    /// Returns [`App::perform`]'s refusal when the event performed a command and
+    /// the command had something to refuse — `None` on every other path. It
+    /// rides the return value because the session cannot be handed an error from
+    /// outside: its error field belongs to the *input* path, is private with its
+    /// setter, and is cleared on the next event either way. The one export that
+    /// can put the text in front of the user ([`Aurora::command_input`]) is the
+    /// top of this call stack, so the value flows there and nowhere else.
+    fn settle(&mut self, outcome: Outcome) -> Option<String> {
         // A tool that refuses to commit says why in the kernel's own terms
         // (`ToolError`), and the command has already ended by the time it does.
         // Logged rather than surfaced in the prompt: `PromptState::error` is the
@@ -1526,9 +1595,10 @@ impl App {
         // which is the only case this file performs.
         if let Reply::Started(id) = outcome.reply {
             if !self.runner.is_running() && outcome.commit.is_none() {
-                self.perform(id);
+                return self.perform(id);
             }
         }
+        None
     }
 
     /// Draw exactly the solids the document's elements reference, and stop
@@ -1749,9 +1819,11 @@ impl App {
     /// The clear is different: everything it discards is document-held too now,
     /// so an undo across it *would* genuinely reconstruct the scene — and that
     /// is exactly why the ring is still rebased rather than recorded. Whether
-    /// the Clear button becomes an undoable command is `2.3`'s `Delete` row's
-    /// decision, and F4c's brief says in writing not to fold it in; until that
-    /// row lands, rebasing keeps the button what its label says: not undoable.
+    /// the Clear button becomes an undoable command was `2.5`'s decision to
+    /// take, and it took it: Clear **stays non-undoable** — its label promises
+    /// a reset, and the undoable removal is the `Delete` command
+    /// ([`App::delete_selection`]) — so this rebase is settled behaviour rather
+    /// than a placeholder.
     ///
     /// Discarding is what the [`History`] API allows: there is no way to rewrite
     /// the floor of a ring in place. It is logged when something was actually
@@ -2029,31 +2101,225 @@ impl App {
     /// the registry as an owned `String` because performing the command needs
     /// `&mut self` and the borrow of the spec would still be live.
     ///
-    /// **No undo record, on any path** — see [`App::dispatch`]. `ZoomExtents`
-    /// moves the camera, which is not in a [`Snapshot`] and which Rhino does not
-    /// undo either; anything here that *did* change the model would be a command
-    /// that should have been a `Tool`, since that is the only route to a record.
+    /// **The command is finished first, then carried out** (`2.5`). The order
+    /// used to be the reverse and nothing cared; `Undo` and `Redo` do. They step
+    /// the ring through the same [`App::rewind`] Ctrl+Z takes, and its
+    /// running-command refusal must find the session idle: the typed command
+    /// *is* the undo, not a mode the undo would be interrupting. Every other arm
+    /// is indifferent to the order, and the fallback arm still ends the command,
+    /// so an unanswered name cannot leave the user in a mode with no way out but
+    /// Escape.
     ///
-    /// The fallback arm is not dead code: it fires if [`command_registry`] ever
-    /// registers a name that neither a tool nor this match answers, which would
-    /// otherwise leave the user in a mode with no way out but Escape. It still
-    /// finishes the command, for that reason.
-    fn perform(&mut self, id: CommandId) {
+    /// **A model-changing arm takes its own [`History::push`]**, after applying,
+    /// which is `F4c`'s pattern at [`Aurora::add_solid`] — this doc used to say
+    /// "no undo record, on any path", and that was written when the only arm
+    /// moved the camera, before the push-from-the-boundary primitive existed.
+    /// `Delete`, `Hide` and `Show` change the [`Snapshot`] and push, so "one
+    /// record per completed command" holds for a performed command exactly as it
+    /// does for a tool. `ZoomExtents`, `SelAll` and `SelNone` still record
+    /// nothing: the camera and the selection are not in a `Snapshot`, and Rhino
+    /// does not undo either one.
+    ///
+    /// **Returns what the user must be told when the command refused** — nothing
+    /// selected, nothing to undo — bound for [`PromptState::error`], the channel
+    /// a refused input already uses. `None` on success, deliberately, for
+    /// [`Aurora::undo`]'s reason: the model visibly changed, and that is the
+    /// report.
+    fn perform(&mut self, id: CommandId) -> Option<String> {
         let name = self
             .session
             .registry()
             .get(id)
             .map(|spec| spec.name().to_owned());
+        self.session.finish();
         match name.as_deref() {
-            Some(ZOOM_EXTENTS) => self.zoom_to_fit(),
+            Some(ZOOM_EXTENTS) => {
+                self.zoom_to_fit();
+                None
+            }
+            Some(DELETE) => self.delete_selection(),
+            Some(HIDE) => self.hide_selection(),
+            Some(SHOW) => self.show_hidden(),
+            Some(SEL_ALL) => self.select_all(),
+            Some(SEL_NONE) => {
+                // Nothing-selected is a legal state to ask for again, so there
+                // is no refusal here — and no record: the selection is not in a
+                // `Snapshot`.
+                self.select(None);
+                None
+            }
+            Some(UNDO) => self.rewind(Rewind::Undo).err(),
+            Some(REDO) => self.rewind(Rewind::Redo).err(),
             Some(other) => {
                 log::error!("aurora: `{other}` is registered but nothing performs it");
+                None
             }
             None => {
                 log::error!("aurora: a command started that its own registry cannot name");
+                None
             }
         }
-        self.session.finish();
+    }
+
+    /// `Delete`: remove the selected element, and every solid that removal
+    /// orphaned, as one undoable step (`2.5`).
+    ///
+    /// The element goes through [`Document::remove_element`], which cascades an
+    /// opening with its host — so the topology is settled from a **diff** of
+    /// the solids the document references, not from the one solid the selected
+    /// entry names: whatever the cascade took goes too, and a solid another
+    /// element still references (nothing forbids two naming one, and
+    /// [`App::adopt_document_solids`] says so) stays. The sweep itself is
+    /// `0.4e`'s [`Topology::remove_solid`](crate::kernel::topo::Topology::remove_solid),
+    /// whose contract also names the caller's half: nothing there can invalidate
+    /// a mesh, so each orphan's entry is dropped from the [`TessCache`] here.
+    ///
+    /// The push comes after both halves are applied — [`History::push`]'s
+    /// contract, the same as `add_solid`'s — so one Ctrl+Z restores the element
+    /// *and* its geometry: `command/history.rs` pins that round trip in
+    /// `undo_of_a_delete_restores_a_solid_the_element_still_references`.
+    ///
+    /// **This row also decides the Toolbar's Clear button, and decides to leave
+    /// it alone** — the decision `F4c` and `2.3` both deferred to it. Clear
+    /// stays a non-undoable reset: its label promises exactly that,
+    /// [`App::rebase_history`] keeps the promise, and this command is the
+    /// undoable removal. One object per invocation, because the selection holds
+    /// one (`4.1`); a set arrives additively (`selectMore`), not as a second
+    /// delete path.
+    fn delete_selection(&mut self) -> Option<String> {
+        let Some(entry) = self.selected_entry() else {
+            return Some("nothing is selected: click an object, then Delete".to_owned());
+        };
+        let element = entry.element;
+
+        // Referenced before, minus referenced after, is what the removal
+        // orphaned — including anything the opening cascade took with it.
+        let before = referenced_solids(&self.state.document);
+        if !self.state.document.remove_element(element) {
+            // The adoption scan re-seats every entry's element handle, so a
+            // dead one here means that scan and this read disagree — the same
+            // defect `DocumentSolid::display` logs, reported the same way.
+            log::error!("aurora: the selection names an element the document does not hold");
+            return Some("the selected object is not in the document".to_owned());
+        }
+        let after = referenced_solids(&self.state.document);
+        for solid in before.difference(&after) {
+            self.state.topology.remove_solid(*solid);
+            self.meshes.invalidate(*solid);
+        }
+
+        self.history.push(&self.state);
+        // The subject is gone. A stale selection would be harmless — the handle
+        // is generational — but a live drag would keep measuring against an
+        // object the frame no longer draws.
+        self.select(None);
+        self.adopt_document_solids();
+        None
+    }
+
+    /// `Hide`: make the selected element invisible, undoably, and drop the
+    /// selection that pointed at it (`2.5`).
+    ///
+    /// The selection goes because everything downstream of it assumes the
+    /// object is on screen: the pick cannot reach a hidden object (`2.2`'s walk
+    /// is `draw_order`), and the gumball reads [`App::selected_entry`] with no
+    /// visibility test — left selected, a hidden object would keep a live
+    /// widget floating in empty space, draggable by a user who cannot see what
+    /// it moves. Rhino deselects on `Hide` for the same reason.
+    ///
+    /// The push is gated on [`Element::set_visible`]'s *changed* answer — the
+    /// bool `element.rs` documents as existing for exactly this caller, so an
+    /// already-hidden element cannot cost a Ctrl+Z that visibly does nothing.
+    /// Today the gate cannot fire: the pick cannot select what is not drawn.
+    /// Answered rather than asserted, because a future selection route (the
+    /// object panel's row click, say) need not share the pick's filter.
+    fn hide_selection(&mut self) -> Option<String> {
+        let Some(entry) = self.selected_entry() else {
+            return Some("nothing is selected: click an object, then Hide".to_owned());
+        };
+        let element = entry.element;
+        let changed = self
+            .state
+            .document
+            .element_mut(element)
+            .is_some_and(|element| element.set_visible(false));
+        if !changed {
+            return Some("the selected object is already hidden".to_owned());
+        }
+        self.history.push(&self.state);
+        self.select(None);
+        // The display mirror refresh is `sync_scene`'s second pass, and the
+        // adoption runs it — same route as every other document change.
+        self.adopt_document_solids();
+        None
+    }
+
+    /// `Show`: make every hidden element visible again, as one undoable step
+    /// (`2.5`).
+    ///
+    /// All of them, not a selection's worth — and not only because Rhino's
+    /// `Show` does: a hidden object is not pickable, so "the hidden elements"
+    /// is a set the user has no way left to point at. One command, one record —
+    /// eleven elements hidden one by one come back in one `Show`, and one
+    /// Ctrl+Z re-hides all eleven.
+    fn show_hidden(&mut self) -> Option<String> {
+        let hidden: Vec<ElementId> = self
+            .state
+            .document
+            .elements()
+            .filter(|(_, element)| !element.visible())
+            .map(|(id, _)| id)
+            .collect();
+        if hidden.is_empty() {
+            return Some("nothing is hidden".to_owned());
+        }
+        for id in hidden {
+            if let Some(element) = self.state.document.element_mut(id) {
+                element.set_visible(true);
+            }
+        }
+        self.history.push(&self.state);
+        self.adopt_document_solids();
+        None
+    }
+
+    /// `SelAll`: select the one drawn object, when there is exactly one (`2.5`).
+    ///
+    /// The selection holds a single object — `4.1` shaped the boundary so a
+    /// *set* arrives additively, as `selectMore` — so this command does what the
+    /// slot allows: with one object drawn it selects it (draw a box, type
+    /// `SelAll`, `Delete`, and nothing had to be aimed at), and with several it
+    /// refuses, naming the count. Refusing over picking one arbitrarily is the
+    /// safety choice: a user who typed `SelAll` believes *everything* is
+    /// selected, and the `Delete` that follows would act on an object they did
+    /// not choose. Turning that refusal into a selection when the set lands is
+    /// additive (`D12`); `SelAll` over a class or a level arrives as arguments
+    /// to this command, not as new commands — the brief's one reservation.
+    ///
+    /// What is selectable is what is drawn — the pick's own rule (`2.2`): a
+    /// hidden element is not a candidate, so `SelAll` right after a `Hide`
+    /// finds the survivor rather than re-finding what was just hidden.
+    fn select_all(&mut self) -> Option<String> {
+        let drawn: Vec<ObjectId> = self
+            .solids
+            .iter()
+            .filter_map(|entry| entry.object)
+            .filter(|&object| self.scene.object_is_drawn(object))
+            .collect();
+        match drawn[..] {
+            [] => Some("nothing to select".to_owned()),
+            [only] => {
+                self.select(Some(only));
+                None
+            }
+            _ => {
+                let count = drawn.len();
+                Some(format!(
+                    "{count} objects are drawn and the selection holds one; \
+                     click the object to select it"
+                ))
+            }
+        }
     }
 
     /// Resolve a pointer position, in device pixels within the viewport, to the
@@ -2858,11 +3124,25 @@ impl Aurora {
     /// Returning the new [`PromptState`] is a **pull**, not a push: the widget
     /// would ask for it on the next line anyway, and handing it back saves a
     /// second crossing without giving Rust a channel it does not have (**D1**).
+    ///
+    /// A *performed* command's refusal — `Delete` with nothing selected, `Undo`
+    /// with nothing to undo — comes back in [`PromptState::error`], written the
+    /// way [`Aurora::undo`] writes its own refusals and for the same reason:
+    /// the field a refused input already uses is the one channel the widget
+    /// renders, and a command that silently does nothing is indistinguishable
+    /// from a broken one.
     #[wasm_bindgen(js_name = commandInput)]
     pub fn command_input(&self, text: &str) -> PromptState {
         let mut app = self.inner.borrow_mut();
-        app.dispatch(CommandEvent::Input(text.to_owned()));
-        app.session.prompt_state().into()
+        let refusal = app.dispatch(CommandEvent::Input(text.to_owned()));
+        let mut prompt: PromptState = app.session.prompt_state().into();
+        // Only on refusal, for `rewind`'s reason: on any other path the
+        // session's own error stands, and a performed command must not dismiss
+        // a message it had nothing to do with.
+        if refusal.is_some() {
+            prompt.error = refusal;
+        }
+        prompt
     }
 
     /// Send a key the prompt reacts to that is not a submitted line, and read
@@ -2874,7 +3154,9 @@ impl Aurora {
     #[wasm_bindgen(js_name = commandKey)]
     pub fn command_key(&self, key: PromptKey) -> PromptState {
         let mut app = self.inner.borrow_mut();
-        app.dispatch(CommandEvent::Key(key.into()));
+        // The return is a performed command's refusal, and Escape cannot start
+        // a command — `dispatch` answers `None` here by construction.
+        let _ = app.dispatch(CommandEvent::Key(key.into()));
         app.session.prompt_state().into()
     }
 
@@ -2909,6 +3191,10 @@ impl Aurora {
     /// and the only other channel is `message` — which the widget renders as the
     /// prompt *label*, so writing "Undo" into it would replace `Command` until
     /// the next input.
+    ///
+    /// Since `2.5`, `Undo` is also a registered command name: the typed word
+    /// takes the same [`App::rewind`] this export takes, refusals included, so
+    /// the chord and the word cannot come to mean different things.
     pub fn undo(&self) -> PromptState {
         self.rewind(Rewind::Undo)
     }
@@ -3107,9 +3393,10 @@ impl Aurora {
 
     /// The selected object, or `undefined` when nothing is selected (`4.1`).
     ///
-    /// Selection happens through [`Aurora::pointer_click`]: while no command is
-    /// running, a click selects what is under it and a click on nothing clears
-    /// it. This is the read that follows, for a chrome that wants to show which
+    /// Selection happens through [`Aurora::pointer_click`] — while no command
+    /// is running, a click selects what is under it and a click on nothing
+    /// clears it — and, since `2.5`, through the typed `SelAll`/`SelNone`.
+    /// This is the read that follows, for a chrome that wants to show which
     /// row of the object panel is current.
     ///
     /// A handle that no longer names a live object is reported as `undefined`
@@ -3363,15 +3650,15 @@ impl Aurora {
     /// reading.
     ///
     /// **Not undoable, not recorded, and since `1.5` not undoable *past*
-    /// either.** `1.2` takes a record per completed *command*, and this is not
-    /// one; making the clear itself a command is `2.3`'s `Delete` and its own
-    /// row. Since `F4c` everything a clear discards is document-held, so an
-    /// undo across it *would* genuinely reconstruct the scene — and that is
-    /// precisely why the ring is still rebased ([`App::rebase_history`]) rather
-    /// than recorded: whether this button becomes undoable is that row's
-    /// decision to take, and until it lands the clear stays what its label
-    /// says. Nothing before it is reachable, which is what "not undoable" was
-    /// always meant to say.
+    /// either — and that is now a decision, not a pending one.** `1.2` takes a
+    /// record per completed *command*, and this is not one. Since `F4c`
+    /// everything a clear discards is document-held, so an undo across it
+    /// *would* genuinely reconstruct the scene — and `2.5`, the row the
+    /// decision was deferred to, chose to keep the ring rebased
+    /// ([`App::rebase_history`]) anyway: the button's label promises a reset,
+    /// and the undoable removal is the `Delete` command it registered
+    /// ([`App::delete_selection`]). Nothing before a clear is reachable, which
+    /// is what "not undoable" was always meant to say.
     ///
     /// [`App::features`] is deliberately *not* reset: it is one issuer per
     /// session, so two solids never share a `PersistentName` derivation across a
