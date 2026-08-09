@@ -1211,7 +1211,14 @@ cmd_lint() {
     # reverse -- the same over/under asymmetry next_free_number documents,
     # pointed the other way: THERE doubt burns a number, HERE doubt must stay
     # silent rather than accuse a landed id of being abandoned.
-    if printf '%s\n' "$srcs" | grep -qE "(^|[^A-Za-z0-9])${rid}([^0-9]|\$)"; then
+    #
+    # Herestring, NEVER `printf '%s\n' "$srcs" | grep -q`: -q exits at the
+    # first match and closes the pipe, and $srcs is past the 64 KB pipe
+    # buffer (~1.1 MB today), so the writer dies of SIGPIPE and pipefail
+    # turns the whole test FALSE -- a FILED id then reads as an unfiled
+    # reservation, and from the day after its mint as a false mint-stale
+    # FINDING (TOOL-54; measured rc=141 with the id present three times).
+    if grep -qE "(^|[^A-Za-z0-9])${rid}([^0-9]|\$)" <<< "$srcs"; then
       continue
     fi
     rby=""; rat=""
@@ -2022,9 +2029,12 @@ row_owns_web_input() { # row_owns_web_input <id>
       *.svelte|*.ts|tsconfig*|*/tsconfig*) return 0 ;;
     esac
     if [[ -d "$ROOT/$path" ]]; then
-      if ( cd "$ROOT" && find "$path" -type f \
-             \( -name '*.svelte' -o -name '*.ts' -o -name 'tsconfig*' \) ) \
-           | grep -q .; then
+      # Substitution-and-test, NEVER `find | grep -q .`: the same SIGPIPE
+      # shape as the mint landed-filter (TOOL-54) -- past the pipe buffer,
+      # grep's match-and-exit kills find and pipefail reads the hit as a
+      # miss, which here silently SKIPS the typecheck leg.
+      if [[ -n "$(cd "$ROOT" && find "$path" -type f \
+             \( -name '*.svelte' -o -name '*.ts' -o -name 'tsconfig*' \) )" ]]; then
         return 0
       fi
     fi

@@ -3,7 +3,7 @@
 Living document. Update the checklists and the decision log as work lands.
 Durable rules live in `AGENTS.md`.
 
-Last updated: 2026-08-08
+Last updated: 2026-08-09
 Baseline commit: `d283600 [WIP]: Initial commit.`
 
 ## You are here
@@ -247,6 +247,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D56 | **D54 gains its one exception: a finishing session runs `git add` on exactly its own new `.aurora/done/<id>` marker, immediately followed by the pathspec commit that names it. Everything else D54 says stands — no other `git add`, never `-A`/`.`/`-u`, never a bare `git commit`** | User-directed 2026-08-08, answering `IDEA-156` as (a) over (b) drop-the-marker. `git commit -- <path>` refuses an untracked pathspec, so D54's recipe as written exited 1 for every finishing agent; the measured responses were rule-breaks with apologies (`9aa7ecd`, `648f71c`) and silently dropping the marker from the pathspec — eight markers sat `??` in one evening, including tasks whose sessions had ended. (b) was refused because the marker is the board's ground truth: claimed/done state deliberately lives in the filesystem, so an uncommitted marker means every clone shows finished work as claimable, and one `git clean -fd` erases completion history. The index races D54 killed cannot reach this path: it is new, content-final, unique to the finishing task, and named by no other agent's pathspec — sweep-into-a-neighbour's-commit requires a bare `git commit`, which stays banned. The one-time sweep of the eight stranded markers rides the commit recording this decision, named there. |
 | D57 | **The selection set lives in session/app state, not in the `Document`** | User-directed 2026-08-08, answering `IDEA-141` as (a) over (b) document-state. Clicks are not commands: a Document-side set either dirties the one-record-per-command undo ring (`1.2`) or resurrects a stale selection when a snapshot restores, and the CAD convention (Rhino) is that undo never replays selection. `2.3`'s visibility argument does not transfer — Hide/Show ARE commands mutating document state; selecting is the gesture that precedes one. The set keys generational `ObjectId`s and is pruned against the document on every model change, so a restored snapshot cannot leave it pointing at dead or reissued ids (`1.5a` is the reuse evidence). The four Phase-2 selection features (click-replaces/Shift-adds, Delete/SelAll/Hide-selected, outlines, two-way ObjectPanel) remain unfiled by choice; whoever files them reads this row first. |
 | D58 | **`PERSISTENCE.md` and `opencode.json` are tracked. What AGENTS.md cites as enforced must be in the repository, and a design record no row owns is still the repo's to keep** | User-directed 2026-08-08, answering `IDEA-153` and `IDEA-155` as commit-both. Both files were untracked since creation: one `git clean -fd` would have destroyed the F-track's only design record (~40 doc-comment citations from `crate/src/persist` point at it), and the push/amend/rebase denial AGENTS.md presents as config-enforced existed only in this working copy. Committed by the triage session the user ordered it of; `opencode.json` was read before committing — permission patterns only, no secrets. Neither file gains an owning row: PERSISTENCE.md stays editable the way PLAN.md is (D32's rule), and opencode.json changes are the user's. |
+| D59 | **Finishing commits go through a `task.sh commit` helper that refuses (or drops and reports — `TOOL-55` decides and records which) any SOURCE path a live foreign claim holds; the D56 marker `git add` and `IDEA-157`'s `finished-by:` line move inside it** | Settles `IDEA-163`, user choice **(c)** 2026-08-09, over (a) prose-only and (b) commit-at-done. The evidence that reshaped the options: `.aurora/done/F2` says `finished: 2026-08-08T20:31:44Z` and fe095c8 landed 20:39:37Z — the sweep of `1.4`'s half-written `state.svelte.ts` happened **8 minutes** after `done`, inside a fully compliant ending ritual, and `1.4`'s session (minted 20:37:02Z) had claimed and begun editing the moment F2's marker unblocked the row. So (b) cannot close the window by construction — dependents unblock at the marker, which `done` writes minutes before any commit can land, and no rule was broken so no rule change fixes it. (a) names the correct *behaviour* through the mechanism that measurably fails: prose duties under load are how D35 was violated twice after being written down and how D45's recipe was broken by every finishing agent until D56. (c) is (a) mechanized at the only moment it binds — the helper builds the pathspec from the claim's `files:` plus the coordination files that actually changed, refuses a source path another live claim holds, runs the D56 marker `git add` itself, and writes `finished-by:` when the resolved caller's stem differs from the lock's. The shared docs stay committed whole under D45's name-the-sweep duty — the refusal is for source files only. Caveat named at decision time: a refused path means your finished edits to it ride the neighbour's later commit, an attribution smear in the harmless direction (no half-written HEAD, no wrongly blamed CI), documented by the report line D54 already requires. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -10827,6 +10828,71 @@ storage. No per-element or per-field units. Do not touch `crate/src/persist`.
 **D12 room.** Imperial (feet-inches display, `'`/`"` suffixes) arrives as new
 unit variants and parse-table entries, not as new architecture — name the
 variant, add the format arm, done.
+
+### TOOL-54 — `lint`'s mint landed-filter inverts at repo scale (filed from the 2026-08-09 orchestration evaluation) … done 2026-08-09
+
+**Evidence.** The mint scan in `scripts/task.sh` decides "this reservation
+landed" with `printf '%s\n' "$srcs" | grep -qE …` — directly under the comment
+promising "doubt must stay silent rather than accuse a landed id". `grep -q`
+exits at its first match and closes the pipe; `$srcs` measures ~1.1 MB (PLAN.md
+alone is 11k+ lines), so `printf`'s subshell dies of SIGPIPE (rc 141), and
+under `set -o pipefail` the `if` reads FALSE — a *filed* id is kept as an
+unlanded reservation. Measured 2026-08-09: `TOOL-53`, filed two minutes after
+its mint (commit 0279057), still printed under "unfiled reservation(s) from
+today, mid-flight or about to burn". From the next UTC midnight the same
+record trips the mint-stale branch and `lint` exits 1 in **every** session,
+pasting a false accusation into every D18 queue block forever — mint records
+are never deleted, so each future filed row adds one more. The selftest missed
+it because its fixtures fit inside the 64 KB pipe buffer, where `printf`
+completes before `grep` exits. Same latent shape in `row_owns_web_input`:
+`( cd … && find … ) | grep -q .` silently skips the typecheck leg the moment
+`find`'s output exceeds the buffer.
+
+**What done looks like.** The landed check reads `$srcs` without a pipe — a
+herestring (`grep -qE … <<< "$srcs"`) or equivalent — and `row_owns_web_input`
+loses its `find | grep -q` the same way. A selftest case whose scanned sources
+exceed 64 KB pins the failure: red against the piped form, green after. On
+this tree, `lint` then lists no unfiled reservation for a filed id — TOOL-54
+and TOOL-55 themselves are the live fixtures.
+
+**Must not.** Do not weaken the asymmetry: an id genuinely absent from every
+source (a truly burned number) must still be reported, today's behaviour. Do
+not delete or hand-edit `.aurora/ids/` records to make the finding go away. Do
+not touch the graph half of `lint` or the waiver machinery.
+
+### TOOL-55 — `task.sh commit`: the finishing commit stops sweeping live claims (D59, promoted from `IDEA-163`; absorbs `IDEA-157`)
+
+**Evidence.** D59's: fe095c8 (F2) swept `1.4`'s half-written
+`state.svelte.ts` to HEAD **8 minutes** after F2's `done`, both sessions fully
+compliant — the window between marker and commit is built into the ending
+ritual, because dependents unblock the instant the marker hits disk. Prose
+cannot close it (D35 and D56 are the precedents for prose failing under load);
+a helper can, at the only moment the pathspec exists.
+
+**What done looks like.** `./scripts/task.sh commit <id> [<caller>] -m "<msg>"`
+(exact surface decided in-row, recorded here): builds the pathspec from the
+claim's `files:` list plus whichever of PLAN.md / SESSIONS.md / the TSVs
+actually changed; checks every **source** path against other live claims'
+`files` and refuses — or drops and reports; decide and record which, D53's
+refuse precedent applies — any path a live foreign claim holds; runs the D56
+`git add` of exactly `.aurora/done/<id>`; writes a `finished-by:` line into
+the marker when the resolved caller's stem differs from the lock owner's
+(`IDEA-157`); then `git commit -m … -- <paths>`. Selftest: the refusal fires
+on a live foreign claim's source file, does not fire on your own files or the
+shared docs, the marker gets staged, `finished-by:` appears on a takeover and
+only then. AGENTS.md's "Commit your work" section is rewritten to name the
+helper as the recipe — this row owns AGENTS.md for exactly that edit.
+
+**Must not.** The shared docs stay committed whole under D45's name-the-sweep
+duty — the refusal is for source files only. No `git add` beyond the marker
+(D54/D56 stand); the helper runs nothing `opencode.json` does not already
+allow (`git add`, `git commit`). No push/amend/rebase. No commit lock — D54
+already rejected serialising the window (its option (b)).
+
+**D12 room.** The session log's parallel-agent ceiling (one shared working
+tree; worktrees break `.aurora/claims/`) is recorded under "Parallel
+development" — if worktrees or a commit-at-done reordering ever land, they
+land inside this one command without retraining any agent.
 
 ### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
 

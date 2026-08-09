@@ -13,6 +13,20 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-54` done (as `meridian.20260809-091415-2a3`): `lint`
+stops accusing filed ids.** The mint landed-filter's `printf | grep -q` dies of
+SIGPIPE past the 64 KB pipe buffer (srcs are ~1.1 MB; measured rc=141 with the
+id present), so under `pipefail` every FILED TOOL row read as an unfiled
+reservation today and a false red `mint-stale` from UTC midnight — now a
+herestring, same fix for `row_owns_web_input`'s `find | grep -q .` (it skipped
+the typecheck leg), plus a 256 KB-ballast selftest case shown red on the old
+form. Session ran the user-ordered orchestration evaluation first: filed
+`TOOL-55` (D59 — IDEA-163 resolved (c), a `task.sh commit` helper refusing
+live-claimed source paths, absorbing IDEA-157's `finished-by:`), fixed the
+callerless `done`/`release` in the task-coordination skill (IDEA-161), and
+opened AGENTS.md's stem vocabulary (D53's wording). 1166 tests pass (1087 lib,
+7 gate, 32 purity, 8 registry_reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-09** — **`F4c` done (as `substorm.20260809-083120-c16`): every solid
 is a document element.** `add_solid` now routes through `mint.rs`'s
 `mint_extrusion` — the tools' own path — so `addBox`/`addExtrusion`/`addPrism`

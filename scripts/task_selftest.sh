@@ -2431,6 +2431,34 @@ mint_run lint
 expect_status 0 "a LANDED row silences its record at any age, untouched"
 expect_no_out "minted by" "fully silent: a landed mint is history, not a report"
 
+section "lint + mint: the landed filter survives sources past the pipe buffer"
+echo    "(TOOL-54): grep -q exits at its first match and closes the pipe, so"
+echo    "with printf-into-grep the writer died of SIGPIPE past 64 KB and"
+echo    "pipefail read a FILED id as an unfiled reservation (measured rc=141"
+echo    "on the real board: TOOL-53, filed two minutes after its mint)"
+
+# TOOL-7 is the top row of this box's tasks.tsv -- the FIRST bytes the landed
+# scan reads -- so a match-and-exit grep is done with it while the ballast
+# below is still in flight. The record is AGED: an un-landed verdict is then
+# not a quiet listing but a mint-stale FINDING, which is exactly how the
+# defect presented on the real board.
+mkdir -p "$MINTBOX/.aurora/ids/TOOL-7"
+printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/TOOL-7/by"
+printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/TOOL-7/at"
+# ~256 KB of comment ballast in the archive: scan_filed_sources cats it, every
+# parser skips plain comment lines (the real archive opens with them), and no
+# line carries a PREFIX-<digits> token, so the id floor is untouched. Four
+# times the 64 KB default pipe buffer, the size every fixture above fits under
+# -- which is why no earlier case could see this defect.
+awk 'BEGIN { line = "# ballast:"; for (i = 0; i < 68; i++) line = line " x";
+             for (i = 0; i < 3200; i++) print line }' \
+  > "$MINTBOX/.aurora/ideas-archive.tsv"
+mint_run lint
+expect_status 0 "a landed id stays landed past the pipe buffer"
+expect_no_out "TOOL-7 was minted" "no mint-stale accusation against a filed row"
+expect_no_out "unfiled reservation" "and no pending listing either"
+rm -rf "$MINTBOX/.aurora/ids/TOOL-7" "$MINTBOX/.aurora/ideas-archive.tsv"
+
 # ------------------------------------------------------------------ report
 
 printf '\n%s\n' "-----------------------------------------------------------"
