@@ -13,6 +13,48 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-61` done (as `gegenschein.20260809-185422-3b1`).** The
+TUI header can now name the work: `.opencode/plugins/session-title.ts` gives
+every opencode session a `session_title` tool (`task` + `summary` →
+`"F4a: glTF colour export"`, SDK `session.update`, failures degrade to a
+string and a log line, never a throw), and the task-coordination skill's claim
+step says to call it — guarded, since headless/subagent/foreign harnesses lack
+it. Live from the NEXT opencode start; this session predates its own tool.
+Next agent: pass `directory` as the typed `query` param — `session-exit.ts`'s
+top-level `directory` key fails `tsc` under the SDK's own types and is
+runtime-inert (the plugin client already carries the directory; no gate runs
+tsc on plugins, so nothing is red). 1245 tests pass (1156 lib, 7 gate, 32
+purity, 16 registry_reachability, 11 shaders, 5 undo, 18 doc).
+
+**2026-08-09** — **`F4a` done (as `poleward.20260809-184600-a5c`).** glTF carries
+`Element::color_override`: `palette()` folds the walk's colours into a `Vec` of
+distinct values (a scan, not a map, so determinism holds), each object's
+primitive gets a `material` index or no key at all, and `srgb_to_linear` is the
+IEC 61966-2-1 curve in f64 — pinned at 0, the 0.04045 knee and 1, where an
+`x^2.2` shortcut is 3.6× too dark. Alpha is scaled, never decoded. Two the brief
+did not name: `metallicFactor: 0` (glTF defaults to 1, i.e. near-black metal —
+the colour would be in the file and invisible) and `alphaMode: "BLEND"` only
+below `a = 255`, since `OPAQUE` makes a viewer ignore the alpha it can read. An
+uncoloured document writes no `materials` key (an empty glTF array is invalid).
+Next agent: the sRGB decode now exists twice — `geometry/objects.rs`'s f32 copy
+is private — filed as `F4d`; `IDEA-179` (IFC has no colour) is untouched and
+would be its third consumer. 1245 tests pass (1156 lib, 7 gate, 32 purity, 16
+registry_reachability, 11 shaders, 5 undo, 18 doc).
+
+**2026-08-09** — **`F5b` done (as `ionosphere.20260809-184650-649`).** DXF export
+reaches the File menu: `exportDxf(layers, coordinates)`, a fourth row in the
+chrome's export table, `.dxf` filter, refusals thrown intact. **Both options are
+arguments** — the decision the brief demanded — so `DxfOptions` is composed from
+them and nothing is defaulted at the boundary; the dialog the chrome cannot build
+yet (no primitive, D22) replaces two literals in `state.svelte.ts` and no Rust.
+`App::export` widened `fn` pointer → `impl FnOnce`, so a writer's options ride
+the closure. `MESH_EXPORTS`/`MeshExport` → `MODEL_EXPORTS`/`ModelExport` (DXF is
+linework, not triangles); two PLAN.md anchors repointed with it. Next agent: the
+two new D29 mirrors are **not** in `purity.rs#MIRRORS` — not F5b's file — filed
+as `TOOL-62`, which also takes `PromptKey`, unregistered since `1.3`. 1245 tests
+pass (1156 lib, 7 gate, 32 purity, 16 registry_reachability, 11 shaders, 5 undo,
+18 doc).
+
 **2026-08-09** — **`F7` done (as `surge.20260809-171504-87f`).** DXF import,
 parser half: `persist/import/dxf.rs` ships `import_dxf` (hostile bytes → typed
 `DxfImportError`, never a panic) and the neutral `DxfDrawing` — the five §6.5

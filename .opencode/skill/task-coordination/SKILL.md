@@ -46,6 +46,12 @@ invitation to take a second.
    If this fails, another agent won the race. Re-run `next` and pick again. If it
    refuses the *owner*, you handed it a string naming nobody — see "Your agent
    id" below; `claim` has not accepted those since D53.
+
+   Claimed? Name the window (TOOL-61): when a `session_title` tool is in your
+   toolset — opencode TUI sessions have it — call it now with the claimed id
+   and a very-short summary (task `F4a`, summary `glTF colour export`), so the
+   TUI header says which agent holds which task. No such tool means a headless
+   run, a subagent, or another harness: skip this, it gates nothing.
 3. Read `PLAN.md` for that ID's design notes, and `AGENTS.md` for the invariants.
 4. Work **only inside the files the claim printed.** If you need a change in a
    file you do not own, stop and report it — do not edit it.

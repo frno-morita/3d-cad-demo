@@ -10627,7 +10627,7 @@ reports them (`TOOL-58`'s subject), so expect to name it in your report.
 **D12 room.** §7's future chunks (op-log, thumbnails) arrive as new arms in
 the per-chunk walk printing unknown-chunk lines; nothing else is reserved.
 
-### F4a — glTF carries the element's colour (filed by `F4`, 2026-08-08)
+### F4a — glTF carries the element's colour (filed by `F4`, 2026-08-08) — done 2026-08-09
 
 **Evidence.** `F4` shipped `crate/src/persist/export/gltf.rs` with no
 `materials` array, so every exported object renders in the viewer's default
@@ -10660,6 +10660,74 @@ for the conversion; it is four lines of arithmetic.
 and the lint rule that every overlapping pair be ordered by a dependency path is
 what keeps two agents out of one directory. Colour in a viewer is worth less
 than DXF and IFC, so the tail of that chain is where it belongs.
+
+**Done note (2026-08-09, `poleward`).** One file, as scoped:
+`crate/src/persist/export/gltf.rs#fn palette` folds the export walk's colours
+into a `Vec` of distinct values — a linear scan, not a map, so the byte-identical
+determinism `export/mod.rs` promises survives — and hands each object an
+`Option<usize>` that becomes a `material` key on its primitive, or no key at all
+when the element pinned nothing (D51's absence, not a stored grey). The colour is
+read from the document inside this file rather than added to `ExportObject`,
+because neither OBJ nor STL wants the field and `export/mod.rs` is not this row's
+to widen. `crate/src/persist/export/gltf.rs#fn srgb_to_linear` is the IEC
+61966-2-1 curve in f64, pinned at 0, the 0.04045 knee and 1 — the knee test also
+asserts the two segments meet and that an `x^2.2` shortcut would be 3.6× too
+dark. Alpha is scaled and never decoded. Two things the brief did not name and
+the format forces: `metallicFactor` is written as `0` because glTF's default is
+`1` and a metal with no environment renders near-black — the colour would be in
+the file and invisible, which is the symptom the row exists to remove — and
+`alphaMode: "BLEND"` appears only below `a = 255`, because the default `OPAQUE`
+requires a viewer to *ignore* the alpha it can see written down. An uncoloured
+document writes no `materials` key at all, since a defined-but-empty glTF array
+is invalid. 1245 tests pass. **Left standing:** the sRGB transfer function is now
+in the tree twice — `crate/src/geometry/objects.rs#fn srgb_bytes_to_linear` is
+the f32 copy the render mirror uses, private to a module this row may not
+edit — filed as `F4d`.
+
+### F4d — one home for the sRGB decode (filed by `F4a`, 2026-08-09)
+
+**Evidence.** The IEC 61966-2-1 transfer function is in the tree twice, as of
+`F4a`: `crate/src/geometry/objects.rs#fn srgb_bytes_to_linear` decodes an
+element's colour to the f32 the GPU multiplies, and
+`crate/src/persist/export/gltf.rs#fn srgb_to_linear` decodes the same bytes to
+the f64 a `baseColorFactor` carries. Same constants, same knee, same
+alpha-is-not-decoded rule, written out twice — the first is private to a module
+`F4a` did not own, which is *why* the second exists rather than an oversight.
+The consequence is drift with a user-visible shape: correct one copy (or add a
+colour space, or fix the knee) and the viewport and the export disagree about
+the colour the user picked, which is the one comparison this conversion exists
+to survive. `0.2c` and `TOOL-45` are the precedents for treating a
+twice-written formula as a row rather than a comment.
+
+**What done looks like.** One decode, called by both — and by the IFC
+counterpart `IDEA-179` will need, which is the third consumer already on the
+list. `crate/src/model/element.rs` is the suggested home, beside
+`crate/src/model/element.rs#pub const fn color_override`, whose doc comment is
+where the encoding is *defined* (D51: sRGB colour bytes, linear alpha); the
+claimer may choose otherwise, with one hard constraint — **no new top-level
+module**, because that means `crate/src/lib.rs`, which is closed until
+`SETUP-3`. Keep both call sites' current types: the render mirror wants f32 and
+the exporter f64, so the shared function is f64 and the mirror narrows at its
+own boundary (invariant 2's habit, though colour is not geometry). The three
+pinned points survive as tests wherever the function lands — 0, the 0.04045
+knee where an `x^2.2` shortcut is 3.6× too dark, and 1 — and `gltf.rs`'s
+material tests keep asserting the exported numbers, so the pin exists at both
+ends.
+
+**Must not.** Do not widen this into a `Color` type, a palette, or a resolution
+order — that is Phase 7's layered appearance, and `element.rs` already records
+that the resolved answer is a *different* function with a different name. Do not
+change what any exporter writes: this row moves a function and deletes a copy,
+and every colour in every output file is byte-identical afterwards. Do not touch
+OBJ or STL (`F4a`'s "must not" stands: `.mtl` is a second file, and STL's colour
+byte is a convention with several readings).
+
+**Ordering.** Both dependencies are **file locks, not design ones**: `F1c` owns
+`crate/src/persist` wholesale and `PERF-1` owns `crate/src/geometry`, so the dep
+edges are what keep two agents out of one directory (`F4a`'s own dep on `F7` was
+the same). Nothing about this row needs either piece of work, so if the user
+wants the duplication closed sooner, reverse an edge rather than working around
+it.
 
 ### F4b — F4's exporters reach the File menu (promoted from `IDEA-159` by user order, 2026-08-08) — done 2026-08-08
 
@@ -10700,14 +10768,20 @@ and `#exportStl`, each one call returning a `Uint8Array` — OBJ narrowed from
 `String` to bytes on the way out, which is what lets the chrome hold **one**
 destination path for all three instead of one per encoding. All three go
 through `crate/src/wasm_api.rs#fn export`, a `&self` method taking the writer as a `fn`
-pointer: that is the D12 room made real, since export-selected changes *what is
+pointer (`impl FnOnce` since `F5b`, 2026-08-09, so that a writer's *options*
+ride the closure and this seam keeps deciding one thing): that is the D12 room
+made real, since export-selected changes *what is
 gathered* and so arrives beside `write` rather than as three rewrites. `&self`
 is load-bearing — an export touches neither `Head`, nor the revision, nor
 `App::saved`, because producing a `.stl` has not saved the drawing.
 
-Chrome: `src/lib/aurora/state.svelte.ts#MESH_EXPORTS` is one table carrying each format's
+Chrome: `src/lib/aurora/state.svelte.ts#MODEL_EXPORTS` is one table carrying each format's
 label, tooltip, picker filter and core call, and `FileMenu.svelte` is an
-`{#each}` over it, so a button cannot offer a format nothing writes.
+`{#each}` over it, so a button cannot offer a format nothing writes. (It read
+`MESH_EXPORTS`, and its entry type `MeshExport`, until `F5b` renamed both on
+2026-08-09: DXF is linework, so the table stopped being about meshes. Anchor
+updated here rather than left to rot — the citation would otherwise resolve
+against nothing.)
 `DocumentFiles` gained `#exportDestination` beside `destination`, both over one
 private `#choose`: the picking, the cancellation rule and the download fallback
 stay in one place, and the **one** difference is that an export never becomes
@@ -11254,6 +11328,85 @@ beside 1209 tests, clippy, fmt and the wasm32 check. **Nothing exercised the
 browser**: that a recovered document shows the dot and arms `beforeunload` is
 argued from `isModified`, not observed, and this repo has no runner that could
 observe it.
+
+### TOOL-62 — `MIRRORS` does not name every mirror (filed by `F5b`, 2026-08-09)
+
+**Evidence.** `crate/tests/purity.rs#const MIRRORS` is documented as the
+executable list of D29 mirrors — "**Adding one is adding a row here**" — and it
+holds five. `crate/src/wasm_api.rs` has eight annotated types that mirror a pure
+declaration one-for-one. Three are absent:
+
+- `crate/src/wasm_api.rs#pub enum PromptKey`, mirroring
+  `crate/src/command/session.rs#pub enum Key`, unlisted since `1.3` shipped the
+  check — the module header of `purity.rs` even names `Key` as one of the three
+  `1.3` mirrored, so the prose and the constant already disagree;
+- `crate/src/wasm_api.rs#pub enum LayerPolicy` and
+  `crate/src/wasm_api.rs#pub enum PlanCoordinates`, mirroring
+  `crate/src/persist/export/dxf.rs#pub enum LayerPolicy` and
+  `crate/src/persist/export/dxf.rs#pub enum PlanCoordinates`, added by `F5b`,
+  which does not own `purity.rs`.
+
+`crate/src/wasm_api.rs#pub enum GumballHandle` and
+`crate/src/wasm_api.rs#pub enum Adopt` are **correctly** absent and say so in
+their own doc comments — a composition over two pure enums, and a boundary-only
+type with no pure declaration. Do not add them.
+
+**What this costs.** Exactly what D29's bill describes: a **renamed** or
+**reordered** variant is invisible. `PlanCoordinates` is the sharp case, because
+its discriminants are the JS ABI and its two values are not interchangeable —
+swapping `Local` and `Site` in Rust turns every DXF the menu writes into a
+refusal on an ungeoreferenced document, or worse, silently exports site
+coordinates where the user asked for local. The compiler sees none of it; the
+exhaustive `From` matches catch only an *added* variant.
+
+**What done looks like.** Three rows in `MIRRORS`, the count updated, and
+`every_mirror_matches_the_pure_type_it_mirrors` green — it compares members
+after `MIRROR_TYPE_RENAMES`, and all three keep their pure spellings, so no
+rename line is owed. Check the header's prose list while you are there: it is
+what made this gap findable.
+
+**Must not.** No new `crate/tests` file (`SETUP-3`'s under D31), and do not
+touch the file's other three checkers (`TOOL-12`'s invariant 1, `TOOL-23`'s f32
+scan, `TOOL-29`'s D40 legs). Do not "fix" the drift check by deriving the list
+from the source: the constant is deliberately literal text (D24's reason), and
+the anti-vacuity assertion is what turns a stale entry into a failure.
+
+**D12 room.** None claimed. If a *fourth* mirror lands before this row does, it
+is a fourth line in the same list, not a redesign.
+
+### TOOL-61 — agents retitle the opencode session at claim time (user-ordered 2026-08-09) — done 2026-08-09
+
+**Evidence.** User order, given through the run-mode menu's custom answer on
+2026-08-09: the session title opencode shows in the TUI's upper-right corner
+should be set by the agent to the claimed task id plus a very short summary,
+so a user running several agent windows can tell which agent holds which task
+at a glance. Today the title is whatever opencode's hidden `title` agent
+derives from the first message — for auto-triggered sessions that is always a
+paraphrase of `.opencode/plugins/run-mode-menu.ts`'s one fixed trigger line,
+so every window reads the same.
+
+**What done looks like.** A `session_title` tool exists in TUI sessions (an
+auto-discovered plugin, `.opencode/plugins/session-title.ts`, in
+`session-exit.ts`'s exact shape): args `task` (optional board id) and
+`summary` (a few words), composed as `<task>: <summary>`, truncated
+defensively, written over the SDK — `client.session.update` with the session
+id from `ToolContext.sessionID` and the `directory` query the way
+`session-exit.ts` passes it for workspace resolution. A failed update returns
+a plain failure string and logs via `client.app.log` (service
+`session-title`); it never throws mid-claim. The task-coordination skill's
+claim step names the tool right after a successful claim, guarded with "when
+the tool is in your toolset" — headless runs, subagents and non-opencode
+harnesses do not have it and skip the line. Config loads once at startup, so
+the tool is live from the next opencode session, not the one that builds it.
+
+**Must not.** No automatic rename from a bash hook parsing `task.sh claim`
+output — the summary half is the agent's own words, and a false match on
+`show`/`status` output would retitle sessions that claimed nothing. No menu
+or run-mode text moves into the plugin (TOOL-59's boundary). No new npm
+dependency: `@opencode-ai/plugin` pinned in `.opencode/package.json` is the
+whole surface, per D22. The skill edit is one short instruction in the claim
+step — the one-task rule, the id discipline and every other step stay
+byte-identical.
 
 ### TOOL-59 — the evaluation pass gains an Innovation area (user-ordered 2026-08-09) — done 2026-08-09
 
@@ -11950,15 +12103,17 @@ coordinates asked for, no `MapConversion` — refused rather than handing local
 metres over as survey coordinates) and `NonFiniteCurve`, which is
 `NonFiniteGeometry` for the one source that is not an element.
 
-### F5b — the DXF export reaches the File menu (filed by `F5`, 2026-08-08)
+### F5b — the DXF export reaches the File menu (filed by `F5`, 2026-08-08) done 2026-08-09
 
 **Evidence.** `F5` shipped `crate/src/persist/export/dxf.rs#pub fn export_dxf`
 — pure, tested, and with **no caller**, exactly as `F4` left the mesh writers
 before `F4b`. Nothing in `crate/src/wasm_api.rs` exports it, so no user can
 produce a DXF. This row is `F4b` again for one more format, and `F4b` has
 already built everything it needs: `crate/src/wasm_api.rs#fn export` takes the
-writer as a `fn` pointer, `src/lib/aurora/state.svelte.ts#MESH_EXPORTS` is a
+writer, `src/lib/aurora/state.svelte.ts#MODEL_EXPORTS` is a
 table the menu iterates, and its `#exportDestination` is the download path.
+(Both anchors are as this row left them: the table was `MESH_EXPORTS` when the
+brief was written, and `export` took a `fn` pointer — see **Shipped** below.)
 
 **What done looks like.** One `wasm_bindgen` export — `exportDxf`, returning
 the text as a `Uint8Array` so it travels the destination path `F4b` built for
@@ -11987,6 +12142,38 @@ is Phase 6's).
 **D12 room.** Keep the option surface separable from the byte path, so that a
 third option — a plan elevation, a per-level file split — is an argument rather
 than a second entry point.
+
+**Shipped (2026-08-09, `ionosphere.20260809-184650-649`).**
+`crate/src/wasm_api.rs#pub fn export_dxf` takes **both options as arguments** —
+the first of the two answers the brief offered, minus the dialog, which the
+chrome still has no primitive to build (D22 bars fetching one for chrome
+polish). `crate/src/persist#DxfOptions` is composed inside that call from the
+arguments, so nothing is defaulted at the boundary and a dialog replaces two
+literals in `src/lib/aurora/state.svelte.ts#aurora.exportDxf(LayerPolicy.PerLevel`
+without touching Rust. Site coordinates are therefore *reachable* — one call
+away, refused as `NotGeoreferenced` on a document with no `MapConversion` — where
+`DxfOptions::default()` at the boundary would have made them unreachable and
+then had to be unpicked.
+
+Three consequences worth knowing before editing this seam:
+
+- **`App::export` widened from a `fn` pointer to `impl FnOnce`**
+  (`crate/src/wasm_api.rs#write: impl FnOnce`). An options-bearing writer cannot
+  be a `fn` pointer, and the alternative — an options parameter on the shared
+  seam — would have made "which model is this an export of" and "how is this one
+  format written" the same question. The three mesh exports pass the same
+  function items as before.
+- **Two new D29 mirrors**, `crate/src/wasm_api.rs#pub enum LayerPolicy` and
+  `crate/src/wasm_api.rs#pub enum PlanCoordinates`, keeping the pure spellings so
+  no `MIRROR_TYPE_RENAMES` line is owed. Neither is registered in
+  `crate/tests/purity.rs#const MIRRORS`, which is not this row's file — and
+  `PromptKey` has been unregistered there since `1.3`, so the gap predates this.
+  Filed as `TOOL-62`.
+- **The chrome's table is `MODEL_EXPORTS`/`ModelExport`**, renamed from
+  `MESH_EXPORTS`/`MeshExport` in the same edit: DXF is a 2D plan in linework, and
+  a mesh-named table holding it is a name every later reader has to read past.
+  Two `PLAN.md` citations were repointed with it, per the D30/`0.8a` rule that a
+  rename fixes its own anchors.
 
 ### F6 — IFC4 export, the flagship (filed 2026-08-08) … done 2026-08-09
 
