@@ -1,0 +1,1891 @@
+//! IFC4 (Reference View) export — the BIM tier's flagship (task `F6`,
+//! PERSISTENCE.md §6.3, P7).
+//!
+//! The model has paid the IFC alignment cost since Phase 0, and this file
+//! collects the dividend as a **transcription, not a design**: every mapping it
+//! applies is pinned in the model next to the type it maps —
+//! [`ElementClass::ifc_type`] for entities,
+//! [`RelationKind::ifc_type`](crate::model::RelationKind::ifc_type) for
+//! relationships, [`MapConversion`](crate::model::MapConversion) field-for-field
+//! for georeferencing, storage-always-metres for the SI units block. What this
+//! file adds is only what IFC requires beyond the model's own vocabulary:
+//!
+//! - **Spatial structure.** `IfcProject → IfcSite → IfcBuilding →
+//!   IfcBuildingStorey` with the aggregation and containment relations. Site
+//!   and building are synthesized (one each) until the model grows them; a
+//!   storey is a [`Level`](crate::model::Level), and an element attaches to its
+//!   level's storey. A level-less element attaches to the building — except an
+//!   `IfcSpace`, which the schema aggregates into a storey or the **site**
+//!   (IfcSpace's "Spatial Decomposition" concept names site, storey and space
+//!   as the permitted parents; the building is not one), and a hosted opening,
+//!   which participates through `IfcRelVoidsElement` alone, the IFC convention
+//!   for voids.
+//! - **Geometry.** Faces are exact planar polygons, so the body is an
+//!   `IfcPolygonalFaceSet` in f64 **model coordinates** — no triangulation, no
+//!   f32, voids included as extra closed shells in the same face set so a
+//!   divergence-theorem volume over the file equals the kernel's
+//!   [`solid_volume`](crate::kernel::topo::Topology::solid_volume). Winding
+//!   follows the schema's note on `IfcPolygonalFaceSet`: outer loops
+//!   counter-clockwise seen from outside, inner loops opposite — which is the
+//!   topology's own storage convention with the face's sense applied, exactly
+//!   as `plan.rs` derives it.
+//! - **Placement.** Every element gets an `IfcLocalPlacement` **relative to its
+//!   storey** (site placement at the world origin, storey placement at `(0, 0,
+//!   elevation)`), and the relative frame subtracts the storey's elevation so
+//!   the composed absolute placement is exactly the element's own
+//!   [`Placement`](crate::model::element::Placement) — identity today — and the
+//!   face set's model coordinates land where the model says.
+//! - **GlobalIds** derive deterministically from the document's
+//!   [`DocumentId`] plus entity identity, so they are **stable across exports
+//!   of the same document** — consumers diff successive IFC drops by GlobalId,
+//!   and §4.3.5's arena-slot stability across save/load extends the promise
+//!   across sessions. An imported element will keep the GUID it arrived with;
+//!   that field appears with import work, not before (**D12**: named, not
+//!   built).
+//!
+//! Two more D12 rooms are named rather than built: the parametric
+//! `IfcExtrudedAreaSolid` body is the D25 dividend for *Derived* elements,
+//! later and additive; and a curved solid edge — impossible today, because
+//! `extrude` rejects arc profiles and the Circle tool chords before extruding
+//! (D17) — is refused as [`ExportError::CurvedEdge`] rather than silently
+//! chorded, becoming chording under the shared
+//! [`ChordBudget`](crate::kernel::tess::ChordBudget) when curved carriers land.
+//!
+//! What this is **not**: no IFC2x3 (P7 — a second, lossy schema, built only
+//! when a real consumer is named), no `.ifczip`, no owner history (IFC4 makes
+//! it optional, and inventing an author or a clock would break §9's
+//! byte-for-byte determinism).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use glam::DVec3;
+
+use super::super::head::DocumentId;
+use super::spf::{Spf, SpfId, Value};
+use super::ExportError;
+use crate::command::history::Snapshot;
+use crate::kernel::topo::id::EntityId;
+use crate::kernel::topo::{Curve, LoopId, SolidId, Topology, VertexId};
+use crate::model::{ElementClass, ElementId, RelationKind};
+
+/// GUID derivation namespaces, one per entity family, so two IFC entities keyed
+/// by the same arena id (an element and its property set, say) can never
+/// collide by construction of the inputs alone.
+mod tag {
+    pub const PROJECT: u8 = 1;
+    pub const SITE: u8 = 2;
+    pub const BUILDING: u8 = 3;
+    pub const STOREY: u8 = 4;
+    pub const ELEMENT: u8 = 5;
+    pub const PROPERTY_SET: u8 = 6;
+    pub const REL_DEFINES: u8 = 7;
+    pub const AGG_PROJECT: u8 = 8;
+    pub const AGG_SITE: u8 = 9;
+    pub const AGG_BUILDING: u8 = 10;
+    pub const AGG_STOREY_SPACES: u8 = 11;
+    pub const AGG_SITE_SPACES: u8 = 12;
+    pub const CONTAINED_STOREY: u8 = 13;
+    pub const CONTAINED_BUILDING: u8 = 14;
+    pub const REL_VOIDS: u8 = 15;
+}
+
+/// Export the whole document as an IFC4 (Reference View) STEP Part 21 text.
+///
+/// Pure and deterministic: the same snapshot under the same [`DocumentId`]
+/// renders identical bytes, and every GlobalId in the file is a function of
+/// that id plus the entity's arena identity — which survives a save/load
+/// round-trip unchanged (§4.3.5), so the ids are stable across sessions too.
+///
+/// What is exported is what the document says: every **visible** element, with
+/// its class's pinned IFC entity, its property sets, its level's storey, and —
+/// when it has a solid — its exact f64 boundary. An element with no solid
+/// exports without a representation rather than being dropped: a BIM consumer
+/// still wants its name, class and properties. A hidden element is omitted
+/// because hiding is a document fact every other consumer walk honours
+/// (`export::objects` states the rule for the mesh tier; this walk is one more
+/// reader of the same predicate).
+///
+/// A nil [`DocumentId`] is refused as [`ExportError::NoDocumentIdentity`]:
+/// GlobalIds derived from nowhere would be identical across *different*
+/// documents, which silently breaks the diff-by-GlobalId workflow the ids
+/// exist for.
+///
+/// ```
+/// use aurora::command::history::Snapshot;
+/// use aurora::kernel::ops::extrude::{extrude, Profile};
+/// use aurora::kernel::topo::id::FeatureId;
+/// use aurora::model::ElementClass;
+/// use aurora::persist::{export_ifc, DocumentId};
+/// use glam::DVec3;
+///
+/// let mut snapshot = Snapshot::default();
+/// let square = [
+///     DVec3::ZERO,
+///     DVec3::new(4.0, 0.0, 0.0),
+///     DVec3::new(4.0, 4.0, 0.0),
+///     DVec3::new(0.0, 4.0, 0.0),
+/// ];
+/// let tol = *snapshot.document.tolerance();
+/// let solid = extrude(
+///     &mut snapshot.topology,
+///     &Profile::polygon(&square, &[]),
+///     DVec3::Z * 3.0,
+///     FeatureId::new(1),
+///     &tol,
+/// )
+/// .expect("a closed square sweeps");
+/// let wall = snapshot.document.add_element(ElementClass::Wall);
+/// snapshot
+///     .document
+///     .element_mut(wall)
+///     .expect("just added")
+///     .set_solid(Some(solid))
+///     .expect("authored");
+///
+/// let ifc = export_ifc(&snapshot, DocumentId::from_bytes([7; 16])).expect("a box exports");
+/// assert!(ifc.starts_with("ISO-10303-21;"));
+/// assert!(ifc.contains("FILE_SCHEMA(('IFC4'));"));
+/// assert!(ifc.contains("IFCWALL("));
+/// assert!(ifc.contains("IFCPOLYGONALFACESET("));
+/// ```
+pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, ExportError> {
+    if document.is_nil() {
+        return Err(ExportError::NoDocumentIdentity);
+    }
+    let doc = &snapshot.document;
+    let topo = &snapshot.topology;
+    let guids = GuidSpace::new(document);
+    let mut spf = Spf::new("ViewDefinition [ReferenceView_V1.2]", "IFC4");
+
+    // SI units: storage is always metres (model/unit.rs), so the units block is
+    // a declaration, never a conversion.
+    let metre = spf.instance(
+        "IFCSIUNIT",
+        vec![
+            Value::Derived,
+            Value::Enumeration("LENGTHUNIT"),
+            Value::Unset,
+            Value::Enumeration("METRE"),
+        ],
+    );
+    let square_metre = spf.instance(
+        "IFCSIUNIT",
+        vec![
+            Value::Derived,
+            Value::Enumeration("AREAUNIT"),
+            Value::Unset,
+            Value::Enumeration("SQUARE_METRE"),
+        ],
+    );
+    let cubic_metre = spf.instance(
+        "IFCSIUNIT",
+        vec![
+            Value::Derived,
+            Value::Enumeration("VOLUMEUNIT"),
+            Value::Unset,
+            Value::Enumeration("CUBIC_METRE"),
+        ],
+    );
+    let units = spf.instance(
+        "IFCUNITASSIGNMENT",
+        vec![Value::List(vec![
+            Value::Id(metre),
+            Value::Id(square_metre),
+            Value::Id(cubic_metre),
+        ])],
+    );
+
+    // The one geometric context. Its world coordinate system is the model
+    // origin — coordinates in the body face sets are model-space already — and
+    // its precision is the document's own linear tolerance.
+    let wcs = axis(&mut spf, DVec3::ZERO, DVec3::Z, DVec3::X);
+    let context = spf.instance(
+        "IFCGEOMETRICREPRESENTATIONCONTEXT",
+        vec![
+            Value::Unset,
+            Value::text("Model"),
+            Value::Int(3),
+            Value::Real(doc.tolerance().linear()),
+            Value::Id(wcs),
+            Value::Unset,
+        ],
+    );
+
+    // IfcProject.Name is mandatory (`HasName` where rule); the model has no
+    // project name yet, so a neutral constant keeps the file valid without
+    // inventing user data.
+    let project = spf.instance(
+        "IFCPROJECT",
+        vec![
+            Value::text(guids.derive(tag::PROJECT, 0, 0, 0)),
+            Value::Unset,
+            Value::text("Project"),
+            Value::Unset,
+            Value::Unset,
+            Value::Unset,
+            Value::Unset,
+            Value::List(vec![Value::Id(context)]),
+            Value::Id(units),
+        ],
+    );
+
+    // Georeference: written back exactly as stored — the axis pair is IFC's
+    // own representation and `MapConversion` preserves the numbers it was
+    // given precisely so an export round-trips an import (`georef.rs`).
+    if let Some(map) = doc.georef() {
+        let crs = spf.instance(
+            "IFCPROJECTEDCRS",
+            vec![
+                Value::text(map.target_crs().name()),
+                Value::Unset,
+                Value::Unset,
+                Value::Unset,
+                Value::Unset,
+                Value::Unset,
+                Value::Unset,
+            ],
+        );
+        spf.instance(
+            "IFCMAPCONVERSION",
+            vec![
+                Value::Id(context),
+                Value::Id(crs),
+                Value::Real(map.eastings()),
+                Value::Real(map.northings()),
+                Value::Real(map.orthogonal_height()),
+                Value::Real(map.x_axis_abscissa()),
+                Value::Real(map.x_axis_ordinate()),
+                Value::Real(map.scale()),
+            ],
+        );
+    }
+
+    // The synthesized site and building, placed at the model origin.
+    let site_axis = axis(&mut spf, DVec3::ZERO, DVec3::Z, DVec3::X);
+    let site_placement = spf.instance(
+        "IFCLOCALPLACEMENT",
+        vec![Value::Unset, Value::Id(site_axis)],
+    );
+    let site = spf.instance(
+        "IFCSITE",
+        vec![
+            Value::text(guids.derive(tag::SITE, 0, 0, 0)),
+            Value::Unset,
+            Value::text("Site"),
+            Value::Unset,
+            Value::Unset,
+            Value::Id(site_placement),
+            Value::Unset,
+            Value::Unset,
+            Value::Enumeration("ELEMENT"),
+            Value::Unset,
+            Value::Unset,
+            Value::Unset,
+            Value::Unset,
+            Value::Unset,
+        ],
+    );
+    let building_axis = axis(&mut spf, DVec3::ZERO, DVec3::Z, DVec3::X);
+    let building_placement = spf.instance(
+        "IFCLOCALPLACEMENT",
+        vec![Value::Id(site_placement), Value::Id(building_axis)],
+    );
+    let building = spf.instance(
+        "IFCBUILDING",
+        vec![
+            Value::text(guids.derive(tag::BUILDING, 0, 0, 0)),
+            Value::Unset,
+            Value::text("Building"),
+            Value::Unset,
+            Value::Unset,
+            Value::Id(building_placement),
+            Value::Unset,
+            Value::Unset,
+            Value::Enumeration("ELEMENT"),
+            Value::Unset,
+            Value::Unset,
+            Value::Unset,
+        ],
+    );
+
+    // One storey per level, in arena order (stable across save/load, §4.3.5).
+    // The storey placement carries the elevation, so a consumer reading the
+    // structure tree sees each storey at its height.
+    let mut storeys: Vec<Storey> = Vec::new();
+    let mut storey_of_level = BTreeMap::new();
+    for (level_id, level) in doc.levels() {
+        let storey_axis = axis(
+            &mut spf,
+            DVec3::new(0.0, 0.0, level.elevation()),
+            DVec3::Z,
+            DVec3::X,
+        );
+        let placement = spf.instance(
+            "IFCLOCALPLACEMENT",
+            vec![Value::Id(building_placement), Value::Id(storey_axis)],
+        );
+        let storey = spf.instance(
+            "IFCBUILDINGSTOREY",
+            vec![
+                Value::text(guids.entity(tag::STOREY, level_id.entity(), 0)),
+                Value::Unset,
+                Value::text(level.name()),
+                Value::Unset,
+                Value::Unset,
+                Value::Id(placement),
+                Value::Unset,
+                Value::Unset,
+                Value::Enumeration("ELEMENT"),
+                Value::Real(level.elevation()),
+            ],
+        );
+        storey_of_level.insert(level_id, storeys.len());
+        storeys.push(Storey {
+            level: level_id.entity(),
+            elevation: level.elevation(),
+            placement,
+            storey,
+            contained: Vec::new(),
+            spaces: Vec::new(),
+        });
+    }
+
+    // Every visible element, in arena order: placement, body, entity, psets.
+    let mut exported: BTreeMap<ElementId, SpfId> = BTreeMap::new();
+    let mut rows: Vec<Row> = Vec::new();
+    for (id, element) in doc.elements() {
+        if !element.visible() {
+            continue;
+        }
+        let class = element.class();
+        // A dangling level id cannot survive `Document::validate`, but this
+        // walk runs on live snapshots too, so it degrades to level-less rather
+        // than trusting the reference.
+        let storey_index = element
+            .level()
+            .and_then(|level| storey_of_level.get(&level).copied());
+        let (parent_placement, parent_elevation) = match storey_index {
+            Some(i) => (storeys[i].placement, storeys[i].elevation),
+            None if class == ElementClass::Space => (site_placement, 0.0),
+            None => (building_placement, 0.0),
+        };
+
+        // Relative-to-storey placement whose composition with the storey's own
+        // frame is exactly the element's placement — geometry stays in model
+        // coordinates, and the chain still reads storey-relative to a consumer.
+        let frame = element.placement().frame();
+        let relative = axis(
+            &mut spf,
+            frame.origin() - DVec3::new(0.0, 0.0, parent_elevation),
+            frame.z_axis(),
+            frame.x_axis(),
+        );
+        let placement = spf.instance(
+            "IFCLOCALPLACEMENT",
+            vec![Value::Id(parent_placement), Value::Id(relative)],
+        );
+
+        let representation = match element.solid() {
+            Some(solid) => Value::Id(body(&mut spf, context, topo, id, solid)?),
+            None => Value::Unset,
+        };
+
+        let mut attributes = vec![
+            Value::text(guids.entity(tag::ELEMENT, id.entity(), 0)),
+            Value::Unset,
+            element.name().map_or(Value::Unset, Value::text),
+            Value::Unset,
+            Value::Unset,
+            Value::Id(placement),
+            representation,
+            Value::Unset,
+        ];
+        if class == ElementClass::Space {
+            // …, CompositionType, PredefinedType, ElevationWithFlooring.
+            attributes.push(Value::Enumeration("ELEMENT"));
+            attributes.push(Value::Unset);
+            attributes.push(Value::Unset);
+        } else {
+            // …, PredefinedType.
+            attributes.push(Value::Unset);
+        }
+        let entity = spf.instance(&class.ifc_type().to_ascii_uppercase(), attributes);
+
+        // Property sets, in stored order; keys inside each are BTreeMap-ordered.
+        for (ordinal, set) in element.property_sets().iter().enumerate() {
+            let ordinal = u32::try_from(ordinal).unwrap_or(u32::MAX);
+            let mut properties = Vec::new();
+            for (key, value) in set.iter() {
+                let nominal = match value {
+                    crate::model::PropertyValue::Number(v) => {
+                        Value::Typed("IFCREAL", Box::new(Value::Real(*v)))
+                    }
+                    crate::model::PropertyValue::Length(v) => {
+                        Value::Typed("IFCLENGTHMEASURE", Box::new(Value::Real(*v)))
+                    }
+                    crate::model::PropertyValue::Area(v) => {
+                        Value::Typed("IFCAREAMEASURE", Box::new(Value::Real(*v)))
+                    }
+                    crate::model::PropertyValue::Volume(v) => {
+                        Value::Typed("IFCVOLUMEMEASURE", Box::new(Value::Real(*v)))
+                    }
+                    crate::model::PropertyValue::Count(v) => {
+                        Value::Typed("IFCCOUNTMEASURE", Box::new(Value::Int(*v)))
+                    }
+                    crate::model::PropertyValue::Boolean(v) => {
+                        Value::Typed("IFCBOOLEAN", Box::new(Value::Boolean(*v)))
+                    }
+                    crate::model::PropertyValue::Text(v) => {
+                        Value::Typed("IFCTEXT", Box::new(Value::text(v.clone())))
+                    }
+                };
+                properties.push(Value::Id(spf.instance(
+                    "IFCPROPERTYSINGLEVALUE",
+                    vec![Value::text(key), Value::Unset, nominal, Value::Unset],
+                )));
+            }
+            // IfcPropertySet.HasProperties is SET [1:?]: an empty set has
+            // nothing to say and no legal spelling, so it is not written.
+            if properties.is_empty() {
+                continue;
+            }
+            let pset = spf.instance(
+                "IFCPROPERTYSET",
+                vec![
+                    Value::text(guids.entity(tag::PROPERTY_SET, id.entity(), ordinal)),
+                    Value::Unset,
+                    Value::text(set.name()),
+                    Value::Unset,
+                    Value::List(properties),
+                ],
+            );
+            spf.instance(
+                "IFCRELDEFINESBYPROPERTIES",
+                vec![
+                    Value::text(guids.entity(tag::REL_DEFINES, id.entity(), ordinal)),
+                    Value::Unset,
+                    Value::Unset,
+                    Value::Unset,
+                    Value::List(vec![Value::Id(entity)]),
+                    Value::Id(pset),
+                ],
+            );
+        }
+
+        exported.insert(id, entity);
+        rows.push(Row {
+            id,
+            class,
+            storey_index,
+            entity,
+        });
+    }
+
+    // Route every exported element into the spatial tree. A hosted opening is
+    // deliberately absent: it participates through `IfcRelVoidsElement` below,
+    // which is IFC's own convention for voids. An *unhosted* opening — already
+    // a modelling anomaly — is contained normally rather than orphaned.
+    let mut building_contained = Vec::new();
+    let mut site_spaces = Vec::new();
+    for row in &rows {
+        let voided = row.class.is_void()
+            && doc
+                .host_of(row.id)
+                .is_some_and(|host| exported.contains_key(&host));
+        if voided {
+            continue;
+        }
+        let is_space = row.class == ElementClass::Space;
+        match (is_space, row.storey_index) {
+            (true, Some(i)) => storeys[i].spaces.push(row.entity),
+            (true, None) => site_spaces.push(row.entity),
+            (false, Some(i)) => storeys[i].contained.push(row.entity),
+            (false, None) => building_contained.push(row.entity),
+        }
+    }
+
+    // The aggregation spine, then per-storey aggregation and containment, then
+    // voids. Relationship lists are never empty — every `RelatedObjects` /
+    // `RelatedElements` is LIST [1:?] — so empty groups are simply not written.
+    aggregates(
+        &mut spf,
+        guids.derive(tag::AGG_PROJECT, 0, 0, 0),
+        project,
+        vec![site],
+    );
+    aggregates(
+        &mut spf,
+        guids.derive(tag::AGG_SITE, 0, 0, 0),
+        site,
+        vec![building],
+    );
+    if !storeys.is_empty() {
+        aggregates(
+            &mut spf,
+            guids.derive(tag::AGG_BUILDING, 0, 0, 0),
+            building,
+            storeys.iter().map(|s| s.storey).collect(),
+        );
+    }
+    for storey in &storeys {
+        if !storey.spaces.is_empty() {
+            aggregates(
+                &mut spf,
+                guids.entity(tag::AGG_STOREY_SPACES, storey.level, 0),
+                storey.storey,
+                storey.spaces.clone(),
+            );
+        }
+    }
+    if !site_spaces.is_empty() {
+        aggregates(
+            &mut spf,
+            guids.derive(tag::AGG_SITE_SPACES, 0, 0, 0),
+            site,
+            site_spaces,
+        );
+    }
+    for storey in &storeys {
+        if !storey.contained.is_empty() {
+            contained(
+                &mut spf,
+                guids.entity(tag::CONTAINED_STOREY, storey.level, 0),
+                storey.contained.clone(),
+                storey.storey,
+            );
+        }
+    }
+    if !building_contained.is_empty() {
+        contained(
+            &mut spf,
+            guids.derive(tag::CONTAINED_BUILDING, 0, 0, 0),
+            building_contained,
+            building,
+        );
+    }
+    for relation in doc.relations() {
+        match relation.kind() {
+            RelationKind::Voids => {
+                let (Some(&host), Some(&opening)) =
+                    (exported.get(&relation.from()), exported.get(&relation.to()))
+                else {
+                    // One end is hidden, so the relation has nothing exported
+                    // to relate — the omission is the user's, as with hiding.
+                    continue;
+                };
+                spf.instance(
+                    "IFCRELVOIDSELEMENT",
+                    vec![
+                        Value::text(guids.entity(tag::REL_VOIDS, relation.to().entity(), 0)),
+                        Value::Unset,
+                        Value::Unset,
+                        Value::Unset,
+                        Value::Id(host),
+                        Value::Id(opening),
+                    ],
+                );
+            }
+        }
+    }
+
+    Ok(spf.finish())
+}
+
+/// One storey's worth of running state while the element walk fills it.
+struct Storey {
+    /// The level's arena identity, for GUID derivation.
+    level: EntityId,
+    elevation: f64,
+    placement: SpfId,
+    storey: SpfId,
+    /// Elements contained via `IfcRelContainedInSpatialStructure`.
+    contained: Vec<SpfId>,
+    /// Spaces aggregated via `IfcRelAggregates`.
+    spaces: Vec<SpfId>,
+}
+
+/// One exported element, remembered for the routing pass.
+struct Row {
+    id: ElementId,
+    class: ElementClass,
+    storey_index: Option<usize>,
+    entity: SpfId,
+}
+
+/// An `IfcAxis2Placement3D` at `origin`, with `$` defaults where the axes are
+/// exactly the world's — which they are for every placement in existence today,
+/// keeping the common file compact.
+fn axis(spf: &mut Spf, origin: DVec3, z: DVec3, x: DVec3) -> SpfId {
+    let location = spf.instance(
+        "IFCCARTESIANPOINT",
+        vec![Value::List(vec![
+            Value::Real(origin.x),
+            Value::Real(origin.y),
+            Value::Real(origin.z),
+        ])],
+    );
+    let axis_direction = if z == DVec3::Z {
+        Value::Unset
+    } else {
+        Value::Id(direction(spf, z))
+    };
+    let ref_direction = if x == DVec3::X {
+        Value::Unset
+    } else {
+        Value::Id(direction(spf, x))
+    };
+    spf.instance(
+        "IFCAXIS2PLACEMENT3D",
+        vec![Value::Id(location), axis_direction, ref_direction],
+    )
+}
+
+/// An `IfcDirection` from a vector.
+fn direction(spf: &mut Spf, d: DVec3) -> SpfId {
+    spf.instance(
+        "IFCDIRECTION",
+        vec![Value::List(vec![
+            Value::Real(d.x),
+            Value::Real(d.y),
+            Value::Real(d.z),
+        ])],
+    )
+}
+
+/// An `IfcRelAggregates` from `relating` to `related`.
+fn aggregates(spf: &mut Spf, guid: String, relating: SpfId, related: Vec<SpfId>) -> SpfId {
+    spf.instance(
+        "IFCRELAGGREGATES",
+        vec![
+            Value::Text(guid),
+            Value::Unset,
+            Value::Unset,
+            Value::Unset,
+            Value::Id(relating),
+            Value::List(related.into_iter().map(Value::Id).collect()),
+        ],
+    )
+}
+
+/// An `IfcRelContainedInSpatialStructure` gathering `elements` into `structure`.
+fn contained(spf: &mut Spf, guid: String, elements: Vec<SpfId>, structure: SpfId) -> SpfId {
+    spf.instance(
+        "IFCRELCONTAINEDINSPATIALSTRUCTURE",
+        vec![
+            Value::Text(guid),
+            Value::Unset,
+            Value::Unset,
+            Value::Unset,
+            Value::List(elements.into_iter().map(Value::Id).collect()),
+            Value::Id(structure),
+        ],
+    )
+}
+
+/// One element's body: every shell of its solid — voids included — as a single
+/// closed `IfcPolygonalFaceSet` in exact f64 model coordinates, wrapped in a
+/// `Body`/`Tessellation` shape representation.
+///
+/// One face set rather than one per shell, deliberately: the outer shell's
+/// faces wind outward and a void shell's wind into the cavity ("normals point
+/// away from material", the topology's convention), so the whole set is closed
+/// in the schema's sense and its divergence-theorem volume is outer minus
+/// voids — the kernel's own [`Topology::solid_volume`], which is what §6.3's
+/// volume-match requirement is tested against. Splitting the shells into
+/// separate items would hand a consumer a cavity shell that reads as an
+/// inside-out solid on its own.
+fn body(
+    spf: &mut Spf,
+    context: SpfId,
+    topo: &Topology,
+    element: ElementId,
+    solid: SolidId,
+) -> Result<SpfId, ExportError> {
+    let dead = ExportError::NoGeometry { element };
+    let shells: Vec<_> = topo.solid(solid).ok_or(dead)?.shells().collect();
+
+    // The shared point list: every vertex of every shell, in id order —
+    // deterministic, and stable across save/load because arena slots are.
+    let mut vertex_ids: BTreeSet<VertexId> = BTreeSet::new();
+    for &shell in &shells {
+        vertex_ids.extend(topo.shell_vertices(shell).ok_or(dead)?);
+    }
+    if vertex_ids.is_empty() {
+        return Err(dead);
+    }
+    let mut index_of = BTreeMap::new();
+    let mut coordinates = Vec::with_capacity(vertex_ids.len());
+    for (i, &vertex) in vertex_ids.iter().enumerate() {
+        let point = topo.vertex(vertex).ok_or(dead)?.point();
+        if !point.is_finite() {
+            return Err(ExportError::NonFiniteGeometry { element });
+        }
+        index_of.insert(vertex, i as i64 + 1);
+        coordinates.push(Value::List(vec![
+            Value::Real(point.x),
+            Value::Real(point.y),
+            Value::Real(point.z),
+        ]));
+    }
+    let points = spf.instance("IFCCARTESIANPOINTLIST3D", vec![Value::List(coordinates)]);
+
+    let mut faces = Vec::new();
+    for &shell_id in &shells {
+        let face_ids = topo.shell(shell_id).ok_or(dead)?.faces().to_vec();
+        for face_id in face_ids {
+            let face = topo.face(face_id).ok_or(dead)?;
+            // Loops are stored counter-clockwise about the *surface* normal
+            // (topo convention 2); the schema wants them counter-clockwise
+            // about the *outward* normal, which differs exactly when the
+            // face's sense is reversed — the same derivation `plan.rs` makes.
+            let reverse = face.orientation().is_reversed();
+            let (outer, inners) = (face.outer(), face.inners().to_vec());
+            let Some(ring) = ring_indices(topo, element, outer, reverse, &index_of)? else {
+                continue;
+            };
+            let mut voids = Vec::new();
+            for inner in inners {
+                if let Some(ring) = ring_indices(topo, element, inner, reverse, &index_of)? {
+                    voids.push(Value::List(ring));
+                }
+            }
+            let ring = Value::List(ring);
+            let instance = if voids.is_empty() {
+                spf.instance("IFCINDEXEDPOLYGONALFACE", vec![ring])
+            } else {
+                spf.instance(
+                    "IFCINDEXEDPOLYGONALFACEWITHVOIDS",
+                    vec![ring, Value::List(voids)],
+                )
+            };
+            faces.push(Value::Id(instance));
+        }
+    }
+    if faces.is_empty() {
+        return Err(dead);
+    }
+
+    let set = spf.instance(
+        "IFCPOLYGONALFACESET",
+        vec![
+            Value::Id(points),
+            Value::Boolean(true),
+            Value::List(faces),
+            Value::Unset,
+        ],
+    );
+    let representation = spf.instance(
+        "IFCSHAPEREPRESENTATION",
+        vec![
+            Value::Id(context),
+            Value::text("Body"),
+            Value::text("Tessellation"),
+            Value::List(vec![Value::Id(set)]),
+        ],
+    );
+    Ok(spf.instance(
+        "IFCPRODUCTDEFINITIONSHAPE",
+        vec![
+            Value::Unset,
+            Value::Unset,
+            Value::List(vec![Value::Id(representation)]),
+        ],
+    ))
+}
+
+/// One loop's corner indices into the shared point list, in export winding, or
+/// `None` when the loop has fewer than three corners — which cannot arise from
+/// a solid `validate_solid` accepts, so there is nothing to preserve
+/// (`plan.rs` applies the identical rule to its two-corner case).
+///
+/// A curved edge is refused: its chord would silently replace the arc, and the
+/// face-set volume would no longer be the kernel's. See the module header for
+/// why refusal is correct today and what it becomes when curved carriers land.
+fn ring_indices(
+    topo: &Topology,
+    element: ElementId,
+    ring: LoopId,
+    reverse: bool,
+    index_of: &BTreeMap<VertexId, i64>,
+) -> Result<Option<Vec<Value>>, ExportError> {
+    let dead = ExportError::NoGeometry { element };
+    let uses = topo.edge_loop(ring).ok_or(dead)?.uses();
+    // Walking backwards reverses both the order of the edges and the sense of
+    // each one; doing only the first would visit the right corners in the
+    // wrong order.
+    let steps: Vec<_> = if reverse {
+        uses.iter()
+            .rev()
+            .map(|u| (u.edge(), u.orientation().reversed()))
+            .collect()
+    } else {
+        uses.iter().map(|u| (u.edge(), u.orientation())).collect()
+    };
+    let mut indices = Vec::with_capacity(steps.len());
+    for (edge, orientation) in steps {
+        let record = topo.edge(edge).ok_or(dead)?;
+        if !matches!(record.curve(), Curve::Line(_)) {
+            return Err(ExportError::CurvedEdge { element });
+        }
+        let (from, _) = record.vertices(orientation);
+        indices.push(Value::Int(*index_of.get(&from).ok_or(dead)?));
+    }
+    if indices.len() < 3 {
+        return Ok(None);
+    }
+    Ok(Some(indices))
+}
+
+/// The deterministic GlobalId space of one document.
+///
+/// A GUID is 128 bits mixed from the document's [`DocumentId`] and the
+/// entity's identity — a namespace tag plus up to three `u32`s (arena index,
+/// generation, ordinal). The mixer is splitmix64's finalizer, chosen because
+/// it is tiny, dependency-free and platform-independent; the derivation is not
+/// reversible and does not need to be, it only needs to be **stable** (same
+/// inputs, same GUID, forever — changing this function orphans every consumer
+/// diff) and collision-free in practice (128 bits against a document's few
+/// thousand entities).
+struct GuidSpace {
+    d0: u64,
+    d1: u64,
+}
+
+impl GuidSpace {
+    fn new(document: DocumentId) -> Self {
+        let bytes = document.as_bytes();
+        let mut half = [0_u8; 8];
+        half.copy_from_slice(&bytes[..8]);
+        let d0 = u64::from_le_bytes(half);
+        half.copy_from_slice(&bytes[8..]);
+        let d1 = u64::from_le_bytes(half);
+        Self { d0, d1 }
+    }
+
+    /// The GUID for `(tag, a, b, c)` under this document.
+    fn derive(&self, tag: u8, a: u32, b: u32, c: u32) -> String {
+        let p0 = (u64::from(tag) << 32) ^ u64::from(a);
+        let p1 = (u64::from(b) << 32) ^ u64::from(c);
+        let h0 = mix64(self.d0 ^ mix64(p0 ^ 0x9e37_79b9_7f4a_7c15));
+        let h1 = mix64(self.d1 ^ mix64(p1 ^ 0xc2b2_ae3d_27d4_eb4f));
+        let hi = mix64(h0 ^ h1.rotate_left(31));
+        let lo = mix64(h1 ^ hi.rotate_left(29));
+        encode_guid(hi, lo)
+    }
+
+    /// [`GuidSpace::derive`] keyed by an arena identity plus an ordinal.
+    fn entity(&self, tag: u8, id: EntityId, ordinal: u32) -> String {
+        self.derive(tag, id.index(), id.generation(), ordinal)
+    }
+}
+
+/// splitmix64's avalanche finalizer.
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// IFC's base-64 alphabet, in its own order — not RFC 4648's.
+const GUID_ALPHABET: &[u8; 64] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+
+/// 128 bits as IFC's 22-character GlobalId: the first byte as two characters
+/// (2 + 6 bits, so the first character is always `0`–`3`), then five groups of
+/// three bytes as four characters each.
+fn encode_guid(hi: u64, lo: u64) -> String {
+    let mut bytes = [0_u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    let mut out = String::with_capacity(22);
+    out.push(GUID_ALPHABET[usize::from(bytes[0] >> 6)] as char);
+    out.push(GUID_ALPHABET[usize::from(bytes[0] & 0x3F)] as char);
+    for group in bytes[1..].chunks_exact(3) {
+        let v = (u32::from(group[0]) << 16) | (u32::from(group[1]) << 8) | u32::from(group[2]);
+        for shift in [18_u32, 12, 6, 0] {
+            out.push(GUID_ALPHABET[((v >> shift) & 0x3F) as usize] as char);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests_support::{box_snapshot, named, only_element, snapshot_with};
+    use super::*;
+    use crate::kernel::geom::{Arc, Line, Plane};
+    use crate::kernel::tol::Tolerance;
+    use crate::kernel::topo::entity::EdgeUse;
+    use crate::kernel::topo::id::{FeatureId, NameRole, PersistentName};
+    use crate::kernel::topo::test_shapes;
+    use crate::kernel::topo::{Orientation, Surface, Topology};
+    use crate::model::{Document, Level, MapConversion, ProjectedCrs, PropertySet, PropertyValue};
+    use glam::DVec2;
+
+    fn doc_id() -> DocumentId {
+        DocumentId::from_bytes([7; 16])
+    }
+
+    fn export(snapshot: &Snapshot) -> String {
+        export_ifc(snapshot, doc_id()).expect("the fixture exports")
+    }
+
+    /// A snapshot owning `topology` with one element of `class` holding `solid`.
+    fn snapshot_of(topology: Topology, solid: crate::kernel::topo::SolidId) -> Snapshot {
+        let mut snapshot = Snapshot {
+            document: Document::new(),
+            topology,
+        };
+        let id = snapshot.document.add_element(ElementClass::Wall);
+        snapshot
+            .document
+            .element_mut(id)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("authored");
+        snapshot
+    }
+
+    // ---- a tiny STEP reader, enough to check our own output ----
+
+    struct Instance {
+        id: u32,
+        entity: String,
+        attributes: String,
+    }
+
+    /// Every `#n=ENTITY(…);` line of the DATA section.
+    fn instances(text: &str) -> Vec<Instance> {
+        text.lines()
+            .filter_map(|line| {
+                let line = line.strip_suffix(';')?;
+                let rest = line.strip_prefix('#')?;
+                let (id, rest) = rest.split_once('=')?;
+                let open = rest.find('(')?;
+                Some(Instance {
+                    id: id.parse().ok()?,
+                    entity: rest[..open].to_string(),
+                    attributes: rest[open + 1..rest.len() - 1].to_string(),
+                })
+            })
+            .collect()
+    }
+
+    /// Split one attribute list at its top-level commas, respecting nesting
+    /// and strings (with `''` escapes).
+    fn split_top(attributes: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut depth = 0_i32;
+        let mut in_string = false;
+        let mut chars = attributes.chars().peekable();
+        while let Some(c) = chars.next() {
+            if in_string {
+                current.push(c);
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        current.push(chars.next().expect("peeked"));
+                    } else {
+                        in_string = false;
+                    }
+                }
+                continue;
+            }
+            match c {
+                '\'' => {
+                    in_string = true;
+                    current.push(c);
+                }
+                '(' => {
+                    depth += 1;
+                    current.push(c);
+                }
+                ')' => {
+                    depth -= 1;
+                    current.push(c);
+                }
+                ',' if depth == 0 => out.push(std::mem::take(&mut current)),
+                _ => current.push(c),
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+        out
+    }
+
+    fn strip_parens(text: &str) -> &str {
+        text.strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or(text)
+    }
+
+    fn find<'a>(all: &'a [Instance], entity: &str) -> &'a Instance {
+        all.iter()
+            .find(|i| i.entity == entity)
+            .unwrap_or_else(|| panic!("no {entity} in the file"))
+    }
+
+    /// Divergence-theorem volume of the file's (single) polygonal face set,
+    /// computed from the text exactly as a consumer would read it. Fanned
+    /// about the first point rather than the origin for the same reason
+    /// `signed_volume` fans about a shell-local one (`0.4h`): the far-placed
+    /// fixture would otherwise drown in cancellation.
+    fn face_set_volume(text: &str) -> f64 {
+        let all = instances(text);
+        let list = find(&all, "IFCCARTESIANPOINTLIST3D");
+        let coords = split_top(&list.attributes);
+        let points: Vec<DVec3> = split_top(strip_parens(&coords[0]))
+            .iter()
+            .map(|triple| {
+                let c = split_top(strip_parens(triple));
+                DVec3::new(
+                    c[0].parse().expect("x"),
+                    c[1].parse().expect("y"),
+                    c[2].parse().expect("z"),
+                )
+            })
+            .collect();
+        let by_id: BTreeMap<u32, &Instance> = all.iter().map(|i| (i.id, i)).collect();
+        let set = find(&all, "IFCPOLYGONALFACESET");
+        let attributes = split_top(&set.attributes);
+        let origin = points[0];
+        let mut volume = 0.0;
+        for reference in split_top(strip_parens(&attributes[2])) {
+            let id: u32 = reference
+                .trim_start_matches('#')
+                .parse()
+                .expect("a face id");
+            let face = by_id[&id];
+            let fattrs = split_top(&face.attributes);
+            let mut rings: Vec<Vec<usize>> = vec![split_top(strip_parens(&fattrs[0]))
+                .iter()
+                .map(|i| i.parse().expect("an index"))
+                .collect()];
+            if face.entity == "IFCINDEXEDPOLYGONALFACEWITHVOIDS" {
+                for inner in split_top(strip_parens(&fattrs[1])) {
+                    rings.push(
+                        split_top(strip_parens(&inner))
+                            .iter()
+                            .map(|i| i.parse().expect("an index"))
+                            .collect(),
+                    );
+                }
+            }
+            for ring in rings {
+                let corners: Vec<DVec3> = ring.iter().map(|&i| points[i - 1] - origin).collect();
+                for i in 1..corners.len() - 1 {
+                    volume += corners[0].dot(corners[i].cross(corners[i + 1]));
+                }
+            }
+        }
+        volume / 6.0
+    }
+
+    fn assert_volume_matches(snapshot: &Snapshot) {
+        let solid = snapshot
+            .document
+            .elements()
+            .find_map(|(_, e)| e.solid())
+            .expect("the fixture has a solid");
+        let kernel = snapshot
+            .topology
+            .solid_volume(solid)
+            .expect("the kernel can measure it");
+        let ifc = face_set_volume(&export(snapshot));
+        assert!(
+            (ifc - kernel).abs() <= 1.0e-9 * kernel.abs().max(1.0),
+            "IFC volume {ifc} vs kernel volume {kernel}"
+        );
+    }
+
+    // ---- structure ----
+
+    /// The frame and the mandatory backbone: schema name, project, synthesized
+    /// site and building, and the aggregation spine relating them.
+    #[test]
+    fn a_document_exports_the_ifc4_backbone() {
+        let text = export(&box_snapshot());
+        assert!(text.starts_with("ISO-10303-21;\nHEADER;\n"));
+        assert!(text.contains("FILE_SCHEMA(('IFC4'));"));
+        assert!(text.contains("FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');"));
+        assert!(text.ends_with("ENDSEC;\nEND-ISO-10303-21;\n"));
+
+        let all = instances(&text);
+        let project = find(&all, "IFCPROJECT");
+        let site = find(&all, "IFCSITE");
+        let building = find(&all, "IFCBUILDING");
+        // Project -> site -> building, each one aggregation.
+        let aggs: Vec<_> = all
+            .iter()
+            .filter(|i| i.entity == "IFCRELAGGREGATES")
+            .collect();
+        assert_eq!(aggs.len(), 2);
+        let spine: Vec<(String, String)> = aggs
+            .iter()
+            .map(|a| {
+                let attrs = split_top(&a.attributes);
+                (attrs[4].clone(), attrs[5].clone())
+            })
+            .collect();
+        assert!(spine.contains(&(format!("#{}", project.id), format!("(#{})", site.id))));
+        assert!(spine.contains(&(format!("#{}", site.id), format!("(#{})", building.id))));
+        // The project is named (its schema `HasName` rule) and owns the units
+        // and the context.
+        let attrs = split_top(&project.attributes);
+        assert_eq!(attrs[2], "'Project'");
+        assert!(attrs[7].starts_with("(#"));
+        assert!(attrs[8].starts_with('#'));
+    }
+
+    /// An empty document is still a valid exchange: the backbone alone.
+    #[test]
+    fn an_empty_document_exports_the_backbone_alone() {
+        let text = export(&Snapshot::default());
+        let all = instances(&text);
+        assert!(all.iter().any(|i| i.entity == "IFCPROJECT"));
+        assert!(!all.iter().any(|i| i.entity == "IFCBUILDINGSTOREY"));
+        assert!(!all
+            .iter()
+            .any(|i| i.entity == "IFCRELCONTAINEDINSPATIALSTRUCTURE"));
+    }
+
+    /// Every attribute list in the file has exactly the arity IFC4 Add2 TC1
+    /// gives that entity, and no entity outside this table is ever emitted.
+    /// This is the EXPRESS-driven structural half of §6.3's "exported files
+    /// check clean"; the counts are transcribed from the published schema.
+    #[test]
+    fn every_instance_matches_the_schema_arity() {
+        let expected: BTreeMap<&str, usize> = [
+            ("IFCPROJECT", 9),
+            ("IFCSITE", 14),
+            ("IFCBUILDING", 12),
+            ("IFCBUILDINGSTOREY", 10),
+            ("IFCSPACE", 11),
+            ("IFCWALL", 9),
+            ("IFCSLAB", 9),
+            ("IFCCOLUMN", 9),
+            ("IFCBEAM", 9),
+            ("IFCROOF", 9),
+            ("IFCOPENINGELEMENT", 9),
+            ("IFCBUILDINGELEMENTPROXY", 9),
+            ("IFCRELAGGREGATES", 6),
+            ("IFCRELCONTAINEDINSPATIALSTRUCTURE", 6),
+            ("IFCRELVOIDSELEMENT", 6),
+            ("IFCRELDEFINESBYPROPERTIES", 6),
+            ("IFCPROPERTYSET", 5),
+            ("IFCPROPERTYSINGLEVALUE", 4),
+            ("IFCLOCALPLACEMENT", 2),
+            ("IFCAXIS2PLACEMENT3D", 3),
+            ("IFCCARTESIANPOINT", 1),
+            ("IFCDIRECTION", 1),
+            ("IFCCARTESIANPOINTLIST3D", 1),
+            ("IFCPOLYGONALFACESET", 4),
+            ("IFCINDEXEDPOLYGONALFACE", 1),
+            ("IFCINDEXEDPOLYGONALFACEWITHVOIDS", 2),
+            ("IFCSHAPEREPRESENTATION", 4),
+            ("IFCPRODUCTDEFINITIONSHAPE", 3),
+            ("IFCGEOMETRICREPRESENTATIONCONTEXT", 6),
+            ("IFCSIUNIT", 4),
+            ("IFCUNITASSIGNMENT", 1),
+            ("IFCMAPCONVERSION", 8),
+            ("IFCPROJECTEDCRS", 7),
+        ]
+        .into_iter()
+        .collect();
+
+        // One fixture through every code path: levels, a space, a hosted
+        // opening, property sets, georef, a holed profile.
+        let text = export(&everything_snapshot());
+        for instance in instances(&text) {
+            let Some(&arity) = expected.get(instance.entity.as_str()) else {
+                panic!("{} is not in the schema table", instance.entity);
+            };
+            assert_eq!(
+                split_top(&instance.attributes).len(),
+                arity,
+                "#{}={}({})",
+                instance.id,
+                instance.entity,
+                instance.attributes
+            );
+        }
+        for entity in ["IFCSPACE", "IFCOPENINGELEMENT", "IFCMAPCONVERSION"] {
+            assert!(
+                instances(&text).iter().any(|i| i.entity == entity),
+                "the fixture was meant to exercise {entity}"
+            );
+        }
+    }
+
+    /// Every `#n` written anywhere in the DATA section names an instance the
+    /// file defines, and instance names are unique and ascending.
+    #[test]
+    fn every_reference_resolves() {
+        let text = export(&everything_snapshot());
+        let all = instances(&text);
+        let mut defined = BTreeSet::new();
+        let mut previous = 0;
+        for instance in &all {
+            assert!(instance.id > previous, "#{} out of order", instance.id);
+            previous = instance.id;
+            defined.insert(instance.id);
+        }
+        for instance in &all {
+            let mut in_string = false;
+            let mut chars = instance.attributes.chars().peekable();
+            while let Some(c) = chars.next() {
+                if in_string {
+                    if c == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            chars.next();
+                        } else {
+                            in_string = false;
+                        }
+                    }
+                    continue;
+                }
+                match c {
+                    '\'' => in_string = true,
+                    '#' => {
+                        let mut number = String::new();
+                        while chars.peek().is_some_and(char::is_ascii_digit) {
+                            number.push(chars.next().expect("peeked"));
+                        }
+                        let id: u32 = number.parse().expect("a reference");
+                        assert!(defined.contains(&id), "#{id} is not defined");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The fixture behind the two structural sweeps: two levels, a wall and a
+    /// slab on them, a space on a level, a level-less space and proxy, a
+    /// hosted opening, property sets and a georeference, with a holed profile
+    /// so `IFCINDEXEDPOLYGONALFACEWITHVOIDS` appears.
+    fn everything_snapshot() -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        let tol = *snapshot.document.tolerance();
+
+        let ground = snapshot
+            .document
+            .add_level(Level::new("Ground", 0.0).expect("finite"));
+        let first = snapshot
+            .document
+            .add_level(Level::new("First", 3.0).expect("finite"));
+
+        // A holed slab through the real extrusion path.
+        let outer = [
+            DVec3::ZERO,
+            DVec3::new(8.0, 0.0, 0.0),
+            DVec3::new(8.0, 8.0, 0.0),
+            DVec3::new(0.0, 8.0, 0.0),
+        ];
+        let hole = [
+            DVec3::new(3.0, 3.0, 0.0),
+            DVec3::new(3.0, 5.0, 0.0),
+            DVec3::new(5.0, 5.0, 0.0),
+            DVec3::new(5.0, 3.0, 0.0),
+        ];
+        let slab_solid = crate::kernel::ops::extrude::extrude(
+            &mut snapshot.topology,
+            &crate::kernel::ops::extrude::Profile::polygon(&outer, &[&hole]),
+            DVec3::Z * 0.3,
+            FeatureId::new(1),
+            &tol,
+        )
+        .expect("a holed slab sweeps");
+        let slab = snapshot.document.add_element(ElementClass::Slab);
+        let element = snapshot.document.element_mut(slab).expect("live");
+        element.set_solid(Some(slab_solid)).expect("authored");
+        element.set_name(Some("Holed slab".into()));
+        snapshot.document.assign_level(slab, Some(ground));
+
+        // A wall with property sets, on the first level.
+        let wall_solid = test_add_box(&mut snapshot, DVec3::new(10.0, 0.0, 3.0), 4.0, 3.0, 2);
+        let wall = snapshot.document.add_element(ElementClass::Wall);
+        let element = snapshot.document.element_mut(wall).expect("live");
+        element.set_solid(Some(wall_solid)).expect("authored");
+        element.set_name(Some("Wand mit Öffnung".into()));
+        let mut set = PropertySet::new("Pset_WallCommon");
+        set.set("IsExternal", PropertyValue::boolean(true));
+        set.set("Height", PropertyValue::length(3.0).expect("finite"));
+        element.add_property_set(set);
+        snapshot.document.assign_level(wall, Some(first));
+
+        // A hosted opening voiding the wall.
+        let opening_solid = test_add_box(&mut snapshot, DVec3::new(11.0, 1.0, 4.0), 1.0, 1.0, 3);
+        let opening = snapshot.document.add_element(ElementClass::Opening);
+        snapshot
+            .document
+            .element_mut(opening)
+            .expect("live")
+            .set_solid(Some(opening_solid))
+            .expect("authored");
+        snapshot.document.assign_level(opening, Some(first));
+        snapshot.document.void(wall, opening).expect("legal void");
+
+        // A space on a level, a level-less space, a level-less proxy.
+        let room = snapshot.document.add_element(ElementClass::Space);
+        snapshot.document.assign_level(room, Some(ground));
+        snapshot.document.add_element(ElementClass::Space);
+        snapshot.document.add_element(ElementClass::Generic);
+
+        snapshot.document.set_georef(MapConversion::new(
+            ProjectedCrs::from_epsg(25832),
+            512_345.678,
+            6_179_876.543,
+            42.5,
+            3.0,
+            4.0,
+            1.0,
+        ));
+
+        snapshot
+    }
+
+    /// A box built through `extrude`, with an explicit feature id so several
+    /// can coexist in one topology.
+    fn test_add_box(
+        snapshot: &mut Snapshot,
+        at: DVec3,
+        side: f64,
+        height: f64,
+        feature: u32,
+    ) -> crate::kernel::topo::SolidId {
+        let square = [
+            at,
+            at + DVec3::new(side, 0.0, 0.0),
+            at + DVec3::new(side, side, 0.0),
+            at + DVec3::new(0.0, side, 0.0),
+        ];
+        let tol = *snapshot.document.tolerance();
+        crate::kernel::ops::extrude::extrude(
+            &mut snapshot.topology,
+            &crate::kernel::ops::extrude::Profile::polygon(&square, &[]),
+            DVec3::Z * height,
+            FeatureId::new(feature),
+            &tol,
+        )
+        .expect("a closed square sweeps")
+    }
+
+    // ---- geometry and volumes ----
+
+    /// §6.3: element volumes in the IFC match the kernel's. The coordinates
+    /// are exact f64 transcriptions, so the agreement is to rounding noise,
+    /// not to a mesh approximation.
+    #[test]
+    fn the_face_set_volume_is_the_kernel_volume() {
+        assert_volume_matches(&box_snapshot());
+
+        // A holed prism: the hole pierces the caps, so the caps write
+        // IFCINDEXEDPOLYGONALFACEWITHVOIDS and the walls double.
+        let (topology, solid) = test_shapes::prism(
+            &[
+                DVec2::ZERO,
+                DVec2::new(6.0, 0.0),
+                DVec2::new(6.0, 6.0),
+                DVec2::new(0.0, 6.0),
+            ],
+            &[&test_shapes::hole(
+                DVec2::new(2.0, 2.0),
+                DVec2::new(4.0, 4.0),
+            )],
+            3.0,
+        );
+        let snapshot = snapshot_of(topology, solid);
+        assert!(export(&snapshot).contains("IFCINDEXEDPOLYGONALFACEWITHVOIDS("));
+        assert_volume_matches(&snapshot);
+
+        // An enclosed cavity: the void shell's faces join the set and their
+        // fans subtract.
+        let (topology, solid) = test_shapes::box_with_void();
+        assert_volume_matches(&snapshot_of(topology, solid));
+    }
+
+    /// The far-placed fixture (`0.4i`): model coordinates are written
+    /// absolutely, in f64, so distance from the origin costs nothing a
+    /// divergence sum cannot recover.
+    #[test]
+    fn a_far_placed_solid_keeps_its_volume_and_its_coordinates() {
+        let far = DVec3::new(8_000.0, -6_000.0, 40.0);
+        let snapshot = snapshot_with(far, 4.0, 3.0);
+        assert_volume_matches(&snapshot);
+        assert!(export(&snapshot).contains("8000.0"));
+    }
+
+    /// Winding: the box's face set must enclose *positive* volume — outer
+    /// loops counter-clockwise seen from outside, per the schema's note —
+    /// and the cavity fixture strictly less than its outer block.
+    #[test]
+    fn winding_encloses_positive_volume_and_voids_subtract() {
+        assert!(face_set_volume(&export(&box_snapshot())) > 0.0);
+
+        let (topology, solid) = test_shapes::box_with_void();
+        let outer_alone = 4.0 * 4.0 * 4.0;
+        let with_void = face_set_volume(&export(&snapshot_of(topology, solid)));
+        assert!(
+            with_void > 0.0 && with_void < outer_alone,
+            "cavity volume {with_void} against outer {outer_alone}"
+        );
+    }
+
+    /// An element with no solid still exports — name, class, psets are BIM
+    /// data — just with no representation.
+    #[test]
+    fn an_element_without_geometry_exports_without_a_representation() {
+        let mut snapshot = box_snapshot();
+        let empty = snapshot.document.add_element(ElementClass::Space);
+        snapshot
+            .document
+            .element_mut(empty)
+            .expect("live")
+            .set_name(Some("Unbuilt room".into()));
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let space = find(&all, "IFCSPACE");
+        let attrs = split_top(&space.attributes);
+        assert_eq!(attrs[2], "'Unbuilt room'");
+        assert_eq!(attrs[6], "$", "no representation");
+    }
+
+    /// Hiding is a document fact every consumer walk honours; the BIM tier is
+    /// one more reader of the same predicate.
+    #[test]
+    fn a_hidden_element_is_not_exported() {
+        let mut snapshot = box_snapshot();
+        let id = only_element(&snapshot);
+        assert!(snapshot
+            .document
+            .element_mut(id)
+            .expect("live")
+            .set_visible(false));
+        let text = export(&snapshot);
+        assert!(!text.contains("IFCWALL("));
+        assert!(!text.contains("IFCRELCONTAINEDINSPATIALSTRUCTURE("));
+    }
+
+    // ---- spatial structure ----
+
+    /// Storeys carry their level's name and elevation; a levelled element is
+    /// contained in its storey, a level-less one in the building.
+    #[test]
+    fn elements_attach_to_their_storey_and_the_building_catches_the_rest() {
+        let mut snapshot = box_snapshot();
+        let level = snapshot
+            .document
+            .add_level(Level::new("First floor", 3.0).expect("finite"));
+        let wall = only_element(&snapshot);
+        snapshot.document.assign_level(wall, Some(level));
+        let loose = snapshot.document.add_element(ElementClass::Generic);
+        let solid = test_add_box(&mut snapshot, DVec3::new(20.0, 0.0, 0.0), 1.0, 1.0, 9);
+        snapshot
+            .document
+            .element_mut(loose)
+            .expect("live")
+            .set_solid(Some(solid))
+            .expect("authored");
+
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let storey = find(&all, "IFCBUILDINGSTOREY");
+        let storey_attrs = split_top(&storey.attributes);
+        assert_eq!(storey_attrs[2], "'First floor'");
+        assert_eq!(storey_attrs[9], "3.0");
+
+        let wall_id = find(&all, "IFCWALL").id;
+        let proxy_id = find(&all, "IFCBUILDINGELEMENTPROXY").id;
+        let building_id = find(&all, "IFCBUILDING").id;
+        let containments: Vec<Vec<String>> = all
+            .iter()
+            .filter(|i| i.entity == "IFCRELCONTAINEDINSPATIALSTRUCTURE")
+            .map(|i| split_top(&i.attributes))
+            .collect();
+        assert_eq!(containments.len(), 2);
+        assert!(containments
+            .iter()
+            .any(|a| a[4] == format!("(#{wall_id})") && a[5] == format!("#{}", storey.id)));
+        assert!(containments
+            .iter()
+            .any(|a| a[4] == format!("(#{proxy_id})") && a[5] == format!("#{building_id}")));
+    }
+
+    /// The storey sits at its elevation and the element's relative placement
+    /// subtracts it, so the composed absolute placement is the element's own
+    /// — which is what keeps the face set's model coordinates honest.
+    #[test]
+    fn storey_relative_placement_composes_back_to_the_model_frame() {
+        let mut snapshot = box_snapshot();
+        let level = snapshot
+            .document
+            .add_level(Level::new("First", 3.0).expect("finite"));
+        snapshot
+            .document
+            .assign_level(only_element(&snapshot), Some(level));
+        let text = export(&snapshot);
+        assert!(
+            text.contains("IFCCARTESIANPOINT((0.0,0.0,3.0))"),
+            "storey at +3"
+        );
+        assert!(
+            text.contains("IFCCARTESIANPOINT((0.0,0.0,-3.0))"),
+            "element at -3 relative, composing to identity"
+        );
+    }
+
+    /// IfcSpace aggregates into the spatial structure rather than being
+    /// contained by it — into its storey when levelled, into the site when
+    /// not (the schema's own list of permitted parents; the building is not
+    /// one).
+    #[test]
+    fn spaces_aggregate_into_storey_or_site() {
+        let mut snapshot = Snapshot::default();
+        let level = snapshot
+            .document
+            .add_level(Level::new("Ground", 0.0).expect("finite"));
+        let room = snapshot.document.add_element(ElementClass::Space);
+        snapshot.document.assign_level(room, Some(level));
+        snapshot.document.add_element(ElementClass::Space);
+
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let storey_id = find(&all, "IFCBUILDINGSTOREY").id;
+        let site_id = find(&all, "IFCSITE").id;
+        let spaces: Vec<u32> = all
+            .iter()
+            .filter(|i| i.entity == "IFCSPACE")
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(spaces.len(), 2);
+        let aggregations: Vec<Vec<String>> = all
+            .iter()
+            .filter(|i| i.entity == "IFCRELAGGREGATES")
+            .map(|i| split_top(&i.attributes))
+            .collect();
+        assert!(aggregations
+            .iter()
+            .any(|a| a[4] == format!("#{storey_id}") && a[5] == format!("(#{})", spaces[0])));
+        assert!(aggregations
+            .iter()
+            .any(|a| a[4] == format!("#{site_id}") && a[5] == format!("(#{})", spaces[1])));
+        assert!(!text.contains("IFCRELCONTAINEDINSPATIALSTRUCTURE("));
+    }
+
+    /// A hosted opening participates through IfcRelVoidsElement alone — never
+    /// contained — which is IFC's convention for voids.
+    #[test]
+    fn a_hosted_opening_voids_its_host_and_is_not_contained() {
+        let mut snapshot = box_snapshot();
+        let wall = only_element(&snapshot);
+        let solid = test_add_box(&mut snapshot, DVec3::new(1.0, 1.0, 1.0), 1.0, 1.0, 5);
+        let opening = snapshot.document.add_element(ElementClass::Opening);
+        snapshot
+            .document
+            .element_mut(opening)
+            .expect("live")
+            .set_solid(Some(solid))
+            .expect("authored");
+        snapshot.document.void(wall, opening).expect("legal");
+
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let wall_id = find(&all, "IFCWALL").id;
+        let opening_id = find(&all, "IFCOPENINGELEMENT").id;
+        let voids = find(&all, "IFCRELVOIDSELEMENT");
+        let attrs = split_top(&voids.attributes);
+        assert_eq!(attrs[4], format!("#{wall_id}"));
+        assert_eq!(attrs[5], format!("#{opening_id}"));
+        for containment in all
+            .iter()
+            .filter(|i| i.entity == "IFCRELCONTAINEDINSPATIALSTRUCTURE")
+        {
+            assert!(
+                !split_top(&containment.attributes)[4].contains(&format!("#{opening_id}")),
+                "the opening must not also be contained"
+            );
+        }
+    }
+
+    // ---- data ----
+
+    /// Property sets transcribe with their IFC value types, and the defining
+    /// relationship points at the element.
+    #[test]
+    fn property_sets_transcribe_with_typed_values() {
+        let mut snapshot = box_snapshot();
+        let id = only_element(&snapshot);
+        let mut set = PropertySet::new("Pset_WallCommon");
+        set.set("IsExternal", PropertyValue::boolean(true));
+        set.set("Height", PropertyValue::length(3.5).expect("finite"));
+        set.set("GrossArea", PropertyValue::area(12.0).expect("finite"));
+        set.set("GrossVolume", PropertyValue::volume(48.0).expect("finite"));
+        set.set("Panels", PropertyValue::count(3));
+        set.set("UValue", PropertyValue::number(0.3).expect("finite"));
+        set.set("Note", PropertyValue::text("load-bearing"));
+        snapshot
+            .document
+            .element_mut(id)
+            .expect("live")
+            .add_property_set(set);
+
+        let text = export(&snapshot);
+        for needle in [
+            "IFCBOOLEAN(.T.)",
+            "IFCLENGTHMEASURE(3.5)",
+            "IFCAREAMEASURE(12.0)",
+            "IFCVOLUMEMEASURE(48.0)",
+            "IFCCOUNTMEASURE(3)",
+            "IFCREAL(0.3)",
+            "IFCTEXT('load-bearing')",
+        ] {
+            assert!(text.contains(needle), "missing {needle}");
+        }
+        let all = instances(&text);
+        let wall_id = find(&all, "IFCWALL").id;
+        let pset = find(&all, "IFCPROPERTYSET");
+        assert_eq!(split_top(&pset.attributes)[2], "'Pset_WallCommon'");
+        let defines = find(&all, "IFCRELDEFINESBYPROPERTIES");
+        let attrs = split_top(&defines.attributes);
+        assert_eq!(attrs[4], format!("(#{wall_id})"));
+        assert_eq!(attrs[5], format!("#{}", pset.id));
+    }
+
+    /// The georeference writes back exactly the stored numbers — the axis
+    /// pair unnormalised, because `MapConversion` preserves what it was given
+    /// precisely so an export round-trips an import.
+    #[test]
+    fn the_georeference_is_written_back_exactly_as_stored() {
+        let mut snapshot = box_snapshot();
+        snapshot.document.set_georef(MapConversion::new(
+            ProjectedCrs::from_epsg(25832),
+            512_345.678,
+            6_179_876.543,
+            42.5,
+            3.0,
+            4.0,
+            0.999_6,
+        ));
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let crs = find(&all, "IFCPROJECTEDCRS");
+        assert_eq!(split_top(&crs.attributes)[0], "'EPSG:25832'");
+        let map = find(&all, "IFCMAPCONVERSION");
+        let attrs = split_top(&map.attributes);
+        assert_eq!(
+            &attrs[2..],
+            ["512345.678", "6179876.543", "42.5", "3.0", "4.0", "0.9996"]
+        );
+        let context_id = find(&all, "IFCGEOMETRICREPRESENTATIONCONTEXT").id;
+        assert_eq!(attrs[0], format!("#{context_id}"));
+
+        assert!(!export(&box_snapshot()).contains("IFCMAPCONVERSION"));
+    }
+
+    /// Storage is metres and the units block says so: SI, no conversion.
+    #[test]
+    fn the_units_block_declares_si_metres() {
+        let text = export(&box_snapshot());
+        assert!(text.contains("IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.)"));
+        assert!(text.contains("IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.)"));
+        assert!(text.contains("IFCSIUNIT(*,.VOLUMEUNIT.,$,.CUBIC_METRE.)"));
+    }
+
+    /// A name survives the trip out in Part 21's own encoding.
+    #[test]
+    fn names_escape_rather_than_break_the_record() {
+        let text = export(&named(Some("Wand mit Öffnung")));
+        assert!(text.contains("'Wand mit \\X2\\00D6\\X0\\ffnung'"));
+        let unnamed = export(&named(None));
+        let all = instances(&unnamed);
+        assert_eq!(split_top(&find(&all, "IFCWALL").attributes)[2], "$");
+    }
+
+    // ---- GlobalIds ----
+
+    /// Every GlobalId in the file is 22 characters of IFC's base-64 alphabet,
+    /// starts `0`–`3` (2 bits in the first character), and no two instances
+    /// share one.
+    #[test]
+    fn globalids_are_well_formed_and_unique() {
+        let rooted = [
+            "IFCPROJECT",
+            "IFCSITE",
+            "IFCBUILDING",
+            "IFCBUILDINGSTOREY",
+            "IFCSPACE",
+            "IFCWALL",
+            "IFCSLAB",
+            "IFCOPENINGELEMENT",
+            "IFCBUILDINGELEMENTPROXY",
+            "IFCRELAGGREGATES",
+            "IFCRELCONTAINEDINSPATIALSTRUCTURE",
+            "IFCRELVOIDSELEMENT",
+            "IFCRELDEFINESBYPROPERTIES",
+            "IFCPROPERTYSET",
+        ];
+        let text = export(&everything_snapshot());
+        let mut seen = BTreeSet::new();
+        let mut counted = 0;
+        for instance in instances(&text) {
+            if !rooted.contains(&instance.entity.as_str()) {
+                continue;
+            }
+            counted += 1;
+            let first = split_top(&instance.attributes).remove(0);
+            let guid = first
+                .strip_prefix('\'')
+                .and_then(|g| g.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("{first} is not a string"))
+                .to_string();
+            assert_eq!(guid.len(), 22, "{guid}");
+            assert!(
+                guid.bytes().all(|b| GUID_ALPHABET.contains(&b)),
+                "{guid} strays from the alphabet"
+            );
+            assert!(('0'..='3').contains(&guid.chars().next().expect("22 chars")));
+            assert!(seen.insert(guid.clone()), "{guid} repeats");
+        }
+        assert!(counted >= 12, "the sweep looked at {counted} instances");
+    }
+
+    /// §6.3's stability requirement, all three layers: the same snapshot
+    /// exports identical bytes; a save/load round-trip through the native
+    /// container preserves every GlobalId (arena identity survives, §4.3.5);
+    /// and a different document id changes them.
+    #[test]
+    fn globalids_are_stable_across_exports_and_saves_and_differ_across_documents() {
+        let snapshot = everything_snapshot();
+        let first = export(&snapshot);
+        assert_eq!(first, export(&snapshot), "two exports of one document");
+
+        let mut head =
+            crate::persist::Head::new(doc_id(), crate::persist::Timestamp::from_millis(0));
+        // The container refuses a feature counter at or below the highest
+        // feature id in the topology; the fixture minted features 1–3.
+        head.next_feature = 100;
+        let file = crate::persist::DocumentFile::new(head, snapshot);
+        let bytes = crate::persist::encode(&file).expect("the fixture saves");
+        let reloaded = crate::persist::decode(&bytes).expect("and loads");
+        assert_eq!(
+            first,
+            export(&reloaded.snapshot),
+            "a save/load round-trip must not churn a single GlobalId"
+        );
+
+        let other = export_ifc(&reloaded.snapshot, DocumentId::from_bytes([8; 16]))
+            .expect("exports under any identity");
+        assert_ne!(first, other, "a different document derives different ids");
+    }
+
+    // ---- refusals ----
+
+    /// A nil document id derives GlobalIds from nowhere — identical across
+    /// different documents — so it is refused, not defaulted.
+    #[test]
+    fn a_nil_document_id_is_refused() {
+        assert_eq!(
+            export_ifc(&box_snapshot(), DocumentId::NIL).err(),
+            Some(ExportError::NoDocumentIdentity)
+        );
+    }
+
+    /// A one-face "solid" assembled by hand: three vertices, three edges (the
+    /// first optionally replaced), a loop, a planar face, a shell, a solid.
+    /// Not closed — irrelevant, because export refuses at the offending edge
+    /// or vertex long before any closure question arises, and no producer can
+    /// mint either state through the kernel's own operations.
+    fn single_face_solid(points: [DVec3; 3], first_curve: Option<Curve>) -> (Topology, SolidId) {
+        let mut topology = Topology::new();
+        let mint = |ordinal| PersistentName::new(FeatureId::new(ordinal), NameRole::Body);
+        let [p0, p1, p2] = points;
+        let a = topology.add_vertex(p0, mint(1));
+        let b = topology.add_vertex(p1, mint(2));
+        let c = topology.add_vertex(p2, mint(3));
+        let line = |from: DVec3, to: DVec3| {
+            Curve::Line(Line {
+                start: from,
+                end: to,
+            })
+        };
+        let first = first_curve.unwrap_or_else(|| line(p0, p1));
+        let ab = topology
+            .add_edge(a, b, first, mint(4))
+            .expect("live vertices");
+        let bc = topology
+            .add_edge(b, c, line(p1, p2), mint(5))
+            .expect("live vertices");
+        let ca = topology
+            .add_edge(c, a, line(p2, p0), mint(6))
+            .expect("live vertices");
+        let ring = topology
+            .add_loop(vec![
+                EdgeUse::new(ab, Orientation::Forward),
+                EdgeUse::new(bc, Orientation::Forward),
+                EdgeUse::new(ca, Orientation::Forward),
+            ])
+            .expect("live edges");
+        let tol = Tolerance::default();
+        let plane = Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &tol).expect("a plane");
+        let face = topology
+            .add_face(
+                Surface::Plane(plane),
+                Orientation::Forward,
+                ring,
+                vec![],
+                mint(7),
+            )
+            .expect("a live loop");
+        let shell = topology.add_shell(vec![face]).expect("a live face");
+        let solid = topology
+            .add_solid(shell, vec![], mint(8))
+            .expect("a live shell");
+        (topology, solid)
+    }
+
+    /// A curved edge cannot be carried exactly by a polygonal face set, and
+    /// chording it silently would break the volume promise — refused, naming
+    /// the element. See the module header for what this refusal becomes when
+    /// curved carriers land.
+    #[test]
+    fn a_curved_edge_is_refused_by_name() {
+        let tol = Tolerance::default();
+        let arc = Arc::new(
+            DVec3::new(0.5, 0.0, 0.0),
+            0.5,
+            DVec3::X,
+            DVec3::Z,
+            (0.0, std::f64::consts::PI),
+            &tol,
+        )
+        .expect("a half circle");
+        let (topology, solid) = single_face_solid(
+            [DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0)],
+            Some(Curve::Arc(arc)),
+        );
+        let snapshot = snapshot_of(topology, solid);
+        let element = only_element(&snapshot);
+        assert_eq!(
+            export_ifc(&snapshot, doc_id()).err(),
+            Some(ExportError::CurvedEdge { element })
+        );
+    }
+
+    /// A vertex that is not finite would write a token no reader parses; the
+    /// refusal names the element, per `error.rs`'s rule. The check guards
+    /// against states, not producers — no constructor mints a NaN vertex, so
+    /// the fixture plants one by hand.
+    #[test]
+    fn a_non_finite_vertex_is_refused_by_name() {
+        let nan = DVec3::new(f64::NAN, 0.0, 0.0);
+        let (topology, solid) = single_face_solid([nan, DVec3::X, DVec3::Y], None);
+        let snapshot = snapshot_of(topology, solid);
+        let element = only_element(&snapshot);
+        assert_eq!(
+            export_ifc(&snapshot, doc_id()).err(),
+            Some(ExportError::NonFiniteGeometry { element })
+        );
+    }
+}

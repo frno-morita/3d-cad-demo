@@ -173,8 +173,8 @@ pub use chunk::{Chunk, ChunkId};
 pub use container::{Container, Writer, CONTAINER_VERSION, MAGIC};
 pub use error::{LoadError, Part, SaveError, WriteError};
 pub use export::{
-    export_dxf, export_glb, export_obj, export_stl, export_stl_element, DxfOptions, ExportError,
-    LayerPolicy, PlanCoordinates,
+    export_dxf, export_glb, export_ifc, export_obj, export_stl, export_stl_element, DxfOptions,
+    ExportError, LayerPolicy, PlanCoordinates,
 };
 pub use file::{decode, encode, DocumentFile, DOC, TOPO, VIEW};
 pub use head::{DocumentId, Head, RevisionHash, SchemaVersion, Timestamp, WriterVersion};

@@ -1,19 +1,23 @@
 //! The interchange exports: the **mesh tier** — glTF 2.0 (`.glb`), OBJ and
-//! binary STL (task `F4`, PERSISTENCE.md §6.1) — and the **drafting tier**,
-//! ASCII DXF (task `F5`, §6.2).
+//! binary STL (task `F4`, PERSISTENCE.md §6.1) — the **drafting tier**, ASCII
+//! DXF (task `F5`, §6.2), and the **BIM tier**, IFC4 Reference View (task
+//! `F6`, §6.3).
 //!
-//! Four writers, two walks. Everything here is pure Rust over a [`Snapshot`],
+//! Five writers, three walks. Everything here is pure Rust over a [`Snapshot`],
 //! host-tested, with **no new dependency** — which is the reason this roster is
 //! the roster (P2): every format on it is plain text or simple binary
 //! generation.
 //!
-//! The two tiers share this module's error type and nothing else, because they
+//! The tiers share this module's error type and nothing else, because they
 //! answer different questions. The mesh tier tessellates: it asks the
 //! tessellator for triangles and inherits its refusals. The drafting tier
 //! projects: `dxf.rs` and `plan.rs` read the topology's faces and curves directly
 //! in f64 and never narrow to f32 at all, since DXF carries doubles and there is
-//! no GPU at the far end. The four decisions below are the mesh tier's; the
-//! drafting tier's are in `plan.rs`, which is where its walk lives.
+//! no GPU at the far end. The BIM tier transcribes: `ifc.rs` writes the exact
+//! f64 boundary and the model's own IFC-aligned vocabulary over the
+//! schema-agnostic Part 21 encoder in `spf.rs`. The four decisions below are
+//! the mesh tier's; the drafting tier's are in `plan.rs`, and the BIM tier's in
+//! `ifc.rs`, where their walks live.
 //!
 //! ## The walk is shared because the *decisions* are shared
 //!
@@ -87,6 +91,7 @@
 //! | OBJ | [`export_obj`] | one `o` per element, normals | full-precision decimal, model space |
 //! | binary STL | [`export_stl`], [`export_stl_element`] | triangles and facet normals only | f32, model space |
 //! | ASCII DXF | [`export_dxf`] | plan linework, one layer per level or class | f64, model or site coordinates, flat |
+//! | IFC4 RV (`.ifc`) | [`export_ifc`] | spatial structure, classes, psets, georef, stable GlobalIds | f64, model space, exact |
 //!
 //! ```
 //! use aurora::command::history::Snapshot;
@@ -127,13 +132,16 @@
 
 mod dxf;
 mod gltf;
+mod ifc;
 mod json;
 mod obj;
 mod plan;
+mod spf;
 mod stl;
 
 pub use dxf::{export_dxf, DxfOptions, LayerPolicy, PlanCoordinates};
 pub use gltf::export_glb;
+pub use ifc::export_ifc;
 pub use obj::export_obj;
 pub use stl::{export_stl, export_stl_element};
 
@@ -231,6 +239,25 @@ pub enum ExportError {
         /// How many bytes it came to.
         bytes: usize,
     },
+    /// An element's solid carries a curved edge, which the IFC export's
+    /// `IfcPolygonalFaceSet` cannot represent exactly.
+    ///
+    /// Refused rather than silently chorded, because §6.3 promises the IFC's
+    /// exact f64 polygons and a volume that matches the kernel's — a chord
+    /// would quietly break both. No producer can mint a curved solid edge
+    /// today (`extrude` rejects arc profiles; the Circle tool chords before
+    /// extruding, D17), so this refusal also names its own extension (**D12**):
+    /// when curved carriers land, the IFC body learns to chord under the
+    /// shared [`ChordBudget`](crate::kernel::tess::ChordBudget) instead.
+    CurvedEdge {
+        /// The element whose geometry has the curved edge.
+        element: ElementId,
+    },
+    /// The IFC export was asked to run under a nil
+    /// [`DocumentId`](super::DocumentId), which derives every GlobalId from
+    /// nowhere — two *different* documents would export identical ids, and
+    /// consumers diff successive drops by GlobalId (§6.3).
+    NoDocumentIdentity,
 }
 
 impl fmt::Display for ExportError {
@@ -275,6 +302,16 @@ impl fmt::Display for ExportError {
                 f,
                 "this export comes to {bytes} byte(s), more than the container's length field can \
                  describe"
+            ),
+            Self::CurvedEdge { element } => write!(
+                f,
+                "element {} has a curved edge, which the IFC polygonal face set cannot carry \
+                 exactly",
+                Located(*element)
+            ),
+            Self::NoDocumentIdentity => f.write_str(
+                "this document has no identity yet, so stable IFC GlobalIds cannot be derived; \
+                 save it to mint one",
             ),
         }
     }
@@ -608,6 +645,8 @@ mod tests {
             ExportError::UnknownElement { element },
             ExportError::TooManyTriangles { count: 9 },
             ExportError::TooLarge { bytes: 9 },
+            ExportError::CurvedEdge { element },
+            ExportError::NoDocumentIdentity,
         ];
         for refusal in refusals {
             let text = refusal.to_string();
@@ -616,9 +655,12 @@ mod tests {
                 ExportError::TooManyTriangles { .. } | ExportError::TooLarge { .. } => {
                     assert!(text.contains('9'), "{refusal:?} prints `{text}`");
                 }
-                // The one refusal about the document rather than a thing in it.
+                // Refusals about the document rather than a thing in it.
                 ExportError::NotGeoreferenced => {
                     assert!(text.contains("georeference"), "prints `{text}`");
+                }
+                ExportError::NoDocumentIdentity => {
+                    assert!(text.contains("GlobalIds"), "prints `{text}`");
                 }
                 // Located, but in the curve arena rather than the element one.
                 ExportError::NonFiniteCurve { .. } => {
