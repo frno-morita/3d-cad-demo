@@ -45,15 +45,17 @@ registry_reachability, 11 shaders, 5 undo, 18 doc).
 reaches the File menu: `exportDxf(layers, coordinates)`, a fourth row in the
 chrome's export table, `.dxf` filter, refusals thrown intact. **Both options are
 arguments** — the decision the brief demanded — so `DxfOptions` is composed from
-them and nothing is defaulted at the boundary; the dialog the chrome cannot build
-yet (no primitive, D22) replaces two literals in `state.svelte.ts` and no Rust.
-`App::export` widened `fn` pointer → `impl FnOnce`, so a writer's options ride
-the closure. `MESH_EXPORTS`/`MeshExport` → `MODEL_EXPORTS`/`ModelExport` (DXF is
-linework, not triangles); two PLAN.md anchors repointed with it. Next agent: the
-two new D29 mirrors are **not** in `purity.rs#MIRRORS` — not F5b's file — filed
-as `TOOL-62`, which also takes `PromptKey`, unregistered since `1.3`. 1245 tests
-pass (1156 lib, 7 gate, 32 purity, 16 registry_reachability, 11 shaders, 5 undo,
-18 doc).
+them and nothing is defaulted at the boundary; an options dialog replaces two
+literals in `state.svelte.ts` and no Rust. `App::export` widened `fn` pointer →
+`impl FnOnce`, so a writer's options ride the closure. `MESH_EXPORTS` →
+`MODEL_EXPORTS` (DXF is linework, not triangles); two PLAN.md anchors repointed.
+Next agent, two things: the new D29 mirrors are **not** in `purity.rs#MIRRORS`
+(not F5b's file) — filed `TOOL-62`, which also takes `PromptKey`, unregistered
+since `1.3`; and the chrome's "no dialog primitive, D22 bars the package" comment
+is **false** — `bits-ui` is already installed with `dropdown-menu`/`dialog`, only
+the wrapper is missing (corrected in my two files, `IDEA-183` for
+`Toolbar.svelte`). 1245 tests pass (1156 lib, 7 gate, 32 purity, 16
+registry_reachability, 11 shaders, 5 undo, 18 doc).
 
 **2026-08-09** — **`F7` done (as `surge.20260809-171504-87f`).** DXF import,
 parser half: `persist/import/dxf.rs` ships `import_dxf` (hostile bytes → typed

@@ -33,20 +33,37 @@
 //! accurate one of the three at site scale despite mandating f32 buffers.
 //!
 //! **Positions and normals are de-interleaved.** `Vertex` is 36 bytes of
-//! position, normal and *colour*, and glTF has nowhere to put a vertex colour
-//! that any viewer treats as material (`COLOR_0` multiplies a base colour that
-//! does not exist here). Writing the struct as one strided buffer would ship a
-//! third of the file as bytes no reader reads; two tight buffer views are
-//! smaller and simpler to describe.
+//! position, normal and *colour*, and the colour third is white on every vertex
+//! the tessellator emits — white is the identity in `mesh.wgsl`'s
+//! `in.color * object.color.rgb`, and `tess.rs` asserts it. `COLOR_0` would
+//! therefore multiply the material below by one, at a third of the file's size.
+//! Two tight buffer views are smaller and simpler to describe.
 //!
-//! **No materials.** Nothing is emitted for
-//! [`Element::color_override`](crate::model::Element::color_override), so every
-//! object renders in the viewer's default material. Adding a `materials` array
-//! later is additive — a new array plus one `material` index per primitive, with
-//! nothing existing changing shape — which is the test invariant 8 asks; the
-//! conversion it needs (sRGB bytes to glTF's linear `baseColorFactor`) is a
-//! decision about colour management rather than about file formats, and it is
-//! not this row's.
+//! **Colour is a material, one per distinct colour** (task `F4a`). An element's
+//! [`color_override`](crate::model::Element::color_override) becomes a
+//! `pbrMetallicRoughness.baseColorFactor`, and objects sharing a colour share one
+//! `materials` entry — a hundred walls of one colour cost one material, not a
+//! hundred. An element with no override references none and keeps the viewer's
+//! default, because [`None`] is the absence of an override rather than a stored
+//! grey (D51), and inventing an entry for it here would make "the user chose the
+//! default" and "the user chose nothing" the same file.
+//!
+//! The conversion is the substance of it and is not a file-format question:
+//! `color_override` is non-premultiplied **sRGB** bytes with a **linear** alpha,
+//! and `baseColorFactor` is **linear** RGBA in 0..1, so the IEC 61966-2-1
+//! transfer function is applied per colour channel and the alpha is only scaled.
+//! [`srgb_to_linear`] is the same curve `geometry/objects.rs` applies for the
+//! render mirror, in f64 rather than f32 and written a second time because that
+//! one is private to a module this file may not reach into; the two are pinned
+//! against the same three points, and giving them one shared home is `F4d`
+//! rather than a widening of this row's file ownership.
+//!
+//! **D12 — the extension is Phase 7's layered appearance.** `color_override` is
+//! one channel of a resolution (material, then layer, then override) that does
+//! not exist yet, and `element.rs` is explicit that the resolved answer will be a
+//! *different* function. When it lands, [`palette`] is the one call site here
+//! that has to learn it: what a material is built from changes, and the array,
+//! the dedup and the per-primitive index do not.
 
 use super::json::Json;
 use super::{objects, ExportError, ExportObject};
@@ -89,6 +106,98 @@ const Z_UP_TO_Y_UP: [f64; 4] = [
     0.0,
     std::f64::consts::FRAC_1_SQRT_2,
 ];
+
+/// The alpha byte of a colour a viewer may draw without blending.
+const OPAQUE: u8 = 255;
+
+/// Which `materials` entry each exported object references, and what the entries
+/// are.
+///
+/// One entry per **distinct** colour rather than per object: a hundred walls of
+/// one colour are one material, and a viewer's material list stays readable. The
+/// lookup is a linear scan over a list that holds one colour per distinct
+/// override in the document, which is short by construction — and a `Vec` rather
+/// than a map keeps the walk free of hash iteration order, which is what makes
+/// two exports of one document byte-identical (`export/mod.rs`).
+struct Palette {
+    /// The distinct colours, in first-appearance order over the export walk —
+    /// arena order, hence stable across a save and a load.
+    colors: Vec<[u8; 4]>,
+    /// Per object, in the walk's order: the index into [`Palette::colors`], or
+    /// [`None`] for an object whose element pinned no colour.
+    of_object: Vec<Option<usize>>,
+}
+
+impl Palette {
+    /// Whether nothing in this export is coloured, in which case no `materials`
+    /// array is written at all — glTF requires a defined array to be non-empty,
+    /// so `"materials": []` is a file a strict viewer refuses.
+    fn is_empty(&self) -> bool {
+        self.colors.is_empty()
+    }
+}
+
+/// Read every exported object's colour override and fold the duplicates.
+///
+/// The colour is read from the document rather than carried on
+/// [`ExportObject`] because it is this format's business alone: OBJ's colour
+/// lives in a sidecar `.mtl` and binary STL's is a convention with several
+/// incompatible readings, so neither of the other two mesh writers wants the
+/// field.
+fn palette(snapshot: &Snapshot, objects: &[ExportObject]) -> Palette {
+    let mut colors: Vec<[u8; 4]> = Vec::new();
+    let mut of_object = Vec::with_capacity(objects.len());
+
+    for object in objects {
+        let color = snapshot
+            .document
+            .element(object.element)
+            .and_then(crate::model::Element::color_override);
+        of_object.push(color.map(
+            |color| match colors.iter().position(|seen| *seen == color) {
+                Some(index) => index,
+                None => {
+                    colors.push(color);
+                    colors.len() - 1
+                }
+            },
+        ));
+    }
+
+    Palette { colors, of_object }
+}
+
+/// One sRGB-encoded channel, in 0..1, as the linear value a renderer multiplies.
+///
+/// The IEC 61966-2-1 transfer function, **not** the `x^2.2` approximation: the
+/// two differ by nearly a factor of four at the knee, which is the dark end of
+/// the range where a user comparing an export against the colour they picked
+/// looks first. `geometry/objects.rs` applies the same curve in f32 for the
+/// render mirror; this one is f64 because glTF carries JSON numbers and there is
+/// no GPU at the far end to narrow for.
+fn srgb_to_linear(encoded: f64) -> f64 {
+    if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// A stored colour override as glTF's `baseColorFactor`.
+///
+/// The colour channels are decoded; the **alpha is not**, because coverage is
+/// not a perceptual quantity and `element.rs` stores it linear already. Getting
+/// that backwards is a transparency that is subtly wrong in every viewer and
+/// attributed to the viewer.
+fn base_color_factor(color: [u8; 4]) -> [f64; 4] {
+    let channel = |byte: u8| srgb_to_linear(f64::from(byte) / 255.0);
+    [
+        channel(color[0]),
+        channel(color[1]),
+        channel(color[2]),
+        f64::from(color[3]) / 255.0,
+    ]
+}
 
 /// Where one object's three arrays landed in the binary chunk.
 struct Placed {
@@ -215,6 +324,8 @@ fn document(
         return json.finish();
     }
 
+    let palette = palette(snapshot, objects);
+
     json.key("meshes");
     json.begin_array();
     for (index, object) in objects.iter().enumerate() {
@@ -233,6 +344,10 @@ fn document(
         json.end_object();
         json.key("indices");
         json.integer(index * 3 + 2);
+        if let Some(material) = palette.of_object[index] {
+            json.key("material");
+            json.integer(material);
+        }
         // Mode 4 (TRIANGLES) is the default, and saying so costs a key on every
         // primitive in the file.
         json.end_object();
@@ -240,6 +355,10 @@ fn document(
         json.end_object();
     }
     json.end_array();
+
+    if !palette.is_empty() {
+        materials(&mut json, &palette);
+    }
 
     json.key("accessors");
     json.begin_array();
@@ -391,6 +510,57 @@ fn extras(json: &mut Json, snapshot: &Snapshot, object: &ExportObject) {
     }
 
     json.end_object();
+}
+
+/// The `materials` array: one entry per distinct pinned colour, in the order
+/// [`palette`] first met them.
+///
+/// `metallicFactor` is written and `roughnessFactor` is not, and the asymmetry is
+/// the spec's: both default to `1`, and a fully metallic surface with nothing
+/// around it to reflect renders near-black in every viewer — the colour a user
+/// pinned would be invisible in the one format built to show it. Fully rough is
+/// what a colour carrying no other material data should look like, so that
+/// default stands.
+///
+/// `alphaMode` appears only on a colour that is not opaque, because the default
+/// is `OPAQUE` and a viewer in that mode is required to *ignore* the alpha
+/// channel: a half-transparent element would otherwise export as solid, with the
+/// number that says so sitting right there in the file.
+fn materials(json: &mut Json, palette: &Palette) {
+    json.key("materials");
+    json.begin_array();
+    for color in &palette.colors {
+        json.begin_object();
+        json.key("name");
+        json.string(&color_name(*color));
+        json.key("pbrMetallicRoughness");
+        json.begin_object();
+        json.key("baseColorFactor");
+        json.numbers(base_color_factor(*color));
+        json.key("metallicFactor");
+        json.number(0.0);
+        json.end_object();
+        if color[3] != OPAQUE {
+            json.key("alphaMode");
+            json.string("BLEND");
+        }
+        json.end_object();
+    }
+    json.end_array();
+}
+
+/// A material's name: the stored bytes as the hex a colour picker shows.
+///
+/// The **encoded** colour rather than the linear factor beside it, because the
+/// name exists to be recognised — a user who typed `#2E9F4A` finds that string
+/// in a viewer's material list, where `0.0319` is not a colour anybody knows by
+/// sight. Alpha is always included so two colours differing only in coverage
+/// cannot share a name.
+fn color_name(color: [u8; 4]) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}{:02X}",
+        color[0], color[1], color[2], color[3]
+    )
 }
 
 /// The three accessors describing one object's arrays.
@@ -909,5 +1079,198 @@ mod tests {
                 "{offset} + {length} > {declared}"
             );
         }
+    }
+
+    // -- colour: `Element::color_override` as a glTF material (`F4a`) --
+
+    /// The colour `element.rs` uses in its own tests, and its three channels as
+    /// the standard says they decode.
+    const GREEN: [u8; 4] = [0x2e, 0x9f, 0x4a, 0xff];
+    const GREEN_LINEAR: [f64; 3] = [
+        0.027_320_891_639_074_894,
+        0.346_704_056_355_029_6,
+        0.068_478_169_844_400_17,
+    ];
+
+    /// A 2 m box at `at`, held by a wall pinned to `color` — or deliberately not
+    /// pinned, which is a different thing from pinned to the default (D51).
+    fn add_coloured_box(snapshot: &mut Snapshot, at: DVec3, color: Option<[u8; 4]>) {
+        let solid = add_box(snapshot, at, 2.0, 2.0);
+        let id = snapshot.document.add_element(ElementClass::Wall);
+        let element = snapshot.document.element_mut(id).expect("just added");
+        element.set_solid(Some(solid)).expect("authored");
+        element.set_color_override(color);
+    }
+
+    /// Which material one mesh's primitive references, if any.
+    fn material_of(glb: &Glb, mesh: usize) -> Option<usize> {
+        let meshes = glb.json_value.get("meshes").array();
+        let primitives = meshes[mesh].get("primitives").array();
+        match primitives[0].get("material") {
+            Value::Missing => None,
+            value => Some(value.number() as usize),
+        }
+    }
+
+    /// The transfer function itself, at the three points that tell it from the
+    /// `x^2.2` approximation everybody reaches for: black, the 0.04045 knee, and
+    /// white.
+    ///
+    /// The endpoints are where the two agree, so they pin the *range* — a factor
+    /// of 255 left in, or a decode applied twice, shows up here and nowhere else.
+    /// The knee is where they disagree by nearly four times, and it is the dark
+    /// end of the scale, which is exactly where eight-bit colour is spent and
+    /// where a user comparing an export against their colour picker looks.
+    #[test]
+    fn the_transfer_function_is_srgb_and_not_a_gamma_approximation() {
+        assert_eq!(srgb_to_linear(0.0), 0.0, "black must decode to black");
+        assert_eq!(srgb_to_linear(1.0), 1.0, "white must decode to white");
+
+        // At the knee the linear segment is the branch taken, and the curved one
+        // meets it there — a discontinuity would band a gradient visibly.
+        let knee = 0.040_45;
+        assert_eq!(srgb_to_linear(knee), knee / 12.92);
+        let curved = ((knee + 0.055) / 1.055).powf(2.4);
+        assert!(
+            (srgb_to_linear(knee) - curved).abs() < 1.0e-8,
+            "the two segments must meet: {} vs {curved}",
+            srgb_to_linear(knee)
+        );
+
+        // And this is the one an `x^2.2` shortcut fails: 3.6x too dark.
+        assert!(
+            srgb_to_linear(knee) / knee.powf(2.2) > 3.0,
+            "a gamma approximation would have passed this test"
+        );
+
+        // Alpha is coverage, not light: it is scaled and never decoded.
+        assert_eq!(base_color_factor([0, 0, 0, 128])[3], 128.0 / 255.0);
+        assert_eq!(base_color_factor([0, 0, 0, 255])[3], 1.0);
+    }
+
+    /// A pinned colour reaches the file as a linear `baseColorFactor` on a
+    /// material the object's primitive names — the whole point of the row, read
+    /// back the way a viewer reads it.
+    ///
+    /// `metallicFactor` is asserted beside it because glTF's default is `1`, and
+    /// a fully metallic surface with no environment renders near-black: the
+    /// colour would be in the file and invisible on screen, which is the same
+    /// symptom as not writing it at all.
+    #[test]
+    fn a_pinned_colour_becomes_a_linear_base_colour_on_the_objects_material() {
+        let mut snapshot = box_snapshot();
+        let id = only_element(&snapshot);
+        snapshot
+            .document
+            .element_mut(id)
+            .expect("live")
+            .set_color_override(Some(GREEN));
+
+        let bytes = export_glb(&snapshot).expect("a coloured box exports");
+        let glb = Glb::parse(&bytes);
+
+        let materials = glb.json_value.get("materials").array();
+        assert_eq!(materials.len(), 1);
+        assert_eq!(material_of(&glb, 0), Some(0));
+
+        let pbr = materials[0].get("pbrMetallicRoughness");
+        let factor = pbr.get("baseColorFactor").numbers();
+        for (axis, expected) in GREEN_LINEAR.iter().enumerate() {
+            assert!(
+                (factor[axis] - expected).abs() < 1.0e-12,
+                "channel {axis} came out {} against {expected}",
+                factor[axis]
+            );
+        }
+        assert_eq!(factor[3], 1.0, "an opaque colour stays opaque");
+        assert_eq!(pbr.get("metallicFactor").number(), 0.0);
+        assert_eq!(materials[0].get("name").text(), "#2E9F4AFF");
+
+        // The colour is a material and not a vertex attribute: `COLOR_0` would
+        // multiply it by the tessellator's white and cost a third of the buffer.
+        let attributes = glb.json_value.get("meshes").array()[0]
+            .get("primitives")
+            .array()[0]
+            .get("attributes");
+        assert!(matches!(attributes.get("COLOR_0"), Value::Missing));
+    }
+
+    /// One material per distinct colour, not per object: two walls painted alike
+    /// share an entry, an unpainted one references none, and the export stays
+    /// byte-identical because the table is built in the walk's arena order rather
+    /// than out of a hash map.
+    #[test]
+    fn objects_of_one_colour_share_a_material_and_an_unpainted_one_has_none() {
+        let red = [200, 30, 30, 255];
+        let mut snapshot = Snapshot::default();
+        add_coloured_box(&mut snapshot, DVec3::ZERO, Some(GREEN));
+        add_coloured_box(&mut snapshot, DVec3::new(10.0, 0.0, 0.0), None);
+        add_coloured_box(&mut snapshot, DVec3::new(20.0, 0.0, 0.0), Some(GREEN));
+        add_coloured_box(&mut snapshot, DVec3::new(30.0, 0.0, 0.0), Some(red));
+
+        let bytes = export_glb(&snapshot).expect("four boxes export");
+        let glb = Glb::parse(&bytes);
+
+        let materials = glb.json_value.get("materials").array();
+        assert_eq!(materials.len(), 2, "two distinct colours, two materials");
+        assert_eq!(material_of(&glb, 0), Some(0));
+        assert_eq!(material_of(&glb, 1), None, "unpainted keeps the default");
+        assert_eq!(
+            material_of(&glb, 2),
+            Some(0),
+            "the same colour is one entry"
+        );
+        assert_eq!(material_of(&glb, 3), Some(1));
+        assert_eq!(materials[1].get("name").text(), "#C81E1EFF");
+
+        assert_eq!(
+            bytes,
+            export_glb(&snapshot).expect("four boxes export"),
+            "a coloured document must still export identical bytes"
+        );
+    }
+
+    /// Alpha below opaque switches the material to `BLEND`, and an opaque one
+    /// says nothing: glTF's default alpha mode is `OPAQUE`, and a viewer in that
+    /// mode is required to *ignore* the alpha channel — so a half-transparent
+    /// element would export with its transparency written down and drawn solid.
+    #[test]
+    fn a_colour_that_is_not_opaque_asks_the_viewer_to_blend() {
+        let mut snapshot = Snapshot::default();
+        add_coloured_box(&mut snapshot, DVec3::ZERO, Some([0x2e, 0x9f, 0x4a, 128]));
+        add_coloured_box(&mut snapshot, DVec3::new(10.0, 0.0, 0.0), Some(GREEN));
+
+        let glb = Glb::parse(&export_glb(&snapshot).expect("two boxes export"));
+        let materials = glb.json_value.get("materials").array();
+
+        assert_eq!(materials[0].get("alphaMode").text(), "BLEND");
+        let factor = materials[0]
+            .get("pbrMetallicRoughness")
+            .get("baseColorFactor")
+            .numbers();
+        assert_eq!(factor[3], 128.0 / 255.0);
+        // The colour channels of a translucent element decode exactly as an
+        // opaque one's do: coverage is not premultiplied into them (D51).
+        assert!((factor[0] - GREEN_LINEAR[0]).abs() < 1.0e-12);
+
+        assert!(
+            matches!(materials[1].get("alphaMode"), Value::Missing),
+            "an opaque colour must not pay for a blended pass"
+        );
+        assert_eq!(materials[0].get("name").text(), "#2E9F4A80");
+    }
+
+    /// A document nobody has coloured has no `materials` array at all — glTF
+    /// requires a defined array to hold at least one entry, so `"materials": []`
+    /// is a file a strict validator rejects for a feature the document does not
+    /// use.
+    #[test]
+    fn an_uncoloured_document_writes_no_materials_array() {
+        let glb = Glb::parse(&export_glb(&box_snapshot()).expect("a box exports"));
+        assert!(matches!(glb.json_value.get("materials"), Value::Missing));
+        assert_eq!(material_of(&glb, 0), None);
+
+        let empty = Glb::parse(&export_glb(&Snapshot::default()).expect("nothing exports"));
+        assert!(matches!(empty.json_value.get("materials"), Value::Missing));
     }
 }
