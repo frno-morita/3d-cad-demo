@@ -217,18 +217,18 @@ use crate::command::acquire::{
 use crate::command::history::{History, HistoryError, Snapshot};
 use crate::command::registry::{CommandId, CommandSpec, Registry};
 use crate::command::session::{self, Answer, CommandEvent, Reply, Session};
+use crate::command::tools::mint::mint_extrusion;
 use crate::command::tools::{
-    BoxTool, Circle, Effect, ExtrudeCrv, FeatureSeq, Line, Outcome, Polyline, Rectangle,
-    ToolContext, ToolRunner,
+    BoxTool, Circle, Effect, ElementOptions, ExtrudeCrv, FeatureSeq, Line, Outcome, Polyline,
+    Rectangle, ToolContext, ToolRunner, Workspace,
 };
 use crate::geometry::objects::DisplayMirror;
 use crate::geometry::seed;
 use crate::geometry::OverlayDepth;
 use crate::gumball::{self, Axis, Drag, Gumball, Handle, HandleHit, HandleKind};
-use crate::kernel::ops::extrude::{extrude, Profile};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
-use crate::kernel::topo::{validate_solid, SolidId};
+use crate::kernel::topo::SolidId;
 use crate::model::{Document, DrawnCurve, ElementId};
 use crate::persist::{
     self, decode, encode, DocumentFile, DocumentId, ExportError, Head, Timestamp,
@@ -792,13 +792,14 @@ fn command_registry() -> (Registry, ToolRunner) {
 struct DocumentSolid {
     solid: SolidId,
     label: String,
-    /// The colour of a solid with **no element behind it**, and the seed
-    /// [`ObjectDesc`] is created with.
+    /// The seed colour the [`ObjectDesc`] is created with, and the fallback a
+    /// defect is drawn in.
     ///
-    /// Not the resolved colour of a [`Held::ByDocument`] entry: that one's truth
-    /// is `Element::color_override` and it reaches the GPU through
+    /// Not the resolved colour of a live entry: that one's truth is
+    /// `Element::color_override` and it reaches the GPU through
     /// [`DocumentSolid::display`], in the same [`App::sync_scene`] pass that
-    /// created the object, so no frame sees this value for it.
+    /// created the object, so no frame sees this value while the element
+    /// resolves.
     color: [f32; 4],
     object: Option<ObjectId>,
     /// Where a gumball drag has put this solid, in **model** space (`4.1`).
@@ -835,9 +836,18 @@ struct DocumentSolid {
     /// its caller; until it lands, a drag is honest about being a view of the
     /// model rather than an edit of it.
     transform: DAffine3,
-    /// What keeps this entry alive, and — for a solid the document holds — which
-    /// element says how it is drawn. See [`Held`].
-    held: Held,
+    /// The element whose realised geometry this is: what keeps the entry alive,
+    /// and what says how it is drawn.
+    ///
+    /// **Re-seated on every [`App::adopt_document_solids`] scan, never assumed
+    /// to outlive one** (`2.3a`): an undo assigns a whole [`Snapshot`], which
+    /// restores the element arena's slots and generations too, so the element
+    /// referencing this solid afterwards can be a different [`ElementId`] than
+    /// the one this entry was pushed with. Since `F4c` the scan is also the
+    /// only producer of this struct — the `add_*` boundary mints an element and
+    /// lets the scan draw it — so there is no entry the document cannot name:
+    /// the moment no element references the solid, the entry and its object go.
+    element: ElementId,
 }
 
 impl DocumentSolid {
@@ -851,15 +861,8 @@ impl DocumentSolid {
     /// document fact, and `Lock` (D12) lands as a field there and a line here
     /// rather than as a new call site.
     ///
-    /// A [`Held::ByCaller`] solid resolves to [`DisplayMirror::shown`] and that
-    /// is not a default standing in for a missing element — `addBox` and friends
-    /// write nothing into the [`Document`], so being shown in the colour it was
-    /// created with is the whole truth about it.
     fn display(&self, document: &Document) -> DisplayMirror {
-        let Held::ByDocument(element) = self.held else {
-            return DisplayMirror::shown(self.color);
-        };
-        match document.element(element) {
+        match document.element(self.element) {
             Some(element) => DisplayMirror::from_element(element.display(), DEFAULT_COLOR),
             None => {
                 // [`App::adopt_document_solids`] re-seats this handle from the
@@ -875,43 +878,6 @@ impl DocumentSolid {
             }
         }
     }
-}
-
-/// What keeps a solid on screen — and therefore what takes it off again.
-///
-/// Two lifetimes meet in `App::solids` as of `3.7`, and they are **not** the
-/// same rule, so each entry says which it is rather than leaving a reader to
-/// infer it from whether some element happens to name it:
-///
-/// * A solid a **tool** minted is the realised geometry of an
-///   [`Element`](crate::model::Element). The document decides how long it is
-///   drawn: the moment no element references it — an undo, a future `Delete` —
-///   it goes. The variant **carries that element** (`2.3a`), because the same
-///   fact answers a second question: how the solid is drawn. Visibility and
-///   colour live on the `Element` (`2.3`, `F0a`) and the render side keeps only
-///   a mirror, so without the handle there is nothing to refresh the mirror
-///   *from* — the entry's `label` and `color` are a cache with no element
-///   behind them, which is exactly what `F2` is to retire.
-/// * A solid the `add_*` boundary built has no element at all. `addBox`,
-///   `addExtrusion` and `addPrism` put nothing in the
-///   [`Document`](crate::model::Document), deliberately — see
-///   [`Aurora::clear_objects`] — so applying the document's rule to one would
-///   drop the entire starter scene the first time a tool reported
-///   [`Effect::Model`].
-///
-/// So this is a **correctness** marker rather than bookkeeping: without it
-/// [`App::adopt_document_solids`] cannot tell "nothing references this any more"
-/// from "nothing ever did".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Held {
-    /// An `Element` in the document references this solid, and stops drawing it
-    /// the moment none does. The handle is that element — re-seated on every
-    /// [`App::adopt_document_solids`] scan, never assumed to outlive one, since
-    /// an undo restores the element arena's slots and generations too.
-    ByDocument(ElementId),
-    /// The JS `add_*` boundary created it directly. It lives until
-    /// [`Aurora::clear_objects`].
-    ByCaller,
 }
 
 /// Which way along the undo ring one step is taken.
@@ -976,9 +942,10 @@ struct App {
     /// input resolution and the prompt text; owns no geometry, which is what
     /// keeps `command/` testable on the host with no document and no browser.
     session: Session,
-    /// The undo ring. Fed by [`ToolRunner`] and by nothing else since `3.4`, so
-    /// "one record per completed command" holds without any call site knowing
-    /// it.
+    /// The undo ring. Fed by [`ToolRunner`] — one record per completed command
+    /// (`3.4`) — and, since `F4c`, by [`Aurora::add_solid`] through
+    /// [`History::push`], the primitive that API documents for exactly this
+    /// caller: a model change committed from a panel rather than a command.
     history: History,
     /// The drawing tools, and the session-scoped curves they write.
     ///
@@ -1614,12 +1581,7 @@ impl App {
                 // was pushed with — and a stale handle resolves to nothing, which
                 // would strand the display mirror on the last value it happened
                 // to hold.
-                if matches!(entry.held, Held::ByDocument(_)) {
-                    entry.held = Held::ByDocument(element);
-                }
-                return true;
-            }
-            if entry.held == Held::ByCaller {
+                entry.element = element;
                 return true;
             }
             // The object goes with it. Left behind it would be a shape the user
@@ -1650,7 +1612,7 @@ impl App {
                 // Authored where it belongs; a drag is what makes this anything
                 // else. See [`DocumentSolid::transform`].
                 transform: DAffine3::IDENTITY,
-                held: Held::ByDocument(element),
+                element,
             });
         }
 
@@ -1777,29 +1739,27 @@ impl App {
     /// Make the ring's oldest reachable state the one the app is in now,
     /// discarding what it held.
     ///
-    /// **The `add_*` and `clearObjects` boundary changes `state.topology`
-    /// without taking a record, and this is the price of that.** Both write
-    /// solids that no `Element` references ([`Held::ByCaller`]) — the starter
-    /// scene is three of them — so the ring's floor would otherwise predate
-    /// geometry [`App::solids`] still holds: unwinding to it restores a topology
-    /// those [`SolidId`]s are not in, they fail to tessellate, and
-    /// [`App::sync_scene`] drops them. Safe, and wrong-looking: the starter
-    /// scene vanishes one shape at a time and no error names a cause.
+    /// **[`Aurora::clear_objects`] is the one caller left** (`F4c`). The `add_*`
+    /// boundary used to be the other and rebased for a real reason — it wrote
+    /// solids no `Element` referenced, so the ring's floor predated geometry
+    /// [`App::solids`] still held — but it now mints elements and takes a
+    /// [`History::push`] like any other completed change, and the reason is
+    /// gone with the [`ElementId`]-less entries.
     ///
-    /// Rebasing instead of recording, because neither call is a command: `1.2`
-    /// takes a record per completed *command*, and making the clear undoable is
-    /// `2.3`'s `Delete` and its own row. Recording would not fix it either — an
-    /// undo past the record lands on the same stale floor.
+    /// The clear is different: everything it discards is document-held too now,
+    /// so an undo across it *would* genuinely reconstruct the scene — and that
+    /// is exactly why the ring is still rebased rather than recorded. Whether
+    /// the Clear button becomes an undoable command is `2.3`'s `Delete` row's
+    /// decision, and F4c's brief says in writing not to fold it in; until that
+    /// row lands, rebasing keeps the button what its label says: not undoable.
     ///
     /// Discarding is what the [`History`] API allows: there is no way to rewrite
-    /// the floor of a ring in place, and applying the caller's solid to every
-    /// snapshot already in it is not a thing a snapshot ring can do. It is
-    /// logged when something was actually discarded, because losing an undo
-    /// stack silently is worse than losing it.
+    /// the floor of a ring in place. It is logged when something was actually
+    /// discarded, because losing an undo stack silently is worse than losing it.
     fn rebase_history(&mut self) {
         if self.history.can_undo() || self.history.can_redo() {
             log::info!(
-                "aurora: the add/clear boundary changed the model outside the undo ring; \
+                "aurora: clearObjects changed the model outside the undo ring; \
                  discarding {} undo(s) and {} redo(s)",
                 self.history.undo_depth(),
                 self.history.redo_depth()
@@ -1997,14 +1957,10 @@ impl App {
             .collect()
     }
 
-    /// What the document calls one solid: its element's name, that element's
-    /// IFC class, or — for a solid the `add_*` boundary built, which no element
-    /// names — the label it was created with.
+    /// What the document calls one solid: its element's name, or that element's
+    /// IFC class when it has none.
     fn label_of(&self, entry: &DocumentSolid) -> String {
-        let Held::ByDocument(element) = entry.held else {
-            return entry.label.clone();
-        };
-        match self.state.document.element(element) {
+        match self.state.document.element(entry.element) {
             Some(element) => element
                 .name()
                 .unwrap_or_else(|| element.class().ifc_type())
@@ -3278,7 +3234,7 @@ impl Aurora {
             DVec3::new(x + hx, y + hy, z),
             DVec3::new(x - hx, y + hy, z),
         ];
-        self.add_solid("box", &Profile::polygon(&ring, &[]), DVec3::Z * height)
+        self.add_solid("box", &ring, height, &ElementOptions::default())
     }
 
     /// Extrude a footprint into a solid.
@@ -3309,11 +3265,7 @@ impl Aurora {
             .map(|c| DVec3::new(c[0], c[1], base_z))
             .collect();
 
-        self.add_solid(
-            "extrusion",
-            &Profile::polygon(&ring, &[]),
-            DVec3::Z * height,
-        )
+        self.add_solid("extrusion", &ring, height, &ElementOptions::default())
     }
 
     /// Add a regular prism (column) with its base at `(x, y, z)`.
@@ -3341,7 +3293,7 @@ impl Aurora {
             })
             .collect();
 
-        self.add_solid("prism", &Profile::polygon(&ring, &[]), DVec3::Z * height)
+        self.add_solid("prism", &ring, height, &ElementOptions::default())
     }
 
     /// Build the starter scene, so the viewport is not empty on first load.
@@ -3349,6 +3301,11 @@ impl Aurora {
     /// The shapes are [`crate::geometry::seed`]'s, in that module's order, built
     /// through the same three methods above that user input drives. Returns the
     /// new objects' ids, which is all that crosses.
+    ///
+    /// Since `F4c` each shape lands as a typed document **element**, so the
+    /// scene a new document opens with exports, saves and reloads like drawn
+    /// geometry — a fresh tab that exported an 84-byte STL while its panel
+    /// listed three objects was the measured defect that retired.
     ///
     /// **The normal route in is [`Aurora::new_document`]**, which calls this:
     /// the starter scene is what a *new document* holds, not what every boot
@@ -3408,15 +3365,13 @@ impl Aurora {
     /// **Not undoable, not recorded, and since `1.5` not undoable *past*
     /// either.** `1.2` takes a record per completed *command*, and this is not
     /// one; making the clear itself a command is `2.3`'s `Delete` and its own
-    /// row. What `1.5` had to settle is what the ring means afterwards. The note
-    /// here used to accept that "an undo returns to a state this button
-    /// discarded", which cost nothing while nothing could undo — and the moment
-    /// Ctrl+Z worked it became half a resurrection: the document's elements come
-    /// back and are re-adopted, while the [`Held::ByCaller`] solids this call
-    /// dropped from [`App::solids`] do not, leaving a scene that is neither the
-    /// one cleared nor the one left. So the ring is rebased on the empty state
-    /// ([`App::rebase_history`]) and nothing before the clear is reachable,
-    /// which is what "not undoable" was always meant to say.
+    /// row. Since `F4c` everything a clear discards is document-held, so an
+    /// undo across it *would* genuinely reconstruct the scene — and that is
+    /// precisely why the ring is still rebased ([`App::rebase_history`]) rather
+    /// than recorded: whether this button becomes undoable is that row's
+    /// decision to take, and until it lands the clear stays what its label
+    /// says. Nothing before it is reachable, which is what "not undoable" was
+    /// always meant to say.
     ///
     /// [`App::features`] is deliberately *not* reset: it is one issuer per
     /// session, so two solids never share a `PersistentName` derivation across a
@@ -3499,7 +3454,17 @@ impl Aurora {
         // Outside the borrow: `seed` drives the same `add_*` methods the chrome
         // does, and each of them takes its own.
         self.seed();
-        self.inner.borrow_mut().mark_saved();
+        {
+            let mut app = self.inner.borrow_mut();
+            // The starter scene is part of what a new document *is* (D44), so
+            // its arrival is the ring's floor rather than three undoable steps:
+            // Ctrl+Z on a fresh document has nothing to undo, exactly as if the
+            // seed were in `Snapshot::default()`. Founded fresh rather than
+            // rebased — discarding the seed's own pushes is the intent here,
+            // not an accident worth a log line.
+            app.history = History::new(&app.state);
+            app.mark_saved();
+        }
         Ok(())
     }
 
@@ -3619,69 +3584,89 @@ impl Aurora {
             .map_err(js_error)
     }
 
-    /// Extrude `profile` along `sweep`, validate the result, and draw it.
+    /// Sweep `footprint` vertically by `height`, put the result in the document
+    /// as one typed element, and draw it.
     ///
-    /// `None` — with the reason logged — if the profile cannot be extruded or the
-    /// solid does not validate. `state.svelte.ts` reports that to the user as
-    /// "degenerate input", which is what the f32 path's empty mesh meant too.
-    fn add_solid(&self, label: &str, profile: &Profile, sweep: DVec3) -> Option<ObjectHandle> {
-        let mut app = self.inner.borrow_mut();
+    /// **The same minting path the drawing tools take** — [`mint_extrusion`],
+    /// which is `F4c`'s whole content: extrude, validate (and remove the solid
+    /// again on defects), classify by `D50`'s heuristic unless `options` says
+    /// otherwise, resolve the level and its D49 placement, and add an
+    /// `Authored` element. Everything that walks `document.elements()` — export,
+    /// save, the object panel — therefore sees this solid, which none of them
+    /// did while this path minted nothing.
+    ///
+    /// What the boundary adds is the wiring a tool gets from its runner: one
+    /// [`History::push`] — the primitive that API documents for a model change
+    /// committed from a panel — so the change is *undoable*, where this path
+    /// used to **discard the whole ring** ([`App::rebase_history`]) to keep its
+    /// unowned solids from outliving the floor; and the adoption scan, so the
+    /// new element is drawn by the same rule as every other.
+    ///
+    /// `options` is the D12 room the F4c brief asks to be left: a caller that
+    /// knows the class better than the heuristic arrives as a widened `add_*`
+    /// signature feeding this parameter, not as a second minting path.
+    ///
+    /// `None` — with the reason logged — if the footprint cannot be extruded or
+    /// the solid does not validate. `state.svelte.ts` reports that to the user
+    /// as "degenerate input", which is what the f32 path's empty mesh meant too.
+    fn add_solid(
+        &self,
+        label: &str,
+        footprint: &[DVec3],
+        height: f64,
+        options: &ElementOptions,
+    ) -> Option<ObjectHandle> {
+        let mut borrow = self.inner.borrow_mut();
+        let app = &mut *borrow;
 
-        let feature = app.features.issue();
-        // Copied out of the `RefMut`: `Tolerance` is `Copy`, and borrowing it in
-        // place would hold a shared borrow of the whole `App` across the `&mut`
-        // that `extrude` needs.
+        // Copied out rather than borrowed in place: `Tolerance` is `Copy`, and
+        // a live shared borrow of the whole `App` would collide with the two
+        // `&mut` fields the workspace takes.
         let tol = app.tol;
-
-        let solid = match extrude(&mut app.state.topology, profile, sweep, feature, &tol) {
-            Ok(solid) => solid,
+        let element = match mint_extrusion(
+            &mut Workspace {
+                state: &mut app.state,
+                features: &mut app.features,
+                tol,
+            },
+            footprint,
+            height,
+            options,
+        ) {
+            Ok(element) => element,
             Err(err) => {
                 log::warn!("aurora: refusing to add a {label}: {err}");
                 return None;
             }
         };
 
-        let defects = validate_solid(&app.state.topology, solid, &tol);
-        if !defects.is_empty() {
-            log::error!(
-                "aurora: the {label} built an invalid solid, {} defect(s); not drawing it",
-                defects.len()
-            );
-            for defect in &defects {
-                log::error!("aurora:   {defect}");
-            }
-            return None;
-        }
+        // After the change is applied, which is `History::record`'s documented
+        // contract for the state a record holds. A refusal above records
+        // nothing: `mint_extrusion` leaves the state untouched, so there is no
+        // change for an undo to return to.
+        app.history.push(&app.state);
 
-        app.solids.push(DocumentSolid {
-            solid,
-            label: label.to_owned(),
-            color: DEFAULT_COLOR,
-            object: None,
-            transform: DAffine3::IDENTITY,
-            // Nothing in the `Document` references it — this path mints no
-            // `Element` — so the document's lifetime rule must not be applied to
-            // it. See [`Held`].
-            held: Held::ByCaller,
-        });
-        app.sync_scene();
-        // The solid is now in `state.topology` and in no undo record, so the
-        // ring's floor predates it. See [`App::rebase_history`] — without this
-        // the first Ctrl+Z after `1.5` unwinds the starter scene out from under
-        // the entries that still hold it.
-        app.rebase_history();
+        // Drawn by the same scan every completed command runs — the document
+        // says what is on screen, and this path is no longer the exception.
+        app.adopt_document_solids();
 
-        // `sync_scene` drops a solid it cannot tessellate, so the entry is still
-        // here — and carries an object — only if the whole path succeeded. Found
-        // by `SolidId` rather than by position: a comparison of two lengths
-        // could not tell "this one failed" from "an unrelated one did".
+        // The adoption's `sync_scene` drops a solid it cannot tessellate, so an
+        // entry is here — and carries an object — only if the whole path
+        // succeeded. Found by `SolidId` rather than by position: a comparison
+        // of two lengths could not tell "this one failed" from "an unrelated
+        // one did".
+        let solid = app
+            .state
+            .document
+            .element(element)
+            .and_then(|element| element.solid())?;
         let object = app
             .solids
             .iter()
             .find(|entry| entry.solid == solid)
             .and_then(|entry| entry.object)?;
         // Total since `2.1a`: every handle an arena can issue crosses, so a
-        // `None` from here now means one thing only — the solid was not built.
+        // `None` from here means the solid was not built or not meshable.
         Some(object.into())
     }
 }

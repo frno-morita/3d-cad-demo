@@ -49,7 +49,8 @@ pass they pick.
 On the answer:
 
 - **Normal run** -> load the `task-coordination` skill and proceed exactly per
-  AGENTS.md.
+  AGENTS.md; when the task is finished and the final report is composed,
+  present the end-of-run menu (see "End-of-run menus" below).
 - **Recurring ideas pass** -> D55 gates this pass to Fable-family models. If
   your system prompt names a Fable-family model, read
   `.opencode/command/ideas-pass.md` and follow its template as your
@@ -69,9 +70,80 @@ On the answer:
      row);
   3. spawn the `evaluate` subagent via the task tool, passing the chosen area
      and whether live claims exist, asking it to return the full report; relay
-     that report to the user in full, not summarized.
-  Direct route, any time: `/evaluate [area]`.
+     that report to the user in full, not summarized;
+  4. present the end-of-evaluation menu (see "End-of-run menus" below).
+  Direct route, any time: `/evaluate [area]` — the end-of-evaluation menu
+  applies there too.
 - **A typed custom answer** -> treat it as the session's instruction.
 
 The menu itself claims no task, edits no file, and never counts as the
 session's one task.
+
+## End-of-run menus
+
+The evaluation pass and the normal run both END with a question, not a bare
+stop: AGENTS.md's corollary "the user decides what comes next" is, in an
+opencode session, an interactive choice presented with the question tool. A
+pick counts as the user ordering that work — what is being kept is only the
+guard that the agent never *continues on its own*. The sign-off line moves to
+the Exit branch: while a menu is open the session is offering options, which
+AGENTS.md says is not a sign-off moment.
+
+### After an evaluation pass
+
+Relay the report first (in full, D18 queue block included), then ask — these
+rows, this order, appending "(Recommended — <one short reason>)" to exactly
+one:
+
+1. Do now — execute the report's recommendations in this session
+2. Run another evaluation pass — back to the area menu
+3. Exit
+
+Recommend "Do now" when the report names concrete, currently-actionable work
+(an available board row, a ready-to-file defect); otherwise recommend "Exit".
+Recommend "Run another evaluation pass" only when the report itself flags
+another area as urgent.
+
+On the answer:
+
+- **Do now** -> the report's recommendations become the session's
+  instruction. Plan them (todo list), then execute: board work through a
+  task-coordination claim with the full AGENTS.md finishing duties, new work
+  as task-proposal rows, doc fixes directly. When finished, report and
+  present the normal-run end menu below.
+- **Run another evaluation pass** -> repeat the evaluation flow from its area
+  question (step 2).
+- **Exit** -> close per "Ending a session" in AGENTS.md: the closing message
+  carries the D18 queue block (re-paste it if the report is no longer the
+  last message) and, when nothing is left waiting, the sign-off.
+
+### After a normal run (and after "Do now" work)
+
+When the session's task is done, committed, and the final report composed —
+the point where AGENTS.md says "report the board and stop" — present the stop
+as a question. Rows in the order the agent recommends, appending
+"(Recommended — <one short reason>)" to the first row; the default order is:
+
+1. Exit — end the session
+2. Do fixes/actions — execute the follow-ups this session surfaced (name
+   them concretely: rows just filed, defects noticed, the board's next pick)
+3. Something else — the user types what should happen instead
+
+Exit leads by default for the one-task rule's own reason: a fresh session
+re-reads PLAN.md and AGENTS.md, and a second task started on this session's
+residue guesses where a fresh read would check. Put "Do fixes/actions" first
+only when the session surfaced follow-up work that is both urgent AND small
+(a one-file defect just filed, a doc fix an available task would soon make
+expensive); a large or unrelated next task is always better served by Exit.
+
+On the answer:
+
+- **Exit** -> closing message: D18 queue block if it is not already the last
+  message, then the sign-off per AGENTS.md.
+- **Do fixes/actions** -> a user order for the named follow-ups: a fresh
+  task-coordination claim per board task, with the same finishing duties
+  (done, PLAN.md/SESSIONS.md, commit, queue report) each time. Watch
+  context honestly: if the follow-up needs more than the window can carry
+  cleanly, say so and recommend Exit instead of starting it.
+- **Something else** (or any typed answer) -> treat it as the session's next
+  instruction.

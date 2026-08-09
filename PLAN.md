@@ -40,10 +40,15 @@ says which tasks are safe to run concurrently in one working tree, and which
 will make each other's `done` fail. What to work on next is the board's call,
 not this section's: `next`'s topmost row is the pick.
 
-The repo renders correctly but is not yet a drawing tool. It can display
-geometry created programmatically (the starter scene, which every new document
-gets — `src/lib/aurora/state.svelte.ts#newDocument`) and orbit a camera. There is
-no interaction with geometry yet.
+The repo is a working v0 drawing tool, typed-first like Rhino: six drawing
+commands (`Line`, `Polyline`, `Rectangle`, `Circle`, `Box`, `ExtrudeCrv`) with
+osnaps, Ortho/Planar constraints and rubber-band preview; click selection with
+a gumball that draws (its drag reaches the model only at `4.3`); undo/redo;
+save/load/autosave with recovery; and glTF/OBJ/STL export. Since `F4c` every
+solid — the starter scene included — is a typed document element, so what is
+on screen is what exports and what a save round-trips. What it is *not* yet:
+graphical tool discovery (`3.10`), per-object delete/hide (`2.5`), or any
+Phase 5-7 modelling beyond extrusion.
 
 Everything the renderer receives is now in **render space**: vertices from
 `tess.rs`, `view_proj` and `camera_pos` folded in `renderer.rs`, and
@@ -10660,7 +10665,7 @@ Aurora lists three objects in the panel and writes an 84-byte STL. Not fixed
 here: minting elements for the seed changes `clearObjects`, the undo rebase and
 what a save contains, which is several times this row's size. Filed as `F4c`.
 
-### F4c — the starter scene is in no document (filed by `F4b`, 2026-08-08)
+### F4c — the starter scene is in no document (filed by `F4b`, 2026-08-08) … done 2026-08-09
 
 **Evidence.** `crate/src/wasm_api.rs#fn add_solid` — the shared body of
 `addBox`, `addExtrusion` and `addPrism`, and therefore of
@@ -10713,6 +10718,87 @@ no class at all. Take `ElementClass::Wall`/`Slab` as `runner.rs` already does
 for the equivalent shapes, and leave the class as a parameter so a caller that
 knows better can say so — adding an argument is backwards-compatible, changing
 what an unqualified `addBox` means is not.
+
+**Done note (2026-08-09, `substorm`).** Shipped by routing `add_solid` through
+`crate/src/command/tools/mint.rs#fn mint_extrusion` — the tools' own minting
+path, so class (D50), level and D49 placement are answered once. `Held` is
+deleted; `DocumentSolid` carries an `ElementId` and the adoption scan is the
+one producer of entries. The boundary takes a `History::push` (the primitive
+that API documents for panel-committed changes) instead of rebasing, so the
+measured undo-destruction is gone; `newDocument` re-founds the ring after
+seeding so a fresh document still opens with nothing to undo. `ElementOptions`
+is `add_solid`'s parameter — the D12 room the brief asked for. `rebase_history`
+survives with one caller, `clearObjects`, whose undo semantics stay `2.5`/
+`Delete`'s to decide.
+
+### 2.5 — Delete/Hide/Show/SelAll/SelNone and typed Undo/Redo (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+
+**Evidence.** `crate/src/model/element.rs#pub fn set_visible` and the `2.3a`
+display mirror are built and tested, and `set_visible`'s only callers outside
+`element.rs` tests are export tests. `crate/src/wasm_api.rs#fn command_registry`
+registers six tools plus `ZoomExtents`, and the docstring above it still lists
+`Delete`/`Hide`/`Show`/`SelAll` as future. The only removal the UI offers is
+Toolbar Clear — every object, explicitly not undoable — so a user who drew
+eleven walls and got one wrong has no path. Rhino users also *type* `Undo`;
+only the chords work today.
+
+**What done looks like.** The five selection/visibility commands and
+`Undo`/`Redo` are registered names: typing `Delete` with a selection removes
+that element (`crate/src/model/document.rs#pub fn remove_element` exists) and
+its solid, undoably; `Hide`/`Show` flip `Element::set_visible`; `SelAll`/
+`SelNone` drive the selection the gumball reads. Registry entries live in
+`command_registry`, dispatch in `App::perform` or as tools — the claimer
+decides, but note `App::perform`'s "no undo record" rule predates `F4c`, which
+made `History::push` from the boundary the documented pattern for exactly this
+(see `add_solid`): a `Delete` that changes the model must push.
+
+**Must not.** Do not make Clear undoable in passing — that is this row's
+decision to take *deliberately* (the old `2.3` note called it `Delete`'s), not
+a side effect. Do not add a selection *model* (sets, shift-click): `App::selection`
+is one object by design and `4.1` documents the additive path (`selectMore`).
+
+**D12 room.** `SelAll` over a filter (class, level) arrives as arguments to an
+existing command, not new commands — reserve nothing else.
+
+### 2.6 — the ObjectPanel shows and sets the selection (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+
+**Evidence.** `crate/src/wasm_api.rs#pub fn selection` and `clearSelection`
+were built "for a chrome that wants to show which row of the object panel is
+current" — `src/lib/aurora/state.svelte.ts` calls neither, and
+`src/lib/components/ObjectPanel.svelte` renders inert `<li>`s. The gumball is
+the only selection feedback in the app.
+
+**What done looks like.** The panel highlights the selected object's row and a
+row click selects it. Highlight needs only the existing `selection()` read,
+pulled after the pointer/command events that can change it (D1: pull, never
+per-frame). Click-to-select needs a select-by-handle entry point on the wasm
+surface (today only `App::select` exists, private, keyed by `ObjectId`) — add
+the export beside `clearSelection`, taking the `ObjectHandle` the panel rows
+already hold.
+
+**Must not.** No per-frame polling; no second source of selection truth in the
+chrome (the core's answer is the answer); no multi-select — that is `2.5`'s
+D12 note's territory.
+
+### 3.10 — Toolbar buttons for the six drawing tools (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+
+**Evidence.** `src/lib/components/Toolbar.svelte` holds File/projection/
+wireframe/views/Fit/Clear and not one drawing tool; the viewport hint line
+names no command; autocomplete and Help are deferred Phase 1 items. A Rhino
+user types `Line` and succeeds; a Revit or AutoCAD user staring at "Type a
+command" has no way to learn `ExtrudeCrv` exists. The commands are already
+typeable, so discovery is chrome-only work.
+
+**What done looks like.** Six buttons (Line, Polyline, Rectangle, Circle, Box,
+ExtrudeCrv) that submit their command names through the same path
+`CommandLine.svelte` uses (`AuroraState`'s existing command input), disabled
+while a command is running for the same reason the command line reports
+mid-command state. No new wasm surface, no new command semantics — a button IS
+typing the name.
+
+**Must not.** Do not reimplement prompt logic in the toolbar; the session owns
+modality. Do not add tool options to the buttons (`Class=`/`Level=` stay
+typed) — that is a later inspector's job, not a toolbar's.
 
 ### 3.9 — snap capture is device px on a screen-px convention (promoted from `IDEA-145`, 2026-08-08)
 

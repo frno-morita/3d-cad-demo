@@ -13,6 +13,23 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`F4c` done (as `substorm.20260809-083120-c16`): every solid
+is a document element.** `add_solid` now routes through `mint.rs`'s
+`mint_extrusion` — the tools' own path — so `addBox`/`addExtrusion`/`addPrism`
+and the seed mint typed, levelled, D49-placed `Authored` elements: exports and
+saves finally carry the starter scene, and `Held`/`ByCaller` are deleted
+(`DocumentSolid` holds an `ElementId`; the adoption scan is the one producer).
+The boundary takes `History::push` instead of rebasing — the measured
+throw-away-the-ring defect is gone — and `newDocument` re-founds the ring
+after seeding, so a fresh tab still has nothing to undo. Next agent: panel
+adds are now *undoable*; `rebase_history` has one caller left (`clearObjects`),
+whose undo semantics are `2.5`'s to decide — filed, with `2.6` (ObjectPanel
+selection) and `3.10` (toolbar tool buttons), from the session's usability
+evaluation. Also this session (user-ordered): run-mode end-of-run menus in
+`.opencode/run-mode.md`, and PLAN.md's "not yet a drawing tool" paragraph
+replaced. 1166 tests pass (1087 lib, 7 gate, 32 purity, 8 registry_reachability,
+11 shaders, 5 undo, 16 doc).
+
 **2026-08-09** — **`4.1` done (as `spiral.20260808-212142-bfb`): the gumball is
 on screen.** A click while idle selects (`2.2`'s **first** caller — and its ray
 doc was wrong: `ray_from_ndc` is *model* space, `Scene::raycast` wants render
