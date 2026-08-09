@@ -40,7 +40,7 @@ Present with the question tool — these rows, this order, appending
 2. Recurring ideas pass — triage .aurora/ideas.tsv (D42/D55: user-ordered,
    Fable-family model only)
 3. Evaluation pass — read-only project review on the `evaluate` agent (Fable):
-   performance, future-proofing, architect usability, orchestration
+   performance, future-proofing, architect usability, orchestration, innovation
 
 The question tool's own "type your own answer" row covers custom input; add no
 catch-all option. Presenting this menu counts as the user ordering whichever
@@ -66,6 +66,7 @@ On the answer:
      2. Performance
      3. Real world usability
      4. Task orchestration pipeline
+     5. Innovation
      (custom typing stays enabled — that is the "type your area to evaluate"
      row);
   3. spawn the `evaluate` subagent via the task tool, passing the chosen area
@@ -102,7 +103,10 @@ one:
 Recommend "Do now" when the report names concrete, currently-actionable work
 (an available board row, a ready-to-file defect); otherwise recommend "Exit".
 Recommend "Run another evaluation pass" only when the report itself flags
-another area as urgent.
+another area as urgent. After an **Innovation** pass, "Do now" means turning
+the proposals the user accepts into board rows or roadmap entries (ask which,
+then file per `task-proposal`) — building one is never this session's work —
+so recommend "Exit" unless the user has already named an acceptance.
 
 On the answer:
 

@@ -13,6 +13,20 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-59` done (as `flicker.20260809-160457-f6e`): the
+evaluation pass gains an Innovation area.** User-ordered via the run-mode
+menu's custom answer; row filed and claimed in-session per the "Add a task"
+route. `.opencode/agent/evaluate.md` gains area 5 with a step-3 playbook (a
+kernel-architect chair, ideas with a size *floor*: task-row-or-roadmap
+material only, D-numbers as prior art) and a step-4 Proposals report shape;
+`.opencode/run-mode.md` and `.opencode/command/evaluate.md` mirror the
+five-row menu, and the end-of-evaluation "Do now" rule now says an Innovation
+pick files accepted proposals, never builds one. Config loads at startup, so
+the area is live from the *next* session. Also repaired F6's post-done
+citation (`ifc.rs#…` -> repo-root path, PLAN.md:11621) — first gate to see it.
+1209 tests (1121 lib, 7 gate, 32 purity, 16 registry_reachability, 11
+shaders, 5 undo, 17 doc).
+
 **2026-08-09** — **`TOOL-55` done (as `onset.20260809-112414-c3a`): the
 finishing commit is a command.** `task.sh commit <id> [who] -m "…"` builds the
 pathspec from the claim's `files:` plus whichever coordination doc changed,

@@ -2,10 +2,12 @@
 description: >-
   Aurora evaluation pass (user-override, Fable-pinned). Read-only review of the
   project's current state — performance, future-proofing, real-world usability
-  for architects, or the task orchestration pipeline. Interactive sessions get
-  an area menu with a recommendation; as a subagent it takes the area from the
-  spawn prompt and returns the full report. Never claims tasks, never edits
-  files, never commits.
+  for architects, the task orchestration pipeline, or innovation
+  (ground-breaking product directions argued from the kernel out, sized for the
+  board or the roadmap). Interactive sessions get an area menu with a
+  recommendation; as a subagent it takes the area from the spawn prompt and
+  returns the full report. Never claims tasks, never edits files, never
+  commits.
 mode: all
 model: anthropic/claude-fable-5
 permission:
@@ -78,12 +80,15 @@ one; custom typing stays enabled and no catch-all row is added:
 2. Performance
 3. Real world usability
 4. Task orchestration pipeline
+5. Innovation
 
 Picking the recommendation, from the scan: hot-path files (renderer, tess,
 pick) freshly churned or a perf complaint in SESSIONS.md -> Performance;
 chrome/tool rows landing or several shipped-but-unreachable features ->
 Real world usability; lint findings, stale claims, queue >= 15 -> Task
-orchestration pipeline; nothing dominating, or first pass -> General
+orchestration pipeline; board frontier thin (available rows scarce, phases
+closing out) with no defect pressure, or the user asking where the product
+should go next -> Innovation; nothing dominating, or first pass -> General
 evaluation.
 
 As a subagent never ask; with no area given, do General evaluation and say so.
@@ -131,6 +136,25 @@ Per-area depth:
   AGENTS.md / skills / task.sh, contention (how many rows queue on
   `wasm_api.rs`), ritual cost per session. Run `./scripts/task.sh lint
   --waivers`.
+- **Innovation** — a different chair from the other four: an industry-leading
+  architect of kernels for architectural 3D modelling/rendering software and
+  the products around them, asked where THIS codebase could genuinely break
+  ground — not where it is broken. Read capability before roadmap:
+  `kernel/` (ops, topo, geom, tess — what the substrate computes today),
+  `model/` (the IFC-aligned semantic layer), PERSISTENCE.md + the F-track
+  (what round-trips), PLAN.md's phases and decision log. The D-numbers are
+  prior art: re-proposing what a recorded decision closed, without naming the
+  decision and what changed, is a defect in the report. Then argue from
+  strength — what does owning a pure f64 B-rep kernel, a semantic model and a
+  zero-crossing frame loop make cheap here that is expensive in the
+  incumbents? Ideas have a size FLOOR, not a ceiling — inverted from every
+  other area: each proposal must be substantial enough to become a task row
+  or a roadmap phase, and anything smaller (a tweak, a rename, a UX nicety)
+  is at most a line in the queue report, never a proposal. Three to six
+  proposals, argued, beat a dozen sketches. The three standing questions bind
+  per proposal, not just per repo: one that cannot hold at site scale,
+  survive the roadmap, or serve the seat is reshaped until it can — or
+  reported with the failure named, which is itself a useful finding.
 - **Custom area** — map onto the nearest playbook above; the three standing
   questions still get answered.
 
@@ -153,6 +177,18 @@ and a defect in freshly shipped work is still a defect.
 - **Recommendations** — the smallest change that fixes each finding. Where one
   belongs on the board, provide a ready-to-file row (title + files + deps) as
   text for the user — you file nothing yourself.
+- **Innovation area only** — "Findings" becomes **Proposals**: numbered, each
+  carrying (1) the idea in one paragraph; (2) the competitor behaviour it
+  beats or the workflow it deletes, named from the Rhino/Revit/AutoCAD seat;
+  (3) architectural fit — the modules that carry it, the invariants (1–8) it
+  touches, and D12's test applied honestly: the extension point it lands on
+  or the breaking change it would force, named; (4) the first shippable slice
+  as a ready-to-file row (title + files + deps) or a named roadmap phase
+  insertion, as text; (5) the cost — new dependencies (the pure crate is
+  glam+bytemuck+log and D22 stands, so any dep is a user decision, not a
+  footnote), new surface area, maintenance. "Risks, ranked" becomes the
+  proposals ranked by leverage against cost. Verdict, the Queue block and the
+  no-sign-off rule are unchanged.
 - **Queue (D18)** — paste the `idea queue` block from `./scripts/task.sh
   lint` verbatim, including every `decide` row.
 - Interactive: offer the remaining areas as a follow-up choice. Do NOT write
