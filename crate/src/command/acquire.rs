@@ -108,25 +108,57 @@ impl Acquired {
     }
 }
 
-/// The pointer settings the status bar drives: which snaps are armed, and which
-/// drawing constraints are on.
+/// The pointer settings the status bar drives: which snaps are armed, which
+/// drawing constraints are on, and how the screen's pixel density scales the
+/// capture radius.
 ///
 /// Settings, not per-query inputs — the same split [`Snapper`] already makes.
-/// These change when the user clicks a toggle; everything in
-/// [`PointerView`] changes on every pointer move.
+/// These change when the user clicks a toggle or drags the window to another
+/// display; everything in [`PointerView`] changes on every pointer move.
 ///
 /// Held here rather than on `Session` because `Session` deliberately holds no
 /// constraint state (**D38**, and `3.1` says so in as many words), and
 /// `session.rs` belongs to another row.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+///
+/// # The capture radius is a screen-px setting in a device-px query space (`3.9`)
+///
+/// The pointer, the viewport height and every distance [`Snapper::best`] ranks
+/// are in **device** pixels, while the ~10 px feel Rhino tunes a snap radius
+/// against is in **screen** (CSS) pixels — on a 2x display the same physical
+/// distance is twice as many device pixels. So the stored radius is screen px
+/// ([`Acquire::snap_radius_screen_px`], one value with a default so a future
+/// settings row changes a source and not call sites — D12), and the [`Snapper`]
+/// is always rebuilt carrying `screen radius * device pixel ratio`, which is
+/// the device-px radius the query space needs. At ratio 1.0 the two units
+/// coincide and nothing changes, which is why the defect survived on 1x
+/// displays.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Acquire {
     snapper: Snapper,
     constraints: Constraints,
+    /// The capture radius, in screen (CSS) pixels. The one stored value the
+    /// scaled [`Snapper`] radius is derived from.
+    radius_screen_px: f64,
+    /// Device pixels per screen pixel, as last told to
+    /// [`Acquire::set_device_pixel_ratio`]. 1.0 until the boundary reports one.
+    device_pixel_ratio: f64,
+}
+
+impl Default for Acquire {
+    fn default() -> Self {
+        Self {
+            snapper: Snapper::default(),
+            constraints: Constraints::default(),
+            radius_screen_px: Snapper::DEFAULT_RADIUS_PX,
+            device_pixel_ratio: 1.0,
+        }
+    }
 }
 
 impl Acquire {
-    /// Default snaps ([`SnapKindSet::DEFAULT`] — everything but `Near`) and both
-    /// constraints off, which is the state Rhino ships.
+    /// Default snaps ([`SnapKindSet::DEFAULT`] — everything but `Near`), both
+    /// constraints off — the state Rhino ships — and a device pixel ratio of
+    /// 1.0, under which screen and device pixels coincide.
     pub fn new() -> Self {
         Self::default()
     }
@@ -138,8 +170,66 @@ impl Acquire {
 
     /// Arm exactly `kinds`. [`SnapKindSet::EMPTY`] is how "snapping off" is
     /// spelled; there is no separate flag.
+    ///
+    /// Rebuilds the [`Snapper`] through the same scaling every other rebuild
+    /// uses, so the stored ratio **survives a kinds toggle** — the rebuild used
+    /// to be a bare `Snapper::new(kinds)`, which would have silently reset a
+    /// HiDPI radius to its unscaled default the first time the user clicked the
+    /// snap bar.
     pub fn set_snap_kinds(&mut self, kinds: SnapKindSet) {
-        self.snapper = Snapper::new(kinds);
+        self.snapper = Self::scaled_snapper(kinds, self.radius_screen_px, self.device_pixel_ratio);
+    }
+
+    /// The capture radius setting, in screen (CSS) pixels.
+    pub const fn snap_radius_screen_px(&self) -> f64 {
+        self.radius_screen_px
+    }
+
+    /// The radius the [`Snapper`] actually captures at, in device pixels —
+    /// always `snap_radius_screen_px() * device_pixel_ratio()`.
+    pub const fn snap_radius_px(&self) -> f64 {
+        self.snapper.radius_px()
+    }
+
+    /// Device pixels per screen pixel, as last accepted.
+    pub const fn device_pixel_ratio(&self) -> f64 {
+        self.device_pixel_ratio
+    }
+
+    /// Record the display's device pixel ratio and rescale the capture radius.
+    ///
+    /// The boundary calls this whenever it learns the ratio — at construction
+    /// and on every resize, since a window dragged to another display changes
+    /// it without any toggle being clicked.
+    ///
+    /// A ratio that is not finite and positive is **refused and the previous
+    /// one kept**: zero would silently disable snapping (a state that already
+    /// has a spelling, [`SnapKindSet::EMPTY`]), and a NaN — say, an `undefined`
+    /// that crossed the boundary as a number — would poison every distance
+    /// comparison. Same fail-closed rule as [`Snapper::with_radius_px`].
+    pub fn set_device_pixel_ratio(&mut self, ratio: f64) {
+        if !(ratio.is_finite() && ratio > 0.0) {
+            return;
+        }
+        self.device_pixel_ratio = ratio;
+        self.snapper = Self::scaled_snapper(self.snapper.kinds(), self.radius_screen_px, ratio);
+    }
+
+    /// The one construction site of the scaled [`Snapper`]: `kinds`, capturing
+    /// at `radius_screen_px * device_pixel_ratio` device pixels.
+    ///
+    /// Both inputs are validated at their setters and default finite, so the
+    /// product is finite and non-negative and `with_radius_px` cannot refuse
+    /// it; the fallback to the unscaled default is defence in depth, not a
+    /// reachable state.
+    fn scaled_snapper(
+        kinds: SnapKindSet,
+        radius_screen_px: f64,
+        device_pixel_ratio: f64,
+    ) -> Snapper {
+        Snapper::new(kinds)
+            .with_radius_px(radius_screen_px * device_pixel_ratio)
+            .unwrap_or_else(|| Snapper::new(kinds))
     }
 
     /// The drawing constraints, for reading.
@@ -686,5 +776,110 @@ mod tests {
                 "every side is 2 x the half extent, got {side}"
             );
         }
+    }
+
+    // -- the device pixel ratio (`3.9`) ------------------------------------
+
+    /// **The regression guard.** A ratio of 1.0 is the identity: screen and
+    /// device pixels coincide, so the whole struct — radius included — is
+    /// exactly what `new()` built. This is the 1x display, the configuration
+    /// in which the original defect was invisible.
+    #[test]
+    fn a_device_pixel_ratio_of_one_changes_nothing() {
+        let mut acquire = Acquire::new();
+        acquire.set_device_pixel_ratio(1.0);
+        assert_eq!(acquire, Acquire::new());
+        assert_eq!(acquire.snap_radius_px(), Snapper::DEFAULT_RADIUS_PX);
+    }
+
+    /// The capture radius in device pixels is the screen-px setting times the
+    /// ratio — pinned at 2x, the display the defect was measured on.
+    #[test]
+    fn the_capture_radius_scales_with_the_device_pixel_ratio() {
+        let mut acquire = Acquire::new();
+        acquire.set_device_pixel_ratio(2.0);
+        assert_eq!(acquire.snap_radius_screen_px(), Snapper::DEFAULT_RADIUS_PX);
+        assert_eq!(
+            acquire.snap_radius_px(),
+            Snapper::DEFAULT_RADIUS_PX * 2.0,
+            "device-px radius is the screen-px setting scaled by the ratio"
+        );
+    }
+
+    /// **The trap this row exists for**: `set_snap_kinds` rebuilds the
+    /// [`Snapper`] from scratch, so a stored ratio must survive a kinds toggle
+    /// — under the old bare `Snapper::new(kinds)` rebuild, one click on the
+    /// snap bar silently reset a 2x radius to half its size.
+    #[test]
+    fn the_ratio_survives_a_kinds_toggle() {
+        let mut acquire = Acquire::new();
+        acquire.set_device_pixel_ratio(2.0);
+        acquire.set_snap_kinds(SnapKindSet::EMPTY.with(SnapKind::End));
+
+        assert_eq!(acquire.snap_kinds(), SnapKindSet::EMPTY.with(SnapKind::End));
+        assert_eq!(acquire.device_pixel_ratio(), 2.0);
+        assert_eq!(
+            acquire.snap_radius_px(),
+            Snapper::DEFAULT_RADIUS_PX * 2.0,
+            "toggling a kind must not reset the scaled radius"
+        );
+    }
+
+    /// A ratio that is not finite and positive is refused and the previous one
+    /// kept: zero is "snapping off" wearing a different spelling, and NaN — an
+    /// `undefined` that crossed the boundary as a number — would poison every
+    /// distance comparison.
+    #[test]
+    fn an_unusable_ratio_is_refused() {
+        let mut acquire = Acquire::new();
+        acquire.set_device_pixel_ratio(2.0);
+        for bad in [0.0, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            acquire.set_device_pixel_ratio(bad);
+            assert_eq!(acquire.device_pixel_ratio(), 2.0, "refused {bad}");
+            assert_eq!(acquire.snap_radius_px(), Snapper::DEFAULT_RADIUS_PX * 2.0);
+        }
+    }
+
+    /// **The defect, made executable.** The same pointer aim, the same
+    /// geometry, one physical screen: a corner ~15 device px away is outside
+    /// the default radius at ratio 1 — but on a 2x display those 15 device px
+    /// are 7.5 screen px, well inside the ~10-screen-px feel the radius is
+    /// tuned to, so with the ratio recorded the same aim snaps.
+    #[test]
+    fn a_hidpi_display_captures_the_same_screen_distance() {
+        let (topo, solids) = box_topology();
+        let corner = DVec3::new(4.0, 4.0, 3.0);
+        let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
+        let ray = ray_at(&camera, corner, DVec2::new(15.0, 0.0));
+
+        let mut acquire = Acquire::new();
+        let missed = acquire
+            .point(
+                &topo,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the ray still meets the CPlane");
+        assert!(
+            !missed.is_snapped(),
+            "at ratio 1, 15 device px is outside the 10 px radius"
+        );
+
+        acquire.set_device_pixel_ratio(2.0);
+        let snapped = acquire
+            .point(
+                &topo,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the pointer is over the model");
+        assert!(snapped.is_snapped(), "the same aim on a 2x display snaps");
+        assert_eq!(snapped.point(), corner, "and to the corner exactly");
     }
 }

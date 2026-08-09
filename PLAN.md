@@ -11610,7 +11610,7 @@ pattern and it keeps the test on the host. Do not edit `wasm_api.rs` or
 `src/` from this row; it owns the test file alone. It is not a style gate:
 one caller anywhere in `src/` satisfies it.
 
-### 3.9 — snap capture is device px on a screen-px convention (promoted from `IDEA-145`, 2026-08-08)
+### 3.9 — snap capture is device px on a screen-px convention (promoted from `IDEA-145`, 2026-08-08) — done 2026-08-09
 
 **Evidence.** `crate/src/snap.rs#DEFAULT_RADIUS_PX` is `10.0`, documented "in
 device pixels", and the pointer genuinely arrives in that space:
@@ -11651,6 +11651,57 @@ became `F3a` — this row now follows `2.5 -> 1.6 -> F3a`, because the chain
 order was wasm_api.rs overlap accounting and the user moved units (`1.6`) and
 the dirty-flag fix (`F3a`) ahead of it. Nothing about this row's content
 changed.
+
+**Resolution (done 2026-08-09).** The ratio crosses as **neither** of the two
+offered forms: `Aurora::resize` (and `App` construction, because the chrome's
+boot-time `resize` calls are dropped while its handle is still null) reads
+`window.devicePixelRatio` itself via `web_sys` — the one file allowed to name
+the DOM. Both offered forms fail file ownership, which this row's own "must
+not" imposed: a third `resize` argument breaks the two-argument wrapper in
+`state.svelte.ts` (not owned; `undefined` crosses as NaN), and a sibling
+setter would ship with no `src/` caller, which `TOOL-53`'s dark-export test
+refuses. Scaling lives in `Acquire` (host-tested): one stored screen-px radius
+(`snap_radius_screen_px`, the D12 room) times a validated ratio, one
+`scaled_snapper` rebuild site shared by `set_snap_kinds` and
+`set_device_pixel_ratio`, so the ratio survives the kinds-toggle trap — pinned
+by five tests including radius-at-dpr-2, the dpr-1 identity, and the
+15-device-px miss-then-hit behavioural case. `SNAP_MARKER_HALF_PX` is now
+screen px scaled at the draw site by `acquire.device_pixel_ratio()`.
+`Viewport.svelte` re-arms its `matchMedia` dpr listener after each change (the
+old pinned query fired once and went stale) and lets a pure-dpr change through
+its size early-return so `resize` re-reads the ratio. The gumball's
+`GUMBALL_MARKER_HALF_PX` / `DEFAULT_PICK_RADIUS_PX` stay device px — same
+family, out of this row's scope — filed as `4.4`.
+
+### 4.4 — the gumball's pixel constants are still device px (filed by `3.9`'s session, 2026-08-09)
+
+**Evidence.** `3.9` scaled the *snap* radius and marker by the device pixel
+ratio and named this family in its brief. The gumball's two constants did not
+move: `crate/src/wasm_api.rs#fn gumball_hit_test` passes
+`crate/src/gumball.rs#DEFAULT_PICK_RADIUS_PX` (10.0) into `Gumball::hit_test`
+unscaled, and the widget draw converts `wasm_api.rs#GUMBALL_MARKER_HALF_PX`
+(4.0) through the widget's world-per-pixel unscaled — so on a 2x display the
+handles capture at 5 screen px and the scale-handle squares draw at half
+size, while the snap marker beside them is now full size. Hover highlighting
+already runs on every pointer move, and the mis-feel turns grab-critical the
+moment `4.2` gives the drag exports a caller.
+
+**What done looks like.** Both `wasm_api.rs` call sites multiply by
+`acquire.device_pixel_ratio()` — `3.9`'s stored, validated ratio, already
+refreshed at construction and every resize; read it, do not store a second
+copy. `gumball.rs` redocuments `DEFAULT_PICK_RADIUS_PX` as screen px the way
+`snap.rs#DEFAULT_RADIUS_PX` now is (its `hit_test` radius *argument* stays
+unit-agnostic — the argument-not-derived design at `gumball.rs:99` is exactly
+what makes this a caller-side fix). The pure scaling arithmetic is `3.9`'s
+and already pinned in `acquire.rs`; what is testable here is only docs and
+two call sites, so expect no new host test (D40 gates `wasm_api.rs`).
+
+**Must not.** Do not change `Gumball::hit_test`'s signature or convert the
+widget's internals: `4.0`'s single-scale rule (one px-to-metre conversion at
+the widget origin) is untouched — the input radius scales, the geometry does
+not. Do not add a ratio field anywhere; `Acquire` owns it. Ordered into the
+`wasm_api.rs` chain as `2.4 -> 4.4 -> F5b` (dep edge added on `F5b`), so it
+follows the user-ordered chain head rather than jumping it.
 
 ### 2.4 — Zoom Extents unions the document's curves (promoted from `IDEA-165`, 2026-08-08)
 

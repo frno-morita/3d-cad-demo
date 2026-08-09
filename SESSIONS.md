@@ -13,6 +13,21 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`3.9` done (as `skyglow.20260809-173254-234`).** Snap
+capture no longer halves on HiDPI. `Acquire` stores one screen-px radius plus
+a validated `device_pixel_ratio` (default 1.0) and rebuilds its `Snapper`
+through one `scaled_snapper` site, so the ratio survives `set_snap_kinds`'s
+from-scratch rebuild — the row's trap, pinned by 5 new tests (dpr-2 radius,
+dpr-1 identity, kinds-toggle survival, bad-ratio refusal, 15-device-px
+miss/hit). The ratio crosses via `web_sys` reads of `window.devicePixelRatio`
+in `Aurora::resize` AND at `App` construction (boot `resize` calls are dropped
+while the chrome's handle is null) — both offered forms failed ownership, see
+the 3.9 resolution note. `SNAP_MARKER_HALF_PX` is screen px scaled at draw;
+`Viewport.svelte` re-arms its dpr listener (old one fired once, went stale).
+Next agent: gumball constants stay device px — `4.2` (now unblocked) inherits
+`acquire.device_pixel_ratio()`. 1214 tests pass (1126 lib, 7 gate, 32 purity,
+16 registry_reachability, 11 shaders, 5 undo, 17 doc).
+
 **2026-08-09** — **`TOOL-60` done (as `breakup.20260809-171657-89b`).** `done`
 no longer gates on the live queue: both "the real file must pass" sections left
 `task_selftest.sh`, so a neighbour's same-day mint or a burned id can no longer

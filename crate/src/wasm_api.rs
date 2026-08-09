@@ -287,11 +287,14 @@ const RUBBER_BAND_COLOR: [f32; 4] = [0.98, 0.76, 0.24, 0.9];
 /// line it sits on the end of.
 const SNAP_MARKER_COLOR: [f32; 4] = [0.24, 0.84, 0.98, 1.0];
 
-/// Half-width of the snap marker, in device pixels.
+/// Half-width of the snap marker, in **screen (CSS) pixels** (`3.9`).
 ///
-/// Converted to metres per frame through
+/// Scaled by the device pixel ratio at the draw site — the overlay is sized in
+/// device pixels, so an unscaled 6 would draw at half size on a 2x display,
+/// exactly the way the unscaled snap radius captured at half feel — then
+/// converted to metres per frame through
 /// [`OrbitCamera::pixels_per_metre_at`], so the glyph is a constant size on
-/// screen at any zoom — the rule `4.0`'s gumball follows, and the only one that
+/// screen at any zoom: the rule `4.0`'s gumball follows, and the only one that
 /// makes a marker readable at both 1 m and 1 km.
 const SNAP_MARKER_HALF_PX: f64 = 6.0;
 
@@ -2632,7 +2635,9 @@ impl App {
         let Some((right, up)) = screen_axes(&self.camera) else {
             return;
         };
-        let ring = marker_ring(live, SNAP_MARKER_HALF_PX / per_metre, right, up);
+        // Screen px -> device px (the overlay's unit) -> metres at the point.
+        let half_device_px = SNAP_MARKER_HALF_PX * self.acquire.device_pixel_ratio();
+        let ring = marker_ring(live, half_device_px / per_metre, right, up);
         self.renderer
             .overlay
             .polyline(&ring, SNAP_MARKER_COLOR, OverlayDepth::OnTop);
@@ -3159,6 +3164,15 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
     // `Renderer::new` configured its surface from these, and a zero here would
     // make every pointer event refuse until the `ResizeObserver` first fires.
     let viewport_px = (f64::from(canvas_width), f64::from(canvas_height));
+    // The display's ratio, read now for the same reason `viewport_px` starts
+    // from the canvas: the chrome's boot-time `resize` calls are dropped while
+    // its handle to this object is still null, so on a HiDPI display the ratio
+    // would otherwise sit at 1.0 — the very defect `3.9` fixes — until the
+    // first real window resize. `Aurora::resize` re-reads it thereafter.
+    let mut acquire = Acquire::new();
+    if let Some(window) = web_sys::window() {
+        acquire.set_device_pixel_ratio(window.device_pixel_ratio());
+    }
 
     Ok(Aurora {
         inner: Rc::new(RefCell::new(App {
@@ -3175,7 +3189,7 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             session: Session::new(registry),
             history,
             runner,
-            acquire: Acquire::new(),
+            acquire,
             preview: None,
             head: Head::new(DocumentId::NIL, Timestamp::from_millis(0)),
             saved,
@@ -3252,10 +3266,25 @@ impl Aurora {
     /// conversion needs the width and the snap radius needs the height. This is
     /// the call that defines what a "pixel" means everywhere on this boundary —
     /// [`Aurora::pointer_move`] is in the same units.
+    ///
+    /// **The device pixel ratio is re-read here, from the DOM, not taken as an
+    /// argument** (`3.9`). The chrome resizes the canvas on every dpr change —
+    /// a window dragged to another display changes the device-px size it
+    /// computes — so this is the moment the ratio can go stale, and reading
+    /// `window.devicePixelRatio` at the one file allowed to name the DOM keeps
+    /// the crossing to a single site. The alternatives both fail ownership: a
+    /// third `resize` argument breaks the existing two-argument JS wrapper
+    /// (`undefined` crosses as NaN, which the setter refuses, pinning 1.0
+    /// forever), and a sibling export would ship with no caller in `src/`,
+    /// which is exactly what `TOOL-53`'s dark-export test exists to refuse.
     pub fn resize(&self, width: u32, height: u32) {
         let mut app = self.inner.borrow_mut();
         app.renderer.resize(width, height);
         app.viewport_px = (f64::from(width), f64::from(height));
+        if let Some(window) = web_sys::window() {
+            app.acquire
+                .set_device_pixel_ratio(window.device_pixel_ratio());
+        }
     }
 
     /// Orbit the camera. Deltas are in radians.

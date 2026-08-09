@@ -39,11 +39,20 @@
   let lastX = 0;
   let lastY = 0;
 
+  /** The devicePixelRatio as of the last `aurora.resize` call. */
+  let sentDpr = 0;
+
   /**
    * Match the canvas backing store to its CSS size in device pixels, then tell
    * the Rust core so it can reconfigure the surface and depth/MSAA targets.
    * Skipping the second half is what previously left the view permanently
    * stretched after a resize.
+   *
+   * A devicePixelRatio change gets through even when the device-px size comes
+   * out identical: `resize` is also where the core re-reads the ratio (the
+   * snap radius and marker are screen-px values scaled by it, `3.9`), so a
+   * dpr change that skipped the call would keep capturing at the old
+   * display's density.
    */
   function syncSize() {
     if (!canvas || !container) return;
@@ -52,9 +61,13 @@
     const width = Math.max(1, Math.round(rect.width * dpr));
     const height = Math.max(1, Math.round(rect.height * dpr));
 
-    if (canvas.width === width && canvas.height === height) return;
-    canvas.width = width;
-    canvas.height = height;
+    if (canvas.width === width && canvas.height === height && sentDpr === dpr) return;
+    sentDpr = dpr;
+    // Guarded: assigning canvas.width clears the backing store even when the
+    // value is unchanged, and the pure-dpr-change path lands here with equal
+    // sizes.
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     aurora.resize(width, height);
   }
 
@@ -64,15 +77,28 @@
     const observer = new ResizeObserver(() => syncSize());
     observer.observe(container);
 
-    // devicePixelRatio changes when the window moves between displays.
-    const dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
-    dprQuery.addEventListener("change", syncSize);
+    // devicePixelRatio changes when the window moves between displays. The
+    // query matches exactly one ratio, so it must be rebuilt at the new one
+    // after each change: kept as-is it fires on the first move away from the
+    // boot display and then never again — a later 2x -> 3x move matches a
+    // query pinned at 1x neither before nor after, so no `change` fires.
+    let dprQuery: MediaQueryList | null = null;
+    const onDprChange = () => {
+      syncSize();
+      armDprQuery();
+    };
+    const armDprQuery = () => {
+      dprQuery?.removeEventListener("change", onDprChange);
+      dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      dprQuery.addEventListener("change", onDprChange);
+    };
+    armDprQuery();
 
     void aurora.attach(canvas);
 
     return () => {
       observer.disconnect();
-      dprQuery.removeEventListener("change", syncSize);
+      dprQuery?.removeEventListener("change", onDprChange);
     };
   });
 

@@ -365,7 +365,18 @@ impl Default for Snapper {
 }
 
 impl Snapper {
-    /// Pixels the pointer captures from.
+    /// Pixels the pointer captures from — **screen (CSS) pixels**, the unit
+    /// Rhino tunes this feel in (`3.9`).
+    ///
+    /// A `Snapper`'s own [`radius_px`](Snapper::radius_px) is compared against
+    /// distances measured in the *query's* pixel space — the unit
+    /// `viewport_height_px` is handed to [`Snapper::best`] in, which at the
+    /// app boundary is device pixels. A caller whose query space is device
+    /// pixels therefore scales this constant by the device pixel ratio before
+    /// [`with_radius_px`](Snapper::with_radius_px);
+    /// `command::acquire::Acquire` is that caller and owns the scaling. At
+    /// ratio 1.0 the units coincide, which is how an unscaled radius passed on
+    /// 1x displays and captured at half size on 2x ones.
     ///
     /// Deliberately a *second* constant rather than a reuse of
     /// [`DEFAULT_PICK_RADIUS_PX`](crate::gumball::DEFAULT_PICK_RADIUS_PX): they
@@ -395,7 +406,10 @@ impl Snapper {
         self.kinds
     }
 
-    /// The capture radius in device pixels.
+    /// The capture radius, in the pixel space queries are measured in — the
+    /// unit `viewport_height_px` is handed to [`Snapper::best`] in, which at
+    /// the app boundary is device pixels (see
+    /// [`DEFAULT_RADIUS_PX`](Snapper::DEFAULT_RADIUS_PX) for who scales).
     pub const fn radius_px(&self) -> f64 {
         self.radius_px
     }
