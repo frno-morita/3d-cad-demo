@@ -5,32 +5,50 @@
   import Save from "@lucide/svelte/icons/save";
   import Share from "@lucide/svelte/icons/share";
 
-  import { aurora, MESH_EXPORTS } from "$lib/aurora/state.svelte";
+  import { aurora, MODEL_EXPORTS } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
 
   // New / Open / Save / Save As, as four buttons rather than a dropdown.
   //
   // PERSISTENCE.md §5 describes a File *group* in the toolbar, and a real menu
-  // needs a dropdown-menu primitive the shadcn/bits-ui stack in this repo does
-  // not have yet. Adding one means fetching a package, which D22 does not allow
-  // for chrome polish — so the group is four buttons today, and the row that
-  // lands the primitive turns them into a menu without changing anything below
-  // this file: every call here is one method on `aurora`.
+  // needs a dropdown-menu component this repo has not written yet: there is no
+  // wrapper for one under `components/ui/`, which holds eight (button, card,
+  // input, label, separator, toggle, toggle-group, tooltip). So the group is
+  // four buttons today, and the row that writes that component turns them into
+  // a menu without changing anything below this file: every call here is one
+  // method on `aurora`.
   //
-  // Export is three more of them (`F4b`), for the same reason and with one
-  // extra: the alternative to a submenu is a dialog asking which format, and
-  // the chrome has no dialog primitive either. Three narrow buttons under one
-  // icon says the same thing in one click instead of two. They are labelled by
-  // format rather than "Export…" because the format is the whole of the
-  // decision — the receiving tool has already named it.
+  // **Corrected by `F5b`, 2026-08-09:** this comment used to say that adding a
+  // dropdown "means fetching a package, which D22 does not allow". It does not.
+  // `bits-ui` is already a pinned devDependency and its installed tree carries
+  // `dropdown-menu`, `dialog`, `select` and `popover` primitives — what is
+  // missing is the styled wrapper over one, which is ordinary chrome work with
+  // no install. Left uncorrected the sentence decides UI shape twice over on a
+  // false premise (`F4b`'s three buttons, and the paragraph below).
   //
-  // Import is still deliberately absent, and stays so: these formats are lossy
-  // by construction and none of them has a reader (`persist::export`'s header
-  // says why). A button that opens a picker for a file nothing can read is
-  // worse than no button.
+  // Export is four more buttons (`F4b`, and DXF from `F5b`), for the same
+  // reason and with one extra: the alternative to a submenu is a dialog asking
+  // which format, and there is no dialog component here either. Narrow buttons
+  // under one icon say the same thing in one click instead of two. They are
+  // labelled by format rather than "Export…" because the format is the whole of
+  // the decision — the receiving tool has already named it.
   //
-  // The list comes from `MESH_EXPORTS` rather than being spelled out here, so a
-  // button cannot come to offer a format the core does not write.
+  // The absent dialog is why DXF exports on its defaults: its two options
+  // (which fact names a layer, local or site coordinates) are arguments the
+  // core takes and `state.svelte.ts` fills in, so a real options dialog goes in
+  // front of this button without anything below the chrome changing. Per class
+  // and site coordinates are therefore not reachable from the UI yet, and the
+  // same wall is waiting for `F6b`.
+  //
+  // Import is still deliberately absent from these buttons: the mesh formats
+  // are lossy by construction and have no reader (`persist::export`'s header
+  // says why). DXF is the exception in the making — `persist::import` has a
+  // reader and `F7a` is the row that gives it a door — and it will not be one
+  // of these, because reading a plan back is an authoring action rather than a
+  // file drop.
+  //
+  // The list comes from `MODEL_EXPORTS` rather than being spelled out here, so
+  // a button cannot come to offer a format the core does not write.
 
   // The document's name, with the standard "unsaved changes" marker beside it.
   // A dot rather than an asterisk in the name itself: the name is what the file
@@ -85,24 +103,26 @@
   </Button>
 
   <!--
-    The export group, marked by one icon rather than by a repeated word: three
-    buttons reading "Export glTF / Export OBJ / Export STL" spend the toolbar's
-    width saying the same thing three times.
+    The export group, marked by one icon rather than by a repeated word: four
+    buttons reading "Export glTF / Export OBJ / Export STL / Export DXF" spend
+    the toolbar's width saying the same thing four times.
 
     `title` on the wrapper as well as on each button, so the icon is not a
-    mystery to a pointer that lands on it.
+    mystery to a pointer that lands on it. Each button's own `title` is where
+    the difference lives, and it is load-bearing for DXF: it is the only one of
+    the four that exports a 2D plan rather than the model.
   -->
   <span class="ml-1 flex items-center gap-1" title="Export the model for another tool">
     <Share class="text-muted-foreground size-3.5" aria-hidden="true" />
-    {#each MESH_EXPORTS as mesh (mesh.label)}
+    {#each MODEL_EXPORTS as format (format.label)}
       <Button
         variant="ghost"
         size="sm"
-        title={mesh.title}
+        title={format.title}
         disabled={!aurora.ready || aurora.fileBusy}
-        onclick={() => aurora.exportModel(mesh)}
+        onclick={() => aurora.exportModel(format)}
       >
-        {mesh.label}
+        {format.label}
       </Button>
     {/each}
   </span>

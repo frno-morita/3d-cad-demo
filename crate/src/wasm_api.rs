@@ -207,6 +207,20 @@
 //! * **Every element gets tessellated, so this is not a per-frame call**, and
 //!   nothing here caches the result: the [`TessCache`] is keyed to the render
 //!   origin, and an export is deliberately about the object's own centre.
+//!
+//! # The drafting export, and where its options live (`F5b`)
+//!
+//! [`exportDxf`](Aurora::export_dxf) joins them for a format that is not a mesh
+//! — a plan, in linework — and it is the first export that takes **options**:
+//! which fact names a layer, and whether the coordinates are the document's or
+//! the site's. They cross as arguments from the chrome rather than as a default
+//! chosen here, so that the options dialog nobody has written yet replaces two
+//! constants in `state.svelte.ts` instead of unpicking this boundary (**D12**).
+//!
+//! That is also why [`App::export`] now takes `impl FnOnce` instead of a `fn`
+//! pointer: the options travel *with the writer*, in the closure, so the shared
+//! seam keeps deciding one thing — which model an export is of — and gains
+//! nothing per format.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -668,6 +682,87 @@ impl From<SnapKind> for snap::SnapKind {
             SnapKind::Perpendicular => Self::Perpendicular,
             SnapKind::Tangent => Self::Tangent,
             SnapKind::Near => Self::Near,
+        }
+    }
+}
+
+/// JS-facing mirror of [`persist::LayerPolicy`]: which fact about an element
+/// decides the DXF layer it is drawn on (`F5b`).
+///
+/// **The name is the pure one, deliberately.** A mirror may rename on the way
+/// across — [`PromptMode`] does — and the reason not to here is that
+/// `LayerPolicy` is already specific enough to read alone in a flat JavaScript
+/// namespace, while a `DxfLayers` would be a second spelling for a reader to
+/// hold and a `MIRROR_TYPE_RENAMES` line for the drift check to undo.
+///
+/// The variants and their order are the JS ABI — see the note above the other
+/// mirrors. **Not in `MIRRORS` yet**, and that is a gap rather than a
+/// composition like [`GumballHandle`] below: `crate/tests/purity.rs` is not
+/// `F5b`'s file, so the row that registers this pair — and [`PromptKey`], which
+/// has been unregistered since `1.3` — is filed on the board.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayerPolicy {
+    /// One layer per level, by name.
+    PerLevel,
+    /// One layer per element class.
+    PerClass,
+}
+
+impl From<persist::LayerPolicy> for LayerPolicy {
+    fn from(value: persist::LayerPolicy) -> Self {
+        match value {
+            persist::LayerPolicy::PerLevel => Self::PerLevel,
+            persist::LayerPolicy::PerClass => Self::PerClass,
+        }
+    }
+}
+
+impl From<LayerPolicy> for persist::LayerPolicy {
+    fn from(value: LayerPolicy) -> Self {
+        match value {
+            LayerPolicy::PerLevel => Self::PerLevel,
+            LayerPolicy::PerClass => Self::PerClass,
+        }
+    }
+}
+
+/// JS-facing mirror of [`persist::PlanCoordinates`]: which frame a plan export
+/// writes its coordinates in (`F5b`).
+///
+/// [`PlanCoordinates::Site`] is refused — as
+/// [`ExportError::NotGeoreferenced`](crate::persist::ExportError::NotGeoreferenced),
+/// which crosses as a thrown `Error` like every other refusal here — on a
+/// document with no georeference. That is a *user* condition rather than a bug,
+/// so the sentence has to arrive intact: it is the one export failure whose file
+/// would otherwise look correct, since metres from an arbitrary origin and
+/// metres from a survey origin are indistinguishable until somebody sets the
+/// drawing out.
+///
+/// Naming, ABI and the `MIRRORS` gap: see [`LayerPolicy`] above.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PlanCoordinates {
+    /// Metres from the document's own origin.
+    Local,
+    /// Projected site coordinates, through the document's georeference.
+    Site,
+}
+
+impl From<persist::PlanCoordinates> for PlanCoordinates {
+    fn from(value: persist::PlanCoordinates) -> Self {
+        match value {
+            persist::PlanCoordinates::Local => Self::Local,
+            persist::PlanCoordinates::Site => Self::Site,
+        }
+    }
+}
+
+impl From<PlanCoordinates> for persist::PlanCoordinates {
+    fn from(value: PlanCoordinates) -> Self {
+        match value {
+            PlanCoordinates::Local => Self::Local,
+            PlanCoordinates::Site => Self::Site,
         }
     }
 }
@@ -2109,15 +2204,22 @@ impl App {
         self.history = History::new(&self.state);
     }
 
-    /// Run one of `persist`'s mesh writers over what is open (`F4b`).
+    /// Run one of `persist`'s writers over what is open (`F4b`, `F5b`).
     ///
     /// **The one place that decides which model an export is of**, and the
-    /// reason the three entry points below share it rather than each naming
+    /// reason the four entry points below share it rather than each naming
     /// `self.state`. Export-selected is the extension already on the roadmap
     /// (`2.3` owns selection): it changes *what is gathered*, so it arrives
-    /// here as an argument beside `write` and the three exports keep their
-    /// signatures. Three copies of `write(&self.state)` would make that a
+    /// here as an argument beside `write` and the four exports keep their
+    /// signatures. Four copies of `write(&self.state)` would make that a
     /// rewrite of each (**D12**).
+    ///
+    /// `impl FnOnce` rather than the `fn` pointer this took until `F5b`, which
+    /// is what keeps a writer's **options** off this seam: `export_dxf` takes a
+    /// [`DxfOptions`](crate::persist::DxfOptions) its caller composed, so the
+    /// closure carries them and "which model" stays the only question asked
+    /// here. A second options-bearing format therefore adds nothing to this
+    /// signature.
     ///
     /// `&self`, and that is load-bearing: an export must not touch the header,
     /// the revision or [`App::saved`]. Compare [`App::save`], which does all
@@ -2128,7 +2230,7 @@ impl App {
     /// mirror.
     fn export(
         &self,
-        write: fn(&Snapshot) -> Result<Vec<u8>, ExportError>,
+        write: impl FnOnce(&Snapshot) -> Result<Vec<u8>, ExportError>,
     ) -> Result<Vec<u8>, String> {
         write(&self.state).map_err(|error| error.to_string())
     }
@@ -4207,6 +4309,55 @@ impl Aurora {
         self.inner
             .borrow()
             .export(persist::export_stl)
+            .map_err(js_error)
+    }
+
+    /// The visible model's **plan** as an ASCII DXF (`.dxf`) — the drafting
+    /// tier's one format, and the only export here that is not a mesh (`F5b`).
+    ///
+    /// What it contains is `persist::export`'s to decide, as with the three
+    /// above: the projection onto XY of every downward-facing face plus every
+    /// drawn curve, in metres, on layers this export invents. There are no
+    /// sections and no annotation, and neither is a gap this side can close.
+    ///
+    /// **Bytes, not a string**, for [`exportObj`](Aurora::export_obj)'s reason —
+    /// one destination path in the chrome for every format.
+    ///
+    /// # The options are arguments, and that is the decision `F5b` had to make
+    ///
+    /// Both of them come from the caller. The alternative — taking
+    /// [`DxfOptions::default`](crate::persist::DxfOptions::default) here and
+    /// exposing nothing — would put site coordinates out of the app's reach
+    /// entirely, and PERSISTENCE.md §6 asks for that offset choice *at export*.
+    /// It would also have to be unpicked the day an options dialog lands, which
+    /// is precisely the breaking change **D12** says to design out: the chrome
+    /// has no options dialog written yet, so `state.svelte.ts` passes the two
+    /// values as constants, and a dialog replaces those constants without
+    /// touching this signature.
+    ///
+    /// A *third* option — a plan elevation, a per-level file split — widens this
+    /// argument list rather than adding a second entry point, which is the room
+    /// [`DxfOptions`](crate::persist::DxfOptions)'s own builder was written to
+    /// leave. `default()` is the builder's starting point here, not a policy:
+    /// every field the boundary knows about is set from an argument below it.
+    ///
+    /// Throws as [`exportGlb`](Aurora::export_glb) does, and two of its refusals
+    /// are new: `NotGeoreferenced` when [`PlanCoordinates::Site`] is asked of a
+    /// document with no georeference, and a tessellation refusal naming the
+    /// element it could not draw. Both are conditions the user can act on, so
+    /// the message crosses intact rather than as a category.
+    #[wasm_bindgen(js_name = exportDxf)]
+    pub fn export_dxf(
+        &self,
+        layers: LayerPolicy,
+        coordinates: PlanCoordinates,
+    ) -> Result<Vec<u8>, JsValue> {
+        let options = persist::DxfOptions::default()
+            .with_layers(layers.into())
+            .with_coordinates(coordinates.into());
+        self.inner
+            .borrow()
+            .export(|snapshot| persist::export_dxf(snapshot, &options).map(String::into_bytes))
             .map_err(js_error)
     }
 

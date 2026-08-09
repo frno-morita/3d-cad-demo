@@ -53,7 +53,7 @@ Next agent, two things: the new D29 mirrors are **not** in `purity.rs#MIRRORS`
 (not F5b's file) — filed `TOOL-62`, which also takes `PromptKey`, unregistered
 since `1.3`; and the chrome's "no dialog primitive, D22 bars the package" comment
 is **false** — `bits-ui` is already installed with `dropdown-menu`/`dialog`, only
-the wrapper is missing (corrected in my two files, `IDEA-183` for
+the wrapper is missing (corrected in my two files, `IDEA-184` for
 `Toolbar.svelte`). 1245 tests pass (1156 lib, 7 gate, 32 purity, 16
 registry_reachability, 11 shaders, 5 undo, 18 doc).
 

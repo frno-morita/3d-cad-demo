@@ -12246,7 +12246,7 @@ styled wrapper under `src/lib/components/ui`, which holds eight components and
 none of those — ordinary chrome work, no install, no D22 question. The sentence
 had already decided UI shape three times (`F4b`'s three export buttons, this
 row's defaults-only DXF, and `src/lib/components/Toolbar.svelte#globalThis.confirm`,
-which is `2.5a`'s file and is left for its claimer). Filed as `IDEA-183`.
+which is `2.5a`'s file and is left for its claimer). Filed as `IDEA-184`.
 
 ### F6 — IFC4 export, the flagship (filed 2026-08-08) … done 2026-08-09
 

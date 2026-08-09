@@ -24,8 +24,15 @@ import type { ObjectHandle, ObjectSummary, PromptState } from "../../../pkg/auro
 // so this adds a named binding rather than an edge. `bridge.ts` re-exports
 // `Projection` and `StandardView` and would be the tidier door, but it is not
 // this row's file. `Adopt` joins them for `loadDocument`'s second argument
-// (`F3b`).
-import { Adopt, PromptKey, PromptMode, SnapKind } from "../../../pkg/aurora.js";
+// (`F3b`), and `LayerPolicy`/`PlanCoordinates` for `exportDxf`'s two (`F5b`).
+import {
+  Adopt,
+  LayerPolicy,
+  PlanCoordinates,
+  PromptKey,
+  PromptMode,
+  SnapKind,
+} from "../../../pkg/aurora.js";
 import {
   acquireDocumentLock,
   AutosaveScheduler,
@@ -439,8 +446,9 @@ class DocumentFiles {
 
     // The fallback: a download, named by the user when they asked for Save As
     // and by the suggestion otherwise (§5, "every save is a Save As, name
-    // remembered"). `prompt` rather than a dialog component because the chrome
-    // has no dialog primitive and D22 forbids fetching one for this.
+    // remembered"). `prompt` rather than a dialog component because this repo
+    // has written none — see `#discardUnsavedWork`, which corrects the D22
+    // reading this line used to carry.
     const name = choice.askForName
       ? globalThis.prompt("Save document as", choice.suggested)
       : choice.suggested;
@@ -564,7 +572,7 @@ export interface RecoveryOffer {
 export type RestoreDocument = () => Promise<PickedFile | null>;
 
 // ---------------------------------------------------------------------------
-// The mesh exports (`F4b`)
+// The exports (`F4b`, and the drafting tier `F5b`)
 // ---------------------------------------------------------------------------
 
 /**
@@ -572,13 +580,17 @@ export type RestoreDocument = () => Promise<PickedFile | null>;
  * it.
  *
  * **One table, not a list of buttons beside a switch on a format name.** The
- * three writers are `F4`'s and their roster is closed — the row that adds a
- * fourth format is a Rust row first — so what the chrome needs is exactly this:
+ * writers are `persist::export`'s and their roster is closed — the row that
+ * adds a format is a Rust row first — so what the chrome needs is exactly this:
  * the words, the picker's filter, and the call that produces the bytes. Keeping
  * them in one entry is what makes the menu an `{#each}` and makes it impossible
  * for a button to offer a format nothing writes.
+ *
+ * `ModelExport` and not `MeshExport` since `F5b`: DXF is linework, not
+ * triangles, and a table called `MESH_EXPORTS` with a plan drawing in it is a
+ * name that has to be read past. What the entry means did not change.
  */
-export interface MeshExport {
+export interface ModelExport {
   /** The word on the button. */
   readonly label: string;
   /** Its tooltip: what this format carries, so the choice is an informed one. */
@@ -589,20 +601,30 @@ export interface MeshExport {
    *
    * Every one of them is a single crossing returning a byte string (invariant
    * 6), and every one throws an `Error` whose message names the element it
-   * could not mesh.
+   * could not write.
+   *
+   * **Where an export's options are chosen, when it has any.** `exportDxf`
+   * takes two, and they are literals in the row below rather than defaults
+   * taken in Rust — the core deliberately refused to pick them (`F5b`), so an
+   * options dialog, when someone writes one, edits this closure and nothing
+   * across the boundary.
    */
   readonly write: (aurora: Aurora) => Uint8Array;
 }
 
 /**
- * The three, in the order the menu shows them: richest first.
+ * The four, in the order the menu shows them: the mesh tier richest first, then
+ * the drafting tier.
  *
  * glTF leads because it is the only one that carries what the document knows
  * about an object — its name, its IFC class, its property sets — so it is the
  * right default for anyone who has not already been told which format they
  * need. OBJ and STL are there because a receiving tool asks for them by name.
+ * DXF is last because it is a different thing rather than a poorer one: a 2D
+ * plan, which is what a consultant asks for and what none of the other three
+ * can be.
  */
-export const MESH_EXPORTS: readonly MeshExport[] = [
+export const MODEL_EXPORTS: readonly ModelExport[] = [
   {
     label: "glTF",
     title: "Export the visible model as glTF 2.0 binary, with element names and IFC types",
@@ -620,6 +642,23 @@ export const MESH_EXPORTS: readonly MeshExport[] = [
     title: "Export the visible model as binary STL: triangles only, no names",
     format: { extension: ".stl", description: "Binary STL", mime: "model/stl" },
     write: (aurora) => aurora.exportStl(),
+  },
+  {
+    label: "DXF",
+    title:
+      "Export the plan as DXF R2000: 2D linework in metres, one layer per level, " +
+      "in the document's own coordinates",
+    // `image/vnd.dxf` is the registered type; a picker filters on it and the
+    // download fallback labels the blob with it.
+    format: { extension: ".dxf", description: "AutoCAD DXF (R2000)", mime: "image/vnd.dxf" },
+    // The two constants are the whole of the export-options UI, and they are
+    // here rather than in `wasm_api.rs` on purpose: the core takes both as
+    // arguments so that the day this becomes a dialog, the dialog's answers
+    // land in this call and the boundary is untouched. Per level and local are
+    // the core's own defaults — the flat plan needs the storeys apart, and
+    // `PlanCoordinates.Site` is a refusal on a document with no georeference,
+    // which is not a thing to hand somebody who pressed one button.
+    write: (aurora) => aurora.exportDxf(LayerPolicy.PerLevel, PlanCoordinates.Local),
   },
 ];
 
@@ -1229,7 +1268,7 @@ export class AuroraState {
   }
 
   /**
-   * Write the visible model to a file in `chosen`'s format (`F4b`).
+   * Write the visible model to a file in `chosen`'s format (`F4b`, `F5b`).
    *
    * **An export is not a save, and none of what a save does happens here**: the
    * document keeps its name, keeps its dirty flag, and does not remember where
@@ -1240,13 +1279,14 @@ export class AuroraState {
    * though for a smaller reason: tessellating the whole model for a picker the
    * user then cancels is work nobody asked for.
    *
-   * A refusal — an element whose geometry cannot be meshed — arrives as a
-   * thrown `Error` naming that element, and `#whileBusy` shows its sentence.
-   * There is no partial file: the core refuses the whole export rather than
-   * omitting the object, because a file that opens with one wall missing is
-   * the failure nobody notices.
+   * A refusal — an element whose geometry cannot be written, or site
+   * coordinates asked of a document with no georeference — arrives as a thrown
+   * `Error` naming what it is about, and `#whileBusy` shows its sentence. There
+   * is no partial file: the core refuses the whole export rather than omitting
+   * the object, because a file that opens with one wall missing is the failure
+   * nobody notices.
    */
-  async exportModel(chosen: MeshExport): Promise<void> {
+  async exportModel(chosen: ModelExport): Promise<void> {
     await this.#whileBusy(`Could not export ${chosen.label}`, async () => {
       const aurora = this.#aurora;
       if (aurora === null) return;
@@ -1570,10 +1610,13 @@ export class AuroraState {
    * Ask before throwing away unsaved work. `true` to go ahead.
    *
    * Two answers, not §5's three: discarding and cancelling are a `confirm`,
-   * while "save first" needs a dialog with three buttons and the chrome has no
-   * dialog primitive — adding one means adding a package, which D22 does not
-   * allow for this. The user can still save first; this only stops them doing
-   * it by accident.
+   * while "save first" needs a dialog with three buttons and this repo has
+   * written no dialog component (`components/ui/` holds eight, none of them a
+   * dialog). **Not** a package problem, whatever this comment said before
+   * `F5b`: `bits-ui` is a pinned devDependency and its installed tree carries
+   * the primitive, so D22 is not what is in the way — nobody has written the
+   * wrapper. The user can still save first; this only stops them doing it by
+   * accident.
    */
   #discardUnsavedWork(action: string): boolean {
     if (!this.modified) return true;
