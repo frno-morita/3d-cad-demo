@@ -116,15 +116,21 @@ const QUOTA_HEADROOM = 0.9;
  * The event-driven autosave clock (P8): not a bare timer.
  *
  * Two timers, three rules. A change restarts the 30 s idle timer, so a burst
- * of edits costs one encode after the burst. The first change since clean also
- * starts a 2 min ceiling that later changes do *not* restart, so continuous
- * editing still hits storage every two minutes — a bare idle timer would miss
- * the edit before the crash, which is the edit autosave exists for. Going
- * clean stops both.
+ * of edits costs one encode after the burst. The first change since the last
+ * encode also starts a 2 min ceiling that later changes do *not* restart, so
+ * continuous editing still hits storage every two minutes — a bare idle timer
+ * would miss the edit before the crash, which is the edit autosave exists for.
+ * {@link AutosaveScheduler.noteSettled} stops both.
  *
  * The scheduler decides *when*; whether there is anything worth writing is the
- * caller's (`flush` re-checks the dirty flag, so a timer that fires after an
- * explicit save writes nothing).
+ * caller's (`flush` re-checks whether the model changed since the last encode,
+ * so a timer that fires after an explicit save writes nothing).
+ *
+ * **Nothing here re-arms itself** (`F3a`). Since an autosave no longer marks
+ * the document saved, a scheduler that treated "still dirty" as "arm again"
+ * would encode a document nobody is editing every two minutes forever; the
+ * timers are armed by *changes* only, which is the same rule as before and now
+ * load-bearing.
  */
 export class AutosaveScheduler {
   #idle: ReturnType<typeof setTimeout> | null = null;
@@ -139,7 +145,7 @@ export class AutosaveScheduler {
     this.#ceilingMs = ceilingMs;
   }
 
-  /** The document changed and is dirty: restart idle, arm the ceiling. */
+  /** The model changed since the last encode: restart idle, arm the ceiling. */
   noteChange(): void {
     if (this.#idle !== null) clearTimeout(this.#idle);
     this.#idle = setTimeout(() => {
@@ -154,8 +160,17 @@ export class AutosaveScheduler {
     }
   }
 
-  /** The document is clean (saved, autosaved, loaded or new): stand down. */
-  noteClean(): void {
+  /**
+   * Nothing is left to encode — stand down.
+   *
+   * Named for *that*, not for "clean" (`F3a`): the two stopped being the same
+   * question when an autosave stopped marking the document saved. The document
+   * is settled after an explicit save, a load, a new document **and** after an
+   * autosave encode, and in the last of those it is still dirty — the work is
+   * recoverable but the user's file is out of date, which is the dot's business
+   * and not this clock's.
+   */
+  noteSettled(): void {
     if (this.#idle !== null) clearTimeout(this.#idle);
     if (this.#ceiling !== null) clearTimeout(this.#ceiling);
     this.#idle = null;

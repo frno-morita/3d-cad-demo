@@ -699,21 +699,29 @@ export class AuroraState {
   #files = new DocumentFiles();
 
   // -------------------------------------------------------------------------
-  // Autosave and recovery (`F3`): the storage seam under `DocumentFiles`.
+  // Autosave and recovery (`F3`, corrected by `F3a`): the storage seam under
+  // `DocumentFiles`.
   //
   // One deliberate semantic is decided here and inherited by everything below:
-  // **an autosave is a save.** The boundary's one encoder, `saveDocument`,
-  // marks the document unmodified and bumps its revision as it produces the
-  // bytes (`F2`), and this row may not change Rust — so after an autosave the
-  // dirty flag reads clean. That is also what makes P8's skip-write exact
-  // rather than a hash: `isModified()` compares the `Snapshot` against the
-  // last save of any kind, the `Snapshot` carries DOC+TOPO content and no
-  // camera, so `modified === false` *is* "the critical chunks are unchanged"
-  // (P4) — an autosave never fires for a camera move, and never writes the
-  // same model twice. The cost, stated: the dirty dot and `beforeunload` now
-  // mean "not yet in any durable copy" rather than "differs from your file".
-  // The boundary row that would restore the distinction (a read-only encoder)
-  // is filed, not smuggled in here.
+  // **an autosave is not a save.** It encodes through `snapshotDocument`, the
+  // boundary's read-only encoder, which produces the same bytes `saveDocument`
+  // would and marks nothing (`F3a`) — so after an autosave `modified` is still
+  // true, the dirty dot is still up, and `beforeunload` still warns. That is
+  // the honest reading: the work is recoverable from browser storage, and the
+  // file the user saved, mailed or put in a project folder is still the old
+  // one. `F3` had autosave go through `saveDocument` and inherit its
+  // `mark_saved`, which made a user who edited a file they had opened, waited
+  // 30 s and closed the tab believe their file was current.
+  //
+  // The cost of the correction is that `modified` can no longer double as P8's
+  // skip-write test — it stays true across autosaves — so "has the model moved
+  // since the last encode" is tracked beside it as `#dirtySinceAutosave`. It is
+  // set from the same `isModified()` reads, never from a guess about which
+  // calls mutate: `#afterModelChange` raises it whenever the core reports the
+  // document modified, and only an encode lowers it. Its one imprecision is
+  // worth stating — an edit undone back to the autosaved state raises it again
+  // and costs one duplicate revision — which is a wasted retention slot and
+  // never a wrong answer.
   // -------------------------------------------------------------------------
 
   /** The storage seam, or `null` when this browser cannot provide one. */
@@ -728,12 +736,22 @@ export class AuroraState {
   /**
    * An encoded autosave that has not reached storage yet.
    *
-   * Held because the encode already marked the document clean, so nothing
-   * would retry a failed write: the dirty flag cannot re-raise it. Kept until
-   * a write succeeds or the lineage changes; `beforeunload` treats it as
-   * unsaved work, because it is.
+   * Kept until a write succeeds or the lineage changes, so the next trigger
+   * retries it rather than dropping the work: `#dirtySinceAutosave` is already
+   * down by then, so nothing else would encode it again. `beforeunload` reads
+   * it beside `modified`, which since `F3a` is true here anyway.
    */
   #pendingAutosave: { revision: number; bytes: DocumentBytes; name: string } | null = null;
+  /**
+   * Whether the model has changed since the last autosave encode (`F3a`).
+   *
+   * P8's skip-write test, and the half of it `modified` used to answer for
+   * free. See the block comment above: `modified` compares against the last
+   * *explicit* save and therefore stays true across autosaves, so a trigger
+   * that fired with nothing new would re-encode and burn a retention slot on
+   * bytes already in the store.
+   */
+  #dirtySinceAutosave = false;
   /** Reentrancy guard: blur and a timer can both call `autosaveNow`. */
   #autosaveBusy = false;
   #recoveryDecision: ((accept: boolean) => void) | null = null;
@@ -1306,9 +1324,10 @@ export class AuroraState {
   /**
    * Whether an encoded autosave is still on its way to storage.
    *
-   * `beforeunload` reads this beside `modified`: the encode already marked
-   * the document clean, so until the write lands these bytes are the only
-   * copy of that work anywhere — closing the tab now would lose it silently.
+   * `beforeunload` reads this beside `modified`. Since `F3a` the encode leaves
+   * `modified` true, so this no longer *has* to be consulted to keep the prompt
+   * honest — it stays because it is the more precise statement of the window:
+   * these bytes are work that exists in this tab and nowhere else.
    */
   get autosavePending(): boolean {
     return this.#pendingAutosave !== null;
@@ -1318,9 +1337,13 @@ export class AuroraState {
    * Encode and store an autosave revision now, if there is anything to store.
    *
    * The three P8 triggers all land here: the scheduler's 30 s idle and 2 min
-   * ceiling timers, and the shell's blur/`visibilitychange`. The skip-write
-   * is the `modified` check — see the field block above for why that *is*
-   * P4's critical-chunk comparison — so callers fire it freely.
+   * ceiling timers, and the shell's blur/`visibilitychange`. The skip-write is
+   * the `#dirtySinceAutosave` check — see the field block above for why the
+   * dirty flag stopped being able to answer that since `F3a` — so callers fire
+   * it freely.
+   *
+   * **`snapshotDocument`, not `saveDocument`**: the same bytes, without
+   * becoming the save the user has not made.
    *
    * Skipped entirely while a file operation is in flight (`fileBusy`): a save
    * picker blurs the window, and an autosave sneaking between its
@@ -1332,19 +1355,24 @@ export class AuroraState {
     if (this.#autosaveBusy || !this.#storeWritable()) return;
     this.#autosaveBusy = true;
     try {
-      if (this.modified) {
+      if (this.#dirtySinceAutosave) {
         let bytes: Uint8Array;
         try {
-          bytes = this.#aurora?.saveDocument(Date.now()) ?? new Uint8Array();
+          bytes = this.#aurora?.snapshotDocument(Date.now()) ?? new Uint8Array();
         } catch (error) {
           // A document the format cannot hold yet. Surfaced, not swallowed:
           // the user should know autosave is not protecting this drawing.
+          // `#dirtySinceAutosave` stays up, so the next edit's timer tries
+          // again; nothing re-arms on a refusal alone, which would report the
+          // same sentence every 30 s at a user who cannot act on it.
           this.#reportFileError("Could not autosave", error);
           return;
         }
         if (bytes.length === 0) return;
-        this.#scheduler.noteClean();
-        this.modified = this.#aurora?.isModified() ?? false;
+        // The model as it now stands is captured. The dirty flag is
+        // deliberately untouched: it answers about the user's file.
+        this.#dirtySinceAutosave = false;
+        this.#scheduler.noteSettled();
         this.#pendingAutosave = {
           // An unflushed predecessor never reached storage, so its number is
           // still free — reusing it keeps "newest revision" meaning newest.
@@ -1505,8 +1533,11 @@ export class AuroraState {
       this.fileBusy = false;
       // An autosave trigger that fired during the operation was skipped
       // (`autosaveNow` declines while busy); re-arm so that dirt is not left
-      // waiting for an edit that may never come.
-      if (this.modified) this.#scheduler.noteChange();
+      // waiting for an edit that may never come. Since `F3a` this asks whether
+      // anything is *unencoded* rather than whether the document is dirty: a
+      // document autosaved a second ago is dirty until the user saves it, and
+      // re-arming on that alone would re-encode after every file operation.
+      if (this.#dirtySinceAutosave) this.#scheduler.noteChange();
     }
   }
 
@@ -1543,9 +1574,15 @@ export class AuroraState {
     // The autosave clock reads the same answer (P8's triggers are edits, not
     // keystrokes): each dirty read restarts the idle timer, the first arms
     // the ceiling, and a clean read — a save, an undo back to saved — stands
-    // both down.
+    // both down and leaves nothing to encode.
+    //
+    // `#dirtySinceAutosave` is raised here and nowhere else, which is what
+    // keeps it honest: any path that changes the model comes through this
+    // function to refresh the panel, so none of them has to remember a flag
+    // (`saved`'s own argument in `wasm_api.rs`, one layer up).
+    this.#dirtySinceAutosave = this.modified;
     if (this.modified) this.#scheduler.noteChange();
-    else this.#scheduler.noteClean();
+    else this.#scheduler.noteSettled();
   }
 
   /** Re-read everything about the document that the chrome displays. */

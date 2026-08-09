@@ -1899,6 +1899,61 @@ impl App {
     /// document puts the viewpoint back; a build that had never heard of the
     /// chunk would still open the file (`F0`'s case bit).
     fn save(&mut self, now_ms: f64) -> Result<Vec<u8>, String> {
+        let head = Head {
+            revision: self.head.revision.saturating_add(1),
+            next_feature: self.features.peek(),
+            modified: timestamp_at(now_ms),
+            ..self.head
+        };
+        let bytes = self.encode_as(head)?;
+
+        // Only after the bytes exist. A failed save must leave the header — and
+        // the dirty flag — saying exactly what they said before it.
+        self.head = head;
+        self.mark_saved();
+        Ok(bytes)
+    }
+
+    /// The same bytes [`App::save`] would produce, **without becoming a save**
+    /// (`F3a`).
+    ///
+    /// `&self`, which is the whole point: no [`App::mark_saved`], so the dirty
+    /// flag keeps meaning "differs from the file you saved", and no write-back
+    /// of `head`. A caller that copies these bytes somewhere durable has made
+    /// the work *recoverable*, which is not the same claim as saved, and
+    /// [`Aurora::is_modified`] is the thing that must not confuse the two.
+    ///
+    /// Two header fields still move **in the bytes only**, because they
+    /// describe this encode rather than the document's save history:
+    ///
+    /// * `modified` is the caller's clock, as in [`App::save`] — the stamp says
+    ///   when these bytes were produced.
+    /// * `next_feature` is read from [`App::features`] for `decode`'s
+    ///   cross-check, which refuses a counter that is not past every feature id
+    ///   in the file. A snapshot that lied here would not reopen.
+    ///
+    /// `revision` deliberately does **not** advance: it counts *saves* (§4.3.6),
+    /// and a background encode that bumped it would put two different byte
+    /// strings under one revision number and fork the lineage a future service
+    /// does compare-and-swap on. A snapshot is unsaved work sitting on top of
+    /// revision *n*, and says so.
+    fn snapshot_bytes(&self, now_ms: f64) -> Result<Vec<u8>, String> {
+        self.encode_as(Head {
+            next_feature: self.features.peek(),
+            modified: timestamp_at(now_ms),
+            ..self.head
+        })
+    }
+
+    /// Encode the open document under `head`: the shared half of [`App::save`]
+    /// and [`App::snapshot_bytes`], so the two cannot drift into writing
+    /// different files.
+    ///
+    /// The identity refusal lives here rather than in either caller, because a
+    /// document with no id encodes without complaint and is refused on *load* —
+    /// catching it at the door is the difference between a clear message now and
+    /// a file that will not open later.
+    fn encode_as(&self, head: Head) -> Result<Vec<u8>, String> {
         if self.head.document.is_nil() {
             return Err(
                 "this document has no identity yet, so it cannot be saved: the boundary mints \
@@ -1906,25 +1961,12 @@ impl App {
                     .to_owned(),
             );
         }
-
-        let head = Head {
-            revision: self.head.revision.saturating_add(1),
-            next_feature: self.features.peek(),
-            modified: timestamp_at(now_ms),
-            ..self.head
-        };
-        let bytes = encode(&DocumentFile {
+        encode(&DocumentFile {
             head,
             snapshot: self.state.clone(),
             view: Some(self.camera.clone()),
         })
-        .map_err(|error| error.to_string())?;
-
-        // Only after the bytes exist. A failed save must leave the header — and
-        // the dirty flag — saying exactly what they said before it.
-        self.head = head;
-        self.mark_saved();
-        Ok(bytes)
+        .map_err(|error| error.to_string())
     }
 
     /// Become the decoded document: a new baseline, not an edit of the old one.
@@ -2019,8 +2061,13 @@ impl App {
         self.saved = self.state.clone();
     }
 
-    /// Whether the document differs from the last saved, loaded or created
-    /// state.
+    /// Whether the document differs from the last **explicitly** saved, loaded
+    /// or created state.
+    ///
+    /// Explicitly, because [`App::snapshot_bytes`] exists: a background encode
+    /// that reached browser storage has not put the work in the user's file, and
+    /// the flag that drives the dirty dot and the close prompt answers about the
+    /// file (`F3a`).
     ///
     /// Camera moves, view toggles and snap settings are **not** modifications:
     /// none of them is in the [`Snapshot`], which is P4's rule ("a camera move
@@ -3913,6 +3960,29 @@ impl Aurora {
         self.inner.borrow_mut().save(now_ms).map_err(js_error)
     }
 
+    /// The whole document as `.aurora` bytes, **without saving it** (`F3a`).
+    ///
+    /// Byte-for-byte what [`saveDocument`](Aurora::save_document) would produce
+    /// at the same instant, except that the revision does not advance — and
+    /// nothing here becomes the document's new baseline:
+    /// [`isModified`](Aurora::is_modified) answers exactly as it did before the
+    /// call, the dirty dot stays up, and the close prompt still warns.
+    ///
+    /// **For copies that are not the user's file**: autosave to browser storage
+    /// today, and a snapshot pushed to a service later — both want the same
+    /// encode, and both would be lying if they cleared the dirty flag, because
+    /// the file the user saved and can hand to someone else is still the old
+    /// one. `&self` is what makes that structural rather than a rule callers
+    /// must remember. Compare [`App::export`], which is `&self` for the same
+    /// reason in the other direction.
+    ///
+    /// Throws exactly as [`saveDocument`](Aurora::save_document) does, and
+    /// changes nothing when it throws.
+    #[wasm_bindgen(js_name = snapshotDocument)]
+    pub fn snapshot_document(&self, now_ms: f64) -> Result<Vec<u8>, JsValue> {
+        self.inner.borrow().snapshot_bytes(now_ms).map_err(js_error)
+    }
+
     /// Open `bytes` as a document, replacing the one that is open.
     ///
     /// **A new baseline, not an edit**: the history ring is replaced, the
@@ -3948,6 +4018,11 @@ impl Aurora {
     /// **Exposed from Rust rather than tracked in JS** (§5): the model is here,
     /// so a second dirty bit in the chrome would be a second answer to one
     /// question. Wire it to `beforeunload` and to whatever says so on screen.
+    ///
+    /// "Saved" means [`saveDocument`](Aurora::save_document) and not
+    /// [`snapshotDocument`](Aurora::snapshot_document): an autosave that
+    /// answered `false` here would tell a user whose file is out of date that
+    /// there is nothing to save (`F3a`).
     ///
     /// A camera move alone never reports `true` (P4) — the camera is not in the
     /// [`Snapshot`] this compares.
