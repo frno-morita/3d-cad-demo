@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`1.6` done (as `alfven.20260809-104931-b18`): units reach
+the user.** Suffixed lengths (`3500mm`, per-number, lengths only, additive
+only — plain read first, so nothing accepted before changed meaning) in
+`parser.rs#length_number`; typed `Units` prompts by keyword — `perform` asks
+*before* its usual finish, `settle`'s new `Answered` arm applies via the
+runner's pass-through-for-no-tool contract, push gated on *changed*; `Undo`
+gained exact alias `u` (owed: `Units` broke the `u` prefix, D12). Chrome
+mirrors `displayUnit()`/`displayUnitScale()`; extents + dev cards convert.
+Bare numbers still metres — parser is stateless; filed `1.7` (session seam),
+plus `2.7` Delete/Escape keys and `2.8` rename, from the usability evaluation
+this session ran first (user-ordered "Do now"). 1173 tests (1094 lib, 7 gate,
+32 purity, 8 reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-09** — **`2.5` done (as `substorm.20260809-095956-057`): typed
 `Delete`/`Hide`/`Show`/`SelAll`/`SelNone`/`Undo`/`Redo`**, performed in
 `App::perform`, which now finishes the session *before* the arms (typed `Undo`

@@ -1,5 +1,6 @@
 //! Command-line input parsing: absolute `12,4,0`, relative `r5,0`, angle `<45`,
-//! bare distances, and `Option=value` pairs. Owned by task `1.0`.
+//! bare distances with an optional unit suffix (`3500mm`), and `Option=value`
+//! pairs. Owned by task `1.0`; unit suffixes by `1.6`.
 //!
 //! This module is **purely lexical**. It answers "what shape of thing did the
 //! user type?" and nothing else. Three resolutions it deliberately does *not*
@@ -11,6 +12,23 @@
 //!   recorded and resolved via `cplane.rs` (`5.0`).
 //! - **Abbreviations** (`h=3` -> `Height`) need the command's option list, which
 //!   lives in [`super::registry`]. The key is returned as typed.
+//!
+//! ## Unit suffixes (`1.6`)
+//!
+//! A number in a **length** position — a coordinate component, a polar
+//! distance, a bare number — may carry one of [`Unit`]'s abbreviations as a
+//! suffix, and arrives converted to metres: `3500mm` is the number `3.5`, and
+//! `1200mm,600mm` is the point `(1.2, 0.6, 0)`. The conversion is stateless — a
+//! fixed table, applied per number — so it belongs to this lexical layer the
+//! way degrees-to-radians already does. Two things it is not:
+//!
+//! - **An angle takes no suffix.** `5<45` is degrees by grammar; `5mm<45`
+//!   converts the distance and `5<45mm` is refused, because a length unit on an
+//!   angle is a typo, not an input.
+//! - **A bare number stays unit-agnostic.** `3500` means what its consumer says
+//!   it means (metres, by every kernel convention). Reading it in the
+//!   *document's display unit* needs the document, which this layer must not
+//!   see — that resolution is the session's, like the three above.
 //!
 //! Carrying `Frame` and `Origin` on every point rather than returning a bare
 //! `DVec3` is deliberate (**D12**): `PLAN.md` already warns that hardcoding
@@ -39,6 +57,7 @@
 //! this rule — every registered name must round-trip through [`parse`] as a
 //! [`ParsedInput::Word`] — so a registered command is typable by construction.
 
+use crate::model::unit::Unit;
 use glam::DVec3;
 use std::fmt;
 
@@ -248,7 +267,8 @@ pub enum ParsedInput {
         origin: Origin,
     },
     /// A bare number: a distance, a radius, a count. Which one depends on the
-    /// prompt, so this stays unit-agnostic.
+    /// prompt, so an unsuffixed one stays unit-agnostic; a suffixed one
+    /// (`3500mm`) has already been converted to metres.
     Number(f64),
 }
 
@@ -374,6 +394,9 @@ fn looks_numeric(text: &str) -> bool {
 
 fn parse_numeric(body: &str, frame: Frame, origin: Origin) -> Result<ParsedInput, ParseError> {
     if let Some((distance, angle)) = body.split_once('<') {
+        // A plain `number`, not a `length_number`: the angle is in degrees by
+        // grammar, so a length suffix on it is a typo to refuse, not a
+        // conversion to guess at.
         let degrees = number(angle.trim(), Field::Angle)?;
         let angle = Angle::from_degrees(degrees).ok_or_else(|| ParseError::NotFinite {
             field: Field::Angle,
@@ -382,7 +405,7 @@ fn parse_numeric(body: &str, frame: Frame, origin: Origin) -> Result<ParsedInput
         let distance = distance.trim();
         let distance = match distance.is_empty() {
             true => None,
-            false => Some(number(distance, Field::Distance)?),
+            false => Some(length_number(distance, Field::Distance)?),
         };
         return Ok(ParsedInput::Polar {
             distance,
@@ -405,7 +428,7 @@ fn parse_numeric(body: &str, frame: Frame, origin: Origin) -> Result<ParsedInput
             if text.is_empty() {
                 return Err(ParseError::EmptyComponent);
             }
-            coords[component] = number(text, field)?;
+            coords[component] = length_number(text, field)?;
         }
         return Ok(ParsedInput::Point {
             coords: DVec3::from_array(coords),
@@ -419,7 +442,55 @@ fn parse_numeric(body: &str, frame: Frame, origin: Origin) -> Result<ParsedInput
     if frame != Frame::default() || origin != Origin::default() {
         return Err(ParseError::ComponentCount { found: 1 });
     }
-    Ok(ParsedInput::Number(number(body.trim(), Field::Distance)?))
+    Ok(ParsedInput::Number(length_number(
+        body.trim(),
+        Field::Distance,
+    )?))
+}
+
+/// Parse one number that measures a **length**, accepting an optional unit
+/// suffix (`3500mm`, `3.5m`, `10in`) and converting the result to metres.
+///
+/// The plain read is tried first, so every input accepted before suffixes
+/// existed means exactly what it meant (**D12**: this change is additive) —
+/// including the `inf`/`NaN` spellings, which `f64::from_str` accepts and the
+/// finiteness rule then refuses. The suffix path only ever runs on text the
+/// plain read rejects.
+///
+/// The suffix is the trailing run of ASCII letters, matched by [`Unit::parse`]
+/// exactly, so `5x`, `5yd` and `5infinity` stay [`ParseError::NotANumber`].
+/// Whitespace before the suffix is tolerated (`5 mm`) the way it is inside a
+/// coordinate. The converted magnitude is re-checked for finiteness: `1e308km`
+/// overflows at the multiply, and a non-finite length must not get in however
+/// it is spelled.
+fn length_number(text: &str, field: Field) -> Result<f64, ParseError> {
+    let plain = number(text, field);
+    if plain.is_ok() {
+        return plain;
+    }
+    // ASCII letters are one byte each, so this index is a char boundary.
+    let letters = text
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_alphabetic)
+        .count();
+    let (body, suffix) = text.split_at(text.len() - letters);
+    let body = body.trim_end();
+    match (body.is_empty(), Unit::parse(suffix)) {
+        (false, Some(unit)) => {
+            let metres = unit.convert_to_metres(number(body, field)?, 1);
+            match metres.is_finite() {
+                true => Ok(metres),
+                false => Err(ParseError::NotFinite {
+                    field,
+                    text: text.to_string(),
+                }),
+            }
+        }
+        // No suffix to read, or nothing before it: the plain read's error is
+        // about the input as typed, so it is the one to report.
+        _ => plain,
+    }
 }
 
 /// Parse one number, rejecting the non-finite values Rust's `f64` parser
@@ -762,6 +833,139 @@ mod tests {
                 "`{text}` -> {parsed:?}"
             );
             assert!(!text.contains('='), "`{text}` would be an option");
+        }
+    }
+
+    // -- unit suffixes (`1.6`) ---------------------------------------------
+
+    /// Relative comparison for converted lengths: no imperial factor is a power
+    /// of two and the metric ones are powers of *ten*, so exact equality would
+    /// assert f64 rounding rather than the conversion (the `0.1` session-log
+    /// lesson, and `model/unit.rs`'s own test convention).
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    #[test]
+    fn a_suffixed_number_arrives_in_metres() {
+        // The mm-thinking user's case first: the row this fixes is "types 3500
+        // and gets a 3.5 km wall". With the suffix the number is 3.5 metres.
+        let cases = [
+            ("3500mm", 3.5),
+            ("3.5m", 3.5),
+            ("120cm", 1.2),
+            ("2km", 2000.0),
+            ("12in", 0.3048),  // 12 international inches are one foot,
+            ("1ft", 0.3048),   // and the foot is 0.3048 m by definition.
+            ("1e2m", 100.0),   // an exponent and a suffix compose
+            ("5 mm", 0.005),   // whitespace before the suffix, as inside a point
+            ("10MM", 0.01),    // case-insensitive, like every other token
+            ("-250mm", -0.25), // sign belongs to the number, not the suffix
+        ];
+        for (text, metres) in cases {
+            match parse(text) {
+                Ok(ParsedInput::Number(value)) => {
+                    assert!(close(value, metres), "`{text}` -> {value}, not {metres}");
+                }
+                other => panic!("`{text}` should be a number, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn point_components_convert_independently() {
+        // Per-number, not per-line (AutoCAD's rule): a suffix converts the
+        // component it is attached to and says nothing about its neighbours,
+        // which stay unit-agnostic.
+        let cases = [
+            ("1200mm,600mm", DVec3::new(1.2, 0.6, 0.0)),
+            ("1m, 50cm, 25mm", DVec3::new(1.0, 0.5, 0.025)),
+            ("1200mm,4", DVec3::new(1.2, 4.0, 0.0)),
+        ];
+        for (text, expected) in cases {
+            let (coords, ..) = point(text);
+            for axis in 0..3 {
+                assert!(
+                    close(coords[axis], expected[axis]),
+                    "`{text}` axis {axis}: {coords} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn polar_converts_its_distance_and_refuses_a_suffixed_angle() {
+        let parsed = parse("5mm<45").expect("valid polar");
+        let ParsedInput::Polar {
+            distance, angle, ..
+        } = parsed
+        else {
+            panic!("expected polar, got {parsed:?}");
+        };
+        assert!(close(distance.expect("distance"), 0.005));
+        assert_eq!(angle.degrees(), 45.0);
+        // An angle is degrees by grammar; a length unit on one is a typo.
+        assert!(
+            matches!(
+                parse("5<45mm"),
+                Err(ParseError::NotANumber {
+                    field: Field::Angle,
+                    ..
+                })
+            ),
+            "`5<45mm` -> {:?}",
+            parse("5<45mm")
+        );
+    }
+
+    #[test]
+    fn a_suffixed_component_takes_the_same_prefixes_as_a_bare_one() {
+        let (coords, frame, origin) = point("r3500mm,0");
+        assert!(close(coords.x, 3.5), "{coords}");
+        assert_eq!((coords.y, coords.z), (0.0, 0.0));
+        assert_eq!((frame, origin), (Frame::Cplane, Origin::Relative));
+    }
+
+    #[test]
+    fn a_trailing_word_that_is_not_a_unit_is_still_not_a_number() {
+        // `Unit::parse` is exact, so nothing here quietly reads `yd` as yards
+        // or `mmm` as anything: accepting one later is additive (D12), and the
+        // errored field names where the suffix was.
+        for text in ["5x", "5yd", "5mmm", "5infinity", "1,2yd", "5yd<45"] {
+            assert!(
+                matches!(parse(text), Err(ParseError::NotANumber { .. })),
+                "`{text}` -> {:?}",
+                parse(text)
+            );
+        }
+    }
+
+    #[test]
+    fn a_suffix_cannot_smuggle_in_a_non_finite_length() {
+        // The magnitude is finite and the factor is finite, and the product
+        // still overflows: the finiteness rule is re-checked after conversion.
+        assert!(matches!(
+            parse("1e308km"),
+            Err(ParseError::NotFinite { .. })
+        ));
+        // And a non-finite body keeps its own refusal through the suffix path.
+        assert!(matches!(
+            parse("1e400mm"),
+            Err(ParseError::NotFinite { .. })
+        ));
+    }
+
+    #[test]
+    fn unit_abbreviations_alone_are_still_words() {
+        // `mm` must stay available as a command name or keyword: only a number
+        // makes the letters after it a suffix.
+        for text in ["m", "mm", "cm", "km", "in", "ft"] {
+            assert_eq!(
+                parse(text),
+                Ok(ParsedInput::Word(text.to_string())),
+                "`{text}`"
+            );
+            assert!(is_command_word(text), "`{text}`");
         }
     }
 

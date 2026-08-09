@@ -10812,7 +10812,7 @@ typing the name.
 modality. Do not add tool options to the buttons (`Class=`/`Level=` stay
 typed) — that is a later inspector's job, not a toolbar's.
 
-### 1.6 — units reach the user (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+### 1.6 — units reach the user (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
 **Evidence.** `crate/src/model/unit.rs`'s `Document::set_display_unit` is
 D8-correct and has no producer outside tests;
@@ -10846,6 +10846,140 @@ wasm_api.rs file-overlap accounting, not logic, and it parked the worst
 first-contact defect at the end of the wave. Deps are now `2.5,1.0`, so it is
 the chain's head; `3.9` follows it (via `F3a`). The `F3 + 1.6` waiver in
 `tasks.tsv` records the state.svelte.ts ordering this re-chain retired.
+
+**Shipped 2026-08-09.** The three halves, and one repair the registration
+forced:
+
+- **Suffixes are per-number, lengths only, additive only.**
+  `crate/src/command/parser.rs#fn length_number` tries the plain read first,
+  so every previously-accepted spelling (`inf` refusals included) means what
+  it meant; the suffix path runs only on text that was an error. Serves
+  coordinate components, polar distances and bare numbers; an angle refuses a
+  suffix (`5<45mm` is a typo, not an input). Vocabulary is
+  `crate/src/model/unit.rs#pub fn parse` exactly — `yd` stays refused, so
+  accepting it later is additive (D12).
+- **`Units` is a performed command that prompts.** `App::perform` recognises
+  it *before* the finish every other performed command leads with
+  (`crate/src/wasm_api.rs#fn ask_display_unit`), leaves the session in
+  `AwaitingKeyword` on the session's own tested machinery, and
+  `crate/src/wasm_api.rs#fn apply_display_unit` lands the keyword from
+  `App::settle`'s new `Answered` arm — the runner passes an answer through
+  untouched when no tool is active, which `runner.rs` documents as the
+  contract for "whoever else is driving this session". Keywords are the six
+  abbreviations (exact-match beats prefix, so `m` is `Metre` beside `mm`);
+  Enter keeps the current unit; the `History::push` is gated on *changed*
+  (`Hide`'s rule) so re-affirming costs no dead Ctrl+Z. Escape is the
+  ordinary cancel.
+- **The chrome mirrors, never caches.** `displayUnit()` / `displayUnitScale()`
+  cross once per model change
+  (`src/lib/aurora/state.svelte.ts#refreshDisplayUnit`, run before
+  `refreshObjects` so extent strings format in the unit that is current, not
+  the one before it); the scale is the dimension-1 factor and
+  the chrome does no other unit arithmetic — the dev cards multiply typed
+  lengths in, `extentText` divides stored lengths out.
+- **`Undo` gained the exact alias `u`** — owed, not optional: `u` resolved
+  `Undo` by unique prefix until `Units` was registered, and D12 forbids
+  withdrawing an accepted input. `un` is honestly ambiguous now and the
+  refusal lists both.
+
+Round-trip and undo were verified against existing machinery, not rebuilt:
+`crate/src/persist/tests.rs#fn wall_with_opening`'s fixture already carries
+`Unit::Millimetre` through `decode(encode(s)) == s`, and
+`crate/src/command/history.rs#fn undo_restores_every_field_not_just_the_elements`
+already asserts the unit rides the snapshot.
+
+**Left on the table, deliberately:** a bare `3500` still means metres whatever
+the display unit, because reading it in the document's unit needs the session
+(the resolving layer) to see a document fact — `session.rs` and the tools are
+not this row's files. The parser header states the boundary; the follow-up row
+filed by this session (`1.7`) owns the seam.
+
+### 2.7 — global keys reach the app: Delete, Escape, focus-on-type (filed by `1.6`'s session from the usability evaluation, user-ordered 2026-08-09)
+
+**Evidence.** `src/lib/components/AppShell.svelte`'s global keydown handles
+exactly Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z — so the Delete key does nothing in a
+tool whose `Delete` command is registered, typed, undoable and tested (`2.5`),
+and Escape is handled only inside
+`src/lib/components/CommandLine.svelte#function onkeydown`, so with focus
+anywhere else it neither cancels a running command nor deselects.
+`crate/src/wasm_api.rs#pub fn clear_selection` calls itself "Escape's other
+job" and has zero chrome callers. And nothing anywhere calls `focus()`: a
+first launch swallows typing into `<body>` — the focus-on-type affordance
+`CommandLine.svelte`'s header defers has had no row since `1.3` shipped
+around it. Every CAD seat binds all three behaviours.
+
+**What done looks like.** One global dispatch in AppShell: Delete routes
+through the registered command (`aurora.commandInput("Delete")` — same path
+as typing it, same refusal in `prompt.error`, no second delete path); Escape
+through `cancelCommand` plus a new `state.svelte.ts` wrapper for the
+caller-less `clearSelection()` — cancel when a command runs, deselect when
+idle, Rhino's order; and a printable key at idle focuses the command input
+with the keystroke landing in it (Rhino's type-to-command), which needs a
+focus handle on the input, not new state. Keys must not fire while a text
+input has focus (the command line owns its own Escape; Delete in a future
+rename field must edit text, not objects).
+
+**Must not.** No Rust: everything needed is on the wasm surface already. No
+new chrome state — selection display stays `2.6`'s. `CommandLine.svelte` may
+gain only the focus handle this needs; its in-field Escape stands.
+
+**D12 room.** A future keymap table (Rhino aliases file) arrives as data over
+this same dispatch point; binding more chords today is not the row.
+
+### 1.7 — bare numbers read in the display unit (seam left by `1.6`, 2026-08-09)
+
+**Evidence.** `1.6` shipped suffix conversion in the lexer and stated the
+boundary in `crate/src/command/parser.rs`'s header: a bare `3500` still means
+metres whatever the document says, because reading it in the *display unit*
+needs a document fact and the parser is stateless by contract. The panel now
+reports millimetres while typed bare input stays metres — better than before
+(the unit is at least visible), still a 1000x trap for the mm-thinking user
+the row family exists for.
+
+**What done looks like.** The session — the layer that already resolves the
+three things the parser refuses to (`session.rs`'s module header) — resolves
+the fourth: unsuffixed lengths scale by a display unit `wasm_api.rs` tells it
+(`Session::set_display_unit`, called where the document changes: load, undo,
+the `Units` arm). The parser must first learn to TAG suffixed input
+(`ParsedInput::Number(3.5)` from `3500mm` is indistinguishable from a typed
+`3.5` today, and scaling both double-converts the suffixed one) — a carried
+`converted`/unit field, exhaustive-match fallout intended. Points, polar
+distances and bare numbers scale; counts are the known casualty — decide and
+record whether `Expect::Number` distinguishes lengths from counts.
+
+**Must not.** Model space stays metres (invariant 5); the scale applies at
+input resolution, never storage. `Session` gains a *told* unit, never a
+`Document` reference — the split that keeps `session.rs` testable without a
+model is load-bearing (its module header, "The session does not run
+commands").
+
+**D12 room.** Feet-inches composite input (`5'6"`) lands in the same tag —
+the parser marks what it converted, the session scales only what it did not.
+
+### 2.8 — element names reach the user (filed by `1.6`'s session from the usability evaluation, user-ordered 2026-08-09)
+
+**Evidence.** `F0a` made `Element.name` the label's one source of truth;
+`crate/src/wasm_api.rs#fn label_of` reads it and the glTF button's tooltip
+promises "element names and IFC types"
+(`src/lib/aurora/state.svelte.ts#element names`) — and no wasm export, panel
+affordance or command can set a name, so only auto-labels ("Wall", "Slab")
+can ever export, and `F6`'s IFC flagship ships with unnamed everything.
+
+**What done looks like.** A rename affordance on the ObjectPanel row (2.6's
+row UI is the natural host — double-click or a field, its call) backed by a
+`setName`-shaped export: `ElementId` addressed via the existing object-handle
+mapping, `Element::set_name`, `History::push` gated on *changed* (`1.6`'s
+`apply_display_unit` is the third precedent), empty string clearing to
+`None` so the class label returns. The panel and exports re-read
+automatically — `label_of` is already live-sourced.
+
+**Must not.** No second label store: `Element.name` stays the only truth
+(F0a). No name-based identity anywhere — ids stay the reference (invariant
+7). Level naming is *not* this row: storeys are `F6`'s gap and a rename UI
+for levels needs level UI that does not exist.
+
+**D12 room.** The same export shape serves the future properties panel
+(`PropertySet` editing) — one set-by-element-id pattern, not a per-field API.
 
 ### F3a — autosave stops clearing the dirty flag (promotes `IDEA-168`, user-ordered 2026-08-09)
 

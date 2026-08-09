@@ -220,7 +220,7 @@ use crate::command::acquire::{
 };
 use crate::command::history::{History, HistoryError, Snapshot};
 use crate::command::registry::{CommandId, CommandSpec, Registry};
-use crate::command::session::{self, Answer, CommandEvent, Reply, Session};
+use crate::command::session::{self, Answer, CommandEvent, Expect, Prompt, Reply, Session};
 use crate::command::tools::mint::mint_extrusion;
 use crate::command::tools::{
     BoxTool, Circle, Effect, ElementOptions, ExtrudeCrv, FeatureSeq, Line, Outcome, Polyline,
@@ -233,7 +233,7 @@ use crate::gumball::{self, Axis, Drag, Gumball, Handle, HandleHit, HandleKind};
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
-use crate::model::{Document, DrawnCurve, ElementId};
+use crate::model::{Document, DrawnCurve, ElementId, Unit};
 use crate::persist::{
     self, decode, encode, DocumentFile, DocumentId, ExportError, Head, Timestamp,
 };
@@ -749,6 +749,11 @@ const SEL_NONE: &str = "SelNone";
 const UNDO: &str = "Undo";
 /// See [`DELETE`].
 const REDO: &str = "Redo";
+/// The display-unit command (`1.6`). See [`DELETE`] for why it is a constant —
+/// and unlike its siblings it *prompts*: [`App::perform`] asks the question and
+/// [`App::apply_display_unit`] applies the answer, so this name is matched in
+/// both places.
+const UNITS: &str = "Units";
 
 /// The application's one [`Registry`], and the [`ToolRunner`] that drives the
 /// tools in it.
@@ -806,10 +811,13 @@ fn command_registry() -> (Registry, ToolRunner) {
             log::error!("aurora: tool not registered: {error}");
         }
     }
-    // Performed commands (`App::perform`), not tools: no alias beyond Rhino's
-    // `ze`, because prefix matching already resolves `d`, `h`, `sh`, `sela`,
-    // `seln`, `u` and `red`, and an alias once accepted cannot be withdrawn
-    // (D12).
+    // Performed commands (`App::perform`), not tools: prefix matching resolves
+    // `d`, `h`, `sh`, `sela`, `seln` and `red` with no alias, and an alias
+    // once accepted cannot be withdrawn (D12). The two aliases here are Rhino's
+    // `ze` — and `u`, which `1.6` *owes*: `u` resolved `Undo` by unique prefix
+    // until `Units` was registered, and D12 forbids withdrawing an accepted
+    // input, so the exact alias keeps yesterday's keystroke meaning what it
+    // meant (`un` is honestly ambiguous now, and says so).
     for spec in [
         CommandSpec::new(ZOOM_EXTENTS).alias("ze"),
         CommandSpec::new(DELETE),
@@ -817,8 +825,9 @@ fn command_registry() -> (Registry, ToolRunner) {
         CommandSpec::new(SHOW),
         CommandSpec::new(SEL_ALL),
         CommandSpec::new(SEL_NONE),
-        CommandSpec::new(UNDO),
+        CommandSpec::new(UNDO).alias("u"),
         CommandSpec::new(REDO),
+        CommandSpec::new(UNITS),
     ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
@@ -1598,6 +1607,28 @@ impl App {
                 return self.perform(id);
             }
         }
+
+        // The other reply this file owns (`1.6`): a keyword answered a command
+        // no tool is running, which today is exactly the `Units` prompt. The
+        // runner passed the answer through untouched — its `advance` is a no-op
+        // with no active tool, deliberately ("that command belongs to whoever
+        // else is driving this session"). The name check keeps a future
+        // prompting command from landing in the wrong arm, and every tool path
+        // is excluded twice over: a mid-run tool means `is_running`, and a
+        // committing one means `commit` is `Some`.
+        if let Reply::Answered(Answer::Keyword(keyword)) = &outcome.reply {
+            if !self.runner.is_running() && outcome.commit.is_none() {
+                let name = self
+                    .session
+                    .active_command()
+                    .and_then(|id| self.session.registry().get(id))
+                    .map(|spec| spec.name().to_owned());
+                if name.as_deref() == Some(UNITS) {
+                    let keyword = keyword.clone();
+                    return self.apply_display_unit(&keyword);
+                }
+            }
+        }
         None
     }
 
@@ -2110,6 +2141,14 @@ impl App {
     /// so an unanswered name cannot leave the user in a mode with no way out but
     /// Escape.
     ///
+    /// **`Units` is the one exception, and it runs before the finish** (`1.6`):
+    /// it has a question to ask, so finishing first would end the command the
+    /// prompt belongs to. It leaves the session running — in
+    /// `Mode::AwaitingKeyword`, on the session's own tested machinery — and its
+    /// answer comes back through [`App::settle`]'s keyword arm, the way a
+    /// tool's answers come back through the runner. Escape meanwhile is the
+    /// ordinary [`Session::cancel`], which applies nothing.
+    ///
     /// **A model-changing arm takes its own [`History::push`]**, after applying,
     /// which is `F4c`'s pattern at [`Aurora::add_solid`] — this doc used to say
     /// "no undo record, on any path", and that was written when the only arm
@@ -2131,6 +2170,9 @@ impl App {
             .registry()
             .get(id)
             .map(|spec| spec.name().to_owned());
+        if name.as_deref() == Some(UNITS) {
+            return self.ask_display_unit();
+        }
         self.session.finish();
         match name.as_deref() {
             Some(ZOOM_EXTENTS) => {
@@ -2280,6 +2322,67 @@ impl App {
         }
         self.history.push(&self.state);
         self.adopt_document_solids();
+        None
+    }
+
+    /// `Units`, the question half (`1.6`): ask which unit the document should
+    /// present lengths in, without ending the command.
+    ///
+    /// The keywords are [`Unit::ALL`]'s abbreviations — the same spellings the
+    /// parser reads as input suffixes (`3500mm`), so the vocabulary is one
+    /// vocabulary. `match_prefix`'s exact-match rule is what makes the short
+    /// list unambiguous: `m` is exactly `Metre` even though it prefixes `mm`,
+    /// and Enter keeps the current unit, which rides in as the default keyword.
+    ///
+    /// The machinery is all the session's own — [`Session::ask`],
+    /// `Mode::AwaitingKeyword`, keyword resolution, Escape-cancels — so this
+    /// function holds a question and no logic, per D40: what can be tested on
+    /// the host already is, in `session.rs` and `unit.rs`.
+    fn ask_display_unit(&mut self) -> Option<String> {
+        let current = self.state.document.display_unit();
+        let mut prompt = Prompt::new("Display unit", Expect::Keyword);
+        for unit in Unit::ALL {
+            prompt = prompt.keyword(unit.abbreviation());
+        }
+        if !self.session.ask(prompt.default_to(current.abbreviation())) {
+            // Unreachable: `perform` runs on `Started`, so the command is
+            // active. Finishing beats leaving a mode with no question in it.
+            log::error!("aurora: the Units prompt could not be asked");
+            self.session.finish();
+        }
+        None
+    }
+
+    /// `Units`, the answer half (`1.6`): the keyword arrived, so set the
+    /// document's display unit, end the command, and record.
+    ///
+    /// Apply, then finish, then push — the runner's own order (`1.2`), with
+    /// [`History::push`] as the primitive because this change never goes
+    /// through a tool (`F4c`'s pattern, `Delete`'s precedent). The push is
+    /// gated on *changed*, like `Hide`'s: re-affirming the current unit (Enter
+    /// at the default) must not cost a Ctrl+Z that visibly does nothing. The
+    /// unit lives in the [`Document`], so the snapshot carries it, undo
+    /// restores it, a save round-trips it (`persist/doc.rs` encodes it), and
+    /// [`App::is_modified`] counts it — all by construction.
+    ///
+    /// A successful change says nothing, for [`Aurora::undo`]'s reason: the
+    /// panel visibly re-reads, and `message` would overwrite the prompt label.
+    fn apply_display_unit(&mut self, keyword: &str) -> Option<String> {
+        let Some(unit) = Unit::parse(keyword) else {
+            // The session resolved the keyword against the prompt's own list,
+            // so this is a programming error in the list, not user input.
+            log::error!("aurora: the Units prompt answered `{keyword}`, which names no unit");
+            self.session.finish();
+            return None;
+        };
+        let changed = self.state.document.display_unit() != unit;
+        if changed {
+            self.state.document.set_display_unit(unit);
+        }
+        self.session.finish();
+        if changed {
+            self.history.push(&self.state);
+        }
         None
     }
 
@@ -3704,6 +3807,41 @@ impl Aurora {
     #[wasm_bindgen(js_name = listObjects)]
     pub fn list_objects(&self) -> Vec<ObjectSummary> {
         self.inner.borrow().object_summaries()
+    }
+
+    /// The document's display unit, as its abbreviation: `"mm"`, `"m"`, `"ft"`.
+    ///
+    /// A [`Document`] fact (D8), so the typed `Units` command, an undo and a
+    /// load can each change it — the chrome mirrors it after every model change
+    /// rather than caching it (`1.6`). Presentation plus input default, never
+    /// storage: the model is metres end to end whatever this returns.
+    #[wasm_bindgen(js_name = displayUnit)]
+    pub fn display_unit(&self) -> String {
+        self.inner
+            .borrow()
+            .state
+            .document
+            .display_unit()
+            .abbreviation()
+            .to_owned()
+    }
+
+    /// How many metres one display unit is: the **length** (dimension-1)
+    /// conversion factor, and deliberately nothing more.
+    ///
+    /// The chrome divides a stored length by this for display and multiplies a
+    /// typed length by it on the way in, and does no other unit arithmetic: an
+    /// area converts by this *squared*, a volume by its cube — the classic
+    /// silent takeoff bug (`model/unit.rs`'s module header) — so anything
+    /// beyond a length crosses this boundary pre-converted or not at all.
+    #[wasm_bindgen(js_name = displayUnitScale)]
+    pub fn display_unit_scale(&self) -> f64 {
+        self.inner
+            .borrow()
+            .state
+            .document
+            .display_unit()
+            .metres_per_unit()
     }
 
     /// Start a new, empty document with the starter scene in it, under the

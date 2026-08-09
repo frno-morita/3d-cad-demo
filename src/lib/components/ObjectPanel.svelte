@@ -6,7 +6,10 @@
   import { Label } from "$lib/components/ui/label";
   import { Separator } from "$lib/components/ui/separator";
 
-  // Box parameters, in metres. Height runs along +Z.
+  // Box parameters, in the document's display unit (`1.6`). Height runs along
+  // +Z. The values do not rescale when the unit changes — they are what the
+  // user typed, reread in the new unit, which is a dev-card simplicity the
+  // panel rework (2.6) inherits.
   let boxWidth = $state(6);
   let boxDepth = $state(4);
   let boxHeight = $state(3);
@@ -18,9 +21,20 @@
   let footprintError = $state<string | null>(null);
 
   function addBox() {
-    // Offset each new box so they do not land on top of one another.
+    // Offset each new box so they do not land on top of one another. The
+    // offsets are program placement and stay metres; the typed dimensions are
+    // in the display unit and convert at this boundary — `addBox` itself takes
+    // metres, always.
     const n = aurora.objects.length;
-    aurora.addBox((n % 4) * 8 - 12, Math.floor(n / 4) * 8 - 8, 0, boxWidth, boxDepth, boxHeight);
+    const scale = aurora.displayUnitScale;
+    aurora.addBox(
+      (n % 4) * 8 - 12,
+      Math.floor(n / 4) * 8 - 8,
+      0,
+      boxWidth * scale,
+      boxDepth * scale,
+      boxHeight * scale,
+    );
   }
 
   function parseFootprint(text: string): number[] | null {
@@ -45,7 +59,9 @@
       return;
     }
     footprintError = null;
-    aurora.addExtrusion(footprint, 0, extrudeHeight);
+    // Typed values are in the display unit; the API takes metres (`1.6`).
+    const scale = aurora.displayUnitScale;
+    aurora.addExtrusion(footprint.map((v) => v * scale), 0, extrudeHeight * scale);
   }
 </script>
 
@@ -53,7 +69,9 @@
   <Card.Root class="gap-3 py-3">
     <Card.Header class="px-3">
       <Card.Title class="text-sm">Box</Card.Title>
-      <Card.Description class="text-xs">Metres; height rises along +Z.</Card.Description>
+      <Card.Description class="text-xs">
+        Lengths in {aurora.displayUnit}; height rises along +Z.
+      </Card.Description>
     </Card.Header>
     <Card.Content class="space-y-2 px-3">
       <div class="grid grid-cols-3 gap-2">
@@ -80,7 +98,7 @@
     <Card.Header class="px-3">
       <Card.Title class="text-sm">Extrude footprint</Card.Title>
       <Card.Description class="text-xs">
-        One `x, y` per line in the XY plane. Concave outlines are supported.
+        One `x, y` per line ({aurora.displayUnit}) in the XY plane. Concave outlines are supported.
       </Card.Description>
     </Card.Header>
     <Card.Content class="space-y-2 px-3">
@@ -91,7 +109,7 @@
         class="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 w-full rounded-md border px-2 py-1.5 font-mono text-xs outline-none focus-visible:ring-3"
       ></textarea>
       <div class="space-y-1">
-        <Label for="eh" class="text-xs">Height (m)</Label>
+        <Label for="eh" class="text-xs">Height ({aurora.displayUnit})</Label>
         <Input id="eh" type="number" min="0.1" step="0.1" bind:value={extrudeHeight} class="h-7" />
       </div>
       {#if footprintError}

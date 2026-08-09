@@ -659,6 +659,19 @@ export class AuroraState {
    * so the question is answered there). A camera move never sets it.
    */
   modified = $state(false);
+  /**
+   * The document's display unit, as its abbreviation (`"mm"`, `"m"`, `"ft"`),
+   * and the metres one of it is worth (`1.6`).
+   *
+   * Mirrors of a `Document` fact, refreshed with `modified` above: the typed
+   * `Units` command, an undo and a load can each change them. The scale is the
+   * **length** factor only — an area converts by its square, which is why
+   * nothing in the chrome formats one: typed lengths are multiplied by it on
+   * the way into the core, stored lengths divided by it for display, and that
+   * is the whole of the unit arithmetic this layer may do.
+   */
+  displayUnit = $state("m");
+  displayUnitScale = $state(1);
   /** What the open document is called: the last name opened or saved. */
   fileName = $state(DEFAULT_FILE_NAME);
   /**
@@ -1521,6 +1534,10 @@ export class AuroraState {
    * never be seen.
    */
   #afterModelChange(): void {
+    // Unit before objects: the extent strings bake the unit in, so a `Units`
+    // command (or an undo of one) must re-read the unit first or the list
+    // formats one refresh behind.
+    this.refreshDisplayUnit();
     this.refreshObjects();
     this.modified = this.#aurora?.isModified() ?? false;
     // The autosave clock reads the same answer (P8's triggers are edits, not
@@ -1558,8 +1575,14 @@ export class AuroraState {
     this.objects = summaries.map((summary) => ({
       id: summary.id,
       kind: capitalize(summary.label),
-      detail: extentText(summary.extent),
+      detail: extentText(summary.extent, this.displayUnit, this.displayUnitScale),
     }));
+  }
+
+  /** Re-read the display-unit mirrors. See their declaration for the rules. */
+  refreshDisplayUnit(): void {
+    this.displayUnit = this.#aurora?.displayUnit() ?? "m";
+    this.displayUnitScale = this.#aurora?.displayUnitScale() ?? 1;
   }
 
   /**
@@ -1585,14 +1608,18 @@ function fmt(value: number): string {
  *
  * The numbers are the model's and the formatting is the chrome's, which is why
  * the core hands over three f64s and not a string: how many decimals, and in
- * what unit, changes with the document's display unit and is presentation.
+ * what unit, changes with the document's display unit and is presentation —
+ * since `1.6` the unit really does arrive as a parameter rather than as a
+ * hardcoded ` m`. `scale` is metres per display unit, so the division reads a
+ * stored metre value out in the document's unit; extents are three *lengths*,
+ * which is what keeps a linear factor honest here.
  * All-zero means the solid had no finite bounds, and a size of nothing is
  * better said with nothing.
  */
-function extentText(extent: Float64Array): string {
+function extentText(extent: Float64Array, unit: string, scale: number): string {
   const [x = 0, y = 0, z = 0] = extent;
   if (x === 0 && y === 0 && z === 0) return "";
-  return `${fmt(x)} x ${fmt(y)} x ${fmt(z)} m`;
+  return `${fmt(x / scale)} x ${fmt(y / scale)} x ${fmt(z / scale)} ${unit}`;
 }
 
 /**
