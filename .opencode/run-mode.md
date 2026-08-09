@@ -115,7 +115,12 @@ On the answer:
   question (step 2).
 - **Exit** -> close per "Ending a session" in AGENTS.md: the closing message
   carries the D18 queue block (re-paste it if the report is no longer the
-  last message) and, when nothing is left waiting, the sign-off.
+  last message) and, when nothing is left waiting, the sign-off. Then — after
+  that message, as the session's very last action — call the `opencode_exit`
+  tool, which closes the TUI about a second later. Skip the call (and say
+  nothing about it) when the tool is not in your toolset: headless runs and
+  sessions started before `.opencode/plugins/session-exit.ts` loaded do not
+  have it, and ending the turn is then the whole exit.
 
 ### After a normal run (and after "Do now" work)
 
@@ -139,7 +144,9 @@ expensive); a large or unrelated next task is always better served by Exit.
 On the answer:
 
 - **Exit** -> closing message: D18 queue block if it is not already the last
-  message, then the sign-off per AGENTS.md.
+  message, then the sign-off per AGENTS.md — then the `opencode_exit` tool as
+  the very last action, exactly as the evaluation Exit branch above describes
+  (same skip rule when the tool is absent).
 - **Do fixes/actions** -> a user order for the named follow-ups: a fresh
   task-coordination claim per board task, with the same finishing duties
   (done, PLAN.md/SESSIONS.md, commit, queue report) each time. Watch
