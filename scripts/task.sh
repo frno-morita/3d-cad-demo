@@ -2811,6 +2811,27 @@ cmd_release() {
 # time: your finished edits to that file ride the neighbour's later commit, an
 # attribution smear in the harmless direction (no half-written HEAD, no wrongly
 # blamed CI), reported here so it can be named in the session report.
+#
+# The file your task CREATED (TOOL-58, widening D56's exception; the argument
+# is in PLAN.md under that id). `git commit -- <path>` does not merely skip an
+# untracked path, it ABORTS on one, so the first version of this command
+# filtered them out and reported them -- which meant a row whose whole output
+# is a new file was told, correctly and uselessly, that its work is not at
+# HEAD. This command therefore stages untracked paths at or under the finishing
+# claim's own `files:` column, and nothing else. Those paths have the four
+# properties D56 gave the marker: new, content-final at `done`, unique to this
+# task (`lint` orders every co-declarer by a dependency path), and already
+# dropped when a live foreign claim holds them, because the D59 filter runs
+# first. The index races D54 killed cannot reach them for D56's own reason --
+# a pathspec commit reads the working tree for the paths it names and ignores
+# every other index entry, so nothing staged here can be swept into a
+# neighbour's commit, and sweeping requires the bare `git commit` that stays
+# banned. Ownership is CONTAINMENT, as everywhere else in this script
+# (`shared_files`, `owned_shell_scripts`, `lint`): a row declaring a directory
+# owns the files under it, so a new module is staged whole rather than a row
+# having to pre-declare files it has not written yet. The cost is that a
+# scratch file left under an owned directory reaches HEAD, so the staged set is
+# printed by name in the report and not merely counted.
 
 # Files every finishing session may touch and that no row owns exclusively.
 # They are committed WHOLE under D45's name-the-sweep duty and are NEVER
@@ -2846,8 +2867,16 @@ path_dirty() { # path_dirty <path>
 }
 
 # Untracked paths at or under <path>, one per line.
+#
+# `--untracked-files=all`, so a directory git has never seen is listed as its
+# FILES rather than collapsed to `dir/` (TOOL-58). The collapsed form was
+# adequate while these paths were only reported; it is not adequate now that
+# they are staged and named in the report, because "a new directory appeared"
+# does not tell an agent what is about to reach HEAD. Ignored files are still
+# excluded -- `status` never lists them -- so build output cannot arrive here.
 untracked_under() { # untracked_under <path>
-  git -C "$ROOT" status --porcelain -- "$1" 2>/dev/null | sed -n 's/^?? //p'
+  git -C "$ROOT" status --porcelain --untracked-files=all -- "$1" 2>/dev/null |
+    sed -n 's/^?? //p'
   return 0
 }
 
@@ -2859,6 +2888,39 @@ other_live_claims() { # other_live_claims <id>
       printf '%s\t%s\n' "$id" "$(owner_of "$id")"
     fi
   done < <(rows)
+  return 0
+}
+
+# Sessions that have FINISHED but not yet committed: "<id><TAB><owner>" per
+# line, from the done markers git has never seen (TOOL-58).
+#
+# The shared-doc caution below cannot key on live claims alone, because the
+# neighbour it most needs to name holds no lock: `done` removes the claim, and
+# the write-up -- PLAN.md, SESSIONS.md, the follow-up rows -- happens AFTER it.
+# Measured 2026-08-09: TOOL-55's finishing commit swept F6's PLAN.md,
+# SESSIONS.md and both TSV entries with no warning printed at all, because F6's
+# claim had already ended. An untracked `.aurora/done/<id>` is the signal that
+# exists for exactly that window: the marker is written at `done` and stops
+# being untracked at that session's own commit.
+#
+# Our own marker is staged by the time this runs, so it is not untracked and
+# cannot appear; the `!= self` guard covers the work-in-progress commit, which
+# has no marker to stage.
+recent_finishers() { # recent_finishers <self-id>
+  local self="$1" p rid owner
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    rid="${p##*/}"
+    [[ -n "$rid" && "$rid" != "$self" ]] || continue
+    # `finished-by:` first: on a takeover it names the agent still holding the
+    # write-up, where `owner:` names the one who abandoned the row (IDEA-157).
+    owner="$(sed -n 's/^finished-by: //p' "$ROOT/$p" 2>/dev/null | head -1)"
+    if [[ -z "$owner" ]]; then
+      owner="$(sed -n 's/^owner: //p' "$ROOT/$p" 2>/dev/null | head -1)"
+    fi
+    [[ -n "$owner" ]] || owner="unknown"
+    printf '%s\t%s\n' "$rid" "$owner"
+  done < <(untracked_under ".aurora/done")
   return 0
 }
 
@@ -2895,7 +2957,8 @@ commit_usage() {
   echo 'usage: task.sh commit <id> [who] -m "<what shipped, one line>"' >&2
   echo "  The finishing commit (D59): the pathspec is built from the claim's" >&2
   echo "  files: column plus whichever of $SHARED_DOCS" >&2
-  echo "  actually changed, and .aurora/done/<id> is staged for you (D56)." >&2
+  echo "  actually changed. .aurora/done/<id> is staged for you (D56), and so" >&2
+  echo "  are new files under the paths your claim owns (TOOL-58)." >&2
   return 0
 }
 
@@ -2985,21 +3048,59 @@ cmd_commit() {
   fi
 
   # ------------------------------------------------------------- the pathspec
-  local paths=() held="" untracked="" swept="" p u hit
+  local paths=() owned=() fresh=() held="" untracked="" added="" swept="" p u hit
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
     # A row may own a shared doc (`RECUR-*` owns .aurora/ideas.tsv). Handled
     # with the other coordination files below, so it is never dropped and never
     # listed twice.
     if is_shared_doc "$p"; then continue; fi
+    # BEFORE the untracked scan, deliberately: a path a live foreign claim
+    # holds is dropped whole, so nothing under it is staged either (D59).
     if hit="$(claim_owning_path "$id" "$p")"; then
       held="$held$p"$'\t'"$hit"$'\n'
       continue
     fi
-    u="$(untracked_under "$p")"
-    if [[ -n "$u" ]]; then untracked="$untracked$u"$'\n'; fi
-    if path_known_to_git "$p"; then paths+=("$p"); fi
+    owned+=("$p")
+    while IFS= read -r u; do
+      [[ -n "$u" ]] || continue
+      fresh+=("$u")
+    done < <(untracked_under "$p")
   done < <(owned_paths "$id")
+
+  # D56's exception as TOOL-58 widened it: the SECOND and last `git add` this
+  # command runs, over paths this claim owns and git has never seen.
+  #
+  # A failure here is a warning, never a refusal. The marker's `git add` above
+  # refuses because a commit without it leaves finished work reading as
+  # claimable in every clone; a source file is not that, and refusing would
+  # strand the marker to save a file the report can name instead. The paths are
+  # re-tested against git below, so whatever the add managed is what lands.
+  if [[ "${#fresh[@]}" -gt 0 ]]; then
+    if ! git_locked add -- "${fresh[@]}"; then
+      echo >&2
+      printf '%s\n' "$GIT_LOCKED_OUT" >&2
+      echo >&2
+      echo "warning: could not stage the new file(s) this claim created; the" >&2
+      echo "  commit continues without them rather than stranding the marker." >&2
+      echo "  They are listed under NOT COMMITTED below." >&2
+    fi
+  fi
+
+  if [[ "${#owned[@]}" -gt 0 ]]; then
+    for p in "${owned[@]}"; do
+      if path_known_to_git "$p"; then paths+=("$p"); fi
+    done
+  fi
+  if [[ "${#fresh[@]}" -gt 0 ]]; then
+    for u in "${fresh[@]}"; do
+      if path_known_to_git "$u"; then
+        added="$added$u"$'\n'
+      else
+        untracked="$untracked$u"$'\n'
+      fi
+    done
+  fi
 
   local d
   for d in $SHARED_DOCS; do
@@ -3020,8 +3121,8 @@ cmd_commit() {
   if [[ "${#paths[@]}" -eq 0 ]] ||
      [[ -z "$(git -C "$ROOT" status --porcelain -- "${paths[@]}" 2>/dev/null)" ]]; then
     echo "error: nothing to commit for '$id'." >&2
-    echo "  Every path this command would name is unchanged, untracked, or held" >&2
-    echo "  by a live claim, and no coordination file differs from HEAD." >&2
+    echo "  Every path this command would name is unchanged, unstageable, or" >&2
+    echo "  held by a live claim, and no coordination file differs from HEAD." >&2
     if [[ -n "$held" ]]; then
       echo "  Held by a live claim, so deliberately not named (D59):" >&2
       while IFS=$'\t' read -r hp hid howner; do
@@ -3047,6 +3148,11 @@ cmd_commit() {
       echo "  $marker_rel stays staged, which is where D56 leaves it; the rest of" >&2
       echo "  the tree is untouched." >&2
     fi
+    if [[ -n "$added" ]]; then
+      echo "  The new file(s) this claim created stay staged too, for the same" >&2
+      echo "  reason: re-running this command commits them. Nothing else was" >&2
+      echo "  touched, and no other path is in the index because of this run." >&2
+    fi
     exit 1
   fi
 
@@ -3061,7 +3167,20 @@ cmd_commit() {
 
   # Warnings LAST (D41/IDEA-107): the block above is long enough that anything
   # printed before it scrolls off exactly when it matters.
-  local cid cowner any
+  local cid cowner any recent
+  if [[ -n "$added" ]]; then
+    echo >&2
+    echo "NEW FILES staged for you, and now at HEAD (D56 as TOOL-58 widened it):" >&2
+    while IFS= read -r p; do
+      [[ -n "$p" ]] || continue
+      printf '  %s\n' "$p" >&2
+    done <<< "$added"
+    echo "  git commits only paths it already knows, so a file your task CREATED" >&2
+    echo "  needs one 'git add' -- taken here because your claim owns the path" >&2
+    echo "  and no live claim holds it. READ THE LIST: ownership is containment," >&2
+    echo "  so anything left under a directory you own is in this commit too." >&2
+  fi
+
   if [[ -n "$held" ]]; then
     echo >&2
     echo "HELD BACK -- yours to edit, but a LIVE claim holds them too, so" >&2
@@ -3075,28 +3194,40 @@ cmd_commit() {
     echo "  session report: D45 accepts either answer and refuses silence." >&2
   fi
 
+  # Still untracked AFTER the staging step, so the pathspec could not name them
+  # and git would have aborted on one. Reachable only when the `git add` above
+  # failed -- a permission, a filesystem or an index error, whose own output is
+  # printed there -- which is why this says "read that", not "the rule is
+  # narrow": since TOOL-58 the rule is not what kept the file out.
   if [[ -n "$untracked" ]]; then
     echo >&2
-    echo "NOT COMMITTED -- untracked, and git commits only paths it already knows:" >&2
+    echo "NOT COMMITTED -- still untracked after staging, and git commits only" >&2
+    echo "paths it already knows:" >&2
     while IFS= read -r p; do
       [[ -n "$p" ]] || continue
       printf '  %s\n' "$p" >&2
     done <<< "$untracked"
-    echo "  This command stages nothing but the done marker (D54/D56), so a NEW" >&2
-    echo "  file your task created is not in this commit and not at HEAD. Say so" >&2
-    echo "  in your report and let the user decide -- do not widen the staging" >&2
-    echo "  rule on your own." >&2
+    echo "  The 'git add' this command ran for them FAILED; its output is above." >&2
+    echo "  They are not in this commit and not at HEAD. Say so in your report --" >&2
+    echo "  and do not widen the staging rule past your own claim to get them in." >&2
   fi
 
   if [[ -n "$swept" ]]; then
     any="$(other_live_claims "$id")"
-    if [[ -n "$any" ]]; then
+    recent="$(recent_finishers "$id")"
+    if [[ -n "$any" || -n "$recent" ]]; then
       echo >&2
-      echo "SHARED DOCS committed WHOLE (D45) while these claims are live:" >&2
+      echo "SHARED DOCS committed WHOLE (D45) while these sessions are mid-flight:" >&2
       while IFS=$'\t' read -r cid cowner; do
         [[ -n "$cid" ]] || continue
-        printf '  %-11s %s\n' "$cid" "$cowner" >&2
+        printf '  %-11s %-40s claim live\n' "$cid" "$cowner" >&2
       done <<< "$any"
+      # The window a live claim cannot show (TOOL-58): `done` drops the lock,
+      # and the write-up that dirties these very files happens after it.
+      while IFS=$'\t' read -r cid cowner; do
+        [[ -n "$cid" ]] || continue
+        printf '  %-11s %-40s done, NOT yet committed\n' "$cid" "$cowner" >&2
+      done <<< "$recent"
       echo "  A pathspec takes the whole file, so any hunk in" >&2
       while IFS= read -r p; do
         [[ -n "$p" ]] || continue
@@ -3104,6 +3235,38 @@ cmd_commit() {
       done <<< "$swept"
       echo "  that you did not write has just been committed under your message." >&2
       echo "  Name the sweep in your report -- silence is not acceptable (D45)." >&2
+    fi
+  fi
+
+  # PLAN.md's citations, re-run here because `done`'s leg ran BEFORE this
+  # session wrote its PLAN.md section (TOOL-58; the rider is IDEA-181's fix).
+  # The ritual is done-then-write-up, so an anchor added in the write-up is
+  # first checked by the NEXT session's gate -- which goes red for a line that
+  # agent did not write and cannot attribute. Measured twice on 2026-08-09: F6's
+  # post-done anchor into ifc.rs failed TOOL-59's verify, and a claimless triage
+  # pass -- which runs no gate at all -- left a dead 2.5a anchor overnight.
+  #
+  # WARNS, and only after the commit has landed. A refusal here would strand the
+  # done marker, which is the failure this whole command exists to avoid; the
+  # point is that the author sees the broken anchor while the section is still
+  # theirs, not that the commit becomes a second gate.
+  local citations="$ROOT/scripts/check_citations.sh" clog plan_in=0
+  for p in "${paths[@]}"; do
+    if [[ "$p" == "PLAN.md" ]]; then plan_in=1; fi
+  done
+  if [[ "$plan_in" -eq 1 ]]; then
+    if [[ ! -x "$citations" ]]; then
+      echo >&2
+      echo "citations NOT CHECKED -- scripts/check_citations.sh is missing or not" >&2
+      echo "  executable, so the PLAN.md section you just committed is unread." >&2
+    elif ! clog="$("$citations" 2>&1)"; then
+      echo >&2
+      echo "PLAN.md CITATIONS are RED, and this commit landed anyway (D24):" >&2
+      printf '%s\n' "$clog" | grep -F FINDING | sed 's/^/  /' >&2 || true
+      echo "  done ran this leg BEFORE you wrote your section, so an anchor added" >&2
+      echo "  in the write-up is first seen here. Fix it NOW and re-run this" >&2
+      echo "  command: left alone it refuses the NEXT agent's done, for a line" >&2
+      echo "  they did not write and cannot attribute." >&2
     fi
   fi
 

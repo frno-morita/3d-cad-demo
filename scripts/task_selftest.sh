@@ -2662,13 +2662,35 @@ printf '%s\n' \
   'N|0|-|crate/src/new.rs|Nu owns a file that does not exist yet' \
   'S|0|-|.aurora/ideas.tsv|Sigma owns a SHARED doc on purpose' \
   'Z|0|-|crate/src/z.rs|Zeta, never edited' \
+  'DIR|0|-|crate/src/dir|Delta-dir owns a DIRECTORY git has never seen' \
+  'U|0|-|crate/src/unreadable|Upsilon owns a directory whose new file cannot be added' \
+  'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor' \
   | tr '|' '\t' > "$COMMITBOX/.aurora/tasks.tsv"
 
-for f in a b c f z; do printf 'original %s\n' "$f" > "$COMMITBOX/crate/src/$f.rs"; done
+for f in a b c f p z; do printf 'original %s\n' "$f" > "$COMMITBOX/crate/src/$f.rs"; done
 printf '# plan\n' > "$COMMITBOX/PLAN.md"
 printf '# sessions\n' > "$COMMITBOX/SESSIONS.md"
 printf 'IDEA-1\topen\ttester\tan idea\t-\n' > "$COMMITBOX/.aurora/ideas.tsv"
 printf '%s\n' '.aurora/claims/' '.aurora/session/' > "$COMMITBOX/.gitignore"
+
+# A stand-in for scripts/check_citations.sh, because `commit` re-runs that leg
+# whenever PLAN.md is in the pathspec (TOOL-58). The real checker needs a real
+# PLAN.md full of real anchors; what these cases assert is what `commit` does
+# with a RED result, so the fixture is a switch: red while `.citations-fail`
+# exists, green otherwise. Tracked with the other fixtures so the green path is
+# the default for every case in this box.
+cat > "$COMMITBOX/scripts/check_citations.sh" <<'EOF'
+#!/usr/bin/env bash
+# Fixture for scripts/task_selftest.sh -- not the real citation checker.
+set -uo pipefail
+box="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -f "$box/.citations-fail" ]]; then
+  echo "PLAN.md:12  FINDING  anchor: crate/src/p.rs#fn gone -- no such literal"
+  exit 1
+fi
+echo "citation check: 0 findings"
+EOF
+chmod +x "$COMMITBOX/scripts/check_citations.sh"
 
 # The box's git environment, in one place. HOME points INTO the box and system
 # config is off, so the runner's own ~/.gitconfig -- commit signing, hooks, a
@@ -2803,19 +2825,118 @@ expect_no_out "finished-by" "records no finished-by: the stem is the ownership k
 expect_eq "$(grep -c 'finished-by' "$COMMITBOX/.aurora/done/F")" "0" \
   "and the marker stays as done wrote it"
 
-section "commit: an UNTRACKED path is dropped from the pathspec and reported --"
-echo    "naming one aborts the WHOLE commit, so this is what keeps a new file"
-echo    "from stranding the marker with it"
+section "commit: an UNTRACKED path the claim OWNS is staged and committed --"
+echo    "D56's exception widened by TOOL-58, because naming one in a pathspec"
+echo    "aborts the whole commit and dropping it strands the row's only output"
 
 printf 'brand new\n' > "$COMMITBOX/crate/src/new.rs"
 printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
   > "$COMMITBOX/.aurora/done/N"
 cbox commit N corona.20260809-000000-aaa -m "nu shipped"
 expect_status 0 "the commit lands rather than dying on the pathspec"
-expect_out "NOT COMMITTED" "the untracked file is reported"
+expect_out "NEW FILES" "the staging is reported, not silent"
 expect_out "crate/src/new.rs" "by name"
-expect_in_tip ".aurora/done/N" "and the marker still reaches HEAD"
-expect_not_in_tip "crate/src/new.rs" "the untracked file is not committed: nothing but the marker is staged"
+expect_in_tip "crate/src/new.rs" "and the file the task CREATED is at HEAD"
+expect_in_tip ".aurora/done/N" "with the marker beside it"
+expect_no_out "NOT COMMITTED" "nothing is reported as left behind"
+
+# Ownership is CONTAINMENT here as everywhere else in the script, so a row that
+# declares a directory gets its whole new module -- the case a files: column
+# cannot pre-declare, since the files do not exist when the row is written.
+mkdir -p "$COMMITBOX/crate/src/dir"
+printf 'new module\n' > "$COMMITBOX/crate/src/dir/mod.rs"
+printf 'new leaf\n' > "$COMMITBOX/crate/src/dir/leaf.rs"
+printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/DIR"
+cbox commit DIR corona.20260809-000000-aaa -m "a whole new module"
+expect_status 0 "a row owning a DIRECTORY git has never seen still commits"
+expect_in_tip "crate/src/dir/mod.rs" "every new file under it reaches HEAD"
+expect_in_tip "crate/src/dir/leaf.rs" "including the second one"
+# Anchored, and NOT a plain substring: `git show --name-status` prints these
+# same paths a few lines above, so a loose match would pass on the commit
+# summary while the report itself said only `crate/src/dir/` (the form
+# `git status` collapses to without --untracked-files=all).
+expect_out_re "^  crate/src/dir/leaf\.rs$" \
+  "and each is NAMED in the report -- a collapsed 'dir/' would hide what landed"
+
+# The staging widens to the finishing claim's OWN paths and no further: a new
+# file under a path a live foreign claim holds is dropped with that path (D59),
+# which is the property that keeps this from reopening fe095c8.
+cbox claim D keogram.20260809-000000-ddd
+expect_status 0 "a neighbour claims D, which owns A's file"
+cbox commit A corona.20260809-000000-aaa -m "alpha again"
+expect_status 1 "with A's only file held, A has nothing of its own to commit"
+expect_out "Held by a live claim" "and says which claim holds it"
+cbox release D keogram.20260809-000000-ddd
+
+section "commit: a new file that CANNOT be staged is dropped and reported, and"
+echo    "the commit still lands -- the marker is never stranded for a source file"
+
+mkdir -p "$COMMITBOX/crate/src/unreadable"
+printf 'cannot be read\n' > "$COMMITBOX/crate/src/unreadable/locked.rs"
+chmod 000 "$COMMITBOX/crate/src/unreadable/locked.rs"
+printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/U"
+if [[ -r "$COMMITBOX/crate/src/unreadable/locked.rs" ]]; then
+  # Root, or a filesystem that ignores the mode bits: `git add` would succeed
+  # and the case would assert the opposite of what it means.
+  skip "this user can read a chmod-000 file, so the add cannot be made to fail"
+  rm -f "$COMMITBOX/crate/src/unreadable/locked.rs" "$COMMITBOX/.aurora/done/U"
+else
+  cbox commit U corona.20260809-000000-aaa -m "upsilon shipped"
+  expect_status 0 "the commit lands although the staging failed"
+  expect_out "NOT COMMITTED" "the file that could not be staged is reported"
+  expect_out "crate/src/unreadable/locked.rs" "by name"
+  expect_in_tip ".aurora/done/U" "and the marker still reaches HEAD (never stranded)"
+  expect_not_in_tip "crate/src/unreadable/locked.rs" "while the file itself is not at HEAD"
+  chmod 644 "$COMMITBOX/crate/src/unreadable/locked.rs"
+fi
+rm -rf "$COMMITBOX/crate/src/unreadable"
+
+section "commit: a dead PLAN.md anchor written in the WRITE-UP is caught here,"
+echo    "warned about, and the commit still lands (TOOL-58: done's citations leg"
+echo    "ran before the section existed)"
+
+: > "$COMMITBOX/.citations-fail"
+printf 'edited by P\n' >> "$COMMITBOX/crate/src/p.rs"
+printf 'a citation of crate/src/p.rs#fn gone\n' >> "$COMMITBOX/PLAN.md"
+printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/P"
+cbox commit P corona.20260809-000000-aaa -m "pi shipped"
+expect_status 0 "the commit LANDS -- a refusal here would strand the marker"
+expect_out "CITATIONS are RED" "and the broken anchor is reported"
+expect_out "crate/src/p.rs#fn gone" "quoting the checker's own finding"
+expect_in_tip "PLAN.md" "the section is committed, which is why the author must see this now"
+rm -f "$COMMITBOX/.citations-fail"
+
+printf 'edited by P again\n' >> "$COMMITBOX/crate/src/p.rs"
+printf 'a second plan line\n' >> "$COMMITBOX/PLAN.md"
+cbox commit P corona.20260809-000000-aaa -m "pi again, anchors clean"
+expect_status 0 "with the anchors clean the commit is silent about citations"
+expect_no_out "CITATIONS are RED" "no warning when the leg passes"
+
+section "commit: the shared-doc caution also names a session that has FINISHED"
+echo    "and not yet committed -- its lock is gone, its PLAN.md hunks are not"
+echo    "(TOOL-58: an untracked .aurora/done/<id> is the only signal left)"
+
+# No live claims at all for this case, so the block cannot be firing on the
+# half it already had. E's marker is written but never committed: that is the
+# minutes-long window between a neighbour's `done` and their own commit, which
+# is exactly when their write-up sits dirty in the files this commit sweeps.
+cbox release E keogram.20260809-000000-eee
+cbox release S substorm.20260809-000000-sss
+printf 'owner: airglow.20260809-000000-fff\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/E"
+printf 'a plan line the neighbour wrote\n' >> "$COMMITBOX/PLAN.md"
+printf 'edited by F again\n' >> "$COMMITBOX/crate/src/f.rs"
+cbox commit F corona.20260809-000000-aaa -m "phi again"
+expect_status 0 "the commit lands"
+expect_out "SHARED DOCS committed WHOLE" "and the sweep is named with no claim live"
+expect_out "done, NOT yet committed" "labelling the window a live claim cannot show"
+expect_out "airglow.20260809-000000-fff" "and naming the agent whose hunks were taken"
+expect_no_out "claim live" "no live claim is invented to say it"
+expect_not_in_tip ".aurora/done/E" "the neighbour's own marker is NOT swept in with it"
+rm -f "$COMMITBOX/.aurora/done/E"
 
 section "commit: nothing to commit is refused HERE, not left to git's own"
 echo    "message, which advises the bare 'git add' D54 bans"

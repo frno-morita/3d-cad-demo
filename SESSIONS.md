@@ -13,6 +13,21 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-58` done (as `nightglow.20260809-173401-6c7`).** The
+file your task CREATED now reaches HEAD. Decided (a): D56's `git add` widens to
+untracked paths at or under the finishing claim's own `files:` column, after
+D59's live-claim filter and never past it, by CONTAINMENT — a row owning a
+directory (`F7`/`crate/src/persist`, whose new `import/` sat `??` as this
+landed) cannot pre-declare files it has not authored. The staged set is printed
+by name (`NEW FILES`); an add that FAILS warns and the commit still lands, so a
+source file never strands the marker. Both riders shipped: the shared-doc
+caution now names a neighbour who ran `done` but has not committed, and
+`commit` re-runs the citations leg when `PLAN.md` is in the pathspec, warning
+after the fact rather than refusing. Next agent: the selftest's commit box
+carries a fake `check_citations.sh` switched by `.citations-fail`, plus rows
+`DIR`/`U`/`P`. 1214 tests pass (1126 lib, 7 gate, 32 purity, 16
+registry_reachability, 11 shaders, 5 undo, 17 doc).
+
 **2026-08-09** — **`3.9` done (as `skyglow.20260809-173254-234`).** Snap
 capture no longer halves on HiDPI. `Acquire` stores one screen-px radius plus
 a validated `device_pixel_ratio` (default 1.0) and rebuilds its `Snapper`

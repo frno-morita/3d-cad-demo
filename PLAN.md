@@ -246,7 +246,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D53 | **`claim` REFUSES an owner naming nobody — it does not warn — and `session` RECORDS what it mints in `.aurora/session/<stem>`, so the id survives without an environment variable** | Taken by `TOOL-28` 2026-08-08, which D37 required to settle refuse-vs-flag deliberately and record it. **Refuse, because flag is option (b) re-run.** D37 already rejected "a nudge in `claim`'s output" as a message an agent cannot act on; a warning that still writes `deck-397636` into the owner column leaves the exact defect the row exists to remove, because the damage is not a missing nudge but the *recorded* owner — `mine` cannot find that claim, the duplicate-stem warning cannot fire on it, and stale-claim takeover has nobody to ask. Refusal is affordable only because half two exists: the escape hatch is one command (`session <stem>`), it works for any stem, so nothing is ever unclaimable. Exit 2, checked before the `mkdir`, so a refused claim leaves the board untouched. **Two accepted shapes, deliberately independent.** A vocabulary name, bare or suffixed — D33 keeps the suffix optional, and the migration case (every existing claim, marker and ideas row carries a bare stem) is the common one — *or* anything carrying a minted tag, whatever its stem, because `session` mints for any stem and a `claim` refusing what `session` had just printed would be one tool arguing with another. The vocabulary is therefore a convenience, not a closed set: a seventh name costs one `session seventh` (D12 — the extension named is a vocabulary the user grows, not a rewrite). What is left over is the target: `deck-397636`, `me`, `agent`, `opencode`, `tester`. **The durable half, and what it deliberately does NOT do.** `session` writes the minted id to `.aurora/session/<stem>` — one file per stem, overwritten, so the count is bounded by the vocabulary and no two agents write one path. `claim` with no owner uses it only when exactly ONE session was recorded today; with two or more it refuses and lists them, because five agents share this tree and guessing would attribute one agent's claim to another. Recency is a string compare against the date the id already carries — no `date -d` / `date -j -f`, neither of which is portable to the bash 3.2 floor — so crossing UTC midnight degrades to passing the id explicitly, never to a wrong owner. `$PPID` was measured stable across tool calls (unlike `$$`) and is deliberately NOT keyed on: it is harness-specific, and a shared supervisor would misattribute in silence. The directory carries its own `.gitignore` holding `*`, because the repo `.gitignore` belongs to no row's `files:` column and five agents do not need a permanent untracked path. **Evidence:** the export failure is now measured three times, the third in this row's own session — a variable exported in one tool call read empty in the next, with `env` showing no `AURORA` variable at all. |
 | D54 | **Commits go by pathspec — `git commit -m "<id>: …" -- <own files>` — and `git add` leaves the recipe entirely: the commit takes the working-tree content of exactly the named paths and disregards the index** | Settles `IDEA-142`, user choice **(a)** 2026-08-08, over (b) a mkdir commit-lock and (c) status quo. D45's stage-then-commit form breaks on the one index every agent shares, in BOTH directions: between one agent's `git add` and its `git commit` a neighbour's `git add` lands and is swept (measured: 321491f, GATE-1's commit, carried keogram's staged `TOOL-29` files), and an index snapshot staged before a neighbour's commit silently reverts that neighbour at the tip when committed after it (nearly measured the same day: `2.3`'s close-out sat fully staged across another session's commit while this decision was being written). Pathspec commits remove both races by construction — nothing is ever in the index — where (b) merely serialises the window and needs `task.sh` support plus a stale-lock recovery story, which D53's own history prices as days of repair. Two residues, named rather than hidden: two simultaneous `git commit` calls can collide on `index.lock` — benign, retry — and a SHARED file (`PLAN.md`, `SESSIONS.md`, the TSVs) is still committed whole, so a foreign hunk still rides along and D45's "name the sweep or leave it out, silence is not acceptable" still binds for those files. `opencode.json`'s allowlist is unchanged (`git add` stays permitted by config, unused by the recipe). |
 | D55 | **Ideas-queue triage passes run ONLY on a Fable-family model, and a pass may promote up to THREE rows, not one** | User-directed 2026-08-08, revising D13's cap; implemented in the ordering session itself (`drapery.20260808-165511-a9c`) at the user's explicit override of one-task-per-session — D33/D34's same-session precedent. The model restriction is enforced the only place it can be, by refusal at the agent: the running model names itself in its own context while `task.sh` cannot see it, so a non-Fable session ordered to run a pass DECLINES and reports, and the order falls to a Fable session. What does not change at three: D14's ordering still binds — cheap outcomes over the whole list first, promotions last, taken in file order among surviving rows that warrant one — each promotion still carries full task-proposal rigor (claimable row, real deps and files, a PLAN.md brief, `lint` clean), a pass still never judges rows its own session raised, and one pass is still one session, ended after the report. The context-residue risk D13 recorded does not vanish at three; the user accepts it for throughput — the queue was measured outliving one-promotion passes (9 open this morning, 6 of them promotable-shaped, drained by 1). If triple-promotion passes start shipping half-checked rows, that evidence belongs here and the cap comes back down. |
-| D56 | **D54 gains its one exception: a finishing session runs `git add` on exactly its own new `.aurora/done/<id>` marker, immediately followed by the pathspec commit that names it. Everything else D54 says stands — no other `git add`, never `-A`/`.`/`-u`, never a bare `git commit`** | User-directed 2026-08-08, answering `IDEA-156` as (a) over (b) drop-the-marker. `git commit -- <path>` refuses an untracked pathspec, so D54's recipe as written exited 1 for every finishing agent; the measured responses were rule-breaks with apologies (`9aa7ecd`, `648f71c`) and silently dropping the marker from the pathspec — eight markers sat `??` in one evening, including tasks whose sessions had ended. (b) was refused because the marker is the board's ground truth: claimed/done state deliberately lives in the filesystem, so an uncommitted marker means every clone shows finished work as claimable, and one `git clean -fd` erases completion history. The index races D54 killed cannot reach this path: it is new, content-final, unique to the finishing task, and named by no other agent's pathspec — sweep-into-a-neighbour's-commit requires a bare `git commit`, which stays banned. The one-time sweep of the eight stranded markers rides the commit recording this decision, named there. |
+| D56 | **D54 gains its one exception: a finishing session runs `git add` on exactly its own new `.aurora/done/<id>` marker, immediately followed by the pathspec commit that names it. Everything else D54 says stands — no other `git add`, never `-A`/`.`/`-u`, never a bare `git commit`** | User-directed 2026-08-08, answering `IDEA-156` as (a) over (b) drop-the-marker. `git commit -- <path>` refuses an untracked pathspec, so D54's recipe as written exited 1 for every finishing agent; the measured responses were rule-breaks with apologies (`9aa7ecd`, `648f71c`) and silently dropping the marker from the pathspec — eight markers sat `??` in one evening, including tasks whose sessions had ended. (b) was refused because the marker is the board's ground truth: claimed/done state deliberately lives in the filesystem, so an uncommitted marker means every clone shows finished work as claimable, and one `git clean -fd` erases completion history. The index races D54 killed cannot reach this path: it is new, content-final, unique to the finishing task, and named by no other agent's pathspec — sweep-into-a-neighbour's-commit requires a bare `git commit`, which stays banned. The one-time sweep of the eight stranded markers rides the commit recording this decision, named there. **Widened once, on 2026-08-09 by `TOOL-58`** (see its section below): the same `git add`, taken over untracked paths at or under the finishing claim's own `files:` column as well, because a row whose whole output is a new file was otherwise told correctly and uselessly that its work is absent from HEAD. The four properties in the sentence above were re-checked for that case one at a time rather than assumed; the argument, and the containment scope, are recorded there. |
 | D57 | **The selection set lives in session/app state, not in the `Document`** | User-directed 2026-08-08, answering `IDEA-141` as (a) over (b) document-state. Clicks are not commands: a Document-side set either dirties the one-record-per-command undo ring (`1.2`) or resurrects a stale selection when a snapshot restores, and the CAD convention (Rhino) is that undo never replays selection. `2.3`'s visibility argument does not transfer — Hide/Show ARE commands mutating document state; selecting is the gesture that precedes one. The set keys generational `ObjectId`s and is pruned against the document on every model change, so a restored snapshot cannot leave it pointing at dead or reissued ids (`1.5a` is the reuse evidence). The four Phase-2 selection features (click-replaces/Shift-adds, Delete/SelAll/Hide-selected, outlines, two-way ObjectPanel) remain unfiled by choice; whoever files them reads this row first. |
 | D58 | **`PERSISTENCE.md` and `opencode.json` are tracked. What AGENTS.md cites as enforced must be in the repository, and a design record no row owns is still the repo's to keep** | User-directed 2026-08-08, answering `IDEA-153` and `IDEA-155` as commit-both. Both files were untracked since creation: one `git clean -fd` would have destroyed the F-track's only design record (~40 doc-comment citations from `crate/src/persist` point at it), and the push/amend/rebase denial AGENTS.md presents as config-enforced existed only in this working copy. Committed by the triage session the user ordered it of; `opencode.json` was read before committing — permission patterns only, no secrets. Neither file gains an owning row: PERSISTENCE.md stays editable the way PLAN.md is (D32's rule), and opencode.json changes are the user's. |
 | D59 | **Finishing commits go through a `task.sh commit` helper that refuses (or drops and reports — `TOOL-55` decides and records which) any SOURCE path a live foreign claim holds; the D56 marker `git add` and `IDEA-157`'s `finished-by:` line move inside it** | Settles `IDEA-163`, user choice **(c)** 2026-08-09, over (a) prose-only and (b) commit-at-done. The evidence that reshaped the options: `.aurora/done/F2` says `finished: 2026-08-08T20:31:44Z` and fe095c8 landed 20:39:37Z — the sweep of `1.4`'s half-written `state.svelte.ts` happened **8 minutes** after `done`, inside a fully compliant ending ritual, and `1.4`'s session (minted 20:37:02Z) had claimed and begun editing the moment F2's marker unblocked the row. So (b) cannot close the window by construction — dependents unblock at the marker, which `done` writes minutes before any commit can land, and no rule was broken so no rule change fixes it. (a) names the correct *behaviour* through the mechanism that measurably fails: prose duties under load are how D35 was violated twice after being written down and how D45's recipe was broken by every finishing agent until D56. (c) is (a) mechanized at the only moment it binds — the helper builds the pathspec from the claim's `files:` plus the coordination files that actually changed, refuses a source path another live claim holds, runs the D56 marker `git add` itself, and writes `finished-by:` when the resolved caller's stem differs from the lock's. The shared docs stay committed whole under D45's name-the-sweep duty — the refusal is for source files only. Caveat named at decision time: a refused path means your finished edits to it ride the neighbour's later commit, an attribution smear in the harmless direction (no half-written HEAD, no wrongly blamed CI), documented by the report line D54 already requires. |
@@ -11516,7 +11516,7 @@ files from this row. `TOOL-58` is ordered behind this row so its claimer
 never meets the refusal its brief warns about; if the refusal still fires
 after this row, that is a regression here, not queue state to wait out.
 
-### TOOL-58 — `task.sh commit` and the file your task CREATED (filed by `TOOL-55`'s session, 2026-08-09)
+### TOOL-58 — `task.sh commit` and the file your task CREATED (filed by `TOOL-55`'s session, 2026-08-09) — done 2026-08-09
 
 **Evidence.** Measured while building `TOOL-55`: `git commit -- <path>` fails
 outright — `error: pathspec ... did not match any file(s) known to git`, exit 1,
@@ -11583,6 +11583,75 @@ this row, so by the time this row is claimable the refusal should be
 impossible; if you still see it, that is a `TOOL-60` regression to report,
 not queue state to wait out. Either way: do not edit `ideas.tsv` to get
 through, and do not widen this row to fix the selftest.
+
+**DECIDED (a), and the scope is CONTAINMENT** (`nightglow.20260809-173401-6c7`,
+2026-08-09; an agent's call under the delegation this row's "(c) something else
+the claimer argues for" grants, which is D36's precedent for recording one).
+`commit` now runs a second `git add`, over untracked paths at or under the
+finishing claim's own `files:` column and nothing else — implemented in
+`scripts/task.sh#D56's exception as TOOL-58 widened it`, reported by name in a
+`NEW FILES` block. (b) — keep the rule and make the report actionable — was
+refused because the remedy it would have to print is a bare `git add` of a path
+outside any pathspec discipline, typed by hand by the one agent in the ritual
+who has already been told twice not to hand-roll git; the report would be
+teaching the exception rather than taking it, and D59's own argument against
+prose-that-names-the-correct-behaviour applies unchanged.
+
+**Why the four properties transfer, checked one at a time rather than asserted.**
+*New* — untracked by definition. *Content-final* — the row is `done` before
+`commit` runs, and the pathspec commit reads the working tree anyway, so a
+staged-new path is no less final than a tracked one in the same commit.
+*Unique to the task* — `lint` orders every pair of co-declaring rows by a
+dependency path, so two live claims cannot own one path. *Already refused under
+a live foreign claim* — the D59 filter runs FIRST, before the untracked scan, so
+a new file under a held path is dropped with that path; the selftest pins that
+ordering. And D54's index races cannot reach it for D56's own reason: a pathspec
+commit reads the working tree for exactly the paths it names and ignores every
+other index entry, so nothing staged here can be swept into a neighbour's commit
+— sweeping still requires the bare `git commit` that stays banned.
+
+**Containment rather than exact-name matching, decided on live evidence, not
+symmetry.** A `files:` column names directories as readily as files, and every
+other ownership question in the script already resolves by containment
+(`scripts/task.sh#owned_shell_scripts`, `shared_files`, `lint`'s overlap check).
+An exact-name rule would have been the narrower reading, and it fails on the
+case in the tree while this was being written: `F7` owns `crate/src/persist` and
+has created `crate/src/persist/import/mod.rs`, untracked right now — a row
+cannot pre-declare files it has not written yet, so an exact-name rule leaves
+the whole new module out of HEAD and reports it as though the agent had erred.
+The cost is accepted and named: a scratch file left under an owned directory
+reaches HEAD too. That is why the staged set is printed by name, and why
+`AGENTS.md` says to read it — `untracked_under` gained
+`--untracked-files=all` so the report lists files rather than collapsing to
+`dir/`, which is the difference between "read this list" and "a directory
+appeared".
+
+**A failure to stage is a warning, never a refusal.** The marker's `git add`
+refuses the whole commit because a marker that never lands leaves finished work
+reading as claimable in every clone; a source file is not that, so an add that
+fails (permissions, a filesystem error) drops those paths, keeps the `NOT
+COMMITTED` block — now meaning "the add failed, read its output" rather than
+"the rule is narrow" — and lets the commit land. Pinned by a selftest case that
+chmods a new file unreadable, and skipped rather than inverted when the runner
+can read it anyway (root, or a filesystem ignoring the mode bits).
+
+**Both riders shipped with it.** `scripts/task.sh#recent_finishers` reads the
+untracked `.aurora/done/<id>` markers, so the `SHARED DOCS committed WHOLE`
+caution now names the neighbour whose lock is already gone — the window
+`TOOL-55` swept `F6`'s four files in, silently — labelled `done, NOT yet
+committed` beside the live claims. And `commit` re-runs the citations leg
+whenever `PLAN.md` is in the pathspec, warning AFTER the commit has landed:
+`done` runs that leg before the section exists, so the anchor an agent writes in
+its own write-up is otherwise first seen by the next session's gate. It never
+refuses, because a refusal here strands the marker.
+
+**What the next agent should know.** The selftest's commit box carries a
+fixture `scripts/check_citations.sh` (a switch on `.citations-fail`, not the
+real checker), three new rows — `DIR`, `U`, `P` — and a case with no live claim
+at all for the finisher warning. All four behaviours were re-verified against
+deliberately broken copies of `task.sh`: dropping the widened add, the
+finishers list, the citations re-run and `--untracked-files=all` each turns the
+suite red, and only the cases that name that behaviour.
 
 ### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 

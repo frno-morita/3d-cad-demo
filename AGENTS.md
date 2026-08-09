@@ -120,8 +120,7 @@ at the one moment the pathspec exists.
   `SESSIONS.md`, `.aurora/tasks.tsv` and `.aurora/ideas.tsv` actually changed,
   plus `.aurora/done/<id>` — which it stages first, because `git commit --
   <path>` refuses a pathspec git has never seen and the marker is always new
-  (D56; eight markers went uncommitted in one evening without it). That
-  `git add` is the only one it runs, and the only one you should run.
+  (D56; eight markers went uncommitted in one evening without it).
 - **What it refuses to name** (D59). A source file of yours that a LIVE claim
   also holds is dropped from the commit and reported. This is not fussiness:
   fe095c8 published another agent's half-written `state.svelte.ts` at HEAD
@@ -129,9 +128,16 @@ at the one moment the pathspec exists.
   at the marker and the neighbour was already editing. Your edits to a dropped
   file stay in the working tree and ride that claim's own commit — an
   attribution smear, not a lost change. **Name it in your report.**
-- **Untracked files are dropped too, and reported.** Naming one aborts the
-  whole commit, so a new file your task created does not reach HEAD. Say so;
-  do not widen the staging rule on your own.
+- **A file your task CREATED is staged for you, and named in the report**
+  (`TOOL-58`, widening D56). Git commits only paths it already knows, and
+  naming an unknown one aborts the whole commit — so the helper runs a second
+  `git add`, over untracked paths at or under your own `files:` column and
+  nothing else. Those two are the only `git add`s in the ritual, and the only
+  ones you should run. **Read the list it prints:** ownership is containment
+  here as everywhere, so a scratch file left under a directory you own is in
+  the commit too. If a path could not be staged at all it is reported as `NOT
+  COMMITTED` with git's own error — that one is yours to explain, and widening
+  the rule past your claim is still not the answer.
 - **Why a pathspec at all** (D54). The index is ONE object shared by every
   agent, so stage-then-commit races in both directions: what you stage can be
   swept into a neighbour's commit landing in your window, and what you staged
@@ -144,8 +150,16 @@ at the one moment the pathspec exists.
 - **The shared docs are still a seam** (D45): they are committed WHOLE and are
   never dropped, so if `git status` shows `PLAN.md`/`SESSIONS.md`/TSV hunks you
   did not write, another session is mid-flight and your commit takes them with
-  it. The helper lists the live claims when this can happen; name the sweep in
-  your report. Silence is not acceptable.
+  it. The helper lists who that can be — live claims, *and* sessions that have
+  run `done` but not committed (their lock is gone while their write-up sits
+  dirty; measured 2026-08-09, `TOOL-55` swept `F6`'s four files silently).
+  Name the sweep in your report. Silence is not acceptable.
+- **A broken `PLAN.md` anchor is reported here, after the commit has landed**
+  (`TOOL-58`). `done` runs the citations leg *before* you write your section, so
+  the helper re-runs it whenever `PLAN.md` is in the pathspec. It warns and
+  never refuses — a refusal would strand the marker. Fix the anchor and run the
+  same command again: left alone it turns the NEXT agent's `done` red for a
+  line they did not write.
 - **Never push, amend, or rebase, and do not touch the remote.** The user
   reviews and pushes. These are also denied by config: the repo-local
   `opencode.json` allows exactly `git add` and `git commit`, and it is
@@ -155,10 +169,10 @@ at the one moment the pathspec exists.
   `SESSIONS.md` note describes it, unless the user asks otherwise.
 
 If the helper cannot run (no git, or a repo state it refuses), fall back to the
-pathspec form it replaces — `git add .aurora/done/<id>` then
-`git commit -m "<id>: …" -- <your files> PLAN.md SESSIONS.md .aurora/tasks.tsv
-.aurora/ideas.tsv .aurora/done/<id>` — and check the live claims yourself with
-`./scripts/task.sh status` before naming a source path.
+pathspec form it replaces — `git add .aurora/done/<id> <any file your task
+created>` then `git commit -m "<id>: …" -- <your files> PLAN.md SESSIONS.md
+.aurora/tasks.tsv .aurora/ideas.tsv .aurora/done/<id>` — and check the live
+claims yourself with `./scripts/task.sh status` before naming a source path.
 
 ### Report the queue, every session, whatever the task was (D18)
 
