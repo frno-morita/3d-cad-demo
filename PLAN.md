@@ -47,9 +47,10 @@ a gumball that draws (its drag reaches the model only at `4.3`); undo/redo,
 typed and chorded, plus per-object `Delete`/`Hide`/`Show` since `2.5`;
 save/load/autosave with recovery; and glTF/OBJ/STL export. Since `F4c` every
 solid — the starter scene included — is a typed document element, so what is
-on screen is what exports and what a save round-trips. What it is *not* yet:
-graphical tool discovery (`3.10`), or any Phase 5-7 modelling beyond
-extrusion.
+on screen is what exports and what a save round-trips. Since `3.10` those six
+commands are also a **Draw** row of buttons under the toolbar, so the tools are
+findable without knowing their names first. What it is *not* yet: any Phase 5-7
+modelling beyond extrusion.
 
 Everything the renderer receives is now in **render space**: vertices from
 `tess.rs`, `view_proj` and `camera_pos` folded in `renderer.rs`, and
@@ -10800,7 +10801,7 @@ already hold.
 chrome (the core's answer is the answer); no multi-select — that is `2.5`'s
 D12 note's territory.
 
-### 3.10 — Toolbar buttons for the six drawing tools (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+### 3.10 — Toolbar buttons for the six drawing tools (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
 **Evidence.** `src/lib/components/Toolbar.svelte` holds File/projection/
 wireframe/views/Fit/Clear and not one drawing tool; the viewport hint line
@@ -10819,6 +10820,24 @@ typing the name.
 **Must not.** Do not reimplement prompt logic in the toolbar; the session owns
 modality. Do not add tool options to the buttons (`Class=`/`Level=` stay
 typed) — that is a later inspector's job, not a toolbar's.
+
+**Shipped as a second row, not a group in the header.** Six command names are
+~400px of labels, and the existing header — File's seven buttons plus a file
+name, projection, wireframe, four view presets, Fit, Clear — already fills a
+1440px window; the buttons are `whitespace-nowrap` and `AppShell` clips its
+overflow, so the crowded version loses `Clear` off the end silently on a
+laptop. The tools therefore render as their own `data-slot="draw-toolbar"` row
+inside `Toolbar.svelte`, which is also where the commands Phase 4+ registers
+have room to land. The buttons are a `{command, title}` table, monospace like
+the command line they feed, and disabled while `prompt.mode !== Idle`: mid-
+command the core reads "Circle" as an *answer* to the pending prompt, and
+cancelling first would be the toolbar deciding modality.
+
+**Focus is deliberately not touched here.** After a click the command has
+started but keyboard focus is still on the button, so a typed coordinate lands
+nowhere and Escape does not cancel — both are `2.7`'s (global keys, focus
+handle on the input), and a `getElementById` reach-in from this file would be
+the second focus path that row exists to prevent.
 
 ### 1.6 — units reach the user (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 
@@ -10989,7 +11008,7 @@ for levels needs level UI that does not exist.
 **D12 room.** The same export shape serves the future properties panel
 (`PropertySet` editing) — one set-by-element-id pattern, not a per-field API.
 
-### F3a — autosave stops clearing the dirty flag (promotes `IDEA-168`, user-ordered 2026-08-09)
+### F3a — autosave stops clearing the dirty flag (promotes `IDEA-168`, user-ordered 2026-08-09) — done 2026-08-09
 
 **Evidence.** `crate/src/wasm_api.rs#fn save` is the boundary's only encoder
 and unconditionally calls `crate/src/wasm_api.rs#fn mark_saved`; `F3`'s
@@ -11020,6 +11039,47 @@ true.
 **D12 room.** None claimed beyond `IDEA-168`'s own: a later "snapshot to
 service" caller wants exactly this read-only encode, and it arrives as a new
 caller of the same export.
+
+**Shipped as `snapshotDocument(now_ms)`**, beside `saveDocument` and named for
+what it produces rather than for autosave, which is the D12 room above taken
+literally: the service snapshot arrives as a second caller. `App::save` and
+`App::snapshot_bytes` now share `crate/src/wasm_api.rs#fn encode_as`, which
+holds the nil-identity refusal and the one `encode` call, so the two cannot
+drift into writing different files. The snapshot's bytes still carry a fresh
+`modified` stamp and `next_feature` (`decode` refuses a counter that is not
+past every feature id in the file), and deliberately **not** a bumped
+`revision`: two byte strings under one revision number is the lineage fork the
+brief rules out.
+
+**The chrome needed a second flag, and that is the cost worth recording.**
+`modified` was doing two jobs under `F3`: the dirty dot *and* P8's skip-write
+("do not encode what is already in the store"). Once an autosave stops marking
+saved it can only do the first, so `src/lib/aurora/state.svelte.ts` tracks
+`#dirtySinceAutosave` beside it — raised in `#afterModelChange` and nowhere
+else, so no mutation path has to remember it, and lowered only by an encode.
+Not a second dirty bit (§5's ban): it answers a different question, and it is
+derived from the core's `isModified()` rather than from a guess about which
+calls mutate. Its one imprecision is stated in the file — an edit undone back
+to the autosaved state costs one duplicate revision, never a wrong answer.
+
+**`AutosaveScheduler.noteClean` became `noteSettled`** (`src/lib/aurora/
+persistence.ts`), because "clean" and "nothing left to encode" stopped being
+the same question the moment an autosave left the document dirty. The
+re-arm-forever hazard the brief names is closed by construction rather than by
+a rule: the timers are armed by *changes* only — `#afterModelChange`, and
+`#whileBusy`'s re-arm, which now asks `#dirtySinceAutosave` rather than
+`modified` — so a document nobody is editing encodes once and stops, and a
+failed store write is retried by the next trigger rather than by a timer that
+schedules itself.
+
+**Left for another row.** `src/lib/components/AppShell.svelte#onbeforeunload`
+is correct (it warns on `modified || autosavePending`) but its comment still
+explains itself with "Since `F3` an autosave is a save" — a file this row does
+not own; filed as `IDEA-172`. Recovering an autosave still opens *clean*,
+because `loadDocument` marks saved for every adopt: the user's file is behind
+the restored work with no dot to say so. That is the same family as this row
+and needs a boundary call this row's brief does not authorise — filed as
+`IDEA-173`.
 
 ### TOOL-56 — split `wasm_api.rs`: the pure half moves out (filed from the 2026-08-09 general evaluation pass)
 
@@ -11152,6 +11212,23 @@ already rejected serialising the window (its option (b)).
 tree; worktrees break `.aurora/claims/`) is recorded under "Parallel
 development" — if worktrees or a commit-at-done reordering ever land, they
 land inside this one command without retraining any agent.
+
+**Fix this first, in the same row — the id lookup matches the wrong row**
+(measured by `3.10`'s session, 2026-08-09). `field()` and `exists()`
+(`scripts/task.sh:125,128`) select with awk `$1 == id`, where **both** sides
+are *strnum*, so awk compares them NUMERICALLY: `"3.1" == "3.10"` is true, and
+every purely numeric id whose neighbour differs by a trailing zero collides
+(`1.1`/`1.10`, `2.1`/`2.10` arrive as the phases fill). Measured effect:
+`claim 3.10` printed `3.1`'s title, wave, deps and **files** interleaved with
+`3.10`'s, i.e. it told an agent it owned `crate/src/command/constraint.rs`.
+This row cannot ship without it — `commit <id>` derives its pathspec from
+exactly this lookup, so `commit 3.10` would name a *different* task's source
+files and commit whatever a neighbour has dirty in them, which is the sweep
+D59 exists to stop. The fix is one anchor per comparison: force a string
+compare (`$1 "" == id ""`, or `-v id=` read through a string-typed variable) in
+`field`, `exists` and every other `$1 == id` in the file, and cover it in
+`scripts/task_selftest.sh` with a `3.1`/`3.10`-shaped pair — the selftest is
+already this row's file.
 
 ### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
 

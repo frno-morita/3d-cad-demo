@@ -13,6 +13,33 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`F3a` done (as `riometer.20260809-112326-29c`): an autosave
+is no longer a save.** The boundary gains `snapshotDocument(now_ms)` — the same
+bytes `saveDocument` writes, `&self`, no `mark_saved`, no bumped `revision`
+(two byte strings under one revision number forks the lineage) — sharing
+`App::encode_as` with `save` so the two cannot drift. `autosaveNow` calls it,
+so the dirty dot and `beforeunload` mean "differs from your file" again. Cost
+to know: `modified` can no longer double as P8's skip-write, so the chrome
+tracks `#dirtySinceAutosave` beside it, raised only in `#afterModelChange`;
+`AutosaveScheduler.noteClean` is now `noteSettled`, and nothing re-arms the
+timers but a change. `AppShell.svelte`'s beforeunload comment is stale
+(`IDEA-172`); a recovered autosave still opens clean (`IDEA-173`). 1173 tests
+(1094 lib, 7 gate, 32 purity, 8 registry_reachability, 11 shaders, 5 undo, 16
+doc).
+
+**2026-08-09** — **`3.10` done (as `shimmer.20260809-112351-8d1`): the six
+drawing tools are on screen.** `Toolbar.svelte` gains a `data-slot="draw-
+toolbar"` row under the header — Line/Polyline/Rectangle/Circle/Box/ExtrudeCrv
+as a `{command, title}` table, each button submitting its own label through
+`aurora.commandInput`, disabled while `prompt.mode !== Idle`. A second row
+because six names are ~400px and the header already fills 1440px, where
+`whitespace-nowrap` + AppShell's `overflow-hidden` lose `Clear` silently.
+Focus after a click is untouched on purpose: typed coordinates and Escape are
+`2.7`'s. **`task.sh` compares ids numerically (awk strnum), so `3.1` == `3.10`
+and my claim printed both rows' files merged — folded into `TOOL-55`'s brief,
+which cannot ship its pathspec over it.** 1173 tests
+(1094 lib, 7 gate, 32 purity, 8 reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-09** — **`1.6` done (as `alfven.20260809-104931-b18`): units reach
 the user.** Suffixed lengths (`3500mm`, per-number, lengths only, additive
 only — plain read first, so nothing accepted before changed meaning) in
