@@ -1217,26 +1217,28 @@ cmd_lint() {
     case "$rid" in
       *[!A-Za-z0-9-]*) continue ;; # not a minted-id shape, so not ours to report
     esac
-    # lint-waive lines are excluded from the landed scan, or the mechanism
-    # eats itself: waiving `mint-stale TOOL-99` writes the id into ideas.tsv,
-    # the record reads as landed, the finding vanishes, and the waiver that
-    # cleared it is reported stale -- measured in the selftest's first run.
+    # ROWS and markers only (TOOL-60). scan_landed_ids emits one id per line
+    # and reads no prose, so a brief that merely names a reservation neither
+    # lands it nor forgives its burn -- and the lint-waive exclusion this
+    # branch used to need is structural there rather than a filter step here.
     if [[ "$have_srcs" -eq 0 ]]; then
-      srcs="$(scan_filed_sources | grep -vE '^#[ \t]*lint-waive:' || true)"
+      srcs="$(scan_landed_ids)"
       have_srcs=1
     fi
-    # The boundary stops TOOL-5 landing on the strength of TOOL-51, and the
-    # reverse -- the same over/under asymmetry next_free_number documents,
-    # pointed the other way: THERE doubt burns a number, HERE doubt must stay
-    # silent rather than accuse a landed id of being abandoned.
+    # Whole-line match, which is what "the id IS the row" means; -F because an
+    # id is a literal, never a pattern. It also keeps the boundary property
+    # the old token regex was written for -- TOOL-5 does not land on the
+    # strength of TOOL-51, in either direction -- without depending on what
+    # characters happen to sit beside a mention.
     #
     # Herestring, NEVER `printf '%s\n' "$srcs" | grep -q`: -q exits at the
-    # first match and closes the pipe, and $srcs is past the 64 KB pipe
-    # buffer (~1.1 MB today), so the writer dies of SIGPIPE and pipefail
-    # turns the whole test FALSE -- a FILED id then reads as an unfiled
-    # reservation, and from the day after its mint as a false mint-stale
-    # FINDING (TOOL-54; measured rc=141 with the id present three times).
-    if grep -qE "(^|[^A-Za-z0-9])${rid}([^0-9]|\$)" <<< "$srcs"; then
+    # first match and closes the pipe, so past the 64 KB pipe buffer the
+    # writer dies of SIGPIPE and pipefail turns the whole test FALSE -- a
+    # FILED id then reads as an unfiled reservation, and from the day after
+    # its mint as a false mint-stale FINDING (TOOL-54; measured rc=141 with
+    # the id present three times). Row anchoring made $srcs small today; it
+    # is one board's growth from being large again, and the fix is free.
+    if grep -qxF -- "$rid" <<< "$srcs"; then
       continue
     fi
     rby=""; rat=""
@@ -3280,18 +3282,65 @@ cmd_session() {
 # committed file is in the scan. Reissuing a number nothing references
 # collides with nothing, so scratch is sound.
 
-# Every place a FILED or completed id can appear, concatenated. Globs rather
-# than `ls`, matching live_sessions: dotfiles are skipped either way, which
-# keeps stray dotfiles out of the scan. Split from the mint records on
-# purpose: `mint` treats a prior record as floor exactly like a filed id,
-# while `lint`'s landed-check must NOT -- a record grepped against a source
-# list containing its own directory name would read every mint as landed.
+# Every place a FILED or completed id can appear, concatenated -- the CEILING
+# scan, and only that. Globs rather than `ls`, matching live_sessions:
+# dotfiles are skipped either way, which keeps stray dotfiles out of the scan.
+# Split from the mint records on purpose: `mint` treats a prior record as
+# floor exactly like a filed id, and a record grepped against a source list
+# containing its own directory name would clear every mint against itself.
+#
+# Whole lines, prose included, because over-counting is what this direction
+# wants: a mention burns a number, which costs nothing. `lint`'s landed check
+# wants the opposite and reads scan_landed_ids below (TOOL-60) -- do not point
+# it back here.
 scan_filed_sources() {
   local f
   cat "$TASKS"
   if [[ -f "$IDEAS" ]]; then cat "$IDEAS"; fi
   if [[ -f "$ARCH" ]]; then cat "$ARCH"; fi
   if [[ -f "$PLAN" ]]; then cat "$PLAN"; fi
+  for f in "$DONE"/*; do
+    if [[ -e "$f" ]]; then printf '%s\n' "${f##*/}"; fi
+  done
+  return 0
+}
+
+# The ids a coordination file has actually LANDED, one per line: the first
+# field of a row in tasks.tsv, ideas.tsv or the frozen archive, plus every
+# completion marker name. Nothing else -- and specifically not PLAN.md, and
+# not a token inside another row's title or idea text (TOOL-60, promotes
+# IDEA-180).
+#
+# `lint` asks two questions of a mint record, and prose answers neither. Does
+# this reservation still need filing? A brief that NAMES the id is not the row
+# it is waiting for, yet one such token flipped a pending listing into a false
+# `idea-gap` FINDING the moment the id was written down -- measured twice on
+# 2026-08-09, the second time while TOOL-60's own brief was being drafted.
+# And: did this number burn? One passing reference in a session log used to
+# forgive it silently, which is exactly the accounting TOOL-51/TOOL-52 exist
+# to keep. A row is a filing and a marker is a completion; prose is neither,
+# so it can no longer land an id nor absolve one.
+#
+# Row anchoring also retires a hazard the old form needed a guard for: a
+# `# lint-waive: mint-stale TOOL-99` line is a comment, so waiving a finding
+# can no longer make its own record read as landed and report the waiver
+# stale. That is structural here, not a filter step that can be dropped.
+#
+# The comment/blank skip and the "$1 is the id" convention are the awk lint
+# body's own (`/^#/ { next }`, `FILENAME == TASKSF { ... $1 ... }`): one
+# reading of what a row is, so the landed check and the checks it feeds cannot
+# disagree about which lines carry ids.
+scan_landed_ids() {
+  local f
+  for f in "$TASKS" "$IDEAS" "$ARCH"; do
+    if [[ -f "$f" ]]; then
+      awk -F'\t' '
+        /^#/ { next }
+        /^[ \t]*$/ { next }
+        $1 != "" { print $1 }
+      ' "$f"
+    fi
+  done
   for f in "$DONE"/*; do
     if [[ -e "$f" ]]; then printf '%s\n' "${f##*/}"; fi
   done

@@ -13,6 +13,39 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-60` done (as `breakup.20260809-171657-89b`).** `done`
+no longer gates on the live queue: both "the real file must pass" sections left
+`task_selftest.sh`, so a neighbour's same-day mint or a burned id can no longer
+red an unrelated completion. CI's own `task.sh lint` step keeps the real-file
+gate (D41); the waiver-accounting property (listed == declared == counted) was
+re-homed onto a three-waiver fixture, not deleted. `lint`'s landed filter now
+reads `scan_landed_ids` — first field of a tasks/ideas/archive row, or a
+`.aurora/done/` marker name — so prose neither lands a reservation nor forgives
+a burn; `mint`'s over-counting floor is untouched on purpose. Next agent: the
+pipe-buffer ballast case had to become ROWS, since comment lines no longer
+reach the landed scan. Repaired a `TOOL-17` citation into a deleted assertion.
+1209 tests pass (1121 lib, 7 gate, 32 purity, 16 registry_reachability, 11
+shaders, 5 undo, 17 doc); selftest 588 checks, 1 skipped.
+
+**2026-08-09** — **`F3b` done (as `theta.20260809-171631-412`).** A recovered
+autosave now opens MODIFIED. `loadDocument(bytes, adopt)` takes a new
+`wasm_api.rs#pub enum Adopt` (`Saved` | `Modified`) — an argument, not a
+`markModified` export, because adoption and the baseline it leaves are one
+fact and two calls can be half made. `App::saved` became
+`Option<Snapshot>`: `is_modified` is `self.saved.as_ref() != Some(&self.state)`,
+so "no saved state" is unequal to every document and cannot diff the previous
+document's snapshot. Chrome: `#adopt` takes the answer as a required
+parameter; picker, drag-drop and the `restore` hook pass `Saved`,
+`#recoverFromStore` passes `Modified` (drag-drop decided deliberately — the
+dropped file still holds those bytes). Next agent: nothing Rust-side tests
+this (D40, `App` is wasm-gated); `svelte-check` against a rebuilt `pkg/` is
+the only automatic check of the new arity, so run `pnpm build:wasm:dev` before
+`pnpm typecheck` after touching this signature. Repaired one dead citation
+`2.5a` left at HEAD (`Toolbar.svelte#function clearAll`, no path) that was
+refusing every `done` in the tree.
+1209 tests pass (1121 lib, 7 gate, 32 purity, 16 registry_reachability, 11
+shaders, 5 undo, 17 doc).
+
 **2026-08-09** — **`2.5a` done (as `cleft.20260809-171726-c8c`).** Toolbar
 Clear asks first: `Toolbar.svelte#function clearAll` puts a
 `globalThis.confirm` between the click and `aurora.clear()`, so no single

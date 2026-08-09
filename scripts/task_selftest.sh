@@ -1563,23 +1563,28 @@ lint_graph() { # lint_graph <line>...
   STATUS=$?
 }
 
-section "lint: the real board must pass (the measurement TOOL-7 is accepted on)"
+section "lint: waiver ACCOUNTING -- listed == declared == counted, so a lint"
+echo    "that silently waived everything cannot pass"
 
-cp "$REPO_ROOT/.aurora/tasks.tsv" "$LINTBOX/.aurora/tasks.tsv"
-OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
-expect_status 0 "lint on the real .aurora/tasks.tsv"
-expect_out "OK:" "real board reports OK"
-expect_no_out "FINDING" "real board has no unwaived finding"
-# The real board's historical overlaps are waived, so a lint that silently waived
-# EVERYTHING would also pass above. That property does need asserting -- but NOT
-# as a count, which is how it was written until TOOL-9.
+# This section used to copy the REAL .aurora/tasks.tsv in and assert it passed.
+# That gate now lives in CI, as its own `task.sh lint` step (D41), and it is
+# the only place it belongs: `done` runs this suite for every row that owns a
+# scripts/*.sh (TOOL-11), so an assertion about the CURRENT board made a
+# finishing agent's verification depend on data it does not own -- a
+# neighbour's same-day mint or a freshly burned id refused an unrelated
+# completion twice on 2026-08-09 (TOOL-60, promotes IDEA-178). The section had
+# already been patched once for exactly that shape and grown a second copied
+# directory; the coupling was the defect, not the missing input. What this
+# suite asserts is task.sh's BEHAVIOUR, against fixtures it controls.
 #
-# The count form was `expect_out "3 finding(s) waived"`. 0.3b then waived a fourth
-# overlap -- a correct change, reasoned in its own session log -- and this suite
-# went red in CI at 1 of 212 checks, in a file 0.3b did not own. The obvious
-# repair, 3 -> 4, re-arms the identical trap for the next legitimate waiver, so
-# `lint --waivers` names every waiver in force instead and both numbers below are
-# DERIVED from the live file rather than written down here (IDEA-47).
+# The accounting property survives the move, because "the real board passes"
+# was never what bought it: a lint that waived EVERYTHING would pass a board
+# whose overlaps are all waived. It is asserted here on a fixture with three
+# waivers, and DERIVED rather than pinned, which is a scar (IDEA-47). The old
+# form was `expect_out "3 finding(s) waived"`; 0.3b waived a fourth overlap on
+# the real board -- correct, and reasoned in its session log -- and this suite
+# went red in CI in a file 0.3b did not own. Deriving the numbers from the
+# file under test is what makes a legitimate fourth waiver a non-event.
 #
 # What each assertion buys, since they look similar and are not:
 #   listed == declared   nothing appears in the list that no `# lint-waive:` line
@@ -1588,17 +1593,35 @@ expect_no_out "FINDING" "real board has no unwaived finding"
 #                        lines. This is the "cannot silently waive everything"
 #                        property: a lint waiving findings nobody granted would
 #                        report more findings waived than there are waiver lines.
+lint_graph \
+  '# fixture' \
+  '# lint-waive: overlap A B  -- historical, both done' \
+  '# lint-waive: overlap C D  -- historical, both done' \
+  '# lint-waive: overlap E F  -- historical, both done' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|crate/src/x.rs|Beta' \
+  'C|0|-|crate/src/y.rs|Gamma' \
+  'D|1|-|crate/src/y.rs|Delta' \
+  'E|0|-|crate/src/z.rs|Epsilon' \
+  'F|1|-|crate/src/z.rs|Phi'
+expect_status 0 "a board whose every overlap is waived passes"
+expect_out "OK:" "and reports OK"
+expect_no_out "FINDING" "with no unwaived finding"
+
 OUT="$("$LINTBOX/scripts/task.sh" lint --waivers 2>&1)"; STATUS=$?
-expect_status 0 "lint --waivers on the real board"
+expect_status 0 "lint --waivers on it"
 expect_out "waivers in force" "the waiver list is printed on request"
 expect_out "granted at tasks.tsv line" "each waiver names the line that granted it"
 
-WAIVE_DECLARED="$(grep -cE '^#[[:space:]]*lint-waive:' "$REPO_ROOT/.aurora/tasks.tsv")"
+WAIVE_DECLARED="$(grep -cE '^#[[:space:]]*lint-waive:' "$LINTBOX/.aurora/tasks.tsv")"
 WAIVE_LISTED="$(printf '%s\n' "$OUT" | grep -c 'WAIVED  ')"
 WAIVE_COUNTED="$(printf '%s\n' "$OUT" |
   sed -n 's/^graph lint:.*, \([0-9][0-9]*\) finding(s) waived.*/\1/p')"
+# Three, not zero: with no waiver declared the two equalities below hold
+# vacuously, and the section would assert nothing at all.
+expect_eq "$WAIVE_DECLARED" "3" "the fixture really does declare three waivers"
 expect_eq "$WAIVE_LISTED" "$WAIVE_DECLARED" \
-  "every waiver the real board declares is named in the list, and none is invented"
+  "every waiver the file declares is named in the list, and none is invented"
 expect_eq "$WAIVE_COUNTED" "$WAIVE_DECLARED" \
   "and the findings suppressed are exactly those waivers -- nothing is waived unaccounted for"
 
@@ -1823,45 +1846,22 @@ lint_ideas() { # lint_ideas <line>...
   STATUS=$?
 }
 
-section "lint: the real .aurora/ideas.tsv must pass (TOOL-8's acceptance is a"
-echo    "measurement -- ZERO findings, and unlike the graph this file has no"
-echo    "historical waiver, so the number is zero rather than zero-after-waivers)"
-
-cp "$REPO_ROOT/.aurora/tasks.tsv" "$LINTBOX/.aurora/tasks.tsv"
-cp "$REPO_ROOT/.aurora/ideas.tsv" "$LINTBOX/.aurora/ideas.tsv"
-# The frozen queue (D42): the live file's gapless check keys on the archive's
-# ids as its floor, so linting the real file without it reports every archived
-# id as a hole.
-if [[ -f "$REPO_ROOT/.aurora/ideas-archive.tsv" ]]; then
-  cp "$REPO_ROOT/.aurora/ideas-archive.tsv" "$LINTBOX/.aurora/ideas-archive.tsv"
-fi
-# And the mint records with them (TOOL-52). A same-day reservation COUNTS AS
-# filling its slot -- the mint-to-append window is the workflow, not a defect --
-# but that exemption reads `.aurora/ids/`, which this copy did not bring across
-# until TOOL-55. Without it the check went red whenever ANOTHER agent had
-# minted an id and not yet filed its row, which is a normal state on a board
-# with live claims and has nothing to do with the file under test (measured
-# 2026-08-09: IDEA-174, minted 11:33, reported as a row lost to IDEA-24).
-if [[ -d "$REPO_ROOT/.aurora/ids" ]]; then
-  cp -R "$REPO_ROOT/.aurora/ids" "$LINTBOX/.aurora/ids"
-fi
-cp "$REPO_ROOT/PLAN.md" "$LINTBOX/PLAN.md"
-OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
-expect_status 0 "lint on the real .aurora/ideas.tsv"
-expect_out "ideas lint:" "the ideas section runs at all"
-# ZERO findings. Not "zero waivers": the live file carries waive lines since
-# 2026-08-09, when three ids (IDEA-171/172/173) were minted, burned and
-# re-filed under later numbers -- a burned id is permanent, so its waive line
-# is too, and asserting their absence would make an honest record fail. The
-# number that matters is the LAST one, exactly as on the graph half.
-expect_out "0 finding(s)" "no ideas finding survives the waivers the file declares"
-expect_out "idea queue:" "the queue depth is reported"
-# What the queue CONTAINS is not asserted here: since D42 the live file is
-# expected to sit near empty, so next-up and decide output are pinned on the
-# fixture below, whose shape this suite controls -- pinning them on the real
-# file is the IDEA-47 trap (a count that is correct today and a red suite the
-# day the queue legitimately changes).
-rm -f "$LINTBOX/.aurora/ideas-archive.tsv"
+# The second half of the coupling TOOL-60 cut. This is where the suite used to
+# copy the REAL .aurora/ideas.tsv in -- and, as each false red arrived, the
+# frozen archive with it, then `.aurora/ids/` (TOOL-55), then PLAN.md -- and
+# assert the live queue linted clean. Four inputs from a directory every other
+# session is writing, asserted inside the suite `done` runs for any row owning
+# a scripts/*.sh: on 2026-08-09 a neighbour's same-day mint (IDEA-174, minted
+# 11:33) reported as a row lost to IDEA-24 and refused a completion that had
+# nothing to do with the queue. CI lints the real queue in its own named step
+# (D41), where a genuine defect fails under the name of the thing that is
+# broken instead of as "1 of N checks FAILED" inside a harness dump.
+#
+# Nothing was lost with it: `ideas lint:` and its summary counts are asserted
+# on fixtures throughout this section, including the two-sections-are-
+# independent case below, and the queue block's own content -- next up, decide,
+# the 15-row nudge -- was always pinned on fixtures rather than on the live
+# file, for the IDEA-47 reason.
 
 section "lint: an id GAP must FAIL -- the load-bearing check, because it is the"
 echo    "only trace the IDEA-24 append/rewrite race leaves behind"
@@ -1883,7 +1883,9 @@ lint_ideas \
   'IDEA-3|open|tester|third|-' \
   'IDEA-4|decide|tester|a question only the user can answer|QUESTION: which colour? (a) red (b) blue.'
 expect_status 0 "a contiguous sequence passes"
+expect_out "ideas lint:" "the ideas section runs at all"
 expect_out "0 finding(s) waived, 0 finding(s)" "a gapless file is silent"
+expect_out "idea queue:" "and the queue block is printed unconditionally (D18)"
 expect_out "next up" "the topmost open row is named (IDEA-31: file order is the priority signal)"
 expect_out "IDEA-1  first" "and it is the FIRST open row, not the first row"
 expect_out "decide row(s)" "decide rows are surfaced"
@@ -2460,12 +2462,15 @@ echo    "on the real board: TOOL-53, filed two minutes after its mint)"
 mkdir -p "$MINTBOX/.aurora/ids/TOOL-7"
 printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/TOOL-7/by"
 printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/TOOL-7/at"
-# ~256 KB of comment ballast in the archive: scan_filed_sources cats it, every
-# parser skips plain comment lines (the real archive opens with them), and no
-# line carries a PREFIX-<digits> token, so the id floor is untouched. Four
-# times the 64 KB default pipe buffer, the size every fixture above fits under
-# -- which is why no earlier case could see this defect.
-awk 'BEGIN { line = "# ballast:"; for (i = 0; i < 68; i++) line = line " x";
+# ~480 KB of ballast in the archive, four times the 64 KB default pipe buffer
+# -- the size every fixture above fits under, which is why no earlier case
+# could see this defect. The lines are ROWS, not comments, and that is a
+# TOOL-60 correction rather than a style change: the landed scan reads first
+# fields now, so comment ballast never reaches it and this case would have
+# gone on passing while measuring nothing. No line carries a PREFIX-<digits>
+# token, so the mint floor is untouched, and the archive parser takes only
+# `IDEA-<n>` first fields, so its ceiling is untouched too.
+awk 'BEGIN { line = "ballast:"; for (i = 0; i < 68; i++) line = line " x";
              for (i = 0; i < 3200; i++) print line }' \
   > "$MINTBOX/.aurora/ideas-archive.tsv"
 mint_run lint
@@ -2473,6 +2478,90 @@ expect_status 0 "a landed id stays landed past the pipe buffer"
 expect_no_out "TOOL-7 was minted" "no mint-stale accusation against a filed row"
 expect_no_out "unfiled reservation" "and no pending listing either"
 rm -rf "$MINTBOX/.aurora/ids/TOOL-7" "$MINTBOX/.aurora/ideas-archive.tsv"
+
+section "lint + mint (TOOL-60): PROSE lands nothing. A row is a filing and a"
+echo    "marker is a completion; a brief that merely NAMES an id is neither, so"
+echo    "it can neither silence a live reservation nor forgive a burned number"
+
+# Both directions of one filter, and the asymmetry is the point: over-counting
+# is correct for `mint`'s floor -- burning a number costs nothing -- and wrong
+# here, where it decides whether a reservation is still owed a row. Measured
+# 2026-08-09, twice, in the same hour: IDEA-178's brief named the id it was
+# about, and that single token flipped the pending listing into a FALSE
+# idea-gap FINDING; the second draft did it again with the day's live
+# reservation. Prose cannot be written around, which is why the filter moved
+# rather than the briefs.
+printf '%s\n' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-2|open|tester|second|-' \
+  'IDEA-3|open|tester|third|-' \
+  'IDEA-4|open|tester|fourth|-' \
+  | tr '|' '\t' > "$MINTBOX/.aurora/ideas.tsv"
+PROSE_ID="$(mint_value mint idea tester.20260808-000000-abc)"
+expect_eq "$PROSE_ID" "IDEA-5" "a fresh same-day reservation, one above the filed ceiling"
+
+# Now say its name in both places a brief gets written -- the decision log, and
+# the text of a row that is NOT it. Written after the mint on purpose: the
+# floor scan reads prose too, so a mention that existed first would simply have
+# pushed the number up.
+printf '%s\n' 'Session log: IDEA-5 is the reservation this brief is about.' \
+  >> "$MINTBOX/PLAN.md"
+printf '%s\n' \
+  'IDEA-1|open|tester|a row whose TEXT names IDEA-5 without filing it|-' \
+  'IDEA-2|open|tester|second|-' \
+  'IDEA-3|open|tester|third|-' \
+  'IDEA-4|open|tester|fourth|-' \
+  | tr '|' '\t' > "$MINTBOX/.aurora/ideas.tsv"
+mint_run lint
+expect_status 0 "a same-day reservation named only in prose is not a finding"
+expect_out "unfiled reservation(s) from today" "it is still PENDING: prose did not land it"
+expect_out_re 'IDEA-5 +minted by tester\.20260808-000000-abc' \
+  "and the listing still names the id and its minter"
+
+printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/IDEA-5/at"
+mint_run lint
+expect_status 1 "the same record, aged: prose does not forgive a burn either"
+expect_out "FINDING  mint-stale" "the abandoned reservation is reported"
+expect_out "IDEA-5 was minted by" "by id and minter, so it can be waived or filed"
+
+printf 'IDEA-5\topen\ttester\tthe filing that was owed all along\t-\n' \
+  >> "$MINTBOX/.aurora/ideas.tsv"
+mint_run lint
+expect_status 0 "filing the ROW lands it -- the one thing prose was standing in for"
+expect_no_out "minted by" "and the record goes quiet at any age, exactly as before"
+
+# The other half of "landed": a completion marker. TOOL ids skip the gap check
+# entirely, so this direction has to be shown on its own.
+mkdir -p "$MINTBOX/.aurora/ids/TOOL-42"
+printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/TOOL-42/by"
+printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/TOOL-42/at"
+printf '%s\n' 'Session log: TOOL-42 came up and was talked about at length.' \
+  >> "$MINTBOX/PLAN.md"
+mint_run lint
+expect_status 1 "an aged TOOL reservation a session log discusses is still stale"
+expect_out "TOOL-42 was minted by" "prose in the decision log lands no task id either"
+: > "$MINTBOX/.aurora/done/TOOL-42"
+mint_run lint
+expect_status 0 "its completion MARKER lands it, with no row anywhere"
+expect_no_out "TOOL-42 was minted" "a finished task is not an abandoned reservation"
+
+# Row anchoring retires a guard, and the guard's absence needs its own case.
+# The landed scan used to read whole lines, so waiving `mint-stale TOOL-43`
+# wrote the id into ideas.tsv, the record read as LANDED, the finding vanished
+# -- and the waiver that cleared it was then reported stale. A waive line is a
+# comment, so under row anchoring it is structurally not a filing.
+mkdir -p "$MINTBOX/.aurora/ids/TOOL-43"
+printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/TOOL-43/by"
+printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/TOOL-43/at"
+mint_run lint
+expect_status 1 "a fourth aged reservation, unwaived"
+expect_out "TOOL-43 was minted by" "reported first, so the waiver below has something to clear"
+printf '%s\n' '# lint-waive: mint-stale TOOL-43  -- burned: minted, never filed' \
+  >> "$MINTBOX/.aurora/ideas.tsv"
+mint_run lint
+expect_status 0 "the waiver clears it"
+expect_no_out "stale waiver" "and does not eat itself by reading as the filing it waives"
+rm -rf "$MINTBOX/.aurora/ids/TOOL-42" "$MINTBOX/.aurora/ids/TOOL-43"
 
 # ------------------------------------------------------------------- id box
 #

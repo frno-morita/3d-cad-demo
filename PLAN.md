@@ -5977,13 +5977,18 @@ brief below is kept as the record.*
 
 **The evidence.** `.github/workflows/ci.yml#run: ./scripts/task_selftest.sh` is the
 only thing in CI that reaches `.aurora/tasks.tsv` or `.aurora/ideas.tsv`, and it
-reaches them **transitively**: `scripts/task_selftest.sh#real board has no unwaived finding`
-asserts that the real files lint clean, as one case among 212. So a genuine
+reaches them **transitively**: `scripts/task_selftest.sh` copies the real files
+into its lintbox and asserts they lint clean, as one case among 212. So a genuine
 graph defect — an overlap with no dependency path, a duplicate idea id, a promoted
 row naming a task that does not exist — surfaces in CI as a failure of the *test
 harness*, with the `FINDING` lines buried in an indented output dump under a check
 named after the selftest rather than after the thing that broke. The failure is
 caught; it is just described as the wrong problem.
+
+*(Both real-file assertions were deleted by `TOOL-60` on 2026-08-09: the step
+this row added is now the only reach, which is the arrangement the brief argues
+for. The transitive reach described above no longer exists, and the anchor that
+used to name the assertion went with it.)*
 
 That is not hypothetical, and this session is the instance: a concurrent
 `idea-capture` append produced duplicate `IDEA-86` and `IDEA-87` ids, which
@@ -10840,7 +10845,8 @@ comment that the row already fills a 1440 px window: add no button.
 one call site; nothing else is reserved.
 
 **Shipped (2026-08-09).** `globalThis.confirm`, in one named
-`Toolbar.svelte#function clearAll` the future modal replaces whole — the
+`src/lib/components/Toolbar.svelte#function clearAll` the future modal
+replaces whole — the
 spelling `state.svelte.ts`'s own discard-unsaved-work prompt already uses, so
 the chrome has one convention for "ask first" rather than two. The armed-button
 option was declined in the file's comment: arming is a hidden mode on a row
@@ -11159,7 +11165,7 @@ the restored work with no dot to say so. That is the same family as this row
 and needs a boundary call this row's brief does not authorise — filed as
 `IDEA-177`.
 
-### F3b — a recovered autosave adopts as MODIFIED (promoted from `IDEA-177`, 2026-08-09)
+### F3b — a recovered autosave adopts as MODIFIED (promoted from `IDEA-177`, 2026-08-09) — done 2026-08-09
 
 **Evidence.** Every byte source funnels through `#adopt` in
 `src/lib/aurora/state.svelte.ts`, which calls `loadDocument`;
@@ -11198,6 +11204,55 @@ the data-integrity fix does not queue behind a HiDPI radius.
 **D12 room.** `IDEA-167`'s `documentId()` accessor lands beside this seam
 later; keep the adopt path's signature change minimal so a second boundary
 fact can cross without a rewrite. Nothing else claimed.
+
+**Shipped as an argument, not a second export.** `loadDocument(bytes, adopt)`
+takes a `crate/src/wasm_api.rs#pub enum Adopt` — `Saved` or `Modified` — and
+hands it to `crate/src/wasm_api.rs#fn adopt_file`. The brief left the choice
+open; the argument won because **adoption and the baseline it leaves are one
+fact**, and a `markModified` export beside the load is two calls that can be
+half made — a future byte source that loads and forgets the second call
+reproduces this exact defect silently. It is an enum rather than a `bool` for
+`SnapKind`'s reason: the call site reads `Adopt.Modified` rather than a
+positional `true`, and a third arrival with its own answer (a template, an
+import that opens untitled) is a variant rather than a second flag every
+existing caller must pass. Not a D29 mirror — there is no pure declaration
+behind it, because *which* of the two a byte source is is a fact about the
+chrome's door, not about the document.
+
+**The baseline became `Option<Snapshot>`, which is stronger than the flag the
+brief expected.** `crate/src/wasm_api.rs#fn is_modified` is now
+`self.saved.as_ref() != Some(&self.state)`: one comparison, no special case,
+and `None` — "no saved state exists" — is unequal to every document, so a
+recovered autosave reports modified from boot and keeps reporting it if the
+user undoes back to the recovered state, which is correct because no file
+holds it either way. A flag beside a retained baseline would have left the
+*previous* document's snapshot in the field for any later reader that forgot
+the flag; an absent baseline cannot be diffed against garbage at all. The next
+explicit save puts a baseline back through `mark_saved`.
+
+**The four byte sources, decided one by one** in
+`src/lib/aurora/state.svelte.ts#adopt(picked: PickedFile, adopt: Adopt)`, which
+now takes the answer as a required parameter so a new source cannot inherit a
+claim nobody made for it:
+the File-open picker and the boot `restore` hook adopt `Saved`;
+`#recoverFromStore` adopts `Modified`. **Drag-drop adopts `Saved`**, which the
+brief asked to be decided and recorded: the no-handle reading is a question
+about where the next Save *goes*, and `#files.forget()` already answers it,
+while `isModified` answers whether the document differs from the file it came
+from — and for an untouched drop it does not. A dirty dot there would prompt
+on close for a user who has lost nothing, which is how a close prompt stops
+being read.
+
+**No Rust test covers this, and cannot.** `App` lives in the
+`#[cfg(target_arch = "wasm32")]` boundary module, where D40 bars a
+`#[cfg(test)]` module — the same constraint `TOOL-50`/`TOOL-53` were built
+around. What the host does check is that the export still has a chrome caller
+(`crate/tests/registry_reachability.rs`), and the arity change is caught by
+`svelte-check` against a freshly built `pkg/` — run in this session, 0 errors,
+beside 1209 tests, clippy, fmt and the wasm32 check. **Nothing exercised the
+browser**: that a recovered document shows the dot and arms `beforeunload` is
+argued from `isModified`, not observed, and this repo has no runner that could
+observe it.
 
 ### TOOL-59 — the evaluation pass gains an Innovation area (user-ordered 2026-08-09) — done 2026-08-09
 
@@ -11412,7 +11467,7 @@ and `3.10`: `show`/`claim` must print only the asked-for row's file, `2.10`
 must be an unknown task although `2.1` exists, and the dep must not read as a
 cycle.
 
-### TOOL-60 — `done` stops gating on the live queue, and the landed filter reads rows (promoted from `IDEA-178` and `IDEA-180`, 2026-08-09)
+### TOOL-60 — `done` stops gating on the live queue, and the landed filter reads rows (promoted from `IDEA-178` and `IDEA-180`, 2026-08-09) — done 2026-08-09
 
 **Evidence.** Two couplings, one consequence, both measured finishing
 `TOOL-55` (2026-08-09: its `done` was refused twice for queue state it did
