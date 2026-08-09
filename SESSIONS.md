@@ -13,6 +13,24 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`4.3` done (as `substorm.20260809-194704-4c3`).** A gumball
+drag is a model edit: `kernel/ops/transform.rs#transform_solid` maps every
+vertex **and carrier** of a `Solid` through a `DAffine3`, and
+`wasm_api.rs#end_gumball_drag` applies the gesture on pointer-up as one
+`History::push`, putting the preview placement back to the identity. It
+**replaces** — the image is built fresh, then `remove_solid` takes the source —
+so the `SolidId` changes and `Element::set_solid`, the mesh cache and the
+selection are all re-seated; in-place was impossible (no mutable arena access)
+and wrong (shared entities would drag a neighbour along). Refuses singular
+(dimensionless flatness, computed overflow-safe), mirrors (reserved: orientation
+would have to flip) and arcs under non-similarities; a refusal leaves the
+`Topology` byte-identical, asserted with `PartialEq`. Next agent:
+`state.svelte.ts#gumballDragEnd` still skips `#afterModelChange` on a comment
+`4.3` made false — the export now returns `true` when it recorded, and `2.6`'s
+brief carries both that and the selection re-seat (`0.4n` filed for
+`Curve::try_transform`). 1257 tests pass (1168 lib, 7 gate, 32 purity, 16 registry_reachability,
+11 shaders, 5 undo, 18 doc).
+
 **2026-08-09** — **`TOOL-63` done (as `magnetotail.20260809-191200-6e2`).**
 `task.sh commit` withholds per PATH, not per `files:` entry: a directory entry
 containing a live-held file expands via `changed_under` to the concrete changed

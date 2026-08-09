@@ -43,7 +43,7 @@ not this section's: `next`'s topmost row is the pick.
 The repo is a working v0 drawing tool, typed-first like Rhino: six drawing
 commands (`Line`, `Polyline`, `Rectangle`, `Circle`, `Box`, `ExtrudeCrv`) with
 osnaps, Ortho/Planar constraints and rubber-band preview; click selection with
-a gumball that draws (its drag reaches the model only at `4.3`); undo/redo,
+a gumball whose drag moves, saves and undoes (`4.3`); undo/redo,
 typed and chorded, plus per-object `Delete`/`Hide`/`Show` since `2.5`;
 save/load/autosave with recovery; and glTF/OBJ/STL export. Since `F4c` every
 solid — the starter scene included — is a typed document element, so what is
@@ -126,15 +126,18 @@ app: the state a command mutates is a `Snapshot`, not a document and a topology
 in separate fields, and a restore needs the GPU-side mirror re-synced afterwards.
 Read the `1.2a` session-log entry before either.
 
-**`4.1` is done, so the gumball is on screen and a drag is not yet a model
-edit.** Clicking an object while no command is running selects it and the widget
-appears at its bounds centre; the four `gumball*` exports carry the pointer.
-**Two seams are open and both are filed**: `4.2` routes a `pointerdown` in
-`Viewport.svelte` to `gumballDragBegin` before the camera takes it (until then no
-mouse can drag), and `4.3` gives the kernel a rigid transform of a `Solid` so a
-drag stops being view-only — today it moves what is drawn, picked and framed,
-while a save, an object snap and undo all still see the authored coordinates.
-Read the `4.1` section before either. Read the `4.0` entry before touching the
+**`4.3` is done, so a gumball drag is a model edit.** Clicking an object while no
+command is running selects it, the widget appears at its bounds centre, and
+dragging a handle moves the object — the gesture is previewed through the
+object's placement and applied to the solid's own coordinates on pointer-up, as
+one undo record, so a save carries it, an object snap snaps where the object now
+is and Ctrl+Z puts it back. `crate/src/kernel/ops/transform.rs` is the operation
+and `crate/src/wasm_api.rs#fn end_gumball_drag` its one caller; read the `4.3` section
+before either, and note it **replaces** the solid, so the `SolidId` changes and
+everything holding one is re-seated. One seam is open and filed:
+`src/lib/aurora/state.svelte.ts#gumballDragEnd` still skips `#afterModelChange`
+on the strength of a comment `4.3` made false, so the object panel and the dirty
+flag do not refresh after a drag. Read the `4.0` entry before touching the
 widget itself: its scale is taken **once, at its origin**, and passing a
 per-point scale would shear it; hit testing ranks by kind before distance, with
 `Rotate` deliberately last so edge-on arcs cannot steal an axis arrow in a plan
@@ -1083,10 +1086,15 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] Draw it and wire it up (`4.1`, 2026-08-08): the widget draws into the `0.8`
       overlay for the selected object, highlights the handle under the pointer,
       and `gumballHitTest` / `gumballDragBegin` / `gumballDragTo` /
-      `gumballDragEnd` carry the pointer. Two things it left: the press
-      routing, closed by `4.2` (2026-08-09, `Viewport.svelte` asks
-      `gumballDragBegin` before opening a camera gesture), and a drag moves the
-      *drawn* object only — the model has no transform to write to (`4.3`)
+      `gumballDragEnd` carry the pointer. Two things it left, both now closed:
+      the press routing, by `4.2` (2026-08-09, `Viewport.svelte` asks
+      `gumballDragBegin` before opening a camera gesture), and the drag reaching
+      the model, by `4.3` (2026-08-09, `kernel/ops/transform.rs` moves the
+      solid's own coordinates when the pointer is released)
+- [x] The drag is a model edit (`4.3`, 2026-08-09): releasing the pointer applies
+      the gesture to the `Solid` through `transform_solid` and takes one undo
+      record, so a save carries it, an object snap snaps where the object now is,
+      and Ctrl+Z puts it back
 
 ### Phase 5 — Named CPlanes
 
@@ -2766,7 +2774,10 @@ next Phase 4 row inherits it:
    documents itself as *declaring a frame* rather than moving geometry, with no
    consumer before Phase 7; it is also a rigid motion, so a scale drag could not
    go there either. Closing it is a kernel row (`4.3` below), with this file as
-   its caller.
+   its caller. **Superseded 2026-08-09**: `4.3` landed
+   `crate/src/kernel/ops/transform.rs#pub fn transform_solid`, and the paragraph
+   above now describes only what happens *within* one gesture — the placement is
+   the preview, and pointer-up moves the solid's own coordinates.
 
 **What is still not reachable with a mouse.** The drag entry points have no
 caller: `src/lib/components/Viewport.svelte` decides on `pointerdown` whether a
@@ -2821,7 +2832,7 @@ does now; a right drag still orbits (D52).
 the whole query unless a command is asking for a point". Since `4.1` a hover
 also hit-tests the gumball, which is cheap and bounded but no longer nothing.
 
-### 4.3 — a rigid transform of a `Solid`, and the drag becomes a model edit (filed by `4.1`, 2026-08-08)
+### 4.3 — a rigid transform of a `Solid`, and the drag becomes a model edit (filed by `4.1`, 2026-08-08) — done 2026-08-09
 
 **The evidence.** `4.1`'s drag moves `crate/src/wasm_api.rs#fn solid_placement`'s
 input — a model-space `DAffine3` the app holds per solid — so what moves is what
@@ -2868,6 +2879,131 @@ applied to a *duplicated* solid, and numeric entry mid-drag is `Drag::transform`
 fed a `DragDelta` the command line built — both are callers of this operation, so
 it takes a `DAffine3` and a `SolidId` and returns a new solid or transforms in
 place, never a "move by dx" convenience that the two would then diverge over.
+
+#### What shipped (2026-08-09)
+
+`crate/src/kernel/ops/transform.rs#pub fn transform_solid` takes a `SolidId` and a
+`DAffine3` and **replaces** the solid with its image, returning the new handle;
+`crate/src/wasm_api.rs#fn end_gumball_drag` is its one caller today. A drag now
+saves, snaps and undoes: `pnpm test:core` is 1257 tests, 12 of them this row's.
+
+**It rebuilds and removes rather than mutating in place, and the handle changes.**
+Two reasons, the second the one that decides it. `Topology` publishes no mutable
+access to its arenas — the builders are the only way in and they issue new
+handles — and, more importantly, **entities are shared**: `0.4e`'s mark-and-sweep
+deletion exists precisely because two solids may reference one face, and moving a
+shared vertex in place would drag a neighbour's geometry across the model with
+it. Building the image fresh and letting
+`crate/src/kernel/topo/topology.rs#pub fn remove_solid` keep whatever another root
+still reaches gives the only correct answer: the moved solid takes its own
+copies, the neighbour keeps the originals. A test pins that.
+
+**Nothing is built until everything is checked**, which is `0.4b`'s rule for
+`0.4b`'s reason — a generational arena has no rollback, so the only way to keep a
+failed operation invisible is to fail before starting. Every tolerant comparison
+happens while building a `Plan` that borrows the topology immutably; the build
+that follows only calls builders. `a_refused_transform_changes_nothing` asserts
+the whole `Topology` is unchanged with `PartialEq` for five separate refusals.
+
+**Refused: singular, mirrored, and an arc under anything but a similarity.** The
+singularity test is **dimensionless** — `|det|` over the product of the column
+lengths, `1` for an orthogonal frame and `0` for a collapsed one — because a
+determinant is in cubic metres and comparing one against a tolerance in metres
+would make the check's strictness depend on the model's unit choice; the same
+reasoning is already written out in `crate/src/kernel/geom/arc.rs#fn
+similarity_scale`. It is computed on the matrix divided by its largest element,
+because the literal quotient overflows where the answer does not (three columns
+of length `1e308` are perfectly invertible, and `DVec3::length` alone overflows
+there). **Mirrors are reserved, not unsupported**: a mirror maps a solid to a
+solid but reverses orientation, so every face sense and loop traversal would have
+to flip or the shell encloses negative volume — accepting an input later is
+backwards-compatible, changing what an accepted input means is not (invariant 8).
+
+**Pcurves are copied verbatim, and that is a property of `Plane` rather than an
+assumption.** `transform_by` maps the origin as a point and both axes as vectors,
+so `T(P.subs(u, v)) == P'.subs(u, v)` for every affine: the transformed plane
+assigns the same `(u, v)` to the image of the point the original assigned it to.
+`a_plane_transform_preserves_its_parameterisation` pins that identity, so the
+first surface whose parameterisation is *not* affine-natural fails a test rather
+than silently mis-tracing a pcurve.
+
+**Why a drag is not a command** — the alternative D48 asked this row to answer in
+writing. A `pointermove` is not an edit: the event fires tens of times a second,
+and a `Move` tool answered per step would re-tessellate the solid, mint a fresh
+`SolidId` and take an undo record *per frame*, so one gesture would cost a
+hundred Ctrl+Zs. A command is also a dialogue — it can be asked questions,
+refused, and finished — and a gesture is none of those; there is nothing to ask
+between pointer-down and pointer-up. So the gesture is **previewed** through the
+object's `RenderPlacement` exactly as `App::preview` shows a half-drawn shape,
+and the whole of it becomes one model edit and one `History::push` when the
+pointer is released. That is `History::push`'s own documented case ("a change
+that is not a command completing — a gumball drag"), and `History::record` still
+has exactly one call site, in `crate/src/command/tools/runner.rs`. Numeric entry
+mid-drag arrives as a `DragDelta` fed to the same commit, not as a second path.
+
+**`DocumentSolid::transform` survives as the preview and only as the preview** —
+identity at rest, before a drag, between drags and immediately after one. That is
+one record of one fact at every instant: while the gesture runs it is the only
+place the move exists, and the moment it stops the topology is. The corollary is
+that **every path that abandons a gesture must reset it**, or the object stands
+where no part of the document agrees; they all go through
+`crate/src/wasm_api.rs#fn cancel_drag`, which `App::select` and `App::rewind` both
+call. An undo taken mid-drag discards the gesture rather than refusing the undo:
+a drag is a gesture, not a dialogue, so letting go of the button is not an answer
+the user owes anyone.
+
+**A rollback `Snapshot` guards the one window that could lose geometry.** The
+kernel op removes the source, so a failure between it and `Element::set_solid`
+would leave an element pointing at a dead handle — geometry that silently
+vanishes. `end_gumball_drag` clones the state first and restores it on any
+refusal, which costs the clone `History::push` was about to make anyway.
+
+**Two seams left, both filed.** The chrome half went into `2.6`'s brief, which
+already owns `src/lib/aurora/state.svelte.ts` and depends on this row:
+`gumballDragEnd` still says in its own comment that a drag is not a model change
+and deliberately skips `#afterModelChange`, so the object panel's extents and the
+dirty flag do not refresh after a drag — the export now answers `true` when it
+took a record, which is the hook that fix needs, and a drag also re-seats the
+selection to a new `ObjectId`. The kernel half is `0.4n` below.
+
+### 0.4n — `Curve` and `Surface` gain `try_transform` (filed by `4.3`, 2026-08-09)
+
+**The evidence.** `crate/src/kernel/ops/transform.rs#fn transform_curve` and
+`#fn transform_surface` match on `Curve`'s and `Surface`'s variants from outside
+`crate/src/kernel/topo/carrier.rs`, whose own header says matching there "is
+possible but should be rare … code that matches will need a new arm every time
+the roadmap above lands". `4.3` had no choice — it did not own `carrier.rs` —
+but the roadmap that header names is concrete: NURBS curves and surfaces, a
+cylindrical `Surface` for Phase 6 openings, a 2D arc `PCurve`, and ellipses. Each
+of those is a variant this match will not have an arm for.
+
+**What done looks like.** `Curve::try_transform(&self, DAffine3, &Tolerance) ->
+Option<Self>` and the same on `Surface`, beside the variants they dispatch over,
+with `transform.rs`'s two private helpers deleted in favour of calls to them. A
+new variant then fails to compile in one place instead of silently taking a
+wrong arm, and the second caller (`4.3`'s D12 room: alt-drag copy, and a mirror
+once orientation reversal exists) writes no third match.
+
+**What it must not do.**
+
+- **Keep the fallibility where it is.** `Line3` and `Plane` are total under any
+  invertible affine and `Arc` is not — a circle under a shear is an ellipse — so
+  the *enum's* method is fallible even though one arm never fails. Do not make
+  `Surface::try_transform` infallible to match today's single variant: a
+  cylinder under a non-uniform scale is exactly the case that changes it, and
+  widening a return type later breaks every caller.
+- **Do not implement `Transformed<DAffine3>` for the enums.** That trait has no
+  failure channel, which is precisely why `Arc` does not implement it and says
+  so in its own doc.
+- **Do not touch `4.3`'s refusal policy** — singular, mirrored, degenerate — or
+  its `TransformError` variants beyond re-pointing `UnrepresentableCurve` at the
+  new call. This row moves a `match`; it decides nothing.
+
+**The extension it leaves room for (D12).** A `PCurve` arm. `4.3` copies pcurves
+verbatim and pins the reason with a test (a plane's parameterisation commutes
+with any affine); the first surface for which that fails needs a
+`PCurve::try_transform` beside these two, and it belongs in the same module for
+the same reason.
 
 ### 2.1 — stable object handles (promoted from `IDEA-1`, 2026-08-05)
 
@@ -10949,6 +11085,24 @@ already hold.
 **Must not.** No per-frame polling; no second source of selection truth in the
 chrome (the core's answer is the answer); no multi-select — that is `2.5`'s
 D12 note's territory.
+
+**Two things `4.3` left for this row** (2026-08-09), both in
+`src/lib/aurora/state.svelte.ts`, which this row owns and `4.3` did not:
+
+1. **`gumballDragEnd` must re-read the document now.** Its comment says
+   "Deliberately no `#afterModelChange`: a drag moves what is drawn, not the
+   document" — `4.3` made that false. A completed drag is a model edit, so the
+   panel's extents and the dirty flag are both stale after one. The export
+   answers `true` when it took an undo record and `false` when nothing changed
+   (pointer never moved, nothing dragged, or the move was refused and logged),
+   which is the gate: refresh on `true`, and fix the comment.
+2. **A drag re-seats the selection to a new `ObjectId`.** `4.3` *replaces* the
+   solid — the moved geometry is a new `SolidId`, so the adoption scan drops the
+   old drawable and pushes a new one — and `App::end_gumball_drag` re-points
+   `App::selection` at it. Any handle the panel is holding from before a drag is
+   therefore dead, which is harmless (generational) but means the highlight must
+   come from `selection()` *after* the drag ends, not from a value cached when
+   the row was clicked.
 
 ### 3.10 — Toolbar buttons for the six drawing tools (filed by `F4c`'s session from the usability evaluation, 2026-08-09) — done 2026-08-09
 

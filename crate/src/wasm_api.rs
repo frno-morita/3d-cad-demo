@@ -53,7 +53,11 @@
 //!   local frame to place. `Element::placement` (`0.6`) is where instancing will
 //!   live; until an element owns a solid, inventing a placement here would mean
 //!   choosing a local origin for every primitive and re-deriving it at every
-//!   edit.
+//!   edit. **A gumball drag keeps this true rather than breaking it** (`4.3`):
+//!   it moves the solid's own coordinates through
+//!   [`kernel::ops::transform`](crate::kernel::ops::transform) when the pointer
+//!   is released, and the placement it used to preview the gesture goes back to
+//!   the identity.
 //! * **The material colour moved from the vertices to the object.** `tess.rs`
 //!   emits white vertices because `mesh.wgsl` multiplies the two, so
 //!   [`DEFAULT_COLOR`] is now an `ObjectData` colour. Same pixels, one owner.
@@ -247,10 +251,11 @@ use crate::geometry::objects::DisplayMirror;
 use crate::geometry::seed;
 use crate::geometry::OverlayDepth;
 use crate::gumball::{self, Axis, Drag, Gumball, Handle, HandleHit, HandleKind};
+use crate::kernel::ops::transform::transform_solid;
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
-use crate::model::{Document, DrawnCurve, ElementId, Unit};
+use crate::model::{Document, DrawnCurve, ElementId, GeometryError, Unit};
 use crate::persist::{
     self, decode, encode, DocumentFile, DocumentId, ExportError, Head, Timestamp,
 };
@@ -1014,39 +1019,38 @@ struct DocumentSolid {
     /// resolves.
     color: [f32; 4],
     object: Option<ObjectId>,
-    /// Where a gumball drag has put this solid, in **model** space (`4.1`).
+    /// **The live drag's preview, and nothing else** (`4.3`): where a gumball
+    /// gesture *currently in progress* is showing this solid, in model space.
     ///
-    /// [`DAffine3::IDENTITY`] for every solid the crate creates: a solid is
-    /// authored where it belongs, so until something moves it this is the
-    /// identity and the object is placed exactly as it was before this field
-    /// existed.
+    /// [`DAffine3::IDENTITY`] at rest — before a drag, between drags, and
+    /// immediately after one — because at rest the model itself holds the move:
+    /// [`App::end_gumball_drag`] applies the gesture to the solid's own
+    /// coordinates through
+    /// [`transform_solid`](crate::kernel::ops::transform::transform_solid) and
+    /// puts this back to the identity in the same call. The solid is authored
+    /// where it belongs, and that stays true after every completed drag.
     ///
-    /// # This is view state, and the document does not hold it (`4.1`)
+    /// # Why a preview at all, when the model can hold the move (`4.3`)
     ///
-    /// Said here rather than discovered later, because it is the one thing about
-    /// the gumball a reader must know. A drag changes what is **drawn, picked
-    /// and framed** — all three read the object's
-    /// [`RenderPlacement`], which [`solid_placement`] derives from this — and it
-    /// changes nothing else:
+    /// Because a pointer move is not an edit. `pointermove` fires tens of times
+    /// a second, and committing each one would re-tessellate the solid, mint a
+    /// fresh `SolidId` and take an undo record per frame — a gesture would cost
+    /// a hundred Ctrl+Zs. So the gesture is drawn through the object's
+    /// [`RenderPlacement`], which [`solid_placement`] derives from this, and the
+    /// **whole** gesture becomes one model edit and one undo record when the
+    /// pointer is released.
     ///
-    /// * **A save does not carry it.** `persist` writes the `Document` and the
-    ///   `Topology`, and the moved solid's coordinates in the topology are the
-    ///   ones it was authored with, so re-opening the file puts it back.
-    /// * **A snap does not see it.** [`App::acquire_at`] hands
-    ///   [`crate::command::acquire`] a list of `SolidId`s and the snapper reads
-    ///   their vertices out of the topology, so an object dragged 5 m away still
-    ///   snaps where it was drawn.
-    /// * **Undo does not step it.** The ring holds `Snapshot`s and this is not
-    ///   in one.
+    /// That is one record of one fact, not two: while a drag is running this is
+    /// the only place the move exists, and the moment it stops the topology is
+    /// the only place it exists. What `4.1` had to warn about here — that a save
+    /// did not carry a drag, a snap did not see it and undo did not step it — is
+    /// now true only *within* a gesture, where the same is true of
+    /// [`App::preview`] and for the same reason.
     ///
-    /// The reason is that a *model* move has nowhere to be written yet:
-    /// `Topology` has no transform operation, and `Element::set_placement`
-    /// documents itself as declaring a frame rather than moving geometry, with
-    /// no consumer before Phase 7 — and it is a rigid motion, so a scale drag
-    /// could not go there either. Closing that is a kernel row (a rigid
-    /// transform of a `Solid`, names and validity preserved) with this file as
-    /// its caller; until it lands, a drag is honest about being a view of the
-    /// model rather than an edit of it.
+    /// **A gesture that ends without committing must reset this**, or the object
+    /// would stand somewhere no part of the document agrees with. Every path
+    /// that abandons a drag therefore goes through [`App::cancel_drag`], which
+    /// restores the value the gesture started from.
     transform: DAffine3,
     /// The element whose realised geometry this is: what keeps the entry alive,
     /// and what says how it is drawn.
@@ -1281,12 +1285,22 @@ struct HandleDrag {
     /// once, so a drag whose object is deleted mid-gesture moves nothing instead
     /// of moving whatever took its place.
     object: ObjectId,
-    /// The object's transform when the drag began.
+    /// The object's preview transform when the drag began — the identity in
+    /// every path that exists today, since `4.3` made a completed drag a model
+    /// edit and left this field at rest.
     ///
     /// **The delta is composed with this, never with the object's current
     /// transform.** A drag reports its total displacement from the anchor, so
     /// accumulating step by step would apply the whole of every intermediate
     /// move again and send the object off at a multiple of the pointer's speed.
+    ///
+    /// Kept rather than assumed to be the identity because it is also what
+    /// [`App::cancel_drag`] restores and what
+    /// [`App::end_gumball_drag`] compares against to tell "the pointer never
+    /// moved" from "the drag measured something": that comparison is exact
+    /// float equality on purpose — a gesture in which
+    /// [`App::drag_gumball_to`] never once succeeded leaves the entry holding
+    /// this value bit for bit, and costs no undo record.
     start: DAffine3,
 }
 
@@ -1923,6 +1937,14 @@ impl App {
     /// for a reader.
     fn rewind(&mut self, direction: Rewind) -> Result<(), String> {
         self.refuse_while_running()?;
+        // A live gumball gesture is discarded first, for the same reason a
+        // mid-flight tool refuses the whole call: since `4.3` a drag ends by
+        // committing itself to the model, and one measured against a topology
+        // the ring is about to replace would commit a move of geometry that no
+        // longer exists. Discarded rather than refused — a drag is a gesture,
+        // not a dialogue, and letting go of the button is not an answer the user
+        // owes anyone.
+        self.cancel_drag();
 
         // Disjoint fields: the ring assigns over the live state, which is the
         // shape `1.2a` settled on and the reason both live on `App`.
@@ -2981,7 +3003,27 @@ impl App {
         // Both are about the *old* selection: a highlight for a widget that no
         // longer exists, and a drag on an object that is no longer the subject.
         self.hover = None;
-        self.drag = None;
+        // Discarded, not committed: the subject changed under the gesture, so
+        // the gesture's own answer is no longer about the object the user is
+        // holding. See [`App::cancel_drag`].
+        self.cancel_drag();
+    }
+
+    /// Abandon a live drag, putting the object back where the model has it.
+    ///
+    /// **The one way a drag ends without becoming an edit**, and the reason
+    /// there is one: since `4.3` the drag transform is a preview
+    /// ([`DocumentSolid::transform`]), so dropping the drag and leaving the
+    /// preview behind would strand the object at a position the topology, a
+    /// save, a snap and undo all disagree with — visible, unselectable-back and
+    /// impossible to explain.
+    ///
+    /// A no-op when nothing is being dragged, so every caller can call it
+    /// unconditionally.
+    fn cancel_drag(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            self.move_object(drag.object, drag.start);
+        }
     }
 
     /// Start a drag on the handle under the pointer. `false` if there is no
@@ -3045,6 +3087,118 @@ impl App {
             (state.object, transform * state.start)
         };
         self.move_object(object, moved)
+    }
+
+    /// End the live drag, committing the whole gesture to the model as one
+    /// undoable edit. `true` when a record was taken.
+    ///
+    /// **This is where a drag stops being a view and becomes an edit** (`4.3`).
+    /// The preview [`DocumentSolid::transform`] the gesture accumulated is
+    /// applied to the solid's own coordinates by
+    /// [`transform_solid`](crate::kernel::ops::transform::transform_solid), the
+    /// element is re-pointed at the image, and the preview goes back to the
+    /// identity — so afterwards a save carries the move, an object snap snaps
+    /// where the object now is, and one Ctrl+Z puts it back.
+    ///
+    /// # The order, and why each step is where it is
+    ///
+    /// 1. **The preview is reset first, whatever happens after.** Either the
+    ///    model ends up holding the move or the gesture is discarded; in both
+    ///    cases the object must not be drawn through a placement as well.
+    /// 2. **A gesture that measured nothing costs nothing.** Compared by exact
+    ///    equality against the value the drag began with, which is untouched
+    ///    bit for bit unless [`App::drag_gumball_to`] actually moved something —
+    ///    the same "no change, no record" gate [`App::hide_selection`] applies.
+    /// 3. **A rollback snapshot, then the two halves of the edit.** The kernel
+    ///    op removes the source solid, so a failure *between* it and
+    ///    [`Element::set_solid`](crate::model::Element::set_solid) would leave an
+    ///    element pointing at a dead handle — geometry that silently vanishes,
+    ///    the worst failure this file has. Restoring the [`Snapshot`] closes
+    ///    that window outright, and costs the clone [`History::push`] was about
+    ///    to make on the same path anyway.
+    /// 4. **The record, then the adoption.** [`History::push`]'s contract is the
+    ///    state *after* the change, and the adoption is the one route from "the
+    ///    document changed" to "the GPU knows" — the same order `add_solid` and
+    ///    `delete_selection` use.
+    /// 5. **The selection is re-seated by `SolidId`.** The image is a new solid,
+    ///    so the adoption drops the old entry with its [`ObjectId`] and pushes a
+    ///    new one; left alone, every drag would deselect the thing just dragged
+    ///    and take the gumball off screen with it.
+    fn end_gumball_drag(&mut self) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        let Some(entry) = self
+            .solids
+            .iter()
+            .find(|entry| entry.object == Some(drag.object))
+        else {
+            return false;
+        };
+        let (solid, element, moved) = (entry.solid, entry.element, entry.transform);
+
+        self.move_object(drag.object, drag.start);
+        if moved == drag.start {
+            return false;
+        }
+
+        let rollback = self.state.clone();
+        let image = match self.apply_move(solid, element, moved) {
+            Ok(image) => image,
+            Err(reason) => {
+                self.state = rollback;
+                log::warn!("aurora: refusing to move the object: {reason}");
+                return false;
+            }
+        };
+
+        // The source handle is dead now, and a cache entry cannot observe that
+        // — `Topology::remove_solid` says so in its own contract, and
+        // `delete_selection` pays the same debt.
+        self.meshes.invalidate(solid);
+        self.history.push(&self.state);
+        self.adopt_document_solids();
+        self.selection = self
+            .solids
+            .iter()
+            .find(|entry| entry.solid == image)
+            .and_then(|entry| entry.object);
+        true
+    }
+
+    /// Move `solid` to its image under `transform` and re-point `element` at it,
+    /// or say why not.
+    ///
+    /// Split from [`App::end_gumball_drag`] so that **every** failure between
+    /// the two halves is one `?` away from the caller's rollback: a partial
+    /// application here is an element referencing a solid that no longer exists,
+    /// and there is no repairing that afterwards.
+    fn apply_move(
+        &mut self,
+        solid: SolidId,
+        element: ElementId,
+        transform: DAffine3,
+    ) -> Result<SolidId, String> {
+        let image = transform_solid(&mut self.state.topology, solid, transform, &self.tol)
+            .map_err(|err| err.to_string())?;
+        let Some(element) = self.state.document.element_mut(element) else {
+            return Err("the object is not in the document".to_owned());
+        };
+        // Refused for a `Provenance::Derived` element, whose geometry is
+        // regeneration's to write and not a drag's (**D25**). Reported rather
+        // than worked around: `Element::explode` is the documented way to take
+        // ownership, and it is a command, not a side effect of a gesture.
+        //
+        // The sentence is written here because `GeometryError` implements
+        // `Debug` and not `Display`, and `{err:?}` is not something to show a
+        // user. It has one variant, so restating it cannot drift silently — the
+        // day a second arrives this stops compiling as an irrefutable pattern.
+        element
+            .set_solid(Some(image))
+            .map_err(|GeometryError::Derived| {
+                "a derived object cannot be dragged; explode it first".to_owned()
+            })?;
+        Ok(image)
     }
 
     /// Put one object at a model-space transform, and place the drawn object to
@@ -3735,29 +3889,42 @@ impl Aurora {
     /// instruction — treating an unmeasurable pointer as a zero delta would snap
     /// the object back to where the drag started.
     ///
-    /// # What a drag moves, and what it does not (`4.1`)
+    /// # What a drag moves, and when (`4.3`)
     ///
-    /// It moves what is **drawn, picked and framed**. It does **not** change the
-    /// document: a save does not carry it, an object snap still snaps where the
-    /// solid was drawn, and undo does not step it. The reason is that a model
-    /// move has nowhere to be written yet — see
-    /// [`DocumentSolid::transform`] — and it is stated on the boundary because
-    /// the chrome must not present a drag as an edit until it is one.
+    /// **Mid-gesture it moves what is drawn, picked and framed, and nothing
+    /// else** — the object is previewed through its
+    /// [`RenderPlacement`], the way [`App::preview`] shows a half-drawn shape.
+    /// The document is unchanged until the pointer is released:
+    /// [`Aurora::gumball_drag_end`] applies the *whole* gesture to the solid's
+    /// own coordinates and takes one undo record for it.
+    ///
+    /// So a save taken mid-drag, or a snap taken mid-drag, still reads the
+    /// authored coordinates — and there is no way for a user to take either
+    /// without letting go of the button first. Stated on the boundary because
+    /// the chrome decides when to re-read the document, and the answer is "on
+    /// drag *end*", not on every step.
     #[wasm_bindgen(js_name = gumballDragTo)]
     pub fn gumball_drag_to(&self, x_px: f64, y_px: f64) -> bool {
         self.inner.borrow_mut().drag_gumball_to(x_px, y_px)
     }
 
-    /// End the live drag, leaving the object where it was dragged.
+    /// End the live drag, committing it to the document. `true` when that took
+    /// an undo record.
+    ///
+    /// **The chrome should re-read the document when this answers `true`**
+    /// (`4.3`): the drag is a model edit now, so the object list's extents and
+    /// the dirty flag both change here. A `false` means nothing changed — the
+    /// pointer never moved, nothing was being dragged, or the move was refused
+    /// and logged — and needs no handling.
     ///
     /// Idempotent, and safe to call for a `pointercancel` as well as a
-    /// `pointerup`: a drag that is not running ends as a no-op. There is
-    /// deliberately no "cancel and put it back" — that is Escape's job and it
-    /// belongs with undo, which does not step a drag yet (see
-    /// [`Aurora::gumball_drag_to`]).
+    /// `pointerup`: a drag that is not running ends as a no-op. `pointercancel`
+    /// commits rather than reverting, which is deliberate and unchanged from
+    /// `4.1` — there is still no "cancel and put it back" here, because Ctrl+Z
+    /// is now exactly that, which is what this row bought.
     #[wasm_bindgen(js_name = gumballDragEnd)]
-    pub fn gumball_drag_end(&self) {
-        self.inner.borrow_mut().drag = None;
+    pub fn gumball_drag_end(&self) -> bool {
+        self.inner.borrow_mut().end_gumball_drag()
     }
 
     /// The selected object, or `undefined` when nothing is selected (`4.1`).
