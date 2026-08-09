@@ -10800,6 +10800,60 @@ typing the name.
 modality. Do not add tool options to the buttons (`Class=`/`Level=` stay
 typed) — that is a later inspector's job, not a toolbar's.
 
+### 1.6 — units reach the user (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+
+**Evidence.** `crate/src/model/unit.rs`'s `Document::set_display_unit` is
+D8-correct and has no producer outside tests;
+`src/lib/components/ObjectPanel.svelte` hardcodes the string "Metres"; and the
+parser accepts only bare numbers read as metres. Invariant 5 holds and is not
+in question — but a Revit user thinking in millimetres types `3500` and gets a
+3.5 km wall, with no way to say otherwise and no way to change what the panel
+reports.
+
+**What done looks like.** Three reachable halves of one document fact:
+suffixed distance input (`3500mm`, `3.5m`, `120cm`) converting to metres at
+the parse boundary, pure and host-tested in `crate/src/command/parser.rs`; a
+typed `Units` command that sets `Document::set_display_unit` (a document
+property change — take the undo question seriously: the F4c precedent is
+`History::push` for a non-tool change); and the panel formatting extents in
+the document's unit instead of the hardcoded label. Verify the unit
+round-trips a save (F1 encodes the `Document`; if it does not, that is a
+defect to file, not to fix in this row).
+
+**Must not.** Model space stays metres end to end — invariant 5 is not up for
+negotiation, and the display unit is presentation plus input default, never
+storage. No per-element or per-field units. Do not touch `crate/src/persist`.
+
+**D12 room.** Imperial (feet-inches display, `'`/`"` suffixes) arrives as new
+unit variants and parse-table entries, not as new architecture — name the
+variant, add the format arm, done.
+
+### TOOL-53 — the wasm surface gains TOOL-50's reachability guard (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
+
+**Evidence.** `TOOL-50` guards exactly one seam — every `impl Tool` is
+registered in `command_registry` — and the repo's measured recurring failure
+now lives one seam further out: a shipped wasm export with zero chrome
+callers. Counted dark at the 2026-08-09 evaluation: `selection()` /
+`clearSelection` (built for the panel, never called), the four gumball drag
+entry points (`4.2`), `export_dxf` (no binding at all, `F5b`), `set_visible`
+(no command, `2.5`) — after `1.4` (wireframe, console-only for a day) and
+`IDEA-150` (Box/ExtrudeCrv unreachable on a green board) already made the
+pattern a named one.
+
+**What done looks like.** A source-scan test in
+`crate/tests/registry_reachability.rs`, in `TOOL-50`/`TOOL-18`'s host-test
+shape: extract every exported name from `crate/src/wasm_api.rs` (`js_name =`
+plus exported `pub fn` idents), assert each appears somewhere under `src/`,
+and carry an explicit allowlist with a one-line reason per entry (`seed` is
+exported for callers beyond the chrome by `D44`, e.g.). The failure message
+names the dark export and points at the allowlist, so landing core-first stays
+legal — the allowlist entry is the declaration that it is deliberate.
+
+**Must not.** No bindgen or build-step introspection — a text scan is the
+pattern and it keeps the test on the host. Do not edit `wasm_api.rs` or
+`src/` from this row; it owns the test file alone. It is not a style gate:
+one caller anywhere in `src/` satisfies it.
+
 ### 3.9 — snap capture is device px on a screen-px convention (promoted from `IDEA-145`, 2026-08-08)
 
 **Evidence.** `crate/src/snap.rs#DEFAULT_RADIUS_PX` is `10.0`, documented "in
