@@ -399,6 +399,7 @@ expect_status 2 "unknown subcommand"
 expect_out "Usage:" "unknown subcommand prints usage"
 expect_out "scripts/task.sh claim <id> [who]" "usage lists claim"
 expect_out "scripts/task.sh session [stem]" "usage lists session"
+expect_out "scripts/task.sh mint <task|idea> [who]" "usage lists mint (TOOL-52)"
 expect_out "Exit codes:" "usage documents exit codes"
 expect_out "3  \`next\` found nothing available" "usage documents exit 3"
 expect_out "4  \`done\` refused, but the break is NOT yours" "usage documents exit 4 (TOOL-47)"
@@ -2243,6 +2244,192 @@ expect_out "Design notes for ZZ-1" "and the closing pointer is still printed"
 OUT="$("$XREFBOX/scripts/task.sh" claim 0.4 corona 2>&1)"; STATUS=$?
 expect_status 0 "claim a task in the xref fixture"
 expect_out "PLAN.md sections about 0.4" "claim surfaces the cross-references too"
+
+# ------------------------------------------------------------------- mint box
+#
+# TOOL-52 (promotes IDEA-148): task and idea ids were READ off the files, not
+# allocated, so two concurrent filings took one number -- TOOL-33 landed as two
+# rows -- and a number chosen but never filed burned in silence (TOOL-51).
+# `mint` allocates with mkdir, the primitive `claim` wins races with.
+#
+# A fresh box rather than the main sandbox: the floor scan reads EVERY
+# coordination file, so a fixture borrowing state from the cases above would
+# change meaning whenever one of them edits a file. AURORA_AGENT is stripped in
+# every helper (IDEA-101's lesson): the agent most likely to run this suite is
+# the one with it exported, and `mint` falls back to it by design.
+
+MINTBOX="$SANDBOX/mintbox"
+mkdir -p "$MINTBOX/scripts" "$MINTBOX/.aurora"
+cp "$SCRIPT_UNDER_TEST" "$MINTBOX/scripts/task.sh"
+chmod +x "$MINTBOX/scripts/task.sh"
+
+printf '%s\n' \
+  '# Synthetic graph for the mint fixtures.' \
+  'TOOL-7|0|-|scripts/x.sh|The highest TOOL row on this fixture board' \
+  'A|0|-|crate/src/x.rs|A row whose id carries no number at all' \
+  | tr '|' '\t' > "$MINTBOX/.aurora/tasks.tsv"
+
+mint_run() { # mint_run <args...>  -- merged output, like run()
+  OUT="$(env -u AURORA_AGENT "$MINTBOX/scripts/task.sh" "$@" 2>&1)"
+  STATUS=$?
+}
+
+# Stdout alone: the minted id is meant to be captured with $(...), so anything
+# beside it on stdout is a defect, and expect_eq on this catches exactly that.
+mint_value() { # mint_value <args...>
+  env -u AURORA_AGENT "$MINTBOX/scripts/task.sh" "$@" 2>/dev/null
+}
+
+section "mint: usage errors refuse before touching anything"
+
+mint_run mint
+expect_status 2 "mint with no kind"
+expect_out "task.sh mint <task|idea>" "and says what it wanted"
+mint_run mint widget
+expect_status 2 "mint with an unknown kind"
+expect_out "unknown kind 'widget'" "the bad kind is named"
+expect_no_file "$MINTBOX/.aurora/ids" "a refused mint creates no record directory"
+
+section "mint allocates ABOVE every source an id survives in: rows, prior"
+echo    "mints, completion markers, PLAN.md prose (TOOL-51's only trace)"
+
+expect_eq "$(mint_value mint task tester.20260808-000000-abc)" "TOOL-8" \
+  "the first mint clears the highest tasks.tsv row, and stdout is the bare id"
+expect_file "$MINTBOX/.aurora/ids/TOOL-8" "the mint is recorded on disk"
+expect_file "$MINTBOX/.aurora/ids/.gitignore" "and the record directory ignores itself, like session/"
+expect_eq "$(cat "$MINTBOX/.aurora/ids/TOOL-8/by")" "tester.20260808-000000-abc" \
+  "the record names the minter"
+
+expect_eq "$(mint_value mint task tester.20260808-000000-abc)" "TOOL-9" \
+  "a second mint advances although NO row was filed: a burned number is never reissued"
+
+mkdir -p "$MINTBOX/.aurora/done"
+: > "$MINTBOX/.aurora/done/TOOL-30"
+expect_eq "$(mint_value mint task tester.20260808-000000-abc)" "TOOL-31" \
+  "a completion marker with no surviving row still raises the floor (D41 removed six such rows)"
+
+printf '%s\n' 'Session log: TOOL-51 was filed and withdrawn within minutes.' > "$MINTBOX/PLAN.md"
+expect_eq "$(mint_value mint tool tester.20260808-000000-abc)" "TOOL-52" \
+  "a PLAN.md prose mention raises it too -- TOOL-51 must never be reissued (and 'tool' aliases 'task')"
+
+section "mint: the two families are independent -- a TOOL mention must not"
+echo    "advance the IDEA floor, nor the reverse"
+
+printf '%s\n' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-2|open|tester|second|-' \
+  | tr '|' '\t' > "$MINTBOX/.aurora/ideas.tsv"
+printf '%s\n' 'IDEA-5|rejected|tester|an archived row|no' \
+  | tr '|' '\t' > "$MINTBOX/.aurora/ideas-archive.tsv"
+expect_eq "$(mint_value mint idea tester.20260808-000000-abc)" "IDEA-6" \
+  "the frozen archive is a floor (D42), and TOOL-52/51 in the sources moved nothing"
+expect_eq "$(mint_value mint task tester.20260808-000000-abc)" "TOOL-53" \
+  "and IDEA rows move no TOOL number"
+
+section "mint: an unresolvable caller is recorded as 'unknown' and noted, never"
+echo    "refused -- filing is claimless by design, unlike claim (D53)"
+
+mint_run mint idea
+expect_status 0 "mint with no who, no AURORA_AGENT and no session recorded"
+expect_out "IDEA-7" "the id is still allocated"
+expect_out "the record says 'unknown'" "and the attribution loss is said out loud"
+expect_eq "$(cat "$MINTBOX/.aurora/ids/IDEA-7/by")" "unknown" \
+  "the record holds 'unknown' rather than an empty file"
+
+section "mint: CONCURRENT mints cannot share a number, whatever the"
+echo    "interleaving -- mkdir is the arbiter, and each loser advances to the"
+echo    "next free number, so four racers take exactly four contiguous ids"
+
+rm -rf "$MINTBOX/.aurora/ids"
+for i in 1 2 3 4; do
+  env -u AURORA_AGENT "$MINTBOX/scripts/task.sh" mint idea "racer.20260808-00000$i-abc" \
+    > "$MINTBOX/m$i.out" 2>/dev/null &
+done
+wait
+RACE_GOT="$(cat "$MINTBOX/m1.out" "$MINTBOX/m2.out" "$MINTBOX/m3.out" "$MINTBOX/m4.out" \
+  | sort | tr '\n' ' ' | sed 's/ $//')"
+expect_eq "$RACE_GOT" "IDEA-6 IDEA-7 IDEA-8 IDEA-9" \
+  "four concurrent mints from a floor of IDEA-5: four distinct contiguous ids"
+expect_file "$MINTBOX/.aurora/ids/IDEA-6" "each winner's record exists: IDEA-6"
+expect_file "$MINTBOX/.aurora/ids/IDEA-7" "IDEA-7"
+expect_file "$MINTBOX/.aurora/ids/IDEA-8" "IDEA-8"
+expect_file "$MINTBOX/.aurora/ids/IDEA-9" "IDEA-9"
+
+section "lint + mint (TOOL-52's brief): a SAME-DAY reservation counts as"
+echo    "filling its slot -- the mint-to-append window must not read as a gap"
+echo    "-- and is listed in the queue block instead of found against"
+
+rm -rf "$MINTBOX/.aurora/ids"
+rm -f "$MINTBOX/.aurora/ideas-archive.tsv"
+printf '%s\n' \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-2|open|tester|second|-' \
+  | tr '|' '\t' > "$MINTBOX/.aurora/ideas.tsv"
+MID="$(mint_value mint idea tester.20260808-000000-abc)"
+NID="$(mint_value mint idea neighbour.20260808-111111-fff)"
+expect_eq "$MID" "IDEA-3" "the slower filer's mint"
+expect_eq "$NID" "IDEA-4" "the neighbour's mint, one above it"
+printf 'IDEA-4\topen\tneighbour.20260808-111111-fff\tthe neighbour filed theirs first\t-\n' \
+  >> "$MINTBOX/.aurora/ideas.tsv"
+mint_run lint
+expect_status 0 "a higher id filed over a same-day reservation: NOT a finding"
+expect_no_out "FINDING" "no finding of any kind"
+expect_out "unfiled reservation(s) from today" "but the open window is listed in the queue block"
+expect_out_re 'IDEA-3 +minted by tester\.20260808-000000-abc' "naming the id and its minter"
+
+MTID="$(mint_value mint task tester.20260808-000000-abc)"
+expect_eq "$MTID" "TOOL-52" "a TOOL mint in the same tree (floor: the PLAN.md prose mention)"
+mint_run lint
+expect_status 0 "a same-day TOOL reservation is not a finding either"
+expect_out_re 'TOOL-52 +minted by tester\.20260808-000000-abc' "and is listed beside the IDEA one"
+rm -rf "$MINTBOX/.aurora/ids/TOOL-52"
+
+section "lint + mint: an ABANDONED reservation -- older than today, no row"
+echo    "anywhere -- is reported, not silently forgiven (TOOL-51's case, made"
+echo    "visible): idea-gap under the filed ceiling, mint-stale everywhere the"
+echo    "gap check cannot see (any TOOL-<n>, an IDEA-<n> beyond the ceiling)"
+
+printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/IDEA-3/at"
+mkdir -p "$MINTBOX/.aurora/ids/IDEA-77" "$MINTBOX/.aurora/ids/TOOL-99" "$MINTBOX/.aurora/ids/TOOL-3"
+for STALE in IDEA-77 TOOL-99 TOOL-3; do
+  printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/$STALE/by"
+  printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/$STALE/at"
+done
+# A mangled `by` must not smuggle a separator into the packed id,by,at list
+# and corrupt the records after its own.
+printf '%s\n' 'evil,name;here' > "$MINTBOX/.aurora/ids/TOOL-99/by"
+mint_run lint
+expect_status 1 "four aged reservations: red"
+expect_out "FINDING  idea-gap" "under the filed ceiling it is the gap check that says it"
+expect_out "IDEA-3 is missing" "naming the hole"
+expect_out "minted by tester.20260808-000000-abc" "attributed to the minter the record names"
+expect_out "TOOL-51's case" "and read as an abandoned reservation, not a lost row"
+expect_out "FINDING  mint-stale" "beyond the gap check's sight the new check fires"
+expect_out "TOOL-99 was minted by evilnamehere" \
+  "separators are stripped on the way in, so one bad record cannot corrupt the rest"
+expect_out "IDEA-77 was minted by" "an IDEA beyond the filed ceiling is mint-stale, not a gap"
+expect_out "TOOL-3 was minted by" \
+  "and TOOL-3 is not landed by TOOL-30's marker: the landed-grep is token-bounded"
+expect_no_out "unfiled reservation(s) from today" "an aged record is no longer 'pending'"
+expect_no_out_re 'TOOL-52 +(was )?minted' "a record deleted after landing nowhere is simply gone"
+
+printf '%s\n' \
+  '# lint-waive: idea-gap IDEA-3  -- burned: minted 2020, never filed' \
+  '# lint-waive: mint-stale IDEA-77  -- burned' \
+  '# lint-waive: mint-stale TOOL-99  -- burned' \
+  '# lint-waive: mint-stale TOOL-3  -- burned' \
+  >> "$MINTBOX/.aurora/ideas.tsv"
+mint_run lint
+expect_status 0 "the documented remedy -- waive lines -- clears all four"
+
+awk '!/lint-waive/' "$MINTBOX/.aurora/ideas.tsv" > "$MINTBOX/.aurora/ideas.tmp"
+mv "$MINTBOX/.aurora/ideas.tmp" "$MINTBOX/.aurora/ideas.tsv"
+rm -rf "$MINTBOX/.aurora/ids/IDEA-77" "$MINTBOX/.aurora/ids/TOOL-99" "$MINTBOX/.aurora/ids/TOOL-3"
+printf 'IDEA-3\topen\ttester.20260808-000000-abc\tthe filing landed after all\t-\n' \
+  >> "$MINTBOX/.aurora/ideas.tsv"
+mint_run lint
+expect_status 0 "a LANDED row silences its record at any age, untouched"
+expect_no_out "minted by" "fully silent: a landed mint is history, not a report"
 
 # ------------------------------------------------------------------ report
 

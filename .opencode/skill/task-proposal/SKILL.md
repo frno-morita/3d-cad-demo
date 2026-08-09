@@ -73,9 +73,23 @@ the row silently.
 id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
 ```
 
-- **id** — `TOOL-<n>` for tooling and process work; the roadmap's phase number
-  (`3.1`, `5.2`) for implementation. Never reuse an id, including a done one:
-  ids appear in `.aurora/done/` markers and in `PLAN.md` section headings.
+- **id** — `TOOL-<n>` for tooling and process work, and the number is
+  **minted, never read off the file**:
+
+  ```sh
+  ./scripts/task.sh mint task
+  ```
+
+  allocates the next `TOOL-<n>` atomically (mkdir, like a claim), so a
+  concurrent filing cannot take the same number — read-and-pick is how
+  `TOOL-33` landed as two rows and three renumberings raced to a `TOOL-45`
+  jump (TOOL-52). The roadmap's phase number (`3.1`, `5.2`) still names
+  implementation work and is not minted; a collision there is a duplicate-id
+  lint finding. Never reuse an id, including a done one: ids appear in
+  `.aurora/done/` markers and in `PLAN.md` section headings. A minted number
+  you end up not filing burns: `lint` lists it in its queue block today and
+  reports it as `mint-stale` from tomorrow until someone waives it — so file
+  the row in the same breath, and never hand-pick to "save" a number.
 - **wave** — the priority band. Never lower than the highest wave among its
   `deps`. If it depends on nothing and unblocks nothing, it belongs in the wave
   its files belong to, at the bottom.
@@ -163,6 +177,7 @@ Also tick nothing. The row is unstarted; the checkbox belongs to whoever does it
 
 ```sh
 ./scripts/task.sh done <your-id>     # first: finish what you were doing
+./scripts/task.sh mint task          # a TOOL row's id -- allocated, never read off the file
 # ... read .aurora/tasks.tsv fresh, then edit it ...
 ./scripts/task.sh lint               # fields, ids, deps, waves, cycles, overlaps
 ./scripts/task.sh show <new-id>      # parses? deps and files as intended?

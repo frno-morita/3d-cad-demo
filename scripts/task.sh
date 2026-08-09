@@ -49,6 +49,11 @@ PLAN="$ROOT/PLAN.md"
 # Created on demand by record_session rather than here: `status` and `next` are
 # read-only and must stay that way.
 SESSIONS="$ROOT/.aurora/session"
+# Where `mint` records every TOOL-<n> / IDEA-<n> it allocates (TOOL-52), so a
+# number handed to one filer can never be handed to another -- ids used to be
+# READ off the files, and two agents reading concurrently took the same one.
+# Created on demand by cmd_mint, like SESSIONS, for the same read-only reason.
+IDS="$ROOT/.aurora/ids"
 
 mkdir -p "$CLAIMS" "$DONE"
 
@@ -74,9 +79,14 @@ Agent id:    <stem>.<session tag>, e.g. corona.20260807-124512-1f3
 Session ids: .aurora/session/<stem>, written by `session` and read by `claim`,
              `done` and `release` when AURORA_AGENT did not survive to the
              next command.
+Minted ids:  .aurora/ids/<id>/, written by `mint` (mkdir -- atomic, like a
+             claim), read back as the floor of the next mint and by `lint`,
+             which lists today's unfiled reservations in its queue block and
+             reports abandoned ones. Scratch, like a claim lock.
 
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
+  scripts/task.sh mint <task|idea> [who]    # allocate the next TOOL-<n> / IDEA-<n>
   scripts/task.sh status                    # full board
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh claim <id> [who]          # atomically claim a task
@@ -639,12 +649,32 @@ BEGIN {
   known["idea-outcome"]  = 1   # outcome contradicts status
   known["idea-promoted"] = 1   # promoted to a task id that does not exist
   known["idea-settled"]  = 1   # settled citing a decision that does not exist
+  known["mint-stale"]    = 1   # a minted id abandoned without a row (TOOL-51's case)
 
   vocab["open"]     = 1
   vocab["promoted"] = 1
   vocab["rejected"] = 1
   vocab["decide"]   = 1
   vocab["settled"]  = 1
+
+  # Mint records nothing has landed, `id,by,at` joined by ';' (TOOL-52); the
+  # landed ones were dropped before packing, so membership in mintby MEANS
+  # never-filed. Comma and semicolon are single-character LITERAL separators
+  # to every awk -- unlike `|`, which some split() implementations read as a
+  # regex alternation (see bad_correction). Declaration order is kept in
+  # mintids, exactly as wlist keeps waiver order: `for (k in ...)` walks an
+  # awk hash in an unspecified order, and a diagnostic that reorders itself
+  # between runs is one nobody can diff.
+  nmintids = 0
+  nmint = split(minted, marr, ";")
+  for (i = 1; i <= nmint; i++) {
+    if (split(marr[i], mp, ",") >= 3 && mp[1] != "") {
+      nmintids++
+      mintids[nmintids] = mp[1]
+      mintby[mp[1]] = mp[2]
+      mintat[mp[1]] = mp[3]
+    }
+  }
 }
 
 # Key a finding so a waiver can name it. `overlap` is symmetric, so its two ids
@@ -979,6 +1009,27 @@ END {
     }
   }
 
+  # ------------------------------------------------------- mint records, END
+  #
+  # Reservations nothing has landed (TOOL-52; the landed ones were dropped
+  # before packing). A same-day record is the open mint-to-append window: it
+  # fills its slot in the gap check below and is LISTED after the queue
+  # report, visible without being a finding. Anything older is a reservation
+  # abandoned without a row -- TOOL-51's case -- reported, not silently
+  # forgiven. For an IDEA-<n> under the filed ceiling the gap check reports
+  # it with the sequence context, so this pass covers what that one cannot
+  # see: every TOOL-<n>, and an IDEA-<n> beyond the ceiling. GRP is the
+  # graph section: the records are task.sh's own state, not rows of either
+  # TSV, and the graph section prints whether or not ideas.tsv exists.
+  GRP = "graph"
+  npend = 0
+  for (i = 1; i <= nmintids; i++) {
+    gid = mintids[i]
+    if (substr(mintat[gid], 1, 10) == today) { npend++; pend[npend] = gid; continue }
+    if (gid ~ /^IDEA-[0-9]+$/ && substr(gid, 6) + 0 <= maxidea) continue
+    add("mint-stale", gid, gid " was minted by " mintby[gid] " at " mintat[gid] " and no coordination file names it -- a reservation abandoned without a row (TOOL-51's case; TOOL-52). If it burned, say so in a lint-waive line; the number is never reused either way")
+  }
+
   # ---------------------------------------------------------- ideas.tsv, END
   #
   # Everything here needs a row other than the one being judged, or a second
@@ -988,10 +1039,20 @@ END {
     # THE load-bearing check (IDEA-24). Ids are never reused, so IDEA-<n>
     # missing while IDEA-<max> exists is a row that a whole-file rewrite from a
     # stale buffer dropped -- not a numbering nit, and the only durable trace
-    # that failure leaves.
+    # that failure leaves. Since TOOL-52 a hole can also be a MINT: a same-day
+    # record COUNTS AS FILLING ITS SLOT, because the mint-to-append window is
+    # open and a red lint inside it would punish exactly the workflow the
+    # subcommand exists for -- it is listed after the queue report instead.
+    # An older record is TOOL-51's case, and the finding says so rather than
+    # sending the reader to git history for a row that never existed.
     for (n = 1; n <= maxidea; n++) {
       if (n in iseen) continue
-      add("idea-gap", "IDEA-" n, "IDEA-" n " is missing from ideas.tsv while IDEA-" maxidea " exists. Ids are never reused, so a hole is a row lost to the append/rewrite race (IDEA-24) -- recover it from git history rather than renumbering, and if it was never allocated, say so in a lint-waive line")
+      gid = "IDEA-" n
+      if (gid in mintby) {
+        if (substr(mintat[gid], 1, 10) == today) continue
+        add("idea-gap", gid, gid " is missing from ideas.tsv while IDEA-" maxidea " exists, but .aurora/ids/ records it minted by " mintby[gid] " at " mintat[gid] " and never filed -- TOOL-51's case (TOOL-52). If it burned, say so in a lint-waive line; if the filing is somehow still in flight, it clears when the row lands. Never renumber, and never reuse the id")
+      } else
+        add("idea-gap", gid, gid " is missing from ideas.tsv while IDEA-" maxidea " exists. Ids are never reused, so a hole is a row lost to the append/rewrite race (IDEA-24) -- recover it from git history rather than renumbering, and if it was never allocated, say so in a lint-waive line")
     }
 
     for (i = 1; i <= nidea; i++) {
@@ -1071,6 +1132,15 @@ END {
       # statuses to find the top open row is how a pass silently violates it.
       printf "  next up   %s  %s\n", topopen, clip(itext[topopen], 96)
     }
+    if (npend > 0) {
+      # Same-day mint reservations (TOOL-52): slots the gap check treats as
+      # filled while the filing is presumed mid-flight. Listed here, in the
+      # block D18 has every session paste, so an id about to become TOOL-51's
+      # case is seen the day it happens and not the day it goes stale.
+      printf "  unfiled reservation(s) from today, mid-flight or about to burn:\n"
+      for (i = 1; i <= npend; i++)
+        printf "    %-9s minted by %s at %s\n", pend[i], mintby[pend[i]], mintat[pend[i]]
+    }
     if (ndecide > 0) {
       printf "\n%d decide row(s) -- ONLY THE USER CAN ANSWER THESE, and nothing else in the\nrepo repeats them. Every one goes in your final message (AGENTS.md, D18):\n", ndecide
       for (i = 1; i <= ndecide; i++) {
@@ -1110,9 +1180,49 @@ cmd_lint() {
     if [[ -f "$ARCH" ]]; then inputs+=("$ARCH"); fi
     if [[ -f "$PLAN" ]]; then have_plan=1; inputs+=("$PLAN"); fi
   fi
+  # Mint records that NO coordination file has landed (TOOL-52). Only those:
+  # a record whose id any scanned source names is history, and reporting
+  # history is the archive mistake again. What survives the filter is either
+  # a filing in its mint-to-append window -- same-day, the slot the brief
+  # says must not read as a gap -- or TOOL-51's case, a reservation abandoned
+  # without a row, which is reported rather than silently forgiven.
+  #
+  # Flattened to one variable of `id,by,at` records joined by ';' rather than
+  # more positional inputs: the records are directories, so they cannot ride
+  # the FILENAME dispatch, and the payload is a handful of short lines. Comma
+  # and semicolon are safe in every field: ids are shape-checked below, and
+  # `by`/`at` are allowlisted to [A-Za-z0-9._:-] on the way in.
+  local minted="" srcs="" have_srcs=0 d rid rby rat
+  for d in "$IDS"/*; do
+    if [[ ! -d "$d" ]]; then continue; fi
+    rid="${d##*/}"
+    case "$rid" in
+      *[!A-Za-z0-9-]*) continue ;; # not a minted-id shape, so not ours to report
+    esac
+    # lint-waive lines are excluded from the landed scan, or the mechanism
+    # eats itself: waiving `mint-stale TOOL-99` writes the id into ideas.tsv,
+    # the record reads as landed, the finding vanishes, and the waiver that
+    # cleared it is reported stale -- measured in the selftest's first run.
+    if [[ "$have_srcs" -eq 0 ]]; then
+      srcs="$(scan_filed_sources | grep -vE '^#[ \t]*lint-waive:' || true)"
+      have_srcs=1
+    fi
+    # The boundary stops TOOL-5 landing on the strength of TOOL-51, and the
+    # reverse -- the same over/under asymmetry next_free_number documents,
+    # pointed the other way: THERE doubt burns a number, HERE doubt must stay
+    # silent rather than accuse a landed id of being abandoned.
+    if printf '%s\n' "$srcs" | grep -qE "(^|[^A-Za-z0-9])${rid}([^0-9]|\$)"; then
+      continue
+    fi
+    rby=""; rat=""
+    if [[ -f "$d/by" ]]; then rby="$(tr -cd 'A-Za-z0-9._:-' < "$d/by")"; fi
+    if [[ -f "$d/at" ]]; then rat="$(tr -cd 'A-Za-z0-9._:-' < "$d/at")"; fi
+    minted="$minted${minted:+;}${rid},${rby:-unknown},${rat:-unknown}"
+  done
   awk -v TASKSF="$TASKS" -v IDEASF="$IDEAS" -v ARCHF="$ARCH" -v PLANF="$PLAN" \
       -v have_ideas="$have_ideas" -v have_plan="$have_plan" \
-      -v show_waivers="$show_waivers" \
+      -v show_waivers="$show_waivers" -v minted="$minted" \
+      -v today="$(date -u +%Y-%m-%d)" \
       "$(awk_overlap_fns)$(awk_lint_body)" "${inputs[@]}" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     echo >&2
@@ -1126,6 +1236,12 @@ cmd_lint() {
     echo "  idea-gap a HOLE in the IDEA-<n> sequence is a row a concurrent" >&2
     echo "           whole-file write dropped (IDEA-24). Recover it from git" >&2
     echo "           history; do NOT renumber, which destroys the evidence." >&2
+    echo "           One attributed to a mint record (TOOL-52) never landed:" >&2
+    echo "           a burned id gets a waive line, and is never reused." >&2
+    echo "  mint-stale" >&2
+    echo "           a minted id no coordination file names, older than today:" >&2
+    echo "           abandoned (TOOL-51's case). Waive it if it burned, or file" >&2
+    echo "           the row it was reserved for." >&2
     echo "  idea-*   the rest are typos in .aurora/ideas.tsv. A triage pass owns" >&2
     echo "           that file -- this lint never writes it." >&2
     echo >&2
@@ -2778,6 +2894,141 @@ cmd_session() {
   return 0
 }
 
+# ------------------------------------------------------------------ id minting
+#
+# Task and idea ids were READ, not allocated: "next free TOOL-<n>" was whatever
+# the filer's own read of the files said, so two agents filing concurrently took
+# one number -- TOOL-33 landed as two rows, of which `claim` could reach only the
+# first; TOOL-36/-37/-40 collided again within minutes and one filer jumped to
+# TOOL-45 -- and a number chosen but never filed burned in silence (TOOL-51,
+# whose only surviving trace is session-log prose). `mint` closes both with the
+# primitive `claim` already wins races with: mkdir on .aurora/ids/<id> is
+# atomic, so whichever filer wins a number owns it and the loser is bumped to
+# the next (TOOL-52, promotes IDEA-148).
+#
+# The ceiling scan is deliberately GENEROUS -- every source an id can outlive
+# the board in: tasks.tsv rows, ideas.tsv and the frozen archive (D42), the
+# whole of PLAN.md (D41 removed six rows that own no completion marker, and a
+# withdrawn id's only trace is prose), completion markers, and prior mint
+# records. A substring or prose mention over-counts on purpose: over-counting
+# burns a number, which costs nothing; under-counting reissues one, which is
+# the defect this exists to end.
+#
+# The records are per-tree scratch (gitignored), like claims: the shared tree
+# is where the race lives. A fresh clone therefore forgets mints that were
+# never filed ANYWHERE -- and only those, because a number that reached any
+# committed file is in the scan. Reissuing a number nothing references
+# collides with nothing, so scratch is sound.
+
+# Every place a FILED or completed id can appear, concatenated. Globs rather
+# than `ls`, matching live_sessions: dotfiles are skipped either way, which
+# keeps stray dotfiles out of the scan. Split from the mint records on
+# purpose: `mint` treats a prior record as floor exactly like a filed id,
+# while `lint`'s landed-check must NOT -- a record grepped against a source
+# list containing its own directory name would read every mint as landed.
+scan_filed_sources() {
+  local f
+  cat "$TASKS"
+  if [[ -f "$IDEAS" ]]; then cat "$IDEAS"; fi
+  if [[ -f "$ARCH" ]]; then cat "$ARCH"; fi
+  if [[ -f "$PLAN" ]]; then cat "$PLAN"; fi
+  for f in "$DONE"/*; do
+    if [[ -e "$f" ]]; then printf '%s\n' "${f##*/}"; fi
+  done
+  return 0
+}
+
+# What `mint` must clear: everything filed, plus every prior mint record.
+scan_id_sources() {
+  local f
+  scan_filed_sources
+  for f in "$IDS"/*; do
+    if [[ -e "$f" ]]; then printf '%s\n' "${f##*/}"; fi
+  done
+  return 0
+}
+
+# max+1 over every PREFIX-<digits> token in the sources.
+next_free_number() { # next_free_number <TOOL|IDEA>
+  local max
+  max="$(scan_id_sources | awk -v P="$1" '
+    {
+      s = $0
+      while (match(s, P "-[0-9]+") > 0) {
+        n = substr(s, RSTART + length(P) + 1, RLENGTH - length(P) - 1) + 0
+        if (n > max) max = n
+        s = substr(s, RSTART + RLENGTH)
+      }
+    }
+    END { print max + 0 }
+  ')"
+  echo $((max + 1))
+}
+
+cmd_mint() {
+  local kind="${1:-}" prefix who n id
+  case "$kind" in
+    task|tool) prefix="TOOL" ;;
+    idea)      prefix="IDEA" ;;
+    *)
+      if [[ -n "$kind" ]]; then echo "error: unknown kind '$kind'" >&2; fi
+      echo "usage: task.sh mint <task|idea> [who]" >&2
+      echo "  task (or tool) allocates the next TOOL-<n> for a tasks.tsv row;" >&2
+      echo "  idea allocates the next IDEA-<n> for an ideas.tsv row." >&2
+      echo "  Phase-style ids (3.4, F5, 0.4b) are read off the roadmap, not" >&2
+      echo "  minted -- a duplicate there is a lint finding, not a race." >&2
+      exit 2 ;;
+  esac
+
+  # Advisory, exactly as in `done`/`release` (TOOL-40): the record's `by` feeds
+  # lint's gap attribution, but filing is claimless by design, so an
+  # unresolvable caller must never block a mint.
+  who="$(resolve_caller "${2:-}")"
+
+  if ! mkdir -p "$IDS" 2>/dev/null; then
+    echo "error: cannot create $IDS" >&2
+    exit 1
+  fi
+  # The directory ignores itself, exactly as .aurora/session/ does and for the
+  # same reason: scratch, and the repo .gitignore is in no row's files column.
+  if [[ ! -f "$IDS/.gitignore" ]]; then printf '*\n' > "$IDS/.gitignore"; fi
+
+  n="$(next_free_number "$prefix")"
+  id="$prefix-$n"
+  # mkdir is atomic: whichever filer wins this number keeps it, and the loser
+  # advances to the next. A failure WITHOUT the directory existing is not a
+  # lost race but permissions or disk, and looping on it would spin forever.
+  while ! mkdir "$IDS/$id" 2>/dev/null; do
+    if [[ ! -d "$IDS/$id" ]]; then
+      echo "error: mkdir $IDS/$id failed and the path does not exist -- not a lost race; check permissions" >&2
+      exit 1
+    fi
+    n=$((n + 1))
+    id="$prefix-$n"
+  done
+
+  if [[ -n "$who" ]]; then
+    printf '%s\n' "$who" > "$IDS/$id/by"
+  else
+    printf 'unknown\n' > "$IDS/$id/by"
+  fi
+  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$IDS/$id/at"
+
+  printf '%s\n' "$id"
+  echo >&2
+  echo "  Minted and recorded in .aurora/ids/$id -- no concurrent mint can be" >&2
+  echo "  handed the same number. File the row NOW, in this same session:" >&2
+  echo "  today lint lists this reservation in its queue block; from tomorrow," >&2
+  echo "  unfiled, it is a FINDING (TOOL-51's case) until someone waives it." >&2
+  echo "  Ids are never reused, so an abandoned number stays burned for good." >&2
+  if [[ -z "$who" ]]; then
+    echo "  No session id resolved, so the record says 'unknown' and a gap this" >&2
+    echo "  mint leaves cannot be attributed to you. Next time pass yours:" >&2
+    echo "    ./scripts/task.sh mint $kind <stem>.<session tag>" >&2
+  fi
+  return 0
+}
+
 case "${1:-status}" in
   status)  cmd_status ;;
   next)    shift; cmd_next "$@" ;;
@@ -2787,6 +3038,7 @@ case "${1:-status}" in
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
   session) shift; cmd_session "$@" ;;
+  mint)    shift; cmd_mint "$@" ;;
   lint)    shift; cmd_lint "$@" ;;
   *)
     usage
