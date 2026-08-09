@@ -23,8 +23,9 @@ import type { ObjectHandle, ObjectSummary, PromptState } from "../../../pkg/auro
 // nothing — `bridge` already imports it, and ES modules are instantiated once,
 // so this adds a named binding rather than an edge. `bridge.ts` re-exports
 // `Projection` and `StandardView` and would be the tidier door, but it is not
-// this row's file.
-import { PromptKey, PromptMode, SnapKind } from "../../../pkg/aurora.js";
+// this row's file. `Adopt` joins them for `loadDocument`'s second argument
+// (`F3b`).
+import { Adopt, PromptKey, PromptMode, SnapKind } from "../../../pkg/aurora.js";
 import {
   acquireDocumentLock,
   AutosaveScheduler,
@@ -190,10 +191,16 @@ function readPrompt(raw: PromptState | undefined): Prompt {
 // It is a class rather than four loose functions because there is one piece of
 // state to keep: the handle a save picker returned, which is what makes the
 // *second* Save silent. `F3` slotted in beside it as promised, without touching
-// the menu: recovery arrives as another source of `PickedFile` (`#adopt` cannot
-// tell a restored autosave from a picked file), and autosave writes through the
-// `DocumentStore` seam in `persistence.ts` rather than through `Destination`,
-// because a background write has no picker, no download and no name to ask for.
+// the menu: recovery arrives as another source of `PickedFile`, and autosave
+// writes through the `DocumentStore` seam in `persistence.ts` rather than
+// through `Destination`, because a background write has no picker, no download
+// and no name to ask for.
+//
+// **What a `PickedFile` does not say is where it came from**, and since `F3b`
+// each caller of `#adopt` says it separately, as an `Adopt`: the bytes are
+// interchangeable, the claim they make about the user's file is not. That was
+// the defect — a restored autosave was indistinguishable from a picked file
+// here, so it opened clean while being newer than anything on disk.
 // ---------------------------------------------------------------------------
 
 /** A file the user chose, as bytes plus the name to show. */
@@ -1107,7 +1114,9 @@ export class AuroraState {
     await this.#whileBusy("Could not open the document", async () => {
       const picked = await this.#files.open();
       if (picked === null) return;
-      this.#adopt(picked);
+      // The document is byte-for-byte the file the user just chose, so it
+      // opens clean: a dirty dot here would prompt on close for nothing.
+      this.#adopt(picked, Adopt.Saved);
       // After a successful adopt only: a refused file leaves the open
       // document, whose lineage must survive with it.
       this.#rekeyStorage(mintStorageId(), 1);
@@ -1121,6 +1130,15 @@ export class AuroraState {
    * The core decides whether they are a document at all — nothing here so much
    * as checks the extension, because "is this an Aurora file" is a question
    * with one authoritative answer and it is not in TypeScript.
+   *
+   * **Adopted clean, decided rather than inherited** (`F3b`). Two readings were
+   * available: dropped bytes carry no writable handle, which argues a save is
+   * owed, and dropped bytes *are* a file the user still has, which argues
+   * nothing is. The second is what `isModified` answers — "does this document
+   * differ from the file it came from" — and the first is a question about
+   * where the next Save goes, which `#files.forget()` below already settles.
+   * Marking an untouched drop dirty would put a prompt in front of a user who
+   * has lost nothing, which is how a close prompt stops being read at all.
    */
   async openBytes(name: string, bytes: Uint8Array): Promise<void> {
     if (!this.#discardUnsavedWork("Open this document")) return;
@@ -1128,7 +1146,7 @@ export class AuroraState {
       // Dropped bytes carry no writable handle, so the first Save asks where
       // to put them rather than overwriting whatever was picked last.
       this.#files.forget();
-      this.#adopt({ name, bytes });
+      this.#adopt({ name, bytes }, Adopt.Saved);
       this.#rekeyStorage(mintStorageId(), 1);
     });
   }
@@ -1199,9 +1217,17 @@ export class AuroraState {
     });
   }
 
-  /** Take a picked file as the open document, or report why it is not one. */
-  #adopt(picked: PickedFile): void {
-    this.#aurora?.loadDocument(picked.bytes);
+  /**
+   * Take a picked file as the open document, or report why it is not one.
+   *
+   * `adopt` is required rather than defaulted, and that is the whole of `F3b`
+   * here: a default would be the answer three of the four sources happen to
+   * want, and the fourth — recovery — is the one that loses work when it is
+   * wrong. Making every caller state it means a new byte source cannot inherit
+   * a claim about the user's file that nobody made for it.
+   */
+  #adopt(picked: PickedFile, adopt: Adopt): void {
+    this.#aurora?.loadDocument(picked.bytes, adopt);
     this.fileName = picked.name;
     this.#afterDocumentChange();
     this.zoomToFit();
@@ -1223,7 +1249,12 @@ export class AuroraState {
       try {
         const restored = await restore();
         if (restored) {
-          this.#adopt(restored);
+          // A caller that already holds bytes holds them for a reason of its
+          // own, and nothing about the hook says a save is owed — `F3b` reads
+          // it as the picker's case. A future caller that means otherwise adds
+          // the answer to `RestoreDocument`'s return value; `#adopt` takes it
+          // as an argument, so that is additive here (D12).
+          this.#adopt(restored, Adopt.Saved);
           this.#rekeyStorage(mintStorageId(), 1);
           return;
         }
@@ -1284,7 +1315,13 @@ export class AuroraState {
       // Restored bytes carry no writable handle; the next Save asks where to
       // put them. `#adopt` re-reads everything else from the core.
       this.#files.forget();
-      this.#adopt({ name: candidate.name || DEFAULT_FILE_NAME, bytes });
+      // **Modified, and this is the row's whole point** (`F3b`). The offer only
+      // exists because these bytes are newer than the last explicit save
+      // (`findRecovery`'s rule), so the work is in browser storage — which is
+      // evictable — and in no file the user holds. Opening it clean armed
+      // nothing: no dirty dot, a quiet `beforeunload`, and one crash later the
+      // work was gone with nothing having asked for a save.
+      this.#adopt({ name: candidate.name || DEFAULT_FILE_NAME, bytes }, Adopt.Modified);
     } catch (error) {
       this.#reportFileError("Could not restore the autosaved document", error);
       if (lock.state === "held") lock.release();

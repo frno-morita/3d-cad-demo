@@ -163,7 +163,10 @@
 //!   which is everything: [`App::solids`] holds [`SolidId`]s into arenas that no
 //!   longer exist. See [`App::adopt_file`].
 //! * **The dirty flag**, as a comparison rather than a bit — see
-//!   [`App::saved`].
+//!   [`App::saved`] — and, since `F3b`, *what it is compared against*: every
+//!   byte source comes through `loadDocument`, and an [`Adopt`] argument says
+//!   whether they are a file that exists (clean) or work no file holds
+//!   (modified, until saved).
 //!
 //! **A refusal crosses as a thrown JavaScript `Error` carrying the pure error's
 //! `Display` text**, which is written for a reader who has just failed to open a
@@ -724,6 +727,50 @@ impl From<Handle> for GumballHandle {
     }
 }
 
+/// Where adopted bytes stand relative to the user's file — what
+/// [`loadDocument`](Aurora::load_document) takes as the document's saved
+/// baseline (`F3b`).
+///
+/// **Every byte source funnels through one load call, and they do not all mean
+/// the same thing.** A file the user just picked *is* what is on disk, so the
+/// document opens clean and an untouched tab closes without a prompt. A
+/// recovered autosave is, by the rule that offered it, strictly newer than the
+/// last explicit save: that work exists in browser storage and in nothing the
+/// user can hand to anybody, so the dirty dot and the close prompt must be up
+/// from the first frame. `F3a` closed exactly that hole for the live session,
+/// and it reopened one boot later, because [`App::adopt_file`] ended in
+/// [`App::mark_saved`] whatever the bytes were.
+///
+/// **An enum rather than a `bool`, for [`SnapKind`]'s reason one level up.**
+/// The call site reads `Adopt.Modified` rather than a positional `true`, and a
+/// third arrival with its own answer — a template, an import that opens
+/// untitled — is a variant here rather than a second flag every existing caller
+/// must pass (**D12**).
+///
+/// **An argument rather than a `markModified` export beside the load**, which
+/// was the other shape `F3b` weighed. Adoption and the baseline it leaves are
+/// one fact, and two calls can be half made: a future caller that loads bytes
+/// and forgets the second call gets the silent direction of this very defect
+/// back. Requiring the answer is what [`App::saved`] argues for one level down
+/// — a comparison cannot be forgotten by a call site that does not know it
+/// exists.
+///
+/// The variants and their order are the JS ABI: a `wasm_bindgen` C-like enum
+/// crosses as its discriminant, so the chrome names `Adopt.Saved` rather than a
+/// number. This is **not** a D29 mirror — there is no pure declaration behind
+/// it, because which of these two a byte source is is a fact about the chrome's
+/// door, not about the document.
+#[wasm_bindgen]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Adopt {
+    /// The bytes are a file that exists: the document opens **clean**, and the
+    /// baseline is what was just loaded.
+    Saved,
+    /// The bytes are work no file holds: the document opens **modified**, and
+    /// stays so until an explicit save gives it a baseline.
+    Modified,
+}
+
 /// The canonical name of the one command the **app itself** performs.
 ///
 /// A constant because [`command_registry`] registers it and [`App::perform`]
@@ -1048,7 +1095,8 @@ struct App {
     /// that would be refused on load.
     head: Head,
     /// The document as it stood at the last save, load or creation — the
-    /// baseline "modified since last save" is measured against.
+    /// baseline "modified since last save" is measured against — or `None` when
+    /// there is no such state at all (`F3b`).
     ///
     /// **A stored state and a comparison, not a dirty bit**, and the reason is
     /// which mistakes each makes possible. A `bool` has to be *set* by every
@@ -1059,12 +1107,22 @@ struct App {
     /// asks: undoing back to the saved state reports clean, because it *is* the
     /// saved state.
     ///
+    /// **`None` is the recovered autosave** ([`Adopt::Modified`]): work whose
+    /// only copy is in browser storage has no saved state to be compared
+    /// against, and the honest answer to "does this differ from the file?" is
+    /// yes, because there is no file. It is deliberately an absent baseline
+    /// rather than a flag beside a stale one — a flag leaves the *previous*
+    /// document's snapshot sitting in this field, so any later reader that
+    /// forgets the flag diffs against another document entirely, and undoing
+    /// back to the recovered state would report clean. The next explicit save
+    /// puts a baseline back.
+    ///
     /// The cost is one [`Snapshot`] clone per save and a deep comparison per
     /// [`Aurora::is_modified`] call. Both are bounded by user actions, and
     /// [`History`] already clones a whole snapshot per completed command, so
     /// neither is a new order of cost. If it ever measures badly the answer is a
     /// revision counter on [`Document`], not a bit here.
-    saved: Snapshot,
+    saved: Option<Snapshot>,
     /// Viewport size in device pixels, as [`Aurora::resize`] was last given it.
     ///
     /// Kept because the pointer path needs it and the renderer publishes only
@@ -1989,7 +2047,12 @@ impl App {
     /// The tolerance comes from the loaded document, because D8 makes it a
     /// document property: reading the file and then measuring it against this
     /// session's default would apply a band the document does not declare.
-    fn adopt_file(&mut self, file: DocumentFile) {
+    ///
+    /// **`adopt` decides what the document is measured against afterwards**
+    /// (`F3b`), and it is an argument because only the caller knows: these
+    /// bytes may be a file that exists on disk or work that exists nowhere
+    /// else. See [`Adopt`], and [`App::saved`] for what `None` means.
+    fn adopt_file(&mut self, file: DocumentFile, adopt: Adopt) {
         self.head = file.head;
         self.state = file.snapshot;
         self.tol = *self.state.document.tolerance();
@@ -2007,7 +2070,13 @@ impl App {
         self.meshes = TessCache::new(RenderOrigin::ZERO);
         self.preview = None;
         self.history = History::new(&self.state);
-        self.mark_saved();
+        match adopt {
+            Adopt::Saved => self.mark_saved(),
+            // Not "keep the old baseline and skip the mark": that would measure
+            // this document against the one the user just left. There is no
+            // saved state, and the field says so.
+            Adopt::Modified => self.saved = None,
+        }
         // Draws exactly what the loaded document references, by the same scan
         // every completed command runs. A file whose elements reference no
         // solid opens to an empty viewport, which is what it holds.
@@ -2058,23 +2127,28 @@ impl App {
 
     /// Take the state as it now stands to be the saved one. See [`App::saved`].
     fn mark_saved(&mut self) {
-        self.saved = self.state.clone();
+        self.saved = Some(self.state.clone());
     }
 
     /// Whether the document differs from the last **explicitly** saved, loaded
-    /// or created state.
+    /// or created state — or has no such state at all.
     ///
     /// Explicitly, because [`App::snapshot_bytes`] exists: a background encode
     /// that reached browser storage has not put the work in the user's file, and
     /// the flag that drives the dirty dot and the close prompt answers about the
     /// file (`F3a`).
     ///
+    /// A baseline of `None` — a recovered autosave (`F3b`) — is modified by the
+    /// same sentence rather than by a special case: `None` is not equal to
+    /// `Some(anything)`, so a document with no saved state reports `true` until
+    /// a save gives it one.
+    ///
     /// Camera moves, view toggles and snap settings are **not** modifications:
     /// none of them is in the [`Snapshot`], which is P4's rule ("a camera move
     /// alone never marks the document modified") holding by construction rather
     /// than by a list of exceptions.
     fn is_modified(&self) -> bool {
-        self.state != self.saved
+        self.saved.as_ref() != Some(&self.state)
     }
 
     /// Every object on screen, as the chrome's panel lists them.
@@ -3076,9 +3150,10 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
     let state = Snapshot::default();
     let history = History::new(&state);
     // The document the app boots with is the empty one, and it is not modified:
-    // `saved` starts equal to `state`. Identity is nil until the caller mints
-    // one — see `App::head`.
-    let saved = state.clone();
+    // `saved` starts as a baseline equal to `state`, rather than as the `None`
+    // that means "no saved state" (`F3b`). Identity is nil until the caller
+    // mints one — see `App::head`.
+    let saved = Some(state.clone());
     let (registry, runner) = command_registry();
     // What the canvas already is, so the pointer works before the first resize.
     // `Renderer::new` configured its surface from these, and a zero here would
@@ -3983,13 +4058,20 @@ impl Aurora {
         self.inner.borrow().snapshot_bytes(now_ms).map_err(js_error)
     }
 
-    /// Open `bytes` as a document, replacing the one that is open.
+    /// Open `bytes` as a document, replacing the one that is open, taking them
+    /// as `adopt` says they stand to the user's file.
     ///
     /// **A new baseline, not an edit**: the history ring is replaced, the
     /// camera is restored from the file if it carried one, and every id handed
     /// out before this call names an object that no longer exists — the caller
     /// re-reads [`listObjects`](Aurora::list_objects), which is what makes the
     /// document rather than a JS list the source. See [`App::adopt_file`].
+    ///
+    /// **`adopt` is required of every caller** because this is the one door
+    /// every byte source comes through, and they do not all mean the same thing
+    /// (`F3b`): a picked file opens clean, a recovered autosave opens modified
+    /// because no file holds it. [`Adopt`] carries the argument for making it a
+    /// parameter rather than a second call.
     ///
     /// **Hostile input, by construction.** Everything about these bytes is
     /// decided in `persist`, which never panics, never indexes unchecked and
@@ -4002,18 +4084,18 @@ impl Aurora {
     /// shown to somebody whose file did not open. Nothing is changed when it
     /// throws: the open document survives a failed open.
     #[wasm_bindgen(js_name = loadDocument)]
-    pub fn load_document(&self, bytes: &[u8]) -> Result<(), JsValue> {
+    pub fn load_document(&self, bytes: &[u8], adopt: Adopt) -> Result<(), JsValue> {
         let mut app = self.inner.borrow_mut();
         app.refuse_while_running().map_err(js_error)?;
         // Decoded before anything is touched: `decode` is total, and a refusal
         // must leave the open document exactly as it was.
         let file = decode(bytes).map_err(|error| js_error(error.to_string()))?;
-        app.adopt_file(file);
+        app.adopt_file(file, adopt);
         Ok(())
     }
 
     /// Whether the document has changed since it was last saved, loaded or
-    /// created.
+    /// created — or was adopted as [`Adopt::Modified`] and never saved since.
     ///
     /// **Exposed from Rust rather than tracked in JS** (§5): the model is here,
     /// so a second dirty bit in the chrome would be a second answer to one
@@ -4022,7 +4104,9 @@ impl Aurora {
     /// "Saved" means [`saveDocument`](Aurora::save_document) and not
     /// [`snapshotDocument`](Aurora::snapshot_document): an autosave that
     /// answered `false` here would tell a user whose file is out of date that
-    /// there is nothing to save (`F3a`).
+    /// there is nothing to save (`F3a`). A document *recovered* from those
+    /// autosaves answers `true` from its first frame, for the same reason one
+    /// step further out — the bytes are newer than any file (`F3b`).
     ///
     /// A camera move alone never reports `true` (P4) — the camera is not in the
     /// [`Snapshot`] this compares.
