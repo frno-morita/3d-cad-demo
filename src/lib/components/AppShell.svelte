@@ -2,6 +2,7 @@
   import { aurora } from "$lib/aurora/state.svelte";
   import CommandLine from "./CommandLine.svelte";
   import ObjectPanel from "./ObjectPanel.svelte";
+  import RecoveryPrompt from "./RecoveryPrompt.svelte";
   import SnapBar from "./SnapBar.svelte";
   import Toolbar from "./Toolbar.svelte";
   import Viewport from "./Viewport.svelte";
@@ -26,7 +27,7 @@
     // Ctrl+Alt+Z stays free for whatever wants it. `key` is lower-cased because
     // a shifted `z` arrives as `Z`.
     if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
-    if (!aurora.ready) return;
+    if (!aurora.ready || aurora.recovery) return;
 
     const key = event.key.toLowerCase();
     // Ctrl+Y as well as Ctrl+Shift+Z: the first is the Windows convention and
@@ -51,13 +52,33 @@
   // document was saved stops prompting. A second dirty bit kept here is the one
   // thing §5 rules out by name.
   //
+  // Since `F3` an autosave is a save, so `modified` alone would go quiet the
+  // moment one is *encoded* — but the encode and the OPFS write are separate
+  // steps, and between them those bytes exist nowhere durable. That window is
+  // `autosavePending`, and it warns too; once the write lands, closing is
+  // genuinely safe and the recovery prompt is what brings the work back.
+  //
   // `preventDefault()` is the modern spelling and `returnValue` the one older
   // browsers honour; the text is the browser's either way, and nothing here can
   // change it.
   function onbeforeunload(event: BeforeUnloadEvent) {
-    if (!aurora.modified) return;
+    if (!aurora.modified && !aurora.autosavePending) return;
     event.preventDefault();
     event.returnValue = "";
+  }
+
+  // Two of P8's three autosave triggers (`F3`); the timers live in the state
+  // layer. Blur catches switching to another window, `visibilitychange` the
+  // tab being hidden or closed — on close it fires after `beforeunload`, so
+  // the encode still happens even when the user was not asked. Both are
+  // best-effort by nature and `autosaveNow` skips itself when there is
+  // nothing to write, so firing them freely costs nothing.
+  function onblur() {
+    void aurora.autosaveNow();
+  }
+
+  function onvisibilitychange() {
+    if (document.visibilityState === "hidden") void aurora.autosaveNow();
   }
 
   // Drag-and-drop of a document onto the window (§5).
@@ -103,7 +124,8 @@
   }
 </script>
 
-<svelte:window {onkeydown} {onbeforeunload} {ondragover} {ondragleave} {ondrop} />
+<svelte:window {onkeydown} {onbeforeunload} {onblur} {ondragover} {ondragleave} {ondrop} />
+<svelte:document {onvisibilitychange} />
 
 <div class="relative flex h-screen w-screen flex-col overflow-hidden">
   <!--
@@ -135,5 +157,9 @@
     >
       Drop an .aurora document to open it
     </div>
+  {/if}
+
+  {#if aurora.recovery}
+    <RecoveryPrompt offer={aurora.recovery} />
   {/if}
 </div>

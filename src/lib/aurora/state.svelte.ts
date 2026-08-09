@@ -25,6 +25,17 @@ import type { ObjectHandle, ObjectSummary, PromptState } from "../../../pkg/auro
 // `Projection` and `StandardView` and would be the tidier door, but it is not
 // this row's file.
 import { PromptKey, PromptMode, SnapKind } from "../../../pkg/aurora.js";
+import {
+  acquireDocumentLock,
+  AutosaveScheduler,
+  evictForQuota,
+  findRecovery,
+  openDocumentStore,
+  pruneRevisions,
+  type DocumentLock,
+  type DocumentStore,
+  type RevisionInfo,
+} from "./persistence";
 
 export type Status = "idle" | "initializing" | "ready" | "unsupported" | "error";
 
@@ -178,9 +189,11 @@ function readPrompt(raw: PromptState | undefined): Prompt {
 //
 // It is a class rather than four loose functions because there is one piece of
 // state to keep: the handle a save picker returned, which is what makes the
-// *second* Save silent. That is also the seam `F3` slots into — an OPFS
-// `DocumentStore` is another implementation of `Destination` and another source
-// of `PickedFile`, so autosave and recovery land here rather than in the menu.
+// *second* Save silent. `F3` slotted in beside it as promised, without touching
+// the menu: recovery arrives as another source of `PickedFile` (`#adopt` cannot
+// tell a restored autosave from a picked file), and autosave writes through the
+// `DocumentStore` seam in `persistence.ts` rather than through `Destination`,
+// because a background write has no picker, no download and no name to ask for.
 // ---------------------------------------------------------------------------
 
 /** A file the user chose, as bytes plus the name to show. */
@@ -502,19 +515,44 @@ function mintDocumentId(): Uint8Array {
   return bytes;
 }
 
+/** `mintDocumentId`'s sixteen bytes as the hex string the storage layer keys on. */
+function hexId(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 /**
- * How a document restored on boot arrives, when something can restore one.
+ * A storage lineage id for a document whose real identity is out of reach.
+ *
+ * The UUID inside an *opened* file cannot be read here: the boundary has no
+ * `documentId()` accessor, and parsing the bytes to find it would make the
+ * chrome a second parser (PERSISTENCE.md §3, layer C). So an opened document
+ * autosaves under a surrogate minted at open time — which means two opens of
+ * one file are two lineages in the store. Filed as a boundary gap rather than
+ * worked around here; a document born in this app keys by its true UUID.
+ */
+function mintStorageId(): string {
+  return hexId(mintDocumentId());
+}
+
+/**
+ * The recovery question, as the prompt renders it: what would be restored,
+ * and from when. Answered through `AuroraState.respondToRecovery`.
+ */
+export interface RecoveryOffer {
+  readonly name: string;
+  /** Wall-clock ms of the autosave's write; 0 when the backend lost it. */
+  readonly savedAt: number;
+}
+
+/**
+ * How a document restored on boot arrives, when a *caller* holds the bytes.
  *
  * **The seam that makes the starter scene conditional** (§5: "opening on boot
- * suppresses the seed"). Nothing implements it yet, and the point of the branch
- * existing before anything takes it is that its *precedence* over the seed is
- * settled and read on every boot rather than retrofitted.
- *
- * `F3` has two ways in and neither needs a new one: it owns this file, so its
- * `DocumentStore` can be consulted directly inside `#openOnBoot`, and this
- * parameter is for a caller that already holds the bytes. It will want the
- * first — `Viewport.svelte` makes the `attach` call and is **not** in `F3`'s
- * `files`, so the argument cannot be passed from there.
+ * suppresses the seed"). `F3` took the other way in — `#openOnBoot` consults
+ * the `DocumentStore` directly, because `Viewport.svelte` makes the `attach`
+ * call and was not `F3`'s to edit — so this parameter remains what it was
+ * filed as: the hook for a future caller that already has bytes in hand, and
+ * it takes precedence over the store's recovery offer when both exist.
  */
 export type RestoreDocument = () => Promise<PickedFile | null>;
 
@@ -634,9 +672,58 @@ export class AuroraState {
   fileError = $state<string | null>(null);
   /** Whether a picker or a write is in flight, so the File buttons can wait. */
   fileBusy = $state(false);
+  /**
+   * The recovery question boot is waiting on, or `null` outside that moment.
+   *
+   * Non-null exactly while `#recoverFromStore` awaits an answer, which is
+   * before any document exists — so the prompt component renders over an
+   * empty viewport, and everything else that could write storage
+   * (`autosaveNow`) declines to run until it is answered.
+   */
+  recovery = $state<RecoveryOffer | null>(null);
 
   #aurora: Aurora | null = null;
   #files = new DocumentFiles();
+
+  // -------------------------------------------------------------------------
+  // Autosave and recovery (`F3`): the storage seam under `DocumentFiles`.
+  //
+  // One deliberate semantic is decided here and inherited by everything below:
+  // **an autosave is a save.** The boundary's one encoder, `saveDocument`,
+  // marks the document unmodified and bumps its revision as it produces the
+  // bytes (`F2`), and this row may not change Rust — so after an autosave the
+  // dirty flag reads clean. That is also what makes P8's skip-write exact
+  // rather than a hash: `isModified()` compares the `Snapshot` against the
+  // last save of any kind, the `Snapshot` carries DOC+TOPO content and no
+  // camera, so `modified === false` *is* "the critical chunks are unchanged"
+  // (P4) — an autosave never fires for a camera move, and never writes the
+  // same model twice. The cost, stated: the dirty dot and `beforeunload` now
+  // mean "not yet in any durable copy" rather than "differs from your file".
+  // The boundary row that would restore the distinction (a read-only encoder)
+  // is filed, not smuggled in here.
+  // -------------------------------------------------------------------------
+
+  /** The storage seam, or `null` when this browser cannot provide one. */
+  #store: DocumentStore | null = null;
+  /** The open document's storage lineage; `null` until a document exists. */
+  #storageId: string | null = null;
+  /** The next revision number to mint for `#storageId`. Monotone, not gapless. */
+  #nextRevision = 1;
+  /** The single-writer lock for `#storageId`; `null` while one is in flight. */
+  #lock: DocumentLock | null = null;
+  #scheduler = new AutosaveScheduler(() => void this.autosaveNow());
+  /**
+   * An encoded autosave that has not reached storage yet.
+   *
+   * Held because the encode already marked the document clean, so nothing
+   * would retry a failed write: the dirty flag cannot re-raise it. Kept until
+   * a write succeeds or the lineage changes; `beforeunload` treats it as
+   * unsaved work, because it is.
+   */
+  #pendingAutosave: { revision: number; bytes: DocumentBytes; name: string } | null = null;
+  /** Reentrancy guard: blur and a timer can both call `autosaveNow`. */
+  #autosaveBusy = false;
+  #recoveryDecision: ((accept: boolean) => void) | null = null;
 
   get ready(): boolean {
     return this.status === "ready" && this.#aurora !== null;
@@ -646,10 +733,10 @@ export class AuroraState {
    * Initialize the renderer against `canvas`. Safe to call once per canvas.
    *
    * `restore` is how a document opens on boot, and passing none means none was
-   * restored — in which case a new document is started, which is what brings up
-   * the starter scene. **The seed is bound to "new document", not to "boot"**
-   * (§5), so the day `F3` restores an autosave the scene it restores is not
-   * quietly stacked on top of three demo shapes.
+   * restored — in which case the document store is consulted (`F3`) and only
+   * then is a new document started, which is what brings up the starter scene.
+   * **The seed is bound to "new document", not to "boot"** (§5), so a restored
+   * autosave is not quietly stacked on top of three demo shapes.
    */
   async attach(canvas: HTMLCanvasElement, restore?: RestoreDocument): Promise<void> {
     if (this.status === "initializing" || this.status === "ready") return;
@@ -665,10 +752,14 @@ export class AuroraState {
       this.#aurora = aurora;
       aurora.start();
       this.status = "ready";
-      await this.#openOnBoot(restore);
-      this.refreshPrompt();
+      // App state before document state: `#openOnBoot` can wait on the
+      // recovery prompt for as long as the user leaves it open, and the snap
+      // bar and view toggles should not show guesses meanwhile. Both read
+      // settings no document change touches.
       this.refreshPointerSettings();
       this.refreshViewMode();
+      await this.#openOnBoot(restore);
+      this.refreshPrompt();
     } catch (error) {
       this.status = "error";
       this.errorMessage = error instanceof Error ? error.message : String(error);
@@ -967,9 +1058,13 @@ export class AuroraState {
   newDocument(): void {
     if (!this.#discardUnsavedWork("Start a new document")) return;
     this.#tryFileOperation("Could not start a new document", () => {
-      this.#aurora?.newDocument(mintDocumentId(), Date.now());
+      const id = mintDocumentId();
+      this.#aurora?.newDocument(id, Date.now());
       this.#files.forget();
       this.fileName = DEFAULT_FILE_NAME;
+      // The one case where the storage lineage and the identity in the file
+      // agree exactly (§4.3.6): both are this minting.
+      this.#rekeyStorage(hexId(id), 1);
       this.#afterDocumentChange();
       this.zoomToFit();
     });
@@ -982,6 +1077,9 @@ export class AuroraState {
       const picked = await this.#files.open();
       if (picked === null) return;
       this.#adopt(picked);
+      // After a successful adopt only: a refused file leaves the open
+      // document, whose lineage must survive with it.
+      this.#rekeyStorage(mintStorageId(), 1);
     });
   }
 
@@ -1000,6 +1098,7 @@ export class AuroraState {
       // to put them rather than overwriting whatever was picked last.
       this.#files.forget();
       this.#adopt({ name, bytes });
+      this.#rekeyStorage(mintStorageId(), 1);
     });
   }
 
@@ -1026,9 +1125,15 @@ export class AuroraState {
       if (destination === null) return;
       const bytes = this.#aurora?.saveDocument(Date.now());
       if (bytes === undefined) return;
-      await destination.write(copyOf(bytes));
+      const copy = copyOf(bytes);
+      await destination.write(copy);
       this.fileName = destination.name;
       this.#afterDocumentChange();
+      // The same bytes, retained in the store (P8: "the last explicit save").
+      // This copy is the baseline recovery compares autosaves against, and a
+      // failure to keep it must not turn a save that reached the user's file
+      // into a reported failure — hence off the await path, warning only.
+      void this.#storeSavedCopy(copy);
     });
   }
 
@@ -1074,22 +1179,271 @@ export class AuroraState {
   /**
    * Restore on boot, or start a new document — never both.
    *
-   * A restore that throws is reported and falls through to a new document: a
-   * damaged autosave must not leave the app with no document at all.
+   * Three sources in precedence order: a caller-supplied `restore` hook, the
+   * document store's recovery offer (`F3`), and a fresh document with the
+   * starter scene in it. A restore that throws is reported and falls through:
+   * a damaged autosave must not leave the app with no document at all.
    */
   async #openOnBoot(restore?: RestoreDocument): Promise<void> {
+    // Opened before any branch, because every path after this may write to
+    // it — including the fresh document the last line starts.
+    this.#store = await openDocumentStore();
     if (restore) {
       try {
         const restored = await restore();
         if (restored) {
           this.#adopt(restored);
+          this.#rekeyStorage(mintStorageId(), 1);
           return;
         }
       } catch (error) {
         this.#reportFileError("Could not restore the last document", error);
       }
     }
+    try {
+      if (await this.#recoverFromStore()) return;
+    } catch (error) {
+      this.#reportFileError("Could not check for autosaved work", error);
+    }
     this.newDocument();
+  }
+
+  /**
+   * Offer the newest autosaved-but-never-saved work, and restore it if taken.
+   *
+   * `false` — sending boot on to a fresh document — for every way there is
+   * nothing to do: no store, no candidate (§5: a document whose newest
+   * revision is its explicit save has nothing to recover), another tab
+   * holding the document's lock, a declined prompt, or bytes that no longer
+   * load. Declining discards the candidate's autosaves, so the question is
+   * asked once rather than on every boot forever; the last explicit save
+   * stays, mirroring the file the user holds.
+   */
+  async #recoverFromStore(): Promise<boolean> {
+    const store = this.#store;
+    if (store === null) return false;
+    const revisions = await store.list();
+    const candidate = findRecovery(revisions);
+    if (candidate === null) return false;
+
+    // Before the prompt, not after: if another tab is already autosaving this
+    // document, the work is alive over there and this tab has nothing to
+    // recover — asking would offer a stale copy of an open document.
+    const lock = await acquireDocumentLock(candidate.documentId);
+    if (lock.state === "busy") return false;
+
+    const accepted = await new Promise<boolean>((resolve) => {
+      this.#recoveryDecision = resolve;
+      this.recovery = {
+        name: candidate.name || DEFAULT_FILE_NAME,
+        savedAt: candidate.savedAt,
+      };
+    });
+    this.recovery = null;
+    this.#recoveryDecision = null;
+
+    if (!accepted) {
+      if (lock.state === "held") lock.release();
+      await this.#discardAutosaves(store, candidate.documentId, revisions);
+      return false;
+    }
+
+    try {
+      const bytes = await store.read(candidate.documentId, candidate.revision);
+      // Restored bytes carry no writable handle; the next Save asks where to
+      // put them. `#adopt` re-reads everything else from the core.
+      this.#files.forget();
+      this.#adopt({ name: candidate.name || DEFAULT_FILE_NAME, bytes });
+    } catch (error) {
+      this.#reportFileError("Could not restore the autosaved document", error);
+      if (lock.state === "held") lock.release();
+      return false;
+    }
+
+    const newest = revisions
+      .filter((info) => info.documentId === candidate.documentId)
+      .reduce((max, info) => Math.max(max, info.revision), 0);
+    this.#rekeyStorage(candidate.documentId, newest + 1, lock);
+    return true;
+  }
+
+  /** Answer the recovery prompt. A no-op outside the moment it is shown. */
+  respondToRecovery(accept: boolean): void {
+    this.#recoveryDecision?.(accept);
+  }
+
+  /** Drop a declined candidate's autosaves, keeping its last explicit save. */
+  async #discardAutosaves(
+    store: DocumentStore,
+    documentId: string,
+    revisions: readonly RevisionInfo[],
+  ): Promise<void> {
+    const doomed = revisions.filter(
+      (info) => info.documentId === documentId && info.kind === "autosave",
+    );
+    for (const info of doomed) {
+      try {
+        await store.remove(documentId, info.revision);
+      } catch (error) {
+        console.warn("Aurora: could not discard an autosave revision", error);
+      }
+    }
+  }
+
+  /**
+   * Whether an encoded autosave is still on its way to storage.
+   *
+   * `beforeunload` reads this beside `modified`: the encode already marked
+   * the document clean, so until the write lands these bytes are the only
+   * copy of that work anywhere — closing the tab now would lose it silently.
+   */
+  get autosavePending(): boolean {
+    return this.#pendingAutosave !== null;
+  }
+
+  /**
+   * Encode and store an autosave revision now, if there is anything to store.
+   *
+   * The three P8 triggers all land here: the scheduler's 30 s idle and 2 min
+   * ceiling timers, and the shell's blur/`visibilitychange`. The skip-write
+   * is the `modified` check — see the field block above for why that *is*
+   * P4's critical-chunk comparison — so callers fire it freely.
+   *
+   * Skipped entirely while a file operation is in flight (`fileBusy`): a save
+   * picker blurs the window, and an autosave sneaking between its
+   * destination-resolve and its encode would race the explicit save's own
+   * bytes. `#whileBusy` re-arms the scheduler when the operation ends.
+   */
+  async autosaveNow(): Promise<void> {
+    if (!this.ready || this.fileBusy || this.recovery !== null) return;
+    if (this.#autosaveBusy || !this.#storeWritable()) return;
+    this.#autosaveBusy = true;
+    try {
+      if (this.modified) {
+        let bytes: Uint8Array;
+        try {
+          bytes = this.#aurora?.saveDocument(Date.now()) ?? new Uint8Array();
+        } catch (error) {
+          // A document the format cannot hold yet. Surfaced, not swallowed:
+          // the user should know autosave is not protecting this drawing.
+          this.#reportFileError("Could not autosave", error);
+          return;
+        }
+        if (bytes.length === 0) return;
+        this.#scheduler.noteClean();
+        this.modified = this.#aurora?.isModified() ?? false;
+        this.#pendingAutosave = {
+          // An unflushed predecessor never reached storage, so its number is
+          // still free — reusing it keeps "newest revision" meaning newest.
+          revision: this.#pendingAutosave?.revision ?? this.#nextRevision++,
+          bytes: copyOf(bytes),
+          name: this.fileName,
+        };
+      }
+      await this.#flushAutosave();
+    } finally {
+      this.#autosaveBusy = false;
+    }
+  }
+
+  /**
+   * Push the pending autosave into the store, keeping it on any failure.
+   *
+   * Failures stay in the console rather than `fileError`: a background write
+   * that will be retried on the next trigger is not something the user can
+   * act on, where `autosaveNow`'s encode refusal is.
+   */
+  async #flushAutosave(): Promise<void> {
+    const pending = this.#pendingAutosave;
+    const store = this.#store;
+    const documentId = this.#storageId;
+    if (pending === null || store === null || documentId === null) return;
+    try {
+      await evictForQuota(store, documentId, pending.bytes.byteLength);
+      await store.write(
+        { documentId, revision: pending.revision, kind: "autosave", name: pending.name },
+        pending.bytes,
+      );
+    } catch (error) {
+      console.warn("Aurora: autosave could not be written; kept to retry", error);
+      return;
+    }
+    this.#pendingAutosave = null;
+    try {
+      await pruneRevisions(store, documentId);
+    } catch (error) {
+      console.warn("Aurora: could not prune old autosave revisions", error);
+    }
+  }
+
+  /** Retain an explicit save's bytes in the store (P8). Never user-visible. */
+  async #storeSavedCopy(bytes: DocumentBytes): Promise<void> {
+    const store = this.#store;
+    const documentId = this.#storageId;
+    if (store === null || documentId === null || !this.#storeWritable()) return;
+    // Whatever autosave was still unflushed is strictly older than this save
+    // and can never be offered for recovery again; the save supersedes it.
+    this.#pendingAutosave = null;
+    const stamp = {
+      documentId,
+      revision: this.#nextRevision++,
+      kind: "save" as const,
+      name: this.fileName,
+    };
+    try {
+      await evictForQuota(store, documentId, bytes.byteLength);
+      await store.write(stamp, bytes);
+      await pruneRevisions(store, documentId);
+    } catch (error) {
+      console.warn("Aurora: could not keep a copy of the save in browser storage", error);
+    }
+  }
+
+  /**
+   * Whether this tab may write `#storageId`'s lineage.
+   *
+   * `busy` is another tab holding the document — never write. A `null` lock
+   * is one still in flight, which only lasts moments; declining to write
+   * during them is cheaper than writing before the answer arrives.
+   * `unsupported` writes unguarded, stated in `DocumentLock`'s own terms.
+   */
+  #storeWritable(): boolean {
+    return (
+      this.#store !== null &&
+      this.#storageId !== null &&
+      this.#lock !== null &&
+      this.#lock.state !== "busy"
+    );
+  }
+
+  /**
+   * The open document changed identity: point storage at the new lineage.
+   *
+   * Drops any unflushed autosave — it captured the document being left, which
+   * was either saved or discarded on the user's own say-so to get here — and
+   * swaps the single-writer lock. `lock` is passed when the caller already
+   * holds one (recovery); otherwise one is acquired in the background, and
+   * `#storeWritable` declines to write until it lands.
+   */
+  #rekeyStorage(documentId: string, nextRevision: number, lock?: DocumentLock): void {
+    this.#storageId = documentId;
+    this.#nextRevision = nextRevision;
+    this.#pendingAutosave = null;
+    const previous = this.#lock;
+    if (previous !== null && previous.state === "held") previous.release();
+    this.#lock = lock ?? null;
+    if (lock === undefined) void this.#acquireLock(documentId);
+  }
+
+  async #acquireLock(documentId: string): Promise<void> {
+    const lock = await acquireDocumentLock(documentId);
+    // The document may have changed again while the request was in flight;
+    // a lock for a lineage this tab has already left is released, not kept.
+    if (this.#storageId !== documentId) {
+      if (lock.state === "held") lock.release();
+      return;
+    }
+    this.#lock = lock;
   }
 
   /**
@@ -1106,8 +1460,17 @@ export class AuroraState {
     return globalThis.confirm(`${action} and discard unsaved changes?`);
   }
 
-  /** Run a file operation, reporting a refusal instead of throwing it. */
+  /**
+   * Run a file operation, reporting a refusal instead of throwing it.
+   *
+   * Both halves refuse while the recovery prompt is open: the overlay blocks
+   * the pointer, but keyboard focus can still reach a File button, and a
+   * document adopted *under* the prompt would be silently replaced the moment
+   * the pending answer arrives. The prompt's own path runs only after the
+   * answer clears `recovery`, so it is never caught by its own guard.
+   */
   #tryFileOperation(what: string, run: () => void): void {
+    if (this.recovery !== null) return;
     try {
       this.fileError = null;
       run();
@@ -1118,7 +1481,7 @@ export class AuroraState {
 
   /** The async half of `#tryFileOperation`, with the buttons disabled meanwhile. */
   async #whileBusy(what: string, run: () => Promise<void>): Promise<void> {
-    if (this.fileBusy) return;
+    if (this.fileBusy || this.recovery !== null) return;
     this.fileBusy = true;
     try {
       this.fileError = null;
@@ -1127,6 +1490,10 @@ export class AuroraState {
       this.#reportFileError(what, error);
     } finally {
       this.fileBusy = false;
+      // An autosave trigger that fired during the operation was skipped
+      // (`autosaveNow` declines while busy); re-arm so that dirt is not left
+      // waiting for an edit that may never come.
+      if (this.modified) this.#scheduler.noteChange();
     }
   }
 
@@ -1156,6 +1523,12 @@ export class AuroraState {
   #afterModelChange(): void {
     this.refreshObjects();
     this.modified = this.#aurora?.isModified() ?? false;
+    // The autosave clock reads the same answer (P8's triggers are edits, not
+    // keystrokes): each dirty read restarts the idle timer, the first arms
+    // the ceiling, and a clean read — a save, an undo back to saved — stands
+    // both down.
+    if (this.modified) this.#scheduler.noteChange();
+    else this.#scheduler.noteClean();
   }
 
   /** Re-read everything about the document that the chrome displays. */

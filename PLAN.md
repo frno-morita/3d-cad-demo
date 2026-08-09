@@ -10157,7 +10157,7 @@ because the call-site swap needs `crate/src/wasm_api.rs`, which `3.8`, `4.1` and
 scheduling call `IDEA-159` parks with the user, and this row should not make it
 by filing over it.
 
-### F3 — local-first complete: autosave, recovery, DocumentStore (filed 2026-08-08)
+### F3 — local-first complete: autosave, recovery, DocumentStore (filed 2026-08-08, done 2026-08-08)
 
 **Evidence.** PERSISTENCE.md §5 (the P8 policy) and §7.4 (the storage
 interface is the cloud seam).
@@ -10208,6 +10208,54 @@ stop and file it.
 
 **D12 room.** The interface IS the named extension point (PERSISTENCE.md
 §7.4): a cloud backend later implements the same five methods.
+
+**Shipped 2026-08-08** (`noctilucent.20260808-211946-126`). `DocumentStore`
+(five methods — `list/read/write/remove` per §3D plus `estimate`, which §7.4's
+"same five methods" was one short of naming, so quota stays behind the seam)
+with the OPFS backend, scheduler, retention, eviction, recovery scan and Web
+Locks in `src/lib/aurora/persistence.ts`; wiring and policy in
+`state.svelte.ts`; `RecoveryPrompt.svelte` over the shell; blur +
+`visibilitychange` triggers and a widened `beforeunload` in `AppShell.svelte`.
+Six judgement calls the next rows inherit:
+
+1. **An autosave is a save.** The boundary's only encoder marks the document
+   unmodified and bumps its revision, and this row could not change Rust — so
+   the P8 skip-write is not a hash but the exact comparison: `isModified()`
+   compares the `Snapshot` (DOC+TOPO content, no camera), so `modified ===
+   false` *is* "critical chunks unchanged" (P4), and the brief's "critical-chunk
+   hash `F2` did not build" turned out to be already built under another name.
+   The stated cost: the dirty dot and `beforeunload` now mean "not yet in any
+   durable copy", not "differs from your file" — `IDEA-168` is the boundary row
+   (a read-only encoder) that would restore the distinction if wanted.
+2. **The store's revision is the store's own sequence**, monotone per lineage,
+   minted chrome-side — never the `HEAD` revision inside the bytes, which
+   layer C forbids reading. A document born here keys by its true minted UUID;
+   an *opened* file autosaves under a surrogate lineage minted at open time,
+   because the boundary has no `documentId()` accessor (`IDEA-167`) — two opens
+   of one file are two lineages until that lands.
+3. **OPFS is feature-detected and its absence is a supported state**: no
+   `getDirectory`, no directory iteration, or no main-thread `createWritable`
+   (today's Safari) → `openDocumentStore()` returns `null`, autosave and
+   recovery are off, everything `F2` shipped behaves exactly as before. The
+   Safari path wants a worker + sync access handles — a new file, so a future
+   row, not a quiet workaround here.
+4. **Recovery is offered once per candidate.** Declining discards that
+   document's autosaves (its last explicit save stays); accepting continues the
+   lineage under its existing id and lock. A candidate whose bytes fail to load
+   is kept and re-offered — a transient failure must not delete the only copy
+   in existence. A document abandoned mid-session (New/Open over a clean,
+   autosaved document) is offered on a later boot too: its autosaves are work
+   that exists nowhere else, and one prompt is the conservative answer.
+5. **Locks are per-lineage, held for the tab's life** (`ifAvailable`, callback
+   parked on a promise): `busy` disables both the recovery offer and every
+   store write for that document; a missing Locks API writes unguarded rather
+   than disabling autosave. File operations refuse while the recovery prompt
+   is open — the overlay blocks the pointer but not keyboard focus.
+6. **The encode-to-write gap is held, not hidden**: `saveDocument` marks clean
+   before the OPFS write lands, so the encoded bytes are kept
+   (`#pendingAutosave`), retried on every later trigger, dropped on lineage
+   change, and `beforeunload` warns while they exist — otherwise a crash in
+   that window would lose work the UI had just called safe.
 
 ### F1b — the `DOC ` chunk must carry the curve arena (filed by `3.5`, 2026-08-08) done 2026-08-08
 
@@ -10579,7 +10627,7 @@ widening. Do not touch `crate/src/persist` or the tools.
 shape), a bounds helper that takes the arena (not the whole `Document`) grows a
 filter argument instead of moving.
 
-### TOOL-52 — `task.sh` mints ids, so filings stop colliding (promoted from `IDEA-148`, 2026-08-08)
+### TOOL-52 — `task.sh` mints ids, so filings stop colliding (promoted from `IDEA-148`, 2026-08-08) … done 2026-08-09
 
 **Evidence.** Ids in both TSVs are chosen by *reading the file*, so concurrent
 filings collide: two sessions filed `TOOL-33` on 2026-08-08 — `show` printed
@@ -10610,6 +10658,26 @@ exactly like `session`.
 
 **D12 room.** Key the reservation store by family so a third id family is an
 argument, not a rewrite.
+
+**Shipped** as `mint <task|idea> [who]` (`scripts/task.sh#cmd_mint`): mkdir on
+`.aurora/ids/<id>` is the allocation, so a lost race advances to the next
+number instead of sharing one; the floor (`scripts/task.sh#next_free_number`)
+scans both TSVs, the frozen archive, the whole of PLAN.md (a withdrawn id's
+only trace — `TOOL-51` re-measured), completion markers and prior records,
+over-counting on purpose because a burned number is free and a reissued one is
+the defect. The records are gitignored scratch like claims: a fresh clone
+forgets only numbers no committed file names, which collide with nothing.
+The gapless guarantee landed as the brief demanded, in two halves: a
+**same-day** record fills its slot and is listed in `lint`'s queue block
+("unfiled reservation(s) from today"), so the mint-to-append window is never
+red; an **older** unfiled record is reported — `idea-gap`, attributed to its
+minter, under the filed ceiling, and a new waivable **`mint-stale`** where
+that check cannot see (any `TOOL-<n>`, an `IDEA-<n>` beyond the ceiling).
+One trap found and pinned in the selftest: the landed-scan
+(`scripts/task.sh#scan_filed_sources`) must exclude `# lint-waive:` lines, or
+waiving a burned id writes the id into ideas.tsv, the record reads as landed,
+and the waiver that cleared the finding is reported stale. The family map is
+one `case` arm (kind → prefix), the D12 seam the brief named.
 
 ### F5 — DXF plan export (filed 2026-08-08) … done 2026-08-08
 

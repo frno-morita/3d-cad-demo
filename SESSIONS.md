@@ -13,6 +13,32 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`TOOL-52` done (as `birkeland.20260808-212258-1d7`): ids are
+allocated, not read.** `task.sh mint <task|idea> [who]` reserves the next
+`TOOL-<n>`/`IDEA-<n>` by mkdir on `.aurora/ids/<id>` (gitignored scratch); the
+floor scans both TSVs, archive, done markers, prior records and all of PLAN.md
+prose, so `TOOL-51` can never be reissued. Per the brief: a same-day unfiled
+reservation fills its gap-check slot and is listed in lint's queue block; an
+older one is a finding — attributed `idea-gap` under the ceiling, new waivable
+`mint-stale` beyond it. Next agent: mint before filing (both skills say where);
+the landed-scan excludes `# lint-waive:` lines or waiving a burn un-burns it.
+1164 tests pass (1085 lib, 7 gate, 32 purity, 8 registry_reachability, 11
+shaders, 5 undo, 16 doc).
+
+**2026-08-08** — **`F3` done (as `noctilucent.20260808-211946-126`): local-first
+complete.** `DocumentStore` (5 methods, `estimate` included) + OPFS backend,
+P8 scheduler, retention, quota eviction, recovery scan and Web Locks in new
+`src/lib/aurora/persistence.ts`; wiring in `state.svelte.ts`; new
+`RecoveryPrompt.svelte`; blur/`visibilitychange` triggers and widened
+`beforeunload` in `AppShell.svelte`. Core decision (PLAN F3 §Shipped): **an
+autosave is a save** — the only encoder marks clean, so the P4 skip-write is
+`isModified()` itself, and the dirty dot now means "in no durable copy".
+Next agent: opened files autosave under a *surrogate* lineage (no
+`documentId()` accessor — `IDEA-167`); a read-only encoder would restore
+dirty-vs-file semantics (`IDEA-168`); Safari (no main-thread `createWritable`)
+degrades to no autosave, wants a worker row. 1164 tests pass (1085 lib, 7
+gate, 32 purity, 8 registry_reachability, 11 shaders, 5 undo, 16 doc).
+
 **2026-08-08** — **`F5` done (as `patch.20260808-210351-e12`): the drafting
 tier exists.** `persist::export_dxf` writes an ASCII DXF (R2000) plan, split on
 `F5`'s D12 seam: `export/plan.rs` gathers linework, `export/dxf.rs` names it in
