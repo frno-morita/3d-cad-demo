@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`F7` done (as `surge.20260809-171504-87f`).** DXF import,
+parser half: `persist/import/dxf.rs` ships `import_dxf` (hostile bytes → typed
+`DxfImportError`, never a panic) and the neutral `DxfDrawing` — the five §6.5
+entities exact in f64 metres, OCS placed via `CPlane::from_normal`, `$INSUNITS`
+honoured or refused — plus `footprints()`: closed horizontal boundaries as flat
+rings for `Profile::polygon`, bulges/circles chorded at `ChordBudget` (D47).
+Disposition rule (module header): unsupported *curves* (SPLINE…) refuse by
+name; non-linework (TEXT, INSERT, meshes, paper space) skips onto a counted
+record. Round-trips `F5`'s own export. Next agent: the app hook is `F7a`
+(filed, blocked behind `F6b` in the `wasm_api.rs` chain) and touches nothing
+under `persist/`; unit *override* is the named D12 room. 1240 tests pass (1151
+lib, 7 gate, 32 purity, 16 registry_reachability, 11 shaders, 5 undo, 18 doc).
+
 **2026-08-09** — **`4.4` done (as `vortex.20260809-183709-da1`).** The gumball's
 two pixel constants are screen (CSS) px now, scaled at the call site by
 `acquire.device_pixel_ratio()`: `gumball_pick` converts
