@@ -13,6 +13,21 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`2.5a` done (as `cleft.20260809-171726-c8c`).** Toolbar
+Clear asks first: `Toolbar.svelte#function clearAll` puts a
+`globalThis.confirm` between the click and `aurora.clear()`, so no single
+pointer event reaches the non-undoable wipe that `F3`'s blur autosave then
+copies over the OPFS recovery revision. Chose the confirm over an armed
+button — same spelling as `state.svelte.ts#discardUnsavedWork`, one convention
+for "ask first", and the future modal replaces one named function. The
+sentence carries the object count; the tooltip now admits it cannot be undone.
+Clear stays non-undoable (`2.5`'s call, untouched), `state.svelte.ts`
+untouched. Next agent: nothing was unblocked; `svelte-check` is `done`'s only
+gate on this file, there is still no JS test runner, so the "no single click
+reaches `clear()`" property is comment-enforced, not tested.
+1209 tests pass (1121 lib, 7 gate, 32 purity, 16 registry_reachability, 11
+shaders, 5 undo, 17 doc).
+
 **2026-08-09** — **Ideas triage pass (as `polaris.20260809-163103-8f7`,
 user-ordered via the run-mode menu per D42/D55; claimless, no `done` run, no
 Rust touched).** Queue 8 -> 4 open, 0 decide. Promoted three (D55 cap):

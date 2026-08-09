@@ -10813,7 +10813,7 @@ is one object by design and `4.1` documents the additive path (`selectMore`).
 **D12 room.** `SelAll` over a filter (class, level) arrives as arguments to an
 existing command, not new commands — reserve nothing else.
 
-### 2.5a — Toolbar Clear asks first (promoted from `IDEA-170`, 2026-08-09)
+### 2.5a — Toolbar Clear asks first (promoted from `IDEA-170`, 2026-08-09) done 2026-08-09
 
 **Evidence.** `src/lib/components/Toolbar.svelte`'s Clear button is
 `onclick={() => aurora.clear()}` — one un-confirmable click. `2.5` decided
@@ -10838,6 +10838,16 @@ comment that the row already fills a 1440 px window: add no button.
 
 **D12 room.** A future in-app modal system replaces `window.confirm` at this
 one call site; nothing else is reserved.
+
+**Shipped (2026-08-09).** `globalThis.confirm`, in one named
+`Toolbar.svelte#function clearAll` the future modal replaces whole — the
+spelling `state.svelte.ts`'s own discard-unsaved-work prompt already uses, so
+the chrome has one convention for "ask first" rather than two. The armed-button
+option was declined in the file's comment: arming is a hidden mode on a row
+with no width to relabel, and an accidental double-click lands its second click
+in the armed state. The sentence names the count (`Delete all 14 objects? This
+cannot be undone.`), which is what tells a mis-click from an intended wipe; the
+tooltip now says it cannot be undone. Clear stays non-undoable.
 
 ### 2.6 — the ObjectPanel shows and sets the selection (filed by `F4c`'s session from the usability evaluation, 2026-08-09)
 

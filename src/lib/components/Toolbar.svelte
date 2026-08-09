@@ -73,6 +73,46 @@
   const projectionValue = $derived(
     aurora.projection === Projection.Orthographic ? "orthographic" : "perspective",
   );
+
+  // Clear asks first, because it is the one control on this bar whose mistake
+  // has no path back.
+  //
+  // Two mechanisms compose into that: `2.5` decided Clear keeps its label's
+  // promise, and the core's `clear_objects` rebases the undo ring, so Ctrl+Z
+  // cannot bring the objects back; then `F3`'s blur autosave writes the
+  // emptied document over the OPFS recovery copy the moment the tab loses
+  // focus. A mis-click plus a tab switch therefore destroys unsaved work
+  // permanently. This function is only the interlock — Clear stays
+  // non-undoable, which is `2.5`'s call and not reopened here.
+  //
+  // **`globalThis.confirm` and not a modal.** The chrome has no dialog
+  // primitive and adding a package for one is what D22 refuses;
+  // `state.svelte.ts`'s own discard-unsaved-work prompt already answers this
+  // question the same way, so this is the established spelling rather than a
+  // second convention. A future in-app modal system replaces this one call and
+  // nothing else — which is why the call sits in a named function instead of
+  // inline in the handler.
+  //
+  // **Not a two-step armed button.** Arming is a hidden mode on a row that has
+  // no width to relabel (see the draw-toolbar comment below), and the second
+  // click of an accidental double-click lands straight in it — which is the
+  // gesture being defended against.
+  //
+  // The count is in the sentence because it is what distinguishes a mis-click
+  // from an intended wipe: "Delete all 14 objects" is recognisable in a way
+  // "Are you sure?" is not.
+  //
+  // Cancel returns without touching the model, the undo ring or storage. A
+  // browser that fires window blur for its own dialog will run `F3`'s autosave
+  // while the prompt is up, but that captures the model *as it still stands* —
+  // the same write a tab switch would have made a moment earlier, and the
+  // state worth recovering either way.
+  function clearAll() {
+    const count = aurora.objects.length;
+    const objects = count === 1 ? "1 object" : `${count} objects`;
+    if (!globalThis.confirm(`Delete all ${objects}? This cannot be undone.`)) return;
+    aurora.clear();
+  }
 </script>
 
 <header
@@ -172,9 +212,9 @@
   <Button
     variant="ghost"
     size="sm"
-    title="Remove every object from the scene"
+    title="Remove every object from the scene; asks first, and cannot be undone"
     disabled={!aurora.ready || aurora.objects.length === 0}
-    onclick={() => aurora.clear()}
+    onclick={clearAll}
   >
     <Trash2 />
     Clear
