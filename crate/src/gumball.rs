@@ -93,11 +93,25 @@ const ARC_SEGMENTS: usize = 12;
 /// receive a singular transform and has nothing to special-case.
 const MIN_SCALE_FACTOR: f64 = 1e-4;
 
-/// Pointer tolerance in device pixels, matching the Phase 3 snap budget.
+/// Pointer tolerance in **screen (CSS) pixels** (`4.4`), matching the Phase 3
+/// snap budget — the unit that feel is tuned in, and the same value as
+/// [`Snapper::DEFAULT_RADIUS_PX`](crate::snap::Snapper::DEFAULT_RADIUS_PX),
+/// which documents why grabbing a widget and capturing a point stay two
+/// separately adjustable constants.
+///
+/// **The caller scales it by the device pixel ratio.**
+/// [`Gumball::hit_test`] measures distances in the pixel space its
+/// `world_per_pixel` argument names, which at the app boundary is *device*
+/// pixels ([`Gumball::world_per_pixel`]) — so a caller in that space multiplies
+/// this constant by the ratio before passing it, exactly as
+/// `command::acquire::Acquire` does for the snapper. At ratio 1.0 the two units
+/// coincide, which is how an unscaled radius grabbed correctly on 1x displays
+/// and at half feel on 2x ones (`3.9`, `4.4`).
 ///
 /// Not a widget dimension: it describes the input device, not the drawing, which
 /// is why [`Gumball::hit_test`] takes it as an argument instead of deriving it
-/// from `size_px`.
+/// from `size_px` — and it is what makes the ratio a caller-side fix rather than
+/// a change to the widget's geometry, whose single scale is `4.0`'s rule.
 pub const DEFAULT_PICK_RADIUS_PX: f64 = 10.0;
 
 /// One of the frame's three axes. Not a raw index (invariant 7's reasoning

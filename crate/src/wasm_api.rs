@@ -320,8 +320,13 @@ const GUMBALL_AXIS_COLORS: [[f32; 4]; 3] = [
 /// when the pointer is moving and the widget is not what the user is looking at.
 const GUMBALL_ACTIVE_COLOR: [f32; 4] = [1.0, 0.85, 0.25, 1.0];
 
-/// Half-width of the square drawn at a scale handle's marker point, in device
-/// pixels.
+/// Half-width of the square drawn at a scale handle's marker point, in
+/// **screen (CSS) pixels** (`4.4`).
+///
+/// Scaled by the device pixel ratio at the draw site, the way
+/// [`SNAP_MARKER_HALF_PX`] is: the widget's metres-per-pixel is metres per
+/// *device* pixel, so an unscaled 4 drew the scale squares at half size on a 2x
+/// display while the snap marker beside them was full size.
 ///
 /// **Converted through the widget's own metres-per-pixel, not through
 /// [`OrbitCamera::pixels_per_metre_at`] at the marker's position.** That is
@@ -2734,17 +2739,21 @@ impl App {
     /// [`gumball::DEFAULT_PICK_RADIUS_PX`] from every handle. The radius is
     /// converted from pixels by `hit_test` itself, which is why it is an
     /// argument there and not a widget dimension.
+    ///
+    /// **Screen px -> device px before it is passed** (`4.4`): the constant is
+    /// screen (CSS) pixels, while `world_per_pixel` — and therefore every
+    /// distance `hit_test` compares it against — is metres per *device* pixel,
+    /// so on a 2x display the unscaled constant grabbed at 5 screen px. The
+    /// ratio is `3.9`'s stored, validated one, read from [`Acquire`] rather than
+    /// kept a second time here, so it is already refreshed at construction and
+    /// on every resize.
     fn gumball_pick(&self, x_px: f64, y_px: f64) -> Option<(Gumball, Ray, HandleHit)> {
         let gumball = self.gumball()?;
         let (_, height_px) = self.viewport_px;
         let world_per_pixel = gumball.world_per_pixel(&self.camera, height_px)?;
         let ray = self.pointer_ray(x_px, y_px)?;
-        let hit = gumball.hit_test(
-            &ray,
-            world_per_pixel,
-            gumball::DEFAULT_PICK_RADIUS_PX,
-            &self.tol,
-        )?;
+        let radius_device_px = gumball::DEFAULT_PICK_RADIUS_PX * self.acquire.device_pixel_ratio();
+        let hit = gumball.hit_test(&ray, world_per_pixel, radius_device_px, &self.tol)?;
         Some((gumball, ray, hit))
     }
 
@@ -2820,11 +2829,14 @@ impl App {
             // A scale handle is a point, and a point is not a line: it is drawn
             // as a small screen-facing square, the same glyph the snap marker
             // uses. Sized by the widget's own scale, not by the depth of the
-            // marker — see `GUMBALL_MARKER_HALF_PX`.
+            // marker — see `GUMBALL_MARKER_HALF_PX`. Screen px -> device px (the
+            // unit `world_per_pixel` converts) -> metres, as `draw_preview`
+            // does for the snap marker (`4.4`).
             if let (Some(marker), Some((right, up))) = (shape.marker(), screen) {
+                let half_device_px = GUMBALL_MARKER_HALF_PX * self.acquire.device_pixel_ratio();
                 let ring = marker_ring(
                     origin.to_render(marker),
-                    world_per_pixel * GUMBALL_MARKER_HALF_PX,
+                    world_per_pixel * half_device_px,
                     right,
                     up,
                 );

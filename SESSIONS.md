@@ -13,6 +13,22 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-09** — **`4.4` done (as `vortex.20260809-183709-da1`).** The gumball's
+two pixel constants are screen (CSS) px now, scaled at the call site by
+`acquire.device_pixel_ratio()`: `gumball_pick` converts
+`DEFAULT_PICK_RADIUS_PX` before `hit_test` compares it against distances in
+`world_per_pixel`'s device-px space, and `draw_gumball` converts
+`GUMBALL_MARKER_HALF_PX` before the widget's world-per-pixel does — the same
+screen -> device -> metres order `draw_preview` uses, so marker and snap glyph
+finally agree on 2x. Docs on both constants say who scales, as `3.9` left
+`snap.rs`. No signature, geometry or test changed (brief's boundary). Next
+agent: the family's third member, `Gumball::DEFAULT_SIZE_PX` (88 *device* px),
+is still unscaled, so the whole widget is half physical size on 2x and the
+now-correct marker square is twice its intended fraction of it — filed to the
+idea queue, not the board, because inserting it into the user-ordered
+`wasm_api.rs` chain would block `F5b`. 1240 tests pass (1151 lib, 7 gate, 32
+purity, 16 registry_reachability, 11 shaders, 5 undo, 18 doc).
+
 **2026-08-09** — **`4.2` done (as `conjugate.20260809-182738-3dd`).** A press
 offers itself to the gumball first: `Viewport.svelte#onPointerDown` asks
 `gumballDragBegin` (plain left press only — right stays orbit/Enter, middle

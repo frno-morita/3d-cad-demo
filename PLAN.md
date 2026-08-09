@@ -11743,7 +11743,7 @@ its size early-return so `resize` re-reads the ratio. The gumball's
 `GUMBALL_MARKER_HALF_PX` / `DEFAULT_PICK_RADIUS_PX` stay device px — same
 family, out of this row's scope — filed as `4.4`.
 
-### 4.4 — the gumball's pixel constants are still device px (filed by `3.9`'s session, 2026-08-09)
+### 4.4 — the gumball's pixel constants are still device px (filed by `3.9`'s session, 2026-08-09) — done 2026-08-09
 
 **Evidence.** `3.9` scaled the *snap* radius and marker by the device pixel
 ratio and named this family in its brief. The gumball's two constants did not
@@ -11773,6 +11773,33 @@ the widget origin) is untouched — the input radius scales, the geometry does
 not. Do not add a ratio field anywhere; `Acquire` owns it. Ordered into the
 `wasm_api.rs` chain as `2.4 -> 4.4 -> F5b` (dep edge added on `F5b`), so it
 follows the user-ordered chain head rather than jumping it.
+
+**Resolution (done 2026-08-09).** Exactly the two caller-side multiplications
+the brief asked for, both reading `acquire.device_pixel_ratio()` and storing
+nothing: `crate/src/wasm_api.rs#fn gumball_pick` scales
+`crate/src/gumball.rs#DEFAULT_PICK_RADIUS_PX` into the device-pixel space
+`crate/src/gumball.rs#fn world_per_pixel` names before `hit_test` compares it,
+and `crate/src/wasm_api.rs#fn draw_gumball` scales `GUMBALL_MARKER_HALF_PX`
+before the widget's world-per-pixel converts it — the same screen px -> device
+px -> metres order `draw_preview` uses for the snap marker, so the two glyphs
+now agree at every ratio. Both constants are redocumented as screen (CSS) px
+and say who scales them, the way `3.9` left
+`crate/src/snap.rs#DEFAULT_RADIUS_PX`. No signature, no widget geometry and no
+test changed, as the brief required; the scaling arithmetic stays pinned in
+`crate/src/command/acquire.rs`.
+
+**One thing this row deliberately did not fix**, and it is the third member of
+the family: `crate/src/gumball.rs#DEFAULT_SIZE_PX` (88.0) is still documented
+and consumed as *device* px, so the whole widget draws at half physical size on
+a 2x display — and after this row the scale-handle square, now correctly 4
+screen px, is twice its intended fraction of that half-size arrow. The fix is
+caller-side again (`with_size_px` at the one construction site in
+`crate/src/wasm_api.rs#fn gumball`), but the brief's "the geometry does not
+[scale]" forbids it here, and unlike the two constants above it changes how
+large the widget *looks* — a design answer `4.0` should give, not a unit slip
+to correct in passing. Filed to the idea queue rather than as a board row: the
+`wasm_api.rs` chain is user-ordered and inserting a cosmetic row at its head
+would block `F5b` behind it.
 
 ### 2.4 — Zoom Extents unions the document's curves (promoted from `IDEA-165`, 2026-08-08) — done 2026-08-09
 
@@ -12059,7 +12086,7 @@ workflow GlobalId stability exists to protect.
 **Must not.** No changes under `crate/src/persist` — `F7` owns that directory
 for the DXF importer, and the export surface is complete. No `.ifczip`.
 
-### F7 — DXF import, the parser half (filed 2026-08-08)
+### F7 — DXF import, the parser half (filed 2026-08-08) … done 2026-08-09
 
 **Evidence.** PERSISTENCE.md §6.5: DXF in is the first importer —
 footprint polylines as drawing input for the trace-the-survey workflow.
