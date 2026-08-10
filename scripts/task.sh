@@ -3484,10 +3484,11 @@ cmd_commit() {
       printf 'finished-by: %s\n' "$who" >> "$marker"
       credited="$who"
     fi
-    # The D56 exception, and the FIRST of the ritual's three `git add`s (the
-    # others: new paths under the claim's own files, TOOL-58; your session-log
-    # fragment, D68): a pathspec commit refuses a path git has never seen, and
-    # the marker is always new.
+    # The D56 exception, and the FIRST of the ritual's four `git add`s (the
+    # others: new paths under the claim's own files, TOOL-58; new coordination
+    # rows under the queue directories, D69; your session-log fragment, D68):
+    # a pathspec commit refuses a path git has never seen, and the marker is
+    # always new.
     if ! git_locked add -- "$marker_rel"; then
       echo >&2
       printf '%s\n' "$GIT_LOCKED_OUT" >&2
@@ -3551,9 +3552,10 @@ cmd_commit() {
     done < <(untracked_under "$p")
   done < <(owned_paths "$id")
 
-  # D56's exception as TOOL-58 widened it: the SECOND of the ritual's three
-  # `git add`s (D68 adds the third, for your session-log fragment), over paths
-  # this claim owns and git has never seen.
+  # D56's exception as TOOL-58 widened it: the SECOND of the ritual's four
+  # `git add`s (D69 adds the third, for new coordination rows; D68 the fourth,
+  # for your session-log fragment), over paths this claim owns and git has
+  # never seen.
   #
   # A failure here is a warning, never a refusal. The marker's `git add` above
   # refuses because a commit without it leaves finished work reading as
@@ -3638,7 +3640,7 @@ cmd_commit() {
       case "$frag" in
         "SESSIONS.d/"*"-$stem."*".md"|"SESSIONS.d/"*"-$stem.md")
           if ! path_known_to_git "$frag"; then
-            # The ritual's THIRD and last `git add` (D68, widening D56 as
+            # The ritual's FOURTH and last `git add` (D68, widening D56 as
             # TOOL-58 did): a fragment is always new, and a pathspec commit
             # refuses a path git has never seen. Failure is a warning, exactly
             # as for a new source file -- refusing would strand the marker.

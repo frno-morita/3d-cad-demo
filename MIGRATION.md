@@ -31,8 +31,8 @@ in two worktrees. Details in D62.
 | A1 — SESSIONS.md → `SESSIONS.d/` | **done 2026-08-10** | `fjord.20260810-153122-d59`; D68; freeze not migration; `task.sh log`/`log path`; stem-matched staging in `commit` |
 | A2 — `ideas.d/` | **done 2026-08-10** | `skerry.20260810-155701-49b`; D69; one row per file, waivers → `.aurora/waivers`, no ordering semantics (oldest open id is `next up`); split scripted in `scripts/migrate_tsv_fragments.sh`, 42 rows byte-identical |
 | A3 — `tasks.d/` + ordering | **done 2026-08-10** | same session; D69/D70; 168 rows byte-identical; order derived (pins → unblock-count → wave → natural id → done last), `.aurora/pins` born empty; `next`'s top pick (`1.7`) unchanged across the cutover; lint `fragment`/`pin` checks added; selftest 681 |
-| A4 — `PLAN.d/` briefs | pending | split the 178 `### <id>` briefs; decision log + narrative stay whole in `PLAN.md`; D-numbers gain atomic minting |
-| C — claims/ids → refs on `board` | pending | before B (D62); race test with two clones |
+| A4 — `PLAN.d/` briefs | pending | split the 178 `### <id>` briefs; decision log + narrative stay whole in `PLAN.md`; D-numbers gain atomic minting; **pre-flight inventory at the end of §3** (five `task.sh` PLAN readers + two `commit` behaviours; added 2026-08-10) |
+| C — claims/ids → refs on `board` | pending | before B (D62); race test with two clones; **pre-flight inventory + sessions-ref question at the end of §5** (added 2026-08-10) |
 | B — worktrees + micro-land | pending | measure shared `CARGO_TARGET_DIR` vs per-worktree; supersede D35/D45/D54/D56/D59 |
 | D — branch-per-task landing | pending | bounded retries; fetch-before-claim dep revalidation; 10-agent soak |
 | E — docs | rolling | each stage ships its own doc updates |
@@ -210,6 +210,33 @@ Migrating 213 rows and 143 done markers is a mechanical transformation that must
 be scripted, reviewed and committed in one go, not done by hand. The `lint`
 overlap check reads the `files:` column from what is now 213 files; keep it fast.
 
+**A4 pre-flight inventory (added 2026-08-10, from the orchestration evaluation
+of the S2 tree).** `PLAN.md` briefs feed five `task.sh` consumers, not just
+`check_citations.sh`; A4's acceptance must show each of them working over
+`PLAN.d/`, or the ritual degrades silently rather than loudly:
+
+- the ideas lint's settled-decision check — `lint` includes `$PLAN` in the
+  inputs it scans for a cited `D<n>`;
+- `xref_of` — the cross-reference block `show` and `claim` print;
+- `own_section_of` — the brief itself at claim time; miss it and every claim
+  prints an empty brief, which re-creates the "row with no design notes" trap
+  the sections exist to prevent;
+- `plan_done_convention` — the "… done <date>" heading nudge `done` prints;
+- `scan_filed_sources` — **the mint ceiling**. It `cat`s `$PLAN` precisely
+  because D41-era rows survive only as PLAN.md prose (its own comment says so);
+  a brief moved out of the scan's reach makes its id look unfiled, and an
+  unfiled-looking id can be re-minted.
+
+Two `commit` behaviours join the list: `PLAN.d` must become a commit-pathspec
+class of its own (today's classes are the claim's `files:`, `SHARED_DOCS`,
+`COORD_DIRS`, the stem-matched `SESSIONS.d/` fragment and the done marker — a
+new brief under `PLAN.d/` matches none of them, so a task-proposal's brief
+would sit dirty in the tree with no warning naming it), and the citations
+re-run trigger fires on the literal path `PLAN.md` only, so after the split it
+goes quiet exactly where the anchors moved. `check_citations.sh` itself
+following `PLAN.d/` was already named in §3 above; these seven are the ones
+that were not.
+
 ---
 
 ## 4. Stage B — per-agent workspaces, still one machine
@@ -297,6 +324,37 @@ pretending it is the board.
 **Acceptance.** Two agents racing the same `claim` from two clones: exactly one
 wins, the loser is told who won. Same test on one machine across two worktrees.
 `status` from a fresh clone with no local `.aurora/claims/` shows the true board.
+
+**C pre-flight inventory (added 2026-08-10, from the orchestration evaluation
+of the S2 tree).** The claims backend inside `task.sh` is wider than the four
+commands listed under "What to build"; converting `claim`/`release`/`done` and
+leaving any of these reading `.aurora/claims/` ships a split-brain board — the
+same "mutual exclusion silently vanishes" shape this stage exists to fix:
+
+- `is_claimed`, `owner_of`, `claimed_at` — every status and guard read;
+- `cmd_claim`'s `mkdir` and both `rm -rf` sites (in `done` and in `release`);
+- `claim_file_conflicts` — the shares-your-files warning at claim time;
+- `owner_other_claims` — called by `record_session`, so **`session` becomes a
+  board reader under C too**, not just the four commands;
+- `other_live_claims` — `done`'s foreign-red attribution, and the run-mode
+  menu's live-claim fact rides the same directory;
+- `claim_owning_path` — powers **both** `done`'s foreign-breakage attribution
+  (TOOL-47/TOOL-63) and `commit`'s D59 held-path drop. Miss this one and the
+  D59 guard reads an empty local directory and silently protects nobody,
+  while every visible command works.
+
+The selftest (681 checks at S2) assumes filesystem claims throughout.
+Stage C's acceptance therefore includes a bare-remote fixture and a two-clone
+race case in `scripts/task_selftest.sh` — the manual race test above is the
+demonstration, the selftest case is what keeps it true.
+
+**A Stage-0-style question C must put to the user before its design lands:**
+does C add `refs/aurora/sessions/<id>` beside `claims/` and `ids/`?
+`IDEA-147` (open; the queue's oldest row) records that a RUNNING claimless
+session is invisible to `mine`/`claim` guards and that this cost a duplicated
+session on 2026-08-08. A sessions ref namespace is the same primitive C is
+already building — nearly free at design time, a third retrofit later. If the
+user declines, record that too, so IDEA-147 can be settled rather than parked.
 
 ---
 

@@ -140,8 +140,10 @@ at the one moment the pathspec exists.
   (`TOOL-58`, widening D56). Git commits only paths it already knows, and
   naming an unknown one aborts the whole commit — so the helper runs a second
   `git add`, over untracked paths at or under your own `files:` column and
-  nothing else, and a third for your own new `SESSIONS.d/` fragment (D68).
-  Those three are the only `git add`s in the ritual, and the only ones you
+  nothing else, a third for your new coordination rows under
+  `.aurora/tasks.d/` and `.aurora/ideas.d/` (D69), and a fourth for your own
+  new `SESSIONS.d/` fragment (D68).
+  Those four are the only `git add`s in the ritual, and the only ones you
   should run. **Read the list it prints:** ownership is containment here as
   everywhere, so a scratch file left under a directory you own is in the
   commit too. If a path could not be staged at all it is reported as `NOT
