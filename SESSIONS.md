@@ -13,6 +13,19 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-10** — **Second usability evaluation → user-ordered "Do now" (as
+`zenith.20260810-053252-c1a`; no claim, no source edits).** Filed `1.10`
+(aim-and-type: bare number = distance along the rubber band; `session.rs`
+still refuses what its docs reserved for a Phase 3 that has since shipped),
+`3.12` (drawn curves become snap sources; `Acquire::point` walks solids only)
+and `1.11` (CommandLine history/completion/chips — chrome-only, available
+now). User-ordered `F7a` resequencing, reversing its 2026-08-09 tail rider:
+deps now `F7,F2,F6b`, and `4.7` heads the tail chain with a new `F7a` dep —
+same shape as `F6b`'s re-chain; riders in both sections. Offset/Trim named
+under Phase 6. Waived burned `IDEA-174` (minted by `unknown`, D37's case).
+Full report relayed in-session; lints 0 findings, citations 0, tests
+untouched (1257 green per the evaluation's run).
+
 **2026-08-10** — **`2.7` done, widened to Ctrl+S first (as
 `dayside.20260810-042324-0d4`, usability evaluation → user-ordered "Do
 now").** One `AppShell` dispatch, two families split by `isTextField` (number

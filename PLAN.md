@@ -1125,6 +1125,13 @@ Unlocked by the substrate and far more tractable than general SSI: plane/plane
 intersection is exact and closed-form. Delivers window/door openings (realising
 the 0.6 `Opening -> host` relation) and push/pull.
 
+Two curve operations sit *below* this phase and are named here so D12 can cite
+them rather than guess (second 2026-08-10 usability evaluation): **Offset** —
+a 200 mm wall from a centreline is an offset polyline, today picked point by
+point — and **Trim/Extend** for curves. Both are pure 2D curve work over the
+segment-intersection predicate (`0.2b`'s home), need no boolean machinery, and
+become rows when wall tooling first wants them.
+
 ## Parallel development (multi-agent)
 
 Most of this roadmap is pure, self-contained math in separate files, so it
@@ -12662,6 +12669,16 @@ of the `wasm_api.rs` chain, and without it this row would race `TOOL-56` and
 evaluation ranked IFC reachability (F6b) above import, and nothing here is
 blocked on semantics.
 
+**Resequenced 2026-08-10 (second usability evaluation, user-directed),
+reversing the tail placement above.** The 2026-08-09 rider itself concedes
+nothing here is blocked on semantics, and with `F6b` re-chained the exchange
+path was dark in both directions while a whole refactor chain queued ahead of
+the read half. Deps are now `F7, F2, F6b`, and the contention ordering runs
+the other way: `4.7` — the head of the tail chain — gains the `F7a` dep, so
+`4.7 -> 0.7d -> 1.9 -> 2.9 -> …` and everything behind it orders itself after
+this row, the exact shape of `F6b`'s own resequencing. The DXF round-trip is
+claimable straight after `F6b` lands.
+
 ### 2.9 — drawn curves join the pick (filed from the 2026-08-09 usability evaluation, user-ordered)
 
 **The evidence.** `crate/src/scene.rs#pub fn raycast` intersects meshes only,
@@ -12975,6 +12992,11 @@ wasm surface, no chrome edit.
 **D12 room.** A user-facing widget-size preference later multiplies the same
 one call site; nothing else moves.
 
+**Dep added 2026-08-10 (F7a resequencing, user-directed):** `F7a`. Pure
+contention ordering on `wasm_api.rs` — nothing here reads import state — this
+row is simply the head of the chain that now queues behind the DXF import
+instead of ahead of it. See the `F7a` section's 2026-08-10 rider.
+
 ### 1.9 — a numeric readout for the pick in flight (filed from the 2026-08-10 usability evaluation, user-ordered "Do now")
 
 **Evidence.** The status bar reports only the constraint mode
@@ -13032,6 +13054,106 @@ the core already exposes to tools. No change to the curve store or
 **D12 room.** Selected-else-last is the resolution a future Loft/Sweep
 reads; keeping it in the named helper makes those tools readers of one
 rule, not owners of a third copy.
+
+### 1.10 — aim-and-type: a bare number becomes a distance (filed from the second 2026-08-10 usability evaluation, user-ordered "Do now")
+
+**Evidence.** `crate/src/command/session.rs` rejects `ParsedInput::Number` at
+a point prompt ("a number at a point prompt is a length along a locked
+direction. There is no direction yet — see the module docs"), and the module
+docs reserve the input under D12 for "Phase 3's direction lock". Phase 3 has
+shipped — the acquisition loop, the rubber band and Ortho all exist since
+`3.4` — so the direction exists on every pick after the first; the
+reservation was honoured and never redeemed, and no row redeemed it. This is
+Rhino muscle memory row one: aim with the mouse, type `3.5`, Enter. Today
+every wall of known length is typed as `r3.5<0` or picked by snap.
+
+**What done looks like.** At a point prompt with a base point
+(`Session::last_point`) and a live acquired preview, a typed bare number
+resolves to base + length along the rubber-band direction — the *constrained*
+direction, so Ortho/Planar are already applied — and, after `1.7`, the number
+reads in the display unit like every other unsuffixed length. With no
+direction yet (first pick of a command, pointer never over the canvas) the
+refusal stays, its sentence updated to say what supplies a direction. The
+resolution is host-tested in the session's own test module; the direction
+reaches the pure session by an explicit seam (an argument or a stored
+last-preview fed per event — decide and record which), never by the session
+seeing the pointer.
+
+**Must not.** No unit arithmetic of its own — the `1.7` dep is semantic:
+typed lengths must already read in the display unit, or this row ships the
+1000× trap a second way. No constraint re-derivation: the direction is the
+rubber band's, constraints applied by `Acquire` as today. Do NOT redeem the
+sibling reservation (`<45`, `AngleWithoutDistance`) here — its length comes
+from the cursor, not from typing, and it stays reserved. No per-frame
+boundary crossings (invariant 6): whatever carries the direction rides the
+existing per-event returns. The `PERF-1` dep is contention ordering on
+`wasm_api.rs`, not semantics.
+
+**D12 room.** Rhino's compound locks (type a distance, then `<45`, both
+held) extend the same `Answer` plumbing without moving this path; the seam
+that hands the session a direction is the seam a distance lock would reuse.
+
+### 3.12 — drawn curves become snap sources (filed from the second 2026-08-10 usability evaluation, user-ordered "Do now")
+
+**Evidence.** `crate/src/command/acquire.rs#pub fn point` documents that
+"`solids` is what the pointer may snap to", and the `Snapper` beneath it
+walks `Topology` shells only. Since `3.5` a drawn Polyline or Rectangle is a
+first-class document object that renders (`3.8`) and saves (`F1b`) — and it
+offers no End/Mid/Near candidate, so the oldest workflow in CAD, draw the
+setting-out grid first and build to it snapping as you go, does not exist.
+`2.9` (curve pick) and `1.9` (readout) circle the gap; neither files it.
+
+**What done looks like.** `Acquire::point` and the snap walk beneath it take
+the document's curves beside the topology; End/Mid/Near candidates come from
+curve segments under the same kind-priority-then-pixel ranking (`3.0`'s),
+sources merged, so a curve End beats any Near exactly as a solid End does.
+The snap marker path is unchanged — a hit is a hit whatever its source.
+Host-tested: candidates from a known polyline at known screen positions, and
+a solids-only regression showing the ranking unmoved.
+
+**Must not.** No `Intersection` snap kind — `3.0`'s docs defer Int pending
+the curve/curve predicate (`0.4g`/`0.2b` territory), and curves do not change
+that. No change to "a snapped point is never then constrained" (the acquire
+module's documented rule). No second copy of curve geometry retained — read
+the document's store. Curve *pick* is `2.9`'s (the shared hit-test lands
+there first; that dep is semantic, `1.10`'s is the `acquire.rs`/`wasm_api.rs`
+ordering).
+
+**D12 room.** `F7a` lands imported DXF linework as document curves, so
+import inherits snapping with zero further work — this row is half of what
+makes trace-the-survey real. Near on arc segments follows whenever a curved
+kind lands (D17), as a new segment source under the same ranking.
+
+### 1.11 — command-line history, completion and chips (filed from the second 2026-08-10 usability evaluation, user-ordered "Do now")
+
+**Evidence.** The Phase 1 checklist records that the autocomplete dropdown,
+ArrowUp history and clickable option chips were "explicitly out" of `1.3`
+and "still have no row of their own — they are affordances over
+`PromptState` and need no further Rust". They are also half of the
+discoverability finding from the same evaluation: mid-command keywords
+(`Close`, `Undo`, `Diameter`, `3pt`…) render as static hint text the user
+must retype, and after `1.6` the `Units` verb — the one that defuses the
+bare-number trap — is discoverable from nothing on screen.
+
+**What done looks like.** ArrowUp/ArrowDown at an idle prompt walk this
+session's submitted inputs (Rhino's recall); while a prompt offers keywords,
+they render as clickable chips that submit the keyword's full text, and
+typing offers completion over the same list. All of it reads the
+`PromptState` mirror the component already receives; nothing new crosses the
+boundary and `state.svelte.ts` is untouched.
+
+**Must not.** No Rust and no `state.svelte.ts` edit — if an affordance turns
+out to need either, stop and report: the Phase 1 claim this row is built on
+is then false and the row re-scopes rather than silently widening. No
+resolution in the chrome: a chip or a completion *submits text* and the
+session keeps sole ownership of prefix matching and ambiguity (`registry`'s
+`Match` stays the one resolver). No keyboard-map changes — chords are
+`2.7`'s, and ArrowUp must yield to an open completion list before history.
+
+**D12 room.** Idle command-*name* autocomplete needs the registry list to
+cross the boundary (one future listing export, `wasm_api.rs`-owned, tail
+territory) — write the dropdown to take its candidate list as an input so
+that source slots in without a rewrite.
 
 ### Rules for every agent
 
