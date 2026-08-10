@@ -7,41 +7,123 @@
   import Toolbar from "./Toolbar.svelte";
   import Viewport from "./Viewport.svelte";
 
-  // Undo/redo is bound here, at the shell, and not in a component that can lose
-  // focus (`1.5`).
+  // The global keys live here, at the shell, and not in a component that can
+  // lose focus (`1.5`, widened by `2.7`). Two families, split by one question —
+  // does this key edit text where the caret is? — because their focus rules
+  // must differ:
   //
-  // **Deliberately global, including while the command line has focus.** The
-  // browser's own Ctrl+Z would undo typing in that input, and a chord whose
-  // meaning depends on where the caret happens to be is the failure this row
-  // exists to fix: the command line is empty most of the time, so "Ctrl+Z did
-  // nothing" would be the common case rather than the rare one. In a CAD
-  // application Ctrl+Z means the model. The cost is stated because it is real —
-  // a half-typed command line cannot be un-typed with the keyboard — and it is
-  // cheap next to the alternative, since Escape already clears the line.
+  // **Chords fire everywhere, a focused text field included.** The browser's
+  // own Ctrl+Z would undo typing in that input, and a chord whose meaning
+  // depends on where the caret happens to be is the failure `1.5` exists to
+  // fix: the command line is empty most of the time, so "Ctrl+Z did nothing"
+  // would be the common case rather than the rare one. In a CAD application
+  // Ctrl+Z means the model, and Ctrl+S means the document — every seat saves
+  // from anywhere, and the browser's own answer to Ctrl+S is the *Save Page*
+  // dialog, a thing that looks like a save and leaves the `.aurora` file
+  // stale. The cost is stated because it is real — a half-typed command line
+  // cannot be un-typed with the keyboard — and it is cheap next to the
+  // alternative, since Escape already clears the line.
   //
-  // Everything about *what* an undo does is the core's, and every refusal comes
+  // **Bare keys respect text fields.** Delete while the footprint textarea has
+  // focus must edit text, not objects; a digit typed into a panel number input
+  // must not be stolen by the command line; and a future rename field inherits
+  // both rules by construction. `isTextField` is that one test.
+  //
+  // Everything about *what* a key does is the core's, and every refusal comes
   // back as `prompt.error` for `CommandLine` to render (invariant 6). This file
-  // maps chords to two calls and nothing else.
+  // maps keys to calls and nothing else.
+  let commandLine: CommandLine | undefined = $state();
+
+  // True where a keystroke is text entry: the command line, the panel's number
+  // inputs, the footprint textarea, any contenteditable. Input types whose
+  // keys do not edit text (a checkbox, a button) are deliberately NOT fields —
+  // Delete after clicking a toggle should still delete the selection.
+  function isTextField(target: EventTarget | null): boolean {
+    if (target instanceof HTMLTextAreaElement) return true;
+    if (target instanceof HTMLInputElement) {
+      const untyped = ["checkbox", "radio", "button", "submit", "reset", "range", "color", "file"];
+      return !untyped.includes(target.type);
+    }
+    return target instanceof HTMLElement && target.isContentEditable;
+  }
+
   function onkeydown(event: KeyboardEvent) {
-    // `metaKey` for macOS, where Cmd is the modifier; `altKey` excluded so
-    // Ctrl+Alt+Z stays free for whatever wants it. `key` is lower-cased because
-    // a shifted `z` arrives as `Z`.
-    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+    // A key mid-IME-composition is text entry whatever its `key` says.
+    if (event.isComposing) return;
+
+    // Ctrl+S / Ctrl+Shift+S (`metaKey` for macOS, where Cmd is the modifier).
+    // The `preventDefault` is unconditional for this chord: the Save Page
+    // dialog is never the right answer over a CAD document, not even while
+    // the app is still loading or the recovery prompt is up — those two
+    // states just swallow it.
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      if (!aurora.ready || aurora.recovery) return;
+      if (event.shiftKey) void aurora.saveDocumentAs();
+      else void aurora.saveDocument();
+      return;
+    }
+
     if (!aurora.ready || aurora.recovery) return;
 
-    const key = event.key.toLowerCase();
-    // Ctrl+Y as well as Ctrl+Shift+Z: the first is the Windows convention and
-    // the second the macOS one, and accepting an input is the backwards-
-    // compatible direction (D12) — withdrawing one later would not be.
-    const redo = (key === "z" && event.shiftKey) || (key === "y" && !event.shiftKey);
-    const undo = key === "z" && !event.shiftKey;
-    if (!undo && !redo) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+      // `key` is lower-cased because a shifted `z` arrives as `Z`. Ctrl+Y as
+      // well as Ctrl+Shift+Z: the first is the Windows convention and the
+      // second the macOS one, and accepting an input is the backwards-
+      // compatible direction (D12) — withdrawing one later would not be.
+      const key = event.key.toLowerCase();
+      const redo = (key === "z" && event.shiftKey) || (key === "y" && !event.shiftKey);
+      const undo = key === "z" && !event.shiftKey;
+      if (!undo && !redo) return;
 
-    // Only for a chord actually handled, so an unrelated Ctrl+key still reaches
-    // the browser.
-    event.preventDefault();
-    if (undo) aurora.undo();
-    else aurora.redo();
+      // Only for a chord actually handled, so an unrelated Ctrl+key still
+      // reaches the browser.
+      event.preventDefault();
+      if (undo) aurora.undo();
+      else aurora.redo();
+      return;
+    }
+
+    // Any remaining modifier means a browser or OS accelerator (Alt menus,
+    // Ctrl+Alt+Z), not drawing input; `altKey` also keeps AltGr-composed
+    // characters out of focus-on-type below, which cannot deliver them.
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (isTextField(event.target)) return;
+
+    if (event.key === "Escape") {
+      // Rhino's order, across presses: the first Escape cancels the running
+      // command, the next deselects. `cancelCommand` runs when idle too, for
+      // its documented idle half — clearing a leftover error message.
+      event.preventDefault();
+      const running = aurora.prompt.command !== undefined;
+      aurora.cancelCommand();
+      if (!running) aurora.clearSelection();
+      return;
+    }
+
+    if (event.key === "Delete") {
+      // Only when no command runs: mid-command, "Delete" typed into a point
+      // prompt would be a parse error, and neither erroring nor deleting is
+      // what the key meant there. Routed through the registered command —
+      // the same path as typing it, the same refusal in `prompt.error` when
+      // nothing is selected, no second delete path.
+      if (aurora.prompt.command !== undefined) return;
+      event.preventDefault();
+      aurora.commandInput("Delete");
+      return;
+    }
+
+    // Focus-on-type, Rhino's type-to-command: a printable key with the focus
+    // on nothing that wants it puts the caret in the command line. No
+    // `preventDefault`, deliberately — the browser's default action, inserting
+    // the character into the now-focused input, IS the delivery; swallowing it
+    // would eat the first keystroke of every command. `length === 1` is what
+    // "printable" means in `KeyboardEvent.key` terms; space is excluded
+    // because it would hijack activating a focused button, and a leading
+    // space types nothing worth keeping.
+    if (event.key.length === 1 && event.key !== " ") {
+      commandLine?.focusInput();
+    }
   }
 
   // Closing a tab with unsaved work asks first (`F2`, PERSISTENCE.md §5).
@@ -52,11 +134,13 @@
   // document was saved stops prompting. A second dirty bit kept here is the one
   // thing §5 rules out by name.
   //
-  // Since `F3` an autosave is a save, so `modified` alone would go quiet the
-  // moment one is *encoded* — but the encode and the OPFS write are separate
-  // steps, and between them those bytes exist nowhere durable. That window is
-  // `autosavePending`, and it warns too; once the write lands, closing is
-  // genuinely safe and the recovery prompt is what brings the work back.
+  // The two flags say different things (`F3a`). `modified` is "the document
+  // differs from the user's file": an autosave encode is read-only and leaves
+  // it up, so producing a recovery copy never silences the prompt. What the
+  // recovery copy adds is the narrower window — `autosavePending`, an encode
+  // whose OPFS write is still in flight, bytes that exist in this tab and
+  // nowhere durable — and it warns too, because `visibilitychange` fires an
+  // encode exactly when the tab may be about to die.
   //
   // `preventDefault()` is the modern spelling and `returnValue` the one older
   // browsers honour; the text is the browser's either way, and nothing here can
@@ -132,7 +216,7 @@
     Above the toolbar, which is where Rhino puts it: the command line is the
     primary input surface, and the toolbar is a set of shortcuts into it.
   -->
-  <CommandLine />
+  <CommandLine bind:this={commandLine} />
   <Toolbar />
   <main class="flex min-h-0 flex-1">
     <div class="min-w-0 flex-1">

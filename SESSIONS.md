@@ -13,6 +13,22 @@ Citations here are historical and unchecked, the same rule as `BASELINE.md`
 (D32): they describe the tree at the entry's date, and `check_citations.sh`
 reads `PLAN.md` alone.
 
+**2026-08-10** — **`2.7` done, widened to Ctrl+S first (as
+`dayside.20260810-042324-0d4`, usability evaluation → user-ordered "Do
+now").** One `AppShell` dispatch, two families split by `isTextField` (number
+inputs/textarea guard bare keys; checkboxes/buttons don't): Ctrl+S/Ctrl+Shift+S
+→ save/save-as with *unconditional* `preventDefault` (Save Page dialog never
+right, loading/recovery swallow it); Escape cancels the running command else
+deselects (spends `2.6`'s existing `clearSelection` wrapper); Delete idle-only
+via `commandInput("Delete")`; printable keys focus the command line through
+`CommandLine`'s exported `focusInput()` (ui `Input` `bind:ref`), **no
+`preventDefault`** — the default action delivers the char, mid-command too.
+`IDEA-176` folded (beforeunload comment → F3a account). D61 recorded: Shift =
+pan/extend, never held-Ortho. Filed `3.11`, `1.9`, `4.7` (IDEA-182 promoted;
+`4.4` is done, so the third dpr constant needed its own row, after `F6b`).
+1257 tests (1168 lib, 7 gate, 32 purity, 18 reachability, 11 shaders, 5 undo,
+16 doc).
+
 **2026-08-09** — **`2.6` done + second usability "Do now" filing tranche (as
 `keogram.20260809-214201-709`).** The panel shows and sets the selection:
 rows highlight from the core's `selection()` via a `state.svelte.ts` mirror

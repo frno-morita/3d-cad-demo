@@ -12,20 +12,36 @@
   // returned, and the markup is `$derived` off that.
   //
   // Deliberately absent, and each is on the Phase 1 checklist as its own item:
-  // the autocomplete dropdown, ArrowUp line history, clickable option chips,
-  // and focus-on-type from anywhere in the app. The keyword row below is
-  // *text*, not buttons, for that reason.
+  // the autocomplete dropdown, ArrowUp line history, and clickable option
+  // chips. The keyword row below is *text*, not buttons, for that reason.
+  // Focus-on-type left that list at `2.7`: the shell drives it through
+  // `focusInput` below.
 
   import { aurora } from "$lib/aurora/state.svelte";
   import { Input } from "$lib/components/ui/input";
 
   let text = $state("");
+  let inputRef = $state<HTMLInputElement | null>(null);
 
   const prompt = $derived(aurora.prompt);
 
   // The core leaves `message` empty when idle precisely so the label is the
   // chrome's to choose; a running command's prompt text replaces it.
   const label = $derived(prompt.message === "" ? "Command" : prompt.message);
+
+  /**
+   * Put the caret in the input (`2.7`, focus-on-type — the shell's half of
+   * the contract this file's header points at).
+   *
+   * Called on a printable keydown when no text field has focus, and the key
+   * lands here because nothing calls `preventDefault` on that path: the
+   * browser's default action — inserting the character into the element
+   * focused *at insertion time* — is the delivery mechanism, so this function
+   * only has to move the focus first.
+   */
+  export function focusInput(): void {
+    inputRef?.focus();
+  }
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Enter") {
@@ -59,6 +75,7 @@
 
   <Input
     id="command-line-input"
+    bind:ref={inputRef}
     bind:value={text}
     {onkeydown}
     disabled={!aurora.ready}

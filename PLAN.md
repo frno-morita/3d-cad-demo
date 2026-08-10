@@ -254,6 +254,7 @@ Locked decisions. Do not re-litigate without recording a reversal here.
 | D58 | **`PERSISTENCE.md` and `opencode.json` are tracked. What AGENTS.md cites as enforced must be in the repository, and a design record no row owns is still the repo's to keep** | User-directed 2026-08-08, answering `IDEA-153` and `IDEA-155` as commit-both. Both files were untracked since creation: one `git clean -fd` would have destroyed the F-track's only design record (~40 doc-comment citations from `crate/src/persist` point at it), and the push/amend/rebase denial AGENTS.md presents as config-enforced existed only in this working copy. Committed by the triage session the user ordered it of; `opencode.json` was read before committing — permission patterns only, no secrets. Neither file gains an owning row: PERSISTENCE.md stays editable the way PLAN.md is (D32's rule), and opencode.json changes are the user's. |
 | D59 | **Finishing commits go through a `task.sh commit` helper that refuses (or drops and reports — `TOOL-55` decides and records which) any SOURCE path a live foreign claim holds; the D56 marker `git add` and `IDEA-157`'s `finished-by:` line move inside it** | Settles `IDEA-163`, user choice **(c)** 2026-08-09, over (a) prose-only and (b) commit-at-done. The evidence that reshaped the options: `.aurora/done/F2` says `finished: 2026-08-08T20:31:44Z` and fe095c8 landed 20:39:37Z — the sweep of `1.4`'s half-written `state.svelte.ts` happened **8 minutes** after `done`, inside a fully compliant ending ritual, and `1.4`'s session (minted 20:37:02Z) had claimed and begun editing the moment F2's marker unblocked the row. So (b) cannot close the window by construction — dependents unblock at the marker, which `done` writes minutes before any commit can land, and no rule was broken so no rule change fixes it. (a) names the correct *behaviour* through the mechanism that measurably fails: prose duties under load are how D35 was violated twice after being written down and how D45's recipe was broken by every finishing agent until D56. (c) is (a) mechanized at the only moment it binds — the helper builds the pathspec from the claim's `files:` plus the coordination files that actually changed, refuses a source path another live claim holds, runs the D56 marker `git add` itself, and writes `finished-by:` when the resolved caller's stem differs from the lock's. The shared docs stay committed whole under D45's name-the-sweep duty — the refusal is for source files only. Caveat named at decision time: a refused path means your finished edits to it ride the neighbour's later commit, an attribution smear in the harmless direction (no half-written HEAD, no wrongly blamed CI), documented by the report line D54 already requires. |
 | D60 | **The viewport gesture map is Rhino's: when Phase 2's marquee lands, an unmodified left-drag on empty space becomes window/crossing select (L->R window, R->L crossing), and orbit's home is the right-drag that already performs it — until then left-drag keeps orbiting as a placeholder** | Recorded from the 2026-08-09 usability evaluation, user-directed, because gestures are the one accepted-input surface with no registry to reserve forms in: D12's "reserve rather than accept" is enforced mechanically for typed syntax (`parser.rs` reserves `@`), while a drag mapping is only whatever `src/lib/components/Viewport.svelte#function modeFor` returns that day, so every 2.x row that ships builds muscle memory on the current mapping with nothing recording that it is provisional. Today an unmodified left-drag orbits, and the Phase 2 checklist promises "drag L->R = window (enclosed), R->L = crossing" — two statements that collide the day marquee lands, and the collision was on course to be resolved silently by whoever built it. Resolving it toward Rhino now costs nothing: v0 has no installed base, and the orbit's destination already exists — `src/lib/components/Viewport.svelte#Right *drag* still orbits`, recorded at D52 as Rhino's own convention — so the change is a deletion of one placeholder meaning, not a relocation. Resolving it later is a primary-gesture behaviour change after habits and docs accrete. What this does NOT decide: drag starting ON an object (sub-object marquee vs a future direct-drag-move), touch gestures, and the modifier scheme for add/remove during a marquee — those belong to the marquee row's design, bounded by this entry only in that left-drag-on-empty is spoken for. Constrains no live row: `2.9`/`2.10`/`4.5`/`2.11` leave `modeFor` alone, and the marquee row cites this entry instead of re-deciding it. |
+| D61 | **Shift is the pan-and-extend modifier, never Rhino's held-Shift temporary Ortho: Shift+drag pans (`modeFor`, shipped), Shift+click will add to the selection (`2.12`), and a temporary-ortho affordance, if ever adopted, arrives on a different binding through the future keymap row — F8 as the Ortho toggle being the conventional companion** | Recorded from the 2026-08-10 usability evaluation, user-ordered, for D60's own reason: gestures have no registry to reserve forms in, so a collision between two seat conventions gets resolved silently by whoever touches the file next. Shift is genuinely double-booked across the seats this repo mirrors — Rhino holds Shift for temporary Ortho while AutoCAD-style seats (and this app, at `src/lib/components/Viewport.svelte#function modeFor`, line 111) spend it on pan, and `2.12` books Shift+click for add-to-selection per Rhino's own selection scheme. Resolving toward the shipped meaning costs nothing now (v0 installed base, and pan must live somewhere on a two-button mouse); resolving later is a primary-gesture behaviour change after muscle memory accretes, and resolving *silently* — a future tool-row reading Rhino's docs and grabbing Shift mid-drag for ortho — would break panning while a command runs. What this does NOT decide: which key the future keymap row gives temporary ortho (F8-as-toggle is named as the reserved convention, not bound — binding more chords was explicitly not `2.7`'s row), and nothing about Ctrl/Alt, which D52/`4.5` already speak for. Constrains no live row: the SnapBar toggle stays the one Ortho control until the keymap row exists. |
 
 ### D8 — coordinate systems and tolerance (resolves Q1)
 
@@ -937,9 +938,10 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] `src/lib/components/CommandLine.svelte` — docked top (Rhino convention).
       Done 2026-08-08 (`1.3`): the boundary plus a line the user can type into.
       The autocomplete dropdown, ArrowUp history, clickable option chips and
-      global keydown focus-on-type were explicitly **out** of that row and have
-      no row of their own yet — they are affordances over `PromptState` and need
-      no further Rust.
+      global keydown focus-on-type were explicitly **out** of that row. Focus-
+      on-type shipped with `2.7` (2026-08-10); the other three still have no
+      row of their own — they are affordances over `PromptState` and need no
+      further Rust.
 
 ### Phase 2 — Selection
 
@@ -11252,7 +11254,7 @@ the display unit, because reading it in the document's unit needs the session
 not this row's files. The parser header states the boundary; the follow-up row
 filed by this session (`1.7`) owns the seam.
 
-### 2.7 — global keys reach the app: Delete, Escape, focus-on-type (filed by `1.6`'s session from the usability evaluation, user-ordered 2026-08-09)
+### 2.7 — global keys reach the app: Delete, Escape, focus-on-type (filed by `1.6`'s session from the usability evaluation, user-ordered 2026-08-09) — done 2026-08-10
 
 **Evidence.** `src/lib/components/AppShell.svelte`'s global keydown handles
 exactly Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z — so the Delete key does nothing in a
@@ -11293,6 +11295,45 @@ paragraph to the F3a account (`modified` = differs from the user's file;
 `autosavePending` = an encode/write to the recovery copy still in flight),
 so the file stops telling its next editor the opposite of what the code
 does.
+
+**Widened 2026-08-10 (usability evaluation, user-ordered): Ctrl+S saves,
+Ctrl+Shift+S saves-as.** The same AppShell handler explicitly returns for
+every chord it does not bind "so an unrelated Ctrl+key still reaches the
+browser" — and the browser's Ctrl+S is the *Save Page* dialog, over a CAD
+app with a dirty document: it looks like a save and the `.aurora` file stays
+stale. Bind Ctrl+S to `state.svelte.ts`'s existing save path and
+Ctrl+Shift+S to its save-as path (the F2/F3 pickers; no new wasm surface),
+`preventDefault()` on both, in the same dispatch as the rest of this row.
+Unlike Delete/focus-on-type, the save chords fire even while a text input
+has focus — every CAD seat saves from anywhere, and the browser dialog is
+the alternative — while Ctrl+Z/Y keep their current focus behaviour (a
+text field's own undo belongs to the field).
+
+**Shipped 2026-08-10.** One dispatch in `AppShell.svelte#function onkeydown`,
+two families split by one test — `isTextField` (inputs whose keys edit text,
+the textarea, contenteditable; NOT checkboxes/buttons, so Delete after
+clicking a toggle still deletes). Chords ignore it: Ctrl+S/Ctrl+Shift+S →
+`saveDocument`/`saveDocumentAs` with an *unconditional* `preventDefault` (the
+Save Page dialog is never right here, loading and recovery included — those
+states swallow the chord), Ctrl+Z/Y unchanged. Bare keys respect it: Escape
+cancels the running command, else clears selection — per press, which is
+Rhino's order across two presses; `2.6` had already shipped the
+`clearSelection` wrapper this brief asked for, so Escape spends it. Delete
+fires only when no command runs (mid-command it would be a parse error in a
+point prompt, not a delete) and routes through `commandInput("Delete")` —
+same path as typing it, same refusal in `prompt.error`. Focus-on-type:
+printable key (`key.length === 1`, not space — it would activate a focused
+button — no modifiers, not `isComposing`) calls `CommandLine`'s exported
+`focusInput()` (an `HTMLInputElement` ref via the ui `Input`'s `bind:ref`)
+with **no `preventDefault`**: the browser inserting the character into the
+now-focused input is the delivery. Deliberately not idle-gated, so typing a
+coordinate mid-command with focus on the canvas also lands — Rhino's
+type-to-command, which is the behaviour the brief names as the spec. The
+`IDEA-176` fold landed: the `onbeforeunload` comment now states the F3a
+account (`modified` = differs from the user's file; `autosavePending` = an
+encoded autosave whose OPFS write is in flight). No Rust changed. Left for
+a future keymap row (D12 room above): Backspace-as-Delete (the Mac laptop
+key), Space-as-Enter, F8/held-key Ortho — the last is bounded by D61.
 
 ### 1.7 — bare numbers read in the display unit (seam left by `1.6`, 2026-08-09)
 
@@ -12904,6 +12945,92 @@ filter UI.
 selection and multi-edit panel operations (`2.8`/`2.11`'s patterns applied to
 many) read later; keep membership queries on the core so those arrive as
 readers, not as second stores.
+
+### 4.7 — the gumball draws full-size on 2x displays (promotes `IDEA-182`; filed from the 2026-08-10 usability evaluation, user-ordered "Do now")
+
+**Evidence.** `crate/src/gumball.rs#DEFAULT_SIZE_PX` (88.0) is documented and
+consumed as DEVICE px, so the whole widget draws at half physical size on a
+2x display — most architects' hardware. It is the third member of the family
+`3.9` (pick radius) and `4.4` (marker half-px) already scaled, and after
+`4.4` the scale-handle square — now correctly 4 *screen* px — is twice its
+intended fraction of the half-size arrow, so the widget's proportions are
+wrong as well as its size. `4.4`'s brief forbade fixing it there because how
+large the widget LOOKS is `4.0`'s design call, not a unit slip; this row IS
+that call, made by promotion: **the intended look is the 1x look** — 88 CSS
+px — on every display.
+
+**What done looks like.** The one call site, `crate/src/wasm_api.rs#fn
+gumball`, passes `with_size_px(DEFAULT_SIZE_PX * acquire.device_pixel_ratio())`
+— `4.4`'s written caller-side pattern, third application. The constant's doc
+comment stops saying device px and says CSS px scaled at the caller. On a 2x
+display the widget then occupies the same physical size as at 1x, and the
+`4.4` scale-handle fraction is restored.
+
+**Must not.** No change to `gumball.rs` geometry, proportions or tests — the
+pure module keeps taking a size in device px and does not learn about DPR
+(that boundary is `3.9`'s: DPR lives at the acquire/caller layer). No new
+wasm surface, no chrome edit.
+
+**D12 room.** A user-facing widget-size preference later multiplies the same
+one call site; nothing else moves.
+
+### 1.9 — a numeric readout for the pick in flight (filed from the 2026-08-10 usability evaluation, user-ordered "Do now")
+
+**Evidence.** The status bar reports only the constraint mode
+(`src/lib/components/SnapBar.svelte`, the `free`/`constrained` badge), and
+the viewport legend is static text — nothing anywhere prints the snapped
+point, the current distance or the angle while a command waits for a pick.
+Rhino/AutoCAD users watch exactly that line to confirm a pick before
+clicking; here a precise pick is confirmed by nothing, and until `1.7` lands
+a readout is also the only way a user would *notice* the bare-number unit
+trap. `4.1` already noted the hover data is available "if a cursor or a
+status readout wants it".
+
+**What done looks like.** While a command is awaiting a point, the status
+bar shows the resolved (snapped/constrained) cursor position, and — once the
+rubber band has a base point — the live distance from it, in the **display
+unit** with its suffix. Idle shows nothing new. The values ride the existing
+per-event crossings (invariant 6): `pointerMove` returns nothing today, so
+either widen what it returns or add one accessor the chrome reads *after
+each* pointer event — never a per-frame poll, never a second rAF reader.
+Sequenced after `1.7` so the number shown matches the number typed.
+
+**Must not.** No unit arithmetic in the chrome — the core hands
+display-unit values (the `1.6`/`1.7` session owns conversion); the chrome
+formats spacing, not quantities. No change to `pointerMove`'s
+once-per-event contract, and no reading mid-drag camera state into it.
+
+**D12 room.** The same channel is where an idle coordinate readout and
+`4.5`'s numeric-entry-mid-drag would read; widening a per-event return is
+the backwards-compatible direction.
+
+### 3.11 — ExtrudeCrv reaches every curve, not the newest (filed from the 2026-08-10 usability evaluation, user-ordered "Do now")
+
+**Evidence.** `crate/src/command/tools/extrude_crv.rs` resolves its target
+as `document.curves().last()`, and its prompt says so honestly ("Extrusion
+distance for the last curve drawn"). Draw two footprints and the first is
+unreachable — the only route is redrawing it. `2.9` gives curves a pick and
+typed `Delete`, but its brief scopes deliberately to selection and does not
+retarget this tool; nothing else does either.
+
+**What done looks like.** When exactly one curve is selected (`2.9`'s
+slot), ExtrudeCrv extrudes it; with no curve selected it falls back to the
+last drawn, unchanged. The prompt names which target it has ("selected
+curve" / "last curve drawn"), so the behaviour is legible before the
+distance is typed. Target resolution lives in one named helper the tool
+calls, host-tested in the tools' own test module against both paths, plus
+the refusal below.
+
+**Must not.** No multi-curve extrude: a selection holding several curves is
+refused with the count named (D29's honesty pattern — silently taking one
+of N is the lie this tool just stopped telling about `last()`). No edits to
+`2.9`'s files (`wasm_api.rs`, `pick.rs`): this row consumes the selection
+the core already exposes to tools. No change to the curve store or
+`Document`.
+
+**D12 room.** Selected-else-last is the resolution a future Loft/Sweep
+reads; keeping it in the named helper makes those tools readers of one
+rule, not owners of a third copy.
 
 ### Rules for every agent
 
