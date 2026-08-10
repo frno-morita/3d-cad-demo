@@ -11309,7 +11309,8 @@ has focus — every CAD seat saves from anywhere, and the browser dialog is
 the alternative — while Ctrl+Z/Y keep their current focus behaviour (a
 text field's own undo belongs to the field).
 
-**Shipped 2026-08-10.** One dispatch in `AppShell.svelte#function onkeydown`,
+**Shipped 2026-08-10.** One dispatch in
+`src/lib/components/AppShell.svelte#function onkeydown`,
 two families split by one test — `isTextField` (inputs whose keys edit text,
 the textarea, contenteditable; NOT checkboxes/buttons, so Delete after
 clicking a toggle still deletes). Chords ignore it: Ctrl+S/Ctrl+Shift+S →
