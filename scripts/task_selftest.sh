@@ -12,9 +12,12 @@
 #
 # How the isolation works: `task.sh` derives ROOT from BASH_SOURCE, so copying
 # it into a temp directory beside a synthetic `.aurora/tasks.d/` and a synthetic
-# two-file crate gives a completely isolated task graph. The real `.aurora/`
-# state and the real crate are never touched, and no env-var overrides for
-# TASKS/CLAIMS/DONE are needed (deliberately: they would widen the interface).
+# two-file crate gives a completely isolated task graph -- and each box gets
+# its own bare `board` remote (D73), configured explicitly, so claims and
+# mints are isolated the same way. The real `.aurora/` state, the real board
+# and the real crate are never touched, and no env-var overrides for
+# TASKS/DONE/the board are needed (deliberately: they would widen the
+# interface).
 #
 # Usage:
 #   scripts/task_selftest.sh [path/to/task.sh]
@@ -46,7 +49,6 @@ SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/aurora-selftest.XXXXXX")"
 trap 'rm -rf "$SANDBOX"' EXIT
 
 TASK="$SANDBOX/scripts/task.sh"
-CLAIMS="$SANDBOX/.aurora/claims"
 DONE_DIR="$SANDBOX/.aurora/done"
 # Where `session` records what it minted (TOOL-28). Sandboxed like everything
 # else: task.sh derives it from ROOT, so these cases cannot read or write the
@@ -57,6 +59,62 @@ SESSIONS_DIR="$SANDBOX/.aurora/session"
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/.aurora" "$SANDBOX/crate/src"
 cp "$SCRIPT_UNDER_TEST" "$TASK"
 chmod +x "$TASK"
+
+# ------------------------------------------------------------------ the board
+#
+# Claims, mint reservations and session records live on the `board` remote
+# since D73, so a box that exercises any of them is a git repository with a
+# bare board beside its working tree. The board sits INSIDE the box directory
+# (one trap cleans both), and the remote is configured explicitly -- the
+# default ../aurora.git bootstrap would land every concurrent selftest run on
+# the same /tmp path, which is a collision, and it is exercised by its own
+# `board init` case against a nested fake root instead.
+make_box_board() { # make_box_board <box-dir>
+  git -C "$1" init --quiet 2>/dev/null || git init --quiet "$1"
+  git init --quiet --bare "$1/board.git"
+  git -C "$1" remote add board "$1/board.git"
+  return 0
+}
+make_box_board "$SANDBOX"
+
+# Read helpers. Every one syncs first: the suite must assert what the BOARD
+# holds, and a stale tracking ref asserting for it would be exactly the
+# split-brain the mechanism exists to prevent.
+box_sync() { # box_sync <box>
+  git -C "$1" fetch --quiet --prune board '+refs/aurora/*:refs/aurora-board/*' 2>/dev/null
+  return 0
+}
+board_has_ref() { # board_has_ref <box> <ref-under-refs/aurora>  e.g. claims/A
+  box_sync "$1"
+  git -C "$1" rev-parse --quiet --verify "refs/aurora-board/$2" >/dev/null 2>&1
+}
+board_blob_field() { # board_blob_field <box> <ref-under-refs/aurora> <field>
+  box_sync "$1"
+  git -C "$1" cat-file blob "refs/aurora-board/$2" 2>/dev/null \
+    | sed -n "s/^$3: //p" | head -1
+}
+board_ls() { # board_ls <box> <namespace>  -> ref names, one per line
+  git -C "$1" ls-remote board "refs/aurora/$2/*" 2>/dev/null | awk '{print $2}'
+}
+# Write helpers, for fixtures: seed or remove a reservation/claim directly.
+seed_ref() { # seed_ref <box> <ref-under-refs/aurora> <blob-body...>
+  local box="$1" ref="$2" sha
+  shift 2
+  sha="$(printf '%s\n' "$@" | git -C "$box" hash-object -w --stdin)"
+  git -C "$box" push --quiet board "$sha:refs/aurora/$ref"
+  return 0
+}
+drop_ref() { # drop_ref <box> <ref-under-refs/aurora>
+  git -C "$1" push --quiet board ":refs/aurora/$2" 2>/dev/null
+  return 0
+}
+wipe_namespace() { # wipe_namespace <box> <claims|ids|sessions>
+  local r
+  for r in $(board_ls "$1" "$2"); do
+    git -C "$1" push --quiet board ":$r" 2>/dev/null
+  done
+  return 0
+}
 
 # Fixture writers (D69): the board is a DIRECTORY of one-row files, so a
 # fixture writes fragments -- each row's file is named by its first field.
@@ -257,8 +315,9 @@ EOF
 }
 
 reset_state() {
-  rm -rf "$CLAIMS" "$DONE_DIR"
-  mkdir -p "$CLAIMS" "$DONE_DIR"
+  rm -rf "$DONE_DIR"
+  mkdir -p "$DONE_DIR"
+  wipe_namespace "$SANDBOX" claims
 }
 
 # Session records are NOT cleared by reset_state, deliberately: they outlive a
@@ -419,6 +478,16 @@ expect_no_file() { # expect_no_file <path> <description>
   if [[ -e "$1" ]]; then fail "$2 (unexpectedly exists: $1)"; else pass "$2"; fi
 }
 
+# The board-shaped pair of expect_file/expect_no_file (D73): a claim's
+# existence IS its ref's existence, asserted against the remote itself.
+expect_claim() { # expect_claim <box> <id> <description>
+  if board_has_ref "$1" "claims/$2"; then pass "$3"; else fail "$3 (no refs/aurora/claims/$2 on the board)"; fi
+}
+
+expect_no_claim() { # expect_no_claim <box> <id> <description>
+  if board_has_ref "$1" "claims/$2"; then fail "$3 (refs/aurora/claims/$2 unexpectedly on the board)"; else pass "$3"; fi
+}
+
 section() { printf '\n%s\n' "$1"; }
 
 # ------------------------------------------------------------------ the suite
@@ -492,7 +561,9 @@ section "claim / release"
 run claim A corona
 expect_status 0 "claim an available task"
 expect_out "CLAIMED A by corona" "claim confirms ownership"
-expect_file "$CLAIMS/A.lock/owner" "claim writes the lock"
+expect_claim "$SANDBOX" A "claim creates the ref on the board"
+expect_eq "$(board_blob_field "$SANDBOX" claims/A owner)" "corona" \
+  "and the ref's blob records the owner"
 
 run claim A keogram
 expect_status 1 "claim a task another agent holds"
@@ -517,7 +588,95 @@ run release C
 expect_status 0 "release a held claim"
 run release C
 expect_status 0 "release an already-released claim is not an error"
-expect_no_file "$CLAIMS/C.lock" "release removes the lock"
+expect_no_claim "$SANDBOX" C "release removes the ref from the board"
+
+section "two CLONES race one claim (MIGRATION.md section 5's acceptance): the"
+echo    "board is the arbiter, so exactly one wins and the loser is told who --"
+echo    "the mkdir contract, now holding across working trees and machines"
+
+# A second, fully independent working tree: same rows, same board, no shared
+# scratch. This is the two-machine topology in miniature -- nothing below
+# reads anything of SANDBOX's except the board remote both configure.
+CLONE2="$SANDBOX/clone2"
+mkdir -p "$CLONE2/scripts" "$CLONE2/.aurora"
+cp "$SCRIPT_UNDER_TEST" "$CLONE2/scripts/task.sh"
+chmod +x "$CLONE2/scripts/task.sh"
+write_task_rows "$CLONE2/.aurora" \
+  'A|0|-|crate/src/lib.rs|Alpha, no dependencies' \
+  'C|1|-|crate/src/c.rs|Gamma, an independent leaf'
+git init --quiet "$CLONE2"
+git -C "$CLONE2" remote add board "$SANDBOX/board.git"
+
+reset_state
+env -u AURORA_AGENT "$TASK" claim A corona > "$SANDBOX/race1.out" 2>&1 &
+env -u AURORA_AGENT "$CLONE2/scripts/task.sh" claim A keogram > "$SANDBOX/race2.out" 2>&1 &
+wait
+RACE_WON=0; RACE_LOST=0
+grep -q "CLAIMED A" "$SANDBOX/race1.out" && RACE_WON=$(( RACE_WON + 1 ))
+grep -q "CLAIMED A" "$SANDBOX/race2.out" && RACE_WON=$(( RACE_WON + 1 ))
+grep -q "already claimed by" "$SANDBOX/race1.out" && RACE_LOST=$(( RACE_LOST + 1 ))
+grep -q "already claimed by" "$SANDBOX/race2.out" && RACE_LOST=$(( RACE_LOST + 1 ))
+expect_eq "$RACE_WON/$RACE_LOST" "1/1" \
+  "of two racing clones exactly one claims A and the other is refused"
+box_sync "$SANDBOX"
+RACE_OWNER="$(board_blob_field "$SANDBOX" claims/A owner)"
+OUT="$(cat "$SANDBOX/race1.out" "$SANDBOX/race2.out")"; STATUS=0
+expect_out "already claimed by $RACE_OWNER" \
+  "and the loser's refusal names the actual winner, read back off the board"
+
+# The fresh-clone read (same acceptance): CLONE2 holds no local scratch at
+# all, and its status still shows SANDBOX's claim, because the board is the
+# only place claims live.
+OUT="$(env -u AURORA_AGENT "$CLONE2/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_status 0 "status from the second clone"
+expect_out_re "A .*claimed" "shows the claim whoever's tree made it"
+expect_out "$RACE_OWNER" "with its owner"
+
+OUT="$(env -u AURORA_AGENT "$CLONE2/scripts/task.sh" claims 2>&1)"; STATUS=$?
+expect_status 0 "claims (the run-mode menu's live-claim fact) from the second clone"
+expect_out "$RACE_OWNER" "lists the same holder"
+
+section "staleness is VISIBLE (MIGRATION.md section 5): a ref cannot be dated"
+echo    "by eyeballing a directory, so status/claims mark a claim older than"
+echo    "24h -- the takeover recipe (release, re-claim) is unchanged"
+
+reset_state
+seed_ref "$SANDBOX" claims/C \
+  'task: C' 'owner: airglow.20260701-000000-abc' 'started: 2026-07-01T00:00:00Z' \
+  'epoch: 1782864000' 'nonce: seed-selftest'
+run status
+expect_out "STALE? >24h" "a month-old claim is flagged on the board listing"
+run claims
+expect_out "STALE? >24h" "and by claims"
+expect_out "release + re-claim" "which names the takeover recipe"
+run claim C corona
+expect_status 1 "a stale claim still refuses a rival -- flagging is not releasing"
+run release C
+expect_status 0 "the documented takeover path still works"
+expect_no_claim "$SANDBOX" C "and clears the board"
+
+section "an unreachable board REFUSES, never guesses (MIGRATION.md section 5:"
+echo    "no command falls back to local state and calls it the board)"
+
+reset_state
+run claim A corona
+expect_status 0 "a claim exists before the outage"
+git -C "$SANDBOX" remote set-url board "$SANDBOX/no-such-board.git"
+run status
+expect_status 1 "status with the board gone refuses"
+expect_out "cannot reach the board remote" "and says exactly that"
+expect_no_out_re '^A .*available' "it does NOT present the claimed row as free"
+run claim C keogram
+expect_status 1 "claim with the board gone refuses"
+expect_out "cannot reach the board remote" "with the same message"
+run mine
+expect_status 1 "mine refuses too: local leftovers are not the board"
+git -C "$SANDBOX" remote set-url board "$SANDBOX/board.git"
+run status
+expect_status 0 "restoring the remote restores every command"
+expect_out_re 'A .*claimed' "and the claim was on the board all along, untouched"
+run release A
+expect_status 0 "cleanup: release the outage-test claim"
 
 section "session ids: raised-by names a SESSION, not an agent (TOOL-21, D33)."
 echo    "Six names serve dozens of sessions, so the suffix is what makes a"
@@ -565,13 +724,20 @@ reset_state
 session_value - corona >/dev/null
 run_as - mine
 expect_out "no active claims" "session creates no claim state"
-CLAIM_LEFTOVERS="$(find "$CLAIMS" -mindepth 1 2>/dev/null)"
+CLAIM_LEFTOVERS="$(board_ls "$SANDBOX" claims)"
 if [[ -z "$CLAIM_LEFTOVERS" ]]; then
-  pass "session writes nothing into .aurora/claims"
+  pass "session pushes nothing into refs/aurora/claims"
 else
   OUT="$CLAIM_LEFTOVERS"; STATUS=0
-  fail "session writes nothing into .aurora/claims"
+  fail "session pushes nothing into refs/aurora/claims"
 fi
+# The D74 half: the session mint IS advertised, in its own namespace.
+if [[ -n "$(board_ls "$SANDBOX" sessions)" ]]; then
+  pass "session records refs/aurora/sessions/<id> on the board (D74)"
+else
+  fail "session records refs/aurora/sessions/<id> on the board (D74)"
+fi
+wipe_namespace "$SANDBOX" sessions
 
 section "the duplicate-owner guard keys on the STEM (D33's load-bearing half:"
 echo    "comparing the full owner string would make two sessions of one agent"
@@ -614,7 +780,7 @@ reset_sessions
 # takeover useless all at once.
 run claim A deck-397636
 expect_status 2 "an owner matching neither accepted shape is refused"
-expect_no_file "$CLAIMS/A.lock" "and the board is untouched: no lock is created"
+expect_no_claim "$SANDBOX" A "and the board is untouched: no ref is created"
 expect_out "names no agent" "the refusal says what is wrong"
 expect_out "task.sh session" "and how to obtain an id that does name somebody"
 
@@ -653,7 +819,7 @@ expect_status 0 "a minted id is accepted whatever its stem: it still names a run
 reset_state
 run claim A nobody.20260807-124512
 expect_status 2 "an unknown stem with a malformed tag matches neither shape"
-expect_no_file "$CLAIMS/A.lock" "and claims nothing"
+expect_no_claim "$SANDBOX" A "and claims nothing"
 
 # Direction three: nothing to resolve at all. This is the `deck-397636` path
 # itself -- no argument, no environment -- and the fallback that used to fill it
@@ -661,7 +827,7 @@ expect_no_file "$CLAIMS/A.lock" "and claims nothing"
 reset_state
 run_as - claim A
 expect_status 2 "no owner argument and no AURORA_AGENT is refused, not invented"
-expect_no_file "$CLAIMS/A.lock" "and again nothing is claimed"
+expect_no_claim "$SANDBOX" A "and again nothing is claimed"
 expect_out "session" "the refusal names the command that mints an id"
 
 section "the id survives WITHOUT an environment variable (D53's second half):"
@@ -687,7 +853,7 @@ expect_out "*" "with a pattern covering everything it holds"
 run_as - claim A
 expect_status 0 "claim with no owner and no environment resolves the record"
 expect_out "recorded today" "and says so, so a misattribution is visible in the output"
-OUT="$(cat "$CLAIMS/A.lock/owner")"; STATUS=0
+OUT="$(board_blob_field "$SANDBOX" claims/A owner)"; STATUS=0
 expect_eq "$OUT" "$MINTED" "the lock records the minted id, not a whoami fallback"
 
 # But NEVER a guess. Two stems recorded today is this repo's normal state -- five
@@ -699,7 +865,7 @@ session_value - keogram >/dev/null
 run_as - claim A
 expect_status 2 "with two sessions recorded, claim refuses rather than choose"
 expect_out "$MINTED" "and lists the candidates, so the right one can be passed"
-expect_no_file "$CLAIMS/A.lock" "nothing is claimed while it is ambiguous"
+expect_no_claim "$SANDBOX" A "nothing is claimed while it is ambiguous"
 
 # Precedence, both directions: the file is the LAST resort, never a new source of
 # truth. An explicit argument outranks it, and so does the environment when the
@@ -711,7 +877,7 @@ expect_out "CLAIMED A by keogram" "and is what gets recorded"
 reset_state
 run_as airglow.20260807-101500-1f3 claim A
 expect_status 0 "AURORA_AGENT still wins where it survives"
-OUT="$(cat "$CLAIMS/A.lock/owner")"; STATUS=0
+OUT="$(board_blob_field "$SANDBOX" claims/A owner)"; STATUS=0
 expect_eq "$OUT" "airglow.20260807-101500-1f3" "and the records are not consulted"
 
 # `session` reads the record back too: an agent whose export vanished can recover
@@ -857,7 +1023,7 @@ expect_out "airglow.20260807-101500-1f3" "mine with no argument splits AURORA_AG
 
 run_as - release A
 expect_status 0 "release accepts a claim another session of the stem made"
-expect_no_file "$CLAIMS/A.lock" "and the lock is gone"
+expect_no_claim "$SANDBOX" A "and the claim ref is gone"
 
 reset_state
 write_crate green
@@ -904,7 +1070,7 @@ reset_sessions
 
 run_split - release A corona.20260808-090000-abc
 expect_status 0 "release by a different stem still succeeds (warn, not refuse)"
-expect_no_file "$CLAIMS/A.lock" "and the lock is really gone: takeover is not blocked"
+expect_no_claim "$SANDBOX" A "and the ref is really gone: takeover is not blocked"
 owner_err
 expect_out "not by you" "release warns that the claim was another agent's"
 expect_out "airglow.20260807-101500-1f3" "the warning names the OWNER in full"
@@ -974,7 +1140,7 @@ session_value - keogram >/dev/null
 "$TASK" claim A airglow.20260807-101500-1f3 >/dev/null 2>&1
 run_split - release A
 expect_status 0 "an unresolvable caller does not block the release"
-expect_no_file "$CLAIMS/A.lock" "the lock is still gone"
+expect_no_claim "$SANDBOX" A "the claim ref is still gone"
 owner_err
 expect_no_out "not by you" "and nothing is claimed about a caller that could not be resolved"
 reset_sessions
@@ -1104,7 +1270,7 @@ else
   skip "wasm32 target not installed: wasm leg reports SKIPPED"
 fi
 expect_file "$DONE_DIR/A" "done writes the completion marker"
-expect_no_file "$CLAIMS/A.lock" "done releases the claim"
+expect_no_claim "$SANDBOX" A "done releases the claim"
 
 if [[ -f "$DONE_DIR/A" ]]; then
   OUT="$(cat "$DONE_DIR/A")"; STATUS=0
@@ -1192,7 +1358,7 @@ for mode in test_fail clippy_fail fmt_fail; do
   expect_status 1 "done refuses on $mode"
   expect_out "REFUSING to mark 'A' done" "$mode refusal is explicit"
   expect_no_file "$DONE_DIR/A" "$mode writes no completion marker"
-  expect_file "$CLAIMS/A.lock" "$mode keeps the claim (the work is not finished)"
+  expect_claim "$SANDBOX" A "$mode keeps the claim (the work is not finished)"
   if [[ "$mode" == "fmt_fail" ]]; then
     # The advice is the whole point of this leg's refusal, and it has two halves
     # now (D35, and IDEA-158 folded into TOOL-49): not crate-wide, and not a
@@ -1254,7 +1420,7 @@ run "done" C
 expect_status 1 "done refuses when a PLAN.md anchor no longer resolves"
 expect_out "citations" "the refusal identifies the citations leg"
 expect_no_file "$DONE_DIR/C" "a broken citation writes no completion marker"
-expect_file "$CLAIMS/C.lock" "a broken citation keeps the claim"
+expect_claim "$SANDBOX" C "a broken citation keeps the claim"
 
 write_sandbox_plan clean
 reset_state
@@ -1303,7 +1469,7 @@ expect_out_re "crate/src/lib\.rs +D +\(substorm\)" "naming the file, the row tha
 expect_out "--wait" "and offering the way through"
 expect_no_out "re-run with: --force" "and NOT offering --force for a timing collision"
 expect_no_file "$DONE_DIR/C" "a foreign breakage writes no completion marker"
-expect_file "$CLAIMS/C.lock" "and keeps the claim"
+expect_claim "$SANDBOX" C "and keeps the claim"
 
 # The converse, and the one that must never regress: A OWNS the broken file.
 # D is still live and also owns it, so the only thing separating this case from
@@ -1335,7 +1501,7 @@ expect_no_out "NOT YOUR BREAK" "and claims no attribution it cannot support"
 expect_out "--wait" "the wait is offered -- a neighbour's in-flight tree is one of the two readings"
 expect_out "Do NOT --force this" "and the override is refused for it, which was the whole complaint"
 expect_no_file "$DONE_DIR/C" "an unheld breakage writes no completion marker"
-expect_file "$CLAIMS/C.lock" "and keeps the claim"
+expect_claim "$SANDBOX" C "and keeps the claim"
 
 section "--wait: the supported way through, and it waits on nothing else"
 
@@ -1529,7 +1695,7 @@ if [[ "$SHELLCHECK_READY" -eq 0 ]]; then
   expect_out "install" "the refusal names an install route"
   expect_out "D22" "and cites the decision that forbids fetching it from npm"
   expect_no_file "$DONE_DIR/SH" "a missing tool writes no completion marker"
-  expect_file "$CLAIMS/SH.lock" "a missing tool keeps the claim"
+  expect_claim "$SANDBOX" SH "a missing tool keeps the claim"
 else
   skip "shellcheck installed: cannot prove the missing-tool refusal here (CI does)"
 fi
@@ -1555,7 +1721,7 @@ expect_out "install" "the refusal names an install route"
 # prints SKIPPED on a machine without the target.
 expect_no_out_re '^  typecheck +SKIPPED' "a missing web prerequisite is REFUSED, never skipped"
 expect_no_file "$DONE_DIR/TS" "an unmet web prerequisite writes no completion marker"
-expect_file "$CLAIMS/TS.lock" "an unmet web prerequisite keeps the claim"
+expect_claim "$SANDBOX" TS "an unmet web prerequisite keeps the claim"
 
 # A row owning only Rust must still complete on a machine with no shellcheck at
 # all, which is the property D23 turns on: scope, not volume.
@@ -1610,7 +1776,7 @@ write_crate green
 run "done" RECUR-X
 expect_status 2 "done on a RECUR- task"
 expect_no_file "$DONE_DIR/RECUR-X" "RECUR- task gets no completion marker"
-expect_file "$CLAIMS/RECUR-X.lock" "RECUR- claim survives the refusal"
+expect_claim "$SANDBOX" RECUR-X "RECUR- claim survives the refusal"
 expect_out "release RECUR-X" "refusal points at release instead"
 
 run "done" RECUR-X --force "trying to sneak past"
@@ -2472,7 +2638,8 @@ expect_out "PLAN.md notes for 0.4" "the PLAN.md own-section block still prints b
 # TOOL-52 (promotes IDEA-148): task and idea ids were READ off the files, not
 # allocated, so two concurrent filings took one number -- TOOL-33 landed as two
 # rows -- and a number chosen but never filed burned in silence (TOOL-51).
-# `mint` allocates with mkdir, the primitive `claim` wins races with.
+# `mint` allocates with a ref-CAS create on the board (D67/D73), the primitive
+# `claim` wins races with.
 #
 # A fresh box rather than the main sandbox: the floor scan reads EVERY
 # coordination file, so a fixture borrowing state from the cases above would
@@ -2484,6 +2651,7 @@ MINTBOX="$SANDBOX/mintbox"
 mkdir -p "$MINTBOX/scripts" "$MINTBOX/.aurora"
 cp "$SCRIPT_UNDER_TEST" "$MINTBOX/scripts/task.sh"
 chmod +x "$MINTBOX/scripts/task.sh"
+make_box_board "$MINTBOX"
 
 write_task_rows "$MINTBOX/.aurora" \
   'TOOL-7|0|-|scripts/x.sh|The highest TOOL row on this fixture board' \
@@ -2509,16 +2677,25 @@ expect_out "task.sh mint <task|idea|decision>" "and says what it wanted"
 mint_run mint widget
 expect_status 2 "mint with an unknown kind"
 expect_out "unknown kind 'widget'" "the bad kind is named"
-expect_no_file "$MINTBOX/.aurora/ids" "a refused mint creates no record directory"
+expect_no_file "$MINTBOX/.aurora/ids" "a refused mint creates no local record directory"
+if [[ -z "$(board_ls "$MINTBOX" ids)" ]]; then
+  pass "and reserves nothing on the board"
+else
+  fail "and reserves nothing on the board"
+fi
 
 section "mint allocates ABOVE every source an id survives in: rows, prior"
 echo    "mints, completion markers, PLAN.md prose (TOOL-51's only trace)"
 
 expect_eq "$(mint_value mint task tester.20260808-000000-abc)" "TOOL-8" \
   "the first mint clears the highest task row, and stdout is the bare id"
-expect_file "$MINTBOX/.aurora/ids/TOOL-8" "the mint is recorded on disk"
-expect_file "$MINTBOX/.aurora/ids/.gitignore" "and the record directory ignores itself, like session/"
-expect_eq "$(cat "$MINTBOX/.aurora/ids/TOOL-8/by")" "tester.20260808-000000-abc" \
+if board_has_ref "$MINTBOX" ids/TOOL-8; then
+  pass "the mint is recorded on the board (refs/aurora/ids/TOOL-8)"
+else
+  fail "the mint is recorded on the board (refs/aurora/ids/TOOL-8)"
+fi
+expect_no_file "$MINTBOX/.aurora/ids" "and no local .aurora/ids/ is created (D73: the board is the record)"
+expect_eq "$(board_blob_field "$MINTBOX" ids/TOOL-8 by)" "tester.20260808-000000-abc" \
   "the record names the minter"
 
 expect_eq "$(mint_value mint task tester.20260808-000000-abc)" "TOOL-9" \
@@ -2553,14 +2730,14 @@ mint_run mint idea
 expect_status 0 "mint with no who, no AURORA_AGENT and no session recorded"
 expect_out "IDEA-7" "the id is still allocated"
 expect_out "the record says 'unknown'" "and the attribution loss is said out loud"
-expect_eq "$(cat "$MINTBOX/.aurora/ids/IDEA-7/by")" "unknown" \
-  "the record holds 'unknown' rather than an empty file"
+expect_eq "$(board_blob_field "$MINTBOX" ids/IDEA-7 by)" "unknown" \
+  "the record holds 'unknown' rather than an empty field"
 
 section "mint: CONCURRENT mints cannot share a number, whatever the"
-echo    "interleaving -- mkdir is the arbiter, and each loser advances to the"
-echo    "next free number, so four racers take exactly four contiguous ids"
+echo    "interleaving -- the ref-CAS create is the arbiter (D67), and each"
+echo    "loser advances, so four racers take exactly four contiguous ids"
 
-rm -rf "$MINTBOX/.aurora/ids"
+wipe_namespace "$MINTBOX" ids
 for i in 1 2 3 4; do
   env -u AURORA_AGENT "$MINTBOX/scripts/task.sh" mint idea "racer.20260808-00000$i-abc" \
     > "$MINTBOX/m$i.out" 2>/dev/null &
@@ -2570,16 +2747,19 @@ RACE_GOT="$(cat "$MINTBOX/m1.out" "$MINTBOX/m2.out" "$MINTBOX/m3.out" "$MINTBOX/
   | sort | tr '\n' ' ' | sed 's/ $//')"
 expect_eq "$RACE_GOT" "IDEA-6 IDEA-7 IDEA-8 IDEA-9" \
   "four concurrent mints from a floor of IDEA-5: four distinct contiguous ids"
-expect_file "$MINTBOX/.aurora/ids/IDEA-6" "each winner's record exists: IDEA-6"
-expect_file "$MINTBOX/.aurora/ids/IDEA-7" "IDEA-7"
-expect_file "$MINTBOX/.aurora/ids/IDEA-8" "IDEA-8"
-expect_file "$MINTBOX/.aurora/ids/IDEA-9" "IDEA-9"
+for MID_REF in IDEA-6 IDEA-7 IDEA-8 IDEA-9; do
+  if board_has_ref "$MINTBOX" "ids/$MID_REF"; then
+    pass "each winner's record exists on the board: $MID_REF"
+  else
+    fail "each winner's record exists on the board: $MID_REF"
+  fi
+done
 
 section "lint + mint (TOOL-52's brief): a SAME-DAY reservation counts as"
 echo    "filling its slot -- the mint-to-append window must not read as a gap"
 echo    "-- and is listed in the queue block instead of found against"
 
-rm -rf "$MINTBOX/.aurora/ids"
+wipe_namespace "$MINTBOX" ids
 rm -f "$MINTBOX/.aurora/ideas-archive.tsv"
 write_idea_rows "$MINTBOX/.aurora" \
   'IDEA-1|open|tester|first|-' \
@@ -2602,22 +2782,26 @@ expect_eq "$MTID" "TOOL-52" "a TOOL mint in the same tree (floor: the PLAN.md pr
 mint_run lint
 expect_status 0 "a same-day TOOL reservation is not a finding either"
 expect_out_re 'TOOL-52 +minted by tester\.20260808-000000-abc' "and is listed beside the IDEA one"
-rm -rf "$MINTBOX/.aurora/ids/TOOL-52"
+drop_ref "$MINTBOX" ids/TOOL-52
 
 section "lint + mint: an ABANDONED reservation -- older than today, no row"
 echo    "anywhere -- is reported, not silently forgiven (TOOL-51's case, made"
 echo    "visible): idea-gap under the filed ceiling, mint-stale everywhere the"
 echo    "gap check cannot see (any TOOL-<n>, an IDEA-<n> beyond the ceiling)"
 
-printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/IDEA-3/at"
-mkdir -p "$MINTBOX/.aurora/ids/IDEA-77" "$MINTBOX/.aurora/ids/TOOL-99" "$MINTBOX/.aurora/ids/TOOL-3"
-for STALE in IDEA-77 TOOL-99 TOOL-3; do
-  printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/$STALE/by"
-  printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/$STALE/at"
+# Age IDEA-3's reservation: same record, same minter, a 2020 timestamp. A ref
+# is create-only, so ageing is drop-and-reseed rather than an in-place write.
+drop_ref "$MINTBOX" ids/IDEA-3
+seed_ref "$MINTBOX" ids/IDEA-3 \
+  'id: IDEA-3' 'by: tester.20260808-000000-abc' 'at: 2020-01-01T00:00:00Z'
+for STALE in IDEA-77 TOOL-3; do
+  seed_ref "$MINTBOX" "ids/$STALE" \
+    "id: $STALE" 'by: tester.20260808-000000-abc' 'at: 2020-01-01T00:00:00Z'
 done
 # A mangled `by` must not smuggle a separator into the packed id,by,at list
 # and corrupt the records after its own.
-printf '%s\n' 'evil,name;here' > "$MINTBOX/.aurora/ids/TOOL-99/by"
+seed_ref "$MINTBOX" ids/TOOL-99 \
+  'id: TOOL-99' 'by: evil,name;here' 'at: 2020-01-01T00:00:00Z'
 mint_run lint
 expect_status 1 "four aged reservations: red"
 expect_out "FINDING  idea-gap" "under the filed ceiling it is the gap check that says it"
@@ -2643,7 +2827,9 @@ mint_run lint
 expect_status 0 "the documented remedy -- waive lines -- clears all four"
 
 rm -f "$MINTBOX/.aurora/waivers"
-rm -rf "$MINTBOX/.aurora/ids/IDEA-77" "$MINTBOX/.aurora/ids/TOOL-99" "$MINTBOX/.aurora/ids/TOOL-3"
+drop_ref "$MINTBOX" ids/IDEA-77
+drop_ref "$MINTBOX" ids/TOOL-99
+drop_ref "$MINTBOX" ids/TOOL-3
 printf 'IDEA-3\topen\ttester.20260808-000000-abc\tthe filing landed after all\t-\n' \
   > "$MINTBOX/.aurora/ideas.d/IDEA-3.tsv"
 mint_run lint
@@ -2661,9 +2847,8 @@ echo    "on the real board: TOOL-53, filed two minutes after its mint)"
 # below is still in flight. The record is AGED: an un-landed verdict is then
 # not a quiet listing but a mint-stale FINDING, which is exactly how the
 # defect presented on the real board.
-mkdir -p "$MINTBOX/.aurora/ids/TOOL-7"
-printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/TOOL-7/by"
-printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/TOOL-7/at"
+seed_ref "$MINTBOX" ids/TOOL-7 \
+  'id: TOOL-7' 'by: tester.20260808-000000-abc' 'at: 2020-01-01T00:00:00Z'
 # ~480 KB of ballast in the archive, four times the 64 KB default pipe buffer
 # -- the size every fixture above fits under, which is why no earlier case
 # could see this defect. The lines are ROWS, not comments, and that is a
@@ -2679,7 +2864,8 @@ mint_run lint
 expect_status 0 "a landed id stays landed past the pipe buffer"
 expect_no_out "TOOL-7 was minted" "no mint-stale accusation against a filed row"
 expect_no_out "unfiled reservation" "and no pending listing either"
-rm -rf "$MINTBOX/.aurora/ids/TOOL-7" "$MINTBOX/.aurora/ideas-archive.tsv"
+drop_ref "$MINTBOX" ids/TOOL-7
+rm -f "$MINTBOX/.aurora/ideas-archive.tsv"
 
 section "lint + mint (TOOL-60): PROSE lands nothing. A row is a filing and a"
 echo    "marker is a completion; a brief that merely NAMES an id is neither, so"
@@ -2719,7 +2905,9 @@ expect_out "unfiled reservation(s) from today" "it is still PENDING: prose did n
 expect_out_re 'IDEA-5 +minted by tester\.20260808-000000-abc' \
   "and the listing still names the id and its minter"
 
-printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/IDEA-5/at"
+drop_ref "$MINTBOX" ids/IDEA-5
+seed_ref "$MINTBOX" ids/IDEA-5 \
+  'id: IDEA-5' 'by: tester.20260808-000000-abc' 'at: 2020-01-01T00:00:00Z'
 mint_run lint
 expect_status 1 "the same record, aged: prose does not forgive a burn either"
 expect_out "FINDING  mint-stale" "the abandoned reservation is reported"
@@ -2733,9 +2921,8 @@ expect_no_out "minted by" "and the record goes quiet at any age, exactly as befo
 
 # The other half of "landed": a completion marker. TOOL ids skip the gap check
 # entirely, so this direction has to be shown on its own.
-mkdir -p "$MINTBOX/.aurora/ids/TOOL-42"
-printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/TOOL-42/by"
-printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/TOOL-42/at"
+seed_ref "$MINTBOX" ids/TOOL-42 \
+  'id: TOOL-42' 'by: tester.20260808-000000-abc' 'at: 2020-01-01T00:00:00Z'
 printf '%s\n' 'Session log: TOOL-42 came up and was talked about at length.' \
   >> "$MINTBOX/PLAN.md"
 mint_run lint
@@ -2751,9 +2938,8 @@ expect_no_out "TOOL-42 was minted" "a finished task is not an abandoned reservat
 # wrote the id into the queue file, the record read as LANDED, the finding vanished
 # -- and the waiver that cleared it was then reported stale. A waive line is a
 # comment, so under row anchoring it is structurally not a filing.
-mkdir -p "$MINTBOX/.aurora/ids/TOOL-43"
-printf '%s\n' 'tester.20260808-000000-abc' > "$MINTBOX/.aurora/ids/TOOL-43/by"
-printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/TOOL-43/at"
+seed_ref "$MINTBOX" ids/TOOL-43 \
+  'id: TOOL-43' 'by: tester.20260808-000000-abc' 'at: 2020-01-01T00:00:00Z'
 mint_run lint
 expect_status 1 "a fourth aged reservation, unwaived"
 expect_out "TOOL-43 was minted by" "reported first, so the waiver below has something to clear"
@@ -2762,24 +2948,31 @@ printf '%s\n' '# lint-waive: mint-stale TOOL-43  -- burned: minted, never filed'
 mint_run lint
 expect_status 0 "the waiver clears it"
 expect_no_out "stale waiver" "and does not eat itself by reading as the filing it waives"
-rm -rf "$MINTBOX/.aurora/ids/TOOL-42" "$MINTBOX/.aurora/ids/TOOL-43"
+drop_ref "$MINTBOX" ids/TOOL-42
+drop_ref "$MINTBOX" ids/TOOL-43
 rm -f "$MINTBOX/.aurora/waivers"
 
 section "mint decision (D72): D-numbers join the mint families. The floor scan"
 echo    "matches D<n> as a whole WORD -- ID37 must not read as D37 -- and only"
 echo    "the decision-log ROW lands a reservation (TOOL-60's rule, third family)"
 
-rm -rf "$MINTBOX/.aurora/ids"
+wipe_namespace "$MINTBOX" ids
 printf '%s\n' 'Session log: decisions D7 and ID37 are discussed here.' > "$MINTBOX/PLAN.md"
 expect_eq "$(mint_value mint decision tester.20260808-000000-abc)" "D8" \
   "the floor is the highest D-word in the sources: prose D7 raises it, ID37 does not"
-expect_file "$MINTBOX/.aurora/ids/D8" "the mint is recorded like any other"
+if board_has_ref "$MINTBOX" ids/D8; then
+  pass "the mint is recorded like any other"
+else
+  fail "the mint is recorded like any other"
+fi
 mint_run lint
 expect_status 0 "a same-day decision reservation is not a finding"
 expect_out_re 'D8 +minted by tester\.20260808-000000-abc' "and is listed in the queue block"
 
 printf '%s\n' 'Prose that merely SAYS D8 lands nothing.' >> "$MINTBOX/PLAN.md"
-printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/D8/at"
+drop_ref "$MINTBOX" ids/D8
+seed_ref "$MINTBOX" ids/D8 \
+  'id: D8' 'by: tester.20260808-000000-abc' 'at: 2020-01-01T00:00:00Z'
 mint_run lint
 expect_status 1 "aged and only named in prose: an abandoned reservation"
 expect_out "D8 was minted by" "reported exactly like a queue id"
@@ -2791,7 +2984,80 @@ expect_no_out "D8 was minted" "and the record goes quiet at any age"
 
 expect_eq "$(mint_value mint decision tester.20260808-000000-abc)" "D9" \
   "the next decision mint clears the landed row"
-rm -rf "$MINTBOX/.aurora/ids/D9"
+drop_ref "$MINTBOX" ids/D9
+
+section "board init (D63/D73): bootstraps the bare sibling, adopts legacy"
+echo    "scratch, and is idempotent -- the one door from the pre-D73 world"
+
+# A nested fake root, so the DEFAULT path ../aurora.git lands inside the
+# sandbox rather than in a shared /tmp -- which is also why every other box
+# configures its remote explicitly.
+BOOTBOX="$SANDBOX/bootroot/repo"
+mkdir -p "$BOOTBOX/scripts" "$BOOTBOX/.aurora/tasks.d"
+cp "$SCRIPT_UNDER_TEST" "$BOOTBOX/scripts/task.sh"
+chmod +x "$BOOTBOX/scripts/task.sh"
+printf 'A\t0\t-\tcrate/src/x.rs\tAlpha\n' > "$BOOTBOX/.aurora/tasks.d/A.tsv"
+git init --quiet "$BOOTBOX"
+# Legacy scratch from the pre-D73 world: one mint reservation, one claim lock.
+mkdir -p "$BOOTBOX/.aurora/ids/TOOL-77"
+printf '%s\n' 'legacy.20260701-000000-abc' > "$BOOTBOX/.aurora/ids/TOOL-77/by"
+printf '%s\n' '2026-07-01T00:00:00Z' > "$BOOTBOX/.aurora/ids/TOOL-77/at"
+mkdir -p "$BOOTBOX/.aurora/claims/A.lock"
+printf '%s\n' 'legacy.20260701-000000-abc' > "$BOOTBOX/.aurora/claims/A.lock/owner"
+printf '%s\n' '2026-07-01T00:00:00Z' > "$BOOTBOX/.aurora/claims/A.lock/started"
+
+BOOT_RUN() { OUT="$(env -u AURORA_AGENT "$BOOTBOX/scripts/task.sh" "$@" 2>&1)"; STATUS=$?; }
+
+BOOT_RUN status
+expect_status 1 "before init, a board reader refuses (no remote configured)"
+expect_out "board init" "and names the bootstrap"
+
+BOOT_RUN board init
+expect_status 0 "board init on a bare-metal clone"
+expect_out "created" "creates the default sibling bare repo"
+expect_file "$SANDBOX/bootroot/aurora.git" "at ../aurora.git relative to the root (D63)"
+expect_out "migrated 1 mint reservation(s)" "adopts the legacy ids scratch"
+expect_out "migrated 1 claim lock(s)" "and the legacy claim locks"
+expect_no_file "$BOOTBOX/.aurora/ids" "the ids directory is gone after adoption"
+expect_no_file "$BOOTBOX/.aurora/claims" "the claims directory is gone after adoption"
+if board_has_ref "$BOOTBOX" ids/TOOL-77; then
+  pass "the reservation is on the board"
+else
+  fail "the reservation is on the board"
+fi
+expect_eq "$(board_blob_field "$BOOTBOX" claims/A owner)" "legacy.20260701-000000-abc" \
+  "the claim is on the board with its owner preserved"
+BOOT_RUN status
+expect_status 0 "and the board readers work"
+expect_out "STALE? >24h" "a seeded claim carries no epoch, so it reads stale -- prompting a human"
+
+BOOT_RUN board init
+expect_status 0 "board init again is idempotent"
+expect_out "already configured" "and says so instead of re-creating"
+
+BOOT_RUN board url
+expect_status 0 "board url prints the configured remote"
+expect_out "aurora.git" "naming the path"
+
+section "no board, softly (D73/D74): session still mints (identity is local),"
+echo    "lint still lints -- and BOTH say what they could not check"
+
+NOBOARD="$SANDBOX/noboard"
+mkdir -p "$NOBOARD/scripts" "$NOBOARD/.aurora/tasks.d"
+cp "$SCRIPT_UNDER_TEST" "$NOBOARD/scripts/task.sh"
+chmod +x "$NOBOARD/scripts/task.sh"
+printf 'A\t0\t-\tcrate/src/x.rs\tAlpha\n' > "$NOBOARD/.aurora/tasks.d/A.tsv"
+git init --quiet "$NOBOARD"
+
+OUT="$(env -u AURORA_AGENT "$NOBOARD/scripts/task.sh" session corona 2>&1)"; STATUS=$?
+expect_status 0 "session works with no board at all"
+expect_out_re '^corona\.' "the id is minted"
+expect_out "recorded" "and the degradation is said"
+expect_out "locally only" "in so many words"
+
+OUT="$(env -u AURORA_AGENT "$NOBOARD/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 0 "lint runs with no board (CI's shape: fresh clone, no remote)"
+expect_out "mint reservations NOT checked" "and the unchecked block is named, not silent"
 
 # ------------------------------------------------------------------- id box
 #
@@ -2943,7 +3209,7 @@ printf '# plan\n' > "$COMMITBOX/PLAN.md"
 printf '# sessions -- FROZEN (D68)\n' > "$COMMITBOX/SESSIONS.md"
 printf '# waivers\n' > "$COMMITBOX/.aurora/waivers"
 write_idea_rows "$COMMITBOX/.aurora" 'IDEA-1|open|tester|an idea|-'
-printf '%s\n' '.aurora/claims/' '.aurora/session/' > "$COMMITBOX/.gitignore"
+printf '%s\n' '.aurora/session/' 'board.git/' > "$COMMITBOX/.gitignore"
 
 # A stand-in for scripts/check_citations.sh, because `commit` re-runs that leg
 # whenever PLAN.md is in the pathspec (TOOL-58). The real checker needs a real
@@ -3006,6 +3272,10 @@ expect_not_in_tip() { # expect_not_in_tip <path> <description>
 cgit init -q . >/dev/null 2>&1
 cgit add -A >/dev/null 2>&1
 cgit commit -qm "fixtures" >/dev/null 2>&1
+# The box's own board (D73): `commit` reads live claims for the D59 held-path
+# drop, and the neighbour claims these cases hold are refs now.
+git init --quiet --bare "$COMMITBOX/board.git"
+cgit remote add board "$COMMITBOX/board.git"
 
 section "commit: usage errors refuse before touching the repository"
 

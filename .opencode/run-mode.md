@@ -20,8 +20,9 @@ Skip the menu entirely when:
 Before presenting, gather two facts (one command each; claim nothing, write
 nothing):
 
-- live claims: `ls .aurora/claims/` — any `<id>.lock` directory is another
-  agent mid-task;
+- live claims: `./scripts/task.sh claims` — every listed row is another agent
+  mid-task (claims are board-remote refs since D73; there is no local
+  directory to list);
 - queue depth: the `idea queue:` line of `./scripts/task.sh lint`.
 
 Recommendation rule, deterministic:

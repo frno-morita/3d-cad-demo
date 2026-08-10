@@ -17,10 +17,10 @@ target/
 .vscode/
 
 # Multi-agent task coordination (see scripts/task.sh).
-# In-flight claims are ephemeral working-tree locks and would conflict on every
-# push, so they stay local. Completion markers ARE committed: they mirror the
-# PLAN.md checkboxes and are real project history.
-# Note the tradeoff: agents sharing one working tree see each other's claims;
-# agents in separate worktrees or branches do not. For separate worktrees,
-# coordinate through PLAN.md instead.
+# Live claims, mint reservations and session records are refs on the `board`
+# remote since D73 (refs/aurora/*), so every worktree and machine sees one
+# board. Completion markers ARE committed: they mirror the PLAN.md checkboxes
+# and are real project history. The entry below only keeps a stale pre-D73
+# checkout's leftover .aurora/claims/ directory out of `git status`; nothing
+# reads or writes it any more.
 /.aurora/claims/

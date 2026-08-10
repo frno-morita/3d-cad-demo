@@ -5,9 +5,13 @@ description: Use at the START of any Aurora implementation work, and when asked 
 
 # Aurora task coordination
 
-Multiple agents work this repo in parallel. Task state lives on the filesystem,
-not in your head. **Never guess what to work on and never assume a task is
-free.** Claiming is atomic (`mkdir`-based), so the tool is the arbiter.
+Multiple agents work this repo in parallel. Task state lives in the tool, not
+in your head. **Never guess what to work on and never assume a task is
+free.** Claiming is an atomic ref-create on the `board` remote (D73 — the
+same contract the old `mkdir` gave, now holding across worktrees and
+machines), so the tool is the arbiter. If a command refuses because the board
+remote is unreachable, say so and stop — do not reason about claims from
+local files; there are none.
 
 Design notes for each task ID are one file per id in `PLAN.d/<id>.md` (D71),
 and `claim`/`show` print the claimed id's brief in full (D42; a few pre-D71
@@ -149,7 +153,9 @@ describing how far you got and what blocked you.
 | `./scripts/task.sh release <id> [who]` | Abandon a claim; same owner check as `done` |
 | `./scripts/task.sh show <id>` | Deps, files, state for one task |
 | `./scripts/task.sh mine [who]` | Active claims |
+| `./scripts/task.sh claims` | Every live claim on the board, stale ones flagged |
 | `./scripts/task.sh session [stem]` | Mint your id and record it; no claim needed. No stem: echo it back |
+| `./scripts/task.sh board init` | Bootstrap the board remote on a fresh machine (D63/D73) |
 | `./scripts/task.sh lint` | Check the coordination files; exit 1 on findings |
 
 ## Your agent id — mint it before you claim anything
@@ -174,12 +180,14 @@ Two things follow, both enforced by `claim` rather than left to memory:
   recorded `deck-397636` as the owner of a real task, and a claim owned by
   nobody makes `mine`, the duplicate-stem warning and stale-claim takeover
   useless at once.
-- **`session` records what it mints**, in `.aurora/session/<stem>`. So the id is
-  recoverable without the environment: `./scripts/task.sh session` with no
-  argument echoes it back, and `claim` with no owner picks it up **when exactly
-  one session was recorded today**. With two or more it refuses and lists them
-  rather than attributing your claim to another agent — which is the normal case
-  here, so expect to pass the id explicitly.
+- **`session` records what it mints**, in `.aurora/session/<stem>` (your local
+  identity) and at `refs/aurora/sessions/<id>` on the board (D74 — visibility:
+  a session is an event agents outside this working tree may need to see). So
+  the id is recoverable without the environment: `./scripts/task.sh session`
+  with no argument echoes it back, and `claim` with no owner picks it up
+  **when exactly one session was recorded today**. With two or more it refuses
+  and lists them rather than attributing your claim to another agent — which
+  is the normal case here, so expect to pass the id explicitly.
 
 An id is `<stem>.<session tag>`. **The stem names the agent; the whole string
 names this run** (**D33**), and the two are used for different things:

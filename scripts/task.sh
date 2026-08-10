@@ -4,9 +4,16 @@
 # board, or an unknown subcommand for usage (see usage() below -- the help text
 # lives in a heredoc, NOT in this comment, so it cannot drift out of sync).
 #
-# Deriving state from the filesystem rather than a status column in a shared
-# file is deliberate: two agents claiming different tasks touch different paths,
-# so there is nothing to merge and no column to drift out of sync.
+# Deriving state from named single-writer paths rather than a status column in
+# a shared file is deliberate: two agents claiming different tasks touch
+# different paths, so there is nothing to merge and no column to drift out of
+# sync. Since D73 (Stage C of MIGRATION.md) the LIVE coordination state --
+# claims, minted ids, session records -- lives in the ref database of a git
+# remote called `board` (refs/aurora/*), because a ref create is the same
+# atomic compare-and-swap a `mkdir` was, and it stays atomic when the agents
+# are in different worktrees or on different machines, where a gitignored
+# directory silently stops being shared at all. Completion markers stay files
+# in-tree: they are project history and merge cleanly.
 
 # Exit-code hazard (TOOL-1). A bash function returns the status of its LAST
 # command, so ending a cmd_* function with `[[ cond ]] && echo ...` makes the
@@ -38,8 +45,29 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # rewrites a shared list, so nothing is dropped by a stale whole-file write and
 # nothing conflicts under merge. The whole-file .aurora/tasks.tsv is history.
 TASKS_D="$ROOT/.aurora/tasks.d"
-CLAIMS="$ROOT/.aurora/claims"
 DONE="$ROOT/.aurora/done"
+# The board remote (D63/D73): live claims, minted ids and session records are
+# refs under refs/aurora/* on the git remote named `board` -- on one machine a
+# bare repository at ../aurora.git beside the clone, on many machines a real
+# remote. Everything below talks to it through `git push`/`fetch`/`ls-remote`
+# ONLY, never through a filesystem path, which is what makes the two
+# topologies one protocol. `task.sh board init` bootstraps it.
+BOARD_REMOTE="board"
+BOARD_DEFAULT_PATH="$ROOT/../aurora.git"
+# The tracking namespace one fetch per invocation refreshes. A READ BUFFER,
+# never authoritative: every command re-fetches before reading, and a fetch
+# failure is a refusal, not a fall-back to whatever is cached here -- reading
+# stale local refs and calling them the board is exactly the split-brain
+# Stage C exists to remove.
+BOARD_TRACK="refs/aurora-board"
+# Claims older than this many seconds get a STALE? marker in `status` and
+# `claims` output. Advisory: the documented takeover (release, then re-claim)
+# is unchanged, and 24h is over double the longest claim ever measured here.
+STALE_AFTER_SECS=86400
+# Pre-D73 scratch directories, read ONLY by `board init` when it migrates
+# their contents onto the board, and deleted by it afterwards.
+LEGACY_CLAIMS="$ROOT/.aurora/claims"
+LEGACY_IDS="$ROOT/.aurora/ids"
 # Read-only inputs to `lint` (TOOL-8). IDEAS_D is the queue the task graph is
 # fed from, fragmented like the graph itself (D69); PLAN is read for its
 # decision log alone, so a `settled` idea can be checked against the D<n> it
@@ -72,18 +100,13 @@ PINS="$ROOT/.aurora/pins"
 # Created on demand by record_session rather than here: `status` and `next` are
 # read-only and must stay that way.
 SESSIONS="$ROOT/.aurora/session"
-# Where `mint` records every TOOL-<n> / IDEA-<n> it allocates (TOOL-52), so a
-# number handed to one filer can never be handed to another -- ids used to be
-# READ off the files, and two agents reading concurrently took the same one.
-# Created on demand by cmd_mint, like SESSIONS, for the same read-only reason.
-IDS="$ROOT/.aurora/ids"
 # The session log, one COMMITTED file per session (D68): SESSIONS.md is frozen
 # history, and a write-up that used to prepend there is now a fragment whose
 # filename carries its own session id -- which is what lets `commit` stage
 # yours and leave a neighbour's. Created on demand by cmd_log, same reason.
 SESSIONS_D="$ROOT/SESSIONS.d"
 
-mkdir -p "$CLAIMS" "$DONE"
+mkdir -p "$DONE"
 
 # Usage text. A heredoc rather than a comment block printed by line number:
 # `sed -n '2,25p'` used to do this job and broke the moment TOOL-1 added a
@@ -100,8 +123,13 @@ Board order: DERIVED (D70): pins first (.aurora/pins, the user's override),
              then not-done rows by how much each unblocks (transitive
              not-done dependents desc, wave asc, id natural asc), done last.
 Waivers:     .aurora/waivers   (`# lint-waive:` lines, same syntax as ever)
-Claims:      .aurora/claims/<id>.lock/   (a directory -- mkdir is atomic)
-Completions: .aurora/done/<id>
+Claims:      refs/aurora/claims/<id> on the `board` remote (D73) -- a ref
+             create is atomic exactly as mkdir was, and stays atomic across
+             worktrees and machines. `task.sh board init` bootstraps the
+             remote (a bare ../aurora.git on one machine, D63). An
+             unreachable board is a REFUSAL: no command falls back to local
+             state and calls it the board.
+Completions: .aurora/done/<id>   (a FILE, still in-tree: it is history)
 Agent id:    <stem>.<session tag>, e.g. corona.20260807-124512-1f3
              Ownership keys on the STEM, so a claim survives a new session.
              The suffix is optional; a bare VOCABULARY name works as before.
@@ -110,13 +138,16 @@ Agent id:    <stem>.<session tag>, e.g. corona.20260807-124512-1f3
              `done` and `release` only WARN on a stem mismatch (TOOL-40):
              taking over a stale claim is the documented recovery, and it
              is performed by definition by an agent that does not own it.
-Session ids: .aurora/session/<stem>, written by `session` and read by `claim`,
-             `done` and `release` when AURORA_AGENT did not survive to the
-             next command.
-Minted ids:  .aurora/ids/<id>/, written by `mint` (mkdir -- atomic, like a
-             claim), read back as the floor of the next mint and by `lint`,
-             which lists today's unfiled reservations in its queue block and
-             reports abandoned ones. Scratch, like a claim lock.
+Session ids: .aurora/session/<stem> (local identity, written by `session`,
+             read by `claim`/`done`/`release` when AURORA_AGENT did not
+             survive to the next command) -- and refs/aurora/sessions/<id>
+             on the board (D74), so a session is visible to agents that do
+             not share this working tree.
+Minted ids:  refs/aurora/ids/<id> on the board, allocated by `mint` as a
+             ref-CAS create (D67: sequential ids survive multi-machine).
+             Read back as the floor of the next mint and by `lint`, which
+             lists today's unfiled reservations in its queue block and
+             reports abandoned ones.
 Session log: SESSIONS.d/<utc>-<session id>.md -- ONE file per session (D68),
              minted by `log path`, rendered newest-first by `log`.
              SESSIONS.md is frozen history and takes no new entries.
@@ -136,6 +167,8 @@ Usage:
   scripts/task.sh log path [who]            # mint the path for THIS session's entry
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # tasks currently claimed
+  scripts/task.sh claims                    # every live claim on the board
+  scripts/task.sh board init [path]         # bootstrap the board remote (D63/D73)
   scripts/task.sh lint                      # check the task graph and idea queue
   scripts/task.sh lint --waivers            # ...and name every waiver in force
 
@@ -435,10 +468,199 @@ brief_of() { # brief_of <title>
   return 0
 }
 
+# ----------------------------------------------------------- the board remote
+#
+# Stage C of MIGRATION.md (D73). The primitive throughout is the ref database
+# as a distributed compare-and-swap: `git push board <sha>:refs/aurora/...`
+# CREATES a ref atomically and is REJECTED when the ref already exists,
+# because a blob target has no ancestry for a fast-forward -- measured: eight
+# concurrent creates of one ref left exactly one winner. Two rules fall out of
+# the measurements and are load-bearing:
+#
+#   * Every metadata blob carries a NONCE. Two byte-identical blobs share a
+#     sha, and pushing the sha a ref already holds succeeds as a no-op for
+#     BOTH racers ("Everything up-to-date") -- the one hole in the CAS, closed
+#     by making identical claims impossible to express.
+#   * A fetch failure is a REFUSAL, never a fall-through to the tracking refs
+#     left by an earlier sync. Cached refs presented as the board is the
+#     split-brain this stage exists to remove (MIGRATION.md section 5).
+#
+# One fetch per invocation: board_sync is memoized in BOARD_SYNCED, and $( )
+# subshells inherit the parent's snapshot, so a command's many readers share
+# one fetch. The snapshot is rebuilt after every write this process makes.
+
+BOARD_SYNCED=0
+# One line per live claim: <id>\t<owner>\t<started-iso>\t<epoch>.
+CLAIM_TABLE=""
+# The claimed ids as " id1 id2 " for a spawn-free membership test: `status`
+# asks is_claimed once per row, and 169 rows must not cost 169 processes.
+CLAIM_IDS=" "
+# One line per mint reservation: <id>\t<by>\t<at-iso>.
+MINT_TABLE=""
+
+board_url() {
+  git -C "$ROOT" config --get "remote.$BOARD_REMOTE.url" 2>/dev/null || true
+}
+
+# The refusal every board reader and writer shares. Loud, and it names the
+# recovery: nothing below it ever runs against local state instead.
+board_die() { # board_die <what failed> [git stderr file]
+  echo "error: cannot reach the board remote '$BOARD_REMOTE' -- $1" >&2
+  if [[ -n "${2:-}" && -s "${2:-}" ]]; then
+    sed 's/^/  git: /' "$2" >&2
+  fi
+  local url; url="$(board_url)"
+  if [[ -z "$url" ]]; then
+    echo "  No remote named '$BOARD_REMOTE' is configured in this clone." >&2
+    echo "  Bootstrap it (creates ../aurora.git on one machine, D63):" >&2
+    echo "    ./scripts/task.sh board init" >&2
+  else
+    echo "  Configured URL: $url" >&2
+    echo "  If that path/host is gone, restore it or re-bootstrap:" >&2
+    echo "    ./scripts/task.sh board init" >&2
+  fi
+  echo "  Claims, mints and sessions live ONLY on the board (D73); this" >&2
+  echo "  command will not guess at them from local leftovers." >&2
+  exit 1
+}
+
+# Fetch the whole refs/aurora/* namespace into the tracking buffer and build
+# the in-memory tables. --prune, so a claim released elsewhere disappears
+# here; without it a deleted ref would survive in the buffer forever and a
+# finished task would look claimed for good.
+board_sync() {
+  [[ "$BOARD_SYNCED" -eq 1 ]] && return 0
+  command -v git >/dev/null 2>&1 || board_die "git is not installed"
+  [[ -n "$(board_url)" ]] || board_die "no remote configured"
+  local err sha ref id blob owner started epoch by at tries=0
+  err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
+  # Retried, because CONCURRENT syncs contend: two task.sh invocations against
+  # one .git update the same tracking refs, and git's per-ref locks make the
+  # loser's fetch fail transiently (measured: four concurrent mints left three
+  # dead at the first fetch). Five attempts spans any plausible pile-up; a
+  # board that is actually gone still dies, just 2s later.
+  while ! git -C "$ROOT" fetch --quiet --prune "$BOARD_REMOTE" \
+      "+refs/aurora/*:$BOARD_TRACK/*" 2>"$err"; do
+    tries=$(( tries + 1 ))
+    if [[ "$tries" -ge 5 ]]; then
+      board_die "fetch failed" "$err"
+    fi
+    sleep 0.4
+  done
+  rm -f "$err"
+  CLAIM_TABLE=""; CLAIM_IDS=" "; MINT_TABLE=""
+  while read -r sha ref; do
+    [[ -n "$sha" ]] || continue
+    id="${ref#"$BOARD_TRACK"/claims/}"
+    blob="$(git -C "$ROOT" cat-file blob "$sha" 2>/dev/null)" || blob=""
+    owner="$(sed -n 's/^owner: //p' <<< "$blob" | head -1)"
+    started="$(sed -n 's/^started: //p' <<< "$blob" | head -1)"
+    epoch="$(sed -n 's/^epoch: //p' <<< "$blob" | head -1)"
+    case "$epoch" in *[!0-9]*|'') epoch=0 ;; esac
+    CLAIM_TABLE="$CLAIM_TABLE$id	${owner:-unknown}	${started:-unknown}	$epoch
+"
+    CLAIM_IDS="$CLAIM_IDS$id "
+  done < <(git -C "$ROOT" for-each-ref "$BOARD_TRACK/claims/*" \
+             --format='%(objectname) %(refname)')
+  while read -r sha ref; do
+    [[ -n "$sha" ]] || continue
+    id="${ref#"$BOARD_TRACK"/ids/}"
+    blob="$(git -C "$ROOT" cat-file blob "$sha" 2>/dev/null)" || blob=""
+    by="$(sed -n 's/^by: //p' <<< "$blob" | head -1 | tr -cd 'A-Za-z0-9._:-')"
+    at="$(sed -n 's/^at: //p' <<< "$blob" | head -1 | tr -cd 'A-Za-z0-9._:-')"
+    MINT_TABLE="$MINT_TABLE$id	${by:-unknown}	${at:-unknown}
+"
+  done < <(git -C "$ROOT" for-each-ref "$BOARD_TRACK/ids/*" \
+             --format='%(objectname) %(refname)')
+  BOARD_SYNCED=1
+  return 0
+}
+
+# The one soft entry point: `lint` (whose mint block is advisory and must run
+# in CI, where no board exists) and `session`'s record guard use this; every
+# other reader hard-requires the board via board_sync. Distinguishes ABSENT
+# (no remote configured -- a fresh clone or CI; return 1, caller says so) from
+# UNREACHABLE (configured but failing -- a real fault; die exactly like
+# board_sync, because a laptop whose board vanished must not quietly pass).
+board_soft_sync() {
+  [[ "$BOARD_SYNCED" -eq 1 ]] && return 0
+  if ! command -v git >/dev/null 2>&1 || [[ -z "$(board_url)" ]]; then
+    return 1
+  fi
+  board_sync
+}
+
+# Force the next board_sync to really fetch: a claim writer re-reads the board
+# to name the winner it lost to, and stale tables would name nobody.
+board_resync() {
+  BOARD_SYNCED=0
+  board_sync
+}
+
+# Push one metadata blob to one ref, create-only. stdin is the blob body.
+# Returns 0 created, 1 REJECTED (the ref exists -- a lost race, or a walk
+# collision in mint), 2 anything else, with git's stderr relayed. It does not
+# die itself: it usually runs as the tail of a pipeline, where an exit only
+# leaves the subshell and the caller would misread the survival -- each caller
+# maps 2 to its own refusal instead.
+board_create_ref() { # board_create_ref <refname>  (blob body on stdin)
+  local ref="$1" sha err rc=0
+  git check-ref-format "$ref" 2>/dev/null || {
+    echo "error: '$ref' is not a valid ref name" >&2; return 2; }
+  sha="$(git -C "$ROOT" hash-object -w --stdin)" || return 2
+  err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
+  if ! git -C "$ROOT" push --quiet "$BOARD_REMOTE" "$sha:$ref" 2>"$err"; then
+    # A lost race has TWO spellings, both measured: `! [rejected] (fetch
+    # first)` when the winner landed before this push started (client-side
+    # check), and `! [remote rejected] (reference already exists)` when the
+    # two pushes were in flight together and the server's ref lock decided.
+    # Anything else is the board itself failing, which must reach the caller
+    # as a different answer than "someone else won".
+    if grep -Eq '\[(remote )?rejected\]' "$err"; then
+      rc=1
+    else
+      rc=2
+      sed 's/^/  git: /' "$err" >&2
+    fi
+  fi
+  rm -f "$err"
+  return "$rc"
+}
+
+# Delete one ref. Deleting a ref that is already gone succeeds (measured, git
+# 2.55): double-release stays benign exactly as `rm -rf` kept it.
+board_delete_ref() { # board_delete_ref <refname>
+  local err
+  err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
+  if ! git -C "$ROOT" push --quiet "$BOARD_REMOTE" ":$1" 2>"$err"; then
+    board_die "ref delete failed" "$err"
+  fi
+  rm -f "$err"
+  return 0
+}
+
 # ----------------------------------------------------------------- state logic
 
 is_done()    { [[ -f "$DONE/$1" ]]; }
-is_claimed() { [[ -d "$CLAIMS/$1.lock" ]]; }
+is_claimed() {
+  board_sync
+  case "$CLAIM_IDS" in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
+# One field of one claim's metadata, from the snapshot. `unknown` when the
+# claim is gone or the blob lacks the field, exactly as the lock-file readers
+# answered for a missing file.
+claim_field() { # claim_field <id> <2=owner|3=started|4=epoch>
+  local id="$1" col="$2" line
+  board_sync
+  while IFS= read -r line; do
+    case "$line" in
+      "$id	"*) printf '%s\n' "$line" | cut -f"$col"; return 0 ;;
+    esac
+  done <<< "$CLAIM_TABLE"
+  echo "unknown"
+  return 0
+}
 
 # ------------------------------------------------------------- agent sessions
 #
@@ -587,6 +809,18 @@ record_session() { # record_session <session-id>  -> 1 if the record was preserv
 
   if [[ -f "$SESSIONS/$stem" ]]; then prior="$(cat "$SESSIONS/$stem")"; else prior=""; fi
   if [[ -n "$prior" && "$prior" != "$id" ]]; then
+    # Whether $prior holds claims is a BOARD question since D73, and with no
+    # board the answer is unknown -- so preserve, which is the direction that
+    # cannot destroy a holder's recovery record (the F1 incident this guard
+    # exists for). A configured-but-unreachable board dies loudly inside
+    # board_soft_sync instead, like every reader.
+    if ! board_soft_sync; then
+      echo >&2
+      echo "warning: NOT overwriting .aurora/session/$stem: it names $prior," >&2
+      echo "  and with no board remote nothing can check whether that session" >&2
+      echo "  still holds a claim (D73). Preserving it is the safe side." >&2
+      return 1
+    fi
     # Keyed on the STEM, like every other ownership question here (D33): the
     # recorded id and the lock's owner are two sessions of one agent whenever
     # they share one, and it is the stem that `mine` and `release` will use.
@@ -661,11 +895,41 @@ agent_id_help() {
   return 0
 }
 
-owner_of() {
-  if [[ -f "$CLAIMS/$1.lock/owner" ]]; then cat "$CLAIMS/$1.lock/owner"; else echo "unknown"; fi
+owner_of()   { claim_field "$1" 2; }
+claimed_at() { claim_field "$1" 3; }
+
+# Is this claim older than STALE_AFTER_SECS? Advisory, printed by `status` and
+# `claims` (MIGRATION.md section 5 requires staleness to be VISIBLE, since a
+# ref cannot be inspected the way a lock directory could). Epoch 0 -- a blob
+# without the field, e.g. one seeded from a pre-D73 lock -- reads as stale,
+# which errs toward prompting a human to look.
+claim_is_stale() { # claim_is_stale <id>
+  local epoch now
+  epoch="$(claim_field "$1" 4)"
+  case "$epoch" in *[!0-9]*|'') epoch=0 ;; esac
+  now="$(date +%s)"
+  [[ $(( now - epoch )) -gt "$STALE_AFTER_SECS" ]]
 }
-claimed_at() {
-  if [[ -f "$CLAIMS/$1.lock/started" ]]; then cat "$CLAIMS/$1.lock/started"; else echo "unknown"; fi
+
+# Keep the snapshot truthful after this process's own writes, without paying a
+# second fetch: claim adds its row, done/release drop theirs. Subshells
+# inherit the result; nothing propagates back, which is fine -- every command
+# that WRITES does so from the parent shell.
+claim_table_add() { # claim_table_add <id> <owner> <started> <epoch>
+  CLAIM_TABLE="$CLAIM_TABLE$1	$2	$3	$4
+"
+  CLAIM_IDS="$CLAIM_IDS$1 "
+}
+claim_table_drop() { # claim_table_drop <id>
+  local line rebuilt=""
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    case "$line" in "$1	"*) continue ;; esac
+    rebuilt="$rebuilt$line
+"
+  done <<< "$CLAIM_TABLE"
+  CLAIM_TABLE="$rebuilt"
+  CLAIM_IDS="${CLAIM_IDS/ $1 / }"
 }
 
 # Who is running this command -- resolved the way `claim` resolves it, but
@@ -792,7 +1056,13 @@ cmd_status() {
         else
           detail="$(brief_of "$title")"
         fi ;;
-      claimed)   detail="[$(owner_of "$id") since $(claimed_at "$id")] $(brief_of "$title")" ;;
+      claimed)
+        detail="[$(owner_of "$id") since $(claimed_at "$id")] $(brief_of "$title")"
+        # Visible staleness (D73): a ref cannot be listed the way lock
+        # directories could, so the board itself says when a claim has
+        # outlived every claim ever measured here. Takeover is unchanged:
+        # confirm with the user, `release`, re-claim.
+        if claim_is_stale "$id"; then detail="[STALE? >24h] $detail"; fi ;;
       blocked)   detail="waiting on: $(unmet_deps "$id")" ;;
       available) detail="$(brief_of "$title")" ;;
     esac
@@ -1471,6 +1741,7 @@ END {
       for (i = 1; i <= npend; i++)
         printf "    %-9s minted by %s at %s\n", pend[i], mintby[pend[i]], mintat[pend[i]]
     }
+
     if (ndecide > 0) {
       printf "\n%d decide row(s) -- ONLY THE USER CAN ANSWER THESE, and nothing else in the\nrepo repeats them. Every one goes in your final message (AGENTS.md, D18):\n", ndecide
       for (i = 1; i <= ndecide; i++) {
@@ -1553,47 +1824,55 @@ cmd_lint() {
   # says must not read as a gap -- or TOOL-51's case, a reservation abandoned
   # without a row, which is reported rather than silently forgiven.
   #
+  # The records live on the board since D73 (refs/aurora/ids/*), which makes
+  # this the one lint input that is not in the tree. Soft-required: in CI and
+  # a fresh clone no board exists and the block says so in the queue report
+  # instead of silently passing -- reservations are checkable only where
+  # minting happens, and pretending otherwise would hide TOOL-51's case
+  # everywhere. A board that IS configured but unreachable still dies loudly
+  # inside board_soft_sync, exactly like every other reader.
+  #
   # Flattened to one variable of `id,by,at` records joined by ';' rather than
-  # more positional inputs: the records are directories, so they cannot ride
-  # the FILENAME dispatch, and the payload is a handful of short lines. Comma
+  # more positional inputs: the records are refs, so they cannot ride the
+  # FILENAME dispatch, and the payload is a handful of short lines. Comma
   # and semicolon are safe in every field: ids are shape-checked below, and
-  # `by`/`at` are allowlisted to [A-Za-z0-9._:-] on the way in.
-  local minted="" srcs="" have_srcs=0 d rid rby rat
-  for d in "$IDS"/*; do
-    if [[ ! -d "$d" ]]; then continue; fi
-    rid="${d##*/}"
-    case "$rid" in
-      *[!A-Za-z0-9-]*) continue ;; # not a minted-id shape, so not ours to report
-    esac
-    # ROWS and markers only (TOOL-60). scan_landed_ids emits one id per line
-    # and reads no prose, so a brief that merely names a reservation neither
-    # lands it nor forgives its burn -- and the lint-waive exclusion this
-    # branch used to need is structural there rather than a filter step here.
-    if [[ "$have_srcs" -eq 0 ]]; then
-      srcs="$(scan_landed_ids)"
-      have_srcs=1
-    fi
-    # Whole-line match, which is what "the id IS the row" means; -F because an
-    # id is a literal, never a pattern. It also keeps the boundary property
-    # the old token regex was written for -- TOOL-5 does not land on the
-    # strength of TOOL-51, in either direction -- without depending on what
-    # characters happen to sit beside a mention.
-    #
-    # Herestring, NEVER `printf '%s\n' "$srcs" | grep -q`: -q exits at the
-    # first match and closes the pipe, so past the 64 KB pipe buffer the
-    # writer dies of SIGPIPE and pipefail turns the whole test FALSE -- a
-    # FILED id then reads as an unfiled reservation, and from the day after
-    # its mint as a false mint-stale FINDING (TOOL-54; measured rc=141 with
-    # the id present three times). Row anchoring made $srcs small today; it
-    # is one board's growth from being large again, and the fix is free.
-    if grep -qxF -- "$rid" <<< "$srcs"; then
-      continue
-    fi
-    rby=""; rat=""
-    if [[ -f "$d/by" ]]; then rby="$(tr -cd 'A-Za-z0-9._:-' < "$d/by")"; fi
-    if [[ -f "$d/at" ]]; then rat="$(tr -cd 'A-Za-z0-9._:-' < "$d/at")"; fi
-    minted="$minted${minted:+;}${rid},${rby:-unknown},${rat:-unknown}"
-  done
+  # `by`/`at` are allowlisted to [A-Za-z0-9._:-] on the way in (board_sync).
+  local minted="" srcs="" have_srcs=0 line rid rby rat mint_unchecked=0
+  if board_soft_sync; then
+    while IFS=$'\t' read -r rid rby rat; do
+      [[ -n "$rid" ]] || continue
+      case "$rid" in
+        *[!A-Za-z0-9-]*) continue ;; # not a minted-id shape, so not ours to report
+      esac
+      # ROWS and markers only (TOOL-60). scan_landed_ids emits one id per line
+      # and reads no prose, so a brief that merely names a reservation neither
+      # lands it nor forgives its burn -- and the lint-waive exclusion this
+      # branch used to need is structural there rather than a filter step here.
+      if [[ "$have_srcs" -eq 0 ]]; then
+        srcs="$(scan_landed_ids)"
+        have_srcs=1
+      fi
+      # Whole-line match, which is what "the id IS the row" means; -F because an
+      # id is a literal, never a pattern. It also keeps the boundary property
+      # the old token regex was written for -- TOOL-5 does not land on the
+      # strength of TOOL-51, in either direction -- without depending on what
+      # characters happen to sit beside a mention.
+      #
+      # Herestring, NEVER `printf '%s\n' "$srcs" | grep -q`: -q exits at the
+      # first match and closes the pipe, so past the 64 KB pipe buffer the
+      # writer dies of SIGPIPE and pipefail turns the whole test FALSE -- a
+      # FILED id then reads as an unfiled reservation, and from the day after
+      # its mint as a false mint-stale FINDING (TOOL-54; measured rc=141 with
+      # the id present three times). Row anchoring made $srcs small today; it
+      # is one board's growth from being large again, and the fix is free.
+      if grep -qxF -- "$rid" <<< "$srcs"; then
+        continue
+      fi
+      minted="$minted${minted:+;}${rid},${rby:-unknown},${rat:-unknown}"
+    done <<< "$MINT_TABLE"
+  else
+    mint_unchecked=1
+  fi
   awk -v TASKSD="$TASKS_D/" -v IDEASD="$IDEAS_D/" -v WAIVERSF="$WAIVERS" \
       -v ARCHF="$ARCH" -v PLANF="$PLAN" \
       -v have_ideas="$have_ideas" -v have_plan="$have_plan" \
@@ -1602,6 +1881,14 @@ cmd_lint() {
       -v empty_frags="$empty_frags" \
       -v today="$(date -u +%Y-%m-%d)" \
       "$(awk_overlap_fns)$(awk_lint_body)" "${inputs[@]}" </dev/null || rc=$?
+  # Said, not silent (D73): mint reservations live only on the board, so
+  # where none exists -- CI, a fresh clone -- this lint checked none, and a
+  # green run must not read as "no abandoned mints" there. After the awk so
+  # it lands beside the queue block, which is what D18 has sessions paste.
+  if [[ "$mint_unchecked" -eq 1 ]]; then
+    echo "  mint reservations NOT checked: no board remote here (normal in CI;"
+    echo "  on an agent machine run ./scripts/task.sh board init)."
+  fi
   if [[ "$rc" -ne 0 ]]; then
     echo >&2
     echo "Fix the ROW, not the lint:" >&2
@@ -2177,15 +2464,45 @@ cmd_claim() {
     echo "error: '$id' is blocked on unfinished dependencies: $unmet" >&2; exit 1
   fi
 
-  # mkdir is atomic: whichever agent wins creates the directory, the loser fails.
-  if ! mkdir "$CLAIMS/$id.lock" 2>/dev/null; then
+  # The ref create is atomic (D73): whichever agent's push lands first owns the
+  # ref, and the loser's push is rejected because a blob target can never fast-
+  # forward. The pre-check gives the common case a message without a push; the
+  # push itself is the lock, so losing a race between the two still refuses.
+  board_sync
+  local started epoch
+  if is_claimed "$id"; then
     echo "error: '$id' is already claimed by $(owner_of "$id") since $(claimed_at "$id")" >&2
     echo "hint: if that claim is stale, 'task.sh release $id' then re-claim" >&2
     exit 1
   fi
-
-  echo "$who" > "$CLAIMS/$id.lock/owner"
-  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$CLAIMS/$id.lock/started"
+  started="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  epoch="$(date +%s)"
+  # The nonce is load-bearing: byte-identical blobs share a sha, and pushing
+  # the sha a ref already holds "succeeds" for both racers (measured). Two
+  # claims that can never be byte-identical close that hole.
+  local rc=0
+  printf 'task: %s\nowner: %s\nstarted: %s\nepoch: %s\nnonce: %s-%s\n' \
+      "$id" "$who" "$started" "$epoch" "$$" "$RANDOM" \
+    | board_create_ref "refs/aurora/claims/$id" || rc=$?
+  if [[ "$rc" -eq 1 ]]; then
+    board_resync
+    if is_claimed "$id"; then
+      echo "error: '$id' is already claimed by $(owner_of "$id") since $(claimed_at "$id")" >&2
+      echo "  (you lost the race for it -- the winner's push landed first)" >&2
+      echo "hint: if that claim is stale, 'task.sh release $id' then re-claim" >&2
+    else
+      # Rejected, yet nobody holds the ref now: the winner released within the
+      # round trip, or the remote rejected for a policy reason. Either way the
+      # claim did NOT happen; retrying is safe and the honest advice.
+      echo "error: the board rejected the claim for '$id' and no current holder is" >&2
+      echo "  visible -- re-run the claim; if this repeats, inspect the board:" >&2
+      echo "  git ls-remote $BOARD_REMOTE 'refs/aurora/claims/*'" >&2
+    fi
+    exit 1
+  elif [[ "$rc" -ne 0 ]]; then
+    board_die "claim push failed"
+  fi
+  claim_table_add "$id" "$who" "$started" "$epoch"
 
   echo "CLAIMED $id by $who"
   echo
@@ -3112,6 +3429,10 @@ cmd_done() {
     attempt=$(( attempt + 1 ))
     if [[ "$attempt" -gt 1 ]]; then
       echo "  -- attempt $attempt, $(( $(date +%s) - started ))s into a ${wait_secs}s wait --"
+      # A fresh board snapshot per retry (D73): the attribution below is the
+      # loop's own exit condition and the answer changes as neighbours land,
+      # which the memoized entry-time snapshot would never show.
+      board_resync
     fi
 
     run_verification "$id" "$log"
@@ -3255,7 +3576,8 @@ cmd_done() {
     fi
   } > "$DONE/$id"
 
-  rm -rf "$CLAIMS/$id.lock"
+  board_delete_ref "refs/aurora/claims/$id"
+  claim_table_drop "$id"
   echo "DONE $id"
   echo
   echo "Now: record $id as done in the plan --"
@@ -3302,7 +3624,8 @@ cmd_release() {
   if is_claimed "$id"; then
     owner="$(owner_of "$id")"
     echo "released $id (was $owner since $(claimed_at "$id"))"
-    rm -rf "$CLAIMS/$id.lock"
+    board_delete_ref "refs/aurora/claims/$id"
+    claim_table_drop "$id"
     # After the release, not before (TOOL-40): a stale-claim takeover is a
     # legitimate use of exactly this path, so the warning is a note about what
     # just happened rather than a question about whether it should.
@@ -3577,6 +3900,11 @@ cmd_commit() {
     echo "error: $ROOT is not a git repository, so there is nothing to commit to" >&2
     exit 1
   fi
+
+  # One board snapshot for the whole commit (D73): the D59 held-path drop asks
+  # claim_owning_path per staged file, and each of those runs in a $( )
+  # subshell, which inherits this parent-shell sync instead of re-fetching.
+  board_sync
 
   # Advisory, exactly as in `done` (TOOL-40): an unresolvable caller costs the
   # finished-by line below and nothing else.
@@ -4139,6 +4467,151 @@ cmd_mine() {
   return 0
 }
 
+# Every live claim on the board, whoever holds it -- the one-command answer to
+# "is another agent mid-task right now?", which used to be `ls
+# .aurora/claims/` and stopped meaning anything the moment claims left the
+# working tree (D73). The run-mode menu and the evaluate agent read this.
+cmd_claims() {
+  local line id owner started
+  board_sync
+  if [[ -z "${CLAIM_TABLE//[[:space:]]/}" ]]; then
+    echo "no live claims"
+    return 0
+  fi
+  while IFS=$'\t' read -r id owner started _epoch; do
+    [[ -n "$id" ]] || continue
+    if claim_is_stale "$id"; then
+      printf '%-11s %s since %s [STALE? >24h -- confirm with the user, then release + re-claim]\n' \
+        "$id" "$owner" "$started"
+    else
+      printf '%-11s %s since %s\n' "$id" "$owner" "$started"
+    fi
+  done <<< "$CLAIM_TABLE"
+  return 0
+}
+
+# Bootstrap (or verify) the board remote -- the ONE place task.sh creates
+# anything outside the working tree, and the one migration door from the
+# pre-D73 scratch directories. Idempotent: run it again and it reports rather
+# than re-creates. It refuses to invent a NETWORK remote: pointing `board` at
+# a real host is the user's provisioning decision, made with `git remote add`;
+# this command only ever builds the single-machine default (D63) or adopts a
+# path/URL it is handed.
+cmd_board() {
+  local sub="${1:-}" target="${2:-}" url created=0 seeded=0 d rid rby rat
+  if [[ "$sub" != "init" && "$sub" != "url" ]]; then
+    echo "usage: task.sh board init [path]   # create/adopt the board remote (D63/D73)" >&2
+    echo "       task.sh board url           # print the configured board URL" >&2
+    exit 2
+  fi
+  command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
+  url="$(board_url)"
+  if [[ "$sub" == "url" ]]; then
+    if [[ -n "$url" ]]; then echo "$url"; return 0; fi
+    echo "no remote named '$BOARD_REMOTE' is configured (run: task.sh board init)" >&2
+    exit 1
+  fi
+
+  if [[ -z "$url" ]]; then
+    url="${target:-$BOARD_DEFAULT_PATH}"
+    case "$url" in
+      *://*|*@*:*)
+        if [[ ! -e "$url" ]]; then
+          echo "error: '$url' looks like a network remote. Provision it yourself and" >&2
+          echo "  register it -- this command only builds local boards (D63):" >&2
+          echo "    git remote add $BOARD_REMOTE <url>" >&2
+          exit 1
+        fi ;;
+    esac
+    if [[ ! -d "$url" ]]; then
+      git init --quiet --bare "$url" || { echo "error: could not create $url" >&2; exit 1; }
+      created=1
+    fi
+    git -C "$ROOT" remote add "$BOARD_REMOTE" "$url"
+    if [[ "$created" -eq 1 ]]; then
+      echo "board remote '$BOARD_REMOTE' -> $url (created)"
+    else
+      echo "board remote '$BOARD_REMOTE' -> $url (adopted existing)"
+    fi
+  else
+    if [[ -n "$target" && "$target" != "$url" ]]; then
+      echo "error: remote '$BOARD_REMOTE' already points at $url" >&2
+      echo "  Re-pointing it is a user decision: git remote set-url $BOARD_REMOTE <where>" >&2
+      exit 1
+    fi
+    # Re-init after loss: a configured URL whose local path vanished. Claims
+    # were the only unrecoverable state and they are ephemeral by design --
+    # every holder simply re-claims; say so rather than hide it.
+    if [[ "$url" == /* && ! -d "$url" ]]; then
+      git init --quiet --bare "$url" || { echo "error: could not re-create $url" >&2; exit 1; }
+      echo "board remote '$BOARD_REMOTE' -> $url (RE-CREATED EMPTY: any live claims" >&2
+      echo "  were lost with the old board; holders must re-claim)" >&2
+      created=1
+    else
+      echo "board remote '$BOARD_REMOTE' -> $url (already configured)"
+    fi
+  fi
+
+  # Prove the round trip BEFORE migrating anything into it.
+  git -C "$ROOT" ls-remote --quiet "$BOARD_REMOTE" >/dev/null 2>&1 \
+    || board_die "just-configured remote does not answer ls-remote"
+
+  # Migrate pre-D73 scratch: mint reservations first (they carry history the
+  # lint still reads), then any claim locks (normally none -- the migration
+  # runs on a quiet tree). Each becomes the same blob a fresh mint/claim
+  # writes; a ref that already exists is left alone, so re-running after a
+  # partial seed completes it instead of failing.
+  local rc
+  if [[ -d "$LEGACY_IDS" ]]; then
+    for d in "$LEGACY_IDS"/*; do
+      [[ -d "$d" ]] || continue
+      rid="${d##*/}"
+      case "$rid" in *[!A-Za-z0-9-]*) continue ;; esac
+      rby="unknown"; rat="unknown"
+      [[ -f "$d/by" ]] && rby="$(tr -cd 'A-Za-z0-9._:-' < "$d/by")"
+      [[ -f "$d/at" ]] && rat="$(tr -cd 'A-Za-z0-9._:-' < "$d/at")"
+      rc=0
+      printf 'id: %s\nby: %s\nat: %s\nnonce: seed-%s\n' \
+          "$rid" "${rby:-unknown}" "${rat:-unknown}" "$$" \
+        | board_create_ref "refs/aurora/ids/$rid" || rc=$?
+      case "$rc" in
+        0) seeded=$(( seeded + 1 )) ;;
+        1) ;; # already on the board: a re-run completing a partial seed
+        *) board_die "seeding refs/aurora/ids/$rid failed" ;;
+      esac
+    done
+    rm -rf "$LEGACY_IDS"
+    echo "migrated $seeded mint reservation(s) from .aurora/ids/ (directory removed)"
+  fi
+  if [[ -d "$LEGACY_CLAIMS" ]]; then
+    seeded=0
+    for d in "$LEGACY_CLAIMS"/*.lock; do
+      [[ -d "$d" ]] || continue
+      rid="${d##*/}"; rid="${rid%.lock}"
+      rby="unknown"; rat="unknown"
+      [[ -f "$d/owner" ]] && rby="$(tr -cd 'A-Za-z0-9._:-' < "$d/owner")"
+      [[ -f "$d/started" ]] && rat="$(tr -cd 'A-Za-z0-9._:-' < "$d/started")"
+      # epoch 0: unknown age reads as stale, which prompts a human -- right
+      # for a lock old enough to predate the board.
+      rc=0
+      printf 'task: %s\nowner: %s\nstarted: %s\nepoch: 0\nnonce: seed-%s\n' \
+          "$rid" "${rby:-unknown}" "${rat:-unknown}" "$$" \
+        | board_create_ref "refs/aurora/claims/$rid" || rc=$?
+      case "$rc" in
+        0) seeded=$(( seeded + 1 )) ;;
+        1) ;;
+        *) board_die "seeding refs/aurora/claims/$rid failed" ;;
+      esac
+    done
+    rm -rf "$LEGACY_CLAIMS"
+    echo "migrated $seeded claim lock(s) from .aurora/claims/ (directory removed)"
+  fi
+
+  board_resync
+  echo "board OK: $(count_lines "${CLAIM_TABLE%$'\n'}") live claim(s), $(count_lines "${MINT_TABLE%$'\n'}") mint reservation(s) visible"
+  return 0
+}
+
 # Mint (or echo) this session's agent id. Creates NO claim state, and that is a
 # requirement rather than a happy accident -- see session_tag above. It DOES
 # record the id under .aurora/session/ (record_session), which is a different
@@ -4207,6 +4680,26 @@ cmd_session() {
   value="$stem.$(session_tag)"
   printf '%s\n' "$value"
   if record_session "$value"; then recorded=1; fi
+  # The board half (D74): a session is an event other agents may need to see
+  # -- IDEA-147 measured a whole session duplicated because a RUNNING
+  # claimless session was invisible outside its own working tree -- so the
+  # mint is recorded at refs/aurora/sessions/<id> beside claims and ids. The
+  # local file above stays the IDENTITY shortcut (whose session am I?); the
+  # ref is VISIBILITY (what sessions exist?). Soft, warn-and-continue: the
+  # identity mint must work before the board is bootstrapped, and a session
+  # that cannot be advertised can still claim -- claim itself requires the
+  # board, so the degradation cannot compound silently.
+  if board_soft_sync; then
+    if ! printf 'session: %s\nstem: %s\nat: %s\n' \
+        "$value" "$stem" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+        | board_create_ref "refs/aurora/sessions/$value"; then
+      echo "warning: could not record refs/aurora/sessions/$value on the board;" >&2
+      echo "  the id works, but other machines cannot see this session (D74)." >&2
+    fi
+  else
+    echo "warning: no board remote configured, so this session is recorded" >&2
+    echo "  locally only (D74). Bootstrap: ./scripts/task.sh board init" >&2
+  fi
   echo >&2
   echo "  ./scripts/task.sh claim <id> $value" >&2
   echo >&2
@@ -4363,13 +4856,19 @@ scan_landed_ids() {
   return 0
 }
 
-# What `mint` must clear: everything filed, plus every prior mint record.
+# What `mint` must clear: everything filed, plus every prior mint record --
+# the latter from the board since D73, so a number reserved on another machine
+# (or in another worktree) raises this machine's floor exactly as a local
+# directory used to. The CAS create is still the allocation; this floor only
+# spares the walk from colliding upward through taken numbers.
 scan_id_sources() {
-  local f
+  local line
   scan_filed_sources
-  for f in "$IDS"/*; do
-    if [[ -e "$f" ]]; then printf '%s\n' "${f##*/}"; fi
-  done
+  board_sync
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    printf '%s\n' "${line%%	*}"
+  done <<< "$MINT_TABLE"
   return 0
 }
 
@@ -4427,42 +4926,44 @@ cmd_mint() {
   # unresolvable caller must never block a mint.
   who="$(resolve_caller "${2:-}")"
 
-  if ! mkdir -p "$IDS" 2>/dev/null; then
-    echo "error: cannot create $IDS" >&2
-    exit 1
-  fi
-  # The directory ignores itself, exactly as .aurora/session/ does and for the
-  # same reason: scratch, and the repo .gitignore is in no row's files column.
-  if [[ ! -f "$IDS/.gitignore" ]]; then printf '*\n' > "$IDS/.gitignore"; fi
-
   # A decision id is `D<n>` bare; the queue ids carry a dash (D72).
   local sep="-"
   if [[ "$prefix" == "D" ]]; then sep=""; fi
 
+  # The board is required BEFORE a number is printed: an id minted against
+  # local state alone is TOOL-52's race reopened one machine wider.
+  board_sync
+
   n="$(next_free_number "$prefix")"
   id="$prefix$sep$n"
-  # mkdir is atomic: whichever filer wins this number keeps it, and the loser
-  # advances to the next. A failure WITHOUT the directory existing is not a
-  # lost race but permissions or disk, and looping on it would spin forever.
-  while ! mkdir "$IDS/$id" 2>/dev/null; do
-    if [[ ! -d "$IDS/$id" ]]; then
-      echo "error: mkdir $IDS/$id failed and the path does not exist -- not a lost race; check permissions" >&2
-      exit 1
-    fi
+  # The ref create is atomic (D67/D73): whichever filer wins this number keeps
+  # it, and the loser advances to the next -- the same walk the mkdir loop
+  # made, now multi-machine. Only a REJECTED create (the number is taken)
+  # advances the walk; a board failure refuses outright, because walking past
+  # it would mint against a board nobody can see. The bound exists for the
+  # pathological board where hundreds are taken unfiled.
+  local tries=0 rc
+  while :; do
+    rc=0
+    printf 'id: %s\nby: %s\nat: %s\nnonce: %s-%s\n' \
+        "$id" "${who:-unknown}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$$" "$RANDOM" \
+      | board_create_ref "refs/aurora/ids/$id" || rc=$?
+    [[ "$rc" -eq 0 ]] && break
+    [[ "$rc" -eq 1 ]] || board_die "mint push failed"
     n=$((n + 1))
     id="$prefix$sep$n"
+    tries=$(( tries + 1 ))
+    if [[ "$tries" -ge 200 ]]; then
+      echo "error: 200 consecutive ids already reserved on the board -- not a" >&2
+      echo "  race at any plausible agent count. Inspect: git ls-remote $BOARD_REMOTE 'refs/aurora/ids/*'" >&2
+      exit 1
+    fi
   done
-
-  if [[ -n "$who" ]]; then
-    printf '%s\n' "$who" > "$IDS/$id/by"
-  else
-    printf 'unknown\n' > "$IDS/$id/by"
-  fi
-  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$IDS/$id/at"
 
   printf '%s\n' "$id"
   echo >&2
-  echo "  Minted and recorded in .aurora/ids/$id -- no concurrent mint can be" >&2
+  echo "  Minted and recorded at refs/aurora/ids/$id on the board -- no" >&2
+  echo "  concurrent mint anywhere can be" >&2
   if [[ "$prefix" == "D" ]]; then
     echo "  handed the same number. Append the '| $id | ... |' row to PLAN.md's" >&2
     echo "  decision log NOW, in this same session -- that table row is what" >&2
@@ -4491,6 +4992,8 @@ case "${1:-status}" in
   log)     shift; cmd_log "$@" ;;
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
+  claims)  shift; cmd_claims "$@" ;;
+  board)   shift; cmd_board "$@" ;;
   session) shift; cmd_session "$@" ;;
   mint)    shift; cmd_mint "$@" ;;
   lint)    shift; cmd_lint "$@" ;;

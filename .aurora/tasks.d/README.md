@@ -2,8 +2,9 @@
 
 Single source of truth for task ids, dependencies and file ownership. Detailed
 design notes for each task live in `PLAN.d/<id>.md`, one file per id (D71).
-Mutable state (claimed / done) is NOT here — it lives in
-`.aurora/claims/<id>.lock/` and `.aurora/done/<id>`. See `scripts/task.sh`.
+Mutable state is NOT here — a live claim is `refs/aurora/claims/<id>` on the
+`board` remote (D73), and a completion is the in-tree marker file
+`.aurora/done/<id>`. See `scripts/task.sh`.
 
 ## Format
 

@@ -50,10 +50,10 @@ replaces the normal AGENTS.md working loop:
 
 ## 0. Concurrency check
 
-`ls .aurora/claims/` (each `<id>.lock` is a live claim) and `git status
---short` (dirt you did not make is in-flight work). This pass prefers a quiet
-tree: conclusions about files another agent is halfway through rewriting are
-stale on arrival.
+`./scripts/task.sh claims` (each row is a live claim, read off the board
+remote — D73) and `git status --short` (dirt you did not make is in-flight
+work). This pass prefers a quiet tree: conclusions about files another agent
+is halfway through rewriting are stale on arrival.
 
 - Interactive session, claims live: name the holders (`./scripts/task.sh
   status`) and ask the user — proceed anyway, or come back later. Respect the
