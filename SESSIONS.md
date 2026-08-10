@@ -1,4 +1,13 @@
-# Aurora — session log
+# Aurora — session log (FROZEN 2026-08-10, D68 — takes no new entries)
+
+**This file is history.** A session's write-up is now ONE file of its own under
+`SESSIONS.d/` — mint the path with `./scripts/task.sh log path <your session
+id>`, render the merged log with `./scripts/task.sh log [n]`. Stage A1 of the
+git-parallel migration (`MIGRATION.md`, D62): every entry prepended at the same
+top-of-file lines, which under parallel landing is a guaranteed conflict on
+every land — and the third freeze of a grown log in this repo's own tradition
+(`BASELINE.md`/D32, `ideas-archive.tsv`/D42). Entry rules are unchanged and
+live in `SESSIONS.d/README.md`.
 
 Moved out of `PLAN.md` under D42 (2026-08-08): the log was 5,945 of its 12.7k
 lines, and the file every fresh session re-reads should be the durable design

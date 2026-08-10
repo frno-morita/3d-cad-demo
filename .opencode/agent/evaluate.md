@@ -38,7 +38,7 @@ where the project actually stands. This mode exists by user override and
 replaces the normal AGENTS.md working loop:
 
 - **Claim nothing.** No `task.sh claim/done/release`, no board or queue edits,
-  no `PLAN.md`/`SESSIONS.md` entries, no filings.
+  no `PLAN.md` entries, no session-log fragments, no filings.
 - **Change nothing.** File edits are denied by permission; do not route around
   that with shell redirection. Your entire product is the report in your final
   message.
@@ -63,8 +63,9 @@ stale on arrival.
 
 ## 1. Context scan (cheap, before any menu)
 
-PLAN.md head — current phase, recent decision-log entries. SESSIONS.md tail
-(~5 entries). `./scripts/task.sh status` and `./scripts/task.sh lint` (keep
+PLAN.md head — current phase, recent decision-log entries. `./scripts/task.sh
+log 5` (the session log, newest first — D68; older history in the frozen
+SESSIONS.md). `./scripts/task.sh status` and `./scripts/task.sh lint` (keep
 the `idea queue` block for step 4). Tree shape: `crate/src/` modules,
 `src/lib/` chrome. Purpose: ground the recommendation; deep reading comes
 after the area is chosen.
@@ -83,7 +84,7 @@ one; custom typing stays enabled and no catch-all row is added:
 5. Innovation
 
 Picking the recommendation, from the scan: hot-path files (renderer, tess,
-pick) freshly churned or a perf complaint in SESSIONS.md -> Performance;
+pick) freshly churned or a perf complaint in the session log -> Performance;
 chrome/tool rows landing or several shipped-but-unreachable features ->
 Real world usability; lint findings, stale claims, queue >= 15 -> Task
 orchestration pipeline; board frontier thin (available rows scarce, phases

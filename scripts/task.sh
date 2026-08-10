@@ -54,6 +54,11 @@ SESSIONS="$ROOT/.aurora/session"
 # READ off the files, and two agents reading concurrently took the same one.
 # Created on demand by cmd_mint, like SESSIONS, for the same read-only reason.
 IDS="$ROOT/.aurora/ids"
+# The session log, one COMMITTED file per session (D68): SESSIONS.md is frozen
+# history, and a write-up that used to prepend there is now a fragment whose
+# filename carries its own session id -- which is what lets `commit` stage
+# yours and leave a neighbour's. Created on demand by cmd_log, same reason.
+SESSIONS_D="$ROOT/SESSIONS.d"
 
 mkdir -p "$CLAIMS" "$DONE"
 
@@ -83,6 +88,9 @@ Minted ids:  .aurora/ids/<id>/, written by `mint` (mkdir -- atomic, like a
              claim), read back as the floor of the next mint and by `lint`,
              which lists today's unfiled reservations in its queue block and
              reports abandoned ones. Scratch, like a claim lock.
+Session log: SESSIONS.d/<utc>-<session id>.md -- ONE file per session (D68),
+             minted by `log path`, rendered newest-first by `log`.
+             SESSIONS.md is frozen history and takes no new entries.
 
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
@@ -95,6 +103,8 @@ Usage:
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
   scripts/task.sh release <id> [who]        # abandon a claim
   scripts/task.sh commit <id> [who] -m "..." # the finishing commit (D59)
+  scripts/task.sh log [n]                   # render the session log, newest first (D68)
+  scripts/task.sh log path [who]            # mint the path for THIS session's entry
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # tasks currently claimed
   scripts/task.sh lint                      # check the task graph and idea queue
@@ -2205,15 +2215,15 @@ V_TESTS=""
 # The test total D41 makes mandatory, read out of the log the tests leg ALREADY
 # wrote (TOOL-49).
 #
-# Why parse instead of re-running: `done` demanded an absolute figure in
-# SESSIONS.md and printed only "tests OK", so a session either ran the whole
+# Why parse instead of re-running: `done` demanded an absolute figure in the
+# session log and printed only "tests OK", so a session either ran the whole
 # suite a second time -- for a number that can differ from the one that gated
 # the completion, in a tree several agents are editing -- or copied one from
 # somewhere else. `TOOL-47`'s session is the case that settles it: its gate ran
 # green, `F1b` broke the build seconds later, and the correct number was
 # unrecoverable at any price.
 #
-# Output is one sentence in SESSIONS.md's own house style ("1129 tests pass
+# Output is one sentence in the session log's own house style ("1129 tests pass
 # (1060 lib, 7 gate, ...)"), so it is copied rather than transcribed.
 #
 # Zero-count targets are KEPT in the breakdown. It is one word of noise against
@@ -2223,7 +2233,7 @@ V_TESTS=""
 #
 # Prints nothing at all when no `test result:` line is found. A parse that has
 # lost the format must not answer "0" -- that number would go straight into
-# SESSIONS.md as fact.
+# the session log as fact.
 test_totals() { # test_totals <log>  -> one sentence, or nothing
   awk '
     /^[[:space:]]*Running / {
@@ -2802,9 +2812,10 @@ cmd_done() {
   echo
   echo "Now: record $id as done in PLAN.md --"
   plan_done_convention "$id"
-  echo "-- and add a SHORT entry at the top of SESSIONS.md (~10 lines, D42): what"
-  echo "shipped, what the next agent must know, and the test total from THIS run,"
-  echo "never a delta."
+  echo "-- and write your session-log fragment (~10 lines, D42/D68): what shipped,"
+  echo "what the next agent must know, and the test total from THIS run, never a"
+  echo "delta. ONE file of your own, never SESSIONS.md (frozen); mint the path:"
+  echo "  ./scripts/task.sh log path ${who:-<your session id>}"
   # That total, beside the instruction that demands it (TOOL-49). Measured by
   # the gate above and by nothing else: do not re-run the suite for it, and do
   # not reach for another session's figure if this run did not produce one.
@@ -2814,8 +2825,8 @@ cmd_done() {
     echo "  $V_TESTS"
   else
     echo "This run produced NO test total: the tests leg did not pass (forced), or"
-    echo "its output could not be parsed. Say that in SESSIONS.md. A number from"
-    echo "another run, or another tree, is worse than no number."
+    echo "its output could not be parsed. Say that in your session-log fragment. A"
+    echo "number from another run, or another tree, is worse than no number."
   fi
   # The next step of the ritual, printed where the agent is looking (TOOL-55).
   # Hand-rolling it is what swept a live claim's half-written file to HEAD
@@ -3124,8 +3135,10 @@ cmd_commit() {
       printf 'finished-by: %s\n' "$who" >> "$marker"
       credited="$who"
     fi
-    # The D56 exception, and the ONLY `git add` this command runs: a pathspec
-    # commit refuses a path git has never seen, and the marker is always new.
+    # The D56 exception, and the FIRST of the ritual's three `git add`s (the
+    # others: new paths under the claim's own files, TOOL-58; your session-log
+    # fragment, D68): a pathspec commit refuses a path git has never seen, and
+    # the marker is always new.
     if ! git_locked add -- "$marker_rel"; then
       echo >&2
       printf '%s\n' "$GIT_LOCKED_OUT" >&2
@@ -3189,8 +3202,9 @@ cmd_commit() {
     done < <(untracked_under "$p")
   done < <(owned_paths "$id")
 
-  # D56's exception as TOOL-58 widened it: the SECOND and last `git add` this
-  # command runs, over paths this claim owns and git has never seen.
+  # D56's exception as TOOL-58 widened it: the SECOND of the ritual's three
+  # `git add`s (D68 adds the third, for your session-log fragment), over paths
+  # this claim owns and git has never seen.
   #
   # A failure here is a warning, never a refusal. The marker's `git add` above
   # refuses because a commit without it leaves finished work reading as
@@ -3230,6 +3244,50 @@ cmd_commit() {
       swept="$swept$d"$'\n'
     fi
   done
+
+  # Session-log fragments (D68): path-disjoint per session, so unlike the
+  # whole-file docs above they can be ATTRIBUTED -- the filename carries the
+  # session id. Yours (stem match, the key ownership uses everywhere) are
+  # staged and committed; a neighbour's dirty fragment is left for its own
+  # session's commit and named at the end, because a swept write-up under your
+  # message is the smear D45 documents, and for fragments it is avoidable.
+  local frag stem="" foreign_frags=""
+  if [[ -n "$who" ]]; then stem="$(stem_of "$who")"; fi
+  while IFS= read -r frag; do
+    [[ -n "$frag" ]] || continue
+    case "$frag" in
+      "SESSIONS.d/README.md") continue ;;
+    esac
+    if [[ -n "$stem" ]]; then
+      case "$frag" in
+        "SESSIONS.d/"*"-$stem."*".md"|"SESSIONS.d/"*"-$stem.md")
+          if ! path_known_to_git "$frag"; then
+            # The ritual's THIRD and last `git add` (D68, widening D56 as
+            # TOOL-58 did): a fragment is always new, and a pathspec commit
+            # refuses a path git has never seen. Failure is a warning, exactly
+            # as for a new source file -- refusing would strand the marker.
+            if git_locked add -- "$frag"; then
+              added="$added$frag"$'\n'
+            else
+              echo >&2
+              printf '%s\n' "$GIT_LOCKED_OUT" >&2
+              echo "warning: could not stage your session-log fragment $frag;" >&2
+              echo "  the commit continues without it. It is listed under NOT" >&2
+              echo "  COMMITTED below." >&2
+              untracked="$untracked$frag"$'\n'
+              continue
+            fi
+          fi
+          paths+=("$frag")
+          ;;
+        *)
+          foreign_frags="$foreign_frags$frag"$'\n'
+          ;;
+      esac
+    else
+      foreign_frags="$foreign_frags$frag"$'\n'
+    fi
+  done < <(changed_under "SESSIONS.d")
 
   if [[ -f "$marker" ]]; then paths+=("$marker_rel"); fi
 
@@ -3359,6 +3417,24 @@ cmd_commit() {
     fi
   fi
 
+  if [[ -n "$foreign_frags" ]]; then
+    echo >&2
+    echo "SESSION-LOG fragments left for their OWN sessions' commits (D68):" >&2
+    while IFS= read -r p; do
+      [[ -n "$p" ]] || continue
+      printf '  %s\n' "$p" >&2
+    done <<< "$foreign_frags"
+    if [[ -z "$stem" ]]; then
+      echo "  No session id resolved for this commit, so none could be matched to" >&2
+      echo "  you. If one is yours, re-run with your id, or 'git add' it and" >&2
+      echo "  commit again." >&2
+    else
+      echo "  A fragment names its session in its filename, so unlike the" >&2
+      echo "  whole-file docs above a neighbour's write-up is separable here and" >&2
+      echo "  is NOT swept under your message." >&2
+    fi
+  fi
+
   # PLAN.md's citations, re-run here because `done`'s leg ran BEFORE this
   # session wrote its PLAN.md section (TOOL-58; the rider is IDEA-181's fix).
   # The ritual is done-then-write-up, so an anchor added in the write-up is
@@ -3391,6 +3467,82 @@ cmd_commit() {
     fi
   fi
 
+  return 0
+}
+
+# --------------------------------------------------------------- session log
+#
+# D68 (Stage A1 of MIGRATION.md): the session log is per-session FRAGMENTS, so
+# no two sessions ever write one file -- SESSIONS.md's top-of-file prepend was
+# the one guaranteed conflict under parallel landing, and it is frozen. `log`
+# renders the fragments newest-first with the frozen file as the tail of
+# history; `log path` mints the one path THIS session may write. The filename
+# embeds the session id deliberately: it is what lets `commit` stage yours and
+# leave a neighbour's, with no file content to parse and nothing to misread.
+cmd_log() {
+  local sub="${1:-}"
+
+  if [[ "$sub" == "path" ]]; then
+    shift
+    local who
+    who="$(resolve_caller "${1:-}")"
+    if [[ -z "$who" ]]; then
+      echo "error: no session id to name the fragment after -- pass yours, or" >&2
+      echo "  run './scripts/task.sh session <stem>' first. The filename is what" >&2
+      echo "  attributes the entry (D68), so an anonymous one cannot exist." >&2
+      agent_id_help
+      exit 2
+    fi
+    if ! owner_names_somebody "$who"; then
+      echo "error: '$who' names no agent (D53), so a fragment filed under it is" >&2
+      echo "  attributed to nobody -- D37's defect, moved into a filename." >&2
+      echo "  Mint a real id first: ./scripts/task.sh session <stem>" >&2
+      agent_id_help
+      exit 2
+    fi
+    # Created here rather than at the top of the script: `status`/`next` are
+    # read-only and must stay that way (same rule as SESSIONS and IDS).
+    mkdir -p "$SESSIONS_D"
+    printf 'SESSIONS.d/%s-%s.md\n' "$(date -u +%Y%m%d-%H%M%SZ)" "$who"
+    echo >&2
+    echo "  Write THIS session's entry there (~10 lines, D41/D42): what shipped," >&2
+    echo "  what the next agent must know, and the test total from your own" >&2
+    echo "  'done' run -- the absolute number, never a delta. 'task.sh commit'" >&2
+    echo "  stages it with your finishing commit (stem match, D68); render the" >&2
+    echo "  merged log with './scripts/task.sh log'." >&2
+    return 0
+  fi
+
+  local n=0
+  if [[ -n "$sub" ]]; then
+    if [[ "$sub" =~ ^[0-9]+$ ]]; then n="$sub"; else
+      echo "usage: task.sh log [n]   |   task.sh log path [who]" >&2
+      exit 2
+    fi
+  fi
+
+  # Reverse-lexicographic IS newest-first: every entry name starts with a UTC
+  # stamp. The digit anchor keeps README.md (and any other prose) out of the
+  # render without a registry of exclusions.
+  local f printed=0 shown=0
+  if [[ -d "$SESSIONS_D" ]]; then
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      if [[ "$n" -gt 0 && "$shown" -ge "$n" ]]; then break; fi
+      echo "-- SESSIONS.d/$f"
+      cat "$SESSIONS_D/$f"
+      echo
+      shown=$((shown + 1))
+      printed=1
+    done < <(for f in "$SESSIONS_D"/[0-9]*.md; do
+               [[ -e "$f" ]] || continue
+               printf '%s\n' "${f##*/}"
+             done | sort -r)
+  fi
+  if [[ "$printed" -eq 0 ]]; then
+    echo "(no session fragments in SESSIONS.d yet)"
+  fi
+  echo "-- older history: SESSIONS.md (frozen 2026-08-10, D68; newest first there too)"
   return 0
 }
 
@@ -3729,6 +3881,7 @@ case "${1:-status}" in
   done)    shift; cmd_done "$@" ;;
   release) shift; cmd_release "$@" ;;
   commit)  shift; cmd_commit "$@" ;;
+  log)     shift; cmd_log "$@" ;;
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
   session) shift; cmd_session "$@" ;;

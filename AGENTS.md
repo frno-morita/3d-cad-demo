@@ -51,10 +51,12 @@ Filing either is not starting it; the one-task-per-session rule below still ends
 the session.
 
 **One task per agent session. Stop after it.** Finish the task, `done` it, update
-`PLAN.md` and `SESSIONS.md` (one ~10-line entry, D42), file any follow-up rows,
-commit your own work (D45, below), report — then end. Do not claim a second task
-in the same session, even when `next` is full and the second task looks small —
-including a row you just filed yourself.
+`PLAN.md` and write your session-log fragment (one ~10-line file under
+`SESSIONS.d/` — mint the path with `./scripts/task.sh log path <your id>`;
+D42/D68; `SESSIONS.md` is frozen and takes no new entries), file any follow-up
+rows, commit your own work (D45, below), report — then end. Do not claim a
+second task in the same session, even when `next` is full and the second task
+looks small — including a row you just filed yourself.
 
 The reason is context, not tidiness. By the end of one task the window is already
 carrying that task's files, its test output, and every `done` refusal along the
@@ -103,7 +105,7 @@ check, on the command where losing it costs the most.
 
 ### Commit your work (D45; mechanics D54/D56, run by `task.sh commit` since D59)
 
-After `done`, the `PLAN.md`/`SESSIONS.md` updates and any follow-up filings —
+After `done`, the `PLAN.md`/session-log updates and any follow-up filings —
 and before the final report — commit what YOUR session touched, with the
 command that builds the pathspec for you:
 
@@ -117,10 +119,11 @@ any more: the helper does what D54, D56 and D59 each had to be written down for,
 at the one moment the pathspec exists.
 
 - **What it names.** Your claim's `files:` list, plus whichever of `PLAN.md`,
-  `SESSIONS.md`, `.aurora/tasks.tsv` and `.aurora/ideas.tsv` actually changed,
-  plus `.aurora/done/<id>` — which it stages first, because `git commit --
-  <path>` refuses a pathspec git has never seen and the marker is always new
-  (D56; eight markers went uncommitted in one evening without it).
+  `.aurora/tasks.tsv` and `.aurora/ideas.tsv` actually changed, plus your own
+  `SESSIONS.d/` fragment (matched on your stem — D68), plus `.aurora/done/<id>`
+  — which it stages first, because `git commit -- <path>` refuses a pathspec
+  git has never seen and the marker is always new (D56; eight markers went
+  uncommitted in one evening without it).
 - **What it refuses to name** (D59). A source file of yours that a LIVE claim
   also holds is dropped from the commit and reported. This is not fussiness:
   fe095c8 published another agent's half-written `state.svelte.ts` at HEAD
@@ -132,10 +135,11 @@ at the one moment the pathspec exists.
   (`TOOL-58`, widening D56). Git commits only paths it already knows, and
   naming an unknown one aborts the whole commit — so the helper runs a second
   `git add`, over untracked paths at or under your own `files:` column and
-  nothing else. Those two are the only `git add`s in the ritual, and the only
-  ones you should run. **Read the list it prints:** ownership is containment
-  here as everywhere, so a scratch file left under a directory you own is in
-  the commit too. If a path could not be staged at all it is reported as `NOT
+  nothing else, and a third for your own new `SESSIONS.d/` fragment (D68).
+  Those three are the only `git add`s in the ritual, and the only ones you
+  should run. **Read the list it prints:** ownership is containment here as
+  everywhere, so a scratch file left under a directory you own is in the
+  commit too. If a path could not be staged at all it is reported as `NOT
   COMMITTED` with git's own error — that one is yours to explain, and widening
   the rule past your claim is still not the answer.
 - **Why a pathspec at all** (D54). The index is ONE object shared by every
@@ -148,12 +152,14 @@ at the one moment the pathspec exists.
 - **`index.lock` is a neighbour committing right now.** The helper waits and
   retries; if it still refuses, nothing landed and you can simply run it again.
 - **The shared docs are still a seam** (D45): they are committed WHOLE and are
-  never dropped, so if `git status` shows `PLAN.md`/`SESSIONS.md`/TSV hunks you
-  did not write, another session is mid-flight and your commit takes them with
-  it. The helper lists who that can be — live claims, *and* sessions that have
-  run `done` but not committed (their lock is gone while their write-up sits
+  never dropped, so if `git status` shows `PLAN.md`/TSV hunks you did not
+  write, another session is mid-flight and your commit takes them with it. The
+  helper lists who that can be — live claims, *and* sessions that have run
+  `done` but not committed (their lock is gone while their write-up sits
   dirty; measured 2026-08-09, `TOOL-55` swept `F6`'s four files silently).
-  Name the sweep in your report. Silence is not acceptable.
+  Name the sweep in your report. Silence is not acceptable. The session log
+  LEFT this seam under D68: fragments are per-session and stem-matched, so a
+  neighbour's dirty entry is left for their own commit and named, never swept.
 - **A broken `PLAN.md` anchor is reported here, after the commit has landed**
   (`TOOL-58`). `done` runs the citations leg *before* you write your section, so
   the helper re-runs it whenever `PLAN.md` is in the pathspec. It warns and
@@ -166,13 +172,14 @@ at the one moment the pathspec exists.
   tracked since D58 so a fresh clone actually carries the guard it reads
   about here.
 - A **released** (not completed) claim commits nothing — leave the tree as your
-  `SESSIONS.md` note describes it, unless the user asks otherwise.
+  session-log fragment describes it, unless the user asks otherwise.
 
 If the helper cannot run (no git, or a repo state it refuses), fall back to the
-pathspec form it replaces — `git add .aurora/done/<id> <any file your task
-created>` then `git commit -m "<id>: …" -- <your files> PLAN.md SESSIONS.md
-.aurora/tasks.tsv .aurora/ideas.tsv .aurora/done/<id>` — and check the live
-claims yourself with `./scripts/task.sh status` before naming a source path.
+pathspec form it replaces — `git add .aurora/done/<id> SESSIONS.d/<your
+fragment> <any file your task created>` then `git commit -m "<id>: …" -- <your
+files> PLAN.md SESSIONS.d/<your fragment> .aurora/tasks.tsv .aurora/ideas.tsv
+.aurora/done/<id>` — and check the live claims yourself with
+`./scripts/task.sh status` before naming a source path.
 
 ### Report the queue, every session, whatever the task was (D18)
 

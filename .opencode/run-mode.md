@@ -58,8 +58,9 @@ On the answer:
   `/ideas-pass`, which pins the model.
 - **Evaluation pass** -> the area choice happens here, the analysis on the
   Fable-pinned agent:
-  1. quick scan — PLAN.md head, SESSIONS.md tail, `./scripts/task.sh status`
-     — just enough to pick a recommendation, no deep reading;
+  1. quick scan — PLAN.md head, `./scripts/task.sh log 3` (the session log,
+     newest first — D68), `./scripts/task.sh status` — just enough to pick a
+     recommendation, no deep reading;
   2. ask with the question tool, these rows, this order, appending
      "(Recommended — <one short reason>)" to exactly one:
      1. General evaluation
@@ -153,7 +154,7 @@ On the answer:
   (same skip rule when the tool is absent).
 - **Do fixes/actions** -> a user order for the named follow-ups: a fresh
   task-coordination claim per board task, with the same finishing duties
-  (done, PLAN.md/SESSIONS.md, commit, queue report) each time. Watch
+  (done, PLAN.md/session log, commit, queue report) each time. Watch
   context honestly: if the follow-up needs more than the window can carry
   cleanly, say so and recommend Exit instead of starting it.
 - **Something else** (or any typed answer) -> treat it as the session's next

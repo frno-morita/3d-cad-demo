@@ -67,8 +67,10 @@ invitation to take a second.
    `cargo check --target wasm32-unknown-unknown` all pass (the wasm leg is
    skipped, loudly, only when the target is not installed). Then mark the task
    done in `PLAN.md` — a phase row ticks its checkbox,
-   a `TOOL-*` row appends `… done YYYY-MM-DD` to its `###` heading — and add a
-   **~10-line** entry at the top of `SESSIONS.md` (D42): what shipped, what the
+   a `TOOL-*` row appends `… done YYYY-MM-DD` to its `###` heading — and write
+   your **~10-line** session-log fragment (D42/D68): mint its path with
+   `./scripts/task.sh log path <your session id>` (one file per session under
+   `SESSIONS.d/`; `SESSIONS.md` is frozen), holding what shipped, what the
    next agent must know, and the test total from your own `done` run, never a
    delta (D41). Both are required — that is how the next session knows where
    things are.
@@ -100,7 +102,8 @@ yourself the way `done` does — same position, same reason (TOOL-40):
 ./scripts/task.sh release <id> <stem>.<session tag>
 ```
 
-Leave a note in `SESSIONS.md` describing how far you got and what blocked you.
+Leave a session-log fragment (`./scripts/task.sh log path <your id>`, D68)
+describing how far you got and what blocked you.
 
 ## Rules that cause real damage if broken
 

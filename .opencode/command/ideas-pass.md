@@ -23,8 +23,8 @@ and promotion mechanics. Read them; in brief:
   them.
 - Write by append or targeted edit, never a whole-file rewrite (IDEA-24);
   `./scripts/task.sh lint` must be clean after.
-- End with the normal session ritual: SESSIONS.md entry, D54/D56 pathspec
-  commit of exactly the files you touched, and the D18 queue block in your
-  final message.
+- End with the normal session ritual: session-log fragment (`./scripts/task.sh
+  log path <your id>`, D68), D54/D56 pathspec commit of exactly the files you
+  touched, and the D18 queue block in your final message.
 
 This pass is the session's one task. Claim nothing, and stop after it.

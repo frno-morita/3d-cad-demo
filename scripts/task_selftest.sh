@@ -2654,6 +2654,46 @@ id_run lint
 expect_no_out "depends on itself" \
   "3.10 depending on 3.1 is not a self-dependency: the cycle check compares as strings too"
 
+# ----------------------------------------------------------------- session log
+#
+# D68 (Stage A1 of MIGRATION.md): the log is per-session fragments under
+# SESSIONS.d/, one COMMITTED file per session, newest first by filename. These
+# cases need no git: `log` and `log path` are filesystem-only. The commit-side
+# half (stem-matched staging) lives in the commit box below.
+
+section "log: the session log is per-session fragments, rendered newest-first"
+echo    "with SESSIONS.md as frozen history (D68)"
+
+reset_sessions
+run_as - log path
+expect_status 2 "log path with no resolvable session refuses"
+expect_out "session <stem>" "and points at task.sh session"
+run_as - log path deck-397636
+expect_status 2 "an owner naming nobody is refused (D53) -- a filename attributes like a lock"
+run_as - log path corona.20260809-121212-abc
+expect_status 0 "an explicit session id mints a path"
+expect_out "SESSIONS.d/" "under SESSIONS.d"
+expect_out "corona.20260809-121212-abc.md" "with the session id IN the filename"
+
+FRAG_DIR="$SANDBOX/SESSIONS.d"
+mkdir -p "$FRAG_DIR"
+printf 'OLD-ENTRY-MARKER\n' > "$FRAG_DIR/20260101-000000Z-substorm.20260101-000000-aaa.md"
+printf 'NEW-ENTRY-MARKER\n' > "$FRAG_DIR/20260202-000000Z-borealis.20260202-000000-bbb.md"
+printf 'README-MARKER\n' > "$FRAG_DIR/README.md"
+run log
+expect_status 0 "log renders the fragments"
+expect_out "NEW-ENTRY-MARKER" "the newer entry is shown"
+expect_out "OLD-ENTRY-MARKER" "and the older one"
+expect_out "SESSIONS.md (frozen" "and the frozen file is pointed at as older history"
+expect_no_out "README-MARKER" "README.md is not an entry (the glob is [0-9]*.md)"
+run log 1
+expect_status 0 "log 1 renders only the newest"
+expect_out "NEW-ENTRY-MARKER" "which is the newest by UTC stamp"
+expect_no_out "OLD-ENTRY-MARKER" "and not the older -- reverse-lexicographic IS newest-first"
+run log nonsense
+expect_status 2 "a non-numeric count is a usage error"
+rm -rf "$FRAG_DIR"
+
 # ----------------------------------------------------------------- commit box
 #
 # TOOL-55 (promotes IDEA-163, absorbs IDEA-157, mechanizes D59): the finishing
@@ -3026,6 +3066,37 @@ expect_status 1 "an index.lock that never clears still ends in a refusal"
 expect_out "index.lock held" "having said what it was waiting for"
 expect_out "REFUSING" "and refused explicitly rather than silently"
 rm -f "$COMMITBOX/.git/index.lock"
+
+section "commit: session-log FRAGMENTS -- yours is staged by stem match (the"
+echo    "third git add, D68), a neighbour's dirty one is LEFT for its own"
+echo    "session's commit and named, never swept under your message"
+
+mkdir -p "$COMMITBOX/SESSIONS.d"
+printf '# readme fixture\n' > "$COMMITBOX/SESSIONS.d/README.md"
+printf 'corona shipped things\n' \
+  > "$COMMITBOX/SESSIONS.d/20260809-000100Z-corona.20260809-000000-aaa.md"
+printf 'keogram still writing\n' \
+  > "$COMMITBOX/SESSIONS.d/20260809-000200Z-keogram.20260809-000000-eee.md"
+cbox commit A corona.20260809-000000-aaa -m "with fragment"
+expect_status 0 "the finishing commit lands"
+expect_in_tip "SESSIONS.d/20260809-000100Z-corona.20260809-000000-aaa.md" \
+  "the caller's own fragment is staged and committed (stem match, D68)"
+expect_not_in_tip "SESSIONS.d/20260809-000200Z-keogram.20260809-000000-eee.md" \
+  "the neighbour's fragment is NOT swept under this commit's message"
+expect_not_in_tip "SESSIONS.d/README.md" "and the README is never treated as an entry"
+expect_out "SESSION-LOG fragments left" "the leaving is reported, not silent"
+expect_out "20260809-000200Z-keogram" "naming the fragment"
+OUT="$(cgit status --porcelain -- SESSIONS.d)"; STATUS=0
+expect_out "?? SESSIONS.d/20260809-000200Z-keogram.20260809-000000-eee.md" \
+  "the neighbour's fragment stays untracked in the working tree, not lost"
+
+printf 'corona amended the entry\n' \
+  >> "$COMMITBOX/SESSIONS.d/20260809-000100Z-corona.20260809-000000-aaa.md"
+printf 'more a\n' >> "$COMMITBOX/crate/src/a.rs"
+cbox commit A corona.20260809-000000-aaa -m "amended fragment"
+expect_status 0 "a TRACKED fragment edited later still commits"
+expect_in_tip "SESSIONS.d/20260809-000100Z-corona.20260809-000000-aaa.md" \
+  "riding the pathspec with no second add"
 
 section "commit: outside a git repository it refuses instead of reporting a"
 echo    "success nobody can find"

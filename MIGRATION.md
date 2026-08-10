@@ -15,6 +15,30 @@ working a single stage per session, taking as long as that stage takes.
 
 ---
 
+## Status ledger (updated per stage-session; the user merges `migration` when done)
+
+The migration runs on the **`migration` branch** (D62); `main` is untouched
+until the user's UAT merge. **Stage order is amended to A → C → B → D** (E
+rolling per stage): `.aurora/claims/`, `ids/` and `session/` are per-working-
+tree scratch, so worktrees (B) without ref-claims (C) would silently break
+claim mutual exclusion and id minting — and B absorbs the minimal landing step
+(ref-CAS fast-forward + rebase-and-regate) since `main` cannot be checked out
+in two worktrees. Details in D62.
+
+| Stage | State | Session / notes |
+| --- | --- | --- |
+| 0 — decisions | **done 2026-08-10** | Q1→D63 (`../aurora.git` as `board`), Q2→D64 (rebase+FF), Q3→D65 (gate on merge result, ref-CAS), Q4→D66 (overlap lint stays), Q5→D67 (ref-CAS sequential ids); program+order D62 |
+| A1 — SESSIONS.md → `SESSIONS.d/` | **done 2026-08-10** | `fjord.20260810-153122-d59`; D68; freeze not migration; `task.sh log`/`log path`; stem-matched staging in `commit` |
+| A2 — `ideas.d/` | pending | one row per file; no ordering semantics |
+| A3 — `tasks.d/` + ordering | pending | the substantive design: derived priority (unblock-count → wave → id) + pins file for user-ordered resequencing; record as a decision |
+| A4 — `PLAN.d/` briefs | pending | split the 178 `### <id>` briefs; decision log + narrative stay whole in `PLAN.md`; D-numbers gain atomic minting |
+| C — claims/ids → refs on `board` | pending | before B (D62); race test with two clones |
+| B — worktrees + micro-land | pending | measure shared `CARGO_TARGET_DIR` vs per-worktree; supersede D35/D45/D54/D56/D59 |
+| D — branch-per-task landing | pending | bounded retries; fetch-before-claim dep revalidation; 10-agent soak |
+| E — docs | rolling | each stage ships its own doc updates |
+
+---
+
 ## 1. What this migrates, and what it must not break
 
 ### The goal
