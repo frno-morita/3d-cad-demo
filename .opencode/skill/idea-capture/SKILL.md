@@ -27,7 +27,7 @@ enough to claim.
 | You can name the files it owns | yes | not necessarily |
 | You can say what "done" looks like | yes | not yet |
 | Someone could claim it tomorrow | yes | no — it needs shaping first |
-| Where | `.aurora/tasks.d/<id>.tsv` + `PLAN.md` notes | one row file under `.aurora/ideas.d/` |
+| Where | `.aurora/tasks.d/<id>.tsv` + `PLAN.d/<id>.md` brief | one row file under `.aurora/ideas.d/` |
 
 If you find yourself unsure which it is, it is an idea — a later triage pass
 (user-ordered, D42) makes that call with clean context. If you are unsure it
@@ -69,9 +69,9 @@ scannable surface; the argument belongs in the row that promotes it.
 
 ## Rules
 
-1. **One line each.** No `PLAN.md` section. An idea earns prose when it is
-   promoted to a task, not before — that is what keeps the design record free of
-   things that never happen.
+1. **One line each.** No brief, no `PLAN.md` section. An idea earns prose when
+   it is promoted to a task (its `PLAN.d/<id>.md`, D71), not before — that is
+   what keeps the design record free of things that never happen.
 2. **Zero to two per session is normal.** Filing nothing is a fine outcome and
    the usual one. Five or more means the bar above was not applied, and every
    one of them costs a future agent a read.

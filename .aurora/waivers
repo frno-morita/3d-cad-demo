@@ -4,11 +4,11 @@
 #   # lint-waive: <check> <args...>  -- reason
 # For `overlap` the args are the two ids, in either order. Waive only what
 # is genuinely unfixable -- a stale waiver is itself a finding. The full
-# conventions are recorded in PLAN.md under TOOL-7.
+# conventions are recorded in PLAN.d/TOOL-7.md (D71).
 #
 # Until D69 these lines lived as comments inside .aurora/tasks.tsv and
 # .aurora/ideas.tsv; the surrounding argument for the first three is
-# preserved in PLAN.md's TOOL-7 section and the git history of those files.
+# preserved in PLAN.d/TOOL-7.md and the git history of those files.
 # lint-waive: overlap TOOL-1 TOOL-3  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
 # lint-waive: overlap TOOL-1 TOOL-4  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
 # lint-waive: overlap TOOL-1 TOOL-5  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge

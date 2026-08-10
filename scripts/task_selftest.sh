@@ -1268,6 +1268,22 @@ expect_status 0 "and passes again once the anchor resolves"
 expect_out "to the heading at PLAN.md:" "closing message names C's dated-heading convention"
 expect_no_out "tick the checkbox" "and does NOT invent a checkbox C has not got"
 
+section "done names the PLAN.d brief when the row has one (D71): after the A4"
+echo    "split the fragment is the brief's home, and the closing message points"
+echo    "at the file the finishing agent must date -- beside any PLAN.md marker"
+
+reset_state
+write_crate green
+mkdir -p "$SANDBOX/PLAN.d"
+printf '%s\n' '### C -- gamma brief, one file per id since D71' 'Brief prose, no citation.' \
+  > "$SANDBOX/PLAN.d/C.md"
+"$TASK" claim C corona >/dev/null 2>&1
+run "done" C
+expect_status 0 "done with a PLAN.d brief present"
+expect_out "to the heading at PLAN.d/C.md:1" "the fragment heading is the named target"
+expect_out "to the heading at PLAN.md:" "and C's pre-D71 PLAN.md section is still named beside it"
+rm -rf "$SANDBOX/PLAN.d"
+
 section "a break in a file the row does NOT own, that a LIVE claim DOES, is a"
 echo    "different refusal with a different exit code (TOOL-47). Both directions"
 echo    "are asserted: the whole risk of this feature is telling an agent that"
@@ -2426,6 +2442,31 @@ OUT="$("$XREFBOX/scripts/task.sh" claim 0.4 corona 2>&1)"; STATUS=$?
 expect_status 0 "claim a task in the xref fixture"
 expect_out "PLAN.md sections about 0.4" "claim surfaces the cross-references too"
 
+section "the PLAN.d brief is the task's OWN notes (D71): printed whole, never"
+echo    "a cross-reference to itself -- while another id's brief naming the"
+echo    "task IS one, and the README is neither"
+
+mkdir -p "$XREFBOX/PLAN.d"
+printf '%s\n' '### 0.4 -- the brief, split out of PLAN.md by A4' 'Fragment body mentioning 0.4 itself.' \
+  > "$XREFBOX/PLAN.d/0.4.md"
+printf '%s\n' '### 0.4b -- extrusion brief' 'An instruction addressed to 0.4, parked in a neighbour brief.' \
+  > "$XREFBOX/PLAN.d/0.4b.md"
+printf '%s\n' 'A README naming 0.4, documentation rather than a brief.' \
+  > "$XREFBOX/PLAN.d/README.md"
+
+xref_show 0.4
+expect_status 0 "show with briefs present"
+expect_out "PLAN.d/0.4.md -- the brief for 0.4" "the own brief is printed as the notes block"
+expect_out "Fragment body mentioning 0.4 itself" "with its body"
+expect_out "PLAN.d briefs about 0.4" "another id's brief naming the task is a cross-reference"
+expect_out_re 'PLAN\.d/0\.4b\.md +x1' "named by file, with a mention count"
+expect_no_out_re 'PLAN\.d/0\.4\.md +x[0-9]' "the own brief is not COUNTED as a cross-reference"
+expect_no_out "README" "and the README is neither a brief nor a cross-reference"
+
+# The brief and the PLAN.md scan are additive, not either-or: a pre-D71 row
+# (Wave 2.5's `####` briefs) keeps notes in PLAN.md, and an id may have both.
+expect_out "PLAN.md notes for 0.4" "the PLAN.md own-section block still prints beside the brief"
+
 # ------------------------------------------------------------------- mint box
 #
 # TOOL-52 (promotes IDEA-148): task and idea ids were READ off the files, not
@@ -2464,7 +2505,7 @@ section "mint: usage errors refuse before touching anything"
 
 mint_run mint
 expect_status 2 "mint with no kind"
-expect_out "task.sh mint <task|idea>" "and says what it wanted"
+expect_out "task.sh mint <task|idea|decision>" "and says what it wanted"
 mint_run mint widget
 expect_status 2 "mint with an unknown kind"
 expect_out "unknown kind 'widget'" "the bad kind is named"
@@ -2724,6 +2765,34 @@ expect_no_out "stale waiver" "and does not eat itself by reading as the filing i
 rm -rf "$MINTBOX/.aurora/ids/TOOL-42" "$MINTBOX/.aurora/ids/TOOL-43"
 rm -f "$MINTBOX/.aurora/waivers"
 
+section "mint decision (D72): D-numbers join the mint families. The floor scan"
+echo    "matches D<n> as a whole WORD -- ID37 must not read as D37 -- and only"
+echo    "the decision-log ROW lands a reservation (TOOL-60's rule, third family)"
+
+rm -rf "$MINTBOX/.aurora/ids"
+printf '%s\n' 'Session log: decisions D7 and ID37 are discussed here.' > "$MINTBOX/PLAN.md"
+expect_eq "$(mint_value mint decision tester.20260808-000000-abc)" "D8" \
+  "the floor is the highest D-word in the sources: prose D7 raises it, ID37 does not"
+expect_file "$MINTBOX/.aurora/ids/D8" "the mint is recorded like any other"
+mint_run lint
+expect_status 0 "a same-day decision reservation is not a finding"
+expect_out_re 'D8 +minted by tester\.20260808-000000-abc' "and is listed in the queue block"
+
+printf '%s\n' 'Prose that merely SAYS D8 lands nothing.' >> "$MINTBOX/PLAN.md"
+printf '%s\n' '2020-01-01T00:00:00Z' > "$MINTBOX/.aurora/ids/D8/at"
+mint_run lint
+expect_status 1 "aged and only named in prose: an abandoned reservation"
+expect_out "D8 was minted by" "reported exactly like a queue id"
+
+printf '%s\n' '| D8 | A decision that landed | evidence |' >> "$MINTBOX/PLAN.md"
+mint_run lint
+expect_status 0 "the decision-log ROW lands it (D72)"
+expect_no_out "D8 was minted" "and the record goes quiet at any age"
+
+expect_eq "$(mint_value mint decision tester.20260808-000000-abc)" "D9" \
+  "the next decision mint clears the landed row"
+rm -rf "$MINTBOX/.aurora/ids/D9"
+
 # ------------------------------------------------------------------- id box
 #
 # Row lookup keys on the FILENAME since D69, which is structurally immune to
@@ -2866,7 +2935,8 @@ write_task_rows "$COMMITBOX/.aurora" \
   'DH|0|-|crate/src/dh|Delta-held owns a directory whose only change is held' \
   'DHL|0|-|crate/src/dh/held.rs|Delta-held-leaf holds the only changed file inside DH on purpose' \
   'U|0|-|crate/src/unreadable|Upsilon owns a directory whose new file cannot be added' \
-  'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor'
+  'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor' \
+  'BR|0|-|crate/src/br.rs|Rho, whose whole output is a PLAN.d brief (D71)'
 
 for f in a b c f p z; do printf 'original %s\n' "$f" > "$COMMITBOX/crate/src/$f.rs"; done
 printf '# plan\n' > "$COMMITBOX/PLAN.md"
@@ -3162,6 +3232,26 @@ cbox commit P corona.20260809-000000-aaa -m "pi again, anchors clean"
 expect_status 0 "with the anchors clean the commit is silent about citations"
 expect_no_out "CITATIONS are RED" "no warning when the leg passes"
 
+section "commit: PLAN.d briefs are a pathspec class of their own (D71) -- the"
+echo    "session's brief is staged (the fourth git add), a neighbour's dirty"
+echo    "brief rides along NAMED, and a brief-only pathspec re-runs citations"
+
+mkdir -p "$COMMITBOX/PLAN.d"
+printf '### BR -- the brief for BR\n' > "$COMMITBOX/PLAN.d/BR.md"
+printf '### ZZ -- a neighbour brief left dirty mid-flight\n' > "$COMMITBOX/PLAN.d/ZZ.md"
+: > "$COMMITBOX/.citations-fail"
+printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
+  > "$COMMITBOX/.aurora/done/BR"
+cbox commit BR corona.20260809-000000-aaa -m "brief shipped"
+expect_status 0 "the finishing commit lands"
+expect_in_tip "PLAN.d/BR.md" "the session's own NEW brief is staged and committed (D71)"
+expect_in_tip "PLAN.d/ZZ.md" "a neighbour's dirty brief rides along, a named whole file like a row"
+expect_out "PLAN.d briefs in this commit" "the block names what rode"
+expect_out "PLAN.d/ZZ.md" "including the brief this session did not write"
+expect_out "CITATIONS are RED" "a brief in the pathspec re-runs the citations leg, with PLAN.md untouched"
+expect_not_in_tip "PLAN.md" "PLAN.md itself did not change and is not named"
+rm -f "$COMMITBOX/.citations-fail"
+
 section "commit: the shared-doc caution also names a session that has FINISHED"
 echo    "and not yet committed -- its lock is gone, its PLAN.md hunks are not"
 echo    "(TOOL-58: an untracked .aurora/done/<id> is the only signal left)"
@@ -3205,7 +3295,7 @@ expect_out "REFUSING" "and refused explicitly rather than silently"
 rm -f "$COMMITBOX/.git/index.lock"
 
 section "commit: session-log FRAGMENTS -- yours is staged by stem match (the"
-echo    "third git add, D68), a neighbour's dirty one is LEFT for its own"
+echo    "fifth git add, D68), a neighbour's dirty one is LEFT for its own"
 echo    "session's commit and named, never swept under your message"
 
 mkdir -p "$COMMITBOX/SESSIONS.d"

@@ -1,9 +1,9 @@
 # .aurora/tasks.d/ — the task graph, one row per file (D69/D70)
 
 Single source of truth for task ids, dependencies and file ownership. Detailed
-design notes for each task live in `PLAN.md` under the same id. Mutable state
-(claimed / done) is NOT here — it lives in `.aurora/claims/<id>.lock/` and
-`.aurora/done/<id>`. See `scripts/task.sh`.
+design notes for each task live in `PLAN.d/<id>.md`, one file per id (D71).
+Mutable state (claimed / done) is NOT here — it lives in
+`.aurora/claims/<id>.lock/` and `.aurora/done/<id>`. See `scripts/task.sh`.
 
 ## Format
 
@@ -50,7 +50,7 @@ a pin naming a done or unknown row is a lint finding.
 ## Waivers
 
 `# lint-waive:` lines live in `.aurora/waivers` (same syntax as always; the
-conventions are recorded in PLAN.md under TOOL-7). A finding that must stand
+conventions are recorded in `PLAN.d/TOOL-7.md`). A finding that must stand
 is waived there with a reason — never "fixed" by adding a retroactive dep edge
 to a done row.
 

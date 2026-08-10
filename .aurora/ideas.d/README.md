@@ -34,9 +34,10 @@ need one (D42 keeps it near empty).
 
 A DEFECT, a BLOCKER or a REQUIREMENT, with a named file and a stated
 consequence. No observations, no restatements of recorded decisions, no style
-notes; advice addressed to one unclaimed row goes in that row's PLAN.md
-notes. Idea column <= ~500 chars; verdicts and corrections <= ~300; a
-correction only when a premise FLIPS. Most sessions file zero rows.
+notes; advice addressed to one unclaimed row goes in that row's
+`PLAN.d/<id>.md` brief (D71). Idea column <= ~500 chars; verdicts and
+corrections <= ~300; a correction only when a premise FLIPS. Most sessions
+file zero rows.
 
 ## Triage
 

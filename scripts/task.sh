@@ -49,6 +49,13 @@ DONE="$ROOT/.aurora/done"
 IDEAS_D="$ROOT/.aurora/ideas.d"
 ARCH="$ROOT/.aurora/ideas-archive.tsv"
 PLAN="$ROOT/PLAN.md"
+# The per-task briefs, one file per id since D71 (Stage A4 of MIGRATION.md):
+# PLAN.d/<id>.md holds the design notes PLAN.md used to hold as `### <id>`
+# sections, so two sessions writing two briefs touch two files. PLAN.md keeps
+# the decision log and the narrative whole; briefs for a handful of pre-D71
+# done rows remain as `####` subsections there (Wave 2.5), which is why the
+# PLAN.md scans below still run beside the fragment lookups.
+PLAN_D="$ROOT/PLAN.d"
 # The lint waivers, in ONE file since D69: `# lint-waive:` lines used to live
 # as comments inside the two TSVs, and a fragment directory has no shared
 # header to hold them -- `overlap` waivers name TWO rows and `idea-gap`
@@ -169,6 +176,20 @@ idea_fragments() {
   local f
   for f in "$IDEAS_D"/*.tsv; do
     [[ -e "$f" ]] || continue
+    printf '%s\n' "$f"
+  done
+  return 0
+}
+
+# The brief fragments (D71), one path per line, lexicographic -- briefs have
+# no order semantics, the id in the filename is the whole key. *.md minus the
+# README, for task_fragments' reason: the README is documentation, and reading
+# it as a brief would attribute its prose to a task named "README".
+plan_fragments() {
+  local f
+  for f in "$PLAN_D"/*.md; do
+    [[ -e "$f" ]] || continue
+    case "$f" in */README.md) continue ;; esac
     printf '%s\n' "$f"
   done
   return 0
@@ -1773,7 +1794,7 @@ BEGIN {
   nsec = 0; cur = 0
   sechead[0] = "(before the first heading)"
   secown[0] = 0; seccnt[0] = 0; secfirst[0] = 0
-  nid = 0; nfl = 0; infence = 0; built = 0; stackn = 0
+  nid = 0; nfl = 0; infence = 0; built = 0; stackn = 0; npf = 0
 }
 
 # The task fragments, read for ONE thing: which basenames name exactly one
@@ -1826,6 +1847,31 @@ FILENAME == PLANF {
     seccnt[cur] += c
     if (secfirst[cur] == 0) secfirst[cur] = FNR
   }
+  next
+}
+
+# A brief fragment (D71): PLAN.d/<id>.md. The filename is the ownership key,
+# exactly as in the row queues -- XID's own brief is its notes block, printed
+# whole by own_section_of, so counting it here would tell an agent to go and
+# read itself (the same rule inherited headings enforce for PLAN.md above).
+# Any OTHER id's brief that names XID is a cross-reference. The guard on PLAND
+# is load-bearing: stale_ideas passes "" (briefs are prose about tasks, not
+# claims a finishing task can falsify), and index(s, "") is not portable.
+PLAND != "" && index(FILENAME, PLAND) == 1 {
+  if (FILENAME != pf_name) {
+    pf_name = FILENAME
+    pf_id = FILENAME
+    sub(/.*\//, "", pf_id)
+    sub(/[.]md$/, "", pf_id)
+    npf++
+    pfile[npf] = "PLAN.d/" pf_id ".md"
+    pfown[npf] = (pf_id == XID)
+    pfcnt[npf] = 0
+    pfhead[npf] = ""
+  }
+  if (pfhead[npf] == "" && heading_level($0) > 0) pfhead[npf] = heading_text($0)
+  c = count_token($0, XID)
+  if (c > 0) pfcnt[npf] += c
   next
 }
 
@@ -1922,6 +1968,22 @@ END {
     }
   }
 
+  # The briefs (D71), same exclusion rule as the sections above: the id's own
+  # brief is its notes block, never a cross-reference to itself.
+  npx = 0; ptotal = 0
+  for (i = 1; i <= npf; i++) {
+    if (pfown[i] || pfcnt[i] == 0) continue
+    npx++; pxs[npx] = i; ptotal += pfcnt[i]
+  }
+  if (npx > 0) {
+    printf "\nPLAN.d briefs about %s (%d brief(s), %d mention(s)), excluding its own:\n",
+      XID, npx, ptotal
+    for (k = 1; k <= npx; k++) {
+      i = pxs[k]
+      printf "  %-24s x%-3d %s\n", pfile[i], pfcnt[i], squash(pfhead[i], 58)
+    }
+  }
+
   if (nid > 0) {
     printf "\nidea rows naming %s:\n", XID
     emit_rows(nid, idr, ids, idt, idv, 1, 0)
@@ -1956,12 +2018,19 @@ xref_of() { # xref_of <id>
   done < <(task_fragments)
   local ntask="${#inputs[@]}"
   if [[ -f "$PLAN" ]]; then inputs+=("$PLAN"); fi
+  # The briefs (D71): another id's fragment that names XID is a cross-reference
+  # exactly as another id's PLAN.md section was; XID's own fragment is its
+  # notes block (own_section_of prints it) and is skipped in the dispatch.
+  while IFS= read -r f; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    inputs+=("$f")
+  done < <(plan_fragments)
   while IFS= read -r f; do
     [[ -n "$f" && -s "$f" ]] || continue
     inputs+=("$f")
   done < <(idea_fragments_sorted)
   if [[ "${#inputs[@]}" -le "$ntask" ]]; then return 0; fi
-  awk -v XID="$id" -v XFILES="$files" -v TASKSD="$TASKS_D/" -v PLANF="$PLAN" -v IDEASD="$IDEAS_D/" \
+  awk -v XID="$id" -v XFILES="$files" -v TASKSD="$TASKS_D/" -v PLANF="$PLAN" -v PLAND="$PLAN_D/" -v IDEASD="$IDEAS_D/" \
     "$(awk_xref_fns)$(awk_xref_body)" "${inputs[@]}" </dev/null
   return 0
 }
@@ -1996,20 +2065,33 @@ stale_ideas() { # stale_ideas <id>
     inputs+=("$f")
   done < <(idea_fragments_sorted)
   if [[ "${#inputs[@]}" -le "$ntask" ]]; then return 0; fi
-  awk -v XID="$id" -v XFILES="$files" -v TASKSD="$TASKS_D/" -v PLANF="" -v IDEASD="$IDEAS_D/" \
+  awk -v XID="$id" -v XFILES="$files" -v TASKSD="$TASKS_D/" -v PLANF="" -v PLAND="" -v IDEASD="$IDEAS_D/" \
     -v ONLYOPEN=1 "$(awk_xref_fns)$(awk_xref_body)" "${inputs[@]}" </dev/null
   return 0
 }
 
-# The task's OWN PLAN.md section(s), printed in full (D42). `xref_of` prints
-# what OTHERS wrote about an id; this prints the id's own design notes, which is
-# what lets a NEW row's title stay one line -- the brief lives in PLAN.md and
-# still reaches the claimer, because `claim` runs `show` at the exact moment the
-# notes become the reader's business. Ownership is inherited by deeper headings,
-# exactly as in awk_xref_fns, and a fenced block never opens or closes a
-# section. Prints nothing for a task with no section, which is not a defect --
-# `1.1` and `4.0` keep their notes under their Phase heading.
+# The task's OWN design notes, printed in full (D42). `xref_of` prints what
+# OTHERS wrote about an id; this prints the id's own brief, which is what lets
+# a NEW row's title stay one line -- the brief still reaches the claimer,
+# because `claim` runs `show` at the exact moment the notes become the
+# reader's business. Since D71 the brief is the FILE PLAN.d/<id>.md; the
+# PLAN.md scan below still runs after it, because a handful of pre-D71 done
+# rows keep `####` briefs inside PLAN.md narrative (Wave 2.5) and an id may
+# legitimately have notes in both. Ownership there is inherited by deeper
+# headings, exactly as in awk_xref_fns, and a fenced block never opens or
+# closes a section. Prints nothing for a task with no brief anywhere, which
+# is not a defect -- `4.0` keeps its notes under its Phase heading.
 own_section_of() { # own_section_of <id>
+  local id="${1:-}" frag
+  case "$id" in
+    ''|*/*|.*) return 0 ;; # same shape guard as frag_path: `show` hands this user input
+  esac
+  frag="$PLAN_D/$id.md"
+  if [[ -f "$frag" ]]; then
+    printf '\n---- PLAN.d/%s.md -- the brief for %s (D71) ----\n' "$id" "$id"
+    cat "$frag"
+    printf -- '---- end PLAN.d/%s.md (%s line(s)) ----\n' "$id" "$(wc -l < "$frag" | tr -d ' ')"
+  fi
   [[ -f "$PLAN" ]] || return 0
   awk -v XID="$1" "$(awk_xref_fns)"'
     { if ($0 ~ /^[ \t]*```/) infence = 1 - infence
@@ -2493,19 +2575,44 @@ install_advice() { # install_advice <tool>
   return 0
 }
 
-# How to record <id> as done in PLAN.md, naming the convention that EXISTS for
-# THIS id (IDEA-97). The old text recited both conventions and left the reader to
+# How to record <id> as done, naming the convention that EXISTS for THIS id
+# (IDEA-97). The old text recited both conventions and left the reader to
 # guess: a third of the board is `TOOL-*` rows, which have no checkbox at all --
 # PLAN.md's only unticked boxes are phase bullets and GATE acceptance criteria --
 # so "tick the checkbox" was an instruction with no referent.
 #
-# This reports what is in the file; it does NOT decide which convention is right.
-# A row with a checkbox gets the checkbox's line, a row with only its own `###`
-# heading gets the heading's line, one with both gets both, one with neither is
-# told so plainly rather than sent looking for a marker that is not there.
+# This reports what is in the files; it does NOT decide which convention is
+# right. Since D71 a row's own heading normally lives in its PLAN.d/<id>.md
+# brief; a checkbox (phase bullet) still lives in PLAN.md, and so do the few
+# pre-D71 `####` briefs. A row with several markers gets a line for each; one
+# with none is told so plainly rather than sent looking for a marker that is
+# not there.
 plan_done_convention() { # plan_done_convention <id>
+  local id="$1" frag have_frag=0
+  case "$id" in ''|*/*|.*) return 0 ;; esac
+  frag="$PLAN_D/$id.md"
+  if [[ -f "$frag" ]]; then
+    have_frag=1
+    awk -v XID="$id" "$(awk_xref_fns)"'
+      { if ($0 ~ /^[ \t]*```/) infence = 1 - infence
+        if (infence) next
+        if (!headn && heading_level($0) > 0) {
+          t = heading_text($0)
+          if (heading_is_own(t, XID)) { headn = FNR; headt = squash(t, 64) }
+        }
+      }
+      END {
+        if (headn) {
+          printf "  append \"... done %s\" to the heading at PLAN.d/%s.md:%d\n", DATE, XID, headn
+          printf "    %s\n", headt
+        } else {
+          printf "  PLAN.d/%s.md exists but has no \"### %s\" heading -- fix the brief.\n", XID, XID
+        }
+      }
+    ' DATE="$(date -u +%Y-%m-%d)" "$frag"
+  fi
   [[ -f "$PLAN" ]] || return 0
-  awk -v XID="$1" "$(awk_xref_fns)"'
+  awk -v XID="$id" -v HAVEFRAG="$have_frag" "$(awk_xref_fns)"'
     { if ($0 ~ /^[ \t]*```/) infence = 1 - infence
       if (infence) next
       if (!boxn && $0 ~ /^[ \t]*- \[[ ]\]/ && count_token($0, XID) > 0) {
@@ -2525,8 +2632,8 @@ plan_done_convention() { # plan_done_convention <id>
         printf "  append \"... done %s\" to the heading at PLAN.md:%d\n", DATE, headn
         printf "    %s\n", headt
       }
-      if (!boxn && !headn)
-        printf "  PLAN.md has neither a checkbox nor a \"### %s\" heading for this id.\n", XID
+      if (!boxn && !headn && !HAVEFRAG)
+        printf "  Neither a checkbox in PLAN.md nor a PLAN.d/%s.md brief exists for this id (D71: a brief is one file, named by the id).\n", XID
     }
   ' DATE="$(date -u +%Y-%m-%d)" "$PLAN"
   return 0
@@ -3151,7 +3258,7 @@ cmd_done() {
   rm -rf "$CLAIMS/$id.lock"
   echo "DONE $id"
   echo
-  echo "Now: record $id as done in PLAN.md --"
+  echo "Now: record $id as done in the plan --"
   plan_done_convention "$id"
   echo "-- and write your session-log fragment (~10 lines, D42/D68): what shipped,"
   echo "what the next agent must know, and the test total from THIS run, never a"
@@ -3282,6 +3389,12 @@ cmd_release() {
 # something to sweep silently under a finishing message.
 SHARED_DOCS="PLAN.md .aurora/waivers .aurora/pins"
 COORD_DIRS=".aurora/tasks.d .aurora/ideas.d"
+# The briefs directory (D71): a pathspec class of its own, staged per changed
+# FILE like the row queues -- a brief is one id's whole file, so a neighbour's
+# in-flight brief riding along is a named file, never an interleaved hunk.
+# Distinct from COORD_DIRS because its report block reads differently (a brief
+# is prose, not a row) and because the citations rider below keys on it.
+BRIEFS_DIR="PLAN.d"
 
 is_shared_doc() { # is_shared_doc <path>
   local p="$1" d
@@ -3411,7 +3524,8 @@ commit_usage() {
   echo 'usage: task.sh commit <id> [who] -m "<what shipped, one line>"' >&2
   echo "  The finishing commit (D59): the pathspec is built from the claim's" >&2
   echo "  files: column plus whichever of $SHARED_DOCS" >&2
-  echo "  actually changed, plus every changed row under $COORD_DIRS (D69)." >&2
+  echo "  actually changed, plus every changed row under $COORD_DIRS (D69)" >&2
+  echo "  and every changed brief under $BRIEFS_DIR/ (D71)." >&2
   echo "  .aurora/done/<id> is staged for you (D56), and so are new files" >&2
   echo "  under the paths your claim owns (TOOL-58)." >&2
   return 0
@@ -3484,11 +3598,11 @@ cmd_commit() {
       printf 'finished-by: %s\n' "$who" >> "$marker"
       credited="$who"
     fi
-    # The D56 exception, and the FIRST of the ritual's four `git add`s (the
+    # The D56 exception, and the FIRST of the ritual's five `git add`s (the
     # others: new paths under the claim's own files, TOOL-58; new coordination
-    # rows under the queue directories, D69; your session-log fragment, D68):
-    # a pathspec commit refuses a path git has never seen, and the marker is
-    # always new.
+    # rows under the queue directories, D69; new briefs under PLAN.d/, D71;
+    # your session-log fragment, D68): a pathspec commit refuses a path git
+    # has never seen, and the marker is always new.
     if ! git_locked add -- "$marker_rel"; then
       echo >&2
       printf '%s\n' "$GIT_LOCKED_OUT" >&2
@@ -3552,10 +3666,10 @@ cmd_commit() {
     done < <(untracked_under "$p")
   done < <(owned_paths "$id")
 
-  # D56's exception as TOOL-58 widened it: the SECOND of the ritual's four
-  # `git add`s (D69 adds the third, for new coordination rows; D68 the fourth,
-  # for your session-log fragment), over paths this claim owns and git has
-  # never seen.
+  # D56's exception as TOOL-58 widened it: the SECOND of the ritual's five
+  # `git add`s (D69 adds the third, for new coordination rows; D71 the fourth,
+  # for new PLAN.d briefs; D68 the fifth, for your session-log fragment), over
+  # paths this claim owns and git has never seen.
   #
   # A failure here is a warning, never a refusal. The marker's `git add` above
   # refuses because a commit without it leaves finished work reading as
@@ -3623,6 +3737,29 @@ cmd_commit() {
     done < <(changed_under "$d")
   done
 
+  # The briefs (D71): the finishing session's own PLAN.d/<id>.md -- written at
+  # claim time or in the write-up, or created by a task-proposal filing -- plus
+  # any a neighbour left dirty, each a named whole file. Staged per changed
+  # file exactly as the row queues above: a new brief is `git add`ed (the
+  # ritual's FOURTH add; it is always new, and a pathspec commit aborts on a
+  # path git has never seen), and a failure to stage one warns and continues.
+  local briefs_c=""
+  while IFS= read -r u; do
+    [[ -n "$u" ]] || continue
+    if ! path_known_to_git "$u"; then
+      if ! git_locked add -- "$u"; then
+        echo >&2
+        printf '%s\n' "$GIT_LOCKED_OUT" >&2
+        echo "warning: could not stage the brief $u; the commit continues" >&2
+        echo "  without it. It is listed under NOT COMMITTED below." >&2
+        untracked="$untracked$u"$'\n'
+        continue
+      fi
+    fi
+    paths+=("$u")
+    briefs_c="$briefs_c$u"$'\n'
+  done < <(changed_under "$BRIEFS_DIR")
+
   # Session-log fragments (D68): path-disjoint per session, so unlike the
   # whole-file docs above they can be ATTRIBUTED -- the filename carries the
   # session id. Yours (stem match, the key ownership uses everywhere) are
@@ -3640,7 +3777,7 @@ cmd_commit() {
       case "$frag" in
         "SESSIONS.d/"*"-$stem."*".md"|"SESSIONS.d/"*"-$stem.md")
           if ! path_known_to_git "$frag"; then
-            # The ritual's FOURTH and last `git add` (D68, widening D56 as
+            # The ritual's FIFTH and last `git add` (D68, widening D56 as
             # TOOL-58 did): a fragment is always new, and a pathspec commit
             # refuses a path git has never seen. Failure is a warning, exactly
             # as for a new source file -- refusing would strand the marker.
@@ -3785,6 +3922,18 @@ cmd_commit() {
     echo "  report (D45's duty, per file instead of per hunk since D69)." >&2
   fi
 
+  if [[ -n "$briefs_c" ]]; then
+    echo >&2
+    echo "PLAN.d briefs in this commit (yours, plus any a neighbour left dirty):" >&2
+    while IFS= read -r p; do
+      [[ -n "$p" ]] || continue
+      printf '  %s\n' "$p" >&2
+    done <<< "$briefs_c"
+    echo "  A brief is one id's whole file (D71): one you did not write is a" >&2
+    echo "  neighbour's in-flight design notes riding your message -- name it" >&2
+    echo "  in your report, exactly as for a row above." >&2
+  fi
+
   if [[ -n "$swept" ]]; then
     any="$(other_live_claims "$id")"
     recent="$(recent_finishers "$id")"
@@ -3843,16 +3992,18 @@ cmd_commit() {
   # theirs, not that the commit becomes a second gate.
   local citations="$ROOT/scripts/check_citations.sh" clog plan_in=0
   for p in "${paths[@]}"; do
-    if [[ "$p" == "PLAN.md" ]]; then plan_in=1; fi
+    # A brief carries anchors exactly as PLAN.md does (D71), so a commit that
+    # touches either re-runs the checker.
+    if [[ "$p" == "PLAN.md" || "$p" == "$BRIEFS_DIR"/* ]]; then plan_in=1; fi
   done
   if [[ "$plan_in" -eq 1 ]]; then
     if [[ ! -x "$citations" ]]; then
       echo >&2
       echo "citations NOT CHECKED -- scripts/check_citations.sh is missing or not" >&2
-      echo "  executable, so the PLAN.md section you just committed is unread." >&2
+      echo "  executable, so the plan prose you just committed is unread." >&2
     elif ! clog="$("$citations" 2>&1)"; then
       echo >&2
-      echo "PLAN.md CITATIONS are RED, and this commit landed anyway (D24):" >&2
+      echo "PLAN CITATIONS are RED, and this commit landed anyway (D24):" >&2
       printf '%s\n' "$clog" | grep -F FINDING | sed 's/^/  /' >&2 || true
       echo "  done ran this leg BEFORE you wrote your section, so an anchor added" >&2
       echo "  in the write-up is first seen here. Fix it NOW and re-run this" >&2
@@ -3960,7 +4111,7 @@ cmd_show() {
   own_section_of "$id"
   xref_of "$id"
   echo
-  echo "Design notes for $id are in PLAN.md (own section printed above when one exists). Read AGENTS.md before editing."
+  echo "Design notes for $id live in PLAN.d/$id.md (D71; printed above when one exists -- a few pre-D71 rows keep theirs in PLAN.md). Read AGENTS.md before editing."
   return 0
 }
 
@@ -4136,6 +4287,16 @@ scan_filed_sources() {
   if [[ "${#frags[@]}" -gt 0 ]]; then awk '1' "${frags[@]}" </dev/null; fi
   if [[ -f "$ARCH" ]]; then cat "$ARCH"; fi
   if [[ -f "$PLAN" ]]; then cat "$PLAN"; fi
+  # The briefs (D71), README included -- generous on purpose, like PLAN.md
+  # itself: D41-era rows survive only as prose, and after the A4 split that
+  # prose lives here. A brief moved out of this scan's reach would make its id
+  # look unfiled, and an unfiled-looking id can be re-minted.
+  local -a briefs=()
+  for f in "$PLAN_D"/*.md; do
+    [[ -e "$f" && -s "$f" ]] || continue
+    briefs+=("$f")
+  done
+  if [[ "${#briefs[@]}" -gt 0 ]]; then awk '1' "${briefs[@]}" </dev/null; fi
   for f in "$DONE"/*; do
     if [[ -e "$f" ]]; then printf '%s\n' "${f##*/}"; fi
   done
@@ -4182,6 +4343,20 @@ scan_landed_ids() {
       $1 != "" { print $1 }
     ' "${srcs[@]}" </dev/null
   fi
+  # A DECISION lands as a `| D<n> |` row of PLAN.md's decision log (D72) --
+  # that table row is the filing, structurally, exactly as a queue row is: the
+  # matcher is the lint's own dlog matcher, so the two readers cannot disagree
+  # about which lines carry decisions. Prose naming a D-number still lands
+  # nothing, per TOOL-60.
+  if [[ -f "$PLAN" ]]; then
+    awk '
+      match($0, /^\| D[0-9]+ \|/) {
+        d = substr($0, 3, RLENGTH - 4)
+        gsub(/[ \t]/, "", d)
+        print d
+      }
+    ' "$PLAN"
+  fi
   for f in "$DONE"/*; do
     if [[ -e "$f" ]]; then printf '%s\n' "${f##*/}"; fi
   done
@@ -4198,10 +4373,25 @@ scan_id_sources() {
   return 0
 }
 
-# max+1 over every PREFIX-<digits> token in the sources.
-next_free_number() { # next_free_number <TOOL|IDEA>
-  local max
-  max="$(scan_id_sources | awk -v P="$1" '
+# max+1 over every PREFIX-<digits> token in the sources -- or, for the bare
+# prefix `D` (D72), every WORD equal to D<digits>: a decision id carries no
+# dash, and matching `D[0-9]+` as a substring would read `ID37` as `D37`.
+# Splitting the line on non-alphanumerics is the boundary check; it cannot be
+# used for the dashed prefixes, whose ids the split would cut in half.
+next_free_number() { # next_free_number <TOOL|IDEA|D>
+  local max bare=0
+  if [[ "$1" == "D" ]]; then bare=1; fi
+  max="$(scan_id_sources | awk -v P="$1" -v BARE="$bare" '
+    BARE == 1 {
+      gsub(/[^A-Za-z0-9]/, " ")
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ ("^" P "[0-9]+$")) {
+          n = substr($i, length(P) + 1) + 0
+          if (n > max) max = n
+        }
+      }
+      next
+    }
     {
       s = $0
       while (match(s, P "-[0-9]+") > 0) {
@@ -4220,11 +4410,13 @@ cmd_mint() {
   case "$kind" in
     task|tool) prefix="TOOL" ;;
     idea)      prefix="IDEA" ;;
+    decision)  prefix="D" ;;
     *)
       if [[ -n "$kind" ]]; then echo "error: unknown kind '$kind'" >&2; fi
-      echo "usage: task.sh mint <task|idea> [who]" >&2
+      echo "usage: task.sh mint <task|idea|decision> [who]" >&2
       echo "  task (or tool) allocates the next TOOL-<n> for a tasks.d/ row;" >&2
-      echo "  idea allocates the next IDEA-<n> for an ideas.d/ row." >&2
+      echo "  idea allocates the next IDEA-<n> for an ideas.d/ row;" >&2
+      echo "  decision allocates the next D<n> for PLAN.md's decision log (D72)." >&2
       echo "  Phase-style ids (3.4, F5, 0.4b) are read off the roadmap, not" >&2
       echo "  minted -- a duplicate there is a lint finding, not a race." >&2
       exit 2 ;;
@@ -4243,8 +4435,12 @@ cmd_mint() {
   # same reason: scratch, and the repo .gitignore is in no row's files column.
   if [[ ! -f "$IDS/.gitignore" ]]; then printf '*\n' > "$IDS/.gitignore"; fi
 
+  # A decision id is `D<n>` bare; the queue ids carry a dash (D72).
+  local sep="-"
+  if [[ "$prefix" == "D" ]]; then sep=""; fi
+
   n="$(next_free_number "$prefix")"
-  id="$prefix-$n"
+  id="$prefix$sep$n"
   # mkdir is atomic: whichever filer wins this number keeps it, and the loser
   # advances to the next. A failure WITHOUT the directory existing is not a
   # lost race but permissions or disk, and looping on it would spin forever.
@@ -4254,7 +4450,7 @@ cmd_mint() {
       exit 1
     fi
     n=$((n + 1))
-    id="$prefix-$n"
+    id="$prefix$sep$n"
   done
 
   if [[ -n "$who" ]]; then
@@ -4267,7 +4463,13 @@ cmd_mint() {
   printf '%s\n' "$id"
   echo >&2
   echo "  Minted and recorded in .aurora/ids/$id -- no concurrent mint can be" >&2
-  echo "  handed the same number. File the row NOW, in this same session:" >&2
+  if [[ "$prefix" == "D" ]]; then
+    echo "  handed the same number. Append the '| $id | ... |' row to PLAN.md's" >&2
+    echo "  decision log NOW, in this same session -- that table row is what" >&2
+    echo "  clears this reservation (D72):" >&2
+  else
+    echo "  handed the same number. File the row NOW, in this same session:" >&2
+  fi
   echo "  today lint lists this reservation in its queue block; from tomorrow," >&2
   echo "  unfiled, it is a FINDING (TOOL-51's case) until someone waives it." >&2
   echo "  Ids are never reused, so an abandoned number stays burned for good." >&2

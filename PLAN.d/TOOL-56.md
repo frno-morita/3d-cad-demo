@@ -1,0 +1,38 @@
+### TOOL-56 — split `wasm_api.rs`: the pure half moves out (filed from the 2026-08-09 general evaluation pass)
+
+**Evidence.** `crate/src/wasm_api.rs` is ~3,700 lines and named by seven of
+the eight rows in the current blocked chain — the chain *is* file contention,
+not logic (measured in the 2026-08-09 evaluation). It is also the one module
+no host runner compiles (D40), so its logic accumulates untested: `IDEA-162`
+(save-head composition) and `IDEA-164` (`draw_curves`' closing side) both name
+specific stranded lines. `2.1b` set the precedent and the destination pattern:
+pure bookkeeping moved to `crate/src/geometry/objects.rs`, `scene.rs` kept the
+GPU half, callers changed by zero lines.
+
+**What done looks like.** `App`'s geometry-shaped pure logic — the overlay
+producers (`crate/src/wasm_api.rs#fn rebuild_overlay` and the three `draw_*`
+functions' math), the `DocumentSolid` sync/adoption bookkeeping, selection
+resolution — lives in a host-compiled module under `crate/src/geometry`
+(claimer names the file; `lib.rs` stays closed, so the module registers
+through `geometry/mod.rs`), with `#[cfg(test)]` beside it and `IDEA-164`'s
+closing-side rule pinned by a test. `wasm_api.rs` keeps `#[wasm_bindgen]`
+shims, the `RefCell` plumbing, and everything that genuinely names the
+DOM/GPU. Future wasm_api rows shrink their footprint accordingly.
+
+**Must not.** Do not move persistence-shaped logic (`IDEA-162`'s head
+composition) into `geometry/` — wrong layer; it stays put and its idea row
+stays open until `crate/src/persist` is uncontended. Do not re-open `lib.rs`
+(that is `SETUP-3`'s alone). Do not change any exported signature — this is a
+move, and the chrome must not notice it. `SETUP-3`'s crate split is
+complementary, not this row: it moves the *manifest* boundary; this row moves
+*logic* across the existing one, and doing it first shrinks what SETUP-3 must
+carry.
+
+**D12 room.** The named extension is `PERF-1`: the skip-on-revision-stamp
+logic lands in the moved producers, host-testable, instead of in the monolith.
+
+**Dep widened 2026-08-09 (usability evaluation, user-directed):** `2.11`
+added — the usability tranche (`F6b`, `2.9`, `2.10`, `4.5`, `2.8`, `2.11`)
+lands on `wasm_api.rs` before this split so the move carries the finished
+producers, and `F6b` no longer waits on `PERF-1`. Contention order only.
+

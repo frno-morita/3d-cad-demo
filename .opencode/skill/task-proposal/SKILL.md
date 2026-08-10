@@ -50,9 +50,9 @@ session building something nobody needed.
 ## Prefer editing an existing row
 
 If the work lands in a file another row already owns, **do not add a row** —
-add the detail to that row's `PLAN.md` notes (its claimer reads them: `show`
-prints the section at claim time, D42), touching the title only if its one
-line is now wrong. Two rows
+add the detail to that row's brief in `PLAN.d/<id>.md` (its claimer reads it:
+`show` prints the file at claim time, D42/D71), touching the title only if its
+one line is now wrong. Two rows
 against one file are two agents queueing for one lock, and neither can be marked
 done while the other is mid-flight.
 
@@ -102,7 +102,7 @@ id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
   edits no source (see `GATE`).
 - **title** — one line, imperative, **~200 characters at most** (D42). Say what
   the task *is*; the brief — evidence, definition of done, boundaries — goes in
-  the `PLAN.md` section, which `task.sh show` prints at claim time, so nothing
+  `PLAN.d/<id>.md` (D71), which `task.sh show` prints at claim time, so nothing
   is lost by keeping the title short. (Titles written before D42 are longer;
   they stand until their rows die, and are not the example to follow.)
 
@@ -163,12 +163,15 @@ never a retroactive dep edge onto an already-done row. The four properties of
 that syntax are recorded once, in `PLAN.md`'s `TOOL-7` section — read them there
 rather than re-deriving them.
 
-## `PLAN.md` notes are mandatory
+## The `PLAN.d/<id>.md` brief is mandatory
 
 A row with no design notes is a trap: the next agent claims it, cannot tell what
-"done" means, and either guesses or releases it. Since D42 the section IS the
-brief — `task.sh show` prints it in full at claim time, which is what lets the
-title stay one line. Add a section under the same id recording:
+"done" means, and either guesses or releases it. Since D42 the brief IS the
+design record — `task.sh show` prints it in full at claim time, which is what
+lets the title stay one line — and since D71 it is ONE FILE, `PLAN.d/<id>.md`,
+created by the same session that files the row (path-disjoint, like the row
+itself; `task.sh commit` stages it for you). Open it with the heading shape
+every brief has — `### <id> — one-line summary` — and record:
 
 1. **The evidence.** What you hit, in which file, at which line. This is what
    stops the row being re-litigated as speculation later.
@@ -185,8 +188,9 @@ Also tick nothing. The row is unstarted; the checkbox belongs to whoever does it
 ./scripts/task.sh done <your-id>     # first: finish what you were doing
 ./scripts/task.sh mint task          # a TOOL row's id -- allocated, never read off the board
 # ... write .aurora/tasks.d/<new-id>.tsv: ONE line, five tab-separated fields ...
+# ... write PLAN.d/<new-id>.md: the brief, opening "### <new-id> — ..." (D71) ...
 ./scripts/task.sh lint               # fragments, fields, ids, deps, waves, cycles, overlaps
-./scripts/task.sh show <new-id>      # parses? deps and files as intended?
+./scripts/task.sh show <new-id>      # parses? deps, files, and the brief as intended?
 ./scripts/task.sh next               # appears where you expect in the order?
 ./scripts/task.sh status             # whole board still coherent?
 ```

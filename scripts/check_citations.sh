@@ -350,6 +350,53 @@ PLAN
 30` that day.
 PLAN
 
+  # ------------------------------------------------------------------ D71
+  #
+  # The briefs: a PLAN.d/ directory BESIDE the plan file is scanned with the
+  # same grammar. Every case above ran without one, which is itself the
+  # assertion that the single-file behaviour survives; these four prove the
+  # fragment half can fail, per TOOL-2's pass-only lesson.
+
+  mkdir -p "$tmp/PLAN.d"
+
+  # The fragment bodies arrive by quoted heredoc for the same SC2016 reason as
+  # the case_ bodies themselves (see the block comment above case_).
+  cat > "$tmp/PLAN.d/T-1.md" <<'FRAG'
+### T-1 — a brief
+Gone: `crate/src/kernel/tol.rs#fn a_name_that_is_not_in_that_file`.
+FRAG
+  case_ "a broken anchor in a PLAN.d brief FAILS, named by its own path" 1 "PLAN.d/T-1.md:2" <<'PLAN'
+## Parallel development
+Prose with no citation at all.
+PLAN
+
+  cat > "$tmp/PLAN.d/T-1.md" <<'FRAG'
+### T-1 — a brief
+Old form: `crate/src/kernel/tol.rs:141`.
+FRAG
+  case_ "a line number in a brief FAILS -- briefs are live prose (D71)" 1 "cites a LINE NUMBER" <<'PLAN'
+## Parallel development
+Prose with no citation at all.
+PLAN
+
+  # The frozen state must RESET at the file boundary, or a plan ending inside
+  # `## Session log` would exempt whichever brief sorts first.
+  case_ "the frozen exemption does not leak into a following brief" 1 "cites a LINE NUMBER" <<'PLAN'
+## Session log
+**2026-08-05** — dated: `crate/src/camera.rs:21`.
+PLAN
+
+  cat > "$tmp/PLAN.d/T-1.md" <<'FRAG'
+### T-1 — a brief
+The band is in `crate/src/kernel/tol.rs#pub fn near_zero`.
+FRAG
+  case_ "a resolving anchor in a brief is matched AND counted with the plan's" 0 "2 anchored citation(s)" <<'PLAN'
+## Parallel development
+The band is in `crate/src/kernel/tol.rs#pub fn near_zero`.
+PLAN
+
+  rm -rf "$tmp/PLAN.d"
+
   echo
   echo "check_citations selftest: $pass passed, $fail failed"
   [[ "$fail" -eq 0 ]] || exit 1
@@ -362,6 +409,27 @@ if [[ ! -f "$PLAN" ]]; then
   echo "error: no PLAN.md at $PLAN" >&2
   exit 2
 fi
+
+# The per-task briefs (D71, Stage A4): every PLAN.d/*.md BESIDE the plan file
+# is scanned with the same grammar, README included -- an anchor claims
+# something exists now, wherever it is written. Derived from the plan's own
+# directory rather than from $ROOT so the selftest's fixtures exercise the
+# multi-file path by writing a PLAN.d/ next to their fixture plan, and a
+# fixture without one keeps the old single-file behaviour. Sorted bytewise so
+# findings arrive in a stable order on every platform.
+PLAN_DIR="$(cd "$(dirname "$PLAN")" && pwd)"
+SCAN_FILES=("$PLAN")
+while IFS= read -r f; do
+  [[ -n "$f" ]] || continue
+  SCAN_FILES+=("$f")
+done < <(
+  if [[ -d "$PLAN_DIR/PLAN.d" ]]; then
+    for f in "$PLAN_DIR/PLAN.d"/*.md; do
+      [[ -e "$f" ]] || continue
+      printf '%s\n' "$f"
+    done | LC_ALL=C sort
+  fi
+)
 
 # Sections whose citations are frozen history. Matched as a PREFIX of the `## `
 # heading, so an entry names the stable head of a heading and survives one that
@@ -410,7 +478,7 @@ CITE_LINES="${CITE_SPAN}(, ?${CITE_SPAN})*"   # one spec, or a comma-separated l
 # (TOOL-19). Two matchers over one grammar is the drift TOOL-15 already paid for
 # once, so there is now one.
 scan="$(
-  awk -v frozen="$frozen_list" -v root="$ROOT" \
+  awk -v frozen="$frozen_list" -v root="$ROOT" -v plandir="$PLAN_DIR/" \
       -v file_re="$CITE_FILE" -v lines_re="$CITE_LINES" '
     BEGIN {
       n = split(frozen, f, "|")
@@ -544,6 +612,21 @@ scan="$(
       }
     }
 
+    # A file boundary closes the last paragraph of the PREVIOUS file -- under
+    # that file own prefix and frozen state, which is why the flush runs
+    # before either is reset -- and every file opens live: the frozen
+    # sections are `## ` headings of PLAN.md, and a brief fragment is live
+    # prose throughout (D71). The prefix is the path relative to the
+    # directory holding the plan, so a finding names `PLAN.md` or
+    # `PLAN.d/<id>.md` and a /tmp fixture keeps the same relative shape.
+    FNR == 1 {
+      buf_flush()
+      live = 1
+      PFX = FILENAME
+      if (index(PFX, plandir) == 1) PFX = substr(PFX, length(plandir) + 1)
+      else sub(/.*\//, "", PFX)
+    }
+
     # A `## ` heading closes the paragraph BEFORE it moves the frozen/live
     # boundary, and is then scanned alone: a heading is not prose and does not
     # wrap, but it can carry a citation.
@@ -560,7 +643,7 @@ scan="$(
       buf_flush()
       printf "ANCHORS %d\n", n_anchors
     }
-  ' "$PLAN"
+  ' "${SCAN_FILES[@]}"
 )"
 
 # `|| true` is load-bearing: grep exits 1 when a document has no findings at all

@@ -22,8 +22,9 @@ and promotion mechanics. Read them; in brief:
 - `decide` rows belong to the user: re-report them verbatim, never answer
   them.
 - A verdict edits ONE row's own file (`.aurora/ideas.d/IDEA-<n>.tsv`, D69);
-  a promotion also creates the task's row file. Touch no other row;
-  `./scripts/task.sh lint` must be clean after.
+  a promotion also creates the task's row file AND its brief
+  (`PLAN.d/<id>.md`, D71). Touch no other row; `./scripts/task.sh lint` must
+  be clean after.
 - End with the normal session ritual: session-log fragment (`./scripts/task.sh
   log path <your id>`, D68), D54/D56 pathspec commit of exactly the files you
   touched, and the D18 queue block in your final message.

@@ -9,10 +9,11 @@ Multiple agents work this repo in parallel. Task state lives on the filesystem,
 not in your head. **Never guess what to work on and never assume a task is
 free.** Claiming is atomic (`mkdir`-based), so the tool is the arbiter.
 
-Design notes for each task ID are in `PLAN.md`, and `claim`/`show` print the
-claimed id's own section (D42). Invariants are in `AGENTS.md` and are
-non-negotiable. The task graph is `.aurora/tasks.d/` — one row per file,
-named by its id (D69).
+Design notes for each task ID are one file per id in `PLAN.d/<id>.md` (D71),
+and `claim`/`show` print the claimed id's brief in full (D42; a few pre-D71
+done rows keep notes in `PLAN.md`, scanned too). Invariants are in `AGENTS.md`
+and are non-negotiable. The task graph is `.aurora/tasks.d/` — one row per
+file, named by its id (D69).
 
 ## Start of every session
 
@@ -54,7 +55,8 @@ invitation to take a second.
    and a very-short summary (task `F4a`, summary `glTF colour export`), so the
    TUI header says which agent holds which task. No such tool means a headless
    run, a subagent, or another harness: skip this, it gates nothing.
-3. Read `PLAN.md` for that ID's design notes, and `AGENTS.md` for the invariants.
+3. Read the brief `claim` printed (`PLAN.d/<id>.md`, D71), and `AGENTS.md` for
+   the invariants.
 4. Work **only inside the files the claim printed.** If you need a change in a
    file you do not own, stop and report it — do not edit it.
 5. When finished:
@@ -91,8 +93,9 @@ Report the board to the user and ask what they want. Offer concretely:
   `./scripts/task.sh release <id>` and re-claim.
 - **Add a task** — if the user wants work not in the graph, create its row
   file under `.aurora/tasks.d/` with explicit deps and file ownership, and
-  design notes in `PLAN.md`, before starting. Run `./scripts/task.sh lint` on
-  the result (rule 7 below); the `task-proposal` skill has the row format.
+  its brief in `PLAN.d/<id>.md` (D71), before starting. Run
+  `./scripts/task.sh lint` on the result (rule 7 below); the `task-proposal`
+  skill has the row format.
 - **Non-graph work** — review, docs, CI, or answering questions needs no claim.
 
 ## Abandoning work

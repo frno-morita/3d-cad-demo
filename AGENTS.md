@@ -24,8 +24,8 @@ same position — see "Finish the claim" below.
 
 Load the **`task-coordination`** skill for the full workflow. The task graph is
 `.aurora/tasks.d/` — one row per file, named by its id (D69), ordered for you
-by `status`/`next` (derived priority, D70) — and per-task design notes are in
-`PLAN.md` under the same ID.
+by `status`/`next` (derived priority, D70) — and per-task design notes are one
+file per id in `PLAN.d/<id>.md` (D71), printed in full when you claim.
 If nothing is claimable, ask the user — do not invent work and do not take a
 task another agent holds.
 
@@ -124,11 +124,12 @@ at the one moment the pathspec exists.
   `.aurora/waivers` and `.aurora/pins` actually changed, plus every changed row
   file under `.aurora/tasks.d/` and `.aurora/ideas.d/` (your filings and status
   flips — each a named whole file since D69, listed in the report so a
-  neighbour's in-flight row riding along is visible), plus your own
-  `SESSIONS.d/` fragment (matched on your stem — D68), plus `.aurora/done/<id>`
-  — which it stages first, because `git commit -- <path>` refuses a pathspec
-  git has never seen and the marker is always new (D56; eight markers went
-  uncommitted in one evening without it).
+  neighbour's in-flight row riding along is visible), plus every changed brief
+  under `PLAN.d/` (D71 — same per-file treatment, same visibility), plus your
+  own `SESSIONS.d/` fragment (matched on your stem — D68), plus
+  `.aurora/done/<id>` — which it stages first, because `git commit -- <path>`
+  refuses a pathspec git has never seen and the marker is always new (D56;
+  eight markers went uncommitted in one evening without it).
 - **What it refuses to name** (D59). A source file of yours that a LIVE claim
   also holds is dropped from the commit and reported. This is not fussiness:
   fe095c8 published another agent's half-written `state.svelte.ts` at HEAD
@@ -141,9 +142,10 @@ at the one moment the pathspec exists.
   naming an unknown one aborts the whole commit — so the helper runs a second
   `git add`, over untracked paths at or under your own `files:` column and
   nothing else, a third for your new coordination rows under
-  `.aurora/tasks.d/` and `.aurora/ideas.d/` (D69), and a fourth for your own
-  new `SESSIONS.d/` fragment (D68).
-  Those four are the only `git add`s in the ritual, and the only ones you
+  `.aurora/tasks.d/` and `.aurora/ideas.d/` (D69), a fourth for your new
+  briefs under `PLAN.d/` (D71), and a fifth for your own new `SESSIONS.d/`
+  fragment (D68).
+  Those five are the only `git add`s in the ritual, and the only ones you
   should run. **Read the list it prints:** ownership is containment here as
   everywhere, so a scratch file left under a directory you own is in the
   commit too. If a path could not be staged at all it is reported as `NOT
@@ -184,11 +186,11 @@ at the one moment the pathspec exists.
 
 If the helper cannot run (no git, or a repo state it refuses), fall back to the
 pathspec form it replaces — `git add .aurora/done/<id> SESSIONS.d/<your
-fragment> <your new .aurora/tasks.d and .aurora/ideas.d rows> <any file your
-task created>` then `git commit -m "<id>: …" -- <your files> PLAN.md
-SESSIONS.d/<your fragment> <those row files> .aurora/done/<id>` — and check the
-live claims yourself with `./scripts/task.sh status` before naming a source
-path.
+fragment> <your new .aurora/tasks.d and .aurora/ideas.d rows> <your new PLAN.d
+briefs> <any file your task created>` then `git commit -m "<id>: …" -- <your
+files> PLAN.md SESSIONS.d/<your fragment> <those row files> <those briefs>
+.aurora/done/<id>` — and check the live claims yourself with
+`./scripts/task.sh status` before naming a source path.
 
 ### Report the queue, every session, whatever the task was (D18)
 
