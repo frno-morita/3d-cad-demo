@@ -1,0 +1,1 @@
+1.5a	8	1.5	crate/tests/undo.rs	Host-test the SolidId reuse that forces undo to drop both mesh caches: a restored Snapshot reissues the undone solid's id, so a SolidId-keyed cache serves the wrong mesh; D40 bars a test in wasm_api

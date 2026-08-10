@@ -1,0 +1,1 @@
+TOOL-61	8	-	.opencode/plugins/session-title.ts,.opencode/skill/task-coordination/SKILL.md	Agents retitle the opencode session at claim time: a session_title plugin tool (SDK session.update) plus a claim-step line in the task-coordination skill (user-ordered 2026-08-09); brief in PLAN.md

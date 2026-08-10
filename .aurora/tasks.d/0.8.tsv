@@ -1,0 +1,1 @@
+0.8	2	0.7	crate/src/renderer.rs,crate/src/shaders/overlay.wgsl,crate/src/geometry/mod.rs	Overlay line pipeline + MeshData::edges(). MUST follow 0.7: both own renderer.rs

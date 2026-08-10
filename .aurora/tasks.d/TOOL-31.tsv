@@ -1,0 +1,1 @@
+TOOL-31	6	TOOL-28,TOOL-14	scripts/task.sh,.github/workflows/ci.yml	The wasm leg of done and of CI is `cargo check`, so clippy has NEVER linted renderer.rs, scene.rs or wasm_api.rs -- the whole JS boundary. Make it `cargo clippy -- -D warnings`; measured clean today, so adoption is free (brief in PLAN.md)

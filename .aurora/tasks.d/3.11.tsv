@@ -1,0 +1,1 @@
+3.11	9	2.9	crate/src/command/tools/extrude_crv.rs	ExtrudeCrv extrudes the selected curve when one is selected, else the last drawn: extrude_crv.rs hardcodes curves().last(), so any footprint but the newest must be redrawn to be extruded; brief in PLAN.md

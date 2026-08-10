@@ -1,0 +1,1 @@
+SETUP-2	0	SETUP-1	crate/src/kernel/tol.rs,crate/src/kernel/geotrait.rs,crate/src/kernel/topo/id.rs	Contracts: Tolerance + ParametricCurve/Surface signatures with todo!() bodies; EntityId REAL and frozen (D10)

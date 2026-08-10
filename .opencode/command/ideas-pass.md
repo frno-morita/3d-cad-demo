@@ -1,15 +1,15 @@
 ---
 description: >-
-  Recurring ideas pass — triage .aurora/ideas.tsv on a Fable-family model
+  Recurring ideas pass — triage .aurora/ideas.d/ on a Fable-family model
   (D42/D55). Invoking this command IS the user ordering the pass.
 model: anthropic/claude-fable-5
 ---
 
-Run a triage pass over `.aurora/ideas.tsv` now. D42 says the user orders these
+Run a triage pass over `.aurora/ideas.d/` now. D42 says the user orders these
 passes; this invocation is that order. D55's model gate is satisfied — this
 command pins a Fable-family model.
 
-The authoritative rules are the ideas.tsv header comment and PLAN.md decisions
+The authoritative rules are `.aurora/ideas.d/README.md` and PLAN.md decisions
 D13/D14/D41/D42/D55, plus the `idea-capture` and `task-proposal` skills for row
 and promotion mechanics. Read them; in brief:
 
@@ -21,7 +21,8 @@ and promotion mechanics. Read them; in brief:
   full task-proposal rigor (ordering, `files:` overlap, `task.sh lint` clean).
 - `decide` rows belong to the user: re-report them verbatim, never answer
   them.
-- Write by append or targeted edit, never a whole-file rewrite (IDEA-24);
+- A verdict edits ONE row's own file (`.aurora/ideas.d/IDEA-<n>.tsv`, D69);
+  a promotion also creates the task's row file. Touch no other row;
   `./scripts/task.sh lint` must be clean after.
 - End with the normal session ritual: session-log fragment (`./scripts/task.sh
   log path <your id>`, D68), D54/D56 pathspec commit of exactly the files you

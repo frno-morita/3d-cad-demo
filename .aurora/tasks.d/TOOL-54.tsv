@@ -1,0 +1,1 @@
+TOOL-54	8	TOOL-52	scripts/task.sh,scripts/task_selftest.sh	lint's mint landed-filter dies SIGPIPE under pipefail (printf|grep -q over ~1.1 MB of sources), so a FILED id reads unfiled today and goes false-red mint-stale at UTC midnight -- herestring both pipe sites, selftest >64 KB; brief in PLAN.md

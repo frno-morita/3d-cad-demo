@@ -1,0 +1,1 @@
+0.4k	7	0.4j,0.2b	crate/src/kernel/topo/validate.rs	check_loop_containment reads only an inner loop CORNERS, so a hole whose edges cross its boundary validates clean -- import 0.2b geom::intersect predicate rather than growing a third private copy

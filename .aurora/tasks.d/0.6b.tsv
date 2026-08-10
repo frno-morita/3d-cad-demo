@@ -1,0 +1,1 @@
+0.6b	3	0.6a	crate/src/model/element.rs	Element gains Provenance (Authored | Derived): D25's two object kinds, and the rule that a Derived solid is regeneration's to replace while an Authored one is the user's. Explode is Derived -> Authored and has no inverse. No element type system -- that is Phase 7

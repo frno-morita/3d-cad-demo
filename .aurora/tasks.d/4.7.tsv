@@ -1,0 +1,1 @@
+4.7	9	F6b,F7a	crate/src/wasm_api.rs,crate/src/gumball.rs	Gumball draws half-size on 2x displays: DEFAULT_SIZE_PX is consumed as device px -- scale wasm_api's with_size_px call by device_pixel_ratio, 3.9/4.4's third constant (promotes IDEA-182); brief in PLAN.md

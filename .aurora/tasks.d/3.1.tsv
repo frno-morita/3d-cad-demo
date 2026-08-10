@@ -1,0 +1,1 @@
+3.1	3	1.1,5.0	crate/src/command/constraint.rs,crate/src/command/mod.rs	Ortho + Planar drawing constraints as a pure module: raw point + reference + CPlane -> constrained point, every band through &Tolerance — Phase 3 groundwork, brief in PLAN.md

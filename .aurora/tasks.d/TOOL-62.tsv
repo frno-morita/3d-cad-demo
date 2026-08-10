@@ -1,0 +1,1 @@
+TOOL-62	9	F5b	crate/tests/purity.rs	Register the three unregistered D29 mirrors in purity.rs MIRRORS -- PromptKey (unlisted since 1.3), LayerPolicy and PlanCoordinates (F5b) -- so a renamed or reordered variant is caught

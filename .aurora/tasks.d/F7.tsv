@@ -1,0 +1,1 @@
+F7	8	F6	crate/src/persist	DXF import, parser half only: footprint polylines -> pure f64 profiles, host-tested, refusals typed (PERSISTENCE.md §6.5). The app hook (open/drag-drop, History::push) follows F2's surface and is NOT this row — brief in PLAN.md

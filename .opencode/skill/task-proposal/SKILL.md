@@ -1,6 +1,6 @@
 ---
 name: task-proposal
-description: Use at the END of Aurora implementation work — after `task.sh done`, before the final report — to add follow-up rows to .aurora/tasks.tsv for work discovered while doing the task. Also use when asked to "add a task", "put that on the board", "file that as a task", or when you hit a seam, defect, or requirement in a file you do not own and cannot fix. Use ONLY for this repo's task graph, not for TODO comments or general planning.
+description: Use at the END of Aurora implementation work — after `task.sh done`, before the final report — to file follow-up rows under .aurora/tasks.d/ for work discovered while doing the task. Also use when asked to "add a task", "put that on the board", "file that as a task", or when you hit a seam, defect, or requirement in a file you do not own and cannot fix. Use ONLY for this repo's task graph, not for TODO comments or general planning.
 ---
 
 # Proposing new Aurora tasks
@@ -29,7 +29,7 @@ Qualifies — all four of these are real rows from this repo's history:
 - **A requirement you discovered for someone else's task.** `TOOL-5` learned that
   a selftest must exercise `done`'s *success* path, because a refusal-only test
   would have missed the bug it had just fixed. That went into `TOOL-2`'s notes.
-- **Roadmap work with no row yet.** `PLAN.md` describes it, `tasks.tsv` does not.
+- **Roadmap work with no row yet.** `PLAN.md` describes it, the board does not.
 
 Does **not** qualify:
 
@@ -40,7 +40,7 @@ Does **not** qualify:
 - Future-proofing that D12 does not cover. D12 needs a **named** extension
   already on the roadmap, not a hypothetical.
 
-**When in doubt, do not file anything.** The idea list (`.aurora/ideas.tsv`,
+**When in doubt, do not file anything.** The idea queue (`.aurora/ideas.d/`,
 see `idea-capture`) takes only a defect, a blocker or a requirement with a
 named file and a stated consequence (D41), and no standing task shapes vague
 rows into work any more (D42) — a row nobody can act on just costs every
@@ -60,14 +60,16 @@ This is what happened with the `mktemp` fix: it went into `TOOL-5` (which alread
 owned `scripts/task.sh`) rather than becoming its own row, and `TOOL-5` was moved
 to the head of its wave because it had become urgent.
 
-Moving an existing row is also a legitimate edit. Row order within a wave *is*
-the priority signal — `next` prints in file order — so a task that has become
-blocking belongs at the top of its band.
+A task that has become blocking needs no move under D70: the moment rows
+depend on it, its dependent count lifts it — the reorder the old file-order
+scheme did by hand happens by construction.
 
 ## Row format
 
-Five **tab**-separated fields. Spaces will parse as part of a field and corrupt
-the row silently.
+A row is ONE FILE: `.aurora/tasks.d/<id>.tsv`, holding a single line of five
+**tab**-separated fields whose first field equals the filename's stem (`lint`
+checks both — D69). Filing is creating that file; nothing else is edited, so
+a concurrent filer cannot drop your row and you cannot drop theirs.
 
 ```
 id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
@@ -104,9 +106,13 @@ id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
   is lost by keeping the title short. (Titles written before D42 are longer;
   they stand until their rows die, and are not the example to follow.)
 
-Position the row by how much it unblocks: critical path first, then most-
-unblocking, leaves last. A leaf is the right pick only for a surplus agent, so
-putting one high misdirects the next agent.
+There is no position to choose (D70): `status`/`next` DERIVE the order —
+the user's pins first, then not-done rows by how many not-done rows each
+transitively unblocks, ties by wave then id, done rows last. A leaf is still
+the right pick only for a surplus agent; the sort now says so mechanically,
+and misplacing a row stopped being possible. If the user wants a row jumped
+past the derived order, that is a pin in `.aurora/pins` — the user's file,
+not yours to edit unasked.
 
 ## The rule that causes real damage
 
@@ -152,7 +158,7 @@ you.
 happen, or narrow one row's `files` column. A **wave difference is not
 enforcement** — `next` merely *prefers* lower waves, and any available row can be
 claimed by anyone. Waiving is only for an overlap that is genuinely historical: a
-`# lint-waive: overlap <idA> <idB>  -- why` comment line in `.aurora/tasks.tsv`,
+`# lint-waive: overlap <idA> <idB>  -- why` line in `.aurora/waivers` (D69),
 never a retroactive dep edge onto an already-done row. The four properties of
 that syntax are recorded once, in `PLAN.md`'s `TOOL-7` section — read them there
 rather than re-deriving them.
@@ -177,18 +183,19 @@ Also tick nothing. The row is unstarted; the checkbox belongs to whoever does it
 
 ```sh
 ./scripts/task.sh done <your-id>     # first: finish what you were doing
-./scripts/task.sh mint task          # a TOOL row's id -- allocated, never read off the file
-# ... read .aurora/tasks.tsv fresh, then edit it ...
-./scripts/task.sh lint               # fields, ids, deps, waves, cycles, overlaps
+./scripts/task.sh mint task          # a TOOL row's id -- allocated, never read off the board
+# ... write .aurora/tasks.d/<new-id>.tsv: ONE line, five tab-separated fields ...
+./scripts/task.sh lint               # fragments, fields, ids, deps, waves, cycles, overlaps
 ./scripts/task.sh show <new-id>      # parses? deps and files as intended?
 ./scripts/task.sh next               # appears where you expect in the order?
 ./scripts/task.sh status             # whole board still coherent?
 ```
 
-Re-read `tasks.tsv` immediately before editing. In a shared working tree another
-agent may have added a row since you last looked, and a stale edit silently drops
-theirs — `lint` catches that on the idea queue, where ids are gapless, but a
-dropped *task* row leaves no hole to find.
+Creating a fresh file cannot drop a neighbour's row — that is what D69 bought;
+the stale-read hazard this step used to warn about is gone with the shared
+file. What remains yours to check is the graph itself: `lint` after every
+filing, because your new row's `files:` column is what orders it against
+every other row.
 
 `lint` covers the field count of everything you touched, so there is no by-hand
 check left to run. Two checks for one property is how the weaker one keeps

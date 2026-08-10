@@ -1,0 +1,1 @@
+GATE	3	0.5b,0.6,0.8,0.4b	crate/src/renderer.rs,crate/src/wasm_api.rs,crate/tests/gate.rs	Phase 0 verification gate: L-plan mass via B-rep, no visible change. SINGLE AGENT. Also applies 0.5b's render offset to camera + placements (the caller half uniforms.rs leaves open)

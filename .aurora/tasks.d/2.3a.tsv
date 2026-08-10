@@ -1,0 +1,1 @@
+2.3a	8	2.3,1.5	crate/src/wasm_api.rs	Wire 2.3's mirror: sync_scene refreshes set_object_display from Element::display, and draw_wireframe reads object_is_drawn -- its comment claiming draw_order's test is false since 2.3

@@ -1,0 +1,1 @@
+TOOL-53	8	TOOL-50	crate/tests/registry_reachability.rs	Extend TOOL-50's pattern to the wasm surface: a test that every wasm_bindgen export has a caller in src/, with an allowlist -- selection(), the gumball drag and export_dxf all shipped dark -- brief in PLAN.md

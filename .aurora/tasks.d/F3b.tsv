@@ -1,0 +1,1 @@
+F3b	9	F3a	crate/src/wasm_api.rs,src/lib/aurora/state.svelte.ts	Recovering an autosave opens CLEAN (adopt_file marks saved): bytes proven newer than the file show no dirty dot, beforeunload quiet -- adopt-as-modified at the boundary (promotes IDEA-177); brief in PLAN.md

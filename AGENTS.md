@@ -23,7 +23,9 @@ Keep the id for the end of the session too: `done` and `release` take it in the
 same position — see "Finish the claim" below.
 
 Load the **`task-coordination`** skill for the full workflow. The task graph is
-`.aurora/tasks.tsv`; per-task design notes are in `PLAN.md` under the same ID.
+`.aurora/tasks.d/` — one row per file, named by its id (D69), ordered for you
+by `status`/`next` (derived priority, D70) — and per-task design notes are in
+`PLAN.md` under the same ID.
 If nothing is claimable, ask the user — do not invent work and do not take a
 task another agent holds.
 
@@ -31,10 +33,10 @@ When you *finish*, two skills run in order before you report:
 
 1. **`task-proposal`** — work you discovered that is ready to claim (a seam you
    had to leave, a defect in a file you did not own, a requirement the next agent
-   will hit) becomes a row in `.aurora/tasks.tsv`.
+   will hit) becomes a row file under `.aurora/tasks.d/`.
 2. **`idea-capture`** — a **defect**, a **blocker**, or a **requirement** — with
-   a named file and a stated consequence — becomes a one-line entry in
-   `.aurora/ideas.tsv`. Nothing else does (D41): an observation that changes
+   a named file and a stated consequence — becomes a one-row file under
+   `.aurora/ideas.d/`. Nothing else does (D41): an observation that changes
    nothing anyone will build is not filed, a restatement of a recorded decision
    is not filed, and advice addressed to one unclaimed row goes in that row's
    title, where its claimer reads it. Most sessions file zero to two rows; the
@@ -119,7 +121,10 @@ any more: the helper does what D54, D56 and D59 each had to be written down for,
 at the one moment the pathspec exists.
 
 - **What it names.** Your claim's `files:` list, plus whichever of `PLAN.md`,
-  `.aurora/tasks.tsv` and `.aurora/ideas.tsv` actually changed, plus your own
+  `.aurora/waivers` and `.aurora/pins` actually changed, plus every changed row
+  file under `.aurora/tasks.d/` and `.aurora/ideas.d/` (your filings and status
+  flips — each a named whole file since D69, listed in the report so a
+  neighbour's in-flight row riding along is visible), plus your own
   `SESSIONS.d/` fragment (matched on your stem — D68), plus `.aurora/done/<id>`
   — which it stages first, because `git commit -- <path>` refuses a pathspec
   git has never seen and the marker is always new (D56; eight markers went
@@ -151,9 +156,10 @@ at the one moment the pathspec exists.
   `git commit`.
 - **`index.lock` is a neighbour committing right now.** The helper waits and
   retries; if it still refuses, nothing landed and you can simply run it again.
-- **The shared docs are still a seam** (D45): they are committed WHOLE and are
-  never dropped, so if `git status` shows `PLAN.md`/TSV hunks you did not
-  write, another session is mid-flight and your commit takes them with it. The
+- **The shared docs are still a seam** (D45), though a smaller one since D69:
+  `PLAN.md`, `.aurora/waivers` and `.aurora/pins` are committed WHOLE and are
+  never dropped, so if `git status` shows hunks there you did not write,
+  another session is mid-flight and your commit takes them with it. The
   helper lists who that can be — live claims, *and* sessions that have run
   `done` but not committed (their lock is gone while their write-up sits
   dirty; measured 2026-08-09, `TOOL-55` swept `F6`'s four files silently).
@@ -176,10 +182,11 @@ at the one moment the pathspec exists.
 
 If the helper cannot run (no git, or a repo state it refuses), fall back to the
 pathspec form it replaces — `git add .aurora/done/<id> SESSIONS.d/<your
-fragment> <any file your task created>` then `git commit -m "<id>: …" -- <your
-files> PLAN.md SESSIONS.d/<your fragment> .aurora/tasks.tsv .aurora/ideas.tsv
-.aurora/done/<id>` — and check the live claims yourself with
-`./scripts/task.sh status` before naming a source path.
+fragment> <your new .aurora/tasks.d and .aurora/ideas.d rows> <any file your
+task created>` then `git commit -m "<id>: …" -- <your files> PLAN.md
+SESSIONS.d/<your fragment> <those row files> .aurora/done/<id>` — and check the
+live claims yourself with `./scripts/task.sh status` before naming a source
+path.
 
 ### Report the queue, every session, whatever the task was (D18)
 

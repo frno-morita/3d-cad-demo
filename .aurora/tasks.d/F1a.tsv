@@ -1,0 +1,1 @@
+F1a	6	0.1a	crate/src/cplane.rs	CPlane gains a pub(crate) exact rebuild from stored axes: CPlane::new re-normalises, so a saved frame comes back changed (188476 of 200000 measured) and F1 cannot round-trip a Placement — brief in PLAN.md

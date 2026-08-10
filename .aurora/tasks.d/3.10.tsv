@@ -1,0 +1,1 @@
+3.10	9	1.4	src/lib/components/Toolbar.svelte	Toolbar buttons for the six drawing tools via the existing command input: drawing is typed-only, nothing on screen names any command, and a non-Rhino user cannot discover the tools -- brief in PLAN.md

@@ -1,0 +1,1 @@
+F4b	9	F2,F4,3.8,1.4	crate/src/wasm_api.rs,src/lib/components/FileMenu.svelte,src/lib/aurora/state.svelte.ts	F4's exporters reach the File menu: exportGlb/exportObj/exportStl bindings, menu entries and Destination downloads through F2's DocumentFiles seam; placed ahead of 4.1 by user order (IDEA-159) -- brief in PLAN.md

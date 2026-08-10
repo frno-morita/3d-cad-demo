@@ -1,0 +1,1 @@
+0.6a	3	0.4,0.6	crate/src/model/element.rs	Element::solid becomes SolidId now that 0.4 has the newtype 0.6 pre-authorised (element.rs:183)

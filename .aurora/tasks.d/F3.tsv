@@ -1,0 +1,1 @@
+F3	9	F2,1.4,F4b	src/lib/aurora/persistence.ts,src/lib/aurora/state.svelte.ts,src/lib/components/AppShell.svelte,src/lib/components/RecoveryPrompt.svelte	Local-first complete: DocumentStore interface with OPFS backend, event-driven autosave (P8), recovery prompt, Web Locks single-writer; model identity hashes critical chunks only (P4, PERSISTENCE.md §5) — brief in PLAN.md

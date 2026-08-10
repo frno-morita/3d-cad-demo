@@ -52,7 +52,7 @@
 # The three historical sections are exempt and deliberately still carry line
 # numbers: `## Session log`, `## Decision log` and `## Goal`. A dated entry is a
 # statement about what was true on that date. Rewriting it would falsify the
-# record -- the same reason `.aurora/tasks.tsv` waives three overlap findings
+# record -- the same reason `.aurora/waivers` waives three overlap findings
 # instead of adding retroactive dependency edges to done tasks.
 #
 # There were four until 2026-08-07: `## Baseline: what exists today` moved to

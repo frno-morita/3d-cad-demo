@@ -1,0 +1,1 @@
+3.7	8	3.4,3.3	crate/src/wasm_api.rs,src/lib/components/Viewport.svelte,src/lib/aurora/state.svelte.ts	Close the tool path at the boundary: a CLICK picks (3.4 previews a point nothing consumes), and a solid a TOOL mints gets DRAWN (sync_scene walks App::solids, tools write state.topology) — brief in PLAN.md

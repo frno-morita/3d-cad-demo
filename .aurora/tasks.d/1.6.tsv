@@ -1,0 +1,1 @@
+1.6	9	2.5,1.0	crate/src/command/parser.rs,crate/src/model/unit.rs,crate/src/wasm_api.rs,src/lib/aurora/state.svelte.ts,src/lib/components/ObjectPanel.svelte	Units reach the user: set_display_unit has no producer, the panel hardcodes Metres, and input is bare-metres only, so a mm-thinking user types 3500 and gets a 3.5 km wall -- brief in PLAN.md

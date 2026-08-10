@@ -1,0 +1,1 @@
+SETUP-1	0	-	crate/src/lib.rs,crate/src/kernel/mod.rs,crate/src/model/mod.rs,crate/src/command/mod.rs	Module skeleton: create every mod.rs and register all modules in lib.rs

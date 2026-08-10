@@ -1,0 +1,28 @@
+# Aurora lint waivers (D69) -- read by `task.sh lint`, both sections.
+#
+# A finding that must stand is waived here, explicitly and with a reason:
+#   # lint-waive: <check> <args...>  -- reason
+# For `overlap` the args are the two ids, in either order. Waive only what
+# is genuinely unfixable -- a stale waiver is itself a finding. The full
+# conventions are recorded in PLAN.md under TOOL-7.
+#
+# Until D69 these lines lived as comments inside .aurora/tasks.tsv and
+# .aurora/ideas.tsv; the surrounding argument for the first three is
+# preserved in PLAN.md's TOOL-7 section and the git history of those files.
+# lint-waive: overlap TOOL-1 TOOL-3  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
+# lint-waive: overlap TOOL-1 TOOL-4  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
+# lint-waive: overlap TOOL-1 TOOL-5  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
+# lint-waive: overlap 0.3b 0.4c  -- 0.4c is DONE; 0.3b took validate.rs for a 2-token pattern change its own struct variants force (see PLAN.md 0.3b session log). No retroactive dep edge onto a done row
+# lint-waive: overlap 2.1a 2.3  -- 2.1a is DONE; 2.3's files were widened (user-directed 2026-08-08) to geometry/objects.rs, where 2.1b moved draw_order AFTER 2.3's row was written. 2.1b is ordered via 2.3 -> 2.2 -> 2.1b; only 2.1a needs this. No retroactive dep edge onto a done row
+# lint-waive: overlap F3 1.6  -- F3 is DONE; the 1.6->2.6->F5b->F3 path existed until the user-ordered 2026-08-09 re-chain of 1.6 to sit directly after 2.5. No retroactive dep edge onto a done row
+# lint-waive: overlap 2.5a F2  -- F2 is DONE; the Clear confirm (filed 2026-08-09 from IDEA-170) postdates its Toolbar work. No retroactive dep edge onto a done row
+# lint-waive: overlap 2.5a 1.4  -- 1.4 is DONE; Toolbar.svelte overlap is historical only. No retroactive dep edge onto a done row
+# lint-waive: overlap 2.5a 3.10  -- 3.10 is DONE; Toolbar.svelte overlap is historical only. No retroactive dep edge onto a done row
+# lint-waive: overlap TOOL-61 TOOL-10  -- TOOL-10 is DONE; task-coordination SKILL.md overlap is historical only (TOOL-61 filed 2026-08-09, user-ordered). No retroactive dep edge onto a done row
+# lint-waive: overlap TOOL-61 TOOL-21  -- TOOL-21 is DONE; same SKILL.md history as the TOOL-10 pair. No retroactive dep edge onto a done row
+# lint-waive: overlap TOOL-61 TOOL-28  -- TOOL-28 is DONE; same SKILL.md history as the TOOL-10 pair. No retroactive dep edge onto a done row
+# lint-waive: idea-gap IDEA-171  -- burned 2026-08-09: minted, never filed; no row, no mint record and no prose anywhere names it
+# lint-waive: idea-gap IDEA-172  -- burned 2026-08-09: re-filed as IDEA-176 (same defect, same session); PLAN.md/SESSIONS.md citations corrected to match
+# lint-waive: idea-gap IDEA-173  -- burned 2026-08-09: re-filed as IDEA-177 (same defect, same session); citations corrected with it
+# lint-waive: idea-gap IDEA-183  -- burned 2026-08-09 by F5b: the id was written into PLAN.md prose BEFORE minting, and mint counts a PLAN.md mention (scan_filed_sources), so it skipped to IDEA-184; 183 was never allocated, never filed, and the prose now names 184
+# lint-waive: idea-gap IDEA-174  -- burned 2026-08-09: minted by "unknown" (D37's shell-fallback owner, so the minting session cannot even be identified) and never filed; no row, no prose anywhere names it. Waived 2026-08-10 by zenith

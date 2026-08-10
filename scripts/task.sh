@@ -32,17 +32,33 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TASKS="$ROOT/.aurora/tasks.tsv"
+# The task graph, one row per file (D69, Stage A2/A3 of MIGRATION.md):
+# .aurora/tasks.d/<id>.tsv holds exactly the row whose first field is <id>.
+# One row per file is what makes two sessions' filings path-disjoint -- nothing
+# rewrites a shared list, so nothing is dropped by a stale whole-file write and
+# nothing conflicts under merge. The whole-file .aurora/tasks.tsv is history.
+TASKS_D="$ROOT/.aurora/tasks.d"
 CLAIMS="$ROOT/.aurora/claims"
 DONE="$ROOT/.aurora/done"
-# Read-only inputs to `lint` (TOOL-8). IDEAS is the queue tasks.tsv is fed from;
-# PLAN is read for its decision log alone, so a `settled` idea can be checked
-# against the D<n> it cites. ARCH is the frozen 2026-08-08 queue (D42), read for
-# its IDS alone so the gapless check spans the freeze. None is ever written
-# here -- a lint that repairs its own input destroys the evidence.
-IDEAS="$ROOT/.aurora/ideas.tsv"
+# Read-only inputs to `lint` (TOOL-8). IDEAS_D is the queue the task graph is
+# fed from, fragmented like the graph itself (D69); PLAN is read for its
+# decision log alone, so a `settled` idea can be checked against the D<n> it
+# cites. ARCH is the frozen 2026-08-08 queue (D42), read for its IDS alone so
+# the gapless check spans the freeze. None is ever written here -- a lint that
+# repairs its own input destroys the evidence.
+IDEAS_D="$ROOT/.aurora/ideas.d"
 ARCH="$ROOT/.aurora/ideas-archive.tsv"
 PLAN="$ROOT/PLAN.md"
+# The lint waivers, in ONE file since D69: `# lint-waive:` lines used to live
+# as comments inside the two TSVs, and a fragment directory has no shared
+# header to hold them -- `overlap` waivers name TWO rows and `idea-gap`
+# waivers name a row that never existed, so neither can live in a row's own
+# file. Rare-append, like the decision log; the syntax is unchanged.
+WAIVERS="$ROOT/.aurora/waivers"
+# The user's ordering override (D70): task ids, one per line, promoted to the
+# top of the not-done block in this file's order. Read by ordered_rows and
+# checked by `lint`; agents do not write it unless the user orders a pin.
+PINS="$ROOT/.aurora/pins"
 # Where `session` records the id it minted, so `claim` can be handed a real one
 # in a harness where an exported AURORA_AGENT does not survive to the next
 # command (TOOL-28, D53). One file per STEM, written whole, never appended to.
@@ -70,7 +86,13 @@ usage() {
   cat <<'EOF'
 Aurora task coordination for parallel agents.
 
-Task graph:  .aurora/tasks.tsv   (ids, deps, file ownership)
+Task graph:  .aurora/tasks.d/<id>.tsv   (ONE row per file -- ids, deps, file
+             ownership; filing a row is creating its file, D69)
+Idea queue:  .aurora/ideas.d/IDEA-<n>.tsv   (same shape, D69)
+Board order: DERIVED (D70): pins first (.aurora/pins, the user's override),
+             then not-done rows by how much each unblocks (transitive
+             not-done dependents desc, wave asc, id natural asc), done last.
+Waivers:     .aurora/waivers   (`# lint-waive:` lines, same syntax as ever)
 Claims:      .aurora/claims/<id>.lock/   (a directory -- mkdir is atomic)
 Completions: .aurora/done/<id>
 Agent id:    <stem>.<session tag>, e.g. corona.20260807-124512-1f3
@@ -127,34 +149,199 @@ EOF
   return 0
 }
 
-[[ -f "$TASKS" ]] || { echo "error: $TASKS not found" >&2; exit 1; }
+[[ -d "$TASKS_D" ]] || { echo "error: $TASKS_D not found" >&2; exit 1; }
 
 # ---------------------------------------------------------------- graph access
 
-# Emit "id<TAB>wave<TAB>deps<TAB>files<TAB>title" for every real row.
+# The fragment files, one path per line. An unquoted glob so an empty
+# directory yields nothing rather than a literal pattern; *.tsv only, so the
+# directory's README is never parsed as a row.
+task_fragments() {
+  local f
+  for f in "$TASKS_D"/*.tsv; do
+    [[ -e "$f" ]] || continue
+    printf '%s\n' "$f"
+  done
+  return 0
+}
+
+idea_fragments() {
+  local f
+  for f in "$IDEAS_D"/*.tsv; do
+    [[ -e "$f" ]] || continue
+    printf '%s\n' "$f"
+  done
+  return 0
+}
+
+# The idea fragments in NUMERIC id order -- the only order the queue has left
+# (D69): filing order. The glob's lexicographic order would put IDEA-141
+# before IDEA-44, so `lint`'s oldest-open row and the decide listing would
+# both report the wrong end of the queue.
+idea_fragments_sorted() {
+  idea_fragments | awk -F'/' '
+    {
+      num = $NF
+      sub(/^IDEA-/, "", num)
+      sub(/\.tsv$/, "", num)
+      if (num ~ /^[0-9]+$/) printf "%012d\t%s\n", num, $0
+      else printf "999999999999\t%s\n", $0
+    }
+  ' | LC_ALL=C sort -t'	' -k1,1 | cut -f2-
+  return 0
+}
+
+# Emit "id<TAB>wave<TAB>deps<TAB>files<TAB>title" for every real row, in the
+# DERIVED board order (D70) -- see ordered_rows below. Cached per process:
+# `status` asks for the board once per row indirectly (state_of -> unmet_deps
+# -> deps_of), and the ordering pass reads every fragment plus the done
+# markers, so recomputing it per lookup would turn one command into hundreds
+# of directory scans. Claims and done markers written by THIS process after
+# the first call do not reorder the already-emitted board, which is the same
+# one-command snapshot the whole-file read used to give.
+ROWS_CACHE=""
 rows() {
-  grep -v '^#' "$TASKS" | grep -v '^[[:space:]]*$'
+  if [[ -z "$ROWS_CACHE" ]]; then
+    ROWS_CACHE="$(ordered_rows)"
+  fi
+  if [[ -n "$ROWS_CACHE" ]]; then printf '%s\n' "$ROWS_CACHE"; fi
+  return 0
 }
 
-# Row lookup by id. The `""` concatenations are LOAD BEARING, not noise.
+# Row lookup by id: the FILENAME is the key (D69), so no id ever compares
+# against another and the strnum trap field() used to document -- awk reading
+# `3.1 == 3.10` as one number, measured serving `3.1`'s files to `3.10`'s
+# claim in 2026-08-09 -- cannot arise here at all. The lint's own id
+# comparisons still carry the `""` concatenations; keep them there.
 #
-# A field read off input and a `-v` variable are both *strnum* in awk: when the
-# text looks like a number, `==` compares them NUMERICALLY. So `$1 == id` makes
-# `3.1` and `3.10` the same row -- and every numeric id whose neighbour differs
-# by a trailing zero (`1.1`/`1.10`, `2.1`/`2.10`) as the phases fill. Measured
-# 2026-08-09 by `3.10`'s session: `claim 3.10` printed `3.1`'s title, wave,
-# deps and FILES interleaved with its own, telling an agent it owned
-# `crate/src/command/constraint.rs`. Concatenating the empty string forces both
-# operands to be strings, which is the only comparison this file ever wants.
-#
-# This is the lookup `commit` builds its pathspec from, so the same bug there
-# would name a DIFFERENT task's source files and commit whatever a neighbour
-# has dirty in them -- the exact sweep D59 exists to stop.
+# The shape guard is not decoration: `field "$1"` is handed user input by
+# `show`/`claim`, and a slash would read outside the fragment directory.
+# NR==1 keeps a malformed multi-row fragment from answering twice; `lint`
+# reports that fragment rather than this lookup guessing.
+frag_path() { # frag_path <id> -> path, or exit 1 on a shape no id has
+  local id="${1:-}"
+  case "$id" in
+    ''|*/*|.*) return 1 ;;
+  esac
+  printf '%s\n' "$TASKS_D/$id.tsv"
+  return 0
+}
+
 field() { # field <id> <n>
-  rows | awk -F'\t' -v id="$1" -v n="$2" '$1 "" == id "" { print $n; found=1 } END { exit !found }'
+  local f
+  f="$(frag_path "$1")" || return 1
+  [[ -f "$f" ]] || return 1
+  awk -F'\t' -v n="$2" 'NR == 1 { print $n }' "$f"
 }
 
-exists() { rows | awk -F'\t' -v id="$1" '$1 "" == id "" { found=1 } END { exit !found }'; }
+exists() {
+  local f
+  f="$(frag_path "$1")" || return 1
+  [[ -f "$f" ]]
+}
+
+# The board order, DERIVED instead of maintained (D70). The whole-file board
+# was its own priority list ("not-done rows lead, ordered by how much they
+# unblock" -- D41) and that order rotted measurably in a file every filer had
+# to re-sort by hand: on the day this landed, a leaf row sat above a row
+# unblocking eight, and done rows headed the file. Fragments have no file
+# order at all, so the documented rule becomes the computed key:
+#
+#   pinned not-done rows        (.aurora/pins, the USER's override, its order)
+#   -> not-done rows            by transitive NOT-done dependents, most first
+#      ties by wave             (dependency depth, lower first)
+#      ties by id               (natural order, so 1.7 sorts before 1.11)
+#   -> done rows                id order, at the bottom
+#
+# Dependents are counted among not-done rows only: a done row needs no
+# unblocking, and restricting the closure to the ~two dozen live rows keeps
+# the cubic reachability pass free. The key is emitted as a fixed-width
+# prefix and sorted bytewise, because BSD sort has no -V and bash 3.2 is
+# still the floor.
+ordered_rows() {
+  local -a files=()
+  local f done_list="" pins_list=""
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    files+=("$f")
+  done < <(task_fragments)
+  if [[ "${#files[@]}" -eq 0 ]]; then return 0; fi
+  for f in "$DONE"/*; do
+    [[ -e "$f" ]] || continue
+    done_list="$done_list ${f##*/}"
+  done
+  if [[ -f "$PINS" ]]; then
+    pins_list="$(grep -v -e '^#' -e '^[[:space:]]*$' "$PINS" | tr '\n' ' ')" || pins_list=""
+  fi
+  awk -F'\t' -v done_list="$done_list" -v pins_list="$pins_list" '
+    function natkey(s,   out, i, c, num) {
+      out = ""; num = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c >= "0" && c <= "9") { num = num c; continue }
+        if (num != "") { out = out sprintf("%08d", num + 0); num = "" }
+        out = out c
+      }
+      if (num != "") out = out sprintf("%08d", num + 0)
+      return out
+    }
+    BEGIN {
+      nd = split(done_list, dl, /[ \t]+/)
+      for (i = 1; i <= nd; i++) if (dl[i] != "") done[dl[i]] = 1
+      npl = split(pins_list, pl, /[ \t]+/)
+      np = 0
+      for (i = 1; i <= npl; i++) if (pl[i] != "") { np++; pin[pl[i]] = np }
+    }
+    FNR == 1 { took = 0 }
+    /^#/ { next }
+    /^[ \t]*$/ { next }
+    took == 1 { next }   # one row per fragment; extras are lint findings
+    {
+      took = 1
+      nid++; ids[nid] = $1; wave[$1] = $2; deps[$1] = $3; line[$1] = $0
+    }
+    END {
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        if (id in done) continue
+        if (deps[id] == "-" || deps[id] == "") continue
+        n = split(deps[id], d, ",")
+        for (j = 1; j <= n; j++) {
+          dep = d[j]
+          gsub(/^[ \t]+/, "", dep); gsub(/[ \t]+$/, "", dep)
+          if (dep == "" || dep == "-" || (dep in done) || !(dep in wave)) continue
+          # `""` for field()s old reason: strnum operands compare numerically.
+          if (dep "" == id "") continue
+          reach[id, dep] = 1
+        }
+      }
+      for (k = 1; k <= nid; k++) {
+        kk = ids[k]; if (kk in done) continue
+        for (i = 1; i <= nid; i++) {
+          ii = ids[i]; if (ii in done) continue
+          if (!((ii, kk) in reach)) continue
+          for (j = 1; j <= nid; j++) {
+            jj = ids[j]; if (jj in done) continue
+            if ((kk, jj) in reach) reach[ii, jj] = 1
+          }
+        }
+      }
+      for (i = 1; i <= nid; i++) {
+        id = ids[i]
+        if (id in done) { printf "3~%s\t%s\n", natkey(id), line[id]; continue }
+        if (id in pin) { printf "1~%05d\t%s\n", pin[id], line[id]; continue }
+        cnt = 0
+        for (j = 1; j <= nid; j++) {
+          o = ids[j]
+          if ((o in done) || o "" == id "") continue
+          if ((o, id) in reach) cnt++
+        }
+        printf "2~%05d~%05d~%s\t%s\n", 99999 - cnt, wave[id] + 0, natkey(id), line[id]
+      }
+    }
+  ' "${files[@]}" | LC_ALL=C sort -t'	' -k1,1 | cut -f2-
+  return 0
+}
 
 # The file-ownership overlap rule, in awk, written ONCE and shared by `lint`
 # (which checks every pair of ROWS in the graph) and `claim` (which checks the
@@ -234,7 +421,7 @@ is_claimed() { [[ -d "$CLAIMS/$1.lock" ]]; }
 
 # ------------------------------------------------------------- agent sessions
 #
-# `AURORA_AGENT` names an AGENT; `raised-by` in .aurora/ideas.tsv and the PLAN.md
+# `AURORA_AGENT` names an AGENT; `raised-by` in .aurora/ideas.d/ rows and the
 # session log need to name a SESSION (D33). Six vocabulary names serve dozens of
 # sessions, so reuse is the norm rather than the accident: two `corona` sessions
 # and two `borealis` sessions ran on 2026-08-07 alone, and 18 ideas rows are
@@ -246,7 +433,7 @@ is_claimed() { [[ -d "$CLAIMS/$1.lock" ]]; }
 #   tag   UTC date, UTC time, and three hex digits of the minting process's pid.
 #
 # Why all three parts of the tag, none of them decoration:
-#   date  so a reader of ideas.tsv can place a row without cross-referencing.
+#   date  so a reader of an idea row can place it without cross-referencing.
 #   time  because the failure being fixed is SAME-DAY reuse, measured above -- a
 #         bare date would not have separated either of those two pairs.
 #   pid   because two agents launched together start in the same second, which is
@@ -661,16 +848,18 @@ BEGIN {
   nirow = 0; nidea = 0; nopen = 0; ndecide = 0; maxidea = 0; topopen = ""
   # Waivable check names. A typo in a waiver would otherwise silently waive
   # nothing, which is the same broken-window failure the waiver exists to avoid.
-  known["overlap"] = 1   # two rows own the same file with nothing ordering them
-  known["fields"]  = 1   # not five tab-separated fields
-  known["id"]      = 1   # duplicate id
-  known["dep"]     = 1   # deps names a row that does not exist
-  known["wave"]    = 1   # wave below a dependency's wave, or non-numeric
-  known["cycle"]   = 1   # dependency cycle
-  known["waiver"]  = 1   # a malformed waiver line
-  # ideas.tsv checks, prefixed on purpose: a waiver keys on the check name plus
-  # its args, and `fields`/`id` would otherwise mean two different things in two
-  # different files -- `fields 40` is a line number, and line 40 exists in both.
+  known["overlap"]  = 1   # two rows own the same file with nothing ordering them
+  known["fields"]   = 1   # not five tab-separated fields
+  known["id"]       = 1   # duplicate id
+  known["dep"]      = 1   # deps names a row that does not exist
+  known["wave"]     = 1   # wave below a dependency's wave, or non-numeric
+  known["cycle"]    = 1   # dependency cycle
+  known["waiver"]   = 1   # a malformed waiver line
+  known["fragment"] = 1   # fragment file and its row disagree (D69)
+  known["pin"]      = 1   # .aurora/pins names a done or unknown row (D70)
+  # idea checks, prefixed on purpose: a waiver keys on the check name plus its
+  # args, and `fields`/`id` would otherwise mean two different things in two
+  # different queues -- both directories hold a fragment named by one id.
   known["idea-fields"]   = 1   # not five tab-separated fields
   known["idea-id"]       = 1   # duplicate id, or one that is not IDEA-<n>
   known["idea-gap"]      = 1   # a hole in the id sequence: a row lost to IDEA-24
@@ -678,6 +867,7 @@ BEGIN {
   known["idea-outcome"]  = 1   # outcome contradicts status
   known["idea-promoted"] = 1   # promoted to a task id that does not exist
   known["idea-settled"]  = 1   # settled citing a decision that does not exist
+  known["idea-fragment"] = 1   # fragment file and its row disagree (D69)
   known["mint-stale"]    = 1   # a minted id abandoned without a row (TOOL-51's case)
 
   vocab["open"]     = 1
@@ -704,6 +894,12 @@ BEGIN {
       mintat[mp[1]] = mp[3]
     }
   }
+
+  # Done markers, for the stale-pin check alone (D70): the lint never reads
+  # completion state for row checks -- done rows lint like any other -- but a
+  # pin on a done row is dead weight only this pass can report.
+  ndn = split(done_list, dna, /[ \t]+/)
+  for (i = 1; i <= ndn; i++) if (dna[i] != "") donemap[dna[i]] = 1
 }
 
 # Key a finding so a waiver can name it. `overlap` is symmetric, so its two ids
@@ -833,9 +1029,20 @@ function print_waivers(grp, label,   i, k, n) {
   return
 }
 
-# Which section a finding belongs to. Not a `next` -- every rule below still
-# runs.
-{ GRP = (FILENAME == IDEASF) ? "ideas" : "graph" }
+# Which section a finding belongs to, and -- for a fragment -- the short name
+# findings report, computed once per file. Not a `next`: every rule below
+# still runs. A file is a queue fragment when it sits under the matching
+# directory (D69); everything else is graph-side except the idea fragments.
+FNR == 1 {
+  ISTASKF = (index(FILENAME, TASKSD) == 1)
+  ISIDEAF = (index(FILENAME, IDEASD) == 1)
+  FSHORT = FILENAME
+  sub(/.*\//, "", FSHORT)
+  if (ISTASKF) FSHORT = "tasks.d/" FSHORT
+  if (ISIDEAF) FSHORT = "ideas.d/" FSHORT
+  FROWS = 0
+}
+{ GRP = ISIDEAF ? "ideas" : "graph" }
 
 # PLAN.md, for its decision log and nothing else. Dispatched FIRST and always
 # `next`: PLAN.md documents the waiver syntax in a fenced code block, so letting
@@ -873,8 +1080,11 @@ FILENAME == ARCHF {
 # Waiver syntax, deliberately generic so a later check reuses it rather than
 # inventing a second dialect (D12):
 #     # lint-waive: <check> <args...>  -- reason
+# Since D69 the lines live in .aurora/waivers, one file for both sections, so
+# a waiver's SECTION comes from its check name (idea-* is the ideas queue's
+# namespace) rather than from which file declared it.
 /^#[ \t]*lint-waive:/ {
-  src = (GRP == "ideas") ? "ideas.tsv" : "tasks.tsv"
+  src = "waivers"
   body = $0
   sub(/^#[ \t]*lint-waive:[ \t]*/, "", body)
   sep = index(body, "--")
@@ -891,6 +1101,7 @@ FILENAME == ARCHF {
     add("waiver", src " " FNR, src " line " FNR ": lint-waive names unknown check '" wa[1] "' (a typo here waives nothing)")
     next
   }
+  wg = (substr(wa[1], 1, 5) == "idea-") ? "ideas" : "graph"
   key = fkey_of(wa[1], substr(args, length(wa[1]) + 1))
   # Declaration order, so `--waivers` prints a stable list. `for (k in waiver)`
   # walks an awk hash in an unspecified order, and a diagnostic that reorders
@@ -899,52 +1110,80 @@ FILENAME == ARCHF {
   waiver[key] = reason
   wline[key] = FNR
   wsrc[key] = src
-  wgrp[key] = GRP
-  if (GRP == "ideas") niwaive++; else nwaive++
+  wgrp[key] = wg
+  if (wg == "ideas") niwaive++; else nwaive++
   next
 }
 
 /^#/ { next }
 /^[ \t]*$/ { next }
 
-FILENAME == TASKSF {
-  nrow++
-  if (NF != 5) {
-    add("fields", FNR, "line " FNR " has " NF " tab-separated field(s), expected 5 (id/wave/deps/files/title): " abbrev($0))
+# A non-comment line in the waivers file is a waiver that lost its leading
+# `#` -- it would otherwise be skipped in silence, which is a waiver that
+# quietly waives nothing.
+FILENAME == WAIVERSF {
+  add("waiver", "waivers " FNR, "waivers line " FNR " is neither a comment nor blank -- a waiver is a '# lint-waive: ...' line: " abbrev($0))
+  next
+}
+
+ISTASKF {
+  FROWS++
+  if (FROWS > 1) {
+    add("fragment", FSHORT, FSHORT " holds more than one row -- one row per fragment (D69); every row past the first is invisible to the board")
     next
   }
+  nrow++
+  if (NF != 5) {
+    add("fields", FSHORT, FSHORT " has " NF " tab-separated field(s), expected 5 (id/wave/deps/files/title): " abbrev($0))
+    next
+  }
+  stem = FSHORT
+  sub(/^tasks\.d\//, "", stem)
+  sub(/\.tsv$/, "", stem)
+  if ($1 "" != stem "")
+    add("fragment", FSHORT, FSHORT " holds the row '" $1 "' -- the filename is the id every lookup reads (D69), so one of the two is wrong; rename the file or fix the row")
   if ($1 in wave) {
-    add("id", $1, "duplicate id " $1 " on lines " line[$1] " and " FNR)
+    add("id", $1, "duplicate id " $1 " in fragments " line[$1] " and " FSHORT)
     next
   }
   nid++
   ids[nid] = $1
-  wave[$1] = $2; deps[$1] = $3; files[$1] = $4; line[$1] = FNR
+  wave[$1] = $2; deps[$1] = $3; files[$1] = $4; line[$1] = FSHORT
   if ($2 !~ /^[0-9]+$/) add("wave", $1, $1 " has a non-numeric wave '" $2 "'")
   next
 }
 
-# .aurora/ideas.tsv:  id <TAB> status <TAB> raised-by <TAB> idea <TAB> outcome
+# .aurora/ideas.d/IDEA-<n>.tsv:  id <TAB> status <TAB> raised-by <TAB> idea <TAB> outcome
 #
 # The per-row checks only. Everything that needs another row or another file --
 # id gaps, `promoted` naming a real task, `settled` citing a real decision --
 # waits for END, so the check does not depend on the order the files were given.
-FILENAME == IDEASF {
+ISIDEAF {
+  FROWS++
+  if (FROWS > 1) {
+    add("idea-fragment", FSHORT, FSHORT " holds more than one row -- one row per fragment (D69); every row past the first is invisible to the queue")
+    next
+  }
   nirow++
   if (NF != 5) {
-    add("idea-fields", FNR, "ideas.tsv line " FNR " has " NF " tab-separated field(s), expected 5 (id/status/raised-by/idea/outcome): " abbrev($0))
+    add("idea-fields", FSHORT, FSHORT " has " NF " tab-separated field(s), expected 5 (id/status/raised-by/idea/outcome): " abbrev($0))
     next
   }
   iid = $1; ist = $2; ioc = $5
   if (iid !~ /^IDEA-[0-9]+$/) {
-    add("idea-id", iid, "ideas.tsv line " FNR ": id '" iid "' is not IDEA-<n>, so the gap check that catches a lost row cannot see it")
+    add("idea-id", iid, FSHORT ": id '" iid "' is not IDEA-<n>, so the gap check that catches a lost row cannot see it")
     next
   }
+  stem = FSHORT
+  sub(/^ideas\.d\//, "", stem)
+  sub(/\.tsv$/, "", stem)
+  if (iid "" != stem "")
+    add("idea-fragment", FSHORT, FSHORT " holds the row '" iid "' -- the filename is the id every lookup reads (D69), so one of the two is wrong; rename the file or fix the row")
   if (iid in iline) {
-    add("idea-id", iid, "duplicate id " iid " on ideas.tsv lines " iline[iid] " and " FNR)
+    add("idea-id", iid, "duplicate id " iid " in fragments " iline[iid] " and " FSHORT)
     next
   }
-  iline[iid] = FNR
+  iline[iid] = FSHORT
   nidea++
   iorder[nidea] = iid
   inum = substr(iid, 6) + 0
@@ -1052,7 +1291,7 @@ END {
   # it with the sequence context, so this pass covers what that one cannot
   # see: every TOOL-<n>, and an IDEA-<n> beyond the ceiling. GRP is the
   # graph section: the records are task.sh's own state, not rows of either
-  # TSV, and the graph section prints whether or not ideas.tsv exists.
+  # queue, and the graph section prints whether or not the ideas queue exists.
   GRP = "graph"
   npend = 0
   for (i = 1; i <= nmintids; i++) {
@@ -1062,7 +1301,39 @@ END {
     add("mint-stale", gid, gid " was minted by " mintby[gid] " at " mintat[gid] " and no coordination file names it -- a reservation abandoned without a row (TOOL-51's case; TOOL-52). If it burned, say so in a lint-waive line; the number is never reused either way")
   }
 
-  # ---------------------------------------------------------- ideas.tsv, END
+  # ------------------------------------------------------- pins, END (D70)
+  #
+  # The pins file is the user's ordering override, so a pin that no longer
+  # matches a claimable row is misdirection: an unknown id orders nothing,
+  # and a done row sinks regardless -- the stale line survives only to
+  # confuse the next reader of the file.
+  npl = split(pins_list, plarr, /[ \t]+/)
+  for (i = 1; i <= npl; i++) {
+    p = plarr[i]
+    if (p == "") continue
+    if (p in pinseen) {
+      add("pin", p, ".aurora/pins names " p " twice; the first line already orders it")
+      continue
+    }
+    pinseen[p] = 1
+    if (!(p in wave))
+      add("pin", p, ".aurora/pins names '" p "', which is not a row in .aurora/tasks.d/ -- an unknown pin orders nothing; delete the line or fix the id")
+    else if (p in donemap)
+      add("pin", p, ".aurora/pins still names " p ", which is done -- a done row sinks regardless (D70), so the pin is stale; delete the line")
+  }
+
+  # Fragments holding no row at all (D69) -- an empty file is a filing that
+  # never happened, invisible to every lookup, and nothing else would report
+  # it. Detected by the caller (awk never dispatches a file with no lines)
+  # and reported here so the waiver mechanism covers it like everything else.
+  nef = split(empty_frags, efa, /[ \t]+/)
+  for (i = 1; i <= nef; i++) {
+    if (efa[i] == "") continue
+    if (substr(efa[i], 1, 8) == "ideas.d/") continue
+    add("fragment", efa[i], efa[i] " holds no row -- the fragment exists but the board cannot see a task in it; write the row or delete the file")
+  }
+
+  # ------------------------------------------------------------- ideas, END
   #
   # Everything here needs a row other than the one being judged, or a second
   # file, so none of it could run during the scan.
@@ -1082,9 +1353,15 @@ END {
       gid = "IDEA-" n
       if (gid in mintby) {
         if (substr(mintat[gid], 1, 10) == today) continue
-        add("idea-gap", gid, gid " is missing from ideas.tsv while IDEA-" maxidea " exists, but .aurora/ids/ records it minted by " mintby[gid] " at " mintat[gid] " and never filed -- TOOL-51's case (TOOL-52). If it burned, say so in a lint-waive line; if the filing is somehow still in flight, it clears when the row lands. Never renumber, and never reuse the id")
+        add("idea-gap", gid, gid " is missing from .aurora/ideas.d/ while IDEA-" maxidea " exists, but .aurora/ids/ records it minted by " mintby[gid] " at " mintat[gid] " and never filed -- TOOL-51's case (TOOL-52). If it burned, say so in a lint-waive line; if the filing is somehow still in flight, it clears when the row lands. Never renumber, and never reuse the id")
       } else
-        add("idea-gap", gid, gid " is missing from ideas.tsv while IDEA-" maxidea " exists. Ids are never reused, so a hole is a row lost to the append/rewrite race (IDEA-24) -- recover it from git history rather than renumbering, and if it was never allocated, say so in a lint-waive line")
+        add("idea-gap", gid, gid " is missing from .aurora/ideas.d/ while IDEA-" maxidea " exists. Ids are never reused, so a hole is a row lost to a dropped fragment (IDEA-24's race, now a whole missing file) -- recover it from git history rather than renumbering, and if it was never allocated, say so in a lint-waive line")
+    }
+
+    # Empty idea fragments, the queue's half of the D69 check above.
+    for (i = 1; i <= nef; i++) {
+      if (efa[i] == "" || substr(efa[i], 1, 8) != "ideas.d/") continue
+      add("idea-fragment", efa[i], efa[i] " holds no row -- the fragment exists but the queue cannot see an idea in it; write the row or delete the file")
     }
 
     for (i = 1; i <= nidea; i++) {
@@ -1092,7 +1369,7 @@ END {
       if (istat[iid] == "promoted") {
         tok = first_token(iout[iid])
         if (!(tok in wave))
-          add("idea-promoted", iid, iid " is promoted but its outcome starts with '" tok "', which is not a row in .aurora/tasks.tsv -- a promotion that names no task is a row that left the queue without becoming work")
+          add("idea-promoted", iid, iid " is promoted but its outcome starts with '" tok "', which is not a row in .aurora/tasks.d/ -- a promotion that names no task is a row that left the queue without becoming work")
       } else if (istat[iid] == "settled") {
         tok = first_token(iout[iid])
         if (!have_plan)
@@ -1203,15 +1480,51 @@ cmd_lint() {
         exit 2 ;;
     esac
   done
+  # The inputs, in an order the awk depends on only twice: the waivers file
+  # may sit anywhere (findings are buffered and matched at END), the idea
+  # fragments must arrive in NUMERIC id order because filing order is the
+  # queue's only order left (D69: `next up` is the oldest open row, and the
+  # decide list prints oldest first), and the archive/PLAN.md come last as
+  # before. Task fragments ride the glob's lexicographic order -- the graph
+  # has no file order at all since D70.
+  #
+  # A fragment holding no row never reaches the awk's per-line rules (a file
+  # with no lines is never dispatched), so the empties are collected here and
+  # passed in as names.
   local -a inputs
-  inputs=("$TASKS")
-  # PLAN.md is only worth reading when there is an ideas.tsv to check against it.
-  if [[ -f "$IDEAS" ]]; then
+  local f n empty_frags=""
+  inputs=()
+  if [[ -f "$WAIVERS" ]]; then inputs+=("$WAIVERS"); fi
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    if grep -q -v -e '^#' -e '^[[:space:]]*$' "$f" 2>/dev/null; then
+      inputs+=("$f")
+    else
+      empty_frags="$empty_frags tasks.d/${f##*/}"
+    fi
+  done < <(task_fragments)
+  if [[ -d "$IDEAS_D" ]]; then
     have_ideas=1
-    inputs+=("$IDEAS")
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      if grep -q -v -e '^#' -e '^[[:space:]]*$' "$f" 2>/dev/null; then
+        inputs+=("$f")
+      else
+        empty_frags="$empty_frags ideas.d/${f##*/}"
+      fi
+    done < <(idea_fragments_sorted)
     if [[ -f "$ARCH" ]]; then inputs+=("$ARCH"); fi
     if [[ -f "$PLAN" ]]; then have_plan=1; inputs+=("$PLAN"); fi
   fi
+  # The pins and the done markers, for the D70 stale-pin check.
+  local pins_list="" done_list=""
+  if [[ -f "$PINS" ]]; then
+    pins_list="$(grep -v -e '^#' -e '^[[:space:]]*$' "$PINS" | tr '\n' ' ')" || pins_list=""
+  fi
+  for f in "$DONE"/*; do
+    [[ -e "$f" ]] || continue
+    done_list="$done_list ${f##*/}"
+  done
   # Mint records that NO coordination file has landed (TOOL-52). Only those:
   # a record whose id any scanned source names is history, and reporting
   # history is the archive mistake again. What survives the filter is either
@@ -1260,11 +1573,14 @@ cmd_lint() {
     if [[ -f "$d/at" ]]; then rat="$(tr -cd 'A-Za-z0-9._:-' < "$d/at")"; fi
     minted="$minted${minted:+;}${rid},${rby:-unknown},${rat:-unknown}"
   done
-  awk -v TASKSF="$TASKS" -v IDEASF="$IDEAS" -v ARCHF="$ARCH" -v PLANF="$PLAN" \
+  awk -v TASKSD="$TASKS_D/" -v IDEASD="$IDEAS_D/" -v WAIVERSF="$WAIVERS" \
+      -v ARCHF="$ARCH" -v PLANF="$PLAN" \
       -v have_ideas="$have_ideas" -v have_plan="$have_plan" \
       -v show_waivers="$show_waivers" -v minted="$minted" \
+      -v pins_list="$pins_list" -v done_list="$done_list" \
+      -v empty_frags="$empty_frags" \
       -v today="$(date -u +%Y-%m-%d)" \
-      "$(awk_overlap_fns)$(awk_lint_body)" "${inputs[@]}" || rc=$?
+      "$(awk_overlap_fns)$(awk_lint_body)" "${inputs[@]}" </dev/null || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     echo >&2
     echo "Fix the ROW, not the lint:" >&2
@@ -1272,10 +1588,14 @@ cmd_lint() {
     echo "           narrow one row's files: column. Do NOT add a retroactive dep" >&2
     echo "           to an already-done task -- waive it instead." >&2
     echo "  waiver   an overlap that is genuinely historical is recorded in" >&2
-    echo "           .aurora/tasks.tsv as a comment the lint reads:" >&2
+    echo "           .aurora/waivers as a comment the lint reads (D69):" >&2
     echo "             # lint-waive: overlap <idA> <idB>  -- why" >&2
-    echo "  idea-gap a HOLE in the IDEA-<n> sequence is a row a concurrent" >&2
-    echo "           whole-file write dropped (IDEA-24). Recover it from git" >&2
+    echo "  fragment a row and its filename disagree (D69): the filename is the" >&2
+    echo "           id every lookup reads, so rename the file or fix the row." >&2
+    echo "  pin      .aurora/pins names a done or unknown row (D70): delete the" >&2
+    echo "           stale line -- pins are the user's, so say so in your report." >&2
+    echo "  idea-gap a HOLE in the IDEA-<n> sequence is a fragment that was" >&2
+    echo "           dropped or never landed (IDEA-24). Recover it from git" >&2
     echo "           history; do NOT renumber, which destroys the evidence." >&2
     echo "           One attributed to a mint record (TOOL-52) never landed:" >&2
     echo "           a burned id gets a waive line, and is never reused." >&2
@@ -1283,8 +1603,8 @@ cmd_lint() {
     echo "           a minted id no coordination file names, older than today:" >&2
     echo "           abandoned (TOOL-51's case). Waive it if it burned, or file" >&2
     echo "           the row it was reserved for." >&2
-    echo "  idea-*   the rest are typos in .aurora/ideas.tsv. A triage pass owns" >&2
-    echo "           that file -- this lint never writes it." >&2
+    echo "  idea-*   the rest are typos in .aurora/ideas.d/ rows. A triage pass" >&2
+    echo "           owns that queue -- this lint never writes it." >&2
     echo >&2
     echo "This is advisory: 'done' deliberately does not gate on it, because a" >&2
     echo "graph defect is usually not the finishing agent's doing." >&2
@@ -1420,8 +1740,8 @@ function path_forms(path, uniq_basename,   n, p, i, j, s) {
   return nform
 }
 
-# `open` rows first, then the rest, each in FILE order -- row order in ideas.tsv
-# is the priority signal (D13) and must not be sorted away.
+# `open` rows first, then the rest, each in the order the fragments arrived --
+# numeric id order, i.e. filing order, the only order the queue has since D69.
 function emit_rows(n, rid, rst, rtx, rvia, want_open, showvia,   i, isopen) {
   for (i = 1; i <= n; i++) {
     isopen = (rst[i] == "open")
@@ -1456,10 +1776,10 @@ BEGIN {
   nid = 0; nfl = 0; infence = 0; built = 0; stackn = 0
 }
 
-# tasks.tsv, read for ONE thing: which basenames name exactly one path in the
-# graph. Read first so path_forms() below has the answer before the first row of
-# ideas.tsv arrives. No row check happens here -- that is `lint`'s file.
-FILENAME == TASKSF {
+# The task fragments, read for ONE thing: which basenames name exactly one
+# path in the graph. Passed first so path_forms() below has the answer before
+# the first idea row arrives. No row check happens here -- that is `lint`'s.
+index(FILENAME, TASKSD) == 1 {
   if ($0 ~ /^#/ || $0 ~ /^[ \t]*$/ || NF != 5) next
   n = split($4, dp, ",")
   for (i = 1; i <= n; i++) {
@@ -1509,10 +1829,10 @@ FILENAME == PLANF {
   next
 }
 
-# ideas.tsv: id <TAB> status <TAB> raised-by <TAB> idea <TAB> outcome.
+# An idea fragment: id <TAB> status <TAB> raised-by <TAB> idea <TAB> outcome.
 # Malformed rows are skipped in silence -- reporting them is `lint`'s job, and a
 # second opinion here would be a second place to keep in sync.
-FILENAME == IDEASF {
+index(FILENAME, IDEASD) == 1 {
   if ($0 ~ /^#/ || $0 ~ /^[ \t]*$/ || NF < 5) next
   if (!built) {
     built = 1
@@ -1603,13 +1923,13 @@ END {
   }
 
   if (nid > 0) {
-    printf "\nideas.tsv rows naming %s:\n", XID
+    printf "\nidea rows naming %s:\n", XID
     emit_rows(nid, idr, ids, idt, idv, 1, 0)
     emit_rows(nid, idr, ids, idt, idv, 0, 0)
   }
 
   if (nfl > 0) {
-    printf "\nideas.tsv rows naming a file %s owns (%s):\n", XID, squash(XFILES, 60)
+    printf "\nidea rows naming a file %s owns (%s):\n", XID, squash(XFILES, 60)
     emit_rows(nfl, flr, fls, flt, flv, 1, nf > 1)
     emit_rows(nfl, flr, fls, flt, flv, 0, nf > 1)
   }
@@ -1623,17 +1943,26 @@ AWK
 # their Phase heading, so for them every match IS the pointer to their real notes.
 # Neither case is a defect and neither is reported as one.
 xref_of() { # xref_of <id>
-  local id="$1" files
+  local id="$1" files f
   files="$(files_of "$id")"
   local -a inputs
-  # tasks.tsv first: the basename-ambiguity table must be complete before the
-  # first ideas.tsv row is judged, and awk reads its arguments in order.
-  inputs=("$TASKS")
+  # Task fragments first: the basename-ambiguity table must be complete before
+  # the first idea row is judged, and awk reads its arguments in order. The
+  # idea fragments come sorted so the blocks print in filing order (D69).
+  inputs=()
+  while IFS= read -r f; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    inputs+=("$f")
+  done < <(task_fragments)
+  local ntask="${#inputs[@]}"
   if [[ -f "$PLAN" ]]; then inputs+=("$PLAN"); fi
-  if [[ -f "$IDEAS" ]]; then inputs+=("$IDEAS"); fi
-  if [[ "${#inputs[@]}" -le 1 ]]; then return 0; fi
-  awk -v XID="$id" -v XFILES="$files" -v TASKSF="$TASKS" -v PLANF="$PLAN" -v IDEASF="$IDEAS" \
-    "$(awk_xref_fns)$(awk_xref_body)" "${inputs[@]}"
+  while IFS= read -r f; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    inputs+=("$f")
+  done < <(idea_fragments_sorted)
+  if [[ "${#inputs[@]}" -le "$ntask" ]]; then return 0; fi
+  awk -v XID="$id" -v XFILES="$files" -v TASKSD="$TASKS_D/" -v PLANF="$PLAN" -v IDEASD="$IDEAS_D/" \
+    "$(awk_xref_fns)$(awk_xref_body)" "${inputs[@]}" </dev/null
   return 0
 }
 
@@ -1652,11 +1981,23 @@ xref_of() { # xref_of <id>
 # not claims that this task can falsify, and reading it here would cost the
 # scan's whole runtime for output nobody can act on.
 stale_ideas() { # stale_ideas <id>
-  local id="$1" files
-  [[ -f "$IDEAS" ]] || return 0
+  local id="$1" files f
+  [[ -d "$IDEAS_D" ]] || return 0
   files="$(files_of "$id")"
-  awk -v XID="$id" -v XFILES="$files" -v TASKSF="$TASKS" -v PLANF="" -v IDEASF="$IDEAS" \
-    -v ONLYOPEN=1 "$(awk_xref_fns)$(awk_xref_body)" "$TASKS" "$IDEAS"
+  local -a inputs
+  inputs=()
+  while IFS= read -r f; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    inputs+=("$f")
+  done < <(task_fragments)
+  local ntask="${#inputs[@]}"
+  while IFS= read -r f; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    inputs+=("$f")
+  done < <(idea_fragments_sorted)
+  if [[ "${#inputs[@]}" -le "$ntask" ]]; then return 0; fi
+  awk -v XID="$id" -v XFILES="$files" -v TASKSD="$TASKS_D/" -v PLANF="" -v IDEASD="$IDEAS_D/" \
+    -v ONLYOPEN=1 "$(awk_xref_fns)$(awk_xref_body)" "${inputs[@]}" </dev/null
   return 0
 }
 
@@ -1852,7 +2193,7 @@ show_log() {
 # rustfmt reports "Diff in <abs path>:<line>:"; cargo and clippy report
 # "  --> <path relative to the manifest>:<line>:<col>". Both are normalised to
 # repo-relative form here so the list can be compared directly against the
-# `files:` column in tasks.tsv and against blame_context's output.
+# `files:` column of the task graph and against blame_context's output.
 #
 # Why this exists: `done` compiles the whole shared working tree, so a failure is
 # frequently in a file the reader neither owns nor may edit. blame_context says
@@ -2930,10 +3271,17 @@ cmd_release() {
 # Files every finishing session may touch and that no row owns exclusively.
 # They are committed WHOLE under D45's name-the-sweep duty and are NEVER
 # dropped for a foreign claim -- D59 scopes the refusal to source files, and
-# dropping these would break the ending ritual for everyone at once (a live
-# `RECUR-*` row owning .aurora/ideas.tsv would otherwise hold every session's
-# idea-capture hostage).
-SHARED_DOCS=".aurora/tasks.tsv .aurora/ideas.tsv PLAN.md SESSIONS.md"
+# dropping these would break the ending ritual for everyone at once.
+#
+# Since D69 the two row QUEUES are directories of per-row fragments and are
+# handled below as such -- staged per changed file, so a neighbour's
+# in-flight filing is a named whole file rather than an interleaved hunk.
+# What remains here is what is still genuinely whole-file: PLAN.md (sections
+# and the decision log), the waivers and the pins. SESSIONS.md left the list
+# at D68: it is frozen, so a dirty copy is a violation to report, never
+# something to sweep silently under a finishing message.
+SHARED_DOCS="PLAN.md .aurora/waivers .aurora/pins"
+COORD_DIRS=".aurora/tasks.d .aurora/ideas.d"
 
 is_shared_doc() { # is_shared_doc <path>
   local p="$1" d
@@ -3063,8 +3411,9 @@ commit_usage() {
   echo 'usage: task.sh commit <id> [who] -m "<what shipped, one line>"' >&2
   echo "  The finishing commit (D59): the pathspec is built from the claim's" >&2
   echo "  files: column plus whichever of $SHARED_DOCS" >&2
-  echo "  actually changed. .aurora/done/<id> is staged for you (D56), and so" >&2
-  echo "  are new files under the paths your claim owns (TOOL-58)." >&2
+  echo "  actually changed, plus every changed row under $COORD_DIRS (D69)." >&2
+  echo "  .aurora/done/<id> is staged for you (D56), and so are new files" >&2
+  echo "  under the paths your claim owns (TOOL-58)." >&2
   return 0
 }
 
@@ -3159,9 +3508,9 @@ cmd_commit() {
   local paths=() owned=() fresh=() held="" untracked="" added="" swept="" p u hit
   while IFS= read -r p; do
     [[ -n "$p" ]] || continue
-    # A row may own a shared doc (`RECUR-*` owns .aurora/ideas.tsv). Handled
-    # with the other coordination files below, so it is never dropped and never
-    # listed twice.
+    # A row may own a shared doc (PLAN.md never, D32; but the waivers or the
+    # pins are ownable). Handled with the other coordination files below, so
+    # it is never dropped and never listed twice.
     if is_shared_doc "$p"; then continue; fi
     # BEFORE the untracked scan, deliberately: a path a live foreign claim
     # holds is withheld, so nothing under it is staged either (D59). Since
@@ -3243,6 +3592,33 @@ cmd_commit() {
       paths+=("$d")
       swept="$swept$d"$'\n'
     fi
+  done
+
+  # The coordination fragments (D69): the finishing session's own filings and
+  # status flips under .aurora/tasks.d/ and .aurora/ideas.d/. Staged per
+  # changed FILE -- which is the whole point of the fragmentation: what used
+  # to be an interleaved hunk in a shared TSV is now a named whole file, so
+  # the report below can list exactly which rows ride this commit. A new
+  # fragment is `git add`ed like the marker (it is always new, and a pathspec
+  # commit aborts on a path git has never seen); a failure to stage one warns
+  # and continues, exactly as for a new source file.
+  local coord=""
+  for d in $COORD_DIRS; do
+    while IFS= read -r u; do
+      [[ -n "$u" ]] || continue
+      if ! path_known_to_git "$u"; then
+        if ! git_locked add -- "$u"; then
+          echo >&2
+          printf '%s\n' "$GIT_LOCKED_OUT" >&2
+          echo "warning: could not stage the coordination row $u; the commit" >&2
+          echo "  continues without it. It is listed under NOT COMMITTED below." >&2
+          untracked="$untracked$u"$'\n'
+          continue
+        fi
+      fi
+      paths+=("$u")
+      coord="$coord$u"$'\n'
+    done < <(changed_under "$d")
   done
 
   # Session-log fragments (D68): path-disjoint per session, so unlike the
@@ -3389,6 +3765,22 @@ cmd_commit() {
     echo "  The 'git add' this command ran for them FAILED; its output is above." >&2
     echo "  They are not in this commit and not at HEAD. Say so in your report --" >&2
     echo "  and do not widen the staging rule past your own claim to get them in." >&2
+  fi
+
+  # The coordination rows this commit carries (D69). Every one is a whole,
+  # named file, which is what the fragmentation bought: a row THIS session
+  # did not write can be spotted in this list and said out loud, where the
+  # whole-file TSVs could only ever be swept blind.
+  if [[ -n "$coord" ]]; then
+    echo >&2
+    echo "COORDINATION rows in this commit (yours, plus any a neighbour left dirty):" >&2
+    while IFS= read -r p; do
+      [[ -n "$p" ]] || continue
+      printf '  %s\n' "$p" >&2
+    done <<< "$coord"
+    echo "  A fragment carries no author, so one you did not write is a" >&2
+    echo "  neighbour's in-flight filing riding your message -- name it in your" >&2
+    echo "  report (D45's duty, per file instead of per hunk since D69)." >&2
   fi
 
   if [[ -n "$swept" ]]; then
@@ -3680,7 +4072,7 @@ cmd_session() {
     echo "  ownerless 'claim' will read the OTHER id, not this one." >&2
   fi
   echo "  Keep it for the whole session: it is what 'raised-by' in" >&2
-  echo "  .aurora/ideas.tsv and the PLAN.md session log record, and a name alone" >&2
+  echo "  .aurora/ideas.d/ rows and the session log record, and a name alone" >&2
   echo "  cannot tell two runs apart." >&2
   echo "  Ownership still keys on the stem '$stem', so 'mine', 'release' and" >&2
   echo "  stale-claim takeover keep working on a claim an earlier session made." >&2
@@ -3705,7 +4097,7 @@ cmd_session() {
 # the next (TOOL-52, promotes IDEA-148).
 #
 # The ceiling scan is deliberately GENEROUS -- every source an id can outlive
-# the board in: tasks.tsv rows, ideas.tsv and the frozen archive (D42), the
+# the board in: task and idea fragments, the frozen archive (D42), the
 # whole of PLAN.md (D41 removed six rows that own no completion marker, and a
 # withdrawn id's only trace is prose), completion markers, and prior mint
 # records. A substring or prose mention over-counts on purpose: over-counting
@@ -3731,8 +4123,15 @@ cmd_session() {
 # it back here.
 scan_filed_sources() {
   local f
-  cat "$TASKS"
-  if [[ -f "$IDEAS" ]]; then cat "$IDEAS"; fi
+  local -a frags=()
+  while IFS= read -r f; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    frags+=("$f")
+  done < <(task_fragments; idea_fragments)
+  # One awk over the lot, not a cat: a fragment missing its trailing newline
+  # would splice into the next file's first line under cat and hide both ids
+  # from the scan; awk emits every line whole.
+  if [[ "${#frags[@]}" -gt 0 ]]; then awk '1' "${frags[@]}" </dev/null; fi
   if [[ -f "$ARCH" ]]; then cat "$ARCH"; fi
   if [[ -f "$PLAN" ]]; then cat "$PLAN"; fi
   for f in "$DONE"/*; do
@@ -3742,7 +4141,7 @@ scan_filed_sources() {
 }
 
 # The ids a coordination file has actually LANDED, one per line: the first
-# field of a row in tasks.tsv, ideas.tsv or the frozen archive, plus every
+# field of a row in tasks.d/, ideas.d/ or the frozen archive, plus every
 # completion marker name. Nothing else -- and specifically not PLAN.md, and
 # not a token inside another row's title or idea text (TOOL-60, promotes
 # IDEA-180).
@@ -3768,15 +4167,19 @@ scan_filed_sources() {
 # disagree about which lines carry ids.
 scan_landed_ids() {
   local f
-  for f in "$TASKS" "$IDEAS" "$ARCH"; do
-    if [[ -f "$f" ]]; then
-      awk -F'\t' '
-        /^#/ { next }
-        /^[ \t]*$/ { next }
-        $1 != "" { print $1 }
-      ' "$f"
-    fi
-  done
+  local -a srcs=()
+  while IFS= read -r f; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    srcs+=("$f")
+  done < <(task_fragments; idea_fragments)
+  if [[ -f "$ARCH" ]]; then srcs+=("$ARCH"); fi
+  if [[ "${#srcs[@]}" -gt 0 ]]; then
+    awk -F'\t' '
+      /^#/ { next }
+      /^[ \t]*$/ { next }
+      $1 != "" { print $1 }
+    ' "${srcs[@]}" </dev/null
+  fi
   for f in "$DONE"/*; do
     if [[ -e "$f" ]]; then printf '%s\n' "${f##*/}"; fi
   done
@@ -3818,8 +4221,8 @@ cmd_mint() {
     *)
       if [[ -n "$kind" ]]; then echo "error: unknown kind '$kind'" >&2; fi
       echo "usage: task.sh mint <task|idea> [who]" >&2
-      echo "  task (or tool) allocates the next TOOL-<n> for a tasks.tsv row;" >&2
-      echo "  idea allocates the next IDEA-<n> for an ideas.tsv row." >&2
+      echo "  task (or tool) allocates the next TOOL-<n> for a tasks.d/ row;" >&2
+      echo "  idea allocates the next IDEA-<n> for an ideas.d/ row." >&2
       echo "  Phase-style ids (3.4, F5, 0.4b) are read off the roadmap, not" >&2
       echo "  minted -- a duplicate there is a lint finding, not a race." >&2
       exit 2 ;;

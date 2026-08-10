@@ -1,0 +1,1 @@
+0.1a	3	0.1,5.0	crate/src/kernel/tol.rs,crate/src/cplane.rs	One "vector has no usable direction" rule: tol.rs:111 sin_angle_between and cplane.rs:94 unit are the same fail-closed band written twice, and cplane.rs:90 says so in a comment. Move it to one pub(crate) unit() in tol.rs; behaviour must not change

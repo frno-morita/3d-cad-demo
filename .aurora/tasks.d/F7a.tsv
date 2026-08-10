@@ -1,0 +1,1 @@
+F7a	9	F7,F2,F6b	crate/src/wasm_api.rs,src/lib/components/FileMenu.svelte,src/lib/components/AppShell.svelte,src/lib/aurora/state.svelte.ts	F7's DXF importer reaches the app: importDxf binding, File-menu Import entry and .dxf drag-drop in F2's shape, one History::push undo record; surface declared_unit and the skip record -- brief in PLAN.md

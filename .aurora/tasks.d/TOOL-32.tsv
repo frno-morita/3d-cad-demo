@@ -1,0 +1,1 @@
+TOOL-32	6	2.2,3.0a,0.5c	crate/src/pick.rs	Two comments in pick.rs justify the scale-free edge-on test with "arc tessellation at Tolerance::linear", which 0.5c retired: the design is right, the evidence it cites is now false

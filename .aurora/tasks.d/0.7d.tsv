@@ -1,0 +1,1 @@
+0.7d	9	F6b,4.7	crate/src/camera.rs,crate/src/wasm_api.rs,src/lib/components/Viewport.svelte	Wheel zoom dollies toward the cursor: Camera::zoom scales only distance to the orbit pivot, so inspecting a corner is zoom-pan-zoom -- take the cursor ray and shift the target along it -- brief in PLAN.md

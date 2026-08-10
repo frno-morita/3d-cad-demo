@@ -1,6 +1,6 @@
 ---
 name: idea-capture
-description: Use at the very END of Aurora work — after `task.sh done` and after the `task-proposal` skill, immediately before the final report and sign-off — to append one-line entries to .aurora/ideas.tsv for things noticed but not worth a task row. Also use when asked to "capture that", "note that for later", "add to the ideas list", or when you are about to mention an observation only in your closing message. Use ONLY for this repo's idea list.
+description: Use at the very END of Aurora work — after `task.sh done` and after the `task-proposal` skill, immediately before the final report and sign-off — to file one-row entries under .aurora/ideas.d/ for things noticed but not worth a task row. Also use when asked to "capture that", "note that for later", "add to the ideas list", or when you are about to mention an observation only in your closing message. Use ONLY for this repo's idea list.
 ---
 
 # Capturing ideas before you sign off
@@ -16,7 +16,7 @@ never by re-loading.)
 ## Idea or task?
 
 `task-proposal` already ran. Anything that cleared its bar — evidenced, ownable
-files, a definition of done — is a **row in `tasks.tsv`** and is not your problem
+files, a definition of done — is a **row on the board** and is not your problem
 here.
 
 An **idea** is what is left over: real enough to write down, not yet shaped
@@ -27,7 +27,7 @@ enough to claim.
 | You can name the files it owns | yes | not necessarily |
 | You can say what "done" looks like | yes | not yet |
 | Someone could claim it tomorrow | yes | no — it needs shaping first |
-| Where | `.aurora/tasks.tsv` + `PLAN.md` notes | one line in `.aurora/ideas.tsv` |
+| Where | `.aurora/tasks.d/<id>.tsv` + `PLAN.md` notes | one row file under `.aurora/ideas.d/` |
 
 If you find yourself unsure which it is, it is an idea — a later triage pass
 (user-ordered, D42) makes that call with clean context. If you are unsure it
@@ -75,23 +75,23 @@ scannable surface; the argument belongs in the row that promotes it.
 2. **Zero to two per session is normal.** Filing nothing is a fine outcome and
    the usual one. Five or more means the bar above was not applied, and every
    one of them costs a future agent a read.
-3. **Check for duplicates first.** `grep` the file before appending. A second copy
-   of an existing idea makes the queue longer without making it better.
-4. **Insert by priority, do not append by reflex.** Order among `open` rows *is*
-   the priority. Putting yours at the top is a claim that it beats everything
-   already there — be prepared to defend it, and put it in the middle or the
-   bottom when that is honest.
+3. **Check for duplicates first.** `grep` the queue directory (and the
+   archive) before filing. A second copy of an existing idea makes the queue
+   longer without making it better.
+4. **There is no position to choose** (D69). The queue carries no priority
+   order: open rows print oldest-first, and a queue kept near empty (D42)
+   does not need one. What used to be "insert by priority" is now nothing.
 5. **Do not promote your own ideas.** Converting an idea into a task happens in
    a later, user-ordered triage pass, by a reader with clean context. Filing and
    judging in one breath defeats the queue.
 6. **Never edit another row's status or outcome.** Those columns belong to a
    triage pass.
-7. **Append; never rewrite the file.** Add your rows with an insert or an append
-   that leaves every other byte alone — not a read-the-whole-file, edit, write-it-
-   back. You hold no claim on this file and another session may be writing it
-   right now (`IDEA-24`); a whole-file write silently drops whatever landed since
-   your read. A dropped row leaves an id gap `task.sh lint` reports against the
-   archive's ids as the floor.
+7. **One row, one file; create yours and edit nobody's.** A filing is a new
+   `.aurora/ideas.d/IDEA-<n>.tsv` holding exactly your row (first field ==
+   filename stem, or `lint` reports the fragment) — so the whole-file
+   stale-write race that used to drop rows (`IDEA-24`) cannot happen. A
+   fragment DELETED by accident still leaves the id gap `task.sh lint`
+   reports against the archive's ids as the floor.
 8. **The archive is read-only.** `.aurora/ideas-archive.tsv` (D42) is frozen
    history: grep it to avoid re-filing a known duplicate, never append to it or
    edit it. A defect it holds that you just re-hit is re-filed HERE, fresh id,
@@ -105,12 +105,12 @@ Five tab-separated fields — tabs, not spaces:
 id <TAB> status <TAB> raised-by <TAB> idea: what, and why it matters <TAB> outcome
 ```
 
-- `id` — **minted, never read off the file**: `./scripts/task.sh mint idea`
+- `id` — **minted, never read off the queue**: `./scripts/task.sh mint idea`
   prints the next free `IDEA-<n>` and records it atomically, so two sessions
   filing at once cannot take one number (TOOL-52 — the read-and-pick workflow
   is how ids collided four times in two days). Mint immediately before
-  appending: your reservation fills its slot for today, but a number still
-  unfiled tomorrow is an attributed gap finding until someone waives it.
+  creating the file: your reservation fills its slot for today, but a number
+  still unfiled tomorrow is an attributed gap finding until someone waives it.
   Never reuse an id, including rejected ones.
 - `status` — `open` when you file it. Only a triage pass writes the other four:
   `promoted` (became a task, outcome is its id), `rejected` (with a reason),

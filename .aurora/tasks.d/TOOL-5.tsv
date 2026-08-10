@@ -1,0 +1,1 @@
+TOOL-5	1	TOOL-4	scripts/task.sh	done: fix mktemp -t template (had aborted every done on GNU before any check ran); name offending files on fmt/clippy failures; stop advising crate-wide cargo fmt

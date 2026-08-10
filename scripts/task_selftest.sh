@@ -11,7 +11,7 @@
 # first and hardest.
 #
 # How the isolation works: `task.sh` derives ROOT from BASH_SOURCE, so copying
-# it into a temp directory beside a synthetic `.aurora/tasks.tsv` and a synthetic
+# it into a temp directory beside a synthetic `.aurora/tasks.d/` and a synthetic
 # two-file crate gives a completely isolated task graph. The real `.aurora/`
 # state and the real crate are never touched, and no env-var overrides for
 # TASKS/CLAIMS/DONE are needed (deliberately: they would widen the interface).
@@ -58,6 +58,45 @@ mkdir -p "$SANDBOX/scripts" "$SANDBOX/.aurora" "$SANDBOX/crate/src"
 cp "$SCRIPT_UNDER_TEST" "$TASK"
 chmod +x "$TASK"
 
+# Fixture writers (D69): the board is a DIRECTORY of one-row files, so a
+# fixture writes fragments -- each row's file is named by its first field.
+# `|` stands in for the tab, as everywhere in this suite. The wipe-first
+# shape is what the whole-file `>` redirect used to give: a fixture is the
+# complete board, never an increment over the previous case's.
+write_task_rows() { # write_task_rows <aurora-dir> <row-with-|>...
+  local dir="$1/tasks.d" row id
+  shift
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  for row in "$@"; do
+    id="${row%%|*}"
+    printf '%s\n' "$row" | tr '|' '\t' > "$dir/$id.tsv"
+  done
+  return 0
+}
+
+write_idea_rows() { # write_idea_rows <aurora-dir> <row-with-|>...
+  local dir="$1/ideas.d" row id
+  shift
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  for row in "$@"; do
+    id="${row%%|*}"
+    printf '%s\n' "$row" | tr '|' '\t' > "$dir/$id.tsv"
+  done
+  return 0
+}
+
+write_waivers() { # write_waivers <aurora-dir> <line>...
+  local dir="$1" line
+  shift
+  : > "$dir/waivers"
+  for line in "$@"; do
+    printf '%s\n' "$line" >> "$dir/waivers"
+  done
+  return 0
+}
+
 # Synthetic graph. Deliberately small, and shaped to cover every state:
 #   A        available, and B's only dependency
 #   B        blocked until A is done
@@ -77,17 +116,14 @@ chmod +x "$TASK"
 #            BLOCKED until the section that needs them unblocks it: the
 #            "next -> exit 3" check below claims every available row by name, and
 #            an extra available row would have made that assertion mean nothing.
-printf '%s\n' \
-  '# Synthetic graph for scripts/task_selftest.sh. Not the real board.' \
-  '' \
-  "A	0	-	crate/src/lib.rs	Alpha, no dependencies" \
-  "B	0	A	crate/src/b.rs	Beta, waits on A" \
-  "C	1	-	crate/src/c.rs	Gamma, an independent leaf" \
-  "RECUR-X	1	-	.aurora/ideas.tsv	RECURRING -- never done" \
-  "D	1	-	crate/src/lib.rs	Delta, shares Alpha's file on purpose" \
-  "SH	1	A	scripts/fixture.sh	Sigma, owns a shell script on purpose" \
-  "TS	1	A	src/lib/fixture.ts	Tau, owns a TypeScript file on purpose" \
-  > "$SANDBOX/.aurora/tasks.tsv"
+write_task_rows "$SANDBOX/.aurora" \
+  'A|0|-|crate/src/lib.rs|Alpha, no dependencies' \
+  'B|0|A|crate/src/b.rs|Beta, waits on A' \
+  'C|1|-|crate/src/c.rs|Gamma, an independent leaf' \
+  'RECUR-X|1|-|.aurora/waivers|RECURRING -- never done' \
+  'D|1|-|crate/src/lib.rs|Delta, shares Alpha'\''s file on purpose' \
+  'SH|1|A|scripts/fixture.sh|Sigma, owns a shell script on purpose' \
+  'TS|1|A|src/lib/fixture.ts|Tau, owns a TypeScript file on purpose'
 
 cat > "$SANDBOX/crate/Cargo.toml" <<'EOF'
 [package]
@@ -440,7 +476,7 @@ expect_out "files: crate/src/lib.rs" "next prints file ownership"
 run show A
 expect_status 0 "show a known task"
 expect_out "state: available" "show reports state"
-# This sandbox has no PLAN.md and no ideas.tsv. TOOL-9's cross-reference scan
+# This sandbox has no PLAN.md and no ideas.d/. TOOL-9's cross-reference scan
 # must be silent rather than erroring, which is also what makes every assertion
 # above independent of it.
 expect_no_out "PLAN.md sections about" "cross-references are silent with no PLAN.md to read"
@@ -550,7 +586,7 @@ expect_out "airglow.20260807-101500-1f3" \
   "and the warning names the other SESSION in full, so 'me, earlier' is distinguishable from 'someone else'"
 
 # The migration case, and it is the common one: every existing claim, done marker
-# and ideas.tsv row carries a BARE stem, so a suffixed session must recognise an
+# and idea row carries a BARE stem, so a suffixed session must recognise an
 # unsuffixed one as itself.
 reset_state
 "$TASK" claim A airglow >/dev/null 2>&1
@@ -593,7 +629,7 @@ done
 
 # Direction two, and D33's trap: a BARE vocabulary stem stays legal. The suffix
 # must not become mandatory by the back door -- every existing claim, completion
-# marker and ideas.tsv row carries an unsuffixed name, and the migration case is
+# marker and idea row carries an unsuffixed name, and the migration case is
 # the common one, not an edge.
 reset_state
 run claim A airglow
@@ -1108,27 +1144,22 @@ expect_no_out "1 test passes" "the one-test figure is gone -- nothing carried ov
 write_crate green
 
 section "done reports the OPEN ideas rows it may have just falsified (TOOL-25,"
-echo    "D34). Every case above ran with NO ideas.tsv in the sandbox, which is"
-echo    "also the assertion that the scan is skipped cleanly when the file is"
+echo    "D34). Every case above ran with NO ideas.d/ in the sandbox, which is"
+echo    "also the assertion that the scan is skipped cleanly when the queue is"
 echo    "absent -- the whole done suite would have gone red otherwise"
 
-# The sandbox gains an ideas.tsv only for these cases, and gives it back after,
-# so nothing below inherits it.
-write_sandbox_ideas() { # write_sandbox_ideas <line>...
-  printf '%s\n' "$@" | tr '|' '\t' > "$SANDBOX/.aurora/ideas.tsv"
-}
-
+# The sandbox gains an idea queue only for these cases, and gives it back
+# after, so nothing below inherits it.
 reset_state
 write_crate green
-write_sandbox_ideas \
-  '# Synthetic idea queue.' \
+write_idea_rows "$SANDBOX/.aurora" \
   'IDEA-1|open|tester|a premise keyed to A, which is about to be done|-' \
   'IDEA-2|rejected|tester|also names A, but has already been triaged|no longer true' \
   'IDEA-3|open|tester|names crate/src/lib.rs, the file A owns|-' \
   'IDEA-4|open|tester|names neither, and must not appear|-'
 "$TASK" claim A corona >/dev/null 2>&1
 run "done" A
-expect_status 0 "done still succeeds with an ideas.tsv present"
+expect_status 0 "done still succeeds with an ideas.d/ present"
 expect_out "may have just gone stale" "done reports the rows its completion may have falsified"
 expect_out "IDEA-1" "an OPEN row naming the finished id is reported"
 expect_out "IDEA-3" "an OPEN row naming a FILE the finished task owns is reported"
@@ -1142,15 +1173,14 @@ expect_out "do not set a status" "and says this is not triage"
 # always-on block is what makes agents stop reading the ones that matter.
 reset_state
 write_crate green
-write_sandbox_ideas \
-  '# Synthetic idea queue.' \
+write_idea_rows "$SANDBOX/.aurora" \
   'IDEA-1|open|tester|names nothing this task owns|-'
 "$TASK" claim C corona >/dev/null 2>&1
 run "done" C
 expect_status 0 "done on a task no open idea names"
 expect_no_out "may have just gone stale" "prints nothing at all rather than a nothing-to-do line"
 
-rm -f "$SANDBOX/.aurora/ideas.tsv"
+rm -rf "$SANDBOX/.aurora/ideas.d"
 
 section "done, refusal paths -- one per verification leg"
 
@@ -1575,7 +1605,7 @@ expect_no_file "$DONE_DIR/RECUR-X" "forced RECUR- attempt still writes no marker
 #
 # A second sandbox, because every lint check needs a DIFFERENT graph and the
 # fixture above is shared by the claim/done checks. Same isolation trick: task.sh
-# derives ROOT from BASH_SOURCE, so a copy beside a .aurora/tasks.tsv is a
+# derives ROOT from BASH_SOURCE, so a copy beside a .aurora/tasks.d/ is a
 # complete graph.
 
 LINTBOX="$SANDBOX/lintbox"
@@ -1586,8 +1616,28 @@ chmod +x "$LINTBOX/scripts/task.sh"
 # Fixtures are written with '|' where a TAB belongs. A literal tab in this source
 # is invisible, and a fixture whose field count is wrong by accident would pass
 # the field-count check for the wrong reason.
+#
+# A fixture line is dispatched by shape (D69): a `# lint-waive:` line goes to
+# the waivers file, any other comment or blank is dropped (a fragment board
+# has no shared header to hold one), and everything else is a row written to
+# tasks.d/<first-field>.tsv. `${arr[@]+...}` is the bash-3.2-safe expansion
+# of a possibly-empty array under `set -u`.
 lint_graph() { # lint_graph <line>...
-  printf '%s\n' "$@" | tr '|' '\t' > "$LINTBOX/.aurora/tasks.tsv"
+  local -a rows=() waivers=()
+  local line
+  for line in "$@"; do
+    case "$line" in
+      '# lint-waive:'*) waivers+=("$line") ;;
+      '#'*|'') ;;
+      *) rows+=("$line") ;;
+    esac
+  done
+  write_task_rows "$LINTBOX/.aurora" ${rows[@]+"${rows[@]}"}
+  rm -rf "$LINTBOX/.aurora/ideas.d" "$LINTBOX/PLAN.md"
+  rm -f "$LINTBOX/.aurora/waivers"
+  if [[ "${#waivers[@]}" -gt 0 ]]; then
+    write_waivers "$LINTBOX/.aurora" "${waivers[@]}"
+  fi
   OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"
   STATUS=$?
 }
@@ -1640,9 +1690,9 @@ expect_no_out "FINDING" "with no unwaived finding"
 OUT="$("$LINTBOX/scripts/task.sh" lint --waivers 2>&1)"; STATUS=$?
 expect_status 0 "lint --waivers on it"
 expect_out "waivers in force" "the waiver list is printed on request"
-expect_out "granted at tasks.tsv line" "each waiver names the line that granted it"
+expect_out "granted at waivers line" "each waiver names the line that granted it"
 
-WAIVE_DECLARED="$(grep -cE '^#[[:space:]]*lint-waive:' "$LINTBOX/.aurora/tasks.tsv")"
+WAIVE_DECLARED="$(grep -cE '^#[[:space:]]*lint-waive:' "$LINTBOX/.aurora/waivers")"
 WAIVE_LISTED="$(printf '%s\n' "$OUT" | grep -c 'WAIVED  ')"
 WAIVE_COUNTED="$(printf '%s\n' "$OUT" |
   sed -n 's/^graph lint:.*, \([0-9][0-9]*\) finding(s) waived.*/\1/p')"
@@ -1770,7 +1820,7 @@ expect_status 0 "the same graph with --waivers"
 # and an assertion on the list cannot either.
 expect_out "WAIVED  overlap A B" "the waiver is named by its normalised key"
 expect_out "historical, both done" "with the reason that granted it"
-expect_out "granted at tasks.tsv line 2" "and the line it was granted on"
+expect_out "granted at waivers line 1" "and the line it was granted on"
 
 lint_graph \
   '# fixture' \
@@ -1806,12 +1856,18 @@ lint_graph \
 expect_status 1 "a row with the wrong field count"
 expect_out "expected 5" "the field-count finding says what it wanted"
 
+# A duplicate id under fragments (D69) is a fragment whose ROW names another
+# fragment's id -- two files cannot share a name, so the mismatch check and
+# the duplicate check fire together.
 lint_graph \
   '# fixture' \
-  'A|0|-|crate/src/x.rs|Alpha' \
-  'A|1|-|crate/src/y.rs|Alpha again'
+  'A|0|-|crate/src/x.rs|Alpha'
+printf 'A\t1\t-\tcrate/src/y.rs\tAlpha again\n' > "$LINTBOX/.aurora/tasks.d/B.tsv"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
 expect_status 1 "a duplicate id"
-expect_out "duplicate id A" "the duplicate is named with both line numbers"
+expect_out "duplicate id A" "the duplicate is named with both fragments"
+expect_out "FINDING  fragment" "and the row/filename mismatch is its own finding (D69)"
+expect_out "holds the row 'A'" "which names the row the file misdeclares"
 
 lint_graph \
   '# fixture' \
@@ -1849,28 +1905,104 @@ lint_graph \
 expect_status 0 "a coherent graph"
 expect_out "0 finding(s)" "and it says so numerically"
 
+# ------------------------------------------------------- board order (D70)
+#
+# The order is DERIVED, not maintained: pins first, then not-done rows by
+# transitive not-done dependents (most first), ties by wave then id (natural,
+# so 1.7 beats 1.11), done rows last. Asserted on the LINTBOX because these
+# cases only need fragments and `status`/`next` -- no crate, no git.
+
+order_ids() { # order_ids <status|next output> -> ids, one per line, in order
+  printf '%s\n' "$OUT" | awk '
+    /^ID |^---/ { next }
+    /^[0-9A-Za-z][0-9A-Za-z.-]*  / { print $1 }
+  '
+}
+
+section "board order: a chain-opener outranks a leaf, done rows sink, and the"
+echo    "id tiebreak is natural (D70) -- the file order the old board hand-kept"
+echo    "is computed now, so it cannot rot"
+
+lint_graph \
+  '1.11|1|-|crate/src/l11.rs|A leaf with a two-digit minor' \
+  '1.7|1|-|crate/src/l7.rs|A leaf with a one-digit minor' \
+  'A|0|-|crate/src/x.rs|Alpha, unblocking two' \
+  'B|1|A|crate/src/y.rs|Beta, unblocking one' \
+  'C|2|B|crate/src/z.rs|Gamma, a chain leaf' \
+  'W|0|-|crate/src/w.rs|A wave-0 leaf'
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_status 0 "status on the ordering fixture"
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "A B W 1.7 1.11 C" \
+  "unblock count first (A=2, B=1), then wave among the leaves (W=0, the 1.x pair=1, C=2), then NATURAL id (1.7 before 1.11)"
+
+OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?
+expect_status 0 "next on the same fixture"
+expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\)  --  .*/\1/p' | tr '\n' ' ' | sed 's/ $//')" \
+  "A W 1.7 1.11" "next keeps the derived order over the available subset"
+
+mkdir -p "$LINTBOX/.aurora/done"
+: > "$LINTBOX/.aurora/done/A"
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "B W 1.7 1.11 C A" \
+  "a DONE row sinks to the bottom, and B inherits the top on its own dependent count"
+
+section "board order: pins are the USER's override -- a pinned row leads in the"
+echo    "pins file's order, and a stale pin is a lint finding (D70)"
+
+printf '%s\n' '# a comment' '1.11' 'W' > "$LINTBOX/.aurora/pins"
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "1.11 W B 1.7 C A" \
+  "pinned rows lead in the pins file's own order, ahead of every derived rank"
+OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?
+expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\)  --  .*/\1/p' | head -1)" \
+  "1.11" "next's top pick follows the pin"
+
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 0 "a pin on a live row is not a finding"
+
+printf '%s\n' 'A' 'GHOST' 'W' 'W' > "$LINTBOX/.aurora/pins"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
+expect_status 1 "a stale, an unknown and a duplicate pin are findings"
+expect_out "FINDING  pin" "tagged pin"
+expect_out "names 'GHOST'" "the unknown id is quoted"
+expect_out "still names A, which is done" "the done row's pin is called stale"
+expect_out "names W twice" "and the duplicate is reported"
+
+rm -f "$LINTBOX/.aurora/pins" "$LINTBOX/.aurora/done/A"
+
 # ------------------------------------------------------- lint: the idea queue
 #
-# TOOL-8. Everything above ran with NO .aurora/ideas.tsv in the lintbox, which is
-# also the assertion that the second half is skipped cleanly when the file is
+# TOOL-8. Everything above ran with NO .aurora/ideas.d/ in the lintbox, which is
+# also the assertion that the second half is skipped cleanly when the queue is
 # absent -- every check above would have gone red otherwise.
 #
-# From here the lintbox gains an ideas.tsv and a PLAN.md, so a fixture must
-# supply all three files. The graph and the decision log are synthetic and
+# From here the lintbox gains an ideas.d/ and a PLAN.md, so a fixture must
+# supply all three inputs. The graph and the decision log are synthetic and
 # minimal for the same reason the graph fixtures are: a fixture that borrows the
 # real board silently changes meaning every time somebody edits the board.
 
 lint_ideas() { # lint_ideas <line>...
-  printf '%s\n' \
-    '# Synthetic graph for the ideas fixtures.' \
-    'A|0|-|crate/src/x.rs|Alpha, the task a promoted row may name' \
-    | tr '|' '\t' > "$LINTBOX/.aurora/tasks.tsv"
+  local -a rows=() waivers=()
+  local line
+  for line in "$@"; do
+    case "$line" in
+      '# lint-waive:'*) waivers+=("$line") ;;
+      '#'*|'') ;;
+      *) rows+=("$line") ;;
+    esac
+  done
+  write_task_rows "$LINTBOX/.aurora" \
+    'A|0|-|crate/src/x.rs|Alpha, the task a promoted row may name'
   printf '%s\n' \
     '# Synthetic PLAN.md.' \
     '| ID | Decision | Why |' \
     '| D7 | A decision a settled row may cite | because |' \
     > "$LINTBOX/PLAN.md"
-  printf '%s\n' "$@" | tr '|' '\t' > "$LINTBOX/.aurora/ideas.tsv"
+  write_idea_rows "$LINTBOX/.aurora" ${rows[@]+"${rows[@]}"}
+  rm -f "$LINTBOX/.aurora/waivers"
+  if [[ "${#waivers[@]}" -gt 0 ]]; then
+    write_waivers "$LINTBOX/.aurora" "${waivers[@]}"
+  fi
   OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"
   STATUS=$?
 }
@@ -1915,13 +2047,13 @@ expect_status 0 "a contiguous sequence passes"
 expect_out "ideas lint:" "the ideas section runs at all"
 expect_out "0 finding(s) waived, 0 finding(s)" "a gapless file is silent"
 expect_out "idea queue:" "and the queue block is printed unconditionally (D18)"
-expect_out "next up" "the topmost open row is named (IDEA-31: file order is the priority signal)"
+expect_out "next up" "the topmost open row is named (oldest open id since D69)"
 expect_out "IDEA-1  first" "and it is the FIRST open row, not the first row"
 expect_out "decide row(s)" "decide rows are surfaced"
 expect_out "QUESTION: which colour?" "a decide row prints its QUESTION, not just its id (D18)"
 expect_out "AGENTS.md, D18" "and points at the duty it is the backstop for"
 
-section "lint: the rest of the ideas.tsv row checks, each shown FAILING (a"
+section "lint: the rest of the idea row checks, each shown FAILING (a"
 echo    "pass-only suite would accept a checker that was never wired up -- every"
 echo    "one of these passes against the real file today whether or not it exists)"
 
@@ -1934,10 +2066,12 @@ expect_out "expected 5 (id/status/raised-by/idea/outcome)" "and says what it wan
 
 lint_ideas \
   '# fixture' \
-  'IDEA-1|open|tester|first|-' \
-  'IDEA-1|open|tester|first again|-'
+  'IDEA-1|open|tester|first|-'
+printf 'IDEA-1\topen\ttester\tfirst again\t-\n' > "$LINTBOX/.aurora/ideas.d/IDEA-2.tsv"
+OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
 expect_status 1 "a duplicate idea id"
-expect_out "duplicate id IDEA-1" "the duplicate is named with both line numbers"
+expect_out "duplicate id IDEA-1" "the duplicate is named with both fragments"
+expect_out "FINDING  idea-fragment" "and the row/filename mismatch is its own finding (D69)"
 
 lint_ideas \
   '# fixture' \
@@ -2018,7 +2152,7 @@ lint_ideas \
   'IDEA-2|decide|tester|a question|QUESTION: (a) or (b)'
 expect_out "decide row(s)" "decide rows print even with the open count far below 15"
 expect_no_out "at or over the 15" "and the 15-row nudge stays quiet below the threshold"
-expect_out "next up   IDEA-1" "the top open row is the first one in FILE order"
+expect_out "next up   IDEA-1" "the top open row is the oldest open id (D69)"
 
 lint_ideas \
   '# fixture' \
@@ -2046,7 +2180,7 @@ lint_ideas \
   'IDEA-2|open|tester|second|-'
 expect_status 1 "an ideas waiver that matches nothing is stale"
 expect_out "stale waiver" "so a licence nobody remembers granting cannot accumulate here either"
-expect_out "ideas.tsv line 2" "and the stale waiver names its own file, not just a line number"
+expect_out "waivers line 1" "and the stale waiver names its own file, not just a line number"
 
 lint_ideas \
   '# fixture' \
@@ -2060,15 +2194,12 @@ expect_out "FINDING  idea-gap" "and the gap it failed to waive is still reported
 section "lint: the two sections are independent -- a broken graph must not"
 echo    "suppress the ideas report, and vice versa"
 
-printf '%s\n' \
-  '# fixture' \
+write_task_rows "$LINTBOX/.aurora" \
   'A|0|-|crate/src/x.rs|Alpha' \
-  'B|1|-|crate/src/x.rs|Beta, unordered against Alpha' \
-  | tr '|' '\t' > "$LINTBOX/.aurora/tasks.tsv"
-printf '%s\n' \
-  '# fixture' \
-  'IDEA-1|open|tester|a perfectly good row|-' \
-  | tr '|' '\t' > "$LINTBOX/.aurora/ideas.tsv"
+  'B|1|-|crate/src/x.rs|Beta, unordered against Alpha'
+write_idea_rows "$LINTBOX/.aurora" \
+  'IDEA-1|open|tester|a perfectly good row|-'
+rm -f "$LINTBOX/.aurora/waivers"
 printf '%s\n' '| D7 | A decision | because |' > "$LINTBOX/PLAN.md"
 OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"; STATUS=$?
 expect_status 1 "a graph finding alone still fails the run"
@@ -2084,12 +2215,18 @@ expect_out "ideas lint: 1 rows, 0 waiver line(s), 0 finding(s) waived, 0 finding
 # because a marker would have to be chosen so as never to appear in a fixture,
 # and that is a constraint on every future case rather than on these.
 lint_ideas_raw() { # lint_ideas_raw <tab-separated line>...
-  printf '%s\n' \
-    '# Synthetic graph for the ideas fixtures.' \
-    'A|0|-|crate/src/x.rs|Alpha, the task a promoted row may name' \
-    | tr '|' '\t' > "$LINTBOX/.aurora/tasks.tsv"
+  local dir="$LINTBOX/.aurora/ideas.d" line id
+  write_task_rows "$LINTBOX/.aurora" \
+    'A|0|-|crate/src/x.rs|Alpha, the task a promoted row may name'
   printf '%s\n' '| D7 | A decision a settled row may cite | because |' > "$LINTBOX/PLAN.md"
-  printf '%s\n' "$@" > "$LINTBOX/.aurora/ideas.tsv"
+  rm -rf "$dir"
+  rm -f "$LINTBOX/.aurora/waivers"
+  mkdir -p "$dir"
+  for line in "$@"; do
+    case "$line" in '#'*|'') continue ;; esac
+    id="${line%%$'\t'*}"
+    printf '%s\n' "$line" > "$dir/$id.tsv"
+  done
   OUT="$("$LINTBOX/scripts/task.sh" lint 2>&1)"
   STATUS=$?
 }
@@ -2156,14 +2293,13 @@ chmod +x "$XREFBOX/scripts/task.sh"
 
 # Two rows own a `mod.rs` on purpose: a basename several declared paths share
 # identifies no row, and is the one form that must NOT match.
-printf '%s\n' \
-  '# Synthetic graph for the cross-reference fixtures.' \
+write_task_rows "$XREFBOX/.aurora" \
   '0.4|0|-|crate/src/kernel/topo/validate.rs|Topology and validate' \
   '0.4b|1|0.4|crate/src/kernel/ops|Extrusion, owning a DIRECTORY' \
   '0.9|1|-|crate/src/kernel/topo/mod.rs|Owns a mod.rs' \
   '1.9|1|-|crate/src/model/mod.rs|Owns the OTHER mod.rs' \
-  'ZZ-1|1|-|-|A row nothing anywhere mentions' \
-  | tr '|' '\t' > "$XREFBOX/.aurora/tasks.tsv"
+  'ZZ-1|1|-|-|A row nothing anywhere mentions'
+
 
 cat > "$XREFBOX/PLAN.md" <<'EOF'
 # Fixture plan
@@ -2193,8 +2329,7 @@ Nested, so this mention of 0.4 is still the task talking to itself.
 This is where an instruction addressed to 0.4 is parked.
 EOF
 
-printf '%s\n' \
-  '# Synthetic idea queue for the cross-reference fixtures.' \
+write_idea_rows "$XREFBOX/.aurora" \
   'IDEA-1|rejected|tester|a rejected row where a correction addressed to 0.4 is parked|closed, and the instruction to 0.4 is still sitting in here' \
   'IDEA-2|open|tester|an open row naming 0.4 by id|-' \
   'IDEA-3|open|tester|a row naming kernel/topo/validate.rs and no id at all|-' \
@@ -2203,8 +2338,8 @@ printf '%s\n' \
   'IDEA-6|open|tester|a row naming ops_test.rs and kernel/opsy, siblings sharing a prefix with one|-' \
   'IDEA-7|open|tester|a row naming mod.rs, a basename two declared paths share|-' \
   'IDEA-8|open|tester|a row naming validate.rs, a basename exactly one declared path has|-' \
-  'IDEA-9|open|tester|a row naming kernel/topo/mod.rs, that same shared basename with one parent|-' \
-  | tr '|' '\t' > "$XREFBOX/.aurora/ideas.tsv"
+  'IDEA-9|open|tester|a row naming kernel/topo/mod.rs, that same shared basename with one parent|-'
+
 
 xref_show() { # xref_show <id>
   OUT="$("$XREFBOX/scripts/task.sh" show "$1" 2>&1)"
@@ -2242,19 +2377,19 @@ expect_no_out "an ATX heading" \
 expect_no_out "IDEA-4" \
   "0.4b is not 0.4: ids are not prefix-free, and a substring match reports four other tasks"
 
-section "ideas.tsv rows, including the rejected ones -- three deliberate"
+section "idea rows, including the rejected ones -- three deliberate"
 echo    "corrections are parked inside rejected rows today, where nothing reads them"
 
 expect_out "IDEA-2" "an open row naming the id is reported"
 expect_out "IDEA-1" "and a REJECTED row naming it is too"
 ID_ORDER="$(printf '%s\n' "$OUT" \
-  | sed -n '/^ideas.tsv rows naming 0\.4:$/,/^$/p' \
+  | sed -n '/^idea rows naming 0\.4:$/,/^$/p' \
   | sed -n 's/^ *[a-z][a-z]*  *\(IDEA-[0-9][0-9]*\) .*/\1/p' \
   | tr '\n' ' ' | sed 's/ *$//')"
 expect_eq "$ID_ORDER" "IDEA-2 IDEA-1" \
-  "open rows come first, and file order (the priority signal, D13) is kept inside each group"
+  "open rows come first, and filing order (id order, D69) is kept inside each group"
 
-section "ideas.tsv rows naming one of the task's FILES and no id at all"
+section "idea rows naming one of the task's FILES and no id at all"
 echo    "(IDEA-55) -- the majority case, because an agent who cannot find an owner"
 echo    "writes down the file it could not place"
 
@@ -2282,7 +2417,7 @@ echo    "have no id-prefixed PLAN.md section at all and that is not a defect"
 xref_show ZZ-1
 expect_status 0 "show on a task nothing mentions"
 expect_no_out "PLAN.md sections about" "no PLAN.md block"
-expect_no_out "ideas.tsv rows naming" "no ideas block"
+expect_no_out "idea rows naming" "no ideas block"
 expect_out "Design notes for ZZ-1" "and the closing pointer is still printed"
 
 # One function, two consumers: `claim` ends by calling `show`, which is what puts
@@ -2309,11 +2444,10 @@ mkdir -p "$MINTBOX/scripts" "$MINTBOX/.aurora"
 cp "$SCRIPT_UNDER_TEST" "$MINTBOX/scripts/task.sh"
 chmod +x "$MINTBOX/scripts/task.sh"
 
-printf '%s\n' \
-  '# Synthetic graph for the mint fixtures.' \
+write_task_rows "$MINTBOX/.aurora" \
   'TOOL-7|0|-|scripts/x.sh|The highest TOOL row on this fixture board' \
-  'A|0|-|crate/src/x.rs|A row whose id carries no number at all' \
-  | tr '|' '\t' > "$MINTBOX/.aurora/tasks.tsv"
+  'A|0|-|crate/src/x.rs|A row whose id carries no number at all'
+
 
 mint_run() { # mint_run <args...>  -- merged output, like run()
   OUT="$(env -u AURORA_AGENT "$MINTBOX/scripts/task.sh" "$@" 2>&1)"
@@ -2340,7 +2474,7 @@ section "mint allocates ABOVE every source an id survives in: rows, prior"
 echo    "mints, completion markers, PLAN.md prose (TOOL-51's only trace)"
 
 expect_eq "$(mint_value mint task tester.20260808-000000-abc)" "TOOL-8" \
-  "the first mint clears the highest tasks.tsv row, and stdout is the bare id"
+  "the first mint clears the highest task row, and stdout is the bare id"
 expect_file "$MINTBOX/.aurora/ids/TOOL-8" "the mint is recorded on disk"
 expect_file "$MINTBOX/.aurora/ids/.gitignore" "and the record directory ignores itself, like session/"
 expect_eq "$(cat "$MINTBOX/.aurora/ids/TOOL-8/by")" "tester.20260808-000000-abc" \
@@ -2361,10 +2495,9 @@ expect_eq "$(mint_value mint tool tester.20260808-000000-abc)" "TOOL-52" \
 section "mint: the two families are independent -- a TOOL mention must not"
 echo    "advance the IDEA floor, nor the reverse"
 
-printf '%s\n' \
+write_idea_rows "$MINTBOX/.aurora" \
   'IDEA-1|open|tester|first|-' \
-  'IDEA-2|open|tester|second|-' \
-  | tr '|' '\t' > "$MINTBOX/.aurora/ideas.tsv"
+  'IDEA-2|open|tester|second|-'
 printf '%s\n' 'IDEA-5|rejected|tester|an archived row|no' \
   | tr '|' '\t' > "$MINTBOX/.aurora/ideas-archive.tsv"
 expect_eq "$(mint_value mint idea tester.20260808-000000-abc)" "IDEA-6" \
@@ -2407,16 +2540,16 @@ echo    "-- and is listed in the queue block instead of found against"
 
 rm -rf "$MINTBOX/.aurora/ids"
 rm -f "$MINTBOX/.aurora/ideas-archive.tsv"
-printf '%s\n' \
+write_idea_rows "$MINTBOX/.aurora" \
   'IDEA-1|open|tester|first|-' \
-  'IDEA-2|open|tester|second|-' \
-  | tr '|' '\t' > "$MINTBOX/.aurora/ideas.tsv"
+  'IDEA-2|open|tester|second|-'
+
 MID="$(mint_value mint idea tester.20260808-000000-abc)"
 NID="$(mint_value mint idea neighbour.20260808-111111-fff)"
 expect_eq "$MID" "IDEA-3" "the slower filer's mint"
 expect_eq "$NID" "IDEA-4" "the neighbour's mint, one above it"
 printf 'IDEA-4\topen\tneighbour.20260808-111111-fff\tthe neighbour filed theirs first\t-\n' \
-  >> "$MINTBOX/.aurora/ideas.tsv"
+  > "$MINTBOX/.aurora/ideas.d/IDEA-4.tsv"
 mint_run lint
 expect_status 0 "a higher id filed over a same-day reservation: NOT a finding"
 expect_no_out "FINDING" "no finding of any kind"
@@ -2464,15 +2597,14 @@ printf '%s\n' \
   '# lint-waive: mint-stale IDEA-77  -- burned' \
   '# lint-waive: mint-stale TOOL-99  -- burned' \
   '# lint-waive: mint-stale TOOL-3  -- burned' \
-  >> "$MINTBOX/.aurora/ideas.tsv"
+  >> "$MINTBOX/.aurora/waivers"
 mint_run lint
 expect_status 0 "the documented remedy -- waive lines -- clears all four"
 
-awk '!/lint-waive/' "$MINTBOX/.aurora/ideas.tsv" > "$MINTBOX/.aurora/ideas.tmp"
-mv "$MINTBOX/.aurora/ideas.tmp" "$MINTBOX/.aurora/ideas.tsv"
+rm -f "$MINTBOX/.aurora/waivers"
 rm -rf "$MINTBOX/.aurora/ids/IDEA-77" "$MINTBOX/.aurora/ids/TOOL-99" "$MINTBOX/.aurora/ids/TOOL-3"
 printf 'IDEA-3\topen\ttester.20260808-000000-abc\tthe filing landed after all\t-\n' \
-  >> "$MINTBOX/.aurora/ideas.tsv"
+  > "$MINTBOX/.aurora/ideas.d/IDEA-3.tsv"
 mint_run lint
 expect_status 0 "a LANDED row silences its record at any age, untouched"
 expect_no_out "minted by" "fully silent: a landed mint is history, not a report"
@@ -2483,7 +2615,7 @@ echo    "with printf-into-grep the writer died of SIGPIPE past 64 KB and"
 echo    "pipefail read a FILED id as an unfiled reservation (measured rc=141"
 echo    "on the real board: TOOL-53, filed two minutes after its mint)"
 
-# TOOL-7 is the top row of this box's tasks.tsv -- the FIRST bytes the landed
+# TOOL-7 is a row on this box's board -- among the FIRST bytes the landed
 # scan reads -- so a match-and-exit grep is done with it while the ballast
 # below is still in flight. The record is AGED: an un-landed verdict is then
 # not a quiet listing but a mint-stale FINDING, which is exactly how the
@@ -2520,12 +2652,11 @@ echo    "it can neither silence a live reservation nor forgive a burned number"
 # idea-gap FINDING; the second draft did it again with the day's live
 # reservation. Prose cannot be written around, which is why the filter moved
 # rather than the briefs.
-printf '%s\n' \
+write_idea_rows "$MINTBOX/.aurora" \
   'IDEA-1|open|tester|first|-' \
   'IDEA-2|open|tester|second|-' \
   'IDEA-3|open|tester|third|-' \
-  'IDEA-4|open|tester|fourth|-' \
-  | tr '|' '\t' > "$MINTBOX/.aurora/ideas.tsv"
+  'IDEA-4|open|tester|fourth|-'
 PROSE_ID="$(mint_value mint idea tester.20260808-000000-abc)"
 expect_eq "$PROSE_ID" "IDEA-5" "a fresh same-day reservation, one above the filed ceiling"
 
@@ -2535,12 +2666,12 @@ expect_eq "$PROSE_ID" "IDEA-5" "a fresh same-day reservation, one above the file
 # pushed the number up.
 printf '%s\n' 'Session log: IDEA-5 is the reservation this brief is about.' \
   >> "$MINTBOX/PLAN.md"
-printf '%s\n' \
+write_idea_rows "$MINTBOX/.aurora" \
   'IDEA-1|open|tester|a row whose TEXT names IDEA-5 without filing it|-' \
   'IDEA-2|open|tester|second|-' \
   'IDEA-3|open|tester|third|-' \
-  'IDEA-4|open|tester|fourth|-' \
-  | tr '|' '\t' > "$MINTBOX/.aurora/ideas.tsv"
+  'IDEA-4|open|tester|fourth|-'
+
 mint_run lint
 expect_status 0 "a same-day reservation named only in prose is not a finding"
 expect_out "unfiled reservation(s) from today" "it is still PENDING: prose did not land it"
@@ -2554,7 +2685,7 @@ expect_out "FINDING  mint-stale" "the abandoned reservation is reported"
 expect_out "IDEA-5 was minted by" "by id and minter, so it can be waived or filed"
 
 printf 'IDEA-5\topen\ttester\tthe filing that was owed all along\t-\n' \
-  >> "$MINTBOX/.aurora/ideas.tsv"
+  > "$MINTBOX/.aurora/ideas.d/IDEA-5.tsv"
 mint_run lint
 expect_status 0 "filing the ROW lands it -- the one thing prose was standing in for"
 expect_no_out "minted by" "and the record goes quiet at any age, exactly as before"
@@ -2576,7 +2707,7 @@ expect_no_out "TOOL-42 was minted" "a finished task is not an abandoned reservat
 
 # Row anchoring retires a guard, and the guard's absence needs its own case.
 # The landed scan used to read whole lines, so waiving `mint-stale TOOL-43`
-# wrote the id into ideas.tsv, the record read as LANDED, the finding vanished
+# wrote the id into the queue file, the record read as LANDED, the finding vanished
 # -- and the waiver that cleared it was then reported stale. A waive line is a
 # comment, so under row anchoring it is structurally not a filing.
 mkdir -p "$MINTBOX/.aurora/ids/TOOL-43"
@@ -2586,20 +2717,21 @@ mint_run lint
 expect_status 1 "a fourth aged reservation, unwaived"
 expect_out "TOOL-43 was minted by" "reported first, so the waiver below has something to clear"
 printf '%s\n' '# lint-waive: mint-stale TOOL-43  -- burned: minted, never filed' \
-  >> "$MINTBOX/.aurora/ideas.tsv"
+  >> "$MINTBOX/.aurora/waivers"
 mint_run lint
 expect_status 0 "the waiver clears it"
 expect_no_out "stale waiver" "and does not eat itself by reading as the filing it waives"
 rm -rf "$MINTBOX/.aurora/ids/TOOL-42" "$MINTBOX/.aurora/ids/TOOL-43"
+rm -f "$MINTBOX/.aurora/waivers"
 
 # ------------------------------------------------------------------- id box
 #
-# Row lookup is by `$1 "" == id ""`, and the empty strings are the test.
-# A field and a `-v` variable are both strnum in awk, so `$1 == id` compares
-# NUMERICALLY and `3.1` answers for `3.10`. Measured 2026-08-09: `claim 3.10`
-# printed `3.1`'s title, wave, deps and files interleaved with its own, telling
-# an agent it owned a file belonging to another row. Every purely numeric id
-# with a trailing-zero neighbour collides, and the phases are filling.
+# Row lookup keys on the FILENAME since D69, which is structurally immune to
+# the strnum trap this box was built for -- awk reading `3.1 == 3.10` as one
+# number, measured 2026-08-09 serving `3.1`'s files to `claim 3.10`. The box
+# stays: the dep/cycle checks and the ordering pass still compare ids inside
+# awk (`$1 "" == id ""`, the empty strings being the guard), and these cases
+# are what prove a lookup rework has not reintroduced the collision.
 #
 # Its own box because the ids have to be numeric AND adjacent, which the main
 # fixture's A/B/C graph cannot express without changing what every case above
@@ -2610,12 +2742,11 @@ mkdir -p "$IDBOX/scripts" "$IDBOX/.aurora"
 cp "$SCRIPT_UNDER_TEST" "$IDBOX/scripts/task.sh"
 chmod +x "$IDBOX/scripts/task.sh"
 
-printf '%s\n' \
-  '# Synthetic graph for the id-lookup fixtures.' \
+write_task_rows "$IDBOX/.aurora" \
   '2.1|0|-|crate/src/two_one.rs|Two-one, whose 2.10 does not exist' \
   '3.1|0|-|crate/src/three_one.rs|Three-one, the row that used to answer for 3.10' \
-  '3.10|0|3.1|crate/src/three_ten.rs|Three-ten, a distinct row with a distinct file' \
-  | tr '|' '\t' > "$IDBOX/.aurora/tasks.tsv"
+  '3.10|0|3.1|crate/src/three_ten.rs|Three-ten, a distinct row with a distinct file'
+
 
 id_run() { # id_run <args...>
   OUT="$(env -u AURORA_AGENT "$IDBOX/scripts/task.sh" "$@" 2>&1)"
@@ -2720,8 +2851,7 @@ chmod +x "$COMMITBOX/scripts/task.sh"
 # One row per case, and two DELIBERATE overlaps (D shares A's file, E shares
 # B's) so a live foreign claim can be held over a file the finishing row also
 # owns -- which is the whole of D59 in one fixture.
-printf '%s\n' \
-  '# Synthetic graph for the commit fixtures.' \
+write_task_rows "$COMMITBOX/.aurora" \
   'A|0|-|crate/src/a.rs|Alpha, the green path' \
   'B|0|-|crate/src/b.rs|Beta, whose file a live claim also holds' \
   'C|0|-|crate/src/c.rs|Gamma, finished by another stem' \
@@ -2729,20 +2859,20 @@ printf '%s\n' \
   'E|0|-|crate/src/b.rs|Epsilon shares Beta file on purpose' \
   'F|0|-|crate/src/f.rs|Phi, finished by its own owner' \
   'N|0|-|crate/src/new.rs|Nu owns a file that does not exist yet' \
-  'S|0|-|.aurora/ideas.tsv|Sigma owns a SHARED doc on purpose' \
+  'S|0|-|.aurora/waivers|Sigma owns a SHARED doc on purpose' \
   'Z|0|-|crate/src/z.rs|Zeta, never edited' \
   'DIR|0|-|crate/src/dir|Delta-dir owns a DIRECTORY git has never seen' \
   'DL|0|-|crate/src/dir/leaf.rs|Delta-leaf holds one file inside DIR on purpose (TOOL-63)' \
   'DH|0|-|crate/src/dh|Delta-held owns a directory whose only change is held' \
   'DHL|0|-|crate/src/dh/held.rs|Delta-held-leaf holds the only changed file inside DH on purpose' \
   'U|0|-|crate/src/unreadable|Upsilon owns a directory whose new file cannot be added' \
-  'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor' \
-  | tr '|' '\t' > "$COMMITBOX/.aurora/tasks.tsv"
+  'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor'
 
 for f in a b c f p z; do printf 'original %s\n' "$f" > "$COMMITBOX/crate/src/$f.rs"; done
 printf '# plan\n' > "$COMMITBOX/PLAN.md"
-printf '# sessions\n' > "$COMMITBOX/SESSIONS.md"
-printf 'IDEA-1\topen\ttester\tan idea\t-\n' > "$COMMITBOX/.aurora/ideas.tsv"
+printf '# sessions -- FROZEN (D68)\n' > "$COMMITBOX/SESSIONS.md"
+printf '# waivers\n' > "$COMMITBOX/.aurora/waivers"
+write_idea_rows "$COMMITBOX/.aurora" 'IDEA-1|open|tester|an idea|-'
 printf '%s\n' '.aurora/claims/' '.aurora/session/' > "$COMMITBOX/.gitignore"
 
 # A stand-in for scripts/check_citations.sh, because `commit` re-runs that leg
@@ -2835,7 +2965,7 @@ expect_out "COMMITTED" "and says so"
 expect_in_tip "crate/src/a.rs" "the claim's own file is committed"
 expect_in_tip "PLAN.md" "a changed coordination file rides along"
 expect_in_tip ".aurora/done/A" "the marker is staged and committed (D56: git add, once, for this)"
-expect_not_in_tip "SESSIONS.md" "an UNCHANGED coordination file is not named"
+expect_not_in_tip ".aurora/waivers" "an UNCHANGED coordination file is not named"
 expect_not_in_tip "crate/src/c.rs" "and a file this row does not own is never named"
 expect_eq "$(cgit log -1 --format=%s)" "A: alpha shipped" \
   "the id prefixes the subject (D45's convention, applied not remembered)"
@@ -2851,6 +2981,7 @@ echo    "rest of the commit still lands, which is why the marker survives (D59)"
 cbox claim E keogram.20260809-000000-eee
 expect_status 0 "a neighbour claims E, which owns B's file"
 printf 'edited by B\n' >> "$COMMITBOX/crate/src/b.rs"
+printf '# a waiver line from B\n' >> "$COMMITBOX/.aurora/waivers"
 printf 'a sessions line\n' >> "$COMMITBOX/SESSIONS.md"
 printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
   > "$COMMITBOX/.aurora/done/B"
@@ -2861,7 +2992,9 @@ expect_out "crate/src/b.rs" "naming the path"
 expect_out "keogram.20260809-000000-eee" "and the live owner it belongs to"
 expect_not_in_tip "crate/src/b.rs" "the held file is NOT at HEAD -- fe095c8 in one assertion"
 expect_in_tip ".aurora/done/B" "but the marker is, so the board's ground truth is committed"
-expect_in_tip "SESSIONS.md" "and so is the session log"
+expect_in_tip ".aurora/waivers" "and so is the changed shared doc"
+expect_not_in_tip "SESSIONS.md" "the frozen log is NOT swept -- it left the shared list at D68/D69"
+cgit checkout -q -- SESSIONS.md
 OUT="$(cgit status --porcelain -- crate/src/b.rs)"; STATUS=0
 expect_out "crate/src/b.rs" "the edit is not lost -- it stays dirty in the working tree"
 
@@ -2869,17 +3002,21 @@ section "commit: the refusal is for SOURCE files only -- a shared doc a live"
 echo    "claim owns is still committed whole, under D45's name-the-sweep duty"
 
 cbox claim S substorm.20260809-000000-sss
-expect_status 0 "a neighbour claims S, which owns .aurora/ideas.tsv"
-printf 'IDEA-2\topen\ttester\tanother idea\t-\n' >> "$COMMITBOX/.aurora/ideas.tsv"
+expect_status 0 "a neighbour claims S, which owns .aurora/waivers"
+printf '# a waiver line from C\n' >> "$COMMITBOX/.aurora/waivers"
+printf 'IDEA-2\topen\ttester\tanother idea\t-\n' > "$COMMITBOX/.aurora/ideas.d/IDEA-2.tsv"
 printf 'edited by C\n' >> "$COMMITBOX/crate/src/c.rs"
 printf 'owner: keogram.20260809-000000-eee\nfinished: 2026-08-09T00:00:00Z\n' \
   > "$COMMITBOX/.aurora/done/C"
 cbox commit C corona.20260809-000000-aaa -m "gamma shipped"
 expect_status 0 "the commit lands"
-expect_in_tip ".aurora/ideas.tsv" \
+expect_in_tip ".aurora/waivers" \
   "the shared doc is committed although a live claim owns it (D59 scopes the drop to source)"
 expect_out "SHARED DOCS committed WHOLE" "and the sweep is named, with the live claims listed"
 expect_out "substorm.20260809-000000-sss" "naming who is mid-flight"
+expect_in_tip ".aurora/ideas.d/IDEA-2.tsv" \
+  "a NEW coordination row is staged and committed with it (D69)"
+expect_out "COORDINATION rows in this commit" "and named in the report, per file"
 
 section "commit: finished-by -- the marker credits the LOCK's owner, so a"
 echo    "takeover has to record who actually finished it (IDEA-157)"

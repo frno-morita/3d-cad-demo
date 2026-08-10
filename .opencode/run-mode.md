@@ -37,7 +37,7 @@ Present with the question tool — these rows, this order, appending
 
 1. Normal run — claim one task via task-coordination and follow AGENTS.md end
    to end
-2. Recurring ideas pass — triage .aurora/ideas.tsv (D42/D55: user-ordered,
+2. Recurring ideas pass — triage .aurora/ideas.d/ (D42/D55: user-ordered,
    Fable-family model only)
 3. Evaluation pass — read-only project review on the `evaluate` agent (Fable):
    performance, future-proofing, architect usability, orchestration, innovation

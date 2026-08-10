@@ -1,0 +1,1 @@
+TOOL-40	6	TOOL-31	scripts/task.sh,scripts/task_selftest.sh	done and release compare NO owner, so anyone can finish or release another agent's claim -- claim checks identity since D53. Warn on a stem mismatch; never refuse, stale takeover is the documented recovery (brief in PLAN.md)

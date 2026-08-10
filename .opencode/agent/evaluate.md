@@ -131,7 +131,7 @@ Per-area depth:
   up is unusable, and that is this repo's recurring failure shape; name every
   instance. Without a browser the judgment is static; say so.
 - **Task orchestration pipeline** — read AGENTS.md, `scripts/task.sh` (+
-  selftest), the three skills, `.aurora/tasks.tsv` + `ideas.tsv`, PLAN.md
+  selftest), the three skills, `.aurora/tasks.d/` + `ideas.d/`, PLAN.md
   decision log. Judge: claim/verify/complete race-freedom, the D54/D56 commit
   discipline, lint coverage against measured failure modes, drift between
   AGENTS.md / skills / task.sh, contention (how many rows queue on

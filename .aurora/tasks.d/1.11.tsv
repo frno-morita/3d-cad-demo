@@ -1,0 +1,1 @@
+1.11	9	2.7	src/lib/components/CommandLine.svelte	ArrowUp history, keyword autocomplete and clickable option chips in CommandLine.svelte -- PLAN.md Phase 1 names all three as rowless affordances over PromptState needing no further Rust; brief in PLAN.md

@@ -1,0 +1,1 @@
+3.6	6	3.3	crate/src/command/tools	Phase 3's last three tools against 3.2's contract: Polyline (Close/Undo), Rectangle (2pt/3pt/Center), Circle (Center-Radius/Diameter/3pt) — the fan-out 3.2 and 3.3 deliberately left; brief in PLAN.md

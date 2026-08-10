@@ -29,8 +29,8 @@ in two worktrees. Details in D62.
 | --- | --- | --- |
 | 0 — decisions | **done 2026-08-10** | Q1→D63 (`../aurora.git` as `board`), Q2→D64 (rebase+FF), Q3→D65 (gate on merge result, ref-CAS), Q4→D66 (overlap lint stays), Q5→D67 (ref-CAS sequential ids); program+order D62 |
 | A1 — SESSIONS.md → `SESSIONS.d/` | **done 2026-08-10** | `fjord.20260810-153122-d59`; D68; freeze not migration; `task.sh log`/`log path`; stem-matched staging in `commit` |
-| A2 — `ideas.d/` | pending | one row per file; no ordering semantics |
-| A3 — `tasks.d/` + ordering | pending | the substantive design: derived priority (unblock-count → wave → id) + pins file for user-ordered resequencing; record as a decision |
+| A2 — `ideas.d/` | **done 2026-08-10** | `skerry.20260810-155701-49b`; D69; one row per file, waivers → `.aurora/waivers`, no ordering semantics (oldest open id is `next up`); split scripted in `scripts/migrate_tsv_fragments.sh`, 42 rows byte-identical |
+| A3 — `tasks.d/` + ordering | **done 2026-08-10** | same session; D69/D70; 168 rows byte-identical; order derived (pins → unblock-count → wave → natural id → done last), `.aurora/pins` born empty; `next`'s top pick (`1.7`) unchanged across the cutover; lint `fragment`/`pin` checks added; selftest 681 |
 | A4 — `PLAN.d/` briefs | pending | split the 178 `### <id>` briefs; decision log + narrative stay whole in `PLAN.md`; D-numbers gain atomic minting |
 | C — claims/ids → refs on `board` | pending | before B (D62); race test with two clones |
 | B — worktrees + micro-land | pending | measure shared `CARGO_TARGET_DIR` vs per-worktree; supersede D35/D45/D54/D56/D59 |

@@ -1,0 +1,1 @@
+TOOL-6	2	TOOL-2	.github/workflows/ci.yml,scripts/check_shaders.sh,crate/Cargo.toml,crate/tests/shaders.rs	Validate every shaders/*.wgsl with naga in a gate: a shader typo currently passes all four done checks and only shows as a blank canvas

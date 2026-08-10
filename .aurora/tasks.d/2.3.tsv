@@ -1,0 +1,1 @@
+2.3	6	0.6a,2.1,2.2,0.7a,0.6d,TOOL-24,F0a	crate/src/model/element.rs,crate/src/geometry/objects.rs,crate/src/scene.rs,crate/src/renderer.rs	Object visibility as document state: Element::visible behind Hide/Show, mirrored into the scene so draw, raycast and bounds read one predicate and cannot diverge

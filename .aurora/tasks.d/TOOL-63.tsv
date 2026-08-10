@@ -1,0 +1,1 @@
+TOOL-63	8	TOOL-58	scripts/task.sh,scripts/task_selftest.sh	task.sh commit drops a claim's whole DIRECTORY pathspec when a live claim holds one file inside it: F7's entire import module missed HEAD while its marker landed -- narrow to the held paths; brief in PLAN.md

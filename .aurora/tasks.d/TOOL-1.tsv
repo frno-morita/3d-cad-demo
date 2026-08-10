@@ -1,0 +1,1 @@
+TOOL-1	0	-	scripts/task.sh	Fix task.sh exit codes: done/mine reported failure on success

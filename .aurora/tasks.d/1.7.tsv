@@ -1,0 +1,1 @@
+1.7	9	2.6	crate/src/command/parser.rs,crate/src/command/session.rs,crate/src/wasm_api.rs	Bare numbers read in the display unit: only a SUFFIX converts (1.6), so 3500 under a mm document still means 3500 m -- parser tags suffixed input, session scales unsuffixed lengths; brief in PLAN.md

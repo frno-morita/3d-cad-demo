@@ -1,0 +1,1 @@
+F0a	4	0.6d	crate/src/model/element.rs	Colour/label home model-side BEFORE the first save (P5): Element.name is the label's one source of truth, and Element gains an Option<[u8;4]> colour override — an override channel, never final authority (D20's shape) — brief in PLAN.md

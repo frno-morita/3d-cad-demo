@@ -1,0 +1,1 @@
+4.5	9	4.3,2.10	crate/src/wasm_api.rs,src/lib/components/Viewport.svelte	Copy exists: Alt-drag on a gumball handle clones the selection and the drag lands on the clone, one undo record -- repeated elements are redrawn from prompts today -- brief in PLAN.md

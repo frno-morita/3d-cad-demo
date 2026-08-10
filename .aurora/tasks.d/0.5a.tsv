@@ -1,0 +1,1 @@
+0.5a	1	SETUP-1	crate/src/geometry/triangulate.rs	Triangulation with holes (hole-bridging, earcut approach). No new deps

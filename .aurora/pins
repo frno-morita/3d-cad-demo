@@ -1,0 +1,8 @@
+# Aurora board pins (D70) -- the USER's priority override, read by
+# `task.sh status`/`next` ahead of the derived order.
+#
+# One task id per line. Pinned not-done rows lead the board in this file's
+# order; everything else follows the derived key (transitive not-done
+# dependents desc -> wave asc -> id natural asc; done rows sink). Agents do
+# not add or remove pins unless the user orders it. A pin naming a done or
+# unknown row is a lint finding -- delete the line once the row lands.

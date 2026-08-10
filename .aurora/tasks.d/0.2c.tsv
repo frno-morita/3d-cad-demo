@@ -1,0 +1,1 @@
+0.2c	9	0.2b,3.4,3.0a	crate/src/kernel/geom,crate/src/gumball.rs,crate/src/command/acquire.rs	ray_plane is written twice with the same tol.angular() band and the same t<0 refusal — gumball.rs (private) and acquire.rs. Give it 0.2b's shared home before a third consumer copies it; brief in PLAN.md

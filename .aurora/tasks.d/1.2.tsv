@@ -1,0 +1,1 @@
+1.2	3	0.6,1.1	crate/src/command/history.rs,crate/src/command/session.rs	Undo/redo: one record per completed command, capped ring of Document snapshots. Also owns session.rs to close 1.1's seam: Session::finish is the documented hook and has no call to make yet

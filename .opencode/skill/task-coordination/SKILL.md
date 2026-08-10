@@ -1,6 +1,6 @@
 ---
 name: task-coordination
-description: Use at the START of any Aurora implementation work, and when asked "what should I work on", "what's next", "pick up the next task", or when working in parallel with other agents on this repo. Claims a task from .aurora/tasks.tsv via scripts/task.sh so two agents never take the same work, and asks the user what to do when nothing is available. Use ONLY for implementation work on this repo, not for questions about the code.
+description: Use at the START of any Aurora implementation work, and when asked "what should I work on", "what's next", "pick up the next task", or when working in parallel with other agents on this repo. Claims a task from the .aurora/tasks.d/ board via scripts/task.sh so two agents never take the same work, and asks the user what to do when nothing is available. Use ONLY for implementation work on this repo, not for questions about the code.
 ---
 
 # Aurora task coordination
@@ -11,7 +11,8 @@ free.** Claiming is atomic (`mkdir`-based), so the tool is the arbiter.
 
 Design notes for each task ID are in `PLAN.md`, and `claim`/`show` print the
 claimed id's own section (D42). Invariants are in `AGENTS.md` and are
-non-negotiable. The task graph is `.aurora/tasks.tsv`.
+non-negotiable. The task graph is `.aurora/tasks.d/` — one row per file,
+named by its id (D69).
 
 ## Start of every session
 
@@ -22,8 +23,8 @@ non-negotiable. The task graph is `.aurora/tasks.tsv`.
 ```
 
 **There are two queues, and you owe the second one a report.**
-`.aurora/tasks.tsv` is what you may claim; `.aurora/ideas.tsv` is the upstream
-list it is fed from, including `decide` rows — questions only the user can answer,
+`.aurora/tasks.d/` is what you may claim; `.aurora/ideas.d/` is the upstream
+queue it is fed from, including `decide` rows — questions only the user can answer,
 which nothing in the repo repeats except an agent's closing message. You do not
 act on that file, and you do not need to read it now. But your final message must
 name its `open` count and every `decide` row, so read "Report the queue, every
@@ -37,8 +38,9 @@ only when an agent had something to file.
 agent session" in `AGENTS.md` for why. `next` listing five more tasks is not an
 invitation to take a second.
 
-1. Pick one. `next` prints in priority order (the file is kept sorted, D41), so
-   take the **topmost** row unless the user directs otherwise.
+1. Pick one. `next` prints in priority order — DERIVED since D70: the user's
+   pins lead, then rows by how much each unblocks — so take the **topmost**
+   row unless the user directs otherwise.
 2. Claim it before writing any code, passing the id `session` printed:
    ```sh
    ./scripts/task.sh claim <id> <stem>.<session tag>
@@ -87,10 +89,10 @@ Report the board to the user and ask what they want. Offer concretely:
 - **Take over a stale claim** — if a claim is hours old and its files show no
   progress, the owning agent probably died. Confirm with the user, then
   `./scripts/task.sh release <id>` and re-claim.
-- **Add a task** — if the user wants work not in the graph, add a row to
-  `.aurora/tasks.tsv` with explicit deps and file ownership, and design notes to
-  `PLAN.md`, before starting. Run `./scripts/task.sh lint` on the result (rule 7
-  below); the `task-proposal` skill has the row format.
+- **Add a task** — if the user wants work not in the graph, create its row
+  file under `.aurora/tasks.d/` with explicit deps and file ownership, and
+  design notes in `PLAN.md`, before starting. Run `./scripts/task.sh lint` on
+  the result (rule 7 below); the `task-proposal` skill has the row format.
 - **Non-graph work** — review, docs, CI, or answering questions needs no claim.
 
 ## Abandoning work
@@ -185,9 +187,9 @@ names this run** (**D33**), and the two are used for different things:
 - **Everything written down keeps the whole string.** `status`, `mine` and `show`
   print it, the `done` marker records it, and it is what goes in `raised-by` and
   in `PLAN.md`'s session log. That is the point: six names serve dozens of
-  sessions, so a bare name cannot say *which run* filed a row. It is already
-  unreadable in `.aurora/ideas.tsv` — 18 rows under `corona`, 14 under
-  `borealis`, spanning sessions nothing distinguishes.
+  sessions, so a bare name cannot say *which run* filed a row. The old
+  whole-file queue was already unreadable that way — 18 rows under `corona`,
+  14 under `borealis`, spanning sessions nothing distinguishes.
 
 `session` needs no claim and creates none, so run it first — before `next`, and
 whether or not you end up claiming anything. The claimless `idea-capture` duty

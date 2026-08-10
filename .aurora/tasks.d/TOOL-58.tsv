@@ -1,0 +1,1 @@
+TOOL-58	8	TOOL-55,TOOL-60	scripts/task.sh,scripts/task_selftest.sh,AGENTS.md	task.sh commit reports a NEW file instead of committing it -- nothing but the marker is staged (D56), so a row that creates a path leaves it out of HEAD; decide whether the exception widens -- brief in PLAN.md
