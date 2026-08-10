@@ -1,0 +1,383 @@
+# MIGRATION.md — from one shared tree to per-agent workspaces and branches
+
+**This document is out of band. It is not part of the normal agent workflow.**
+
+Nothing in `AGENTS.md`, `PLAN.md`, the `task-coordination` skill or the run-mode
+menu points here, and nothing should. An agent reaches this file only when the
+user names it explicitly:
+
+> user-override: read `MIGRATION.md` and execute Stage B.
+
+Until that happens, this file is inert. Do not claim from it, do not file its
+stages as `tasks.tsv` rows, and do not "helpfully" start a stage because the
+board is empty. It is written for **one agent on a high-tier model at a time**,
+working a single stage per session, taking as long as that stage takes.
+
+---
+
+## 1. What this migrates, and what it must not break
+
+### The goal
+
+Today every agent edits **one working tree, one git index, one set of shared
+documents**, on one machine. That model works and has shipped ~143 tasks, but it
+pays for itself in protocol: D35, D45, D54, D56 and D59 all exist *only* because
+the tree and the index are shared, and each of them was written after a measured
+incident, not in advance.
+
+The destination is: **each agent works in its own isolated workspace, claims
+against a remote ref, and lands its work as a branch.** That deletes the entire
+shared-mutable-state problem class and, as a side effect, makes agents on
+different machines possible.
+
+### The hard constraint
+
+**Booting 5, 10 or 20 agents in terminal tabs on one laptop must stay a
+one-command-per-tab operation.** If the end state requires provisioning, network
+setup, a hosted remote, or more than a few seconds of per-tab startup, the
+migration has failed regardless of how elegant the protocol is. Single-machine
+ergonomics is the primary requirement; multi-machine is the free consequence.
+
+### The trick that satisfies both
+
+Two substitutions make one protocol serve both topologies:
+
+| Concept | Single machine | Multiple machines |
+| --- | --- | --- |
+| Agent workspace | `git worktree` off the shared clone | full clone |
+| The remote | a local bare repo (`file://` or a plain path) | a real remote |
+
+`git push`, `git fetch` and `git ls-remote` behave identically against a local
+bare repository and against a network remote. **Every mechanism in this document
+must be written against the remote, never against the local filesystem**, and
+must then be tested in both topologies. Get that right and the single-machine
+case is not a special case — it is the same code with `origin` pointing at a
+directory.
+
+### Non-goals
+
+- **Not** a CI/hosting project. No GitHub Actions redesign, no runners, no
+  service to operate. The existing CI stays as it is.
+- **Not** a rewrite of the task graph's semantics. Ids, waves, deps and the
+  `files:` ownership column all survive unchanged. What changes is where claim
+  state lives and how work lands.
+- **Not** an excuse to touch kernel or chrome code. This migration owns
+  `scripts/`, `.aurora/`, `.opencode/`, `AGENTS.md`, `PLAN.md`'s decision log
+  and the coordination docs. Nothing under `crate/src/` or `src/lib/`.
+- **Not** a big-bang cutover. See the staging rule below.
+
+### The staging rule, which is the plan's most important property
+
+The four stages below are ordered so that **each one is independently valuable
+and independently shippable**, and so that stopping after any of them leaves a
+working, coherent repository — not a half-migration.
+
+- Stage A pays off immediately in the *current* single-tree model.
+- Stage B deletes four decisions' worth of protocol, still single-tree.
+- Stage C makes claims machine-independent without changing how work lands.
+- Stage D is the only stage that introduces merges.
+
+If the migration stalls after Stage B, the repo is strictly better than today
+and nothing is left dangling. That is deliberate. Do not reorder the stages to
+get to branches faster.
+
+---
+
+## 2. Stage 0 — decisions the user must make first
+
+These block Stage C and Stage D respectively. They are the user's to answer, not
+the agent's to assume. Record each answer as a numbered decision in `PLAN.md`'s
+decision log (next free `D<n>`) before implementing against it.
+
+**Q1 — Where does `origin` live on a single machine?**
+(a) a bare repo at `../aurora.git` beside the working clone; (b) a bare repo
+inside the repo's own ignored scratch space; (c) the existing clone serves as its
+own remote via a `file://` self-reference.
+*Recommendation: (a).* It is the only one where "the remote" and "my workspace"
+are visibly different objects, which is what stops an agent reasoning about the
+board by reading its own working tree.
+
+**Q2 — Does a landed branch get merged, or fast-forwarded?**
+(a) merge commit per task, preserving the branch as history; (b) rebase +
+fast-forward, linear history. This determines whether `SESSIONS.md`'s narrative
+and `git log` agree.
+*Recommendation: (b) for a linear log, but only after Stage A — rebasing a
+whole-file `tasks.tsv` is exactly the pathological case Stage A removes.*
+
+**Q3 — Who runs the integration gate, and when?**
+(a) the landing agent, before it pushes to the integration branch; (b) a
+serialized queue drained by whichever agent arrives next; (c) CI, asynchronously.
+*Recommendation: (a) with a ref-CAS on the integration branch* — it needs no new
+process to babysit, and a failed push means "someone landed first, re-run the
+gate", which is a benign retry rather than an error.
+
+**Q4 — Does the `files:` overlap lint survive Stage D?**
+Once git merges are doing conflict detection, the overlap lint is partly
+redundant. It still catches *semantic* co-ownership that merges silently, and it
+is the reason the board has never had a collision.
+*Recommendation: keep it. It is cheap and it encodes intent that git cannot see.*
+
+**Q5 — Sequential ids, or not?**
+`.aurora/ids/IDEA-185` is a monotonic counter file. Distributed allocation needs
+either a ref-CAS loop or a switch to a non-sequential scheme.
+*Recommendation: ref-CAS allocation, keeping sequential ids* — every idea and
+decision in the repo is cited by short id in prose, and non-sequential ids would
+make four days of `PLAN.md` cross-references read worse forever.
+
+---
+
+## 3. Stage A — defragment the shared documents
+
+**Why first:** this is the highest-risk, highest-value piece, it is where the
+migration is most likely to fail, and it is worth doing *even if the rest is
+never done*. D45 already documents that shared docs are committed whole and
+sweep neighbours' in-flight edits; that is a live defect today, on one machine.
+Branches only make it fatal.
+
+**The problem, restated concretely.** Four files are touched by every session:
+
+- `SESSIONS.md` (~7.4k lines) — every session appends at the tail. Under merge,
+  that is a guaranteed conflict on every single land, forever.
+- `.aurora/tasks.tsv` (213 rows) — the worst case. Row *order* is semantically
+  load-bearing (the file is the priority list; `status`/`next` are plain greps).
+  Sessions therefore **move existing lines**, which is the pathological input for
+  three-way merge: conflicts that are textually ambiguous and semantically
+  silent.
+- `.aurora/ideas.tsv` — appends plus in-place status flips (`open` →
+  `promoted` / `settled` / `decide`).
+- `PLAN.md` (~12.6k lines) — per-task sections inserted mid-file, plus the
+  decision log appended, plus checklist boxes ticked in place.
+
+**The shape of the fix.** `.aurora/done/<id>` already proves the pattern: one
+file per task means path-disjoint writes and conflict-free merges. Generalise it.
+
+- `SESSIONS.d/<id>.md` — one fragment per session entry. `SESSIONS.md` becomes
+  generated, or becomes an index. Straightforward; do this one first as the
+  proof of concept.
+- `.aurora/tasks.d/<id>.tsv` — one row per file. **Priority order must move out
+  of file order** — this is the substantive design question of Stage A, because
+  the current scheme is "the file *is* the priority list" and that cannot survive
+  fragmentation. Options: an explicit `rank` field; a separate small `order`
+  file that only a board-ordering pass touches; or deriving order from the DAG
+  (unblock-count) and retiring hand-ordering entirely. Investigate all three,
+  argue one, record it as a decision.
+- `.aurora/ideas.d/<id>.tsv` — same treatment, easier: no ordering semantics.
+- `PLAN.md` — **the hardest and possibly the one to leave alone.** Its value is
+  that it reads as one continuous argument; splitting it into 200 fragments
+  destroys that. Consider instead: split only the per-task brief sections into
+  `PLAN.d/<id>.md` with `PLAN.md` retaining goal, invariants, decision log and
+  phase narrative. The decision log is append-at-tail and will still conflict —
+  that may be acceptable, since decisions are rare and the conflict is trivially
+  resolvable. Do not force this; if the analysis says leave `PLAN.md` whole and
+  serialize its edits, say so and record why.
+
+**Also in scope:** `scripts/task.sh` reads all four files. Every reader
+(`status`, `next`, `show`, `mine`, `lint`, `blocked`, `available`) needs to work
+over fragments. `check_citations.sh` needs to follow `PLAN.d/` if that split
+happens.
+
+**Acceptance.** The board behaves identically before and after — same `next`
+output, same `status` ordering, same lint findings — with no session touching a
+file another session touches, except by genuine co-ownership. Prove it: capture
+`status`/`next`/`lint` output before, replay after, diff.
+
+**Hazards.** A generated `SESSIONS.md` that anyone hand-edits silently diverges.
+Migrating 213 rows and 143 done markers is a mechanical transformation that must
+be scripted, reviewed and committed in one go, not done by hand. The `lint`
+overlap check reads the `files:` column from what is now 213 files; keep it fast.
+
+---
+
+## 4. Stage B — per-agent workspaces, still one machine
+
+**Why second:** it deletes D35, D45, D54, D56 and D59 in one move, needs no
+remote, no branches and no merges, and is reversible by deleting a directory.
+
+**What changes.** Each agent session gets its own `git worktree` off the shared
+clone instead of sharing the checkout. That gives it: its own working tree (so a
+crate-wide `cargo fmt` can no longer touch a neighbour's dirty file — D35 dies),
+its own index (so both index races in D54 die, and with them the pathspec
+apparatus in D56/D59), and a shared object store (so creating one is near-instant
+and disk cost is small).
+
+**What to build.**
+
+- `task.sh workspace <id> <who>` — create/attach the agent's worktree, print its
+  path. Must be idempotent, and must clean up on `done`/`release`.
+- A `CARGO_TARGET_DIR` pointing at one shared build directory across worktrees,
+  so 20 agents do not each pay a cold Rust + `wasm-pack` build. **Measure this.**
+  Concurrent `cargo` invocations against one target dir take a lock and
+  serialize; if that turns out to be worse than N cold builds under real
+  parallelism, the answer may be per-worktree targets plus `sccache`. Do not
+  assume — this is the single biggest ergonomic risk in the whole migration, and
+  it lands here rather than in Stage D.
+- `pnpm`/`node_modules`: decide whether worktrees share one install (symlink or
+  a store-level link) or each gets its own. The supply-chain guards are pnpm
+  settings and must hold either way — `pnpm verify:supply-chain` must pass from
+  inside a worktree.
+
+**What to delete, and this is the point of the stage.** `task.sh commit`'s
+live-claim file-dropping, the `index.lock` retry, the "shared docs are still a
+seam" paragraph, the `cargo fmt` warnings in `done`. Mark D35/D45/D54/D56/D59 as
+**superseded** in the decision log with a pointer to the new decision — do not
+delete them; the incidents they record are why the design is what it is.
+
+**Acceptance.** 20 worktrees created; 20 concurrent `pnpm test:core` runs
+complete; a crate-wide `cargo fmt` in one worktree provably cannot touch another;
+`git status` in a worktree shows only that agent's work. Startup per tab still
+measured in seconds.
+
+**Note:** Stage B does not require Stage A. It is listed second because Stage A
+is riskier and benefits from being done while the tree is still shared and easy
+to reason about. If Stage A stalls on the `PLAN.md` question, Stage B can
+proceed.
+
+---
+
+## 5. Stage C — claims move to remote refs
+
+**Why third:** it is the smallest stage, and it is the one that actually removes
+the machine boundary.
+
+**The problem.** `.aurora/claims/<id>.lock/` is atomic because `mkdir` is atomic
+*on one filesystem*. In N clones it is just a directory: two machines both
+create it, both succeed, both believe they hold the claim. The atomicity is not
+weakened, it is entirely absent.
+
+**The replacement.** Git's ref database is a distributed compare-and-swap.
+`git push origin <sha>:refs/aurora/claims/<id>` **fails if the ref already
+exists**, which is precisely `mkdir`'s contract. Same semantics, now across
+machines, with no new infrastructure — and against a local bare repo it works
+identically on one laptop.
+
+**What to build.**
+
+- `claim` → ref create, with the losing side reporting the existing ref's holder.
+- `release` → ref delete.
+- `done` → ref delete plus the `.aurora/done/<id>` marker (which stays a file; it
+  merges cleanly and is human-readable in the tree).
+- `status` / `mine` / live-claim detection → `git ls-remote refs/aurora/claims/*`.
+- Claim metadata (who, when, session id) — carry it in the ref's target object.
+  An annotated tag or a tiny blob both work; pick one and document it.
+- **Staleness.** Today an abandoned lock is a directory someone can inspect and
+  remove. A ref needs the same story: a timestamp in the metadata, a documented
+  takeover procedure, and `status` marking claims older than some threshold.
+  The `task-coordination` skill's "Abandoning work" section must keep working.
+
+**Hazards.** Every `claim`, `status` and `next` now makes a network call — on one
+machine that is a local path and free, across machines it is latency plus a
+failure mode that did not exist. Every command must degrade legibly when the
+remote is unreachable, and must never fall back to reading local state and
+pretending it is the board.
+
+**Acceptance.** Two agents racing the same `claim` from two clones: exactly one
+wins, the loser is told who won. Same test on one machine across two worktrees.
+`status` from a fresh clone with no local `.aurora/claims/` shows the true board.
+
+---
+
+## 6. Stage D — work lands as branches
+
+**Why last:** it is the only stage that introduces merges, and it is the only
+one that can regress correctness.
+
+**What changes.** A claim implies a branch (`aurora/<id>`). The agent works, runs
+`done`'s gate, and lands. Landing is where the design work is.
+
+**The real risk, stated plainly.** Today every agent works at `HEAD` against
+everyone's landed work, so `done`'s gate is genuinely testing the integrated
+result — the repo has *never performed a merge*. On branches, two rows with
+disjoint `files:` can both pass their gate and still break when merged. The
+`files:` overlap lint prevents textual collisions; it cannot prevent a signature
+change and a new caller landing independently. **This is a genuine regression in
+confidence and the stage must address it head-on**, per Q3: the gate has to run
+on the *merge result*, not on the branch.
+
+**What to build.**
+
+- `task.sh land <id> <who>` — fetch integration branch, rebase or merge per Q2,
+  run the full `done` gate **on the result**, push with a ref-CAS. A rejected
+  push means someone landed first: re-fetch, re-run, retry. Bound the retries and
+  report clearly when the loop is not converging, which is the signal that too
+  many agents are landing at once.
+- Dependency correctness under eventual consistency: an agent's view of which
+  tasks are `done` is whatever it last fetched. `next` and `claim` must fetch
+  first and re-validate deps against the remote at claim time, not at menu time.
+- Branch cleanup on `done` and on `release`.
+- The `done` gate itself is unchanged — it is already scoped by file type and
+  already refuses on missing tools. Do not weaken it here.
+
+**Acceptance.** Ten agents landing concurrently, all serialized correctly, no
+lost work, integration branch green after every land. A deliberately conflicting
+pair (same file, no dep edge) is caught — by the overlap lint before it starts,
+and by the merge if the lint is bypassed.
+
+---
+
+## 7. Stage E — rewrite the documentation the migration invalidated
+
+Not optional, and not a footnote. `AGENTS.md` is the file every agent reads first
+and a large fraction of it describes mechanics that Stages B–D delete. A stale
+`AGENTS.md` is worse than no migration, because agents will follow it.
+
+- `AGENTS.md` — the commit ritual, the `cargo fmt` rule, the shared-docs seam,
+  the claim/done/release commands, the ownership rules. Rewrite against the end
+  state, keeping the *reasoning* (each rule has a measured incident behind it and
+  those incidents still explain why the new design is shaped as it is).
+- `.opencode/skill/task-coordination/SKILL.md` — the whole workflow.
+- `.opencode/skill/task-proposal/SKILL.md`, `idea-capture/SKILL.md` — if Stage A
+  fragmented the TSVs, the append instructions change.
+- `.opencode/run-mode.md` — the live-claim check is `ls .aurora/claims/` today.
+- `PLAN.md` "Parallel development (multi-agent)" — the whole section.
+- The decision log — new decisions for every choice made, supersede markers on
+  D35/D45/D54/D56/D59 and anything else Stage B–D retires.
+- `README.md` — whatever it says about running agents.
+
+**Do this incrementally, at the end of each stage, not once at the end of the
+migration.** A stage that ships without its doc update has not shipped.
+
+---
+
+## 8. Working rules for the migrating agent
+
+- **One stage per session.** The one-task rule applies with full force: these
+  stages are large, and a second one started on the first one's context residue
+  is exactly the failure the rule exists to prevent.
+- **Claim normally.** Take a claim from the board if the user has filed a row for
+  the stage; otherwise work under the user's explicit override and say so in
+  `SESSIONS.md`. Either way, follow the finishing duties that are in force *at
+  the time you run* — which, mid-migration, may be the ones you are replacing.
+- **Every stage ships green.** `pnpm test:core`, `pnpm lint:core`,
+  `./scripts/task.sh lint` and the selftest all pass at the end of every session,
+  and the board is usable by an ordinary agent who has never read this file.
+- **Do the migration on a quiet tree.** Stages A and B rewrite coordination files
+  under everyone; check for live claims first and ask the user to drain the board
+  rather than working around live sessions.
+- **Measure, do not assume.** The shared-target-dir question (Stage B), the merge
+  conflict rate (Stage A), the claim race (Stage C) and the landing throughput
+  (Stage D) each have a cheap experiment. Run it and record the number. This
+  repo's decision log is valuable precisely because its entries cite measurements
+  rather than expectations; keep that standard.
+- **Rollback.** Each stage must be revertible by a single `git revert` of its
+  commit plus, where relevant, deleting a directory (worktrees) or restoring the
+  concatenated files (fragments). Say in the session log how to undo the stage
+  you just landed.
+
+## 9. Open risks worth naming before starting
+
+1. **`PLAN.md` may not want to be fragmented.** Its continuous-argument quality
+   is load-bearing for how agents reason about the project. Stage A must be
+   allowed to conclude "leave it whole" and still be considered complete.
+2. **Task-graph priority ordering has no obvious fragment-friendly replacement.**
+   The current scheme is elegant and free. Whatever replaces it will be less so.
+3. **Build cache under 20 concurrent agents is unproven.** This is the constraint
+   most likely to make the end state ergonomically worse than today, and it is
+   the reason Stage B exists as its own stage rather than as part of Stage D.
+4. **Eventual consistency on the board is a new class of bug** — an agent acting
+   on a stale view. It will not show up in a two-agent test.
+5. **The protocol's complexity may not actually go down**, only move. Stage B and
+   Stage C are net deletions. Stage D is a net addition (landing, retries, merge
+   queue). If the honest accounting after Stage C says the remaining value of
+   Stage D is small, stopping there is a legitimate outcome — multi-machine
+   claims work at the end of Stage C, and only *landing* is still serialized
+   through one tree.
