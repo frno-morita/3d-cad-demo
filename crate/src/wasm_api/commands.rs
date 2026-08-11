@@ -86,8 +86,8 @@ use crate::command::history::{History, HistoryError};
 use crate::command::registry::{CommandId, CommandSpec, Registry};
 use crate::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use crate::command::tools::{
-    BoxTool, Circle, Effect, ExtrudeCrv, Line, Outcome, Polyline, Rectangle, ToolContext,
-    ToolRunner,
+    BoxTool, Circle, CopyTool, Effect, ExtrudeCrv, Line, MoveTool, Outcome, Polyline, Rectangle,
+    Selection, ToolContext, ToolRunner,
 };
 use crate::kernel::topo::SolidId;
 use crate::model::{Document, ElementId, Level, Unit};
@@ -107,6 +107,33 @@ fn referenced_solids(document: &Document) -> BTreeSet<SolidId> {
         .elements()
         .filter_map(|(_, element)| element.solid())
         .collect()
+}
+
+/// What the app knew before an event reached the runner, and cannot work out
+/// again afterwards.
+///
+/// **Two facts, and `4.6` is what made both load-bearing.** Until a command
+/// could *replace* geometry, every completed command either added solids or
+/// removed them through [`App::delete_selection`], which takes this same
+/// before-and-after read in one function. `Move` and `Copy` are neither: the
+/// element survives, its [`SolidId`] does not, and by the time
+/// [`App::settle`] runs the old value is gone from the document — so the two
+/// things that follow the *old* geometry have to be read before the tool
+/// commits.
+///
+/// Cheap enough to take unconditionally: one pass over the elements per command
+/// event (a typed line or a click), against the same pass
+/// [`App::adopt_document_solids`] already makes per completed command.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Before {
+    /// The element the object selection named, if it named a live one.
+    ///
+    /// An `Option` because the app selects at most one thing (`4.1`); the tool
+    /// receives it as a slice, which is what lets `2.12`'s set arrive without
+    /// touching a tool ([`Selection`]).
+    element: Option<ElementId>,
+    /// Every solid the document referenced.
+    solids: BTreeSet<SolidId>,
 }
 
 /// One stored length as a prompt says it: converted into `unit`, trimmed of
@@ -249,6 +276,13 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         runner.register::<Circle>(&mut registry),
         runner.register::<BoxTool>(&mut registry),
         runner.register::<ExtrudeCrv>(&mut registry),
+        // `4.6`'s transform verbs, and the reason `Circle` above declares the
+        // exact alias `c`: until this line existed, `c` resolved `Circle` by
+        // unique prefix, and D12 forbids withdrawing an input the user has
+        // already been taught. Same shape as `1.6`'s `u`, which `Units` took
+        // from `Undo`.
+        runner.register::<MoveTool>(&mut registry),
+        runner.register::<CopyTool>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");
@@ -353,9 +387,10 @@ impl App {
         self.session
             .set_display_unit(self.state.document.display_unit());
 
-        // Copied out before the destructure below borrows the app: an
-        // `Option<DrawnCurveId>` is `Copy`, so this is a handle, not the curve.
-        let selected = self.selected_curve;
+        // Copied out before the destructure below borrows the app: both are
+        // `Copy` handles, not the things they name.
+        let before = self.before_command();
+        let (curves, elements) = (self.selected_curve, before.element);
         let App {
             session,
             state,
@@ -371,10 +406,13 @@ impl App {
                 state,
                 history,
                 features,
-                selected_curves: selected.as_slice(),
+                selection: Selection {
+                    curves: curves.as_slice(),
+                    elements: elements.as_slice(),
+                },
             },
         );
-        self.settle(outcome)
+        self.settle(outcome, &before)
     }
 
     /// Answer the pending prompt with something that did not come from the
@@ -392,7 +430,8 @@ impl App {
     /// same way, and `Answer::Number` is what a future "pick the height" would
     /// send — a `DVec3` parameter would have to be widened for each of them.
     pub(super) fn answer(&mut self, answer: &Answer) {
-        let selected = self.selected_curve;
+        let before = self.before_command();
+        let (curves, elements) = (self.selected_curve, before.element);
         let App {
             session,
             state,
@@ -408,14 +447,17 @@ impl App {
                 state,
                 history,
                 features,
-                selected_curves: selected.as_slice(),
+                selection: Selection {
+                    curves: curves.as_slice(),
+                    elements: elements.as_slice(),
+                },
             },
         );
         // `settle`'s return is a *performed* command's refusal, and a performed
         // command starts from a typed name: `ToolRunner::answer` can only answer
         // a command already running, never start one, so there is no refusal to
         // carry on this route and nothing to hand the caller.
-        let _ = self.settle(outcome);
+        let _ = self.settle(outcome, &before);
     }
 
     /// Act on what one event did: report a refusal, redraw what the model now
@@ -433,7 +475,71 @@ impl App {
     /// setter, and is cleared on the next event either way. The one export that
     /// can put the text in front of the user ([`Aurora::command_input`]) is the
     /// top of this call stack, so the value flows there and nowhere else.
-    pub(super) fn settle(&mut self, outcome: Outcome) -> Option<String> {
+    /// Read the two facts a completed command can destroy. See [`Before`].
+    fn before_command(&self) -> Before {
+        Before {
+            element: self.selected_entry().map(|entry| entry.element),
+            solids: referenced_solids(&self.state.document),
+        }
+    }
+
+    /// Put everything the app derives from the document back in step after a
+    /// command changed it, given what it looked like [`Before`].
+    ///
+    /// Three steps, and the middle one is the one that has always been here:
+    ///
+    /// 1. **The meshes of solids the document no longer references go.** A
+    ///    [`TessCache`](crate::kernel::tess::TessCache) entry cannot observe that
+    ///    its solid was removed — `tess.rs` says so, and
+    ///    [`App::delete_selection`] pays the same debt from the other direction
+    ///    — so a `Move`, whose kernel op consumes the source, would otherwise
+    ///    leave one mesh per move behind for the rest of the session. Dropping
+    ///    a mesh is never wrong: the next frame re-tessellates whatever is still
+    ///    drawn.
+    /// 2. **The adoption scan**, which is the one route from "the document
+    ///    changed" to "the GPU knows".
+    /// 3. **The selection follows the thing it was on, by
+    ///    [`ElementId`]** — `4.3`'s re-seat discipline, keyed differently on
+    ///    purpose. The gesture re-seats by [`SolidId`] because a drag knows
+    ///    which solid it produced; a typed command does not, and the *element*
+    ///    is what survives a transform that replaces its geometry. Without it
+    ///    every `Move` would deselect what it just moved and take the gumball
+    ///    off screen with it. A `Copy` re-seats nothing — the source's entry
+    ///    survives, so the *source* stays selected, which is what makes a second
+    ///    `Copy` from the same base point one command rather than a re-pick.
+    ///    (The gesture's rule is the other one, deliberately: an Alt-drag
+    ///    positions the copy, so the copy is what the user is holding.)
+    ///
+    /// The curve half is a **prune, not a follow**, and that is a limitation
+    /// this row states rather than hides: `Document` exposes no in-place curve
+    /// mutation, so a moved curve is a new [`DrawnCurveId`] and there is no
+    /// honest way to recognise it from here — inferring one from "the id that
+    /// appeared" would be a guess. The handle is generational, so the stale
+    /// selection is harmless (`2.9`); it is cleared so that what the panel says
+    /// is selected is something that exists.
+    fn follow_the_model(&mut self, before: &Before) {
+        let after = referenced_solids(&self.state.document);
+        for solid in before.solids.difference(&after) {
+            self.meshes.invalidate(*solid);
+        }
+        self.adopt_document_solids();
+
+        if before.element.is_some() && self.selected_entry().is_none() {
+            self.selection = self
+                .solids
+                .iter()
+                .find(|entry| Some(entry.element) == before.element)
+                .and_then(|entry| entry.object);
+        }
+        if self
+            .selected_curve
+            .is_some_and(|curve| self.state.document.curve(curve).is_none())
+        {
+            self.selected_curve = None;
+        }
+    }
+
+    pub(super) fn settle(&mut self, outcome: Outcome, before: &Before) -> Option<String> {
         // A tool that refuses to commit says why in the kernel's own terms
         // (`ToolError`), and the command has already ended by the time it does.
         // Logged rather than surfaced in the prompt: `PromptState::error` is the
@@ -447,7 +553,7 @@ impl App {
         // which solids the document references — which is the same condition the
         // runner takes its undo record on, and for the same reason.
         if matches!(outcome.commit, Some(Ok(Effect::Model))) {
-            self.adopt_document_solids();
+            self.follow_the_model(before);
         }
 
         // Three states are distinguishable here and only one of them is ours: a

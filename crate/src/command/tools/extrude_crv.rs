@@ -58,7 +58,7 @@
 //! sweeps downwards.
 
 use super::mint::{mint_extrusion, ElementOptions};
-use super::{Effect, Step, Tool, ToolError, Workspace};
+use super::{Effect, Selection, Step, Tool, ToolError, Workspace};
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
 use crate::model::{Document, DrawnCurve, DrawnCurveId};
@@ -167,8 +167,12 @@ impl Tool for ExtrudeCrv {
         self.options.set(key, value);
     }
 
-    fn set_selection(&mut self, curves: &[DrawnCurveId]) {
-        self.selection = curves.to_vec();
+    fn set_selection(&mut self, selection: Selection<'_>) {
+        // The curve half only: a selected *element* is already a solid, and
+        // sweeping one is not this command's meaning. `4.6` widened the
+        // hand-over to carry both kinds; ignoring the one it cannot use is the
+        // same answer this tool gives an empty selection.
+        self.selection = selection.curves.to_vec();
     }
 
     fn commit(&mut self, workspace: &mut Workspace<'_>) -> Result<Effect, ToolError> {
@@ -239,6 +243,16 @@ mod tests {
         fn volume(&self) -> f64 {
             let solid = self.only_element().solid().expect("geometry");
             self.state.topology.solid_volume(solid).expect("a solid")
+        }
+    }
+
+    /// A selection holding curves and no elements — every selection this tool
+    /// can act on, and the app's own state whenever a curve is picked (`2.9`
+    /// keeps the two slots exclusive).
+    fn curves(ids: &[DrawnCurveId]) -> Selection<'_> {
+        Selection {
+            curves: ids,
+            elements: &[],
         }
     }
 
@@ -431,7 +445,7 @@ mod tests {
         ]);
 
         let mut tool = ExtrudeCrv::default();
-        tool.set_selection(&[l]);
+        tool.set_selection(curves(&[l]));
         tool.advance(&Answer::Number(3.0));
         assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
         assert!(
@@ -460,6 +474,30 @@ mod tests {
         assert_eq!(id, square);
     }
 
+    /// A selected *element* is not a curve, and `4.6`'s widened hand-over does
+    /// not make it one: this tool reads the curve half of a [`Selection`] and
+    /// falls back exactly as it does with nothing selected.
+    #[test]
+    fn a_selected_element_is_not_a_curve_this_tool_sweeps() {
+        let mut bench = Bench::default();
+        bench.draw(&l_plan(0.0));
+        let element = bench.state.document.add_element(ElementClass::Wall);
+
+        let mut tool = ExtrudeCrv::default();
+        tool.set_selection(Selection {
+            curves: &[],
+            elements: &[element],
+        });
+        let Step::Ask(prompt) = tool.begin() else {
+            panic!("it asks for a distance");
+        };
+        assert_eq!(
+            prompt.message(),
+            "Extrusion distance for the last curve drawn"
+        );
+        assert_eq!(tool.selection, Vec::new(), "the element is not carried");
+    }
+
     /// The selected id is resolved against the document, not trusted: it names
     /// the curve it named at selection time or it names nothing.
     #[test]
@@ -486,7 +524,7 @@ mod tests {
         assert!(bench.state.document.remove_curve(doomed));
 
         let mut tool = ExtrudeCrv::default();
-        tool.set_selection(&[doomed]);
+        tool.set_selection(curves(&[doomed]));
         tool.advance(&Answer::Number(3.0));
 
         let before = bench.state.clone();
@@ -509,7 +547,7 @@ mod tests {
         let third = bench.draw(&[DVec3::ZERO, DVec3::new(3.0, 0.0, 0.0), DVec3::Y]);
 
         let mut tool = ExtrudeCrv::default();
-        tool.set_selection(&[first, second, third]);
+        tool.set_selection(curves(&[first, second, third]));
         tool.advance(&Answer::Number(3.0));
 
         let before = bench.state.clone();
@@ -541,7 +579,7 @@ mod tests {
         );
 
         let mut one_selected = ExtrudeCrv::default();
-        one_selected.set_selection(&[curve]);
+        one_selected.set_selection(curves(&[curve]));
         let Step::Ask(prompt) = one_selected.begin() else {
             panic!("it asks for a distance");
         };
@@ -551,7 +589,7 @@ mod tests {
         );
 
         let mut two_selected = ExtrudeCrv::default();
-        two_selected.set_selection(&[curve, curve]);
+        two_selected.set_selection(curves(&[curve, curve]));
         let Step::Ask(prompt) = two_selected.begin() else {
             panic!("it asks for a distance");
         };
@@ -573,7 +611,7 @@ mod tests {
 
         let before = bench.state.clone();
         let mut tool = ExtrudeCrv::default();
-        tool.set_selection(&[first, second]);
+        tool.set_selection(curves(&[first, second]));
         assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Nothing));
         assert_eq!(bench.state, before);
     }

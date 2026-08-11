@@ -232,8 +232,15 @@ fn ring(center: DVec3, radius: f64, start: DVec3, corners: usize) -> Vec<DVec3> 
 }
 
 impl Tool for Circle {
+    /// **The exact alias `c` is a debt `4.6` paid, not a preference** (D12, and
+    /// `1.6`'s `u` is the precedent this follows line for line). `c` resolved
+    /// this command by unique prefix from the day it was registered until
+    /// `Copy` joined the registry, at which point the prefix became ambiguous —
+    /// and D12 forbids withdrawing an input the user has already been taught.
+    /// The alias keeps yesterday's keystroke meaning what it meant; `co` is the
+    /// unambiguous prefix for the new verb, and `ci` still reaches this one.
     fn spec() -> CommandSpec {
-        CommandSpec::new("Circle")
+        CommandSpec::new("Circle").alias("c")
     }
 
     fn begin(&mut self) -> Step {
@@ -372,6 +379,10 @@ mod tests {
         let spec = Circle::spec();
         assert_eq!(spec.name(), "Circle");
         assert!(spec.options().is_empty());
+        // `4.6` registered `Copy`, which made `c` an ambiguous prefix. The
+        // alias is what keeps a keystroke the user already learned resolving to
+        // the command it always resolved to (D12); see `Tool::spec` above.
+        assert_eq!(spec.aliases(), ["c"]);
     }
 
     #[test]

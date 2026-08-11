@@ -7,12 +7,11 @@
 //! than a convention each of Phase 3's six tools re-implements.
 
 use super::mint::FeatureSeq;
-use super::{Effect, Step, Tool, ToolError, Workspace};
+use super::{Effect, Selection, Step, Tool, ToolError, Workspace};
 use crate::command::history::History;
 use crate::command::history::Snapshot;
 use crate::command::registry::{CommandId, Registry, RegistryError};
 use crate::command::session::{Answer, CommandEvent, Reply, Session};
-use crate::model::DrawnCurveId;
 
 /// The pieces a running command reads and writes, borrowed for one event.
 ///
@@ -33,19 +32,17 @@ pub struct ToolContext<'a> {
     /// The app's one issuer of feature ids.
     ///
     /// **Borrowed from the app, not owned here, and there must be exactly one
-    /// per `Topology`** — [`FeatureSeq`] says why, and this is the field `3.4`
-    /// has to wire: `wasm_api.rs` already keeps a `next_feature` counter for its
-    /// own `addExtrusion` path, and that counter is the one to hand over
-    /// (`FeatureSeq::resuming_at`). A runner with its own would mint
-    /// `FeatureId(1)` into a topology that already has one, giving two
-    /// derivations the same
+    /// per `Topology`** — [`FeatureSeq`] says why. `3.4` wired this to the app's
+    /// own sequence, which every minting path now shares (`wasm_api/objects.rs`
+    /// borrows it too). A runner with its own would mint `FeatureId(1)` into a
+    /// topology that already has one, giving two derivations the same
     /// [`PersistentName`](crate::kernel::topo::id::PersistentName)s.
     ///
     /// Not in [`Snapshot`], and therefore not rolled back by undo, which is the
     /// property that keeps a reissued name from ever naming different geometry.
     pub features: &'a mut FeatureSeq,
-    /// The drawn curves selected right now, handed to the starting tool through
-    /// [`Tool::set_selection`]. Task `3.11`.
+    /// What is selected right now, handed to the starting tool through
+    /// [`Tool::set_selection`]. Tasks `3.11` (curves) and `4.6` (elements).
     ///
     /// **Borrowed here rather than put on [`Workspace`], and the reason is
     /// ownership, not taste.** `Workspace` is also built by `wasm_api/objects.rs`
@@ -53,13 +50,20 @@ pub struct ToolContext<'a> {
     /// field there is an edit to a file this row does not own. It is the better
     /// home the day those two paths are one — a tool would then read the
     /// selection at commit rather than at start — and `2.13`, which deletes that
-    /// second path outright, is the row that makes the move free.
+    /// second path outright, is the row that makes the move free. **D80**
+    /// records the decision.
+    ///
+    /// **One [`Selection`] rather than a field per kind** (`4.6`): the two
+    /// slices arrive together, are handed over together, and a third kind is
+    /// then a field on that struct instead of a second thing for a call site to
+    /// forget.
     ///
     /// **Not in [`Snapshot`], so undo never replays it** (**D57**): the
     /// selection is app state pruned against the document, and a selection in
     /// the ring would make Ctrl+Z re-select. Empty is the ordinary case — no
-    /// selection at all — and every tool but `ExtrudeCrv` ignores it.
-    pub selected_curves: &'a [DrawnCurveId],
+    /// selection at all — and every tool but `ExtrudeCrv`, `Move` and `Copy`
+    /// ignores it.
+    pub selection: Selection<'a>,
 }
 
 /// What one event did.
@@ -107,7 +111,7 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
 /// use aurora::command::history::{History, Snapshot};
 /// use aurora::command::registry::Registry;
 /// use aurora::command::session::{CommandEvent, Mode, Session};
-/// use aurora::command::tools::{FeatureSeq, Line, ToolContext, ToolRunner};
+/// use aurora::command::tools::{FeatureSeq, Line, Selection, ToolContext, ToolRunner};
 /// use aurora::model::DrawnCurve;
 ///
 /// let mut registry = Registry::new();
@@ -125,7 +129,7 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
 ///         state: &mut state,
 ///         history: &mut history,
 ///         features: &mut features,
-///         selected_curves: &[],
+///         selection: Selection::default(),
 ///     };
 ///     runner.handle(CommandEvent::Input(input.to_string()), &mut ctx);
 /// }
@@ -280,9 +284,11 @@ impl ToolRunner {
         let mut tool = make();
         // Before `begin`, because `begin` composes the first prompt and `3.11`'s
         // prompt names the target it resolved. A tool that ignores the selection
-        // — every tool but `ExtrudeCrv` — takes the default no-op and cannot
-        // tell this call happened.
-        tool.set_selection(ctx.selected_curves);
+        // — every tool but `ExtrudeCrv`, `Move` and `Copy` — takes the default
+        // no-op and cannot tell this call happened, which is exactly why
+        // dropping this line is a silent failure and why two tests below fail
+        // without it.
+        tool.set_selection(ctx.selection);
         let step = tool.begin();
         self.active = Some(tool);
         self.step(step, ctx)
@@ -359,11 +365,12 @@ mod tests {
     use crate::command::tools::line::Line;
     use crate::command::tools::polyline::Polyline;
     use crate::command::tools::rectangle::Rectangle;
+    use crate::command::tools::transform::MoveTool;
     // The model's `Polyline` is the geometry; this module's `Polyline` is the
     // *tool*. The only two names in the crate that meet, and they meet only
     // here, in the file that drives every tool.
     use crate::model::Polyline as PolylineCurve;
-    use crate::model::{DrawnCurve, ElementClass};
+    use crate::model::{DrawnCurve, DrawnCurveId, ElementClass, ElementId};
     use glam::DVec3;
 
     /// A tool that asks nothing and changes the model: the `Mode::Running`
@@ -467,7 +474,11 @@ mod tests {
         features: FeatureSeq,
         /// What the app has selected. Empty unless a test says otherwise —
         /// which is the app's ordinary state, and `3.11`'s fallback path.
-        selection: Vec<DrawnCurveId>,
+        curves: Vec<DrawnCurveId>,
+        /// The object half of the same selection (`4.6`), kept apart for the
+        /// same reason the app keeps two slots: at most one of them is occupied
+        /// until `2.12`.
+        elements: Vec<ElementId>,
     }
 
     impl Bench {
@@ -492,6 +503,7 @@ mod tests {
             runner
                 .register::<ExtrudeCrv>(&mut registry)
                 .expect("ExtrudeCrv");
+            runner.register::<MoveTool>(&mut registry).expect("Move");
             registry
                 .insert(CommandSpec::new("Wall"))
                 .expect("a command with no tool");
@@ -503,7 +515,8 @@ mod tests {
                 state,
                 history,
                 features: FeatureSeq::new(),
-                selection: Vec::new(),
+                curves: Vec::new(),
+                elements: Vec::new(),
             }
         }
 
@@ -513,7 +526,10 @@ mod tests {
                 state: &mut self.state,
                 history: &mut self.history,
                 features: &mut self.features,
-                selected_curves: &self.selection,
+                selection: Selection {
+                    curves: &self.curves,
+                    elements: &self.elements,
+                },
             };
             self.runner.handle(event, &mut ctx)
         }
@@ -526,7 +542,10 @@ mod tests {
                 state: &mut self.state,
                 history: &mut self.history,
                 features: &mut self.features,
-                selected_curves: &self.selection,
+                selection: Selection {
+                    curves: &self.curves,
+                    elements: &self.elements,
+                },
             };
             self.runner
                 .answer(&Answer::Point(DVec3::new(x, y, z)), &mut ctx)
@@ -903,7 +922,7 @@ mod tests {
     /// newest one.
     ///
     /// The rule itself is `extrude_crv.rs`'s and tested there. What is pinned
-    /// here is the wiring — [`ToolContext::selected_curves`] handed over at
+    /// here is the wiring — [`ToolContext::selection`] handed over at
     /// [`ToolRunner::start`], before `begin` — because nothing else fails if the
     /// call is dropped: every tool's [`Tool::set_selection`] defaults to doing
     /// nothing, so a lost selection reads as "the user selected nothing" and the
@@ -927,7 +946,7 @@ mod tests {
         bench.input("0,0,0");
         bench.input("1,1,0");
 
-        bench.selection = vec![wanted];
+        bench.curves = vec![wanted];
         bench.input("ExtrudeCrv");
         let outcome = bench.input("3");
         assert_eq!(outcome.commit, Some(Ok(Effect::Model)), "{outcome:?}");
@@ -938,6 +957,69 @@ mod tests {
         assert!(
             (volume - 60.0).abs() < 1.0e-9,
             "the selected 5 x 4 swept 3 m, not the 1 x 1 drawn after it: {volume} m3"
+        );
+    }
+
+    /// The same seam, element half (`4.6`): a typed `Move` displaces the
+    /// element the app had selected, and takes exactly one record for it.
+    ///
+    /// Pinned separately from the curve half above because
+    /// [`Selection`] carries two slices and a hand-over could lose either one —
+    /// and because this is the half nothing else would notice: `Move` with a
+    /// dropped selection refuses with [`ToolError::NothingSelected`], which is
+    /// logged rather than raised, so the user sees a command that quietly did
+    /// nothing.
+    #[test]
+    fn the_object_selection_reaches_the_tool_that_starts() {
+        let mut bench = Bench::new();
+        bench.input("Box");
+        bench.input("0,0,0");
+        bench.input("4,3,0");
+        bench.input("2");
+        let (element, _) = bench
+            .state
+            .document
+            .elements()
+            .next()
+            .expect("the box is an element");
+        let volume = |bench: &Bench| {
+            let (_, element) = bench.state.document.elements().next().expect("one element");
+            let solid = element.solid().expect("geometry");
+            bench.state.topology.solid_volume(solid).expect("a solid")
+        };
+        let before = volume(&bench);
+        let records = bench.history.undo_depth();
+
+        bench.elements = vec![element];
+        bench.input("Move");
+        bench.input("0,0,0");
+        let outcome = bench.input("10,0,0");
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)), "{outcome:?}");
+
+        assert_eq!(bench.elements(), 1, "a move mints nothing");
+        assert!(
+            (volume(&bench) - before).abs() < 1.0e-9,
+            "the same block, ten metres along x"
+        );
+        assert_eq!(
+            bench.history.undo_depth(),
+            records + 1,
+            "one record for one completed command"
+        );
+
+        // And the same command with the selection dropped is the failure this
+        // test exists to catch: it refuses instead of moving anything.
+        bench.elements.clear();
+        let outcome = bench.input("Move");
+        assert_eq!(
+            outcome.commit,
+            Some(Err(ToolError::NothingSelected)),
+            "with nothing selected the command refuses in the turn it starts"
+        );
+        assert_eq!(
+            bench.session.mode(),
+            Mode::Idle,
+            "and leaves no mode behind"
         );
     }
 
@@ -960,7 +1042,7 @@ mod tests {
         );
         bench.input("");
 
-        bench.selection = vec![drawn];
+        bench.curves = vec![drawn];
         bench.input("ExtrudeCrv");
         assert_eq!(
             bench.session.prompt_state().message,

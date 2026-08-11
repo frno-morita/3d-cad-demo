@@ -95,10 +95,13 @@ use glam::DVec3;
 /// therefore borrowed through [`Workspace`], from whoever owns the app, rather
 /// than owned by the runner or stored in the model.
 ///
-/// **There must be exactly one per `Topology`.** `wasm_api.rs` already keeps a
-/// counter for its own `addExtrusion` path; wiring the tools to a *second* one
-/// would have both mint `FeatureId(1)` into one topology. That wiring is `3.4`'s
-/// — see the module docs of [`runner`](super::runner).
+/// **There must be exactly one per `Topology`.** Two issuers over one topology
+/// would both mint `FeatureId(1)` and hand two derivations one name. The app
+/// therefore holds a single `FeatureSeq` and lends it to every path that mints
+/// — `3.4` wired the tools to it, and `wasm_api/objects.rs` borrows the same one
+/// for the boundary's own call to [`mint_extrusion`]. (This paragraph used to
+/// name a `next_feature` counter belonging to an `addExtrusion` export; `2.13`
+/// deleted that export, and `IDEA-200` is the sweep of what still cites it.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FeatureSeq {
     next: u32,

@@ -1,0 +1,1 @@
+4.11	9	4.6,3.5	crate/src/model/curve.rs,crate/src/model/document.rs,crate/src/command/tools/transform.rs	A moved curve keeps its handle: the model has no in-place curve edit, so 4.6 Move rebuilds and removes -- the DrawnCurveId changes and the app selection is pruned, not followed -- brief in PLAN.d

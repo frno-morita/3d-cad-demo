@@ -1342,6 +1342,16 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       the gesture to the `Solid` through `transform_solid` and takes one undo
       record, so a save carries it, an object snap snaps where the object now is,
       and Ctrl+Z puts it back
+- [x] **Typed `Move` and `Copy`** (`4.6`, 2026-08-11) — the precise half of the
+      same family, and the first transform verbs the registry has ever held:
+      `crate/src/command/tools/transform.rs` asks for a base point and a second
+      point through `3.2`'s contract, so osnaps, Ortho and typed
+      absolute/relative coordinates all reach them unchanged (`r5,0,0` at the
+      second prompt *is* the typed distance). Both walk the selection
+      generically — elements and drawn curves, slices of each — so `2.12`'s set
+      arrives without editing them. A tool, not a performed command, because
+      only a running tool can be answered by a click. Rotate/Scale/Mirror/Array
+      reuse the acquisition (`Displace`) and are each their own row
 
 ### Phase 5 — Named CPlanes
 

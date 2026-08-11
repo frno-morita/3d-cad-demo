@@ -70,6 +70,7 @@ pub mod mint;
 pub mod polyline;
 pub mod rectangle;
 pub mod runner;
+pub mod transform;
 
 pub use boxes::BoxTool;
 pub use circle::Circle;
@@ -79,14 +80,65 @@ pub use mint::{ElementOptions, FeatureSeq};
 pub use polyline::Polyline;
 pub use rectangle::Rectangle;
 pub use runner::{Outcome, ToolContext, ToolRunner};
+pub use transform::{copy_element, CopyTool, MoveTool};
 
 use crate::command::history::Snapshot;
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
 use crate::kernel::ops::extrude::ExtrudeError;
+use crate::kernel::ops::transform::TransformError;
 use crate::kernel::tol::Tolerance;
-use crate::model::{CurveError, DrawnCurveId};
+use crate::model::{CurveError, DrawnCurveId, ElementId};
 use std::fmt;
+
+/// What was selected when a run started, handed to the tool by
+/// [`Tool::set_selection`]. Tasks `3.11` (curves) and `4.6` (elements).
+///
+/// **Slices, although the app's two slots hold at most one each.** `3.11` argued
+/// it for curves and the argument is unchanged for elements: `2.12` turns the
+/// selection into a *set*, and a tool that read an `Option` would have to be
+/// rewritten rather than re-read (**D12** — the extension is named and on the
+/// roadmap). It is also what makes a count refusal writable and testable today,
+/// instead of silently sweeping one of N.
+///
+/// **One struct rather than one trait method per kind, and that is this row's
+/// decision.** `3.11` shipped `set_selection(&[DrawnCurveId])`; `4.6` needs the
+/// element slot too, and a second hook would have been a second call for the
+/// runner to forget — the hazard `3.11` names in its own brief, doubled. A third
+/// kind (a sub-object pick, a point) is then a field here and not a third method
+/// every implementation ignores.
+///
+/// **Elements, not the app's `ObjectId`s.** A drawn object's id belongs to
+/// `scene`, which is wasm-gated (invariant 1) and unreachable from this module;
+/// the thing a tool transforms is a document [`Element`](crate::model::Element),
+/// and the app maps its own selection through
+/// `App::selected_entry().element` on the way in. That is also the honest
+/// direction: an [`ElementId`] survives the transform that replaces the
+/// element's solid, and an `ObjectId` does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selection<'a> {
+    /// The drawn curves selected right now. Empty is the ordinary case.
+    pub curves: &'a [DrawnCurveId],
+    /// The elements selected right now — the app's drawn objects, named the way
+    /// the document names them. Empty is the ordinary case.
+    pub elements: &'a [ElementId],
+}
+
+impl Selection<'_> {
+    /// Nothing at all is selected.
+    ///
+    /// A tool that transforms what is selected refuses on this rather than
+    /// asking questions whose answers it could not spend
+    /// ([`ToolError::NothingSelected`]).
+    pub const fn is_empty(&self) -> bool {
+        self.curves.is_empty() && self.elements.is_empty()
+    }
+
+    /// How many things are selected, of both kinds.
+    pub const fn len(&self) -> usize {
+        self.curves.len() + self.elements.len()
+    }
+}
 
 /// One drawing command's behaviour: what it is called, what it asks, and what it
 /// builds.
@@ -149,32 +201,28 @@ pub trait Tool: fmt::Debug {
         let _ = (key, value);
     }
 
-    /// Take the drawn curves selected when this run started. Task `3.11`.
+    /// Take what was selected when this run started. Tasks `3.11` and `4.6`.
     ///
-    /// **A slice, not an `Option`, and that is the whole design decision.** The
-    /// app's selection is one slot today
-    /// (`App::selected_curve: Option<DrawnCurveId>`, `2.9`'s parallel slot), so
-    /// every call site passes zero or one id — but `2.12` turns the selection
-    /// into a *set*, and a tool that reads an `Option` would then have to be
-    /// rewritten rather than re-read (**D12**; the extension is named and on the
-    /// roadmap, which is what invariant 8 asks for). It also makes the refusal
-    /// writable *and testable today*: `ExtrudeCrv` names the count it will not
-    /// take, instead of silently sweeping one of N — the same lie
-    /// `curves().last()` used to tell about which curve was meant.
+    /// [`Selection`] says why it is slices of both kinds rather than an
+    /// `Option` of one, and why the element half names elements and not the
+    /// app's drawn objects.
     ///
     /// **Called once, at [`ToolRunner::start`](runner::ToolRunner::start),
     /// before [`Tool::begin`]** — for the reason [`Tool::set_option`] gives
     /// above and one more: `begin` is where the first prompt is composed, so a
     /// tool that names its target in the prompt has to know the target before it
-    /// asks. Ids are *handles*, not curves: they are generational (invariant 7),
-    /// so a tool that keeps one until commit resolves it against the document
-    /// then, and refuses if the selection died in between rather than
-    /// substituting a different curve.
+    /// asks. Ids are *handles*, not geometry: they are generational (invariant
+    /// 7), so a tool that keeps one until commit resolves it against the
+    /// document then, and refuses if the selection died in between rather than
+    /// substituting a different curve or element.
     ///
-    /// Defaults to doing nothing: the five drawing tools build from points and
-    /// have no target to be told about.
-    fn set_selection(&mut self, curves: &[DrawnCurveId]) {
-        let _ = curves;
+    /// Defaults to doing nothing: the six drawing tools build from points and
+    /// have no target to be told about. That default is also the hazard —
+    /// a runner path that forgot this call would read as "nothing is selected"
+    /// and refuse silently — so both the curve and the element half are pinned
+    /// by runner tests that fail when the call is removed.
+    fn set_selection(&mut self, selection: Selection<'_>) {
+        let _ = selection;
     }
 
     /// Apply what was collected. Called exactly once, at the end of the run,
@@ -313,6 +361,50 @@ pub enum ToolError {
         /// The radius asked for, in metres.
         radius: f64,
     },
+    /// The command transforms what is selected, and nothing is. Task `4.6`.
+    ///
+    /// Refused at the *start* of the run rather than after two picks: `Move`
+    /// with nothing selected has no answer either question could change, and
+    /// Aurora has no "select objects" prompt mode to fall into (a click while a
+    /// command runs answers a point prompt, it does not select — `pointer.rs`
+    /// says so). Adding that mode later is additive; guessing a subject is not.
+    NothingSelected,
+    /// The selected element is no longer in the document, or holds no geometry
+    /// to transform. Task `4.6`.
+    ///
+    /// [`SelectedCurveGone`](ToolError::SelectedCurveGone)'s counterpart for the
+    /// object slot, and one variant for both cases because the user's move is
+    /// the same: select something again. An [`ElementId`] is generational
+    /// (invariant 7), so a selection that outlived its element — an undo taken
+    /// between starting the command and answering its prompt — resolves to
+    /// nothing rather than to whatever took the slot; an element with no solid
+    /// is unreachable from the app's own selection, which only ever names a
+    /// *drawn* object, and is refused rather than silently doing nothing.
+    SelectedObjectGone,
+    /// The kernel refused to transform the selection. Task `4.6`.
+    ///
+    /// Carried whole rather than flattened to a sentence, for the reason
+    /// [`Curve`](ToolError::Curve) and [`Extrude`](ToolError::Extrude) are: the
+    /// refusal quotes what it measured. Unreachable for a translation as things
+    /// stand — a displacement is finite, invertible and orientation-preserving —
+    /// except for
+    /// [`TransformError::AliasedName`](crate::kernel::ops::transform::TransformError::AliasedName),
+    /// which a `Copy` of a body assembled from more than one feature really does
+    /// produce. Rotate, Scale and Mirror reach the rest of the variants when
+    /// they land.
+    Transform(TransformError),
+    /// The selection is [`Provenance::Derived`](crate::model::Provenance), whose
+    /// geometry belongs to regeneration and not to a command (**D25**).
+    ///
+    /// The same refusal the gesture side gives (`wasm_api/gumball.rs`'s
+    /// `apply_move`), in the same terms:
+    /// [`Element::explode`](crate::model::Element::explode) is the documented
+    /// way to take ownership, and it is a command rather than a side effect of
+    /// moving something. Unreachable today — every element the app
+    /// mints is `Authored`, and Phase 7 is what mints the other kind — and
+    /// written now so that the day it is reachable it is a sentence rather than
+    /// a silent half-edit.
+    DerivedObject,
     /// Three points that fix no circle: they lie on one line, or two of them are
     /// one point, which is the same thing measured.
     NoCircleThrough {
@@ -365,6 +457,21 @@ impl fmt::Display for ToolError {
                 budget = crate::kernel::tess::ChordBudget::DEFAULT.sagitta(),
                 max = crate::kernel::tess::ChordBudget::MAX_SEGMENTS
             ),
+            Self::NothingSelected => write!(
+                f,
+                "this command transforms what is selected and nothing is; select an object or a \
+                 curve first"
+            ),
+            Self::SelectedObjectGone => write!(
+                f,
+                "the selected object is no longer in the document, or has no geometry; select an \
+                 object again"
+            ),
+            Self::Transform(error) => error.fmt(f),
+            Self::DerivedObject => write!(
+                f,
+                "a derived object cannot be transformed; explode it first"
+            ),
             Self::NoCircleThrough { deviation } => write!(
                 f,
                 "no circle passes through those three points: they are within {deviation} m of \
@@ -394,6 +501,12 @@ impl From<CurveError> for ToolError {
 impl From<ExtrudeError> for ToolError {
     fn from(error: ExtrudeError) -> Self {
         Self::Extrude(error)
+    }
+}
+
+impl From<TransformError> for ToolError {
+    fn from(error: TransformError) -> Self {
+        Self::Transform(error)
     }
 }
 
