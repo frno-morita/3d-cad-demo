@@ -1,4 +1,4 @@
-//! Exporting the model: meshes, and the drafting plan.
+//! Exporting the model: meshes, the drafting plan, and the building.
 //!
 //! # Mesh export: the same boundary, a different producer (`F4b`)
 //!
@@ -37,6 +37,27 @@
 //! pointer: the options travel *with the writer*, in the closure, so the shared
 //! seam keeps deciding one thing — which model an export is of — and gains
 //! nothing per format.
+//!
+//! # The BIM export, and the one value it needs that a snapshot does not hold
+//!
+//! [`exportIfc`](Aurora::export_ifc) is the fifth, and the only writer that asks
+//! this side for something beyond "which model": the document's
+//! [`DocumentId`](crate::persist::DocumentId), because every IFC GlobalId is
+//! derived from it. It rides the closure exactly as `exportDxf`'s options do —
+//! read from [`App::head`], the one identity the boundary holds — so
+//! [`App::export`] still knows nothing about it.
+//!
+//! **Read, never minted.** A document that has never been given an identity
+//! exports nothing: `persist::export_ifc` refuses
+//! [`DocumentId::NIL`](crate::persist::DocumentId) and its sentence says to save
+//! it, and the refusal crosses intact. Minting one here was the alternative and
+//! it is wrong twice over — an export is a read (above), so an export that wrote
+//! `head` would make `.ifc` the one format that changes the document; and the
+//! mint would have to happen in a call with no entropy and no clock, which is
+//! the whole reason `newDocument` takes both as arguments (`document`'s module
+//! header). The chrome mints at `newDocument` and every loaded file carries one,
+//! so the refusal is a boundary the app does not reach rather than a wall in
+//! front of the user.
 
 use wasm_bindgen::prelude::*;
 
@@ -51,11 +72,11 @@ impl App {
     /// Run one of `persist`'s writers over what is open (`F4b`, `F5b`).
     ///
     /// **The one place that decides which model an export is of**, and the
-    /// reason the four entry points below share it rather than each naming
+    /// reason the five entry points below share it rather than each naming
     /// `self.state`. Export-selected is the extension already on the roadmap
     /// (`2.3` owns selection): it changes *what is gathered*, so it arrives
-    /// here as an argument beside `write` and the four exports keep their
-    /// signatures. Four copies of `write(&self.state)` would make that a
+    /// here as an argument beside `write` and the five exports keep their
+    /// signatures. Five copies of `write(&self.state)` would make that a
     /// rewrite of each (**D12**).
     ///
     /// `impl FnOnce` rather than the `fn` pointer this took until `F5b`, which
@@ -181,6 +202,53 @@ impl Aurora {
         self.inner
             .borrow()
             .export(|snapshot| persist::export_dxf(snapshot, &options).map(String::into_bytes))
+            .map_err(js_error)
+    }
+
+    /// The whole document as IFC4 Reference View (`.ifc`) — the BIM tier, and
+    /// the richest thing this boundary can hand another tool (`F6b`).
+    ///
+    /// What it carries is `persist::export_ifc`'s to decide: the spatial
+    /// structure (project, site, building, one storey per level), each element
+    /// under its class's pinned IFC entity with its property sets, the
+    /// georeference when the document has one, and exact f64 boundary geometry
+    /// rather than a mesh. It is not a mesh export with more metadata — a
+    /// consumer opens it as a building.
+    ///
+    /// **Bytes, not a string**, for [`exportObj`](Aurora::export_obj)'s reason:
+    /// one destination path in the chrome for every format, whatever the
+    /// encoding underneath.
+    ///
+    /// # The [`DocumentId`](crate::persist::DocumentId) comes from [`App::head`]
+    ///
+    /// Not from an argument, and not minted here. Every GlobalId in the file is
+    /// a function of the document's identity, so two exports of *this* document
+    /// must derive the same ids — that is the whole point of a GlobalId, and it
+    /// is what lets a consultant diff this drop against the last one instead of
+    /// seeing every wall deleted and re-added. `head` is the identity the
+    /// boundary already keeps across saves (§4.3.6), so it is the only honest
+    /// source: a per-export random id would make two exports of one document
+    /// look like two different buildings, and an id from the chrome would be a
+    /// second place identity lives.
+    ///
+    /// A document that has no identity yet — `DocumentId::NIL`, which is what
+    /// [`App::head`] starts at — is **refused**, with
+    /// [`ExportError::NoDocumentIdentity`]'s own sentence telling the user to
+    /// save it. See the module header for why this call does not mint one
+    /// instead.
+    ///
+    /// Throws as [`exportGlb`](Aurora::export_glb) does, plus that refusal and
+    /// one more of IFC's own: an element whose solid has a curved edge, which
+    /// `IfcPolygonalFaceSet` cannot carry exactly and which the export declines
+    /// to chord silently.
+    #[wasm_bindgen(js_name = exportIfc)]
+    pub fn export_ifc(&self) -> Result<Vec<u8>, JsValue> {
+        let app = self.inner.borrow();
+        // Copied out before the closure, which borrows nothing of `app` itself:
+        // `DocumentId` is `Copy`, so this is a read of the header and not a
+        // second handle on it.
+        let document = app.head.document;
+        app.export(|snapshot| persist::export_ifc(snapshot, document).map(String::into_bytes))
             .map_err(js_error)
     }
 }

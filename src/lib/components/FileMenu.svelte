@@ -26,19 +26,24 @@
   // no install. Left uncorrected the sentence decides UI shape twice over on a
   // false premise (`F4b`'s three buttons, and the paragraph below).
   //
-  // Export is four more buttons (`F4b`, and DXF from `F5b`), for the same
-  // reason and with one extra: the alternative to a submenu is a dialog asking
-  // which format, and there is no dialog component here either. Narrow buttons
-  // under one icon say the same thing in one click instead of two. They are
-  // labelled by format rather than "Export…" because the format is the whole of
-  // the decision — the receiving tool has already named it.
+  // Export is five more buttons (`F4b`, DXF from `F5b`, IFC from `F6b`), for
+  // the same reason and with one extra: the alternative to a submenu is a
+  // dialog asking which format, and there is no dialog component here either.
+  // Narrow buttons under one icon say the same thing in one click instead of
+  // two. They are labelled by format rather than "Export…" because the format
+  // is the whole of the decision — the receiving tool has already named it.
   //
   // The absent dialog is why DXF exports on its defaults: its two options
   // (which fact names a layer, local or site coordinates) are arguments the
   // core takes and `state.svelte.ts` fills in, so a real options dialog goes in
   // front of this button without anything below the chrome changing. Per class
-  // and site coordinates are therefore not reachable from the UI yet, and the
-  // same wall is waiting for `F6b`.
+  // and site coordinates are therefore not reachable from the UI yet.
+  //
+  // IFC (`F6b`) does not join that wait: its writer takes no options at all,
+  // and the one value it needs — the document identity its GlobalIds derive
+  // from — is the core's own header rather than anything to ask the user for.
+  // The refusal it can throw ("save it to mint one") is the same
+  // `aurora.fileError` sentence every other file action reports below.
   //
   // Import is still deliberately absent from these buttons: the mesh formats
   // are lossy by construction and have no reader (`persist::export`'s header
@@ -103,14 +108,15 @@
   </Button>
 
   <!--
-    The export group, marked by one icon rather than by a repeated word: four
-    buttons reading "Export glTF / Export OBJ / Export STL / Export DXF" spend
-    the toolbar's width saying the same thing four times.
+    The export group, marked by one icon rather than by a repeated word: five
+    buttons reading "Export IFC / Export glTF / …" spend the toolbar's width
+    saying the same thing five times.
 
     `title` on the wrapper as well as on each button, so the icon is not a
     mystery to a pointer that lands on it. Each button's own `title` is where
-    the difference lives, and it is load-bearing for DXF: it is the only one of
-    the four that exports a 2D plan rather than the model.
+    the difference lives, and it is load-bearing at both ends of the row: IFC
+    is the only one that exports the building rather than its surfaces, and DXF
+    the only one that exports a 2D plan rather than the model.
   -->
   <span class="ml-1 flex items-center gap-1" title="Export the model for another tool">
     <Share class="text-muted-foreground size-3.5" aria-hidden="true" />

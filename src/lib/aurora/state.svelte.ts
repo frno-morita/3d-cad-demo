@@ -594,7 +594,7 @@ export interface RecoveryOffer {
 export type RestoreDocument = () => Promise<PickedFile | null>;
 
 // ---------------------------------------------------------------------------
-// The exports (`F4b`, and the drafting tier `F5b`)
+// The exports (`F4b`, the drafting tier `F5b`, the BIM tier `F6b`)
 // ---------------------------------------------------------------------------
 
 /**
@@ -635,18 +635,40 @@ export interface ModelExport {
 }
 
 /**
- * The four, in the order the menu shows them: the mesh tier richest first, then
- * the drafting tier.
+ * The five, in the order the menu shows them: the BIM tier, then the mesh tier
+ * richest first, then the drafting tier.
  *
- * glTF leads because it is the only one that carries what the document knows
- * about an object — its name, its IFC class, its property sets — so it is the
- * right default for anyone who has not already been told which format they
- * need. OBJ and STL are there because a receiving tool asks for them by name.
- * DXF is last because it is a different thing rather than a poorer one: a 2D
- * plan, which is what a consultant asks for and what none of the other three
- * can be.
+ * **IFC leads since `F6b`**, and it displaces glTF for glTF's own reason one
+ * step further: it is the only export that hands over the *building* rather
+ * than a picture of it — spatial structure, classes, property sets and
+ * GlobalIds a consultant can diff one drop against the next by. That is what
+ * the receiving tool in this trade opens, so it is the right default for anyone
+ * who has not already been told which format they need.
+ *
+ * glTF follows because it is the richest of the meshes: names and IFC types
+ * survive it, which is what makes it the one to hand a visualiser. OBJ and STL
+ * are there because a receiving tool asks for them by name. DXF is last because
+ * it is a different thing rather than a poorer one: a 2D plan, which is what a
+ * consultant asks for and what none of the others can be.
  */
 export const MODEL_EXPORTS: readonly ModelExport[] = [
+  {
+    label: "IFC",
+    title:
+      "Export the building as IFC4 Reference View: storeys, IFC classes, property sets " +
+      "and exact geometry, with GlobalIds that are stable across exports",
+    // `model/step` is the registered type for ISO 10303-21 physical files,
+    // which an IFC-SPF file is — there is no registered `*/ifc` — so it is what
+    // the picker filters on beside the extension the user recognises.
+    format: { extension: ".ifc", description: "IFC4 (STEP Part 21)", mime: "model/step" },
+    // No options, and no dialog owed: unlike DXF this writer takes nothing from
+    // the chrome. The one value it needs — the document's identity, which every
+    // GlobalId derives from — is read from the core's own header rather than
+    // passed from here, so there is no second place identity lives. A document
+    // that has never had one refuses with a sentence saying to save it, which
+    // the boot path makes unreachable: `newDocument` mints one.
+    write: (aurora) => aurora.exportIfc(),
+  },
   {
     label: "glTF",
     title: "Export the visible model as glTF 2.0 binary, with element names and IFC types",
