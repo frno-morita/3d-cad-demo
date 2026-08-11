@@ -1,4 +1,4 @@
-### TOOL-81 — waive the TOOL-70/71/72 mint-stale findings (burned 2026-08-11)
+### TOOL-81 — waive the TOOL-70/71/72 mint-stale findings (burned 2026-08-11) … done 2026-08-11, NO EDIT
 
 **Evidence.** airglow.20260811-082751-87a (the 1.8 session) minted TOOL-70,
 TOOL-71 and TOOL-72 at 08:44:39-40Z for two wasm_api defect rows it could not
@@ -29,3 +29,15 @@ mechanism landed first and lint is already green without these lines, verify
 that and complete this row with no edit, saying so — do not paste waivers a
 green lint does not need. If the findings are live, this paste is the fix
 regardless of TOOL-80's state.
+
+**Outcome (2026-08-11): the "no edit" branch, verified.** TOOL-80 landed first
+and recorded all three burns — `refs/aurora/burns/TOOL-70|71|72`, written by
+keogram.20260811-121604-e8f, reasons naming airglow's 1.8 — so `.aurora/waivers`
+is untouched and the three lines above were never pasted. Verified at the code,
+not from the queue block: `scripts/task.sh#lint` tests `gid in burnby` BEFORE
+the same-day check and before the `mint-stale` finding, and `continue`s, so a
+burn answers at **any** age — 2026-08-12 included, which was the date this row
+was waiting for. Both passes read `0 finding(s)` and the three ids print as
+queue-block notes. Nothing here is owed later: had the waiver lines existed,
+that same branch keeps them legal (`bkeep`) and flags them redundant rather
+than turning them stale-waiver red.
