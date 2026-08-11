@@ -977,9 +977,21 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       Done 2026-08-08 (`1.3`): the boundary plus a line the user can type into.
       The autocomplete dropdown, ArrowUp history, clickable option chips and
       global keydown focus-on-type were explicitly **out** of that row. Focus-
-      on-type shipped with `2.7` (2026-08-10); the other three still have no
-      row of their own — they are affordances over `PromptState` and need no
-      further Rust.
+      on-type shipped with `2.7` (2026-08-10) and the other three with `1.11`
+      (2026-08-11); the list is closed.
+  - [x] **`1.11` history, completion and chips** — `CommandLine.svelte`, and
+        nothing else. Done 2026-08-11. ArrowUp/ArrowDown walk this session's
+        idle submissions, the keyword row is buttons that submit their own
+        text, and typing offers a prefix-filtered dropdown over the same list
+        (Tab or Enter takes the selected row). **No Rust, no
+        `state.svelte.ts`, no `AppShell.svelte`**: all of it reads the
+        `PromptState` mirror the component already had, and the D12 seam for
+        idle command-*name* completion is a prop with an empty default
+        (`src/lib/components/CommandLine.svelte#commandNames`), so the future
+        registry-listing export slots in without a rewrite. The filter chooses
+        what to **show**; `registry`'s `Match` stays the only thing that
+        decides what an input **means**, which is why a chosen completion
+        submits the candidate's full text. See `PLAN.d/1.11.md`.
 
 ### Phase 2 — Selection
 
