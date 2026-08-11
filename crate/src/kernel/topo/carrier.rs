@@ -20,13 +20,24 @@
 //! Matching on a variant outside this module is possible but should be rare:
 //! the trait impls below dispatch for you, and code that matches will need a new
 //! arm every time the roadmap above lands.
+//!
+//! Where dispatch cannot be a trait impl it is an **inherent method here
+//! anyway**, for that reason and not for tidiness.
+//! [`Curve::try_transform`] and [`Surface::try_transform`] are the worked
+//! example: mapping a carrier through a [`DAffine3`] can *fail* — an arc under
+//! a shear is an ellipse — and [`Transformed`] has no failure channel, so
+//! `ops/transform.rs` matched these variants from outside until `0.4n` moved
+//! the arms beside the variants they answer for. A
+//! new variant now fails to compile in one place instead of quietly taking a
+//! wrong arm, and the next caller (a copy, a mirror, a `Wire` transform) writes
+//! no match of its own.
 
 use crate::kernel::geom::{Arc, Line2, Line3, Plane};
 use crate::kernel::geotrait::{
-    Invertible, ParametricCurve, ParametricSurface, SearchNearestParameter,
+    Invertible, ParametricCurve, ParametricSurface, SearchNearestParameter, Transformed,
 };
 use crate::kernel::tol::Tolerance;
-use glam::{DVec2, DVec3};
+use glam::{DAffine3, DVec2, DVec3};
 
 /// Iteration budget handed to [`SearchNearestParameter`] by the queries in this
 /// module.
@@ -107,6 +118,31 @@ impl Curve {
         (0..count)
             .map(|i| start + (end - start) * (i as f64 / steps))
             .collect()
+    }
+
+    /// The image of the curve under `trans`, or `None` when this kernel has no
+    /// variant that can hold it.
+    ///
+    /// **Fallible even though one arm never fails**, and that is a property of
+    /// the *enum*, not of today's variant list: [`Line3`] survives any affine,
+    /// [`Arc`] survives only a similarity — a shear or a non-uniform scale maps
+    /// a circle to an ellipse, which no variant here represents. A caller
+    /// therefore handles a refusal once and keeps handling it when the next
+    /// variant lands.
+    ///
+    /// Deliberately **not** an impl of [`Transformed`]: that trait has no
+    /// failure channel, which is exactly why [`Arc`] does not implement it
+    /// either (see [`Arc::try_transform`]).
+    ///
+    /// Degeneracy is *not* checked here. An image within tolerance of a point is
+    /// representable — it is the topology's business whether an edge may carry
+    /// it — so the caller asks [`Curve::is_degenerate`] separately and decides
+    /// what a collapsed carrier means for the entity holding it.
+    pub fn try_transform(&self, trans: DAffine3, tol: &Tolerance) -> Option<Self> {
+        match self {
+            Self::Line(line) => Some(Self::Line(line.transformed(trans))),
+            Self::Arc(arc) => arc.try_transform(trans, tol).map(Self::Arc),
+        }
     }
 }
 
@@ -240,6 +276,38 @@ impl Surface {
         let (u, v) = self.search_nearest_parameter(point, None, tol, SEARCH_TRIALS)?;
         let d = (self.subs(u, v) - point).length();
         d.is_finite().then_some(d)
+    }
+
+    /// The image of the surface under `trans`, or `None` when this kernel has no
+    /// variant that can hold it.
+    ///
+    /// **Fallible although its only arm today is total** — any invertible affine
+    /// maps a plane to a plane, which is why [`Plane`] implements
+    /// [`Transformed`] and [`Arc`] does
+    /// not. The *enum*'s signature answers for the roadmap this module names,
+    /// not for today's variant list: a cylindrical surface under a non-uniform
+    /// scale is an elliptic cylinder, exactly as an arc under one is an ellipse.
+    /// Widening a total return to a fallible one later would break every caller,
+    /// so the failure channel is opened now and left unused (invariant 8).
+    ///
+    /// `_tol` is taken for the same reason and is unused for the same one: the
+    /// arm that first refuses will decide it by a tolerant comparison — a
+    /// similarity test on the transform, as [`Arc::try_transform`] already does
+    /// — and a tolerance reaching that arm by parameter is what invariant 4
+    /// requires.
+    ///
+    /// Degeneracy is not checked here; see [`Curve::try_transform`], and use
+    /// [`Surface::is_degenerate`].
+    ///
+    /// The extension this leaves room for beyond a variant: the first surface
+    /// whose parameterisation is *not* affine-natural also invalidates the
+    /// pcurves drawn in it, which wants a `PCurve::try_transform` beside these
+    /// two rather than arithmetic here — a pcurve belongs to an edge use, not to
+    /// the surface.
+    pub fn try_transform(&self, trans: DAffine3, _tol: &Tolerance) -> Option<Self> {
+        match self {
+            Self::Plane(plane) => Some(Self::Plane(plane.transformed(trans))),
+        }
     }
 }
 
@@ -445,6 +513,96 @@ mod tests {
         assert_eq!(pcurve.inverse().subs(0.0), DVec2::splat(1.0));
         assert_eq!(pcurve.der(0.0), DVec2::splat(1.0));
         assert_eq!(pcurve.der2(0.0), DVec2::ZERO);
+    }
+
+    /// `try_transform` must reach the wrapped geometry's own rule, not a
+    /// per-enum approximation of it: a segment's image is the image of its two
+    /// endpoints under **any** invertible affine, and an arc's is a circle only
+    /// under a similarity. Asserted as the commuting identity
+    /// `T(c.subs(t)) == c'.subs(t)`, which is what a face validating against a
+    /// moved edge actually depends on.
+    #[test]
+    fn transforming_a_curve_commutes_with_evaluating_it() {
+        let t = tol();
+        let shear = DAffine3::from_scale(DVec3::new(1.0, 2.0, 3.0))
+            * DAffine3::from_translation(DVec3::new(-4.0, 6.0, 1.0));
+        let line = segment();
+        let moved = line.try_transform(shear, &t).expect("a segment survives");
+        for p in [0.0, 0.25, 1.0] {
+            let expected = shear.transform_point3(line.subs(p));
+            assert!((moved.subs(p) - expected).length() < 1e-12);
+        }
+
+        // A similarity: the arc's image is an arc, of the scaled radius.
+        let arc = quarter();
+        let similarity = DAffine3::from_scale(DVec3::splat(3.0))
+            * DAffine3::from_rotation_z(FRAC_PI_2)
+            * DAffine3::from_translation(DVec3::X);
+        let moved = arc.try_transform(similarity, &t).expect("a similarity");
+        for p in [0.0, FRAC_PI_2 * 0.5, FRAC_PI_2] {
+            let expected = similarity.transform_point3(arc.subs(p));
+            assert!(
+                (moved.subs(p) - expected).length() < 1e-12,
+                "{} vs {expected}",
+                moved.subs(p)
+            );
+        }
+    }
+
+    /// The failure channel is real, not decorative: an arc under a non-uniform
+    /// scale is an *ellipse*, and no variant here holds one. A caller that
+    /// unwrapped this would silently store a circle where the truth is an
+    /// ellipse — the reason the enum's method is fallible even though `Line3`'s
+    /// arm never fails.
+    #[test]
+    fn a_curve_with_no_representable_image_is_refused() {
+        let t = tol();
+        assert!(
+            quarter()
+                .try_transform(DAffine3::from_scale(DVec3::new(1.0, 2.0, 1.0)), &t)
+                .is_none(),
+            "a non-uniform scale maps a circle to an ellipse"
+        );
+        assert!(
+            quarter()
+                .try_transform(
+                    DAffine3::from_cols(DVec3::X, DVec3::new(0.9, 1.0, 0.0), DVec3::Z, DVec3::ZERO),
+                    &t
+                )
+                .is_none(),
+            "and so does a shear"
+        );
+        // The same transforms leave a straight edge perfectly representable.
+        assert!(segment()
+            .try_transform(DAffine3::from_scale(DVec3::new(1.0, 2.0, 1.0)), &t)
+            .is_some());
+    }
+
+    /// A surface's image is a surface under anything invertible today — a plane
+    /// maps to a plane under shear and non-uniform scale alike — and the same
+    /// commuting identity is what makes an edge's pcurve survive the move
+    /// untouched (`ops/transform.rs` states the algebra and pins it too).
+    #[test]
+    fn transforming_a_plane_preserves_its_parameterisation() {
+        let t = tol();
+        let surface = Surface::Plane(
+            Plane::new(
+                DVec3::new(1.0, 2.0, 3.0),
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(0.5, 1.5, 0.0),
+                &t,
+            )
+            .expect("independent axes"),
+        );
+        let trans = DAffine3::from_scale(DVec3::new(1.0, 2.0, 3.0))
+            * DAffine3::from_rotation_x(FRAC_PI_2)
+            * DAffine3::from_translation(DVec3::new(-4.0, 6.0, 1.0));
+        let moved = surface.try_transform(trans, &t).expect("a plane survives");
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-2.5, 7.25)] {
+            let expected = trans.transform_point3(surface.subs(u, v));
+            assert!((moved.subs(u, v) - expected).length() < 1e-12);
+        }
+        assert!(!moved.is_degenerate(&t));
     }
 
     /// Carriers are stored inside a `Solid`, which is cloned for every undo

@@ -68,9 +68,10 @@
 //! image of the point the original assigned it to. Pcurves are therefore copied
 //! verbatim, and a test pins the identity above rather than the copying. The
 //! first surface whose parameterisation is *not* affine-natural (a cylinder's
-//! angular `u`, under a non-uniform scale) will need a pcurve arm here; it will
-//! also need a `Surface` variant that does not exist yet, so the two arrive
-//! together.
+//! angular `u`, under a non-uniform scale) will need a pcurve mapped rather than
+//! copied; it will also need a `Surface` variant that does not exist yet, so the
+//! two arrive together — and the mapping belongs beside the variants, as a
+//! `PCurve::try_transform` in `topo/carrier.rs` (`0.4n`), not as a match here.
 //!
 //! # What it refuses
 //!
@@ -89,9 +90,12 @@
 //!   an input later is backwards-compatible; changing what an accepted input
 //!   *means* is not (invariant 8), so it is refused today.
 //! - **An [`Arc`](crate::kernel::geom::Arc) under anything but a similarity**,
-//!   which is [`Arc::try_transform`](crate::kernel::geom::Arc::try_transform)'s
-//!   refusal passed straight through: a shear or a non-uniform scale maps a
-//!   circle to an ellipse, and no [`Curve`] variant can hold one.
+//!   which is [`Curve::try_transform`]'s refusal — [`Arc::try_transform`](crate::kernel::geom::Arc::try_transform)'s,
+//!   one dispatch on — passed straight through: a shear or a non-uniform scale
+//!   maps a circle to an ellipse, and no [`Curve`] variant can hold one. This
+//!   module asks the carriers for their images and never matches their variants;
+//!   which carriers *have* images is `topo/carrier.rs`'s question, so a variant
+//!   landing there needs no arm here.
 //!
 //! # Nothing is built until everything is checked
 //!
@@ -107,7 +111,6 @@
 //! [`Edge`]: crate::kernel::topo::Edge
 //! [`Face`]: crate::kernel::topo::Face
 
-use crate::kernel::geotrait::Transformed;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::carrier::{Curve, PCurve, Surface};
 use crate::kernel::topo::entity::{EdgeUse, Orientation};
@@ -294,30 +297,6 @@ fn admissible(trans: DAffine3, tol: &Tolerance) -> Result<(), TransformError> {
     Ok(())
 }
 
-/// The image of `curve`, or `None` when the kernel cannot represent it.
-///
-/// The match is the one `carrier.rs` warns is possible but should be rare, and
-/// it is here rather than there because this row does not own that file. It
-/// wants to move: `Curve::try_transform` would put the arm beside the variant
-/// it belongs to, and would then be one call for every future caller (a copy, a
-/// mirror, a `Wire` transform) instead of one match each.
-fn transform_curve(curve: &Curve, trans: DAffine3, tol: &Tolerance) -> Option<Curve> {
-    match curve {
-        Curve::Line(line) => Some(Curve::Line(line.transformed(trans))),
-        // Fallible where `Line3`'s is not: a circle under a shear or a
-        // non-uniform scale is an ellipse, and `Arc` cannot hold one.
-        Curve::Arc(arc) => arc.try_transform(trans, tol).map(Curve::Arc),
-    }
-}
-
-/// The image of `surface`. Total today — any invertible affine maps a plane to a
-/// plane — and a `match` for the same reason as [`transform_curve`].
-fn transform_surface(surface: &Surface, trans: DAffine3) -> Surface {
-    match surface {
-        Surface::Plane(plane) => Surface::Plane(plane.transformed(trans)),
-    }
-}
-
 /// One edge use, with its edge handle still in the *source* id space.
 struct PlannedUse {
     edge: EdgeId,
@@ -421,11 +400,19 @@ impl Plan {
         let face = topo.face(face_id).ok_or(TransformError::BrokenReference {
             entity: EntityRef::Face(face_id),
         })?;
-        let surface = transform_surface(face.surface(), trans);
+        // `Surface::try_transform` refuses nothing today — a plane survives any
+        // invertible affine — but its signature answers for the roadmap, so the
+        // refusal is handled rather than unwrapped. `Collapsed` is the honest
+        // report while the only way to reach it is a face with no image under
+        // an *admissible* transform; the row that lands the first refusing
+        // surface variant decides whether it earns its own variant, the way
+        // `UnrepresentableCurve` does for `Arc`.
+        let collapsed = TransformError::Collapsed {
+            entity: EntityRef::Face(face_id),
+        };
+        let surface = face.surface().try_transform(trans, tol).ok_or(collapsed)?;
         if surface.is_degenerate(tol) {
-            return Err(TransformError::Collapsed {
-                entity: EntityRef::Face(face_id),
-            });
+            return Err(collapsed);
         }
         self.faces.insert(
             face_id,
@@ -489,7 +476,9 @@ impl Plan {
         let edge = topo.edge(edge_id).ok_or(TransformError::BrokenReference {
             entity: EntityRef::Edge(edge_id),
         })?;
-        let curve = transform_curve(edge.curve(), trans, tol)
+        let curve = edge
+            .curve()
+            .try_transform(trans, tol)
             .ok_or(TransformError::UnrepresentableCurve { edge: edge_id })?;
         if curve.is_degenerate(tol) {
             return Err(TransformError::Collapsed {
@@ -637,7 +626,7 @@ mod tests {
     use crate::kernel::topo::validate_solid;
     use glam::{DMat3, DVec2};
     use std::collections::BTreeSet;
-    use std::f64::consts::FRAC_PI_3;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3};
 
     fn tol() -> Tolerance {
         Tolerance::default()
@@ -938,40 +927,89 @@ mod tests {
         assert!(admissible(DAffine3::from_scale(DVec3::new(1e-6, 1e-6, 1e-6)), &tol()).is_ok());
     }
 
-    /// An arc's image is an arc only under a similarity. The refusal is
-    /// `Arc::try_transform`'s, passed through — tested on the helper because
-    /// `extrude` cannot build an arc-sided solid yet (it reserves the form), so
-    /// there is no fixture to reach the arm through.
-    #[test]
-    fn an_arc_survives_a_similarity_and_refuses_a_shear() {
+    /// A quarter-arc edge from `(2, 0, 0)` to `(0, 2, 0)`, closed by a straight
+    /// chord, on the plane `z = 0`. Built by hand because `extrude` cannot make
+    /// an arc-sided solid yet — it reserves the form — so there is no shared
+    /// fixture that reaches the fallible arm of `Curve::try_transform`. Nothing
+    /// here is asked to validate: `Plan` walks the topology it is given.
+    fn arc_edged_solid() -> (Topology, SolidId, EdgeId) {
         let t = tol();
-        let arc = Curve::Arc(
-            Arc::new(DVec3::ZERO, 2.0, DVec3::X, DVec3::Z, (0.0, FRAC_PI_3), &t)
-                .expect("valid arc"),
+        let mut topo = Topology::new();
+        let name = PersistentName::new(FeatureId::new(1), NameRole::Body);
+        let (from, to) = (DVec3::new(2.0, 0.0, 0.0), DVec3::new(0.0, 2.0, 0.0));
+        let (a, b) = (topo.add_vertex(from, name), topo.add_vertex(to, name));
+        let arc = Arc::new(DVec3::ZERO, 2.0, DVec3::X, DVec3::Z, (0.0, FRAC_PI_2), &t)
+            .expect("valid arc");
+        let curved = topo
+            .add_edge(a, b, Curve::Arc(arc), name)
+            .expect("live vertices");
+        let chord = topo
+            .add_edge(b, a, Curve::Line(Line3::new(to, from)), name)
+            .expect("live vertices");
+        let boundary = topo
+            .add_loop(vec![
+                EdgeUse::new(curved, Orientation::Forward),
+                EdgeUse::new(chord, Orientation::Forward),
+            ])
+            .expect("live edges");
+        let surface = Surface::Plane(
+            Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &t).expect("independent axes"),
         );
+        let face = topo
+            .add_face(surface, Orientation::Forward, boundary, vec![], name)
+            .expect("live loop");
+        let shell = topo.add_shell(vec![face]).expect("live face");
+        let solid = topo.add_solid(shell, vec![], name).expect("live shell");
+        (topo, solid, curved)
+    }
+
+    /// An arc's image is an arc only under a similarity, and the refusal is
+    /// `Curve::try_transform`'s reported against **the edge that carried it** —
+    /// which is the whole value of `UnrepresentableCurve` over a bare "no".
+    /// A straight edge in the same loop survives the same transform, so the
+    /// refusal is the carrier's and not the operation's.
+    #[test]
+    fn an_arc_edge_refuses_a_non_similarity_and_names_itself() {
+        let t = tol();
+        let (mut topo, solid, curved) = arc_edged_solid();
+        let untouched = topo.clone();
+        assert_eq!(
+            transform_solid(
+                &mut topo,
+                solid,
+                DAffine3::from_scale(DVec3::new(1.0, 2.0, 1.0)),
+                &t
+            ),
+            Err(TransformError::UnrepresentableCurve { edge: curved }),
+            "a non-uniform scale maps the circle to an ellipse, which no Curve \
+             variant holds"
+        );
+        assert_eq!(
+            topo, untouched,
+            "and nothing was built on the way to saying so"
+        );
+
+        // The same solid under a similarity: accepted, points and all.
         let similarity = DAffine3::from_scale(DVec3::splat(3.0))
             * DAffine3::from_rotation_z(FRAC_PI_3)
             * DAffine3::from_translation(DVec3::X);
-        match transform_curve(&arc, similarity, &t) {
-            Some(Curve::Arc(moved)) => assert!((moved.radius() - 6.0).abs() < 1e-12),
-            other => panic!("a similarity maps a circle to a circle: {other:?}"),
+        let mut expected: Vec<DVec3> = points(&topo, solid)
+            .into_iter()
+            .map(|p| similarity.transform_point3(p))
+            .collect();
+        expected.sort_by(|a, b| a.to_array().partial_cmp(&b.to_array()).expect("finite"));
+        let moved = transform_solid(&mut topo, solid, similarity, &t).expect("a similarity");
+        for (got, expected) in points(&topo, moved).iter().zip(&expected) {
+            assert!((*got - *expected).length() < 1e-12, "{got} vs {expected}");
         }
-        assert!(
-            transform_curve(&arc, DAffine3::from_scale(DVec3::new(1.0, 2.0, 1.0)), &t).is_none(),
-            "a non-uniform scale maps it to an ellipse, which has no Curve variant"
-        );
-        // A straight edge, by contrast, survives anything invertible.
-        let line = Curve::Line(Line3::new(DVec3::ZERO, DVec3::X));
-        assert!(
-            transform_curve(&line, DAffine3::from_scale(DVec3::new(1.0, 2.0, 3.0)), &t).is_some()
-        );
     }
 
     /// **Why pcurves are copied and not recomputed.** A plane's parameterisation
     /// commutes with any affine — `T(P.subs(u, v)) == P'.subs(u, v)` — so a
     /// curve in `(u, v)` still traces the image of the curve it traced before.
     /// The day that stops holding (a cylinder's angular `u` under a non-uniform
-    /// scale) this test fails and `transform_surface` needs a pcurve arm.
+    /// scale) this test fails and the pcurves planned below need mapping of
+    /// their own — a `PCurve::try_transform` beside `Surface::try_transform`.
     #[test]
     fn a_plane_transform_preserves_its_parameterisation() {
         let t = tol();
@@ -987,7 +1025,9 @@ mod tests {
         let trans = DAffine3::from_scale(DVec3::new(1.0, 2.0, 3.0))
             * DAffine3::from_rotation_x(FRAC_PI_3)
             * DAffine3::from_translation(DVec3::new(-4.0, 6.0, 1.0));
-        let moved = transform_surface(&plane, trans);
+        let moved = plane
+            .try_transform(trans, &t)
+            .expect("a plane survives any invertible affine");
         for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-2.5, 7.25)] {
             let expected = trans.transform_point3(plane.subs(u, v));
             assert!(
