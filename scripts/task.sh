@@ -171,6 +171,13 @@ Workspaces:  ../aurora-work/<id> -- each session works in its OWN worktree
              fast-forwards it to the landed line and SWEEPS landed, clean,
              claim-free workspaces (TOOL-66) -- each holds ~1GB of build
              cache, so reclamation is the default, not a chore.
+Fused ends:  `start <id> <who>` = session + claim + workspace; `finish <id>
+             <who> -m "..."` = commit + land + the D18 queue block (TOOL-76).
+             Thin sequencers over the commands below, whose refusals and exit
+             codes they keep exactly; the split forms stay for every step
+             that is not a whole opening or close. `done` is never fused --
+             its value is the fix-and-re-run loop -- and neither is
+             `land --continue`, which is a conversation with your editor.
 
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
@@ -179,6 +186,7 @@ Usage:
   scripts/task.sh status --full             # ...every done row listed too (TOOL-73)
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh next --full               # ...and on an idle board, the full table
+  scripts/task.sh start <id> <who>          # session+claim+workspace in ONE call (TOOL-76)
   scripts/task.sh claim <id> [who]          # atomically claim a task
   scripts/task.sh workspace <id> [who]      # create/attach the task's worktree (D75)
   scripts/task.sh workspace list            # every workspace and its state
@@ -188,6 +196,7 @@ Usage:
   scripts/task.sh done <id> --wait [secs]   # re-verify while the break is outside your claim
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
   scripts/task.sh release <id> [who]        # abandon a claim
+  scripts/task.sh finish <id> [who] -m "..." # commit+land+queue block in ONE call (TOOL-76)
   scripts/task.sh commit <id> [who] -m "..." # the finishing commit (whole tree, D75)
   scripts/task.sh land <id> [who]           # publish to the integration line (D75)
   scripts/task.sh land <id> --continue      # a conflicted land, resolved in place (TOOL-67)
@@ -2909,6 +2918,13 @@ own_section_of() { # own_section_of <id>
 
 # ------------------------------------------- claim / done / release / show / mine
 
+# Whether `claim` ends by telling the reader to build a workspace next. Always
+# 1 except under `start` (TOOL-76), which has just done it: an instruction to
+# perform the step the same command already performed reads as a failure of the
+# fusion, and it is the ONLY line of claim's output that stops being true there.
+# Every warning claim prints stays printed in both paths.
+CLAIM_NEXT_HINT=1
+
 cmd_claim() {
   local id="${1:-}" who="${2:-${AURORA_AGENT:-}}"
   [[ -n "$id" ]] || { echo "usage: task.sh claim <id> [owner]" >&2; exit 2; }
@@ -3027,11 +3043,14 @@ cmd_claim() {
   # The workspace step (D75): the claim is board state, but the WORK happens in
   # a worktree of your own -- private tree, private index, crate-wide commands
   # safe. Printed as the next action because it is the next action.
-  echo
-  echo "Next: create your workspace and work THERE, not in this checkout --"
-  echo "  ./scripts/task.sh workspace $id $who"
-  echo "  (prints the path; cd there for the whole session, then finish with"
-  echo "   done -> commit -> land as usual)"
+  if [[ "$CLAIM_NEXT_HINT" -eq 1 ]]; then
+    echo
+    echo "Next: create your workspace and work THERE, not in this checkout --"
+    echo "  ./scripts/task.sh workspace $id $who"
+    echo "  (prints the path; cd there for the whole session, then finish with"
+    echo "   done -> commit -> land as usual)"
+    echo "  Or do both in one call next time: ./scripts/task.sh start $id $who"
+  fi
 
   # The two warnings below print AFTER cmd_show (IDEA-107, D41): show writes up
   # to ~45 lines to stdout, so warnings printed first scrolled off the top of a
@@ -4223,17 +4242,19 @@ cmd_done() {
   fi
   # The next steps of the ritual, printed where the agent is looking (TOOL-55).
   echo
-  echo "Then commit and land:"
-  echo "  ./scripts/task.sh commit $id ${who:-<your session id>} -m \"<what shipped, one line>\""
-  echo "  ./scripts/task.sh land $id ${who:-<your session id>}"
+  echo "Then write up PLAN.md and your session log, cut your stats row, and finish:"
+  echo "  ./scripts/task.sh finish $id ${who:-<your session id>} -m \"<what shipped, one line>\""
   if in_linked_worktree; then
-    echo "commit records this whole workspace tree (it is yours alone, D75);"
-    echo "land fast-forwards the integration line to it -- rebasing and re-running"
-    echo "this gate first if a neighbour landed since -- and releases the claim."
+    echo "finish commits this whole workspace tree (it is yours alone, D75), lands"
+    echo "it -- rebasing and re-running this gate first if a neighbour landed since"
+    echo "-- releases the claim, and prints the D18 queue block your report owes"
+    echo "(TOOL-76). The two acts are still separate commands when you need them"
+    echo "one at a time: commit $id, then land $id."
   else
-    echo "commit records your work here on the integration branch itself; land"
-    echo "pushes the branch to the board so workspaces base on it, and releases"
-    echo "the claim."
+    echo "finish commits your work here on the integration branch itself, pushes"
+    echo "the branch to the board so workspaces base on it, releases the claim,"
+    echo "and prints the D18 queue block your report owes (TOOL-76). The split"
+    echo "commands remain: commit $id, then land $id."
   fi
   stale_ideas "$id"
   echo
@@ -4639,7 +4660,8 @@ cmd_workspace() {
   echo "  is yours alone." >&2
   echo "  Rows owning .svelte/.ts files: pnpm install --offline --frozen-lockfile" >&2
   echo "  (store-linked, measured 0.3s) before pnpm typecheck." >&2
-  echo "  Finish with: done -> write-up -> commit -> land, then from the primary:" >&2
+  echo "  Finish with: done -> write-up -> stats -> finish (commit+land+the D18" >&2
+  echo "  queue block, TOOL-76), then from the primary:" >&2
   echo "    ./scripts/task.sh sync   # sweeps this workspace once it is landed" >&2
   echo "                             # and the claim released (TOOL-66)" >&2
   return 0
@@ -6385,6 +6407,216 @@ cmd_mint() {
   return 0
 }
 
+# ------------------------------------------------ the fused ritual (TOOL-76)
+#
+# The coordination ritual's two ENDS are fixed sequences. AGENTS.md prints them
+# as recipes, and between their steps an agent has no decision to make:
+# `session -> claim -> workspace` at the start, `commit -> land -> the D18
+# queue block` at the finish. Each step is nevertheless one bash round-trip,
+# and a round-trip is a whole LLM turn at ~116k of carried context (~11.5s of
+# model time, measured across 8,132 recorded bash calls). The floor that made
+# this a task: TOOL-69 spent 36 assistant turns, 52 tool calls, 1,052s and
+# $5.79 on a three-line diff, of which about twelve calls were ritual.
+#
+# Both commands below are THIN SEQUENCERS and nothing else. Every step is the
+# cmd_* function the split command runs, called in the same order with the same
+# arguments; refusals are those functions' own refusals, which `exit` and so
+# stop the sequence where it stands. Nothing here re-implements a guard, and
+# nothing here can reach a state the split commands refuse today.
+#
+# What is deliberately NOT fused:
+#
+#   done   is the verification gate, and its value IS the fix-and-re-run loop
+#          (a red gate is a normal event, not an error in the ritual). Folding
+#          it into `finish` would hide that loop inside a command whose next
+#          step is a push.
+#   land --continue / --abort  belong to a replay stopped in the tree
+#          (TOOL-67): what happens between them is the agent editing conflicted
+#          files, which is not a step in any sequence.
+#   the split commands themselves stay, and stay documented: re-attaching a
+#          workspace, landing after a `--continue`, or committing work in
+#          progress are all single steps of a ritual that is not running end
+#          to end.
+
+start_usage() {
+  echo "usage: task.sh start <id> [who]" >&2
+  echo "  One call for the session's whole opening (TOOL-76): claim the task," >&2
+  echo "  print its brief, and create the D75 workspace to work in." >&2
+  echo "  A BARE stem ('corona') mints this session's id first, exactly as" >&2
+  echo "  'task.sh session <stem>' does, and prints it -- pass THAT id to" >&2
+  echo "  every later command, because an export does not survive in every" >&2
+  echo "  harness (D37)." >&2
+  echo "  The split commands remain for the cases that are not an opening:" >&2
+  echo "    ./scripts/task.sh claim <id> <who>" >&2
+  echo "    ./scripts/task.sh workspace <id> <who>   # also re-attaches" >&2
+  return 0
+}
+
+cmd_start() {
+  local id="${1:-}" who="${2:-}" extra="${3:-}"
+  [[ -n "$id" ]] || { start_usage; exit 2; }
+  case "$id" in -*) start_usage; exit 2 ;; esac
+  case "$who" in
+    -*) echo "error: unexpected option '$who'" >&2; start_usage; exit 2 ;;
+  esac
+  if [[ -n "$extra" ]]; then
+    echo "error: unexpected argument '$extra' (the caller slot is single)" >&2
+    start_usage
+    exit 2
+  fi
+  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+
+  # A BARE stem is read here as "mint one", which is the one place this script
+  # reads it differently from `claim` -- where D33 keeps a bare vocabulary name
+  # a legal owner. The difference is deliberate and it is what makes the fusion
+  # whole: `start` is the FIRST command of a session, and the step it replaces
+  # is `session <stem>`. An agent that already minted passes the full id, which
+  # carries a dot and is used unchanged.
+  if [[ -n "$who" && "$who" != *.* ]]; then
+    local minted=""
+    if ! minted="$(cmd_session "$who")"; then
+      echo "error: no session id could be minted from '$who', so nothing was" >&2
+      echo "  claimed and no workspace was made." >&2
+      exit 2
+    fi
+    who="$minted"
+    echo
+    echo "SESSION $who"
+    echo "  Minted from stem '$(stem_of "$who")'. This id -- not the bare stem --"
+    echo "  is what done, stats, commit, finish and release want (D37)."
+  fi
+
+  echo
+  CLAIM_NEXT_HINT=0
+  cmd_claim "$id" "$who"
+
+  # Only reached when the claim was won: cmd_claim exits on every refusal, so
+  # a lost race leaves no workspace behind -- which is the property that makes
+  # this order the only possible one.
+  echo
+  cmd_workspace "$id" "$who"
+
+  local path=""
+  path="$(workspace_path "$id" 2>/dev/null)" || path=""
+  echo
+  echo "START $id -- claimed, and its workspace is ready."
+  echo "  session:   ${who:-<unresolved: pass your session id explicitly>}"
+  echo "  workspace: ${path:-<see the path above>}"
+  echo "  Work THERE, and only in the files the brief above lists. Then:"
+  echo "    ./scripts/task.sh done $id ${who:-<your session id>}"
+  echo "    ./scripts/task.sh stats <ses_id> ${who:-<your session id>}"
+  echo "    ./scripts/task.sh finish $id ${who:-<your session id>} -m \"<what shipped>\""
+  echo "  If your harness has a session_title tool, name the window now (TOOL-61)."
+  return 0
+}
+
+finish_usage() {
+  echo 'usage: task.sh finish <id> [who] -m "<what shipped, one line>"' >&2
+  echo "  One call for the session's whole close (TOOL-76): the whole-tree" >&2
+  echo "  commit, the land that publishes it and releases the claim, and the" >&2
+  echo "  D18 idea-queue block your final message owes the user." >&2
+  echo "  Run 'done' FIRST -- the gate is a separate command on purpose, and" >&2
+  echo "  so is the write-up it lets you make:" >&2
+  echo "    ./scripts/task.sh done <id> <who>" >&2
+  echo "  A replay stopped on a conflict is finished where it stopped:" >&2
+  echo "    ./scripts/task.sh land <id> <who> --continue   # or --abort" >&2
+  return 0
+}
+
+cmd_finish() {
+  local id="${1:-}" who="" msg="" have_msg=0
+  [[ -n "$id" ]] || { finish_usage; exit 2; }
+  case "$id" in -*) finish_usage; exit 2 ;; esac
+  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  shift || true
+
+  # `commit`'s parser, argument for argument: a bare word is the caller, an
+  # unknown flag is a usage error rather than something that falls through into
+  # the caller slot, and -m is required.
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -m|--message)
+        msg="${2:-}"
+        have_msg=1
+        if [[ -z "$msg" ]]; then
+          echo "error: -m requires a message" >&2
+          finish_usage
+          exit 2
+        fi
+        shift 2 ;;
+      --continue|--abort)
+        # Named rather than swallowed: this is the flag an agent mid-conflict
+        # reaches for, and the honest answer is that the sequence is the wrong
+        # place for it (TOOL-67).
+        echo "error: '$1' belongs to 'land', not to 'finish' -- a stopped replay" >&2
+        echo "  is resolved in your workspace with your editor, so it is not a" >&2
+        echo "  step in a sequence whose next move is a push:" >&2
+        echo "    ./scripts/task.sh land $id ${who:-<your session id>} $1" >&2
+        exit 2 ;;
+      -*)
+        echo "error: unexpected option '$1'" >&2
+        finish_usage
+        exit 2 ;;
+      *)
+        if [[ -n "$who" ]]; then
+          echo "error: unexpected argument '$1' (the caller is already '$who')" >&2
+          finish_usage
+          exit 2
+        fi
+        who="$1"
+        shift ;;
+    esac
+  done
+
+  if [[ "$have_msg" -eq 0 ]]; then
+    echo "error: a commit message is required -- the convention is '<id>: <what shipped>'" >&2
+    finish_usage
+    exit 2
+  fi
+
+  # Recording and publishing stay two acts (D75); this sequences them, it does
+  # not merge them. Each exits on its own refusal, with its own message and its
+  # own code -- a red commit guard therefore never reaches the push.
+  cmd_commit "$id" "$who" -m "$msg"
+  echo
+  cmd_land "$id" "$who"
+  echo
+  finish_queue_block
+  return 0
+}
+
+# The third step of `finish`, and the one that is not a command fusion: D18
+# requires every session to paste lint's idea-queue block into its final
+# message, which costs a `lint` run the agent must remember to make. Printing
+# it here puts it in front of the reader at the moment the report is written.
+#
+# Only lint's STDOUT is read, and its exit code is not this command's business:
+# graph findings are advisory (`done` does not gate on them either) and are
+# usually somebody else's row, so they are reported as one line rather than
+# turned into a failed finish.
+finish_queue_block() {
+  local qout="" qrc=0 block=""
+  qout="$(cmd_lint 2>/dev/null)" || qrc=$?
+  block="$(printf '%s\n' "$qout" | sed -n '/^idea queue:/,$p')"
+  if [[ -z "$block" ]]; then
+    echo "note: lint printed no idea-queue block here (no .aurora/ideas.d/), so"
+    echo "  there is nothing to paste. Everywhere else D18 wants it verbatim."
+    return 0
+  fi
+  echo "---- the D18 queue block -- PASTE IT IN YOUR FINAL MESSAGE, VERBATIM ----"
+  printf '%s\n' "$block"
+  echo "---- end of the block ----"
+  echo "That is the whole duty: the open count, the next-up row, and every"
+  echo "'decide' question, which nothing else in the repo repeats."
+  if [[ "$qrc" -ne 0 ]]; then
+    echo
+    echo "lint ALSO reports findings in the coordination files. They are not"
+    echo "printed here and they do not fail this command -- a graph defect is"
+    echo "usually not the finishing agent's doing: ./scripts/task.sh lint"
+  fi
+  return 0
+}
+
 case "${1:-status}" in
   # `shift || true`: this is the DEFAULT branch (`${1:-status}` above), so it
   # is reached with zero positional parameters when the script is run bare,
@@ -6392,8 +6624,10 @@ case "${1:-status}" in
   # abort before the board ever printed.
   status)  shift || true; cmd_status "$@" ;;
   next)    shift; cmd_next "$@" ;;
+  start)   shift; cmd_start "$@" ;;
   claim)   shift; cmd_claim "$@" ;;
   workspace) shift; cmd_workspace "$@" ;;
+  finish)  shift; cmd_finish "$@" ;;
   done)    shift; cmd_done "$@" ;;
   release) shift; cmd_release "$@" ;;
   commit)  shift; cmd_commit "$@" ;;

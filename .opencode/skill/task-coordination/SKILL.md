@@ -22,10 +22,19 @@ file, named by its id (D69).
 ## Start of every session
 
 ```sh
-./scripts/task.sh session <stem>   # mint your id FIRST; keep the string it prints
 ./scripts/task.sh status           # the whole board
 ./scripts/task.sh next             # what you may actually claim
+./scripts/task.sh start <id> <stem>   # mint + claim + workspace, ONE call (TOOL-76)
 ```
+
+`start` mints this session's id from the stem you name, claims the task, prints
+its brief and builds your worktree — the three commands (`session`, `claim`,
+`workspace`) the opening used to cost, each of them a whole LLM turn at ~116 k
+of carried context (D76's stats; the floor measured was 36 turns and $5.79 for
+a three-line diff). **Keep the `SESSION <stem>.<tag>` line it prints**:
+that id goes to every later command. The split commands (`session`, `claim`,
+`workspace`) still work and are documented below, because `start` is a thin
+sequencer over exactly them — same refusals, same warnings, same exit codes.
 
 **There are two queues, and you owe the second one a report.**
 `.aurora/tasks.d/` is what you may claim; `.aurora/ideas.d/` is the upstream
@@ -46,34 +55,39 @@ invitation to take a second.
 1. Pick one. `next` prints in priority order — DERIVED since D70: the user's
    pins lead, then rows by how much each unblocks — so take the **topmost**
    row unless the user directs otherwise.
-2. Claim it before writing any code, passing the id `session` printed:
+2. Open the session on it before writing any code — claim and workspace in one
+   call (TOOL-76):
+   ```sh
+   ./scripts/task.sh start <id> <stem>          # a BARE stem mints your id here
+   ./scripts/task.sh start <id> <stem>.<tag>    # ...or pass the id you already have
+   ```
+   If the claim fails, another agent won the race — `start` refuses there and
+   builds **no** workspace, so re-run `next` and pick again. If it refuses the
+   *owner*, you handed it a string naming nobody — see "Your agent id" below;
+   `claim` has not accepted those since D53. The split forms remain the right
+   thing when you are not opening a session (re-attaching an existing worktree,
+   claiming from a tree you will not work in):
    ```sh
    ./scripts/task.sh claim <id> <stem>.<session tag>
+   ./scripts/task.sh workspace <id> <stem>.<session tag>   # prints the path
    ```
-   If this fails, another agent won the race. Re-run `next` and pick again. If it
-   refuses the *owner*, you handed it a string naming nobody — see "Your agent
-   id" below; `claim` has not accepted those since D53.
 
    Claimed? Name the window (TOOL-61): when a `session_title` tool is in your
    toolset — opencode TUI sessions have it — call it now with the claimed id
    and a very-short summary (task `F4a`, summary `glTF colour export`), so the
    TUI header says which agent holds which task. No such tool means a headless
    run, a subagent, or another harness: skip this, it gates nothing.
-3. Build your workspace and work THERE (D75) — the claim is board state, the
-   work is not:
-   ```sh
-   ./scripts/task.sh workspace <id> <stem>.<session tag>   # prints the path
-   ```
-   cd to the printed path for the whole session. It is a worktree of the repo
-   that is yours alone, detached at the integration line's tip, with its own
-   build cache (first gate ~20 s cold, then ~2 s — measured; sharing one was
-   tried and served stale cross-tree binaries, D75). Everything
+3. **Work in the workspace `start` printed** (D75) — the claim is board state,
+   the work is not. cd to that path for the whole session. It is a worktree of
+   the repo that is yours alone, detached at the integration line's tip, with
+   its own build cache (first gate ~20 s cold, then ~2 s — measured; sharing one
+   was tried and served stale cross-tree binaries, D75). Everything
    below runs from inside it. Rows owning `.svelte`/`.ts` files: run
    `pnpm install --offline --frozen-lockfile` there once (~0.3 s) before
    `pnpm typecheck`.
-4. Read the brief `claim` printed (`PLAN.d/<id>.md`, D71), and `AGENTS.md` for
+4. Read the brief `start` printed (`PLAN.d/<id>.md`, D71), and `AGENTS.md` for
    the invariants.
-5. Work **only inside the files the claim printed.** If you need a change in a
+5. Work **only inside the files `start` printed.** If you need a change in a
    file you do not own, stop and report it — do not edit it.
 6. When finished:
    ```sh
@@ -97,8 +111,8 @@ invitation to take a second.
    next agent must know, and the test total from your own `done` run, never a
    delta (D41). Both are required — that is how the next session knows where
    things are.
-7. Cut your stats row (D76) — after `done`, BEFORE the commit, so the row
-   rides it:
+7. Cut your stats row (D76) — after `done`, BEFORE `finish`, so the row rides
+   the commit:
    ```sh
    # the session_info tool returns this session's opencode id (ses_...)
    ./scripts/task.sh stats <ses_id> <stem>.<session tag>
@@ -107,19 +121,27 @@ invitation to take a second.
    printed block goes in your final report. No `session_info` tool in the
    toolset (headless run, subagent)? Skip, and say so in the report — a
    later `stats --backfill --update` writes the row from the database.
-8. Commit and land — the two-step finish (D75, AGENTS.md "Commit, then land"):
+8. Finish — commit, land and the queue report in one call (TOOL-76; D75 and
+   AGENTS.md "Finish: commit, land, report"):
    ```sh
-   ./scripts/task.sh commit <id> <stem>.<session tag> -m "<what shipped>"
-   ./scripts/task.sh land <id> <stem>.<session tag>
+   git status --short     # READ it: the commit takes the WHOLE tree
+   ./scripts/task.sh finish <id> <stem>.<session tag> -m "<what shipped>"
    ```
-   `commit` records your workspace's WHOLE tree (read `git status` first);
-   `land` fast-forwards the board's integration branch to it — rebasing and
-   re-running the gate if someone landed first — and releases the claim. Then,
-   from the primary checkout, `./scripts/task.sh sync` both fast-forwards the
-   user's checkout and SWEEPS landed, clean, claim-free workspaces — yours
-   included, now that its claim is released (TOOL-66). `workspace remove <id>`
-   still retires one tree by name; both refuse anything uncommitted, unlanded
-   or claim-held, so nothing is lost silently.
+   It commits your workspace's whole tree, fast-forwards the board's
+   integration branch to it — rebasing and re-running the gate if someone
+   landed first — releases the claim, and prints lint's `idea queue` block for
+   the D18 duty your final message owes. Each step is the split command
+   (`commit`, `land`, `lint`), and the first refusal stops the sequence with
+   that command's own message: a red commit guard never reaches the push. Use
+   the split forms when the ritual is not running end to end — in particular a
+   replay stopped on a conflict is finished with
+   `./scripts/task.sh land <id> <who> --continue` (or `--abort`), which
+   `finish` deliberately does not absorb. Then, from the primary checkout,
+   `./scripts/task.sh sync` both fast-forwards the user's checkout and SWEEPS
+   landed, clean, claim-free workspaces — yours included, now that its claim is
+   released (TOOL-66). `workspace remove <id>` still retires one tree by name;
+   both refuse anything uncommitted, unlanded or claim-held, so nothing is lost
+   silently.
 9. **Report the board to the user and stop.** Do not claim anything else.
 
 ## If `next` prints `NOTHING AVAILABLE` (exit 3)
@@ -189,6 +211,8 @@ nothing disappears silently).
 | --- | --- |
 | `./scripts/task.sh status` | Full board with states and owners |
 | `./scripts/task.sh next` | Claimable tasks; exit 3 if none |
+| `./scripts/task.sh start <id> <who>` | The opening in one call: mint (bare stem) + claim + workspace (TOOL-76) |
+| `./scripts/task.sh finish <id> [who] -m "…"` | The close in one call: commit + land + the D18 queue block (TOOL-76) |
 | `./scripts/task.sh claim <id> [who]` | Atomic claim; refuses an owner naming nobody (D53) |
 | `./scripts/task.sh workspace <id> [who]` | Create/attach your isolated worktree; `list` and `remove <id>` too (D75) |
 | `./scripts/task.sh done <id> [who]` | Verify tests + clippy/fmt + wasm32 clippy, then complete; claim stays until land (D75) |
@@ -208,9 +232,19 @@ nothing disappears silently).
 ## Your agent id — mint it before you claim anything
 
 ```sh
+./scripts/task.sh start <id> borealis       # mints it, prints SESSION borealis.<tag>
+```
+
+or, when you are not opening a session with it:
+
+```sh
 ./scripts/task.sh session borealis          # prints borealis.20260807-124512-1f3
 ./scripts/task.sh claim <id> borealis.20260807-124512-1f3   # pass it EXPLICITLY
 ```
+
+Either way, **the printed id is what every later command wants** — `start`
+minting it for you changes nothing about that, and `done`, `stats`, `finish`
+and `release` all take it in `claim`'s position.
 
 **Two commands, not an `export`, and that is the whole point of D53.** An
 `export AURORA_AGENT="$(./scripts/task.sh session <stem>)"` in one tool call has

@@ -9,19 +9,31 @@ Multiple agents work this repo in parallel. **Claim a task first** so two agents
 never take the same work:
 
 ```sh
-./scripts/task.sh session corona           # mint a session id; any UNUSED single-word stem (the six-name vocabulary is a convenience, not a closed set -- D53; 33 stems served one day)
-./scripts/task.sh next                     # what is claimable right now
-./scripts/task.sh claim <id> corona.<tag>  # atomic; fails if another agent won the race
-./scripts/task.sh workspace <id> corona.<tag>  # YOUR worktree (D75); cd there and work in it
+./scripts/task.sh next                # what is claimable right now
+./scripts/task.sh start <id> corona   # mint + claim + workspace, in ONE call (TOOL-76)
 ```
 
-Pass the minted id to `claim` as the explicit argument — some agent harnesses do
-not carry an exported `AURORA_AGENT` between commands, and a claim recorded under
-a shell fallback name identifies nobody (measured twice, D37). Ownership keys on
-the **stem** (everything before the first dot), so a claim from your earlier
-session is still yours. The naming rules live in the `task-coordination` skill.
-Keep the id for the end of the session too: `done`, `release`, `commit` and
-`land` take it in the same position — see "Finish the claim" below.
+`start` is the whole opening (D76's round-trip accounting is why it exists —
+every command is a full LLM turn). It mints this session's id from the stem you
+name, claims atomically — failing if another agent won the race, and creating no
+workspace when it does — prints the task's brief, and builds the worktree you
+work in. **Use any UNUSED single-word stem**: the six-name vocabulary is a
+convenience, not a closed set (D53; 33 stems served one day).
+
+**Keep the id `start` prints** (`SESSION corona.<tag>`) and pass it explicitly to
+every later command — some agent harnesses do not carry an exported
+`AURORA_AGENT` between commands, and a claim or completion recorded under a shell
+fallback name identifies nobody (measured twice, D37). Ownership keys on the
+**stem** (everything before the first dot), so a claim from your earlier session
+is still yours. The naming rules live in the `task-coordination` skill. `done`,
+`release`, `stats` and `finish` all take the id in that same position — see
+"Finish the claim" below.
+
+The split commands still exist and still work — `session`, `claim`,
+`workspace` — and are the right thing when you are not opening a session:
+re-attaching to an existing worktree, claiming from a tree you will not work
+in, minting a second id. `start` is a thin sequencer over exactly them, so
+every refusal and every warning you would have seen is the one it prints.
 
 **Work in the workspace, not in this checkout** (D75). `workspace` prints the
 path of a worktree that is yours alone — private working tree, private index,
@@ -66,7 +78,8 @@ the session.
 `PLAN.md` and write your session-log fragment (one ~10-line file under
 `SESSIONS.d/` — mint the path with `./scripts/task.sh log path <your id>`;
 D42/D68; `SESSIONS.md` is frozen and takes no new entries), file any follow-up
-rows, commit and **land** your work (D75, below), report — then end. Do not claim
+rows, **`finish`** it (commit + land + the queue block, D75/TOOL-76 below),
+report — then end. Do not claim
 a second task in the same session, even when `next` is full and the second task
 looks small — including a row you just filed yourself.
 
@@ -140,20 +153,36 @@ trues up the tail no cut can see (your own closing turns). A session without
 the `session_info` tool (headless runs, subagents) skips the step and says so
 in the report — the backfill writes its row eventually either way.
 
-### Commit, then land (D75; the pathspec era D45/D54/D56/D59 is superseded)
+### Finish: commit, land, report (D75/TOOL-76; the pathspec era D45/D54/D56/D59 is superseded)
 
 After `done`, the `PLAN.md`/session-log updates and any follow-up filings —
-and before the final report — commit your workspace and land it on the
-integration line:
+and before the final report — publish your workspace:
 
 ```sh
 git status --short          # READ the list: a whole-tree commit takes all of it
-./scripts/task.sh commit <id> corona.<tag> -m "<what shipped, one line>"
-./scripts/task.sh land <id> corona.<tag>
+./scripts/task.sh finish <id> corona.<tag> -m "<what shipped, one line>"
 ```
 
-That is the whole recipe, and it is two commands now because publishing is a
-separate act from recording (D75):
+`finish` is the closing sequence in one call (TOOL-76): the whole-tree
+**commit**, the **land** that publishes it and releases the claim, and the
+**D18 queue block** your final message owes the user, printed at the moment
+you are writing that message. It is a thin sequencer over
+
+```sh
+./scripts/task.sh commit <id> corona.<tag> -m "<what shipped, one line>"
+./scripts/task.sh land <id> corona.<tag>
+./scripts/task.sh lint      # its `idea queue` block is the third step
+```
+
+which stay as they are: use them singly when the ritual is not running end to
+end — landing after a conflicted replay, committing work in progress you are
+not landing yet. `done` is **never** part of either fusion: its value is the
+fix-and-re-run loop, and hiding that behind a command whose next step is a
+push would be exactly the wrong trade.
+
+Everything below is unchanged by the fusion, because `finish` runs these same
+two acts in this same order — publishing is a separate act from recording
+(D75), and the first refusal stops the sequence with its own message:
 
 - **`commit` records the WHOLE tree.** Your workspace holds nothing but this
   session's work, so there is no pathspec to build and nothing to hold back —
@@ -184,7 +213,9 @@ separate act from recording (D75):
   still in a file), finishes the replay and re-runs the gate before pushing —
   the regate is not optional, and it is still owed if you need an extra commit
   in between. Until you do one or the other, `commit`, `done` and a plain
-  `land` all refuse and say so: the index belongs to git mid-replay. **Do not
+  `land` all refuse and say so — `finish` too, at its commit step, and it
+  never absorbs `--continue`/`--abort`: a replay you are resolving by hand is
+  not a step in a sequence. The index belongs to git mid-replay. **Do not
   type `git rebase` yourself** — it is denied to agents (D58), relaxing that
   mid-session does not work (the permission map is read once at session start),
   and this flow is the replacement. Fewer conflicts reach you at all since
@@ -233,9 +264,11 @@ might share — and leave landing for a re-run of `task.sh land`.
 **This is unconditional and it does not depend on any skill**, and since D41 it
 is mechanical, not composed by hand:
 
-1. Run `./scripts/task.sh lint` and paste its **`idea queue` block** — the open
-   count and every `decide` row with its question — into the final message
-   verbatim. That block exists precisely so this duty costs one command;
+1. Paste the **`idea queue` block** — the open count and every `decide` row with
+   its question — into the final message verbatim. `finish` prints it as its
+   last step (TOOL-76), so in the ordinary session it is already in front of
+   you; `./scripts/task.sh lint` prints the same block any time you need it
+   again. That block exists precisely so this duty costs no command of its own;
    `decide` means only the user can answer, and nothing else in the repo
    repeats those questions, so a bare id or a skipped block silences them
    (measured: of the ten rows that ever reached `decide`, the only two exits
@@ -351,6 +384,8 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
 | `pnpm verify:supply-chain` | Assert the install-time hardening is in force |
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
+| `./scripts/task.sh start <id> <who>` | Open the session: mint + claim + workspace in one call (TOOL-76) |
+| `./scripts/task.sh finish <id> <who> -m "…"` | Close it: commit + land + the D18 queue block, in one call (TOOL-76) |
 | `./scripts/task.sh workspace <id> <who>` | Your isolated worktree for the session (D75) |
 | `./scripts/task.sh land <id> <who>` | Publish commits to the integration line (D75) |
 | `./scripts/task.sh land <id> <who> --continue` | Finish a land whose replay stopped on a conflict you resolved (TOOL-67); `--abort` undoes it |

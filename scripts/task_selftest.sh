@@ -541,6 +541,8 @@ expect_out "3  \`next\` found nothing available" "usage documents exit 3"
 expect_out "4  \`done\` refused, but the break is NOT yours" "usage documents exit 4 (TOOL-47)"
 expect_out "5  \`done\` refused red in NOBODY'S files" "usage documents exit 5 (TOOL-63)"
 expect_out "scripts/task.sh done <id> --wait [secs]" "usage lists the wait flag"
+expect_out "scripts/task.sh start <id> <who>" "usage lists the fused start (TOOL-76)"
+expect_out "scripts/task.sh finish <id> [who] -m" "usage lists the fused finish (TOOL-76)"
 expect_no_out "#!/usr/bin/env bash" "usage does not bleed the shebang"
 expect_no_out "set -euo pipefail" "usage does not bleed source lines"
 
@@ -558,6 +560,30 @@ run claim NO-SUCH-TASK
 expect_status 2 "claim unknown id"
 run "done" NO-SUCH-TASK
 expect_status 2 "done unknown id"
+# The fused pair (TOOL-76). Only the paths that refuse BEFORE doing anything
+# are exercised here: this box has no git worktree, and a `start` that got as
+# far as claiming would leave one behind for every case after it. The working
+# ends are asserted in the commit box, which is a real repository.
+run start
+expect_status 2 "start with no id"
+expect_out "task.sh start <id> [who]" "and says what it wanted"
+run start NO-SUCH-TASK corona
+expect_status 2 "start of an unknown id"
+run start A corona.20260809-000000-aaa extra
+expect_status 2 "a second bare word is refused (the caller slot is single)"
+run start A --nonsense
+expect_status 2 "an unknown flag never falls through into the caller slot"
+run finish
+expect_status 2 "finish with no id"
+expect_out 'task.sh finish <id> [who] -m' "and says what it wanted"
+run finish NO-SUCH-TASK -m "x"
+expect_status 2 "finish of an unknown id"
+run finish A corona.20260809-000000-aaa
+expect_status 2 "finish with no message"
+expect_out "a commit message is required" "the missing message is named"
+run finish A --continue
+expect_status 2 "finish never absorbs a conflicted replay's flags (TOOL-67)"
+expect_out "belongs to 'land'" "pointing at the command that owns them"
 
 section "read-only subcommands"
 
@@ -4605,6 +4631,124 @@ else
 fi
 # The measured numbers, in the transcript where the ledger can quote them.
 printf '%s\n' "$OUT" | awk '/^(done|land):/ {print "        soak  " $0}'
+
+# ---------------------------------------------- the fused ritual (TOOL-76)
+#
+# `start` = session + claim + workspace, `finish` = commit + land + the D18
+# queue block. Both are thin sequencers, so what these cases assert is exactly
+# that: the steps really happen, the FIRST refusal stops the sequence with
+# nothing after it performed, and every warning the split commands print is
+# still printed. A fusion that quietly dropped a warning would be worse than
+# the round-trips it saves.
+
+section "start/finish (TOOL-76): the fixture rows, committed and landed so a"
+echo    "workspace's own checkout can see them"
+
+cbox sync
+expect_status 0 "the primary fast-forwards to the soak's landed line first"
+printf 'FT1\t0\t-\tnotes/ft1.md\tFusion fixture: the green start and finish\n' \
+  > "$COMMITBOX/.aurora/tasks.d/FT1.tsv"
+printf 'FT2\t0\t-\tnotes/ft2.md\tFusion fixture: a contested start\n' \
+  > "$COMMITBOX/.aurora/tasks.d/FT2.tsv"
+printf 'FT3\t0\t-\tnotes/ft3.md\tFusion fixture: a finish stopped at the commit guard\n' \
+  > "$COMMITBOX/.aurora/tasks.d/FT3.tsv"
+cgit add -A >/dev/null 2>&1
+cgit commit -qm "fusion fixture rows" >/dev/null 2>&1
+cbox sync
+expect_status 0 "and the rows reach the board, where workspaces base"
+
+section "start: ONE call mints the session, claims, prints the brief and"
+echo    "builds the workspace -- and a BARE stem is a request to MINT, so the"
+echo    "board records the full id, never the stem (D37)"
+
+cbox start FT1 corona
+expect_status 0 "start with a bare stem"
+expect_out_re '^SESSION corona\.[0-9]{8}-[0-9]{6}-[0-9a-f]{3}$' \
+  "the minted id is printed prominently, on its own line"
+expect_out "CLAIMED FT1" "the claim happened"
+expect_out "Fusion fixture" "and the brief was printed, exactly as claim prints it"
+expect_out "START FT1" "the closing block names the task"
+expect_no_out "Next: create your workspace" \
+  "without telling the reader to do the step it just did"
+expect_claim "$COMMITBOX" FT1 "the claim is on the board"
+expect_file "$WORKBASE/FT1/scripts/task.sh" "and the workspace is a real checkout"
+FT1_WHO="$(printf '%s\n' "$OUT" | sed -n 's/^SESSION //p' | head -1)"
+OUT="$(board_blob_field "$COMMITBOX" claims/FT1 owner)"; STATUS=0
+expect_out_re '^corona\.[0-9]{8}-[0-9]{6}-[0-9a-f]{3}$' \
+  "the OWNER recorded is the minted id, not the bare stem"
+expect_file "$COMMITBOX/.aurora/session/corona" "and the mint was recorded locally too"
+
+section "start: a CONTESTED claim loses cleanly -- claim runs first, so the"
+echo    "loser leaves no workspace behind"
+
+cbox claim FT2 keogram.20260809-000000-eee
+expect_status 0 "a neighbour claims FT2 first"
+cbox start FT2 corona.20260809-000000-aaa
+expect_status 1 "start refuses"
+expect_out "already claimed" "with claim's own message"
+expect_no_out "SESSION " "a full session id is passed through, never re-minted"
+expect_no_file "$WORKBASE/FT2" "and NO workspace was created"
+expect_eq "$(board_blob_field "$COMMITBOX" claims/FT2 owner)" \
+  "keogram.20260809-000000-eee" "the holder's claim is untouched"
+
+section "start: every warning claim prints is still printed -- a fusion that"
+echo    "swallowed one would be worse than the round-trips it saves"
+
+cbox start FT3 corona.20260809-000000-aaa
+expect_status 0 "a third start, on a stem that already holds FT1"
+expect_out "already holds" "claim's duplicate-stem warning survives the fusion"
+expect_out "FT1" "naming the task that stem is already on"
+expect_out "another session under stem" "and so does the D74 runmate warning"
+expect_file "$WORKBASE/FT3/scripts/task.sh" "the workspace is built all the same"
+
+section "finish: the commit guard REFUSES and nothing is landed -- the"
+echo    "sequence stops at its first refusal, with that step's own message"
+
+FT3_TIP_BEFORE="$(btip)"
+wbox "$WORKBASE/FT3" finish FT3 corona.20260809-000000-aaa -m "nothing here"
+expect_status 1 "finish on a clean tree stops at commit"
+expect_out "nothing to commit" "with commit's own words"
+expect_no_out "LANDED" "and never reached the land"
+expect_no_out "idea queue:" "nor the queue block, which is the step after that"
+expect_eq "$(btip)" "$FT3_TIP_BEFORE" "the board did not move"
+expect_claim "$COMMITBOX" FT3 "and the claim is still live"
+
+section "finish: WITHOUT a completion marker it commits and lands work in"
+echo    "progress, saying so twice -- commit's warning and land's note, both"
+echo    "unchanged by the fusion"
+
+mkdir -p "$WORKBASE/FT3/notes"
+printf 'ft3 in progress\n' > "$WORKBASE/FT3/notes/ft3.md"
+wbox "$WORKBASE/FT3" finish FT3 corona.20260809-000000-aaa -m "ft3 wip"
+expect_status 0 "the work-in-progress finish succeeds"
+expect_out "not a finishing" "commit says the marker is missing"
+expect_out "no completion marker" "and land says the claim therefore stays"
+expect_claim "$COMMITBOX" FT3 "which it does"
+expect_out "idea queue:" "and the D18 block is printed anyway (it is owed either way)"
+
+section "finish: the GREEN path -- commit, land, claim released, and the D18"
+echo    "queue block printed where the report is being written"
+
+mkdir -p "$WORKBASE/FT1/notes"
+printf 'ft1 shipped\n' > "$WORKBASE/FT1/notes/ft1.md"
+wbox "$WORKBASE/FT1" "done" FT1 "$FT1_WHO"
+expect_status 0 "done runs green in the workspace first (the gate is NEVER fused)"
+wbox "$WORKBASE/FT1" finish FT1 "$FT1_WHO" -m "ft1 shipped"
+expect_status 0 "the finish succeeds"
+expect_out "COMMITTED" "it committed"
+expect_out "LANDED FT1" "it landed"
+expect_out "PASTE IT IN YOUR FINAL MESSAGE" "and printed the D18 block, labelled"
+expect_out "idea queue:" "with lint's own queue line inside it"
+expect_no_claim "$COMMITBOX" FT1 "the claim is released at the land, as ever"
+OUT="$(cgit ls-tree --name-only "$(btip)" -- notes/)"; STATUS=0
+expect_out "ft1.md" "the work is on the integration line"
+OUT="$(cgit ls-tree --name-only "$(btip)" -- .aurora/done/)"; STATUS=0
+expect_out ".aurora/done/FT1" "with its completion marker"
+
+# Leave nothing claimed or half-landed behind: FT2 was never worked, FT3
+# holds work in progress by design.
+cbox release FT2 keogram.20260809-000000-eee >/dev/null 2>&1 || true
+cbox release FT3 corona.20260809-000000-aaa >/dev/null 2>&1 || true
 
 section "commit: outside a git repository it refuses instead of reporting a"
 echo    "success nobody can find"
