@@ -36,7 +36,7 @@ use crate::geometry::OverlayDepth;
 use crate::gumball::Axis;
 use crate::kernel::tess::RenderOrigin;
 use crate::model::DrawnCurve;
-use crate::scene::{ObjectDesc, RenderPlacement};
+use crate::scene::{ObjectDesc, ObjectId, RenderPlacement};
 
 use super::app::App;
 
@@ -356,6 +356,11 @@ impl App {
     pub(super) fn draw_wireframe(&mut self) {
         // Destructured because the overlay lives in `renderer` while the meshes
         // live in `meshes`, and both are needed mutably at once.
+        // Read before the destructure: membership is a question about two
+        // fields at once ([`App::selected_objects`]), and the borrow below
+        // takes them apart. A `Vec` of the selection rather than a predicate
+        // closure, because the closure would borrow `self` for the whole loop.
+        let selected: Vec<ObjectId> = self.selected_objects().collect();
         let App {
             renderer,
             scene,
@@ -364,10 +369,8 @@ impl App {
             tol,
             solids,
             wireframe,
-            selection,
             ..
         } = self;
-        let selection = *selection;
         let topo = &state.topology;
 
         if !*wireframe {
@@ -401,7 +404,7 @@ impl App {
             {
                 continue;
             }
-            // The selected solid's edges are [`App::draw_selection`]'s, and this
+            // A selected solid's edges are [`App::draw_selection`]'s, and this
             // skip is the whole of what makes that true (`2.10`). Both producers
             // draw the same lines from the same mesh through the same placement,
             // and the overlay pipelines do not write depth — so drawing them
@@ -410,10 +413,13 @@ impl App {
             // last. One owner, stated here, is a rule that survives a fifth
             // producer being inserted between them.
             //
-            // `entry.object` is `Some` by the check above, so this cannot mean
-            // "both are `None`" — the one comparison that would silently skip
-            // every solid while nothing is selected.
-            if entry.object == selection {
+            // A *set* since `2.12`, which is the widened test `2.10` said this
+            // loop would take rather than a second producer. `entry.object` is
+            // `Some` by the check above, so an empty selection skips nothing.
+            if entry
+                .object
+                .is_some_and(|object| selected.contains(&object))
+            {
                 continue;
             }
             // A cache hit for every solid that reached here: `sync_scene` built
@@ -465,18 +471,23 @@ impl App {
     /// pointer at, and would draw a selected object's silhouette through the
     /// wall standing in front of it.
     ///
-    /// **One selected object today, and the shape of the loop is why `2.12` is
-    /// additive** (D12): a set arrives as a widened test on `entry`, not as a
-    /// second producer, and Phase 2's sub-object selection narrows the same walk
-    /// to a face or edge subset. This is a `find` rather than
-    /// [`App::selected_entry`] for a borrow reason only — the overlay and the
-    /// mesh cache are both needed at once, which is the destructure
-    /// `draw_wireframe` documents.
+    /// **Every member of the set, which is the widened test `2.10` predicted
+    /// rather than a second producer** (`2.12`, D12): the loop is
+    /// [`App::draw_wireframe`]'s with membership in place of the toggle, and
+    /// Phase 2's sub-object selection narrows the same walk to a face or edge
+    /// subset. The walk is over `solids` rather than over the selection so that
+    /// the outline is drawn in arena order, exactly once per entry, whatever
+    /// order the user clicked in.
     ///
-    /// The selected *curve* is highlighted in [`App::draw_curves`] instead of
+    /// The selected *curves* are highlighted in [`App::draw_curves`] instead of
     /// here, and that is not an inconsistency: a curve's highlight replaces the
     /// line it would have drawn anyway rather than adding one — see there.
     pub(super) fn draw_selection(&mut self) {
+        // Read before the destructure, for `draw_wireframe`'s reason.
+        let selected: Vec<ObjectId> = self.selected_objects().collect();
+        if selected.is_empty() {
+            return;
+        }
         let App {
             renderer,
             scene,
@@ -484,42 +495,38 @@ impl App {
             meshes,
             tol,
             solids,
-            selection,
             ..
         } = self;
-        // Nothing selected, or a *curve* selected — `App::selected_curve` is the
-        // other slot and `draw_curves` reads it (`2.9`'s two-slot selection).
-        let Some(selected) = *selection else {
-            return;
-        };
-        // A generational id (invariant 7), so a selection held across an undo or
-        // a `clearObjects` finds nothing here rather than outlining whatever
-        // took the slot.
-        let Some(entry) = solids.iter().find(|entry| entry.object == Some(selected)) else {
-            return;
-        };
-        // The frame's own test, the one `draw_wireframe` explains: an element
-        // the document hides is not outlined either, or hiding the selection
-        // would leave a magenta ghost of it on screen.
-        if !scene.object_is_drawn(selected) {
-            return;
-        }
         // Read before the mesh, for `draw_wireframe`'s reason: `meshes.mesh`
         // borrows the cache for as long as the `&MeshData` it returns is alive,
         // and the origin is a `Copy` scalar pair.
         let origin = meshes.origin();
-        // A cache hit for a solid `sync_scene` kept — it drops the ones it
-        // cannot tessellate — and silent for the same reason as there: this runs
-        // once a frame.
-        let Ok(mesh) = meshes.mesh(&state.topology, entry.solid, tol) else {
-            return;
-        };
-        renderer.overlay.wireframe(
-            mesh,
-            solid_placement(origin, entry.transform),
-            SELECTION_COLOR,
-            OverlayDepth::Tested,
-        );
+        for entry in solids.iter() {
+            // A generational id (invariant 7), so a selection held across an
+            // undo or a `clearObjects` matches nothing here rather than
+            // outlining whatever took the slot — and the frame's own test, the
+            // one `draw_wireframe` explains: an element the document hides is
+            // not outlined either, or hiding the selection would leave a magenta
+            // ghost of it on screen.
+            let Some(object) = entry.object.filter(|&object| selected.contains(&object)) else {
+                continue;
+            };
+            if !scene.object_is_drawn(object) {
+                continue;
+            }
+            // A cache hit for a solid `sync_scene` kept — it drops the ones it
+            // cannot tessellate — and silent for the same reason as there: this
+            // runs once a frame.
+            let Ok(mesh) = meshes.mesh(&state.topology, entry.solid, tol) else {
+                continue;
+            };
+            renderer.overlay.wireframe(
+                mesh,
+                solid_placement(origin, entry.transform),
+                SELECTION_COLOR,
+                OverlayDepth::Tested,
+            );
+        }
     }
 
     /// Draw every curve the document holds, as its segments (`3.8`), the
@@ -557,9 +564,9 @@ impl App {
             state,
             meshes,
             selected_curve,
+            selected_curves,
             ..
         } = self;
-        let selected_curve = *selected_curve;
         // Model space to render space, subtracted exactly once and by the
         // caller: `OverlayLines` takes render coordinates and never offsets them
         // itself (invariant 3, and `geometry/mod.rs` says so at length). A curve
@@ -574,12 +581,12 @@ impl App {
             // prevent, and chording one belongs to whoever adds the variant.
             let DrawnCurve::Polyline(polyline) = curve;
 
-            // The whole of the selection half here (`2.10`). Compared by id, so
-            // a stale `selected_curve` — one held across an undo or a load —
-            // highlights nothing rather than whichever curve took the slot
-            // (invariant 7). Per curve rather than per segment: every segment of
-            // one curve is one selection.
-            let color = if Some(id) == selected_curve {
+            // The whole of the selection half here (`2.10`), over the set
+            // `2.12` widened it to. Membership by id, so a stale handle — one
+            // held across an undo or a load — highlights nothing rather than
+            // whichever curve took the slot (invariant 7). Per curve rather than
+            // per segment: every segment of one curve is one selection.
+            let color = if selected_curves.contains(*selected_curve, id) {
                 SELECTION_COLOR
             } else {
                 CURVE_COLOR

@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use glam::{DAffine3, DVec3};
+use glam::{DAffine3, DVec2, DVec3};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
@@ -43,6 +43,7 @@ use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
 use crate::model::{Document, DrawnCurveId, ElementId};
 use crate::persist::{DocumentId, Head, Timestamp};
+use crate::pick::SelectionRest;
 use crate::renderer::Renderer;
 use crate::scene::{ObjectId, Scene};
 
@@ -286,50 +287,101 @@ pub(super) struct App {
     /// [`snap::Snapper::radius_px`] is documented in — there is one pixel space
     /// at this boundary and this is it.
     pub(super) viewport_px: (f64, f64),
-    /// What the gumball is attached to, or `None` for nothing selected (`4.1`).
+    /// The selection's **anchor**: the object the gumball hangs on, the row the
+    /// object panel highlights, and `None` exactly when no object is selected
+    /// (`4.1`, widened by `2.12`).
     ///
-    /// **One object, and the boundary is shaped so that a set is additive.**
-    /// Nothing in the crate had a notion of selection before this row — `2.3`
-    /// gave the document visibility and stopped there — so this is the smallest
-    /// thing the widget can hang on rather than a selection *model*. The
-    /// roadmap's shift-click and window select want a set, and every export
-    /// below is written so that one arrives as a new call (`selectMore`, say)
-    /// rather than as a changed signature: `selection` already answers with a
-    /// handle the caller must not do arithmetic on, and
-    /// [`Gumball::at_bounds_centre`] takes an [`Aabb`], which is a union away
-    /// from covering several objects (D12). `2.5`'s `SelAll`/`SelNone` write
-    /// this same slot — which is why `SelAll` selects only a *sole* drawn
-    /// object and refuses several, saying so ([`App::select_all`]).
+    /// **One half of a set, not a one-object selection.** Since `2.12` the
+    /// selection holds many — [`App::selection_rest`] carries the others, and
+    /// [`App::selected_objects`] is the read that puts the two back together, so
+    /// no caller has to know they are stored apart. The invariants between the
+    /// two — the rest never holds the anchor, it is empty whenever this is
+    /// `None`, and removing the anchor promotes a survivor — belong to
+    /// [`SelectionRest`], which is pure and therefore host-tested (D40); every
+    /// writer in `wasm_api/pointer.rs` goes through it.
+    ///
+    /// **Why an anchor at all, rather than one set.** `wasm_api/gumball.rs`
+    /// reads and writes this field as an `Option<ObjectId>` and belongs to `4.x`
+    /// (`4.10` is on the board over it), so this row may not change its type —
+    /// and the shape is right anyway: the widget acts on *one* object
+    /// (`HandleDrag` holds one [`ObjectId`]), so a drag started on a set would
+    /// move one member and leave the rest behind. That is why
+    /// [`App::selection_bounds`] answers `None` for a multi-selection: **no
+    /// gumball while more than one thing is selected**, the multi-selection
+    /// behaviour this row was asked to decide, enforced in the one function
+    /// every gumball read passes through rather than by asking `4.x`'s file to
+    /// check a count. The typed `Move`/`Copy` verbs are how a set is transformed
+    /// today (`4.6` walks the whole slice), and a set-aware widget is `4.x`'s to
+    /// add.
+    ///
+    /// The single foreign write ([`App::end_gumball_drag`], re-seating the
+    /// dragged object onto its new handle) is safe for the same reason: it can
+    /// only run while a widget is on screen, and a widget only exists when this
+    /// is the whole selection.
     ///
     /// An [`ObjectId`], not an index or a `SolidId`: it is the handle the pick
     /// returns and the one JavaScript already holds, and it survives another
     /// object being removed (invariant 7).
     pub(super) selection: Option<ObjectId>,
-    /// The drawn curve that is selected, or `None` (`2.9`).
+    /// Every selected object except the anchor — empty for a selection of one,
+    /// and the reason `Delete`, `Hide` and the transform verbs act on many
+    /// (`2.12`).
     ///
-    /// **A second slot beside [`App::selection`], not a widening of it, and the
-    /// decision is recorded in `PLAN.d/2.9.md`.** The one-slot invariant — at
-    /// most one thing is selected — is then maintained by the two writers rather
-    /// than by the type: [`App::select`] clears this, [`App::select_curve`]
-    /// clears that, and they are the only paths a click, a panel row, `SelNone`,
-    /// Escape or a `Delete` can take. The one direct write to `selection`
-    /// outside them ([`App::end_gumball_drag`], re-seating the moved object) can
-    /// only run while a gumball is on screen, which requires a *solid*
-    /// selection, so this slot is already `None` there.
+    /// **The invariants between this and [`App::selection`] are
+    /// [`SelectionRest`]'s, and they are stated and tested in `pick.rs`** —
+    /// D40, because nothing compiles a test inside this module, and a
+    /// duplicated member or a dropped anchor promotion is precisely the kind of
+    /// defect that shows up as a readout disagreeing with a `Delete`. Every
+    /// operation takes the anchor as `&mut`, which is what lets the anchor stay
+    /// the plain `Option<ObjectId>` field `wasm_api/gumball.rs` assigns to.
     ///
-    /// Two things an enum over the two kinds would have cost, both of which this
-    /// row may not spend: an edit to `wasm_api/gumball.rs`, which reads and
-    /// writes `selection` as an `Option<ObjectId>` and which `4.x` owns, and a
-    /// change to the meaning of every existing reader — where a *parallel* slot
-    /// gives "no gumball on curves" for free, because the widget hangs on
-    /// [`App::selected_entry`] and a curve puts nothing there. `2.12`'s
-    /// multi-select is the row that unifies them, and it owns those files.
+    /// **Selection order is deliberately not preserved**, with one exception:
+    /// the anchor, which is the last thing the user actually pointed at. Nothing
+    /// downstream ranks the others — the verbs walk the whole set and the
+    /// outline draws all of it — so keeping an order would be keeping a fact no
+    /// reader consumes.
+    pub(super) selection_rest: SelectionRest<ObjectId>,
+    /// The drawn curves that are selected (`2.9`, widened to a set by `2.12`).
+    ///
+    /// **A second store beside the object selection, not a widening of it**, and
+    /// the decision is recorded in `PLAN.d/2.9.md`. The two are one selection
+    /// between them: [`App::select_many`] is the one writer of both stores — a
+    /// `Replace` clears each of them, so selecting a curve deselects the solids
+    /// without either caller saying so — and `Delete` walks the two in one undo
+    /// record.
+    ///
+    /// A curve carries no gumball — the widget hangs on
+    /// [`App::selection_bounds`], which answers `None` when anything but a lone
+    /// object is selected — so a curve simply shows no widget rather than one
+    /// whose drag would call `transform_solid` on geometry that is not a solid.
     ///
     /// A [`DrawnCurveId`] is generational (invariant 7), so a selection held
     /// across an undo, a load or a `clearObjects` resolves to nothing rather
-    /// than to whatever took the slot — the same protection
-    /// [`App::selected_entry`] gives the object side.
+    /// than to whatever took the slot; [`App::prune_selection`] drops such
+    /// members so that what the panel and the verbs see is what the document
+    /// holds.
+    /// [`App::selection`]'s counterpart for curves: the curve anchor, kept for
+    /// the same reason the object one is — one type serves both, and its rules
+    /// are host-tested. No widget hangs on it, so nothing outside this
+    /// directory reads it.
     pub(super) selected_curve: Option<DrawnCurveId>,
+    /// The rest of the selected curves. See [`App::selection_rest`].
+    pub(super) selected_curves: SelectionRest<DrawnCurveId>,
+    /// Where a marquee drag was pressed, in device pixels, or `None` when no
+    /// marquee is in flight (`2.12`).
+    ///
+    /// **The anchor only, because the chrome draws the rectangle.** The core
+    /// decides what the gesture *catches* — and which rule it catches by, which
+    /// [`Aurora::marquee_to`] answers so the outline's style has one source of
+    /// truth — while the rubber-band rectangle itself is two DOM coordinates and
+    /// a border, which is chrome (invariant 6 is about per-frame work crossing
+    /// the boundary; nothing here does).
+    ///
+    /// `Some` from the press on empty space until the release or the cancel, so
+    /// a gesture the OS takes away ([`Aurora::marquee_cancel`], on
+    /// `pointercancel`) cannot leave an anchor behind for the next drag to
+    /// measure from.
+    pub(super) marquee: Option<DVec2>,
     /// The gumball handle under the pointer, as of the last pointer move.
     ///
     /// Drawing state, kept for [`App::draw_preview`]'s reason: the widget is
@@ -408,7 +460,10 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             saved,
             viewport_px,
             selection: None,
+            selection_rest: SelectionRest::new(),
             selected_curve: None,
+            selected_curves: SelectionRest::new(),
+            marquee: None,
             hover: None,
             drag: None,
         })),
@@ -533,6 +588,13 @@ impl App {
                 element,
             });
         }
+
+        // What is drawn just changed, so what may be selected did too (`2.12`).
+        // Here rather than in each caller for `adopt_document_solids`'s own
+        // reason: this scan is the one route from "the document changed" to
+        // "the app agrees", and a selection pruned anywhere else would be a
+        // second reader of the same fact.
+        self.prune_selection();
 
         // Tessellates what is new, re-points what survived, and re-derives the
         // render origin — the same call the `add_*` path makes, so there is one

@@ -29,11 +29,30 @@
   const CLICK_SLOP_PX = 4;
 
   /**
-   * What the open gesture steers: the camera, or the gumball's live drag
-   * (`4.2`). Decided once, on the press, and never re-decided mid-gesture.
+   * What the open gesture steers: the camera, the gumball's live drag (`4.2`),
+   * or the selection marquee (`2.12`). Decided once, on the press, and never
+   * re-decided mid-gesture.
    */
-  type DragMode = "orbit" | "pan" | "gumball";
+  type DragMode = "orbit" | "pan" | "gumball" | "marquee";
   let dragMode: DragMode | null = null;
+  /**
+   * The marquee rectangle in **CSS** pixels within the canvas, while one is
+   * being dragged (`2.12`).
+   *
+   * CSS pixels because this is what the overlay `<div>` below is positioned in;
+   * the core is told the same gesture in device pixels, which is the unit every
+   * pointer export takes. Two units, one conversion each, and neither derived
+   * from the other after the fact.
+   */
+  let marquee: { x: number; y: number; width: number; height: number } | null = null;
+  /**
+   * Is the marquee a window (wholly enclosed) rather than a crossing (touched)?
+   *
+   * **The core's answer, not a local test of the drag direction.** D60 fixes
+   * which direction means which, and a second copy of that rule here would let
+   * the outline disagree with what the release actually selects.
+   */
+  let marqueeIsWindow = true;
   /** Which button opened the current gesture, so its release can be read. */
   let dragButton = LEFT_BUTTON;
   /** Has this gesture left {@link CLICK_SLOP_PX}? Once true it stays true. */
@@ -42,6 +61,9 @@
   let downY = 0;
   let lastX = 0;
   let lastY = 0;
+  /** Where a marquee gesture was pressed, in CSS pixels within the canvas. */
+  let marqueeStartX = 0;
+  let marqueeStartY = 0;
 
   /** The devicePixelRatio as of the last `aurora.resize` call. */
   let sentDpr = 0;
@@ -127,6 +149,34 @@
   }
 
   /**
+   * Where the pointer is on the canvas, in **CSS** pixels — what the marquee
+   * overlay is positioned in.
+   */
+  function cssPixels(event: PointerEvent): [number, number] {
+    const rect = canvas.getBoundingClientRect();
+    return [event.clientX - rect.left, event.clientY - rect.top];
+  }
+
+  /**
+   * Redraw the marquee rectangle from its anchor to where the pointer is now.
+   *
+   * The rectangle is normalised here — `width`/`height` cannot be negative in
+   * CSS — while *which rule* the drag stands for is the core's answer, kept in
+   * {@link marqueeIsWindow}.
+   */
+  function updateMarquee(event: PointerEvent) {
+    const [x, y] = cssPixels(event);
+    marquee = {
+      x: Math.min(x, marqueeStartX),
+      y: Math.min(y, marqueeStartY),
+      width: Math.abs(x - marqueeStartX),
+      height: Math.abs(y - marqueeStartY),
+    };
+    const [deviceX, deviceY] = devicePixels(event);
+    marqueeIsWindow = aurora.marqueeTo(deviceX, deviceY) ?? marqueeIsWindow;
+  }
+
+  /**
    * A press opens a gesture, and the gumball is offered it first (`4.2`).
    *
    * **The core is asked once, on the press, and its answer decides the
@@ -153,16 +203,31 @@
     if (!aurora.ready) return;
     const mode = modeFor(event);
     const [x, y] = devicePixels(event);
-    dragMode =
-      event.button === LEFT_BUTTON && mode === "orbit" && aurora.gumballDragBegin(x, y)
-        ? "gumball"
-        : mode;
+    // The press is offered to the gumball first, then to the marquee, and what
+    // is left is the camera. Both questions are asked once, here, and their
+    // answers decide the whole gesture — see the paragraph above on why
+    // re-deciding mid-drag is the defect this shape prevents.
+    //
+    // The marquee's own gate is the core's (`marqueeBegin`): it takes the press
+    // only on empty space and only while no command is asking for a point, so a
+    // left-drag that starts *on* an object still orbits — D60 reserved
+    // left-drag-on-empty and deliberately left drag-on-object undecided.
+    dragMode = mode;
+    if (event.button === LEFT_BUTTON && mode === "orbit") {
+      if (aurora.gumballDragBegin(x, y)) {
+        dragMode = "gumball";
+      } else if (aurora.marqueeBegin(x, y)) {
+        dragMode = "marquee";
+      }
+    }
     dragButton = event.button;
     dragMoved = false;
     downX = event.clientX;
     downY = event.clientY;
     lastX = event.clientX;
     lastY = event.clientY;
+    [marqueeStartX, marqueeStartY] = cssPixels(event);
+    marquee = null;
     canvas.setPointerCapture(event.pointerId);
     // Also keeps focus where it is, so the command line stays typeable across a
     // click in the viewport.
@@ -208,6 +273,13 @@
       // return value needs no handling here.
       const [x, y] = devicePixels(event);
       aurora.gumballDragTo(x, y);
+    } else if (dragMode === "marquee") {
+      // Nothing is selected until the release: the rectangle is drawn as it
+      // grows, and the catch is decided once, from the two corners the gesture
+      // actually had. Selecting per move would take an undoable-looking action
+      // dozens of times for one drag and would flicker the outline through
+      // every object the pointer swept past.
+      updateMarquee(event);
     } else if (dragMode === "orbit") {
       // Drag right turns the model right; drag up raises the eye.
       aurora.orbit(-dx * ORBIT_SENSITIVITY, dy * ORBIT_SENSITIVITY);
@@ -241,9 +313,11 @@
     if (!dragMode) return;
     const wasClick = !dragMoved;
     const wasGumball = dragMode === "gumball";
+    const wasMarquee = dragMode === "marquee";
     const button = dragButton;
     dragMode = null;
     dragMoved = false;
+    marquee = null;
     // However the gesture ends — a release, or the OS taking the pointer away
     // (`pointercancel`) — a live gumball drag must not outlive it; the export
     // is idempotent, and the object stays where the drag left it. A grab that
@@ -253,13 +327,30 @@
     if (canvas.hasPointerCapture(event.pointerId)) {
       canvas.releasePointerCapture(event.pointerId);
     }
+    if (wasMarquee && acted && !wasClick && aurora.ready) {
+      // A marquee that travelled is applied here and the gesture ends: the
+      // click branch below must not also run, or the release would first select
+      // the rectangle's catch and then replace it with whatever is under the
+      // cursor.
+      const [x, y] = devicePixels(event);
+      aurora.marqueeEnd(x, y);
+      return;
+    }
+    // Every other way a marquee can end — inside the click slop, cancelled by
+    // the OS, or begun while the core was not ready — drops the anchor rather
+    // than applying it. Idempotent, so it costs nothing when none was running.
+    if (wasMarquee) aurora.marqueeCancel();
     if (!acted || !wasClick || !aurora.ready) return;
 
     if (button === RIGHT_BUTTON) {
       aurora.enterCommand();
     } else if (button === LEFT_BUTTON) {
       const [x, y] = devicePixels(event);
-      aurora.pointerClick(x, y);
+      // Shift adds to the selection and Ctrl removes (`2.12`); while a command
+      // is asking for a point the core ignores both, because a pick is a pick
+      // whatever is held. Only this side knows what was held, which is why the
+      // modifiers ride the call rather than being read in the core.
+      aurora.pointerClick(x, y, event.shiftKey, event.ctrlKey || event.metaKey);
     }
   }
 
@@ -305,6 +396,24 @@
     oncontextmenu={suppressContextMenu}
   ></canvas>
 
+  <!--
+    The selection marquee (`2.12`). Drawn here rather than in the overlay
+    renderer because it is a rectangle on the *screen*, not in the model: two
+    pointer positions and a border, with nothing per frame crossing the
+    boundary (invariant 6). What it must not decide is what it catches — the
+    core answers that, and `marqueeIsWindow` is the core's answer too, so a
+    dashed border always means the release will take what it touches.
+  -->
+  {#if marquee}
+    <div
+      class="border-primary/80 bg-primary/10 pointer-events-none absolute"
+      class:border={marqueeIsWindow}
+      class:border-dashed={!marqueeIsWindow}
+      class:border-2={!marqueeIsWindow}
+      style="left: {marquee.x}px; top: {marquee.y}px; width: {marquee.width}px; height: {marquee.height}px;"
+    ></div>
+  {/if}
+
   {#if aurora.status !== "ready"}
     <div
       class="text-muted-foreground absolute inset-0 flex items-center justify-center p-8 text-center text-sm"
@@ -328,13 +437,20 @@
     </div>
   {/if}
 
-  <!-- Orientation hint; the grid is metric so this doubles as a scale legend. -->
+  <!--
+    Orientation hint; the grid is metric so this doubles as a scale legend.
+    The gesture list is the one thing here that has to stay true: since `2.12` a
+    left-drag on empty space selects instead of orbiting (D60), and a hint that
+    still said "drag orbit" would teach the one gesture that changed.
+  -->
   {#if aurora.status === "ready"}
     <div
       class="text-muted-foreground/70 pointer-events-none absolute bottom-2 left-3 font-mono text-[11px]"
     >
-      Z-up · grid 1 m / 10 m · click picks · right click enter · drag orbit · shift+drag
-      pan · wheel zoom
+      Z-up · grid 1 m / 10 m · click picks · shift+click adds · ctrl+click removes · drag
+      selects · right drag orbits · shift+drag pans · wheel zoom{#if aurora.selectionCount > 1}
+        · <span class="text-foreground">{aurora.selectionCount} selected</span>
+      {/if}
     </div>
   {/if}
 </div>

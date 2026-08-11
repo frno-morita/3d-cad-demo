@@ -59,12 +59,28 @@
 //! geometry is). The scale arrives as a closure so this module still knows
 //! nothing about cameras; the whole ranking is written out at
 //! [`raycast_curves`].
+//!
+//! # A rectangle picks many at once (`2.12`)
+//!
+//! [`ScreenRect`] and [`MarqueeMode`] are the marquee: the drag D60 reserved,
+//! left-to-right taking what is wholly enclosed and right-to-left taking
+//! anything touched. [`marquee_points`] runs it over objects (their projected
+//! extents) and [`marquee_segments`] over linework (its projected segments).
+//!
+//! **Screen space, and therefore a projection the caller supplies** — the same
+//! closure discipline [`raycast_curves`] uses for its pixel scale, and for the
+//! same reason: a marquee is a rectangle on a screen, so the rule is written in
+//! pixels, while the camera that maps world points into them stays in the
+//! wasm-gated module that owns it. What lives here is every decision — inclusive
+//! edges, what an unprojectable point means, which direction is which — because
+//! that module compiles no test (D40).
 
 use crate::camera::Ray;
 use crate::geometry::objects::{ObjectId, RenderPlacement};
 use crate::geometry::MeshData;
 use crate::kernel::tol::Tolerance;
-use glam::{DVec3, Vec3};
+use glam::{DVec2, DVec3, Vec3};
+use std::collections::BTreeSet;
 
 /// Where a ray met a triangle.
 ///
@@ -999,6 +1015,459 @@ where
         }
     }
     best
+}
+
+/// An axis-aligned rectangle in **screen** space — the pixels the pointer is
+/// reported in — with `min <= max` on both axes.
+///
+/// A checked constructor and private fields, for [`Aabb`]'s reason: an inverted
+/// rectangle is not a small one, it is one that answers "outside" to every
+/// query, and a marquee that silently catches nothing is indistinguishable from
+/// a marquee that was never asked.
+///
+/// **It names no particular pixel space.** The caller decides whether it is
+/// working in device pixels or CSS pixels; the only contract is that the
+/// rectangle and the projected points handed to [`MarqueeMode::takes_points`]
+/// and [`MarqueeMode::takes_segments`] are in the same one. `wasm_api` works in
+/// device pixels throughout, which is the unit `Aurora::resize` takes.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScreenRect {
+    min: DVec2,
+    max: DVec2,
+}
+
+impl ScreenRect {
+    /// The rectangle two opposite corners span, in either order.
+    ///
+    /// `None` if either corner is non-finite. A drag that has not moved yields
+    /// a zero-extent rectangle rather than nothing — degenerate, and correctly
+    /// so: it catches whatever the press was exactly over, which is what a
+    /// gesture the user has not yet made should do.
+    pub fn from_corners(a: DVec2, b: DVec2) -> Option<Self> {
+        (a.is_finite() && b.is_finite()).then(|| Self {
+            min: a.min(b),
+            max: a.max(b),
+        })
+    }
+
+    /// The tightest rectangle containing every point — an object's **screen
+    /// extents**, when the points are its projected bounding-box corners.
+    ///
+    /// `None` for an empty iterator or a non-finite point, so a candidate that
+    /// could not be projected is dropped rather than compared against a NaN
+    /// that answers false to everything.
+    pub fn from_points(points: impl IntoIterator<Item = DVec2>) -> Option<Self> {
+        let mut points = points.into_iter();
+        let first = points.next()?;
+        if !first.is_finite() {
+            return None;
+        }
+        let (mut min, mut max) = (first, first);
+        for p in points {
+            if !p.is_finite() {
+                return None;
+            }
+            min = min.min(p);
+            max = max.max(p);
+        }
+        Some(Self { min, max })
+    }
+
+    pub const fn min(&self) -> DVec2 {
+        self.min
+    }
+
+    pub const fn max(&self) -> DVec2 {
+        self.max
+    }
+
+    /// Inclusive on the boundary, matching [`Aabb::contains_point`]: a point on
+    /// the edge of the marquee is inside it. The direction that costs a false
+    /// positive rather than a silently unselectable object, which is the same
+    /// trade [`ray_aabb`] takes.
+    pub fn contains_point(&self, p: DVec2) -> bool {
+        p.cmpge(self.min).all() && p.cmple(self.max).all()
+    }
+
+    /// Is `other` wholly inside this rectangle? The **window** test.
+    pub fn contains_rect(&self, other: &Self) -> bool {
+        self.contains_point(other.min) && self.contains_point(other.max)
+    }
+
+    /// Do the two rectangles share any point? The **crossing** test, touching
+    /// edges included.
+    pub fn meets_rect(&self, other: &Self) -> bool {
+        self.min.cmple(other.max).all() && self.max.cmpge(other.min).all()
+    }
+
+    /// Does segment `a`-`b` share any point with this rectangle?
+    ///
+    /// Exact, not the segment's bounding box: a rectangle near the corner of a
+    /// diagonal segment's box meets the box and misses the line, and the box
+    /// test would catch a curve the user drew a marquee beside. Liang–Barsky
+    /// parametric clipping — the segment is inside the four half-planes for an
+    /// interval of its parameter, and it meets the rectangle exactly when that
+    /// interval is non-empty.
+    ///
+    /// A non-finite endpoint is a miss rather than a panic: the caller's
+    /// projection can fail to produce a number for a point at the eye.
+    pub fn meets_segment(&self, a: DVec2, b: DVec2) -> bool {
+        if !a.is_finite() || !b.is_finite() {
+            return false;
+        }
+        let delta = b - a;
+        let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+        for (direction, distance) in [
+            (-delta.x, a.x - self.min.x),
+            (delta.x, self.max.x - a.x),
+            (-delta.y, a.y - self.min.y),
+            (delta.y, self.max.y - a.y),
+        ] {
+            if direction == 0.0 {
+                // Parallel to this edge: the segment is inside the slab for its
+                // whole length, or outside it for all of it.
+                if distance < 0.0 {
+                    return false;
+                }
+                continue;
+            }
+            let t = distance / direction;
+            if direction < 0.0 {
+                if t > exit {
+                    return false;
+                }
+                enter = enter.max(t);
+            } else {
+                if t < enter {
+                    return false;
+                }
+                exit = exit.min(t);
+            }
+        }
+        enter <= exit
+    }
+}
+
+/// Everything selected **except the anchor**, and the rules that keep the two
+/// halves one set (`2.12`).
+///
+/// # Why the anchor is not in here
+///
+/// The app stores the selection as an `Option<Id>` field plus this, because
+/// `wasm_api/gumball.rs` reads and writes that field directly and belongs to
+/// another row — `App::selection` records the whole reasoning. So the anchor
+/// arrives as a `&mut Option<Id>` argument on every operation that can move it,
+/// and this type owns the three invariants between them:
+///
+/// 1. the rest never holds the anchor, so nothing is selected twice;
+/// 2. the rest is empty whenever the anchor is `None`, so "is anything
+///    selected" is one question rather than two;
+/// 3. removing the anchor promotes a survivor, so the anchor is `Some` whenever
+///    anything is selected at all.
+///
+/// # Why it is here rather than beside the app state it serves
+///
+/// D40: `wasm_api/` is `#[cfg(target_arch = "wasm32")]`, and no runner compiles
+/// a `#[cfg(test)]` module inside it — so the promotion rule, the deduplication
+/// and the pruning would be asserted on by nothing. They are exactly the kind of
+/// thing that fails quietly: a duplicated member makes the "6 selected" readout
+/// disagree with what `Delete` removes, and a dropped promotion leaves an object
+/// selected with no gumball and no way to tell why. What lives in the app is the
+/// part that genuinely needs the app — which objects are drawn, what a click
+/// resolved to.
+///
+/// It is generic in the handle for [`raycast_curves`]'s reason: the app selects
+/// objects *and* drawn curves, and this needs no more of either than that two
+/// are different.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionRest<Id: Copy + Ord> {
+    rest: BTreeSet<Id>,
+}
+
+impl<Id: Copy + Ord> Default for SelectionRest<Id> {
+    fn default() -> Self {
+        Self {
+            rest: BTreeSet::new(),
+        }
+    }
+}
+
+impl<Id: Copy + Ord> SelectionRest<Id> {
+    /// Nothing selected beyond the anchor.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Select `id`, making it the anchor and keeping the previous one.
+    ///
+    /// **The anchor follows the pointer**: it is the thing most recently named,
+    /// which is what a click or a marquee just added, and what the gumball
+    /// should hang on if the set comes back down to one. Re-adding something
+    /// already selected moves the anchor there and leaves the set otherwise as
+    /// it was — a set, not a list, so nothing is held twice.
+    pub fn add(&mut self, anchor: &mut Option<Id>, id: Id) {
+        if let Some(previous) = anchor.replace(id) {
+            if previous != id {
+                self.rest.insert(previous);
+            }
+        }
+        self.rest.remove(&id);
+    }
+
+    /// Deselect `id`, promoting a survivor if it was the anchor.
+    pub fn remove(&mut self, anchor: &mut Option<Id>, id: Id) {
+        if *anchor == Some(id) {
+            *anchor = None;
+        }
+        self.rest.remove(&id);
+        self.reseat(anchor);
+    }
+
+    /// Deselect everything.
+    pub fn clear(&mut self, anchor: &mut Option<Id>) {
+        *anchor = None;
+        self.rest.clear();
+    }
+
+    /// Keep only the members `keep` answers `true` for — the prune a document
+    /// change owes, since a handle is generational and the thing it named can
+    /// go away underneath the selection.
+    pub fn retain(&mut self, anchor: &mut Option<Id>, mut keep: impl FnMut(Id) -> bool) {
+        if anchor.is_some_and(|id| !keep(id)) {
+            *anchor = None;
+        }
+        self.rest.retain(|&id| keep(id));
+        self.reseat(anchor);
+    }
+
+    /// Every selected handle, **the anchor first** and the rest in `Id` order.
+    ///
+    /// The anchor leads because the order reaches a tool as
+    /// `Selection::elements` and comes back as the re-seated selection, so
+    /// "first" is the one position with a meaning: it is what the user pointed
+    /// at last. Nothing ranks the others.
+    pub fn iter(&self, anchor: Option<Id>) -> impl Iterator<Item = Id> + '_ {
+        anchor.into_iter().chain(self.rest.iter().copied())
+    }
+
+    /// How many are selected, the anchor included.
+    pub fn len(&self, anchor: Option<Id>) -> usize {
+        usize::from(anchor.is_some()) + self.rest.len()
+    }
+
+    /// Is nothing selected at all?
+    pub fn is_empty(&self, anchor: Option<Id>) -> bool {
+        anchor.is_none() && self.rest.is_empty()
+    }
+
+    /// Is this handle selected? The draw walk's question, asked per object per
+    /// frame.
+    pub fn contains(&self, anchor: Option<Id>, id: Id) -> bool {
+        anchor == Some(id) || self.rest.contains(&id)
+    }
+
+    /// Restore invariant 3: an empty anchor over a non-empty rest takes the
+    /// first survivor.
+    fn reseat(&mut self, anchor: &mut Option<Id>) {
+        if anchor.is_some() {
+            return;
+        }
+        let Some(&next) = self.rest.iter().next() else {
+            return;
+        };
+        self.rest.remove(&next);
+        *anchor = Some(next);
+    }
+}
+
+/// Normalised device coordinates to pixel coordinates within a viewport.
+///
+/// The inverse of
+/// [`ndc_from_pixels`](crate::command::acquire::ndc_from_pixels), and it lives
+/// here for the reason that one lives where it does: **the y flip belongs to
+/// exactly one function per direction.** Pointer events count down from the top
+/// of the canvas while NDC counts up from the centre, so a caller that inlines
+/// the arithmetic gets a marquee that catches the right objects near the middle
+/// of the viewport and the wrong ones everywhere else — the mirror-about-the-
+/// horizon defect `acquire.rs` names, arrived at from the other side.
+///
+/// `None` for a degenerate viewport or a non-finite input, where there is no
+/// pixel to return.
+pub fn pixels_from_ndc(ndc: DVec2, width_px: f64, height_px: f64) -> Option<DVec2> {
+    if !(width_px > 0.0 && height_px > 0.0) || !ndc.is_finite() {
+        return None;
+    }
+    let pixels = DVec2::new(
+        (ndc.x + 1.0) * 0.5 * width_px,
+        (1.0 - ndc.y) * 0.5 * height_px,
+    );
+    pixels.is_finite().then_some(pixels)
+}
+
+/// What a marquee catches: the two rules every CAD seat draws a selection
+/// rectangle with.
+///
+/// **The direction of the drag chooses between them** ([`MarqueeMode::from_drag`],
+/// and D60 in `PLAN.md` fixes which is which): left-to-right takes only what is
+/// wholly inside, right-to-left takes anything the rectangle touches. Two
+/// gestures rather than a modifier because the rule has to be decided before the
+/// user lets go, and the direction is the part of the gesture they are already
+/// choosing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MarqueeMode {
+    /// Wholly enclosed. Drag left to right.
+    Window,
+    /// Touched at all. Drag right to left.
+    Crossing,
+}
+
+impl MarqueeMode {
+    /// Which rule a drag from `from` to `to` asks for: [`Window`](Self::Window)
+    /// when it ran left to right, [`Crossing`](Self::Crossing) when it ran right
+    /// to left.
+    ///
+    /// A drag with no horizontal travel at all is a `Window`, which is the
+    /// boundary a rule stated on the sign of `dx` has to put somewhere: the
+    /// narrower answer is the one that cannot surprise a user who meant to
+    /// select nothing.
+    pub fn from_drag(from: DVec2, to: DVec2) -> Self {
+        if to.x >= from.x {
+            Self::Window
+        } else {
+            Self::Crossing
+        }
+    }
+
+    /// Does a candidate described by its projected points fall to this rule?
+    ///
+    /// The points are an object's **screen extents** — the projection of its
+    /// bounding box's corners, in practice — so `Window` asks that every one of
+    /// them is inside the rectangle and `Crossing` that their extents meet it.
+    ///
+    /// **A point the caller could not project fails a `Window` and is skipped
+    /// by a `Crossing`.** An object reaching behind the eye is not wholly inside
+    /// a rectangle on screen, whatever the visible part of it does; but the part
+    /// that *is* on screen may genuinely cross the marquee, and dropping the
+    /// candidate outright would make an object unselectable exactly when the
+    /// camera is inside it. `None` per point rather than per candidate is what
+    /// lets one rule say both things.
+    pub fn takes_points(
+        self,
+        rect: &ScreenRect,
+        points: impl IntoIterator<Item = Option<DVec2>>,
+    ) -> bool {
+        match self {
+            Self::Window => {
+                let mut any = false;
+                for point in points {
+                    let Some(point) = point else {
+                        return false;
+                    };
+                    if !rect.contains_point(point) {
+                        return false;
+                    }
+                    any = true;
+                }
+                // An empty candidate is not "wholly inside" anything: there is
+                // no geometry to be inside.
+                any
+            }
+            Self::Crossing => ScreenRect::from_points(points.into_iter().flatten())
+                .is_some_and(|extents| rect.meets_rect(&extents)),
+        }
+    }
+
+    /// Does a candidate described by its projected segments fall to this rule?
+    ///
+    /// The segment form, for linework: `Window` asks that every endpoint is
+    /// inside the rectangle, `Crossing` that some segment meets it —
+    /// [`ScreenRect::meets_segment`], which is exact, so a marquee beside a
+    /// diagonal line does not catch it.
+    ///
+    /// Unprojectable endpoints behave as in [`MarqueeMode::takes_points`]: they
+    /// fail a `Window` and drop their own segment from a `Crossing`.
+    pub fn takes_segments(
+        self,
+        rect: &ScreenRect,
+        segments: impl IntoIterator<Item = (Option<DVec2>, Option<DVec2>)>,
+    ) -> bool {
+        match self {
+            Self::Window => {
+                let mut any = false;
+                for (a, b) in segments {
+                    let (Some(a), Some(b)) = (a, b) else {
+                        return false;
+                    };
+                    if !rect.contains_point(a) || !rect.contains_point(b) {
+                        return false;
+                    }
+                    any = true;
+                }
+                any
+            }
+            Self::Crossing => segments.into_iter().any(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => rect.meets_segment(a, b),
+                _ => false,
+            }),
+        }
+    }
+}
+
+/// Every candidate a marquee catches, by the caller's own handle.
+///
+/// **Generic in the handle and camera-free, for [`raycast_curves`]'s reasons.**
+/// The caller names its objects (`ObjectId` at the app boundary) and supplies
+/// `project`, which takes a world point to the same pixel space `rect` is in and
+/// answers `None` where there is no such point — behind a perspective eye, or
+/// through a degenerate viewport. That is what keeps the *rule* — window versus
+/// crossing, inclusive edges, what an unprojectable point means — here, where a
+/// test of it compiles, rather than in the wasm-gated module that owns the
+/// camera (D40).
+///
+/// Order is the caller's iteration order, which for an arena walk is slot order
+/// and therefore stable across runs.
+pub fn marquee_points<Id, C, P>(
+    rect: &ScreenRect,
+    mode: MarqueeMode,
+    candidates: C,
+    project: impl Fn(DVec3) -> Option<DVec2>,
+) -> Vec<Id>
+where
+    C: IntoIterator<Item = (Id, P)>,
+    P: IntoIterator<Item = DVec3>,
+{
+    candidates
+        .into_iter()
+        .filter_map(|(id, points)| {
+            mode.takes_points(rect, points.into_iter().map(&project))
+                .then_some(id)
+        })
+        .collect()
+}
+
+/// [`marquee_points`] over linework: candidates described by their segments,
+/// as endpoint pairs — the shape
+/// [`Polyline::segments`](crate::model::Polyline::segments) already yields.
+pub fn marquee_segments<Id, C, S>(
+    rect: &ScreenRect,
+    mode: MarqueeMode,
+    candidates: C,
+    project: impl Fn(DVec3) -> Option<DVec2>,
+) -> Vec<Id>
+where
+    C: IntoIterator<Item = (Id, S)>,
+    S: IntoIterator<Item = (DVec3, DVec3)>,
+{
+    candidates
+        .into_iter()
+        .filter_map(|(id, segments)| {
+            mode.takes_segments(
+                rect,
+                segments.into_iter().map(|(a, b)| (project(a), project(b))),
+            )
+            .then_some(id)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2360,5 +2829,336 @@ mod tests {
             );
         }
         assert!(hits > 100, "only {hits} of 400 rays were within the radius");
+    }
+
+    // --- the marquee (`2.12`) ----------------------------------------------
+
+    /// The unit square, as a rectangle a marquee test can be aimed at.
+    fn unit_rect() -> ScreenRect {
+        ScreenRect::from_corners(DVec2::ZERO, DVec2::new(1.0, 1.0)).expect("finite corners")
+    }
+
+    /// A projection with no camera in it: drop `z` and keep `x`, `y` as pixels,
+    /// so a test states the screen positions it means. `None` behind the plane
+    /// `z < 0`, which stands in for "behind the eye".
+    fn flat_projection(point: DVec3) -> Option<DVec2> {
+        (point.z >= 0.0).then_some(DVec2::new(point.x, point.y))
+    }
+
+    // --- the selection set (`2.12`) ----------------------------------------
+
+    /// The three invariants [`SelectionRest`] promises, asserted together after
+    /// every operation a test performs — which is the only honest way to state
+    /// them, since each operation can break any of them.
+    fn assert_invariants(set: &SelectionRest<u32>, anchor: Option<u32>) {
+        if let Some(anchor) = anchor {
+            assert!(
+                !set.rest.contains(&anchor),
+                "the anchor {anchor} is also in the rest"
+            );
+        } else {
+            assert!(
+                set.rest.is_empty(),
+                "the rest holds {:?} with no anchor",
+                set.rest
+            );
+        }
+        let members: Vec<u32> = set.iter(anchor).collect();
+        assert_eq!(members.len(), set.len(anchor), "len disagrees with iter");
+        let unique: BTreeSet<u32> = members.iter().copied().collect();
+        assert_eq!(unique.len(), members.len(), "a member is selected twice");
+        for &id in &members {
+            assert!(set.contains(anchor, id));
+        }
+    }
+
+    #[test]
+    fn selecting_the_same_thing_twice_selects_it_once() {
+        // A set, not a list: Shift-clicking one object five times is one
+        // member, and the count the chrome states has to agree with what
+        // `Delete` will remove.
+        let mut set = SelectionRest::new();
+        let mut anchor = None;
+        for id in [7_u32, 3, 7, 3, 7] {
+            set.add(&mut anchor, id);
+            assert_invariants(&set, anchor);
+        }
+        assert_eq!(set.len(anchor), 2);
+        assert_eq!(anchor, Some(7), "the anchor is the thing named last");
+        assert_eq!(set.iter(anchor).collect::<Vec<_>>(), vec![7, 3]);
+    }
+
+    #[test]
+    fn removing_the_anchor_promotes_a_survivor() {
+        // Invariant 3, and the one whose absence is hardest to explain in use:
+        // an object left selected with no anchor draws no gumball and
+        // highlights no panel row, so it looks deselected and behaves selected.
+        let mut set = SelectionRest::new();
+        let mut anchor = None;
+        for id in [1_u32, 2, 3] {
+            set.add(&mut anchor, id);
+        }
+        assert_eq!(anchor, Some(3));
+        set.remove(&mut anchor, 3);
+        assert_invariants(&set, anchor);
+        assert!(anchor.is_some(), "two were left and neither is the anchor");
+        assert_eq!(set.len(anchor), 2);
+        // Removing what is not selected changes nothing at all.
+        let before = (set.clone(), anchor);
+        set.remove(&mut anchor, 99);
+        assert_eq!((set.clone(), anchor), before);
+        // Emptying it leaves the honest empty state, not an orphaned rest.
+        for id in [1_u32, 2, 3] {
+            set.remove(&mut anchor, id);
+        }
+        assert_invariants(&set, anchor);
+        assert!(set.is_empty(anchor));
+        assert_eq!(set.len(anchor), 0);
+    }
+
+    #[test]
+    fn a_prune_drops_dead_handles_and_keeps_the_anchor_when_it_can() {
+        // What a document change owes: a handle is generational, so an undo can
+        // leave the set naming things that are gone. A stale member is harmless
+        // to resolve and *not* harmless to count.
+        let mut set = SelectionRest::new();
+        let mut anchor = None;
+        for id in [10_u32, 20, 30, 40] {
+            set.add(&mut anchor, id);
+        }
+        assert_eq!(anchor, Some(40));
+        set.retain(&mut anchor, |id| id != 20);
+        assert_invariants(&set, anchor);
+        assert_eq!(
+            anchor,
+            Some(40),
+            "a live anchor is not disturbed by a prune"
+        );
+        assert_eq!(set.iter(anchor).collect::<Vec<_>>(), vec![40, 10, 30]);
+        // Pruning the anchor itself promotes, exactly as removing it does.
+        set.retain(&mut anchor, |id| id != 40);
+        assert_invariants(&set, anchor);
+        assert_eq!(set.len(anchor), 2);
+        assert!(!set.contains(anchor, 40));
+        // And a prune that keeps nothing is the empty selection.
+        set.retain(&mut anchor, |_| false);
+        assert_invariants(&set, anchor);
+        assert!(set.is_empty(anchor));
+    }
+
+    #[test]
+    fn every_sequence_of_operations_leaves_the_set_consistent() {
+        // The invariants are stated per operation above; this is the same
+        // statement over sequences, which is where an ordering assumption
+        // (add-then-remove-then-add of one id, say) would show.
+        let mut rng = Lcg(0x5e1_ec7);
+        let mut set = SelectionRest::new();
+        let mut anchor: Option<u32> = None;
+        let mut seen_multi = false;
+        for _ in 0..2000 {
+            let id = (rng.next_unit() * 6.0) as u32;
+            match (rng.next_unit() * 10.0) as u32 {
+                0..=5 => set.add(&mut anchor, id),
+                6..=8 => set.remove(&mut anchor, id),
+                _ => set.retain(&mut anchor, |member| member % 2 == 0),
+            }
+            assert_invariants(&set, anchor);
+            seen_multi |= set.len(anchor) > 2;
+        }
+        assert!(
+            seen_multi,
+            "the walk never built a selection worth checking"
+        );
+        set.clear(&mut anchor);
+        assert_invariants(&set, anchor);
+        assert!(set.is_empty(anchor));
+    }
+
+    #[test]
+    fn pixels_and_ndc_are_inverses_including_the_y_flip() {
+        // Stated against the function that maps the other way, because that is
+        // the contract: a marquee is measured in pixels and tested against
+        // points projected into NDC, so a sign slip between them mirrors the
+        // catch about the horizon and is invisible in the middle row of the
+        // viewport.
+        use crate::command::acquire::ndc_from_pixels;
+        let (width, height) = (1200.0, 800.0);
+        for (x, y) in [
+            (0.0, 0.0),
+            (width, height),
+            (width * 0.5, height * 0.5),
+            (17.0, 763.0),
+        ] {
+            let ndc = ndc_from_pixels(x, y, width, height).expect("a usable viewport");
+            let back = pixels_from_ndc(ndc, width, height).expect("a usable viewport");
+            assert!((back - DVec2::new(x, y)).length() < TIGHT, "{x},{y}");
+        }
+        // The flip itself, stated once rather than only implied: the top of the
+        // canvas is y = 0 in pixels and y = +1 in NDC.
+        let top = pixels_from_ndc(DVec2::new(0.0, 1.0), width, height).expect("a usable viewport");
+        assert!(top.y.abs() < TIGHT, "NDC +y is the top of the canvas");
+        assert!(pixels_from_ndc(DVec2::ZERO, 0.0, height).is_none());
+        assert!(pixels_from_ndc(DVec2::new(f64::NAN, 0.0), width, height).is_none());
+    }
+
+    #[test]
+    fn a_rectangle_is_the_same_whichever_corner_the_drag_started_from() {
+        // The gesture reports press and release, in that order, and either can
+        // be any corner. A rectangle that depended on which would catch
+        // different objects for the same two points on screen.
+        let corners = [
+            (DVec2::new(1.0, 2.0), DVec2::new(4.0, 6.0)),
+            (DVec2::new(4.0, 6.0), DVec2::new(1.0, 2.0)),
+            (DVec2::new(1.0, 6.0), DVec2::new(4.0, 2.0)),
+            (DVec2::new(4.0, 2.0), DVec2::new(1.0, 6.0)),
+        ];
+        for (a, b) in corners {
+            let rect = ScreenRect::from_corners(a, b).expect("finite corners");
+            assert_eq!(rect.min(), DVec2::new(1.0, 2.0));
+            assert_eq!(rect.max(), DVec2::new(4.0, 6.0));
+        }
+        assert!(ScreenRect::from_corners(DVec2::ZERO, DVec2::new(f64::NAN, 0.0)).is_none());
+    }
+
+    #[test]
+    fn the_drag_direction_alone_chooses_the_rule() {
+        // D60: left to right encloses, right to left crosses. The vertical
+        // travel says nothing, and a drag with no horizontal travel is the
+        // narrower rule.
+        let from = DVec2::new(10.0, 10.0);
+        for to in [DVec2::new(20.0, 0.0), DVec2::new(20.0, 30.0), from] {
+            assert_eq!(MarqueeMode::from_drag(from, to), MarqueeMode::Window);
+        }
+        for to in [DVec2::new(0.0, 0.0), DVec2::new(9.0, 30.0)] {
+            assert_eq!(MarqueeMode::from_drag(from, to), MarqueeMode::Crossing);
+        }
+    }
+
+    #[test]
+    fn window_takes_only_what_is_wholly_inside_and_crossing_takes_what_is_touched() {
+        // The one property that separates the two rules, stated over the same
+        // three candidates: inside, straddling the edge, and clear of it.
+        let rect = unit_rect();
+        let inside = [DVec3::new(0.25, 0.25, 0.0), DVec3::new(0.75, 0.75, 0.0)];
+        let straddling = [DVec3::new(0.5, 0.5, 0.0), DVec3::new(2.0, 2.0, 0.0)];
+        let outside = [DVec3::new(3.0, 3.0, 0.0), DVec3::new(4.0, 4.0, 0.0)];
+        let candidates = || [("in", inside), ("edge", straddling), ("out", outside)];
+
+        let window = marquee_points(&rect, MarqueeMode::Window, candidates(), flat_projection);
+        assert_eq!(window, vec!["in"]);
+        let crossing = marquee_points(&rect, MarqueeMode::Crossing, candidates(), flat_projection);
+        assert_eq!(crossing, vec!["in", "edge"]);
+        // Every window catch is a crossing catch, over any rectangle: enclosed
+        // implies touched, and a rule that broke that would make the two
+        // gestures disagree about an object the user did not move past.
+        for id in &window {
+            assert!(crossing.contains(id), "{id} was enclosed but not touched");
+        }
+    }
+
+    #[test]
+    fn the_boundary_is_inclusive_on_both_rules() {
+        // A pick radius that excluded its own edge would make an object placed
+        // exactly on the marquee's line unselectable, which is invisible in a
+        // test written with round numbers and infuriating in use.
+        let rect = unit_rect();
+        let on_edge = [DVec3::new(0.0, 0.0, 0.0), DVec3::new(1.0, 1.0, 0.0)];
+        for mode in [MarqueeMode::Window, MarqueeMode::Crossing] {
+            assert!(mode.takes_points(&rect, on_edge.map(flat_projection)));
+        }
+        // A zero-extent marquee is degenerate and still answers: it catches the
+        // point it is exactly over under either rule.
+        let dot = ScreenRect::from_corners(DVec2::ZERO, DVec2::ZERO).expect("finite");
+        assert!(MarqueeMode::Window.takes_points(&dot, [Some(DVec2::ZERO)]));
+        assert!(MarqueeMode::Crossing.takes_points(&dot, [Some(DVec2::ZERO)]));
+    }
+
+    #[test]
+    fn a_point_that_does_not_project_fails_a_window_and_only_skips_a_crossing() {
+        // An object reaching behind the eye is not wholly inside any rectangle
+        // on screen; but the part of it that *is* on screen can genuinely cross
+        // one, and dropping the candidate outright would make an object
+        // unselectable exactly when the camera is inside it.
+        let rect = unit_rect();
+        let half_behind = [DVec3::new(0.5, 0.5, 0.0), DVec3::new(0.6, 0.6, -1.0)];
+        assert!(!MarqueeMode::Window.takes_points(&rect, half_behind.map(flat_projection)));
+        assert!(MarqueeMode::Crossing.takes_points(&rect, half_behind.map(flat_projection)));
+        // Nothing on screen at all is caught by neither.
+        let all_behind = [DVec3::new(0.5, 0.5, -1.0), DVec3::new(0.6, 0.6, -2.0)];
+        for mode in [MarqueeMode::Window, MarqueeMode::Crossing] {
+            assert!(!mode.takes_points(&rect, all_behind.map(flat_projection)));
+        }
+        // And a candidate with no geometry is inside nothing.
+        for mode in [MarqueeMode::Window, MarqueeMode::Crossing] {
+            assert!(!mode.takes_points(&rect, []));
+        }
+    }
+
+    #[test]
+    fn a_crossing_is_exact_about_linework_where_extents_would_over_select() {
+        // The reason `meets_segment` exists rather than a bounding-box test: the
+        // diagonal's box covers the whole square, and the segment misses the
+        // rectangle in its far corner entirely.
+        let far_corner = ScreenRect::from_corners(DVec2::new(9.0, 0.0), DVec2::new(10.0, 1.0))
+            .expect("finite corners");
+        let diagonal = [(DVec3::ZERO, DVec3::new(10.0, 10.0, 0.0))];
+        assert!(!MarqueeMode::Crossing.takes_segments(
+            &far_corner,
+            diagonal.map(|(a, b)| (flat_projection(a), flat_projection(b)))
+        ));
+        // The same rectangle slid onto the line does catch it.
+        let on_the_line = ScreenRect::from_corners(DVec2::new(4.0, 4.0), DVec2::new(6.0, 6.0))
+            .expect("finite corners");
+        assert!(MarqueeMode::Crossing.takes_segments(
+            &on_the_line,
+            diagonal.map(|(a, b)| (flat_projection(a), flat_projection(b)))
+        ));
+        // A segment wholly inside is caught by both rules; one with an endpoint
+        // outside is caught only by the crossing.
+        let inside = [(DVec3::new(4.5, 4.5, 0.0), DVec3::new(5.5, 5.5, 0.0))];
+        let leaving = [(DVec3::new(5.0, 5.0, 0.0), DVec3::new(50.0, 5.0, 0.0))];
+        let project = |(a, b): (DVec3, DVec3)| (flat_projection(a), flat_projection(b));
+        assert!(MarqueeMode::Window.takes_segments(&on_the_line, inside.map(project)));
+        assert!(MarqueeMode::Crossing.takes_segments(&on_the_line, inside.map(project)));
+        assert!(!MarqueeMode::Window.takes_segments(&on_the_line, leaving.map(project)));
+        assert!(MarqueeMode::Crossing.takes_segments(&on_the_line, leaving.map(project)));
+    }
+
+    #[test]
+    fn a_segment_that_meets_the_rectangle_meets_it_from_either_end() {
+        // `meets_segment` clips a parameter interval, and the interval runs from
+        // `a` to `b`: an asymmetry in it would make a curve's selectability
+        // depend on which end the document happened to store first.
+        let rect = ScreenRect::from_corners(DVec2::new(-1.0, -1.0), DVec2::new(1.0, 1.0))
+            .expect("finite corners");
+        let mut rng = Lcg(0x0dd_ba11);
+        let mut met = 0;
+        for _ in 0..400 {
+            let a = DVec2::new(rng.next_signed() * 3.0, rng.next_signed() * 3.0);
+            let b = DVec2::new(rng.next_signed() * 3.0, rng.next_signed() * 3.0);
+            let forward = rect.meets_segment(a, b);
+            assert_eq!(forward, rect.meets_segment(b, a), "{a:?} -> {b:?}");
+            met += usize::from(forward);
+            // An endpoint inside is a meeting, whatever the other end does.
+            if rect.contains_point(a) || rect.contains_point(b) {
+                assert!(forward);
+            }
+        }
+        assert!(met > 20, "only {met} of 400 random segments met the square");
+    }
+
+    #[test]
+    fn the_catch_is_in_the_callers_order_and_holds_only_its_own_handles() {
+        // The walk is an arena walk at the app boundary, so a stable order is
+        // what makes a marquee's result reproducible — and the ids that come
+        // back are the caller's, which is what lets one routine serve objects
+        // and curves.
+        let rect = ScreenRect::from_corners(DVec2::ZERO, DVec2::new(10.0, 10.0)).expect("finite");
+        let inside = |x: f64| [DVec3::new(x, 1.0, 0.0), DVec3::new(x + 0.5, 2.0, 0.0)];
+        let candidates = [(7_u32, inside(1.0)), (3, inside(2.0)), (5, inside(3.0))];
+        assert_eq!(
+            marquee_points(&rect, MarqueeMode::Window, candidates, flat_projection),
+            vec![7, 3, 5]
+        );
     }
 }

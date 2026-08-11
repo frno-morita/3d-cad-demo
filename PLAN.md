@@ -1105,10 +1105,29 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       `crate/src/geometry/objects.rs#pub fn set_object_display` are `2.3a`
 - [ ] Sub-object selection (face/edge/vertex) — now natural because topology
       exists
-- [ ] Rhino semantics: click replaces, Shift adds, Ctrl removes, empty-click
-      deselects; drag L->R = window (enclosed), R->L = crossing — the gesture
-      map for that drag is decided (D60): left-drag-on-empty becomes the
-      marquee, orbit keeps its existing right-drag home (task `2.12`)
+- [x] Rhino semantics: click replaces, Shift adds, Ctrl removes, empty-click
+      deselects; drag L->R = window (enclosed), R->L = crossing (task `2.12`,
+      done 2026-08-11). D60's gesture map is spent: an unmodified left-drag on
+      **empty** space is the marquee and orbit keeps its right-drag home, while
+      a drag starting *on* an object still orbits — D60 left that undecided, so
+      `crate/src/wasm_api/pointer.rs#fn begin_marquee` refuses that press rather
+      than deciding it. The rules are pure and host-tested in
+      `crate/src/pick.rs` (`ScreenRect`, `MarqueeMode`, `marquee_points` over
+      objects' screen extents, `marquee_segments` over linework, exact by
+      Liang–Barsky where extents would over-select); the app supplies the
+      camera, the viewport and the walk (D40). Selection storage is a set —
+      `crate/src/pick.rs#SelectionRest`, an anchor plus the rest, whose three
+      invariants are host-tested because `wasm_api/` compiles no test — with the
+      anchor left as the `App::selection` field `wasm_api/gumball.rs` writes.
+      `Delete` and `Hide` walk the whole set in **one** `History::push` each,
+      `SelAll` selects everything drawn plus every curve (spending `2.5`'s
+      refusal), and **the gumball is hidden while more than one thing is
+      selected** — `HandleDrag` holds one `ObjectId`, so a widget over a set
+      would silently drag one member; the typed `Move`/`Copy` are the set's
+      transform today. Shift+drag stays pan (D61), so a modified *marquee* is
+      reserved rather than bound (`marqueeEnd` takes the flags already).
+      Follow-ups: the object panel highlights the anchor only, and a set-aware
+      pivot belongs to `4.x` — see `PLAN.d/2.12.md`
 - [x] Selection outlines via the 0.8 overlay pipeline (task `2.10`, done
       2026-08-11). `crate/src/wasm_api/draw.rs#fn draw_selection` is the
       overlay's fourth producer: the selected solid's edges, through the same

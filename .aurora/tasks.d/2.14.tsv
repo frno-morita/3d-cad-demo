@@ -1,0 +1,1 @@
+2.14	9	TOOL-56,2.12,2.13,3.12,4.9	src/lib/components/ObjectPanel.svelte,src/lib/aurora/state.svelte.ts,crate/src/wasm_api/pointer.rs	The object panel highlights one row while the selection holds many: 2.12 widened selection to a set and selection() still answers the anchor alone, so a marquee over six columns lights one -- brief in PLAN.d

@@ -90,11 +90,12 @@ use crate::command::tools::{
     Selection, ToolContext, ToolRunner,
 };
 use crate::kernel::topo::SolidId;
-use crate::model::{Document, ElementId, Level, Unit};
+use crate::model::{Document, DrawnCurveId, ElementId, Level, Unit};
 use crate::scene::ObjectId;
 
 use super::app::{App, Aurora};
 use super::mirrors::{PromptKey, PromptState};
+use super::pointer::SelectOp;
 
 /// Every solid the document's elements reference, as a set.
 ///
@@ -126,12 +127,15 @@ fn referenced_solids(document: &Document) -> BTreeSet<SolidId> {
 /// [`App::adopt_document_solids`] already makes per completed command.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Before {
-    /// The element the object selection named, if it named a live one.
+    /// The elements the object selection named, anchor first, and only the ones
+    /// that named a live entry.
     ///
-    /// An `Option` because the app selects at most one thing (`4.1`); the tool
-    /// receives it as a slice, which is what lets `2.12`'s set arrive without
-    /// touching a tool ([`Selection`]).
-    element: Option<ElementId>,
+    /// A `Vec` since `2.12`, where the selection became a set — and the tools
+    /// needed no change for it, because [`Selection`] has always taken slices
+    /// and `4.6`'s verbs have always walked them. What re-seats after a command
+    /// walks this in the same order, so the anchor the user chose is still the
+    /// anchor afterwards.
+    elements: Vec<ElementId>,
     /// Every solid the document referenced.
     solids: BTreeSet<SolidId>,
 }
@@ -387,10 +391,10 @@ impl App {
         self.session
             .set_display_unit(self.state.document.display_unit());
 
-        // Copied out before the destructure below borrows the app: both are
-        // `Copy` handles, not the things they name.
+        // Copied out before the destructure below borrows the app: handles,
+        // not the things they name.
         let before = self.before_command();
-        let (curves, elements) = (self.selected_curve, before.element);
+        let curves = self.selected_curve_ids();
         let App {
             session,
             state,
@@ -407,8 +411,8 @@ impl App {
                 history,
                 features,
                 selection: Selection {
-                    curves: curves.as_slice(),
-                    elements: elements.as_slice(),
+                    curves: &curves,
+                    elements: &before.elements,
                 },
             },
         );
@@ -431,7 +435,7 @@ impl App {
     /// send — a `DVec3` parameter would have to be widened for each of them.
     pub(super) fn answer(&mut self, answer: &Answer) {
         let before = self.before_command();
-        let (curves, elements) = (self.selected_curve, before.element);
+        let curves = self.selected_curve_ids();
         let App {
             session,
             state,
@@ -448,8 +452,8 @@ impl App {
                 history,
                 features,
                 selection: Selection {
-                    curves: curves.as_slice(),
-                    elements: elements.as_slice(),
+                    curves: &curves,
+                    elements: &before.elements,
                 },
             },
         );
@@ -478,7 +482,7 @@ impl App {
     /// Read the two facts a completed command can destroy. See [`Before`].
     fn before_command(&self) -> Before {
         Before {
-            element: self.selected_entry().map(|entry| entry.element),
+            elements: self.selected_elements(),
             solids: referenced_solids(&self.state.document),
         }
     }
@@ -515,28 +519,49 @@ impl App {
     /// mutation, so a moved curve is a new [`DrawnCurveId`] and there is no
     /// honest way to recognise it from here — inferring one from "the id that
     /// appeared" would be a guess. The handle is generational, so the stale
-    /// selection is harmless (`2.9`); it is cleared so that what the panel says
-    /// is selected is something that exists.
+    /// selection is harmless (`2.9`); it is dropped by
+    /// [`App::prune_selection`], which the adoption below runs, so that what the
+    /// panel says is selected is something that exists.
+    ///
+    /// **The re-seat walks the whole set** (`2.12`) in `before`'s order, which
+    /// is anchor first, so a `Move` of six columns leaves six selected and the
+    /// gumball where the user left it. The rebuilt set is written through
+    /// [`App::select_many`] rather than into the fields, so the one writer stays
+    /// the one writer.
     fn follow_the_model(&mut self, before: &Before) {
         let after = referenced_solids(&self.state.document);
         for solid in before.solids.difference(&after) {
             self.meshes.invalidate(*solid);
         }
+        // Prunes the selection of everything the document stopped referencing,
+        // curves included.
         self.adopt_document_solids();
 
-        if before.element.is_some() && self.selected_entry().is_none() {
-            self.selection = self
-                .solids
-                .iter()
-                .find(|entry| Some(entry.element) == before.element)
-                .and_then(|entry| entry.object);
+        if before.elements.is_empty() {
+            return;
         }
-        if self
-            .selected_curve
-            .is_some_and(|curve| self.state.document.curve(curve).is_none())
-        {
-            self.selected_curve = None;
+        // Rebuilt from the elements rather than repaired in place: a `Move`
+        // replaces every selected solid, so the surviving handles are the ones
+        // the elements point at now. `select_many` re-adds them anchor-last, so
+        // the walk is reversed to leave the anchor where it started.
+        let objects: Vec<ObjectId> = before
+            .elements
+            .iter()
+            .rev()
+            .filter_map(|&element| {
+                self.solids
+                    .iter()
+                    .find(|entry| entry.element == element)
+                    .and_then(|entry| entry.object)
+            })
+            .collect();
+        if objects.is_empty() {
+            return;
         }
+        // The curves survive the re-seat: `Add` leaves the curve half of the
+        // selection alone, and the adoption above has already dropped any that
+        // the command removed.
+        self.select_many(&objects, &[], SelectOp::Add);
     }
 
     pub(super) fn settle(&mut self, outcome: Outcome, before: &Before) -> Option<String> {
@@ -826,100 +851,78 @@ impl App {
     /// it alone** — the decision `F4c` and `2.3` both deferred to it. Clear
     /// stays a non-undoable reset: its label promises exactly that,
     /// [`App::rebase_history`] keeps the promise, and this command is the
-    /// undoable removal. One object per invocation, because the selection holds
-    /// one (`4.1`); a set arrives additively (`selectMore`), not as a second
-    /// delete path.
+    /// undoable removal.
     ///
-    /// **A selected drawn curve is deleted here too** (`2.9`), by the arm below
-    /// and not by a second command: `Delete` means "remove what is selected",
-    /// the selection is one thing whichever kind it is, and a `DeleteCrv` would
-    /// be a name the user has to know the answer to a question the pick already
-    /// answered. The curve half is the shorter one because a curve has no
-    /// semantics to cascade — no class, no level, no relation, no solid — so
-    /// [`Document::remove_curve`] is the whole of it, and the push that follows
-    /// is what makes Ctrl+Z restore exactly that curve.
+    /// **The whole selection goes in one record** (`2.12`), objects and curves
+    /// together: "select these six columns and delete them" is one act, and six
+    /// records would take six Ctrl+Zs to undo an operation the user performed
+    /// once. That is the same rule `Show` already follows for the elements it
+    /// reveals, and the reason [`History::push`] comes after the last removal
+    /// rather than inside the loop.
+    ///
+    /// **A selected drawn curve is deleted here too** (`2.9`), by the second
+    /// loop and not by a second command: `Delete` means "remove what is
+    /// selected", and a `DeleteCrv` would be a name the user has to know the
+    /// answer to a question the pick already answered. The curve half is the
+    /// shorter one because a curve has no semantics to cascade — no class, no
+    /// level, no relation, no solid — so [`Document::remove_curve`] is the whole
+    /// of it.
     pub(super) fn delete_selection(&mut self) -> Option<String> {
-        if self.selected_curve.is_some() {
-            return self.delete_selected_curve();
-        }
-        let Some(entry) = self.selected_entry() else {
+        let elements = self.selected_elements();
+        let curves = self.selected_curve_ids();
+        if elements.is_empty() && curves.is_empty() {
             return Some("nothing is selected: click an object or a curve, then Delete".to_owned());
-        };
-        let element = entry.element;
+        }
 
-        // Referenced before, minus referenced after, is what the removal
-        // orphaned — including anything the opening cascade took with it.
+        // Referenced before, minus referenced after, is what the removals
+        // orphaned — including anything an opening cascade took with them, and
+        // including a solid two selected elements shared, which is dropped once.
         let before = referenced_solids(&self.state.document);
-        if !self.state.document.remove_element(element) {
-            // The adoption scan re-seats every entry's element handle, so a
-            // dead one here means that scan and this read disagree — the same
-            // defect `DocumentSolid::display` logs, reported the same way.
-            log::error!("aurora: the selection names an element the document does not hold");
-            return Some("the selected object is not in the document".to_owned());
+        for element in elements {
+            if !self.state.document.remove_element(element) {
+                // The adoption scan re-seats every entry's element handle, so a
+                // dead one here means that scan and this read disagree — the
+                // same defect `DocumentSolid::display` logs, reported the same
+                // way. The rest of the selection still goes: a partial refusal
+                // that also abandoned the objects it *could* remove would leave
+                // the user unable to say which half happened.
+                log::error!("aurora: the selection names an element the document does not hold");
+            }
+        }
+        let mut removed_curves = 0_usize;
+        for curve in curves {
+            // A handle nothing re-seats, so an undo past the command that drew
+            // the curve legitimately leaves one naming nothing (`2.9`); it is
+            // counted rather than logged, and the count decides the refusal
+            // below.
+            removed_curves += usize::from(self.state.document.remove_curve(curve));
         }
         let after = referenced_solids(&self.state.document);
-        for solid in before.difference(&after) {
+        let orphaned: Vec<SolidId> = before.difference(&after).copied().collect();
+        for solid in &orphaned {
             self.state.topology.remove_solid(*solid);
             self.meshes.invalidate(*solid);
         }
 
+        if orphaned.is_empty() && removed_curves == 0 {
+            // Nothing actually left the document — every handle was stale — so
+            // there is no record to take and nothing for Ctrl+Z to restore.
+            self.select(None);
+            self.adopt_document_solids();
+            return Some("the selection is no longer in the document".to_owned());
+        }
+
         self.history.push(&self.state);
-        // The subject is gone. A stale selection would be harmless — the handle
-        // is generational — but a live drag would keep measuring against an
+        // The subject is gone. A stale selection would be harmless — the handles
+        // are generational — but a live drag would keep measuring against an
         // object the frame no longer draws.
         self.select(None);
         self.adopt_document_solids();
         None
     }
 
-    /// `Delete`'s curve arm: remove the selected drawn curve as one undoable
-    /// step (`2.9`).
-    ///
-    /// **The defect this closes is data loss, not a missing convenience.** A
-    /// curve has been a document object since `3.5` and drawable since `3.8`,
-    /// and until this existed nothing could remove one: a mis-drawn polyline
-    /// left the user with Undo — back past every good command that followed it —
-    /// or the Clear-everything reset. The 2026-08-09 usability evaluation
-    /// called it the sharpest edge in the app, which is why `2.9` exists.
-    ///
-    /// Nothing is swept afterwards and nothing is re-adopted, which is the whole
-    /// difference from the element arm above:
-    /// [`App::adopt_document_solids`] reconciles *solids* with the elements that
-    /// reference them, and a curve is neither — it is drawn straight from the
-    /// document every frame ([`App::draw_curves`]), so the next frame is already
-    /// correct. The render origin is derived from solid bounds alone
-    /// ([`App::document_bounds`]), so it cannot move here either.
-    ///
-    /// A stale handle is an ordinary **refusal**, not the defect the element arm
-    /// logs, and the asymmetry is real rather than an oversight: an element
-    /// handle is re-seated by [`App::adopt_document_solids`] after every
-    /// document change, so a dead one there means two readers disagree — while
-    /// nothing re-seats this slot, so an undo past the command that drew the
-    /// curve leaves a handle that legitimately names nothing. It resolves to
-    /// nothing rather than to the next curve drawn because the arena is
-    /// generational (invariant 7); the answer is to say so and clear the slot.
-    fn delete_selected_curve(&mut self) -> Option<String> {
-        let Some(curve) = self.selected_curve else {
-            // Unreachable through `delete_selection`, which tests the slot
-            // before it calls in; stated as a refusal rather than an `expect`
-            // because a second caller is one row away (`2.7`'s Delete key).
-            return Some("nothing is selected: click an object or a curve, then Delete".to_owned());
-        };
-        if !self.state.document.remove_curve(curve) {
-            self.select(None);
-            return Some("the selected curve is no longer in the document".to_owned());
-        }
-        self.history.push(&self.state);
-        // The subject is gone, and the slot is generational — so a stale handle
-        // would resolve to nothing rather than to the next curve drawn. Cleared
-        // anyway, because "nothing is selected" is the honest state and the one
-        // the next `Delete` should refuse from.
-        self.select(None);
-        None
-    }
-
-    /// `Hide`: make the selected element invisible, undoably, and drop the
-    /// selection that pointed at it (`2.5`).
+    /// `Hide`: make every selected element invisible, undoably, and drop the
+    /// selection that pointed at them (`2.5`, walking the set since `2.12`).
     ///
     /// The selection goes because everything downstream of it assumes the
     /// object is on screen: the pick cannot reach a hidden object (`2.2`'s walk
@@ -928,24 +931,40 @@ impl App {
     /// widget floating in empty space, draggable by a user who cannot see what
     /// it moves. Rhino deselects on `Hide` for the same reason.
     ///
+    /// **One record for the whole set**, `Delete`'s rule and `Show`'s: hiding
+    /// six columns is one act, and one Ctrl+Z brings all six back.
+    ///
     /// The push is gated on [`Element::set_visible`]'s *changed* answer — the
     /// bool `element.rs` documents as existing for exactly this caller, so an
     /// already-hidden element cannot cost a Ctrl+Z that visibly does nothing.
-    /// Today the gate cannot fire: the pick cannot select what is not drawn.
-    /// Answered rather than asserted, because a future selection route (the
-    /// object panel's row click, say) need not share the pick's filter.
+    /// Today the gate cannot fire through the viewport: the pick cannot select
+    /// what is not drawn. Answered rather than asserted, because a future
+    /// selection route need not share the pick's filter.
+    ///
+    /// **A curve cannot be hidden and the refusal says so**: visibility is an
+    /// [`Element`](crate::model::Element) fact, and a `DrawnCurve` has no
+    /// display state to set. Refusing names the reason rather than reporting
+    /// "nothing is selected" at a user who can see that something is.
     pub(super) fn hide_selection(&mut self) -> Option<String> {
-        let Some(entry) = self.selected_entry() else {
-            return Some("nothing is selected: click an object, then Hide".to_owned());
-        };
-        let element = entry.element;
-        let changed = self
-            .state
-            .document
-            .element_mut(element)
-            .is_some_and(|element| element.set_visible(false));
-        if !changed {
-            return Some("the selected object is already hidden".to_owned());
+        let elements = self.selected_elements();
+        if elements.is_empty() {
+            return Some(if self.selection_len() > 0 {
+                "a drawn curve cannot be hidden; select an object, then Hide".to_owned()
+            } else {
+                "nothing is selected: click an object, then Hide".to_owned()
+            });
+        }
+        let mut hidden = 0_usize;
+        for element in elements {
+            hidden += usize::from(
+                self.state
+                    .document
+                    .element_mut(element)
+                    .is_some_and(|element| element.set_visible(false)),
+            );
+        }
+        if hidden == 0 {
+            return Some("the selected objects are already hidden".to_owned());
         }
         self.history.push(&self.state);
         self.select(None);
@@ -1223,22 +1242,22 @@ impl App {
         format!("{known} — {NEW} adds one, {NAME}=<name> names it")
     }
 
-    /// `SelAll`: select the one drawn object, when there is exactly one (`2.5`).
+    /// `SelAll`: select everything the document draws — every object and every
+    /// curve (`2.5`, and the refusal it shipped with is spent by `2.12`).
     ///
-    /// The selection holds a single object — `4.1` shaped the boundary so a
-    /// *set* arrives additively, as `selectMore` — so this command does what the
-    /// slot allows: with one object drawn it selects it (draw a box, type
-    /// `SelAll`, `Delete`, and nothing had to be aimed at), and with several it
-    /// refuses, naming the count. Refusing over picking one arbitrarily is the
-    /// safety choice: a user who typed `SelAll` believes *everything* is
-    /// selected, and the `Delete` that follows would act on an object they did
-    /// not choose. Turning that refusal into a selection when the set lands is
-    /// additive (`D12`); `SelAll` over a class or a level arrives as arguments
-    /// to this command, not as new commands — the brief's one reservation.
+    /// The refusal was a statement about the *storage*, not about the command:
+    /// with the selection holding one thing, "select all" over several objects
+    /// could only have picked one arbitrarily, and a user who types `SelAll`
+    /// believes everything is selected — so the `Delete` that follows would have
+    /// removed an object they did not choose. The set is here now, so the
+    /// command means what its name says, which is the additive direction `2.5`
+    /// named (`D12`). `SelAll` over a class or a level still arrives as
+    /// arguments to this command rather than as new commands.
     ///
     /// What is selectable is what is drawn — the pick's own rule (`2.2`): a
     /// hidden element is not a candidate, so `SelAll` right after a `Hide`
-    /// finds the survivor rather than re-finding what was just hidden.
+    /// takes the survivors rather than re-selecting what was just hidden.
+    /// Curves are all of them: a curve has no visibility state to filter on.
     pub(super) fn select_all(&mut self) -> Option<String> {
         let drawn: Vec<ObjectId> = self
             .solids
@@ -1246,20 +1265,12 @@ impl App {
             .filter_map(|entry| entry.object)
             .filter(|&object| self.scene.object_is_drawn(object))
             .collect();
-        match drawn[..] {
-            [] => Some("nothing to select".to_owned()),
-            [only] => {
-                self.select(Some(only));
-                None
-            }
-            _ => {
-                let count = drawn.len();
-                Some(format!(
-                    "{count} objects are drawn and the selection holds one; \
-                     click the object to select it"
-                ))
-            }
+        let curves: Vec<DrawnCurveId> = self.state.document.curves().map(|(id, _)| id).collect();
+        if drawn.is_empty() && curves.is_empty() {
+            return Some("nothing to select".to_owned());
         }
+        self.select_many(&drawn, &curves, SelectOp::Replace);
+        None
     }
 }
 

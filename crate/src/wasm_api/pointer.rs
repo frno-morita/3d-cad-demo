@@ -19,14 +19,22 @@
 //! last point, while Ortho, Planar and the armed snap kinds are the status
 //! bar's, so they are fields of `Acquire` and the toggles for them are here.
 //!
-//! Selection is one **thing** today — one solid, or since `2.9` one drawn curve
-//! — and the exports are shaped so a *set* is additive rather than a signature
-//! change (D12): [`Aurora::selection`] answers with a handle the caller must not
-//! do arithmetic on, and a `selectMore` is a new call rather than a changed one.
-//! The two kinds are two slots on [`App`] with one writer each
-//! ([`App::select`], [`App::select_curve`]), which is what keeps "at most one"
-//! true without an enum `wasm_api/gumball.rs` would have to be edited to read;
-//! `App::selected_curve`'s own note carries the whole decision.
+//! **Selection is a set** (`2.12`): many solids and many drawn curves, held in
+//! [`App::selection`] (the anchor), [`App::selection_rest`] and
+//! [`App::selected_curves`], read back through [`App::selected_objects`] and
+//! written *only* by [`App::select_many`] — which is what keeps the three
+//! stores in step without an enum `wasm_api/gumball.rs` would have to be edited
+//! to read. [`App::select`] is that one writer with the operation fixed to
+//! "this and nothing else", which is what its callers (`SelNone`, Escape, a
+//! panel row, `Delete`, `Hide`) mean.
+//!
+//! Three things reach it: a plain click replaces, a **Shift**-click adds and a
+//! **Ctrl**-click removes ([`SelectOp::from_modifiers`], the scheme D61
+//! reserved Shift for), and a left-drag on empty space is the **marquee** D60
+//! reserved — left to right taking what it encloses, right to left taking what
+//! it touches ([`App::end_marquee`]). The rules for all of that are
+//! [`crate::pick`]'s, where a test of them compiles (D40); what is here is the
+//! camera, the viewport and the document walk they run over.
 //!
 //! **What a move sends back is the pick's numbers** ([`PointerReadout`], `1.9`):
 //! where the pointer resolved to, and how far and in what direction that is from
@@ -46,8 +54,11 @@ use crate::command::session::{self, Answer};
 use crate::kernel::tess::solid_bounds;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
-use crate::model::{DrawnCurve, DrawnCurveId};
-use crate::pick::{raycast_curves, Aabb, CurveHit, DEFAULT_CURVE_RADIUS_PX};
+use crate::model::{DrawnCurve, DrawnCurveId, ElementId};
+use crate::pick::{
+    marquee_points, marquee_segments, pixels_from_ndc, raycast_curves, Aabb, CurveHit, MarqueeMode,
+    ScreenRect, DEFAULT_CURVE_RADIUS_PX,
+};
 use crate::scene::ObjectId;
 
 use super::app::{App, Aurora, DocumentSolid};
@@ -188,14 +199,15 @@ impl App {
     /// derived from a different reference than the one that produced the
     /// preview still on screen. Dropped outright when the pick ended the
     /// command, since there is then nothing left to preview.
-    pub(super) fn click(&mut self, x_px: f64, y_px: f64) {
+    pub(super) fn click(&mut self, x_px: f64, y_px: f64, op: SelectOp) {
         match self.session.mode() {
             session::Mode::AwaitingPoint => {}
             // Nothing is being asked for, so the click is a **selection**
             // (`4.1`): Rhino's rule, and the one the gumball needs, since the
-            // widget has to attach to something. A click on nothing clears it.
+            // widget has to attach to something. A plain click on nothing
+            // clears it; a modified one keeps the set (`2.12`).
             session::Mode::Idle => {
-                self.select_at(x_px, y_px);
+                self.select_at(x_px, y_px, op);
                 return;
             }
             // A command is running and wants a number or a keyword. A click
@@ -430,30 +442,79 @@ impl App {
     /// What bounds it is the radius: a curve the pointer is not within ten
     /// screen pixels of is not a candidate at all, so no surface is ever lost to
     /// linework the user was not pointing at.
-    pub(super) fn select_at(&mut self, x_px: f64, y_px: f64) {
+    pub(super) fn select_at(&mut self, x_px: f64, y_px: f64, op: SelectOp) {
         if let Some(hit) = self.curve_at(x_px, y_px) {
-            self.select_curve(Some(hit.curve()));
+            self.select_many(&[], &[hit.curve()], op);
             return;
         }
-        let object = self.object_at(x_px, y_px);
-        self.select(object);
+        match self.object_at(x_px, y_px) {
+            Some(object) => self.select_many(&[object], &[], op),
+            // **A click on nothing clears only when it was unmodified.**
+            // Clearing on a miss is Rhino's rule and the one users rely on to
+            // *stop* operating on something. Under Shift or Ctrl it would be
+            // the opposite of what was asked: a user building a selection of
+            // six columns misses one by a pixel on the fifth and loses the
+            // four they had. So a modified click on empty space does nothing
+            // at all.
+            None if op == SelectOp::Replace => self.select_many(&[], &[], op),
+            None => {}
+        }
     }
 
-    /// Select whatever is under the pointer, or clear the selection when the
-    /// click lands on nothing.
+    /// Select exactly one object, or clear the selection entirely.
     ///
-    /// Clearing on a miss is Rhino's rule and the one users rely on to *stop*
-    /// operating on something; a click that only ever adds leaves the widget on
-    /// screen with no way to dismiss it but a command.
-    ///
-    /// **Clears the curve slot too**, which is what makes "at most one thing is
-    /// selected" true of a pair of fields (`2.9`, and [`App::selected_curve`]
-    /// says why it is a pair): every existing caller of this — `SelNone`,
-    /// Escape, the object panel's row, `Delete`, `Hide` — means "this and
-    /// nothing else", and each got the curve half by keeping one writer.
+    /// [`App::select_many`] with the operation fixed, which is what every
+    /// caller of this means: `SelNone`, Escape, the object panel's row,
+    /// `Delete` and `Hide` all say "this and nothing else", curves included.
     pub(super) fn select(&mut self, object: Option<ObjectId>) {
-        self.selection = object;
-        self.selected_curve = None;
+        self.select_many(object.as_slice(), &[], SelectOp::Replace);
+    }
+
+    /// **The one writer of the selection** (`2.12`): apply `op` to the set with
+    /// `objects` and `curves`.
+    ///
+    /// One function rather than one per operation because the three differ in
+    /// what they do to membership and agree on everything else — the anchor
+    /// invariants ([`App::selection`]), the discarded hover, the cancelled
+    /// drag — and two copies of that tail would drift the first time either
+    /// grew a step. It is also what makes "at most one *kind* is selected"
+    /// stop being a rule maintained by remembering: `Replace` clears both
+    /// stores, so a click on a curve deselects the solids without either
+    /// caller saying so.
+    ///
+    /// **The anchor follows the pointer.** Every object named here becomes the
+    /// anchor in turn, so after a Shift-click the gumball would hang on the
+    /// object just clicked if the selection were back down to one, and after a
+    /// marquee it is the last object the walk caught. The previous anchor joins
+    /// the rest rather than being dropped.
+    pub(super) fn select_many(
+        &mut self,
+        objects: &[ObjectId],
+        curves: &[DrawnCurveId],
+        op: SelectOp,
+    ) {
+        if op == SelectOp::Replace {
+            self.selection_rest.clear(&mut self.selection);
+            self.selected_curves.clear(&mut self.selected_curve);
+        }
+        match op {
+            SelectOp::Replace | SelectOp::Add => {
+                for &object in objects {
+                    self.selection_rest.add(&mut self.selection, object);
+                }
+                for &curve in curves {
+                    self.selected_curves.add(&mut self.selected_curve, curve);
+                }
+            }
+            SelectOp::Remove => {
+                for &object in objects {
+                    self.selection_rest.remove(&mut self.selection, object);
+                }
+                for &curve in curves {
+                    self.selected_curves.remove(&mut self.selected_curve, curve);
+                }
+            }
+        }
         // Both are about the *old* selection: a highlight for a widget that no
         // longer exists, and a drag on an object that is no longer the subject.
         self.hover = None;
@@ -463,19 +524,82 @@ impl App {
         self.cancel_drag();
     }
 
-    /// Select a drawn curve, or clear the selection (`2.9`).
+    /// Drop every selected handle the app no longer holds (`2.12`).
     ///
-    /// [`App::select`]'s other half, and deliberately its mirror image: the
-    /// object slot goes, because the two are one selection between them. A
-    /// curve carries **no gumball** — `gumball()` reads
-    /// [`App::selected_entry`], which is the solid slot — so a selected curve
-    /// simply shows no widget, rather than one whose drag would call
-    /// `transform_solid` on geometry that is not a solid (`4.3`).
-    pub(super) fn select_curve(&mut self, curve: Option<DrawnCurveId>) {
-        self.selection = None;
-        self.selected_curve = curve;
-        self.hover = None;
-        self.cancel_drag();
+    /// Called from [`App::adopt_document_solids`], which is the one route from
+    /// "the document changed" to "the app agrees", so an undo, a load, a
+    /// `clearObjects` or a completed command cannot leave the set naming
+    /// geometry that is gone. A generational handle makes a stale member
+    /// *harmless* (invariant 7) — nothing resolves it — but not invisible: it
+    /// would still be counted by [`App::selection_len`], which is what the
+    /// chrome states to the user.
+    ///
+    /// **Liveness, not visibility.** `Scene::object_is_drawn` is false for the
+    /// window between `clear_meshes` and the re-upload, which is exactly where
+    /// [`App::resync`] calls the adoption from — pruning on it would empty the
+    /// selection on every undo, one step before `follow_the_model` re-seats it.
+    pub(super) fn prune_selection(&mut self) {
+        let App {
+            solids,
+            state,
+            selection,
+            selection_rest,
+            selected_curve,
+            selected_curves,
+            ..
+        } = self;
+        selection_rest.retain(selection, |object| {
+            solids.iter().any(|entry| entry.object == Some(object))
+        });
+        selected_curves.retain(selected_curve, |curve| {
+            state.document.curve(curve).is_some()
+        });
+    }
+
+    /// Every selected object, the anchor first (`2.12`).
+    ///
+    /// The read that puts [`App::selection`] and [`App::selection_rest`] back
+    /// together, so that no caller has to know the set is stored as an anchor
+    /// and a remainder — see [`App::selection`] for why it is.
+    pub(super) fn selected_objects(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.selection_rest.iter(self.selection)
+    }
+
+    /// How many things are selected, of both kinds — the number the chrome
+    /// states after a marquee, and what `Delete` is about to act on.
+    ///
+    /// Counts handles, not live entries: [`App::prune_selection`] is what keeps
+    /// the two the same, and it runs on every document change.
+    pub(super) fn selection_len(&self) -> usize {
+        self.selection_rest.len(self.selection) + self.selected_curves.len(self.selected_curve)
+    }
+
+    /// The live entries the selection names, anchor first.
+    ///
+    /// A search per member rather than one pass with a set: a selection is a
+    /// handful of objects and `solids` is a document's worth, so this is cheap
+    /// in the size that varies, and it yields in *selection* order — which is
+    /// what puts the anchor's element first in [`App::selected_elements`], so a
+    /// command that re-seats by element keeps the anchor the user chose.
+    pub(super) fn selected_entries(&self) -> impl Iterator<Item = &DocumentSolid> + '_ {
+        self.selected_objects().filter_map(|object| {
+            self.solids
+                .iter()
+                .find(|entry| entry.object == Some(object))
+        })
+    }
+
+    /// The elements the object selection names, anchor first — what a tool is
+    /// handed ([`Selection`](crate::command::tools::Selection)) and what a
+    /// completed command re-seats by.
+    pub(super) fn selected_elements(&self) -> Vec<ElementId> {
+        self.selected_entries().map(|entry| entry.element).collect()
+    }
+
+    /// The selected curves, in arena order — the other half of what a tool is
+    /// handed, and what `Delete` walks.
+    pub(super) fn selected_curve_ids(&self) -> Vec<DrawnCurveId> {
+        self.selected_curves.iter(self.selected_curve).collect()
     }
 
     /// Select the drawn object a `{index, generation}` pair names — the panel
@@ -499,13 +623,17 @@ impl App {
         self.select(target);
     }
 
-    /// The entry for the selected object, if the selection still names one.
+    /// The entry for the selection's **anchor**, if it still names one.
     ///
     /// **Every gumball read goes through this, which is what makes a stale
     /// selection harmless.** An [`ObjectId`] is generational, so a selection
     /// held across a `clearObjects`, an undo or a load resolves to nothing
     /// rather than to whatever took its slot (invariant 7) — and the widget then
     /// simply is not drawn, instead of appearing on an unrelated object.
+    ///
+    /// The anchor alone, not the set: this is what the panel highlights and what
+    /// `wasm_api/gumball.rs` reads, and both are about one object. Everything
+    /// that acts on the whole selection walks [`App::selected_entries`].
     pub(super) fn selected_entry(&self) -> Option<&DocumentSolid> {
         let selection = self.selection?;
         self.solids
@@ -514,7 +642,20 @@ impl App {
     }
 
     /// The selection's bounds in **model** space, with its drag transform
-    /// applied.
+    /// applied — and `None` unless the selection is exactly one object.
+    ///
+    /// **That gate is this row's multi-selection decision for the gumball, and
+    /// it is enforced here because every gumball read passes through this**
+    /// (`App::gumball` is `self.selection_bounds()?`). A widget drawn at the
+    /// centre of a set would move *one* member when dragged: `HandleDrag` holds
+    /// a single [`ObjectId`], and `wasm_api/gumball.rs` belongs to `4.x`, so a
+    /// pivot over many is that row's to build along with the drag that spends
+    /// it. Showing one that silently moved a single object would be worse than
+    /// showing none — the typed `Move` and `Copy` already transform the whole
+    /// selection (`4.6` walks the slice), which is the honest route today.
+    ///
+    /// A selected *curve* closes it too, for the same reason it always has: the
+    /// widget's drag calls `transform_solid`, and a curve is not a solid.
     ///
     /// Model space, not render space, because that is the space the widget's
     /// frame, its hit test and its drag deltas are all in — the render origin
@@ -525,7 +666,21 @@ impl App {
     /// not the images of the old extremes, so the two-corner shortcut puts the
     /// widget off-centre the moment anything is turned, and does it silently.
     pub(super) fn selection_bounds(&self) -> Option<Aabb> {
+        if self.selection_len() != 1 {
+            return None;
+        }
         let entry = self.selected_entry()?;
+        Aabb::from_points(self.entry_corners(entry)?)
+    }
+
+    /// The eight corners of one entry's bounds in **model** space, its drag
+    /// transform applied.
+    ///
+    /// Shared by [`App::selection_bounds`] and the marquee walk
+    /// ([`App::marquee_catch`]) so that the widget and the rectangle agree about
+    /// where an object is while a drag is previewing it. `None` for a solid the
+    /// topology cannot bound.
+    fn entry_corners(&self, entry: &DocumentSolid) -> Option<[DVec3; 8]> {
         let (min, max) = solid_bounds(&self.state.topology, entry.solid)?;
         let corners = [
             DVec3::new(min.x, min.y, min.z),
@@ -537,7 +692,174 @@ impl App {
             DVec3::new(min.x, max.y, max.z),
             DVec3::new(max.x, max.y, max.z),
         ];
-        Aabb::from_points(corners.map(|corner| entry.transform.transform_point3(corner)))
+        Some(corners.map(|corner| entry.transform.transform_point3(corner)))
+    }
+
+    // -----------------------------------------------------------------------
+    // The marquee (`2.12`, gesture reserved by D60)
+    // -----------------------------------------------------------------------
+
+    /// Start a marquee at a press on **empty space**, in device pixels. `false`
+    /// when this press is not one.
+    ///
+    /// Two refusals, and both are about not stealing a gesture that means
+    /// something else:
+    ///
+    /// - **Only while nothing is being asked for.** Mid-command a drag is the
+    ///   camera's, and selecting would change what the running tool is about to
+    ///   operate on — [`App::click`] refuses a click for the same reason.
+    /// - **Only where the pointer is over nothing.** D60 reserved
+    ///   left-drag-on-*empty* and deliberately left drag-on-object undecided, so
+    ///   a press over a solid or a curve is refused here and the chrome's
+    ///   existing meaning (orbit) stands. That is the whole of what makes the
+    ///   marquee additive rather than a re-decision.
+    ///
+    /// The pick this costs is the same pick a click on that pixel would have
+    /// done, once per press.
+    pub(super) fn begin_marquee(&mut self, x_px: f64, y_px: f64) -> bool {
+        self.marquee = None;
+        if self.session.mode() != session::Mode::Idle {
+            return false;
+        }
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        if self.curve_at(x_px, y_px).is_some() || self.object_at(x_px, y_px).is_some() {
+            return false;
+        }
+        self.marquee = Some(DVec2::new(x_px, y_px));
+        true
+    }
+
+    /// Which rule the marquee as it now stands would catch by, or `None` when
+    /// no marquee is running.
+    ///
+    /// The core answers this so the rubber band the chrome draws is styled from
+    /// the rule that will actually be applied, rather than from a second copy of
+    /// D60's left-to-right test living in the viewport component.
+    pub(super) fn marquee_mode(&self, x_px: f64, y_px: f64) -> Option<MarqueeMode> {
+        let from = self.marquee?;
+        (x_px.is_finite() && y_px.is_finite())
+            .then(|| MarqueeMode::from_drag(from, DVec2::new(x_px, y_px)))
+    }
+
+    /// Finish the marquee at `(x_px, y_px)` and apply what it caught. `false`
+    /// when no marquee was running.
+    ///
+    /// The gesture is over either way — a release that catches nothing still
+    /// ends it — and an unmodified marquee that caught nothing *replaces* the
+    /// selection with nothing, which is the click-on-nothing rule applied to a
+    /// rectangle the user dragged over empty space.
+    pub(super) fn end_marquee(&mut self, x_px: f64, y_px: f64, op: SelectOp) -> bool {
+        let Some(from) = self.marquee.take() else {
+            return false;
+        };
+        let Some(rect) = ScreenRect::from_corners(from, DVec2::new(x_px, y_px)) else {
+            return false;
+        };
+        let mode = MarqueeMode::from_drag(from, DVec2::new(x_px, y_px));
+        let (objects, curves) = self.marquee_catch(&rect, mode);
+        self.select_many(&objects, &curves, op);
+        true
+    }
+
+    /// Abandon a marquee without applying it — the OS took the pointer, or the
+    /// press turned out to be a click.
+    pub(super) fn cancel_marquee(&mut self) {
+        self.marquee = None;
+    }
+
+    /// What a rectangle catches: the drawn objects and the document's curves
+    /// that fall to `mode`.
+    ///
+    /// **The rules are [`crate::pick`]'s and the walk is this file's**, which is
+    /// D40's split: what a `Window` means, what an unprojectable point means and
+    /// which edge is inclusive are all tested on the host, while naming the
+    /// candidates — the objects the frame actually draws, the curves the
+    /// document holds — needs the scene and the camera that only exist here.
+    ///
+    /// Objects are tested by their **screen extents**, the projection of the
+    /// eight corners of their model-space bounds with any live drag applied;
+    /// curves by their **segments**, which is exact where extents would catch a
+    /// diagonal line the rectangle passes beside.
+    ///
+    /// The walk is `solids` filtered by `object_is_drawn`, so what a marquee can
+    /// catch is exactly what a click can pick and what the frame shows — a
+    /// hidden object is not caught, for the same reason it is not pickable.
+    fn marquee_catch(
+        &self,
+        rect: &ScreenRect,
+        mode: MarqueeMode,
+    ) -> (Vec<ObjectId>, Vec<DrawnCurveId>) {
+        let (width_px, height_px) = self.viewport_px;
+        let aspect = self.renderer.aspect();
+        let project = |point: DVec3| {
+            let ndc = self.camera.world_to_ndc(point, aspect)?;
+            pixels_from_ndc(DVec2::new(ndc.x, ndc.y), width_px, height_px)
+        };
+
+        let objects = marquee_points(
+            rect,
+            mode,
+            self.solids.iter().filter_map(|entry| {
+                let object = entry.object.filter(|&id| self.scene.object_is_drawn(id))?;
+                Some((object, self.entry_corners(entry)?))
+            }),
+            project,
+        );
+        let curves = marquee_segments(
+            rect,
+            mode,
+            self.state.document.curves().map(|(id, curve)| {
+                // Irrefutable today, and written so that the day
+                // `DrawnCurve::Arc` is minted this stops compiling — the guard
+                // `draw_curves` and [`App::curve_at`] both keep, for the same
+                // reason: a marquee run over an arc's defining polygon would
+                // catch curves the rectangle is nowhere near.
+                let DrawnCurve::Polyline(polyline) = curve;
+                (id, polyline.segments())
+            }),
+            project,
+        );
+        (objects, curves)
+    }
+}
+
+/// How a click or a marquee changes the selection (`2.12`).
+///
+/// **The modifier scheme this row was asked to record**, and it is Rhino's:
+/// nothing replaces, **Shift** adds, **Ctrl** removes. Shift is already booked
+/// for exactly this by D61 — which also explains why there is no Shift-*drag*
+/// marquee: Shift+drag pans, and pan has to live somewhere on a two-button
+/// mouse. A modified marquee is therefore reserved rather than bound (D12:
+/// accepting a form later is backwards-compatible, withdrawing one is not), and
+/// the keymap row is where an add-marquee chord would arrive.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum SelectOp {
+    /// This and nothing else. A plain click, and the meaning every caller from
+    /// before this row had.
+    Replace,
+    /// Add to what is selected — Shift.
+    Add,
+    /// Take out of what is selected — Ctrl.
+    Remove,
+}
+
+impl SelectOp {
+    /// What the modifiers held at the moment of the click ask for.
+    ///
+    /// **Ctrl wins when both are held.** A rule is needed either way — the two
+    /// keys are physically easy to hold at once — and taking the narrower one
+    /// means the chord cannot silently grow a selection the user was trying to
+    /// trim. Neither is destructive, so this is a tie-break rather than a
+    /// safety rule, and it is written down so both halves of the boundary agree
+    /// on it.
+    pub(super) fn from_modifiers(add: bool, remove: bool) -> Self {
+        match (add, remove) {
+            (_, true) => Self::Remove,
+            (true, false) => Self::Add,
+            (false, false) => Self::Replace,
+        }
     }
 }
 
@@ -617,11 +939,106 @@ impl Aurora {
     /// Does nothing outside `AwaitingPoint`, and nothing when the pointer
     /// resolves to no point at all — see [`App::click`]. The prompt still comes
     /// back, so a caller needs no second call to find out.
+    /// **The modifiers are the selection's** (`2.12`): `add` is Shift and
+    /// `remove` is Ctrl, and they are read only when the click is a selection —
+    /// while a command is asking for a point, a pick is a pick whatever is
+    /// held. Both are optional in TypeScript, exactly as `gumballDragBegin`'s
+    /// `clone` is and for the reason recorded there: `pointerClick(x, y)` still
+    /// compiles and still means the plain click, so a caller adopts the
+    /// modified forms by passing an argument rather than by being broken until
+    /// it does.
     #[wasm_bindgen(js_name = pointerClick)]
-    pub fn pointer_click(&self, x_px: f64, y_px: f64) -> PromptState {
+    pub fn pointer_click(
+        &self,
+        x_px: f64,
+        y_px: f64,
+        add: Option<bool>,
+        remove: Option<bool>,
+    ) -> PromptState {
         let mut app = self.inner.borrow_mut();
-        app.click(x_px, y_px);
+        let op = SelectOp::from_modifiers(add.unwrap_or(false), remove.unwrap_or(false));
+        app.click(x_px, y_px, op);
         app.session.prompt_state().into()
+    }
+
+    /// Begin a marquee at a press on empty space, in **device pixels**. `false`
+    /// when the press is not one — over an object or a curve, or with a command
+    /// asking for a point — and the caller's own gesture (orbit, pan) stands
+    /// (`2.12`, D60).
+    ///
+    /// **Asked once, on the press, and its answer decides the gesture** — the
+    /// shape `gumballDragBegin` established: a fast drag that leaves the
+    /// pointer over an object still marquees, because re-deciding mid-gesture
+    /// is the defect that shape prevents. The chrome offers the press to the
+    /// gumball first, then here.
+    #[wasm_bindgen(js_name = marqueeBegin)]
+    pub fn marquee_begin(&self, x_px: f64, y_px: f64) -> bool {
+        self.inner.borrow_mut().begin_marquee(x_px, y_px)
+    }
+
+    /// How the marquee as it now stands would catch: `true` for a window
+    /// (wholly enclosed, dragged left to right), `false` for a crossing
+    /// (touched, dragged right to left), `undefined` when no marquee is
+    /// running.
+    ///
+    /// **The rubber band is the chrome's to draw and the rule is the core's to
+    /// decide** (`2.12`). The rectangle is two pointer positions and a border,
+    /// which is presentation and crosses nothing per frame; which of the two
+    /// rules it stands for is D60's, so it is answered here rather than
+    /// re-derived from the sign of `dx` in a component — two copies of that test
+    /// is a viewport whose outline says "enclosed" while the release takes
+    /// everything it touched.
+    #[wasm_bindgen(js_name = marqueeTo)]
+    pub fn marquee_to(&self, x_px: f64, y_px: f64) -> Option<bool> {
+        self.inner
+            .borrow()
+            .marquee_mode(x_px, y_px)
+            .map(|mode| mode == MarqueeMode::Window)
+    }
+
+    /// Finish the marquee and select what it caught, in **device pixels**.
+    /// `false` when no marquee was running.
+    ///
+    /// `add`/`remove` are [`Aurora::pointer_click`]'s modifiers and mean the
+    /// same thing; today the chrome passes neither, because Shift+drag is the
+    /// pan gesture (D61) and a modified marquee is reserved rather than bound
+    /// — the arguments exist so binding one later is a chrome change alone.
+    ///
+    /// The chrome re-reads [`Aurora::selection`] afterwards rather than
+    /// assuming what took (D1: pull, never push).
+    #[wasm_bindgen(js_name = marqueeEnd)]
+    pub fn marquee_end(
+        &self,
+        x_px: f64,
+        y_px: f64,
+        add: Option<bool>,
+        remove: Option<bool>,
+    ) -> bool {
+        let op = SelectOp::from_modifiers(add.unwrap_or(false), remove.unwrap_or(false));
+        self.inner.borrow_mut().end_marquee(x_px, y_px, op)
+    }
+
+    /// Abandon a marquee without applying it: the OS took the pointer
+    /// (`pointercancel`), or the press turned out to be a click.
+    ///
+    /// Idempotent, so the chrome can call it on every gesture end without
+    /// knowing whether one was running.
+    #[wasm_bindgen(js_name = marqueeCancel)]
+    pub fn marquee_cancel(&self) {
+        self.inner.borrow_mut().cancel_marquee();
+    }
+
+    /// How many things are selected, objects and curves together (`2.12`).
+    ///
+    /// The one number the chrome needs about a set it does not otherwise hold:
+    /// after a marquee, "six selected" is the difference between a gesture that
+    /// worked and one that caught a seventh object behind the wall. The handles
+    /// themselves stay in the core — [`Aurora::selection`] answers with the
+    /// anchor, which is what the panel highlights — so nothing here owes a
+    /// `free()`.
+    #[wasm_bindgen(js_name = selectionCount)]
+    pub fn selection_count(&self) -> usize {
+        self.inner.borrow().selection_len()
     }
 
     /// Forget where the pointer was: the cursor left the canvas, or a camera
@@ -635,13 +1052,21 @@ impl Aurora {
         self.inner.borrow_mut().preview = None;
     }
 
-    /// The selected object, or `undefined` when nothing is selected (`4.1`).
+    /// The selection's **anchor** object, or `undefined` when no object is
+    /// selected (`4.1`, and see [`App::selection`] since `2.12`).
+    ///
+    /// One handle, not the set: this answers the object panel's question —
+    /// which row is current — and the panel highlights one row. The whole set
+    /// is answered by [`Aurora::selectionCount`] and drawn by the viewport's
+    /// own outline, which is where "*which* six objects" is a question with a
+    /// useful answer; a panel that highlights every member is a widening of
+    /// this export's shape (an array beside it), not a change to it (D12).
     ///
     /// Selection happens through [`Aurora::pointer_click`] — while no command
-    /// is running, a click selects what is under it and a click on nothing
-    /// clears it — and, since `2.5`, through the typed `SelAll`/`SelNone`.
-    /// This is the read that follows, for a chrome that wants to show which
-    /// row of the object panel is current.
+    /// is running, a click selects what is under it, Shift adds, Ctrl removes,
+    /// and a plain click on nothing clears — through the marquee
+    /// ([`Aurora::marquee_end`]), and, since `2.5`, through the typed
+    /// `SelAll`/`SelNone`.
     ///
     /// A handle that no longer names a live object is reported as `undefined`
     /// rather than handed back: an [`ObjectId`] is generational, so a selection

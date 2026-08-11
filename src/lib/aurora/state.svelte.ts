@@ -896,6 +896,21 @@ export class AuroraState {
    */
   selection = $state<ObjectHandle | undefined>(undefined);
   /**
+   * How many things are selected, objects and drawn curves together (`2.12`).
+   *
+   * A mirror of `selectionCount()`, written by the same `refreshSelection` that
+   * writes `selection` — one pull, so the two can never disagree about whether
+   * anything is selected.
+   *
+   * **The count, and not the handles.** A marquee can catch dozens, and what
+   * the chrome does with the set is say how big it is: the outline that answers
+   * *which* objects is drawn by the core, in the viewport, where the geometry
+   * already is. `selection` above stays the selection's anchor — the object the
+   * panel highlights and the gumball hangs on — so a panel that highlights
+   * every member is a widening of that mirror, not of this one.
+   */
+  selectionCount = $state(0);
+  /**
    * The command prompt, re-read after every input.
    *
    * **Pulled, never pushed.** Rust has no channel into JS (D1), so this is only
@@ -1291,10 +1306,59 @@ export class AuroraState {
    * second crossing to re-ask would state a distance of zero, which is a
    * measurement nobody took.
    */
-  pointerClick(xDevicePx: number, yDevicePx: number): void {
-    this.prompt = readPrompt(this.#aurora?.pointerClick(xDevicePx, yDevicePx));
+  pointerClick(xDevicePx: number, yDevicePx: number, add = false, remove = false): void {
+    this.prompt = readPrompt(this.#aurora?.pointerClick(xDevicePx, yDevicePx, add, remove));
     this.readout = null;
     this.#afterModelChange();
+  }
+
+  /**
+   * Begin a marquee at a press on empty space, in **device pixels** (`2.12`).
+   * `false` when this press is not one — over an object or a curve, or with a
+   * command asking for a point — and the caller's own gesture stands.
+   *
+   * Asked once, on the press, exactly as `gumballDragBegin` is: the answer
+   * decides the gesture, so a drag that later passes over an object is still
+   * the marquee it started as.
+   */
+  marqueeBegin(xDevicePx: number, yDevicePx: number): boolean {
+    return this.#aurora?.marqueeBegin(xDevicePx, yDevicePx) ?? false;
+  }
+
+  /**
+   * How the marquee as it now stands would catch: `true` for a window (wholly
+   * enclosed, dragged left to right), `false` for a crossing (touched, dragged
+   * right to left), `undefined` when no marquee is running.
+   *
+   * Asked so the rubber band is styled from the rule that will actually be
+   * applied. Deriving it here from the sign of the drag would be a second copy
+   * of D60's test, and a viewport whose outline says "enclosed" while the
+   * release takes everything it touched is worse than one with no outline.
+   */
+  marqueeTo(xDevicePx: number, yDevicePx: number): boolean | undefined {
+    return this.#aurora?.marqueeTo(xDevicePx, yDevicePx);
+  }
+
+  /**
+   * Finish the marquee and select what it caught, in **device pixels**.
+   *
+   * Selection is view state, not a model edit — so, like `selectObject`, only
+   * the selection is re-read, and it is re-read rather than assumed from what
+   * the rectangle looked like on this side (D1: pull, never push).
+   */
+  marqueeEnd(xDevicePx: number, yDevicePx: number): void {
+    if (this.#aurora?.marqueeEnd(xDevicePx, yDevicePx)) this.refreshSelection();
+  }
+
+  /**
+   * Abandon a marquee without applying it: the OS took the pointer, or the
+   * press turned out to be a click.
+   *
+   * Idempotent in the core, so it can be called on every gesture end without
+   * this side tracking whether one was running.
+   */
+  marqueeCancel(): void {
+    this.#aurora?.marqueeCancel();
   }
 
   /**
@@ -2162,6 +2226,7 @@ export class AuroraState {
    */
   refreshSelection(): void {
     this.selection = this.#aurora?.selection();
+    this.selectionCount = this.#aurora?.selectionCount() ?? 0;
   }
 
   /** Re-read the display-unit mirrors. See their declaration for the rules. */
