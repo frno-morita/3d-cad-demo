@@ -1,7 +1,9 @@
 ### TOOL-23 — invariant 2's boundary half is not a test (filed by `0.7c`, 2026-08-07)
 
 **Evidence, and it is a duration rather than an opinion.**
-`crate/src/wasm_api/objects.rs#pub fn add_extrusion` took `&[f32]` from `0.7` (2026-08-05)
+`add_extrusion` — then an export of `crate/src/wasm_api/objects.rs`, deleted by
+`2.13` (2026-08-11) with the panel cards that called it, so it is quoted here
+rather than cited — took `&[f32]` from `0.7` (2026-08-05)
 until `0.7c` widened it (2026-08-07). For those two days every automated gate was
 green — all four legs of `scripts/task.sh#cmd_done`, and every CI job — while
 `PLAN.md`'s own D30 row called it "the repo's one live breach of a

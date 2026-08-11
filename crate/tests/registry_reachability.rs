@@ -1025,7 +1025,9 @@ const KNOWN_REACHED: [&str; 5] = [
     "setProjection",
 ];
 
-/// The surface is 48 exports today. A floor, not a count: an export added by a
+/// The surface is 53 exports today — three fewer since `2.13` deleted
+/// `addBox`, `addExtrusion` and `addPrism` with the panel cards that called
+/// them, and the first shrink this number has ever taken. A floor, not a count: an export added by a
 /// row that owns a `wasm_api` module must not fail this file while it is
 /// correctly
 /// called, for the reason `KNOWN_TOOLS` above is a subset assertion.

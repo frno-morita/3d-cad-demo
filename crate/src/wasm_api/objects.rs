@@ -1,10 +1,23 @@
-//! Objects at the boundary: the handle one crosses as, the primitives that
-//! create one, and the starter scene.
+//! Objects at the boundary: the handle one crosses as, what the document says
+//! about each object, and the starter scene.
+//!
+//! # There is one way to make a solid, and it is the command pipeline (`2.13`)
+//!
+//! This module exports no creation call. It used to export three — `addBox`,
+//! `addExtrusion` and `addPrism`, driven by dev cards in the object panel — and
+//! they were a second way in: no prompts, no snaps, no `Class=`/`Level=`, so the
+//! elements they minted were `ByCaller` generics beside the typed `Box` and
+//! `ExtrudeCrv` tools' provenanced ones. Two ways to make a box, one of which
+//! bypassed the machinery the other honours, is the shape of seam a later
+//! inspector or parametric editor would have been built on. The private
+//! [`Aurora::add_solid`] below stays — it is what the starter scene is built
+//! from — and everything a *user* draws arrives through
+//! `command::tools`.
 //!
 //! # An object id is an opaque handle, not a position (`2.1`, `2.1a`)
 //!
-//! `addBox` and friends return the id of the object they created, and that id is
-//! a generational handle: it keeps naming the same object after another object
+//! [`Aurora::seed`] returns the ids of the objects it created, and each is a
+//! generational handle: it keeps naming the same object after another object
 //! is deleted, and it never comes back to life naming the object that reused its
 //! slot. It used to be `scene.objects.len() - 1`, a `Vec` index, which the first
 //! deletion would have silently re-pointed (invariant 7).
@@ -25,7 +38,7 @@
 //!
 //! # Every shape here is a B-rep solid (`GATE`)
 //!
-//! `addBox`, `addExtrusion` and `addPrism` all build one profile and hand it to
+//! The starter scene's three shapes each build one profile and hand it to
 //! [`kernel::ops::extrude`](crate::kernel::ops::extrude), then
 //! [`validate_solid`], then [`TessCache`]. Nothing in this file builds triangles.
 //! That path — footprint -> `Solid` -> validator -> `MeshData` -> vertex buffer —
@@ -58,8 +71,8 @@
 //! [`Aurora::seed`] builds the first-load scene from
 //! [`crate::geometry::seed`] — plain f64 data in a pure module, so the host gate
 //! reads the same constants this exports. Nothing new crosses the boundary for
-//! it: `seed()` drives the three `add_*` methods below and hands back the ids
-//! they already return.
+//! it: `seed()` turns each constant into a footprint ring, hands it to
+//! [`Aurora::add_solid`], and returns the ids that come back.
 //!
 //! Since `F2` it is also what a **new document** contains — see
 //! [`Aurora::new_document`], which calls it. That is what makes the scene
@@ -152,7 +165,7 @@ const OBJECT_SUMMARY_TS: &str = r#"
  * `free()` and nothing to keep alive.
  *
  * **The document is what produces this**, not the calls that created the
- * objects — a solid drawn by a typed command, one added through `addBox`, and
+ * objects — a solid drawn by a typed command, one the starter scene built, and
  * one that arrived in a loaded file are all here on the same terms.
  */
 export interface ObjectSummary {
@@ -452,7 +465,8 @@ impl App {
     ///
     /// **The document is the source, not the `add_*` return values** — the
     /// defect `3.7` measured and left for this row. The chrome used to append an
-    /// entry per `addBox`/`addExtrusion`/`addPrism` call, so a solid that
+    /// entry per call to the three creation exports `2.13` has since retired,
+    /// so a solid that
     /// arrived any other way was invisible to the panel: a `Box` typed into the
     /// command line drew a wall the list did not have, `objectCount()` and the
     /// list disagreed, and the Clear button stayed disabled beside a viewport
@@ -536,98 +550,76 @@ impl App {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The starter scene's footprints (`2.13`)
+//
+// Free functions, and private, because they are geometry for exactly one
+// caller: [`Aurora::seed`]. They are what is left of `addBox`/`addPrism`/
+// `addExtrusion` once the *exports* are gone — the ring each of those built
+// before handing it to `add_solid` — and keeping them here rather than in
+// `geometry::seed` keeps that module what it is: plain f64 constants a pure
+// host gate reads, with no opinion about how a ring is wound.
+//
+// Nothing else may call these. A shape a user asks for is minted by
+// `command::tools`, which resolves its class, its level and its provenance
+// first; a second ring builder feeding `add_solid` from anywhere else would be
+// the bypass `2.13` removed, rebuilt.
+// ---------------------------------------------------------------------------
+
+/// The footprint of a box, centred on `(x, y)` at `z`.
+///
+/// Centred — where the f32 mesh builder's "centred on the local origin, then
+/// translated" put it, so the box occupies the space it always did. Nothing
+/// narrows: the profile is f64 because the kernel is (invariant 2).
+fn box_ring(x: f64, y: f64, z: f64, width: f64, depth: f64) -> [DVec3; 4] {
+    let (hx, hy) = (width * 0.5, depth * 0.5);
+    [
+        DVec3::new(x - hx, y - hy, z),
+        DVec3::new(x + hx, y - hy, z),
+        DVec3::new(x + hx, y + hy, z),
+        DVec3::new(x - hx, y + hy, z),
+    ]
+}
+
+/// The footprint of a regular `sides`-gon of radius `radius`, centred on
+/// `(x, y)` at `z`.
+///
+/// Still an N-gon of straight edges, as the f32 builder drew it, so the
+/// silhouette is unchanged. D9 wants a *cylinder* here eventually — an exact
+/// `Arc` profile, which retires the 1% volume tolerance the mesh builder's test
+/// carries — but `extrude` reserves curved profile edges rather than chording
+/// them (`0.4b`), so that belongs to the task that adds a cylindrical surface,
+/// not to this gate.
+fn prism_ring(x: f64, y: f64, z: f64, radius: f64, sides: u32) -> Vec<DVec3> {
+    (0..sides)
+        .map(|i| {
+            let angle = (f64::from(i) / f64::from(sides)) * std::f64::consts::TAU;
+            DVec3::new(x + radius * angle.cos(), y + radius * angle.sin(), z)
+        })
+        .collect()
+}
+
+/// A flat `[x0, y0, x1, y1, ...]` list of XY points as a ring at `z`.
+///
+/// The seed's plan shapes are stored flat (`crate::geometry::seed::L_PLAN`), so
+/// this is the one place that pairing happens. Winding does not matter:
+/// `extrude` normalises it, so a clockwise footprint still yields outward
+/// normals.
+fn flat_ring(points: &[f64], z: f64) -> Vec<DVec3> {
+    points
+        .chunks_exact(2)
+        .map(|pair| DVec3::new(pair[0], pair[1], z))
+        .collect()
+}
+
 #[wasm_bindgen]
 impl Aurora {
-    /// Add a box whose base sits at `(x, y, z)`; `height` rises along +Z.
-    /// All arguments are metres. Returns the new object's id.
-    #[wasm_bindgen(js_name = addBox)]
-    pub fn add_box(
-        &self,
-        x: f64,
-        y: f64,
-        z: f64,
-        width: f64,
-        depth: f64,
-        height: f64,
-    ) -> Option<ObjectHandle> {
-        // The footprint is centred on `(x, y)` — where the f32 mesh builder's
-        // "centred on the local origin, then translated" put it, so the box
-        // occupies the same space it always did. Nothing narrows on the way in any
-        // more: the profile is f64 because the kernel is (invariant 2).
-        let (hx, hy) = (width * 0.5, depth * 0.5);
-        let ring = [
-            DVec3::new(x - hx, y - hy, z),
-            DVec3::new(x + hx, y - hy, z),
-            DVec3::new(x + hx, y + hy, z),
-            DVec3::new(x - hx, y + hy, z),
-        ];
-        self.add_solid("box", &ring, height, &ElementOptions::default())
-    }
-
-    /// Extrude a footprint into a solid.
-    ///
-    /// `footprint` is a flat `[x0, y0, x1, y1, ...]` list of XY points in metres
-    /// (a `Float64Array`, like every other scalar here); winding does not matter.
-    /// `height` extrudes along +Z from `base_z`.
-    /// Returns the new object's id, or `None` if the input was degenerate.
-    #[wasm_bindgen(js_name = addExtrusion)]
-    pub fn add_extrusion(
-        &self,
-        footprint: &[f64],
-        base_z: f64,
-        height: f64,
-    ) -> Option<ObjectHandle> {
-        if footprint.len() < 6 || !footprint.len().is_multiple_of(2) {
-            log::warn!(
-                "aurora: addExtrusion needs at least 3 XY pairs, got {} values",
-                footprint.len()
-            );
-            return None;
-        }
-        // Nothing widens here any more: the caller's `number`s arrive as the f64
-        // they always were. Winding is normalised by `extrude`, so a clockwise
-        // footprint still yields outward normals.
-        let ring: Vec<DVec3> = footprint
-            .chunks_exact(2)
-            .map(|c| DVec3::new(c[0], c[1], base_z))
-            .collect();
-
-        self.add_solid("extrusion", &ring, height, &ElementOptions::default())
-    }
-
-    /// Add a regular prism (column) with its base at `(x, y, z)`.
-    #[wasm_bindgen(js_name = addPrism)]
-    pub fn add_prism(
-        &self,
-        x: f64,
-        y: f64,
-        z: f64,
-        radius: f64,
-        sides: u32,
-        height: f64,
-    ) -> Option<ObjectHandle> {
-        // Still an N-gon of straight edges, as the f32 builder drew it, so the
-        // silhouette is unchanged. D9 wants a *cylinder* here eventually — an
-        // exact `Arc` profile, which retires the 1% volume tolerance the mesh
-        // builder's test carries — but `extrude` reserves curved profile edges
-        // rather than chording them (`0.4b`), so that belongs to the task that
-        // adds a cylindrical surface, not to this gate.
-        let sides = sides.max(3);
-        let ring: Vec<DVec3> = (0..sides)
-            .map(|i| {
-                let angle = (f64::from(i) / f64::from(sides)) * std::f64::consts::TAU;
-                DVec3::new(x + radius * angle.cos(), y + radius * angle.sin(), z)
-            })
-            .collect();
-
-        self.add_solid("prism", &ring, height, &ElementOptions::default())
-    }
-
     /// Build the starter scene, so the viewport is not empty on first load.
     ///
-    /// The shapes are [`crate::geometry::seed`]'s, in that module's order, built
-    /// through the same three methods above that user input drives. Returns the
-    /// new objects' ids, which is all that crosses.
+    /// The shapes are [`crate::geometry::seed`]'s, in that module's order, each
+    /// turned into a footprint ring above and swept by [`Aurora::add_solid`] —
+    /// the same minting path a drawing tool takes. Returns the new objects'
+    /// ids, which is all that crosses.
     ///
     /// Since `F4c` each shape lands as a typed document **element**, so the
     /// scene a new document opens with exports, saves and reloads like drawn
@@ -646,24 +638,31 @@ impl Aurora {
     /// host gate extrudes and validates all three — so a failure here is a
     /// kernel disagreement rather than bad input, and it stops the scene at the
     /// shape that failed instead of leaving a gap the caller cannot see. The
-    /// reason is logged by the `add_*` method that refused.
+    /// reason is logged by [`Aurora::add_solid`], which is what refused.
     pub fn seed(&self) -> Vec<ObjectHandle> {
         let mut ids = Vec::with_capacity(3);
+        // The heuristic classifies each shape, exactly as it does for a solid
+        // a tool mints: the starter scene is content, and content that arrived
+        // pre-classified by the boundary would be content only this call can
+        // make.
+        let options = ElementOptions::default();
 
-        let Some(id) = self.add_extrusion(&seed::L_PLAN, seed::L_PLAN_BASE_Z, seed::L_PLAN_HEIGHT)
-        else {
+        let plan = flat_ring(&seed::L_PLAN, seed::L_PLAN_BASE_Z);
+        let Some(id) = self.add_solid("extrusion", &plan, seed::L_PLAN_HEIGHT, &options) else {
             return ids;
         };
         ids.push(id);
 
         let (x, y, z, width, depth, height) = seed::BOX;
-        let Some(id) = self.add_box(x, y, z, width, depth, height) else {
+        let ring = box_ring(x, y, z, width, depth);
+        let Some(id) = self.add_solid("box", &ring, height, &options) else {
             return ids;
         };
         ids.push(id);
 
         let (x, y, z, radius, sides, height) = seed::PRISM;
-        let Some(id) = self.add_prism(x, y, z, radius, sides, height) else {
+        let ring = prism_ring(x, y, z, radius, sides);
+        let Some(id) = self.add_solid("prism", &ring, height, &options) else {
             return ids;
         };
         ids.push(id);
@@ -950,12 +949,17 @@ impl Aurora {
     /// new element is drawn by the same rule as every other.
     ///
     /// `options` is the D12 room the F4c brief asks to be left: a caller that
-    /// knows the class better than the heuristic arrives as a widened `add_*`
-    /// signature feeding this parameter, not as a second minting path.
+    /// knows the class better than the heuristic passes it here, rather than
+    /// growing a second minting path.
+    ///
+    /// **Private since `2.13`, and it stays private.** Its only caller is
+    /// [`Aurora::seed`]. Exporting it — or any wrapper of it — would put back
+    /// the boundary bypass that row removed: a solid built from raw numbers,
+    /// with no prompt, no snap and no `Class=`/`Level=` behind it.
     ///
     /// `None` — with the reason logged — if the footprint cannot be extruded or
-    /// the solid does not validate. `state.svelte.ts` reports that to the user
-    /// as "degenerate input", which is what the f32 path's empty mesh meant too.
+    /// the solid does not validate. A seed shape is fixed, validated data, so
+    /// that is a kernel disagreement rather than bad input.
     fn add_solid(
         &self,
         label: &str,

@@ -1149,32 +1149,12 @@ export class AuroraState {
     this.wireframe = this.#aurora?.isWireframe() ?? false;
   }
 
-  /** Add a box; all dimensions in metres, base sitting at z. */
-  addBox(x: number, y: number, z: number, width: number, depth: number, height: number): void {
-    this.#report(this.#aurora?.addBox(x, y, z, width, depth, height), "Box");
-    this.#afterModelChange();
-  }
-
-  /** Extrude an XY footprint (flat [x0,y0,x1,y1,...], metres) along +Z. */
-  addExtrusion(footprint: number[], baseZ: number, height: number, label = "Extrusion"): void {
-    this.#report(
-      this.#aurora?.addExtrusion(new Float64Array(footprint), baseZ, height),
-      label,
-    );
-    this.#afterModelChange();
-  }
-
-  addPrism(
-    x: number,
-    y: number,
-    z: number,
-    radius: number,
-    sides: number,
-    height: number,
-  ): void {
-    this.#report(this.#aurora?.addPrism(x, y, z, radius, sides, height), "Column");
-    this.#afterModelChange();
-  }
+  // No `addBox` / `addExtrusion` / `addPrism` here, and that is deliberate
+  // (`2.13`). They were thin wrappers over three boundary exports that built a
+  // solid from raw numbers — no prompt, no snap, no `Class=`/`Level=` — and
+  // the elements they minted were generics beside the typed tools'
+  // provenanced ones. Geometry is created by `commandInput`, `pointerClick`
+  // and the toolbar; the exports went with the panel cards that called them.
 
   clear(): void {
     this.#aurora?.clearObjects();
@@ -2121,7 +2101,8 @@ export class AuroraState {
    * Re-read the object list from the core.
    *
    * **The document is the source, not the calls that built it.** The list used
-   * to be appended to by `addBox`, `addExtrusion` and `addPrism`, which made it
+   * to be appended to by the three creation exports `2.13` has since retired,
+   * which made it
    * blind to every other way a solid can appear: a `Box` typed into the command
    * line drew a wall the panel did not list, `objectCount()` disagreed with
    * `objects.length`, and the Clear button stayed disabled beside a viewport
@@ -2189,18 +2170,6 @@ export class AuroraState {
     this.displayUnitScale = this.#aurora?.displayUnitScale() ?? 1;
   }
 
-  /**
-   * Report that the core refused to build something.
-   *
-   * `undefined` means one thing since `2.1a`: the solid was refused. It used to
-   * mean that *or* that a valid object's handle would not fit in a `number`,
-   * which reached the user as "degenerate input" about a perfectly good shape.
-   */
-  #report(id: ObjectHandle | undefined, kind: string): void {
-    if (id === undefined) {
-      this.errorMessage = `Could not create ${kind.toLowerCase()} (degenerate input)`;
-    }
-  }
 }
 
 function fmt(value: number): string {
