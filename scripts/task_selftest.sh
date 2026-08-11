@@ -3899,8 +3899,60 @@ else
     "and the totals line names one effort and the other elapsed"
   expect_out "proxy" "and the legend names peak-ctx a proxy, not window occupancy"
 
+  # TOOL-86: a session that has NOT finished must not be backfilled. Its own
+  # finish cuts a row at .aurora/stats.d/<its id>.tsv in its own workspace, so
+  # a backfill that lands that path first is an add/add conflict on somebody
+  # else's rebase -- measured when TOOL-84 rewrote the corpus and had to delete
+  # five such rows by hand. The two sessions below are dated RELATIVE to now,
+  # which is the whole point of them: every other fixture here is an absolute
+  # 2026-08-10 stamp, and a quiet-period rule cannot be exercised by a
+  # timestamp that is always old. They also use their own out-dir, so the
+  # counts asserted above stay what they were.
+  STATS_LIVE_ROWS="$SANDBOX/.aurora/stats-live.d"
+  rm -rf "$STATS_LIVE_ROWS"
+  NOW_MS=$(( $(date -u +%s) * 1000 ))
+  sqlite3 "$STATSDB" \
+    "INSERT INTO session VALUES
+       ('ses_statLive', 'p1', NULL, '$STATS_PRIMARY', 'Fixture live',
+         NULL, NULL, 0, 0, 0, 0, 0, 0, $(( NOW_MS - 120000 )), $NOW_MS),
+       ('ses_statSettled', 'p1', NULL, '$STATS_PRIMARY', 'Fixture settled',
+         NULL, NULL, 0, 0, 0, 0, 0, 0, $(( NOW_MS - 14400000 )), $(( NOW_MS - 7200000 )));"
+  # The collector direct, as the attribution box does: --out is a fixture
+  # argument the task.sh wrapper has no business learning.
+  run_live_backfill() { # run_live_backfill [--update]
+    OUT="$(env -u AURORA_AGENT "$SANDBOX/scripts/agent_stats.sh" --backfill \
+      --db "$STATSDB" --out "$STATS_LIVE_ROWS" "$@" 2>&1)"
+    STATUS=$?
+  }
+
+  run_live_backfill
+  expect_status 0 "backfill over a database that holds a session still running"
+  expect_no_file "$STATS_LIVE_ROWS/ses_statLive.tsv" \
+    "a session updated inside the quiet period is skipped -- it cuts its own row at its finish, and this path landing first is an add/add conflict on its rebase"
+  expect_file "$STATS_LIVE_ROWS/ses_statSettled.tsv" \
+    "one whose quiet period has passed is written: the test is quiet, not age"
+  expect_out "1 still running and skipped" \
+    "and the skipped count rides the same line that reports what was written"
+
+  # The live cut is untouched by the rule: cutting mid-session is exactly what
+  # `task.sh stats` does, and it is the row the backfill is staying out of.
+  OUT="$(env -u AURORA_AGENT "$SANDBOX/scripts/agent_stats.sh" ses_statLive \
+    --db "$STATSDB" --out "$STATS_LIVE_ROWS" --quiet 2>&1)"; STATUS=$?
+  expect_status 0 "a running session can still cut its OWN row -- the skip is backfill's alone"
+  expect_file "$STATS_LIVE_ROWS/ses_statLive.tsv" "which is the path the backfill declined to mint"
+
+  # And once that row exists, --update refreshes it like any other: the hazard
+  # is CREATING a path a running session will create, not rewriting one that is
+  # already tracked. The stub value proves the rewrite happened.
+  printf 'schema\t2\nsession\tses_statLive\nwall_s\t999999\n' > "$STATS_LIVE_ROWS/ses_statLive.tsv"
+  run_live_backfill --update
+  expect_status 0 "--update over a corpus that already tracks a running session"
+  expect_eq "$(row_val wall_s "$STATS_LIVE_ROWS/ses_statLive.tsv")" "120" \
+    "an existing row for a running session is still refreshed by --update"
+  expect_out "0 still running and skipped" "and nothing is skipped once the row exists"
+
   unset AURORA_OPENCODE_DB
-  rm -rf "$STATS_ROWS"
+  rm -rf "$STATS_ROWS" "$STATS_LIVE_ROWS"
   rm -f "$STATSDB"
 fi
 

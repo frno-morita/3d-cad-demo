@@ -1,4 +1,4 @@
-### TOOL-86 — `--backfill` writes rows for sessions that are still running
+### TOOL-86 — `--backfill` writes rows for sessions that are still running … done 2026-08-11
 
 **Evidence** (measured 2026-08-11 by `moonbow.20260811-134348-1df` while doing
 TOOL-84, which had to rewrite the corpus with `--backfill --update`):

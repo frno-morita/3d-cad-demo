@@ -157,6 +157,40 @@
 # (recursive, so a subagent's subagent still counts). One session, one row,
 # no double counting -- an analysis pass sums own + sub_* for totals.
 #
+# STILL-RUNNING SESSIONS, and why `--backfill` skips them (TOOL-86). A row for
+# a session that has not finished is not merely early -- it is a CONFLICT on
+# somebody else's land. Every agent cuts its own row at its finish, in its own
+# workspace, as a NEW file at .aurora/stats.d/<its id>.tsv; a backfill that
+# lands that same path first turns their rebase into an add/add conflict on a
+# file they never chose to write. Measured while TOOL-84 rewrote the corpus:
+# the database held 214 selectable sessions against 209 rows, and all five of
+# the missing ones were running RIGHT THEN -- the four agents holding live
+# claims plus the backfilling session itself, every one updated within the
+# previous 13 minutes. That run had to delete the five rows by hand.
+#
+# The database records no session-END event, so liveness is a PRESUMPTION from
+# quiet: `session_is_live` (one predicate, deliberately -- see D12 below) reads
+# `session.time_updated` and calls a session still open when it was updated
+# inside the last LIVE_QUIET_S seconds. The constant is 30 min against a
+# measured median longest-quiet-stretch of 171 s per session (221 top-level
+# project sessions, 2026-08-11), so it clears the ordinary rhythm by ~10x and
+# the 13-minute observation above by better than 2x. It is not a proof and the
+# tail says so: 31 of those 221 sessions contain SOME stretch over 30 min and
+# the 90th percentile is 2.3 h, because a tool call waiting on a human updates
+# nothing while it waits. A session caught mid-wait is still written, so the
+# hazard is reduced, not removed.
+# The asymmetry is what sets the value: skipping a session that had in fact
+# finished costs one delayed row -- the next backfill writes it, and its own
+# live cut usually already did -- while writing one that is still running
+# costs another agent a conflicted rebase.
+# Only the CREATION of a row is skipped. A row that already exists is
+# refreshed by `--update` as usual: the hazard is minting a path a running
+# session will mint, not rewriting one that is already tracked (that path is
+# on the integration line already, so no add/add is possible on it).
+# D12's room: when the harness records a session-end event, this predicate's
+# BODY reads it and every caller here is unchanged -- which is why the test is
+# a named function and not a timestamp comparison inlined in the SELECT.
+#
 # DEGRADE, never guess: no sqlite3 or no database file is exit 3 with a
 # legible line (CI has neither; the selftest skips there). An unknown session
 # id is exit 1. The database is only ever opened read-only, with a timeout,
@@ -235,6 +269,14 @@ ATTR_SLACK_S=900
 TOOL_SHAPE_MIN_CALLS=10
 TOOL_SHAPE_MIN_MS=50
 
+# The quiet period after which a session is presumed to have finished
+# (TOOL-86, described in the header). 30 minutes: the five collisions that
+# made this necessary had all updated within 13 minutes, and across 221
+# top-level project sessions the MEDIAN longest quiet stretch inside a session
+# is 171 s. Raising it delays rows for sessions that really did finish;
+# lowering it hands a running agent an add/add conflict on its own row.
+LIVE_QUIET_S=1800
+
 usage() {
   cat <<'EOF'
 agent_stats.sh -- derive per-session telemetry rows from the opencode database
@@ -242,10 +284,12 @@ agent_stats.sh -- derive per-session telemetry rows from the opencode database
 Usage:
   agent_stats.sh <ses_id> [--aurora <id>] [--task <id>] [--claimed-at <ts>]
                  [--quiet]                 # collect ONE session into stats.d/
-  agent_stats.sh --backfill [--update]    # every top-level session of this
-                                          # project (skips existing rows
-                                          # unless --update rewrites them),
-                                          # then attributes the rows it wrote
+  agent_stats.sh --backfill [--update]    # every FINISHED top-level session of
+                                          # this project (skips existing rows
+                                          # unless --update rewrites them, and
+                                          # never creates one for a session
+                                          # still running), then attributes
+                                          # the rows it wrote
   agent_stats.sh --attribute              # attribution alone, over existing
                                           # rows -- no database needed
   agent_stats.sh --report                 # aggregate table over stats.d/
@@ -318,6 +362,17 @@ union_ms() { # union_ms <ses> [tool]
         WHEN covered IS NULL OR s >= covered THEN e - s
         WHEN e > covered THEN e - covered
         ELSE 0 END) AS INTEGER), 0) FROM u;"
+}
+
+# Is this session's window still open? (TOOL-86; the reasoning is in the
+# header under STILL-RUNNING SESSIONS.) The one place that decides it, so that
+# a harness which one day records a session-end event is a change to THIS body
+# and to nothing that calls it. Both arguments are ms-epoch; a value that is
+# not an integer is not evidence of a live session, so it answers no.
+session_is_live() { # session_is_live <session.time_updated ms> <now ms>
+  local updated="${1:-}" now="${2:-}"
+  [[ "$updated" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return 1
+  (( now - updated < LIVE_QUIET_S * 1000 ))
 }
 
 require_db() {
@@ -830,8 +885,11 @@ backfill() { # backfill <update>
     | awk '/^worktree /{print substr($0,10); exit}')"
   [[ -n "$primary" ]] || primary="$ROOT"
 
+  # `id|time_updated`: the second column is the liveness evidence, and it is
+  # read here rather than in a WHERE clause so that the rule stays in one
+  # named predicate (TOOL-86).
   local ids
-  ids="$(q "SELECT id FROM session
+  ids="$(q "SELECT id || '|' || COALESCE(time_updated, 0) FROM session
       WHERE parent_id IS NULL
         AND (directory = '$primary' OR directory LIKE '$primary/%'
              OR directory LIKE '%/aurora-work/%')
@@ -842,8 +900,18 @@ backfill() { # backfill <update>
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurora-backfill.XXXXXX")"
   : > "$tmp/written"
 
-  local ses new=0 kept=0
-  for ses in $ids; do
+  local now_ms=$(( $(date -u +%s) * 1000 ))
+  local rec ses updated new=0 kept=0 live=0
+  for rec in $ids; do
+    ses="${rec%%|*}"; updated="${rec##*|}"
+    # A running session cuts its own row at its finish; creating that path
+    # here first is an add/add conflict on its rebase (see the header). An
+    # existing row is a path it can no longer mint, so --update still refreshes
+    # it below.
+    if [[ ! -e "$OUT_DIR/$ses.tsv" ]] && session_is_live "$updated" "$now_ms"; then
+      live=$((live + 1))
+      continue
+    fi
     if [[ -e "$OUT_DIR/$ses.tsv" && "$update" != "1" ]]; then
       kept=$((kept + 1))
       continue
@@ -855,7 +923,7 @@ backfill() { # backfill <update>
     printf '%s\n' "$ses" >> "$tmp/written"
     new=$((new + 1))
   done
-  echo "backfill: $new row(s) written, $kept existing kept (--update rewrites), out: $OUT_DIR"
+  echo "backfill: $new row(s) written, $kept existing kept (--update rewrites), $live still running and skipped (no update in the last $(( LIVE_QUIET_S / 60 )) min is what counts as finished), out: $OUT_DIR"
   # Attribution runs over the rows THIS run wrote -- so a plain --backfill
   # still leaves existing rows alone, and --update re-derives the corpus.
   if [[ "$new" -gt 0 ]]; then
