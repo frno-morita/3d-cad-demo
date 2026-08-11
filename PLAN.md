@@ -1122,6 +1122,23 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       `selectObject`; the highlighted row's click deselects. One slot, one
       truth: the core referees, so a hidden or stale row **clears** (the
       click-on-nothing rule) rather than selecting what the pick could not
+- [x] Element names reach the user (task `2.8`, done 2026-08-11) —
+      `setObjectName(handle, name)` addresses the element through the same
+      object-handle mapping `selectObject` uses, sets `Element::name` and takes
+      one `History::push` **gated on changed** (`apply_display_unit`'s rule), so
+      re-affirming a name costs no Ctrl+Z. Empty clears back to the class label;
+      the trim is the boundary's, since `Element::set_name` stores verbatim and
+      would keep a name of three spaces that renders as a blank row. The pencil
+      on each panel row edits in place — a button, not a double-click, because
+      the row's own click toggles the selection. `ObjectSummary` gained
+      `elementName` (what a rename field starts from — pre-filling from `label`
+      would rename an unnamed element to its class on a bare Enter) and
+      `visible`, which closes `2.6`'s seam: a hidden row is muted and tagged, so
+      its click *clearing* the selection reads as "not selectable" rather than
+      as a broken click. Renaming a hidden object is deliberately allowed where
+      selecting one is not — the panel row is the only handle it has left.
+      `elementName` rather than `name` because `crate/tests/purity.rs` proves
+      its own drift check by renaming a real field to `name`
 
 ### Phase 3 — Snaps + drawing tools
 

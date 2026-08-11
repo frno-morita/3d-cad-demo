@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { aurora, objectKey } from "$lib/aurora/state.svelte";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import { aurora, objectKey, type ObjectEntry } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
   import * as Card from "$lib/components/ui/card";
   import { Input } from "$lib/components/ui/input";
@@ -70,6 +71,70 @@
   // object's *new* handle — so deriving from it here is what keeps the
   // highlight honest where a value cached at click time would go stale.
   const selectedKey = $derived(aurora.selection ? objectKey(aurora.selection) : undefined);
+
+  // Which row is being renamed, and the text in its field (`2.8`).
+  //
+  // A *key*, not a handle and not an index: two handles naming one object are
+  // `!==` (`objectKey`'s own reason), and a position would follow whichever row
+  // took that slot when the list refreshed under the field — an undo, an
+  // autosave-triggered refresh, another object arriving. Editing state is the
+  // chrome's alone; the name itself lives in the model and is re-read from it
+  // every refresh, so nothing here is a second copy of it for longer than one
+  // edit.
+  let editingKey = $state<string | null>(null);
+  let draftName = $state("");
+  let renameField = $state<HTMLInputElement | null>(null);
+
+  // Focus and select the field the moment it exists, so a rename is typeable
+  // without a second click, and the existing name is replaced by typing rather
+  // than appended to. Keyed on the element reference: it becomes non-null when
+  // a row enters edit mode and null when it leaves, and nothing else can run
+  // this.
+  $effect(() => {
+    renameField?.focus();
+    renameField?.select();
+  });
+
+  function startRename(object: ObjectEntry) {
+    editingKey = objectKey(object.id);
+    // The element's own name, not the row heading: an unnamed element opens an
+    // empty field whose placeholder is the class label, so Enter on it is a
+    // no-op rather than a silent rename to `Wall` (`ObjectEntry.name`).
+    draftName = object.name ?? "";
+  }
+
+  // Commit and cancel are both guarded on the row still being the one under
+  // edit, which is what makes them idempotent: `blur` fires when the field is
+  // taken away by anything at all — a commit, another row's rename button,
+  // a refresh — and a second commit must not resurrect a field the first one
+  // closed.
+  function commitRename(object: ObjectEntry) {
+    if (editingKey !== objectKey(object.id)) return;
+    editingKey = null;
+    // Even when the text is unchanged: the core answers `false` and re-reads
+    // nothing, which is cheaper than comparing here and cannot disagree with
+    // its own trimming rule.
+    aurora.setObjectName(object.id, draftName);
+  }
+
+  function cancelRename() {
+    editingKey = null;
+  }
+
+  function onRenameKey(event: KeyboardEvent, object: ObjectEntry) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitRename(object);
+    } else if (event.key === "Escape") {
+      // Kept off the shell's Escape, which cancels the running command and
+      // then deselects: while the caret is in a text field this key means
+      // "abandon what I am typing" and nothing else. `AppShell` already
+      // ignores keys aimed at a text field, so this only has to stop the
+      // field's own edit.
+      event.preventDefault();
+      cancelRename();
+    }
+  }
 </script>
 
 <aside class="bg-card flex w-72 shrink-0 flex-col gap-3 overflow-y-auto border-l p-3">
@@ -189,24 +254,82 @@
           panel's "start again", per `clearSelection`'s own doc. The core is
           the referee (`2.6`): a hidden or stale row clears instead of
           selecting, exactly like a viewport click on nothing.
+
+          A hidden row says so (`2.8`, closing the seam `2.6` left). It is
+          listed because the panel is the only place a hidden object can still
+          be reached, and it is muted and tagged because its click *clears* the
+          selection — correct, and indistinguishable from a broken click while
+          the row looks like every other one.
+
+          The pencil renames, in place. A button rather than a double-click:
+          the row's own click already toggles the selection, so a double-click
+          would select and deselect on its way into the field, and an
+          affordance nobody can see is one nobody uses.
         -->
         {#each aurora.objects as object (objectKey(object.id))}
           {@const key = objectKey(object.id)}
           {@const selected = key === selectedKey}
+          {@const hidden = !object.visible}
           <li>
-            <button
-              type="button"
-              class="w-full rounded-md px-2 py-1.5 text-left text-xs transition-colors {selected
-                ? 'bg-primary/15 ring-primary/50 ring-1'
-                : 'bg-muted/40 hover:bg-muted/70'}"
-              title={selected ? "Deselect" : "Select"}
-              onclick={() => (selected ? aurora.clearSelection() : aurora.selectObject(object.id))}
-            >
-              <span class="font-medium">{object.kind}</span>
-              <span class="text-muted-foreground block font-mono text-[11px]">
-                {object.detail}
-              </span>
-            </button>
+            {#if editingKey === key}
+              <!--
+                The field replaces the row rather than sitting inside it: an
+                input nested in a button is invalid HTML, and every click that
+                lands on it would toggle the selection underneath.
+              -->
+              <Input
+                bind:ref={renameField}
+                bind:value={draftName}
+                class="h-7 text-xs"
+                placeholder={object.kind}
+                aria-label="Object name"
+                spellcheck="false"
+                onkeydown={(event) => onRenameKey(event, object)}
+                onblur={() => commitRename(object)}
+              />
+            {:else}
+              <div class="flex items-stretch gap-1">
+                <button
+                  type="button"
+                  class="flex-1 rounded-md px-2 py-1.5 text-left text-xs transition-colors {selected
+                    ? 'bg-primary/15 ring-primary/50 ring-1'
+                    : hidden
+                      ? 'bg-muted/20 hover:bg-muted/40'
+                      : 'bg-muted/40 hover:bg-muted/70'}"
+                  title={hidden
+                    ? "Hidden: not selectable — type Show to bring hidden objects back"
+                    : selected
+                      ? "Deselect"
+                      : "Select"}
+                  onclick={() =>
+                    selected ? aurora.clearSelection() : aurora.selectObject(object.id)}
+                >
+                  <span class="font-medium {hidden ? 'text-muted-foreground' : ''}">
+                    {object.kind}
+                  </span>
+                  {#if hidden}
+                    <span
+                      class="text-muted-foreground bg-muted ml-1 rounded px-1 align-middle text-[10px] tracking-wide uppercase"
+                    >
+                      hidden
+                    </span>
+                  {/if}
+                  <span class="text-muted-foreground block font-mono text-[11px]">
+                    {object.detail}
+                  </span>
+                </button>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  class="self-center"
+                  title="Rename; empty restores the class name"
+                  onclick={() => startRename(object)}
+                >
+                  <Pencil />
+                  <span class="sr-only">Rename {object.kind}</span>
+                </Button>
+              </div>
+            {/if}
           </li>
         {/each}
       </ul>

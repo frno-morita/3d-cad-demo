@@ -75,6 +75,7 @@ use crate::command::tools::mint::mint_extrusion;
 use crate::command::tools::{ElementOptions, Workspace};
 use crate::geometry::seed;
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
+use crate::model::{Element, ElementId};
 use crate::scene::ObjectId;
 
 use super::app::{App, Aurora, DocumentSolid};
@@ -163,6 +164,37 @@ export interface ObjectSummary {
      * the words are the model's.
      */
     readonly label: string;
+    /**
+     * The name the *user* gave this element, or `null` when nobody has named
+     * it — in which case `label` is the class's own word for it.
+     *
+     * Both fields, not one, and the difference is what a rename field starts
+     * from (`2.8`): pre-filling it with `label` would turn Enter on an unnamed
+     * element into a rename to its class name. That reads as doing nothing and
+     * is not nothing — the element stops following its class from then on, and
+     * a reclassification, a schedule and an IFC export all disagree with the
+     * panel afterwards.
+     *
+     * Spelled `elementName` rather than `name` for a reason outside this
+     * interface: `crate/tests/purity.rs` proves its own drift check by renaming
+     * a real field to `name` and requiring the check to notice, so a boundary
+     * field actually called `name` makes that proof vacuous. The longer
+     * spelling is also the truer one here — it is the *element's* name, where
+     * `label` is the row's words.
+     */
+    readonly elementName: string | null;
+    /**
+     * Whether the model shows this element.
+     *
+     * `false` is a hidden object, and it is still listed: the panel is the only
+     * place a hidden object can be reached at all — the pick walks what is
+     * drawn — so dropping it from the list would make `Hide` a one-way door.
+     * It is not *selectable*, though: clicking its row clears the selection,
+     * which is why this crosses rather than being left for the chrome to
+     * infer. A row that looks live and answers a click by deselecting reads as
+     * a broken click.
+     */
+    readonly visible: boolean;
     /**
      * The model-space bounding box's size in metres, `[x, y, z]`, or all zeros
      * for a solid with no finite bounds.
@@ -262,12 +294,27 @@ impl From<ObjectId> for ObjectHandle {
 }
 
 impl ObjectSummary {
-    /// Build one row. Not a `From`, because it composes three values that have
-    /// no reason to be a tuple anywhere else in the crate.
-    fn new(object: ObjectId, label: &str, extent: DVec3) -> Self {
+    /// Build one row. Not a `From`, because it composes values that have no
+    /// reason to be a tuple anywhere else in the crate.
+    fn new(
+        object: ObjectId,
+        label: &str,
+        name: Option<&str>,
+        visible: bool,
+        extent: DVec3,
+    ) -> Self {
         let summary = js_sys::Object::new();
         set_value(&summary, "id", &ObjectHandle::from(object));
         set_value(&summary, "label", &JsValue::from_str(label));
+        match name {
+            Some(name) => set_value(&summary, "elementName", &JsValue::from_str(name)),
+            // Written as `null` rather than left absent, for the reason
+            // [`ImportSummary::new`] writes its own: "nobody has named this" is
+            // an answer, and a missing key reads as one only until something
+            // iterates the object.
+            None => set_value(&summary, "elementName", &JsValue::NULL),
+        }
+        set_value(&summary, "visible", &JsValue::from_bool(visible));
         set_value(
             &summary,
             "extent",
@@ -395,9 +442,45 @@ impl App {
                 let object = entry.object?;
                 let extent = solid_bounds(&self.state.topology, entry.solid)
                     .map_or(DVec3::ZERO, |(min, max)| max - min);
-                Some(ObjectSummary::new(object, &self.label_of(entry), extent))
+                // The live element answers three of the four fields (`2.8`
+                // widened it from one): the label, the name a rename field
+                // edits, and whether the row is a hidden object's.
+                let element = self.state.document.element(entry.element);
+                Some(ObjectSummary::new(
+                    object,
+                    &self.label_of(entry),
+                    element.and_then(Element::name),
+                    // A handle the document cannot resolve is the defect
+                    // `DocumentSolid::display` logs and draws *shown*; the row
+                    // says the same thing rather than inventing a second
+                    // answer for the same disagreement.
+                    element.is_none_or(Element::visible),
+                    extent,
+                ))
             })
             .collect()
+    }
+
+    /// The element one `{index, generation}` pair names, or `None` when the
+    /// pair names no live entry.
+    ///
+    /// [`App::select_by_handle`]'s resolution — a search of the live entries,
+    /// for the reason stated there — **without its drawn filter**, and that
+    /// difference is the decision this function records. Selecting a hidden
+    /// object is refused because everything downstream of a selection assumes
+    /// the object is on screen (`App::hide_selection` says so). Editing one is
+    /// not: the panel row is the only handle a hidden object still has, and
+    /// hiding is not locking. A rename that silently did nothing on exactly the
+    /// rows the user cannot see would be indistinguishable from a broken field.
+    pub(super) fn element_by_handle(&self, index: u32, generation: u32) -> Option<ElementId> {
+        self.solids
+            .iter()
+            .find(|entry| {
+                entry.object.is_some_and(|object| {
+                    object.index() == index && object.generation() == generation
+                })
+            })
+            .map(|entry| entry.element)
     }
 
     /// What the document calls one solid: its element's name, or that element's
@@ -624,6 +707,83 @@ impl Aurora {
     #[wasm_bindgen(js_name = listObjects)]
     pub fn list_objects(&self) -> Vec<ObjectSummary> {
         self.inner.borrow().object_summaries()
+    }
+
+    /// Name the element a panel row names, or clear its name (`2.8`).
+    ///
+    /// **The producer `Element::name` never had.** That field has been the
+    /// label's one source of truth since `F0a` — [`App::label_of`] reads it,
+    /// the glTF export writes it, the IFC export names elements with it — and
+    /// until this call nothing in the app could set one, so only the class
+    /// labels (`Wall`, `Slab`) could ever leave the building.
+    ///
+    /// **Empty clears.** A name is trimmed here and an empty result is
+    /// [`None`], which puts the class label back. The trim is the boundary's
+    /// and the model is untouched by it — [`Element::set_name`] stores what it
+    /// is given verbatim, and would faithfully keep a name of three spaces: a
+    /// row that renders blank, cannot be told from a bug, and is not typeable
+    /// again to undo. Clearing has to be *reachable*, and an emptied field is
+    /// the only gesture that means it.
+    ///
+    /// **The answer is whether the document changed**, and it is not
+    /// decoration: `true` means an undo record was taken and the chrome should
+    /// re-read what a model edit alters (`gumballDragEnd`'s contract, and
+    /// `Element::set_visible`'s bool one layer down). Re-affirming the name an
+    /// element already has changes nothing, records nothing and dirties
+    /// nothing — the gate `App::apply_display_unit` states, for the same
+    /// reason: a Ctrl+Z that visibly does nothing is a bug the user cannot
+    /// diagnose.
+    ///
+    /// A handle that is malformed, or that names no live entry, is `false` with
+    /// the reason logged. That is ordinary rather than a defect: the row the
+    /// chrome is holding can be one an undo, a delete or a load has retired
+    /// since it was drawn.
+    ///
+    /// **Room this leaves** (`D12`): the shape is *address an element by its
+    /// object handle, then set one document fact*, which is what a property
+    /// panel needs for every other field — a `PropertySet` edit arrives as a
+    /// sibling call, not as a second addressing scheme. Nothing here is keyed
+    /// on the name: identity stays [`ElementId`] (invariant 7), so two elements
+    /// may share a name and neither becomes unreachable.
+    #[wasm_bindgen(js_name = setObjectName)]
+    pub fn set_object_name(&self, id: ObjectHandle, name: &str) -> bool {
+        let Some((index, generation)) = handle_parts(&id) else {
+            log::warn!("aurora: setObjectName was passed something that is not an object handle");
+            return false;
+        };
+        let mut borrow = self.inner.borrow_mut();
+        let app = &mut *borrow;
+        let Some(element) = app.element_by_handle(index, generation) else {
+            log::warn!("aurora: setObjectName names no live object; nothing renamed");
+            return false;
+        };
+
+        let trimmed = name.trim();
+        let name = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        let changed = app
+            .state
+            .document
+            .element_mut(element)
+            .is_some_and(|element| {
+                let changed = element.name() != name.as_deref();
+                if changed {
+                    element.set_name(name);
+                }
+                changed
+            });
+        if changed {
+            // After the change, which is `History::push`'s contract, and the
+            // primitive rather than a tool because this edit comes from a panel
+            // (`F4c`'s pattern, `Delete`'s and `Units`' precedent).
+            app.history.push(&app.state);
+        }
+        // No adoption scan and no re-tessellation, deliberately: a name is not
+        // a display channel. `DocumentSolid::label` is a cache read only when
+        // the element handle is dead — the state `DocumentSolid::display` calls
+        // a defect — and every live reader (`App::label_of`, both exports) goes
+        // to the element, so there is nothing on screen to re-derive but the
+        // panel's own pull.
+        changed
     }
 
     /// Sweep `footprint` vertically by `height`, put the result in the document

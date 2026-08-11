@@ -70,6 +70,26 @@ export interface ObjectEntry {
   id: ObjectHandle;
   kind: string;
   detail: string;
+  /**
+   * The name the user gave this element, or `null` when it has none and `kind`
+   * is the class's own word for it (`2.8`).
+   *
+   * Kept beside `kind` rather than folded into it because they are edited and
+   * displayed differently: `kind` is what a row *shows*, capitalised for a
+   * heading, and this is what a rename field starts from — the user's own text,
+   * unchanged. Starting that field from `kind` would rename an unnamed element
+   * to its class on a bare Enter.
+   */
+  name: string | null;
+  /**
+   * Whether the model shows it. `false` is a hidden object.
+   *
+   * Hidden objects stay in the list — the panel is the only place one can still
+   * be reached — but they are **not selectable**: the core's click-on-nothing
+   * rule means a click on such a row clears the selection. That is correct and
+   * needs saying on screen, which is what this field is for.
+   */
+  visible: boolean;
 }
 
 /**
@@ -1314,6 +1334,25 @@ export class AuroraState {
   }
 
   /**
+   * Name the element a panel row names, or clear its name (`2.8`).
+   *
+   * Blank clears, and the class label comes back — the core's rule, applied
+   * there and not re-implemented here (it trims, so a field of spaces clears
+   * too). Nothing is validated on this side: a name is not identity, so
+   * duplicates are ordinary and there is nothing to refuse.
+   *
+   * A rename **is** a model edit, so the answer is acted on the way
+   * `gumballDragEnd`'s is: `true` means the core took an undo record and
+   * everything a model change can alter is re-read — the labels in the panel,
+   * the dirty flag, the autosave clock. `false` — a stale row, or the name
+   * already being what was typed — deliberately re-reads nothing, so
+   * re-affirming a name neither churns the panel nor dirties the document.
+   */
+  setObjectName(id: ObjectHandle, name: string): void {
+    if (this.#aurora?.setObjectName(id, name)) this.#afterModelChange();
+  }
+
+  /**
    * Deselect everything, taking the gumball off screen.
    *
    * A panel click on the already-highlighted row lands here: the core's own
@@ -2056,6 +2095,15 @@ export class AuroraState {
       id: summary.id,
       kind: capitalize(summary.label),
       detail: extentText(summary.extent, this.displayUnit, this.displayUnitScale),
+      // Not capitalized, unlike `kind`: this one goes back into an edit field,
+      // and a capital the user did not type is the chrome quietly rewriting
+      // the model's own words. `capitalize` is presentation, and this is the
+      // value. Spelled `name` on this side and `elementName` across the
+      // boundary — the same one-place meeting of two spellings `refreshLevels`
+      // makes for `label`, and the core's own doc says why it is the longer
+      // word over there.
+      name: summary.elementName,
+      visible: summary.visible,
     }));
   }
 
