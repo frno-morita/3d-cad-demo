@@ -10,8 +10,8 @@
 //!
 //! What is left is what genuinely needs a device — [`GpuMesh`] and its upload,
 //! [`vertex_layout`], and [`Scene::add_mesh`] — plus the re-exports below, which
-//! are why `renderer.rs` and `wasm_api.rs` did not have to change when the rest
-//! moved.
+//! are why `renderer.rs` and the `wasm_api/` modules did not have to change
+//! when the rest moved.
 //!
 //! `2.2` adds to that list on the same terms. The CPU geometry picking runs
 //! against is retained *here*, beside the vertex buffer it is a copy of, because
@@ -29,8 +29,8 @@ use aurora::kernel::tol::Tolerance;
 use aurora::pick::{ObjectHit, PickMesh};
 use aurora::uniforms::{self, MESH_VERTEX_LAYOUT};
 
-/// The names `renderer.rs` and `wasm_api.rs` import from here, kept working
-/// across `2.1b`'s move so neither had to be edited.
+/// The names `renderer.rs` and the `wasm_api/` modules import from here, kept
+/// working across `2.1b`'s move so neither had to be edited.
 ///
 /// `Object` and `ObjectDesc` are deliberately absent: `mod scene` is
 /// **private** (`lib.rs`), so an unused re-export is a warning rather than an
@@ -45,7 +45,7 @@ pub use aurora::geometry::objects::{MeshId, ObjectId, RenderPlacement};
 ///
 /// A type alias, not a newtype, so every method the store defines is reachable
 /// without a wrapper delegating to it — `2.1b` moved the bookkeeping without
-/// touching a single call site in `renderer.rs` or `wasm_api.rs`.
+/// touching a single call site in `renderer.rs` or under `wasm_api/`.
 pub type Scene = ObjectStore<GpuMesh>;
 
 /// Translate one pure [`uniforms::VertexLayout`] into the `wgpu` array a

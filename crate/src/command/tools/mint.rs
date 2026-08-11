@@ -9,9 +9,9 @@
 //! # Rule 1 — the geometry is authored in model coordinates (**D49**)
 //!
 //! A tool builds its solid from the world points the user picked, exactly as
-//! `wasm_api.rs` has since `GATE`: "a solid carries absolute model coordinates
-//! and its placement is the identity". Nothing here changes that, and nothing
-//! here moves geometry.
+//! `wasm_api/objects.rs` has since `GATE`: "a solid carries absolute model
+//! coordinates and its placement is the identity". Nothing here changes that,
+//! and nothing here moves geometry.
 //!
 //! # Rule 2 — `placement` states where that authoring frame sits **relative to
 //! the element's level** (**D43**, settled here as **D49**)
@@ -108,7 +108,9 @@ pub struct FeatureSeq {
 }
 
 impl FeatureSeq {
-    /// An issuer starting at `FeatureId(1)`, matching `wasm_api.rs`'s counter.
+    /// An issuer starting at `FeatureId(1)`, which is where the app's own
+    /// counter begins (`wasm_api/app.rs`; a reopened document resumes with
+    /// [`FeatureSeq::resuming_at`] instead).
     ///
     /// `1` and not `0` so that a feature id is never the zero value a
     /// zero-initialised field would carry.
@@ -428,8 +430,9 @@ pub fn placement_on(document: &Document, level: Option<LevelId>) -> Placement {
 /// 1. resolve `Class=` and `Level=`, **before** building anything, so a typo in
 ///    an option cannot leave an orphan solid in the topology;
 /// 2. [`extrude`] along `+Z × height`, then [`validate_solid`] — and remove the
-///    solid again if it has defects, which is `wasm_api.rs`'s rule with a
-///    diagnostic the prompt can show instead of a console line;
+///    solid again if it has defects, which is the rule the boundary has applied
+///    since `GATE`, with a diagnostic the prompt can show instead of a console
+///    line;
 /// 3. classify, unless the user overrode it;
 /// 4. add the element, assign the level, and declare the placement rule 2 fixes.
 ///

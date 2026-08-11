@@ -23,8 +23,8 @@
 //!
 //! * A [`Scene`] object's placement is a [`RenderPlacement`], which is the
 //!   render-space claim above written into the type rather than into a comment
-//!   (`2.1`). The objects `wasm_api.rs` builds today are all tessellated solids
-//!   carrying absolute coordinates, so their placements are
+//!   (`2.1`). The objects `wasm_api/objects.rs` builds today are all
+//!   tessellated solids carrying absolute coordinates, so their placements are
 //!   [`RenderPlacement::IDENTITY`] and the subtraction has nothing to bite on
 //!   yet; the ground quad below is the worked example of the non-identity case,
 //!   and it is built through [`RenderPlacement::from_model`] so the sign of the

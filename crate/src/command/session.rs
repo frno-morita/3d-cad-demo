@@ -46,9 +46,10 @@
 //! re-reads after every input anyway.
 //!
 //! `PromptState` carries only `String`, `Vec<String>`, `Option<String>` and a
-//! C-like enum, so the `wasm_bindgen` mirror in `wasm_api.rs` is a field-by-field
-//! copy. The mirror has to exist because `wasm-bindgen` is target-gated and this
-//! module is pure (invariant 1) — do not reach for `serde` to avoid it.
+//! C-like enum, so the `wasm_bindgen` mirror in `wasm_api/mirrors.rs` is a
+//! field-by-field copy. The mirror has to exist because `wasm-bindgen` is
+//! target-gated and this module is pure (invariant 1) — do not reach for
+//! `serde` to avoid it.
 //!
 //! ## What is refused now and reserved for later
 //!
@@ -618,8 +619,8 @@ impl Session {
     /// lives in the `Document`, which this module deliberately does not hold —
     /// the split that lets every rule here be tested with no model, no renderer
     /// and no browser (see the module docs). The boundary that *does* hold the
-    /// document (`wasm_api.rs`) passes the fact in; a `Document` reference here
-    /// would buy the same answer and cost that testability.
+    /// document (`wasm_api/commands.rs`) passes the fact in; a `Document`
+    /// reference here would buy the same answer and cost that testability.
     ///
     /// Idempotent and cheap, so a caller may set it before every event rather
     /// than tracking the ways a document's unit can change — undo, a load, a new

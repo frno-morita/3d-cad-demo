@@ -87,11 +87,11 @@
 //!
 //! | Format | Entry point | Carries | Coordinates |
 //! | --- | --- | --- | --- |
-//! | glTF 2.0 binary | [`export_glb`] | names, class, IFC type, property sets, per-object nodes | f32 local + f64 node translation |
+//! | glTF 2.0 binary | [`export_glb`] | names, class, IFC type, property sets, colour as materials, per-object nodes | f32 local + f64 node translation |
 //! | OBJ | [`export_obj`] | one `o` per element, normals | full-precision decimal, model space |
 //! | binary STL | [`export_stl`], [`export_stl_element`] | triangles and facet normals only | f32, model space |
 //! | ASCII DXF | [`export_dxf`] | plan linework, one layer per level or class | f64, model or site coordinates, flat |
-//! | IFC4 RV (`.ifc`) | [`export_ifc`] | spatial structure, classes, psets, georef, stable GlobalIds | f64, model space, exact |
+//! | IFC4 RV (`.ifc`) | [`export_ifc`] | spatial structure, classes, psets, colour as styles, georef, stable GlobalIds | f64, model space, exact |
 //!
 //! ```
 //! use aurora::command::history::Snapshot;

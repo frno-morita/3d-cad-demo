@@ -20,8 +20,8 @@
 //! call it rather than in `geometry/`.
 //!
 //! [`acquire`] is what decides *when* to call it, and it is here rather than in
-//! `wasm_api.rs` — the file that owns the pointer events — because **D40**
-//! forbids a `#[cfg(test)]` module inside a wasm32-gated one. Rhino's
+//! `wasm_api/pointer.rs` — the module that owns the pointer events — because
+//! **D40** forbids a `#[cfg(test)]` module inside a wasm32-gated one. Rhino's
 //! snap-beats-Ortho precedence is a decision no compiler can check, so it lives
 //! where `cargo test` reaches it.
 //!

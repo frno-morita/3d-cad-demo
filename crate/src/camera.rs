@@ -20,8 +20,8 @@ use glam::{DMat4, DVec2, DVec3};
 /// elevations, and perspective for eye-level views.
 ///
 /// **This enum crosses to JS through a mirror, not directly** (D29): the
-/// annotated copy is `Projection` in `wasm_api.rs`, which converts both ways
-/// with `From`. A pure module may not carry the annotation even behind a
+/// annotated copy is `Projection` in `wasm_api/mirrors.rs`, which converts both
+/// ways with `From`. A pure module may not carry the annotation even behind a
 /// `cfg_attr`, because the invariant forbids the dependency and a target-gated
 /// attribute still names it. Adding a variant here is a compile error in that
 /// mirror's `From` impls, which is where you will be told about it.
@@ -34,9 +34,9 @@ pub enum Projection {
 
 /// Canonical CAD viewpoints.
 ///
-/// Mirrored in `wasm_api.rs` for the JS boundary, for the reason given on
-/// [`Projection`]. The variant order is part of that mirror's contract with the
-/// chrome; do not reorder one without the other.
+/// Mirrored in `wasm_api/mirrors.rs` for the JS boundary, for the reason given
+/// on [`Projection`]. The variant order is part of that mirror's contract with
+/// the chrome; do not reorder one without the other.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StandardView {
     Top,

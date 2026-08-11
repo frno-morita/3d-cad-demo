@@ -15,8 +15,8 @@
 //! # A tool nothing registered (`TOOL-50`, promoted from `IDEA-150`)
 //!
 //! A tool becomes typeable in exactly one place: `command_registry` in
-//! `crate/src/wasm_api/commands.rs`, which calls `runner.register::<X>` once
-//! per tool.
+//! `crate-wasm/src/wasm_api/commands.rs`, which calls `runner.register::<X>`
+//! once per tool.
 //! A tool that is built but never named there compiles, passes `cargo test`,
 //! passes `clippy -D warnings`, passes `cargo fmt --check`, passes the wasm32
 //! check, and does not exist for the user — typing its name is an unknown

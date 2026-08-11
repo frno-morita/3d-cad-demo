@@ -514,14 +514,18 @@ impl App {
     ///    (The gesture's rule is the other one, deliberately: an Alt-drag
     ///    positions the copy, so the copy is what the user is holding.)
     ///
-    /// The curve half is a **prune, not a follow**, and that is a limitation
-    /// this row states rather than hides: `Document` exposes no in-place curve
-    /// mutation, so a moved curve is a new [`DrawnCurveId`] and there is no
-    /// honest way to recognise it from here — inferring one from "the id that
-    /// appeared" would be a guess. The handle is generational, so the stale
-    /// selection is harmless (`2.9`); it is dropped by
-    /// [`App::prune_selection`], which the adoption below runs, so that what the
-    /// panel says is selected is something that exists.
+    /// The curve half is a **prune, not a follow**, and since `4.11` that says
+    /// less than it used to: a moved curve keeps its [`DrawnCurveId`] now —
+    /// [`Document::curve_mut`] and
+    /// [`DrawnCurve::transform`](aurora::model::DrawnCurve::transform) are the
+    /// in-place path, and `command/tools/transform.rs#place_curve` is its
+    /// caller — so a `Move` leaves nothing here to follow. **The prune stays**,
+    /// for the case that still spends a handle: an undo restores a `Document`
+    /// in which the selected curve may simply not exist, and no re-seat can
+    /// invent it. The handle is generational, so the stale selection is
+    /// harmless (`2.9`); it is dropped by [`App::prune_selection`], which the
+    /// adoption below runs, so that what the panel says is selected is
+    /// something that exists.
     ///
     /// **The re-seat walks the whole set** (`2.12`) in `before`'s order, which
     /// is anchor first, so a `Move` of six columns leaves six selected and the

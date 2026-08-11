@@ -5,15 +5,16 @@
 //! told what to do with the winner, and `constraint.rs` pulls a raw point onto
 //! an axis but is never handed one.
 //!
-//! # Why this is a pure module and not four lines in `wasm_api.rs`
+//! # Why this is a pure module and not four lines in `wasm_api/pointer.rs`
 //!
-//! The obvious home is the boundary file that owns the pointer events. It is the
-//! wrong one: `wasm_api.rs` is `#[cfg(target_arch = "wasm32")]`, and **D40** says
-//! a gated module may hold no `#[cfg(test)]` — no runner compiles one, so such a
-//! test silently does not exist. The precedence rule below is a decision that can
-//! be got wrong in a way no compiler sees, so it lives where `cargo test` reaches
-//! it. `wasm_api.rs` keeps only what genuinely names the DOM: reading the pointer
-//! event and handing the result to the overlay.
+//! The obvious home is the boundary module that owns the pointer events. It is
+//! the wrong one: every module under `wasm_api/` is
+//! `#[cfg(target_arch = "wasm32")]`, and **D40** says a gated module may hold no
+//! `#[cfg(test)]` — no runner compiles one, so such a test silently does not
+//! exist. The precedence rule below is a decision that can be got wrong in a way
+//! no compiler sees, so it lives where `cargo test` reaches it.
+//! `wasm_api/pointer.rs` keeps only what genuinely names the DOM: reading the
+//! pointer event and handing the result to the overlay.
 //!
 //! # Rhino's precedence: an object snap is final
 //!

@@ -56,8 +56,9 @@
 //! ## What is it called, and what colour is it? (task `F0a`, **P5**)
 //!
 //! Both answers were render-mirror state — a `label` and a `color` on
-//! `DocumentSolid` in `wasm_api.rs`, a cache keyed by [`SolidId`] with no element
-//! behind it, since nothing there mints one yet. A cache is not a document, so
+//! [`DocumentSolid`](crate::geometry::draw::DocumentSolid), a cache keyed by
+//! [`SolidId`] with no element behind it, since nothing there mints one yet. A
+//! cache is not a document, so
 //! the first save would have written a file that silently dropped what the user
 //! typed and what the user picked. `PERSISTENCE.md`'s **P5** moves both here
 //! *before* the encoder exists, because the alternative is discovering it
@@ -541,9 +542,10 @@ impl Element {
     /// lives** (**P5**, task `F0a`).
     ///
     /// Written as a rule rather than as a description, because the running app
-    /// disagrees today and is the half that has to change: `DocumentSolid` in
-    /// `wasm_api.rs` carries a `label` string per *solid*, `state.svelte.ts`
-    /// copies it again per mutation, and neither has an [`Element`] behind it.
+    /// disagrees today and is the half that has to change:
+    /// [`DocumentSolid`](crate::geometry::draw::DocumentSolid) carries a
+    /// `label` string per *solid*, `state.svelte.ts` copies it again per
+    /// mutation, and neither has an [`Element`] behind it.
     /// Those become caches rebuilt from this field at `F2`; the direction is
     /// settled now so that the first save writes the model's label rather than
     /// racing the chrome for it.
@@ -735,8 +737,9 @@ impl Element {
     ///
     /// [`None`] is **not a colour**: it is the absence of an override, and the
     /// consumer resolves whatever it would have resolved anyway (today that is
-    /// `wasm_api.rs`'s `DEFAULT_COLOR` grey). Storing that grey here instead would
-    /// erase the difference between a user who chose it and a user who chose
+    /// [`geometry::draw`](crate::geometry::draw)'s `DEFAULT_COLOR` grey).
+    /// Storing that grey here instead would erase the difference between a user
+    /// who chose it and a user who chose
     /// nothing — and the two must be told apart, because only the first survives a
     /// change of default.
     ///

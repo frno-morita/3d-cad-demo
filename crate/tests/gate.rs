@@ -2,19 +2,20 @@
 //!
 //! The gate is "rebuild the starter scene's shapes — `geometry::seed`, which
 //! `seedExampleScene` used to carry its own copy of — as B-rep solids, through
-//! `validate.rs` and `tess.rs`, with **no visible difference**". `wasm_api.rs`
-//! now does that — and, like `renderer.rs`, it is `#[cfg(target_arch = "wasm32")]`,
-//! so `cargo test` cannot see a line of it. "No visible difference" would
-//! otherwise be a claim in a commit message that nothing ever re-checks.
+//! `validate.rs` and `tess.rs`, with **no visible difference**".
+//! `wasm_api/objects.rs` now does that — and, like `renderer.rs`, it is
+//! `#[cfg(target_arch = "wasm32")]`, so `cargo test` cannot see a line of it.
+//! "No visible difference" would otherwise be a claim in a commit message that
+//! nothing ever re-checks.
 //!
 //! So the gate is measured here instead, on the host, from the two sides that
 //! *are* pure:
 //!
 //! 1. **The shapes.** Each of the three seed shapes is built through
-//!    `kernel::ops::extrude` exactly as `wasm_api.rs` builds it, and measured on
-//!    volume, bounds and triangle count. Those three together are what "looks
-//!    the same" reduces to for an opaque flat-shaded solid: same space occupied,
-//!    same silhouette, same tessellation density.
+//!    `kernel::ops::extrude` exactly as `wasm_api/objects.rs` builds it, and
+//!    measured on volume, bounds and triangle count. Those three together are
+//!    what "looks the same" reduces to for an opaque flat-shaded solid: same
+//!    space occupied, same silhouette, same tessellation density.
 //!
 //!    **Those numbers are frozen literals, and that is a deliberate trade.**
 //!    They were read from the f32 mesh builders these solids replaced —
@@ -85,7 +86,8 @@ const AGREEMENT_M: f32 = 1.0e-4;
 /// 0.01 m³ against the 288 m³ L-plan mass is 3e-5 relative.
 const AGREEMENT_M3: f32 = 1.0e-2;
 
-/// The L-plan footprint as the ring `wasm_api.rs` builds it, at `base_z`.
+/// The L-plan footprint as the ring `wasm_api/objects.rs#flat_ring` builds it,
+/// at `base_z`.
 fn l_plan_ring(base_z: f64) -> Vec<DVec3> {
     seed::L_PLAN
         .chunks_exact(2)
@@ -93,7 +95,7 @@ fn l_plan_ring(base_z: f64) -> Vec<DVec3> {
         .collect()
 }
 
-/// The prism ring `wasm_api.rs` builds, in f64.
+/// The prism ring `wasm_api/objects.rs#prism_ring` builds, in f64.
 fn prism_ring(x: f64, y: f64, z: f64, radius: f64, sides: u32) -> Vec<DVec3> {
     (0..sides.max(3))
         .map(|i| {
@@ -118,8 +120,8 @@ fn build(ring: &[DVec3], sweep: DVec3, origin: RenderOrigin) -> (f64, MeshData) 
     .expect("a seed footprint extrudes");
 
     // The gate's own assertion, on every shape: the kernel agrees with itself
-    // about the solid before anything is drawn from it. `wasm_api.rs` refuses to
-    // draw a solid that fails this.
+    // about the solid before anything is drawn from it. `wasm_api/objects.rs`
+    // refuses to draw a solid that fails this.
     let defects = validate_solid(&topo, solid, &tol);
     assert!(defects.is_empty(), "seed solid has defects: {defects:?}");
 
@@ -209,13 +211,14 @@ fn the_seed_box_matches_its_frozen_render_numbers() {
     // 6 quad faces of 2 triangles.
     assert_eq!(mesh.triangle_count(), 12);
 
-    // `addBox` centres its 5 x 6 m footprint on (-7, 3) and rises from z = 0, so
-    // x spans -9.5..-4.5 and y spans 0..6, swept 6.5. **The literal is the
+    // `box_ring` centres its 5 x 6 m footprint on (-7, 3) and rises from z = 0,
+    // so x spans -9.5..-4.5 and y spans 0..6, swept 6.5. **The literal is the
     // placed box, not a local one** — the deleted oracle built its box about its
     // own origin and needed a placement transform to land here, while the B-rep
     // puts the footprint where the box goes. That difference is exactly why
-    // `wasm_api.rs` can place every solid with the identity, so freezing the
-    // placed corners pins the property rather than the old builder's convention.
+    // `wasm_api/objects.rs` can place every solid with the identity, so freezing
+    // the placed corners pins the property rather than the old builder's
+    // convention.
     assert_bounds(&mesh, Vec3::new(-9.5, 0.0, 0.0), Vec3::new(-4.5, 6.0, 6.5));
 
     // 5 x 6 x 6.5 = 195 m³ through the f32 mesh, for the winding reason given on

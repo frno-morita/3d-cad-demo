@@ -21,8 +21,8 @@
 //!
 //! `scene.rs` keeps [`GpuMesh`](crate::scene::GpuMesh), `vertex_layout`,
 //! `add_mesh` and the `DrawableMesh` impl — the parts that genuinely name
-//! `wgpu` — and re-exports every name here, so `renderer.rs` and `wasm_api.rs`
-//! are untouched by the split.
+//! `wgpu` — and re-exports every name here, so `renderer.rs` and the
+//! `wasm_api/` modules are untouched by the split.
 //!
 //! # Handles are generational, not indices (`2.1`)
 //!
@@ -86,7 +86,8 @@ pub struct MeshId(EntityId);
 /// Handle to a placed object.
 ///
 /// Stable across the removal of any *other* object, and across the full scene
-/// rebuild that a moving render origin forces (`wasm_api.rs`, `sync_scene`):
+/// rebuild that a moving render origin forces (`wasm_api/draw.rs`,
+/// `sync_scene`):
 /// that rebuild replaces meshes and leaves objects alone, so a handle handed out
 /// before it still names the same object after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -120,13 +121,13 @@ impl ObjectId {
 // i.e. an f64, exact only to 2^53. An `EntityId` is 64 bits, so **no total
 // lossless packing into a `number` exists**: the packing spent all 53 bits (the
 // full 32-bit slot index and 21 bits of generation) and returned `None` above
-// that, which `wasm_api.rs` then reported to the user as a failed creation.
+// that, which the boundary then reported to the user as a failed creation.
 //
 // The cap was not raised, because raising it cannot work — 64 into 53 does not
 // go at any split. It was deleted, by making the boundary carry the two fields
-// instead of an encoding of them (`{index, generation}`, see `wasm_api.rs`'s
-// `ObjectHandle`). The two accessors above are what that boundary reads, and
-// they are total.
+// instead of an encoding of them (`{index, generation}`, see
+// `wasm_api/objects.rs`'s `ObjectHandle`). The two accessors above are what
+// that boundary reads, and they are total.
 //
 // A constructor is deliberately **not** here. Nothing turns a pair back into an
 // `ObjectId` yet, and `EntityId::new` is public, so `from_parts` is one additive
@@ -235,9 +236,9 @@ impl DisplayMirror {
     /// A shown object of a colour that is already linear.
     ///
     /// The seed [`ObjectStore::add_object`] uses, and the one path for a caller
-    /// with no element behind it — `wasm_api.rs`'s `add_*` boundary builds solids
-    /// the [`Document`](crate::model::Document) knows nothing about, and there is
-    /// no display state to mirror for those.
+    /// with no element behind it — a boundary that builds solids the
+    /// [`Document`](crate::model::Document) knows nothing about has no display
+    /// state to mirror for those.
     pub const fn shown(color: [f32; 4]) -> Self {
         Self {
             visible: true,
@@ -254,9 +255,10 @@ impl DisplayMirror {
     /// field on [`DisplayState`] and a line here, and every call site inherits it.
     ///
     /// `default_color` is what an element with no override resolves to — today
-    /// `wasm_api.rs`'s `DEFAULT_COLOR` grey. It is an argument and not a constant
-    /// because "the default" is the *consumer's* to choose, and Phase 7 resolves
-    /// it from material and layer before this is reached.
+    /// [`geometry::draw`](crate::geometry::draw)'s `DEFAULT_COLOR` grey. It is
+    /// an argument and not a constant because "the default" is the *consumer's*
+    /// to choose, and Phase 7 resolves it from material and layer before this is
+    /// reached.
     pub fn from_element(state: DisplayState, default_color: [f32; 4]) -> Self {
         Self {
             visible: state.visible,
@@ -582,11 +584,13 @@ impl<M: DrawableMesh> ObjectStore<M> {
     /// # This is "has geometry", not "is drawn" (`2.3`)
     ///
     /// **It ignores visibility on purpose, and inverting that would be a real
-    /// defect rather than a stricter answer.** Its caller is `wasm_api.rs`'s
-    /// `sync_scene`, which reads it as *is this object already set up* and
-    /// uploads a mesh when it is not: a hidden object reporting `false` here
-    /// would be re-tessellated and re-uploaded on every sync, growing the mesh
-    /// arena for as long as it stayed hidden. Hiding is not deleting — the mesh
+    /// defect rather than a stricter answer.** Its caller is
+    /// [`sync_objects`](crate::geometry::draw::sync_objects) — the pass
+    /// `wasm_api/draw.rs`'s `sync_scene` drives — which reads it as *is this
+    /// object already set up* and uploads a mesh when it is not: a hidden object
+    /// reporting `false` here would be re-tessellated and re-uploaded on every
+    /// sync, growing the mesh arena for as long as it stayed hidden. Hiding is
+    /// not deleting — the mesh
     /// is **kept**, which is what makes showing again free.
     ///
     /// The question "will a frame draw this" is [`ObjectStore::object_is_drawn`].

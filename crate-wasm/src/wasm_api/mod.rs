@@ -10,10 +10,14 @@
 //! bought nothing — TypeScript sees `number` either way, so widening them is
 //! invisible to the chrome. Positions then reach the f64 camera and the f64
 //! placement transform without a lossy hop. **There is no exception**, arrays
-//! included: `addExtrusion`'s footprint is a `Float64Array`, because narrowing on
-//! the way *in* — before the model-origin offset (invariant 3) that is the whole
-//! reason f32 is safe at the GPU — hands the kernel coordinates already quantised
-//! coarser than the `Tolerance` it then applies (`D30`).
+//! included: every coordinate array that crosses is a `Float64Array` —
+//! [`ObjectSummary`]'s `extent` and a snap's `position` are the ones there are
+//! today. The rule was written for `addExtrusion`'s inbound footprint, which
+//! `2.13` retired along with the export: narrowing on the way *in* — before the
+//! model-origin offset (invariant 3) that is the whole reason f32 is safe at
+//! the GPU — hands the kernel coordinates already quantised coarser than the
+//! `Tolerance` it then applies (`D30`). Nothing hands the boundary a coordinate
+//! slice at all now; when something does again, it arrives as f64.
 //!
 //! # The surface is a directory, and each file is one domain (`TOOL-64`)
 //!
@@ -34,7 +38,7 @@
 //! | `commands` | the registry, the command line, undo/redo, and the commands the app performs |
 //! | `pointer` | pointer events, snapping, drafting constraints, selection |
 //! | `gumball` | the transform widget: hit test, drag, and the model edit a drag commits |
-//! | `objects` | object handles, the `add_*` primitives and the seed scene |
+//! | `objects` | object handles, the private `add_solid` minting path and the seed scene |
 //! | `document` | save, load, the dirty flag and the display unit |
 //! | `export` | glTF, OBJ, STL and DXF |
 //!

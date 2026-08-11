@@ -11,8 +11,8 @@
 //! and an exact `Arc`-based cylinder in place of `prism`'s faceted N-gon. That
 //! is deliberately *not* done here — `extrude` reserves curved profile edges
 //! rather than chording them, so the cylinder needs a surface variant that does
-//! not exist yet, and `wasm_api.rs` already builds its N-gon from a polygon
-//! profile in the meantime.
+//! not exist yet, and `wasm_api/objects.rs` already builds its N-gon from a
+//! polygon profile in the meantime.
 
 use glam::Vec3;
 

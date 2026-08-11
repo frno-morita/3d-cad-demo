@@ -9,21 +9,22 @@
 //! minted afterwards takes the undone one's handle: same slot, same generation,
 //! `==` to it.
 //!
-//! Two call sites in `crate/src/wasm_api.rs` are load-bearing on exactly that,
-//! and both were written from *reading* rather than measurement:
+//! Two call sites in `crate-wasm/src/wasm_api/app.rs` are load-bearing on
+//! exactly that, and both were written from *reading* rather than measurement:
 //!
 //! | Site | What it does because of the reuse |
 //! | --- | --- |
 //! | `App::resync` | drops the [`TessCache`] and the GPU meshes at every restore |
 //! | `App::adopt_document_solids` | re-seats each drawn solid's `ElementId` on every scan |
 //!
-//! **Nothing tested either.** `wasm_api.rs` is `#[cfg(target_arch = "wasm32")]`,
-//! D40 forbids a `#[cfg(test)]` module inside a gated one (`cargo check` does
-//! not compile one at all, so such a test silently does not exist), and `1.5`
-//! owned no pure module to move the logic into. An edit that "optimises away"
-//! the cache drop, or that seats an `ElementId` once at creation, passes every
-//! gate this repo has and shows up as a solid drawn with the wrong *geometry* or
-//! the wrong *colour*, with no error on any path.
+//! **Nothing tested either.** Every module under `wasm_api/` is
+//! `#[cfg(target_arch = "wasm32")]`, D40 forbids a `#[cfg(test)]` module inside
+//! a gated one (`cargo check` does not compile one at all, so such a test
+//! silently does not exist), and `1.5` owned no pure module to move the logic
+//! into. An edit that "optimises away" the cache drop, or that seats an
+//! `ElementId` once at creation, passes every gate this repo has and shows up
+//! as a solid drawn with the wrong *geometry* or the wrong *colour*, with no
+//! error on any path.
 //!
 //! So this file measures the premise instead of the workaround. It asserts that
 //! the reuse **happens** — on both id spaces, generation included — and then
@@ -36,9 +37,9 @@
 //!
 //! **What this file deliberately does not do.** It does not test `Aurora::undo`,
 //! which is not reachable from the host — that is the reason it exists. It owns
-//! `crate/tests/undo.rs` and nothing else: not `wasm_api.rs`, not `tess.rs`, and
-//! it does not add the revision stamp, which needs its own row and its own
-//! evidence.
+//! `crate/tests/undo.rs` and nothing else: not `wasm_api/app.rs`, not
+//! `tess.rs`, and it does not add the revision stamp, which needs its own row
+//! and its own evidence.
 
 use aurora::command::history::{History, Snapshot};
 use aurora::kernel::ops::extrude::{extrude, Profile};

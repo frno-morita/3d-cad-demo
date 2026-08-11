@@ -297,8 +297,8 @@ impl Polyline {
     /// closing side from the last corner back to the first.
     ///
     /// **This is the one definition of what the curve covers** (`2.4`, folding
-    /// `IDEA-164`). Until it existed, `draw_curves` in `wasm_api.rs` was the
-    /// only code that knew a closed ring draws its closing side, in a
+    /// `IDEA-164`). Until it existed, `draw_curves` in `wasm_api/draw.rs` was
+    /// the only code that knew a closed ring draws its closing side, in a
     /// wasm-gated body no test runner compiles (D40) — an edit dropping that
     /// arm would have drawn three sides of every rectangle and a gap in every
     /// circle, silently, on a green board. The wrap-around is stated here

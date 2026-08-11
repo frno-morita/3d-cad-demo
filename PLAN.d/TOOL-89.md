@@ -1,4 +1,4 @@
-### TOOL-89 — doc comments that describe code which no longer exists
+### TOOL-89 — doc comments that describe code which no longer exists — done 2026-08-11
 
 Promoted from **IDEA-191**, **IDEA-200**, **IDEA-204** and **IDEA-199** by the
 ideas pass of 2026-08-11 (`keogram2.20260811-185129-179`). They are one job:

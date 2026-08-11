@@ -9,16 +9,16 @@
 //! `RenderOrigin::ZERO` claim that makes its comparison exact. This module is
 //! the copy that survived; **the other two now read it.**
 //!
-//! * `wasm_api.rs` builds the scene from here, behind one exported `seed()`,
-//!   through the same `add_extrusion`/`add_box`/`add_prism` paths the chrome
-//!   drives for user input.
+//! * `wasm_api/objects.rs` builds the scene from here, behind one exported
+//!   `seed()`: each constant becomes a footprint ring there, swept by
+//!   `add_solid` — the same minting path a drawing tool takes.
 //! * `crate/tests/gate.rs` measures the same numbers on the host.
 //!
-//! **`geometry/` is the home because both sides can read it.** `wasm_api.rs` is
-//! `#[cfg(target_arch = "wasm32")]` and the gate is a host test, so data shared
-//! between them cannot live in the export; this module carries no
-//! `wgpu`/`wasm-bindgen`/`web-sys` name (invariant 1, `D40`) and so compiles for
-//! both.
+//! **`geometry/` is the home because both sides can read it.** Every module
+//! under `wasm_api/` is `#[cfg(target_arch = "wasm32")]` and the gate is a host
+//! test, so data shared between them cannot live in the export; this module
+//! carries no `wgpu`/`wasm-bindgen`/`web-sys` name (invariant 1, `D40`) and so
+//! compiles for both.
 //!
 //! **Changing a number here changes the gate's frozen literals**, which are
 //! derived by hand rather than recorded from a run — see the header of
@@ -46,13 +46,15 @@ pub const L_PLAN_BASE_Z: f64 = 0.0;
 /// How far the L-plan footprint sweeps along +Z, in metres.
 pub const L_PLAN_HEIGHT: f64 = 3.2;
 
-/// The block set back from the mass: `addBox(x, y, z, width, depth, height)`.
+/// The block set back from the mass: `(x, y, z, width, depth, height)`.
 ///
-/// `(x, y)` is the centre of the footprint and `z` its base, as `add_box`
-/// reads it.
+/// `(x, y)` is the centre of the footprint and `z` its base, as
+/// `wasm_api/objects.rs#box_ring` reads it; `height` is the sweep handed to
+/// `add_solid` beside that ring.
 pub const BOX: (f64, f64, f64, f64, f64, f64) = (-7.0, 3.0, 0.0, 5.0, 6.0, 6.5);
 
-/// The column: `addPrism(x, y, z, radius, sides, height)`.
+/// The column: `(x, y, z, radius, sides, height)`, as
+/// `wasm_api/objects.rs#prism_ring` reads it.
 ///
 /// A regular N-gon of straight edges, not a cylinder — `radius` is the
 /// circumradius, and the ring starts on +X.
