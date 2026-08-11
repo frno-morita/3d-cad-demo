@@ -1,0 +1,1 @@
+TOOL-95	9	TOOL-92	crate/src/kernel/mod.rs,scripts/task.sh,scripts/check_citations.sh	Two doc comments still name .aurora/tasks.tsv and .aurora/ideas.tsv, files D69 replaced with directories: TOOL-92 could not edit either file, so both sites are COMMENT_WAIVERS rows -- fix the comments and delete the waivers

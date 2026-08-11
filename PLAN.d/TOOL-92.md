@@ -1,4 +1,4 @@
-### TOOL-92 — the citation gate stops at PLAN.md, so source comments rot unseen
+### TOOL-92 — the citation gate stops at PLAN.md, so source comments rot unseen — done 2026-08-11
 
 Filed by `svalbard.20260811-190921-4f3` at the end of **TOOL-89**, which is the
 evidence: TOOL-89 was a whole session spent repairing 38 doc comments that

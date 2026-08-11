@@ -932,6 +932,21 @@ will absorb more time than they appear to.
        `scripts/check_citations.sh` (D24) on 2026-08-06: every `file#anchor`
        citation in `PLAN.md` resolves, no live section cites a line number, and its
        own `--selftest` runs first so the gate cannot pass vacuously.
+       `TOOL-92` widened it to **source comments** on 2026-08-11, which is where
+       the rot actually was: `TOOL-64` deleted a file and 38 doc comments went
+       on citing it for days, because a comment cannot fail a build (`TOOL-89`
+       swept them; archived `IDEA-113` was the same class). It now reads every
+       `///`, `//!`, `//` and line-opening `#` comment under `crate/src`,
+       `crate-wasm/src`, `crate/tests` and `scripts/` — 665 citations, +0.2 s —
+       under two rules the plan half does not have: a **bare** path is checked
+       (all 38 sites were bare, so an anchor-only scan would have caught none),
+       and it resolves **by name** rather than by path, because only 158 of
+       those 665 are root-relative and the rest name a file the way their author
+       holds it in mind. Prose ABOUT a file that is gone says so with a
+       `cite:unchecked` marker in its paragraph. Every one of those choices, and
+       the seven transitional waivers for sites in files that row could not
+       edit, are argued in
+       `scripts/check_citations.sh#Source comments are scanned too`.
        `TOOL-12` added `crate/tests/purity.rs` on 2026-08-07: **invariant 1 is a
        test**, failing when any module outside `renderer.rs`/`scene.rs`/
        `wasm_api.rs` names the GPU or DOM stack in any form, `cfg_attr` included.
