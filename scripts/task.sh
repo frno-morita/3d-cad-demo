@@ -741,6 +741,13 @@ board_branch_tip() { # board_branch_tip <branch>
 # fast-forward it when the local branch is ahead, leave it alone when the
 # board is ahead, and REFUSE on divergence -- reconciling two histories is the
 # user's call, never an agent's. Requires a fresh board_sync first.
+#
+# Four cases, tested in order and each one terminal, because the first version
+# nested them cleverly and shipped a lie: the local-ahead case fell into a
+# branch whose comment said "unreachable" and returned without pushing, so
+# `sync` printed "the board is fast-forwarded" while ls-remote still showed
+# the old tip (measured on this repo's own S5 finishing sync -- the selftest
+# had covered seeding but not local-ahead-of-EXISTING-board).
 ensure_board_branch() { # ensure_board_branch <branch>
   local branch="$1" ltip btip err
   ltip="$(git -C "$ROOT" rev-parse --quiet --verify "refs/heads/$branch" 2>/dev/null)" || ltip=""
@@ -749,26 +756,26 @@ ensure_board_branch() { # ensure_board_branch <branch>
     echo "error: neither this clone nor the board has a branch '$branch'" >&2
     return 1
   fi
-  if [[ -z "$btip" || "$ltip" == "$btip" ]] ||
-     { [[ -n "$ltip" ]] && git -C "$ROOT" merge-base --is-ancestor "$ltip" "$btip" 2>/dev/null; }; then
-    if [[ -n "$ltip" && "$ltip" != "$btip" ]] &&
-       ! { [[ -n "$btip" ]] && git -C "$ROOT" merge-base --is-ancestor "$ltip" "$btip" 2>/dev/null; }; then
-      # Board absent or strictly behind the local branch: push it up. A plain
-      # push is fast-forward-only for an existing ref, which is the CAS.
-      err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
-      if ! git -C "$ROOT" push --quiet "$BOARD_REMOTE" "$ltip:refs/heads/$branch" 2>"$err"; then
-        board_die "seeding branch '$branch' failed" "$err"
-      fi
-      rm -f "$err"
-      board_resync
-      # stderr, deliberately: workspace's contract is "the path is the only
-      # stdout line", and this note can precede it.
-      echo "board branch '$branch' fast-forwarded to the local tip $(git -C "$ROOT" rev-parse --short "$ltip")" >&2
+  # Board equal, or strictly ahead, or the only copy: nothing to push.
+  if [[ -n "$btip" ]]; then
+    if [[ -z "$ltip" || "$ltip" == "$btip" ]] ||
+       git -C "$ROOT" merge-base --is-ancestor "$ltip" "$btip" 2>/dev/null; then
+      return 0
     fi
-    return 0
   fi
-  if git -C "$ROOT" merge-base --is-ancestor "$btip" "$ltip" 2>/dev/null; then
-    # Local strictly ahead: covered above; unreachable, kept for clarity.
+  # Board absent (seed) or strictly behind the local branch: push it up. A
+  # plain push is fast-forward-only for an existing ref, which is the CAS.
+  if [[ -z "$btip" ]] ||
+     git -C "$ROOT" merge-base --is-ancestor "$btip" "$ltip" 2>/dev/null; then
+    err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
+    if ! git -C "$ROOT" push --quiet "$BOARD_REMOTE" "$ltip:refs/heads/$branch" 2>"$err"; then
+      board_die "seeding branch '$branch' failed" "$err"
+    fi
+    rm -f "$err"
+    board_resync
+    # stderr, deliberately: workspace's contract is "the path is the only
+    # stdout line", and this note can precede it.
+    echo "board branch '$branch' fast-forwarded to the local tip $(git -C "$ROOT" rev-parse --short "$ltip")" >&2
     return 0
   fi
   echo "error: local '$branch' and the board's copy have DIVERGED:" >&2

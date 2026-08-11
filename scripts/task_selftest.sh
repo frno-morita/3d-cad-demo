@@ -3594,6 +3594,20 @@ cbox sync
 expect_status 0 "sync again is a no-op"
 expect_out "in sync" "and says so"
 
+section "sync: LOCAL ahead of an EXISTING board branch pushes it up -- the"
+echo    "case the first ensure_board_branch skipped while claiming otherwise"
+echo    "(measured: S5's own finishing sync printed the fast-forward line and"
+echo    "moved nothing)"
+
+printf 'primary-side work\n' >> "$COMMITBOX/crate/src/p.rs"
+cgit add -A >/dev/null 2>&1
+cgit commit -qm "primary-side work" >/dev/null 2>&1
+cbox sync
+expect_status 0 "sync with the local branch ahead"
+expect_out "was ahead" "says the direction"
+expect_eq "$(btip)" "$(cgit rev-parse HEAD)" \
+  "and the board tip REALLY moved -- ls-remote equality, not a printed claim"
+
 section "sync: refused on a dirty tree -- a fast-forward rewrites working"
 echo    "files, and doing that under local edits mangles them"
 
