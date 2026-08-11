@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_016245c2affe8Ua24CMPQ8YB76
-aurora_session	-
-task	-
+aurora_session	dayside.20260810-042324-0d4
+task	2.7
+task_source	claim-log
 claimed_at	-
 title	2.7: 2.7 global keys
 model	claude-fable-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-10T04:08:33Z
 ended	2026-08-10T05:09:18Z
-cut_at	2026-08-11T05:48:50Z
+cut_at	2026-08-11T12:04:37Z
 wall_s	3644
 llm_active_s	1136
 tool_s	2508

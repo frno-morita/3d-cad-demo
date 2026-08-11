@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_01cc14bb6ffe1MPPZ47a23fNMN
-aurora_session	-
-task	-
+aurora_session	noctilucent.20260808-211946-126
+task	F3
+task_source	claim-log
 claimed_at	-
 title	Quick start
 model	claude-fable-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-08T21:19:25Z
 ended	2026-08-09T00:11:02Z
-cut_at	2026-08-11T05:48:46Z
+cut_at	2026-08-11T12:04:32Z
 wall_s	10297
 llm_active_s	10206
 tool_s	0

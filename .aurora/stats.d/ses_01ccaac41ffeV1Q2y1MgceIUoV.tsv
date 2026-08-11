@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_01ccaac41ffeV1Q2y1MgceIUoV
 aurora_session	-
 task	-
+task_source	-
 claimed_at	-
 title	Idea queue triage
 model	claude-fable-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-08T21:09:10Z
 ended	2026-08-08T21:25:39Z
-cut_at	2026-08-11T05:48:45Z
+cut_at	2026-08-11T12:04:32Z
 wall_s	988
 llm_active_s	987
 tool_s	0

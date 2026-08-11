@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_018c70bd8ffe3GOLCgM7i6E2Zn
-aurora_session	-
-task	-
+aurora_session	flicker.20260809-160457-f6e
+task	TOOL-59
+task_source	claim-log
 claimed_at	-
 title	Aurora run-mode menu
 model	claude-fable-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-09T15:51:37Z
 ended	2026-08-09T16:11:20Z
-cut_at	2026-08-11T05:48:48Z
+cut_at	2026-08-11T12:04:35Z
 wall_s	1183
 llm_active_s	672
 tool_s	510

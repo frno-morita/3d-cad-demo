@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_017b4a6b4ffeLMViAKOWFsEtRb
 aurora_session	-
 task	-
+task_source	-
 claimed_at	-
 title	Usability evaluation pass
 model	claude-fable-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-09T20:51:20Z
 ended	2026-08-09T21:30:00Z
-cut_at	2026-08-11T05:48:50Z
+cut_at	2026-08-11T12:04:37Z
 wall_s	2320
 llm_active_s	936
 tool_s	1152

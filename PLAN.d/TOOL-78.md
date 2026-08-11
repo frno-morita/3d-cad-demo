@@ -36,3 +36,28 @@ script's own header calls the generation bound.
 sentinel value (`-`) on an existing key is documented in the header rather
 than versioned around. Never load-bearing (D77). Do not widen into new
 metrics — this row is about the honesty of the three that exist.
+
+**Since TOOL-77 landed (2026-08-11, riometer.20260811-113949-825).** Two
+facts that change what you will read in the file, neither of them a new
+requirement here:
+
+1. **Rows are `schema 2`.** One key was added — `task_source`
+   (`live`/`claim-log`/`marker-window`/`-`), naming where the row's `task`
+   came from. Every key this row names is untouched, and reading stayed
+   key-by-key, so "schema 1 rows stay readable" holds in both directions;
+   the bump is what the versioning note in the header asks for when a key
+   appears, and it is the precedent for `compactions -` if you decide that
+   needs one.
+2. **`--backfill --update` no longer blanks what it cannot re-derive.**
+   `collect_one` takes a `prev` row and fills `task`/`task_source`/
+   `claimed_at`/`diff_*` from it; derived attributions are deliberately NOT
+   preserved (they are re-derived, which is what keeps the pass idempotent).
+   Point (1) of this brief tells you to fix `compactions` rows "only via
+   `--backfill --update` re-runs" — that path now preserves live-cut fields
+   while it does so, which is what makes the re-run safe to recommend.
+
+Also newly possible, and NOT claimed by this row: 149 of 199 rows now carry
+a task, so a per-task view of `--report` (cost/wall grouped by `task`) would
+answer the question the 2026-08-11 stats evaluation was actually asked. It
+takes an ad-hoc `awk` today. Fold it in only if the user asks — "do not
+widen into new metrics" above still governs this row.

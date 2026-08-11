@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_018c7a335ffejndPvp43vvHoxf
 aurora_session	-
 task	-
+task_source	-
 claimed_at	-
 title	Aurora run-mode menu setup
 model	claude-fable-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-09T15:50:58Z
 ended	2026-08-09T15:51:04Z
-cut_at	2026-08-11T05:48:48Z
+cut_at	2026-08-11T12:04:35Z
 wall_s	6
 llm_active_s	7
 tool_s	0

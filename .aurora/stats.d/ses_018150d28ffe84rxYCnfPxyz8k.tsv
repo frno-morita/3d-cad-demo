@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_018150d28ffe84rxYCnfPxyz8k
-aurora_session	-
-task	-
+aurora_session	magnetotail.20260809-191200-6e2
+task	TOOL-63
+task_source	claim-log
 claimed_at	-
 title	TOOL-63: per-path commit narrowing
 model	claude-fable-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-09T19:06:02Z
 ended	2026-08-09T19:33:40Z
-cut_at	2026-08-11T05:48:50Z
+cut_at	2026-08-11T12:04:37Z
 wall_s	1658
 llm_active_s	1103
 tool_s	123

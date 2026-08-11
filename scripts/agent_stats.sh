@@ -60,10 +60,49 @@
 # because the opencode server is usually live and writing WAL beside us.
 #
 # Row format: .aurora/stats.d/<session-id>.tsv, `key<TAB>value` lines, first
-# line `schema<TAB>1`. Key-value rather than one N-column row so that adding
+# line `schema<TAB>2`. Key-value rather than one N-column row so that adding
 # a metric later does not break every existing row, and so a human can read
 # one file without a header legend. Rows are path-disjoint per session, so
-# they merge cleanly by construction (the D69 argument).
+# they merge cleanly by construction (the D69 argument). Schema 2 adds one
+# key, `task_source`, for the attribution below; every other key is unchanged
+# and a schema-1 row still reads correctly key by key.
+#
+# ATTRIBUTION (TOOL-77): which TASK a session's burn belongs to. A live cut
+# knows -- `task.sh stats` passes the caller's claim -- but 168 of the first
+# 177 rows were backfilled, where nothing in the database names a task, so
+# per-task cost analysis was impossible over 95 % of the corpus. The backfill
+# therefore DERIVES the attribution from two sources, strongest first, and
+# records which one spoke in `task_source`:
+#
+#   live           the claim `task.sh stats` passed at cut time. Never
+#                  overwritten and never re-derived; the backfill preserves
+#                  it (with claimed_at, aurora_session and the diff_* the
+#                  live cut measured) instead of blanking it as it used to.
+#   claim-log      the session's OWN tool output carries `CLAIMED <task> by
+#                  <owner>` -- task.sh's claim receipt, printed by nothing
+#                  else. Direct evidence that THIS session claimed that task.
+#                  Accepted only when the receipt's owner id was minted
+#                  inside this session's window (a receipt quoted from
+#                  another agent's session fails that), or, for the bare
+#                  stems of the pre-D33 era, when the task exists on the
+#                  board. Only the two IDS leave the query -- the privacy
+#                  rule above is why the match is a regex and not a dump.
+#   marker-window  `.aurora/done/<id>` carries `owner:` (a session id whose
+#                  tag is its mint time) and `finished:`. A marker whose mint
+#                  AND finish both fall inside exactly ONE session's window
+#                  attributes that session. More than one candidate, or none,
+#                  leaves `-`: the rule is the file header's own -- degrade,
+#                  never guess -- and a window overlap is not evidence.
+#   -              unattributed, and honestly so. Sessions that claimed
+#                  nothing (evaluation passes, ideas passes, menus) end here
+#                  by construction, and so does every ambiguous case.
+#
+# `finished-by:` (takeover credit, IDEA-157) wins over `owner:` where it
+# exists: it names the session that actually ran the gate. The end of a
+# window carries a tolerance (ATTR_SLACK_S, 15 min) because a row cut before
+# its session's closing turns records an `ended` that is early by exactly
+# those turns. Nothing may GATE on the result (D77): the field is analysis
+# input, and `-` is a legitimate value for it.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -72,8 +111,17 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DB_DEFAULT="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
 DB="${AURORA_OPENCODE_DB:-$DB_DEFAULT}"
 OUT_DIR="$ROOT/.aurora/stats.d"
+DONE_DIR="$ROOT/.aurora/done"
+TASKS_DIR="$ROOT/.aurora/tasks.d"
 
 SES_RE='^ses_[A-Za-z0-9]+$'
+
+# The tolerance the attribution allows past a row's `ended` (see the header):
+# a live cut runs before the session's final turns, so its recorded end is
+# early by them. 15 minutes covers every closing sequence measured to date
+# (commit + land + report); widening it costs precision, not safety, because
+# an extra candidate leaves `-` rather than guessing.
+ATTR_SLACK_S=900
 
 usage() {
   cat <<'EOF'
@@ -84,12 +132,17 @@ Usage:
                  [--quiet]                 # collect ONE session into stats.d/
   agent_stats.sh --backfill [--update]    # every top-level session of this
                                           # project (skips existing rows
-                                          # unless --update rewrites them)
+                                          # unless --update rewrites them),
+                                          # then attributes the rows it wrote
+  agent_stats.sh --attribute              # attribution alone, over existing
+                                          # rows -- no database needed
   agent_stats.sh --report                 # aggregate table over stats.d/
 
   --db <path>   override the database (default: opencode's own, or
                 $AURORA_OPENCODE_DB)
   --out <dir>   override the output directory (default: .aurora/stats.d)
+  --done <dir>  override the completion markers read by the attribution
+                (default: .aurora/done)
 
 Exit codes: 0 ok, 1 unknown session, 2 usage, 3 no sqlite3 / no database.
 EOF
@@ -115,6 +168,27 @@ iso() { # iso <ms>
 # consumer here wants 0 instead.
 n0() { printf '%s\n' "${1:-0}" | grep -Eq '^-?[0-9]+$' && printf '%s\n' "$1" || printf '0\n'; }
 
+# One field out of a row file, '-' when the file or the key is absent. Rows
+# are key<TAB>value and nothing else, so this is the whole reader.
+row_val() { # row_val <row-file> <key>
+  local v=""
+  [[ -f "$1" ]] && v="$(awk -F'\t' -v k="$2" '$1==k{print $2; exit}' "$1")"
+  printf '%s\n' "${v:--}"
+}
+
+# The write side: replace one key in place, appending it when the row predates
+# the key. Used only by the attribution, which must not re-derive the whole
+# row (it has no database open) to record what it worked out.
+row_set() { # row_set <row-file> <key> <value>
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/aurora-stats-row.XXXXXX")"
+  awk -F'\t' -v k="$2" -v v="$3" 'BEGIN { OFS = "\t" }
+    $1 == k { print k, v; seen = 1; next }
+    { print }
+    END { if (!seen) print k, v }' "$1" > "$tmp" && mv "$tmp" "$1"
+  return 0
+}
+
 require_db() {
   command -v sqlite3 >/dev/null 2>&1 || {
     echo "error: sqlite3 not found -- session stats need it (CI runs without; that is the expected degrade)" >&2
@@ -128,8 +202,9 @@ require_db() {
 
 # ------------------------------------------------------------ one session
 
-collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet> <diffstat>
+collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet> <diffstat> [source] [prev-row]
   local ses="$1" aurora="${2:--}" task="${3:--}" claimed="${4:--}" quiet="${5:-0}" want_diff="${6:-1}"
+  local source="${7:--}" prev="${8:--}"
 
   local exists
   exists="$(q "SELECT count(*) FROM session WHERE id='$ses';")"
@@ -247,14 +322,45 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
     diff_del="$(printf '%s\n' "$shortstat" | grep -oE '[0-9]+ deletion' | grep -oE '[0-9]+' || echo 0)"
   fi
 
+  # -- what a re-derivation must NOT destroy (TOOL-77) ----------------------
+  #
+  # Everything above comes from the database, so rewriting it is free. These
+  # four do not: the claim came from the board at cut time, and the diff from
+  # a working tree that has since been committed away. `--backfill --update`
+  # used to blank all of them -- it passes '-' for each -- which silently
+  # discarded the only 23 live attributions in the corpus the first time it
+  # ran over one. So a rewrite FILLS, never blanks. Derived attributions
+  # (claim-log, marker-window) are deliberately NOT preserved: they are
+  # re-derived from scratch below, which is what keeps the pass idempotent
+  # and a deleted marker's attribution from outliving it. The live path
+  # passes no prev at all, so an unreachable board still writes '-' there
+  # rather than resurrecting yesterday's claim (D73).
+  if [[ "$prev" != "-" && -f "$prev" ]]; then
+    local prev_source
+    prev_source="$(row_val "$prev" task_source)"
+    if [[ "$prev_source" != "claim-log" && "$prev_source" != "marker-window" ]]; then
+      [[ "$aurora" == "-" ]] && aurora="$(row_val "$prev" aurora_session)"
+      [[ "$task" == "-" ]] && task="$(row_val "$prev" task)"
+      [[ "$claimed" == "-" ]] && claimed="$(row_val "$prev" claimed_at)"
+      [[ "$source" == "-" ]] && source="$prev_source"
+    fi
+    [[ "$diff_files" == "-" ]] && diff_files="$(row_val "$prev" diff_files)"
+    [[ "$diff_ins" == "-" ]] && diff_ins="$(row_val "$prev" diff_ins)"
+    [[ "$diff_del" == "-" ]] && diff_del="$(row_val "$prev" diff_del)"
+  fi
+  # A task with no stated source is a live cut's: nothing else could have
+  # written one before this schema existed.
+  [[ "$task" != "-" && "$source" == "-" ]] && source="live"
+
   # -- write the row --------------------------------------------------------
   mkdir -p "$OUT_DIR"
   local out="$OUT_DIR/$ses.tsv"
   {
-    printf 'schema\t1\n'
+    printf 'schema\t2\n'
     printf 'session\t%s\n' "$ses"
     printf 'aurora_session\t%s\n' "$aurora"
     printf 'task\t%s\n' "$task"
+    printf 'task_source\t%s\n' "$source"
     printf 'claimed_at\t%s\n' "$claimed"
     printf 'title\t%s\n' "${title:--}"
     printf 'model\t%s\n' "$model"
@@ -322,6 +428,221 @@ summary_block() { # summary_block <row-file>
   return 0
 }
 
+# --------------------------------------------------------------- attribution
+#
+# TOOL-77. The mechanism is described in full at the top of this file; what
+# follows is the plumbing. Everything the join needs is a plain file, so the
+# whole pass runs with no database open -- `--attribute` is exactly that, and
+# it is what the selftest exercises on machines (CI's) with no sqlite3 at all.
+
+# `CLAIMED <task> by <owner>`, the receipt task.sh prints and nothing else
+# does, out of THIS session's own parts. The regex is the privacy boundary:
+# two ids per match, never the surrounding line. A reword in task.sh degrades
+# this source to silence -- and to the marker join below, which is one reason
+# that join stays.
+claim_receipts() { # claim_receipts <ses> -> lines: <task> <TAB> <owner>
+  # `|| true`: a session with no receipt at all is the ordinary case (an
+  # evaluation pass claims nothing), and grep says so with exit 1, which
+  # pipefail would otherwise turn into a fatal error mid-corpus.
+  q "SELECT data FROM part WHERE session_id='$1' AND data LIKE '%CLAIMED %';" 2>/dev/null \
+    | grep -oE 'CLAIMED [A-Za-z0-9][A-Za-z0-9._-]* by [a-z][a-z0-9]*(\.[0-9]{8}-[0-9]{6}-[A-Za-z0-9]+)?' \
+    | awk '{ print $2 "\t" $4 }' \
+    | sort -u || true
+  return 0
+}
+
+# One line per row file: the window and the attribution it already carries.
+rows_table() { # rows_table -> <ses> <TAB> started <TAB> ended <TAB> aurora <TAB> task <TAB> source
+  local f
+  for f in "$OUT_DIR"/ses_*.tsv; do
+    [[ -e "$f" ]] || continue
+    awk -F'\t' '{ v[$1] = $2 }
+      END { printf "%s\t%s\t%s\t%s\t%s\t%s\n", v["session"], v["started"], v["ended"],
+              (v["aurora_session"] == "" ? "-" : v["aurora_session"]),
+              (v["task"] == "" ? "-" : v["task"]),
+              (v["task_source"] == "" ? "-" : v["task_source"]) }' "$f"
+  done
+  return 0
+}
+
+# attribute <targets-file|-> : fill `task` on the rows named there ('-' = every
+# row), from the claim log first and the marker window second. Rows already
+# attributed live are never touched.
+attribute() { # attribute <targets-file|->
+  local targets="${1:--}"
+  [[ -d "$OUT_DIR" ]] || { echo "attribute: no $OUT_DIR yet -- collect or backfill first"; return 0; }
+
+  local tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurora-attr.XXXXXX")"
+
+  rows_table > "$tmp/rows"
+  [[ -s "$tmp/rows" ]] || {
+    rm -rf "$tmp"
+    echo "attribute: no rows to attribute in $OUT_DIR"
+    return 0
+  }
+
+  if [[ "$targets" == "-" ]]; then
+    cut -f1 "$tmp/rows" > "$tmp/targets"
+  else
+    cp "$targets" "$tmp/targets"
+  fi
+
+  # The board's task ids, as they are TODAY: a row file, or a completion
+  # marker for a row long since collapsed. Used only to sanity-check receipts
+  # whose owner cannot be dated (bare pre-D33 stems) -- and it is what keeps
+  # the selftest's own fixtures (`CLAIMED A by tester`) out of the corpus.
+  : > "$tmp/realtasks"
+  local f
+  for f in "$TASKS_DIR"/*.tsv; do
+    [[ -e "$f" ]] || continue
+    f="${f##*/}"; printf '%s\n' "${f%.tsv}" >> "$tmp/realtasks"
+  done
+  for f in "$DONE_DIR"/*; do
+    [[ -f "$f" ]] || continue
+    printf '%s\n' "${f##*/}" >> "$tmp/realtasks"
+  done
+
+  # The markers: the credited session (finished-by wins over owner, IDEA-157)
+  # and when the gate ran.
+  : > "$tmp/marks"
+  for f in "$DONE_DIR"/*; do
+    [[ -f "$f" ]] || continue
+    awk -v id="${f##*/}" -F': ' '
+      /^owner: / { if (o == "") o = $2 }
+      /^finished: / { fin = $2 }
+      /^finished-by: / { o = $2 }
+      END { if (o != "" && o != "unknown" && fin != "") printf "%s\t%s\t%s\n", id, o, fin }' "$f" >> "$tmp/marks"
+  done
+
+  # The claim log, for target rows that have no attribution yet. Needs the
+  # database; without one this source is simply silent.
+  : > "$tmp/receipts"
+  if command -v sqlite3 >/dev/null 2>&1 && [[ -f "$DB" ]]; then
+    local ses task_now
+    while IFS=$'\t' read -r ses _st _en _au task_now _src; do
+      [[ "$task_now" == "-" ]] || continue
+      grep -qxF "$ses" "$tmp/targets" || continue
+      claim_receipts "$ses" | awk -v s="$ses" -F'\t' '{ print s "\t" $1 "\t" $2 }' >> "$tmp/receipts"
+    done < "$tmp/rows"
+  fi
+
+  cat > "$tmp/attr.awk" <<'AWK'
+# Days-from-civil, then seconds: the one piece of date arithmetic here, so
+# that the whole pass stays free of date(1) and of the database.
+function ep(y, mo, d, h, mi, s,   a, yy, mm, days) {
+  a = int((14 - mo) / 12); yy = y + 4800 - a; mm = mo + 12 * a - 3
+  days = d + int((153 * mm + 2) / 5) + 365 * yy + int(yy / 4) - int(yy / 100) + int(yy / 400) - 32045
+  return (days - 2440588) * 86400 + h * 3600 + mi * 60 + s
+}
+function iso2ep(t) {
+  if (t !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) return -1
+  return ep(substr(t,1,4)+0, substr(t,6,2)+0, substr(t,9,2)+0,
+            substr(t,12,2)+0, substr(t,15,2)+0, substr(t,18,2)+0)
+}
+# A session id's tag IS its mint time: <stem>.<YYYYMMDD-HHMMSS-rand>, UTC.
+function mint2ep(id,   dot, tag) {
+  dot = index(id, ".")
+  if (dot == 0) return -1
+  tag = substr(id, dot + 1)
+  if (tag !~ /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/) return -1
+  return ep(substr(tag,1,4)+0, substr(tag,5,2)+0, substr(tag,7,2)+0,
+            substr(tag,10,2)+0, substr(tag,12,2)+0, substr(tag,14,2)+0)
+}
+function stem_of(id,   dot) { dot = index(id, "."); return dot ? substr(id, 1, dot - 1) : id }
+function take(t,   k, parts, i) { k = split(t, parts, ","); for (i = 1; i <= k; i++) if (parts[i] != "-") taken[parts[i]] = 1 }
+
+FILENAME ~ /rows$/ {
+  n++; ses[n] = $1; st[n] = iso2ep($2); en[n] = iso2ep($3)
+  au[n] = $4; tk[n] = $5; src[n] = $6
+  idx[$1] = n
+  if (tk[n] != "-") take(tk[n])
+  next
+}
+FILENAME ~ /targets$/ { tgt[$1] = 1; next }
+FILENAME ~ /realtasks$/ { real[$1] = 1; next }
+FILENAME ~ /receipts$/ { r++; rs[r] = $1; rt[r] = $2; ro[r] = $3; next }
+FILENAME ~ /marks$/ { m++; mt[m] = $1; mo[m] = $2; mf[m] = iso2ep($3); next }
+
+END {
+  # ---- source 1: the session's own claim receipts ------------------------
+  for (j = 1; j <= r; j++) {
+    i = idx[rs[j]]
+    if (!i || tk[i] != "-" || !(ses[i] in tgt)) continue
+    if (rt[j] in taken) continue          # another row proved it first
+    mint = mint2ep(ro[j])
+    if (mint >= 0) {
+      # A receipt is this session's only if the id it names was minted here;
+      # one quoted from elsewhere (a claims table, a pasted report) is not.
+      if (st[i] < 0 || mint < st[i] || mint > en[i] + SLACK) continue
+    } else if (!(rt[j] in real)) {
+      continue                            # bare stem AND no such task: fixture text
+    }
+    if (index("," got[i] ",", "," rt[j] ",") == 0) got[i] = got[i] (got[i] ? "," : "") rt[j]
+    # The id that finished is the one minted LAST: a session that minted
+    # twice (a refused first claim, a stale takeover) claims under the second.
+    if (mint >= 0 && mint >= gotmint[i]) { gotmint[i] = mint; gotown[i] = ro[j] }
+  }
+  for (i = 1; i <= n; i++) {
+    if (got[i] == "") continue
+    tk[i] = got[i]; src[i] = "claim-log"; take(tk[i])
+    if (au[i] == "-" && gotown[i] != "") au[i] = gotown[i]
+    print ses[i] "\t" tk[i] "\t" au[i] "\t" src[i]
+  }
+
+  # ---- source 2: the marker/session-window join --------------------------
+  #
+  # Candidacy is snapshotted BEFORE the pass so that one session can collect
+  # two markers (the pre-one-task-per-session era did that), while the "at
+  # most one candidate" rule still sees every row that could have run it.
+  for (i = 1; i <= n; i++) avail[i] = (tk[i] == "-")
+  for (k = 1; k <= m; k++) {
+    if (mt[k] in taken) continue
+    if (mf[k] < 0) continue
+    mint = mint2ep(mo[k]); stem = stem_of(mo[k])
+    cand = 0; who = 0
+    for (i = 1; i <= n; i++) {
+      if (!avail[i] || st[i] < 0 || en[i] < 0) continue
+      if (mf[k] < st[i] || mf[k] > en[i] + SLACK) continue
+      if (mint >= 0 && (mint < st[i] || mint > en[i] + SLACK)) continue
+      # A row that already names its agent names a DIFFERENT one: not it.
+      if (au[i] != "-" && stem_of(au[i]) != stem) continue
+      cand++; who = i
+    }
+    if (cand != 1 || !(ses[who] in tgt)) continue
+    if (index("," win[who] ",", "," mt[k] ",") == 0) win[who] = win[who] (win[who] ? "," : "") mt[k]
+    if (winown[who] == "") winown[who] = mo[k]
+  }
+  for (i = 1; i <= n; i++) {
+    if (win[i] == "") continue
+    tk[i] = win[i]; src[i] = "marker-window"
+    if (au[i] == "-") au[i] = winown[i]
+    print ses[i] "\t" tk[i] "\t" au[i] "\t" src[i]
+  }
+}
+AWK
+  awk -F'\t' -v SLACK="$ATTR_SLACK_S" -f "$tmp/attr.awk" \
+    "$tmp/rows" "$tmp/targets" "$tmp/realtasks" "$tmp/receipts" "$tmp/marks" > "$tmp/out"
+
+  local by_log=0 by_win=0 sesid task_id aurora_id source
+  while IFS=$'\t' read -r sesid task_id aurora_id source; do
+    [[ -n "$sesid" ]] || continue
+    row_set "$OUT_DIR/$sesid.tsv" task "$task_id"
+    row_set "$OUT_DIR/$sesid.tsv" task_source "$source"
+    row_set "$OUT_DIR/$sesid.tsv" aurora_session "$aurora_id"
+    if [[ "$source" == "claim-log" ]]; then by_log=$((by_log + 1)); else by_win=$((by_win + 1)); fi
+  done < "$tmp/out"
+
+  local total unattributed
+  total="$(grep -c '' "$tmp/targets")"
+  unattributed="$(rows_table | awk -F'\t' -v t="$tmp/targets" '
+    BEGIN { while ((getline l < t) > 0) want[l] = 1 }
+    ($1 in want) && $5 == "-" { n++ } END { print n + 0 }')"
+  echo "attribution: $by_log by claim-log, $by_win by marker window, $unattributed of $total still '-' (ambiguous or claimless)"
+  rm -rf "$tmp"
+  return 0
+}
+
 # ------------------------------------------------------------------ backfill
 
 # Top-level sessions belonging to THIS project: the primary checkout by
@@ -345,16 +666,30 @@ backfill() { # backfill <update>
       ORDER BY time_created;")"
   [[ -n "$ids" ]] || { echo "backfill: no sessions for $primary in $DB"; return 0; }
 
+  local tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurora-backfill.XXXXXX")"
+  : > "$tmp/written"
+
   local ses new=0 kept=0
   for ses in $ids; do
     if [[ -e "$OUT_DIR/$ses.tsv" && "$update" != "1" ]]; then
       kept=$((kept + 1))
       continue
     fi
-    collect_one "$ses" "-" "-" "-" 1 0
+    # The existing row is handed back to the writer, which fills from it what
+    # the database cannot say (see collect_one): a rewrite must not blank a
+    # live cut's claim or the diff it measured.
+    collect_one "$ses" "-" "-" "-" 1 0 "-" "$OUT_DIR/$ses.tsv"
+    printf '%s\n' "$ses" >> "$tmp/written"
     new=$((new + 1))
   done
   echo "backfill: $new row(s) written, $kept existing kept (--update rewrites), out: $OUT_DIR"
+  # Attribution runs over the rows THIS run wrote -- so a plain --backfill
+  # still leaves existing rows alone, and --update re-derives the corpus.
+  if [[ "$new" -gt 0 ]]; then
+    attribute "$tmp/written"
+  fi
+  rm -rf "$tmp"
   return 0
 }
 
@@ -398,12 +733,14 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --backfill) MODE="backfill" ;;
     --update) UPDATE=1 ;;
+    --attribute) MODE="attribute" ;;
     --report) MODE="report" ;;
     --aurora) shift; AURORA="${1:--}" ;;
     --task) shift; TASK_ID="${1:--}" ;;
     --claimed-at) shift; CLAIMED="${1:--}" ;;
     --db) shift; DB="${1:?--db needs a path}" ;;
     --out) shift; OUT_DIR="${1:?--out needs a dir}" ;;
+    --done) shift; DONE_DIR="${1:?--done needs a dir}" ;;
     --quiet) QUIET=1 ;;
     -h|--help) usage; exit 0 ;;
     ses_*) SES="$1" ;;
@@ -414,6 +751,7 @@ done
 
 case "$MODE" in
   report) report ;;
+  attribute) attribute - ;;
   backfill) require_db; backfill "$UPDATE" ;;
   collect)
     [[ -n "$SES" ]] || { usage >&2; exit 2; }

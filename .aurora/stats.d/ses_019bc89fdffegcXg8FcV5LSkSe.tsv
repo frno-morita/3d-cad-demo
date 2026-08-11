@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_019bc89fdffegcXg8FcV5LSkSe
-aurora_session	-
-task	-
+aurora_session	shimmer.20260809-112351-8d1
+task	3.10
+task_source	claim-log
 claimed_at	-
 title	Aurora run-mode menu
 model	claude-opus-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-09T11:23:28Z
 ended	2026-08-09T15:40:28Z
-cut_at	2026-08-11T05:48:47Z
+cut_at	2026-08-11T12:04:34Z
 wall_s	15420
 llm_active_s	673
 tool_s	14745

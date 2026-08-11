@@ -3452,6 +3452,13 @@ rm -rf "$FRAG_DIR"
 # expectation, not a copied observation. Cases skip as a group when sqlite3 is
 # not installed -- CI's expected degrade, and exactly what `stats` itself
 # reports as exit 3 there.
+#
+# `prt_claim` carries the claim receipts TOOL-77's attribution reads, and it
+# hangs off the USER message on purpose: every derived figure above is
+# measured from `msg_a1`'s parts, so a part added there would move the stall
+# gap and the tool counters with it. A single part under `msg_u1` is invisible
+# to all of them (one part per message cannot form an intra-message gap) and
+# still visible to a query that asks for text.
 
 section "stats: one telemetry row per session, derived from the opencode"
 echo    "database (D76) -- refusals, exact arithmetic, subagent fold, backfill"
@@ -3506,7 +3513,9 @@ else
        ('prt_p', 'msg_a1', 'ses_statA', 1786400046500, 1786400046500,
         '{\"type\":\"patch\"}'),
        ('prt_e', 'msg_a1', 'ses_statA', 1786400046900, 1786400047100,
-        '{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"error\",\"time\":{\"start\":1786400047000,\"end\":1786400047100}}}');
+         '{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"error\",\"time\":{\"start\":1786400047000,\"end\":1786400047100}}}'),
+       ('prt_claim', 'msg_u1', 'ses_statA', 1786400001500, 1786400001500,
+         '{\"type\":\"text\",\"text\":\"CLAIMED A by corona.20260810-221400-aaa then CLAIMED B by corona.20260810-200000-bbb then CLAIMED D by tester\"}');
      INSERT INTO session_context_epoch VALUES ('ses_statA', 1);"
   export AURORA_OPENCODE_DB="$STATSDB"
   row_val() { awk -F'\t' -v k="$1" '$1==k{print $2; exit}' "$2"; }
@@ -3556,6 +3565,20 @@ else
   expect_eq "$(row_val aurora_session "$STATS_ROW")" "corona.20260809-121212-abc" "the aurora id is recorded"
   expect_eq "$(row_val task "$STATS_ROW")" "A" "the caller's stem finds its live claim (D33: stem, not tag)"
   expect_eq "$(row_val claimed_at "$STATS_ROW")" "2026-08-11T00:00:00Z" "with the claim's start time"
+  expect_eq "$(row_val task_source "$STATS_ROW")" "live" "and records that the live cut is where it came from"
+
+  # TOOL-77: the claim and the working-tree diff are the two things a
+  # re-derivation cannot recover -- the board has moved on and the tree is
+  # committed. --update used to blank both (it passes '-' for each), which
+  # discarded the only attributions the corpus had.
+  run_as - stats --backfill --update
+  expect_status 0 "--update over a row a live cut wrote"
+  expect_eq "$(row_val task "$STATS_ROW")" "A" "a rewrite preserves the live cut's claim"
+  expect_eq "$(row_val task_source "$STATS_ROW")" "live" "and keeps it marked live, not re-derived"
+  expect_eq "$(row_val claimed_at "$STATS_ROW")" "2026-08-11T00:00:00Z" "and the time it was claimed"
+  expect_eq "$(row_val aurora_session "$STATS_ROW")" "corona.20260809-121212-abc" "and the agent that ran it"
+  expect_eq "$(row_val diff_files "$STATS_ROW")" "0" "and the working-tree diff only a live cut can see"
+
   git -C "$SANDBOX" remote set-url board "$SANDBOX/no-such-board.git"
   run_as - stats ses_statA corona.20260809-121212-abc
   expect_status 0 "an unreachable board still cuts the row (garnish, not gate)"
@@ -3578,10 +3601,26 @@ else
   expect_no_file "$STATS_ROWS/ses_statChild.tsv" "no row for the subagent"
   expect_no_file "$STATS_ROWS/ses_statElse.tsv" "no row for another project's session"
   expect_eq "$(row_val diff_files "$STATS_ROWS/ses_statA.tsv")" "-" "backfilled rows claim no working-tree diff"
+
+  # TOOL-77, the claim-log source: `CLAIMED <task> by <owner>` in the
+  # session's OWN parts is direct evidence, and the three receipts in the
+  # fixture are one of each kind -- a tagged owner minted inside the window
+  # (taken), one minted long before it, so quoted from elsewhere (dropped),
+  # and a pre-D33 bare stem naming a task the board really has (taken).
+  expect_out "attribution:" "backfill attributes the rows it wrote"
+  expect_eq "$(row_val task "$STATS_ROWS/ses_statA.tsv")" "A,D" \
+    "a backfilled row recovers its task from the session's own claim receipts"
+  expect_eq "$(row_val task_source "$STATS_ROWS/ses_statA.tsv")" "claim-log" "and names that source"
+  expect_eq "$(row_val aurora_session "$STATS_ROWS/ses_statA.tsv")" "corona.20260810-221400-aaa" \
+    "and the agent id the receipt named, which the database does not hold"
+  expect_eq "$(row_val task "$STATS_ROWS/ses_statB.tsv")" "-" \
+    "a session that claimed nothing stays unattributed, honestly"
   run_as - stats --backfill
   expect_out "0 row(s) written, 2 existing kept" "a second backfill rewrites nothing"
   run_as - stats --backfill --update
   expect_out "2 row(s) written" "--update rewrites them"
+  expect_eq "$(row_val task "$STATS_ROWS/ses_statA.tsv")" "A,D" \
+    "and re-derives the same attribution: --update over an attributed corpus is idempotent"
   run_as - stats --report
   expect_status 0 "the report renders"
   expect_out "2 session(s)" "and totals the rows (subagents folded in)"
@@ -3589,6 +3628,147 @@ else
   unset AURORA_OPENCODE_DB
   rm -rf "$STATS_ROWS"
   rm -f "$STATSDB"
+fi
+
+# --------------------------------------------------- stats attribution (TOOL-77)
+#
+# The second attribution source: `.aurora/done/<id>` markers joined against the
+# session windows the rows already carry. It reads no database at all -- which
+# is why it lives OUTSIDE the box above and runs everywhere, CI included, where
+# the claim-log source cannot be exercised at all.
+#
+# The timeline below is laid out so that every case is decided by the rule
+# under test and not by an accident of overlap. Windows, and the 15-minute
+# tolerance the pass allows past each `ended`:
+#
+#   one     10:00-10:30 (+slack 10:45)   marker A finishes 10:20  -> unique
+#   aband   10:45-10:55 (+slack 11:10)   abandons B at 10:46
+#   finish  11:15-11:30 (+slack 11:45)   finishes B at 11:25      -> credited
+#   twinA   12:00-12:59 (+slack 13:14)   marker C finishes 12:30  -> two
+#   twinB   12:01-12:58 (+slack 13:13)                               candidates
+#   named   13:00-13:59  (agent keogram) marker D finishes 13:30  -> stem says
+#   plain   13:01-13:58  (no agent)                                  not named
+
+section "stats attribution: the marker/window join (TOOL-77) -- no database,"
+echo    "so ambiguity is the interesting case and '-' is a real answer"
+
+if [[ ! -f "$SANDBOX/scripts/agent_stats.sh" ]]; then
+  skip "no agent_stats.sh beside the script under test"
+else
+  ATTR_ROWS="$SANDBOX/attr/stats.d"
+  ATTR_DONE="$SANDBOX/attr/done"
+  rm -rf "$SANDBOX/attr"
+  mkdir -p "$ATTR_ROWS" "$ATTR_DONE"
+
+  # The collector, run directly: `task.sh stats` forwards --backfill and
+  # --report but the attribution takes fixture directories, which is an
+  # argument the wrapper has no business learning.
+  run_attr() { # run_attr   -- the pass over the fixture directories
+    OUT="$(env -u AURORA_AGENT AURORA_OPENCODE_DB="$SANDBOX/no-such.db" \
+      "$SANDBOX/scripts/agent_stats.sh" --attribute \
+      --out "$ATTR_ROWS" --done "$ATTR_DONE" 2>&1)"
+    STATUS=$?
+  }
+  attr_val() { # attr_val <ses> <key>
+    awk -F'\t' -v k="$2" '$1==k{print $2; exit}' "$ATTR_ROWS/$1.tsv"
+  }
+  attr_row() { # attr_row <ses> <started> <ended> [aurora]
+    {
+      printf 'schema\t2\n'
+      printf 'session\t%s\n' "$1"
+      printf 'aurora_session\t%s\n' "${4:--}"
+      printf 'task\t-\n'
+      printf 'task_source\t-\n'
+      printf 'started\t%s\n' "$2"
+      printf 'ended\t%s\n' "$3"
+    } > "$ATTR_ROWS/$1.tsv"
+  }
+  attr_marker() { # attr_marker <task> <owner> <finished> [finished-by]
+    {
+      printf 'owner: %s\n' "$2"
+      printf 'finished: %s\n' "$3"
+      [[ -n "${4:-}" ]] && printf 'finished-by: %s\n' "$4"
+    } > "$ATTR_DONE/$1"
+    return 0
+  }
+
+  attr_row ses_attrOne    2026-08-11T10:00:00Z 2026-08-11T10:30:00Z
+  attr_row ses_attrAband  2026-08-11T10:45:00Z 2026-08-11T10:55:00Z
+  attr_row ses_attrFinish 2026-08-11T11:15:00Z 2026-08-11T11:30:00Z
+  attr_row ses_attrTwinA  2026-08-11T12:00:00Z 2026-08-11T12:59:00Z
+  attr_row ses_attrTwinB  2026-08-11T12:01:00Z 2026-08-11T12:58:00Z
+  attr_row ses_attrNamed  2026-08-11T13:00:00Z 2026-08-11T13:59:00Z keogram.20260811-130000-k01
+  attr_row ses_attrPlain  2026-08-11T13:01:00Z 2026-08-11T13:58:00Z
+
+  attr_marker A corona.20260811-100100-aaa 2026-08-11T10:20:00Z
+  attr_marker B corona.20260811-104600-ccc 2026-08-11T11:25:00Z borealis.20260811-111600-ddd
+  attr_marker C corona.20260811-120200-bbb 2026-08-11T12:30:00Z
+  attr_marker D corona.20260811-130200-eee 2026-08-11T13:30:00Z
+
+  run_attr
+  expect_status 0 "the attribution pass runs with no database at all"
+  expect_out "3 by marker window" "three markers land on exactly one session each"
+  expect_eq "$(attr_val ses_attrOne task)" "A" \
+    "a marker whose mint AND finish fall inside one window attributes that session"
+  expect_eq "$(attr_val ses_attrOne task_source)" "marker-window" "and says which source spoke"
+  expect_eq "$(attr_val ses_attrOne aurora_session)" "corona.20260811-100100-aaa" \
+    "and recovers the agent id from the marker's owner"
+
+  expect_eq "$(attr_val ses_attrFinish task)" "B" \
+    "finished-by credits the session that ran the gate, not the one that abandoned it"
+  expect_eq "$(attr_val ses_attrAband task)" "-" "so the abandoning session claims nothing"
+
+  expect_eq "$(attr_val ses_attrTwinA task)" "-" \
+    "two overlapping windows both containing a marker attribute NEITHER (degrade, never guess)"
+  expect_eq "$(attr_val ses_attrTwinB task)" "-" "the same from the other side"
+
+  expect_eq "$(attr_val ses_attrPlain task)" "D" \
+    "a row that already names a different agent is not a candidate, which resolves the pair"
+  expect_eq "$(attr_val ses_attrNamed task)" "-" "and that named row keeps its '-'"
+
+  # Idempotence is the property the brief asks for by name: the pass is a
+  # derivation, so running it twice must be indistinguishable from once.
+  ATTR_SUM="$(cat "$ATTR_ROWS"/*.tsv | cksum)"
+  run_attr
+  expect_status 0 "a second pass over an attributed corpus"
+  expect_out "0 by marker window" "attributes nothing further"
+  expect_eq "$(cat "$ATTR_ROWS"/*.tsv | cksum)" "$ATTR_SUM" "and leaves every row byte-identical"
+
+  # A marker nobody's window contains is not an invitation to pick the
+  # nearest session.
+  rm -f "$ATTR_DONE"/*
+  attr_marker E corona.20260812-090000-fff 2026-08-12T09:30:00Z
+  for f in "$ATTR_ROWS"/*.tsv; do
+    awk -F'\t' 'BEGIN{OFS="\t"} $1=="task"||$1=="task_source"{print $1,"-"; next} {print}' "$f" > "$f.new"
+    mv "$f.new" "$f"
+  done
+  run_attr
+  expect_out "0 by marker window" "a marker outside every window attributes nobody"
+  expect_eq "$(attr_val ses_attrOne task)" "-" "and no session is credited with it"
+
+  # The OTHER attribution source is a contract between two files: the
+  # collector greps for the receipt `claim` prints, and neither file names
+  # the other. So the pattern is read out of the collector and applied to
+  # task.sh's real output -- a reword on either side goes red here instead of
+  # going quiet for a corpus.
+  RECEIPT_RE="$(sed -n "s/^[[:space:]]*| grep -oE '\(CLAIMED .*\)' .*/\1/p" \
+    "$SANDBOX/scripts/agent_stats.sh" | head -1)"
+  if [[ -z "$RECEIPT_RE" ]]; then
+    skip "could not read the claim-receipt pattern out of agent_stats.sh"
+  else
+    reset_state
+    run_as - claim A corona.20260811-100100-aaa
+    expect_status 0 "a claim, for the receipt contract"
+    if printf '%s\n' "$OUT" | grep -qE "$RECEIPT_RE"; then
+      pass "claim's receipt still matches the pattern the collector greps for"
+    else
+      fail "claim's receipt no longer matches the collector's pattern: $RECEIPT_RE"
+    fi
+    run_as - release A corona.20260811-100100-aaa
+    expect_status 0 "cleanup: release it"
+  fi
+
+  rm -rf "$SANDBOX/attr"
 fi
 
 # ----------------------------------------------------------------- commit box

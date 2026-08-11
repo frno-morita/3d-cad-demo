@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_01cefc8f7ffeAtcTUop2Lcc1gT
-aurora_session	-
-task	-
+aurora_session	pulsation.20260808-202905-ee4
+task	TOOL-48
+task_source	claim-log
 claimed_at	-
 title	Getting started
 model	claude-opus-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-08T20:28:38Z
 ended	2026-08-08T20:35:57Z
-cut_at	2026-08-11T05:48:44Z
+cut_at	2026-08-11T12:04:30Z
 wall_s	438
 llm_active_s	438
 tool_s	0

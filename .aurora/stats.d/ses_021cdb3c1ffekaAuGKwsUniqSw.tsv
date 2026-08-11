@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_021cdb3c1ffekaAuGKwsUniqSw
-aurora_session	-
-task	-
+aurora_session	borealis.20260807-214753-cea
+task	0.4g
+task_source	claim-log
 claimed_at	-
 title	Getting started
 model	claude-opus-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-07T21:47:46Z
 ended	2026-08-07T22:15:42Z
-cut_at	2026-08-11T05:48:37Z
+cut_at	2026-08-11T12:04:22Z
 wall_s	1676
 llm_active_s	1031
 tool_s	88

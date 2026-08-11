@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_0139d6552ffeHya3aqF4iZmwJ5
 aurora_session	-
 task	-
+task_source	-
 claimed_at	-
 title	Migration S2: ideas.d/ + tasks.d/
 model	claude-fable-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-10T15:55:12Z
 ended	2026-08-10T16:38:47Z
-cut_at	2026-08-11T05:48:51Z
+cut_at	2026-08-11T12:04:38Z
 wall_s	2614
 llm_active_s	2147
 tool_s	52

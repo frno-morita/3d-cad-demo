@@ -1,4 +1,4 @@
-### TOOL-77 — the stats backfill recovers task attribution
+### TOOL-77 — the stats backfill recovers task attribution … done 2026-08-11
 
 **Evidence.** 168 of 177 rows in `.aurora/stats.d/` carry `task '-'`: only
 live cuts made after D76 record the session's claim, and the backfill

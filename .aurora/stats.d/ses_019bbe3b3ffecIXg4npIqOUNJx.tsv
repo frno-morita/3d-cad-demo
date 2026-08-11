@@ -1,7 +1,8 @@
-schema	1
+schema	2
 session	ses_019bbe3b3ffecIXg4npIqOUNJx
-aurora_session	-
-task	-
+aurora_session	brightening.20260809-112439-023
+task	TOOL-53
+task_source	claim-log
 claimed_at	-
 title	Aurora run-mode menu
 model	claude-opus-5
@@ -10,7 +11,7 @@ agent	build
 parent	-
 started	2026-08-09T11:24:11Z
 ended	2026-08-09T15:40:29Z
-cut_at	2026-08-11T05:48:48Z
+cut_at	2026-08-11T12:04:34Z
 wall_s	15378
 llm_active_s	764
 tool_s	14500
