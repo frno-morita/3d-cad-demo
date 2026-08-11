@@ -1,0 +1,181 @@
+//! The camera, as JavaScript drives it.
+//!
+//! Orbit, pan, zoom, the projection, the six standard views, the wireframe
+//! toggle and Zoom Extents. Every one of them is a call *into* Rust that moves
+//! the f64 [`OrbitCamera`] and returns: nothing here crosses the boundary per
+//! frame (invariant 6), because the render loop in
+//! [`app`](super::app) reads the camera the next time it draws.
+//!
+//! **The camera is f64 and the exports are f64** — a JavaScript `number` is an
+//! f64, so narrowing at the door would quantise an orbit at site scale and buy
+//! nothing (`D30`).
+//!
+//! [`Aurora::zoom_to_fit`] is the one export here that reads geometry rather
+//! than only the camera, and it is a *view* operation: it frames what the
+//! document holds without touching it. `2.4` widened what "what the document
+//! holds" means — meshes and curves both — so the framing cannot leave a drawn
+//! line off screen with no way to find it.
+
+use glam::DVec3;
+use wasm_bindgen::prelude::*;
+
+use super::app::{App, Aurora};
+use super::mirrors::{Projection, StandardView};
+
+impl App {
+    /// Frame everything the document can show — meshes and drawn curves — or
+    /// fall back to a sensible default when there is nothing at all.
+    ///
+    /// On [`App`] rather than only on [`Aurora`] because it has two callers now:
+    /// the exported [`Aurora::zoom_to_fit`] and the `ZoomExtents` command. A
+    /// command that re-derived the camera itself would be a second copy of the
+    /// render-space-to-model-space widening below, which is exactly the class of
+    /// duplication that shows up as "the button and the command disagree".
+    pub(super) fn zoom_to_fit(&mut self) {
+        let aspect = self.renderer.aspect();
+        // `Scene::bounds` measures what is on the GPU, so it is in **render**
+        // space, while the camera lives in model space. Widening back through the
+        // origin is the whole of the difference; skipping it would aim the camera
+        // one offset away from the model and look, from inside the viewport,
+        // exactly like an empty scene. It happens HERE, before the union below,
+        // because the curves' box has never been through the origin subtraction —
+        // unioning across the two spaces would frame that same one-offset-away
+        // nowhere for every far-from-origin document.
+        let origin = self.meshes.origin();
+        let meshes = self
+            .scene
+            .bounds()
+            .map(|(min, max)| (origin.to_model(min), origin.to_model(max)));
+        // The curves' box, straight from the document and already model space
+        // (`2.4`): a drawn curve is not in the scene — the scene mirrors meshes
+        // (`2.3`) and [`App::draw_curves`] reads the document every frame — so
+        // before this union a curves-only document took the empty arm below,
+        // and an outlying curve stayed off screen with nothing able to
+        // navigate to it.
+        let curves = self.state.document.curve_bounds();
+        let framed = match (meshes, curves) {
+            (Some((a_lo, a_hi)), Some((b_lo, b_hi))) => Some((a_lo.min(b_lo), a_hi.max(b_hi))),
+            (one, None) | (None, one) => one,
+        };
+        match framed {
+            Some((min, max)) => self.camera.fit_bounds(min, max, aspect),
+            None => {
+                self.camera.target = DVec3::ZERO;
+                self.camera.distance = 25.0;
+            }
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl Aurora {
+    /// Match the render targets to a new canvas size, in device pixels.
+    ///
+    /// The size is also kept, because the pointer path needs it: the renderer
+    /// publishes its aspect ratio and not its dimensions, while an NDC
+    /// conversion needs the width and the snap radius needs the height. This is
+    /// the call that defines what a "pixel" means everywhere on this boundary —
+    /// [`Aurora::pointer_move`] is in the same units.
+    ///
+    /// **The device pixel ratio is re-read here, from the DOM, not taken as an
+    /// argument** (`3.9`). The chrome resizes the canvas on every dpr change —
+    /// a window dragged to another display changes the device-px size it
+    /// computes — so this is the moment the ratio can go stale, and reading
+    /// `window.devicePixelRatio` at the one file allowed to name the DOM keeps
+    /// the crossing to a single site. The alternatives both fail ownership: a
+    /// third `resize` argument breaks the existing two-argument JS wrapper
+    /// (`undefined` crosses as NaN, which the setter refuses, pinning 1.0
+    /// forever), and a sibling export would ship with no caller in `src/`,
+    /// which is exactly what `TOOL-53`'s dark-export test exists to refuse.
+    pub fn resize(&self, width: u32, height: u32) {
+        let mut app = self.inner.borrow_mut();
+        app.renderer.resize(width, height);
+        app.viewport_px = (f64::from(width), f64::from(height));
+        if let Some(window) = web_sys::window() {
+            app.acquire
+                .set_device_pixel_ratio(window.device_pixel_ratio());
+        }
+    }
+
+    /// Orbit the camera. Deltas are in radians.
+    pub fn orbit(&self, delta_yaw: f64, delta_pitch: f64) {
+        self.inner.borrow_mut().camera.orbit(delta_yaw, delta_pitch);
+    }
+
+    /// Pan the pivot. Deltas are fractions of the viewport height.
+    pub fn pan(&self, dx: f64, dy: f64) {
+        let mut app = self.inner.borrow_mut();
+        let aspect = app.renderer.aspect();
+        app.camera.pan(dx, dy, aspect);
+    }
+
+    /// Zoom; positive moves closer.
+    pub fn zoom(&self, amount: f64) {
+        self.inner.borrow_mut().camera.zoom(amount);
+    }
+
+    /// Switch between perspective and orthographic.
+    ///
+    /// Takes the [`Projection`] mirror, not `camera::Projection`; the JS name
+    /// and the accepted values are unchanged.
+    #[wasm_bindgen(js_name = setProjection)]
+    pub fn set_projection(&self, projection: Projection) {
+        self.inner
+            .borrow_mut()
+            .camera
+            .set_projection(projection.into());
+    }
+
+    /// Which projection the camera is using.
+    ///
+    /// A getter for [`Aurora::is_wireframe`]'s reason, and `F2` is what made it
+    /// necessary rather than tidy: opening a document restores the camera the
+    /// file was saved with, projection included, so a chrome holding its own
+    /// copy of the toggle would show `Persp` over an orthographic viewport until
+    /// something else changed it.
+    #[wasm_bindgen(js_name = projection)]
+    pub fn projection(&self) -> Projection {
+        self.inner.borrow().camera.projection.into()
+    }
+
+    /// Jump to a canonical viewpoint. Takes the [`StandardView`] mirror.
+    #[wasm_bindgen(js_name = setStandardView)]
+    pub fn set_standard_view(&self, view: StandardView) {
+        self.inner
+            .borrow_mut()
+            .camera
+            .set_standard_view(view.into());
+    }
+
+    /// Outline every drawn solid with its face-boundary edges. Off by default.
+    ///
+    /// A view mode, so it is a setter and not a per-frame argument: the next
+    /// frame reads the flag, and nothing crosses this boundary while the render
+    /// loop runs (invariant 6). What "an edge" means is
+    /// [`MeshData::edges`](crate::geometry::MeshData::edges) — face boundaries,
+    /// not the triangulation.
+    #[wasm_bindgen(js_name = setWireframe)]
+    pub fn set_wireframe(&self, on: bool) {
+        self.inner.borrow_mut().wireframe = on;
+    }
+
+    /// Whether the wireframe overlay is on.
+    ///
+    /// The chrome could hold its own copy of the flag, and then two things claim
+    /// to know the view mode; this makes the app the one that does.
+    #[wasm_bindgen(js_name = isWireframe)]
+    pub fn is_wireframe(&self) -> bool {
+        self.inner.borrow().wireframe
+    }
+
+    /// Frame the whole document — meshes and drawn curves — or fall back to a
+    /// sensible default when it is empty.
+    ///
+    /// The same operation the `ZoomExtents` command runs, through the same
+    /// [`App::zoom_to_fit`], so the toolbar button and the typed command cannot
+    /// come to mean different things.
+    #[wasm_bindgen(js_name = zoomToFit)]
+    pub fn zoom_to_fit(&self) {
+        self.inner.borrow_mut().zoom_to_fit();
+    }
+}

@@ -1,1 +1,1 @@
-2.10	9	2.6,2.9	crate/src/wasm_api.rs	Selection outline: a fourth rebuild_overlay producer draws the selected solid's edges in a highlight colour -- the overlay header promises it and only three producers exist -- brief in PLAN.md
+2.10	9	2.6,2.9	crate/src/wasm_api/draw.rs	Selection outline: a fourth rebuild_overlay producer draws the selected solid's edges in a highlight colour -- the overlay header promises it and only three producers exist -- brief in PLAN.md

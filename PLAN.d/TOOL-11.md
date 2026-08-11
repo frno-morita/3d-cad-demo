@@ -34,7 +34,7 @@ that neither is re-proposed here.
    is inside the leg that only fires when the row owns a `.svelte`/`.ts` file.
 
 **Evidence for item 7, measured this session rather than argued.** `0.7c` changed
-`crate/src/wasm_api.rs#pub fn add_extrusion` to take `&[f64]` and
+`crate/src/wasm_api/objects.rs#pub fn add_extrusion` to take `&[f64]` and
 `src/lib/aurora/state.svelte.ts` to build a `Float64Array`. Against a stale `pkg/`
 those two edits are a **type error** — the old `.d.ts` declares
 `addExtrusion(footprint: Float32Array, …)` — so a `done` that ran `pnpm typecheck`

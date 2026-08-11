@@ -1,0 +1,89 @@
+//! The JavaScript-facing API.
+//!
+//! Exposes an `Aurora` handle rather than a fire-and-forget `start()`, so the UI
+//! can drive the camera, resize the surface, and build geometry. Shared state
+//! lives in an `Rc<RefCell<App>>` which the `requestAnimationFrame` closure and
+//! every method both borrow.
+//!
+//! **Scalars crossing this boundary are `f64`.** A JavaScript `number` *is* an
+//! f64, so the old `f32` parameters narrowed every coordinate on the way in and
+//! bought nothing — TypeScript sees `number` either way, so widening them is
+//! invisible to the chrome. Positions then reach the f64 camera and the f64
+//! placement transform without a lossy hop. **There is no exception**, arrays
+//! included: `addExtrusion`'s footprint is a `Float64Array`, because narrowing on
+//! the way *in* — before the model-origin offset (invariant 3) that is the whole
+//! reason f32 is safe at the GPU — hands the kernel coordinates already quantised
+//! coarser than the `Tolerance` it then applies (`D30`).
+//!
+//! # The surface is a directory, and each file is one domain (`TOOL-64`)
+//!
+//! It was a single 4,700-line file until `TOOL-64`, and the cost was not
+//! reading it: it was **ownership**. Twenty of the board's twenty-six open rows
+//! named `crate/src/wasm_api.rs` in their `files:` column, and the task graph
+//! orders every pair of rows that share a file, so the whole frontier
+//! serialised into one chain — about five claimable rows, then two. The export
+//! surface already fell into domains that different rows edit for different
+//! reasons, so the domains are files now and a row owns the one it edits:
+//!
+//! | Module | What it owns |
+//! | --- | --- |
+//! | `app` | `App` — the shared state — plus [`Aurora`], [`create`] and the `requestAnimationFrame` loop |
+//! | `mirrors` | the D29 mirrors: a pure type's JS-facing twin, `From` both ways |
+//! | `view` | camera, projection, standard views, wireframe, zoom extents |
+//! | `draw` | everything that writes to the scene and the overlay, and every colour it writes |
+//! | `commands` | the registry, the command line, undo/redo, and the commands the app performs |
+//! | `pointer` | pointer events, snapping, drafting constraints, selection |
+//! | `gumball` | the transform widget: hit test, drag, and the model edit a drag commits |
+//! | `objects` | object handles, the `add_*` primitives and the seed scene |
+//! | `document` | save, load, the dirty flag and the display unit |
+//! | `export` | glTF, OBJ, STL and DXF |
+//!
+//! **The split is code motion and nothing else.** No exported signature
+//! changed, so the chrome cannot tell; `mod wasm_api` is still one
+//! `#[cfg(target_arch = "wasm32")]` declaration in `lib.rs`, which is closed
+//! (`SETUP-1`); and the whole directory is still the boundary invariant 1
+//! names — `crate/tests/purity.rs` reads every file under it rather than one
+//! file by name, so a module added here is scanned for `f32` in an exported
+//! signature and for a test that would never compile, in the same edit that
+//! exempts it from the purity scan.
+//!
+//! Two rules for adding to it, both of which the split exists to keep true:
+//!
+//! * **A new export goes in the domain it belongs to**, not here. This file is
+//!   the map, the re-export list and the shared refusal helper; a file that
+//!   accumulates exports again rebuilds the chain the row undid.
+//! * **State lives in `app`, behaviour lives in its domain.** The fields of
+//!   `App` are `pub(super)` for exactly that reason: every module under
+//!   `wasm_api` may read them, nothing outside may.
+
+mod app;
+mod commands;
+mod document;
+mod draw;
+mod export;
+mod gumball;
+mod mirrors;
+mod objects;
+mod pointer;
+mod view;
+
+pub use app::{create, Aurora};
+pub use mirrors::{
+    Adopt, GumballHandle, LayerPolicy, PlanCoordinates, Projection, PromptKey, PromptMode,
+    PromptState, SnapKind, StandardView,
+};
+pub use objects::{ObjectHandle, ObjectSummary};
+
+use wasm_bindgen::prelude::*;
+
+/// A refusal as JavaScript sees it: a thrown `Error`, never a bare string.
+///
+/// **An object rather than a string, and that is `D12` rather than taste**
+/// (`F2`). A thrown `Error` already carries a stack for the console and reads
+/// correctly in every `catch (e) { e.message }` the chrome writes, and it can
+/// gain a field later — a machine-readable kind, once a row puts the classifier
+/// in `persist` where it can be tested. A thrown string cannot become an object
+/// without breaking every caller.
+fn js_error(message: impl AsRef<str>) -> JsValue {
+    js_sys::Error::new(message.as_ref()).into()
+}

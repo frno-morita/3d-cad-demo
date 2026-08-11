@@ -4,7 +4,7 @@
 — pure, tested, and with **no caller**, exactly as `F4` left the mesh writers
 before `F4b`. Nothing in `crate/src/wasm_api.rs` exports it, so no user can
 produce a DXF. This row is `F4b` again for one more format, and `F4b` has
-already built everything it needs: `crate/src/wasm_api.rs#fn export` takes the
+already built everything it needs: `crate/src/wasm_api/export.rs#fn export` takes the
 writer, `src/lib/aurora/state.svelte.ts#MODEL_EXPORTS` is a
 table the menu iterates, and its `#exportDestination` is the download path.
 (Both anchors are as this row left them: the table was `MESH_EXPORTS` when the
@@ -39,7 +39,7 @@ third option — a plan elevation, a per-level file split — is an argument rat
 than a second entry point.
 
 **Shipped (2026-08-09, `ionosphere.20260809-184650-649`).**
-`crate/src/wasm_api.rs#pub fn export_dxf` takes **both options as arguments** —
+`crate/src/wasm_api/export.rs#pub fn export_dxf` takes **both options as arguments** —
 the first of the two answers the brief offered, minus the dialog, which nobody
 has written. `crate/src/persist#DxfOptions` is composed inside that call from the
 arguments, so nothing is defaulted at the boundary and a dialog replaces two
@@ -52,13 +52,13 @@ then had to be unpicked.
 Three consequences worth knowing before editing this seam:
 
 - **`App::export` widened from a `fn` pointer to `impl FnOnce`**
-  (`crate/src/wasm_api.rs#write: impl FnOnce`). An options-bearing writer cannot
+  (`crate/src/wasm_api/export.rs#write: impl FnOnce`). An options-bearing writer cannot
   be a `fn` pointer, and the alternative — an options parameter on the shared
   seam — would have made "which model is this an export of" and "how is this one
   format written" the same question. The three mesh exports pass the same
   function items as before.
-- **Two new D29 mirrors**, `crate/src/wasm_api.rs#pub enum LayerPolicy` and
-  `crate/src/wasm_api.rs#pub enum PlanCoordinates`, keeping the pure spellings so
+- **Two new D29 mirrors**, `crate/src/wasm_api/mirrors.rs#pub enum LayerPolicy` and
+  `crate/src/wasm_api/mirrors.rs#pub enum PlanCoordinates`, keeping the pure spellings so
   no `MIRROR_TYPE_RENAMES` line is owed. Neither is registered in
   `crate/tests/purity.rs#const MIRRORS`, which is not this row's file — and
   `PromptKey` has been unregistered there since `1.3`, so the gap predates this.

@@ -1,6 +1,6 @@
 ### TOOL-50 — every `impl Tool` must be reachable from the registry (promoted from `IDEA-150`, 2026-08-08) — done 2026-08-08
 
-**Evidence.** `crate/src/wasm_api.rs#fn command_registry` is the only place a
+**Evidence.** `crate/src/wasm_api/commands.rs#fn command_registry` is the only place a
 tool becomes typeable, and it is wasm32-gated: no runner executes it (`cargo
 check` type-checks it at best), and D40 bars a `#[cfg(test)]` beside it. So a
 tool left out of the list fails **silently, with a fully green board** —

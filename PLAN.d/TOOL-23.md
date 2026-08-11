@@ -1,7 +1,7 @@
 ### TOOL-23 — invariant 2's boundary half is not a test (filed by `0.7c`, 2026-08-07)
 
 **Evidence, and it is a duration rather than an opinion.**
-`crate/src/wasm_api.rs#pub fn add_extrusion` took `&[f32]` from `0.7` (2026-08-05)
+`crate/src/wasm_api/objects.rs#pub fn add_extrusion` took `&[f32]` from `0.7` (2026-08-05)
 until `0.7c` widened it (2026-08-07). For those two days every automated gate was
 green — all four legs of `scripts/task.sh#cmd_done`, and every CI job — while
 `PLAN.md`'s own D30 row called it "the repo's one live breach of a
@@ -27,7 +27,7 @@ zero.
 
 **What it must not do.**
 
-- **Do not scan the file for `f32` wholesale.** `crate/src/wasm_api.rs#const DEFAULT_COLOR`
+- **Do not scan the file for `f32` wholesale.** `crate/src/wasm_api/draw.rs#const DEFAULT_COLOR`
   is `[f32; 4]` and the per-object `color` field is f32 because that is what
   `ObjectData` uploads. Both are the **GPU** side of invariant 2 and are
   correct; a blanket scan fires on both and would be deleted by the first agent

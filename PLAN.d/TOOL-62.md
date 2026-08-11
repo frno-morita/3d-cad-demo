@@ -5,18 +5,18 @@ executable list of D29 mirrors — "**Adding one is adding a row here**" — and
 holds five. `crate/src/wasm_api.rs` has eight annotated types that mirror a pure
 declaration one-for-one. Three are absent:
 
-- `crate/src/wasm_api.rs#pub enum PromptKey`, mirroring
+- `crate/src/wasm_api/mirrors.rs#pub enum PromptKey`, mirroring
   `crate/src/command/session.rs#pub enum Key`, unlisted since `1.3` shipped the
   check — the module header of `purity.rs` even names `Key` as one of the three
   `1.3` mirrored, so the prose and the constant already disagree;
-- `crate/src/wasm_api.rs#pub enum LayerPolicy` and
-  `crate/src/wasm_api.rs#pub enum PlanCoordinates`, mirroring
+- `crate/src/wasm_api/mirrors.rs#pub enum LayerPolicy` and
+  `crate/src/wasm_api/mirrors.rs#pub enum PlanCoordinates`, mirroring
   `crate/src/persist/export/dxf.rs#pub enum LayerPolicy` and
   `crate/src/persist/export/dxf.rs#pub enum PlanCoordinates`, added by `F5b`,
   which does not own `purity.rs`.
 
-`crate/src/wasm_api.rs#pub enum GumballHandle` and
-`crate/src/wasm_api.rs#pub enum Adopt` are **correctly** absent and say so in
+`crate/src/wasm_api/mirrors.rs#pub enum GumballHandle` and
+`crate/src/wasm_api/mirrors.rs#pub enum Adopt` are **correctly** absent and say so in
 their own doc comments — a composition over two pure enums, and a boundary-only
 type with no pure declaration. Do not add them.
 

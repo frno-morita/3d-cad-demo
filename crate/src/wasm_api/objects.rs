@@ -1,0 +1,610 @@
+//! Objects at the boundary: the handle one crosses as, the primitives that
+//! create one, and the starter scene.
+//!
+//! # An object id is an opaque handle, not a position (`2.1`, `2.1a`)
+//!
+//! `addBox` and friends return the id of the object they created, and that id is
+//! a generational handle: it keeps naming the same object after another object
+//! is deleted, and it never comes back to life naming the object that reused its
+//! slot. It used to be `scene.objects.len() - 1`, a `Vec` index, which the first
+//! deletion would have silently re-pointed (invariant 7).
+//!
+//! **It crosses as [`ObjectHandle`], a plain `{index, generation}` object, and
+//! not as a `number`** (`2.1a`). It was a number until then, and the reason it
+//! could not stay one is arithmetic rather than taste: an `EntityId` is two
+//! `u32`s and a JavaScript `number` is an f64, exact only to 2^53, so no total
+//! lossless packing exists. The packing that shipped with `2.1` spent all 53
+//! bits and refused above them — and `add_solid` reported that refusal to the
+//! user as a failed creation, so a perfectly good shape could come back as
+//! "degenerate input". Carrying the two fields instead of an encoding of them
+//! makes the boundary total: every handle an arena can issue crosses, at every
+//! generation.
+//!
+//! Nothing in the chrome may do arithmetic on either field, index with it, or
+//! assume it counts up: `objectCount` is the count, and this is identity.
+//!
+//! # Every shape here is a B-rep solid (`GATE`)
+//!
+//! `addBox`, `addExtrusion` and `addPrism` all build one profile and hand it to
+//! [`kernel::ops::extrude`](crate::kernel::ops::extrude), then
+//! [`validate_solid`], then [`TessCache`]. Nothing in this file builds triangles.
+//! That path — footprint -> `Solid` -> validator -> `MeshData` -> vertex buffer —
+//! *is* the Phase 0 verification gate: the same three shapes as before, drawn from
+//! the kernel instead of from `geometry::extrude`'s f32 mesh builders.
+//!
+//! Three things follow, and each is a decision rather than an accident:
+//!
+//! * **A solid carries absolute model coordinates and its placement is the
+//!   identity.** The profile is built where the shape belongs, so there is no
+//!   local frame to place. `Element::placement` (`0.6`) is where instancing will
+//!   live; until an element owns a solid, inventing a placement here would mean
+//!   choosing a local origin for every primitive and re-deriving it at every
+//!   edit. **A gumball drag keeps this true rather than breaking it** (`4.3`):
+//!   it moves the solid's own coordinates through
+//!   [`kernel::ops::transform`](crate::kernel::ops::transform) when the pointer
+//!   is released, and the placement it used to preview the gesture goes back to
+//!   the identity.
+//! * **The material colour moved from the vertices to the object.** `tess.rs`
+//!   emits white vertices because `mesh.wgsl` multiplies the two, so
+//!   [`DEFAULT_COLOR`] is now an `ObjectData` colour. Same pixels, one owner.
+//! * **A solid that does not validate is not drawn.** `validate_solid` reporting
+//!   a defect means the kernel disagrees with itself about the shape; rendering it
+//!   anyway would turn the gate into decoration. The rejected solid does stay in
+//!   the `Topology` — there is no solid-level deletion, and a generational arena
+//!   cannot roll back — so it is an orphan nothing references.
+//!
+//! # The starter scene is content, and content is not the chrome's (`D44`)
+//!
+//! [`Aurora::seed`] builds the first-load scene from
+//! [`crate::geometry::seed`] — plain f64 data in a pure module, so the host gate
+//! reads the same constants this exports. Nothing new crosses the boundary for
+//! it: `seed()` drives the three `add_*` methods below and hands back the ids
+//! they already return.
+//!
+//! Since `F2` it is also what a **new document** contains — see
+//! [`Aurora::new_document`], which calls it. That is what makes the scene
+//! conditional: a boot that restores a document never starts a new one, so it
+//! never seeds.
+
+use glam::DVec3;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+
+use crate::command::history::Snapshot;
+use crate::command::tools::mint::mint_extrusion;
+use crate::command::tools::{ElementOptions, Workspace};
+use crate::geometry::seed;
+use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
+use crate::scene::ObjectId;
+
+use super::app::{App, Aurora, DocumentSolid};
+
+// ---------------------------------------------------------------------------
+// The object handle: a mirror, and a plain object rather than a class (`2.1a`)
+//
+// A mirror for D29's reason — `ObjectId` lives in `geometry/objects.rs`, which
+// invariant 1 forbids from naming `wasm_bindgen` — but not the same *shape* of
+// mirror as `Projection` and `StandardView` above. Those are C-like enums, which
+// `wasm-bindgen` exports as plain numbers. A two-field handle has two ways
+// across, and the choice between them is recorded here because they are not
+// equivalent:
+//
+// * **A `#[wasm_bindgen] pub struct`** would be a **class**: a pointer into the
+//   linear memory of the wasm module, with a `free()` and a finalizer. It is
+//   also *moved* when passed back by value, which neuters the JS wrapper — so
+//   the obvious future call, `hide(handle)`, would consume the caller's copy.
+// * **A plain object** is a value the JS garbage collector owns outright.
+//
+// The plain object wins on the call sites that exist. Every handle this file
+// produces goes straight into `state.svelte.ts`'s reactive `objects` list and
+// lives as long as the list does, and `seed()` hands over three of them before
+// the user has done anything at all — three pointer wrappers, three `free()`s
+// owed, at first load. A plain object owes nothing. It also **parses**, which a
+// class does not: the chrome can build `{index: 3, generation: 1}` itself, so
+// the type is usable as an *argument* the moment something wants one, which is
+// the room `D12` asks to be left for `2.3`'s `Hide`/`Show` and for `Delete`.
+//
+// The cost, stated because it is real: a plain object compares by identity in
+// JavaScript, so two handles naming one object are `!==` and a `Set` of them
+// de-duplicates nothing. A class has exactly the same problem, so this is not a
+// difference between the options — but it is a trap either way, and the answer
+// is a canonical string key, which `state.svelte.ts` provides as `objectKey`.
+// ---------------------------------------------------------------------------
+
+/// The TypeScript the chrome sees for [`ObjectHandle`].
+///
+/// Written out because the type below is an *imported* one: `wasm-bindgen`
+/// generates a definition for a class it owns, and nothing at all for a shape it
+/// merely names. That is the trade the plain object makes — the declaration is
+/// here rather than derived, so it is asserted against in `state.svelte.ts` by
+/// being the type the chrome's own signatures are written in.
+#[wasm_bindgen(typescript_custom_section)]
+const OBJECT_HANDLE_TS: &str = r#"
+/**
+ * A handle to one object in the scene: a plain value, with no `free()` and
+ * nothing to keep alive.
+ *
+ * **Opaque.** `index` is an arena slot and `generation` is how many times that
+ * slot has been reused. Neither counts objects, neither is a draw order, and
+ * arithmetic on either is meaningless — `objectCount()` is the count. Two
+ * handles name the same object exactly when *both* fields match; `===` compares
+ * object identity and will say no to two handles for one object, so compare the
+ * fields or a string built from them.
+ */
+export interface ObjectHandle {
+    readonly index: number;
+    readonly generation: number;
+}
+"#;
+
+/// The TypeScript the chrome sees for [`ObjectSummary`].
+///
+/// Written out for [`OBJECT_HANDLE_TS`]'s reason, and pinned the same way: every
+/// field named here must be one this file actually writes, which
+/// `crate/tests/purity.rs` checks in both directions — a hand-written interface
+/// and a hand-written builder are two copies of one shape, and a typo in either
+/// reaches the chrome as `undefined`.
+#[wasm_bindgen(typescript_custom_section)]
+const OBJECT_SUMMARY_TS: &str = r#"
+/**
+ * One object on screen, as the object panel lists it: a plain value, with no
+ * `free()` and nothing to keep alive.
+ *
+ * **The document is what produces this**, not the calls that created the
+ * objects — a solid drawn by a typed command, one added through `addBox`, and
+ * one that arrived in a loaded file are all here on the same terms.
+ */
+export interface ObjectSummary {
+    /** Which object this is. Opaque — see `ObjectHandle`. */
+    readonly id: ObjectHandle;
+    /**
+     * What the model calls it: an element's name, that element's IFC class, or
+     * the label a primitive was created with. Presentation is the chrome's, but
+     * the words are the model's.
+     */
+    readonly label: string;
+    /**
+     * The model-space bounding box's size in metres, `[x, y, z]`, or all zeros
+     * for a solid with no finite bounds.
+     *
+     * Numbers rather than a formatted string: how many decimals to show, and in
+     * what unit, is the chrome's business and changes with the document's
+     * display unit.
+     */
+    readonly extent: Float64Array;
+}
+"#;
+
+#[wasm_bindgen]
+extern "C" {
+    /// An [`ObjectId`] as JavaScript sees it: `{index, generation}`.
+    ///
+    /// The boundary form only. `ObjectId` stays plain Rust in
+    /// `geometry/objects.rs` and is what every module inside the crate passes
+    /// around; this exists so the pair can cross without being encoded into one
+    /// number, which is impossible to do losslessly (see the module header).
+    #[wasm_bindgen(typescript_type = "ObjectHandle")]
+    pub type ObjectHandle;
+
+    /// One row of the object panel: `{id, label, extent}`.
+    ///
+    /// A plain object for [`ObjectHandle`]'s reason — the chrome parks these in
+    /// a reactive list, and a class would owe a `free()` per row per refresh.
+    #[wasm_bindgen(typescript_type = "ObjectSummary")]
+    pub type ObjectSummary;
+}
+
+impl From<ObjectId> for ObjectHandle {
+    fn from(id: ObjectId) -> Self {
+        let object = js_sys::Object::new();
+        set_u32(&object, "index", id.index());
+        set_u32(&object, "generation", id.generation());
+        object.unchecked_into()
+    }
+}
+
+impl ObjectSummary {
+    /// Build one row. Not a `From`, because it composes three values that have
+    /// no reason to be a tuple anywhere else in the crate.
+    fn new(object: ObjectId, label: &str, extent: DVec3) -> Self {
+        let summary = js_sys::Object::new();
+        set_value(&summary, "id", &ObjectHandle::from(object));
+        set_value(&summary, "label", &JsValue::from_str(label));
+        set_value(
+            &summary,
+            "extent",
+            &js_sys::Float64Array::from(&extent.to_array()[..]),
+        );
+        summary.unchecked_into()
+    }
+}
+
+/// Write one `u32` field onto a plain object under construction.
+///
+/// `f64::from` is exact and always will be: a `u32` is 32 bits and a JavaScript
+/// `number` carries 53 of them. That headroom is the whole reason two fields
+/// cross where one 64-bit number could not.
+fn set_u32(object: &js_sys::Object, key: &str, value: u32) {
+    set_value(object, key, &JsValue::from_f64(f64::from(value)));
+}
+
+/// Read one `u32` field back off a plain object, refusing anything that is not
+/// exactly a `u32`: missing, non-numeric, `NaN`, negative, fractional, or out
+/// of range.
+///
+/// The reading mirror of [`set_u32`], for the *argument* direction of
+/// [`ObjectHandle`]. Refusal is `None` rather than a clamp because a mangled
+/// handle must resolve to nothing, never to whatever object a rounded or
+/// wrapped index happens to name.
+fn get_u32(object: &JsValue, key: &str) -> Option<u32> {
+    let value = js_sys::Reflect::get(object, &JsValue::from_str(key)).ok()?;
+    let number = value.as_f64()?;
+    let exact = number.trunc() == number && (0.0..=f64::from(u32::MAX)).contains(&number);
+    exact.then_some(number as u32)
+}
+
+/// The two fields of an [`ObjectHandle`], or `None` if either is malformed.
+///
+/// Malformed includes a handle-shaped object from the wrong place: this is the
+/// one spot the chrome's `{index, generation}` values re-enter Rust, so the
+/// checks live here and every consumer downstream sees only a real pair.
+pub(super) fn handle_parts(handle: &ObjectHandle) -> Option<(u32, u32)> {
+    let handle: &JsValue = handle.as_ref();
+    Some((get_u32(handle, "index")?, get_u32(handle, "generation")?))
+}
+
+/// Write one field of any type onto a plain object under construction.
+fn set_value(object: &js_sys::Object, key: &str, value: &impl AsRef<JsValue>) {
+    let set = js_sys::Reflect::set(object.as_ref(), &JsValue::from_str(key), value.as_ref());
+    // Infallible on an extensible plain object the caller just created;
+    // `Reflect::set` reports failure only for a frozen or exotic target. Checked
+    // in dev builds rather than ignored, because the failure mode — a handle
+    // missing a field — would reach the chrome as `undefined` and read as a
+    // different object.
+    debug_assert!(set.is_ok(), "setting `{key}` on a plain object cannot fail");
+    let _ = set;
+}
+
+impl App {
+    /// Every object on screen, as the chrome's panel lists them.
+    ///
+    /// **The document is the source, not the `add_*` return values** — the
+    /// defect `3.7` measured and left for this row. The chrome used to append an
+    /// entry per `addBox`/`addExtrusion`/`addPrism` call, so a solid that
+    /// arrived any other way was invisible to the panel: a `Box` typed into the
+    /// command line drew a wall the list did not have, `objectCount()` and the
+    /// list disagreed, and the Clear button stayed disabled beside a viewport
+    /// with geometry in it. A load would have made a third way in.
+    ///
+    /// Only entries that have an [`ObjectId`] — an entry between its push and
+    /// its first tessellation is not on screen, and listing it would be the same
+    /// disagreement in the other direction.
+    ///
+    /// The label is read from the live [`Element`](crate::model::Element) rather
+    /// than from [`DocumentSolid::label`], which retires the last read of that
+    /// cache for a document-held solid: `Element::name` is the label's one
+    /// source of truth (`F0a`), and its class is what names an unnamed one.
+    pub(super) fn object_summaries(&self) -> Vec<ObjectSummary> {
+        self.solids
+            .iter()
+            .filter_map(|entry| {
+                let object = entry.object?;
+                let extent = solid_bounds(&self.state.topology, entry.solid)
+                    .map_or(DVec3::ZERO, |(min, max)| max - min);
+                Some(ObjectSummary::new(object, &self.label_of(entry), extent))
+            })
+            .collect()
+    }
+
+    /// What the document calls one solid: its element's name, or that element's
+    /// IFC class when it has none.
+    pub(super) fn label_of(&self, entry: &DocumentSolid) -> String {
+        match self.state.document.element(entry.element) {
+            Some(element) => element
+                .name()
+                .unwrap_or_else(|| element.class().ifc_type())
+                .to_owned(),
+            // The same disagreement `DocumentSolid::display` logs: the adoption
+            // scan re-seats this handle, so a dead one is a defect here. The
+            // cached label is a true thing to show meanwhile.
+            None => entry.label.clone(),
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl Aurora {
+    /// Add a box whose base sits at `(x, y, z)`; `height` rises along +Z.
+    /// All arguments are metres. Returns the new object's id.
+    #[wasm_bindgen(js_name = addBox)]
+    pub fn add_box(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        width: f64,
+        depth: f64,
+        height: f64,
+    ) -> Option<ObjectHandle> {
+        // The footprint is centred on `(x, y)` — where the f32 mesh builder's
+        // "centred on the local origin, then translated" put it, so the box
+        // occupies the same space it always did. Nothing narrows on the way in any
+        // more: the profile is f64 because the kernel is (invariant 2).
+        let (hx, hy) = (width * 0.5, depth * 0.5);
+        let ring = [
+            DVec3::new(x - hx, y - hy, z),
+            DVec3::new(x + hx, y - hy, z),
+            DVec3::new(x + hx, y + hy, z),
+            DVec3::new(x - hx, y + hy, z),
+        ];
+        self.add_solid("box", &ring, height, &ElementOptions::default())
+    }
+
+    /// Extrude a footprint into a solid.
+    ///
+    /// `footprint` is a flat `[x0, y0, x1, y1, ...]` list of XY points in metres
+    /// (a `Float64Array`, like every other scalar here); winding does not matter.
+    /// `height` extrudes along +Z from `base_z`.
+    /// Returns the new object's id, or `None` if the input was degenerate.
+    #[wasm_bindgen(js_name = addExtrusion)]
+    pub fn add_extrusion(
+        &self,
+        footprint: &[f64],
+        base_z: f64,
+        height: f64,
+    ) -> Option<ObjectHandle> {
+        if footprint.len() < 6 || !footprint.len().is_multiple_of(2) {
+            log::warn!(
+                "aurora: addExtrusion needs at least 3 XY pairs, got {} values",
+                footprint.len()
+            );
+            return None;
+        }
+        // Nothing widens here any more: the caller's `number`s arrive as the f64
+        // they always were. Winding is normalised by `extrude`, so a clockwise
+        // footprint still yields outward normals.
+        let ring: Vec<DVec3> = footprint
+            .chunks_exact(2)
+            .map(|c| DVec3::new(c[0], c[1], base_z))
+            .collect();
+
+        self.add_solid("extrusion", &ring, height, &ElementOptions::default())
+    }
+
+    /// Add a regular prism (column) with its base at `(x, y, z)`.
+    #[wasm_bindgen(js_name = addPrism)]
+    pub fn add_prism(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        radius: f64,
+        sides: u32,
+        height: f64,
+    ) -> Option<ObjectHandle> {
+        // Still an N-gon of straight edges, as the f32 builder drew it, so the
+        // silhouette is unchanged. D9 wants a *cylinder* here eventually — an
+        // exact `Arc` profile, which retires the 1% volume tolerance the mesh
+        // builder's test carries — but `extrude` reserves curved profile edges
+        // rather than chording them (`0.4b`), so that belongs to the task that
+        // adds a cylindrical surface, not to this gate.
+        let sides = sides.max(3);
+        let ring: Vec<DVec3> = (0..sides)
+            .map(|i| {
+                let angle = (f64::from(i) / f64::from(sides)) * std::f64::consts::TAU;
+                DVec3::new(x + radius * angle.cos(), y + radius * angle.sin(), z)
+            })
+            .collect();
+
+        self.add_solid("prism", &ring, height, &ElementOptions::default())
+    }
+
+    /// Build the starter scene, so the viewport is not empty on first load.
+    ///
+    /// The shapes are [`crate::geometry::seed`]'s, in that module's order, built
+    /// through the same three methods above that user input drives. Returns the
+    /// new objects' ids, which is all that crosses.
+    ///
+    /// Since `F4c` each shape lands as a typed document **element**, so the
+    /// scene a new document opens with exports, saves and reloads like drawn
+    /// geometry — a fresh tab that exported an 84-byte STL while its panel
+    /// listed three objects was the measured defect that retired.
+    ///
+    /// **The normal route in is [`Aurora::new_document`]**, which calls this:
+    /// the starter scene is what a *new document* holds, not what every boot
+    /// shows (`F2`). It stays exported because the scene is a boundary
+    /// operation of its own and withdrawing an accepted call is the breaking
+    /// direction (`D12`) — a caller that wants the shapes without minting a
+    /// document identity can still ask for them.
+    ///
+    /// **The returned ids are a prefix of the seed's own order**, so a caller
+    /// may name them positionally. A seed shape is fixed, validated data — the
+    /// host gate extrudes and validates all three — so a failure here is a
+    /// kernel disagreement rather than bad input, and it stops the scene at the
+    /// shape that failed instead of leaving a gap the caller cannot see. The
+    /// reason is logged by the `add_*` method that refused.
+    pub fn seed(&self) -> Vec<ObjectHandle> {
+        let mut ids = Vec::with_capacity(3);
+
+        let Some(id) = self.add_extrusion(&seed::L_PLAN, seed::L_PLAN_BASE_Z, seed::L_PLAN_HEIGHT)
+        else {
+            return ids;
+        };
+        ids.push(id);
+
+        let (x, y, z, width, depth, height) = seed::BOX;
+        let Some(id) = self.add_box(x, y, z, width, depth, height) else {
+            return ids;
+        };
+        ids.push(id);
+
+        let (x, y, z, radius, sides, height) = seed::PRISM;
+        let Some(id) = self.add_prism(x, y, z, radius, sides, height) else {
+            return ids;
+        };
+        ids.push(id);
+
+        ids
+    }
+
+    /// Empty the scene: every drawn solid, and the model behind it.
+    ///
+    /// **The whole [`Snapshot`] goes, document included, and `3.7` is the row
+    /// that had to decide that** — the note here used to say the `Document` was
+    /// deliberately untouched because nothing put an `Element` in it yet, and
+    /// named the element-minting row as the one to settle it. That row has
+    /// landed, and once elements exist the old behaviour is not conservative but
+    /// wrong: [`App::adopt_document_solids`] draws what the document references,
+    /// so a clear that left the elements standing would put every shape back on
+    /// screen at the next completed command. A button whose effect the next
+    /// command silently reverses is worse than either honest answer.
+    ///
+    /// A fresh [`Topology`](crate::kernel::topo::Topology) reissues
+    /// `SolidId(0, 0)`, so the [`TessCache`] goes
+    /// with it: a cache fed from two topologies silently serves the first one's
+    /// mesh for the second one's solid — which `0.5b` found with a test, not by
+    /// reading.
+    ///
+    /// **Not undoable, not recorded, and since `1.5` not undoable *past*
+    /// either — and that is now a decision, not a pending one.** `1.2` takes a
+    /// record per completed *command*, and this is not one. Since `F4c`
+    /// everything a clear discards is document-held, so an undo across it
+    /// *would* genuinely reconstruct the scene — and `2.5`, the row the
+    /// decision was deferred to, chose to keep the ring rebased
+    /// ([`App::rebase_history`]) anyway: the button's label promises a reset,
+    /// and the undoable removal is the `Delete` command it registered
+    /// ([`App::delete_selection`]). Nothing before a clear is reachable, which
+    /// is what "not undoable" was always meant to say.
+    ///
+    /// [`App::features`] is deliberately *not* reset: it is one issuer per
+    /// session, so two solids never share a `PersistentName` derivation across a
+    /// clear.
+    #[wasm_bindgen(js_name = clearObjects)]
+    pub fn clear_objects(&self) {
+        let mut app = self.inner.borrow_mut();
+        app.scene.clear();
+        app.solids.clear();
+        app.state = Snapshot::default();
+        app.meshes = TessCache::new(RenderOrigin::ZERO);
+        // The pointer may have been snapped to geometry that no longer exists.
+        // Dropped rather than recomputed: this call has no pointer position, and
+        // the next move re-acquires.
+        app.preview = None;
+        // Nothing is left to be selected. A stale selection is already harmless
+        // — a generational handle resolves to nothing after its object is gone —
+        // but a live *drag* would keep measuring against a widget the frame no
+        // longer draws, so both go here rather than being left to expire.
+        app.select(None);
+        // Last, so the floor of the ring is the state this call leaves, not the
+        // one it found.
+        app.rebase_history();
+    }
+
+    #[wasm_bindgen(js_name = objectCount)]
+    pub fn object_count(&self) -> usize {
+        self.inner.borrow().scene.object_count()
+    }
+
+    /// Every object on screen, in creation order.
+    ///
+    /// **What the object panel is built from** (`F2`, closing the seam `3.7`
+    /// measured). The list is derived from the document each time it is asked
+    /// for, so it covers every way a solid can arrive — the `add_*` boundary, a
+    /// typed or clicked drawing command, an undo that brought one back, and a
+    /// loaded file — rather than only the three calls that return a handle.
+    ///
+    /// A pull, like every other read here (**D1**): the caller asks after doing
+    /// something that could have changed the model. Cheap enough to do exactly
+    /// that — one pass over the drawn solids, no tessellation — and deliberately
+    /// not something to call per frame.
+    #[wasm_bindgen(js_name = listObjects)]
+    pub fn list_objects(&self) -> Vec<ObjectSummary> {
+        self.inner.borrow().object_summaries()
+    }
+
+    /// Sweep `footprint` vertically by `height`, put the result in the document
+    /// as one typed element, and draw it.
+    ///
+    /// **The same minting path the drawing tools take** — [`mint_extrusion`],
+    /// which is `F4c`'s whole content: extrude, validate (and remove the solid
+    /// again on defects), classify by `D50`'s heuristic unless `options` says
+    /// otherwise, resolve the level and its D49 placement, and add an
+    /// `Authored` element. Everything that walks `document.elements()` — export,
+    /// save, the object panel — therefore sees this solid, which none of them
+    /// did while this path minted nothing.
+    ///
+    /// What the boundary adds is the wiring a tool gets from its runner: one
+    /// [`History::push`] — the primitive that API documents for a model change
+    /// committed from a panel — so the change is *undoable*, where this path
+    /// used to **discard the whole ring** ([`App::rebase_history`]) to keep its
+    /// unowned solids from outliving the floor; and the adoption scan, so the
+    /// new element is drawn by the same rule as every other.
+    ///
+    /// `options` is the D12 room the F4c brief asks to be left: a caller that
+    /// knows the class better than the heuristic arrives as a widened `add_*`
+    /// signature feeding this parameter, not as a second minting path.
+    ///
+    /// `None` — with the reason logged — if the footprint cannot be extruded or
+    /// the solid does not validate. `state.svelte.ts` reports that to the user
+    /// as "degenerate input", which is what the f32 path's empty mesh meant too.
+    fn add_solid(
+        &self,
+        label: &str,
+        footprint: &[DVec3],
+        height: f64,
+        options: &ElementOptions,
+    ) -> Option<ObjectHandle> {
+        let mut borrow = self.inner.borrow_mut();
+        let app = &mut *borrow;
+
+        // Copied out rather than borrowed in place: `Tolerance` is `Copy`, and
+        // a live shared borrow of the whole `App` would collide with the two
+        // `&mut` fields the workspace takes.
+        let tol = app.tol;
+        let element = match mint_extrusion(
+            &mut Workspace {
+                state: &mut app.state,
+                features: &mut app.features,
+                tol,
+            },
+            footprint,
+            height,
+            options,
+        ) {
+            Ok(element) => element,
+            Err(err) => {
+                log::warn!("aurora: refusing to add a {label}: {err}");
+                return None;
+            }
+        };
+
+        // After the change is applied, which is `History::record`'s documented
+        // contract for the state a record holds. A refusal above records
+        // nothing: `mint_extrusion` leaves the state untouched, so there is no
+        // change for an undo to return to.
+        app.history.push(&app.state);
+
+        // Drawn by the same scan every completed command runs — the document
+        // says what is on screen, and this path is no longer the exception.
+        app.adopt_document_solids();
+
+        // The adoption's `sync_scene` drops a solid it cannot tessellate, so an
+        // entry is here — and carries an object — only if the whole path
+        // succeeded. Found by `SolidId` rather than by position: a comparison
+        // of two lengths could not tell "this one failed" from "an unrelated
+        // one did".
+        let solid = app
+            .state
+            .document
+            .element(element)
+            .and_then(|element| element.solid())?;
+        let object = app
+            .solids
+            .iter()
+            .find(|entry| entry.solid == solid)
+            .and_then(|entry| entry.object)?;
+        // Total since `2.1a`: every handle an arena can issue crosses, so a
+        // `None` from here means the solid was not built or not meshable.
+        Some(object.into())
+    }
+}

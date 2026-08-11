@@ -1,8 +1,8 @@
 ### F4c — the starter scene is in no document (filed by `F4b`, 2026-08-08) … done 2026-08-09
 
-**Evidence.** `crate/src/wasm_api.rs#fn add_solid` — the shared body of
+**Evidence.** `crate/src/wasm_api/objects.rs#fn add_solid` — the shared body of
 `addBox`, `addExtrusion` and `addPrism`, and therefore of
-`crate/src/wasm_api.rs#pub fn seed` — pushes a `DocumentSolid` with
+`crate/src/wasm_api/objects.rs#pub fn seed` — pushes a `DocumentSolid` with
 `held: Held::ByCaller` and mints **no** `Element`. Everything that reads the
 *document* therefore cannot see the starter scene, and three consequences are
 already measurable on a freshly booted tab:
@@ -12,13 +12,13 @@ already measurable on a freshly booted tab:
    node-less `.glb` while the panel lists three objects.
 2. **A save does not round-trip it.** The three solids are in the topology and
    in the `TOPO` chunk, but nothing references them, so reopening the file runs
-   `crate/src/wasm_api.rs#fn adopt_document_solids` over an empty element arena
+   `crate/src/wasm_api/app.rs#fn adopt_document_solids` over an empty element arena
    and draws nothing.
 3. **The undo ring is rebased away** at every `add_*` call
-   (`crate/src/wasm_api.rs#fn rebase_history`), which exists *because* these
+   (`crate/src/wasm_api/commands.rs#fn rebase_history`), which exists *because* these
    solids are held outside the document.
 
-Deliberate when it was written — `crate/src/wasm_api.rs#fn clear_objects` says
+Deliberate when it was written — `crate/src/wasm_api/objects.rs#fn clear_objects` says
 the element-minting row had not landed yet — and stale now that it has: `3.7`
 and `crate/src/command/tools/mint.rs#fn mint_extrusion` make a drawn object an
 Authored `Element`, and the `add_*` boundary is the one path that still does

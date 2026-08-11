@@ -5,7 +5,7 @@
 //!   `command/tools/` is registered in `command_registry`, or the user cannot
 //!   type it.
 //! - **`TOOL-53`, the second half** — every `#[wasm_bindgen]` export in
-//!   `wasm_api.rs` is named somewhere in the chrome under `src/`, or nothing
+//!   `wasm_api/` is named somewhere in the chrome under `src/`, or nothing
 //!   can call it.
 //!
 //! Both scans read source text from the host, for the same reason, and both
@@ -15,7 +15,8 @@
 //! # A tool nothing registered (`TOOL-50`, promoted from `IDEA-150`)
 //!
 //! A tool becomes typeable in exactly one place: `command_registry` in
-//! `crate/src/wasm_api.rs`, which calls `runner.register::<X>` once per tool.
+//! `crate/src/wasm_api/commands.rs`, which calls `runner.register::<X>` once
+//! per tool.
 //! A tool that is built but never named there compiles, passes `cargo test`,
 //! passes `clippy -D warnings`, passes `cargo fmt --check`, passes the wasm32
 //! check, and does not exist for the user — typing its name is an unknown
@@ -26,10 +27,11 @@
 //! from the browser for a day, over a fully green board, until `3.7` and
 //! `TOOL-33` registered them. The seam is structural rather than an oversight
 //! anyone can be careful about: a tool is *built* by a row that owns
-//! `command/tools/` and *registered* by a row that owns `wasm_api.rs`, and no
-//! row owns both. `wasm_api.rs`'s own note above `command_registry` says so —
-//! "a seventh tool arrives the same way — built there, registered here by its
-//! own row". This file is the guard for the seventh.
+//! `command/tools/` and *registered* by a row that owns the registry's file —
+//! `wasm_api.rs` then, `wasm_api/commands.rs` since `TOOL-64` — and no row owns
+//! both. The note above `command_registry` says so — "a seventh tool arrives
+//! the same way — built there, registered here by its own row". This file is
+//! the guard for the seventh.
 //!
 //! # Why no other gate can see it
 //!
@@ -62,7 +64,7 @@
 //!   pattern here (`crate/tests/purity.rs`, `crate/tests/shaders.rs`) and is
 //!   sufficient: `syn` would be a parser standing in for a grep, and it is not
 //!   a dependency this repo has.
-//! - **Nothing is compiled, linked or executed.** `wasm_api.rs` and
+//! - **Nothing is compiled, linked or executed.** `wasm_api/*.rs` and
 //!   `command/tools/*.rs` are read as text and never written.
 //! - **Registration *order* is not asserted.** The registry issues ids on
 //!   insertion and matches names on lookup, so the order in
@@ -109,11 +111,20 @@ fn tools_dir() -> String {
     format!("{}/src/command/tools", manifest_dir())
 }
 
-/// The one file that says which tools are *reachable*. Read as text:
-/// `mod wasm_api` is `#[cfg(target_arch = "wasm32")]`, so `command_registry`
-/// cannot be linked, called or reflected over from the host.
-fn wasm_api_src() -> String {
-    format!("{}/src/wasm_api.rs", manifest_dir())
+/// The directory that says which tools are *reachable*, and which names cross
+/// to JavaScript. Read as text: `mod wasm_api` is
+/// `#[cfg(target_arch = "wasm32")]`, so `command_registry` cannot be linked,
+/// called or reflected over from the host.
+///
+/// **A directory since `TOOL-64`**, which split the 4,700-line `wasm_api.rs`
+/// into ten per-domain modules so that twenty board rows stopped serialising
+/// through one file. Both scans below read *every* module under it and join
+/// them ([`wasm_api_source`]), because which module holds `command_registry` or
+/// a given export is a detail of that partition and is expected to move again
+/// (`TOOL-56` extracts a pure half, `SETUP-3` splits the crate). A reader
+/// pointed at one file would go quietly vacuous the day either lands.
+fn wasm_api_dir() -> String {
+    format!("{}/src/wasm_api", manifest_dir())
 }
 
 /// Root of the tree, for the completeness check.
@@ -179,11 +190,33 @@ fn tool_sources() -> Vec<(String, String)> {
     sources
 }
 
-/// The text of `wasm_api.rs`.
+/// Every module under [`wasm_api_dir`], concatenated in path order.
+///
+/// Sound as one text for the reason the scans are line scanners rather than
+/// parsers: each file is read line by line, so joining them adds no line and
+/// hides none. Sorted so a failure reports the same way twice.
 fn wasm_api_source() -> String {
-    let wasm_api_src = wasm_api_src();
-    std::fs::read_to_string(&wasm_api_src)
-        .unwrap_or_else(|e| panic!("cannot read {wasm_api_src}: {e}"))
+    let dir = PathBuf::from(wasm_api_dir());
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .map(|e| e.expect("cannot read a directory entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    paths.sort();
+
+    // Anti-vacuity. Every check below reads this, so a moved or renamed
+    // directory would turn the whole gate into a silent no-op.
+    assert!(
+        !paths.is_empty(),
+        "no .rs files found under {} -- both gates in this file would pass \
+         vacuously",
+        dir.display()
+    );
+    paths
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("cannot read {p:?}: {e}")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -405,7 +438,8 @@ struct Reachability {
 /// Compare the tools that exist against the tools `command_registry` reaches.
 ///
 /// Pure in both arguments — `sources` is `(file name, text)` for the tools
-/// directory, `wasm_api` the text of `wasm_api.rs` — so both failure directions
+/// directory, `wasm_api` the text of every `wasm_api` module — so both failure
+/// directions
 /// are provoked below with synthetic input. All six real tools are registered
 /// today, so a check written only against the real tree would pass on arrival
 /// and pass just as well if it compared nothing at all. That is exactly how
@@ -447,7 +481,8 @@ fn every_tool_is_reachable_from_the_command_registry() {
     assert!(
         pairing.unregistered.is_empty(),
         "{} tool(s) implement `Tool` and are registered nowhere:\n\n{}\n\n\
-         `command_registry` in crate/src/wasm_api.rs is the only place a tool \
+         `command_registry` in crate/src/wasm_api/commands.rs is the only place \
+         a tool \
          becomes typeable, and it is wasm32-gated: nothing else in this repo \
          can notice the omission. A tool missing from that list compiles, \
          passes every leg of `task.sh done`, and does not exist for the user. \
@@ -468,7 +503,7 @@ fn every_tool_is_reachable_from_the_command_registry() {
 
     assert!(
         pairing.unimplemented.is_empty(),
-        "crate/src/wasm_api.rs registers {:?}, which implement `Tool` nowhere \
+        "crate/src/wasm_api/ registers {:?}, which implement `Tool` nowhere \
          under {}. Either the type was renamed on one side only, or \
          the tool was deleted and its registration left behind.",
         pairing.unimplemented,
@@ -814,7 +849,8 @@ fn the_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
     let dropped = wasm_api.replace("runner.register::<Circle>(&mut registry),", "");
     assert_ne!(
         dropped, wasm_api,
-        "the substitution matched nothing -- wasm_api.rs no longer registers \
+        "the substitution matched nothing -- the wasm_api modules no longer \
+         register \
          Circle the way this test expects, so the mutation measured nothing"
     );
     let pairing = pair_tools(&borrowed, &dropped);
@@ -851,7 +887,7 @@ fn the_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
 // ===========================================================================
 // `TOOL-53` — the same pairing, one seam further out: an export nothing calls
 //
-// A `#[wasm_bindgen]` export is *built* by a row that owns `wasm_api.rs` and
+// A `#[wasm_bindgen]` export is *built* by a row that owns a `wasm_api` module
 // *called* by a row that owns the chrome under `src/`, and — exactly as with a
 // tool and its registration — no row owns both. So an export ships, appears in
 // the generated `pkg/aurora.d.ts`, and no user can reach it.
@@ -867,7 +903,7 @@ fn the_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
 //
 // # Why no other gate sees it
 //
-// - `cargo test` does not compile `wasm_api.rs` at all (it is
+// - `cargo test` does not compile `wasm_api/` at all (it is
 //   `#[cfg(target_arch = "wasm32")]`).
 // - `cargo check --target wasm32-unknown-unknown` type-checks the export
 //   perfectly. "Nobody calls this" is not a type error; `pub` items are not
@@ -925,7 +961,8 @@ const CHROME_EXTENSIONS: [&str; 3] = ["js", "svelte", "ts"];
 /// Exports that are known to have no chrome caller, each with the reason.
 ///
 /// **An entry is a declaration that the darkness is deliberate**, which is what
-/// keeps landing core-first legal: a row that owns `wasm_api.rs` and not the
+/// keeps landing core-first legal: a row that owns a `wasm_api` module and not
+/// the
 /// chrome adds its export and a line here naming the row that will call it.
 /// The reason is not decoration — it is the whole value of the list, because a
 /// bare name here is indistinguishable from an oversight nobody dares delete.
@@ -989,7 +1026,8 @@ const KNOWN_REACHED: [&str; 5] = [
 ];
 
 /// The surface is 48 exports today. A floor, not a count: an export added by a
-/// row that owns `wasm_api.rs` must not fail this file while it is correctly
+/// row that owns a `wasm_api` module must not fail this file while it is
+/// correctly
 /// called, for the reason `KNOWN_TOOLS` above is a subset assertion.
 const EXPORT_FLOOR: usize = 40;
 
@@ -1088,7 +1126,7 @@ fn exported_fn(line: &str) -> Option<&str> {
     (end > 0).then(|| &rest[..end])
 }
 
-/// Every name `wasm_api.rs` exports to JavaScript.
+/// Every name the `wasm_api` modules export to JavaScript.
 ///
 /// A `js_name` *is* the exported name, so it is recorded on sight and suppresses
 /// the Rust identifier below it — recording both would demand a chrome caller
@@ -1250,7 +1288,7 @@ fn every_wasm_export_has_a_caller_in_the_chrome() {
          surface has not shrunk to that -- the scan has stopped matching, and \
          a scan that matches nothing passes this gate vacuously",
         exports.len(),
-        wasm_api_src()
+        wasm_api_dir()
     );
     for known in KNOWN_REACHED {
         assert!(
@@ -1289,7 +1327,7 @@ fn every_wasm_export_has_a_caller_in_the_chrome() {
         unexplained.len(),
         unexplained
             .iter()
-            .map(|name| format!("  {name} (exported from crate/src/wasm_api.rs)"))
+            .map(|name| format!("  {name} (exported from crate/src/wasm_api/)"))
             .collect::<Vec<_>>()
             .join("\n")
     );
@@ -1317,7 +1355,7 @@ fn every_wasm_export_has_a_caller_in_the_chrome() {
         "`KNOWN_DARK` excuses {dead:?}, which {} does not export at \
          all. An entry naming nothing is an entry that will silently excuse the \
          next export to take that name -- delete it, or fix the spelling.",
-        wasm_api_src()
+        wasm_api_dir()
     );
 }
 
@@ -1490,7 +1528,8 @@ fn the_wasm_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
     let sources = chrome_sources();
     let chrome = chrome_code(&sources);
 
-    // One: an export added by a row that owns `wasm_api.rs` and stops there --
+    // One: an export added by a row that owns a `wasm_api` module and stops
+    // there --
     // the exact shape of every defect in the header.
     let ghost = wasm_api.replace(
         "impl Aurora {",
@@ -1498,7 +1537,7 @@ fn the_wasm_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
     );
     assert_ne!(
         ghost, wasm_api,
-        "the insertion matched nothing -- crate/src/wasm_api.rs no longer \
+        "the insertion matched nothing -- crate/src/wasm_api/ no longer \
          declares `impl Aurora {{`, so this mutation measured nothing"
     );
     let dark = dark_exports(&ghost, &chrome);

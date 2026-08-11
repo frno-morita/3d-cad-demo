@@ -1,7 +1,7 @@
 ### F3a — autosave stops clearing the dirty flag (promotes `IDEA-168`, user-ordered 2026-08-09) — done 2026-08-09
 
-**Evidence.** `crate/src/wasm_api.rs#fn save` is the boundary's only encoder
-and unconditionally calls `crate/src/wasm_api.rs#fn mark_saved`; `F3`'s
+**Evidence.** `crate/src/wasm_api/document.rs#fn save` is the boundary's only encoder
+and unconditionally calls `crate/src/wasm_api/document.rs#fn mark_saved`; `F3`'s
 autosave (`src/lib/aurora/state.svelte.ts`, `autosaveNow`) uses it, and its
 own comment records the trade — "an autosave is a save … this row may not
 change Rust". So the FileMenu dot and the `beforeunload` guard now mean "not
@@ -33,7 +33,7 @@ caller of the same export.
 **Shipped as `snapshotDocument(now_ms)`**, beside `saveDocument` and named for
 what it produces rather than for autosave, which is the D12 room above taken
 literally: the service snapshot arrives as a second caller. `App::save` and
-`App::snapshot_bytes` now share `crate/src/wasm_api.rs#fn encode_as`, which
+`App::snapshot_bytes` now share `crate/src/wasm_api/document.rs#fn encode_as`, which
 holds the nil-identity refusal and the one `encode` call, so the two cannot
 drift into writing different files. The snapshot's bytes still carry a fresh
 `modified` stamp and `next_feature` (`decode` refuses a counter that is not

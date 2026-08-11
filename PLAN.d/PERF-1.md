@@ -2,7 +2,7 @@
 
 **Evidence.** Three per-frame costs run whether or not anything changed, and
 two of them name their own mitigation in writing:
-`crate/src/wasm_api.rs#fn rebuild_overlay` rebuilds every overlay line each
+`crate/src/wasm_api/draw.rs#fn rebuild_overlay` rebuilds every overlay line each
 frame and says "if that ever shows up in a profile, the answer is a revision
 stamp on `Topology`"; the `TessCache` header in `crate/src/kernel/tess.rs`
 records the same missing stamp; and `crate/src/renderer.rs` rewrites every

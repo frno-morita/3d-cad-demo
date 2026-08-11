@@ -32,11 +32,11 @@ wants a new file inside `crate/src/persist`, which drags this row into the
 points; leave the internal gather step (document → element list) separable so
 that arrives as a parameter, not a rewrite.
 
-**What shipped (2026-08-08).** `crate/src/wasm_api.rs#exportGlb`, `#exportObj`
+**What shipped (2026-08-08).** `crate/src/wasm_api/export.rs#exportGlb`, `#exportObj`
 and `#exportStl`, each one call returning a `Uint8Array` — OBJ narrowed from
 `String` to bytes on the way out, which is what lets the chrome hold **one**
 destination path for all three instead of one per encoding. All three go
-through `crate/src/wasm_api.rs#fn export`, a `&self` method taking the writer as a `fn`
+through `crate/src/wasm_api/export.rs#fn export`, a `&self` method taking the writer as a `fn`
 pointer (`impl FnOnce` since `F5b`, 2026-08-09, so that a writer's *options*
 ride the closure and this seam keeps deciding one thing): that is the D12 room
 made real, since export-selected changes *what is
@@ -61,7 +61,7 @@ The fallback download does not `prompt` for a name where Save As does: there
 the question is which existing file to become, here the answer is derived.
 
 **Left standing, and it is user-visible.** The starter scene exports as
-*nothing*. `crate/src/wasm_api.rs#fn add_solid` mints no `Element` (`Held::ByCaller`) and
+*nothing*. `crate/src/wasm_api/objects.rs#fn add_solid` mints no `Element` (`Held::ByCaller`) and
 `persist::export`'s walk is over `document.elements()`, so a freshly booted
 Aurora lists three objects in the panel and writes an 84-byte STL. Not fixed
 here: minting elements for the seed changes `clearObjects`, the undo rebase and

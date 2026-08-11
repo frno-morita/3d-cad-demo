@@ -10,7 +10,7 @@ pure bookkeeping moved to `crate/src/geometry/objects.rs`, `scene.rs` kept the
 GPU half, callers changed by zero lines.
 
 **What done looks like.** `App`'s geometry-shaped pure logic — the overlay
-producers (`crate/src/wasm_api.rs#fn rebuild_overlay` and the three `draw_*`
+producers (`crate/src/wasm_api/draw.rs#fn rebuild_overlay` and the three `draw_*`
 functions' math), the `DocumentSolid` sync/adoption bookkeeping, selection
 resolution — lives in a host-compiled module under `crate/src/geometry`
 (claimer names the file; `lib.rs` stays closed, so the module registers
@@ -36,3 +36,15 @@ added — the usability tranche (`F6b`, `2.9`, `2.10`, `4.5`, `2.8`, `2.11`)
 lands on `wasm_api.rs` before this split so the move carries the finished
 producers, and `F6b` no longer waits on `PERF-1`. Contention order only.
 
+**Layout note added by `TOOL-64`, 2026-08-11.** The file this row was written
+against no longer exists: the boundary is `crate/src/wasm_api/`, ten per-domain
+modules, and this row now owns the whole directory. That makes the work
+narrower rather than wider — the pure half this row extracts is already
+gathered: every overlay producer (`sync_scene`, `rebuild_overlay`, the four
+`draw_*`) is in `crate/src/wasm_api/draw.rs`, which names **no** GPU or DOM
+symbol at all today (it reaches the stack only through `scene`), so it is the
+one boundary file that could move behind the purity line more or less whole.
+The state it reads is `crate/src/wasm_api/app.rs`'s `App`, whose fields are
+`pub(super)`; whatever moves out needs those as arguments, not as field
+access. Do not re-partition the directory — that was `TOOL-64`'s call, and the
+dep prune (`TOOL-68`) is keyed to it.

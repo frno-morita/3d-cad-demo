@@ -15,7 +15,7 @@
 //! | 2, f64 kernel / f32 GPU | no `#[wasm_bindgen]`-exported signature names `f32` | `no_exported_signature_narrows_a_scalar_to_f32` |
 //! | 1's converse (D40) | no test lives inside a `wasm32`-gated module | `no_gated_module_holds_a_test` |
 //! | 1's converse (D40) | `BOUNDARY_MODULES` is the set `lib.rs` actually gates | `boundary_modules_are_exactly_the_modules_lib_rs_gates` |
-//! | 1's cost (D29) | every `wasm_api.rs` mirror has its pure type's members, in order | `every_mirror_matches_the_pure_type_it_mirrors` |
+//! | 1's cost (D29) | every mirror in `wasm_api/mirrors.rs` has its pure type's members, in order | `every_mirror_matches_the_pure_type_it_mirrors` |
 //! | 1's cost (D29, `2.1a`) | every hand-written TS interface field is a key the boundary writes, and back | `every_hand_written_interface_matches_the_object_the_boundary_builds` |
 //!
 //! None is a check anyone forgot to run — **every available check is
@@ -81,7 +81,7 @@
 //! and — because the assertion runs in both directions — turned removing the
 //! `cfg_attr` into a failure whose message said to delete the entry. `0.7b` did
 //! exactly that under **D29**: the enums keep plain Rust definitions in
-//! `camera.rs` and gained `wasm_bindgen` mirrors in `wasm_api.rs`, converting
+//! `camera.rs` and gained `wasm_bindgen` mirrors at the boundary, converting
 //! with `From` both ways.
 //!
 //! So the list is retained at length zero rather than deleted with its
@@ -104,7 +104,8 @@
 //! the test fails.
 //!
 //! **It is not a scan of the file for `f32`, and that is the whole design.**
-//! `wasm_api.rs` holds `DEFAULT_COLOR: [f32; 4]` and a per-object `color` field
+//! `wasm_api/draw.rs` holds `DEFAULT_COLOR: [f32; 4]` and a per-object `color`
+//! field
 //! that are f32 because `ObjectData` uploads them to the GPU. Those are the
 //! *correct* side of invariant 2 — f32 belongs at the GPU — and a blanket scan
 //! that fired on them would be a gate that cries wolf about the thing the
@@ -173,7 +174,7 @@
 //! The three checks above police what invariant 1 forbids. This one polices
 //! what it *costs*. A pure type that must cross to JavaScript cannot carry
 //! `wasm_bindgen`, so **D29** keeps the plain definition in the kernel and puts
-//! an annotated mirror in `wasm_api.rs` with `From` written by hand in both
+//! an annotated mirror in `wasm_api/mirrors.rs` with `From` written by hand in both
 //! directions. That is a deliberate duplication, and D29 wrote its price down
 //! rather than hoping: *"nothing checks that a pure type and its mirror have not
 //! drifted"*, with the check deferred until there were two instances to justify
@@ -193,7 +194,7 @@
 //! **The compiler sees exactly one of the four ways a mirror drifts.** The
 //! `From` impls are exhaustive — matches with no wildcard arm, struct literals
 //! with no `..` rest — so *adding* a variant or a field to the kernel type is a
-//! build failure in `wasm_api.rs`. That is why they are written that way and
+//! build failure at the boundary. That is why they are written that way and
 //! must stay that way. The other three are silent on both targets:
 //!
 //! | Drift | Compiler | Here |
@@ -243,7 +244,7 @@
 //! which is the point, since a boundary that disagreed with itself between two
 //! files is the failure all of this is guarding against. `1.3` added the fifth
 //! for the same three, and for a fourth of its own: the mirror check reads
-//! `wasm_api.rs` on one side and a pure module on the other, so it is an
+//! the boundary on one side and a pure module on the other, so it is an
 //! argument *about* the boundary in both directions and belongs where the
 //! boundary is defined. It is why `1.3`'s `files:` column was widened to include
 //! this file (user-directed, 2026-08-08) — a new file under `crate/tests/` would
@@ -303,7 +304,34 @@ fn src_dir() -> String {
 /// enforces the dependency half, but nothing in a manifest stops a `cfg_attr` on
 /// a re-exported type, an `f32` in an exported signature, or a test written
 /// where nothing compiles it — precisely the three violations found here.
-const BOUNDARY_MODULES: [&str; 3] = ["renderer.rs", "scene.rs", "wasm_api.rs"];
+///
+/// **A gated module may be a directory, and then every file under it is
+/// listed** (`TOOL-64`). `lib.rs` gates the module, not the file, so the ten
+/// files under `wasm_api/` are one boundary in exactly the sense every check
+/// here means: each may name the GPU stack, each is scanned for an exported
+/// `f32`, and none may hold a test. Listing only `wasm_api/mod.rs` would exempt
+/// nothing and scan nothing in the other nine — the silent hole the test below
+/// exists to make loud, which is why that test expands a gated directory to its
+/// files and compares the whole set against this constant.
+const BOUNDARY_MODULES: [&str; 13] = [
+    "renderer.rs",
+    "scene.rs",
+    "wasm_api/app.rs",
+    "wasm_api/commands.rs",
+    "wasm_api/document.rs",
+    "wasm_api/draw.rs",
+    "wasm_api/export.rs",
+    "wasm_api/gumball.rs",
+    "wasm_api/mirrors.rs",
+    "wasm_api/mod.rs",
+    "wasm_api/objects.rs",
+    "wasm_api/pointer.rs",
+    "wasm_api/view.rs",
+];
+
+/// The directory the JS boundary lives in, with its trailing separator — the
+/// prefix [`wasm_api_source`] selects on.
+const WASM_API_DIR: &str = "wasm_api/";
 
 /// The names a pure module may not use. Both spellings of each crate are
 /// listed: Rust code says `wasm_bindgen`, but a manifest key, a feature gate or
@@ -331,7 +359,7 @@ struct KnownViolation {
 /// Every violation known to exist. **Empty since `0.7b` (D29, 2026-08-07)**,
 /// which cleared the one entry this list shipped with — `camera.rs`'s two
 /// `cfg_attr`-gated `wasm_bindgen` attributes — by mirroring `Projection` and
-/// `StandardView` in `wasm_api.rs`.
+/// `StandardView` in `wasm_api/mirrors.rs`.
 ///
 /// **Adding a row here is a decision, not a workaround.** The point of the
 /// list is that it is short and that every entry names an owner; a new entry
@@ -699,7 +727,8 @@ fn no_pure_module_names_the_gpu_or_dom_stack() {
          can see a target-gated reference: the host compiles it out and wasm32 \
          accepts it.\n\n\
          The fix is to move the type across the boundary -- \
-         `command/session.rs` and its mirror in `wasm_api.rs` are the worked \
+         `command/session.rs` and its mirror in `wasm_api/mirrors.rs` are the \
+         worked \
          example -- not to add an entry to `KNOWN`.",
         new.len(),
         new.iter()
@@ -730,20 +759,39 @@ fn no_pure_module_names_the_gpu_or_dom_stack() {
 
 #[test]
 fn emptying_the_allow_list_finds_the_gpu_modules() {
-    // The check `PLAN.md` asked for by name: with nothing allowed, the three
-    // boundary modules must light up. If this passes with an empty allow-list
-    // producing no findings, the gate above is vacuous and proves nothing.
+    // The check `PLAN.md` asked for by name: with nothing allowed, the modules
+    // that hold the GPU stack must light up. If this passes with an empty
+    // allow-list producing no findings, the gate above is vacuous and proves
+    // nothing.
     let findings = scan(&[]);
+    let lit: Vec<&str> = BOUNDARY_MODULES
+        .iter()
+        .copied()
+        .filter(|module| findings.iter().any(|f| f.file == *module))
+        .collect();
 
-    for module in BOUNDARY_MODULES {
-        let hits = findings.iter().filter(|f| f.file == module).count();
+    // **Not every boundary file, and that is not a weakening** (`TOOL-64`). A
+    // module inside the boundary may reach the stack only *through* a sibling:
+    // `wasm_api/draw.rs` writes to `scene`, which is where `wgpu` is named, and
+    // names nothing forbidden itself. It is still gated, still barred from
+    // holding a test, and still scanned for an exported `f32` -- it is simply
+    // not evidence about this scanner. What is evidence is the two modules the
+    // stack is written in, plus the JS boundary, which cannot exist without
+    // naming `wasm_bindgen` somewhere.
+    for module in ["renderer.rs", "scene.rs"] {
         assert!(
-            hits > 0,
+            lit.contains(&module),
             "with an empty allow-list, `{module}` produced no findings -- the \
              scanner is not reading the GPU stack it exists to detect, so the \
              real gate is vacuous"
         );
     }
+    assert!(
+        lit.iter().any(|module| module.starts_with(WASM_API_DIR)),
+        "with an empty allow-list, no module under `{WASM_API_DIR}` produced a \
+         finding -- the JS boundary names `wasm_bindgen` by construction, so \
+         the scanner is not reading it and the real gate is vacuous"
+    );
 }
 
 #[test]
@@ -771,7 +819,7 @@ fn comments_are_stripped_and_code_is_not() {
     // these are the exact shapes they use.
     let prose = "\
 //! Nothing here may depend on `wgpu`, `wasm-bindgen` or `web-sys`.
-/// The `wasm_bindgen` mirror in `wasm_api.rs` is a field-by-field copy.
+/// The `wasm_bindgen` mirror in `wasm_api/mirrors.rs` is a field-by-field copy.
 // plain comment naming web_sys
 /* block comment naming wgpu */
 /* nested /* wgpu */ still a comment */
@@ -903,7 +951,7 @@ struct Export {
     /// The signature, whitespace collapsed onto one line and the body dropped.
     ///
     /// One line **because signatures wrap.** `add_box` spans nine lines in
-    /// `wasm_api.rs`, so a per-line check would miss an `f32` on any of the
+    /// the boundary, so a per-line check would miss an `f32` on any of the
     /// eight after the first — `TOOL-19`'s class of blind spot, avoided here by
     /// making the signature rather than the line the unit. There is a fixture
     /// for it below.
@@ -1148,6 +1196,38 @@ fn exported_signatures(source: &str) -> Vec<Export> {
     exports
 }
 
+/// The whole JS boundary as one text: every module under `wasm_api/`,
+/// concatenated in `BOUNDARY_MODULES` order (`TOOL-64`).
+///
+/// **One text rather than one file**, because every check that reads it is
+/// about the boundary as a whole: the export surface, the D29 mirrors, the
+/// hand-written TypeScript interfaces and the plain objects that fill them are
+/// each written in one module today and could move to another tomorrow without
+/// changing what the chrome sees. A per-file reader would have to be re-pointed
+/// by every such move, and a re-pointing anyone forgets is a check that reads
+/// the wrong file and passes.
+///
+/// Concatenation is sound because every reader below is a line scanner with
+/// brace tracking over *stripped* text: each file is brace-balanced on its own,
+/// so joining them cannot desynchronise a block, and a `//!` header in the
+/// middle is a comment like any other.
+fn wasm_api_source() -> String {
+    let sources: Vec<String> = BOUNDARY_MODULES
+        .iter()
+        .filter(|module| module.starts_with(WASM_API_DIR))
+        .map(|module| boundary_source(module))
+        .collect();
+
+    // Anti-vacuity: an empty join is an empty source, and every check that
+    // reads this would then pass by finding nothing.
+    assert!(
+        !sources.is_empty(),
+        "`BOUNDARY_MODULES` names no file under `{WASM_API_DIR}` -- the JS \
+         boundary moved and every check that reads it is now vacuous"
+    );
+    sources.join("\n")
+}
+
 /// Read one boundary module's source.
 fn boundary_source(module: &str) -> String {
     let path = PathBuf::from(src_dir()).join(module);
@@ -1211,7 +1291,7 @@ fn no_exported_signature_narrows_a_scalar_to_f32() {
 
 #[test]
 fn the_scanner_finds_the_real_export_surface() {
-    let exports = exported_signatures(&boundary_source("wasm_api.rs"));
+    let exports = exported_signatures(&wasm_api_source());
     let items: Vec<&str> = exports.iter().map(|e| e.item.as_str()).collect();
 
     // A floor, not an equality: this surface is meant to grow, and `2.1` is
@@ -1219,7 +1299,7 @@ fn the_scanner_finds_the_real_export_surface() {
     // (Contrast `KNOWN`, where the exact count *is* the property.)
     assert!(
         exports.len() >= 12,
-        "found only {} exported signatures in wasm_api.rs: {items:?}",
+        "found only {} exported signatures under crate/src/wasm_api: {items:?}",
         exports.len()
     );
 
@@ -1288,16 +1368,16 @@ fn the_scanner_finds_the_real_export_surface() {
 fn the_gate_would_have_caught_the_breach_it_exists_for() {
     // The strongest fixture available: the *real* file, with the real historical
     // breach put back. A synthetic source proves the scanner can parse what this
-    // test wrote; only this proves it can parse `wasm_api.rs`.
+    // test wrote; only this proves it can parse the real boundary.
     //
     // `addExtrusion` took `&[f32]` from `0.7` (2026-08-05) to `0.7c`
     // (2026-08-07) with every gate green. If this file had existed then, the
     // assertion below is what would have failed.
-    let source = boundary_source("wasm_api.rs");
+    let source = wasm_api_source();
     assert_eq!(
         source.matches("&[f64]").count(),
         1,
-        "expected exactly one `&[f64]` in wasm_api.rs (addExtrusion's \
+        "expected exactly one `&[f64]` under crate/src/wasm_api (addExtrusion's \
          footprint) to reintroduce the breach into. The export surface changed \
          shape -- re-point this test at whatever now carries a slice, or at any \
          single f64 parameter; do not delete it."
@@ -1312,7 +1392,7 @@ fn the_gate_would_have_caught_the_breach_it_exists_for() {
     assert_eq!(
         findings.len(),
         1,
-        "reintroducing `&[f32]` into the real wasm_api.rs produced {} \
+        "reintroducing `&[f32]` into the real boundary produced {} \
          finding(s), not 1 -- the scanner cannot see the breach it was written \
          for: {findings:?}",
         findings.len()
@@ -1391,7 +1471,7 @@ fn an_f32_in_an_exported_signature_is_a_finding() {
 
 #[test]
 fn gpu_side_f32_is_not_a_finding() {
-    // Every shape of legitimate f32 in `wasm_api.rs` today, plus the two that
+    // Every shape of legitimate f32 in the boundary today, plus the two that
     // would be over-approximation: a private method of an exported `impl`, and
     // a method of an `impl` with no marker.
     let source = "\
@@ -1426,7 +1506,7 @@ impl App {\n    \
 #[test]
 fn a_comment_cannot_invent_an_export_and_a_literal_cannot_end_a_block() {
     // A doc comment showing the very violation this file exists to catch must
-    // not itself be a finding -- `wasm_api.rs`'s header discusses `f32` at
+    // not itself be a finding -- the boundary's header discusses `f32` at
     // length, and this file's does too.
     let commented = "\
 // #[wasm_bindgen]\n\
@@ -1755,15 +1835,42 @@ fn mod_declaration(line: &str) -> Option<String> {
     (end > 0).then(|| name[..end].to_owned())
 }
 
-/// The file a module name resolves to, relative to `SRC_DIR`, in the same
+/// The files a module name resolves to, relative to `SRC_DIR`, in the same
 /// spelling `BOUNDARY_MODULES` uses.
-fn module_file(name: &str) -> String {
+///
+/// **A directory resolves to every `*.rs` under it, not to its `mod.rs`**
+/// (`TOOL-64`). `lib.rs` gates the module; what the gate covers is the whole
+/// subtree, and every file in it may name the GPU stack and must be scanned for
+/// an export and for a test. Returning only `mod.rs` would let a sibling module
+/// be gated by `lib.rs`, exempt from nothing, and scanned by nothing.
+fn module_files(name: &str) -> Vec<String> {
+    let root = PathBuf::from(src_dir());
     let flat = format!("{name}.rs");
-    if PathBuf::from(src_dir()).join(&flat).is_file() {
-        flat
-    } else {
-        format!("{name}/mod.rs")
+    if root.join(&flat).is_file() {
+        return vec![flat];
     }
+
+    let mut stack = vec![root.join(name)];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| {
+            panic!(
+                "cannot read {} -- `lib.rs` gates `mod {name}`, so it is either \
+                 a file or a directory here.\n{e}",
+                dir.display()
+            )
+        });
+        for entry in entries {
+            let path = entry.expect("cannot read a directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(relative(&root, &path));
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 /// Read `crate/src/lib.rs`. **Read, never edit** — module registration happened
@@ -1821,7 +1928,7 @@ fn boundary_modules_are_exactly_the_modules_lib_rs_gates() {
          the reader is broken, not the tree"
     );
 
-    let mut found: Vec<String> = gated.iter().map(|m| module_file(m)).collect();
+    let mut found: Vec<String> = gated.iter().flat_map(|m| module_files(m)).collect();
     found.sort();
     let mut expected: Vec<String> = BOUNDARY_MODULES.iter().map(|m| (*m).to_owned()).collect();
     expected.sort();
@@ -1835,9 +1942,11 @@ fn boundary_modules_are_exactly_the_modules_lib_rs_gates() {
          from nothing and scanned by nothing, which is a silent hole rather \
          than a failure.\n\n\
          If a module was just gated in lib.rs, add its file to \
-         `BOUNDARY_MODULES`. If one became a directory, note that only its \
-         `mod.rs` is named here; its submodules stay under invariant 1's scan \
-         and must not name the GPU stack, or they need listing too.\n\n\
+         `BOUNDARY_MODULES`. If one is a directory, **every** `*.rs` under it \
+         belongs in the list -- `TOOL-64` split `wasm_api.rs` into ten such \
+         files, and a new one added there is this failure until it is listed, \
+         which is the point: a boundary file nothing lists is exempt from \
+         nothing and scanned by nothing.\n\n\
          Do not edit lib.rs to make this pass: it is closed (`SETUP-1`), and \
          the constant is the side that follows."
     );
@@ -2047,16 +2156,23 @@ fn only_a_positively_gated_mod_declaration_counts() {
 
 #[test]
 fn the_boundary_constant_resolves_to_real_files() {
-    // `module_file` picks `x.rs` or `x/mod.rs`, and the whole comparison is
-    // wrong if it guesses. Every name lib.rs gates must resolve to a file that
-    // is there.
+    // `module_files` picks `x.rs` or every `*.rs` under `x/`, and the whole
+    // comparison is wrong if it guesses. Every name lib.rs gates must resolve
+    // to at least one file, and every file it names must be there.
     for name in gated_modules(&lib_rs_source()) {
-        let path = PathBuf::from(src_dir()).join(module_file(&name));
+        let files = module_files(&name);
         assert!(
-            path.is_file(),
-            "`mod {name}` in lib.rs resolves to {}, which does not exist",
-            path.display()
+            !files.is_empty(),
+            "`mod {name}` in lib.rs resolves to no source file at all"
         );
+        for file in files {
+            let path = PathBuf::from(src_dir()).join(&file);
+            assert!(
+                path.is_file(),
+                "`mod {name}` in lib.rs resolves to {}, which does not exist",
+                path.display()
+            );
+        }
     }
 }
 
@@ -2069,7 +2185,12 @@ fn the_boundary_constant_resolves_to_real_files() {
 // one. What follows is the mechanism.
 // ---------------------------------------------------------------------------
 
-/// One pure type and the `wasm_api.rs` mirror that must not drift from it.
+/// One pure type and the mirror that must not drift from it.
+///
+/// The mirror lives in `wasm_api/mirrors.rs` today. This row does not name its
+/// file, and deliberately: the whole boundary is read as one text
+/// ([`wasm_api_source`]), so a mirror that moves between boundary modules --
+/// which `TOOL-56` and `SETUP-3` will both do -- costs no edit here.
 ///
 /// **Both declarations are written out as literal text** rather than derived,
 /// for D24's reason: a line number goes stale on the next edit, and a literal
@@ -2081,25 +2202,25 @@ struct MirrorPair {
     file: &'static str,
     /// The pure declaration, exactly as it appears: `pub enum Mode`.
     pure: &'static str,
-    /// The mirror's declaration in `wasm_api.rs`.
+    /// The mirror's declaration, as it appears at the boundary.
     mirror: &'static str,
 }
 
 /// Every mirror D29 has produced. **Adding one is adding a row here**, in the
 /// same edit that writes the `From` impls — the two exist for one reason.
 ///
-/// `wasm_api.rs`'s own module header carries the list in prose ("Mirrors of pure
-/// types that cross to JS"); this is the executable copy, and the test below
-/// fails rather than skips if either declaration stops existing, so the two
-/// cannot silently disagree about what is mirrored.
+/// `wasm_api/mirrors.rs`'s own module header carries the list in prose ("Mirrors
+/// of pure types that cross to JS"); this is the executable copy, and the test
+/// below fails rather than skips if either declaration stops existing, so the
+/// two cannot silently disagree about what is mirrored.
 ///
-/// Three annotated types in `wasm_api.rs` are deliberately **not** here, and
+/// Three annotated types at the boundary are deliberately **not** here, and
 /// none of the three is an omission — each says so in its own doc comment, and
 /// the reason differs:
 ///
 /// * `ObjectHandle` (`2.1a`) is an imported TypeScript interface over a plain JS
 ///   object rather than a Rust type, so there is no second declaration to drift
-///   from. Its shape is pinned where it is written, in `wasm_api.rs`'s
+///   from. Its shape is pinned where it is written, in `wasm_api/objects.rs`'s
 ///   `typescript_custom_section`, and checked by
 ///   `every_hand_written_interface_matches_the_object_the_boundary_builds`.
 /// * `GumballHandle` (`4.1`) is a **composition** over two pure enums, not a
@@ -2333,7 +2454,7 @@ fn mirror_source(file: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "cannot read {} -- `MIRRORS` names a file that is not there. If a \
-             pure type moved, update the row; the mirror in wasm_api.rs has to \
+             pure type moved, update the row; the mirror at the boundary has to \
              move with it either way.\n{e}",
             path.display()
         )
@@ -2368,7 +2489,7 @@ fn joined(members: &[Member]) -> String {
 
 #[test]
 fn every_mirror_matches_the_pure_type_it_mirrors() {
-    let wasm_api = boundary_source("wasm_api.rs");
+    let wasm_api = wasm_api_source();
     let mut findings = Vec::new();
 
     for pair in &MIRRORS {
@@ -2383,13 +2504,14 @@ fn every_mirror_matches_the_pure_type_it_mirrors() {
             "`{}` declares no members in {}, so this row reads nothing and \
              proves nothing. Either the declaration was renamed -- update the \
              row -- or the type is gone, in which case its mirror in \
-             wasm_api.rs should be too.",
+             the boundary should be too.",
             pair.pure,
             pair.file
         );
         assert!(
             !mirror.is_empty(),
-            "`{}` declares no members in wasm_api.rs, so this row reads nothing \
+            "`{}` declares no members under crate/src/wasm_api, so this row \
+             reads nothing \
              and proves nothing. Update the row if the mirror was renamed; \
              delete it, and the mirror, if `{}` no longer crosses to JS.",
             pair.mirror,
@@ -2398,7 +2520,7 @@ fn every_mirror_matches_the_pure_type_it_mirrors() {
 
         if pure != mirror {
             findings.push(format!(
-                "  {} ({}) vs {} (wasm_api.rs)\n    pure:   {}\n    mirror: {}",
+                "  {} ({}) vs {} (crate/src/wasm_api)\n    pure:   {}\n    mirror: {}",
                 pair.pure,
                 pair.file,
                 pair.mirror,
@@ -2572,7 +2694,7 @@ fn the_gate_would_catch_a_reorder_of_the_real_enum() {
     // `the_gate_would_have_caught_the_breach_it_exists_for` established: the
     // *real* files, with one of them perturbed. A synthetic source only proves
     // the reader can read what this test wrote.
-    let wasm_api = boundary_source("wasm_api.rs");
+    let wasm_api = wasm_api_source();
     let pair = MirrorPair {
         file: "camera.rs",
         pure: "pub enum Projection",
@@ -2615,7 +2737,7 @@ fn a_declaration_is_matched_whole_and_a_missing_one_reads_nothing() {
     // anti-vacuity assertions turn into a failure rather than a silent pass.
     assert!(members_of(&session, "pub struct NotThere").is_empty());
 
-    // Prose about a declaration is not the declaration: `wasm_api.rs`'s header
+    // Prose about a declaration is not the declaration: `mirrors.rs`'s header
     // discusses its mirrors, so comment stripping is load-bearing here too.
     assert!(members_of(
         "//! pub enum Projection {\n//!     Perspective,\n//! }\n",
@@ -2738,7 +2860,8 @@ fn ts_field(line: &str) -> Option<String> {
 ///
 /// A byte scan rather than a line scan, because `cargo fmt` wraps a call whose
 /// arguments are long — `set_value(&summary, "extent", ...)` is four lines in
-/// `wasm_api.rs` — so the key is routinely not on the same line as the callee.
+/// `wasm_api/objects.rs` — so the key is routinely not on the same line as the
+/// callee.
 /// Comments are stripped first: the module header discusses these calls.
 ///
 /// A call with no string literal before its closing parenthesis contributes
@@ -2812,7 +2935,7 @@ fn first_literal_in_call(src: &[u8], open: usize) -> Option<String> {
 
 #[test]
 fn every_hand_written_interface_matches_the_object_the_boundary_builds() {
-    let wasm_api = boundary_source("wasm_api.rs");
+    let wasm_api = wasm_api_source();
     let interfaces = ts_interfaces(&wasm_api);
     let keys = written_keys(&wasm_api);
 
@@ -2821,13 +2944,15 @@ fn every_hand_written_interface_matches_the_object_the_boundary_builds() {
     // it stops reading anything.
     assert!(
         !interfaces.is_empty(),
-        "no `export interface` was found in wasm_api.rs, so this check reads \
+        "no `export interface` was found under crate/src/wasm_api, so this \
+         check reads \
          nothing and proves nothing. If the plain-object boundary is gone, \
          delete this gate; if it moved, re-point it."
     );
     assert!(
         !keys.is_empty(),
-        "no plain-object key was found in wasm_api.rs. `PLAIN_OBJECT_WRITERS` \
+        "no plain-object key was found under crate/src/wasm_api. \
+         `PLAIN_OBJECT_WRITERS` \
          names the functions that write one; if the writer was renamed, update \
          that list."
     );
@@ -2884,7 +3009,8 @@ fn every_hand_written_interface_matches_the_object_the_boundary_builds() {
 // file for the reason `the_gate_would_catch_a_reorder_of_the_real_enum` gives.
 // ---------------------------------------------------------------------------
 
-/// An interface and the builder that fills it, as `wasm_api.rs` writes them —
+/// An interface and the builder that fills it, as `wasm_api/objects.rs` writes
+/// them —
 /// JSDoc, wrapped call and all.
 const PLAIN_OBJECT_FIXTURE: &str = "\
 const OBJECT_HANDLE_TS: &str = r#\"\n\
@@ -2946,7 +3072,7 @@ fn a_renamed_field_on_either_side_is_a_finding() {
 
 #[test]
 fn the_gate_would_catch_a_rename_in_the_real_boundary() {
-    let wasm_api = boundary_source("wasm_api.rs");
+    let wasm_api = wasm_api_source();
     let keys = written_keys(&wasm_api);
     let fields: Vec<String> = ts_interfaces(&wasm_api)
         .into_iter()
