@@ -99,7 +99,14 @@ id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
   you add "to be safe" serialises two agents for nothing.
 - **files** — every file or directory the task may edit, comma separated. A
   directory (`crate/src/model`) covers everything beneath it. `-` means the task
-  edits no source (see `GATE`).
+  edits no source (see `GATE`). A row about the graph itself lists the
+  specific `.aurora/tasks.d/<id>.tsv` files it edits, **never that
+  directory**: a new row's file is path-disjoint by construction, so filing
+  must never freeze repo-wide — but a dir lock makes every other session's
+  filing a foreign-claim collision for the row's whole life. Measured
+  2026-08-11: under TOOL-68's `.aurora/tasks.d` claim, two defect rows went
+  unfileable, TOOL-70/71/72 burned, and the defects were demoted to the idea
+  queue (IDEA-194/195).
 - **title** — one line, imperative, **~200 characters at most** (D42). Say what
   the task *is*; the brief — evidence, definition of done, boundaries — goes in
   `PLAN.d/<id>.md` (D71), which `task.sh show` prints at claim time, so nothing

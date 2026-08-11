@@ -25,6 +25,14 @@ Rules: own only your listed files. Never edit `crate/src/lib.rs` after
 `SETUP-1`. `0.4` and `GATE` were deliberately single-agent — do not split
 their successors either when a row says so.
 
+A row about the graph itself (dep pruning, board hygiene) lists the specific
+`<id>.tsv` files it edits, never this whole directory. A new row's file is
+path-disjoint by construction, so filing must never freeze repo-wide — but a
+dir-wide lock makes every other session's filing a foreign-claim collision
+for the row's whole life. Measured 2026-08-11: under TOOL-68's
+`.aurora/tasks.d` claim, two defect rows went unfileable, TOOL-70/71/72
+burned, and the defects were demoted to the idea queue (IDEA-194/195).
+
 ## Ordering (D70): derived, not maintained
 
 There is no priority column, and since D70 there is no hand-kept file order
