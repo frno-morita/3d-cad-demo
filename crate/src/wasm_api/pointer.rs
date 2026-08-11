@@ -240,6 +240,14 @@ impl App {
     /// this file can do: read the viewport it was resized to, cast the ray from
     /// the camera it owns, and name the solids that are actually drawn.
     ///
+    /// **The drawn curves need no such naming** (`3.12`): they are the
+    /// document's, they are drawn straight from it every frame
+    /// ([`App::curve_at`] says so for the pick), and the acquisition loop reads
+    /// them from the same [`Snapshot`](crate::command::history::Snapshot) this
+    /// hands it. So a curve drawn a moment ago is snappable with no list to
+    /// keep in step — which is exactly what `solids` below has to be, and why
+    /// it is still passed.
+    ///
     /// `None` when the pointer resolves to nothing — the pointer is above the
     /// horizon with no snap in range — which is a state the preview renders as
     /// "no rubber band" rather than as a point somewhere arbitrary.
@@ -253,7 +261,7 @@ impl App {
         // nobody can see is indistinguishable from a snap misfiring.
         let solids: Vec<SolidId> = self.solids.iter().map(|entry| entry.solid).collect();
         self.acquire.point(
-            &self.state.topology,
+            &self.state,
             &solids,
             &PointerView {
                 ray: &ray,

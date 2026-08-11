@@ -37,6 +37,13 @@
 //! skipped when a constraint is on: with Ortho armed, an endpoint off the axis is
 //! still reachable, exactly as in Rhino, because the snap outranks it.
 //!
+//! **What may be snapped to is the whole drawn document** (`3.12`): the solids
+//! the caller names *and* the curves it holds, gathered into one list and ranked
+//! once by `snap.rs`. That is what makes the oldest workflow in CAD — draw the
+//! setting-out grid, then build to it — possible at all, and it changes nothing
+//! above: a hit is a hit whatever produced it, and the precedence below is
+//! stated in terms of "a snap", never in terms of what was snapped to.
+//!
 //! # What the band says, and what it is worth typing along
 //!
 //! The same delta — base point to acquired point — answers two questions the
@@ -59,10 +66,11 @@ use glam::{DVec2, DVec3};
 
 use crate::camera::{OrbitCamera, Ray};
 use crate::command::constraint::Constraints;
+use crate::command::history::Snapshot;
 use crate::cplane::CPlane;
 use crate::kernel::geom::ray::ray_plane;
 use crate::kernel::tol::{unit, Tolerance};
-use crate::kernel::topo::{SolidId, Topology};
+use crate::kernel::topo::SolidId;
 use crate::model::unit::Unit;
 use crate::snap::{SnapHit, SnapKindSet, Snapper};
 
@@ -255,9 +263,17 @@ impl Acquire {
 
     /// Resolve the pointer to a world point.
     ///
-    /// `solids` is what the pointer may snap to — the drawn document, as the
-    /// caller knows it. `reference` is the point constraints measure from and
-    /// the point `Perpendicular`/`Tangent` are constructed from: it is
+    /// **`state` and `solids` together are what the pointer may snap to**: the
+    /// drawn document, as the caller knows it. The [`Snapshot`] carries both
+    /// halves of that document — the [`Topology`](crate::kernel::topo::Topology)
+    /// the solids resolve into and the drawn curves the document holds (`3.12`)
+    /// — while `solids` names the subset that is actually on screen, which only
+    /// the caller knows. Taking the state rather than a topology is what makes
+    /// the *next* kind of document geometry (points, text — `model/curve.rs`
+    /// names them) a field there and no change here (D12).
+    ///
+    /// `reference` is the point constraints measure from and the point
+    /// `Perpendicular`/`Tangent` are constructed from: it is
     /// `Session::last_point`, and `None` (the first pick of a command) means
     /// neither constraint applies, since there is nothing yet to be orthogonal
     /// to.
@@ -269,7 +285,7 @@ impl Acquire {
     /// substitute would be a point the user did not indicate.
     pub fn point(
         &self,
-        topo: &Topology,
+        state: &Snapshot,
         solids: &[SolidId],
         view: &PointerView<'_>,
         cplane: &CPlane,
@@ -278,7 +294,7 @@ impl Acquire {
     ) -> Option<Acquired> {
         // Object snaps first, and a hit ends it: see the module docs for why a
         // snapped point is never then constrained.
-        if let Some(hit) = self.snap(topo, solids, view, reference, tol) {
+        if let Some(hit) = self.snap(state, solids, view, reference, tol) {
             return Some(Acquired {
                 point: hit.point(),
                 snap: Some(hit),
@@ -289,18 +305,33 @@ impl Acquire {
         Some(Acquired { point, snap: None })
     }
 
-    /// The snap half alone, gathered over every shell of every solid.
+    /// The snap half alone, gathered over every shell of every solid **and
+    /// every curve the document holds** (`3.12`).
     ///
     /// Separate so the precedence in [`Acquire::point`] is one readable `if`,
     /// and so a caller that wants to highlight what it would snap to without
     /// acquiring anything has a way in.
+    ///
+    /// The two sources are handed to [`Snapper::snap`] together and ranked
+    /// once, which is where the reason lives: a curve `End` beats a solid
+    /// `Near` because every `End` beats every `Near`, not because linework is
+    /// preferred. **The curves are read from the document rather than copied**
+    /// — the walk is `Document::curves()`, so nothing here can go stale against
+    /// an edit, and the cost is the one the shell walk already pays per pointer
+    /// move.
+    ///
+    /// Which curves? All of them, where solids are filtered to what the caller
+    /// draws. That is not an inconsistency: a solid can be hidden or fail to
+    /// tessellate, so the caller's list is the only statement of what is on
+    /// screen, while a drawn curve is drawn straight from this document every
+    /// frame and there is no second list to disagree with.
     ///
     /// A dead `SolidId` is skipped, not propagated: the same rule
     /// [`Snapper::snap`] applies to a dead shell, and for the same reason — a
     /// stale handle must not stop the pointer snapping to the rest of the model.
     pub fn snap(
         &self,
-        topo: &Topology,
+        state: &Snapshot,
         solids: &[SolidId],
         view: &PointerView<'_>,
         reference: Option<DVec3>,
@@ -311,12 +342,13 @@ impl Acquire {
         }
         let shells: Vec<_> = solids
             .iter()
-            .filter_map(|&solid| topo.solid(solid))
+            .filter_map(|&solid| state.topology.solid(solid))
             .flat_map(|solid| solid.shells().collect::<Vec<_>>())
             .collect();
         self.snapper.snap(
-            topo,
+            &state.topology,
             &shells,
+            state.document.curves(),
             view.ray,
             view.camera,
             view.viewport_height_px,
@@ -546,7 +578,9 @@ mod tests {
     use crate::camera::Projection;
     use crate::kernel::ops::extrude::{extrude, Profile};
     use crate::kernel::topo::id::FeatureId;
-    use crate::snap::SnapKind;
+    use crate::kernel::topo::Topology;
+    use crate::model::DrawnCurve;
+    use crate::snap::{SnapKind, SnapSource};
 
     const HEIGHT_PX: f64 = 800.0;
     const WIDTH_PX: f64 = 1200.0;
@@ -572,8 +606,12 @@ mod tests {
     /// A 4 x 4 x 3 m box with its base on the world XY plane and its near-lower
     /// corner at the origin, so every corner is a round number and an `End`
     /// candidate sits exactly at `(0, 0, 0)`.
-    fn box_topology() -> (Topology, Vec<SolidId>) {
-        let mut topo = Topology::new();
+    ///
+    /// Returned inside a [`Snapshot`] because that is what the acquisition loop
+    /// takes: the live model, whose *other* half — the drawn curves — is what
+    /// `3.12` added as a second snap source.
+    fn box_topology() -> (Snapshot, Vec<SolidId>) {
+        let mut topology = Topology::new();
         let ring = [
             DVec3::new(0.0, 0.0, 0.0),
             DVec3::new(4.0, 0.0, 0.0),
@@ -581,14 +619,27 @@ mod tests {
             DVec3::new(0.0, 4.0, 0.0),
         ];
         let solid = extrude(
-            &mut topo,
+            &mut topology,
             &Profile::polygon(&ring, &[]),
             DVec3::Z * 3.0,
             FeatureId::new(1),
             &tol(),
         )
         .expect("a box extrudes");
-        (topo, vec![solid])
+        (
+            Snapshot {
+                topology,
+                ..Default::default()
+            },
+            vec![solid],
+        )
+    }
+
+    /// Draw `points` into `state`'s document, the way a completed `Polyline`
+    /// leaves one behind — the second snap source, as the pointer will find it.
+    fn draw(state: &mut Snapshot, points: Vec<DVec3>) {
+        let curve = DrawnCurve::polyline(points, &tol()).expect("finite, distinct corners");
+        state.document.add_curve(curve);
     }
 
     /// A camera looking at `target` from far enough away that the whole box is
@@ -635,14 +686,14 @@ mod tests {
     /// every dimension read off it afterwards.
     #[test]
     fn a_snapped_corner_is_the_corner_exactly() {
-        let (topo, solids) = box_topology();
+        let (state, solids) = box_topology();
         let corner = DVec3::new(4.0, 4.0, 3.0);
         let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
         let ray = ray_at(&camera, corner, DVec2::new(3.0, -2.0));
 
         let acquired = Acquire::new()
             .point(
-                &topo,
+                &state,
                 &solids,
                 &view(&ray, &camera),
                 &CPlane::world(),
@@ -659,13 +710,112 @@ mod tests {
         );
     }
 
+    /// **`3.12`, end to end: a setting-out polyline can be built to.** The
+    /// pointer a few pixels off a drawn corner acquires that corner exactly,
+    /// with the hit naming the curve — the workflow that did not exist while
+    /// the snapper walked solids only, because a curve drawn on the CPlane
+    /// resolved to the CPlane point under the cursor and nothing else.
+    #[test]
+    fn a_drawn_corner_is_acquired_exactly_and_names_its_curve() {
+        let (mut state, solids) = box_topology();
+        // A grid line well clear of the box, so nothing else is in range.
+        let corner = DVec3::new(-6.0, 2.0, 0.0);
+        draw(&mut state, vec![corner, corner + DVec3::Y * 5.0]);
+        let curve = state
+            .document
+            .curves()
+            .next()
+            .map(|(id, _)| id)
+            .expect("the curve just drawn");
+
+        let camera = camera_on(DVec3::new(-4.0, 2.0, 0.0));
+        let ray = ray_at(&camera, corner, DVec2::new(3.0, -2.0));
+        let acquired = Acquire::new()
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the pointer is over the linework");
+
+        assert_eq!(acquired.point(), corner, "exactly, not nearly");
+        let hit = acquired.snap().expect("a snap, not a CPlane point");
+        assert_eq!(hit.kind(), SnapKind::End);
+        assert_eq!(hit.source(), SnapSource::Curve(curve));
+    }
+
+    /// The midpoint of a drawn segment is acquirable too, which is the other
+    /// half of "build to the grid": `Mid` outranks the `Near` that is exactly
+    /// under the cursor, across the source boundary as within it.
+    #[test]
+    fn a_drawn_segment_offers_its_midpoint_over_its_own_near() {
+        let (mut state, solids) = box_topology();
+        let (from, to) = (DVec3::new(-6.0, 0.0, 0.0), DVec3::new(-6.0, 4.0, 0.0));
+        draw(&mut state, vec![from, to]);
+        let middle = 0.5 * (from + to);
+
+        let camera = camera_on(middle);
+        let ray = ray_at(&camera, middle, DVec2::new(2.0, 0.0));
+        let mut acquire = Acquire::new();
+        acquire.set_snap_kinds(SnapKindSet::ALL);
+
+        let acquired = acquire
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the pointer is over the linework");
+        assert_eq!(acquired.point(), middle);
+        assert_eq!(
+            acquired.snap().map(|hit| hit.kind()),
+            Some(SnapKind::Mid),
+            "Near is under the cursor and still loses, exactly as on a solid"
+        );
+    }
+
+    /// **The regression the second source owes.** Linework nowhere near the
+    /// pointer changes nothing: the same aim at the same box corner acquires
+    /// the same point, by the same kind, with the same source.
+    #[test]
+    fn linework_out_of_range_changes_no_solid_snap() {
+        let (mut state, solids) = box_topology();
+        let corner = DVec3::new(4.0, 4.0, 3.0);
+        let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
+        let ray = ray_at(&camera, corner, DVec2::new(3.0, -2.0));
+        let acquire = Acquire::new();
+        let aim = |state: &Snapshot| {
+            acquire.point(
+                state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+        };
+
+        let before = aim(&state).expect("the pointer is over the model");
+        draw(
+            &mut state,
+            vec![DVec3::new(-30.0, -30.0, 0.0), DVec3::new(-30.0, -20.0, 0.0)],
+        );
+        assert_eq!(aim(&state), Some(before), "a distant curve moved the pick");
+    }
+
     /// Rhino's precedence, and the reason this module exists: Ortho does **not**
     /// get to move a point the user snapped to. Deleting the early return in
     /// `point` turns this red — the corner would be pulled onto the X axis
     /// through the reference and land somewhere on neither.
     #[test]
     fn an_object_snap_outranks_ortho() {
-        let (topo, solids) = box_topology();
+        let (state, solids) = box_topology();
         let corner = DVec3::new(4.0, 4.0, 3.0);
         let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
         let ray = ray_at(&camera, corner, DVec2::ZERO);
@@ -679,7 +829,7 @@ mod tests {
 
         let acquired = acquire
             .point(
-                &topo,
+                &state,
                 &solids,
                 &view(&ray, &camera),
                 &CPlane::world(),
@@ -701,7 +851,7 @@ mod tests {
     /// CPlane axis, so one of the two in-plane offsets is zero.
     #[test]
     fn a_free_pointer_lands_on_the_cplane_and_ortho_applies() {
-        let (topo, solids) = box_topology();
+        let (state, solids) = box_topology();
         let cplane = CPlane::world();
         let camera = camera_on(DVec3::new(2.0, 2.0, 0.0));
         // Well away from the box, so no snap is in range.
@@ -711,7 +861,7 @@ mod tests {
 
         let free = Acquire::new()
             .point(
-                &topo,
+                &state,
                 &solids,
                 &view(&ray, &camera),
                 &cplane,
@@ -729,7 +879,7 @@ mod tests {
         ortho.constraints_mut().set_ortho(true);
         let pulled = ortho
             .point(
-                &topo,
+                &state,
                 &solids,
                 &view(&ray, &camera),
                 &cplane,
@@ -752,7 +902,7 @@ mod tests {
     /// this is the acquisition loop honouring it.
     #[test]
     fn the_first_pick_of_a_command_is_unconstrained() {
-        let (topo, solids) = box_topology();
+        let (state, solids) = box_topology();
         let cplane = CPlane::world();
         let camera = camera_on(DVec3::new(2.0, 2.0, 0.0));
         let ray = ray_at(&camera, DVec3::new(-30.0, -8.0, 0.0), DVec2::ZERO);
@@ -760,9 +910,9 @@ mod tests {
         let mut acquire = Acquire::new();
         acquire.constraints_mut().set_ortho(true);
         let with_reference =
-            acquire.point(&topo, &solids, &view(&ray, &camera), &cplane, None, &tol());
+            acquire.point(&state, &solids, &view(&ray, &camera), &cplane, None, &tol());
         let unconstrained =
-            Acquire::new().point(&topo, &solids, &view(&ray, &camera), &cplane, None, &tol());
+            Acquire::new().point(&state, &solids, &view(&ray, &camera), &cplane, None, &tol());
 
         assert_eq!(
             with_reference.map(|a| a.point()),
@@ -775,7 +925,7 @@ mod tests {
     /// that hit a corner above now falls through to the CPlane.
     #[test]
     fn empty_snap_kinds_disarm_the_snap_entirely() {
-        let (topo, solids) = box_topology();
+        let (state, solids) = box_topology();
         let corner = DVec3::new(4.0, 4.0, 3.0);
         let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
         let ray = ray_at(&camera, corner, DVec2::ZERO);
@@ -784,7 +934,7 @@ mod tests {
         acquire.set_snap_kinds(SnapKindSet::EMPTY);
         let acquired = acquire
             .point(
-                &topo,
+                &state,
                 &solids,
                 &view(&ray, &camera),
                 &CPlane::world(),
@@ -803,7 +953,7 @@ mod tests {
     /// edge-on, which reads as a bug in the tool rather than in the view.
     #[test]
     fn an_edge_on_ray_acquires_nothing() {
-        let (topo, solids) = box_topology();
+        let (state, solids) = box_topology();
         let mut camera = camera_on(DVec3::ZERO);
         // Looking along the plane: the eye is level with it and aimed across it.
         camera.set_standard_view(crate::camera::StandardView::Front);
@@ -820,7 +970,14 @@ mod tests {
         acquire.set_snap_kinds(SnapKindSet::EMPTY);
 
         assert_eq!(
-            acquire.point(&topo, &solids, &view(&ray, &camera), &edge_on, None, &tol()),
+            acquire.point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &edge_on,
+                None,
+                &tol()
+            ),
             None
         );
     }
@@ -830,7 +987,7 @@ mod tests {
     /// mirror the point to the opposite side of the model.
     #[test]
     fn a_plane_behind_the_pointer_acquires_nothing() {
-        let (topo, solids) = box_topology();
+        let (state, solids) = box_topology();
         let mut camera = camera_on(DVec3::ZERO);
         camera.set_projection(Projection::Perspective);
         let aspect = WIDTH_PX / HEIGHT_PX;
@@ -844,7 +1001,7 @@ mod tests {
         let mut acquire = Acquire::new();
         acquire.set_snap_kinds(SnapKindSet::EMPTY);
         assert_eq!(
-            acquire.point(&topo, &solids, &view(&ray, &camera), &behind, None, &tol()),
+            acquire.point(&state, &solids, &view(&ray, &camera), &behind, None, &tol()),
             None
         );
     }
@@ -1150,7 +1307,7 @@ mod tests {
     /// tuned to, so with the ratio recorded the same aim snaps.
     #[test]
     fn a_hidpi_display_captures_the_same_screen_distance() {
-        let (topo, solids) = box_topology();
+        let (state, solids) = box_topology();
         let corner = DVec3::new(4.0, 4.0, 3.0);
         let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
         let ray = ray_at(&camera, corner, DVec2::new(15.0, 0.0));
@@ -1158,7 +1315,7 @@ mod tests {
         let mut acquire = Acquire::new();
         let missed = acquire
             .point(
-                &topo,
+                &state,
                 &solids,
                 &view(&ray, &camera),
                 &CPlane::world(),
@@ -1174,7 +1331,7 @@ mod tests {
         acquire.set_device_pixel_ratio(2.0);
         let snapped = acquire
             .point(
-                &topo,
+                &state,
                 &solids,
                 &view(&ray, &camera),
                 &CPlane::world(),

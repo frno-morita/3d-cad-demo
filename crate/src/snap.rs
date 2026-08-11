@@ -1,6 +1,6 @@
 //! Object snaps and drawing constraints. Owned by task `3.0`.
 //!
-//! Candidates come from topology, not from a mesh: arc centres, quadrants and
+//! Candidates come from geometry, not from a mesh: arc centres, quadrants and
 //! tangents are derived **exactly** from `Arc`. Ranking is Rhino's — snap-kind
 //! priority first, then pixel distance, so `End` beats `Near` at equal distance.
 //!
@@ -12,11 +12,35 @@
 //!
 //! # Two halves, and the camera lives in only one
 //!
-//! [`Snapper::shell_candidates`] / [`Snapper::edge_candidates`] answer *what
-//! could be snapped to*, from the topology alone; [`Snapper::best`] answers
-//! *which one the pointer is on*, and is the only half that needs a camera.
-//! Splitting them is what lets the geometry be tested without a viewport, and
-//! lets a caller gather candidates from several shells and rank them once.
+//! [`Snapper::shell_candidates`] / [`Snapper::edge_candidates`] /
+//! [`Snapper::curve_candidates`] answer *what could be snapped to*, from the
+//! geometry alone; [`Snapper::best`] answers *which one the pointer is on*, and
+//! is the only half that needs a camera. Splitting them is what lets the
+//! geometry be tested without a viewport, and lets a caller gather candidates
+//! from several sources and rank them once.
+//!
+//! # Two sources, one ranking (`3.12`)
+//!
+//! A solid's [`Topology`] is not the only thing on screen: since `3.5` a drawn
+//! [`DrawnCurve`] is a document object that renders and saves, and the oldest
+//! workflow in CAD is to draw the setting-out grid first and build to it. So
+//! [`Snapper::curve_candidates`] generates from the document's curves what
+//! [`Snapper::shell_candidates`] generates from a shell, into the **same list**,
+//! ranked by the **same rule** — a curve `End` therefore beats a solid `Near`
+//! exactly as a solid `End` does, and a hit is a hit whatever produced it.
+//!
+//! What differs is only what the geometry offers. A polyline segment is a
+//! straight line, so it yields what a straight edge yields (`Mid`, `Near`, and
+//! `Perpendicular` given a reference) and nothing arc-derived; that is not a
+//! second policy but the same [`Snapper::push_curve`] body, which is why
+//! adding the source could not change what a solid answers. `End` is the one
+//! kind neither source takes from the curve geometry: it names an *entity* —
+//! a `Vertex` for a shell, a picked corner for a polyline — so each generator
+//! emits it once per distinct entity rather than once per use, and an interior
+//! corner of a polyline is an `End` for the same reason Rhino makes it one.
+//!
+//! Gathering order is shells, then curves in arena order; ties inside one kind
+//! and one pixel distance therefore go to the solid, deterministically.
 //!
 //! # Strict kind priority is not a preference — it is what makes six of the
 //! seven kinds reachable
@@ -68,10 +92,11 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use glam::DVec3;
 
 use crate::camera::{OrbitCamera, Ray};
-use crate::kernel::geom::Arc;
+use crate::kernel::geom::{Arc, Line3};
 use crate::kernel::geotrait::ParametricCurve;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{Curve, EdgeId, ShellId, Topology, VertexId};
+use crate::model::{DrawnCurve, DrawnCurveId};
 use crate::pick::{ray_point_distance, ray_segment_nearest};
 
 /// Samples used to bracket the nearest point of an arc to the pointer ray.
@@ -269,8 +294,17 @@ impl FromIterator<SnapKind> for SnapKindSet {
 pub enum SnapSource {
     /// An `End` candidate: the vertex itself.
     Vertex(VertexId),
-    /// Everything else: the edge whose geometry produced the point.
+    /// Everything else on a solid: the edge whose geometry produced the point.
     Edge(EdgeId),
+    /// A drawn curve (`3.12`) — every kind it offers, corners included.
+    ///
+    /// The curve and not a part of it, because a
+    /// [`DrawnCurveId`] **is** the identity of a drawn curve (invariant 7)
+    /// while a corner and a segment are positions within one, and a position is
+    /// what the arena reshuffles. `pick::CurveHit` carries a segment index for
+    /// its own caller; naming one here would make every `End` at an interior
+    /// corner pick arbitrarily between the two segments that meet there.
+    Curve(DrawnCurveId),
 }
 
 /// One place the pointer could snap to.
@@ -471,6 +505,61 @@ impl Snapper {
         Some(out)
     }
 
+    /// Every candidate one **drawn curve** offers (`3.12`).
+    ///
+    /// The document's half of the source list, and deliberately the same shape
+    /// as [`Snapper::shell_candidates`]: `End` once per distinct corner, then
+    /// every segment through the generator a solid's edges already run
+    /// ([`Snapper::push_curve`]), so the two sources cannot rank differently or
+    /// disagree about what a straight line offers.
+    ///
+    /// **Every corner is an `End`, not only the two extremities.** An interior
+    /// corner is where two segments meet, so it is the end of each of them, and
+    /// Rhino's `End` snaps to it — a setting-out polyline whose intermediate
+    /// picks could not be built to would be half a grid. Emitted once per
+    /// corner rather than once per segment use, the way a shared vertex is.
+    ///
+    /// **No `Vec` of geometry is retained**: the corners are read from the
+    /// document's own [`Polyline`](crate::model::Polyline) and only the
+    /// candidate points are kept, so nothing here is a second copy of the curve
+    /// that could go stale against an edit.
+    ///
+    /// Infallible where the shell walk is not: the caller has already resolved
+    /// the handle to a live [`DrawnCurve`], and a curve carries no second
+    /// handle that could be dead. A curve is never *degenerate* either —
+    /// [`DrawnCurve::polyline`] refuses a collapsed segment at the join band —
+    /// but the shared generator still checks, because it is the same body an
+    /// edge runs.
+    pub fn curve_candidates(
+        &self,
+        curve: DrawnCurveId,
+        drawn: &DrawnCurve,
+        ray: &Ray,
+        reference: Option<DVec3>,
+        tol: &Tolerance,
+    ) -> Vec<SnapCandidate> {
+        // Irrefutable today, and written so that the day `DrawnCurve::Arc` is
+        // minted this stops compiling — the guard `draw_curves`, `App::curve_at`
+        // and the marquee all keep, and here for a sharper reason still: an arc
+        // read as its defining corners would offer a `Mid` that is not on the
+        // curve and no `Center` at all, which is a snap that lands where nothing
+        // is drawn.
+        let DrawnCurve::Polyline(polyline) = drawn;
+        let source = SnapSource::Curve(curve);
+        let mut out = Vec::new();
+        if self.kinds.contains(SnapKind::End) {
+            for &point in polyline.points() {
+                push(&mut out, SnapKind::End, point, source);
+            }
+        }
+        let per_segment = self.kinds.without(SnapKind::End);
+        for (start, end) in polyline.segments() {
+            let segment = Curve::Line(Line3::new(start, end));
+            self.push_curve(&mut out, &segment, source, per_segment, ray, reference, tol);
+        }
+        out
+    }
+
     /// Rank `candidates` and return the one the pointer is on.
     ///
     /// The only camera-aware half of the module. For each candidate the world
@@ -520,34 +609,53 @@ impl Snapper {
         best
     }
 
-    /// Gather over `shells` and rank in one call: the shape a pointer-move
-    /// handler wants.
+    /// Gather over `shells` **and** `curves`, then rank once: the shape a
+    /// pointer-move handler wants.
+    ///
+    /// The two sources are merged before [`Snapper::best`] sees them rather than
+    /// ranked separately and compared afterwards, and that is the whole of
+    /// `3.12`'s decision: a second ranking would need a rule for which winner
+    /// wins, and any such rule is a preference for one kind of geometry that
+    /// [`SnapKind::priority`] does not express. Merged, a curve `End` beats a
+    /// solid `Near` for the reason every `End` beats every `Near`.
+    ///
+    /// `curves` is the document's own iterator — `Document::curves()` yields
+    /// exactly this pair — so no copy of the linework is made or kept.
     ///
     /// A shell whose handles are dead is **skipped**, not propagated as a
     /// failure: a stale selection must not stop the pointer snapping to the rest
     /// of the model. Call [`Snapper::shell_candidates`] directly to see that
-    /// failure.
+    /// failure. A curve needs no such rule: the caller iterating the document
+    /// holds live curves by construction.
     #[allow(clippy::too_many_arguments)]
-    pub fn snap(
+    pub fn snap<'c, C>(
         &self,
         topo: &Topology,
         shells: &[ShellId],
+        curves: C,
         ray: &Ray,
         camera: &OrbitCamera,
         viewport_height_px: f64,
         reference: Option<DVec3>,
         tol: &Tolerance,
-    ) -> Option<SnapHit> {
+    ) -> Option<SnapHit>
+    where
+        C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
+    {
         let mut candidates = Vec::new();
         for &shell in shells {
             if let Some(found) = self.shell_candidates(topo, shell, ray, reference, tol) {
                 candidates.extend(found);
             }
         }
+        for (id, curve) in curves {
+            candidates.extend(self.curve_candidates(id, curve, ray, reference, tol));
+        }
         self.best(&candidates, ray, camera, viewport_height_px)
     }
 
-    /// The per-edge generator both public entry points run.
+    /// The per-edge generator both topology entry points run: the edge's own
+    /// `End`s, then [`Snapper::push_curve`] for everything its geometry offers.
     ///
     /// `kinds` is passed rather than read from `self` so that
     /// [`Snapper::shell_candidates`] can turn `End` off for the edge pass having
@@ -573,13 +681,51 @@ impl Snapper {
             }
         }
 
-        let source = SnapSource::Edge(edge);
+        self.push_curve(
+            out,
+            curve,
+            SnapSource::Edge(edge),
+            kinds,
+            ray,
+            reference,
+            tol,
+        );
+        Some(())
+    }
+
+    /// Everything a piece of **curve geometry** offers, `End` excepted: the one
+    /// body a solid's edge and a drawn curve's segment both run (`3.12`).
+    ///
+    /// Shared rather than copied, and that is what makes "the two sources rank
+    /// the same" a property of the code instead of a claim about it: a change to
+    /// what a straight line offers reaches both callers or neither. `End` is
+    /// **not** here because it names an entity rather than a point on the
+    /// geometry — a `Vertex` for an edge, a picked corner for a polyline — and
+    /// each caller emits it once per distinct entity, which is a fact only the
+    /// caller has.
+    ///
+    /// What a caller gets therefore depends on the geometry and not on where it
+    /// came from: `Center`, `Quadrant` and `Tangent` exist only for an `Arc`, so
+    /// today's polyline segment offers `Mid`, `Near` and — given a reference —
+    /// `Perpendicular`, exactly as a straight edge does.
+    ///
+    /// A **degenerate** curve yields nothing here: its midpoint, quadrants and
+    /// feet are all one point, which the caller's `End` has already reported.
+    /// Not an error — for an edge `validate` is where that is a finding, and a
+    /// [`DrawnCurve`]'s constructors refuse one outright.
+    #[allow(clippy::too_many_arguments)]
+    fn push_curve(
+        &self,
+        out: &mut Vec<SnapCandidate>,
+        curve: &Curve,
+        source: SnapSource,
+        kinds: SnapKindSet,
+        ray: &Ray,
+        reference: Option<DVec3>,
+        tol: &Tolerance,
+    ) {
         if curve.is_degenerate(tol) {
-            // An edge collapsed to a point has no curve-derived candidate: its
-            // midpoint, quadrants and feet are all the same point, which `End`
-            // already reported. Not an error — `validate` is where a degenerate
-            // edge is a finding.
-            return Some(());
+            return;
         }
 
         if kinds.contains(SnapKind::Mid) {
@@ -618,8 +764,6 @@ impl Snapper {
                 push(out, SnapKind::Near, point, source);
             }
         }
-
-        Some(())
     }
 }
 
@@ -843,9 +987,9 @@ fn nearest_arc_parameter(arc: &Arc, ray: &Ray) -> f64 {
 mod tests {
     use super::*;
     use crate::camera::Projection;
-    use crate::kernel::geom::Line3;
     use crate::kernel::topo::id::{EntityId, FaceRole, FeatureId, NameRole, PersistentName};
     use crate::kernel::topo::{test_shapes, TopoHandle};
+    use crate::model::Document;
 
     /// Distance assertions use a margin rather than the tolerance boundary; see
     /// the `0.1` session-log entry in `PLAN.md`.
@@ -929,6 +1073,29 @@ mod tests {
         let (start, end) = arc.parameter_range();
         let (a, b) = (arc.subs(start), arc.subs(end));
         lone_edge(Curve::Arc(arc), a, b)
+    }
+
+    /// The source a solids-only query passes: no drawn curves at all.
+    ///
+    /// Written out rather than inlined so that the regression tests below say
+    /// what they are testing — `3.12` added the second source, and "the ranking
+    /// over solids alone is unmoved" is only a claim if the empty case is named.
+    fn no_curves() -> std::iter::Empty<(DrawnCurveId, &'static DrawnCurve)> {
+        std::iter::empty()
+    }
+
+    /// A drawn curve in a real [`Document`], which is where a
+    /// [`DrawnCurveId`] comes from — minting one by hand would test a handle
+    /// nothing produced.
+    fn drawn(points: Vec<DVec3>, closed: bool) -> (Document, DrawnCurveId) {
+        let curve = match closed {
+            true => DrawnCurve::closed_polyline(points, &tol()),
+            false => DrawnCurve::polyline(points, &tol()),
+        }
+        .expect("finite, distinct corners");
+        let mut document = Document::default();
+        let id = document.add_curve(curve);
+        (document, id)
     }
 
     fn kinds_of(candidates: &[SnapCandidate], kind: SnapKind) -> Vec<SnapCandidate> {
@@ -1603,7 +1770,16 @@ mod tests {
         let ray = Ray::new(DVec3::new(20.0, corner.y - 0.03, corner.z), -DVec3::X)
             .expect("unit direction");
         let hit = all_kinds()
-            .snap(&topo, &[shell], &ray, &camera, 1000.0, None, &tol())
+            .snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                1000.0,
+                None,
+                &tol(),
+            )
             .expect("a hit");
         assert_eq!(hit.kind(), SnapKind::End);
         assert_eq!(hit.point(), corner);
@@ -1626,8 +1802,351 @@ mod tests {
             .shell_candidates(&topo, shell, &ray, None, &tol())
             .is_none());
         assert!(snapper
-            .snap(&topo, &[shell], &ray, &camera, 900.0, None, &tol())
+            .snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol()
+            )
             .is_none());
+    }
+
+    // -- drawn curves as a second source (`3.12`) ---------------------------
+
+    /// What a drawn polyline offers, kind by kind and point by point: an `End`
+    /// at **every** corner, a `Mid` and a `Near` per segment, and nothing
+    /// arc-derived. Every point is exact — a polyline segment is a `Line3`, so
+    /// its midpoint is the average of two picked corners and no sampling is
+    /// involved.
+    ///
+    /// The interior corner is the assertion that matters: it is the end of two
+    /// segments, so a setting-out polyline whose intermediate picks offered no
+    /// `End` would be half a grid.
+    #[test]
+    fn a_drawn_polyline_offers_an_end_at_every_corner_and_a_mid_per_segment() {
+        let corners = vec![
+            DVec3::new(0.0, -2.0, 0.0),
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.0, 2.0, 1.0),
+        ];
+        let (document, id) = drawn(corners.clone(), false);
+        let ray = Ray::new(DVec3::new(6.0, 0.5, 0.0), -DVec3::X).expect("unit direction");
+        let candidates = all_kinds().curve_candidates(
+            id,
+            document.curve(id).expect("the curve just added"),
+            &ray,
+            Some(DVec3::new(4.0, 4.0, 0.0)),
+            &tol(),
+        );
+
+        let ends = kinds_of(&candidates, SnapKind::End);
+        assert_eq!(ends.len(), 3, "one per corner, the interior one included");
+        assert_eq!(
+            ends.iter().map(|c| c.point).collect::<Vec<_>>(),
+            corners,
+            "in pick order, and exactly the points that were picked"
+        );
+
+        let mids = kinds_of(&candidates, SnapKind::Mid);
+        assert_eq!(mids.len(), 2, "one per segment");
+        assert_eq!(mids[0].point, DVec3::new(0.0, -1.0, 0.0));
+        assert_eq!(mids[1].point, DVec3::new(0.0, 1.0, 0.5));
+
+        assert_eq!(
+            kinds_of(&candidates, SnapKind::Near).len(),
+            2,
+            "one per segment, the same way a solid offers one per edge"
+        );
+        for arc_derived in [SnapKind::Center, SnapKind::Quadrant, SnapKind::Tangent] {
+            assert!(
+                kinds_of(&candidates, arc_derived).is_empty(),
+                "a polyline has no arc, so it offers no {arc_derived:?}"
+            );
+        }
+        assert!(
+            candidates.iter().all(|c| c.source == SnapSource::Curve(id)),
+            "every candidate names the curve it came from"
+        );
+    }
+
+    /// A closed ring closes its candidates too: each corner is one `End` and
+    /// not two, and the closing side has a `Mid` like every other segment —
+    /// which is the arm `Polyline::segments` supplies and a per-corner walk
+    /// would drop.
+    #[test]
+    fn a_closed_ring_reports_each_corner_once_and_offers_the_closing_side() {
+        let corners = vec![
+            DVec3::new(0.0, -1.0, -1.0),
+            DVec3::new(0.0, 1.0, -1.0),
+            DVec3::new(0.0, 1.0, 1.0),
+            DVec3::new(0.0, -1.0, 1.0),
+        ];
+        let (document, id) = drawn(corners.clone(), true);
+        let ray = Ray::new(DVec3::new(6.0, 0.0, 0.0), -DVec3::X).expect("unit direction");
+        let candidates = all_kinds().curve_candidates(
+            id,
+            document.curve(id).expect("the ring just added"),
+            &ray,
+            None,
+            &tol(),
+        );
+
+        let ends = kinds_of(&candidates, SnapKind::End);
+        assert_eq!(ends.len(), 4, "four corners, not eight segment ends");
+        let mids = kinds_of(&candidates, SnapKind::Mid);
+        assert_eq!(mids.len(), 4, "four sides, the closing one included");
+        assert_eq!(
+            mids[3].point,
+            DVec3::new(0.0, -1.0, 0.0),
+            "and the last of them halves the closing side"
+        );
+    }
+
+    /// **The merge, and the reason it is a merge.** A solid offers a `Near`
+    /// exactly under the pointer while a drawn corner sits half a pick radius
+    /// away, and the corner wins — kind before distance, across sources, for
+    /// the reason `End` beats `Near` within one.
+    ///
+    /// Ranking the two sources separately and comparing the winners would need
+    /// a rule for which source outranks which, and there is no such rule to be
+    /// had: this test is what a second ranking would break.
+    #[test]
+    fn a_curve_end_beats_a_solid_near_that_is_nearer_in_pixels() {
+        let (topo, solid) = test_shapes::box_solid(2.0, 2.0, 2.0);
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let camera = camera(20.0, Projection::Perspective);
+        // Along the box's (2, 2) vertical edge, so the solid's `Near` lands
+        // exactly on the pointer and its `End`s are a metre away — well outside
+        // the capture radius at this distance.
+        let ray = Ray::new(DVec3::new(20.0, 2.0, 1.0), -DVec3::X).expect("unit direction");
+        let snapper = Snapper::new(SnapKindSet::EMPTY.with(SnapKind::End).with(SnapKind::Near));
+
+        let solids_only = snapper
+            .snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+            )
+            .expect("the edge is under the pointer");
+        assert_eq!(solids_only.kind(), SnapKind::Near);
+        assert!(
+            solids_only.distance_px() < EPS,
+            "the solid candidate is exactly on the ray: {}",
+            solids_only.distance_px()
+        );
+
+        // A drawn corner half a pick radius off that same aim, measured at its
+        // own depth — the only scale `best` will compare it at.
+        let at = DVec3::new(5.0, 2.0, 1.0);
+        let per_metre = camera
+            .pixels_per_metre_at(at, 900.0)
+            .expect("a usable pixel scale");
+        let corner = at + DVec3::Y * (snapper.radius_px() * 0.5 / per_metre);
+        let (document, id) = drawn(vec![corner, corner + DVec3::Z * 3.0], false);
+
+        let merged = snapper
+            .snap(
+                &topo,
+                &[shell],
+                document.curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+            )
+            .expect("both sources are in range");
+        assert_eq!(merged.kind(), SnapKind::End);
+        assert_eq!(merged.point(), corner, "exactly the corner that was picked");
+        assert_eq!(merged.source(), SnapSource::Curve(id));
+        assert!(
+            merged.distance_px() > solids_only.distance_px(),
+            "and it won from further away: {} vs {}",
+            merged.distance_px(),
+            solids_only.distance_px()
+        );
+    }
+
+    /// **The regression the new source owes.** A document full of linework the
+    /// pointer is nowhere near changes nothing about a solid snap: same hit,
+    /// same kind, same pixel distance, same source.
+    #[test]
+    fn a_curve_out_of_range_leaves_the_solid_ranking_exactly_as_it_was() {
+        let (topo, solid) = test_shapes::box_solid(2.0, 2.0, 2.0);
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let corner = DVec3::new(0.0, 2.0, 2.0);
+        let camera = camera(20.0, Projection::Perspective);
+        let ray = Ray::new(DVec3::new(20.0, corner.y - 0.03, corner.z), -DVec3::X)
+            .expect("unit direction");
+        let snapper = all_kinds();
+        // An empty document is what "no curves" is at the call site, so the
+        // comparison is the production path run twice rather than two paths.
+        let gather = |document: &Document| {
+            snapper.snap(
+                &topo,
+                &[shell],
+                document.curves(),
+                &ray,
+                &camera,
+                1000.0,
+                Some(DVec3::new(9.0, 9.0, 9.0)),
+                &tol(),
+            )
+        };
+
+        let before = gather(&Document::default()).expect("the corner is under the pointer");
+        let (document, _) = drawn(
+            vec![DVec3::new(0.0, -40.0, -40.0), DVec3::new(0.0, -40.0, 40.0)],
+            false,
+        );
+        assert_eq!(
+            gather(&document),
+            Some(before),
+            "linework off the far side of the screen moved the ranking"
+        );
+    }
+
+    /// A tie between the two sources goes to the solid, because shells are
+    /// gathered first and [`Snapper::best`] keeps the earlier candidate. Pinned
+    /// on the one configuration where the tie is exact — a drawn corner sitting
+    /// on a box corner, so the two candidates are the same kind at the same
+    /// point and therefore at the same pixel distance.
+    #[test]
+    fn a_curve_candidate_tied_with_a_solid_one_loses_to_the_solid() {
+        let (topo, solid) = test_shapes::box_solid(2.0, 2.0, 2.0);
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let corner = DVec3::new(0.0, 2.0, 2.0);
+        let camera = camera(20.0, Projection::Perspective);
+        let ray = Ray::new(DVec3::new(20.0, corner.y - 0.03, corner.z), -DVec3::X)
+            .expect("unit direction");
+        let (document, _) = drawn(vec![corner, corner + DVec3::X * 3.0], false);
+
+        let hit = all_kinds()
+            .snap(
+                &topo,
+                &[shell],
+                document.curves(),
+                &ray,
+                &camera,
+                1000.0,
+                None,
+                &tol(),
+            )
+            .expect("a hit");
+        assert_eq!(hit.point(), corner);
+        assert!(
+            matches!(hit.source(), SnapSource::Vertex(_)),
+            "the solid was gathered first, so it keeps the tie"
+        );
+    }
+
+    /// `Near` is a lower bound over a drawn curve exactly as it is over an
+    /// edge: nothing else the curve offers can be nearer the pointer, which is
+    /// why the strict kind priority is what makes `End` and `Mid` reachable on
+    /// linework at all.
+    #[test]
+    fn near_is_a_lower_bound_on_every_other_candidate_of_a_drawn_curve() {
+        let (document, id) = drawn(
+            vec![
+                DVec3::new(0.0, -1.5, -0.5),
+                DVec3::new(0.0, 0.0, 0.5),
+                DVec3::new(0.0, 1.5, -0.5),
+            ],
+            false,
+        );
+        let curve = document.curve(id).expect("the curve just added");
+        let snapper = all_kinds();
+        let reference = Some(DVec3::new(3.0, 4.0, 0.0));
+
+        for i in -4i32..=4 {
+            for j in -4i32..=4 {
+                let origin = DVec3::new(6.0, f64::from(i) * 0.4, f64::from(j) * 0.4);
+                let ray = Ray::new(origin, -DVec3::X).expect("unit direction");
+                let candidates = snapper.curve_candidates(id, curve, &ray, reference, &tol());
+                let nearest = kinds_of(&candidates, SnapKind::Near)
+                    .iter()
+                    .map(|c| ray_point_distance(&ray, c.point))
+                    .fold(f64::INFINITY, f64::min);
+                for candidate in &candidates {
+                    let d = ray_point_distance(&ray, candidate.point);
+                    assert!(
+                        nearest <= d + EPS,
+                        "{:?} at {d} beats Near at {nearest}",
+                        candidate.kind
+                    );
+                }
+            }
+        }
+    }
+
+    /// A drawn segment is a straight line, so it offers a `Perpendicular` from
+    /// a reference on the same terms a straight *edge* does — one shared
+    /// generator, so neither source can grow a kind the other lacks. Asserted
+    /// as the defining property, and refused where the foot falls off the end.
+    #[test]
+    fn a_perpendicular_to_a_drawn_segment_is_really_perpendicular() {
+        let (start, end) = (DVec3::new(0.0, -2.0, 0.0), DVec3::new(0.0, 2.0, 0.0));
+        let (document, id) = drawn(vec![start, end], false);
+        let curve = document.curve(id).expect("the curve just added");
+        let ray = Ray::new(DVec3::new(6.0, 0.0, 0.0), -DVec3::X).expect("unit direction");
+        let snapper = Snapper::new(SnapKindSet::EMPTY.with(SnapKind::Perpendicular));
+
+        let feet =
+            snapper.curve_candidates(id, curve, &ray, Some(DVec3::new(4.0, 0.5, 0.0)), &tol());
+        assert_eq!(feet.len(), 1, "a segment has at most one foot");
+        assert_eq!(feet[0].point, DVec3::new(0.0, 0.5, 0.0));
+        assert!(
+            (DVec3::new(4.0, 0.5, 0.0) - feet[0].point)
+                .dot(end - start)
+                .abs()
+                < EPS
+        );
+
+        // Off the end of the segment there is no foot, and an `End` wearing a
+        // `Perpendicular` label is not offered in its place.
+        assert!(snapper
+            .curve_candidates(id, curve, &ray, Some(DVec3::new(4.0, 9.0, 0.0)), &tol())
+            .is_empty());
+        // And with no reference at all, neither constructed kind is generated.
+        assert!(snapper
+            .curve_candidates(id, curve, &ray, None, &tol())
+            .is_empty());
+    }
+
+    /// The kind set filters the curve source exactly as it filters the
+    /// topology one — `EMPTY` is still how snapping is switched off, whatever
+    /// is drawn.
+    #[test]
+    fn the_kind_set_decides_what_a_curve_generates() {
+        let (document, id) = drawn(
+            vec![DVec3::new(0.0, -1.0, 0.0), DVec3::new(0.0, 1.0, 0.0)],
+            false,
+        );
+        let curve = document.curve(id).expect("the curve just added");
+        let ray = Ray::new(DVec3::new(6.0, 0.0, 0.0), -DVec3::X).expect("unit direction");
+
+        let only_ends = Snapper::new(SnapKindSet::EMPTY.with(SnapKind::End)).curve_candidates(
+            id,
+            curve,
+            &ray,
+            None,
+            &tol(),
+        );
+        assert_eq!(only_ends.len(), 2);
+        assert!(only_ends.iter().all(|c| c.kind == SnapKind::End));
+
+        assert!(Snapper::new(SnapKindSet::EMPTY)
+            .curve_candidates(id, curve, &ray, None, &tol())
+            .is_empty());
     }
 
     // -- settings -----------------------------------------------------------
