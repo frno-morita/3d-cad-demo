@@ -1,1 +1,1 @@
-TOOL-80	9	TOOL-78	scripts/task.sh,scripts/task_selftest.sh	mint burn <id> <who> -- <reason> marks the reservation ref burned so lint never reports mint-stale and no next-day waiver is owed; rider: a 'selftest' dispatch case execing task_selftest.sh
+TOOL-80	9	TOOL-77	scripts/task.sh,scripts/task_selftest.sh	mint burn <id> <who> -- <reason> marks the reservation ref burned so lint never reports mint-stale and no next-day waiver is owed; rider: a 'selftest' dispatch case execing task_selftest.sh
