@@ -1,0 +1,1 @@
+TOOL-84	9	TOOL-78	scripts/agent_stats.sh,scripts/task_selftest.sh	tool_s reads ~0 against the LIVE database (217 tool calls summing 16.9 s, 15.9 s of it one call), so tool execution is being billed to llm_active_s: re-measure the part-window shapes and make the fixture reflect what the harness records today

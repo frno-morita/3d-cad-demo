@@ -61,3 +61,43 @@ a task, so a per-task view of `--report` (cost/wall grouped by `task`) would
 answer the question the 2026-08-11 stats evaluation was actually asked. It
 takes an ad-hoc `awk` today. Fold it in only if the user asks — "do not
 widen into new metrics" above still governs this row.
+
+**Shipped 2026-08-11 (steve.20260811-131125-d7e).** All four conditions, no
+schema bump, no new metric — `.aurora/stats.d` rows still read `schema 2`.
+
+1. **`compactions` tells absence from zero.** `collect_one` asks
+   `sqlite_master` for `session_context_epoch` first and writes `-` unless the
+   table is really there; the count query's result is accepted only when it is
+   an integer, so a lock or a schema change leaves `-` too, never a fabricated
+   0. Existing rows are untouched, as the brief required, and the ambiguity is
+   documented in the file header instead.
+2. **Two measurements settle what the field can ever say**, and they are in
+   that header so the next reader does not re-derive them. Against the live
+   13.7 GB database: the table **is** present and is **empty** — 0 rows over
+   every session — so the corpus's zeros are real query results, not the
+   masked absence; and its `session_id` is a **PRIMARY KEY**, so `count(*)`
+   per session is 0 or 1 *by construction*. The field is an indicator that an
+   epoch row exists, never a tally of compactions. (Recorded as a correction
+   on IDEA-187, whose "compaction loss size" metric has no source here.)
+3. **`peak_context` is named a proxy in all three places a reader meets it**:
+   the header (a paragraph that now says what it is *not* — no window-occupancy
+   figure exists in the database), `--report`'s legend line, and the pasted
+   summary block, where it costs the four characters of `(proxy)`.
+4. **`--report`'s time block reads `llm tool wall`** — effort first, elapsed
+   last — and the totals line says which is which: `llm 111.4h effort, wall
+   181.7h elapsed`, with a legend line noting that wall also holds tool time,
+   stalls and idle. Over the real 202-row corpus that is the difference
+   between reporting 182 h of work and 111 h of it.
+
+Selftest: 1155 checks pass (was 1150). The five new ones were **watched fail**
+against the pre-change collector — a suite nobody has seen fail is not
+evidence — and the no-epoch case shares one fixture database with the
+present-table case, differing in the dropped table and nothing else.
+
+**Found while measuring, filed as TOOL-84:** `tool_s` is ~0 on the live
+database (217 tool calls summing 16.9 s, 15.9 s of that a single call), so
+`llm_active_s = span − tool − stall` is billing tool execution as generation —
+in the very column this row just promoted to "effort". The arithmetic is
+right; the part-window shape the harness records has moved. IDEA-186 predicted
+exactly this failure mode and predicted the fixture would stay green through
+it, which it did.

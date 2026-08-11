@@ -3723,6 +3723,23 @@ else
   expect_eq "$(row_val variant "$STATS_ROW")" "max" "variant rides along"
   expect_eq "$(row_val task "$STATS_ROW")" "-" "no claim, no task attribution"
 
+  # TOOL-78: the table is younger than some databases, and its ABSENCE used
+  # to reach the row as 0 -- the same value a session that never compacted
+  # writes. The two databases here differ in that table and nothing else, so
+  # the check cannot pass by accident: one produces the count above, the
+  # other must produce '-'. (177 rows all read 0 before this; the field was
+  # unreadable, not empty.)
+  STATSDB_NOEPOCH="$SANDBOX/opencode-noepoch.db"
+  cp "$STATSDB" "$STATSDB_NOEPOCH"
+  sqlite3 "$STATSDB_NOEPOCH" "DROP TABLE session_context_epoch;"
+  OUT="$(env -u AURORA_AGENT AURORA_OPENCODE_DB="$STATSDB_NOEPOCH" "$TASK" stats ses_statA 2>&1)"; STATUS=$?
+  expect_status 0 "a database without session_context_epoch still cuts a row"
+  expect_eq "$(row_val compactions "$STATS_ROW")" "-" \
+    "and its compactions field is '-' (absent evidence), never 0"
+  expect_out "compactions -" "the pasted summary block shows the sentinel too"
+  expect_eq "$(row_val wall_s "$STATS_ROW")" "100" "every other field is unaffected by the missing table"
+  rm -f "$STATSDB_NOEPOCH"
+
   seed_ref "$SANDBOX" claims/A \
     'task: A' 'owner: corona.20260811-000000-fff' 'started: 2026-08-11T00:00:00Z' \
     'epoch: 1786406400' 'nonce: stats-selftest'
@@ -3790,6 +3807,14 @@ else
   run_as - stats --report
   expect_status 0 "the report renders"
   expect_out "2 session(s)" "and totals the rows (subagents folded in)"
+  # TOOL-78: the column ORDER is the assertion. Leading with wall reads a
+  # session that stalled 9 h on rate limits as nine hours of work, so effort
+  # (llm) leads the time block and elapsed (wall) trails it.
+  expect_out_re '^started +session +task +llm +tool +wall +out-tok' \
+    "the time block leads with llm (effort) and trails with wall (elapsed)"
+  expect_out_re 'session\(s\): llm [0-9.]+h effort, wall [0-9.]+h elapsed' \
+    "and the totals line names one effort and the other elapsed"
+  expect_out "proxy" "and the legend names peak-ctx a proxy, not window occupancy"
 
   unset AURORA_OPENCODE_DB
   rm -rf "$STATS_ROWS"

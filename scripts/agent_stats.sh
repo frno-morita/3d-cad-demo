@@ -43,10 +43,40 @@
 #     stalls are its hours of rate-limit backoff, which no other number in
 #     the repo could previously see.
 #
-# PEAK CONTEXT: per assistant message, input + cache.read + cache.write is
-# the prompt actually assembled for that turn; the MAX over the session is
-# how close the window came to its ceiling -- the number that explains both
-# quota burn (every turn re-bills the cached prompt) and mid-task compaction.
+# PEAK CONTEXT is a PROXY, and saying so is the point of the name being long.
+# `peak_context` is MAX, over the session's assistant messages, of
+# input + cache.read + cache.write -- the prompt the harness billed for that
+# turn. It is therefore an upper-bound signal for how close the window came
+# to its ceiling, and it is the number that explains quota burn (every turn
+# re-bills the cached prompt) and mid-task compaction. It is NOT a measured
+# window occupancy and nothing here compares it to a model's limit: no
+# such figure is in the database. `--report` and the pasted summary block
+# label it a proxy for the same reason -- a reader who meets the number in a
+# table rather than in this file is told there too (TOOL-78).
+#
+# COMPACTIONS, and why the value may be `-`. The count comes from
+# `session_context_epoch`, a table younger than some databases; a query
+# against one that lacks it used to fall through `|| true` into 0, so "this
+# harness records no epochs" and "this session never compacted" were the same
+# number. In a corpus whose 177 rows all read 0 that made the one field that
+# would show context distress unreadable. So the row now writes `-` -- absent
+# evidence -- unless `sqlite_master` actually holds the table, and a number
+# only when a real SELECT returned one. No schema bump for it: `-` is this
+# format's existing sentinel for "not known" (`task`, `diff_*`, `parent` all
+# use it) on a key that already exists, and every consumer prints the field
+# rather than computing on it.
+#
+# Two measured facts about that count, so nobody reads more into it than it
+# holds (2026-08-11, against the live 13.7 GB database): the table IS present
+# there and is EMPTY -- zero rows over every session -- so today's zeros are
+# real query results, not the masked absence above. And its `session_id` is a
+# PRIMARY KEY, so `count(*)` for one session is 0 or 1 by construction: the
+# field is an INDICATOR that an epoch row exists, never a tally of how many
+# times a session compacted. Existing rows are left alone deliberately:
+# nothing recorded whether the table was there at cut time, so rewriting them
+# to `-` would be exactly the guess this change removes. A `--backfill
+# --update` re-run corrects them -- to the count where the table is there, to
+# `-` where it is not.
 #
 # SUBAGENTS: child sessions (session.parent_id) have their OWN rows in the
 # database with their own token counts. A row file is written only for
@@ -306,10 +336,22 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
   local sub_n="${sub[0]}" sub_in="${sub[1]}" sub_out="${sub[2]}"
   local sub_cread="${sub[3]}" sub_cwrite="${sub[4]}" sub_cost="${sub[5]}"
 
-  # -- compactions: the table is newer than some databases ------------------
-  local compactions
-  compactions="$(q "SELECT count(*) FROM session_context_epoch WHERE session_id='$ses';" 2>/dev/null || true)"
-  compactions="$(n0 "$compactions")"
+  # -- compactions: '-' unless the table is really there (TOOL-78) ----------
+  #
+  # The table is newer than some databases, and the old `|| true` mapped its
+  # ABSENCE to 0 -- indistinguishable from a session that never compacted.
+  # Ask sqlite_master first, and accept only an integer the count query
+  # actually returned: a lock or a schema change that makes the SELECT fail
+  # leaves '-' rather than inventing a zero (see the header).
+  local compactions="-" epoch_table epoch_n
+  epoch_table="$(q "SELECT count(*) FROM sqlite_master
+      WHERE type IN ('table','view') AND name='session_context_epoch';" 2>/dev/null || true)"
+  if [[ "$(n0 "$epoch_table")" != "0" ]]; then
+    epoch_n="$(q "SELECT count(*) FROM session_context_epoch WHERE session_id='$ses';" 2>/dev/null || true)"
+    if printf '%s\n' "$epoch_n" | grep -Eq '^[0-9]+$'; then
+      compactions="$epoch_n"
+    fi
+  fi
 
   # -- working-tree churn at cut time (live cut only; backfill has no tree
   #    state to speak for, and a row must never claim one it did not see) ---
@@ -419,8 +461,8 @@ summary_block() { # summary_block <row-file>
     END {
       printf "session stats: %s (%s / task %s)\n", v["session"], v["aurora_session"], v["task"]
       printf "  time: wall %s, llm %s, tool %s (question %s), stall %s, idle %s\n", m(v["wall_s"]), m(v["llm_active_s"]), m(v["tool_s"]), m(v["tool_question_s"]), m(v["stall_s"]), m(v["idle_s"])
-      printf "  tokens: in %s, out %s, cache-read %s, cache-write %s, peak-context %s\n", k(v["tokens_input"]), k(v["tokens_output"]), k(v["cache_read"]), k(v["cache_write"]), k(v["peak_context"])
-      printf "  activity: %s asst msgs, %s tool calls (%s failed; top %s), %s patches, %s compactions\n", v["msgs_assistant"], v["tool_calls"], v["tool_errors"], v["tool_top"], v["patches"], v["compactions"]
+      printf "  tokens: in %s, out %s, cache-read %s, cache-write %s, peak-context %s (proxy)\n", k(v["tokens_input"]), k(v["tokens_output"]), k(v["cache_read"]), k(v["cache_write"]), k(v["peak_context"])
+      printf "  activity: %s asst msgs, %s tool calls (%s failed; top %s), %s patches, compactions %s\n", v["msgs_assistant"], v["tool_calls"], v["tool_errors"], v["tool_top"], v["patches"], v["compactions"]
       if (v["subagents"] != 0)
         printf "  subagents: %s (out %s, cache-read %s, cost-est %s)\n", v["subagents"], k(v["sub_tokens_out"]), k(v["sub_cache_read"]), v["sub_cost_est"]
       printf "  cost-est: %s   (row: .aurora/stats.d/%s.tsv)\n", v["cost_est"], v["session"]
@@ -695,11 +737,19 @@ backfill() { # backfill <update>
 
 # ------------------------------------------------------------------- report
 
+# The time block reads llm, tool, wall -- effort first, elapsed last (TOOL-78).
+# Leading with wall was measured to overstate work by an order of magnitude:
+# one 08-10 row carries wall 35,677 s against tool 34,831 s (a tool left
+# running ~9.7 h), another stalls 24,138 s on rate-limit backoff, and both
+# are elapsed time nobody spent generating anything. llm_active_s is the
+# number this file's own header derives as the generation bound, so it leads
+# the table and the totals line; wall stays, because a run that takes ten
+# hours of wall clock to do twenty minutes of work is exactly the finding.
 report() {
   local f
   [[ -d "$OUT_DIR" ]] || { echo "report: no $OUT_DIR yet -- collect or backfill first"; return 0; }
   printf '%-11s %-16s %-10s %7s %7s %7s %9s %9s %9s %8s\n' \
-    "started" "session" "task" "wall" "llm" "tool" "out-tok" "cache-rd" "peak-ctx" "cost-est"
+    "started" "session" "task" "llm" "tool" "wall" "out-tok" "cache-rd" "peak-ctx" "cost-est"
   # Sorted by the started field INSIDE the rows, not by filename: opencode
   # session ids do not sort by time.
   for f in "$OUT_DIR"/ses_*.tsv; do
@@ -707,7 +757,7 @@ report() {
     awk -F'\t' '{ v[$1]=$2 } END {
       printf "%s\t%.10s %-16.16s %-10.10s %6dm %6dm %6dm %9d %9d %9d %8s\n", \
         v["started"], v["started"], substr(v["session"],5), v["task"], \
-        v["wall_s"]/60, v["llm_active_s"]/60, v["tool_s"]/60, \
+        v["llm_active_s"]/60, v["tool_s"]/60, v["wall_s"]/60, \
         v["tokens_output"], v["cache_read"], v["peak_context"], v["cost_est"]
     }' "$f"
   done | sort | cut -f2-
@@ -720,9 +770,11 @@ report() {
     /^cost_est\t/ { cost += $2 } /^sub_cost_est\t/ { cost += $2 }
     /^wall_s\t/ { wall += $2 } /^llm_active_s\t/ { llm += $2 }
     END {
-      printf "\n%d session(s): wall %.1fh, llm %.1fh, out %.2fM tok, cache-read %.0fM tok, cache-write %.1fM tok, cost-est %.2f (subagents folded in)\n", \
-        n, wall/3600, llm/3600, out/1e6, cr/1e6, cw/1e6, cost
+      printf "\n%d session(s): llm %.1fh effort, wall %.1fh elapsed, out %.2fM tok, cache-read %.0fM tok, cache-write %.1fM tok, cost-est %.2f (subagents folded in)\n", \
+        n, llm/3600, wall/3600, out/1e6, cr/1e6, cw/1e6, cost
     }' "$OUT_DIR"/ses_*.tsv
+  echo "  llm = llm_active_s, the generation bound and the effort figure; wall = wall_s, elapsed, and it also holds tool time, stalls and idle"
+  echo "  peak-ctx = MAX per-turn input+cache_read+cache_write: a proxy for the prompt assembled, not a measured window occupancy"
   return 0
 }
 
