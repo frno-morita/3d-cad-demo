@@ -838,13 +838,36 @@ impl Document {
         self.curves.get(id.entity())
     }
 
+    /// Remove a drawn curve. Returns `false` if the handle was already dead.
+    ///
+    /// **Nothing cascades, and that is a property of the type rather than an
+    /// omission here** (`2.9`): a [`DrawnCurve`] carries no class, no level and
+    /// no relation — `model/curve.rs` argues the split — so there is no edge to
+    /// erase and no second arena to sweep, which is exactly what
+    /// [`Document::remove_element`] and [`Document::remove_level`] each need a
+    /// paragraph for. The one thing it *is* is geometry a tool may have read:
+    /// `ExtrudeCrv`'s "the last curve drawn" is a convention over arena order,
+    /// and a removal is what turns that convention into a wrong answer — the
+    /// day the tool takes a selection instead (`3.11`) is the day that stops
+    /// mattering, and this is the call that makes the day arrive.
+    ///
+    /// A handle held across this resolves to `None` rather than to the next
+    /// occupant of the slot, because the arena is generational (invariant 7) —
+    /// which is what lets a selection outlive the thing it selected without
+    /// aliasing another curve.
+    pub fn remove_curve(&mut self, id: DrawnCurveId) -> bool {
+        self.curves.remove(id.entity()).is_some()
+    }
+
     /// Every drawn curve, in arena order.
     ///
-    /// Arena order is insertion order for as long as nothing is removed, which
-    /// is what `ExtrudeCrv`'s "the last curve drawn" relies on. Removal exists
-    /// to be added — the arena is generational precisely so a retained handle
-    /// cannot then alias the next occupant — and the day it does, that tool
-    /// needs a selection rather than a convention.
+    /// Arena order is insertion order for as long as nothing is removed, and
+    /// `ExtrudeCrv`'s "the last curve drawn" relies on that. Since `2.9` a curve
+    /// *can* be removed ([`Document::remove_curve`]), so the convention is now
+    /// only as good as the document's history — the arena is generational
+    /// precisely so a retained handle cannot alias the next occupant, and the
+    /// tool that wants a particular curve wants a selection rather than a
+    /// position.
     pub fn curves(&self) -> impl Iterator<Item = (DrawnCurveId, &DrawnCurve)> {
         self.curves
             .iter()
@@ -2375,6 +2398,52 @@ mod tests {
         assert_eq!(document.curve(curve), Some(&drawn), "untouched by both");
         assert_eq!(document.curve_count(), 1);
         assert!(document.validate().is_empty());
+    }
+
+    /// `2.9`: the removal `Delete` needs. A curve has no class, level or
+    /// relation, so the whole contract is "that one goes, the rest do not" —
+    /// asserted over the other curves rather than over the count alone, since a
+    /// count is equally happy with the wrong curve having gone.
+    #[test]
+    fn removing_a_curve_drops_that_one_and_leaves_every_other_untouched() {
+        let mut document = Document::new();
+        let first = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        let second = document.add_curve(line(&document, DVec3::Y, DVec3::Y + DVec3::Z));
+        let third = document.add_curve(line(&document, DVec3::Z, DVec3::Z * 2.0));
+        let (kept_first, kept_third) = (
+            document.curve(first).cloned().expect("just added"),
+            document.curve(third).cloned().expect("just added"),
+        );
+
+        assert!(document.remove_curve(second), "a live handle removes");
+        assert_eq!(document.curve(second), None, "and is dead afterwards");
+        assert_eq!(document.curve_count(), 2);
+        assert_eq!(document.curve(first), Some(&kept_first));
+        assert_eq!(document.curve(third), Some(&kept_third));
+        assert!(document.validate().is_empty(), "no edge could dangle");
+
+        assert!(
+            !document.remove_curve(second),
+            "a second removal is a refusal, not a silent success"
+        );
+    }
+
+    /// Invariant 7, at the one point it protects a *selection*: 2.9 keeps a
+    /// [`DrawnCurveId`] in the app across the frame that deletes it, and a
+    /// non-generational handle would resolve to whatever took the slot — so
+    /// `Delete` would remove one curve and leave the selection pointing at
+    /// another, which the next `Delete` would then eat.
+    #[test]
+    fn a_removed_curves_handle_cannot_alias_the_curve_that_takes_its_slot() {
+        let mut document = Document::new();
+        let gone = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        assert!(document.remove_curve(gone));
+
+        let reused = document.add_curve(line(&document, DVec3::Y, DVec3::Y * 2.0));
+        assert_eq!(document.curve_count(), 1);
+        assert_ne!(gone, reused, "the generation moved on");
+        assert_eq!(document.curve(gone), None, "the old handle stays dead");
+        assert!(document.curve(reused).is_some());
     }
 
     /// `2.4`: the box Zoom Extents unions with the scene's, in model space.

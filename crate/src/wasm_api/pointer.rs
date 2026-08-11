@@ -19,10 +19,14 @@
 //! last point, while Ortho, Planar and the armed snap kinds are the status
 //! bar's, so they are fields of `Acquire` and the toggles for them are here.
 //!
-//! Selection is one object today and the exports are shaped so a *set* is
-//! additive rather than a signature change (D12): [`Aurora::selection`] answers
-//! with a handle the caller must not do arithmetic on, and a `selectMore` is a
-//! new call rather than a changed one.
+//! Selection is one **thing** today — one solid, or since `2.9` one drawn curve
+//! — and the exports are shaped so a *set* is additive rather than a signature
+//! change (D12): [`Aurora::selection`] answers with a handle the caller must not
+//! do arithmetic on, and a `selectMore` is a new call rather than a changed one.
+//! The two kinds are two slots on [`App`] with one writer each
+//! ([`App::select`], [`App::select_curve`]), which is what keeps "at most one"
+//! true without an enum `wasm_api/gumball.rs` would have to be edited to read;
+//! `App::selected_curve`'s own note carries the whole decision.
 //!
 //! **What a move sends back is the pick's numbers** ([`PointerReadout`], `1.9`):
 //! where the pointer resolved to, and how far and in what direction that is from
@@ -42,7 +46,8 @@ use crate::command::session::{self, Answer};
 use crate::kernel::tess::solid_bounds;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
-use crate::pick::Aabb;
+use crate::model::{DrawnCurve, DrawnCurveId};
+use crate::pick::{raycast_curves, Aabb, CurveHit, DEFAULT_CURVE_RADIUS_PX};
 use crate::scene::ObjectId;
 
 use super::app::{App, Aurora, DocumentSolid};
@@ -190,8 +195,7 @@ impl App {
             // (`4.1`): Rhino's rule, and the one the gumball needs, since the
             // widget has to attach to something. A click on nothing clears it.
             session::Mode::Idle => {
-                let object = self.object_at(x_px, y_px);
-                self.select(object);
+                self.select_at(x_px, y_px);
                 return;
             }
             // A command is running and wants a number or a keyword. A click
@@ -365,20 +369,112 @@ impl App {
         self.scene.raycast(&ray, &self.tol).map(|hit| hit.object())
     }
 
+    /// The drawn curve under the pointer, or `None` when none is near enough
+    /// (`2.9`).
+    ///
+    /// **Model space throughout, which is the difference from
+    /// [`App::object_at`] and the reason this is a separate walk rather than a
+    /// second arm of that one.** A drawn curve is not in the scene — the scene
+    /// mirrors uploaded *meshes* (`2.3`), and `draw_curves` reads the document
+    /// every frame — so a curve is in absolute model coordinates, which is the
+    /// space [`App::pointer_ray`] and [`OrbitCamera::pixels_per_metre_at`] are
+    /// already in. The render-origin conversion `object_at` must do would put
+    /// the ray one full offset away from the geometry here.
+    ///
+    /// The radius is [`DEFAULT_CURVE_RADIUS_PX`], scaled to **device** pixels
+    /// before it is spent (`3.9`, `4.4`): the constant is screen pixels, while
+    /// `viewport_px` and therefore every distance
+    /// [`raycast_curves`](crate::pick::raycast_curves) compares it against are
+    /// device pixels, and the unscaled constant grabs at half feel on a 2x
+    /// display.
+    ///
+    /// D40 is why the ranking itself is not here: what this function does is
+    /// name the document's curves, the ray, the scale and the radius, and every
+    /// decision made from them is `pick.rs`'s, where a test of it compiles.
+    pub(super) fn curve_at(&self, x_px: f64, y_px: f64) -> Option<CurveHit<DrawnCurveId>> {
+        let ray = self.pointer_ray(x_px, y_px)?;
+        let (_, height_px) = self.viewport_px;
+        let radius_px = DEFAULT_CURVE_RADIUS_PX * self.acquire.device_pixel_ratio();
+        raycast_curves(
+            &ray,
+            self.state.document.curves().map(|(id, curve)| {
+                // Irrefutable today, and written so that the day
+                // `DrawnCurve::Arc` is minted this stops compiling — the same
+                // guard `draw_curves` keeps, and for the same reason: picking an
+                // arc by its defining polygon would answer clicks the curve on
+                // screen is nowhere near.
+                let DrawnCurve::Polyline(polyline) = curve;
+                (id, polyline.segments())
+            }),
+            radius_px,
+            |point| self.camera.pixels_per_metre_at(point, height_px),
+        )
+    }
+
+    /// Resolve a click on an idle viewport to what it selected: a drawn curve, a
+    /// solid, or nothing (`2.9`).
+    ///
+    /// **A curve within the pick radius wins over a surface behind it,
+    /// unconditionally**, which is Rhino's pick priority (points, then curves
+    /// and edges, then surfaces) and a correction to this row's brief — the
+    /// reasoning, and the measurement behind it, is recorded in `PLAN.d/2.9.md`.
+    /// The short form: the brief asked for nearest-along-the-ray across both
+    /// kinds, and the surface's depth here comes from a [`PickMesh`] widened
+    /// back from the f32 vertex buffer (`pick.rs` says so where it widens), so a
+    /// curve drawn *on* a face — the common case, since curves are drawn on the
+    /// construction plane and slabs sit on it — is a coin flip at the tenth of a
+    /// millimetre. A rule that loses the curve half the time loses the only way
+    /// to reach it; a rule that loses the surface costs a click somewhere else
+    /// on the same surface.
+    ///
+    /// What bounds it is the radius: a curve the pointer is not within ten
+    /// screen pixels of is not a candidate at all, so no surface is ever lost to
+    /// linework the user was not pointing at.
+    pub(super) fn select_at(&mut self, x_px: f64, y_px: f64) {
+        if let Some(hit) = self.curve_at(x_px, y_px) {
+            self.select_curve(Some(hit.curve()));
+            return;
+        }
+        let object = self.object_at(x_px, y_px);
+        self.select(object);
+    }
+
     /// Select whatever is under the pointer, or clear the selection when the
     /// click lands on nothing.
     ///
     /// Clearing on a miss is Rhino's rule and the one users rely on to *stop*
     /// operating on something; a click that only ever adds leaves the widget on
     /// screen with no way to dismiss it but a command.
+    ///
+    /// **Clears the curve slot too**, which is what makes "at most one thing is
+    /// selected" true of a pair of fields (`2.9`, and [`App::selected_curve`]
+    /// says why it is a pair): every existing caller of this — `SelNone`,
+    /// Escape, the object panel's row, `Delete`, `Hide` — means "this and
+    /// nothing else", and each got the curve half by keeping one writer.
     pub(super) fn select(&mut self, object: Option<ObjectId>) {
         self.selection = object;
+        self.selected_curve = None;
         // Both are about the *old* selection: a highlight for a widget that no
         // longer exists, and a drag on an object that is no longer the subject.
         self.hover = None;
         // Discarded, not committed: the subject changed under the gesture, so
         // the gesture's own answer is no longer about the object the user is
         // holding. See [`App::cancel_drag`].
+        self.cancel_drag();
+    }
+
+    /// Select a drawn curve, or clear the selection (`2.9`).
+    ///
+    /// [`App::select`]'s other half, and deliberately its mirror image: the
+    /// object slot goes, because the two are one selection between them. A
+    /// curve carries **no gumball** — `gumball()` reads
+    /// [`App::selected_entry`], which is the solid slot — so a selected curve
+    /// simply shows no widget, rather than one whose drag would call
+    /// `transform_solid` on geometry that is not a solid (`4.3`).
+    pub(super) fn select_curve(&mut self, curve: Option<DrawnCurveId>) {
+        self.selection = None;
+        self.selected_curve = curve;
+        self.hover = None;
         self.cancel_drag();
     }
 

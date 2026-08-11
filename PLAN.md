@@ -1139,6 +1139,18 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       selecting one is not — the panel row is the only handle it has left.
       `elementName` rather than `name` because `crate/tests/purity.rs` proves
       its own drift check by renaming a real field to `name`
+- [x] Drawn curves join the pick (task `2.9`, done 2026-08-11) — a click
+      resolves `crate/src/pick.rs#pub fn raycast_curves` over the document's
+      curves before the mesh raycast, ranked in **screen** space the way snaps
+      are, and `Delete` removes the selected curve through the new
+      `crate/src/model/document.rs#pub fn remove_curve` as one `History::push`.
+      Closes the data-loss edge the 2026-08-09 usability evaluation called its
+      sharpest: a mis-drawn polyline previously exited only via Undo past the
+      good work after it, or Clear. Selection is **two slots** with one writer
+      each, not an enum — `gumball.rs` belongs to `4.x` and reads the object
+      slot, so a curve shows no widget by construction; the reasoning, and the
+      f32-tessellation measurement behind giving curves pick priority over
+      surfaces, are in `PLAN.d/2.9.md`. No highlight yet: that is `2.10`
 
 ### Phase 3 — Snaps + drawing tools
 

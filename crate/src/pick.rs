@@ -47,6 +47,18 @@
 //! there would be asserted on by nothing. What `scene.rs` keeps is the part that
 //! genuinely names the GPU: build a [`PickMesh`] beside the vertex buffer, and
 //! hand this module an iterator over the objects a frame would draw.
+//!
+//! # Curves are picked too, and not the same way (`2.9`)
+//!
+//! [`raycast_curves`] answers with a [`CurveHit`] over drawn curves, and the
+//! difference from [`raycast`] is not an implementation detail: a ray does not
+//! *meet* a one-dimensional curve, so there is no intersection to report and no
+//! `t` to rank by. What decides a curve pick is how near the pointer passed, in
+//! **pixels** — the same screen-space rule `snap.rs` ranks by, and for the same
+//! reason (a click is a fixed number of pixels wide however far away the
+//! geometry is). The scale arrives as a closure so this module still knows
+//! nothing about cameras; the whole ranking is written out at
+//! [`raycast_curves`].
 
 use crate::camera::Ray;
 use crate::geometry::objects::{ObjectId, RenderPlacement};
@@ -820,6 +832,171 @@ where
             triangle: found.triangle(),
             hit: found.hit(),
         });
+    }
+    best
+}
+
+/// Where a ray passed nearest one drawn curve: which curve, which of its
+/// segments, the point on that segment, and how far from the pointer that point
+/// is — in pixels, because that is the unit the answer was ranked in.
+///
+/// **Generic in the handle, which is what keeps this module free of
+/// `model::`.** The caller names its own curves — `DrawnCurveId` at the app
+/// boundary — and this file needs no more of them than that two are different.
+/// [`ObjectHit`] can hold a concrete [`ObjectId`] because `geometry::objects` is
+/// already below this module; `model::Document` is not, and a picking routine is
+/// the wrong place to make it so.
+///
+/// Private fields and accessors, like [`TriangleHit`] and [`ObjectHit`]: the
+/// extension named in [`raycast_curves`] (the segment's own parameter, for a
+/// per-segment osnap) is then a field and an accessor rather than a break at
+/// every construction site.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CurveHit<Id> {
+    curve: Id,
+    segment: usize,
+    point: DVec3,
+    distance_px: f64,
+    t: f64,
+}
+
+impl<Id: Copy> CurveHit<Id> {
+    /// The curve that was hit, by the caller's own handle.
+    pub const fn curve(&self) -> Id {
+        self.curve
+    }
+
+    /// Which segment of it, counting the pairs the caller yielded — which for
+    /// [`Polyline::segments`](crate::model::Polyline::segments) is draw order
+    /// with the closing side last.
+    ///
+    /// **Part of the answer rather than something the caller re-derives**
+    /// (`2.9`, D12): a per-segment object snap and a curve-edit tool both ask
+    /// "which part of the curve", and re-finding it from the point alone means
+    /// running this search again with a tolerance.
+    pub const fn segment(&self) -> usize {
+        self.segment
+    }
+
+    /// The point *on the curve* nearest the ray, in the ray's own space.
+    pub const fn point(&self) -> DVec3 {
+        self.point
+    }
+
+    /// How far the pointer was from that point, in the pixel space
+    /// `pixels_per_metre` answered in. Never more than the radius the search was
+    /// given.
+    pub const fn distance_px(&self) -> f64 {
+        self.distance_px
+    }
+
+    /// Depth of [`CurveHit::point`] along the ray, in metres — the number that
+    /// compares with [`TriangleHit::t`], and the only one that does.
+    ///
+    /// A curve is one-dimensional, so a ray does not *meet* it: the pixel
+    /// distance is what decides whether it was clicked, and this is where the
+    /// thing clicked turned out to be. Clamped at 0 for a hit beside the ray's
+    /// origin, matching [`ray_point_distance`]'s half-line discipline.
+    pub const fn t(&self) -> f64 {
+        self.t
+    }
+}
+
+/// How near the pointer must pass a curve to pick it — **screen (CSS) pixels**,
+/// the unit `Snapper::DEFAULT_RADIUS_PX` and `gumball::DEFAULT_PICK_RADIUS_PX`
+/// are tuned in, and the unit a caller measuring in device pixels scales by the
+/// device pixel ratio first (`3.9`'s defect, and `4.4`'s).
+///
+/// A **third** constant beside those two, for the reason `snap.rs` gives for
+/// there being a second: they hold the same number today and are separately
+/// adjustable in every CAD application that exposes any of them, because
+/// grabbing a widget, capturing a construction point and selecting linework are
+/// three acts with three tolerances for being wrong.
+pub const DEFAULT_CURVE_RADIUS_PX: f64 = 10.0;
+
+/// Nearest drawn curve to a pointer, ranked in **screen space**.
+///
+/// Each curve arrives as its handle and its segments as endpoint pairs — the
+/// shape [`Polyline::segments`](crate::model::Polyline::segments) already
+/// yields, so an `Arc` variant chords itself at the caller and this search never
+/// learns what a curve is. `pixels_per_metre` answers with the screen scale at a
+/// world point (`OrbitCamera::pixels_per_metre_at`, in practice) and `None`
+/// where there is no scale — a point at or behind a perspective eye, a
+/// degenerate viewport — which drops that segment rather than mirroring it to
+/// the far side of the screen.
+///
+/// `None` when nothing is within `radius_px`, and for a radius that is not a
+/// finite non-negative number: a NaN radius compares false against everything,
+/// so without the guard it would silently accept every curve in the document.
+///
+/// # Why pixels, and why the closure rather than the camera
+///
+/// A pick radius is a screen-space quantity — `snap.rs` says so at length and
+/// `Snapper::best` ranks the same way — because a click is a fixed number of
+/// pixels wide however far away the geometry is. Ranking in metres would make
+/// the curve nearest the *cursor* lose to one that is nearer in world units
+/// because it is twice as far from the eye.
+///
+/// The scale arrives as a closure so this module keeps the property [`ray_aabb`]
+/// states: it knows about rays, triangles and boxes, and nothing about cameras.
+/// The cost is one closure at the single caller; the gain is that these
+/// rankings are tested here against exact scales rather than against a
+/// projection `camera.rs` already pins.
+///
+/// # The ranking, in full
+///
+/// Pixel distance first, then depth, then the caller's iteration order — which
+/// for an arena walk is slot order and therefore stable across runs. Depth is
+/// the tie-break rather than the primary key on purpose: two curves crossing
+/// under the cursor are equally clicked, and the one in front is the one the
+/// user can see.
+pub fn raycast_curves<Id, C, S>(
+    ray: &Ray,
+    curves: C,
+    radius_px: f64,
+    pixels_per_metre: impl Fn(DVec3) -> Option<f64>,
+) -> Option<CurveHit<Id>>
+where
+    Id: Copy,
+    C: IntoIterator<Item = (Id, S)>,
+    S: IntoIterator<Item = (DVec3, DVec3)>,
+{
+    if !radius_px.is_finite() || radius_px < 0.0 {
+        return None;
+    }
+
+    let mut best: Option<CurveHit<Id>> = None;
+    for (curve, segments) in curves {
+        for (segment, (a, b)) in segments.into_iter().enumerate() {
+            let (distance, point) = ray_segment_nearest(ray, a, b);
+            let Some(per_metre) = pixels_per_metre(point) else {
+                continue;
+            };
+            let distance_px = distance * per_metre;
+            if !distance_px.is_finite() || distance_px > radius_px {
+                continue;
+            }
+            // Where along the ray the clicked point sits, so a caller can rank
+            // this against a surface hit. `max(0.0)` is `ray_point_distance`'s
+            // clamp and is the same statement: a ray has no negative part.
+            let t = (point - ray.origin()).dot(ray.direction()).max(0.0);
+            let better = match &best {
+                None => true,
+                Some(current) => {
+                    distance_px < current.distance_px
+                        || (distance_px == current.distance_px && t < current.t)
+                }
+            };
+            if better {
+                best = Some(CurveHit {
+                    curve,
+                    segment,
+                    point,
+                    distance_px,
+                    t,
+                });
+            }
+        }
     }
     best
 }
@@ -2008,5 +2185,180 @@ mod tests {
             hits > 200,
             "only {hits} of 3000 rays hit; test is not exercising"
         );
+    }
+
+    // --- raycast_curves: the screen-space half (`2.9`) -----------------------
+
+    /// A three-corner open polyline in the XY plane, as `Polyline::segments`
+    /// yields one: consecutive pairs, in draw order.
+    fn polyline(points: &[DVec3]) -> Vec<(DVec3, DVec3)> {
+        points.windows(2).map(|pair| (pair[0], pair[1])).collect()
+    }
+
+    /// A screen scale that does not depend on depth — an orthographic view, and
+    /// the case where "ranked in pixels" and "ranked in metres" agree, so a test
+    /// using it is asserting the search and not the projection.
+    fn flat_scale(px_per_metre: f64) -> impl Fn(DVec3) -> Option<f64> {
+        move |_| Some(px_per_metre)
+    }
+
+    #[test]
+    fn a_click_on_a_polyline_names_the_segment_it_landed_on() {
+        // D12's reason for reporting the index at all: a per-segment osnap and a
+        // curve-edit tool both need "which part", and the point alone does not
+        // say it without re-running this search.
+        let curve = polyline(&[DVec3::ZERO, DVec3::X * 4.0, DVec3::new(4.0, 3.0, 0.0)]);
+        // Straight down at the middle of the *second* segment.
+        let target = DVec3::new(4.0, 1.5, 0.0);
+        let r = ray(target + DVec3::Z * 6.0, -DVec3::Z);
+
+        let hit = raycast_curves(&r, [(7_u32, curve)], 10.0, flat_scale(100.0))
+            .expect("the pointer is on the curve");
+        assert_eq!(hit.curve(), 7, "the caller's own handle comes back");
+        assert_eq!(hit.segment(), 1, "the second pair, counting from zero");
+        assert!((hit.point() - target).length() < TIGHT);
+        assert!(hit.distance_px() < TIGHT, "dead on it");
+        assert!(
+            (hit.t() - 6.0).abs() < TIGHT,
+            "depth of the point, in metres"
+        );
+    }
+
+    #[test]
+    fn the_radius_is_the_whole_of_what_makes_a_curve_a_candidate() {
+        let curve = polyline(&[DVec3::ZERO, DVec3::X * 4.0]);
+        // 0.2 m to the side of the segment, at 100 px per metre: 20 px away.
+        let r = ray(DVec3::new(2.0, 0.2, 6.0), -DVec3::Z);
+
+        assert!(
+            raycast_curves(&r, [((), curve.clone())], 10.0, flat_scale(100.0)).is_none(),
+            "20 px away is outside a 10 px radius"
+        );
+        let hit = raycast_curves(&r, [((), curve.clone())], 25.0, flat_scale(100.0))
+            .expect("inside a 25 px radius");
+        assert!((hit.distance_px() - 20.0).abs() < LOOSE);
+        // Same geometry, half the zoom: the pixel distance halves, so what is
+        // pickable is a property of the view and not of the model.
+        let zoomed = raycast_curves(&r, [((), curve)], 10.0, flat_scale(50.0))
+            .expect("10 px away after zooming out");
+        assert!((zoomed.distance_px() - 10.0).abs() < LOOSE);
+    }
+
+    #[test]
+    fn the_curve_nearest_in_pixels_wins_the_one_nearest_in_metres() {
+        // The reason the ranking is in screen space at all. `far` is 0.5 m from
+        // the ray and `near` is 0.1 m — but `far` is drawn at four times the
+        // pixel scale, so on screen it is the one under the cursor. A search
+        // ranking in metres picks `near` and the user watches the wrong curve
+        // answer a click they aimed elsewhere.
+        let near = polyline(&[DVec3::new(0.1, -1.0, 0.0), DVec3::new(0.1, 1.0, 0.0)]);
+        let far = polyline(&[DVec3::new(-0.5, -1.0, 0.0), DVec3::new(-0.5, 1.0, 0.0)]);
+        let r = ray(DVec3::new(0.0, 0.0, 5.0), -DVec3::Z);
+        let scale = |point: DVec3| Some(if point.x < 0.0 { 4.0 } else { 100.0 });
+
+        let hit = raycast_curves(&r, [("near", near), ("far", far)], 50.0, scale)
+            .expect("both are within 50 px");
+        assert_eq!(hit.curve(), "far", "10 px beats 2 m worth of metres");
+        assert!((hit.distance_px() - 2.0).abs() < LOOSE);
+    }
+
+    #[test]
+    fn depth_breaks_a_pixel_tie_so_the_visible_curve_is_the_one_picked() {
+        // Two curves crossing under the cursor: equally clicked, and the one in
+        // front is the one the user can see. Both are dead under the pointer, so
+        // the pixel distances are equal to the bit and only `t` separates them.
+        let front = polyline(&[DVec3::new(-1.0, 0.0, 2.0), DVec3::new(1.0, 0.0, 2.0)]);
+        let behind = polyline(&[DVec3::new(-1.0, 0.0, -3.0), DVec3::new(1.0, 0.0, -3.0)]);
+        let r = ray(DVec3::Z * 9.0, -DVec3::Z);
+
+        for order in [
+            vec![("behind", behind.clone()), ("front", front.clone())],
+            vec![("front", front), ("behind", behind)],
+        ] {
+            let hit = raycast_curves(&r, order, 10.0, flat_scale(100.0)).expect("both are on it");
+            assert_eq!(
+                hit.curve(),
+                "front",
+                "the nearer of a tie, whatever the order"
+            );
+            assert!((hit.t() - 7.0).abs() < TIGHT);
+        }
+    }
+
+    #[test]
+    fn a_segment_with_no_screen_scale_is_dropped_rather_than_mirrored() {
+        // `pixels_per_metre_at` answers `None` at or behind a perspective eye,
+        // where a bare f64 would put the point on the far side of the screen at
+        // a plausible-looking distance. Here the whole of one curve is refused
+        // and the other still answers.
+        let refused = polyline(&[DVec3::new(-1.0, 0.0, 0.0), DVec3::new(1.0, 0.0, 0.0)]);
+        let allowed = polyline(&[DVec3::new(-1.0, 0.05, 0.0), DVec3::new(1.0, 0.05, 0.0)]);
+        let r = ray(DVec3::Z * 4.0, -DVec3::Z);
+        let scale = |point: DVec3| (point.y > 0.0).then_some(100.0);
+
+        let hit = raycast_curves(
+            &r,
+            [("refused", refused), ("allowed", allowed)],
+            10.0,
+            scale,
+        )
+        .expect("one curve still has a scale");
+        assert_eq!(hit.curve(), "allowed");
+        assert!((hit.distance_px() - 5.0).abs() < LOOSE);
+    }
+
+    #[test]
+    fn nothing_is_picked_from_an_empty_document_or_through_a_broken_radius() {
+        let r = ray(DVec3::Z * 4.0, -DVec3::Z);
+        let curve = polyline(&[DVec3::NEG_X, DVec3::X]);
+        let none: [((), Vec<(DVec3, DVec3)>); 0] = [];
+        assert!(raycast_curves(&r, none, 10.0, flat_scale(100.0)).is_none());
+
+        // A NaN radius compares false against every distance, so an unguarded
+        // `> radius_px` would accept the whole document instead of refusing it.
+        for radius in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(
+                raycast_curves(&r, [((), curve.clone())], radius, flat_scale(100.0)).is_none(),
+                "radius {radius} is not a radius"
+            );
+        }
+        // And the guard is about the radius alone: 0 px still picks a curve the
+        // pointer is exactly on.
+        assert!(raycast_curves(&r, [((), curve)], 0.0, flat_scale(100.0)).is_some());
+    }
+
+    #[test]
+    fn the_reported_point_is_on_the_curve_at_the_reported_depth() {
+        // The three numbers a caller acts on have to describe one place: the
+        // point is on the segment, the pixel distance is that gap scaled, and
+        // `t` is where the ray passes it — which is what makes `t` comparable
+        // with `TriangleHit::t` when a surface is under the cursor too.
+        let mut rng = Lcg(0x2c9_f00d);
+        let mut hits = 0;
+        for _ in 0..400 {
+            let (a, b) = (rng.next_vec() * 3.0, rng.next_vec() * 3.0);
+            let Some(r) = Ray::new(rng.next_vec() * 8.0, rng.next_vec()) else {
+                continue;
+            };
+            let Some(hit) = raycast_curves(&r, [(0_u8, vec![(a, b)])], 400.0, flat_scale(10.0))
+            else {
+                continue;
+            };
+            hits += 1;
+            let (distance, point) = point_segment_nearest(hit.point(), a, b);
+            assert!(distance < LOOSE, "the point left the segment by {distance}");
+            assert!((point - hit.point()).length() < LOOSE);
+            assert!(
+                (ray_point_distance(&r, hit.point()) * 10.0 - hit.distance_px()).abs() < LOOSE,
+                "the pixel distance is not the gap it scaled"
+            );
+            assert!(hit.t() >= 0.0, "a ray has no negative part");
+            assert!(
+                (r.at(hit.t()) - hit.point()).length()
+                    >= ray_point_distance(&r, hit.point()) - LOOSE,
+                "t names a point on the ray no nearer than the nearest"
+            );
+        }
+        assert!(hits > 100, "only {hits} of 400 rays were within the radius");
     }
 }

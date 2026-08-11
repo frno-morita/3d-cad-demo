@@ -717,9 +717,21 @@ impl App {
     /// undoable removal. One object per invocation, because the selection holds
     /// one (`4.1`); a set arrives additively (`selectMore`), not as a second
     /// delete path.
+    ///
+    /// **A selected drawn curve is deleted here too** (`2.9`), by the arm below
+    /// and not by a second command: `Delete` means "remove what is selected",
+    /// the selection is one thing whichever kind it is, and a `DeleteCrv` would
+    /// be a name the user has to know the answer to a question the pick already
+    /// answered. The curve half is the shorter one because a curve has no
+    /// semantics to cascade — no class, no level, no relation, no solid — so
+    /// [`Document::remove_curve`] is the whole of it, and the push that follows
+    /// is what makes Ctrl+Z restore exactly that curve.
     pub(super) fn delete_selection(&mut self) -> Option<String> {
+        if self.selected_curve.is_some() {
+            return self.delete_selected_curve();
+        }
         let Some(entry) = self.selected_entry() else {
-            return Some("nothing is selected: click an object, then Delete".to_owned());
+            return Some("nothing is selected: click an object or a curve, then Delete".to_owned());
         };
         let element = entry.element;
 
@@ -745,6 +757,52 @@ impl App {
         // object the frame no longer draws.
         self.select(None);
         self.adopt_document_solids();
+        None
+    }
+
+    /// `Delete`'s curve arm: remove the selected drawn curve as one undoable
+    /// step (`2.9`).
+    ///
+    /// **The defect this closes is data loss, not a missing convenience.** A
+    /// curve has been a document object since `3.5` and drawable since `3.8`,
+    /// and until this existed nothing could remove one: a mis-drawn polyline
+    /// left the user with Undo — back past every good command that followed it —
+    /// or the Clear-everything reset. The 2026-08-09 usability evaluation
+    /// called it the sharpest edge in the app, which is why `2.9` exists.
+    ///
+    /// Nothing is swept afterwards and nothing is re-adopted, which is the whole
+    /// difference from the element arm above:
+    /// [`App::adopt_document_solids`] reconciles *solids* with the elements that
+    /// reference them, and a curve is neither — it is drawn straight from the
+    /// document every frame ([`App::draw_curves`]), so the next frame is already
+    /// correct. The render origin is derived from solid bounds alone
+    /// ([`App::document_bounds`]), so it cannot move here either.
+    ///
+    /// A stale handle is an ordinary **refusal**, not the defect the element arm
+    /// logs, and the asymmetry is real rather than an oversight: an element
+    /// handle is re-seated by [`App::adopt_document_solids`] after every
+    /// document change, so a dead one there means two readers disagree — while
+    /// nothing re-seats this slot, so an undo past the command that drew the
+    /// curve leaves a handle that legitimately names nothing. It resolves to
+    /// nothing rather than to the next curve drawn because the arena is
+    /// generational (invariant 7); the answer is to say so and clear the slot.
+    fn delete_selected_curve(&mut self) -> Option<String> {
+        let Some(curve) = self.selected_curve else {
+            // Unreachable through `delete_selection`, which tests the slot
+            // before it calls in; stated as a refusal rather than an `expect`
+            // because a second caller is one row away (`2.7`'s Delete key).
+            return Some("nothing is selected: click an object or a curve, then Delete".to_owned());
+        };
+        if !self.state.document.remove_curve(curve) {
+            self.select(None);
+            return Some("the selected curve is no longer in the document".to_owned());
+        }
+        self.history.push(&self.state);
+        // The subject is gone, and the slot is generational — so a stale handle
+        // would resolve to nothing rather than to the next curve drawn. Cleared
+        // anyway, because "nothing is selected" is the honest state and the one
+        // the next `Delete` should refuse from.
+        self.select(None);
         None
     }
 

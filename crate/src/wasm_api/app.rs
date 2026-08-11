@@ -41,7 +41,7 @@ use crate::gumball::Handle;
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
-use crate::model::{Document, ElementId};
+use crate::model::{Document, DrawnCurveId, ElementId};
 use crate::persist::{DocumentId, Head, Timestamp};
 use crate::renderer::Renderer;
 use crate::scene::{ObjectId, Scene};
@@ -305,6 +305,31 @@ pub(super) struct App {
     /// returns and the one JavaScript already holds, and it survives another
     /// object being removed (invariant 7).
     pub(super) selection: Option<ObjectId>,
+    /// The drawn curve that is selected, or `None` (`2.9`).
+    ///
+    /// **A second slot beside [`App::selection`], not a widening of it, and the
+    /// decision is recorded in `PLAN.d/2.9.md`.** The one-slot invariant — at
+    /// most one thing is selected — is then maintained by the two writers rather
+    /// than by the type: [`App::select`] clears this, [`App::select_curve`]
+    /// clears that, and they are the only paths a click, a panel row, `SelNone`,
+    /// Escape or a `Delete` can take. The one direct write to `selection`
+    /// outside them ([`App::end_gumball_drag`], re-seating the moved object) can
+    /// only run while a gumball is on screen, which requires a *solid*
+    /// selection, so this slot is already `None` there.
+    ///
+    /// Two things an enum over the two kinds would have cost, both of which this
+    /// row may not spend: an edit to `wasm_api/gumball.rs`, which reads and
+    /// writes `selection` as an `Option<ObjectId>` and which `4.x` owns, and a
+    /// change to the meaning of every existing reader — where a *parallel* slot
+    /// gives "no gumball on curves" for free, because the widget hangs on
+    /// [`App::selected_entry`] and a curve puts nothing there. `2.12`'s
+    /// multi-select is the row that unifies them, and it owns those files.
+    ///
+    /// A [`DrawnCurveId`] is generational (invariant 7), so a selection held
+    /// across an undo, a load or a `clearObjects` resolves to nothing rather
+    /// than to whatever took the slot — the same protection
+    /// [`App::selected_entry`] gives the object side.
+    pub(super) selected_curve: Option<DrawnCurveId>,
     /// The gumball handle under the pointer, as of the last pointer move.
     ///
     /// Drawing state, kept for [`App::draw_preview`]'s reason: the widget is
@@ -383,6 +408,7 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             saved,
             viewport_px,
             selection: None,
+            selected_curve: None,
             hover: None,
             drag: None,
         })),
