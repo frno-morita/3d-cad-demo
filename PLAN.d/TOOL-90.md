@@ -1,4 +1,4 @@
-### TOOL-90 — purity.rs's own self-test is perturbed with a token the boundary can hold
+### TOOL-90 — purity.rs's own self-test is perturbed with a token the boundary can hold — done 2026-08-11
 
 Promoted from **IDEA-194** and **IDEA-205** by the ideas pass of 2026-08-11
 (`keogram2.20260811-185129-179`). One file, one reviewer, two defects in the

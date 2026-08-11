@@ -104,15 +104,23 @@
 //! the test fails.
 //!
 //! **It is not a scan of the file for `f32`, and that is the whole design.**
-//! `wasm_api/draw.rs` holds `DEFAULT_COLOR: [f32; 4]` and a per-object `color`
-//! field
-//! that are f32 because `ObjectData` uploads them to the GPU. Those are the
+//! `wasm_api/draw.rs` — a file this check does read, being in
+//! `BOUNDARY_MODULES` — holds `RUBBER_BAND_COLOR: [f32; 4]`, three more colour
+//! constants like it, and `fn axis_color(axis: Axis) -> [f32; 4]`, all f32
+//! because a colour is uploaded to the GPU in `ObjectData`. Those are the
 //! *correct* side of invariant 2 — f32 belongs at the GPU — and a blanket scan
 //! that fired on them would be a gate that cries wolf about the thing the
 //! invariant explicitly permits, which is how a gate gets deleted by the first
-//! agent it annoys. Scoping to exported signatures excludes both **by
+//! agent it annoys. Scoping to exported signatures excludes them **by
 //! construction** rather than by exception: a private `const` and a private
-//! field are not signatures, so they are never candidates.
+//! `fn` are not exported signatures, so they are never candidates.
+//!
+//! (The worked example this paragraph used to give — `DEFAULT_COLOR` and a
+//! per-object `color` field — moved to `crate/src/geometry/draw.rs` and
+//! `crate/src/uniforms.rs` under `TOOL-56`, into a package this scan does not
+//! read at all. The check never depended on it; the *argument* did, and an
+//! argument over a file with no f32 in it cannot be checked by the next reader
+//! who wants to change the scope. Cite something the scan reads.)
 //!
 //! The evidence this exists at all is a duration, not an opinion.
 //! `add_extrusion` took `&[f32]` from `0.7` (2026-08-05) until `0.7c` widened it
@@ -1411,9 +1419,10 @@ fn no_exported_signature_narrows_a_scalar_to_f32() {
          buys nothing: TypeScript sees `number` either way. Widen it to f64 \
          (`&[f64]` and `Float64Array` for a list), as `D30` did for \
          `addExtrusion`.\n\n\
-         f32 at the GPU is correct and is not what this checks: `DEFAULT_COLOR` \
-         and `ObjectData.color` are not exported signatures and never fire \
-         here.",
+         f32 at the GPU is correct and is not what this checks: \
+         `wasm_api/draw.rs`'s `RUBBER_BAND_COLOR` and its private \
+         `axis_color` are read by this scan, are f32, and never fire here -- \
+         a private const and a private fn are not exported signatures.",
         findings.len(),
         findings.join("\n"),
     );
@@ -2870,14 +2879,19 @@ fn the_gate_would_catch_a_reorder_of_the_real_enum() {
     // Swap the mirror's two variants, exactly as a careless edit would, and
     // nothing else. Both still compile, both still convert, and JavaScript's
     // `Projection.Orthographic` silently becomes perspective.
-    let swapped = wasm_api.replace(
-        "pub enum Projection {\n    Perspective,\n    Orthographic,\n}",
-        "pub enum Projection {\n    Orthographic,\n    Perspective,\n}",
+    const DECLARED: &str = "pub enum Projection {\n    Perspective,\n    Orthographic,\n}";
+    // The anchor is checked by `contains` rather than by comparing the two
+    // sources: an `assert_ne!` over them prints the whole concatenated
+    // boundary twice, which is a red nobody can read.
+    assert!(
+        wasm_api.contains(DECLARED),
+        "the mirror is no longer written the way this fixture perturbs \
+         ({DECLARED:?}) -- re-point it at the real declaration rather than \
+         deleting it"
     );
-    assert_ne!(
-        swapped, wasm_api,
-        "the mirror is no longer written the way this fixture perturbs -- \
-         re-point it at the real declaration rather than deleting it"
+    let swapped = wasm_api.replace(
+        DECLARED,
+        "pub enum Projection {\n    Orthographic,\n    Perspective,\n}",
     );
     let (_, reordered) = mirror_members(&pair, &swapped);
     assert_ne!(pure, reordered, "a reordered real mirror was not reported");
@@ -3234,32 +3248,143 @@ fn a_renamed_field_on_either_side_is_a_finding() {
     assert!(written_keys(&builder_renamed).contains(&"slot".to_owned()));
 }
 
+/// The stem the rename self-test renames a real interface field *to*.
+///
+/// Two properties, and the second is the one `TOOL-90` exists for:
+///
+/// * It is a valid TypeScript identifier, because [`ts_field`] reads only
+///   those. A deliberately illegal key would be skipped by the reader rather
+///   than reported by the gate, so the renamed field would *vanish* instead of
+///   drifting and the fixture would prove nothing.
+/// * **No key the boundary writes can equal it** — established by construction
+///   in [`unwritten_marker`], not by trusting today's source.
+///
+/// That second property used to be a bet on the boundary's vocabulary: the
+/// fixture renamed `label` to `name`, so it held only while no object wrote a
+/// key called `name`. `1.8` wrote one, this test went red with "a renamed real
+/// interface field was not reported" — a message naming neither the
+/// perturbation nor the field — and the tree was returned to green by spelling
+/// a Level's field `label`. **A production key was named after a test
+/// fixture.** A perturbation a reader can validate from the fixture alone
+/// cannot send that bill again.
+///
+/// The general rule, for the next perturbation written here (D12): prefer one
+/// whose invalidity is provable from the fixture, and where that is impossible
+/// say in the assertion message which production fact the fixture is betting
+/// on. Several fixtures above perturb real source; this is the only one whose
+/// bet a legal edit elsewhere could lose.
+const RENAME_FIXTURE_STEM: &str = "purityRenameFixtureNeverWritten";
+
+/// [`RENAME_FIXTURE_STEM`], extended until no key in `keys` equals it.
+///
+/// Underscores, because [`is_ident_char`] accepts them, so the extended marker
+/// is still a field the interface reader sees. It terminates: each extension
+/// is longer than the key that forced it, and `keys` is finite.
+fn unwritten_marker(keys: &[String]) -> String {
+    let mut marker = RENAME_FIXTURE_STEM.to_owned();
+    while keys.iter().any(|key| key == &marker) {
+        marker.push('_');
+    }
+    marker
+}
+
+/// The self-test for the rename the gate above exists to catch: perturb the
+/// **real** boundary, and assert the gate reports that perturbation and
+/// nothing else.
+///
+/// **Watched fail, not merely observed to pass** (`TOOL-90`, 2026-08-11). Each
+/// break below was injected, run, and reverted:
+///
+/// | Injected | Result |
+/// | --- | --- |
+/// | `written_keys` also returns every *declared* field — a checker blind to a rename | red, naming `LevelSummary.label` and the marker |
+/// | `ts_field` drops the marker — the reader stops seeing the renamed field | red, naming both causes it can have |
+/// | `ANCHOR` points at a declaration the boundary does not hold | red, at the anchor guard, printing the anchor |
+/// | [`RENAME_FIXTURE_STEM`] set to `label`, a key the boundary really writes | **green** — [`unwritten_marker`] extends past the collision |
+///
+/// The last row is the property this test used to lack: its perturbation is
+/// now valid whatever the boundary spells its keys.
 #[test]
 fn the_gate_would_catch_a_rename_in_the_real_boundary() {
+    /// The real declaration the fixture perturbs. Two interfaces spell a field
+    /// this way, so the rename is a `replacen` of the first — the one
+    /// [`wasm_api_source`] reaches first in `BOUNDARY_MODULES` order — and the
+    /// interface that ends up holding the marker is read back out of the
+    /// perturbed source rather than named here, where it could go stale.
+    const ANCHOR: &str = "readonly label: string;";
+
     let wasm_api = wasm_api_source();
     let keys = written_keys(&wasm_api);
-    let fields: Vec<String> = ts_interfaces(&wasm_api)
-        .into_iter()
-        .flat_map(|interface| interface.fields)
-        .collect();
+
+    // The gate's declared-but-never-written direction, re-derived from
+    // whatever source it is handed -- **both** halves, the interfaces and the
+    // keys. Reading the keys once from the unperturbed source instead would
+    // leave this fixture green against a `written_keys` that had stopped
+    // distinguishing a written key from a declared field, which is one of the
+    // ways the gate can break (watched: 2026-08-11).
+    let gate_findings = |source: &str| -> Vec<String> {
+        let written = written_keys(source);
+        ts_interfaces(source)
+            .into_iter()
+            .flat_map(|interface| interface.fields)
+            .filter(|field| !written.contains(field))
+            .collect()
+    };
+
+    let already = gate_findings(&wasm_api);
     assert!(
-        fields.iter().all(|field| keys.contains(field)),
-        "the real boundary already disagrees; fix that first"
+        already.is_empty(),
+        "the real boundary already disagrees ({already:?} declared and never \
+         written), so this self-test cannot tell its own perturbation from \
+         that. Fix the gate's finding first"
     );
 
-    // Rename the field in the interface only, exactly as a careless edit would.
-    let renamed = wasm_api.replace("readonly label: string;", "readonly name: string;");
-    assert_ne!(
-        renamed, wasm_api,
-        "the interface is no longer written the way this fixture perturbs -- \
-         re-point it at the real declaration rather than deleting it"
-    );
-    let drifted: Vec<String> = ts_interfaces(&renamed)
-        .into_iter()
-        .flat_map(|interface| interface.fields)
-        .collect();
+    // A key no builder writes, by construction rather than by assumption.
+    let marker = unwritten_marker(&keys);
     assert!(
-        !drifted.iter().all(|field| keys.contains(field)),
-        "a renamed real interface field was not reported"
+        !keys.contains(&marker),
+        "`unwritten_marker` returned `{marker}`, which the boundary does write \
+         -- the perturbation below would go unreported for a reason that has \
+         nothing to do with the gate"
+    );
+
+    // Rename one real field, in the interface only, exactly as a careless edit
+    // would. `replacen` and not `replace`: the fixture perturbs the one
+    // declaration it names, not every interface that happens to spell a field
+    // the same way.
+    //
+    // The anchor is checked by `contains` and not by comparing the two
+    // sources: an `assert_ne!` over them prints the whole concatenated
+    // boundary twice, which is a red nobody can read.
+    assert!(
+        wasm_api.contains(ANCHOR),
+        "this fixture renames `{ANCHOR}` and the boundary no longer declares \
+         any field that way. Re-point it at a declaration that is really \
+         there rather than deleting it: this is what proves the gate bites"
+    );
+    let renamed = wasm_api.replacen(ANCHOR, &format!("readonly {marker}: string;"), 1);
+
+    let perturbed_interfaces = ts_interfaces(&renamed);
+    let perturbed = perturbed_interfaces
+        .iter()
+        .find(|interface| interface.fields.iter().any(|field| field == &marker))
+        .unwrap_or_else(|| {
+            panic!(
+                "the fixture renamed `{ANCHOR}` to `{marker}` and \
+                 `ts_interfaces` then declares it nowhere. Either the anchor \
+                 text is no longer inside an `export interface` -- so this \
+                 fixture is perturbing prose and proves nothing -- or the \
+                 interface reader has stopped reading a field it should read, \
+                 which is the gate itself being broken"
+            )
+        });
+    assert_eq!(
+        gate_findings(&renamed),
+        [marker.as_str()],
+        "renaming `{}.label` to `{marker}` -- a key no builder writes -- left \
+         the gate reporting something other than exactly that field, so \
+         `every_hand_written_interface_matches_the_object_the_boundary_builds` \
+         would not have caught the rename it exists for",
+        perturbed.name,
     );
 }
