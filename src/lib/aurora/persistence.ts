@@ -30,13 +30,20 @@ export type RevisionKind = "autosave" | "save";
 /** What a caller states about a revision when writing it. */
 export interface RevisionStamp {
   /**
-   * The lineage this revision belongs to, as a filesystem-safe hex string.
+   * The lineage this revision belongs to, as a filesystem-safe hex string:
+   * the document's own id (§4.3.6), lowercase and undashed.
    *
-   * For a document born in this app it is the minted document UUID, so the
-   * store's key agrees with the identity inside the bytes (§4.3.6). For an
-   * *opened* file it is a surrogate the chrome minted at open time, because
-   * the boundary has no `documentId()` accessor and the chrome must not parse
-   * the bytes to find the real one — the divergence is filed, not hidden.
+   * **One lineage per document, however the document arrived** (`F3c`). The
+   * id comes from the boundary's `documentId()` — sixteen bytes the caller
+   * renders, never bytes this layer or `state.svelte.ts` parses out of a file
+   * — so a file opened twice is one lineage here, its revisions continue
+   * rather than restart, and the Web Lock two tabs contend for is the same
+   * name. Until `F3c` an opened file was keyed by a surrogate minted at open
+   * time and each of those was true of it in the negative.
+   *
+   * A surrogate is still what a caller with no answer uses — no core
+   * attached, or a store index it could not read — because a lineage keyed by
+   * a guess would collide with a real one.
    */
   readonly documentId: string;
   /** The store's own sequence: monotone per lineage, minted by the caller. */
@@ -201,6 +208,31 @@ export interface RecoveryCandidate {
  * is recovered or discarded, rather than queued into a dialog nobody asked
  * for.
  */
+/**
+ * The highest revision number the store already holds for one lineage, or `0`
+ * for a lineage it holds nothing of (`F3c`).
+ *
+ * **What a caller must mint after**, and the reason it is shared rather than
+ * written per call site: the store's revision is a per-lineage sequence
+ * (`RevisionStamp.revision`), and two writes under one number are the fork
+ * `F3a` recorded. Since an opened document keys by its own id, its store may
+ * already hold revisions from an earlier session — restarting at 1 would
+ * overwrite one of them, and `findRecovery` would then rank the newer work
+ * *below* an older explicit save and never offer it.
+ *
+ * Saves are counted beside autosaves deliberately: the sequence is the
+ * lineage's, not each kind's.
+ */
+export function newestRevision(
+  revisions: readonly RevisionInfo[],
+  documentId: string,
+): number {
+  return revisions.reduce(
+    (newest, info) => (info.documentId === documentId ? Math.max(newest, info.revision) : newest),
+    0,
+  );
+}
+
 export function findRecovery(revisions: readonly RevisionInfo[]): RecoveryCandidate | null {
   const newestAutosave = new Map<string, RevisionInfo>();
   const newestSave = new Map<string, number>();

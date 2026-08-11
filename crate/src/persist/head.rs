@@ -712,4 +712,42 @@ mod tests {
             "00000000-0000-0000-0000-000000000000"
         );
     }
+
+    /// The text and the bytes are the same id said twice, and something
+    /// outside this crate depends on that: since `F3c` the browser chrome
+    /// keys autosave storage by the hex of [`DocumentId::as_bytes`] — the id
+    /// crosses the boundary as bytes, because text is a rendering (§7.3) —
+    /// while every log line, every refusal and §7.3's future service address
+    /// print [`fmt::Display`]. If the two ever disagree, the OPFS lineage a
+    /// user's unsaved work is in stops being identifiable from the id in the
+    /// file it came from, and nothing else in the repo compares them.
+    ///
+    /// Byte-order sensitive on purpose: a `rev()` or a swapped pair would
+    /// still round-trip through `from_bytes`/`as_bytes` and would still print
+    /// *a* UUID, and only this comparison notices.
+    #[test]
+    fn a_document_id_prints_the_bytes_it_carries() {
+        let bytes = [
+            0x67, 0xe5, 0x50, 0x44, 0x10, 0xb1, 0x42, 0x6f, 0x9a, 0x47, 0x24, 0x9b, 0xc5, 0xf9,
+            0x53, 0x24,
+        ];
+        let id = DocumentId::from_bytes(bytes);
+
+        assert_eq!(
+            id.as_bytes(),
+            &bytes,
+            "the bytes handed in are the bytes out"
+        );
+        let hex: String = id
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            id.to_string().replace('-', ""),
+            hex,
+            "the canonical text is the bytes in lowercase hex, dashes aside"
+        );
+        assert_eq!(hex.len(), 32, "sixteen bytes, two hex digits each");
+    }
 }

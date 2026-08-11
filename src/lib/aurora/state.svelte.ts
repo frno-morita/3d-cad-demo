@@ -45,6 +45,7 @@ import {
   AutosaveScheduler,
   evictForQuota,
   findRecovery,
+  newestRevision,
   openDocumentStore,
   pruneRevisions,
   type DocumentLock,
@@ -665,12 +666,17 @@ function hexId(bytes: Uint8Array): string {
 /**
  * A storage lineage id for a document whose real identity is out of reach.
  *
- * The UUID inside an *opened* file cannot be read here: the boundary has no
- * `documentId()` accessor, and parsing the bytes to find it would make the
- * chrome a second parser (PERSISTENCE.md §3, layer C). So an opened document
- * autosaves under a surrogate minted at open time — which means two opens of
- * one file are two lineages in the store. Filed as a boundary gap rather than
- * worked around here; a document born in this app keys by its true UUID.
+ * **The fallback, not the rule, since `F3c`**: every document that exists
+ * answers `documentId()`, so this is reached only where there is no answer to
+ * key by — no core attached, or a store index this tab could not read. A
+ * surrogate is the safe thing there precisely because it is random: it cannot
+ * collide with a lineage the store already holds, so the worst it costs is an
+ * orphan lineage nobody recovers, where a guessed key would overwrite real
+ * revisions of a real document.
+ *
+ * It is never a way to *avoid* asking. Parsing the bytes to find the id would
+ * make the chrome a second parser (PERSISTENCE.md §3, layer C); asking the
+ * boundary is what `F3c` added instead.
  */
 function mintStorageId(): string {
   return hexId(mintDocumentId());
@@ -1615,8 +1621,12 @@ export class AuroraState {
       this.#aurora?.newDocument(id, Date.now());
       this.#files.forget();
       this.fileName = DEFAULT_FILE_NAME;
-      // The one case where the storage lineage and the identity in the file
-      // agree exactly (§4.3.6): both are this minting.
+      // Keyed from the id in hand rather than read back through
+      // `documentId()`: this is the one path that *mints* the identity, so
+      // the two are the same sixteen bytes by construction and a round trip
+      // through the boundary could only disagree by being broken. The
+      // revision starts at 1 because the id is new — no store can hold a
+      // lineage under it. Every other door takes `F3c`'s route below.
       this.#rekeyStorage(hexId(id), 1);
       this.#afterDocumentChange();
       this.zoomToFit();
@@ -1629,12 +1639,18 @@ export class AuroraState {
     await this.#whileBusy("Could not open the document", async () => {
       const picked = await this.#files.open();
       if (picked === null) return;
+      // Listed BEFORE the adopt, so no `await` separates the document
+      // changing from its storage key following it: an autosave landing in
+      // that window would write the new document's bytes into the old
+      // document's lineage. `fileBusy` covers this one, and the ordering
+      // means it does not have to.
+      const revisions = await this.#storedRevisions();
       // The document is byte-for-byte the file the user just chose, so it
       // opens clean: a dirty dot here would prompt on close for nothing.
       this.#adopt(picked, Adopt.Saved);
       // After a successful adopt only: a refused file leaves the open
       // document, whose lineage must survive with it.
-      this.#rekeyStorage(mintStorageId(), 1);
+      this.#rekeyToOpenDocument(revisions);
     });
   }
 
@@ -1661,8 +1677,12 @@ export class AuroraState {
       // Dropped bytes carry no writable handle, so the first Save asks where
       // to put them rather than overwriting whatever was picked last.
       this.#files.forget();
+      const revisions = await this.#storedRevisions();
       this.#adopt({ name, bytes }, Adopt.Saved);
-      this.#rekeyStorage(mintStorageId(), 1);
+      // The dropped file is the same document as the one dropped yesterday
+      // when its bytes say so, and its autosaves continue that lineage
+      // (`F3c`) — a drag-drop was one of the three doors minting a surrogate.
+      this.#rekeyToOpenDocument(revisions);
     });
   }
 
@@ -1813,13 +1833,16 @@ export class AuroraState {
       try {
         const restored = await restore();
         if (restored) {
+          // Before the adopt, as in `openDocument`: the key follows the
+          // document with nothing awaited in between.
+          const revisions = await this.#storedRevisions();
           // A caller that already holds bytes holds them for a reason of its
           // own, and nothing about the hook says a save is owed — `F3b` reads
           // it as the picker's case. A future caller that means otherwise adds
           // the answer to `RestoreDocument`'s return value; `#adopt` takes it
           // as an argument, so that is additive here (D12).
           this.#adopt(restored, Adopt.Saved);
-          this.#rekeyStorage(mintStorageId(), 1);
+          this.#rekeyToOpenDocument(revisions);
           return;
         }
       } catch (error) {
@@ -1892,10 +1915,13 @@ export class AuroraState {
       return false;
     }
 
-    const newest = revisions
-      .filter((info) => info.documentId === candidate.documentId)
-      .reduce((max, info) => Math.max(max, info.revision), 0);
-    this.#rekeyStorage(candidate.documentId, newest + 1, lock);
+    // The same continuation every other door now performs (`F3c`), which is
+    // why it is `persistence.ts`'s function rather than this one's loop.
+    this.#rekeyStorage(
+      candidate.documentId,
+      newestRevision(revisions, candidate.documentId) + 1,
+      lock,
+    );
     return true;
   }
 
@@ -2056,6 +2082,66 @@ export class AuroraState {
       this.#lock !== null &&
       this.#lock.state !== "busy"
     );
+  }
+
+  /**
+   * Every revision the store holds, or `null` when this tab cannot know
+   * (`F3c`).
+   *
+   * The two `null`s are one answer on purpose — "no index to reason from" —
+   * and both send `#rekeyToOpenDocument` to a surrogate rather than to
+   * revision 1 of a real lineage. A store that is absent holds nothing, so
+   * keying the document properly would be harmless; a store whose index this
+   * tab failed to read may hold ten revisions of exactly this document, and
+   * the difference between those two cases is invisible from here.
+   */
+  async #storedRevisions(): Promise<readonly RevisionInfo[] | null> {
+    const store = this.#store;
+    if (store === null) return null;
+    try {
+      return await store.list();
+    } catch (error) {
+      console.warn("Aurora: could not read the stored revisions", error);
+      return null;
+    }
+  }
+
+  /**
+   * The open document's own id as a storage key, or `null` when there is no
+   * document to ask about (`F3c`).
+   *
+   * Sixteen bytes cross and the hex is made here, which is the whole of the
+   * chrome's involvement with the identity: `documentId()` is the boundary's
+   * answer about the document it has open, and nothing in TypeScript reads a
+   * byte of the file to get it.
+   */
+  #openDocumentKey(): string | null {
+    const id = this.#aurora?.documentId();
+    return id === undefined ? null : hexId(id);
+  }
+
+  /**
+   * Point storage at the document that is now open, continuing whatever
+   * lineage the store already holds for it (`F3c`).
+   *
+   * **Call it straight after `#adopt`, with revisions listed before it.** The
+   * revision must continue the lineage rather than restart: an opened
+   * document keys by its own id now, so the store may already hold revisions
+   * 1..n of it from an earlier session — writing 1 again would overwrite a
+   * stored revision, and `findRecovery` would rank this session's work below
+   * that older explicit save and never offer it back.
+   *
+   * The surrogate is the honest answer where there is nothing to key by, and
+   * costs exactly what it cost before this row: one orphan lineage, never a
+   * collision. See `mintStorageId`.
+   */
+  #rekeyToOpenDocument(revisions: readonly RevisionInfo[] | null): void {
+    const documentId = this.#openDocumentKey();
+    if (documentId === null || revisions === null) {
+      this.#rekeyStorage(mintStorageId(), 1);
+      return;
+    }
+    this.#rekeyStorage(documentId, newestRevision(revisions, documentId) + 1);
   }
 
   /**

@@ -23,7 +23,10 @@
 //!   place they enter. The id is minted **once per document and kept**
 //!   (§4.3.6): re-minting per save forks the lineage a future service does
 //!   compare-and-swap on, so it lives in [`App::head`] and only
-//!   `newDocument`/`loadDocument` may replace it.
+//!   `newDocument`/`loadDocument` may replace it — and since `F3c` it reads
+//!   back out through [`documentId`](Aurora::document_id), because a caller
+//!   that keys durable storage by the open document has to be able to *ask*
+//!   which document that is rather than remember what it last handed in.
 //! * **The feature counter.** [`Head::next_feature`] is written from
 //!   [`App::features`] on the way out and restored into it on the way in. Not
 //!   bookkeeping: `decode` refuses a file whose counter is not past every
@@ -394,7 +397,7 @@ impl Aurora {
     /// [`App::refuse_while_running`]'s reason.
     #[wasm_bindgen(js_name = newDocument)]
     pub fn new_document(&self, id: &[u8], now_ms: f64) -> Result<(), JsValue> {
-        let document = document_id(id)?;
+        let document = checked_document_id(id)?;
         {
             let mut app = self.inner.borrow_mut();
             app.refuse_while_running().map_err(js_error)?;
@@ -554,6 +557,42 @@ impl Aurora {
         ))
     }
 
+    /// The open document's identity as its sixteen bytes, or `undefined`
+    /// before there is a document to have one (`F3c`).
+    ///
+    /// **The read half of `newDocument`'s first argument**, and it crosses in
+    /// the same form for the same reason: the id is sixteen opaque bytes
+    /// (§4.3.6), and text is a *rendering* of them —
+    /// [`DocumentId`]'s `Display`, canonical dashed UUID, written for logs and
+    /// people (§7.3). A boundary that handed over the text would make every
+    /// caller that needs bytes — a content-addressed key, a comparison against
+    /// a header — parse them back out of it, which is the second parser this
+    /// whole layer exists to avoid (§7.1). Rendering the other way is a
+    /// caller's own hex loop over what it already has.
+    ///
+    /// **What it is for** (`IDEA-167`): the chrome keys autosave storage by
+    /// the document being autosaved. Without this, an *opened* file could only
+    /// be keyed by a surrogate minted at open time — so two opens of one
+    /// drawing were two lineages in the store, the recovery offer could hand
+    /// back the older of them, and the single-writer Web Lock was taken on a
+    /// name no second tab could ever collide with.
+    ///
+    /// `undefined` rather than sixteen zeros for a document that has none:
+    /// [`App::head`] starts at [`DocumentId::NIL`], which is what the format
+    /// reserves for "a zeroed buffer, not a document" and what
+    /// [`App::encode_as`] refuses — so a caller keying storage by this must be
+    /// able to see the absence rather than key a lineage by the reserved
+    /// value. Every document that has come through
+    /// [`newDocument`](Aurora::new_document) or
+    /// [`loadDocument`](Aurora::load_document) answers with an id: the first
+    /// refuses a nil argument at the door, and `decode` refuses a nil id in a
+    /// file.
+    #[wasm_bindgen(js_name = documentId)]
+    pub fn document_id(&self) -> Option<Vec<u8>> {
+        let id = self.inner.borrow().head.document;
+        (!id.is_nil()).then(|| id.as_bytes().to_vec())
+    }
+
     /// Whether the document has changed since it was last saved, loaded or
     /// created — or was adopted as [`Adopt::Modified`] and never saved since.
     ///
@@ -593,7 +632,13 @@ fn timestamp_at(now_ms: f64) -> Timestamp {
 /// a zeroed buffer (§4.3.6). Catching it at the one door identity comes through
 /// turns "the file you saved yesterday will not open" into a message at the
 /// moment the mistake is made.
-fn document_id(bytes: &[u8]) -> Result<DocumentId, JsValue> {
+///
+/// Named for the check rather than the type since `F3c`, because
+/// [`documentId`](Aurora::document_id) — the read half — now shares this
+/// file: one is the door identity comes *in* through, the other the window it
+/// is read *out* of, and a reader should not have to check which `document_id`
+/// a call site means.
+fn checked_document_id(bytes: &[u8]) -> Result<DocumentId, JsValue> {
     let bytes: [u8; 16] = bytes.try_into().map_err(|_| {
         js_error(format!(
             "a document id is 16 bytes, and this one is {}",

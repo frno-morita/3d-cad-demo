@@ -1,0 +1,1 @@
+F3c	9	F3b,4.8	crate-wasm/src/wasm_api/document.rs,crate/src/persist/head.rs,src/lib/aurora/persistence.ts,src/lib/aurora/state.svelte.ts	Boundary exports no documentId(), so an OPENED file autosaves under a surrogate lineage: two opens fork two OPFS lineages and no Web Lock single-writes it (promotes IDEA-167); brief in PLAN.d

@@ -30,3 +30,12 @@
 # lint-waive: overlap F6c F7  -- F7 is DONE; same historical crate/src/persist dir lock, no design relation to F6c. No retroactive dep edge onto a done row
 # lint-waive: overlap 4.11 PERF-2  -- 4.11 is DONE (2026-08-11); its crate/src/model/document.rs work is the in-place curve transform, and PERF-2 (filed 2026-08-11 by PERF-1) adds a revision stamp to the same file for a reason 4.11 never touched. No retroactive dep edge onto a done row
 # lint-waive: overlap TOOL-89 TOOL-93  -- TOOL-89 is DONE (2026-08-11); its dead-citation sweep of crate-wasm/src/wasm_api/commands.rs landed hours before TOOL-93 was filed (by TOOL-90, whose fix voided the clause TOOL-93 removes) and could not have retired that clause: the fixture was still betting on `name` while TOOL-89 ran. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 0.7e  -- 0.7e is DONE; F3c (filed 2026-08-11 from IDEA-167) keys autosave storage by the document's own id, which 0.7e's state.svelte.ts work never touched. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 1.9  -- 1.9 is DONE; its state.svelte.ts work is the snap/status readout, unrelated to the storage lineage. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 2.8  -- 2.8 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 2.11  -- 2.11 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 2.12  -- 2.12 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 2.13  -- 2.13 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 2.14  -- 2.14 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 4.9  -- 4.9 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
+# lint-waive: overlap F3c 4.13  -- 4.13 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
