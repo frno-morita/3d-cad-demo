@@ -1,4 +1,4 @@
-### TOOL-93 — a boundary field is still documented as named after a test fixture
+### TOOL-93 — a boundary field is still documented as named after a test fixture — done 2026-08-11
 
 Filed by `abisko.20260811-193306-be2` while finishing **TOOL-90**, which the
 brief for that row required: TOOL-90 owns `crate/tests/purity.rs` and one path

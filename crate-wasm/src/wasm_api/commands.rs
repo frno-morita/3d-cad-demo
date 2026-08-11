@@ -1313,11 +1313,11 @@ export interface LevelSummary {
     /**
      * What the level is called: the name `Level=` resolves against.
      *
-     * `label` rather than `name`, for the boundary's own vocabulary —
-     * `ObjectSummary.label` is already "what the model calls this thing" — and
-     * because `crate/tests/purity.rs`'s rename self-test perturbs `label` into
-     * `name` on the real source, so a boundary key spelled `name` turns that
-     * test red without saying anything about this file.
+     * `label` rather than `name`, for the boundary's own vocabulary:
+     * `ObjectSummary.label` is already "what the model calls this thing", and
+     * one word for that meaning across the whole boundary is worth more than
+     * matching what any one caller calls it — the panel reads this into a
+     * `name` of its own.
      */
     readonly label: string;
     /**
@@ -1334,7 +1334,7 @@ export interface LevelSummary {
 
 #[wasm_bindgen]
 extern "C" {
-    /// One row of the panel's level list: `{name, elevation}`.
+    /// One row of the panel's level list: `{label, elevation}`.
     #[wasm_bindgen(typescript_type = "LevelSummary")]
     pub type LevelSummary;
 }
