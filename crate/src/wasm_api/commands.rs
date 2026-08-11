@@ -353,6 +353,9 @@ impl App {
         self.session
             .set_display_unit(self.state.document.display_unit());
 
+        // Copied out before the destructure below borrows the app: an
+        // `Option<DrawnCurveId>` is `Copy`, so this is a handle, not the curve.
+        let selected = self.selected_curve;
         let App {
             session,
             state,
@@ -368,6 +371,7 @@ impl App {
                 state,
                 history,
                 features,
+                selected_curves: selected.as_slice(),
             },
         );
         self.settle(outcome)
@@ -388,6 +392,7 @@ impl App {
     /// same way, and `Answer::Number` is what a future "pick the height" would
     /// send — a `DVec3` parameter would have to be widened for each of them.
     pub(super) fn answer(&mut self, answer: &Answer) {
+        let selected = self.selected_curve;
         let App {
             session,
             state,
@@ -403,6 +408,7 @@ impl App {
                 state,
                 history,
                 features,
+                selected_curves: selected.as_slice(),
             },
         );
         // `settle`'s return is a *performed* command's refusal, and a performed

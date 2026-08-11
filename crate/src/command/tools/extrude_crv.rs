@@ -9,22 +9,26 @@
 //! semantics, and running it through the kernel is what produces a building
 //! element.
 //!
-//! # Which curve: the last one drawn
+//! # Which curve: the selected one, else the last drawn (`3.11`)
 //!
-//! Rhino asks you to *select* curves. Aurora has no selection yet — picking is
-//! `3.4`'s row and `3.0`'s snaps feed it — so this extrudes **the most recently
-//! drawn curve**, which is the one the user is looking at and the only choice
-//! that needs no machinery that does not exist. It is stated in the prompt for
-//! that reason rather than left to be discovered.
+//! Rhino asks you to *select* curves, and since `2.9` Aurora can: a click puts a
+//! [`DrawnCurveId`] in the app's selection slot. So [`target_curve`] resolves
+//! **the selected curve when exactly one is selected, and the last curve drawn
+//! when none is** — the rule `3.3` predicted in this header and left as the
+//! extension, now taken.
 //!
-//! Two consequences worth naming:
+//! Until `3.11` this tool read `document.curves().last()` unconditionally, which
+//! made every footprint but the newest unreachable: the only way to extrude the
+//! first of two was to draw it again. That is what the row was filed for.
 //!
+//! Three consequences worth naming:
+//!
+//! - **The prompt says which curve it resolved**, rather than leaving the user
+//!   to find out by looking at what appeared. That is the same reason the old
+//!   rule was stated in the prompt, applied to a rule with two branches.
 //! - **The curve is not consumed.** Extruding twice with different heights gives
 //!   two elements from one curve, which is useful and matches Rhino, where
-//!   `ExtrudeCrv` leaves the curve behind. It is also what
-//!   [`Document::curves`](crate::model::Document::curves) can promise: nothing
-//!   removes a curve yet, so "the last one" is well defined, and the day
-//!   deletion arrives this tool needs a selection rather than a convention.
+//!   `ExtrudeCrv` leaves the curve behind.
 //! - **A curve is closed by the profile, not by the tool.**
 //!   [`Profile::polygon`](crate::kernel::ops::extrude::Profile::polygon) closes
 //!   each ring from its last point back to its first, so an open polyline
@@ -32,10 +36,19 @@
 //!   fails [`ExtrudeError::RingTooShort`](crate::kernel::ops::extrude::ExtrudeError::RingTooShort)
 //!   rather than silently sweeping a sliver with no thickness.
 //!
-//! **D12 — the extension is selection.** When `3.4` can hand over a picked
-//! object, this tool gains a way to be told *which* curve; the rule here becomes
-//! the default for "nothing selected", which is what Rhino does too. That is a
-//! new field and a new prompt, and it does not disturb what is written here.
+//! **Two curves selected is a refusal, not a choice** — the honesty rule D29
+//! applies to this tool: extruding one of N silently is the same class of lie
+//! `curves().last()` told about which curve was meant. The selection arrives as
+//! a slice for that reason, so the refusal is written and tested before `2.12`
+//! makes a multi-selection reachable.
+//!
+//! **D12 — the extension is the next tool, not the next selection.**
+//! [`target_curve`] is a free function over `(&[DrawnCurveId], &Document)`, so
+//! the Loft and Sweep on the Phase 3 roadmap read one rule instead of minting a
+//! third copy of it, and `2.12`'s set widens the input without touching the
+//! rule. A tool that keeps an id until commit resolves it against the document
+//! then: ids are generational (invariant 7), so a selection that outlived its
+//! curve refuses rather than silently extruding whatever took the slot.
 //!
 //! # The sweep is vertical, and that is `AGENTS.md` invariant 5
 //!
@@ -48,25 +61,88 @@ use super::mint::{mint_extrusion, ElementOptions};
 use super::{Effect, Step, Tool, ToolError, Workspace};
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
-use crate::model::DrawnCurve;
+use crate::model::{Document, DrawnCurve, DrawnCurveId};
 
-/// Sweeps the last drawn curve vertically into one typed element.
+/// Which curve a run extrudes: **the selected one when exactly one is selected,
+/// the last drawn when none is.** Task `3.11`.
 ///
-/// One question, so the state is one field. The options ride alongside because
-/// they are set, not asked.
+/// The row's one named helper, free rather than a method so that the Loft and
+/// Sweep the Phase 3 roadmap lists read this rule instead of owning a third copy
+/// of it (**D12**) — and so that it is testable against a bare `Document`, with
+/// no tool, no runner and no app.
+///
+/// `selection` is what the app had selected when the command started, as a
+/// slice: empty today whenever nothing is picked, one id when `2.9`'s slot is
+/// full, and any length once `2.12` makes the selection a set. Each length is a
+/// different answer, and none of them is a guess:
+///
+/// | Selection | Answer |
+/// | --- | --- |
+/// | none | the last curve drawn, or [`ToolError::NoCurveDrawn`] |
+/// | one, still in the document | that curve |
+/// | one, since removed | [`ToolError::SelectedCurveGone`] |
+/// | several | [`ToolError::ManyCurvesSelected`], naming the count |
+///
+/// The "since removed" row is why this resolves an id against the `document`
+/// rather than trusting it: a selection is app state and a curve can leave under
+/// it (undo, `Delete`, a load), and invariant 7's generational ids are what turn
+/// that into a dead handle instead of a live handle onto a different curve.
+/// Falling back to the last drawn there would sweep a shape the user did not
+/// select, which is exactly the failure this row was filed to end.
+pub fn target_curve<'d>(
+    selection: &[DrawnCurveId],
+    document: &'d Document,
+) -> Result<(DrawnCurveId, &'d DrawnCurve), ToolError> {
+    match selection {
+        // Arena order is insertion order, so the last entry is the last curve
+        // drawn. That is a *fallback* since `3.11` and no longer the rule: a
+        // removal makes the position wrong, and a selection makes it moot.
+        [] => document.curves().last().ok_or(ToolError::NoCurveDrawn),
+        [one] => document
+            .curve(*one)
+            .map(|curve| (*one, curve))
+            .ok_or(ToolError::SelectedCurveGone),
+        many => Err(ToolError::ManyCurvesSelected { count: many.len() }),
+    }
+}
+
+/// Sweeps one drawn curve vertically into one typed element.
+///
+/// One question, so the collected state is one field. The options ride alongside
+/// because they are set, not asked — and so does the selection, which is told
+/// rather than asked for the same reason.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExtrudeCrv {
     distance: Option<f64>,
     options: ElementOptions,
+    /// What was selected when this run started, kept as handles until commit
+    /// resolves them. `Vec` because [`Tool::set_selection`] hands over a slice
+    /// and this outlives the call; empty is the ordinary case.
+    selection: Vec<DrawnCurveId>,
 }
 
 impl ExtrudeCrv {
     fn next_step(&self) -> Step {
         match self.distance {
-            None => Step::Ask(Prompt::number(
-                "Extrusion distance for the last curve drawn",
-            )),
+            None => Step::Ask(Prompt::number(self.question())),
             Some(_) => Step::Commit,
+        }
+    }
+
+    /// The prompt, naming the target [`target_curve`] will resolve.
+    ///
+    /// Legibility before the distance is typed: the user reads which curve is
+    /// about to be swept, instead of inferring it from what appears. The
+    /// several-selected branch names the count rather than promising a curve —
+    /// the command refuses at commit, and a prompt that said "the selected
+    /// curve" there would be the lie this row removed.
+    fn question(&self) -> String {
+        match self.selection.len() {
+            0 => "Extrusion distance for the last curve drawn".to_owned(),
+            1 => "Extrusion distance for the selected curve".to_owned(),
+            count => {
+                format!("Extrusion distance ({count} curves selected; this command takes one)")
+            }
         }
     }
 }
@@ -91,26 +167,30 @@ impl Tool for ExtrudeCrv {
         self.options.set(key, value);
     }
 
+    fn set_selection(&mut self, curves: &[DrawnCurveId]) {
+        self.selection = curves.to_vec();
+    }
+
     fn commit(&mut self, workspace: &mut Workspace<'_>) -> Result<Effect, ToolError> {
         let Some(distance) = self.distance else {
-            // Enter at the prompt ends the command with nothing built.
+            // Enter at the prompt ends the command with nothing built — and
+            // says nothing, including when the selection is one this tool would
+            // have refused: Enter is a cancel, and a cancel owes no complaint.
+            // That ordering is why this check precedes `target_curve`.
             return Ok(Effect::Nothing);
         };
-        // Slot order is insertion order and nothing removes a curve yet, so the
-        // last entry is the last curve drawn. Cloned rather than borrowed
-        // because `mint_extrusion` takes the workspace mutably and the document
-        // is part of it; a polyline's corners are a handful of points.
+        // Resolved here, not at `begin`: `begin` has no document to resolve
+        // against, and the selection is a handle that can die in between.
+        //
+        // The points are cloned rather than borrowed because `mint_extrusion`
+        // takes the workspace mutably and the document is part of it; a
+        // polyline's corners are a handful of points.
         //
         // The `match` is the enum earning its keep: an `Arc` variant would land
         // here as a compile error, which is the right outcome — `extrude`
         // refuses a curved profile edge, so this tool would have to chord one
         // or refuse it, and neither is something to guess silently.
-        let (_, curve) = workspace
-            .state
-            .document
-            .curves()
-            .last()
-            .ok_or(ToolError::NoCurveDrawn)?;
+        let (_, curve) = target_curve(&self.selection, &workspace.state.document)?;
         let DrawnCurve::Polyline(polyline) = curve;
         let footprint = polyline.points().to_vec();
         mint_extrusion(workspace, &footprint, distance, &self.options)?;
@@ -142,11 +222,12 @@ mod tests {
             }
         }
 
-        /// Draw a curve through `points`, the way `Line` would.
-        fn draw(&mut self, points: &[DVec3]) {
+        /// Draw a curve through `points`, the way `Line` would, and answer the
+        /// handle a click would have selected.
+        fn draw(&mut self, points: &[DVec3]) -> DrawnCurveId {
             let tol = *self.state.document.tolerance();
             let curve = DrawnCurve::polyline(points.to_vec(), &tol).expect("a curve");
-            self.state.document.add_curve(curve);
+            self.state.document.add_curve(curve)
         }
 
         fn only_element(&self) -> Element {
@@ -331,5 +412,180 @@ mod tests {
             Step::Ask(_)
         ));
         assert_eq!(tool.distance, None);
+    }
+
+    // ---- 3.11: the selected curve, else the last drawn --------------------
+
+    /// The row's whole point, stated as the case that used to be impossible:
+    /// draw the L, draw a square after it, select the L — and the L is what
+    /// sweeps. Before `3.11` the square won and the L could only be redrawn.
+    #[test]
+    fn the_selected_curve_wins_over_the_last_drawn() {
+        let mut bench = Bench::default();
+        let l = bench.draw(&l_plan(0.0));
+        bench.draw(&[
+            DVec3::ZERO,
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(2.0, 2.0, 0.0),
+            DVec3::new(0.0, 2.0, 0.0),
+        ]);
+
+        let mut tool = ExtrudeCrv::default();
+        tool.set_selection(&[l]);
+        tool.advance(&Answer::Number(3.0));
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
+        assert!(
+            (bench.volume() - 54.0).abs() < 1.0e-9,
+            "the L at 18 m2 x 3 m, not the 2 x 2 drawn after it: {}",
+            bench.volume()
+        );
+    }
+
+    /// The fallback is the old rule, unchanged: nothing selected extrudes the
+    /// last curve drawn. `the_last_curve_drawn_is_the_one_extruded` above is the
+    /// same path through the tool; this one pins the helper directly, which is
+    /// what a future Loft reads.
+    #[test]
+    fn with_nothing_selected_the_helper_answers_the_last_drawn() {
+        let mut bench = Bench::default();
+        bench.draw(&l_plan(0.0));
+        let square = bench.draw(&[
+            DVec3::ZERO,
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(2.0, 2.0, 0.0),
+            DVec3::new(0.0, 2.0, 0.0),
+        ]);
+
+        let (id, _) = target_curve(&[], &bench.state.document).expect("two curves are drawn");
+        assert_eq!(id, square);
+    }
+
+    /// The selected id is resolved against the document, not trusted: it names
+    /// the curve it named at selection time or it names nothing.
+    #[test]
+    fn the_helper_answers_the_selected_curve() {
+        let mut bench = Bench::default();
+        let l = bench.draw(&l_plan(0.0));
+        bench.draw(&[DVec3::ZERO, DVec3::new(2.0, 0.0, 0.0), DVec3::Y]);
+
+        let (id, curve) = target_curve(&[l], &bench.state.document).expect("the L is selected");
+        assert_eq!(id, l);
+        let DrawnCurve::Polyline(polyline) = curve;
+        assert_eq!(polyline.points().len(), 6, "the L's six corners");
+    }
+
+    /// `2.9` can delete a selected curve and `1.5` can undo one away, so the
+    /// handle a run started with can be dead by the time it commits. Refuse:
+    /// generational ids (invariant 7) make this detectable, and falling back to
+    /// the last drawn would sweep a curve the user did not select.
+    #[test]
+    fn a_selection_whose_curve_has_gone_is_refused_not_replaced() {
+        let mut bench = Bench::default();
+        let doomed = bench.draw(&l_plan(0.0));
+        bench.draw(&[DVec3::ZERO, DVec3::new(2.0, 0.0, 0.0), DVec3::Y]);
+        assert!(bench.state.document.remove_curve(doomed));
+
+        let mut tool = ExtrudeCrv::default();
+        tool.set_selection(&[doomed]);
+        tool.advance(&Answer::Number(3.0));
+
+        let before = bench.state.clone();
+        assert_eq!(
+            tool.commit(&mut bench.workspace()),
+            Err(ToolError::SelectedCurveGone)
+        );
+        assert_eq!(bench.state, before, "the surviving curve was not swept");
+    }
+
+    /// D29's honesty rule: taking one of several silently is the same lie
+    /// `curves().last()` told. Unreachable until `2.12` widens the app's slot to
+    /// a set — which is why it is written now, against the slice the helper
+    /// already takes.
+    #[test]
+    fn several_selected_curves_are_refused_with_the_count_named() {
+        let mut bench = Bench::default();
+        let first = bench.draw(&l_plan(0.0));
+        let second = bench.draw(&[DVec3::ZERO, DVec3::new(2.0, 0.0, 0.0), DVec3::Y]);
+        let third = bench.draw(&[DVec3::ZERO, DVec3::new(3.0, 0.0, 0.0), DVec3::Y]);
+
+        let mut tool = ExtrudeCrv::default();
+        tool.set_selection(&[first, second, third]);
+        tool.advance(&Answer::Number(3.0));
+
+        let before = bench.state.clone();
+        let error = tool
+            .commit(&mut bench.workspace())
+            .expect_err("three curves");
+        assert_eq!(error, ToolError::ManyCurvesSelected { count: 3 });
+        assert!(
+            error.to_string().contains('3'),
+            "the count is what the user acts on: {error}"
+        );
+        assert_eq!(bench.state, before, "nothing was minted");
+    }
+
+    /// The prompt is the only place the resolution is visible before the sweep
+    /// happens, so it names which branch was taken.
+    #[test]
+    fn the_prompt_names_the_target_it_resolved() {
+        let mut bench = Bench::default();
+        let curve = bench.draw(&l_plan(0.0));
+
+        let mut nothing_selected = ExtrudeCrv::default();
+        let Step::Ask(prompt) = nothing_selected.begin() else {
+            panic!("it asks for a distance");
+        };
+        assert_eq!(
+            prompt.message(),
+            "Extrusion distance for the last curve drawn"
+        );
+
+        let mut one_selected = ExtrudeCrv::default();
+        one_selected.set_selection(&[curve]);
+        let Step::Ask(prompt) = one_selected.begin() else {
+            panic!("it asks for a distance");
+        };
+        assert_eq!(
+            prompt.message(),
+            "Extrusion distance for the selected curve"
+        );
+
+        let mut two_selected = ExtrudeCrv::default();
+        two_selected.set_selection(&[curve, curve]);
+        let Step::Ask(prompt) = two_selected.begin() else {
+            panic!("it asks for a distance");
+        };
+        assert!(
+            prompt.message().contains('2'),
+            "it names the count rather than promising a curve: {}",
+            prompt.message()
+        );
+    }
+
+    /// Enter is a cancel, and a cancel owes no complaint — even when the
+    /// selection is one the tool would have refused. This pins the ordering
+    /// inside `commit`: the distance check precedes `target_curve`.
+    #[test]
+    fn enter_at_the_prompt_builds_nothing_even_with_a_refusable_selection() {
+        let mut bench = Bench::default();
+        let first = bench.draw(&l_plan(0.0));
+        let second = bench.draw(&[DVec3::ZERO, DVec3::new(2.0, 0.0, 0.0), DVec3::Y]);
+
+        let before = bench.state.clone();
+        let mut tool = ExtrudeCrv::default();
+        tool.set_selection(&[first, second]);
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Nothing));
+        assert_eq!(bench.state, before);
+    }
+
+    /// With nothing drawn there is nothing selected either, so the empty branch
+    /// is what a fresh document hits — and it still refuses by name.
+    #[test]
+    fn an_empty_document_refuses_through_the_helper() {
+        let bench = Bench::default();
+        assert_eq!(
+            target_curve(&[], &bench.state.document).map(|(id, _)| id),
+            Err(ToolError::NoCurveDrawn)
+        );
     }
 }

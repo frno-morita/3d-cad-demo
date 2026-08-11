@@ -85,7 +85,7 @@ use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
 use crate::kernel::ops::extrude::ExtrudeError;
 use crate::kernel::tol::Tolerance;
-use crate::model::CurveError;
+use crate::model::{CurveError, DrawnCurveId};
 use std::fmt;
 
 /// One drawing command's behaviour: what it is called, what it asks, and what it
@@ -147,6 +147,34 @@ pub trait Tool: fmt::Debug {
     /// it would have asked anyway.
     fn set_option(&mut self, key: &str, value: Option<&str>) {
         let _ = (key, value);
+    }
+
+    /// Take the drawn curves selected when this run started. Task `3.11`.
+    ///
+    /// **A slice, not an `Option`, and that is the whole design decision.** The
+    /// app's selection is one slot today
+    /// (`App::selected_curve: Option<DrawnCurveId>`, `2.9`'s parallel slot), so
+    /// every call site passes zero or one id — but `2.12` turns the selection
+    /// into a *set*, and a tool that reads an `Option` would then have to be
+    /// rewritten rather than re-read (**D12**; the extension is named and on the
+    /// roadmap, which is what invariant 8 asks for). It also makes the refusal
+    /// writable *and testable today*: `ExtrudeCrv` names the count it will not
+    /// take, instead of silently sweeping one of N — the same lie
+    /// `curves().last()` used to tell about which curve was meant.
+    ///
+    /// **Called once, at [`ToolRunner::start`](runner::ToolRunner::start),
+    /// before [`Tool::begin`]** — for the reason [`Tool::set_option`] gives
+    /// above and one more: `begin` is where the first prompt is composed, so a
+    /// tool that names its target in the prompt has to know the target before it
+    /// asks. Ids are *handles*, not curves: they are generational (invariant 7),
+    /// so a tool that keeps one until commit resolves it against the document
+    /// then, and refuses if the selection died in between rather than
+    /// substituting a different curve.
+    ///
+    /// Defaults to doing nothing: the five drawing tools build from points and
+    /// have no target to be told about.
+    fn set_selection(&mut self, curves: &[DrawnCurveId]) {
+        let _ = curves;
     }
 
     /// Apply what was collected. Called exactly once, at the end of the run,
@@ -245,6 +273,25 @@ pub enum ToolError {
     },
     /// The tool consumes a drawn curve and the document has none.
     NoCurveDrawn,
+    /// The tool takes one curve and the selection holds several. Task `3.11`.
+    ///
+    /// The count is carried because it is the thing the user can act on — "two
+    /// are selected, pick one" — and because taking one of N silently is the
+    /// refusal this variant exists to stop being. Unreachable while the app's
+    /// selection is one slot; `2.12` makes it reachable, and the rule is
+    /// written and tested before then rather than after.
+    ManyCurvesSelected {
+        /// How many curves the selection held.
+        count: usize,
+    },
+    /// The selected curve is no longer in the document. Task `3.11`.
+    ///
+    /// A [`DrawnCurveId`] is generational (invariant 7), so a selection that
+    /// outlived its curve — an undo taken between starting the command and
+    /// answering its prompt — resolves to nothing rather than to whatever took
+    /// the slot. Refusing is the honest answer: falling back to the last drawn
+    /// curve here would extrude a shape the user did not select.
+    SelectedCurveGone,
     /// A radius or diameter that is not a positive length, so it describes no
     /// circle. Carried as given rather than as a message, so the prompt can
     /// quote the number that was typed.
@@ -300,6 +347,14 @@ impl fmt::Display for ToolError {
             Self::NoCurveDrawn => {
                 write!(f, "nothing has been drawn to extrude; draw a curve first")
             }
+            Self::ManyCurvesSelected { count } => write!(
+                f,
+                "this command takes one curve and {count} are selected; select a single curve"
+            ),
+            Self::SelectedCurveGone => write!(
+                f,
+                "the selected curve is no longer in the document; select a curve again"
+            ),
             Self::DegenerateRadius { radius } => {
                 write!(f, "a circle needs a positive radius, got {radius} m")
             }

@@ -12,6 +12,7 @@ use crate::command::history::History;
 use crate::command::history::Snapshot;
 use crate::command::registry::{CommandId, Registry, RegistryError};
 use crate::command::session::{Answer, CommandEvent, Reply, Session};
+use crate::model::DrawnCurveId;
 
 /// The pieces a running command reads and writes, borrowed for one event.
 ///
@@ -43,6 +44,22 @@ pub struct ToolContext<'a> {
     /// Not in [`Snapshot`], and therefore not rolled back by undo, which is the
     /// property that keeps a reissued name from ever naming different geometry.
     pub features: &'a mut FeatureSeq,
+    /// The drawn curves selected right now, handed to the starting tool through
+    /// [`Tool::set_selection`]. Task `3.11`.
+    ///
+    /// **Borrowed here rather than put on [`Workspace`], and the reason is
+    /// ownership, not taste.** `Workspace` is also built by `wasm_api/objects.rs`
+    /// for the app's direct `mint_extrusion` path, which belongs to `2.13`; a
+    /// field there is an edit to a file this row does not own. It is the better
+    /// home the day those two paths are one — a tool would then read the
+    /// selection at commit rather than at start — and `2.13`, which deletes that
+    /// second path outright, is the row that makes the move free.
+    ///
+    /// **Not in [`Snapshot`], so undo never replays it** (**D57**): the
+    /// selection is app state pruned against the document, and a selection in
+    /// the ring would make Ctrl+Z re-select. Empty is the ordinary case — no
+    /// selection at all — and every tool but `ExtrudeCrv` ignores it.
+    pub selected_curves: &'a [DrawnCurveId],
 }
 
 /// What one event did.
@@ -108,6 +125,7 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
 ///         state: &mut state,
 ///         history: &mut history,
 ///         features: &mut features,
+///         selected_curves: &[],
 ///     };
 ///     runner.handle(CommandEvent::Input(input.to_string()), &mut ctx);
 /// }
@@ -260,6 +278,11 @@ impl ToolRunner {
     ) -> Option<Result<Effect, ToolError>> {
         let make = self.tools.iter().find(|tool| tool.id == id)?.make;
         let mut tool = make();
+        // Before `begin`, because `begin` composes the first prompt and `3.11`'s
+        // prompt names the target it resolved. A tool that ignores the selection
+        // — every tool but `ExtrudeCrv` — takes the default no-op and cannot
+        // tell this call happened.
+        tool.set_selection(ctx.selected_curves);
         let step = tool.begin();
         self.active = Some(tool);
         self.step(step, ctx)
@@ -442,6 +465,9 @@ mod tests {
         state: Snapshot,
         history: History,
         features: FeatureSeq,
+        /// What the app has selected. Empty unless a test says otherwise —
+        /// which is the app's ordinary state, and `3.11`'s fallback path.
+        selection: Vec<DrawnCurveId>,
     }
 
     impl Bench {
@@ -477,6 +503,7 @@ mod tests {
                 state,
                 history,
                 features: FeatureSeq::new(),
+                selection: Vec::new(),
             }
         }
 
@@ -486,6 +513,7 @@ mod tests {
                 state: &mut self.state,
                 history: &mut self.history,
                 features: &mut self.features,
+                selected_curves: &self.selection,
             };
             self.runner.handle(event, &mut ctx)
         }
@@ -498,6 +526,7 @@ mod tests {
                 state: &mut self.state,
                 history: &mut self.history,
                 features: &mut self.features,
+                selected_curves: &self.selection,
             };
             self.runner
                 .answer(&Answer::Point(DVec3::new(x, y, z)), &mut ctx)
@@ -867,6 +896,76 @@ mod tests {
 
         bench.history.undo(&mut bench.state).expect("the rectangle");
         assert_eq!(bench.curve_count(), 0);
+    }
+
+    /// `3.11`'s seam, end to end through the runner: the app's selection reaches
+    /// the tool that starts, and the tool sweeps *that* curve rather than the
+    /// newest one.
+    ///
+    /// The rule itself is `extrude_crv.rs`'s and tested there. What is pinned
+    /// here is the wiring — [`ToolContext::selected_curves`] handed over at
+    /// [`ToolRunner::start`], before `begin` — because nothing else fails if the
+    /// call is dropped: every tool's [`Tool::set_selection`] defaults to doing
+    /// nothing, so a lost selection reads as "the user selected nothing" and the
+    /// old wrong answer comes back silently.
+    #[test]
+    fn the_selection_reaches_the_tool_that_starts() {
+        let mut bench = Bench::new();
+        bench.input("Rectangle");
+        bench.input("0,0,0");
+        bench.input("5,4,0");
+        let (wanted, _) = bench
+            .state
+            .document
+            .curves()
+            .last()
+            .expect("the 5 x 4 rectangle");
+
+        // A second, smaller rectangle drawn after it: the one `curves().last()`
+        // would have taken.
+        bench.input("Rectangle");
+        bench.input("0,0,0");
+        bench.input("1,1,0");
+
+        bench.selection = vec![wanted];
+        bench.input("ExtrudeCrv");
+        let outcome = bench.input("3");
+        assert_eq!(outcome.commit, Some(Ok(Effect::Model)), "{outcome:?}");
+
+        let (_, element) = bench.state.document.elements().next().expect("one element");
+        let solid = element.solid().expect("geometry");
+        let volume = bench.state.topology.solid_volume(solid).expect("a solid");
+        assert!(
+            (volume - 60.0).abs() < 1.0e-9,
+            "the selected 5 x 4 swept 3 m, not the 1 x 1 drawn after it: {volume} m3"
+        );
+    }
+
+    /// And the prompt says so, which is how the user knows before typing a
+    /// distance. The wording lives in `extrude_crv.rs`; that it is *reached* is
+    /// this module's, because `begin` runs after `set_selection` or the prompt
+    /// names the wrong branch.
+    #[test]
+    fn the_prompt_reflects_the_selection_the_runner_handed_over() {
+        let mut bench = Bench::new();
+        bench.input("Rectangle");
+        bench.input("0,0,0");
+        bench.input("5,4,0");
+        let (drawn, _) = bench.state.document.curves().last().expect("a curve");
+
+        bench.input("ExtrudeCrv");
+        assert_eq!(
+            bench.session.prompt_state().message,
+            "Extrusion distance for the last curve drawn"
+        );
+        bench.input("");
+
+        bench.selection = vec![drawn];
+        bench.input("ExtrudeCrv");
+        assert_eq!(
+            bench.session.prompt_state().message,
+            "Extrusion distance for the selected curve"
+        );
     }
 
     /// The same path with nothing collected: the command ends, the tool builds
