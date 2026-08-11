@@ -67,6 +67,42 @@
 //! constant and the two policies agree, which is why the mistake survives a
 //! plan-view test and only shows up in a perspective one.
 //!
+//! # The broad phase, and why its radius is a screen quantity (`TOOL-91`)
+//!
+//! [`Snapper::snap`] runs per pointer move over every shell and every document
+//! curve, so before `3.12` it was `O(edges)` of closed-form geometry and after
+//! it `O(all segments)` — a traced DXF site plan is thousands of them. The two
+//! gathering loops therefore ask, per object, whether it *could* hold a winner
+//! before generating anything from it: [`pick::Aabb`](crate::pick::Aabb) grown
+//! by the capture radius, tested with [`pick::ray_aabb`](crate::pick::ray_aabb).
+//!
+//! The radius that box is grown by is **not** a world distance the caller
+//! chose. [`Snapper::best`] admits a candidate within
+//! [`radius_px`](Snapper::radius_px) *pixels*, measured at that candidate's own
+//! depth, so the world distance it corresponds to grows linearly with depth
+//! under perspective: at 500 m a 10 px radius is metres wide, and a cull using
+//! a fixed world radius would silently drop far snaps this module currently
+//! finds. [`CaptureWindow::over`] resolves it per box, at the box's *deepest*
+//! point, which is the only value that bounds every point inside.
+//!
+//! Two things follow, and both are load bearing:
+//!
+//! - **The cull only ever removes candidates [`Snapper::best`] would have
+//!   dropped**, so the chosen [`SnapHit`] is identical with and without it —
+//!   ties included, since a tie is between two candidates that were both
+//!   *kept*. That is the invariant this is judged on, not a speedup measurement.
+//! - **Anything it cannot bound, it admits.** A non-finite box, a degenerate
+//!   viewport, a box behind the eye: a false positive costs one narrow-phase
+//!   evaluation, a false negative makes geometry silently unsnappable. Same
+//!   direction, and the same reason, as `ray_aabb`'s inclusive slab test.
+//!
+//! A candidate that is a bare *point* — an `End`, from a vertex or a polyline
+//! corner — is **not** culled: testing it costs what [`Snapper::best`] already
+//! pays to rank it, so a box around a point is pure overhead. The boxes go
+//! around the things that generate several candidates or run a search: a shell,
+//! an edge (an arc's `Near` alone is 24 samples and 72 refinements), a curve, a
+//! segment.
+//!
 //! # Exactness, and the single exception
 //!
 //! Every candidate but one is closed form: a vertex point, a parameter midpoint,
@@ -86,6 +122,14 @@
 //! stored set means, and [`SnapSource`] is an enum precisely so a candidate
 //! generated from *two* edges can name both. Grid and CPlane snaps (Phase 5) are
 //! the same shape and want the same three extensions.
+//!
+//! The broad phase leaves room for a fourth: a persistent index (grid or BVH)
+//! over document curves, which an F7a-scale import will eventually want. It is
+//! *not* built here — an index needs an invalidation story this module does not
+//! own — so the cull is written as a **predicate** ([`Capture::admits`]) asked
+//! once per object by a linear scan. Replacing that scan with an index is then a
+//! change of caller: the predicate, and the derivation of its radius, are what
+//! an index would have to reproduce and do not change.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -97,7 +141,7 @@ use crate::kernel::geotrait::ParametricCurve;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{Curve, EdgeId, ShellId, Topology, VertexId};
 use crate::model::{DrawnCurve, DrawnCurveId};
-use crate::pick::{ray_point_distance, ray_segment_nearest};
+use crate::pick::{ray_aabb, ray_point_distance, ray_segment_nearest, Aabb};
 
 /// Samples used to bracket the nearest point of an arc to the pointer ray.
 ///
@@ -492,16 +536,7 @@ impl Snapper {
         tol: &Tolerance,
     ) -> Option<Vec<SnapCandidate>> {
         let mut out = Vec::new();
-        if self.kinds.contains(SnapKind::End) {
-            for vertex in topo.shell_vertices(shell)? {
-                let point = topo.vertex(vertex)?.point();
-                push(&mut out, SnapKind::End, point, SnapSource::Vertex(vertex));
-            }
-        }
-        let per_edge = self.kinds.without(SnapKind::End);
-        for edge in topo.shell_edges(shell)? {
-            self.push_edge(&mut out, topo, edge, per_edge, ray, reference, tol)?;
-        }
+        self.push_shell(&mut out, topo, shell, ray, reference, tol, None)?;
         Some(out)
     }
 
@@ -538,25 +573,8 @@ impl Snapper {
         reference: Option<DVec3>,
         tol: &Tolerance,
     ) -> Vec<SnapCandidate> {
-        // Irrefutable today, and written so that the day `DrawnCurve::Arc` is
-        // minted this stops compiling — the guard `draw_curves`, `App::curve_at`
-        // and the marquee all keep, and here for a sharper reason still: an arc
-        // read as its defining corners would offer a `Mid` that is not on the
-        // curve and no `Center` at all, which is a snap that lands where nothing
-        // is drawn.
-        let DrawnCurve::Polyline(polyline) = drawn;
-        let source = SnapSource::Curve(curve);
         let mut out = Vec::new();
-        if self.kinds.contains(SnapKind::End) {
-            for &point in polyline.points() {
-                push(&mut out, SnapKind::End, point, source);
-            }
-        }
-        let per_segment = self.kinds.without(SnapKind::End);
-        for (start, end) in polyline.segments() {
-            let segment = Curve::Line(Line3::new(start, end));
-            self.push_curve(&mut out, &segment, source, per_segment, ray, reference, tol);
-        }
+        self.push_drawn(&mut out, curve, drawn, ray, reference, tol, None);
         out
     }
 
@@ -627,6 +645,12 @@ impl Snapper {
     /// of the model. Call [`Snapper::shell_candidates`] directly to see that
     /// failure. A curve needs no such rule: the caller iterating the document
     /// holds live curves by construction.
+    ///
+    /// **This is the only entry point that culls** (`TOOL-91`, module docs): it
+    /// is the only one holding a camera, and the capture radius is a screen
+    /// quantity. The two public generators above answer *what the geometry
+    /// offers* and keep answering it in full, so the cull cannot change what a
+    /// caller ranking candidates itself is handed.
     #[allow(clippy::too_many_arguments)]
     pub fn snap<'c, C>(
         &self,
@@ -642,16 +666,179 @@ impl Snapper {
     where
         C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
     {
+        let window = CaptureWindow::new(self.radius_px, camera, viewport_height_px);
         let mut candidates = Vec::new();
         for &shell in shells {
-            if let Some(found) = self.shell_candidates(topo, shell, ray, reference, tol) {
-                candidates.extend(found);
+            // A dead shell contributes nothing rather than the prefix it
+            // managed: `shell_candidates` discarded its own `Vec` on failure,
+            // and this is that discard, without the per-shell allocation.
+            //
+            // Unreachable as the two are written today — `push_shell` resolves
+            // every handle while bounding the shell, which is before it pushes
+            // anything, so a walk that fails here has pushed nothing. It stays
+            // because that is an ordering inside another function and the
+            // failure it would let through is silent: a stale selection would
+            // contribute half a shell's candidates to the ranking.
+            let mark = candidates.len();
+            if self
+                .push_shell(
+                    &mut candidates,
+                    topo,
+                    shell,
+                    ray,
+                    reference,
+                    tol,
+                    Some(&window),
+                )
+                .is_none()
+            {
+                candidates.truncate(mark);
             }
         }
         for (id, curve) in curves {
-            candidates.extend(self.curve_candidates(id, curve, ray, reference, tol));
+            self.push_drawn(
+                &mut candidates,
+                id,
+                curve,
+                ray,
+                reference,
+                tol,
+                Some(&window),
+            );
         }
         self.best(&candidates, ray, camera, viewport_height_px)
+    }
+
+    /// The per-shell generator [`Snapper::shell_candidates`] and
+    /// [`Snapper::snap`] share, with the broad phase in it (`TOOL-91`).
+    ///
+    /// `window` is `None` for the camera-free public generator, and nothing is
+    /// culled then. Given one, the shell is bounded **once** — over its
+    /// vertices and the carrier geometry of its edges — and that one box buys
+    /// two things: the whole shell is skipped when the pointer cannot be over
+    /// any of it, and each edge is tested against the radius resolved there,
+    /// with no second [`OrbitCamera::pixels_per_metre_at`] per edge. Reusing the
+    /// shell's radius for an edge is sound because the edge's box is inside the
+    /// shell's, so the radius taken at the shell's deepest point is at least the
+    /// one the edge would have taken (see [`CaptureWindow::over`]).
+    ///
+    /// The vertices and edges are gathered before the box is taken so the
+    /// topology is walked once, not twice. That is also what keeps the dead-handle
+    /// behaviour identical: exactly the handles the generation pass would have
+    /// resolved are resolved here, so the same broken shell fails and no other.
+    #[allow(clippy::too_many_arguments)]
+    fn push_shell(
+        &self,
+        out: &mut Vec<SnapCandidate>,
+        topo: &Topology,
+        shell: ShellId,
+        ray: &Ray,
+        reference: Option<DVec3>,
+        tol: &Tolerance,
+        window: Option<&CaptureWindow<'_>>,
+    ) -> Option<()> {
+        // Walked only when `End` is on, exactly as before: a shell whose vertex
+        // walk fails must keep failing in the same cases and no others.
+        let vertices = match self.kinds.contains(SnapKind::End) {
+            true => Some(topo.shell_vertices(shell)?),
+            false => None,
+        };
+        let edges = topo.shell_edges(shell)?;
+
+        let capture = match window {
+            None => Capture::Everything,
+            Some(window) => {
+                let mut bounds = None;
+                for &vertex in vertices.iter().flatten() {
+                    let point = topo.vertex(vertex)?.point();
+                    bounds = Some(union(bounds, (point, point)));
+                }
+                for &edge in &edges {
+                    bounds = Some(union(bounds, curve_bounds(topo.edge(edge)?.curve())));
+                }
+                // An empty shell offers nothing, so there is nothing to cull.
+                let Some((min, max)) = bounds else {
+                    return Some(());
+                };
+                let capture = window.over(min, max);
+                if !capture.admits(ray, min, max) {
+                    return Some(());
+                }
+                capture
+            }
+        };
+
+        for &vertex in vertices.iter().flatten() {
+            let point = topo.vertex(vertex)?.point();
+            push(out, SnapKind::End, point, SnapSource::Vertex(vertex));
+        }
+        let per_edge = self.kinds.without(SnapKind::End);
+        for edge in edges {
+            // `Capture::Everything` would admit anyway; the guard is what keeps
+            // the camera-free path from paying for a lookup and a box it cannot
+            // use.
+            if window.is_some() {
+                let (min, max) = curve_bounds(topo.edge(edge)?.curve());
+                if !capture.admits(ray, min, max) {
+                    continue;
+                }
+            }
+            self.push_edge(out, topo, edge, per_edge, ray, reference, tol)?;
+        }
+        Some(())
+    }
+
+    /// The per-curve generator [`Snapper::curve_candidates`] and
+    /// [`Snapper::snap`] share, with the broad phase in it (`TOOL-91`).
+    ///
+    /// Two levels and one [`OrbitCamera::pixels_per_metre_at`], exactly as
+    /// [`Snapper::push_shell`]: the whole curve is skipped when the pointer
+    /// cannot be over any of it, and otherwise each **segment** is tested
+    /// against the radius resolved over the whole curve. That is the level the
+    /// row this comes from is about — an imported site plan is one curve with
+    /// thousands of segments, and without it every one of them runs a full
+    /// `Near` per pointer move.
+    ///
+    /// The corners are **not** tested: see the module docs — a box around a
+    /// point costs what [`Snapper::best`] already pays to rank it.
+    #[allow(clippy::too_many_arguments)]
+    fn push_drawn(
+        &self,
+        out: &mut Vec<SnapCandidate>,
+        curve: DrawnCurveId,
+        drawn: &DrawnCurve,
+        ray: &Ray,
+        reference: Option<DVec3>,
+        tol: &Tolerance,
+        window: Option<&CaptureWindow<'_>>,
+    ) {
+        let (min, max) = drawn.bounds();
+        let capture = window.map_or(Capture::Everything, |window| window.over(min, max));
+        if !capture.admits(ray, min, max) {
+            return;
+        }
+
+        // Irrefutable today, and written so that the day `DrawnCurve::Arc` is
+        // minted this stops compiling — the guard `draw_curves`, `App::curve_at`
+        // and the marquee all keep, and here for a sharper reason still: an arc
+        // read as its defining corners would offer a `Mid` that is not on the
+        // curve and no `Center` at all, which is a snap that lands where nothing
+        // is drawn.
+        let DrawnCurve::Polyline(polyline) = drawn;
+        let source = SnapSource::Curve(curve);
+        if self.kinds.contains(SnapKind::End) {
+            for &point in polyline.points() {
+                push(out, SnapKind::End, point, source);
+            }
+        }
+        let per_segment = self.kinds.without(SnapKind::End);
+        for (start, end) in polyline.segments() {
+            if !capture.admits(ray, start.min(end), start.max(end)) {
+                continue;
+            }
+            let segment = Curve::Line(Line3::new(start, end));
+            self.push_curve(out, &segment, source, per_segment, ray, reference, tol);
+        }
     }
 
     /// The per-edge generator both topology entry points run: the edge's own
@@ -763,6 +950,172 @@ impl Snapper {
             if let Some(point) = near_point(curve, ray, tol) {
                 push(out, SnapKind::Near, point, source);
             }
+        }
+    }
+}
+
+/// How much the resolved capture radius is nudged outwards before it is used.
+///
+/// [`Snapper::best`] admits on `distance * pixels_per_metre <= radius_px`; the
+/// broad phase tests `distance <= radius_px / pixels_per_metre`. Those are the
+/// same inequality in exact arithmetic and can disagree in the last bit in
+/// floating point, and a candidate sitting *exactly* on the capture boundary is
+/// not exotic — an axis-aligned plan view puts geometry there all day. Four ulps
+/// covers the two roundings, and it errs the way a broad phase must: a false
+/// positive costs one narrow-phase evaluation, a false negative drops a snap the
+/// user can see.
+const CAPTURE_SLACK: f64 = 4.0 * f64::EPSILON;
+
+/// The pointer's capture radius, resolved out of screen pixels into a world
+/// distance, over **one region of space** (`TOOL-91`).
+///
+/// A region and not a point, because under perspective the world distance a
+/// pixel radius subtends depends on depth; see [`CaptureWindow::over`], which is
+/// the only thing that constructs one.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum Capture {
+    /// The radius could not be bounded, so nothing is culled. Also what the
+    /// camera-free generators run with.
+    Everything,
+    /// Metres. Valid anywhere inside the box this was taken over, and therefore
+    /// inside any box contained in that one.
+    Within(f64),
+}
+
+impl Capture {
+    /// **The broad-phase predicate**: could any point of `min..max` be inside
+    /// the pointer's capture radius?
+    ///
+    /// `true` is the safe answer and the one every uncertainty resolves to — a
+    /// box that cannot be formed (non-finite, or overflowed by the expansion)
+    /// is a box that cannot be culled.
+    ///
+    /// Growing the box by the radius on **every axis** is its Minkowski sum with
+    /// a *cube*, which contains the sum with the ball of that radius: so a ray
+    /// that misses the grown box passes no closer than the radius to any point
+    /// of the original, which is exactly the rejection this needs. Erring
+    /// outwards by up to a factor of `sqrt(3)` in the corners is the direction
+    /// [`ray_aabb`] itself errs in.
+    ///
+    /// The half-line and its origin need no special case: if a point `p` of the
+    /// box is within the radius of the ray then the *nearest point of the ray to
+    /// it* is in the grown box, at `t >= 0`, and that is what
+    /// [`ray_point_distance`] measures and what [`ray_aabb`] finds — including
+    /// the origin-inside-the-box case, which reports `t_enter == 0`.
+    fn admits(self, ray: &Ray, min: DVec3, max: DVec3) -> bool {
+        let Self::Within(radius) = self else {
+            return true;
+        };
+        let grown = DVec3::splat(radius);
+        match Aabb::new(min - grown, max + grown) {
+            None => true,
+            Some(box3) => ray_aabb(ray, &box3).is_some(),
+        }
+    }
+}
+
+/// What turns [`Snapper::radius_px`] into a [`Capture`] for a given box: the
+/// camera half of the broad phase, held for the whole of one
+/// [`Snapper::snap`] call.
+///
+/// `forward` is taken once because [`OrbitCamera::forward`] is two `sin_cos`
+/// pairs and a normalise, and the broad phase needs it per box.
+struct CaptureWindow<'a> {
+    camera: &'a OrbitCamera,
+    forward: DVec3,
+    viewport_height_px: f64,
+    radius_px: f64,
+}
+
+impl<'a> CaptureWindow<'a> {
+    fn new(radius_px: f64, camera: &'a OrbitCamera, viewport_height_px: f64) -> Self {
+        Self {
+            camera,
+            forward: camera.forward(),
+            viewport_height_px,
+            radius_px,
+        }
+    }
+
+    /// The capture radius in **metres**, valid anywhere inside `min..max`.
+    ///
+    /// [`Snapper::best`] keeps a candidate when
+    /// `ray_point_distance * pixels_per_metre_at(candidate) <= radius_px`, so
+    /// the world radius a candidate is admitted within is
+    /// `radius_px / pixels_per_metre_at(it)` — **a screen quantity**, and under
+    /// perspective it grows linearly with depth, since a candidate twice as far
+    /// away covers half as many pixels (module docs). One world radius can
+    /// therefore only bound a region, and the bound is the one taken at the
+    /// region's *deepest* point: [`OrbitCamera::pixels_per_metre_at`] is
+    /// monotone decreasing in depth, so nowhere inside the box is admitted at a
+    /// larger radius. Under orthographic it is constant and the deepest point is
+    /// merely where it happens to be read.
+    ///
+    /// The deepest point of a box is the corner the view direction supports —
+    /// per axis, `max` when `forward` points that way and `min` when it does
+    /// not — and it is a corner of the box, so the comparison the monotonicity
+    /// argument rests on holds in floating point too: every coordinate of every
+    /// point in the box is dominated by it in the direction of view.
+    ///
+    /// [`Capture::Everything`] whenever that radius cannot be had: a non-finite
+    /// box, a degenerate viewport, or a deepest point at or behind the
+    /// perspective eye. The last looks like a missed optimisation and is not the
+    /// place to take one — `pixels_per_metre_at` refuses there, so `best` drops
+    /// those candidates anyway, and a radius derived from a depth of zero is not
+    /// a bound.
+    fn over(&self, min: DVec3, max: DVec3) -> Capture {
+        let deepest = DVec3::new(
+            if self.forward.x >= 0.0 { max.x } else { min.x },
+            if self.forward.y >= 0.0 { max.y } else { min.y },
+            if self.forward.z >= 0.0 { max.z } else { min.z },
+        );
+        let Some(per_metre) = self
+            .camera
+            .pixels_per_metre_at(deepest, self.viewport_height_px)
+        else {
+            return Capture::Everything;
+        };
+        let radius = (self.radius_px / per_metre) * (1.0 + CAPTURE_SLACK);
+        match radius.is_finite() && radius >= 0.0 {
+            true => Capture::Within(radius),
+            false => Capture::Everything,
+        }
+    }
+}
+
+/// The box containing `current` and `next`; `None` is the empty union.
+fn union(current: Option<(DVec3, DVec3)>, next: (DVec3, DVec3)) -> (DVec3, DVec3) {
+    match current {
+        None => next,
+        Some((min, max)) => (min.min(next.0), max.max(next.1)),
+    }
+}
+
+/// A box containing **every candidate [`Snapper::push_curve`] can produce** from
+/// this carrier — which is what makes it usable as a broad phase (`TOOL-91`).
+///
+/// - `Line`: the segment's own box. `Mid`, `Perpendicular` and `Near` are all
+///   points *of* the segment (`subs` on `[0, 1]`, a clamped projection, and
+///   `ray_segment_nearest`'s point on the segment), and a straight segment
+///   cannot leave the box of its endpoints — the same argument
+///   [`Polyline::bounds`](crate::model::Polyline::bounds) makes.
+/// - `Arc`: the whole carrier circle, `center +/- radius` on every axis. Every
+///   on-curve kind lies on that circle and `Center` is its centre. Deliberately
+///   **looser than the arc**: the exact box is the hull of the endpoints, the
+///   quadrants inside the sweep and the centre, and buying it costs a
+///   [`quadrant_points`] allocation per edge per pointer move to save at most
+///   one narrow-phase evaluation of a small arc. Loose is the safe direction.
+///
+/// A caller emitting `End` from *vertices* must union those in itself: a vertex
+/// point is only within tolerance of the carrier's endpoint, and "within
+/// tolerance" is not "inside the box". [`Snapper::push_shell`] does exactly
+/// that.
+fn curve_bounds(curve: &Curve) -> (DVec3, DVec3) {
+    match curve {
+        Curve::Line(line) => (line.start.min(line.end), line.start.max(line.end)),
+        Curve::Arc(arc) => {
+            let radius = DVec3::splat(arc.radius());
+            (arc.center() - radius, arc.center() + radius)
         }
     }
 }
@@ -988,6 +1341,7 @@ mod tests {
     use super::*;
     use crate::camera::Projection;
     use crate::kernel::topo::id::{EntityId, FaceRole, FeatureId, NameRole, PersistentName};
+    use crate::kernel::topo::validate::EntityRef;
     use crate::kernel::topo::{test_shapes, TopoHandle};
     use crate::model::Document;
 
@@ -2147,6 +2501,516 @@ mod tests {
         assert!(Snapper::new(SnapKindSet::EMPTY)
             .curve_candidates(id, curve, &ray, None, &tol())
             .is_empty());
+    }
+
+    // -- the broad phase (`TOOL-91`) ---------------------------------------
+
+    /// [`Snapper::snap`] as it was *before* the broad phase: gather everything
+    /// the two public generators offer, then rank once.
+    ///
+    /// Those generators are camera-free and so are never culled, which is what
+    /// makes the equality assertions below a test of the filter rather than of a
+    /// second implementation of the narrow phase — the same `best`, over the
+    /// same candidates, minus the only thing that removes any.
+    #[allow(clippy::too_many_arguments)]
+    fn unculled(
+        snapper: &Snapper,
+        topo: &Topology,
+        shells: &[ShellId],
+        document: &Document,
+        ray: &Ray,
+        camera: &OrbitCamera,
+        viewport_height_px: f64,
+        reference: Option<DVec3>,
+    ) -> Option<SnapHit> {
+        let mut candidates = Vec::new();
+        for &shell in shells {
+            if let Some(found) = snapper.shell_candidates(topo, shell, ray, reference, &tol()) {
+                candidates.extend(found);
+            }
+        }
+        for (id, curve) in document.curves() {
+            candidates.extend(snapper.curve_candidates(id, curve, ray, reference, &tol()));
+        }
+        snapper.best(&candidates, ray, camera, viewport_height_px)
+    }
+
+    /// A solid and a document of linework around it: something under the
+    /// pointer, something the cull must keep, and something it must reject.
+    ///
+    /// The traced run is the shape the row is about — one curve, many segments,
+    /// most of them nowhere near any pointer position the sweep visits.
+    fn site() -> (Topology, ShellId, Document) {
+        let (topo, solid) = test_shapes::box_solid(2.0, 2.0, 2.0);
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let mut document = Document::default();
+        let mut add = |points: Vec<DVec3>, closed: bool| {
+            let curve = match closed {
+                true => DrawnCurve::closed_polyline(points, &tol()),
+                false => DrawnCurve::polyline(points, &tol()),
+            }
+            .expect("finite, distinct corners");
+            document.add_curve(curve);
+        };
+        // Through the solid, so both sources compete under the pointer.
+        add(
+            vec![DVec3::new(0.0, -3.0, 1.0), DVec3::new(0.0, 3.0, 1.4)],
+            false,
+        );
+        // A setting-out rectangle around it, in the plan the camera looks at.
+        add(
+            vec![
+                DVec3::new(0.0, -2.5, -2.5),
+                DVec3::new(0.0, 2.5, -2.5),
+                DVec3::new(0.0, 2.5, 2.5),
+                DVec3::new(0.0, -2.5, 2.5),
+            ],
+            true,
+        );
+        // A vertical run: zero extent on two axes, which is the degenerate slab
+        // `Aabb::new` documents as legal.
+        add(
+            vec![DVec3::new(0.0, 1.0, -4.0), DVec3::new(0.0, 1.0, 4.0)],
+            false,
+        );
+        // The traced site plan: 40 segments, mostly out of reach.
+        let traced = (0..=40)
+            .map(|i| {
+                let t = f64::from(i);
+                DVec3::new(0.0, -20.0 + t, 6.0 + (t * 0.7).sin())
+            })
+            .collect();
+        add(traced, false);
+        // And linework off the far side of the screen entirely.
+        add(
+            vec![DVec3::new(0.0, -80.0, -80.0), DVec3::new(0.0, -80.0, 80.0)],
+            false,
+        );
+        (topo, shell, document)
+    }
+
+    /// **The invariant this row is judged on.** The chosen hit is *identical*
+    /// with and without the broad phase — same kind, same point, same source,
+    /// same pixel distance — because everything the cull removes is something
+    /// [`Snapper::best`] would have dropped. Ties are covered by the same
+    /// argument and by this sweep: a tie is between two candidates that were
+    /// both kept, and the cull keeps or drops whole objects, never reorders.
+    ///
+    /// Swept over both projections (the constant pixel scale and the
+    /// depth-dependent one), two camera distances, two ray shapes — through the
+    /// eye, as a perspective pointer really is, and parallel, as an
+    /// orthographic one is — a grid of aims, four snappers and both reference
+    /// states.
+    #[test]
+    fn the_broad_phase_cannot_change_the_chosen_hit() {
+        let (topo, shell, document) = site();
+        let shells = [shell];
+        let snappers = [
+            Snapper::default(),
+            all_kinds(),
+            Snapper::new(SnapKindSet::EMPTY.with(SnapKind::End)),
+            all_kinds().with_radius_px(60.0).expect("finite radius"),
+        ];
+        let mut hits = 0usize;
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            for distance in [8.0, 60.0] {
+                let camera = camera(distance, projection);
+                for i in -3i32..=3 {
+                    for j in -3i32..=3 {
+                        let (y, z) = (f64::from(i) * 0.8, f64::from(j) * 0.8);
+                        let aim = DVec3::new(0.0, y, z);
+                        let rays = [
+                            Ray::new(camera.eye(), aim - camera.eye()).expect("a direction"),
+                            Ray::new(DVec3::new(distance, y, z), camera.forward())
+                                .expect("a unit forward"),
+                        ];
+                        for ray in rays {
+                            for snapper in &snappers {
+                                for reference in [None, Some(DVec3::new(3.0, 4.0, 1.0))] {
+                                    let culled = snapper.snap(
+                                        &topo,
+                                        &shells,
+                                        document.curves(),
+                                        &ray,
+                                        &camera,
+                                        900.0,
+                                        reference,
+                                        &tol(),
+                                    );
+                                    let plain = unculled(
+                                        snapper, &topo, &shells, &document, &ray, &camera, 900.0,
+                                        reference,
+                                    );
+                                    assert_eq!(
+                                        culled, plain,
+                                        "the cull changed the hit at {aim} \
+                                         ({projection:?}, distance {distance})"
+                                    );
+                                    hits += usize::from(culled.is_some());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hits > 200, "the sweep barely hit anything: {hits}");
+    }
+
+    /// And the sweep above is not vacuous: the same window really does reject
+    /// boxes, so "identical" is a statement about a filter that filters.
+    #[test]
+    fn the_broad_phase_rejects_what_is_out_of_reach() {
+        let camera = camera(20.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, &camera, 900.0);
+        let admits = |min: DVec3, max: DVec3| window.over(min, max).admits(&ray, min, max);
+
+        let (min, max) = (DVec3::new(-1.0, 30.0, 30.0), DVec3::new(1.0, 31.0, 31.0));
+        assert!(!admits(min, max), "a box 30 m off the aim is not reachable");
+        let (min, max) = (DVec3::new(-1.0, -0.01, -0.01), DVec3::new(1.0, 0.01, 0.01));
+        assert!(admits(min, max), "a box the ray passes through is");
+    }
+
+    /// **The derivation the row turns on.** The capture radius is a *pixel*
+    /// radius measured at the candidate's own depth, so the world distance it
+    /// admits grows linearly with depth under perspective: at 500 m a 10 px grab
+    /// is metres wide. A cull using a fixed world radius — the obvious mistake,
+    /// and one a plan-view test cannot see — drops that snap silently.
+    #[test]
+    fn a_far_snap_survives_a_cull_that_a_fixed_world_radius_would_drop() {
+        let topo = Topology::new();
+        let camera = camera(500.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let snapper = Snapper::new(SnapKindSet::EMPTY.with(SnapKind::End));
+
+        // The world radius at the pivot's depth, and the corner just inside it.
+        let far = snapper.radius_px()
+            / camera
+                .pixels_per_metre_at(DVec3::ZERO, 900.0)
+                .expect("the pivot is in front");
+        let corner = DVec3::new(0.0, far * 0.9, 0.0);
+        let (document, id) = drawn(vec![corner, corner + DVec3::Z * 5.0], false);
+
+        let hit = snapper
+            .snap(
+                &topo,
+                &[],
+                document.curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+            )
+            .expect("metres off the ray, but inside ten pixels of it");
+        assert_eq!(hit.source(), SnapSource::Curve(id));
+        assert_eq!(hit.point(), corner);
+        assert_eq!(
+            hit,
+            unculled(&snapper, &topo, &[], &document, &ray, &camera, 900.0, None)
+                .expect("the same hit without the cull"),
+        );
+
+        // The mistake, measured: the radius ten metres from the eye is two
+        // orders smaller than the offset this snap was found at.
+        let near = snapper.radius_px()
+            / camera
+                .pixels_per_metre_at(camera.eye() + camera.forward() * 10.0, 900.0)
+                .expect("in front");
+        assert!(
+            near * 10.0 < corner.y,
+            "a fixed world radius of {near} m would have culled a snap {} m off the ray",
+            corner.y
+        );
+    }
+
+    /// **Where in the box the radius is read.** One object can span a lot of
+    /// depth — a survey line running away from the camera is the everyday case —
+    /// and under perspective its far end is admitted from much further off the
+    /// ray than its near end. The bound therefore has to be the one at the
+    /// box's *deepest* point; taking it anywhere nearer culls a snap that
+    /// [`Snapper::best`] accepts.
+    ///
+    /// Built so that the winning corner is outside the near end's radius and
+    /// inside the far end's, which is the only configuration that tells the two
+    /// apart.
+    #[test]
+    fn the_cull_radius_is_read_at_the_deepest_point_of_the_box() {
+        let topo = Topology::new();
+        let camera = camera(500.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let snapper = Snapper::new(SnapKindSet::EMPTY.with(SnapKind::End));
+        let radius_at = |depth: f64| {
+            snapper.radius_px()
+                / camera
+                    .pixels_per_metre_at(camera.eye() + camera.forward() * depth, 900.0)
+                    .expect("in front of the eye")
+        };
+
+        // A run 100 m long *in depth*, at an offset between the two radii.
+        let (near, far) = (radius_at(500.0), radius_at(600.0));
+        let offset = 0.5 * (near + far);
+        assert!(near < offset && offset < far, "{near} < {offset} < {far}");
+        let corner = DVec3::new(-100.0, offset, 0.0);
+        let (document, id) = drawn(vec![corner, DVec3::new(0.0, offset, 0.0)], false);
+
+        let hit = snapper
+            .snap(
+                &topo,
+                &[],
+                document.curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+            )
+            .expect("the deep corner is inside ten pixels of the aim");
+        assert_eq!(hit.source(), SnapSource::Curve(id));
+        assert_eq!(hit.point(), corner, "the deep end, not the near one");
+        assert_eq!(
+            Some(hit),
+            unculled(&snapper, &topo, &[], &document, &ray, &camera, 900.0, None)
+        );
+    }
+
+    /// Everything the cull cannot bound, it admits — a false positive costs one
+    /// narrow-phase evaluation, a false negative makes geometry unsnappable.
+    /// Each of these is a real input, not a hypothetical one.
+    #[test]
+    fn the_cull_admits_whatever_it_cannot_bound() {
+        let camera = camera(20.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let (min, max) = (DVec3::new(-1.0, 30.0, 30.0), DVec3::new(1.0, 31.0, 31.0));
+
+        // A degenerate viewport: `best` ranks nothing there, and the cull is not
+        // the place that decides so.
+        for height in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, &camera, height);
+            assert_eq!(
+                window.over(min, max),
+                Capture::Everything,
+                "height {height}"
+            );
+        }
+
+        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, &camera, 900.0);
+        assert_ne!(
+            window.over(min, max),
+            Capture::Everything,
+            "the same box is bounded when the viewport is usable"
+        );
+        // A non-finite box — what a broken vertex upstream produces.
+        let broken = DVec3::new(f64::NAN, 0.0, 0.0);
+        assert_eq!(
+            window.over(broken, broken + DVec3::ONE),
+            Capture::Everything
+        );
+        // A box at or behind the perspective eye, where a radius would be
+        // derived from a depth of zero.
+        let behind = (DVec3::new(30.0, -1.0, -1.0), DVec3::new(40.0, 1.0, 1.0));
+        assert_eq!(window.over(behind.0, behind.1), Capture::Everything);
+        // And a box whose expansion overflows to infinity is admitted, not lost:
+        // `Aabb::new` refuses the grown box, and a box that cannot be formed is
+        // a box that cannot be culled.
+        assert!(Capture::Within(1.0e308).admits(
+            &ray,
+            DVec3::splat(-f64::MAX),
+            DVec3::splat(f64::MAX)
+        ));
+    }
+
+    /// The degenerate boxes a real document produces: a footprint polyline flat
+    /// on a plane, a single point, and a box the ray *starts inside* — where
+    /// [`AabbHit::t_enter`](crate::pick::AabbHit::t_enter) is `0.0` by contract
+    /// and a miss would be wrong.
+    #[test]
+    fn the_cull_handles_flat_boxes_and_a_ray_that_starts_inside_one() {
+        let camera = camera(20.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, &camera, 900.0);
+        let admits = |min: DVec3, max: DVec3| window.over(min, max).admits(&ray, min, max);
+
+        let flat = (DVec3::new(0.0, -5.0, 0.0), DVec3::new(0.0, 5.0, 0.0));
+        assert!(admits(flat.0, flat.1), "the aim is on this footprint");
+        let aside = (DVec3::new(0.0, 20.0, 0.0), DVec3::new(0.0, 30.0, 0.0));
+        assert!(!admits(aside.0, aside.1), "and not on this one");
+        assert!(admits(DVec3::ZERO, DVec3::ZERO), "a point on the ray");
+        let eye = camera.eye();
+        assert!(
+            admits(eye - DVec3::ONE, eye + DVec3::ONE),
+            "the ray's own origin is inside this one"
+        );
+    }
+
+    /// **What makes a box usable as a broad phase at all**: every candidate the
+    /// narrow phase can produce from a carrier is inside it. A box that misses
+    /// one culls a snap that is really there, and does it silently — so it is
+    /// asserted over both carriers, a fan of rays and every reference state.
+    #[test]
+    fn every_candidate_lies_inside_the_box_the_cull_uses() {
+        let snapper = all_kinds();
+        let source = SnapSource::Edge(EdgeId::from_entity(EntityId::new(0, 0)));
+        let carriers: [Curve; 5] = [
+            Curve::Line(Line3::new(
+                DVec3::new(0.0, -1.0, -0.5),
+                DVec3::new(0.5, 1.0, 0.7),
+            )),
+            // A vertical segment: two axes of zero extent.
+            Curve::Line(Line3::new(
+                DVec3::new(2.0, 2.0, 2.0),
+                DVec3::new(2.0, 2.0, 5.0),
+            )),
+            Curve::Arc(arc_in_xy(1.0, TAU)),
+            Curve::Arc(arc_in_xy(2.5, 2.0)),
+            Curve::Arc(arc_in_xy(0.3, FRAC_PI_2)),
+        ];
+        for carrier in carriers {
+            let (min, max) = curve_bounds(&carrier);
+            let box3 = Aabb::new(min, max).expect("a finite box");
+            for i in -3i32..=3 {
+                for j in -3i32..=3 {
+                    let origin = DVec3::new(9.0, f64::from(i) * 0.9, f64::from(j) * 0.9);
+                    let ray = Ray::new(origin, -DVec3::X).expect("unit direction");
+                    for reference in [
+                        None,
+                        Some(DVec3::new(3.0, 4.0, 0.0)),
+                        Some(DVec3::new(0.2, 0.1, 0.0)),
+                    ] {
+                        let mut out = Vec::new();
+                        snapper.push_curve(
+                            &mut out,
+                            &carrier,
+                            source,
+                            snapper.kinds(),
+                            &ray,
+                            reference,
+                            &tol(),
+                        );
+                        for candidate in out {
+                            assert!(
+                                box3.contains_point(candidate.point),
+                                "{:?} at {} is outside {min}..{max}",
+                                candidate.kind,
+                                candidate.point
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same property for a drawn curve, where the box is the document's own
+    /// [`DrawnCurve::bounds`] and the corners are candidates too.
+    #[test]
+    fn every_curve_candidate_lies_inside_the_curves_own_bounds() {
+        let (document, id) = drawn(
+            vec![
+                DVec3::new(0.0, -1.5, -0.5),
+                DVec3::new(0.0, 0.0, 0.5),
+                DVec3::new(0.0, 1.5, -0.5),
+            ],
+            true,
+        );
+        let curve = document.curve(id).expect("the curve just added");
+        let (min, max) = curve.bounds();
+        let box3 = Aabb::new(min, max).expect("a finite box");
+        for i in -3i32..=3 {
+            for j in -3i32..=3 {
+                let origin = DVec3::new(6.0, f64::from(i) * 0.7, f64::from(j) * 0.7);
+                let ray = Ray::new(origin, -DVec3::X).expect("unit direction");
+                for reference in [None, Some(DVec3::new(3.0, 4.0, 0.0))] {
+                    for candidate in
+                        all_kinds().curve_candidates(id, curve, &ray, reference, &tol())
+                    {
+                        assert!(
+                            box3.contains_point(candidate.point),
+                            "{:?} at {} is outside {min}..{max}",
+                            candidate.kind,
+                            candidate.point
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A shell with a dead handle contributes **nothing** — not a hit, and not
+    /// the corners it walked before the handle failed — while the rest of the
+    /// model still snaps. `snap` gathers straight into one list now, so what
+    /// `shell_candidates` used to get for free by discarding its own `Vec` is
+    /// now the bounding pass resolving every handle before anything is pushed,
+    /// with a truncate behind it.
+    ///
+    /// The aim is a corner the broken shell offers, so a shell that leaked a
+    /// prefix would win here rather than fail quietly.
+    #[test]
+    fn a_broken_shell_contributes_nothing_and_the_curves_still_snap() {
+        let (mut topo, solid) = test_shapes::box_solid(2.0, 2.0, 2.0);
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let corner = DVec3::new(0.0, 2.0, 2.0);
+        // The *last* corner the gather will reach, so seven `End` candidates —
+        // the aimed-at one among them — are already in the list when the walk
+        // fails. Killing the first would leave nothing to discard and the
+        // discard is what this test is about.
+        let victim = *topo
+            .shell_vertices(shell)
+            .expect("a live shell")
+            .iter()
+            .next_back()
+            .expect("a box has corners");
+        topo.remove_for_test(EntityRef::Vertex(victim));
+
+        let camera = camera(20.0, Projection::Perspective);
+        let ray = Ray::new(DVec3::new(20.0, corner.y - 0.03, corner.z), -DVec3::X)
+            .expect("unit direction");
+        let snapper = all_kinds();
+        assert!(
+            snapper
+                .snap(
+                    &topo,
+                    &[shell],
+                    no_curves(),
+                    &ray,
+                    &camera,
+                    1000.0,
+                    None,
+                    &tol()
+                )
+                .is_none(),
+            "a shell that cannot be walked offers nothing at all"
+        );
+
+        let (document, id) = drawn(vec![corner, corner + DVec3::X * 3.0], false);
+        let hit = snapper
+            .snap(
+                &topo,
+                &[shell],
+                document.curves(),
+                &ray,
+                &camera,
+                1000.0,
+                None,
+                &tol(),
+            )
+            .expect("the drawn corner is under the pointer");
+        assert_eq!(hit.source(), SnapSource::Curve(id));
+        assert_eq!(
+            Some(hit),
+            unculled(
+                &snapper,
+                &topo,
+                &[shell],
+                &document,
+                &ray,
+                &camera,
+                1000.0,
+                None
+            ),
+            "and the two paths agree about a broken shell"
+        );
     }
 
     // -- settings -----------------------------------------------------------

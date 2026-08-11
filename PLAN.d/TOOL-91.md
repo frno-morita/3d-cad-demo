@@ -1,4 +1,4 @@
-### TOOL-91 — snapping has no broad phase, and F7a is what makes that bite
+### TOOL-91 — snapping has no broad phase, and F7a is what makes that bite … done 2026-08-11
 
 Promoted from **IDEA-206** by the ideas pass of 2026-08-11
 (`keogram2.20260811-185129-179`). It is the one product-side row on an
@@ -69,3 +69,33 @@ Write today's code as a *predicate* — "can this curve contain a winning
 candidate for this ray?" — kept behind one function, so replacing the linear
 scan with an index is a change of caller and not a rewrite of `snap`. Do not
 build the index now; leave the seam.
+
+**How it landed (2026-08-11, `sundog.20260811-193350-9a0`).** All of it inside
+`crate/src/snap.rs`, as a predicate and not a structure: `CaptureWindow`
+(camera + viewport + `radius_px`, built once per `snap`) resolves the pixel
+radius into metres **over a box** via the box's deepest corner and the camera's
+own `pixels_per_metre_at` — no camera formula is re-derived here — and
+`Capture::admits` grows the box by that radius and asks `pick::ray_aabb`.
+Three levels, one camera call each: a shell (bounded over its vertices *and*
+its edges' carriers, so a vertex only tolerance-close to its edge cannot be
+culled), then its edges against the shell's own radius; a drawn curve, then its
+segments against the curve's radius. Bare points — `End` from a vertex or a
+corner — are deliberately **not** culled: the test costs what `best` already
+pays to rank them.
+
+Two things the next reader should not have to rediscover:
+
+- **The radius bound is monotone in depth, which is what makes reuse sound**:
+  a part's box is inside its object's, so the object's radius is at least the
+  part's. That is the only reason one `pixels_per_metre_at` can serve a whole
+  shell or a whole polyline.
+- **Measured** (release, 41 pointer moves, a box shell plus 200 drawn curves of
+  50 segments — 10 000 segments): 72.7 ms → 1.5 ms with the linework spread
+  across the site (**~50x**), and 75.9 ms → 84.6 ms in the degenerate case
+  where *every* segment is inside the capture region and nothing can be culled
+  (**~11% worse**). The second number is what an index would fix and the cull
+  cannot; the seam for it is unchanged.
+- No `Tolerance` enters the cull (item 5 above), for `ray_aabb`'s own reason:
+  the slab arithmetic has no comparison a tolerance would soften. The only
+  fudge is `CAPTURE_SLACK`, four ulps, and its doc comment says which two
+  roundings it reconciles.
