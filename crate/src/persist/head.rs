@@ -314,6 +314,60 @@ impl Head {
         }
     }
 
+    /// The header the **next save** of this document writes (§4.3.6).
+    ///
+    /// One save advances exactly three fields, and this is where that sentence
+    /// lives — the boundary that owns the clock and the feature counter
+    /// (`F2`) hands both in and composes nothing itself, because a
+    /// composition assembled at a call site in a `wasm32`-gated module is one
+    /// no runner ever compiles a test of (**D40**):
+    ///
+    /// * `revision` counts saves, **saturating** rather than wrapping. Four
+    ///   billion saves is unreachable; a wrapped counter would claim a
+    ///   document is older than its own parent, which is the one lie §7.2's
+    ///   compare-and-swap cannot detect.
+    /// * `next_feature` is the session's issuer, read at save time rather than
+    ///   tracked. Dropping it is silent: the file saves clean and `decode`'s
+    ///   cross-check refuses it at the *next* load with
+    ///   [`LoadError::FeatureCounterBehind`], long after the work that
+    ///   produced it.
+    /// * `modified` is the caller's clock.
+    ///
+    /// Everything else is carried: `schema`, `writer`, `document`, `parent`
+    /// and `created` are what the document is, not what this save did.
+    /// `parent` in particular stays whatever it was — the lineage link is a
+    /// hash of the parent revision's bytes, and §7.2 is where computing one
+    /// belongs. That is the extension this shape leaves room for (**D12**):
+    /// the hash lands in this one constructor rather than at each caller.
+    pub const fn for_save(&self, next_feature: u32, at: Timestamp) -> Self {
+        Self {
+            revision: self.revision.saturating_add(1),
+            next_feature,
+            modified: at,
+            ..*self
+        }
+    }
+
+    /// The header an encode that is **not a save** writes (`F3a`).
+    ///
+    /// The same stamps as [`Head::for_save`] — `next_feature` for `decode`'s
+    /// cross-check, `modified` for when these bytes were produced — with the
+    /// revision deliberately left where it was. `revision` counts *saves*
+    /// (§4.3.6), so a background encode that bumped it would put two different
+    /// byte strings under one revision number and fork the lineage a future
+    /// service does compare-and-swap on. A snapshot is unsaved work sitting on
+    /// top of revision *n*, and says so.
+    ///
+    /// A snapshot still stamps `next_feature`: a snapshot that lied there
+    /// would not reopen, which defeats the only reason to take one.
+    pub const fn for_snapshot(&self, next_feature: u32, at: Timestamp) -> Self {
+        Self {
+            next_feature,
+            modified: at,
+            ..*self
+        }
+    }
+
     /// Append the payload.
     ///
     /// Takes the schema version it is given rather than forcing
@@ -533,6 +587,99 @@ mod tests {
         assert_eq!(head.writer, WriterVersion::CURRENT);
         assert_eq!(head.created, head.modified);
         assert!(!head.document.is_nil());
+    }
+
+    /// A save advances exactly the three fields it owns, and carries the five
+    /// that say what the document *is*. Written out field by field rather than
+    /// against a second composition, because a test that repeats the code it
+    /// checks passes on the day both are wrong together.
+    #[test]
+    fn a_save_bumps_the_revision_and_stamps_the_counter_and_the_clock() {
+        let before = Head {
+            revision: 41,
+            ..distinctive()
+        };
+        let saved = before.for_save(9_001, Timestamp::from_millis(1_800_000_000_000));
+
+        assert_eq!(saved.revision, 42);
+        assert_eq!(saved.next_feature, 9_001);
+        assert_eq!(saved.modified, Timestamp::from_millis(1_800_000_000_000));
+
+        assert_eq!(saved.schema, before.schema);
+        assert_eq!(saved.writer, before.writer);
+        assert_eq!(saved.document, before.document);
+        assert_eq!(saved.parent, before.parent);
+        assert_eq!(saved.created, before.created);
+    }
+
+    /// Saturating, not wrapping: a wrapped counter would say a document is
+    /// older than its own parent, which is the one lie §7.2's compare-and-swap
+    /// cannot detect.
+    #[test]
+    fn a_saves_revision_saturates_rather_than_wrapping() {
+        let full = Head {
+            revision: u64::MAX,
+            ..distinctive()
+        };
+
+        assert_eq!(
+            full.for_save(1, Timestamp::from_millis(0)).revision,
+            u64::MAX
+        );
+    }
+
+    /// `F3a`: a snapshot is unsaved work sitting on top of revision *n*. It
+    /// stamps the clock and the feature counter — a snapshot that lied about
+    /// the counter would not reopen — and touches nothing else at all.
+    #[test]
+    fn a_snapshot_stamps_the_bytes_without_becoming_a_save() {
+        let before = distinctive();
+        let at = Timestamp::from_millis(-1_000);
+        let shot = before.for_snapshot(77, at);
+
+        assert_eq!(shot.revision, before.revision);
+        assert_eq!(shot.next_feature, 77);
+        assert_eq!(shot.modified, at);
+        assert_eq!(
+            shot,
+            Head {
+                next_feature: 77,
+                modified: at,
+                ..before
+            }
+        );
+
+        // The revision is the *only* difference between the two compositions,
+        // so the two encodes cannot drift apart in any other field.
+        assert_eq!(
+            before.for_save(77, at),
+            Head {
+                revision: shot.revision + 1,
+                ..shot
+            }
+        );
+    }
+
+    /// The composition side of the counter contract: what a save writes is
+    /// what the loader is handed, so a header composed here decodes back
+    /// equal — the same round trip the refusal side is pinned by in
+    /// `persist::tests`.
+    #[test]
+    fn a_composed_head_round_trips_byte_identically() {
+        let head = distinctive().for_save(1_234, Timestamp::from_millis(1_775_000_000_123));
+
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        head.encode(&mut first);
+        // Composed again from the same inputs: identical bytes, which is what
+        // §7.2's content addressing is built on (§4.3.1).
+        distinctive()
+            .for_save(1_234, Timestamp::from_millis(1_775_000_000_123))
+            .encode(&mut second);
+
+        assert_eq!(first, second);
+        assert_eq!(first.len(), Head::ENCODED_LEN);
+        assert_eq!(Head::decode(&first).expect("the header just written"), head);
     }
 
     /// The writer version is the crate's, resolved at compile time — nobody has

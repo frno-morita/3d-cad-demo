@@ -82,16 +82,13 @@ use super::objects::ImportSummary;
 impl App {
     /// Encode the whole document, and remember that this is where it was saved.
     ///
-    /// Three fields of the header are written here and nowhere else, because
-    /// only this side of the boundary knows them:
-    ///
-    /// * `revision` counts saves and is incremented by the caller (§4.3.6).
-    ///   Saturating rather than wrapping — four billion saves is unreachable,
-    ///   and a wrapped counter would claim a document is older than its parent.
-    /// * `modified` is the caller's clock.
-    /// * `next_feature` is [`App::features`], the session's one issuer. It is
-    ///   read at save time rather than tracked, so it cannot lag: `decode`
-    ///   refuses a counter that is not past every feature id in the file.
+    /// **What a save does to the header is [`Head::for_save`]'s**, where it is
+    /// host-tested (`4.8`): this file compiles only for `wasm32`, so a
+    /// composition written out here is one no runner ever compiles a test of
+    /// (**D40**) — and the failure it hides is a file that saves clean and
+    /// refuses at the *next* load. What is genuinely this side's is the two
+    /// values `persist` cannot have: [`App::features`], the session's one
+    /// issuer, and the caller's clock. Both are handed in as arguments.
     ///
     /// `parent` stays [`RevisionHash::NONE`](crate::persist::RevisionHash): the
     /// lineage link is a hash of the parent revision's bytes, the crate has no
@@ -103,12 +100,9 @@ impl App {
     /// document puts the viewpoint back; a build that had never heard of the
     /// chunk would still open the file (`F0`'s case bit).
     pub(super) fn save(&mut self, now_ms: f64) -> Result<Vec<u8>, String> {
-        let head = Head {
-            revision: self.head.revision.saturating_add(1),
-            next_feature: self.features.peek(),
-            modified: timestamp_at(now_ms),
-            ..self.head
-        };
+        let head = self
+            .head
+            .for_save(self.features.peek(), timestamp_at(now_ms));
         let bytes = self.encode_as(head)?;
 
         // Only after the bytes exist. A failed save must leave the header — and
@@ -128,25 +122,15 @@ impl App {
     /// [`Aurora::is_modified`] is the thing that must not confuse the two.
     ///
     /// Two header fields still move **in the bytes only**, because they
-    /// describe this encode rather than the document's save history:
-    ///
-    /// * `modified` is the caller's clock, as in [`App::save`] — the stamp says
-    ///   when these bytes were produced.
-    /// * `next_feature` is read from [`App::features`] for `decode`'s
-    ///   cross-check, which refuses a counter that is not past every feature id
-    ///   in the file. A snapshot that lied here would not reopen.
-    ///
-    /// `revision` deliberately does **not** advance: it counts *saves* (§4.3.6),
-    /// and a background encode that bumped it would put two different byte
-    /// strings under one revision number and fork the lineage a future service
-    /// does compare-and-swap on. A snapshot is unsaved work sitting on top of
-    /// revision *n*, and says so.
+    /// describe this encode rather than the document's save history — the
+    /// clock and [`App::features`], stamped by [`Head::for_snapshot`], which
+    /// is also where the reason `revision` does **not** advance is written and
+    /// pinned by a test (`4.8`).
     pub(super) fn snapshot_bytes(&self, now_ms: f64) -> Result<Vec<u8>, String> {
-        self.encode_as(Head {
-            next_feature: self.features.peek(),
-            modified: timestamp_at(now_ms),
-            ..self.head
-        })
+        self.encode_as(
+            self.head
+                .for_snapshot(self.features.peek(), timestamp_at(now_ms)),
+        )
     }
 
     /// Encode the open document under `head`: the shared half of [`App::save`]
