@@ -109,9 +109,11 @@ id <TAB> status <TAB> raised-by <TAB> idea: what, and why it matters <TAB> outco
   prints the next free `IDEA-<n>` and records it atomically, so two sessions
   filing at once cannot take one number (TOOL-52 — the read-and-pick workflow
   is how ids collided four times in two days). Mint immediately before
-  creating the file: your reservation fills its slot for today, but a number
-  still unfiled tomorrow is an attributed gap finding until someone waives it.
-  Never reuse an id, including rejected ones.
+  creating the file: your reservation fills its slot for today, and a number
+  you end up not filing is recorded burned the day it happens —
+  `./scripts/task.sh mint burn <id> <who> -- <reason>`, reason required
+  (TOOL-80) — instead of becoming tomorrow's attributed gap finding.
+  Never reuse an id, including rejected and burned ones.
 - `status` — `open` when you file it. Only a triage pass writes the other four:
   `promoted` (became a task, outcome is its id), `rejected` (with a reason),
   `decide` (a question only the user can answer, so it left the queue and gets

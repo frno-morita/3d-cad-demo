@@ -89,9 +89,11 @@ id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
   implementation work and is not minted; a collision there is a duplicate-id
   lint finding. Never reuse an id, including a done one: ids appear in
   `.aurora/done/` markers and in `PLAN.md` section headings. A minted number
-  you end up not filing burns: `lint` lists it in its queue block today and
-  reports it as `mint-stale` from tomorrow until someone waives it — so file
-  the row in the same breath, and never hand-pick to "save" a number.
+  you end up not filing burns — record it the day it happens with
+  `./scripts/task.sh mint burn <id> <who> -- <reason>`, whose reason is the
+  only trace of why a number nobody may reuse exists, and lint reports it as
+  burned rather than `mint-stale` (TOOL-80). So file the row in the same
+  breath, and never hand-pick to "save" a number.
 - **wave** — the priority band. Never lower than the highest wave among its
   `deps`. If it depends on nothing and unblocks nothing, it belongs in the wave
   its files belong to, at the bottom.

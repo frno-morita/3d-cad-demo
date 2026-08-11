@@ -1,4 +1,4 @@
-### TOOL-82 — the filing skills still send a burned id to the waiver file
+### TOOL-82 — the filing skills still send a burned id to the waiver file … done 2026-08-11
 
 **Evidence.** Both skills that teach minting tell the filer that a number they
 do not use goes stale "until someone waives it":
