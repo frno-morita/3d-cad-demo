@@ -26,7 +26,16 @@ and promotion mechanics. Read them; in brief:
   (`PLAN.d/<id>.md`, D71). Touch no other row; `./scripts/task.sh lint` must
   be clean after.
 - End with the normal session ritual: session-log fragment (`./scripts/task.sh
-  log path <your id>`, D68), D54/D56 pathspec commit of exactly the files you
-  touched, and the D18 queue block in your final message.
+  log path <your id>`, D68), the commit, and the D18 queue block in your final
+  message. Committing is the step this pass does differently: claimless means
+  no workspace, and no id for `task.sh commit|land|finish` to take, so commit
+  by hand in the PRIMARY checkout with the two typed git commands the repo
+  allows — read `git status --short` first (dirt you did not make is another
+  session's; leave it), `git add` the files you touched, which takes the
+  untracked row, brief and fragment a promotion creates, then
+  `git commit -m "ideas pass: …"`. Publish with `./scripts/task.sh sync`: it
+  fast-forwards the board to this checkout, so the next workspace sees your
+  rows. Divergence there means a session landed mid-pass — report it, do not
+  reconcile.
 
 This pass is the session's one task. Claim nothing, and stop after it.

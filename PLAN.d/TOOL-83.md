@@ -1,9 +1,9 @@
-### TOOL-83 — the ideas pass still ends on a D54/D56 pathspec commit
+### TOOL-83 — the ideas pass still ends on a D54/D56 pathspec commit … done 2026-08-11
 
-**Evidence.** `.opencode/command/ideas-pass.md` closes its ritual by telling the
-pass to end with a
-`.opencode/command/ideas-pass.md#D54/D56 pathspec commit of exactly the files you`
-touched. D54, D56 and D59 each carry `PLAN.md#Superseded by D75` in their own
+**Evidence.** `.opencode/command/ideas-pass.md` closed its ritual by telling the
+pass to end with a "D54/D56 pathspec commit of exactly the files you touched"
+— the wording this row removed.
+D54, D56 and D59 each carry `PLAN.md#Superseded by D75` in their own
 decision rows, and `AGENTS.md`'s finishing section is headed "the pathspec era
 D45/D54/D56/D59 is superseded". So the one command the run-mode menu routes a
 triage pass through, on a pinned Fable model, still prescribes a retired recipe.
@@ -17,9 +17,10 @@ and the session-log fragment. The measured responses to that exact dead end,
 before D56, were rule-breaks with apologies (`9aa7ecd`, `648f71c`) and eight
 `.aurora/done/` markers left untracked in one evening.
 
-A second, milder instance of the same drift: `.opencode/agent/evaluate.md` tells
-the orchestration evaluator to judge `.opencode/agent/evaluate.md#the D54/D56 commit`
-discipline — a mechanism that no longer exists. One line.
+A second, milder instance of the same drift: `.opencode/agent/evaluate.md` told
+the orchestration evaluator to judge "the D54/D56 commit discipline" — a
+mechanism that no longer exists. One line, now
+`.opencode/agent/evaluate.md#workspace/land commit discipline`.
 
 **The question the fixer must answer, not skip.** The ideas pass is
 **claimless** by design (`.opencode/command/ideas-pass.md#pass runs claimless`,
@@ -58,3 +59,23 @@ landed. Verify edits with `Read`, never by re-loading a skill or command: the
 Skill tool serves a copy cached at session start (IDEA-86, re-confirmed
 2026-08-11 when a post-edit load of `task-proposal` still showed the
 pre-TOOL-82 wording).
+
+**Decided, 2026-08-11 (the answer the row asked for): the primary checkout,
+plain git, published by `sync`.** Read off the helper rather than argued:
+`commit` and `land` both require an id that `exists` in the graph
+(`scripts/task.sh#exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }`),
+so a claimless pass can only reach them by naming a task it does not own —
+the misattribution measured above — and `workspace` needs an id to name a
+tree at all. The primary route is complete without one: `git add` +
+`git commit` are the two typed git commands `opencode.json` allows, staging
+takes untracked paths (the refusal that made the old recipe a dead end is
+`git commit -- <pathspec>`, which nothing here uses), and
+`scripts/task.sh#local '$branch' was ahead; the board is fast-forwarded to it`
+means `sync` publishes the pass's commit to the board every workspace bases
+on. So the second option — a claimless id for `commit`/`land` — is NOT
+needed, and no `scripts/task.sh` row was filed. Named paths rather than
+`git add -A` because the primary is the user's tree: a whole-tree commit
+there would sweep their work in progress under the pass's message, and the
+guard that catches that case lives inside the helper the pass cannot call.
+The one residual failure mode is stated in the bullet: a workspace landing
+mid-pass makes `sync` divergent, which is the user's call to reconcile.

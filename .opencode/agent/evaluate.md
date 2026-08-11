@@ -132,10 +132,10 @@ Per-area depth:
   instance. Without a browser the judgment is static; say so.
 - **Task orchestration pipeline** — read AGENTS.md, `scripts/task.sh` (+
   selftest), the three skills, `.aurora/tasks.d/` + `ideas.d/`, PLAN.md
-  decision log. Judge: claim/verify/complete race-freedom, the D54/D56 commit
-  discipline, lint coverage against measured failure modes, drift between
-  AGENTS.md / skills / task.sh, contention (how many rows queue on
-  `wasm_api.rs`), ritual cost per session. Run `./scripts/task.sh lint
+  decision log. Judge: claim/verify/complete race-freedom, the D75
+  workspace/land commit discipline, lint coverage against measured failure
+  modes, drift between AGENTS.md / skills / task.sh, contention (how many rows
+  queue on `wasm_api.rs`), ritual cost per session. Run `./scripts/task.sh lint
   --waivers`.
 - **Innovation** — a different chair from the other four: an industry-leading
   architect of kernels for architectural 3D modelling/rendering software and
