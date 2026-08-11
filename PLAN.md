@@ -1525,14 +1525,23 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] `crate/src/cplane.rs` — `CPlane { origin, x_axis, y_axis }`,
       `from_three_points`, `from_normal` using Rhino's arbitrary-axis algorithm
       (stable X when normal ~= +/-Z), `to_world`/`from_world`, `elevate`
-- [ ] Commands: `CPlane World/3Point/Object/Elevation/Named`
-- [ ] Unify with `model::Level` — the architectural payoff
-- [ ] Grid follows the CPlane: transform the ground quad, which already occupies
-      object slot 0 (`crate-wasm/src/renderer.rs#fn new`)
-- [ ] Toolbar CPlane indicator + named-CPlane dropdown
+- [ ] `5.1` Commands: `CPlane World/3Point/Object/Elevation/Named`
+- [ ] `5.2` Unify with `model::Level` — the architectural payoff
+- [ ] `5.3` Grid follows the CPlane: transform the ground quad, which already
+      occupies object slot 0 (`crate-wasm/src/renderer.rs#fn new`)
+- [ ] `5.4` Toolbar CPlane indicator + named-CPlane dropdown
 
 > Sequencing note: `CPlane` is defined in Phase 0 (0.2/0.6) and threaded through
 > Phase 3 tools. Hardcoding `z = 0` means rewriting all six tools.
+
+The four boxes became rows on 2026-08-11, filed from the user-ordered
+innovation evaluation — they had been designed here and unfiled since Phase 5
+opened, which is how the board came to offer nothing but janitorial work while
+the product frontier stood still. Briefs are `PLAN.d/5.1.md` … `PLAN.d/5.4.md`.
+They run **`5.2` first**: `crate/src/cplane.rs#Room left for Phase 5` records
+that the unification "adds a map from name to `CPlane` rather than changing
+`CPlane`", so the named-frame store is what `CPlane Named`, and the dropdown,
+read.
 
 ### Phase 6 — Planar booleans -> openings
 
@@ -1546,6 +1555,39 @@ a 200 mm wall from a centreline is an offset polyline, today picked point by
 point — and **Trim/Extend** for curves. Both are pure 2D curve work over the
 segment-intersection predicate (`0.2b`'s home), need no boolean machinery, and
 become rows when wall tooling first wants them.
+
+### Phase 7 — parametric BIM elements: the first slice is filed
+
+The phase D25 reserves (element types, material layer sets, regeneration,
+hosting, wall joins) is still what the Features table's
+`Phase 7 — parametric BIM elements` paragraph says it is, and it still follows
+Phase 6 for the reason given there: junction cleanup is a boolean problem. What
+changed on 2026-08-11 is that its **head** is now a row, `7.0`, filed from the
+user-ordered innovation evaluation with its brief in `PLAN.d/7.0.md`.
+
+`7.0` is one derived element and nothing else: a recipe payload on
+`Provenance::Derived` — the variant that "carries no payload **on purpose**,"
+because "the type and parameters it will eventually name are additive"
+(`crate/src/model/element.rs#pub enum Provenance`) — and a regeneration that
+replays `kernel::ops::extrude` under the same `ElementId`. Everything it needed
+has shipped since D25 was written: extrusion, the validator, `PersistentName`
+and `NameIndex` (consumed by nothing but validation today —
+`crate/src/kernel/topo/name_index.rs#pub fn resolve`), undo snapshots, and the
+save format.
+
+It is filed ahead of being wanted for one reason, and the reason is the file
+format. A recipe is a type every future `.aurora` must carry, so the codec arm
+belongs inside `PERSISTENCE.md`'s **P6** migration window — "pre-release users
+are us" — which closes at the first real-user release. After that, Phase 7 is a
+migration rather than an addition. The codec is deliberately **not** part of
+`7.0`; it is the next row, and `crate/src/persist/doc.rs#fn put_element`
+already shows the shape a reserved field takes here.
+
+Two follow-ons are named so D12 can cite them and no one builds them early: the
+command that edits a recipe (`7.1`) and the codec arm (`7.2`). A multi-feature
+dependency graph — feature B consuming feature A's face — is **not** among
+them: it is where topological naming actually bleeds, and it waits for the
+single-feature loop to be proven.
 
 ## Parallel development (multi-agent)
 
@@ -2076,11 +2118,32 @@ Nine rows — `F0`, `F0a`, `F1`–`F7` — filed at the user's direction from
 `PERSISTENCE.md`, the persistence track's reference, which holds the full
 design and the user's resolved decisions **P1–P10** (its §11). The sections
 below are claim-time briefs; where a brief and `PERSISTENCE.md` disagree,
-`PERSISTENCE.md` wins and the disagreement is a defect to report. The far
-work (F8+: IFC import, merge/insert, the cloud `DocumentStore` backend, the
-P10 translation service) is deliberately NOT filed — each is a design round
-of its own, and the first two are the first server work this repo will ever
-schedule.
+`PERSISTENCE.md` wins and the disagreement is a defect to report.
+
+Three more were filed on 2026-08-11 from the user-ordered innovation
+evaluation, each collecting a dividend the track had already paid for and left
+unread — briefs in `PLAN.d/`, not here:
+
+- **`F8a`** — `aurora-check`, one example binary beside `crate/examples/dump.rs`
+  that loads a document, runs `Document::validate` and `validate_solid` over
+  it, exports any format and exits with the finding count. One new file, no
+  dependency, and the seed of `PERSISTENCE.md`'s **P10** service.
+- **`F7b`** — site coordinates at the seat. `MapConversion` has been complete
+  and bidirectional since D8 and `Document::set_georef` still has **no
+  non-test caller**; this is the command that writes it and the readout that
+  shows it.
+- **`F8`** — the lineage browser. Every `.aurora` records the document id, the
+  parent revision hash and a revision counter
+  (`crate/src/persist/head.rs#pub struct Head`) and nothing reads them; this
+  renders the save chain, opens any revision read-only, and restores as a new
+  revision. It must answer why `parent` is never written today
+  (`crate-wasm/src/wasm_api/document.rs#fn load_document` sits beside the
+  comment that says so) before anything else.
+
+The remaining far work — IFC import, merge/insert, the cloud `DocumentStore`
+backend, the P10 translation service — is still deliberately NOT filed: each is
+a design round of its own, and the first two are the first server work this
+repo will ever schedule.
 
 ### Rules for every agent
 
@@ -2122,6 +2185,6 @@ schedule.
 - [x] **Q2 Fate of `geometry/extrude.rs`** — resolved 2026-08-05 as **D9**.
 
 Those two founding questions are closed, and no new ones are added here: an
-open question now lives as a `decide` row in `.aurora/ideas.tsv`, which
+open question now lives as a `decide` row in `.aurora/ideas.d/`, which
 `./scripts/task.sh lint` prints in full and every session's final message
 re-reports (D18).

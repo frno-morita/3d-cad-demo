@@ -1,0 +1,1 @@
+5.2	9	5.0,0.6,0.6d,0.6e,2.4,2.9,3.5,4.11,F1,F1b,PERF-2	crate/src/model/level.rs,crate/src/model/document.rs	Unify model::Level with CPlane: a level's frame is CPlane::world().elevate(elevation), and the name-to-CPlane map cplane.rs:45 reserves becomes the named-CPlane store Phase 5 needs
