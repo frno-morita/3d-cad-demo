@@ -204,6 +204,14 @@
    * moves nothing inside the slop either — `gumballDragTo` is fed only past it
    * — so a click on a handle still picks instead of nudging the object by a
    * pixel.
+   *
+   * **Alt at the press means copy** (`4.5`/`4.9`): the flag rides the same
+   * single question, so the gesture that grabs a handle is also the one that
+   * decides whether it drags the object or a duplicate of it. It is read only
+   * on this path — the one already gated on a plain left press — so Alt+middle
+   * and Alt+Shift stay the pans they were, and it is not re-read on move or
+   * release: `HandleDrag::clone` is captured at the press, and re-deciding
+   * mid-gesture is exactly what asking once prevents.
    */
   function onPointerDown(event: PointerEvent) {
     if (!aurora.ready) return;
@@ -220,7 +228,7 @@
     // left-drag-on-empty and deliberately left drag-on-object undecided.
     dragMode = mode;
     if (event.button === LEFT_BUTTON && mode === "orbit") {
-      if (aurora.gumballDragBegin(x, y)) {
+      if (aurora.gumballDragBegin(x, y, event.altKey)) {
         dragMode = "gumball";
       } else if (aurora.marqueeBegin(x, y)) {
         dragMode = "marquee";

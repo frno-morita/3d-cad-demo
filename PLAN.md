@@ -1368,8 +1368,15 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       needs the widget drawn first. **Alt-drag copy's core half landed with
       `4.5` (2026-08-11)**: `gumballDragBegin(x, y, clone?)` takes the press's
       Alt and `App::apply_copy` lands the gesture on a duplicate as one undo
-      record. It is dark until the chrome forwards the flag — `state.svelte.ts`
-      is not `4.5`'s file — which is `4.9`
+      record. **It reaches the running app with `4.9` (2026-08-11)**: the export
+      was dark because `state.svelte.ts` was not `4.5`'s file, and now
+      `src/lib/aurora/state.svelte.ts#gumballDragBegin(xDevicePx: number, yDevicePx: number, clone = false)`
+      forwards the flag and
+      `src/lib/components/Viewport.svelte#function onPointerDown` passes
+      `event.altKey` — on the one path already gated on a plain left press, so
+      Alt+middle and Alt+Shift stay the pans they were, and the flag is captured
+      at the press rather than re-read mid-gesture. What is still open under this
+      box is the numeric-entry UI. 1361 tests
 - [x] Placed at selection bbox centre, oriented to the CPlane
       (`Gumball::at_bounds_centre`, taking `pick::Aabb`)
 - [x] Draw it and wire it up (`4.1`, 2026-08-08): the widget draws into the `0.8`

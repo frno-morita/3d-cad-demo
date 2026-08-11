@@ -1468,9 +1468,16 @@ export class AuroraState {
    * is asked once, on the press, and the answer decides the whole gesture
    * (`4.2`). The hit test and the drag math live in Rust with the widget's
    * geometry (invariant 6); nothing on this side knows where the handles are.
+   *
+   * `clone` is the press's Alt (Option on macOS) and lands the whole gesture on
+   * a **duplicate** instead: the source stays put, the copy takes the drag, and
+   * the release records one undo (`4.5`). It is asked at the press for the same
+   * reason the handle is — the answer decides the gesture, so a key let go
+   * mid-drag changes nothing — and it defaults to the plain drag, which keeps
+   * every existing call site meaning what it did.
    */
-  gumballDragBegin(xDevicePx: number, yDevicePx: number): boolean {
-    return this.#aurora?.gumballDragBegin(xDevicePx, yDevicePx) ?? false;
+  gumballDragBegin(xDevicePx: number, yDevicePx: number, clone = false): boolean {
+    return this.#aurora?.gumballDragBegin(xDevicePx, yDevicePx, clone) ?? false;
   }
 
   /**
