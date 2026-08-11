@@ -1,4 +1,4 @@
-//! Affine transform of a `Solid`. Task `4.3`.
+//! Affine transform of a `Solid`: the move (`4.3`) and the copy (`0.4o`).
 //!
 //! The second modelling operation, and the one that turns `4.1`'s gumball drag
 //! from a view of the model into an edit of it: a [`Solid`] in a caller-supplied
@@ -47,10 +47,36 @@
 //! carrying one name is a [`Collision`](crate::kernel::topo::Collision), and the
 //! window in which both exist is closed inside this function.
 //!
-//! **The extension that leaves room for** (D12): alt-drag copy is a *duplicate*
-//! — which must mint a new `FeatureId` and remint every name, because a copy is
-//! a different thing from its original — followed by this. Putting the renaming
-//! here instead would make the honest move impossible to express.
+//! # A copy is the other operation, and it remints ([`copy_solid`], `0.4o`)
+//!
+//! This is the extension the paragraph above left room for under **D12**, now
+//! built. A duplicate is a *different* thing from its original: it takes a
+//! fresh [`FeatureId`] from its caller — the kernel mints none, the sequence
+//! lives with the app (`command/tools/mint.rs`) — and every name on the image
+//! is `PersistentName::new(feature, role)` with the source's [`NameRole`] kept.
+//! So the copy answers the same *structural* questions about itself ("the start
+//! cap", "the wall from profile edge 2") while being a different body, and the
+//! source is left standing because its names are no longer at stake.
+//!
+//! **The two operations share one [`Plan`], and that is the point of putting
+//! the copy here** rather than at the boundary that wanted it: reminting is a
+//! rewrite of the planned names ([`Plan::remint`]) *between* planning and
+//! building, so there is exactly one entity walk for a move and a copy to
+//! disagree about. Putting the renaming inside [`transform_solid`] instead
+//! would make the honest move impossible to express — a moved solid is the same
+//! solid.
+//!
+//! `trans` may be the identity: "duplicate in place" is a legitimate request
+//! (`4.6`'s `Copy` with a zero displacement is exactly it), and folding the
+//! transform into the copy costs one entity walk where duplicate-then-move
+//! would cost two and leave a transient solid live in between.
+//!
+//! **The caller owes the `FeatureId` its freshness.** Nothing here can check
+//! it: the plan sees the solid it is copying, not the document's history, and
+//! walking every arena to prove an id unused would put the whole topology in
+//! the cost of one copy. [`extrude`](super::extrude) takes the same argument on
+//! the same terms. What *is* checked is the part the input decides — see
+//! `AliasedName` below.
 //!
 //! # Pcurves need no arithmetic, and that is a property of `Plane`
 //!
@@ -89,6 +115,21 @@
 //!   negative volume and `validate` reports the whole body inside out. Accepting
 //!   an input later is backwards-compatible; changing what an accepted input
 //!   *means* is not (invariant 8), so it is refused today.
+//! - **A copy whose source spans more than one feature with one derivation**
+//!   ([`copy_solid`] only). Reminting maps `(feature, role)` to
+//!   `(fresh, role)`, which is injective exactly while no two entities of one
+//!   kind share a role — and two do the moment a body is assembled from
+//!   separate features, as `box_with_void`'s outer prism and its cavity are:
+//!   both are rectangular sweeps, so under one feature both start caps become
+//!   one name. That body would be *built* fine and be unreachable by name
+//!   forever after ([`NameIndex`](crate::kernel::topo::NameIndex) resolves an
+//!   aliased name to neither entity, by design), which is worse than a
+//!   refusal — so the aliasing is detected on the plan, before anything is
+//!   built, and reported as [`TransformError::AliasedName`]. Reserved, not
+//!   unsupported, for [`TransformError::Mirrored`]'s reason: the day the copy
+//!   is handed one fresh feature *per* source feature, or `NameRole` gains the
+//!   disambiguating ordinal it already reserves (**D27**), this input starts
+//!   being accepted and no stored name changes meaning.
 //! - **An [`Arc`](crate::kernel::geom::Arc) under anything but a similarity**,
 //!   which is [`Curve::try_transform`]'s refusal — [`Arc::try_transform`](crate::kernel::geom::Arc::try_transform)'s,
 //!   one dispatch on — passed straight through: a shear or a non-uniform scale
@@ -115,10 +156,10 @@ use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::carrier::{Curve, PCurve, Surface};
 use crate::kernel::topo::entity::{EdgeUse, Orientation};
 use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
-use crate::kernel::topo::id::PersistentName;
+use crate::kernel::topo::id::{FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::{EntityRef, Topology};
 use glam::{DAffine3, DMat3, DVec3};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Why a transform was refused.
@@ -171,6 +212,18 @@ pub enum TransformError {
         /// The entity whose image is degenerate.
         entity: EntityRef,
     },
+    /// Reminting would give two entities of one kind the same name, so the copy
+    /// could not be referenced by name at all. Only [`copy_solid`] produces
+    /// this — a move remints nothing — and only for a source assembled from
+    /// more than one feature. See the module header for why it is a refusal and
+    /// what would accept it later.
+    AliasedName {
+        /// The name both entities would carry, under the caller's feature.
+        name: PersistentName,
+        /// The second entity to claim it, in the **source**'s id space — the
+        /// caller's handles, so it can say which face it was.
+        entity: EntityRef,
+    },
     /// A builder refused a handle this function had just issued. Unreachable:
     /// the plan is built bottom-up, so every handle passed to a builder is live.
     BuilderRefusedHandle {
@@ -206,6 +259,13 @@ impl fmt::Display for TransformError {
             Self::Collapsed { entity } => {
                 write!(f, "the image of {entity} is degenerate")
             }
+            Self::AliasedName { name, entity } => write!(
+                f,
+                "the copy would name {entity} {:?}, which another entity of the \
+                 same kind already takes: the source is assembled from more \
+                 than one feature, and one feature cannot name it",
+                name.role()
+            ),
             Self::BuilderRefusedHandle { entity } => {
                 write!(f, "a builder refused a live handle while building {entity}")
             }
@@ -235,6 +295,40 @@ pub fn transform_solid(
     // swept here.
     topo.remove_solid(solid);
     Ok(moved)
+}
+
+/// Add the image of `solid` under `trans` as a **second** solid, named as a
+/// derivation of `feature`, and return its handle.
+///
+/// The source is left exactly as it was — live, unmoved, and still carrying its
+/// own names — which is the whole difference from [`transform_solid`]. Every
+/// name on the image is `PersistentName::new(feature, role)` with the source's
+/// [`NameRole`] kept, so the copy is a different thing that answers the same
+/// structural questions about itself; the module header argues why that is what
+/// makes the copy legal rather than a nicety, and why `feature`'s freshness is
+/// the caller's to guarantee.
+///
+/// `trans` may be the identity — "duplicate in place" is what `4.6`'s `Copy`
+/// with a zero displacement asks for.
+///
+/// Refused for everything [`transform_solid`] refuses, on the same plan and in
+/// the same order, plus [`TransformError::AliasedName`] when the source spans
+/// more than one feature and reminting would therefore alias.
+///
+/// On any `Err` the topology is untouched — including the source, which is not
+/// a special case here: nothing is built until everything is checked.
+pub fn copy_solid(
+    topo: &mut Topology,
+    solid: SolidId,
+    trans: DAffine3,
+    feature: FeatureId,
+    tol: &Tolerance,
+) -> Result<SolidId, TransformError> {
+    let mut plan = Plan::new(topo, solid, trans, tol)?;
+    // Between planning and building, and nowhere else: the walk above is the
+    // move's walk unchanged, and the build below only calls builders.
+    plan.remint(feature)?;
+    plan.build(topo)
 }
 
 /// The scale-free measure of how close `m` is to collapsing space:
@@ -295,6 +389,34 @@ fn admissible(trans: DAffine3, tol: &Tolerance) -> Result<(), TransformError> {
         return Err(TransformError::Mirrored { determinant });
     }
     Ok(())
+}
+
+/// `name` re-derived from `feature`, unless `taken` already holds its role — in
+/// which case two entities would carry one name and neither could be resolved.
+///
+/// `taken` is per **entity kind**, because the four name arenas are indexed
+/// separately (`topo/name_index.rs`): a body and its top face routinely share a
+/// name in a topology built by one feature, and that is not a collision. In a
+/// *valid* topology the [`NameRole`] variant already implies the kind, so the
+/// scoping only ever matters for a source that is already broken
+/// (`Defect::NameRoleMismatch`) — where the narrower check is the honest one,
+/// since it refuses on what the arenas will actually see.
+fn remint_one(
+    name: PersistentName,
+    feature: FeatureId,
+    entity: EntityRef,
+    taken: &mut BTreeSet<NameRole>,
+) -> Result<PersistentName, TransformError> {
+    let role = name.role();
+    let reminted = PersistentName::new(feature, role);
+    if taken.insert(role) {
+        Ok(reminted)
+    } else {
+        Err(TransformError::AliasedName {
+            name: reminted,
+            entity,
+        })
+    }
 }
 
 /// One edge use, with its edge handle still in the *source* id space.
@@ -527,6 +649,40 @@ impl Plan {
         Ok(())
     }
 
+    /// Re-derive every planned name from `feature`, keeping each entity's
+    /// [`NameRole`]: the copy's half of the operation, and the only thing that
+    /// differs between the two ops by the time [`Plan::build`] runs.
+    ///
+    /// **The whole plan is checked before the caller can build any of it**, and
+    /// for the usual reason: a plan is not the topology, so a refusal here has
+    /// touched nothing the caller can observe — the half-reminted plan is
+    /// dropped with the `?`. That is what lets [`copy_solid`] keep
+    /// [`transform_solid`]'s "on any `Err` the topology is untouched" contract
+    /// without a rollback it could not have.
+    ///
+    /// Loops and shells are absent because they carry no name — the same reason
+    /// `name_index.rs` has four maps and not six.
+    fn remint(&mut self, feature: FeatureId) -> Result<(), TransformError> {
+        // One set, cleared between kinds rather than three declared: see
+        // `remint_one`'s own doc for why the scope is per kind at all.
+        let mut taken: BTreeSet<NameRole> = BTreeSet::new();
+        for (&id, (_, name)) in &mut self.vertices {
+            *name = remint_one(*name, feature, EntityRef::Vertex(id), &mut taken)?;
+        }
+        taken.clear();
+        for (&id, planned) in &mut self.edges {
+            planned.name = remint_one(planned.name, feature, EntityRef::Edge(id), &mut taken)?;
+        }
+        taken.clear();
+        for (&id, planned) in &mut self.faces {
+            planned.name = remint_one(planned.name, feature, EntityRef::Face(id), &mut taken)?;
+        }
+        // The plan builds exactly one solid, so the body name has nothing
+        // within the copy to collide with.
+        self.name = PersistentName::new(feature, self.name.role());
+        Ok(())
+    }
+
     /// Insert the image, bottom up, mapping source handles to the ones the
     /// builders issue.
     fn build(&self, topo: &mut Topology) -> Result<SolidId, TransformError> {
@@ -623,7 +779,7 @@ mod tests {
     use crate::kernel::topo::test_shapes::{
         add_prism, box_solid, box_with_void, hole, prism, rectangle,
     };
-    use crate::kernel::topo::validate_solid;
+    use crate::kernel::topo::{validate_solid, NameIndex};
     use glam::{DMat3, DVec2};
     use std::collections::BTreeSet;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3};
@@ -650,6 +806,19 @@ mod tests {
             .shells()
             .flat_map(|shell| topo.shell_vertices(shell).expect("live shell"))
             .collect()
+    }
+
+    /// Every arena's length, for the tests that assert what an operation added
+    /// or left behind rather than what it built.
+    fn entity_counts(topo: &Topology) -> [usize; 6] {
+        [
+            topo.vertices().len(),
+            topo.edges().len(),
+            topo.loops().len(),
+            topo.faces().len(),
+            topo.shells().len(),
+            topo.solids().len(),
+        ]
     }
 
     /// Every `PersistentName` the solid carries, as a multiset-free set: names
@@ -1056,5 +1225,223 @@ mod tests {
             assert!((*got - *expected).length() < 1e-9, "{got} vs {expected}");
         }
         assert_eq!(validate_solid(&topo, back, &t), vec![]);
+    }
+
+    // ---- `copy_solid` (`0.4o`) ----
+
+    /// The fresh feature a copy is named from, standing in for the `FeatureSeq`
+    /// the app holds: the kernel mints none, so every test passes its own.
+    const COPY: FeatureId = FeatureId::new(9);
+
+    /// The difference from a move, and the reason the row exists: afterwards
+    /// there are **two** solids. The source keeps its handle, its points and
+    /// its names; the image is a valid solid whose volume scales by the
+    /// determinant like any transformed body; and nothing is shared between
+    /// them, which the arena counts pin — a copy is a second body, not a second
+    /// root over one set of entities.
+    #[test]
+    fn a_copy_leaves_the_source_standing_and_both_validate() {
+        let trans = DAffine3::from_rotation_translation(
+            glam::DQuat::from_axis_angle(DVec3::new(1.0, 2.0, 3.0).normalize(), FRAC_PI_3),
+            DVec3::new(-7.0, 11.0, 0.25),
+        );
+        for (mut topo, solid) in [
+            box_solid(2.0, 3.0, 4.0),
+            prism(
+                &rectangle(DVec2::ZERO, DVec2::new(6.0, 6.0)),
+                &[&hole(DVec2::splat(2.0), DVec2::splat(4.0))],
+                3.0,
+            ),
+        ] {
+            let start = points(&topo, solid);
+            let volume = topo.solid_volume(solid).expect("a closed solid");
+            let before = entity_counts(&topo);
+
+            let image = copy_solid(&mut topo, solid, trans, COPY, &tol()).expect("admissible");
+
+            assert_ne!(image, solid);
+            assert!(topo.solid(solid).is_some(), "the source is still live");
+            assert_eq!(points(&topo, solid), start, "and has not moved");
+            assert_eq!(topo.solid_volume(solid), Some(volume));
+            assert_eq!(validate_solid(&topo, solid, &tol()), vec![], "source");
+            assert_eq!(validate_solid(&topo, image, &tol()), vec![], "image");
+
+            let expected = volume * trans.matrix3.determinant();
+            let got = topo.solid_volume(image).expect("a closed solid");
+            assert!(
+                (got - expected).abs() < 1e-9 * expected.abs().max(1.0),
+                "volume {got} should be {expected}"
+            );
+            assert_eq!(
+                entity_counts(&topo),
+                before.map(|n| n * 2),
+                "the image took its own copy of every entity"
+            );
+        }
+    }
+
+    /// **A copy is a different thing from its original, and its names say so.**
+    /// Every name on the image derives from the caller's feature and none is
+    /// the source's, so the two bodies cannot be confused by a stored
+    /// reference — while the *roles* carry across one for one, so the copy
+    /// answers the same structural questions about itself ("the start cap").
+    /// The index is the proof that matters: a name aliased across the two
+    /// bodies would resolve to neither, which is the failure this reminting
+    /// exists to prevent.
+    #[test]
+    fn a_copy_remints_every_name_under_the_callers_feature() {
+        let (mut topo, solid) = box_solid(2.0, 3.0, 4.0);
+        let source = names(&topo, solid);
+        let image = copy_solid(
+            &mut topo,
+            solid,
+            DAffine3::from_translation(DVec3::splat(5.0)),
+            COPY,
+            &tol(),
+        )
+        .expect("admissible");
+
+        let copied = names(&topo, image);
+        assert_eq!(
+            names(&topo, solid),
+            source,
+            "the source keeps its own names"
+        );
+        assert!(
+            copied.is_disjoint(&source),
+            "a copy sharing one name would be the same thing as its original"
+        );
+        assert!(
+            copied.iter().all(|name| name.from() == COPY),
+            "every name derives from the feature the caller minted"
+        );
+        let roles = |set: &BTreeSet<PersistentName>| -> BTreeSet<NameRole> {
+            set.iter().map(|name| name.role()).collect()
+        };
+        assert_eq!(roles(&copied), roles(&source), "the derivations carry over");
+        assert_eq!(copied.len(), source.len(), "one for one, none collapsed");
+
+        let index = NameIndex::build(&topo);
+        assert_eq!(
+            index.collisions(),
+            vec![],
+            "nothing in the document aliased"
+        );
+        assert_eq!(
+            index.solid(PersistentName::new(COPY, NameRole::Body)),
+            Some(image),
+            "and the copy is reachable *by* its new name"
+        );
+    }
+
+    /// Duplicate in place: the identity is admissible, and `4.6`'s `Copy` with
+    /// a zero displacement is exactly this call. Two bodies occupying one
+    /// region is a legitimate document state — it is what a copy the user has
+    /// not dragged yet looks like — and their names still tell them apart.
+    #[test]
+    fn a_copy_in_place_is_a_legitimate_request() {
+        let (mut topo, solid) = box_solid(1.0, 2.0, 3.0);
+        let before = points(&topo, solid);
+        let image =
+            copy_solid(&mut topo, solid, DAffine3::IDENTITY, COPY, &tol()).expect("admissible");
+
+        assert_eq!(points(&topo, image), before, "in place means in place");
+        assert_eq!(topo.solid_volume(image), topo.solid_volume(solid));
+        assert_eq!(validate_solid(&topo, image, &tol()), vec![]);
+        assert_eq!(
+            NameIndex::build(&topo).collisions(),
+            vec![],
+            "two bodies in one place are still two names"
+        );
+    }
+
+    /// A refused copy leaves the topology byte-identical — the source included,
+    /// which is not a special case: the plan is checked in full before a
+    /// builder is called, so there is nothing to roll back. The refusals are
+    /// the move's, unchanged, because the plan is the move's plan.
+    #[test]
+    fn a_refused_copy_mints_nothing_and_keeps_the_source() {
+        for trans in [
+            DAffine3::from_scale(DVec3::new(1.0, 1.0, 0.0)),
+            DAffine3::from_scale(DVec3::new(-1.0, 1.0, 1.0)),
+            DAffine3::from_translation(DVec3::new(f64::NAN, 0.0, 0.0)),
+            DAffine3::from_scale(DVec3::splat(1e308)),
+        ] {
+            let (mut topo, solid) = box_solid(2.0, 3.0, 4.0);
+            let untouched = topo.clone();
+            let err = copy_solid(&mut topo, solid, trans, COPY, &tol()).expect_err("refused");
+            assert_eq!(topo, untouched, "nothing may be built for {trans:?}: {err}");
+            assert!(topo.solid(solid).is_some(), "least of all removed");
+        }
+    }
+
+    /// **The one way a copy fails where a move cannot.** Reminting maps
+    /// `(feature, role)` to `(fresh, role)`, which is injective only while no
+    /// two entities of one kind share a role — and `box_with_void` is the
+    /// counter-example already in the fixtures: its cavity is a second feature
+    /// whose prism is structurally the outer one's, so under one feature both
+    /// start caps would become one name. An aliased name resolves to neither
+    /// entity, so building that body would produce a solid unreachable by name
+    /// forever; the refusal happens on the plan instead, before anything is
+    /// built. The same body *moves* fine, which is what says the refusal is the
+    /// reminting's and not the walk's.
+    #[test]
+    fn a_copy_of_a_multi_feature_body_refuses_rather_than_aliases() {
+        let step = DAffine3::from_translation(DVec3::X);
+        let (mut topo, solid) = box_with_void();
+        let untouched = topo.clone();
+
+        let err = copy_solid(&mut topo, solid, step, COPY, &tol())
+            .expect_err("one feature cannot name two identical derivations");
+        let TransformError::AliasedName { name, entity } = err else {
+            panic!("wrong refusal: {err}");
+        };
+        assert_eq!(name.from(), COPY, "the name it would have been given");
+        assert!(
+            matches!(
+                entity,
+                EntityRef::Vertex(_) | EntityRef::Edge(_) | EntityRef::Face(_)
+            ),
+            "and the source entity that would have lost its name: {entity}"
+        );
+        assert_eq!(topo, untouched, "refused before anything was built");
+        assert!(err.to_string().contains("more than one feature"));
+
+        assert!(
+            transform_solid(&mut topo, solid, step, &tol()).is_ok(),
+            "the same body moves: it is the reminting that cannot be done"
+        );
+    }
+
+    /// **The D12 room, exercised.** `4.6`'s `Copy` calls this once and Phase 4's
+    /// `Array` calls it n times, each with its own `FeatureId` from the one
+    /// sequence the app holds. Copying a copy is what says the operation is
+    /// closed: an image is single-feature by construction, so it is a legal
+    /// source for the next copy — an `Array` of an `Array` is not a special
+    /// case anyone has to write.
+    #[test]
+    fn a_copy_can_itself_be_copied_and_nothing_collides() {
+        let (mut topo, solid) = box_solid(1.0, 1.0, 1.0);
+        let step = DAffine3::from_translation(DVec3::X * 2.0);
+        let first =
+            copy_solid(&mut topo, solid, step, FeatureId::new(11), &tol()).expect("admissible");
+        let second = copy_solid(&mut topo, first, step, FeatureId::new(12), &tol())
+            .expect("a copy is a legal source for a copy");
+
+        assert_eq!(NameIndex::build(&topo).collisions(), vec![]);
+        for body in [solid, first, second] {
+            assert_eq!(validate_solid(&topo, body, &tol()), vec![]);
+            let volume = topo.solid_volume(body).expect("a closed box");
+            assert!((volume - 1.0).abs() < 1e-12, "{volume}");
+        }
+        assert_eq!(
+            points(&topo, second)
+                .iter()
+                .zip(points(&topo, first).iter())
+                .filter(|(a, b)| (**a - **b - DVec3::X * 2.0).length() < 1e-12)
+                .count(),
+            8,
+            "the second copy is the first stepped once more"
+        );
     }
 }
