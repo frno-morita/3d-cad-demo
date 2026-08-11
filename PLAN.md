@@ -837,11 +837,32 @@ will absorb more time than they appear to.
         pixels rather than gaining a `zoomAt` sibling — `TOOL-53` refuses an
         export with no caller, and `Option` renders as an optional TS parameter
         so the existing one-argument call still compiles. **The chrome half is
-        `0.7e`**, not an omission: `Viewport.svelte` reaches the core only
-        through `src/lib/aurora/state.svelte.ts#zoom(amount: number)`, which this
-        row does not own, and adding it here measured 8 `lint` overlap findings
-        against the `state.svelte.ts` chain (user-directed 2026-08-11). Until
-        `0.7e` lands the wheel keeps today's pivot-centred meaning. 1286 tests.
+         `0.7e`**, not an omission: `Viewport.svelte` reaches the core only
+         through
+         `src/lib/aurora/state.svelte.ts#zoom(amount: number, xDevicePx?: number, yDevicePx?: number)`
+         — one argument wide on the day this row shipped, widened by `0.7e`
+         below — which this
+         row does not own, and adding it here measured 8 `lint` overlap findings
+         against the `state.svelte.ts` chain (user-directed 2026-08-11). Until
+         `0.7e` lands the wheel keeps today's pivot-centred meaning. 1286 tests.
+   - [x] **0.7e Cursor-anchored zoom reaches the viewport — chrome half** —
+         `src/lib/aurora/state.svelte.ts`, `src/lib/components/Viewport.svelte`.
+         Done 2026-08-11. Two edits, no new export and no camera math in the
+         chrome: the wrapper's `zoom` takes the cursor as two optional device-px
+         numbers and forwards them to the core's `Option<f64>` pair, and
+         `src/lib/components/Viewport.svelte#function onWheel` passes the wheel
+         event through the file's own
+         `src/lib/components/Viewport.svelte#function devicePixels` — whose
+         parameter widened from `PointerEvent` to `MouseEvent`, the ancestor
+         `WheelEvent` shares, so the dpr crossing has exactly one copy (`3.9` and
+         `4.4` each shipped a constant in the wrong unit by copying it). The
+         absent cursor still means the pivot dolly: `undefined` reaches the core
+         as `None`, and no canvas-centre fallback was invented for it. So
+         `0.7d`'s anchor solve is now reachable from the app — a wheel step over
+         a corner keeps that corner under the cursor — and the behaviour rests on
+         `crate/src/camera.rs#fn zooming_toward_an_anchor_holds_it_on_screen`
+         rather than on anything host-untestable here. `pnpm build:wasm:dev` then
+         `pnpm typecheck`: 0 errors, 0 warnings; 1361 tests.
 - [x] **0.8 Overlay line pipeline** — `renderer.rs` + `shaders/overlay.wgsl`.
       Done 2026-08-05. Two `LineList` pipelines (depth `LessEqual`, and `Always`
       for the on-top class) over one persistent growable vertex buffer, two draws

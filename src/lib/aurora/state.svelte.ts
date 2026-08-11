@@ -1116,8 +1116,20 @@ export class AuroraState {
     this.#aurora?.pan(dx, dy);
   }
 
-  zoom(amount: number): void {
-    this.#aurora?.zoom(amount);
+  /**
+   * Zoom; positive moves closer.
+   *
+   * The cursor is optional and carried in **device pixels** within the canvas —
+   * the units `resize` and the pointer calls already speak. Given one, the core
+   * holds the world point under it while the camera dollies (`0.7d`); omitted,
+   * it is the pivot-centred dolly a programmatic zoom has always meant. The
+   * pair is forwarded straight through: which anchor the cursor names, and how
+   * the camera keeps it, are the core's (invariant 6), and a second dpr
+   * conversion or a canvas-centre fallback here would be chrome inventing
+   * camera math.
+   */
+  zoom(amount: number, xDevicePx?: number, yDevicePx?: number): void {
+    this.#aurora?.zoom(amount, xDevicePx, yDevicePx);
   }
 
   setProjection(projection: Projection): void {

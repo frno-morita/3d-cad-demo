@@ -141,8 +141,14 @@
    * event, minus the canvas origin, times the device pixel ratio. Passing CSS
    * pixels straight through would work perfectly on a 1x display and snap to
    * the wrong place on every other one.
+   *
+   * Typed on `MouseEvent` — the ancestor of both `PointerEvent` and
+   * `WheelEvent` — because the wheel owes the core the same conversion
+   * (`0.7e`) and only `clientX`/`clientY` are read. Copying the body for the
+   * wheel instead is how `3.9` and `4.4` each shipped a constant in the wrong
+   * unit.
    */
-  function devicePixels(event: PointerEvent): [number, number] {
+  function devicePixels(event: MouseEvent): [number, number] {
     const rect = canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     return [(event.clientX - rect.left) * dpr, (event.clientY - rect.top) * dpr];
@@ -375,10 +381,21 @@
     event.preventDefault();
   }
 
+  /**
+   * The wheel zooms toward the cursor (`0.7d`/`0.7e`).
+   *
+   * The cursor is passed in device pixels, so the point under it stays under it
+   * — inspecting a corner of a site-scale model is one gesture instead of
+   * zoom-then-pan-then-zoom. Nothing about *where* that point is or how the
+   * camera holds it is decided here: the anchor solve and the dolly are the
+   * core's, host-tested, and this side owes only the dpr crossing every other
+   * pointer handler in this file already makes.
+   */
   function onWheel(event: WheelEvent) {
     if (!aurora.ready) return;
     event.preventDefault();
-    aurora.zoom(-event.deltaY * ZOOM_SENSITIVITY);
+    const [x, y] = devicePixels(event);
+    aurora.zoom(-event.deltaY * ZOOM_SENSITIVITY, x, y);
   }
 </script>
 
