@@ -52,11 +52,22 @@
 //! `color_override` is non-premultiplied **sRGB** bytes with a **linear** alpha,
 //! and `baseColorFactor` is **linear** RGBA in 0..1, so the IEC 61966-2-1
 //! transfer function is applied per colour channel and the alpha is only scaled.
-//! [`srgb_to_linear`] is the same curve `geometry/objects.rs` applies for the
-//! render mirror, in f64 rather than f32 and written a second time because that
-//! one is private to a module this file may not reach into; the two are pinned
-//! against the same three points, and giving them one shared home is `F4d`
-//! rather than a widening of this row's file ownership.
+//! The *decode* is a fact about the document's encoding rather than about glTF,
+//! so this file no longer states it in code:
+//! [`srgb_bytes_to_linear`](crate::model::element::srgb_bytes_to_linear) lives
+//! beside `color_override`, and this writer and the render mirror both call it
+//! (`F4d`). `F4a` wrote the second copy because the first was private to a
+//! module it did not own; two copies of one curve are two answers to "what
+//! colour did the user pick", and the tests below still assert the numbers that
+//! reach a **file**, so a change to the shared function that would move an
+//! export fails here as well as where it lives.
+//!
+//! **Not every format wants it.** `export/ifc.rs` writes the stored byte over
+//! 255 and linearises nothing, because `IfcColourRgb` mandates no transfer
+//! function — its own test pins that, and calling the shared decode there would
+//! be nearly seven times too dark. Sharing the function is not a licence to
+//! apply it: the question "does this format carry linear light?" stays each
+//! writer's to answer.
 //!
 //! **D12 — the extension is Phase 7's layered appearance.** `color_override` is
 //! one channel of a resolution (material, then layer, then override) that does
@@ -68,6 +79,7 @@
 use super::json::Json;
 use super::{objects, ExportError, ExportObject};
 use crate::command::history::Snapshot;
+use crate::model::element::srgb_bytes_to_linear;
 use crate::model::PropertyValue;
 use crate::persist::bytes::{put_f32, put_raw, put_u32};
 
@@ -165,38 +177,6 @@ fn palette(snapshot: &Snapshot, objects: &[ExportObject]) -> Palette {
     }
 
     Palette { colors, of_object }
-}
-
-/// One sRGB-encoded channel, in 0..1, as the linear value a renderer multiplies.
-///
-/// The IEC 61966-2-1 transfer function, **not** the `x^2.2` approximation: the
-/// two differ by nearly a factor of four at the knee, which is the dark end of
-/// the range where a user comparing an export against the colour they picked
-/// looks first. `geometry/objects.rs` applies the same curve in f32 for the
-/// render mirror; this one is f64 because glTF carries JSON numbers and there is
-/// no GPU at the far end to narrow for.
-fn srgb_to_linear(encoded: f64) -> f64 {
-    if encoded <= 0.040_45 {
-        encoded / 12.92
-    } else {
-        ((encoded + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// A stored colour override as glTF's `baseColorFactor`.
-///
-/// The colour channels are decoded; the **alpha is not**, because coverage is
-/// not a perceptual quantity and `element.rs` stores it linear already. Getting
-/// that backwards is a transparency that is subtly wrong in every viewer and
-/// attributed to the viewer.
-fn base_color_factor(color: [u8; 4]) -> [f64; 4] {
-    let channel = |byte: u8| srgb_to_linear(f64::from(byte) / 255.0);
-    [
-        channel(color[0]),
-        channel(color[1]),
-        channel(color[2]),
-        f64::from(color[3]) / 255.0,
-    ]
 }
 
 /// Where one object's three arrays landed in the binary chunk.
@@ -536,7 +516,10 @@ fn materials(json: &mut Json, palette: &Palette) {
         json.key("pbrMetallicRoughness");
         json.begin_object();
         json.key("baseColorFactor");
-        json.numbers(base_color_factor(*color));
+        // glTF's factor *is* the model's decode, whole: linear colour channels
+        // and a scaled alpha, in that order. There is nothing format-specific
+        // left to wrap it in (`F4d`).
+        json.numbers(srgb_bytes_to_linear(*color));
         json.key("metallicFactor");
         json.number(0.0);
         json.end_object();
@@ -1112,40 +1095,51 @@ mod tests {
         }
     }
 
-    /// The transfer function itself, at the three points that tell it from the
-    /// `x^2.2` approximation everybody reaches for: black, the 0.04045 knee, and
-    /// white.
+    /// What lands in a **file** is the model's decode, unmodified — the end of
+    /// this row's pin (`F4d`).
     ///
-    /// The endpoints are where the two agree, so they pin the *range* — a factor
-    /// of 255 left in, or a decode applied twice, shows up here and nowhere else.
-    /// The knee is where they disagree by nearly four times, and it is the dark
-    /// end of the scale, which is exactly where eight-bit colour is spent and
-    /// where a user comparing an export against their colour picker looks.
+    /// The curve's own three points (black, the 0.04045 knee, white) are
+    /// asserted where the function lives, in `model/element.rs`. What is this
+    /// file's to assert is that nothing here re-encodes, re-scales or rounds it
+    /// on the way out: a factor of 255 left in, a decode applied twice, or an
+    /// alpha pushed through the curve would all show up as a `baseColorFactor`
+    /// that is not the shared function's answer.
     #[test]
-    fn the_transfer_function_is_srgb_and_not_a_gamma_approximation() {
-        assert_eq!(srgb_to_linear(0.0), 0.0, "black must decode to black");
-        assert_eq!(srgb_to_linear(1.0), 1.0, "white must decode to white");
+    fn the_written_factor_is_the_models_decode_and_nothing_else() {
+        let mut snapshot = box_snapshot();
+        let id = only_element(&snapshot);
+        let translucent = [GREEN[0], GREEN[1], GREEN[2], 128];
+        snapshot
+            .document
+            .element_mut(id)
+            .expect("live")
+            .set_color_override(Some(translucent));
 
-        // At the knee the linear segment is the branch taken, and the curved one
-        // meets it there — a discontinuity would band a gradient visibly.
-        let knee = 0.040_45;
-        assert_eq!(srgb_to_linear(knee), knee / 12.92);
-        let curved = ((knee + 0.055) / 1.055).powf(2.4);
+        let glb = Glb::parse(&export_glb(&snapshot).expect("a coloured box exports"));
+        let factor = glb.json_value.get("materials").array()[0]
+            .get("pbrMetallicRoughness")
+            .get("baseColorFactor")
+            .numbers();
+
+        let expected = srgb_bytes_to_linear(translucent);
+        for (axis, value) in expected.iter().enumerate() {
+            assert!(
+                (factor[axis] - value).abs() < 1.0e-12,
+                "channel {axis} came out {} against {value}",
+                factor[axis]
+            );
+        }
+
+        // And the alpha slot is the one a re-derived copy gets wrong: coverage
+        // is scaled, never curved, so the same byte comes out far above what the
+        // curve would have made of it.
+        assert_eq!(expected[3], 128.0 / 255.0);
+        let curved = srgb_bytes_to_linear([128, 0, 0, 255])[0];
         assert!(
-            (srgb_to_linear(knee) - curved).abs() < 1.0e-8,
-            "the two segments must meet: {} vs {curved}",
-            srgb_to_linear(knee)
+            expected[3] - curved > 0.2,
+            "the curve reached the alpha: {} against {curved}",
+            expected[3]
         );
-
-        // And this is the one an `x^2.2` shortcut fails: 3.6x too dark.
-        assert!(
-            srgb_to_linear(knee) / knee.powf(2.2) > 3.0,
-            "a gamma approximation would have passed this test"
-        );
-
-        // Alpha is coverage, not light: it is scaled and never decoded.
-        assert_eq!(base_color_factor([0, 0, 0, 128])[3], 128.0 / 255.0);
-        assert_eq!(base_color_factor([0, 0, 0, 255])[3], 1.0);
     }
 
     /// A pinned colour reaches the file as a linear `baseColorFactor` on a

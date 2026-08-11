@@ -74,6 +74,13 @@
 //! it is what lets Phase 7's materials — and any later layer — resolve *over* it
 //! additively instead of fighting it. Nothing resolves anything today.
 //!
+//! The *encoding* those bytes carry is defined there too — sRGB colour, linear
+//! alpha (D51) — so the decode that undoes it is [`srgb_bytes_to_linear`], in
+//! this file, beside the definition rather than inside whichever consumer needed
+//! it first (`F4d`). The render mirror and every exporter call that one
+//! function; two copies of a transfer function are two answers to "what colour
+//! did the user pick".
+//!
 //! ## Can it be seen? ([`DisplayState`], task `2.3`)
 //!
 //! Visibility is **document state**, not scene state, and the argument is not
@@ -88,6 +95,8 @@
 //! [`DisplayState`] is the *bundle* the render mirror reads, and it exists so
 //! that a mirror refresh cannot learn one display channel and forget the other —
 //! see its own documentation.
+
+use std::fmt;
 
 use glam::DVec3;
 
@@ -256,6 +265,30 @@ pub enum GeometryError {
     /// replace and not the caller's to write. [`Element::explode`] takes ownership
     /// of the geometry first, and is the only way through.
     Derived,
+}
+
+/// The refusal in the words a user should read, so no call site has to invent
+/// them (`F4d`, folding `IDEA-185`).
+///
+/// `Debug` alone is what made `wasm_api`'s gumball drag write its own sentence
+/// for this variant; every later `set_solid` caller would have written a
+/// different one, and a user would meet two names for one rule. The wording
+/// names the cause and the way out — [`Element::explode`] — because a refusal a
+/// user cannot act on is a dead end.
+///
+/// [`ExtrudeError`](crate::kernel::ops::extrude::ExtrudeError) and
+/// [`HistoryError`](crate::command::history::HistoryError) are the house
+/// pattern: lower case, no trailing stop, so a caller may embed it in a longer
+/// sentence of its own.
+impl fmt::Display for GeometryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Derived => {
+                "this element's geometry is derived, so regeneration owns it; explode it first"
+            }
+        };
+        f.write_str(text)
+    }
 }
 
 /// Where an element is: the frame its geometry is defined in, in model space
@@ -804,6 +837,59 @@ impl Element {
     }
 }
 
+/// A stored colour override as the **linear** RGBA a renderer or an exporter
+/// multiplies with (`F4d`).
+///
+/// The decode that belongs to the encoding [`Element::color_override`] defines,
+/// and it lives here for that reason: the bytes are sRGB-encoded colour with a
+/// linear alpha (**D51**), which is a fact about the *document*, not about any
+/// one consumer. It was written out twice before this — `geometry/objects.rs`
+/// for the render mirror and `persist/export/gltf.rs` for `baseColorFactor` —
+/// and two copies of one transfer function drift: correct the knee in one and
+/// the viewport and the export disagree about the colour the user picked, which
+/// is the single comparison this conversion exists to survive.
+///
+/// **f64, and the GPU narrows.** glTF carries JSON numbers and IFC carries
+/// reals, so the wide value is what an exporter wants; the render mirror casts
+/// to the f32 `ObjectData` holds at its own boundary, which is invariant 2's
+/// habit even though colour is not geometry.
+///
+/// **Alpha is scaled and never decoded.** Coverage is not a perceptual quantity
+/// and D51 stores it linear already; getting that backwards is a transparency
+/// subtly wrong in every viewer and blamed on the viewer.
+///
+/// **This is not a resolved colour**, and it is deliberately not named as one:
+/// it decodes bytes a caller already has. What Phase 7 resolves from material,
+/// layer and override is a different function with a different name — see
+/// [`Element::color_override`].
+pub fn srgb_bytes_to_linear(color: [u8; 4]) -> [f64; 4] {
+    let channel = |byte: u8| srgb_to_linear(f64::from(byte) / 255.0);
+    [
+        channel(color[0]),
+        channel(color[1]),
+        channel(color[2]),
+        f64::from(color[3]) / 255.0,
+    ]
+}
+
+/// One sRGB-encoded channel, in 0..1, as the linear value light is measured in.
+///
+/// The IEC 61966-2-1 transfer function, **not** the `x^2.2` approximation: the
+/// two differ by nearly a factor of four at the knee, and the knee is the dark
+/// end of the range, where eight-bit colour is spent and where a user comparing
+/// an export against their colour picker looks first.
+///
+/// Private, because every consumer in the crate holds *bytes*: the public door
+/// is [`srgb_bytes_to_linear`], which also carries the alpha rule that must not
+/// be re-derived per call site.
+fn srgb_to_linear(encoded: f64) -> f64 {
+    if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,6 +1162,34 @@ mod tests {
         assert_eq!(wall.set_solid(Some(first)), Ok(()));
         assert_eq!(wall.set_solid(Some(second)), Ok(()));
         assert_eq!(wall.solid(), Some(second));
+    }
+
+    /// The refusal carries its own wording, and the wording names the way out
+    /// (`IDEA-185`, folded into `F4d`).
+    ///
+    /// With `Debug` alone every caller wrote its own sentence — `wasm_api`'s
+    /// gumball drag did, and the next `set_solid` caller would have written a
+    /// different one, so a user would meet two names for one rule. What is
+    /// asserted is the contract a forwarding caller relies on, not the exact
+    /// sentence: it names the cause, it names [`Element::explode`], and it is a
+    /// fragment in the house style rather than `Debug`'s type name.
+    #[test]
+    fn the_geometry_refusal_states_the_way_out() {
+        let mut wall = Element::derived(ElementClass::Wall);
+        let refused = wall.set_solid(None).expect_err("derived geometry");
+        let text = refused.to_string();
+
+        assert!(text.contains("derived"), "the cause is not named: {text}");
+        assert!(text.contains("explode"), "the way out is not named: {text}");
+        assert!(
+            !text.ends_with('.'),
+            "a fragment a caller can embed, not a sentence: {text}"
+        );
+        assert_ne!(
+            text,
+            format!("{refused:?}"),
+            "Debug is a type name, not something to show a user"
+        );
     }
 
     /// The refusal is scoped to *geometry* and nothing else. A derived element is
@@ -1566,6 +1680,81 @@ mod tests {
             Provenance::Derived,
             "recolouring must not explode the element"
         );
+    }
+
+    /// The transfer function itself, at the three points that tell it from the
+    /// `x^2.2` approximation everybody reaches for: black, the 0.04045 knee, and
+    /// white.
+    ///
+    /// The endpoints are where the two agree, so they pin the *range* — a factor
+    /// of 255 left in, or a decode applied twice, shows up here and nowhere else.
+    /// The knee is where they disagree by nearly four times, and it is the dark
+    /// end of the scale, which is exactly where eight-bit colour is spent and
+    /// where a user comparing an export against their colour picker looks.
+    ///
+    /// Moved here with the function (`F4d`); `persist/export/gltf.rs` keeps
+    /// asserting the numbers that reach a file, so the pin exists at both ends.
+    #[test]
+    fn the_transfer_function_is_srgb_and_not_a_gamma_approximation() {
+        assert_eq!(srgb_to_linear(0.0), 0.0, "black must decode to black");
+        assert_eq!(srgb_to_linear(1.0), 1.0, "white must decode to white");
+
+        // At the knee the linear segment is the branch taken, and the curved one
+        // meets it there — a discontinuity would band a gradient visibly.
+        let knee = 0.040_45;
+        assert_eq!(srgb_to_linear(knee), knee / 12.92);
+        let curved = ((knee + 0.055) / 1.055).powf(2.4);
+        assert!(
+            (srgb_to_linear(knee) - curved).abs() < 1.0e-8,
+            "the two segments must meet: {} vs {curved}",
+            srgb_to_linear(knee)
+        );
+
+        // And this is the one an `x^2.2` shortcut fails: 3.6x too dark.
+        assert!(
+            srgb_to_linear(knee) / knee.powf(2.2) > 3.0,
+            "a gamma approximation would have passed this test"
+        );
+    }
+
+    /// The whole decode rule, which is what both consumers actually call: bytes
+    /// over 255, the three colour channels through the curve **in place**, and
+    /// the alpha scaled and never curved.
+    ///
+    /// The alpha half is the assertion worth having twice. Coverage is not a
+    /// perceptual quantity and D51 stores it linear, so decoding it would make
+    /// every translucent surface wrong in proportion to how transparent it is —
+    /// and blamed on the viewer. Here the same byte sits in a colour slot and in
+    /// the alpha slot, and the two must come out different.
+    #[test]
+    fn a_stored_colour_decodes_to_linear_with_its_alpha_left_alone() {
+        assert_eq!(srgb_bytes_to_linear([0, 0, 0, 255]), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(srgb_bytes_to_linear([255; 4]), [1.0; 4]);
+
+        // Mid-grey is ~0.216 of the light, not 0.502 — the gap a naive division
+        // by 255 would leave in every colour a user picked.
+        let mid = srgb_bytes_to_linear([128; 4])[0];
+        assert!((mid - 0.215_86).abs() < 1.0e-4, "{mid}");
+        assert!(
+            (mid - 128.0 / 255.0).abs() > 0.25,
+            "the naive division would pass this test"
+        );
+
+        for alpha in [0u8, 1, 128, 254, 255] {
+            let decoded = srgb_bytes_to_linear([alpha, 0, 0, alpha]);
+            assert_eq!(decoded[3], f64::from(alpha) / 255.0, "alpha {alpha}");
+            if alpha != 0 && alpha != u8::MAX {
+                assert_ne!(
+                    decoded[0], decoded[3],
+                    "the curve was applied to alpha {alpha}"
+                );
+            }
+        }
+
+        // Channels do not permute or bleed.
+        assert_eq!(srgb_bytes_to_linear([255, 0, 0, 0]), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(srgb_bytes_to_linear([0, 255, 0, 0]), [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(srgb_bytes_to_linear([0, 0, 255, 0]), [0.0, 0.0, 1.0, 0.0]);
     }
 
     /// Everything the user commits to is visible, whichever constructor made it.

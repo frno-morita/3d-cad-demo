@@ -40,8 +40,10 @@ determinism `export/mod.rs` promises survives — and hands each object an
 when the element pinned nothing (D51's absence, not a stored grey). The colour is
 read from the document inside this file rather than added to `ExportObject`,
 because neither OBJ nor STL wants the field and `export/mod.rs` is not this row's
-to widen. `crate/src/persist/export/gltf.rs#fn srgb_to_linear` is the IEC
-61966-2-1 curve in f64, pinned at 0, the 0.04045 knee and 1 — the knee test also
+to widen. A private `srgb_to_linear` in `crate/src/persist/export/gltf.rs` was
+the IEC 61966-2-1 curve in f64 (moved by `F4d` to
+`crate/src/model/element.rs#fn srgb_to_linear`, which is where its tests are
+now), pinned at 0, the 0.04045 knee and 1 — the knee test also
 asserts the two segments meet and that an `x^2.2` shortcut would be 3.6× too
 dark. Alpha is scaled and never decoded. Two things the brief did not name and
 the format forces: `metallicFactor` is written as `0` because glTF's default is
@@ -50,8 +52,11 @@ the file and invisible, which is the symptom the row exists to remove — and
 `alphaMode: "BLEND"` appears only below `a = 255`, because the default `OPAQUE`
 requires a viewer to *ignore* the alpha it can see written down. An uncoloured
 document writes no `materials` key at all, since a defined-but-empty glTF array
-is invalid. 1245 tests pass. **Left standing:** the sRGB transfer function is now
-in the tree twice — `crate/src/geometry/objects.rs#fn srgb_bytes_to_linear` is
-the f32 copy the render mirror uses, private to a module this row may not
-edit — filed as `F4d`.
+is invalid. 1245 tests pass. **Left standing:** the sRGB transfer function was
+left in the tree twice — a private `srgb_bytes_to_linear` in
+`crate/src/geometry/objects.rs` was the f32 copy the render mirror used, in a
+module this row may not edit — filed as `F4d`, and **closed by it on
+2026-08-11**: the one decode is now
+`crate/src/model/element.rs#pub fn srgb_bytes_to_linear` and this writer calls
+it.
 

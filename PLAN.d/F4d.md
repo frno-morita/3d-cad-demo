@@ -1,9 +1,10 @@
-### F4d — one home for the sRGB decode (filed by `F4a`, 2026-08-09)
+### F4d — one home for the sRGB decode (filed by `F4a`, 2026-08-09) — done 2026-08-11
 
-**Evidence.** The IEC 61966-2-1 transfer function is in the tree twice, as of
-`F4a`: `crate/src/geometry/objects.rs#fn srgb_bytes_to_linear` decodes an
-element's colour to the f32 the GPU multiplies, and
-`crate/src/persist/export/gltf.rs#fn srgb_to_linear` decodes the same bytes to
+**Evidence (the state this row was filed against; closed 2026-08-11).** The IEC
+61966-2-1 transfer function was in the tree twice, as of `F4a`: a private
+`srgb_bytes_to_linear` in `crate/src/geometry/objects.rs` decoded an
+element's colour to the f32 the GPU multiplies, and a private `srgb_to_linear`
+in `crate/src/persist/export/gltf.rs` decoded the same bytes to
 the f64 a `baseColorFactor` carries. Same constants, same knee, same
 alpha-is-not-decoded rule, written out twice — the first is private to a module
 `F4a` did not own, which is *why* the second exists rather than an oversight.
@@ -61,4 +62,33 @@ are the house pattern.
 This fold adds only the impl, plus its host test beside the enum's existing
 ones; call sites adopt it as they are next opened. It rides the row's
 existing `element.rs` lock — not scope growth beyond that file.
+
+**Shipped 2026-08-11 (`moonbow.20260811-175200-a94`).** The one decode is
+`crate/src/model/element.rs#pub fn srgb_bytes_to_linear` — the whole rule, not
+just the curve: bytes over 255, the three colour channels through
+`crate/src/model/element.rs#fn srgb_to_linear` (private; every consumer holds
+bytes), and the alpha scaled and never decoded. The alpha rule was the second
+thing written twice, and sharing only the scalar would have left it that way.
+`crate/src/geometry/objects.rs#fn linear_color` is now the mirror's narrowing
+and nothing else; `crate/src/persist/export/gltf.rs` calls the shared function
+directly, since `baseColorFactor` *is* that answer with nothing format-specific
+left to wrap. Both copies are gone, and every exported byte is unchanged: the
+f32 mirror now narrows an f64 decode, which differs in the last bit of a value
+about to be multiplied by a light, and the glTF path was already f64.
+
+The three pinned points moved with the function (`element.rs`, plus a quad test
+for the byte scaling, the channel order and the alpha); `gltf.rs` keeps an
+end-to-end test, now asserting that what reaches a **file** is exactly the shared
+function's answer rather than re-deriving the curve — a copy of the formula in
+the test is the same duplication the row closed.
+
+**The third consumer is not IFC.** `IDEA-179` was promoted to `F6c`, which has
+landed: `crate/src/persist/export/ifc.rs` writes the stored byte over 255 and
+linearises nothing, because `IfcColourRgb` mandates no transfer function — its
+own test pins that a copied sRGB decode would be nearly seven times too dark. So
+the shared function has two callers, not three, and "does this format carry
+linear light?" stays each writer's question to answer. `IDEA-185` shipped as
+`impl fmt::Display for GeometryError`, wording the cause and the way out
+(`explode`); `wasm_api`'s gumball drag still hardcodes its own sentence and
+adopts this when next opened, exactly as the fold says.
 

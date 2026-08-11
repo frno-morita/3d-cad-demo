@@ -47,7 +47,7 @@ use glam::{DMat4, DVec3, Vec3};
 
 use crate::kernel::tess::RenderOrigin;
 use crate::kernel::topo::id::EntityId;
-use crate::model::element::DisplayState;
+use crate::model::element::{srgb_bytes_to_linear, DisplayState};
 use crate::model::Arena;
 
 /// What [`ObjectStore`] needs to know about a mesh in order to decide whether an
@@ -217,7 +217,10 @@ impl RenderPlacement {
 ///   default it does not own (**D51**);
 /// * it **converts** those bytes from sRGB to the linear floats the shader wants.
 ///   The surface is `Srgb`, so a shader value is linear light; a naive `/ 255.0`
-///   would darken every colour the user picked.
+///   would darken every colour the user picked. The conversion is the model's —
+///   [`srgb_bytes_to_linear`](crate::model::element::srgb_bytes_to_linear),
+///   shared with every exporter since `F4d` — and only the narrowing to f32 is
+///   this module's, in [`linear_color`].
 ///
 /// The fields are private for exactly that second reason: a `[f32; 4]` that
 /// reached the GPU without passing through [`DisplayMirror::from_element`] would
@@ -257,9 +260,7 @@ impl DisplayMirror {
     pub fn from_element(state: DisplayState, default_color: [f32; 4]) -> Self {
         Self {
             visible: state.visible,
-            color: state
-                .color_override
-                .map_or(default_color, srgb_bytes_to_linear),
+            color: state.color_override.map_or(default_color, linear_color),
         }
     }
 
@@ -275,28 +276,23 @@ impl DisplayMirror {
     }
 }
 
-/// sRGB-encoded bytes (**D51**) to the linear floats a shader multiplies with.
+/// The document's sRGB bytes (**D51**) as the linear floats a shader multiplies
+/// with — [`srgb_bytes_to_linear`](crate::model::element::srgb_bytes_to_linear),
+/// narrowed here and nowhere else.
 ///
-/// The IEC 61966-2-1 transfer function, not the `x^2.2` approximation: the linear
-/// segment near black is where the difference is visible, and this conversion is
-/// applied to colours a user picked and will compare against another application.
-/// Alpha is **not** converted — coverage is not a perceptual quantity, so D51
-/// stores it linear already.
-fn srgb_bytes_to_linear(bytes: [u8; 4]) -> [f32; 4] {
-    fn channel(byte: u8) -> f32 {
-        let encoded = f32::from(byte) / 255.0;
-        if encoded <= 0.040_45 {
-            encoded / 12.92
-        } else {
-            ((encoded + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    [
-        channel(bytes[0]),
-        channel(bytes[1]),
-        channel(bytes[2]),
-        f32::from(bytes[3]) / 255.0,
-    ]
+/// The transfer function itself lives beside the encoding it undoes, in
+/// `model/element.rs` (`F4d`). It was written out here first, and the glTF
+/// exporter wrote it a second time *because* this copy was private to a module
+/// that row did not own — two writings of one curve being two answers to "what
+/// colour did the user pick", which differ the day either one is corrected.
+///
+/// The narrowing is this module's own business and stays here, in the shape
+/// invariant 2 uses for geometry: wide in the model, f32 only at the boundary
+/// the GPU reads. `ObjectData` carries f32, and the difference between decoding
+/// in f32 and decoding in f64 is a last-bit one on a value that is about to be
+/// multiplied by a light.
+fn linear_color(bytes: [u8; 4]) -> [f32; 4] {
+    srgb_bytes_to_linear(bytes).map(|channel| channel as f32)
 }
 
 /// A placed instance of a mesh.
