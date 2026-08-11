@@ -1168,6 +1168,15 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] Constant screen size via `pixels_per_metre_at` (perspective depends on
       distance to gumball origin; ortho is constant) — the detail most
       implementations get wrong
+- [x] …and constant *physical* size across display densities (`4.7`,
+      2026-08-11): `crate/src/gumball.rs#DEFAULT_SIZE_PX` is screen (CSS) px now
+      and the one derivation point, `crate/src/wasm_api/gumball.rs#fn gumball`,
+      scales it by the stored device pixel ratio before `with_size_px`. The
+      widget was drawing at half physical size on a 2x display, which also made
+      `4.4`'s scale-handle marker — correct in screen px since that row — twice
+      its intended fraction of the arrow. Third and last of the family `3.9`
+      (pick radius) and `4.4` (marker) opened; the pure widget still takes a size
+      in device px and never learns the ratio
 - [ ] Numeric entry mid-drag, Alt-drag copy (task `4.5`), relocate, align to
       Object/CPlane/World — `relocate` and `align_to` landed with `4.0`, and
       numeric entry has its seam (`Drag::transform` takes a `DragDelta` the

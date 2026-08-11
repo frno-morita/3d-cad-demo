@@ -225,7 +225,20 @@ pub struct Gumball {
 }
 
 impl Gumball {
-    /// Overall widget size in device pixels: the length of one axis arrow.
+    /// Overall widget size in **screen (CSS) pixels** (`4.7`): the length of one
+    /// axis arrow, and the unit the look is tuned in — the third member of the
+    /// family [`DEFAULT_PICK_RADIUS_PX`] (`3.9`, `4.4`) already belongs to.
+    ///
+    /// **The caller scales it by the device pixel ratio**, exactly as it does
+    /// that constant. The `size_px` a [`Gumball`] carries is *device* pixels,
+    /// because it is multiplied by [`Gumball::world_per_pixel`], which is metres
+    /// per device pixel — so the widget itself never learns about the ratio
+    /// (that boundary is `3.9`'s: the ratio lives at the acquire/caller layer),
+    /// and [`Gumball::new`] seeding the field with this value is the ratio-1.0
+    /// case where the two units coincide. Consumed unscaled, the widget drew at
+    /// half physical size on a 2x display, and the `4.4` scale-handle marker —
+    /// correctly 4 screen px since that row — was twice its intended fraction of
+    /// the arrow, so the proportions were wrong as well as the size.
     pub const DEFAULT_SIZE_PX: f64 = 88.0;
 
     pub const fn new(frame: CPlane) -> Self {

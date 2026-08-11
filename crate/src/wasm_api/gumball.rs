@@ -87,9 +87,30 @@ impl App {
     /// placement rule; "align to Object / World" is
     /// [`Gumball::align_to`] with a different [`CPlane`](crate::cplane::CPlane)
     /// and is the checklist item after this row.
+    ///
+    /// **Screen px -> device px before the widget is sized** (`4.7`), the same
+    /// caller-side conversion [`App::gumball_pick`] applies to the pick radius
+    /// and [`App::draw_preview`] to the snap marker's half-width:
+    /// [`Gumball::DEFAULT_SIZE_PX`] is the size the look is tuned at in screen
+    /// pixels, while `size_px` is spent against
+    /// [`Gumball::world_per_pixel`] — metres per *device* pixel — so unscaled it
+    /// drew the whole widget at half physical size on a 2x display. The intended
+    /// look is the 1x look on every display, which is what this multiplication
+    /// buys; it also restores `4.4`'s scale-handle marker to its intended
+    /// fraction of the arrow, since that marker is already in screen px.
+    ///
+    /// The ratio is `3.9`'s stored, validated one, read from [`Acquire`] rather
+    /// than kept a second time here — refreshed at construction and on every
+    /// resize — and `with_size_px` is an `Option` because a non-positive size is
+    /// twelve handles at one point, not a small widget. A ratio that could
+    /// produce one never reaches here (`Acquire` refuses it), so the `?` is the
+    /// honest form of "then there is no widget" rather than a case to fake a
+    /// size for.
     pub(super) fn gumball(&self) -> Option<Gumball> {
         let bounds = self.selection_bounds()?;
-        Gumball::at_bounds_centre(&bounds, self.session.cplane(), &self.tol)
+        let size_device_px = Gumball::DEFAULT_SIZE_PX * self.acquire.device_pixel_ratio();
+        Gumball::at_bounds_centre(&bounds, self.session.cplane(), &self.tol)?
+            .with_size_px(size_device_px)
     }
 
     /// The widget, the pointer ray and the handle under it — everything a hit
