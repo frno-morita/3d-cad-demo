@@ -1,4 +1,4 @@
-### F7a — the DXF importer reaches the app (filed by `F7`, 2026-08-09)
+### F7a — the DXF importer reaches the app (filed by `F7`, 2026-08-09) — done 2026-08-11
 
 **Evidence.** `F7` shipped the parser half and stopped at its own brief's
 boundary: `crate/src/persist/import/dxf.rs#pub fn import_dxf` and

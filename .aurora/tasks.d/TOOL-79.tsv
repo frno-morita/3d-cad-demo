@@ -1,0 +1,1 @@
+TOOL-79	9	F7a,F1c	crate/src/persist/import/dxf.rs,crate/src/wasm_api/document.rs	DxfDrawing gains a public linework->polyline entry point: F7a's import mapping is a SECOND copy of the bulge reconstruction, in a wasm-gated file where D40 lets no test of it compile -- brief in PLAN.d

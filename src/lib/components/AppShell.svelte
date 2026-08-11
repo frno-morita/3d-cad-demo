@@ -173,10 +173,27 @@
   // user meant, and because the browser's default for a file dropped *anywhere*
   // is to navigate away from the app. Preventing that is a window-level job.
   //
-  // What arrives is bytes. Nothing here reads the extension or sniffs a magic
-  // number: "is this an Aurora document" has one authoritative answer and it is
-  // in Rust (PERSISTENCE.md §3, layer C).
+  // What arrives is bytes, and since `F7a` the extension picks which door they
+  // go through: a `.dxf` is *imported* into the open document, anything else is
+  // *opened* as a document. That is a routing decision and not a claim about
+  // the contents — "is this an Aurora document" and "is this a DXF" each have
+  // one authoritative answer and both are in Rust (PERSISTENCE.md §3, layer C),
+  // which is why neither branch below sniffs a magic number or checks a byte.
+  // A `.dxf` that is really a photograph is refused by the parser, with the
+  // line it gave up on; a survey renamed `.aurora` is refused by the loader.
+  // The alternative — trying one and falling back to the other — would replace
+  // the user's document on a file they meant to trace over.
   let dragging = $state(false);
+
+  /**
+   * Whether a dropped file is one to import rather than to open.
+   *
+   * Case-insensitive because a file that came off a Windows CAD is as likely to
+   * be `SITE.DXF`, and the extension is the whole of what this decides.
+   */
+  function isDrawingImport(name: string): boolean {
+    return name.toLowerCase().endsWith(".dxf");
+  }
 
   function ondragover(event: DragEvent) {
     if (!aurora.ready || !event.dataTransfer) return;
@@ -204,7 +221,12 @@
     event.preventDefault();
     dragging = false;
     if (!aurora.ready) return;
-    await aurora.openBytes(file.name, new Uint8Array(await file.arrayBuffer()));
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (isDrawingImport(file.name)) {
+      await aurora.importBytes(file.name, bytes);
+      return;
+    }
+    await aurora.openBytes(file.name, bytes);
   }
 </script>
 
@@ -239,7 +261,7 @@
     <div
       class="border-primary bg-primary/5 text-primary pointer-events-none absolute inset-0 z-50 flex items-center justify-center border-2 border-dashed text-sm font-medium"
     >
-      Drop an .aurora document to open it
+      Drop an .aurora document to open it, or a .dxf to import its linework
     </div>
   {/if}
 

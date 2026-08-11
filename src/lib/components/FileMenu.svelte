@@ -1,5 +1,6 @@
 <script lang="ts">
   import FileDown from "@lucide/svelte/icons/file-down";
+  import FileInput from "@lucide/svelte/icons/file-input";
   import FilePlus from "@lucide/svelte/icons/file-plus";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import Save from "@lucide/svelte/icons/save";
@@ -45,12 +46,19 @@
   // The refusal it can throw ("save it to mint one") is the same
   // `aurora.fileError` sentence every other file action reports below.
   //
-  // Import is still deliberately absent from these buttons: the mesh formats
-  // are lossy by construction and have no reader (`persist::export`'s header
-  // says why). DXF is the exception in the making — `persist::import` has a
-  // reader and `F7a` is the row that gives it a door — and it will not be one
-  // of these, because reading a plan back is an authoring action rather than a
-  // file drop.
+  // Import is one button and it is **not** in that group (`F7a`). The mesh
+  // formats are lossy by construction and have no reader at all
+  // (`persist::export`'s header says why), so DXF is the only format that goes
+  // in either direction — and putting it under the Share icon beside five
+  // buttons that all write a file would make the one that reads one look like a
+  // sixth export. It sits with New/Open/Save because that is what it is: an
+  // authoring action on the open document, which is also the one thing that
+  // separates it from Open — nothing is replaced, so it asks about no unsaved
+  // work.
+  //
+  // What it brings in is *linework*, and the button says so rather than saying
+  // "Import": a user who expects walls back out of a DXF has been told before
+  // they press it, not after.
   //
   // The list comes from `MODEL_EXPORTS` rather than being spelled out here, so
   // a button cannot come to offer a format the core does not write.
@@ -107,6 +115,17 @@
     Save As
   </Button>
 
+  <Button
+    variant="ghost"
+    size="sm"
+    title="Import a DXF drawing's linework into this document, to trace over"
+    disabled={!aurora.ready || aurora.fileBusy}
+    onclick={() => aurora.importDocument()}
+  >
+    <FileInput />
+    Import DXF
+  </Button>
+
   <!--
     The export group, marked by one icon rather than by a repeated word: five
     buttons reading "Export IFC / Export glTF / …" spend the toolbar's width
@@ -150,6 +169,22 @@
     -->
     <span class="text-destructive max-w-64 truncate text-xs" title={aurora.fileError}>
       {aurora.fileError}
+    </span>
+  {:else if aurora.fileNotice}
+    <!--
+      An import's record (`F7a`), in the ordinary text colour: what arrived,
+      what the file declared, and what was left behind. Not a failure, so not
+      destructive — but shown in the same place and truncated the same way,
+      because it is the same kind of thing (the last file action, reporting
+      itself) and the full sentence is in the `title` for a pointer that stops
+      on it.
+
+      `:else if`, so a refusal is never displaced by a record of an earlier
+      success: both are cleared at the start of every file operation, so at most
+      one of them describes the last one, and the error is the one to keep.
+    -->
+    <span class="text-muted-foreground max-w-64 truncate text-xs" title={aurora.fileNotice}>
+      {aurora.fileNotice}
     </span>
   {/if}
 </div>

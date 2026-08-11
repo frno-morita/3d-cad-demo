@@ -17,6 +17,7 @@ import {
 // rename a field in Rust and this import fails, a hand-written interface would
 // not.
 import type {
+  ImportSummary,
   LevelSummary,
   ObjectHandle,
   ObjectSummary,
@@ -270,6 +271,26 @@ const AURORA_FORMAT: FileFormat = {
 };
 
 /**
+ * What Import filters for (`F7a`).
+ *
+ * Deliberately **not** the `.dxf` row of `MODEL_EXPORTS`, though both name the
+ * same extension and the same registered type: that row describes what this app
+ * *writes* — R2000, one flavour, ours — and this one describes what the parser
+ * accepts, which is any ASCII DXF whatever wrote it. Sharing one constant would
+ * make the picker's description a claim about the file the user is choosing,
+ * which is the one thing nobody here knows yet.
+ *
+ * Binary DXF is filtered *in*, not out: the extension is the same, the picker
+ * cannot tell them apart, and the core's refusal for one is a sentence saying
+ * exactly what to do about it ("save it as ASCII DXF and import that instead").
+ */
+const DXF_IMPORT_FORMAT: FileFormat = {
+  extension: ".dxf",
+  description: "AutoCAD DXF (ASCII)",
+  mime: "image/vnd.dxf",
+};
+
+/**
  * `name` with `extension` in place of the one it has.
  *
  * A suggestion, not a rule: the user renames it in the picker, and every one of
@@ -415,12 +436,35 @@ class DocumentFiles {
 
   /** Ask for a document to open, or `null` if the user cancelled. */
   async open(): Promise<PickedFile | null> {
+    return this.#pick(AURORA_FORMAT, true);
+  }
+
+  /**
+   * Ask for a file to import *into* the open document (`F7a`).
+   *
+   * **Never remembered, and that is the whole of what separates it from
+   * `open`** — `exportDestination`'s argument in the other direction. The
+   * document's file is unchanged by an import: pointing the next silent Save at
+   * the survey would write `.aurora` bytes over the DXF the user is tracing,
+   * under a name that then lies about its contents. Nor is the old handle
+   * *forgotten*, as the `<input type=file>` path does when opening: the
+   * document still lives where it lived.
+   */
+  async openForImport(format: FileFormat): Promise<PickedFile | null> {
+    return this.#pick(format, false);
+  }
+
+  /**
+   * The open picker, and the `<input type=file>` browsers without one fall back
+   * to. `remember` says whether what is picked becomes the document's own file.
+   */
+  async #pick(format: FileFormat, remember: boolean): Promise<PickedFile | null> {
     const picker = pickers().showOpenFilePicker;
     if (picker) {
       try {
-        const [handle] = await picker({ multiple: false, ...pickerOptions(AURORA_FORMAT) });
+        const [handle] = await picker({ multiple: false, ...pickerOptions(format) });
         if (!handle) return null;
-        this.#handle = handle;
+        if (remember) this.#handle = handle;
         return readPicked(await handle.getFile());
       } catch (error) {
         if (isCancellation(error)) return null;
@@ -428,12 +472,12 @@ class DocumentFiles {
       }
     }
 
-    const file = await pickWithInput();
+    const file = await pickWithInput(format.extension);
     if (file === null) return null;
     // An `<input type=file>` yields no writable handle, so the next Save has to
     // ask where to put it. Forgetting the old one is the honest state: writing
     // this document over whatever was picked last would be a silent overwrite.
-    this.#handle = null;
+    if (remember) this.#handle = null;
     return readPicked(file);
   }
 
@@ -505,12 +549,16 @@ async function readPicked(file: File): Promise<PickedFile> {
  *
  * Resolves `null` when the user cancels. `cancel` is the modern event for that
  * and is not everywhere, so a `change` carrying no file counts too.
+ *
+ * `accept` is the caller's since `F7a`: the same fallback opens documents and
+ * imports drawings, and a filter naming the wrong extension hides every file
+ * the user came for.
  */
-function pickWithInput(): Promise<File | null> {
+function pickWithInput(accept: string): Promise<File | null> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = ".aurora";
+    input.accept = accept;
     input.addEventListener("change", () => resolve(input.files?.[0] ?? null), { once: true });
     input.addEventListener("cancel", () => resolve(null), { once: true });
     input.click();
@@ -706,6 +754,52 @@ export const MODEL_EXPORTS: readonly ModelExport[] = [
   },
 ];
 
+// ---------------------------------------------------------------------------
+// The import report (`F7a`)
+// ---------------------------------------------------------------------------
+
+/** `count` of `noun`, pluralised the only way English does here. */
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * One import as a sentence.
+ *
+ * **The words are the chrome's and the facts are the core's** — the split
+ * `ImportSummary` is built for. Three of the four clauses are here because the
+ * alternative is silence about something the user would otherwise discover by
+ * measuring:
+ *
+ * * **The unit.** A DXF that declares none was read at one drawing unit to the
+ *   metre, which is the only defensible reading of a file that says nothing and
+ *   is wrong for every plan drawn in millimetres. Saying it is what makes the
+ *   1000x mistake catchable in the second it happens.
+ * * **What was refused.** Linework that arrived and could not be represented.
+ * * **What was skipped.** Text, dimensions, hatches — everything the parser
+ *   deliberately does not carry. A survey is full of them, so this is the
+ *   common case rather than an alarm, and it is phrased as a record rather than
+ *   as a warning.
+ */
+function importReport(name: string, summary: ImportSummary): string {
+  const clauses = [
+    summary.curves === 0
+      ? `No linework imported from ${name}`
+      : `Imported ${plural(summary.curves, "curve")} from ${name}`,
+    summary.unit === null
+      ? "the file declares no unit, so it was read at one drawing unit to the metre"
+      : `the file declares ${summary.unit}`,
+  ];
+  if (summary.refused > 0) {
+    clauses.push(`${plural(summary.refused, "piece")} could not be represented`);
+  }
+  if (summary.skipped.length > 0) {
+    const kinds = summary.skipped.map((skip) => `${skip.count} ${skip.kind}`).join(", ");
+    clauses.push(`skipped ${kinds}`);
+  }
+  return `${clauses.join("; ")}.`;
+}
+
 export class AuroraState {
   status = $state<Status>("idle");
   errorMessage = $state<string | null>(null);
@@ -796,6 +890,18 @@ export class AuroraState {
    * File buttons rather than swallowed into a console nobody has open.
    */
   fileError = $state<string | null>(null);
+  /**
+   * What the last file operation is owed a word about, when it succeeded
+   * (`F7a`).
+   *
+   * The counterpart of `fileError`, and a separate field rather than a
+   * differently-coloured use of it: an import that brought in eleven of
+   * fourteen boundaries did not *fail*, and reporting it as a failure would
+   * teach the user to ignore the one line that says what actually arrived.
+   * Cleared at the start of every file operation, so it always describes the
+   * most recent one.
+   */
+  fileNotice = $state<string | null>(null);
   /** Whether a picker or a write is in flight, so the File buttons can wait. */
   fileBusy = $state(false);
   /**
@@ -1328,6 +1434,54 @@ export class AuroraState {
     });
   }
 
+  /**
+   * Import a DXF the user picks, adding its linework to the open document
+   * (`F7a`).
+   *
+   * **Not an open**: nothing is replaced, so there is no unsaved work to
+   * discard and nothing to confirm. The document keeps its name and its file;
+   * what it gains is curves, and the dirty flag says so afterwards like any
+   * other edit.
+   */
+  async importDocument(): Promise<void> {
+    await this.#whileBusy("Could not import the drawing", async () => {
+      const picked = await this.#files.openForImport(DXF_IMPORT_FORMAT);
+      if (picked === null) return;
+      this.#import(picked);
+    });
+  }
+
+  /**
+   * Import bytes that arrived without a picker: a `.dxf` dropped on the window.
+   *
+   * The extension is what routed them here (`AppShell.svelte`), and it is a
+   * *routing* decision rather than a claim about the contents — whether these
+   * bytes are a DXF at all is the parser's answer, and its refusal names the
+   * line it gave up on.
+   */
+  async importBytes(name: string, bytes: Uint8Array): Promise<void> {
+    await this.#whileBusy("Could not import the drawing", async () => {
+      this.#import({ name, bytes });
+    });
+  }
+
+  /**
+   * Hand picked bytes to the importer and say what came of it.
+   *
+   * The zoom is conditional on something having arrived: framing everything
+   * because an import brought in nothing would move the camera to report a
+   * failure. When linework *did* arrive it is what the user is here for — the
+   * survey they are about to trace — and it may be nowhere near the model they
+   * had on screen.
+   */
+  #import(picked: PickedFile): void {
+    const summary = this.#aurora?.importDxf(picked.bytes);
+    if (summary === undefined) return;
+    this.#afterModelChange();
+    this.fileNotice = importReport(picked.name, summary);
+    if (summary.curves > 0) this.zoomToFit();
+  }
+
   /** Save to where this document already lives, asking only if nowhere. */
   async saveDocument(): Promise<void> {
     await this.#write(false);
@@ -1732,6 +1886,7 @@ export class AuroraState {
     if (this.recovery !== null) return;
     try {
       this.fileError = null;
+      this.fileNotice = null;
       run();
     } catch (error) {
       this.#reportFileError(what, error);
@@ -1744,6 +1899,7 @@ export class AuroraState {
     this.fileBusy = true;
     try {
       this.fileError = null;
+      this.fileNotice = null;
       await run();
     } catch (error) {
       this.#reportFileError(what, error);

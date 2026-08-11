@@ -175,6 +175,56 @@ export interface ObjectSummary {
 }
 "#;
 
+/// The TypeScript the chrome sees for [`ImportSummary`] (`F7a`).
+///
+/// Written out for [`OBJECT_HANDLE_TS`]'s reason and pinned the same way.
+///
+/// **Counts and names cross; the sentence is the chrome's** — the same split
+/// [`ObjectSummary`] makes for `extent`. What an import is *worth saying* about
+/// depends on where it is said (a toolbar line, a log, a dialog nobody has
+/// written yet) and on the document's own words, while what happened is a fact
+/// about the file: how much linework arrived, what the file also held, and
+/// which unit it was read in. A pre-formatted sentence would put presentation
+/// in a `#[cfg(target_arch = "wasm32")]` module, where **D40** guarantees no
+/// test of it is ever compiled.
+#[wasm_bindgen(typescript_custom_section)]
+const IMPORT_SUMMARY_TS: &str = r#"
+/**
+ * What one import brought in, and what it did not: the record the chrome
+ * reports so an import is never silently partial.
+ */
+export interface ImportSummary {
+    /** How many curves the document gained. */
+    readonly curves: number;
+    /**
+     * How much importable linework was refused because this build cannot
+     * represent it — an arc no chord count within budget can honour, a chain
+     * that is geometrically nothing.
+     *
+     * Distinct from `skipped`: that is what the *parser* did not carry across,
+     * this is what arrived and could not become a curve.
+     */
+    readonly refused: number;
+    /**
+     * The drawing unit the file declared, spelled out (`"millimetres"`), or
+     * `null` when it declared none — in which case one drawing unit was read
+     * as one metre, which is a thing to say out loud rather than leave the
+     * user to find with a tape measure.
+     */
+    readonly unit: string | null;
+    /** What the file carried that is not importable linework, by kind. */
+    readonly skipped: readonly ImportSkip[];
+}
+
+/** One kind of entity the file held and the import did not bring in. */
+export interface ImportSkip {
+    /** What the file called it: the DXF entity name. */
+    readonly kind: string;
+    /** How many of them there were. */
+    readonly count: number;
+}
+"#;
+
 #[wasm_bindgen]
 extern "C" {
     /// An [`ObjectId`] as JavaScript sees it: `{index, generation}`.
@@ -192,6 +242,14 @@ extern "C" {
     /// a reactive list, and a class would owe a `free()` per row per refresh.
     #[wasm_bindgen(typescript_type = "ObjectSummary")]
     pub type ObjectSummary;
+
+    /// What one import brought in: `{curves, refused, unit, skipped}` (`F7a`).
+    ///
+    /// A plain object for [`ObjectHandle`]'s reason, one step stronger: this one
+    /// is read once and dropped, so a class would owe a `free()` for a value
+    /// that lives for a single statement.
+    #[wasm_bindgen(typescript_type = "ImportSummary")]
+    pub type ImportSummary;
 }
 
 impl From<ObjectId> for ObjectHandle {
@@ -217,6 +275,52 @@ impl ObjectSummary {
         );
         summary.unchecked_into()
     }
+}
+
+impl ImportSummary {
+    /// Build the record of one import (`F7a`).
+    ///
+    /// `skipped` is `(kind, count)` in the order the file first showed each
+    /// kind, which is the parser's own order and is not re-sorted here: "the
+    /// order they appear in the file" is a fact about the file, and a
+    /// presentation order is the chrome's to impose.
+    ///
+    /// Counts saturate at `u32::MAX` rather than wrapping. A drawing with four
+    /// billion entities is unreachable, and a wrapped count would report a
+    /// small number for a huge import — the one direction of error that reads
+    /// as success.
+    pub(super) fn new(
+        curves: usize,
+        refused: usize,
+        unit: Option<&str>,
+        skips: &[(&str, usize)],
+    ) -> Self {
+        let summary = js_sys::Object::new();
+        set_u32(&summary, "curves", saturating_u32(curves));
+        set_u32(&summary, "refused", saturating_u32(refused));
+        match unit {
+            Some(unit) => set_value(&summary, "unit", &JsValue::from_str(unit)),
+            // Written as `null` rather than left absent: "the file declared no
+            // unit" is an answer the chrome reports out loud, and a missing key
+            // and a key holding `null` read identically at the call site only
+            // until someone iterates the object.
+            None => set_value(&summary, "unit", &JsValue::NULL),
+        }
+        let skipped = js_sys::Array::new();
+        for (kind, count) in skips {
+            let skip = js_sys::Object::new();
+            set_value(&skip, "kind", &JsValue::from_str(kind));
+            set_u32(&skip, "count", saturating_u32(*count));
+            skipped.push(skip.as_ref());
+        }
+        set_value(&summary, "skipped", &skipped);
+        summary.unchecked_into()
+    }
+}
+
+/// A count as the `u32` [`set_u32`] carries, saturating rather than wrapping.
+fn saturating_u32(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Write one `u32` field onto a plain object under construction.

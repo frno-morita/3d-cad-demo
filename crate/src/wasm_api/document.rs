@@ -64,16 +64,25 @@
 //! keyword it applies — belongs to [`commands`](super::commands), which is
 //! where every other performed command lives.
 
+use glam::DVec3;
 use wasm_bindgen::prelude::*;
 
 use crate::command::history::{History, Snapshot};
 use crate::command::tools::FeatureSeq;
-use crate::kernel::tess::{RenderOrigin, TessCache};
-use crate::persist::{decode, encode, DocumentFile, DocumentId, Head, Timestamp};
+use crate::kernel::geom::Arc;
+use crate::kernel::geotrait::ParametricCurve;
+use crate::kernel::tess::{ChordBudget, RenderOrigin, TessCache};
+use crate::kernel::tol::Tolerance;
+use crate::model::DrawnCurve;
+use crate::persist::{
+    decode, encode, import_dxf, ChainVertex, DocumentFile, DocumentId, DxfDrawing, DxfGeometry,
+    Head, Timestamp,
+};
 
 use super::app::{App, Aurora};
 use super::js_error;
 use super::mirrors::Adopt;
+use super::objects::ImportSummary;
 
 impl App {
     /// Encode the whole document, and remember that this is where it was saved.
@@ -246,6 +255,56 @@ impl App {
     /// Take the state as it now stands to be the saved one. See [`App::saved`].
     pub(super) fn mark_saved(&mut self) {
         self.saved = Some(self.state.clone());
+    }
+
+    /// Put a parsed drawing's linework in the document as drawn curves, and
+    /// report `(added, refused)` (`F7a`).
+    ///
+    /// **One [`History::push`], and only when something arrived.** An import is
+    /// PERSISTENCE.md §6.5's "non-command undo record": the user asked for one
+    /// thing, so one Ctrl+Z takes the whole drawing back out — a record per
+    /// curve would make undoing a 900-entity survey a nine-hundred-press job.
+    /// A drawing that yielded nothing pushes nothing, because the ring records
+    /// *changes*: a record whose state equals its predecessor's spends an undo
+    /// on doing nothing visible, which reads as a broken key.
+    ///
+    /// **Additive, unlike [`App::adopt_file`]**: the open document keeps its
+    /// identity, its elements, its history and its saved baseline, and gains
+    /// curves. That is what makes it a model change rather than a new
+    /// baseline — [`App::is_modified`] answers `true` afterwards by the same
+    /// comparison every other edit is measured by, with nothing here to
+    /// remember.
+    ///
+    /// Refusals are counted rather than fatal, and the count crosses: an
+    /// entity this build cannot represent is one the user must be *told* about,
+    /// but refusing the whole survey for one unchordable arc would make the
+    /// feature unusable on real files. The parser's own refusals are a
+    /// different matter and stay fatal — a malformed file is not partially
+    /// true.
+    pub(super) fn adopt_drawing(&mut self, drawing: &DxfDrawing) -> (usize, usize) {
+        let tol = self.tol;
+        let (mut added, mut refused) = (0usize, 0usize);
+        for entity in drawing.entities() {
+            match curve_of(entity.geometry(), &tol) {
+                Some(curve) => {
+                    self.state.document.add_curve(curve);
+                    added += 1;
+                }
+                None => {
+                    log::warn!(
+                        "aurora: a piece of linework on layer {} could not be imported",
+                        entity.layer()
+                    );
+                    refused += 1;
+                }
+            }
+        }
+        // After the change, which is `History::record`'s documented contract for
+        // the state a record holds.
+        if added > 0 {
+            self.history.push(&self.state);
+        }
+        (added, refused)
     }
 
     /// Whether the document differs from the last **explicitly** saved, loaded
@@ -435,6 +494,64 @@ impl Aurora {
         Ok(())
     }
 
+    /// Import `bytes` as an ASCII DXF, adding its linework to the open document
+    /// as drawn curves (`F7a`).
+    ///
+    /// **Into the document, not over it.** This is the one file call that is an
+    /// *edit*: nothing is replaced, the document keeps its identity and its
+    /// name, and the whole import is one undo record — PERSISTENCE.md §6.5's
+    /// "importers use `History::push` and get undo for free". Compare
+    /// [`loadDocument`](Aurora::load_document), which is a new baseline and
+    /// throws the ring away.
+    ///
+    /// **What comes back is a record, not a boolean** ([`ImportSummary`]): how
+    /// many curves arrived, how much linework this build could not represent,
+    /// what the file's own unit was, and what the file held that is not
+    /// linework at all. Every one of those is a thing the user is entitled to
+    /// know before they trace over the result — a survey that imported eleven
+    /// of its fourteen boundaries and said "done" is the failure this record
+    /// exists to prevent — and the chrome, not this side, decides how to say it
+    /// (see [`ImportSummary`]'s own note).
+    ///
+    /// **A unit the file did not declare is reported, not guessed.**
+    /// `$INSUNITS` 0 or absent means the coordinates were read one drawing unit
+    /// to the metre, which is the only defensible reading and is also wrong for
+    /// a millimetre plan — so `unit` comes back `null` and the chrome says so.
+    /// A caller-supplied override is the extension this leaves room for
+    /// (**D12**): it arrives as a second argument here and a parameter on the
+    /// parser, with nothing about today's callers to change.
+    ///
+    /// Throws a JavaScript `Error` carrying
+    /// [`DxfImportError`](crate::persist::DxfImportError)'s own text,
+    /// which names the line of the file it is about. Nothing is changed when it
+    /// throws: the parse is total and completes before the document is touched.
+    /// Refuses while a command is running, for [`App::refuse_while_running`]'s
+    /// reason — a mid-flight tool has not been handed a workspace and would
+    /// commit against a document that moved under it.
+    #[wasm_bindgen(js_name = importDxf)]
+    pub fn import_dxf(&self, bytes: &[u8]) -> Result<ImportSummary, JsValue> {
+        let mut app = self.inner.borrow_mut();
+        app.refuse_while_running().map_err(js_error)?;
+        // Parsed before anything is touched, as `loadDocument` decodes first:
+        // a refusal must leave the open document exactly as it was.
+        let drawing = import_dxf(bytes, &app.tol).map_err(|error| js_error(error.to_string()))?;
+        let (added, refused) = app.adopt_drawing(&drawing);
+        let skipped: Vec<(&str, usize)> = drawing
+            .skipped()
+            .iter()
+            .map(|skip| (skip.kind(), skip.count()))
+            .collect();
+        Ok(ImportSummary::new(
+            added,
+            refused,
+            drawing
+                .declared_unit()
+                .map(|unit| unit.to_string())
+                .as_deref(),
+            &skipped,
+        ))
+    }
+
     /// Whether the document has changed since it was last saved, loaded or
     /// created — or was adopted as [`Adopt::Modified`] and never saved since.
     ///
@@ -455,6 +572,153 @@ impl Aurora {
     pub fn is_modified(&self) -> bool {
         self.inner.borrow().is_modified()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Imported linework -> drawn curves (`F7a`)
+//
+// The model has one curve kind — `DrawnCurve::Polyline` — and DXF has four
+// geometries, so two of them (an `ARC`, a `CIRCLE`, a bulged span inside a
+// chain) have nowhere exact to land. They are **chorded** at
+// `ChordBudget::DEFAULT`, which is D17's own posture where a carrier is missing
+// and D47's currency for how finely: the same budget the tessellator and the
+// Circle tool spend, so an imported arc and a drawn one are broken into the
+// same number of pieces rather than into two answers about one bound.
+//
+// Nothing here decides a geometric question. The chord *count* is
+// `ChordBudget::segments_for` (TOOL-45's single entry point for that bound),
+// the arc a bulge encodes is rebuilt by `Arc::from_three_points`, and the
+// points come from the carrier's own `ParametricCurve::subs` — three pure,
+// tested calls with a loop between them. That matters here more than usual:
+// this file is `#[cfg(target_arch = "wasm32")]`, so **D40** guarantees no
+// `#[cfg(test)]` module in it is ever compiled, and anything that decided
+// something would be deciding it untested.
+//
+// The one formula written out is DXF's definition of a bulge, and it is written
+// here because the parser's copy of it (`persist::import::dxf`'s private
+// `chord_bulge_span`) is a *plan* helper that flattens to `z = 0` and cannot
+// serve linework at its own elevation. A follow-up row unifies them. Until it
+// lands the two are known to agree rather than assumed to: measured 2026-08-11
+// against the parser's own two bulge fixtures (`a_bulge_reconstructs_the_arc_it
+// _encodes` and `a_mirrored_bulge_bows_the_drawn_way`, whose truth is a
+// half-disc of area 2*pi), this mapping reproduces `DxfDrawing::footprints`'
+// ring **corner for corner** in both the `+Z` and the mirrored `-Z` OCS — which
+// is the one thing the two could disagree about, since a sign error here bows
+// every arc the wrong way and mirrors the survey.
+// ---------------------------------------------------------------------------
+
+/// One imported entity as a drawn curve, or `None` when this build cannot
+/// represent it.
+fn curve_of(geometry: &DxfGeometry, tol: &Tolerance) -> Option<DrawnCurve> {
+    match geometry {
+        DxfGeometry::Segment { from, to } => DrawnCurve::polyline(vec![*from, *to], tol).ok(),
+        DxfGeometry::Arc(arc) => DrawnCurve::polyline(chorded(arc, false)?, tol).ok(),
+        // Closed, so the ring carries no repeat of its first corner: that is
+        // what `closed_polyline` refuses, and the closing span is implied.
+        DxfGeometry::Circle(arc) => DrawnCurve::closed_polyline(chorded(arc, true)?, tol).ok(),
+        DxfGeometry::Chain {
+            vertices,
+            closed,
+            normal,
+        } => {
+            let points = chain_points(vertices, *closed, *normal, tol)?;
+            if *closed {
+                DrawnCurve::closed_polyline(points, tol).ok()
+            } else {
+                DrawnCurve::polyline(points, tol).ok()
+            }
+        }
+    }
+}
+
+/// An arc's corners at [`ChordBudget::DEFAULT`], or `None` when no chord count
+/// within budget honours it — the refusal
+/// [`FootprintError::Unchordable`](crate::persist::FootprintError)
+/// makes, for the same reason: a coarser polygon would be a silent lie about
+/// the curve.
+///
+/// `closed` drops the last sample, which for a full circle is the first one
+/// again.
+fn chorded(arc: &Arc, closed: bool) -> Option<Vec<DVec3>> {
+    let count = ChordBudget::DEFAULT.segments_for(arc.sweep(), arc.radius())?;
+    let (start, end) = arc.parameter_range();
+    let last = if closed { count } else { count + 1 };
+    Some(
+        (0..last)
+            .map(|i| arc.subs(start + (end - start) * (i as f64) / (count as f64)))
+            .collect(),
+    )
+}
+
+/// A chain's corners, with every bulged span chorded in the chain's own plane.
+///
+/// `None` when a span carries curvature no chord count can honour: the chain is
+/// refused whole rather than drawn with one side straight, because a boundary
+/// that is *nearly* the survey is the failure nobody notices.
+fn chain_points(
+    vertices: &[ChainVertex],
+    closed: bool,
+    normal: DVec3,
+    tol: &Tolerance,
+) -> Option<Vec<DVec3>> {
+    let mut points = Vec::with_capacity(vertices.len());
+    for (i, vertex) in vertices.iter().enumerate() {
+        points.push(vertex.point());
+        let next = match (vertices.get(i + 1), closed) {
+            (Some(next), _) => next,
+            (None, true) => vertices.first()?,
+            (None, false) => break,
+        };
+        if vertex.bulge() != 0.0 {
+            points.extend(bulge_interior(
+                vertex.point(),
+                next.point(),
+                vertex.bulge(),
+                normal,
+                tol,
+            )?);
+        }
+    }
+    Some(points)
+}
+
+/// The interior corners of one bulged span — the endpoints are the chain's own.
+///
+/// DXF stores `bulge = tan(sweep / 4)`, positive counter-clockwise about the
+/// chain's normal, which puts the arc's midpoint one **sagitta** off the chord
+/// on the *right* of travel (the centre sits on the left). The sagitta is
+/// `bulge * half-chord`, exactly: for an included angle `t`, the sagitta is
+/// `r (1 - cos(t/2))` and the half-chord is `r sin(t/2)`, whose ratio is
+/// `tan(t/4)`.
+///
+/// That midpoint is all the arc needs: [`Arc::from_three_points`] does the rest
+/// and refuses collinear, coincident or non-finite input. A refusal means the
+/// span is straight within `tol`'s angular band — which is an answer, not a
+/// failure, so the span keeps its two corners and no interior ones.
+fn bulge_interior(
+    from: DVec3,
+    to: DVec3,
+    bulge: f64,
+    normal: DVec3,
+    tol: &Tolerance,
+) -> Option<Vec<DVec3>> {
+    let chord = to - from;
+    // Right of travel in the chain's plane. `normalize_or_zero` rather than
+    // `normalize`: a zero-length span (the parser collapses these, but this
+    // must not depend on that) yields a zero vector, and the coincident
+    // endpoints are then refused by `from_three_points` below.
+    let right = chord.cross(normal).normalize_or_zero();
+    let midpoint = (from + to) * 0.5 + right * (bulge * chord.length() * 0.5);
+    let Some(arc) = Arc::from_three_points(from, midpoint, to, tol) else {
+        return Some(Vec::new());
+    };
+    let count = ChordBudget::DEFAULT.segments_for(arc.sweep(), arc.radius())?;
+    let (start, end) = arc.parameter_range();
+    Some(
+        (1..count)
+            .map(|i| arc.subs(start + (end - start) * (i as f64) / (count as f64)))
+            .collect(),
+    )
 }
 
 /// A JavaScript `Date.now()` as a [`Timestamp`].
