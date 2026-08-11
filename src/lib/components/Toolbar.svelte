@@ -10,8 +10,7 @@
   import * as ToggleGroup from "$lib/components/ui/toggle-group";
   import FileMenu from "./FileMenu.svelte";
 
-  // The six drawing commands Phase 3 built, curves first and then the solids
-  // that stand on one.
+  // The commands the row offers, grouped by what they do to the document.
   //
   // `command` is the canonical name from the core's registry
   // (`crate/src/command/tools/`), and it is both what the button submits and
@@ -19,25 +18,53 @@
   // the whole point of the row: a user who has not come from Rhino cannot
   // discover `ExtrudeCrv` from an input that says "Type a command".
   //
-  // A table rather than six blocks of markup because the seventh tool should be
-  // one line here and nothing else; `title` describes what the command asks for,
+  // A table rather than blocks of markup because the next tool should be one
+  // line here and nothing else; `title` describes what the command asks for,
   // since the button starts a conversation rather than drawing something.
-  const tools: { command: string; title: string }[] = [
-    { command: "Line", title: "Line between two picked points" },
+  //
+  // **Two groups and not one longer list** (`4.12`): the six Phase 3 commands
+  // each *make* geometry out of the points they ask for, and `4.6`'s transform
+  // verbs ask the same kind of questions about something that already exists.
+  // Reading the second pair as a seventh and eighth way to draw is exactly the
+  // misunderstanding a labelled break prevents — and `Rotate`, `Scale`,
+  // `Mirror` and `Array` join that group as they land, one line each, which is
+  // why it is a group rather than two more buttons in the drawing row.
+  //
+  // The group is a table too, so the label travels with its commands: a button
+  // that ends up under the wrong heading is a worse lie than no heading.
+  const groups: { label: string; tools: { command: string; title: string }[] }[] = [
     {
-      command: "Polyline",
-      title: "Connected segments; Close joins the ends, Enter finishes the run",
+      // Curves first, then the solids that stand on one.
+      label: "Draw",
+      tools: [
+        { command: "Line", title: "Line between two picked points" },
+        {
+          command: "Polyline",
+          title: "Connected segments; Close joins the ends, Enter finishes the run",
+        },
+        {
+          command: "Rectangle",
+          title: "Rectangle from two opposite corners; Center and 3Point at the first prompt",
+        },
+        {
+          command: "Circle",
+          title: "Circle from a center and a radius; Diameter and 3Point at the prompts",
+        },
+        { command: "Box", title: "Box from two base corners and a height" },
+        { command: "ExtrudeCrv", title: "Extrude the last curve drawn by a distance" },
+      ],
     },
     {
-      command: "Rectangle",
-      title: "Rectangle from two opposite corners; Center and 3Point at the first prompt",
+      label: "Transform",
+      tools: [
+        // Both titles name the *selection* as the subject, because that is the
+        // one thing these two ask for and never prompt about: the core takes
+        // what is selected when the run starts and asks only for the two
+        // points (`command/tools/transform.rs`).
+        { command: "Move", title: "Move the selection from a base point to a second point" },
+        { command: "Copy", title: "Copy the selection from a base point to a second point" },
+      ],
     },
-    {
-      command: "Circle",
-      title: "Circle from a center and a radius; Diameter and 3Point at the prompts",
-    },
-    { command: "Box", title: "Box from two base corners and a height" },
-    { command: "ExtrudeCrv", title: "Extrude the last curve drawn by a distance" },
   ];
 
   // Whether the session is between commands.
@@ -53,6 +80,33 @@
   // command line, a viewport pick and an undo all move the session, and a second
   // copy of "is something running" disagrees with the first one that does.
   const idle = $derived(aurora.prompt.mode === PromptMode.Idle);
+
+  // **Why the transform buttons are not *also* disabled when nothing is
+  // selected**, which is the one thing `4.12`'s brief asked for that this file
+  // cannot honestly do yet.
+  //
+  // `Move` and `Copy` act on the selection and refuse an empty one at commit
+  // (`ToolError::NothingSelected`) — a refusal `App::settle` writes to the
+  // console rather than to the prompt, so with nothing selected the click is
+  // silent, which is exactly what a disabled button would have prevented.
+  //
+  // The gate is absent because the chrome cannot see the whole selection. The
+  // core's is one thing of two kinds — one solid, or one drawn curve, a pair
+  // of fields `wasm_api/pointer.rs` keeps in step — and the boundary publishes
+  // only the solid half (`Aurora::selection()` hands back an `ObjectHandle`),
+  // so `aurora.selection` is `undefined` for the whole time a *curve* is
+  // selected. Gating on it would grey `Move` out on a selected line, which is
+  // both a legitimate subject (`command/tools/transform.rs` translates curves,
+  // and `4.11` is about doing it better) and the commonest thing this app can
+  // draw today. A button disabled while the command would have worked is the
+  // worse of the two failures: it leaves no way round short of already knowing
+  // the verb to type, which is the discoverability this row exists to fix,
+  // where the silent click costs one selection and a retry.
+  //
+  // Filed as `4.13` rather than fixed here: the accessor that reports whether
+  // anything is selected at all, its mirror in `state.svelte.ts` — the file
+  // `2.12` and `0.7e` are queueing for, which is why this row does not widen
+  // into it — and then the `disabled` this paragraph stands in for.
 
   // Orthographic plan/elevation views are the main reason to support both
   // projections, so the presets sit next to the projection toggle.
@@ -222,7 +276,12 @@
 </header>
 
 <!--
-  The drawing tools, on their own row.
+  The command tools, on their own row: the drawing group, then the transform
+  group `4.6`'s verbs opened.
+
+  `data-slot` still says `draw-toolbar`, the name `3.10` gave this row and
+  `PLAN.d/3.10.md` cites — renaming an attribute nothing queries would cost a
+  brief its reference and buy nothing.
 
   **A second row and not a group in the header above**, which is a width
   decision and not a taste one: that bar already carries the File group's seven
@@ -245,20 +304,36 @@
   class="bg-card flex h-9 shrink-0 items-center gap-1 border-b px-3"
   data-slot="draw-toolbar"
 >
-  <span class="text-muted-foreground mr-1 text-xs font-medium tracking-wide uppercase">
-    Draw
-  </span>
+  <!--
+    One `{#each}` over the groups rather than a block of markup per group: how
+    a command button looks, what it submits and when it is disabled are one
+    decision each, and a second copy of them is how a group comes to be gated
+    differently from its neighbour by an edit nobody made twice.
 
-  {#each tools as tool (tool.command)}
-    <Button
-      variant="ghost"
-      size="sm"
-      class="font-mono"
-      title={tool.title}
-      disabled={!aurora.ready || !idle}
-      onclick={() => aurora.commandInput(tool.command)}
-    >
-      {tool.command}
-    </Button>
+    The separator is between the groups and not before each one, so the row
+    still starts at its first label; `index` rather than a flag on the group,
+    because "is this the first" is a fact about the list.
+  -->
+  {#each groups as group, index (group.label)}
+    {#if index > 0}
+      <Separator orientation="vertical" class="mx-1 !h-5" />
+    {/if}
+
+    <span class="text-muted-foreground mr-1 text-xs font-medium tracking-wide uppercase">
+      {group.label}
+    </span>
+
+    {#each group.tools as tool (tool.command)}
+      <Button
+        variant="ghost"
+        size="sm"
+        class="font-mono"
+        title={tool.title}
+        disabled={!aurora.ready || !idle}
+        onclick={() => aurora.commandInput(tool.command)}
+      >
+        {tool.command}
+      </Button>
+    {/each}
   {/each}
 </div>

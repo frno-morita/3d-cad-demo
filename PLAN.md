@@ -60,7 +60,9 @@ save/load/autosave with recovery; and glTF/OBJ/STL export. Since `F4c` every
 solid — the starter scene included — is a typed document element, so what is
 on screen is what exports and what a save round-trips. Since `3.10` those six
 commands are also a **Draw** row of buttons under the toolbar, so the tools are
-findable without knowing their names first. What it is *not* yet: any Phase 5-7
+findable without knowing their names first — and since `4.12` a **Transform**
+group beside them carries `Move` and `Copy`, which is where `Rotate`, `Scale`,
+`Mirror` and `Array` join as they land. What it is *not* yet: any Phase 5-7
 modelling beyond extrusion.
 
 Everything the renderer receives is now in **render space**: vertices from
@@ -1352,6 +1354,15 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       arrives without editing them. A tool, not a performed command, because
       only a running tool can be answered by a click. Rotate/Scale/Mirror/Array
       reuse the acquisition (`Displace`) and are each their own row
+- [x] **…and both are on the toolbar** (`4.12`, 2026-08-11), in a **Transform**
+      group of their own beside the six drawing buttons — a group rather than
+      two more buttons in the `Draw` row, because these act on what is selected
+      instead of making geometry, and because that is where the rest of the
+      family lands. One gate short of the brief: the buttons are *not* disabled
+      when nothing is selected, since the boundary publishes only the solid half
+      of the selection (`Aurora::selection()`), so gating on it would grey `Move`
+      out whenever a **curve** was the thing selected. `4.13` adds the accessor,
+      the mirror and the gate; `Toolbar.svelte` carries the whole argument
 
 ### Phase 5 — Named CPlanes
 
