@@ -48,3 +48,13 @@ The state it reads is `crate/src/wasm_api/app.rs`'s `App`, whose fields are
 `pub(super)`; whatever moves out needs those as arguments, not as field
 access. Do not re-partition the directory — that was `TOOL-64`'s call, and the
 dep prune (`TOOL-68`) is keyed to it.
+
+**Dep audit 2026-08-11 (`TOOL-68`), the prune that layout note anticipated.**
+This row's own edges are unchanged and all three are **kept** by construction:
+owning `crate/src/wasm_api/` whole means every row under it overlaps this one,
+so `2.8`, `2.11` and `2.12` are file locks, and the transitive reach they carry
+now covers `1.9`, `2.9`, `2.10`, `4.5`, `4.6`, `4.7`, `0.7d`, `3.11`, `F6b` and
+`F7a` — checked, not assumed. The 2026-08-09 "Contention order only" rider on
+`2.11` is therefore obsolete in its reasoning and right in its conclusion. One
+edge arrived: `1.10` now depends on this row directly, having depended on
+`PERF-1` for the same `wasm_api.rs` ordering.

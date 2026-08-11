@@ -43,3 +43,8 @@ the same). Nothing about this row needs either piece of work, so if the user
 wants the duplication closed sooner, reverse an edge rather than working around
 it.
 
+**Dep audit 2026-08-11 (`TOOL-68`).** `PERF-1` **kept** — the paragraph above
+is still exactly right: `crate/src/geometry` is shared, so the edge is a file
+lock, and no `wasm_api.rs` contention was ever in it. `F1c` and `F4a` (done)
+kept for `crate/src/persist`.
+

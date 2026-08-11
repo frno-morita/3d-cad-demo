@@ -36,3 +36,10 @@ evaluation (finding 11):** if this row grows an export-options dialog, surface
 entry in `F4b`'s shape owes no dialog and stays the cheaper right answer
 until a second option-taking format exists.
 
+**Dep audit 2026-08-11 (`TOOL-68`).** `1.8` **kept** — shared
+`src/lib/aurora/state.svelte.ts`, and the storeys this row exports are the
+levels `1.8` produces, so the edge is semantic as well as structural. The
+`wasm_api.rs` chain named above no longer exists as one chain: `TOOL-64` split
+the file, and the rows that queued behind this one for it (`2.9`, `2.10`,
+`4.5`) now order themselves on the files they actually share.
+

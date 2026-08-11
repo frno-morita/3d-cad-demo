@@ -47,3 +47,13 @@ the other way: `4.7` — the head of the tail chain — gains the `F7a` dep, so
 this row, the exact shape of `F6b`'s own resequencing. The DXF round-trip is
 claimable straight after `F6b` lands.
 
+**Dep audit 2026-08-11 (`TOOL-68`).** `F6b` **kept** — shared
+`src/lib/components/FileMenu.svelte` and `src/lib/aurora/state.svelte.ts`, and
+the rider above sequences the two deliberately. The `4.7` dep that same rider
+added is **dropped from `4.7`**: it existed to carry the tail chain over
+`wasm_api.rs`, and since `TOOL-64` `4.7` owns only `gumball.rs`. What the
+directive was actually protecting — that exchange lands before the rows sharing
+this row's files — is now stated directly as `1.9` -> `F7a` over
+`state.svelte.ts`, with `2.8`/`2.11`/`2.13`/`2.12` behind `1.9`. The gumball
+and camera rows simply stopped being in the queue.
+

@@ -32,3 +32,10 @@ not persisted (a save carries geometry, not cache state).
 same shape one level up; leave the field name room (`topology_revision`, not
 `revision`) so the pair can coexist.
 
+**Dep audit 2026-08-11 (`TOOL-68`).** `TOOL-56` **kept** — a genuine double
+overlap: both rows own `crate/src/geometry`, and this row's
+`crate/src/wasm_api/draw.rs` sits inside the directory `TOOL-56` owns whole.
+It is also the extension `TOOL-56`'s own D12 note names. What changed: `1.10`
+no longer waits on this row (its edge here was contention ordering, and its
+brief said so) — it depends on `TOOL-56` directly now.
+
