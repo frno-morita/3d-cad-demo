@@ -180,9 +180,13 @@ separate act from recording (D75):
   commit again — left alone it turns the NEXT lander’s regate red for a line
   they did not write.
 - **Afterwards, from the primary checkout:** `./scripts/task.sh sync`
-  fast-forwards the user’s checkout to the landed line when wanted, and
-  `./scripts/task.sh workspace remove <id>` retires the workspace — it
-  refuses while anything is uncommitted or unlanded, so it is safe to type.
+  fast-forwards the user’s checkout to the landed line when wanted — and
+  **sweeps** every landed, clean, claim-free workspace while it is there
+  (TOOL-66: each holds ~1 GB of build cache, so reclamation is the default,
+  not a chore). `./scripts/task.sh workspace remove <id>` retires one tree
+  by name, `workspace sweep` retires all reclaimable ones; every path
+  refuses while anything is uncommitted, unlanded or still claimed, so all
+  three are safe to type.
 - **The primary checkout works too** (the user’s solo flow): `commit` is the
   same whole-tree commit with ONE guard kept from the shared-tree era — it
   REFUSES outright when a dirty path is inside a live foreign claim, because
@@ -325,7 +329,7 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
 | `./scripts/task.sh workspace <id> <who>` | Your isolated worktree for the session (D75) |
 | `./scripts/task.sh land <id> <who>` | Publish commits to the integration line (D75) |
-| `./scripts/task.sh sync` | Fast-forward the primary checkout to the landed line |
+| `./scripts/task.sh sync` | Fast-forward the primary checkout to the landed line; sweeps landed, claim-free workspaces (TOOL-66) |
 | `cargo fmt --manifest-path crate/Cargo.toml` | Reformat — crate-wide is SAFE since D75: the tree is yours alone |
 
 `~/.cargo/bin` must be on `PATH`.

@@ -3731,8 +3731,17 @@ expect_status 1 "claiming the landed task refuses"
 expect_out "LANDED on the integration line" "naming the reason"
 expect_out "sync" "and the recovery"
 
-section "sync: the primary fast-forwards to the landed line, and a claim left"
-echo    "on a landed task is cleared as residue"
+# Claim DIR HERE, before the first sync below: sync now sweeps landed, clean,
+# UNCLAIMED workspaces (TOOL-66), and DIR's tree -- created above, untouched,
+# based on an ancestor of the tip -- is exactly that. The live claim is what
+# keeps it for the finish it performs later, which is the keep-claimed guard
+# doing its job mid-suite.
+cbox claim DIR keogram.20260809-000000-eee
+expect_status 0 "DIR is claimed ahead of its finish"
+
+section "sync: the primary fast-forwards to the landed line, a claim left on"
+echo    "a landed task is cleared as residue, and the workspace that claim was"
+echo    "holding is swept in the same pass (TOOL-66)"
 
 seed_claim_direct() { # seed_claim_direct <id>  (a crashed session's leftover)
   local sha
@@ -3747,6 +3756,18 @@ expect_eq "$(cgit rev-parse HEAD)" "$(btip)" "the primary HEAD is at the board t
 expect_file "$COMMITBOX/.aurora/done/N" "the landed marker is now IN the primary tree"
 expect_out "cleared stale claim on 'N'" "the residue claim on the landed task is cleared"
 expect_no_claim "$COMMITBOX" N "and really gone"
+expect_out "swept 'N'" "the workspace that claim was holding is reclaimed in the same run"
+if [[ -d "$WS_N" ]]; then
+  OUT=""; STATUS=0; fail "N's workspace directory is gone"
+else
+  pass "N's workspace directory is gone"
+fi
+expect_no_out "swept 'DIR'" "while the workspace under a LIVE claim is kept"
+if [[ -d "$WS_DIR" ]]; then
+  pass "DIR's workspace directory survives"
+else
+  OUT=""; STATUS=0; fail "DIR's workspace directory survives"
+fi
 
 cbox sync
 expect_status 0 "sync again is a no-op"
@@ -3770,7 +3791,7 @@ section "sync: refused on a dirty tree -- a fast-forward rewrites working"
 echo    "files, and doing that under local edits mangles them"
 
 # Land something the primary does not have, so sync would have to move files.
-cbox claim DIR keogram.20260809-000000-eee
+# (DIR's claim was taken further up, before the first sweep-capable sync.)
 wbox "$WS_DIR" "done" DIR keogram.20260809-000000-eee >/dev/null 2>&1 || true
 wbox "$WS_DIR" commit DIR keogram.20260809-000000-eee -m "dir work"
 expect_status 0 "a second workspace commits its work"
@@ -3783,6 +3804,9 @@ expect_out "uncommitted changes" "naming the reason"
 cgit checkout -q -- crate/src/f.rs
 cbox sync
 expect_status 0 "clean again, sync fast-forwards"
+# DIR finished above: its land released the claim, so this sync reclaims its
+# workspace too -- the finishing ritual's own epilogue, exercised organically.
+expect_out "swept 'DIR'" "and sweeps the finished task's workspace (TOOL-66)"
 
 section "land: the RACE -- the loser rebases onto the winner, re-runs the"
 echo    "gate on the result, and lands second (D64/D65 in one case)"
@@ -3876,13 +3900,102 @@ cbox workspace remove F
 expect_status 1 "remove refuses unlanded commits"
 expect_out "Land them first" "naming the reason"
 
-cbox workspace remove N
-expect_status 0 "a landed, clean workspace is removed"
+# N's workspace went to the sweep further up, so the remove-success case runs
+# on DL: landed finished, claim released at land, tree clean.
+cbox workspace remove DL
+expect_status 0 "a landed, clean, unclaimed workspace is removed"
 expect_out "removed workspace" "and says so"
-if [[ -d "$WS_N" ]]; then
+if [[ -d "$WS_DL" ]]; then
   fail "the workspace directory is gone"
 else
   pass "the workspace directory is gone"
+fi
+
+section "workspace remove: refuses while a LIVE claim holds the id -- a WIP"
+echo    "land leaves exactly this state, and its tree is a session's base"
+echo    "(TOOL-66)"
+
+cbox workspace remove U
+expect_status 1 "remove refuses the live-claim workspace (clean AND landed)"
+expect_out "LIVE claim" "naming the reason"
+expect_out "release" "and the recovery"
+if [[ -d "$WS_U" ]]; then
+  pass "the live-claim workspace survives"
+else
+  OUT=""; STATUS=0; fail "the live-claim workspace survives"
+fi
+
+section "workspace sweep: one pass reclaims every landed, clean, unclaimed"
+echo    "tree, keeps every other one NAMING WHY, and skips the tree it runs"
+echo    "from (TOOL-66, promotes IDEA-188)"
+
+# Two throwaway rows whose workspaces are sweepable the moment they exist:
+# created at the board tip, clean, never claimed. The row files are primary
+# working-tree fixtures only, removed again below (the W-soak pattern).
+printf 'SW1\t0\t-\tnotes/sw1.md\tSweep fixture one\n' > "$COMMITBOX/.aurora/tasks.d/SW1.tsv"
+printf 'SW2\t0\t-\tnotes/sw2.md\tSweep fixture two\n' > "$COMMITBOX/.aurora/tasks.d/SW2.tsv"
+wsp workspace SW1 corona.20260809-000000-aaa
+expect_status 0 "sweep fixture workspace one"
+WS_SW1="$WS_PATH"
+wsp workspace SW2 corona.20260809-000000-aaa
+expect_status 0 "sweep fixture workspace two"
+WS_SW2="$WS_PATH"
+# The row files have served their one purpose (workspace creation reads the
+# graph); drop them NOW -- sync below refuses a dirty primary, untracked
+# files included, exactly as the W-soak section handles its own rows.
+rm -f "$COMMITBOX/.aurora/tasks.d/SW1.tsv" "$COMMITBOX/.aurora/tasks.d/SW2.tsv"
+printf 'dirt\n' > "$WS_DH/scratch.txt"
+
+# From INSIDE a workspace, every keep-reason on the floor at once: SW1 is the
+# runner's own tree, U holds a live claim, F holds unlanded commits, DH is
+# dirty -- and SW2 is reclaimed.
+wbox "$WS_SW1" workspace sweep
+expect_status 0 "sweep runs from inside a workspace"
+expect_out "swept 'SW2'" "reclaiming the landed, clean, unclaimed tree"
+expect_out "the tree this command runs from" "keeping its own tree, saying so"
+expect_out "live claim" "keeping the live-claim tree, saying why"
+expect_out "commits the integration line does not contain" "keeping the unlanded tree, saying why"
+expect_out "uncommitted work" "keeping the dirty tree, saying why"
+expect_out "freed" "and printing the disk it returned"
+if [[ -d "$WS_SW2" ]]; then
+  OUT=""; STATUS=0; fail "SW2's directory is gone"
+else
+  pass "SW2's directory is gone"
+fi
+if [[ -d "$WS_SW1" && -d "$WS_U" && -d "$WS_F" && -d "$WS_DH" ]]; then
+  pass "every kept tree still exists"
+else
+  OUT=""; STATUS=0; fail "every kept tree still exists"
+fi
+
+cbox workspace sweep
+expect_status 0 "sweep runs from the primary"
+expect_out "swept 'SW1'" "reclaiming the tree that was the runner's own a moment ago"
+if [[ -d "$WS_SW1" ]]; then
+  OUT=""; STATUS=0; fail "SW1's directory is gone"
+else
+  pass "SW1's directory is gone"
+fi
+
+cbox workspace sweep
+expect_status 0 "an empty sweep still exits 0"
+expect_out "nothing to sweep" "and says nothing was reclaimable"
+
+cbox workspace list
+expect_status 0 "workspace list runs"
+expect_out "claim live" "and shows claim liveness -- the sweep's dry run (TOOL-66)"
+
+section "sync: auto-sweeps after clearing landed claims, so reclamation is"
+echo    "the default under fleet use, not a per-id chore (TOOL-66)"
+
+rm -f "$WS_DH/scratch.txt"
+cbox sync
+expect_status 0 "sync runs"
+expect_out "swept 'DH'" "and reclaims the workspace that just became clean"
+if [[ -d "$WS_DH" ]]; then
+  OUT=""; STATUS=0; fail "DH's directory is gone after sync"
+else
+  pass "DH's directory is gone after sync"
 fi
 
 section "telemetry (D77): every done-gate outcome and every land outcome in"
@@ -3941,11 +4054,13 @@ else
 fi
 
 # Clean up the landing fixtures so nothing leaks into later sections: release
-# the WIP claims and drop the remaining worktrees by force (they hold work by
-# design).
+# the WIP claims and drop the two surviving worktrees by force (F holds
+# unlanded work by design; U was claim-held until this release). DL, DH and
+# DIR are already gone -- the remove case, the sync sweep, and the finishing
+# sweep above took them.
 cbox release U corona.20260809-000000-aaa
 cbox release DL corona.20260809-000000-aaa >/dev/null 2>&1 || true
-for wsp in "$WS_F" "$WS_DL" "$WS_DH" "$WS_DIR"; do
+for wsp in "$WS_F" "$WS_U"; do
   cgit worktree remove --force "$wsp" >/dev/null 2>&1 || true
 done
 

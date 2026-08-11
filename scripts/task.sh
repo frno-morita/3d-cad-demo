@@ -154,10 +154,12 @@ Session log: SESSIONS.d/<utc>-<session id>.md -- ONE file per session (D68),
 
 Workspaces:  ../aurora-work/<id> -- each session works in its OWN worktree
              (D75), detached at the integration line's board tip: private
-             tree, private index, shared build cache. `done` -> `commit`
+             tree, private index, private build cache. `done` -> `commit`
              (whole tree) -> `land` (fast-forward push; rebase-and-regate on
-             a lost race) -> `workspace remove`. The primary checkout is the
-             user's; `sync` fast-forwards it to the landed line.
+             a lost race). The primary checkout is the user's; `sync`
+             fast-forwards it to the landed line and SWEEPS landed, clean,
+             claim-free workspaces (TOOL-66) -- each holds ~1GB of build
+             cache, so reclamation is the default, not a chore.
 
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
@@ -167,7 +169,8 @@ Usage:
   scripts/task.sh claim <id> [who]          # atomically claim a task
   scripts/task.sh workspace <id> [who]      # create/attach the task's worktree (D75)
   scripts/task.sh workspace list            # every workspace and its state
-  scripts/task.sh workspace remove <id>     # retire a landed, clean workspace
+  scripts/task.sh workspace remove <id>     # retire a landed, clean, unclaimed workspace
+  scripts/task.sh workspace sweep           # retire ALL such workspaces at once (TOOL-66)
   scripts/task.sh done <id> [who]           # verify (D23-scoped legs) then complete
   scripts/task.sh done <id> --wait [secs]   # re-verify while the break is outside your claim
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
@@ -4224,11 +4227,15 @@ cmd_workspace() {
       echo "usage: task.sh workspace <id> [who]   # create/attach the task's worktree" >&2
       echo "       task.sh workspace list         # every workspace and its state" >&2
       echo "       task.sh workspace remove <id>  # remove a landed, clean workspace" >&2
+      echo "       task.sh workspace sweep        # remove EVERY landed, clean," >&2
+      echo "                                      # unclaimed workspace (TOOL-66)" >&2
       exit 2 ;;
     list)
       cmd_workspace_list; return 0 ;;
     remove)
       shift; cmd_workspace_remove "${1:-}"; return 0 ;;
+    sweep)
+      cmd_workspace_sweep; return 0 ;;
   esac
 
   local id="$sub" who="${2:-}"
@@ -4331,17 +4338,21 @@ cmd_workspace() {
   echo "  Rows owning .svelte/.ts files: pnpm install --offline --frozen-lockfile" >&2
   echo "  (store-linked, measured 0.3s) before pnpm typecheck." >&2
   echo "  Finish with: done -> write-up -> commit -> land, then from the primary:" >&2
-  echo "    ./scripts/task.sh workspace remove $id" >&2
+  echo "    ./scripts/task.sh sync   # sweeps this workspace once it is landed" >&2
+  echo "                             # and the claim released (TOOL-66)" >&2
   return 0
 }
 
 cmd_workspace_list() {
-  local base wt_path wt_head line id state tip branch
+  local base wt_path wt_head line id state tip branch synced=0
   base="$(work_base)" || { echo "error: cannot locate the primary checkout" >&2; exit 1; }
   branch="$(integration_branch)" || branch=""
+  # Soft, so the list still renders beside an absent board (CI); claim
+  # liveness is annotated only when the board actually answered, because a
+  # guess about a claim is the D73 sin.
+  if board_soft_sync >/dev/null 2>&1; then synced=1; fi
   tip=""
-  if [[ -n "$branch" ]]; then
-    board_soft_sync >/dev/null 2>&1 || true
+  if [[ -n "$branch" && "$synced" -eq 1 ]]; then
     tip="$(board_branch_tip "$branch")" || tip=""
   fi
   wt_path=""; wt_head=""
@@ -4364,6 +4375,11 @@ cmd_workspace_list() {
             state="$state, landed"
           else
             state="$state, UNLANDED work"
+          fi
+          # The sweep's dry run (TOOL-66): "clean, landed" with no live claim
+          # is exactly what `workspace sweep` will reclaim.
+          if [[ "$synced" -eq 1 ]] && is_claimed "$id"; then
+            state="$state, claim live"
           fi
           printf '%-11s %s  (%s)  %s\n' "$id" "$(git -C "$wt_path" rev-parse --short "$wt_head" 2>/dev/null || echo '?')" "$state" "$wt_path"
         fi
@@ -4411,11 +4427,131 @@ cmd_workspace_remove() {
     echo "  discard them by hand: git worktree remove --force $path" >&2
     exit 1
   fi
+  # Third refusal (TOOL-66): a LIVE claim means a session still calls this
+  # tree its base -- a WIP land leaves exactly this state (clean, landed,
+  # claim kept, D75), and removing it takes a working directory out from
+  # under a running agent. Checked after the content guards so the message
+  # names the most actionable problem first.
+  if is_claimed "$id"; then
+    echo "error: '$id' holds a LIVE claim ($(owner_of "$id")) -- its workspace is" >&2
+    echo "  that session's base, not residue (a WIP land keeps the claim, D75)." >&2
+    echo "  If the claim is genuinely dead, release it first:" >&2
+    echo "    ./scripts/task.sh release $id" >&2
+    echo "  or discard the tree by hand: git worktree remove --force $path" >&2
+    exit 1
+  fi
   if ! git -C "$ROOT" worktree remove --force "$path" 2>&1; then
     echo "error: git worktree remove failed" >&2
     exit 1
   fi
   echo "removed workspace $path (its commits are on the integration line)"
+  return 0
+}
+
+# KiB -> a human figure ("861M", "1.7G"): the sweep's receipts are the point
+# of TOOL-66 -- a reclaimed workspace is ~1GB back (D75 measured the build
+# cache alone at ~865MB), and "swept 3" with no size would hide exactly the
+# number the user asked for.
+human_kb() { # human_kb <kib>
+  awk -v v="${1:-0}" 'BEGIN {
+    split("K M G T", u, " "); i = 1
+    while (v >= 1024 && i < 4) { v /= 1024; i++ }
+    fmt = (v >= 10 || i == 1) ? "%.0f%s" : "%.1f%s"
+    printf fmt, v, u[i]
+  }'
+}
+
+# One reclamation pass over every workspace (TOOL-66, promotes IDEA-188):
+# remove each tree that is CLEAN, fully LANDED and UNCLAIMED -- the state the
+# finishing ritual walks away from, since `land` releases the claim only once
+# the completion marker is on the integration line. The refusals are the
+# feature ("safe by construction"): a dirty or unlanded tree holds work, a
+# claimed id's tree is a live session's base even when clean and landed (a
+# WIP land keeps the claim, D75), and the tree this command runs from cannot
+# be removed out from under it. Requires a prior board_sync (tip + claim
+# table). $2 picks the report: `verbose` (the standalone subcommand) names
+# every kept tree and why; `quiet` (sync's auto-run) prints removals only,
+# because an in-flight fleet's dirty workspaces are sync's normal
+# surroundings, not news.
+workspace_sweep() { # workspace_sweep <branch> <verbose|quiet>
+  local branch="${1:-}" verbose="${2:-quiet}" base tip own
+  base="$(work_base)" || { echo "error: cannot locate the primary checkout" >&2; return 1; }
+  tip=""
+  if [[ -n "$branch" ]]; then tip="$(board_branch_tip "$branch")" || tip=""; fi
+  if [[ -z "$tip" ]]; then
+    if [[ "$verbose" == verbose ]]; then
+      echo "the board has no '${branch:-?}' branch tip, so nothing is provably"
+      echo "landed -- sweeping nothing."
+    fi
+    return 0
+  fi
+  own="$(cd "$ROOT" && pwd)"
+  local line wt_path="" id why kb swept=0 kept=0 seen=0 freed_kb=0
+  while IFS= read -r line; do
+    case "$line" in
+      worktree\ *) wt_path="${line#worktree }" ;;
+      "")
+        if [[ -n "$wt_path" && "$wt_path" == "$base"/* ]]; then
+          seen=$(( seen + 1 ))
+          id="${wt_path##*/}"
+          why=""
+          if [[ "$(cd "$wt_path" 2>/dev/null && pwd)" == "$own" ]]; then
+            why="the tree this command runs from"
+          elif [[ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]]; then
+            why="uncommitted work in the tree"
+          elif ! git -C "$wt_path" merge-base --is-ancestor HEAD "$tip" 2>/dev/null; then
+            why="commits the integration line does not contain"
+          elif is_claimed "$id"; then
+            why="live claim held by $(owner_of "$id")"
+          fi
+          if [[ -n "$why" ]]; then
+            kept=$(( kept + 1 ))
+            if [[ "$verbose" == verbose ]]; then
+              echo "  kept  '$id' -- $why"
+            fi
+          else
+            kb="$(du -sk "$wt_path" 2>/dev/null | cut -f1)" || kb=0
+            case "$kb" in *[!0-9]*|'') kb=0 ;; esac
+            if git -C "$ROOT" worktree remove --force "$wt_path" >/dev/null 2>&1; then
+              swept=$(( swept + 1 ))
+              freed_kb=$(( freed_kb + kb ))
+              echo "  swept '$id' -- landed, clean, unclaimed ($(human_kb "$kb") freed)"
+            else
+              kept=$(( kept + 1 ))
+              echo "  kept  '$id' -- git worktree remove failed; inspect by hand" >&2
+            fi
+          fi
+        fi
+        wt_path="" ;;
+    esac
+  done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null; echo)
+  if [[ "$swept" -gt 0 ]]; then
+    echo "reclaimed $swept workspace(s), $(human_kb "$freed_kb") freed"
+  elif [[ "$verbose" == verbose ]]; then
+    if [[ "$seen" -eq 0 ]]; then
+      echo "no workspaces under $base"
+    else
+      echo "nothing to sweep ($kept workspace(s) kept)"
+    fi
+  fi
+  return 0
+}
+
+# The standalone entry point: `task.sh workspace sweep`. Callable from the
+# primary or from inside a workspace (its own tree is skipped by name); the
+# board is REQUIRED, because without the branch tip and the claim table
+# neither "landed" nor "unclaimed" is provable, and guessing is the D73 sin.
+cmd_workspace_sweep() {
+  command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
+  board_sync
+  local branch
+  if ! branch="$(integration_branch)"; then
+    echo "error: the primary checkout is not on a branch, so nothing is" >&2
+    echo "  provably landed and there is nothing safe to sweep." >&2
+    exit 1
+  fi
+  ensure_board_branch "$branch" || exit 1
+  workspace_sweep "$branch" verbose
   return 0
 }
 
@@ -4563,8 +4699,9 @@ cmd_land() {
   fi
   echo
   echo "The primary checkout is now behind the integration line; from there:"
-  echo "  ./scripts/task.sh sync                    # fast-forward it"
-  echo "  ./scripts/task.sh workspace remove $id    # then retire this workspace"
+  echo "  ./scripts/task.sh sync    # fast-forward it -- also sweeps landed, claim-free"
+  echo "                            # workspaces, this one included after a finishing land"
+  echo "  (or target just this tree: ./scripts/task.sh workspace remove $id)"
   return 0
 }
 
@@ -4611,18 +4748,18 @@ cmd_sync() {
   if [[ -z "$tip" ]]; then
     ensure_board_branch "$branch" || exit 1
     echo "board '$branch' seeded from this checkout."
-    sync_clear_landed_claims
+    sync_reclaim "$branch"
     return 0
   fi
   if [[ "$tip" == "$ltip" ]]; then
     echo "in sync: '$branch' and the board agree at $(git -C "$ROOT" rev-parse --short "$tip")"
-    sync_clear_landed_claims
+    sync_reclaim "$branch"
     return 0
   fi
   if git -C "$ROOT" merge-base --is-ancestor "$tip" "$ltip" 2>/dev/null; then
     ensure_board_branch "$branch" || exit 1
     echo "local '$branch' was ahead; the board is fast-forwarded to it."
-    sync_clear_landed_claims
+    sync_reclaim "$branch"
     return 0
   fi
   if ! git -C "$ROOT" merge-base --is-ancestor "$ltip" "$tip" 2>/dev/null; then
@@ -4644,7 +4781,19 @@ cmd_sync() {
     exit 1
   fi
   echo "fast-forwarded '$branch' to $(git -C "$ROOT" rev-parse --short HEAD) ($(git -C "$ROOT" rev-list --count "$ltip..$tip") landed commit(s))"
+  sync_reclaim "$branch"
+  return 0
+}
+
+# Sync's reclamation tail (TOOL-66), on every successful exit: clear landed
+# claims FIRST, then sweep workspaces, in that order deliberately -- a claim
+# this run just proved landed is residue, and clearing it first lets the same
+# run's sweep take the workspace it was holding. The sweep is quiet about
+# kept trees: an in-flight fleet's dirty workspaces are sync's normal
+# surroundings, and only reclamation is news here.
+sync_reclaim() { # sync_reclaim <branch>
   sync_clear_landed_claims
+  workspace_sweep "$1" quiet
   return 0
 }
 

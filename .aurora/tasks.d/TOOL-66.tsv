@@ -1,0 +1,1 @@
+TOOL-66	9	TOOL-63	scripts/task.sh,scripts/task_selftest.sh	Reclaim landed workspaces: workspace sweep removes clean+landed+unclaimed trees and their ~1GB caches, sync auto-sweeps, remove refuses a live claim (promotes IDEA-188); brief in PLAN.d

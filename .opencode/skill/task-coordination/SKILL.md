@@ -115,8 +115,11 @@ invitation to take a second.
    `commit` records your workspace's WHOLE tree (read `git status` first);
    `land` fast-forwards the board's integration branch to it — rebasing and
    re-running the gate if someone landed first — and releases the claim. Then,
-   from the primary checkout, `./scripts/task.sh workspace remove <id>`
-   retires the workspace (it refuses if anything is uncommitted or unlanded).
+   from the primary checkout, `./scripts/task.sh sync` both fast-forwards the
+   user's checkout and SWEEPS landed, clean, claim-free workspaces — yours
+   included, now that its claim is released (TOOL-66). `workspace remove <id>`
+   still retires one tree by name; both refuse anything uncommitted, unlanded
+   or claim-held, so nothing is lost silently.
 9. **Report the board to the user and stop.** Do not claim anything else.
 
 ## If `next` prints `NOTHING AVAILABLE` (exit 3)
@@ -192,7 +195,8 @@ nothing disappears silently).
 | `./scripts/task.sh stats <ses_id> [who]` | Cut this session's telemetry row (D76); the id comes from the `session_info` tool |
 | `./scripts/task.sh commit <id> [who] -m "…"` | Whole-tree finishing commit in your workspace (D75) |
 | `./scripts/task.sh land <id> [who]` | Fast-forward the integration line to your commits; releases the claim (D75) |
-| `./scripts/task.sh sync` | Primary checkout only: fast-forward it to the landed line |
+| `./scripts/task.sh sync` | Primary checkout only: fast-forward it to the landed line; sweeps landed, claim-free workspaces (TOOL-66) |
+| `./scripts/task.sh workspace sweep` | Reclaim every landed, clean, unclaimed workspace at once (TOOL-66) |
 | `./scripts/task.sh release <id> [who]` | Abandon a claim; same owner check as `done`; the workspace keeps the work |
 | `./scripts/task.sh show <id>` | Deps, files, state for one task |
 | `./scripts/task.sh mine [who]` | Active claims |
