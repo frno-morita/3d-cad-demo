@@ -23,14 +23,24 @@
 //! additive rather than a signature change (D12): [`Aurora::selection`] answers
 //! with a handle the caller must not do arithmetic on, and a `selectMore` is a
 //! new call rather than a changed one.
+//!
+//! **What a move sends back is the pick's numbers** ([`PointerReadout`], `1.9`):
+//! where the pointer resolved to, and how far and in what direction that is from
+//! the rubber band's base point. It rides the move that computed them rather
+//! than a second call, so invariant 6 is untouched — one crossing per pointer
+//! event, none per frame — and every length in it is already in the document's
+//! display unit, because the whole point of showing it is that it is the number
+//! the user would type (`1.7`).
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::camera::Ray;
 use crate::command::acquire::{ndc_from_pixels, Acquired, PointerView};
 use crate::command::session::{self, Answer};
 use crate::kernel::tess::solid_bounds;
+use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
 use crate::pick::Aabb;
 use crate::scene::ObjectId;
@@ -38,6 +48,125 @@ use crate::scene::ObjectId;
 use super::app::{App, Aurora, DocumentSolid};
 use super::mirrors::{PromptState, SnapKind};
 use super::objects::{handle_parts, ObjectHandle};
+
+/// The TypeScript the chrome sees for [`PointerReadout`] (`1.9`).
+///
+/// Hand-written, and pinned the way `wasm_api/objects.rs` pins `ObjectSummary`'s
+/// (`2.1a`): a plain object crossing to JS has an interface written here and a
+/// builder written there, with no compiler between them, so
+/// `crate/tests/purity.rs#every_hand_written_interface_matches_the_object_the_boundary_builds`
+/// checks that every field named below is a key [`PointerReadout::new`] writes,
+/// and back. A field renamed on one side reaches the chrome as `undefined`,
+/// which renders as a blank rather than as an error.
+#[wasm_bindgen(typescript_custom_section)]
+const POINTER_READOUT_TS: &str = r#"
+/**
+ * Where the pointer resolved to while a command is asking for a point, as the
+ * status bar reads it out: a plain value, with no `free()` and nothing to keep
+ * alive.
+ *
+ * **Every length here is already in the document's display unit**, which is the
+ * opposite of `ObjectSummary.extent` and is deliberate: this is the number the
+ * user is about to type, so the one on screen has to be the one the command line
+ * would read back (`1.7`). The chrome decides how many decimals and where they
+ * sit; it converts nothing.
+ */
+export interface PointerReadout {
+    /**
+     * The resolved point as `[x, y, z]`, in the **construction plane's** frame
+     * and in `unit` — the frame and the unit an unprefixed typed coordinate is
+     * read in, so the readout and the keyboard agree about what `3,4` means.
+     * With no CPlane set the frame is world, which is every document today.
+     */
+    readonly position: Float64Array;
+    /** The display unit's abbreviation, and what `position` and `distance` are in. */
+    readonly unit: string;
+    /**
+     * Straight-line distance from the rubber band's base point — the last point
+     * the session took — in `unit`. `null` before the first pick of a command,
+     * when there is no band to measure.
+     *
+     * The length of the band as drawn, in three dimensions. Equal to the polar
+     * distance the command line takes (`5<45`) whenever both points lie in the
+     * construction plane, which is every unsnapped pick; a snap to something
+     * off the plane is the case where the two differ, and the honest number for
+     * a line being drawn is the one it will actually be.
+     */
+    readonly distance: number | null;
+    /**
+     * Direction from that base point, in **degrees** counter-clockwise from the
+     * construction plane's X axis about its Z: the angle `<45` means at the
+     * command line, measured in the plane the same way. Degrees whatever the
+     * display unit is, an angle being no kind of length.
+     *
+     * `null` when there is no base point, and when the two points differ by
+     * less than the tolerance *within* the plane — a direction derived from a
+     * vector that short is rounding noise, and a bar swinging through 360
+     * degrees under a still cursor says less than a blank does.
+     */
+    readonly angle: number | null;
+}
+"#;
+
+#[wasm_bindgen]
+extern "C" {
+    /// The pointer's numeric readout: `{position, unit, distance, angle}` (`1.9`).
+    ///
+    /// A plain object rather than a `wasm_bindgen` class, for the reason
+    /// `ObjectSummary` is one and one step stronger: this crosses on **every
+    /// pointer move** and is parked in reactive state, so a class would owe a
+    /// `free()` per move and leak one for every call that forgot.
+    #[wasm_bindgen(typescript_type = "PointerReadout")]
+    pub type PointerReadout;
+}
+
+impl PointerReadout {
+    /// Build one readout. Not a `From`, because it composes four values that
+    /// have no reason to be a tuple anywhere else in the crate
+    /// (`ObjectSummary::new`'s reason).
+    ///
+    /// Every number here has already been converted; nothing about the display
+    /// unit is decided at this level.
+    fn new(position: DVec3, unit: &str, distance: Option<f64>, angle: Option<f64>) -> Self {
+        let readout = js_sys::Object::new();
+        set_value(
+            &readout,
+            "position",
+            &js_sys::Float64Array::from(&position.to_array()[..]),
+        );
+        set_value(&readout, "unit", &JsValue::from_str(unit));
+        set_value(&readout, "distance", &optional_number(distance));
+        set_value(&readout, "angle", &optional_number(angle));
+        readout.unchecked_into()
+    }
+}
+
+/// A number the chrome may not have: the value, or `null`.
+///
+/// `null` rather than a missing key or a `NaN`, for the reason `ImportSummary`
+/// writes its absent unit out loud: "there is no band to measure" is an answer
+/// the bar renders as a blank, and a missing key reads the same at the call site
+/// only until something iterates the object. A `NaN` would be worse again — it
+/// is a number, so it survives arithmetic and formatting and arrives on screen
+/// as itself.
+fn optional_number(value: Option<f64>) -> JsValue {
+    value.map_or(JsValue::NULL, JsValue::from_f64)
+}
+
+/// Write one field of any type onto a plain object under construction.
+///
+/// A second copy of `wasm_api/objects.rs`'s helper, and deliberately spelled
+/// with the **same name**: `crate/tests/purity.rs#PLAIN_OBJECT_WRITERS` is the
+/// list of functions that gate scans for, so a writer called anything else makes
+/// every field it sets read as declared-but-never-written. Sharing one helper
+/// would mean hoisting it into `wasm_api/mod.rs`, which this row does not own.
+fn set_value(object: &js_sys::Object, key: &str, value: &impl AsRef<JsValue>) {
+    let set = js_sys::Reflect::set(object.as_ref(), &JsValue::from_str(key), value.as_ref());
+    // Infallible on an extensible plain object built two lines ago;
+    // `Reflect::set` reports failure only for a frozen or exotic target.
+    debug_assert!(set.is_ok(), "setting `{key}` on a plain object cannot fail");
+    let _ = set;
+}
 
 impl App {
     /// Answer a point prompt with the point under the pointer, in device pixels.
@@ -124,6 +253,79 @@ impl App {
         )
     }
 
+    /// The numbers a status bar states about the point in flight (`1.9`), or
+    /// `None` when no point is being asked for.
+    ///
+    /// Read off [`App::preview`] rather than re-acquired: the move that is
+    /// calling this has just resolved the pointer, and a second acquisition
+    /// would be a second snap query per event — and could answer differently
+    /// from the marker already drawn, which is the one thing a confirmation
+    /// readout must not do. `None` therefore covers every case where there is
+    /// nothing to confirm: no command running, or the pointer above the horizon
+    /// with no snap in range.
+    ///
+    /// **The conversions happen here, and the chrome does none.** The frame is
+    /// the CPlane's and the unit is the document's, because those two are what
+    /// `Session::place` reads an unprefixed typed coordinate in
+    /// (`crate/src/command/session.rs#fn place`), and a readout that showed a
+    /// world metre while the keyboard took a CPlane millimetre would confirm
+    /// the wrong pick with a confident number.
+    ///
+    /// D40 is the reason this is as thin as it is: every step is a call into a
+    /// tested pure function — `CPlane::from_world`, `Unit::convert_from_metres`,
+    /// [`App::plan_angle`]'s two lines — because a `#[cfg(target_arch =
+    /// "wasm32")]` module compiles no test of its own.
+    pub(super) fn pointer_readout(&self) -> Option<PointerReadout> {
+        let point = self.preview?.point();
+        let unit = self.state.document.display_unit();
+        let cplane = self.session.cplane();
+        let local = cplane.from_world(point);
+        let position = DVec3::new(
+            unit.convert_from_metres(local.x, 1),
+            unit.convert_from_metres(local.y, 1),
+            unit.convert_from_metres(local.z, 1),
+        );
+        let base = self.session.last_point();
+        // Measured in world metres and converted once, rather than from the
+        // CPlane components: a frame change is a rotation and a translation, so
+        // the two agree in exact arithmetic and the world pair is the one that
+        // is exactly the band on screen.
+        let distance = base.map(|base| unit.convert_from_metres(base.distance(point), 1));
+        let angle =
+            base.and_then(|base| Self::plan_angle(cplane.from_world(base), local, &self.tol));
+        Some(PointerReadout::new(
+            position,
+            unit.abbreviation(),
+            distance,
+            angle,
+        ))
+    }
+
+    /// The direction from `from` to `to` **in the construction plane**, in
+    /// degrees counter-clockwise from its X axis, or `None` when there is no
+    /// direction to state.
+    ///
+    /// Both arguments are already CPlane-local and in metres, so the in-plane
+    /// components are `x` and `y` and the tolerance test is a length in the
+    /// unit `Tolerance` is expressed in. Dropping `z` is what makes this the
+    /// angle the command line means: `Session::resolve_polar` builds `<45` as
+    /// `(d cos, d sin, 0)` in the frame's own XY, so a point above the plane has
+    /// the same angle as its projection, and is reached with a different `z`
+    /// rather than a different angle.
+    fn plan_angle(from: DVec3, to: DVec3, tol: &Tolerance) -> Option<f64> {
+        let delta = to - from;
+        let planar = DVec2::new(delta.x, delta.y);
+        if tol.near_zero(planar.length()) {
+            return None;
+        }
+        let degrees = planar.y.atan2(planar.x).to_degrees().rem_euclid(360.0);
+        // `rem_euclid` can round *up* to its divisor for a tiny negative input
+        // — `(-1e-16f64).rem_euclid(360.0)` is `360.0` — which is one tick
+        // outside the half-open range this promises. Folded rather than left,
+        // so a cursor a hair below the X axis reads `0` and not `360`.
+        Some(if degrees >= 360.0 { 0.0 } else { degrees })
+    }
+
     /// The pointer as a ray in **model** space, from device pixels.
     ///
     /// The camera is model-space — `renderer.rs` folds the render origin into
@@ -140,8 +342,12 @@ impl App {
 
     /// The object under the pointer, or `None` for a click on nothing.
     ///
-    /// **The one place the pointer ray crosses into render space**, and the
-    /// conversion is the whole of the care needed: `Scene::raycast` intersects
+    /// **One of the two places the pointer ray crosses into render space** — the
+    /// other is `crate/src/wasm_api/view.rs#pub(super) fn zoom_anchor`, which
+    /// needs the hit *distance* this discards and so cannot call through here
+    /// (`0.7d` left that counter-reference and could not correct this sentence,
+    /// which claimed to be the only one). The conversion is the whole of the
+    /// care needed either way: `Scene::raycast` intersects
     /// the CPU copies of the *uploaded* vertices through each object's
     /// [`RenderPlacement`], and those carry the render origin — while the camera
     /// this ray came from is model-space. Skipping the conversion picks nothing
@@ -255,17 +461,25 @@ impl Aurora {
     /// keeps this cheap: pointer moves are frequent, and orbiting the camera
     /// with no command running does no snap query at all.
     ///
-    /// **Returns nothing, deliberately.** A `boolean` "did it snap" is the
-    /// obvious extra and is exactly what `D12` says to reserve rather than
-    /// spend: the marker is drawn on the Rust side where the point already is,
-    /// and the useful answer later is *which kind* it snapped to, which a `bool`
-    /// would have to be widened to carry. Adding a return value to a `void`
-    /// function breaks no caller; changing one does.
+    /// **Returns the [`PointerReadout`] the move resolved to** (`1.9`), or
+    /// `undefined` when it resolved to nothing — no command asking for a point,
+    /// or the pointer above the horizon with no snap in range. That is the
+    /// reservation this signature was holding being spent: it returned `void`
+    /// until a caller needed an answer, because adding a return value to a
+    /// `void` function breaks no caller while changing one does (`D12`), and
+    /// the answer the status bar needs turned out to be the numbers rather than
+    /// the `boolean` "did it snap" the note guessed at.
     ///
-    /// Invariant 6 holds: this rides the pointer events that already cross, and
-    /// nothing here runs per frame.
+    /// It rides this call rather than arriving through an accessor of its own,
+    /// and that is invariant 6 rather than taste: the readout is exactly what
+    /// this move just computed, so a second call would be a second snap query
+    /// per pointer event — and one that could disagree with the marker already
+    /// drawn. Nothing here runs per frame, and nothing polls.
+    ///
+    /// A caller that wants only the preview may still ignore the value; it owns
+    /// no wasm memory and needs no `free()`.
     #[wasm_bindgen(js_name = pointerMove)]
-    pub fn pointer_move(&self, x_px: f64, y_px: f64) {
+    pub fn pointer_move(&self, x_px: f64, y_px: f64) -> Option<PointerReadout> {
         let mut app = self.inner.borrow_mut();
         // The gumball highlight tracks the pointer whatever the session is
         // doing, and before the early return below: the widget is on screen
@@ -276,9 +490,10 @@ impl Aurora {
         app.hover = hover;
         if app.session.mode() != session::Mode::AwaitingPoint {
             app.preview = None;
-            return;
+            return None;
         }
         app.preview = app.acquire_at(x_px, y_px);
+        app.pointer_readout()
     }
 
     /// Pick: answer the pending point prompt with the point under the pointer,

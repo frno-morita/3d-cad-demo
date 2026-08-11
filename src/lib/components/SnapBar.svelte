@@ -1,5 +1,6 @@
 <!--
-  The status bar: object snaps on the left, drawing constraints on the right.
+  The status bar: object snaps on the left, drawing constraints and the pointer
+  readout on the right.
 
   Rhino's layout, and Rhino's semantics — every button here is a *modeless*
   toggle. It changes what the next pick means and never runs a command, which is
@@ -10,11 +11,22 @@
   each call rather than set optimistically here: a copy of a toggle in the
   chrome disagrees with the core the first time anything but a click changes it,
   and the disagreement is invisible until a pick lands somewhere unexpected.
+
+  **The readout is the same rule applied to numbers** (`1.9`): the core resolves
+  the point and converts it into the display unit, `state.svelte.ts` formats it,
+  and this file places it. Nothing here computes a coordinate, and nothing polls
+  for one — it changes when a pointer event changes it, and blanks when there is
+  no pick in flight to confirm.
 -->
 <script lang="ts">
   import { aurora, SNAP_KINDS } from "$lib/aurora/state.svelte";
   import { Separator } from "$lib/components/ui/separator";
   import { Toggle } from "$lib/components/ui/toggle";
+
+  // Bound once so the template narrows: the fields below exist only when there
+  // is a readout at all, and `aurora.readout` is a property that could in
+  // principle change between two reads of it.
+  const readout = $derived(aurora.readout);
 </script>
 
 <footer
@@ -64,6 +76,36 @@
   </Toggle>
 
   <div class="flex-1"></div>
+
+  <!--
+    The pick in flight, in numbers (`1.9`).
+
+    Present only while a command is asking for a point, which is what makes it
+    readable at all: a coordinate that is always on screen is one nobody looks
+    at, and this appears exactly when the user is aiming. The distance and the
+    angle join it at the second point of a command, when there is a rubber band
+    for them to be about — `null` until then, and `null` is not `0`.
+
+    No `aria-live` here, deliberately: this changes with every pointer move, and
+    announcing it would talk over everything else on the page. It is a
+    confirmation for the eye that is already on the cursor.
+  -->
+  {#if readout}
+    <span class="font-mono" title="The point this pick would take, in the document's unit">
+      {readout.position}
+    </span>
+    {#if readout.distance !== null}
+      <span class="font-mono" title="Distance from the last point">
+        <span class="mr-0.5 opacity-60">dist</span>{readout.distance}
+      </span>
+    {/if}
+    {#if readout.angle !== null}
+      <span class="font-mono" title="Angle from the construction plane's X axis, anticlockwise">
+        <span class="mr-0.5 opacity-60">ang</span>{readout.angle}
+      </span>
+    {/if}
+    <Separator orientation="vertical" class="mx-2 !h-4" />
+  {/if}
 
   <!--
     Grid is listed in the Phase 3 checklist beside Ortho and Planar, and is

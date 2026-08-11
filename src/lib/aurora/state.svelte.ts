@@ -21,6 +21,7 @@ import type {
   LevelSummary,
   ObjectHandle,
   ObjectSummary,
+  PointerReadout,
   PromptState,
 } from "../../../pkg/aurora.js";
 // `PromptKey` and `PromptMode` are `wasm-bindgen` enums, so unlike the two
@@ -130,6 +131,28 @@ export const SNAP_KINDS: ReadonlyArray<{ kind: SnapKind; label: string; title: s
   { kind: SnapKind.Tangent, label: "Tan", title: "Snap tangent from the last point" },
   { kind: SnapKind.Near, label: "Near", title: "Snap to the nearest point on an edge" },
 ];
+
+/**
+ * The pointer readout as the status bar renders it (`1.9`): the numbers the core
+ * resolved, already formatted, each carrying its own unit.
+ *
+ * **Strings, because everything left to decide about them is presentation.** The
+ * core hands over values in the display unit (`PointerReadout`), so nothing on
+ * this side converts; what is done here is how many decimals and where the unit
+ * sits, which is the same division `ObjectEntry.detail` makes.
+ *
+ * `null` in the two optional fields is "there is nothing to say", not "zero":
+ * before the first pick of a command there is no band, so a distance of `0`
+ * would be a measurement nobody took.
+ */
+export interface Readout {
+  /** The resolved point, in the frame and unit a typed coordinate is read in. */
+  position: string;
+  /** Distance from the rubber band's base point, or `null` when there is none. */
+  distance: string | null;
+  /** Direction from that base point in degrees, or `null` when there is none. */
+  angle: string | null;
+}
 
 /**
  * The command prompt as the widget sees it: a plain value, with no `free()` and
@@ -857,6 +880,21 @@ export class AuroraState {
   ortho = $state(false);
   planar = $state(false);
   snapKinds = $state<Record<SnapKind, boolean>>({} as Record<SnapKind, boolean>);
+  /**
+   * Where the pointer resolved to, while a command is asking for a point
+   * (`1.9`); `null` whenever there is nothing to confirm.
+   *
+   * **Written by the pointer calls and by nothing else**, which is what keeps it
+   * from outliving what it describes: `pointerMove` assigns whatever that move
+   * returned, and `pointerClick` and `clearPointer` — the cursor leaving the
+   * canvas, a camera or gumball drag starting — set it back to `null`. There is
+   * no refresher for it and there must not be: a readout re-read at a moment of
+   * the chrome's choosing would state a position the pointer has left.
+   *
+   * A plain object with no `free()`, so parking it in `$state` keeps nothing
+   * wasm-owned alive — the property `2.1a` chose plain objects for.
+   */
+  readout = $state<Readout | null>(null);
 
   /**
    * Whether the document has unsaved changes.
@@ -1191,9 +1229,17 @@ export class AuroraState {
    *
    * The core decides what that means: it snaps to model geometry, or falls back
    * to the construction plane with Ortho and Planar applied, and draws the
-   * rubber band and snap marker itself on its next frame. Nothing comes back,
-   * and nothing needs to: the preview is drawn in Rust, so this crosses the
-   * boundary once per pointer event rather than once per frame (invariant 6).
+   * rubber band and snap marker itself on its next frame. The *drawing* still
+   * needs nothing from this side: the preview is drawn in Rust, so this crosses
+   * the boundary once per pointer event rather than once per frame (invariant
+   * 6).
+   *
+   * What does come back is the readout (`1.9`) — the resolved point, and the
+   * distance and angle from the rubber band's base — and it rides this call
+   * rather than a second one for the same reason: a separate accessor would be
+   * a second crossing per event, and could answer differently from the marker
+   * the user is looking at. `undefined` means there was nothing to resolve, and
+   * blanks the bar.
    *
    * Cheap when idle — the snap query runs only while a command is asking for
    * a point, and the one other thing a hover does (`4.1`, the gumball's
@@ -1201,7 +1247,7 @@ export class AuroraState {
    * is selected.
    */
   pointerMove(xDevicePx: number, yDevicePx: number): void {
-    this.#aurora?.pointerMove(xDevicePx, yDevicePx);
+    this.readout = readoutText(this.#aurora?.pointerMove(xDevicePx, yDevicePx));
   }
 
   /**
@@ -1222,9 +1268,18 @@ export class AuroraState {
    * The prompt comes back because a pick usually changes the question, and it
    * is assigned here for the same reason `commandInput` assigns it: state is
    * pulled from the core, never pushed by it (D1).
+   *
+   * **The readout is dropped rather than kept or recomputed** (`1.9`). The pick
+   * has just moved the base point every distance and angle in it was measured
+   * from, so what is on screen has become a statement about a band that no
+   * longer exists; the next pointer move — a pixel of travel — replaces it with
+   * one about the new one. Blank for that moment is the honest reading, and a
+   * second crossing to re-ask would state a distance of zero, which is a
+   * measurement nobody took.
    */
   pointerClick(xDevicePx: number, yDevicePx: number): void {
     this.prompt = readPrompt(this.#aurora?.pointerClick(xDevicePx, yDevicePx));
+    this.readout = null;
     this.#afterModelChange();
   }
 
@@ -1234,9 +1289,14 @@ export class AuroraState {
    * Without it the last rubber band stays on screen anchored to a cursor that
    * is no longer there, and swings around the model while orbiting as though it
    * were geometry.
+   *
+   * The readout goes with it (`1.9`), and for the same reason: a position left
+   * in the status bar while the cursor is over the snap bar, or while the camera
+   * is turning under it, is a number about nowhere.
    */
   clearPointer(): void {
     this.#aurora?.clearPointer();
+    this.readout = null;
   }
 
   /**
@@ -2084,6 +2144,53 @@ function extentText(extent: Float64Array, unit: string, scale: number): string {
  */
 function lengthText(metres: number, unit: string, scale: number): string {
   return `${fmt(metres / scale)} ${unit}`;
+}
+
+/**
+ * One readout number as the status bar shows it: up to three decimals, trailing
+ * zeros trimmed.
+ *
+ * Finer than `fmt`, and a second function rather than a change to it: two
+ * decimals summarise an extent in a panel, where a centimetre either way is
+ * nothing, while this confirms the point a user is about to pick — at metres a
+ * third decimal is a millimetre, which is the resolution a snapped endpoint
+ * deserves and the one `wasm_api/commands.rs#fn format_length` already chose for
+ * a prompt. The trim keeps the common case (`0`, `3.5`) short.
+ *
+ * A value that rounds to nothing from below prints `0` rather than `-0`: the
+ * sign is real and the magnitude is not, and a status bar is the wrong place to
+ * learn that.
+ */
+function readoutNumber(value: number): string {
+  const text = value.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
+  return text === "-0" ? "0" : text;
+}
+
+/**
+ * The core's readout as the status bar renders it (`1.9`), or `null` when there
+ * was nothing to resolve.
+ *
+ * **No arithmetic here, and that is the rule this function exists to keep**: the
+ * values arrive already in the document's display unit, so unlike `extentText`
+ * and `lengthText` below nothing is divided by a scale. Doing it in the core is
+ * what makes the number on screen the number the command line would read back
+ * (`1.7`) — one conversion, one place — and doing it twice is how a readout
+ * comes to disagree with the keyboard under a millimetre document.
+ *
+ * The coordinates are comma-separated in the order and frame typed input takes,
+ * so the bar reads like the line the user would otherwise have typed.
+ */
+function readoutText(raw: PointerReadout | undefined): Readout | null {
+  if (raw === undefined) return null;
+  const [x = 0, y = 0, z = 0] = raw.position;
+  return {
+    position: `${readoutNumber(x)}, ${readoutNumber(y)}, ${readoutNumber(z)} ${raw.unit}`,
+    // `null`, not zero, and checked as `null` rather than as falsy: a distance
+    // of exactly 0 is a real measurement — the pointer back on the base point —
+    // and `0 m` is what a user watching for it needs to see.
+    distance: raw.distance === null ? null : `${readoutNumber(raw.distance)} ${raw.unit}`,
+    angle: raw.angle === null ? null : `${readoutNumber(raw.angle)}°`,
+  };
 }
 
 /**

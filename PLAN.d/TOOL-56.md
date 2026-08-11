@@ -58,3 +58,17 @@ now covers `1.9`, `2.9`, `2.10`, `4.5`, `4.6`, `4.7`, `0.7d`, `3.11`, `F6b` and
 `2.11` is therefore obsolete in its reasoning and right in its conclusion. One
 edge arrived: `1.10` now depends on this row directly, having depended on
 `PERF-1` for the same `wasm_api.rs` ordering.
+
+**A helper is now duplicated inside the directory you own (left by `1.9`,
+2026-08-11).** `crate/src/wasm_api/pointer.rs#fn set_value` is a byte-for-byte
+copy of `crate/src/wasm_api/objects.rs#fn set_value`, and it had to be: plain
+objects need a writer, `objects.rs`'s is private to its module (`TOOL-64` gave
+each domain its own), and the name is not free to change either —
+`crate/tests/purity.rs#PLAIN_OBJECT_WRITERS` is the literal list the
+interface-versus-builder gate scans for, so a writer called anything else makes
+every key it sets read as declared-but-never-written. The cheap fix is to hoist
+one copy into `crate/src/wasm_api/mod.rs` as `pub(super)` — the file already
+holds the shared refusal helper, so it is the established home — and it is
+yours because nothing narrower owns `mod.rs`. Left rather than done: `1.9` owned
+one file in the directory. The third plain-object producer will otherwise copy
+it again.

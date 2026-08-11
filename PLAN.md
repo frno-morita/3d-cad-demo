@@ -1181,6 +1181,28 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       never leaves the crate. **Grid is deliberately absent, not disabled**:
       there is no grid snap in the core, and a button that does nothing is a
       shape someone comes to rely on (D12)
+  - [x] **`1.9` the pick in flight is stated in numbers** — `wasm_api/pointer.rs`,
+        `state.svelte.ts`, `SnapBar.svelte`. Done 2026-08-11. The bar said only
+        `free`/`constrained`, so a snapped pick was confirmed by nothing.
+        `pointerMove` now **returns** what it just resolved
+        (`crate/src/wasm_api/pointer.rs#pub(super) fn pointer_readout`): the
+        point in the CPlane's frame, the straight-line distance to the rubber
+        band's base point, and the direction from it in degrees — rendered while
+        a command is asking for a point, blank otherwise. It rides the move
+        rather than an accessor of its own, so this is still one crossing per
+        pointer event and none per frame (invariant 6); the `void` return the
+        file reserved for a "did it snap" `boolean` is what paid for it (D12).
+        **Every length crosses already converted** — the opposite of
+        `ObjectSummary.extent`, and the point of the row: the number on screen
+        has to be the number `1.7` reads back off the keyboard, so the
+        conversion happens once, in the core, and
+        `src/lib/aurora/state.svelte.ts#function readoutText` formats without
+        dividing. A plain object rather than a class, so a value parked in
+        reactive state on every mouse move owes no `free()` (`2.1a`). What the
+        row could not do is test it: the math sits in a `#[cfg(target_arch =
+        "wasm32")]` module, where **D40** says no `#[cfg(test)]` compiles, and
+        the fix is a few lines in pure `acquire.rs` — left in `PLAN.d/1.10.md`,
+        whose row owns both files. See `PLAN.d/1.9.md`
 
 ### Phase 4 — Gumball
 
