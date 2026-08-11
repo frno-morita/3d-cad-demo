@@ -420,11 +420,11 @@ impl fmt::Display for LoadError {
                 SchemaVersion::OLDEST_SUPPORTED.get(),
                 SchemaVersion::CURRENT.get()
             ),
-            Self::MalformedChunkId { bytes } => {
-                f.write_str("chunk id ")?;
-                write_escaped(f, bytes)?;
-                f.write_str(" is not ASCII letters with trailing space padding")
-            }
+            Self::MalformedChunkId { bytes } => write!(
+                f,
+                "chunk id {} is not ASCII letters with trailing space padding",
+                escaped(bytes)
+            ),
             Self::OversizedChunk {
                 id,
                 declared,
@@ -610,19 +610,27 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// Print four raw bytes readably: an id that failed validation is by definition
-/// not known to be printable, and a diagnostic that mangles the terminal is one
+/// Raw bytes made readable: bytes that failed validation are by definition not
+/// known to be printable, and a diagnostic that mangles the terminal is one
 /// nobody can paste into a bug report.
-fn write_escaped(f: &mut fmt::Formatter<'_>, bytes: &[u8; 4]) -> fmt::Result {
-    f.write_str("\"")?;
+///
+/// `pub(super)` and quoted-string-returning rather than formatter-bound,
+/// because [`dump`](super::dump) needs the same rule for the magic of a file
+/// that is not ours (`F1c`) and two spellings of "safe to print" would drift.
+/// A `String` in a `Display` impl is an allocation on the refusal path, which
+/// is not a hot one.
+pub(super) fn escaped(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
     for &byte in bytes {
         if byte.is_ascii_graphic() || byte == b' ' {
-            write!(f, "{}", byte as char)?;
+            out.push(byte as char);
         } else {
-            write!(f, "\\x{byte:02x}")?;
+            out.push_str(&format!("\\x{byte:02x}"));
         }
     }
-    f.write_str("\"")
+    out.push('"');
+    out
 }
 
 #[cfg(test)]

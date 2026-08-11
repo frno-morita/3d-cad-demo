@@ -47,6 +47,15 @@
 //! `import` module header for the rule. The app hook (open/drag-drop,
 //! `History::push`) is a separate filing on `F2`'s surface.
 //!
+//! `F1c` added the **dev command** §4.1 promised when it chose binary over
+//! text: [`dump`] reads a file back out as human-readable text — head fields,
+//! the chunk table with each checksum's verdict, and a decoded summary of the
+//! document and its topology — and it does so on files that do *not* open,
+//! which is the whole point of having it. It is the one reader here that
+//! reports a refusal instead of obeying it; nothing else about the loading
+//! posture changes, and it crosses to nothing (no wasm export, dev tool only).
+//! The command-line wrapper is `crate/examples/dump.rs`.
+//!
 //! Still outside: **nothing here crosses to JavaScript** (`F2`), nothing goes to
 //! storage (`F3`), and IFC is not written (`F6`). What `F1` adds is one pure
 //! function each way, host-tested, with the properties below.
@@ -168,6 +177,7 @@ mod chunk;
 mod container;
 mod crc;
 mod doc;
+mod dump;
 mod error;
 mod export;
 mod file;
@@ -182,6 +192,7 @@ mod tests;
 
 pub use chunk::{Chunk, ChunkId};
 pub use container::{Container, Writer, CONTAINER_VERSION, MAGIC};
+pub use dump::dump;
 pub use error::{LoadError, Part, SaveError, WriteError};
 pub use export::{
     export_dxf, export_glb, export_ifc, export_obj, export_stl, export_stl_element, DxfOptions,

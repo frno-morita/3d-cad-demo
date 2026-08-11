@@ -161,14 +161,39 @@ pub(super) fn write_frame(out: &mut Vec<u8>, id: ChunkId, payload: &[u8]) {
     put_u32(out, crc.finish());
 }
 
-/// Read one framed chunk, verifying its checksum.
+/// One framed chunk with the two checksums that judge it, kept apart.
+///
+/// The pair exists for [`dump`](super::dump), which has to *report* a checksum
+/// rather than obey it: a file whose `DOC ` bytes are damaged is exactly the
+/// file somebody wants read out loud, and a walk that stops at the first
+/// mismatch shows nothing after it. Splitting the verdict from the read is what
+/// lets one scanner serve both — the loader turns a mismatch into a refusal,
+/// the dump prints it and carries on — so the two can never disagree about
+/// where a frame ends.
+pub(super) struct Frame<'a> {
+    /// The chunk as framed, whatever its checksum says.
+    pub(super) chunk: Chunk<'a>,
+    /// The checksum the file carries.
+    pub(super) stored: u32,
+    /// The checksum its bytes actually compute.
+    pub(super) computed: u32,
+}
+
+impl Frame<'_> {
+    /// Whether the stored checksum matches the bytes.
+    pub(super) const fn checksum_ok(&self) -> bool {
+        self.stored == self.computed
+    }
+}
+
+/// Read one framed chunk **without judging its checksum**.
 ///
 /// The declared length is a `u64` straight out of the file and is checked
 /// against what is left **before** anything is taken on the strength of it
 /// (§4.3.3). `u64` rather than PNG's `u32` because on wasm32 `usize` is 32 bits:
 /// the width that cannot represent an over-long declaration is the width that
 /// silently truncates it into a plausible one.
-pub(super) fn read_frame<'a>(reader: &mut Reader<'a>) -> Result<Chunk<'a>, LoadError> {
+pub(super) fn scan_frame<'a>(reader: &mut Reader<'a>) -> Result<Frame<'a>, LoadError> {
     let raw: [u8; 4] = reader.array()?;
     let Some(id) = ChunkId::new(raw) else {
         return Err(LoadError::MalformedChunkId { bytes: raw });
@@ -191,16 +216,26 @@ pub(super) fn read_frame<'a>(reader: &mut Reader<'a>) -> Result<Chunk<'a>, LoadE
     let mut crc = Crc32::new();
     crc.update(id.as_bytes());
     crc.update(payload);
-    let computed = crc.finish();
-    if stored != computed {
+
+    Ok(Frame {
+        chunk: Chunk { id, payload },
+        stored,
+        computed: crc.finish(),
+    })
+}
+
+/// Read one framed chunk, verifying its checksum.
+pub(super) fn read_frame<'a>(reader: &mut Reader<'a>) -> Result<Chunk<'a>, LoadError> {
+    let frame = scan_frame(reader)?;
+    if !frame.checksum_ok() {
         return Err(LoadError::ChunkChecksum {
-            id,
-            declared: stored,
-            computed,
+            id: frame.chunk.id(),
+            declared: frame.stored,
+            computed: frame.computed,
         });
     }
 
-    Ok(Chunk { id, payload })
+    Ok(frame.chunk)
 }
 
 #[cfg(test)]
