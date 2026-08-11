@@ -838,6 +838,36 @@ impl Document {
         self.curves.get(id.entity())
     }
 
+    /// Mutably borrow a drawn curve — the accessor an *edit* needs, so that
+    /// moving a curve does not spend its handle (`4.11`).
+    ///
+    /// **Nothing the document maintains is reachable through this**, which is
+    /// the whole argument for handing out the borrow rather than a verb per
+    /// operation. A [`DrawnCurve`] has no class, no level and no relation
+    /// (`model/curve.rs` argues that split, and
+    /// [`Document::remove_curve`] spends a paragraph on the cascade it
+    /// therefore does not need), so unlike [`Document::element_mut`] there is
+    /// no edge here that could be maintained from one end and no arena that
+    /// could fall out of step.
+    ///
+    /// **It cannot be used to smuggle an unchecked curve in**, which is the
+    /// property [`Document::add_curve`] relies on: [`DrawnCurve`]'s fields are
+    /// its own, its two constructors validate, and its one mutator
+    /// ([`DrawnCurve::transform`]) re-validates and refuses rather than storing
+    /// a curve those constructors would not have accepted. So the invariant is
+    /// the *type's*, at every entry point, and this borrow adds no fourth one.
+    ///
+    /// **D12 — why not `transform_curve(id, &DAffine3, tol)` instead.** A
+    /// document-level verb would have to be joined by one per operation as
+    /// `Rotate`, `Scale` and `Mirror` land, and it would make a bare general
+    /// affine part of `Document`'s vocabulary — the exact form
+    /// [`Placement`](super::Placement) refuses to accept for elements, and
+    /// withdrawing an accepted form is the breaking change D12 says to avoid.
+    /// The borrow leaves that decision where the geometry is.
+    pub fn curve_mut(&mut self, id: DrawnCurveId) -> Option<&mut DrawnCurve> {
+        self.curves.get_mut(id.entity())
+    }
+
     /// Remove a drawn curve. Returns `false` if the handle was already dead.
     ///
     /// **Nothing cascades, and that is a property of the type rather than an
@@ -1282,7 +1312,7 @@ mod tests {
     use super::*;
     use crate::model::georef::ProjectedCrs;
     use crate::model::property::{PropertySet, PropertyValue};
-    use glam::DVec3;
+    use glam::{DAffine3, DVec3};
 
     fn level(name: &str, elevation: f64) -> Level {
         Level::new(name, elevation).expect("finite elevation")
@@ -2314,6 +2344,51 @@ mod tests {
             vec![first_id, second_id],
             "iteration is slot order, which `ExtrudeCrv`'s `last` relies on"
         );
+    }
+
+    /// `4.11`: an edit in place is what keeps a handle worth holding. The
+    /// curve is a different shape afterwards and the *same curve* — same id,
+    /// same slot, same position in the arena order `ExtrudeCrv`'s "last curve
+    /// drawn" reads — which is what a `Move` needs and what add-then-remove
+    /// could not give it.
+    #[test]
+    fn a_curve_edited_in_place_keeps_its_handle_and_its_place_in_the_order() {
+        let mut document = Document::new();
+        let first = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        let second = document.add_curve(line(&document, DVec3::Y, DVec3::Z));
+        let untouched = document.curve(second).cloned().expect("just added");
+        let tolerance = *document.tolerance();
+
+        let displacement = DVec3::new(0.0, 0.0, 4.0);
+        document
+            .curve_mut(first)
+            .expect("a live handle")
+            .transform(DAffine3::from_translation(displacement), &tolerance)
+            .expect("a translation");
+
+        let DrawnCurve::Polyline(moved) = document.curve(first).expect("the same handle");
+        assert_eq!(moved.points(), [displacement, DVec3::X + displacement]);
+        assert_eq!(document.curve_count(), 2, "an edit mints no curve");
+        assert_eq!(
+            document.curves().map(|(id, _)| id).collect::<Vec<_>>(),
+            vec![first, second],
+            "and does not send the edited curve to the end of the order"
+        );
+        assert_eq!(document.curve(second), Some(&untouched));
+    }
+
+    /// The borrow answers to the generation like every other accessor, so an
+    /// edit through a handle whose curve is gone cannot resurrect it or write
+    /// over whatever took the slot (invariant 7).
+    #[test]
+    fn a_dead_handle_borrows_nothing_to_edit() {
+        let mut document = Document::new();
+        let gone = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        assert!(document.remove_curve(gone));
+        let reused = document.add_curve(line(&document, DVec3::Y, DVec3::Y * 2.0));
+
+        assert!(document.curve_mut(gone).is_none());
+        assert!(document.curve_mut(reused).is_some());
     }
 
     /// A handle is `(index, generation)`, not an index — invariant 7 — and it is

@@ -85,7 +85,7 @@
 //! backwards-compatible, withdrawing one is not.
 
 use crate::kernel::tol::Tolerance;
-use glam::DVec3;
+use glam::{DAffine3, DVec3};
 use std::fmt;
 
 /// Why a curve was refused.
@@ -180,6 +180,11 @@ impl std::error::Error for CurveError {}
 /// pattern as [`Tolerance`], and for the same reason — an invariant a
 /// constructor establishes cannot be bypassed by a struct literal.
 ///
+/// The one *mutator*, [`DrawnCurve::transform`], holds the same line by
+/// re-establishing the checks rather than by trusting its caller, and it is
+/// what lets an edit keep the curve's [`DrawnCurveId`](super::DrawnCurveId)
+/// instead of spending it (`4.11`).
+///
 /// Closedness lives here rather than on [`DrawnCurve`] because it is a fact
 /// about a *polyline*. A full circle is not "an arc with a flag set": its sweep
 /// says so, and a shared field would let the two disagree.
@@ -231,6 +236,38 @@ impl Polyline {
             }
         }
         Ok(Self { points, closed })
+    }
+
+    /// Map every corner through `trans`, in place — the edit half of the
+    /// constructor above, and the reason a moved curve keeps its handle.
+    ///
+    /// **It re-validates rather than trusting the caller** (`4.11`). A
+    /// translation preserves every distance, so nothing it produces can break
+    /// the rules [`Polyline::new`] enforces except a non-finite displacement;
+    /// the verbs that come next can, and the one that arrives first is `Scale`
+    /// — shrinking a curve until two corners fall inside
+    /// [`Tolerance::points_join`] is a request the model has to refuse, not one
+    /// it may store and let `extrude` discover later. Going back through
+    /// `new` is what makes "every value of this type has been checked" a
+    /// property of the type rather than of its callers.
+    ///
+    /// **A refusal changes nothing.** The image is built beside the corners it
+    /// replaces and assigned only once it is a legal curve, so a caller that
+    /// transforms several curves and is refused on the third has the first two
+    /// to put back and no half-transformed third — `Move`'s snapshot rollback
+    /// is the first half of that, and this is the second.
+    ///
+    /// Private: [`DrawnCurve::transform`] is the way in, so a reader that
+    /// cannot handle the arc variant the module header reserves is a compile
+    /// error rather than a silently unmoved arc.
+    fn transform(&mut self, trans: DAffine3, tol: &Tolerance) -> Result<(), CurveError> {
+        let points = self
+            .points
+            .iter()
+            .map(|point| trans.transform_point3(*point))
+            .collect();
+        *self = Self::new(points, self.closed, tol)?;
+        Ok(())
     }
 
     /// The corners, in pick order. World coordinates, f64.
@@ -385,6 +422,57 @@ impl DrawnCurve {
         Polyline::new(points, true, tol).map(Self::Polyline)
     }
 
+    /// Map the curve through `trans`, in place, keeping its identity.
+    ///
+    /// **The mutation the model owes a `Move`** (`4.11`). A
+    /// [`DrawnCurveId`](super::DrawnCurveId) is generational and invariant 7
+    /// makes it *the* identity of the curve, so the one operation that must not
+    /// change it is the one that only changes where the curve is: without this,
+    /// a move is add-then-remove and every handle anyone kept — a selection
+    /// today, a dimension or a `Loft` between two named curves tomorrow —
+    /// resolves to `None` afterwards, silently.
+    ///
+    /// A general [`DAffine3`] rather than a translation, because the verbs that
+    /// share `Move`'s acquisition are `Rotate`, `Scale` and `Mirror` (**D12**)
+    /// and each of them is this same edit with a different matrix. Whatever the
+    /// matrix, the image is re-validated and a curve that would break the
+    /// constructors' rules is **refused with the curve left as it was** —
+    /// `Polyline`'s own mutator is where that is done, because that is where
+    /// the rules are.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the constructor for this curve's shape refuses: a non-finite
+    /// image ([`CurveError::NonFinitePoint`]), a segment collapsed inside
+    /// [`Tolerance::points_join`] ([`CurveError::CoincidentPoints`]), or a ring
+    /// whose closing segment collapsed
+    /// ([`CurveError::RingEndsWhereItStarts`]). The corner *count* cannot
+    /// change, so the two length refusals are unreachable from here.
+    ///
+    /// ```
+    /// use aurora::kernel::tol::Tolerance;
+    /// use aurora::model::DrawnCurve;
+    /// use glam::{DAffine3, DVec3};
+    ///
+    /// let tol = Tolerance::default();
+    /// let mut curve =
+    ///     DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::X * 5.0], &tol).expect("two points");
+    /// curve
+    ///     .transform(DAffine3::from_translation(DVec3::Y * 2.0), &tol)
+    ///     .expect("a translation moves any curve");
+    ///
+    /// // Scaling to a point collapses the segment, so it is refused — and the
+    /// // curve is still the one the translation produced.
+    /// assert!(curve.transform(DAffine3::from_scale(DVec3::ZERO), &tol).is_err());
+    /// let DrawnCurve::Polyline(line) = &curve;
+    /// assert_eq!(line.points(), [DVec3::Y * 2.0, DVec3::new(5.0, 2.0, 0.0)]);
+    /// ```
+    pub fn transform(&mut self, trans: DAffine3, tol: &Tolerance) -> Result<(), CurveError> {
+        match self {
+            Self::Polyline(polyline) => polyline.transform(trans, tol),
+        }
+    }
+
     /// The axis-aligned box around the curve, in model space.
     ///
     /// A `match` for the module header's reason: the day
@@ -402,6 +490,7 @@ impl DrawnCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::DQuat;
 
     fn tol() -> Tolerance {
         Tolerance::default()
@@ -626,6 +715,80 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// `4.11`: a rigid motion changes where the curve is and nothing about
+    /// what it is — the same corners in the same order, each at its own image,
+    /// every segment the same length, and a ring still a ring. That is the
+    /// invariant a `Move` has to hold, and asserting it on the *mutator* is
+    /// what lets the move keep the curve's handle instead of rebuilding it.
+    #[test]
+    fn a_rigid_transform_moves_every_corner_and_keeps_every_length() {
+        let t = tol();
+        let corners = vec![DVec3::ZERO, DVec3::X * 4.0, DVec3::new(4.0, 3.0, 0.0)];
+        let trans = DAffine3::from_rotation_translation(
+            DQuat::from_rotation_z(0.7),
+            DVec3::new(-1.0, 2.0, 0.5),
+        );
+        for closed in [false, true] {
+            let source = match closed {
+                true => DrawnCurve::closed_polyline(corners.clone(), &t),
+                false => DrawnCurve::polyline(corners.clone(), &t),
+            }
+            .expect("a curve");
+            let mut moved = source.clone();
+            moved.transform(trans, &t).expect("a rigid motion");
+
+            let (before, after) = (polyline(source), polyline(moved));
+            assert_eq!(after.is_closed(), closed, "closed: {closed}");
+            assert_eq!(after.points().len(), before.points().len());
+            for (was, now) in before.points().iter().zip(after.points()) {
+                assert!((*now - trans.transform_point3(*was)).length() < 1.0e-12);
+            }
+            for ((from, to), (was_from, was_to)) in after.segments().zip(before.segments()) {
+                let length = (to - from).length();
+                assert!(
+                    (length - (was_to - was_from).length()).abs() < 1.0e-12,
+                    "closed: {closed}, {length}"
+                );
+            }
+        }
+    }
+
+    /// The mutator is a constructor, not a setter (`4.11`): an image that
+    /// breaks the rules is refused **and the curve is left exactly as it was**,
+    /// which is what lets a caller transforming several curves put back only
+    /// the ones it had already written.
+    ///
+    /// Both refusals are reachable from a real verb — the shrink is `Scale`
+    /// past the point where two corners become one vertex, and the non-finite
+    /// image is a displacement that overflowed — so neither is a hypothetical
+    /// the caller could `expect` away.
+    #[test]
+    fn a_transform_the_constructors_would_refuse_is_refused_and_writes_nothing() {
+        let t = tol();
+        let corners = vec![DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0)];
+        let mut curve = DrawnCurve::closed_polyline(corners, &t).expect("a ring");
+        let before = curve.clone();
+
+        let shrink = DAffine3::from_scale(DVec3::splat(t.join() * 0.1));
+        assert!(
+            matches!(
+                curve.transform(shrink, &t),
+                Err(CurveError::CoincidentPoints { at: 0, .. })
+            ),
+            "a curve scaled below the join band is one vertex, not a curve"
+        );
+        assert_eq!(curve, before, "and the source ring is untouched");
+
+        for bad in [f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                curve.transform(DAffine3::from_translation(DVec3::X * bad), &t),
+                Err(CurveError::NonFinitePoint { at: 0 }),
+                "{bad}"
+            );
+            assert_eq!(curve, before, "{bad}");
         }
     }
 

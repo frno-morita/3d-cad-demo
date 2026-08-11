@@ -1353,7 +1353,17 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       generically — elements and drawn curves, slices of each — so `2.12`'s set
       arrives without editing them. A tool, not a performed command, because
       only a running tool can be answered by a click. Rotate/Scale/Mirror/Array
-      reuse the acquisition (`Displace`) and are each their own row
+      reuse the acquisition (`Displace`) and are each their own row.
+      **A moved curve keeps its handle since `4.11` (2026-08-11)**: the model
+      had no in-place curve edit, so `4.6`'s move was add-then-remove and spent
+      the `DrawnCurveId` — which invariant 7 makes the curve's identity, so the
+      user's own `Move` deselected the curve they had just moved and any later
+      reference to one (a dimension, a `Loft` between two named curves) would
+      have been broken by it. `Document::curve_mut` plus
+      `DrawnCurve::transform` — a general `DAffine3`, re-validated, refusing
+      with the curve unchanged — are that path, and `Rotate`/`Scale`/`Mirror`
+      are the same call with a different matrix. `Copy` still mints a second
+      curve, which is what a copy is
 - [x] **…and both are on the toolbar** (`4.12`, 2026-08-11), in a **Transform**
       group of their own beside the six drawing buttons — a group rather than
       two more buttons in the `Draw` row, because these act on what is selected

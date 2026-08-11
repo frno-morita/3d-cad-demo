@@ -46,14 +46,18 @@
 //!
 //! # Two things this file is honest about rather than quiet about
 //!
-//! **A moved curve is a new handle.** The model exposes no in-place curve
-//! mutation — [`Document::curve`] hands out `&DrawnCurve`, and there is no
-//! `curve_mut` — so a move is built through the public constructors and the old
-//! curve is removed. The [`DrawnCurveId`] therefore changes, which a *move*
-//! should not do (invariant 7 makes an id identity), and the app's curve
-//! selection is pruned rather than followed. `crate/src/model` is not this
-//! row's to edit; the follow-up row adds the in-place path and makes the move
-//! identity-preserving.
+//! **A moved curve keeps its handle** since `4.11`, and the reason it is worth
+//! a paragraph is what it took: `4.6` shipped the move as add-then-remove
+//! because the model had no in-place curve edit, so a `Move` spent the
+//! [`DrawnCurveId`] the user had selected — and an id is identity (invariant
+//! 7), so the app's selection was pruned rather than followed and any future
+//! reference to a curve (a dimension, a `Loft` between two named curves) would
+//! have been broken by the one operation that only changes where a thing is.
+//! [`Document::curve_mut`] and
+//! [`DrawnCurve::transform`](crate::model::DrawnCurve::transform) are that
+//! path, and [`place_curve`] below is the only caller so far. The prune in
+//! `wasm_api/commands.rs#follow_the_model` stays: an undo can still kill a
+//! selected curve.
 //!
 //! **[`copy_element`] is a second duplication path today, and it is the one
 //! that should survive.** `4.5` factored the gesture's clone step into
@@ -70,7 +74,7 @@ use crate::command::session::{Answer, Prompt};
 use crate::kernel::ops::transform::{copy_solid, transform_solid};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
-use crate::model::{Document, DrawnCurve, DrawnCurveId, ElementId, GeometryError};
+use crate::model::{Document, DrawnCurveId, ElementId, GeometryError};
 use glam::{DAffine3, DVec3};
 
 /// Which verb a [`Displace`] is collecting for.
@@ -419,19 +423,28 @@ fn solid_of(document: &Document, element: ElementId) -> Result<SolidId, ToolErro
         .ok_or(ToolError::SelectedObjectGone)
 }
 
-/// Put a drawn curve's image under `trans` in the document, removing the source
-/// for a [`Verb::Move`].
+/// Put a drawn curve's image under `trans` in the document, and say which
+/// curve now carries it.
 ///
-/// **The image is built through the public constructors**, which re-validates
-/// it. A translation preserves every distance, so a curve that was legal stays
-/// legal and the re-validation cannot fail on anything but a non-finite
-/// displacement — but it is a `?` rather than an `expect`, because the day a
-/// non-translating verb calls this (`Scale` shrinking a curve below the join
-/// tolerance) the refusal is real and the caller's rollback is already there.
+/// **A move is an edit and a copy is a second curve**, which is the whole
+/// difference between the arms (`4.11`):
 ///
-/// **The handle changes, and the module header says why.** `Document` has no
-/// `curve_mut`, so a move is add-then-remove; the follow-up row that adds
-/// in-place mutation is what makes a moved curve keep its id.
+/// - [`Verb::Move`] transforms the curve **in place** through
+///   [`DrawnCurve::transform`](crate::model::DrawnCurve::transform), so the
+///   [`DrawnCurveId`] the caller selected is still the id of the thing it
+///   selected. Invariant 7 makes that id the curve's identity, and a move is
+///   precisely the operation that must not change identity — until `4.11` this
+///   was add-then-remove, which spent the handle and left the app's selection
+///   to be pruned rather than kept.
+/// - [`Verb::Copy`] transforms a **clone** and adds it, leaving the source
+///   exactly as it was. One transform for both, so the closing segment of a
+///   ring cannot be dropped by one path and kept by the other.
+///
+/// Either way the image is re-validated by the model and the refusal is a `?`
+/// rather than an `expect`: a translation preserves every distance, so today
+/// only a non-finite displacement can fail — but `Scale` shrinking a curve
+/// below the join tolerance is the same call with a different matrix, and the
+/// caller's rollback is already there for it.
 fn place_curve(
     document: &mut Document,
     curve: DrawnCurveId,
@@ -439,30 +452,25 @@ fn place_curve(
     tol: &Tolerance,
     verb: Verb,
 ) -> Result<DrawnCurveId, ToolError> {
-    let Some(DrawnCurve::Polyline(polyline)) = document.curve(curve) else {
-        return Err(ToolError::SelectedCurveGone);
-    };
-    let points: Vec<DVec3> = polyline
-        .points()
-        .iter()
-        .map(|point| trans.transform_point3(*point))
-        .collect();
-    // Read before the borrow ends: a closed ring stores its corners once, so
-    // rebuilding it as an open polyline would drop the closing segment
-    // silently.
-    let image = if polyline.is_closed() {
-        DrawnCurve::closed_polyline(points, tol)?
-    } else {
-        DrawnCurve::polyline(points, tol)?
-    };
-    let placed = document.add_curve(image);
-    if verb == Verb::Move {
-        // After the image exists: a removal first would lose the source if the
-        // constructor refused, and the caller's rollback would then be
-        // restoring a document this function had already emptied.
-        document.remove_curve(curve);
+    match verb {
+        Verb::Move => {
+            document
+                .curve_mut(curve)
+                .ok_or(ToolError::SelectedCurveGone)?
+                .transform(trans, tol)?;
+            Ok(curve)
+        }
+        Verb::Copy => {
+            // Cloned before it is transformed, so a refusal leaves the source
+            // untouched here as well as at the caller's rollback.
+            let mut image = document
+                .curve(curve)
+                .ok_or(ToolError::SelectedCurveGone)?
+                .clone();
+            image.transform(trans, tol)?;
+            Ok(document.add_curve(image))
+        }
     }
-    Ok(placed)
 }
 
 /// `Move` — displace the selection by the vector between two picked points.
@@ -533,7 +541,7 @@ mod tests {
     use crate::command::tools::ElementOptions;
     use crate::kernel::tess::solid_bounds;
     use crate::kernel::topo::{test_shapes, validate_solid, NameIndex};
-    use crate::model::{ElementClass, Level, Polyline, PropertySet};
+    use crate::model::{CurveError, DrawnCurve, ElementClass, Level, Polyline, PropertySet};
 
     /// A document with the pieces a `Workspace` borrows, held apart because it
     /// borrows all of them at once.
@@ -942,6 +950,14 @@ mod tests {
 
     /// A curve is part of "what is selected" (`2.9`'s rule), so it moves too:
     /// every corner translated by the displacement, and the ring still a ring.
+    ///
+    /// **And the handle the user selected is the handle they still hold**
+    /// (`4.11`). This assertion was the opposite one until the model grew an
+    /// in-place edit: a move rebuilt the curve and spent its
+    /// [`DrawnCurveId`], which invariant 7 makes the curve's identity — so the
+    /// app deselected the curve it had just moved, and anything that later
+    /// refers to a curve by handle would have been broken by the one operation
+    /// that must not break it.
     #[test]
     fn a_selected_curve_moves_with_its_corners_translated() {
         for closed in [false, true] {
@@ -966,11 +982,53 @@ mod tests {
             for (was, now) in corners.iter().zip(moved.points()) {
                 assert!((*now - (*was + displacement)).length() < 1.0e-12);
             }
-            assert!(
-                bench.state.document.curve(curve).is_none(),
-                "the source handle is spent: the model has no in-place curve edit"
+
+            let DrawnCurve::Polyline(still_there) = bench
+                .state
+                .document
+                .curve(curve)
+                .expect("the handle the user selected still resolves: a move is an edit");
+            assert_eq!(
+                still_there.points(),
+                moved.points(),
+                "and it resolves to the curve that moved, closed: {closed}"
             );
         }
+    }
+
+    /// A move now writes *into* the curves rather than adding replacements, so
+    /// the caller's rollback is the only thing standing between a refusal and
+    /// a half-applied command: the first curve is moved, the second is refused,
+    /// and what survives is the document from before either (`4.11`).
+    ///
+    /// The reachable refusal is an image that is not finite — the far curve
+    /// sits where the displacement overflows and the near one does not. The
+    /// model refuses it rather than storing a coordinate that would surface as
+    /// a `NaN` volume several operations later.
+    #[test]
+    fn a_refused_curve_move_puts_back_the_curve_it_had_already_moved() {
+        let mut bench = Bench::default();
+        let huge = 1.0e308;
+        let near = bench.draw(&[DVec3::ZERO, DVec3::Y], false);
+        let far = bench.draw(
+            &[DVec3::new(huge, 0.0, 0.0), DVec3::new(huge, 1.0, 0.0)],
+            false,
+        );
+        let before = bench.state.clone();
+
+        assert_eq!(
+            run::<MoveTool>(
+                &mut bench,
+                curves(&[near, far]),
+                DVec3::ZERO,
+                DVec3::X * huge,
+            ),
+            Err(ToolError::Curve(CurveError::NonFinitePoint { at: 0 }))
+        );
+        assert_eq!(
+            bench.state, before,
+            "the near curve had already moved, and it is back"
+        );
     }
 
     /// And a copied curve leaves the original where it was.
