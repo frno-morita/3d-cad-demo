@@ -1,0 +1,1 @@
+TOOL-91	9	3.12	crate/src/snap.rs	Snapper::snap evaluates every shell AND every document curve on every pointer move with no broad phase, though pick::Aabb/ray_aabb and Polyline::bounds already exist: F7a imports a DXF site plan as document curves and one awaiting-point move becomes O(all segments) (IDEA-206)

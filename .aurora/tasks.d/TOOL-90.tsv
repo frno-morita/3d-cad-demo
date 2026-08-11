@@ -1,0 +1,1 @@
+TOOL-90	9	SETUP-3	crate/tests/purity.rs	purity.rs self-test integrity: the boundary-rename fixture perturbs `label`->`name`, so it goes red the day any real boundary object writes `name` (1.8 did, and a Level field was spelled `label` to keep the tree green), and the invariant-2 header argues over wasm_api/draw.rs, which TOOL-56 moved (IDEA-194/205)
