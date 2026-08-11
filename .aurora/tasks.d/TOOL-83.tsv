@@ -1,0 +1,1 @@
+TOOL-83	9	TOOL-59,TOOL-75,TOOL-76	.opencode/command/ideas-pass.md,.opencode/agent/evaluate.md	The ideas pass still commits by superseded D54/D56 pathspec (ideas-pass.md:29) -- and it runs claimless, so `task.sh commit <id>` has no id to take: name the commit route a claimless pass actually uses
