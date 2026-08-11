@@ -1151,6 +1151,27 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       slot, so a curve shows no widget by construction; the reasoning, and the
       f32-tessellation measurement behind giving curves pick priority over
       surfaces, are in `PLAN.d/2.9.md`. No highlight yet: that is `2.10`
+- [x] Colour gets a producer (task `2.11`, done 2026-08-11) —
+      `setObjectColor(handle, bytes | null)` sets `Element::color_override`
+      through the same object-handle mapping `setObjectName` uses, with the same
+      changed-gated `History::push`. **Four bytes or nothing**: RGBA as D51
+      stores them, crossing unparsed in both directions, and a length that is
+      not 4 is refused rather than padded — a three-byte RGB triple is the
+      obvious next accepted form and D12 says reserve it, not guess an alpha
+      for it. `null` **clears**, which is a first-class action and not a
+      set-to-white: only a pinned colour survives a change of the default, so
+      the panel shows "no override" as a state of its own (a dashed swatch, and
+      a `Default` chip). Unlike the rename, this one runs the adoption scan —
+      colour *is* a display channel, reaching the GPU through
+      `DocumentSolid::display` in `sync_scene`'s second pass, so leaving it out
+      would land the change in the document and on screen at the next unrelated
+      command. Nothing re-tessellates. `ObjectSummary` gained `color` so the
+      swatch can show what is set. The palette is eight fixed colours in the
+      chrome: D22 forbids installing a picker, and the native `<input
+      type="color">` takes an undo record per drag frame and cannot express "no
+      colour" at all. This is the **write** path every reader shipped without —
+      `F4a` (glTF), `F6c` (IFC), DXF and `F1` all carried an override no user
+      could set
 
 ### Phase 3 — Snaps + drawing tools
 

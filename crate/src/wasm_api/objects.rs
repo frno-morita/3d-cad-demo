@@ -196,6 +196,24 @@ export interface ObjectSummary {
      */
     readonly visible: boolean;
     /**
+     * The colour the user pinned on this element, or `null` when nobody has
+     * pinned one (`2.11`).
+     *
+     * Four bytes, non-premultiplied **RGBA** in that order: sRGB-encoded
+     * components and a linear alpha — `Element::color_override`'s own encoding,
+     * crossing unchanged rather than as a CSS string, so no side of the
+     * boundary parses a colour back out of presentation.
+     *
+     * **An override, not the colour this object is drawn in.** `null` means the
+     * consumer resolves whatever it would have resolved anyway (today a default
+     * grey), and it is emphatically not "white": the two must stay
+     * distinguishable, because only a pinned colour survives a change of
+     * default. A swatch that reads this to show what is set must therefore
+     * offer "no override" as a state of its own, which is what makes clearing
+     * reachable.
+     */
+    readonly color: Uint8Array | null;
+    /**
      * The model-space bounding box's size in metres, `[x, y, z]`, or all zeros
      * for a solid with no finite bounds.
      *
@@ -301,6 +319,7 @@ impl ObjectSummary {
         label: &str,
         name: Option<&str>,
         visible: bool,
+        color: Option<[u8; 4]>,
         extent: DVec3,
     ) -> Self {
         let summary = js_sys::Object::new();
@@ -315,6 +334,18 @@ impl ObjectSummary {
             None => set_value(&summary, "elementName", &JsValue::NULL),
         }
         set_value(&summary, "visible", &JsValue::from_bool(visible));
+        match color {
+            // The bytes as the element stores them (`2.11`). A `Uint8Array`
+            // for `extent`'s reason one type over: the model's own encoding
+            // crosses, and how it is *shown* — a swatch, a hex field, a
+            // schedule column — is the chrome's to decide.
+            Some(bytes) => set_value(&summary, "color", &js_sys::Uint8Array::from(&bytes[..])),
+            // `null` for `elementName`'s reason, and one stronger: the absence
+            // of an override is a value the panel renders differently from
+            // every colour, so it cannot be a missing key the chrome reads as
+            // `undefined` and shrugs at.
+            None => set_value(&summary, "color", &JsValue::NULL),
+        }
         set_value(
             &summary,
             "extent",
@@ -442,9 +473,10 @@ impl App {
                 let object = entry.object?;
                 let extent = solid_bounds(&self.state.topology, entry.solid)
                     .map_or(DVec3::ZERO, |(min, max)| max - min);
-                // The live element answers three of the four fields (`2.8`
-                // widened it from one): the label, the name a rename field
-                // edits, and whether the row is a hidden object's.
+                // The live element answers four of the five fields (`2.8`
+                // widened it from one, `2.11` again): the label, the name a
+                // rename field edits, whether the row is a hidden object's,
+                // and the colour a swatch shows as set.
                 let element = self.state.document.element(entry.element);
                 Some(ObjectSummary::new(
                     object,
@@ -455,6 +487,11 @@ impl App {
                     // says the same thing rather than inventing a second
                     // answer for the same disagreement.
                     element.is_none_or(Element::visible),
+                    // `None` for that same dead handle, which is what the row
+                    // is drawn in anyway: `DocumentSolid::display` falls back
+                    // to the seed colour, and no *override* is what the
+                    // document holds either way.
+                    element.and_then(Element::color_override),
                     extent,
                 ))
             })
@@ -783,6 +820,114 @@ impl Aurora {
         // a defect — and every live reader (`App::label_of`, both exports) goes
         // to the element, so there is nothing on screen to re-derive but the
         // panel's own pull.
+        changed
+    }
+
+    /// Pin a colour on the element a panel row names, or clear the one it has
+    /// (`2.11`).
+    ///
+    /// **The producer [`Element::color_override`] never had.** Every reader
+    /// shipped first: the viewport resolves it into `ObjectData` through
+    /// `DisplayMirror::from_element`, `F4a` carries it to glTF, `F6c` to IFC,
+    /// DXF reads it, `F1` round-trips it — and until this call nothing in the
+    /// app could set one, so the whole chain was reachable by no user. That is
+    /// the repo's recurring shipped-but-unreachable shape one level up:
+    /// reachable by no *write* path.
+    ///
+    /// # What crosses
+    ///
+    /// Four bytes — non-premultiplied RGBA, sRGB components and a linear alpha,
+    /// [`Element::color_override`]'s own encoding — or nothing at all, which
+    /// **clears** the override. `null` and `undefined` both mean clear;
+    /// `wasm-bindgen` maps them to the same [`None`], and both are what a
+    /// chrome means by "no colour".
+    ///
+    /// Exactly four, and any other length is refused with the reason logged
+    /// rather than padded or truncated. A three-byte RGB triple is the obvious
+    /// next accepted form and is deliberately **not** accepted today (`D12`):
+    /// adding an accepted spelling later is backwards-compatible, and quietly
+    /// inventing an alpha for one now would fix that guess forever.
+    ///
+    /// # What it does
+    ///
+    /// [`Element::set_color_override`], gated on the value actually changing —
+    /// [`Aurora::set_object_name`]'s rule, for [`Element::set_visible`]'s
+    /// reason: `1.2` takes one undo record per completed edit, and re-affirming
+    /// the colour an element already has would cost a Ctrl+Z that visibly does
+    /// nothing.
+    ///
+    /// **Then the adoption scan, which [`Aurora::set_object_name`] deliberately
+    /// skips** — the difference between the two calls, and the reason this is
+    /// not a copy of that one. A colour *is* a display channel: it reaches the
+    /// GPU through `DocumentSolid::display`, which only `App::sync_scene`'s
+    /// second pass reads. Left out, a recolour would change the document and
+    /// reach the screen at the next unrelated command — the shape of bug where
+    /// the model is right and the frame is not (`App::hide_selection` takes
+    /// this same route for the same reason). Nothing re-tessellates: colour is
+    /// not geometry, no mesh and no [`ObjectId`] changes, so the cost is the
+    /// mirror pass, not a rebuild.
+    ///
+    /// The answer is whether the document changed, with
+    /// [`Aurora::set_object_name`]'s contract: `true` means an undo record was
+    /// taken and the chrome should re-read what a model edit alters. A handle
+    /// that is malformed, or that names no live entry, is `false` — ordinary
+    /// rather than a defect, since the row the chrome holds can be one an undo,
+    /// a delete or a load has retired since it was drawn.
+    ///
+    /// **Room this leaves** (`D12`): this sets *one channel*, and says so in
+    /// its name. Phase 7's layered appearance resolves material, then layer,
+    /// then this, in a different function with a different name — so it lands
+    /// additively, and no call site that reads an override has to be re-read
+    /// as reading a resolved colour.
+    #[wasm_bindgen(js_name = setObjectColor)]
+    pub fn set_object_color(&self, id: ObjectHandle, color: Option<Box<[u8]>>) -> bool {
+        let Some((index, generation)) = handle_parts(&id) else {
+            log::warn!("aurora: setObjectColor was passed something that is not an object handle");
+            return false;
+        };
+        // Read before the borrow, so a refusal has taken none.
+        let color = match color.as_deref() {
+            None => None,
+            Some(bytes) => match <[u8; 4]>::try_from(bytes) {
+                Ok(rgba) => Some(rgba),
+                Err(_) => {
+                    log::warn!(
+                        "aurora: setObjectColor wants 4 bytes (RGBA) or nothing, got {} value(s); \
+                         nothing recoloured",
+                        bytes.len()
+                    );
+                    return false;
+                }
+            },
+        };
+
+        let mut borrow = self.inner.borrow_mut();
+        let app = &mut *borrow;
+        let Some(element) = app.element_by_handle(index, generation) else {
+            log::warn!("aurora: setObjectColor names no live object; nothing recoloured");
+            return false;
+        };
+
+        let changed = app
+            .state
+            .document
+            .element_mut(element)
+            .is_some_and(|element| {
+                let changed = element.color_override() != color;
+                if changed {
+                    element.set_color_override(color);
+                }
+                changed
+            });
+        if changed {
+            // After the change, which is `History::push`'s contract, and the
+            // primitive rather than a tool because this edit comes from a panel
+            // (`setObjectName`'s pattern, `Delete`'s and `Units`' precedent).
+            app.history.push(&app.state);
+            // The display mirror refresh is `sync_scene`'s second pass, and the
+            // adoption runs it — same route every other document change takes.
+            app.adopt_document_solids();
+        }
         changed
     }
 

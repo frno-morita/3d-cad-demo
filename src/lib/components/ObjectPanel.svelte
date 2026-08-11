@@ -97,6 +97,10 @@
 
   function startRename(object: ObjectEntry) {
     editingKey = objectKey(object.id);
+    // One editor at a time: the field replaces the row it belongs to, so a
+    // palette strip left open under it would be hanging off a row that is no
+    // longer on screen.
+    paletteKey = null;
     // The element's own name, not the row heading: an unnamed element opens an
     // empty field whose placeholder is the class label, so Enter on it is a
     // no-op rather than a silent rename to `Wall` (`ObjectEntry.name`).
@@ -119,6 +123,73 @@
 
   function cancelRename() {
     editingKey = null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Colour (`2.11`)
+  //
+  // A fixed palette, not a colour picker. Two reasons, and neither is taste:
+  // a picker component is a package (`D22` — nothing is installed to reach a
+  // feature), and the native `<input type="color">` fires while the user drags
+  // inside it, so a single visit to it would take an undo record per frame and
+  // has no way at all to say "no colour" — which is the state this panel most
+  // needs to be able to set, because clearing an override is what puts an
+  // element back under its class default.
+  //
+  // Bytes rather than hex strings, all the way down: this is the core's own
+  // encoding (`ObjectEntry.color`), so the chips hand back exactly what they
+  // were painted from and nothing parses a colour out of a CSS string.
+  // -------------------------------------------------------------------------
+
+  type Rgba = readonly [number, number, number, number];
+
+  const PALETTE: ReadonlyArray<{ label: string; rgba: Rgba }> = [
+    { label: "Slate", rgba: [100, 116, 139, 255] },
+    { label: "Red", rgba: [220, 38, 38, 255] },
+    { label: "Orange", rgba: [234, 88, 12, 255] },
+    { label: "Amber", rgba: [217, 119, 6, 255] },
+    { label: "Green", rgba: [22, 163, 74, 255] },
+    { label: "Teal", rgba: [13, 148, 136, 255] },
+    { label: "Blue", rgba: [37, 99, 235, 255] },
+    { label: "Violet", rgba: [124, 58, 237, 255] },
+  ];
+
+  // Which row's palette is open. A key for `editingKey`'s reason — a handle
+  // compares by identity and a position follows whichever row lands in it.
+  let paletteKey = $state<string | null>(null);
+
+  /**
+   * The CSS a swatch is painted with. sRGB components and a linear alpha, which
+   * is exactly what `rgb()` means, so the bytes go straight in.
+   */
+  function cssColor(bytes: Uint8Array | Rgba): string {
+    const [r, g, b, a] = bytes;
+    return a === 255 ? `rgb(${r} ${g} ${b})` : `rgb(${r} ${g} ${b} / ${a / 255})`;
+  }
+
+  /** Whether this row's override is exactly this palette entry. */
+  function isColor(current: Uint8Array | null, rgba: Rgba): boolean {
+    return current !== null && rgba.every((byte, i) => current[i] === byte);
+  }
+
+  function togglePalette(key: string) {
+    paletteKey = paletteKey === key ? null : key;
+  }
+
+  /**
+   * Set or clear the override, and close the strip.
+   *
+   * `null` clears — the first-class action, not a set-to-white: the core keeps
+   * "no override" distinct from every colour, and only that state follows a
+   * later change of the class default.
+   *
+   * Closing even when nothing changed (re-picking the lit chip) keeps the
+   * gesture one click long in every case; the core answers `false` there and
+   * re-reads nothing, so the panel is not churned by it either.
+   */
+  function setColor(object: ObjectEntry, rgba: Rgba | null) {
+    paletteKey = null;
+    aurora.setObjectColor(object.id, rgba === null ? null : new Uint8Array(rgba));
   }
 
   function onRenameKey(event: KeyboardEvent, object: ObjectEntry) {
@@ -328,7 +399,72 @@
                   <Pencil />
                   <span class="sr-only">Rename {object.kind}</span>
                 </Button>
+                <!--
+                  The swatch is the button, not an icon beside one (`2.11`):
+                  what it opens is a colour, and the colour it currently holds
+                  is the one thing the row cannot say in words. An outlined,
+                  muted square is "no override" — a state of its own, never
+                  white, because clearing must stay something the user can see
+                  is or is not in force.
+                -->
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  class="self-center"
+                  title={object.color
+                    ? "Colour; Default restores the class colour"
+                    : "Colour: none set"}
+                  aria-expanded={paletteKey === key}
+                  onclick={() => togglePalette(key)}
+                >
+                  {#if object.color}
+                    <span
+                      class="border-foreground/20 size-3.5 rounded-[3px] border"
+                      style="background-color: {cssColor(object.color)}"
+                    ></span>
+                  {:else}
+                    <span class="border-muted-foreground/50 size-3.5 rounded-[3px] border border-dashed"
+                    ></span>
+                  {/if}
+                  <span class="sr-only">Colour {object.kind}</span>
+                </Button>
               </div>
+              {#if paletteKey === key}
+                <!--
+                  Under the row rather than over it: a floating layer would need
+                  outside-click handling and a stacking context, and the panel
+                  is a column with room to grow. Wraps, because the strip is
+                  wider than the panel at small widths and a clipped chip is a
+                  colour nobody can pick.
+                -->
+                <div class="bg-muted/40 mt-1 flex flex-wrap items-center gap-1 rounded-md p-1.5">
+                  {#each PALETTE as swatch (swatch.label)}
+                    {@const active = isColor(object.color, swatch.rgba)}
+                    <button
+                      type="button"
+                      class="size-5 rounded-[4px] border transition-shadow {active
+                        ? 'border-foreground ring-foreground/40 ring-2'
+                        : 'border-foreground/20 hover:border-foreground/50'}"
+                      style="background-color: {cssColor(swatch.rgba)}"
+                      title={swatch.label}
+                      aria-pressed={active}
+                      aria-label={swatch.label}
+                      onclick={() => setColor(object, swatch.rgba)}
+                    ></button>
+                  {/each}
+                  <button
+                    type="button"
+                    class="rounded-[4px] px-1.5 py-0.5 text-[11px] {object.color
+                      ? 'text-muted-foreground hover:text-foreground hover:bg-background'
+                      : 'text-foreground bg-background ring-foreground/40 ring-2'}"
+                    title="Clear the override; the class colour comes back"
+                    aria-pressed={object.color === null}
+                    onclick={() => setColor(object, null)}
+                  >
+                    Default
+                  </button>
+                </div>
+              {/if}
             {/if}
           </li>
         {/each}

@@ -90,6 +90,20 @@ export interface ObjectEntry {
    * needs saying on screen, which is what this field is for.
    */
   visible: boolean;
+  /**
+   * The colour pinned on this element, as four RGBA bytes, or `null` when
+   * nobody has pinned one (`2.11`).
+   *
+   * The core's own encoding, carried rather than converted: the swatch derives
+   * a CSS colour from it for display and hands these same bytes back to set
+   * one, so no hex string is ever parsed on either side of the boundary.
+   *
+   * `null` is **not white and not the default colour** — it is the absence of
+   * an override, which the panel shows as a state of its own so that clearing
+   * is something the user can point at. Only a pinned colour survives a change
+   * of the default, so the two can never be merged here.
+   */
+  color: Uint8Array | null;
 }
 
 /**
@@ -1353,6 +1367,32 @@ export class AuroraState {
   }
 
   /**
+   * Pin a colour on the element a panel row names, or clear the one it has
+   * (`2.11`).
+   *
+   * `color` is four RGBA bytes — the core's encoding, unchanged — and `null`
+   * clears the override, putting the element back to whatever the viewport
+   * resolves by default. Clearing is a first-class action rather than setting
+   * a pale colour: the core keeps "no override" distinct from every colour, so
+   * this side must be able to say it.
+   *
+   * A recolour **is** a model edit, so the answer is acted on exactly as
+   * `setObjectName`'s is: `true` means the core took an undo record and
+   * everything a model change can alter is re-read — the swatches in the
+   * panel, the dirty flag, the autosave clock. `false` — a stale row, a
+   * malformed colour, or the colour already being the one asked for —
+   * re-reads nothing, so re-picking the swatch that is already lit neither
+   * churns the panel nor dirties the document.
+   *
+   * Nothing is validated here: the core refuses anything that is not exactly
+   * four bytes and says so in the console, and a second length check on this
+   * side would be a second rule to keep in step with it.
+   */
+  setObjectColor(id: ObjectHandle, color: Uint8Array | null): void {
+    if (this.#aurora?.setObjectColor(id, color)) this.#afterModelChange();
+  }
+
+  /**
    * Deselect everything, taking the gumball off screen.
    *
    * A panel click on the already-highlighted row lands here: the core's own
@@ -2104,6 +2144,11 @@ export class AuroraState {
       // word over there.
       name: summary.elementName,
       visible: summary.visible,
+      // The bytes as they are, not a CSS string: the swatch needs both a
+      // colour to paint and a value to hand back, and deriving the first from
+      // the second is one line where parsing the second out of the first is a
+      // hex reader nobody should own (`2.11`).
+      color: summary.color,
     }));
   }
 
