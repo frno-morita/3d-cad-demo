@@ -3612,6 +3612,44 @@ run_verification() { # run_verification <id> <log>
   V_LEG=""
   V_TESTS=""
 
+  # PLAN.md's citations (D24), and the ONE leg here that is deliberately NOT
+  # scoped by `files:`. The document it protects is PLAN.md, which every row
+  # edits (the session-log duty) and no row owns, so ownership cannot select it;
+  # worse, the citing prose and the cited symbol are in different files by
+  # construction, so a scoped version would be blind in exactly the case that
+  # matters. Measured 2026-08-07: `0.6a`'s `done` printed four OKs while a
+  # mid-flight rename in `id.rs` had already broken an anchor, and only CI --
+  # after the push -- could see it.
+  #
+  # Free by D23's own test: pure awk/grep over files already on disk, ~0.1 s, no
+  # Node. A pure-Rust task keeps the property item 3 protects.
+  #
+  # FIRST, since TOOL-74, and the ordering is evidence rather than taste. Of the
+  # 16 gate runs the D77 telemetry had recorded by 2026-08-11, four went red and
+  # ALL FOUR were this leg -- each discovered only after the Rust legs had
+  # already been paid, at 64 s (`0.4n`) and 71 s (`TOOL-69`) cold, for a check
+  # that itself costs ~2 s. Roughly a quarter of all gate runs bought a second
+  # full gate cycle for an anchor typo. Cheapest check, worst observed red rate:
+  # it goes at the front, and the Rust legs keep their order behind it (this
+  # row's evidence says nothing about THEIR relative order, so it moved nothing
+  # else). `V_TESTS` still comes out of the tests leg's own log, which is why
+  # that read stays where the tests run rather than following the leg order.
+  if [[ -z "$V_FAILED" ]]; then
+    local citations="$ROOT/scripts/check_citations.sh"
+    if [[ ! -x "$citations" ]]; then
+      V_FAILED="citations -- scripts/check_citations.sh is missing or not executable"
+      V_LEG=citations
+      V_ADVICE="This leg is not optional and has no scoped form (D23): it is the only
+gate that sees a rename break a PLAN.md anchor before the push. Restore
+the script rather than working around it."
+    elif "$citations" >"$log" 2>&1; then
+      echo "  citations  OK"
+    else
+      V_FAILED="PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)"
+      V_LEG=citations
+    fi
+  fi
+
   if [[ -z "$V_FAILED" ]]; then
     if cargo test --manifest-path "$manifest" >"$log" 2>&1; then
       # Read the totals HERE, not later: every leg below writes the same $log,
@@ -3687,33 +3725,6 @@ run_verification() { # run_verification <id> <log>
     else
       V_FAILED="wasm32 build or lint -- renderer.rs / scene.rs / wasm_api.rs are cfg-gated, so neither host tests nor host clippy ever read them"
       V_LEG=wasm
-    fi
-  fi
-
-  # PLAN.md's citations (D24), and the ONE leg here that is deliberately NOT
-  # scoped by `files:`. The document it protects is PLAN.md, which every row
-  # edits (the session-log duty) and no row owns, so ownership cannot select it;
-  # worse, the citing prose and the cited symbol are in different files by
-  # construction, so a scoped version would be blind in exactly the case that
-  # matters. Measured 2026-08-07: `0.6a`'s `done` printed four OKs while a
-  # mid-flight rename in `id.rs` had already broken an anchor, and only CI --
-  # after the push -- could see it.
-  #
-  # Free by D23's own test: pure awk/grep over files already on disk, ~0.1 s, no
-  # Node. A pure-Rust task keeps the property item 3 protects.
-  if [[ -z "$V_FAILED" ]]; then
-    local citations="$ROOT/scripts/check_citations.sh"
-    if [[ ! -x "$citations" ]]; then
-      V_FAILED="citations -- scripts/check_citations.sh is missing or not executable"
-      V_LEG=citations
-      V_ADVICE="This leg is not optional and has no scoped form (D23): it is the only
-gate that sees a rename break a PLAN.md anchor before the push. Restore
-the script rather than working around it."
-    elif "$citations" >"$log" 2>&1; then
-      echo "  citations  OK"
-    else
-      V_FAILED="PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)"
-      V_LEG=citations
     fi
   fi
 

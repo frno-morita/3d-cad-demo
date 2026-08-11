@@ -478,6 +478,29 @@ expect_no_out_re() { # expect_no_out_re <ERE> <description>
   fi
 }
 
+# ORDER, which no substring test can assert: TOOL-74 moved the ~2 s citations
+# leg ahead of the minute-long cargo legs because every red gate the D77
+# telemetry had recorded was that leg, each paid for after the build. "Ran
+# first" is a claim about position, so the assertion has to be one too --
+# otherwise a later edit could put the leg back at the bottom and every
+# existing citations check would stay green.
+out_line_no() { # out_line_no <ERE> -> first matching line number in OUT, 0 if none
+  local n
+  n="$(printf '%s\n' "$OUT" | grep -nE -- "$1" | head -n 1 | cut -d: -f1)" || n=""
+  printf '%s' "${n:-0}"
+}
+
+expect_out_before() { # expect_out_before <ERE-first> <ERE-second> <description>
+  local a b
+  a="$(out_line_no "$1")"
+  b="$(out_line_no "$2")"
+  if [[ "$a" -gt 0 && "$b" -gt 0 && "$a" -lt "$b" ]]; then
+    pass "$3"
+  else
+    fail "$3 (line $a for '$1', line $b for '$2'; 0 means absent)"
+  fi
+}
+
 expect_file() { # expect_file <path> <description>
   if [[ -e "$1" ]]; then pass "$2"; else fail "$2 (missing: $1)"; fi
 }
@@ -1434,6 +1457,16 @@ expect_out "fmt        OK" "done ran the fmt leg"
 expect_out "citations  OK" "done ran the citations leg (D23 item 6: always on)"
 expect_out "DONE A" "done confirms completion"
 
+# TOOL-74: the leg order itself, on the GREEN path. The gate's OK lines are the
+# only public record of which check ran when, and a green gate must be
+# byte-identical to the old one apart from this position.
+expect_out_before '^  citations  OK' '^  tests      OK' \
+  "the citations leg runs FIRST, before the cargo legs (TOOL-74)"
+expect_out_before '^  tests      OK' '^  clippy     OK' \
+  "and the Rust legs keep their own order behind it -- tests before clippy"
+expect_out_before '^  clippy     OK' '^  fmt        OK' \
+  "clippy before fmt"
+
 # The test total D41 makes mandatory in SESSIONS.md, which `done` withheld until
 # TOOL-49: it printed "tests OK" and deleted the log, so the figure had to be
 # re-measured in a tree several agents are editing, or copied from another run.
@@ -1621,6 +1654,13 @@ expect_status 1 "done refuses when a PLAN.md anchor no longer resolves"
 expect_out "citations" "the refusal identifies the citations leg"
 expect_no_file "$DONE_DIR/C" "a broken citation writes no completion marker"
 expect_claim "$SANDBOX" C "a broken citation keeps the claim"
+
+# TOOL-74's actual saving, asserted where it is observable without a clock: a
+# red anchor refuses with NO cargo leg having reported at all. Under the old
+# bottom-of-the-chain order this same refusal printed four OK lines above it,
+# each one a build the session had paid for and would pay for again.
+expect_no_out_re '^  (tests|clippy|fmt|wasm) ' \
+  "and refuses before any cargo leg has run -- the ~2s check no longer waits on the ~60s ones (TOOL-74)"
 
 write_sandbox_plan clean
 reset_state
@@ -4348,9 +4388,11 @@ echo    "the boxes above left one event ref on the board, and 'events' reads"
 echo    "them back -- rows, filters, and the clear guard"
 
 # One RED gate first, so the refusal side has an event too: the citations
-# fixture switch turns WS_F's gate red at its last leg, which is the own-break
-# refusal (exit 1) -- pre-gate refusals like the --wait usage error above must
-# record nothing, and the counts below would catch one if it did.
+# fixture switch turns WS_F's gate red at its FIRST leg since TOOL-74, which is
+# the own-break refusal (exit 1) -- pre-gate refusals like the --wait usage
+# error above must record nothing, and the counts below would catch one if it
+# did. The event schema is untouched by that reorder: `leg=citations` in a row
+# written before it means exactly what it means in a row written after.
 : > "$WS_F/.citations-fail"
 wbox "$WS_F" "done" F
 expect_status 1 "the citations-red done refuses as an own break"
