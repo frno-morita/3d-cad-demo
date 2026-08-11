@@ -27,8 +27,9 @@ use glam::DAffine3;
 use wasm_bindgen::prelude::*;
 
 use crate::camera::Ray;
+use crate::command::tools::{copy_element, Workspace};
 use crate::gumball::{self, Drag, Gumball, Handle, HandleHit};
-use crate::kernel::ops::transform::{copy_solid, transform_solid};
+use crate::kernel::ops::transform::transform_solid;
 use crate::kernel::topo::SolidId;
 use crate::model::{ElementId, GeometryError};
 use crate::scene::ObjectId;
@@ -324,7 +325,7 @@ impl App {
 
         let rollback = self.state.clone();
         let applied = if drag.clone {
-            self.apply_copy(solid, element, moved)
+            self.apply_copy(element, moved)
         } else {
             self.apply_move(solid, element, moved)
         };
@@ -392,102 +393,62 @@ impl App {
         Ok(image)
     }
 
-    /// Duplicate `element` and its `solid`, putting the copy at `transform`, or
+    /// Duplicate `element` and its solid, putting the copy at `transform`, or
     /// say why not. The source is left exactly as it was.
     ///
-    /// **This is the one duplication step, and `4.6`'s typed `Copy` is meant to
-    /// call it** rather than grow a second one (D12): it is `pub(super)`, like
-    /// [`App::apply_move`], so `wasm_api::commands` reaches it, and the
-    /// transform is an argument precisely so a command with a base point and a
-    /// second point spends it the same way a gesture spends a drag. The
-    /// identity is admissible — "duplicate in place" is one call, not two.
+    /// **The policy is [`copy_element`]'s, and is not restated here** (`4.10`).
+    /// What a copy carries (class, level, placement, visibility, colour
+    /// override, property sets), what it clears (the name — `4.5`'s decision,
+    /// because a label is what leaves the program in `F5b`'s DXF and `F6b`'s
+    /// IFC), what it refuses (a
+    /// [`Provenance::Derived`](crate::model::Provenance) source, **D25**) and
+    /// what it does not follow (voiding relations) are documented — and
+    /// *tested* — on that function. `4.5` wrote here that this should be the one
+    /// duplication step and `4.6`'s typed `Copy` should call it; invariant 1
+    /// pointed the call the other way, since this file is
+    /// `#[cfg(target_arch = "wasm32")]` and a pure tool cannot reach into it, so
+    /// the pure side is the one with the policy on it. **D40** also compiles no
+    /// `#[cfg(test)]` module in this file, which made a second copy of that
+    /// policy here the untested half — and the half that drifts the first time
+    /// either grows a step.
     ///
-    /// # What the copy carries, and what it does not
+    /// # What this method still owns
     ///
-    /// The class, level, placement, visibility, colour override and property
-    /// sets, because a copy is the *same kind of thing* somewhere else and a
-    /// user who coloured a column red expects a red column. The geometry is
-    /// [`copy_solid`]'s image, named as a derivation of a **fresh**
-    /// [`FeatureId`](crate::kernel::topo::id::FeatureId) from [`App::features`]
-    /// — the kernel's own condition for the copy being legal, since two live
-    /// solids carrying one [`PersistentName`] could not be told apart.
+    /// The boundary work, and only that. The [`Workspace`] the pure step takes
+    /// is three of `App`'s own fields; the source solid is resolved from the
+    /// element there rather than passed in, which is why this takes no
+    /// [`SolidId`]; and [`ToolError`](crate::command::tools::ToolError)'s
+    /// `Display` renders the refusal — the kernel's
+    /// [`AliasedName`](crate::kernel::ops::transform::TransformError::AliasedName)
+    /// included, which a body assembled from more than one feature really does
+    /// produce — into the `String` [`App::end_gumball_drag`] logs. The
+    /// [`SolidId`] returned is the image the caller re-seats the selection by.
     ///
-    /// **The name is cleared, deliberately** — the question `4.5` was asked to
-    /// settle. `Element::name` is a label and not identity, so copying it is
-    /// *permitted*; it is refused anyway because the label is what leaves the
-    /// program. `F5b`'s DXF layers and `F6b`/`F7a`'s IFC both key human
-    /// meaning to it, and a file in which two elements both say "Column A3" is
-    /// a schedule nobody can reconcile — while an unnamed copy is a copy the
-    /// user names once, in the one place `2.8` gives them. Clearing is also the
-    /// reversible choice (invariant 8): a later "copy the name and disambiguate
-    /// it" is additive, whereas un-naming duplicates after the fact is not.
-    ///
-    /// **A [`Provenance::Derived`](crate::model::Provenance) source is refused**,
-    /// for the reason [`App::apply_move`] refuses to drag one (**D25**):
-    /// regeneration owns that geometry, and a copy of it into an
-    /// [`Provenance::Authored`](crate::model::Provenance) element is an
-    /// `Element::explode` performed as a side effect of a gesture. Refusing now
-    /// reserves the case; accepting it later is the additive direction.
-    ///
-    /// **Voiding relations are not copied.** A copied host keeps its geometry —
-    /// openings are cut into the solid before it gets here — but not its
-    /// [`Document::void`](crate::model::Document::void) edges, so its openings
-    /// would not follow it and an IFC export would emit the copy without them.
-    /// Nothing in the app creates a void yet (only tests do), so this is a
-    /// limitation and not a defect today; the command that first creates one
-    /// owes this step a decision about what a copied host means.
+    /// **The topology may have been written before a refusal**, exactly as
+    /// before: the caller's
+    /// [`Snapshot`](crate::command::history::Snapshot) rollback is what closes
+    /// that window, which is why the copy branch sits inside the snapshot
+    /// rather than around it.
     pub(super) fn apply_copy(
         &mut self,
-        solid: SolidId,
         element: ElementId,
         transform: DAffine3,
     ) -> Result<SolidId, String> {
-        let Some(source) = self.state.document.element(element) else {
-            return Err("the object is not in the document".to_owned());
-        };
-        if source.provenance().is_derived() {
-            return Err("a derived object cannot be copied; explode it first".to_owned());
-        }
-        // Read out before the topology is borrowed mutably, and by value: every
-        // one of these is `Copy` but the property sets, so the clone is one
-        // `Vec` and not a second borrow to sequence around.
-        let (class, level, placement) = (source.class(), source.level(), source.placement());
-        let (visible, color) = (source.visible(), source.color_override());
-        let properties = source.property_sets().to_vec();
-
-        // Issued before the op that may refuse, and *not* returned on refusal:
-        // `FeatureSeq` is monotonic and deliberately outside the undo ring, so
-        // a burnt id costs a number and a reused one costs two derivations the
-        // same name. The caller's rollback restores the document and leaves the
-        // counter where it is, which is exactly right.
-        let feature = self.features.issue();
-        let image = copy_solid(
-            &mut self.state.topology,
-            solid,
+        // Copied out rather than borrowed in place: `Tolerance` is `Copy`, and a
+        // live shared borrow of the whole `App` would collide with the two `&mut`
+        // fields the workspace takes — the same reason `objects.rs` copies it.
+        let tol = self.tol;
+        let copied = copy_element(
+            &mut Workspace {
+                state: &mut self.state,
+                features: &mut self.features,
+                tol,
+            },
+            element,
             transform,
-            feature,
-            &self.tol,
         )
         .map_err(|err| err.to_string())?;
-
-        let copy = self.state.document.add_element(class);
-        self.state.document.assign_level(copy, level);
-        let Some(copy) = self.state.document.element_mut(copy) else {
-            return Err("the copy left the document".to_owned());
-        };
-        copy.set_placement(placement);
-        copy.set_visible(visible);
-        copy.set_color_override(color);
-        for set in properties {
-            copy.add_property_set(set);
-        }
-        // Unreachable: `Document::add_element` mints an `Authored` element, and
-        // only a derived one refuses geometry. Mapped rather than unwrapped so
-        // that a future provenance-carrying constructor turns this into a
-        // refusal the user reads, not a panic in a drag.
-        copy.set_solid(Some(image))
-            .map_err(|GeometryError::Derived| "the copy refused its geometry".to_owned())?;
-        Ok(image)
+        Ok(copied.solid)
     }
 
     /// Put one object at a model-space transform, and place the drawn object to
