@@ -1,0 +1,1 @@
+TOOL-74	9	TOOL-73	scripts/task.sh,scripts/task_selftest.sh	done's gate runs the ~2 s citations leg FIRST: all 4 red gates ever recorded are leg=citations, each discovered only after paying the 64-71 s build+test legs (task.sh events done, D77)

@@ -1,0 +1,1 @@
+TOOL-73	9	TOOL-67	scripts/task.sh,scripts/task_selftest.sh	status/next collapse done rows to a one-line count (--full restores); next's NOTHING AVAILABLE fallback prints claimed+frontier only -- 154/174 rows are done, ~33 KB a print in every session

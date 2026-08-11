@@ -1,0 +1,1 @@
+TOOL-75	9	TOOL-67	package.json,AGENTS.md	test:core stops printing ~1,279 green result lines (~12 k transcript tokens a run): -q at the cargo layer or a quiet variant plus one AGENTS.md line; failures stay full
