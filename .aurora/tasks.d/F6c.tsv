@@ -1,0 +1,1 @@
+F6c	9	F6	crate/src/persist/export/ifc.rs	IFC export carries Element::color_override as the IfcStyledItem/IfcSurfaceStyle chain -- ifc.rs writes no styles today, so a colour-coded model opens uniform grey in every IFC viewer (glTF: F4a)

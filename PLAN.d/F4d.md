@@ -48,3 +48,15 @@ is still exactly right: `crate/src/geometry` is shared, so the edge is a file
 lock, and no `wasm_api.rs` contention was ever in it. `F1c` and `F4a` (done)
 kept for `crate/src/persist`.
 
+**Folded in from `IDEA-185` (triage 2026-08-11).** While holding
+`crate/src/model/element.rs`: give `GeometryError`
+(`crate/src/model/element.rs:254`) an `impl fmt::Display` beside the enum.
+Only `Debug` exists today, so `wasm_api`'s `apply_move` (`4.3`) hardcodes the
+user-facing wording of `GeometryError::Derived` instead of forwarding it, and
+every future `set_solid`/`explode` caller invents its own sentence — they
+will disagree. `ExtrudeError` (`crate/src/kernel/ops/extrude.rs:321`) and
+`HistoryError` (`crate/src/command/history.rs:156`) are the house pattern.
+This fold adds only the impl, plus its host test beside the enum's existing
+ones; call sites adopt it as they are next opened. It rides the row's
+existing `element.rs` lock — not scope growth beyond that file.
+
