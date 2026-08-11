@@ -37,6 +37,16 @@
 //! skipped when a constraint is on: with Ortho armed, an endpoint off the axis is
 //! still reachable, exactly as in Rhino, because the snap outranks it.
 //!
+//! # What the band says, and what it is worth typing along
+//!
+//! The same delta — base point to acquired point — answers two questions the
+//! boundary used to answer for itself, and both live here for **D40**'s reason:
+//! [`Readout`] is what the status bar states about the point in flight (`1.9`),
+//! and [`aim_direction`] is the direction a typed bare number walks along
+//! (`1.10`). Neither names the GPU or the DOM, both are decisions a compiler
+//! cannot check — an angle convention, a below-tolerance refusal, a unit
+//! conversion — so they are tested by `cargo test` rather than by inspection.
+//!
 //! # D12 room
 //!
 //! [`Acquired`] carries the [`SnapHit`] rather than only the point, so a caller
@@ -51,8 +61,9 @@ use crate::camera::{OrbitCamera, Ray};
 use crate::command::constraint::Constraints;
 use crate::cplane::CPlane;
 use crate::kernel::geom::ray::ray_plane;
-use crate::kernel::tol::Tolerance;
+use crate::kernel::tol::{unit, Tolerance};
 use crate::kernel::topo::{SolidId, Topology};
+use crate::model::unit::Unit;
 use crate::snap::{SnapHit, SnapKindSet, Snapper};
 
 /// What the view contributes to one acquisition: the ray under the pointer, the
@@ -346,6 +357,132 @@ fn ray_cplane(ray: &Ray, cplane: &CPlane, tol: &Tolerance) -> Option<DVec3> {
     )
 }
 
+/// The unit direction from `from` to `to`, or `None` when there is no direction
+/// to state.
+///
+/// **This is the rubber band**, and since `1.10` it is also what a typed bare
+/// number runs along: `from` is `Session::last_point` and `to` is the acquired
+/// preview, so every constraint is already in it — a band Ortho pulled onto an
+/// axis points down that axis, and typing `3.5` walks 3.5 m along it. Nothing
+/// here re-derives a constraint; [`Acquire::point`] applied them before the
+/// point ever reached this function.
+///
+/// Below tolerance it is `None` rather than a zero vector or an arbitrary axis:
+/// a direction taken from a delta that short is rounding noise, and both callers
+/// have something honest to do with the absence — the status bar blanks its
+/// angle, and the session refuses the number and says what would supply one.
+///
+/// The three ways a delta can have no usable direction at all — zero length, a
+/// non-finite component, a magnitude outside the squaring range — are
+/// `kernel::tol::unit`'s, which is where that rule is written once.
+pub fn aim_direction(from: DVec3, to: DVec3, tol: &Tolerance) -> Option<DVec3> {
+    let delta = to - from;
+    if tol.near_zero(delta.length()) {
+        return None;
+    }
+    unit(delta)
+}
+
+/// The direction from `from` to `to` **in the construction plane**, in degrees
+/// counter-clockwise from its X axis, or `None` when there is no direction to
+/// state.
+///
+/// Both arguments are already CPlane-local and in metres, so the in-plane
+/// components are `x` and `y` and the tolerance test is a length in the unit
+/// [`Tolerance`] is expressed in. Dropping `z` is what makes this the angle the
+/// command line means: `Session::resolve_polar` builds `<45` as
+/// `(d cos, d sin, 0)` in the frame's own XY, so a point above the plane has the
+/// same angle as its projection, and is reached with a different `z` rather than
+/// a different angle. `session.rs`'s
+/// `the_readout_angle_agrees_with_typed_polar_input` is that equality asserted
+/// against the resolver itself, which is the check no compiler makes.
+pub fn plan_angle(from: DVec3, to: DVec3, tol: &Tolerance) -> Option<f64> {
+    let delta = to - from;
+    let planar = DVec2::new(delta.x, delta.y);
+    if tol.near_zero(planar.length()) {
+        return None;
+    }
+    let degrees = planar.y.atan2(planar.x).to_degrees().rem_euclid(360.0);
+    // `rem_euclid` can round *up* to its divisor for a tiny negative input —
+    // `(-1e-16f64).rem_euclid(360.0)` is `360.0` — which is one tick outside the
+    // half-open range this promises. Folded rather than left, so a cursor a hair
+    // below the X axis reads `0` and not `360`.
+    Some(if degrees >= 360.0 { 0.0 } else { degrees })
+}
+
+/// What a status bar states about the point in flight (`1.9`): where it is, how
+/// far it is from the rubber band's base point, and which way that band points.
+///
+/// **The frame is the construction plane's and every length is in the display
+/// unit**, because those two are what an unprefixed typed coordinate is read in
+/// (`Session::place`, `Session::metres`) — a readout showing a world metre while
+/// the keyboard takes a CPlane millimetre would confirm the wrong pick with a
+/// confident number. The boundary that renders this converts nothing.
+///
+/// Pure, and that is the point (**D40**): `wasm_api/pointer.rs` is
+/// `#[cfg(target_arch = "wasm32")]`, where no `#[cfg(test)]` module compiles, so
+/// the conversions and the angle convention would otherwise ship untested. What
+/// stays there is reading the document's unit and building the JS object.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Readout {
+    position: DVec3,
+    distance: Option<f64>,
+    angle: Option<f64>,
+}
+
+impl Readout {
+    /// Measure `point` — a world point, in metres — against the band from
+    /// `base`, in the frame of `cplane` and the unit `display`.
+    ///
+    /// `base` is `Session::last_point`: `None` is the first pick of a command,
+    /// where there is no band, and both derived numbers are then `None` rather
+    /// than zero. A distance of zero would read as a measurement that had been
+    /// taken.
+    pub fn measure(
+        point: DVec3,
+        base: Option<DVec3>,
+        cplane: &CPlane,
+        display: Unit,
+        tol: &Tolerance,
+    ) -> Self {
+        let local = cplane.from_world(point);
+        let position = DVec3::new(
+            display.convert_from_metres(local.x, 1),
+            display.convert_from_metres(local.y, 1),
+            display.convert_from_metres(local.z, 1),
+        );
+        // Measured in world metres and converted once, rather than from the
+        // CPlane components: a frame change is a rotation and a translation, so
+        // the two agree in exact arithmetic and the world pair is exactly the
+        // band on screen.
+        let distance = base.map(|base| display.convert_from_metres(base.distance(point), 1));
+        let angle = base.and_then(|base| plan_angle(cplane.from_world(base), local, tol));
+        Self {
+            position,
+            distance,
+            angle,
+        }
+    }
+
+    /// The point in the CPlane's frame, in the display unit.
+    pub const fn position(&self) -> DVec3 {
+        self.position
+    }
+
+    /// Straight-line distance from the base point, in the display unit, in three
+    /// dimensions — the length of the band as drawn.
+    pub const fn distance(&self) -> Option<f64> {
+        self.distance
+    }
+
+    /// Direction from the base point, in degrees counter-clockwise from the
+    /// CPlane's X axis about its Z. Degrees whatever the display unit is, an
+    /// angle being no kind of length.
+    pub const fn angle(&self) -> Option<f64> {
+        self.angle
+    }
+}
+
 /// The camera's right and up directions in world space, for anything that must
 /// face the screen.
 ///
@@ -416,6 +553,20 @@ mod tests {
 
     fn tol() -> Tolerance {
         Tolerance::default()
+    }
+
+    /// A frame that is not the world frame in any component: origin away from
+    /// zero, X along world +Y, Z along world +X — `session.rs`'s test plane, so
+    /// a readout asserted under it is asserted under a real rotation and a real
+    /// translation rather than under an identity wearing a name.
+    fn rotated() -> CPlane {
+        CPlane::new(
+            DVec3::new(10.0, 20.0, 5.0),
+            DVec3::Y,
+            DVec3::Z,
+            &Tolerance::default(),
+        )
+        .expect("orthogonal axes")
     }
 
     /// A 4 x 4 x 3 m box with its base on the world XY plane and its near-lower
@@ -823,6 +974,158 @@ mod tests {
             Snapper::DEFAULT_RADIUS_PX * 2.0,
             "toggling a kind must not reset the scaled radius"
         );
+    }
+
+    // -- the band: what it states and what it is typed along (`1.9`, `1.10`) --
+
+    /// The direction is the band, normalised: along it from the base, and of
+    /// unit length whatever the delta measured.
+    #[test]
+    fn the_aim_direction_is_the_band_normalised() {
+        let base = DVec3::new(1.0, 2.0, 3.0);
+        let to = base + DVec3::new(0.0, 6.0, 0.0);
+        let direction = aim_direction(base, to, &tol()).expect("six metres is a direction");
+
+        assert!((direction.length() - 1.0).abs() <= 1e-15, "{direction}");
+        assert!(
+            direction.abs_diff_eq(DVec3::Y, 1e-15),
+            "along the band: {direction}"
+        );
+        // And walking the typed distance along it lands on the band, which is
+        // the whole use `command/session.rs` puts this to.
+        assert!((base + direction * 6.0).abs_diff_eq(to, 1e-12));
+    }
+
+    /// A delta shorter than the tolerance has no direction to report. Refused
+    /// rather than answered with a zero vector: the session turns this into a
+    /// refusal that says what would supply a direction, and a zero vector would
+    /// instead place the point exactly on the base.
+    #[test]
+    fn a_delta_below_tolerance_has_no_direction() {
+        let base = DVec3::new(-4.0, 0.5, 2.0);
+        let tol = tol();
+        assert_eq!(aim_direction(base, base, &tol), None);
+        assert_eq!(
+            aim_direction(base, base + DVec3::X * (tol.linear() * 0.5), &tol),
+            None
+        );
+        assert_eq!(
+            aim_direction(base, base + DVec3::new(f64::NAN, 0.0, 0.0), &tol),
+            None,
+            "a non-finite delta has no direction either"
+        );
+        assert!(
+            aim_direction(base, base + DVec3::X * (tol.linear() * 100.0), &tol).is_some(),
+            "well clear of the band, it does"
+        );
+    }
+
+    /// The angle is measured in the plane's XY from its X axis, counter-clockwise
+    /// about its Z — the convention `Session::resolve_polar` builds `<45` with.
+    /// Asserted on the axes, where the four answers are exact.
+    #[test]
+    fn the_plan_angle_runs_counter_clockwise_from_the_x_axis() {
+        let from = DVec3::new(2.0, -1.0, 0.0);
+        for (delta, degrees) in [
+            (DVec3::X, 0.0),
+            (DVec3::Y, 90.0),
+            (-DVec3::X, 180.0),
+            (-DVec3::Y, 270.0),
+            (DVec3::new(1.0, 1.0, 0.0), 45.0),
+        ] {
+            let angle = plan_angle(from, from + delta, &tol()).expect("a real direction");
+            assert!(
+                (angle - degrees).abs() <= 1e-9,
+                "{delta} should read {degrees}, got {angle}"
+            );
+        }
+    }
+
+    /// Height above the plane is not an angle: a point and its projection onto
+    /// the plane read the same, which is what makes this the number `<45` means.
+    /// The in-plane length is what the tolerance test sees, so a point straight
+    /// up has no angle at all.
+    #[test]
+    fn the_plan_angle_ignores_height_and_folds_the_wrap() {
+        let from = DVec3::ZERO;
+        let flat = plan_angle(from, DVec3::new(1.0, 1.0, 0.0), &tol()).expect("a direction");
+        let raised = plan_angle(from, DVec3::new(1.0, 1.0, 9.0), &tol()).expect("a direction");
+        assert!((flat - raised).abs() <= 1e-12, "{flat} vs {raised}");
+
+        assert_eq!(
+            plan_angle(from, DVec3::new(0.0, 0.0, 5.0), &tol()),
+            None,
+            "straight up out of the plane is no direction in it"
+        );
+
+        // A hair below the X axis reads 0, not 360: `rem_euclid` rounds up to
+        // its divisor for a tiny negative input, and the fold is what catches it.
+        let just_below = plan_angle(from, DVec3::new(1.0, -1e-17, 0.0), &tol()).expect("along +X");
+        assert!(just_below < 360.0, "{just_below}");
+        assert!(just_below.abs() <= 1e-9, "{just_below}");
+    }
+
+    /// The readout is stated in the CPlane's frame and the display unit, and
+    /// both conversions really happen: under a millimetre document a point one
+    /// metre along the plane's X axis reads 1000, at the plane's own origin.
+    #[test]
+    fn the_readout_states_the_cplane_frame_in_the_display_unit() {
+        let cplane = rotated();
+        let base = cplane.to_world(DVec3::ZERO);
+        let point = cplane.to_world(DVec3::new(1.0, 0.0, 0.0));
+
+        let readout = Readout::measure(point, Some(base), &cplane, Unit::Millimetre, &tol());
+        let position = readout.position();
+        assert!(
+            (position - DVec3::new(1000.0, 0.0, 0.0)).length() <= 1e-9,
+            "CPlane-local millimetres: {position}"
+        );
+        assert!(
+            (readout.distance().expect("a band") - 1000.0).abs() <= 1e-9,
+            "the distance is in the display unit too"
+        );
+        assert!(
+            (readout.angle().expect("a direction")).abs() <= 1e-9,
+            "along the plane's own X axis is zero degrees"
+        );
+    }
+
+    /// The distance is the band in three dimensions, which is the honest number
+    /// for a line being drawn — a snap to something off the plane is exactly
+    /// where it differs from the in-plane polar distance.
+    #[test]
+    fn the_readout_distance_is_the_band_in_three_dimensions() {
+        let cplane = rotated();
+        let base = cplane.to_world(DVec3::ZERO);
+        let point = cplane.to_world(DVec3::new(3.0, 0.0, 4.0));
+
+        let readout = Readout::measure(point, Some(base), &cplane, Unit::Metre, &tol());
+        assert!(
+            (readout.distance().expect("a band") - 5.0).abs() <= 1e-12,
+            "3-4-5 out of the plane: {:?}",
+            readout.distance()
+        );
+        assert!(
+            readout.angle().expect("an in-plane direction").abs() <= 1e-9,
+            "and the angle is still the projection's"
+        );
+    }
+
+    /// The first pick of a command has no band, so there is nothing to measure:
+    /// both derived numbers are absent rather than zero, which would read as a
+    /// measurement that had been taken.
+    #[test]
+    fn a_readout_with_no_base_point_measures_nothing() {
+        let readout = Readout::measure(
+            DVec3::new(1.0, 2.0, 3.0),
+            None,
+            &CPlane::world(),
+            Unit::Metre,
+            &tol(),
+        );
+        assert_eq!(readout.position(), DVec3::new(1.0, 2.0, 3.0));
+        assert_eq!(readout.distance(), None);
+        assert_eq!(readout.angle(), None);
     }
 
     /// A ratio that is not finite and positive is refused and the previous one

@@ -113,8 +113,10 @@ Phase 3 tools have a machine to drive. Read the `1.1` entry before either: the
 session **does not run commands** — it is a coroutine the caller advances with
 `ask`/`finish` — `Mode` has a fifth state (`Running`) for a command that has not
 asked anything yet, answers are already world-space f64, and three inputs (`<45`,
-a bare number at a point prompt, a nested command name) are deliberately refused
-and reserved. **`1.2` is done, so undo/redo exists and its hook is *not* the one
+a *negative* distance at a point prompt, a nested command name) are deliberately
+refused and reserved — the bare **positive** number that headed that list until
+`1.10` is now a distance along the rubber band, which is what redeeming a
+reservation looks like. **`1.2` is done, so undo/redo exists and its hook is *not* the one
 `1.1` documented**: `Session::finish` also runs from inside `handle` (Enter at a
 prompt with no default), so the record is taken by the caller after it applies its
 change, via `crate/src/command/history.rs#pub fn record`. Whoever integrates Phase
@@ -1014,6 +1016,33 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
         metres; `Session` still holds no `Document`. See `PLAN.d/1.7.md` for
         the three sub-decisions: the tag as a type, the per-event telling, and
         `Expect::Number` settled as a length prompt.
+  - [x] **`1.10` aim with the pointer, type the length** — `session.rs`,
+        `acquire.rs`, `wasm_api/pointer.rs`. Done 2026-08-11. `1.1` reserved a
+        bare number at a point prompt for "a length along a locked direction,
+        and there is no direction yet"; Phase 3 built the direction in `3.4`
+        and no row had spent it, so every wall of known length was still typed
+        as `r3.5<0`. Now `3.5` at a point prompt is the point 3.5 along the
+        rubber band (`crate/src/command/session.rs#fn answer_distance`), in the
+        display unit like every other typed length (`1.7`).
+        **The direction is told, not looked up** — `Session::set_aim`, the same
+        seam as `set_display_unit`, fed once per pointer move from the preview
+        the move had already resolved
+        (`crate/src/wasm_api/pointer.rs#fn sync_aim`), so the session still
+        holds no pointer and nothing new crosses per frame (invariant 6). It is
+        stored **against the base point it was measured from**, so a band from
+        an older `last_point` — the previous command's aim — is not spent on a
+        newer one, and the band is re-seated on each typed distance so a second
+        `3.5` walks a second span. A negative number is refused and reserved
+        (D12: Rhino's reading of `-3` is not certain, and accepting a form
+        later breaks nobody); `<45` stays reserved for the reason it always
+        was, since its length comes from the cursor and not from typing.
+        `1.9`'s untested arithmetic came with the row and is untested no
+        longer: the frame change, the unit conversion and the angle convention
+        moved into pure `acquire.rs`
+        (`crate/src/command/acquire.rs#pub struct Readout`), where D40 lets
+        `cargo test` reach them — the angle is now pinned *against
+        `resolve_polar` itself*, which is the equality no compiler checks. See
+        `PLAN.d/1.10.md`.
 - [x] `history.rs` — undo/redo, **one record per completed command** (Rhino
       semantics). Coarse snapshots in a capped ring buffer. Done
       2026-08-07 (`1.2`), 16 tests, 19 mutations caught.

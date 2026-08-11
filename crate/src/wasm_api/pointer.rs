@@ -43,16 +43,22 @@
 //! event, none per frame — and every length in it is already in the document's
 //! display unit, because the whole point of showing it is that it is the number
 //! the user would type (`1.7`).
+//!
+//! **And the same move tells the session which way that band points** (`1.10`,
+//! [`App::sync_aim`]), which is what makes the number the user would type an
+//! answer: a bare `3.5` at a point prompt is 3.5 along the band. The direction
+//! goes *in* on the event that computed it, exactly as the readout comes out on
+//! it — one delta, one crossing, and the band the status bar states is the band
+//! the keyboard walks.
 
 use glam::{DVec2, DVec3};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::camera::Ray;
-use crate::command::acquire::{ndc_from_pixels, Acquired, PointerView};
+use crate::command::acquire::{aim_direction, ndc_from_pixels, Acquired, PointerView, Readout};
 use crate::command::session::{self, Answer};
 use crate::geometry::draw::{entry_corners, entry_for, holds_object, DocumentSolid};
-use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
 use crate::model::{DrawnCurve, DrawnCurveId, ElementId};
 use crate::pick::{
@@ -218,6 +224,11 @@ impl App {
         } else {
             None
         };
+        // Re-seated with the preview, and for the same reason: `answer` moved
+        // `last_point`, so the band this pick left behind runs from the point
+        // just taken to the same cursor. Without it a typed distance after a
+        // click would be refused until the user nudged the mouse (`1.10`).
+        self.sync_aim();
     }
 
     /// Resolve a pointer position, in device pixels within the viewport, to the
@@ -266,66 +277,57 @@ impl App {
     /// nothing to confirm: no command running, or the pointer above the horizon
     /// with no snap in range.
     ///
-    /// **The conversions happen here, and the chrome does none.** The frame is
-    /// the CPlane's and the unit is the document's, because those two are what
-    /// `Session::place` reads an unprefixed typed coordinate in
+    /// **The conversions do not happen here, and the chrome does none either.**
+    /// The frame is the CPlane's and the unit is the document's, because those
+    /// two are what `Session::place` reads an unprefixed typed coordinate in
     /// (`crate/src/command/session.rs#fn place`), and a readout that showed a
     /// world metre while the keyboard took a CPlane millimetre would confirm
-    /// the wrong pick with a confident number.
+    /// the wrong pick with a confident number. All three — the frame change, the
+    /// unit conversion and the angle convention — are
+    /// `crate/src/command/acquire.rs#pub fn measure`, where `cargo test` reaches
+    /// them; `1.10` moved them there, because a `#[cfg(target_arch = "wasm32")]`
+    /// module compiles no test of its own (**D40**) and until then the angle
+    /// convention was pinned by nothing.
     ///
-    /// D40 is the reason this is as thin as it is: every step is a call into a
-    /// tested pure function — `CPlane::from_world`, `Unit::convert_from_metres`,
-    /// [`App::plan_angle`]'s two lines — because a `#[cfg(target_arch =
-    /// "wasm32")]` module compiles no test of its own.
+    /// What is left here is what only this file can do: read the document's
+    /// display unit and build the JS object.
     pub(super) fn pointer_readout(&self) -> Option<PointerReadout> {
         let point = self.preview?.point();
         let unit = self.state.document.display_unit();
-        let cplane = self.session.cplane();
-        let local = cplane.from_world(point);
-        let position = DVec3::new(
-            unit.convert_from_metres(local.x, 1),
-            unit.convert_from_metres(local.y, 1),
-            unit.convert_from_metres(local.z, 1),
+        let readout = Readout::measure(
+            point,
+            self.session.last_point(),
+            self.session.cplane(),
+            unit,
+            &self.tol,
         );
-        let base = self.session.last_point();
-        // Measured in world metres and converted once, rather than from the
-        // CPlane components: a frame change is a rotation and a translation, so
-        // the two agree in exact arithmetic and the world pair is the one that
-        // is exactly the band on screen.
-        let distance = base.map(|base| unit.convert_from_metres(base.distance(point), 1));
-        let angle =
-            base.and_then(|base| Self::plan_angle(cplane.from_world(base), local, &self.tol));
         Some(PointerReadout::new(
-            position,
+            readout.position(),
             unit.abbreviation(),
-            distance,
-            angle,
+            readout.distance(),
+            readout.angle(),
         ))
     }
 
-    /// The direction from `from` to `to` **in the construction plane**, in
-    /// degrees counter-clockwise from its X axis, or `None` when there is no
-    /// direction to state.
+    /// Tell the session which way the rubber band points, so that a typed bare
+    /// number is a distance along it (`1.10`).
     ///
-    /// Both arguments are already CPlane-local and in metres, so the in-plane
-    /// components are `x` and `y` and the tolerance test is a length in the
-    /// unit `Tolerance` is expressed in. Dropping `z` is what makes this the
-    /// angle the command line means: `Session::resolve_polar` builds `<45` as
-    /// `(d cos, d sin, 0)` in the frame's own XY, so a point above the plane has
-    /// the same angle as its projection, and is reached with a different `z`
-    /// rather than a different angle.
-    fn plan_angle(from: DVec3, to: DVec3, tol: &Tolerance) -> Option<f64> {
-        let delta = to - from;
-        let planar = DVec2::new(delta.x, delta.y);
-        if tol.near_zero(planar.length()) {
-            return None;
-        }
-        let degrees = planar.y.atan2(planar.x).to_degrees().rem_euclid(360.0);
-        // `rem_euclid` can round *up* to its divisor for a tiny negative input
-        // — `(-1e-16f64).rem_euclid(360.0)` is `360.0` — which is one tick
-        // outside the half-open range this promises. Folded rather than left,
-        // so a cursor a hair below the X axis reads `0` and not `360`.
-        Some(if degrees >= 360.0 { 0.0 } else { degrees })
+    /// **Called wherever this file writes [`App::preview`], and derived from it
+    /// rather than from a second acquisition**: the band the user is typing
+    /// along has to be the band on screen, and a second snap query per pointer
+    /// event could answer differently from the marker already drawn — the same
+    /// rule [`App::pointer_readout`] follows, for the same reason.
+    ///
+    /// It therefore costs no ray cast and nothing per frame (invariant 6): one
+    /// subtraction and one normalisation on the pointer event that had already
+    /// resolved the point. `None` — no preview, no base point, or a delta too
+    /// short to have a direction — is a session that refuses a typed number and
+    /// says what would supply one.
+    fn sync_aim(&mut self) {
+        let direction = self.preview.and_then(|acquired| {
+            aim_direction(self.session.last_point()?, acquired.point(), &self.tol)
+        });
+        self.session.set_aim(direction);
     }
 
     /// The pointer as a ray in **model** space, from device pixels.
@@ -851,6 +853,14 @@ impl Aurora {
     ///
     /// A caller that wants only the preview may still ignore the value; it owns
     /// no wasm memory and needs no `free()`.
+    ///
+    /// **It also arms aim-and-type** (`1.10`): the direction this move resolved
+    /// is handed to the session ([`App::sync_aim`]), so typing a bare number at
+    /// the command line answers with the point that far along the band. A
+    /// chrome that never calls this — or one that has called
+    /// [`Aurora::clear_pointer`] since — leaves the session with no band, and a
+    /// typed number is refused with a sentence saying so rather than resolved
+    /// against a stale direction.
     #[wasm_bindgen(js_name = pointerMove)]
     pub fn pointer_move(&self, x_px: f64, y_px: f64) -> Option<PointerReadout> {
         let mut app = self.inner.borrow_mut();
@@ -863,9 +873,14 @@ impl Aurora {
         app.hover = hover;
         if app.session.mode() != session::Mode::AwaitingPoint {
             app.preview = None;
+            app.sync_aim();
             return None;
         }
         app.preview = app.acquire_at(x_px, y_px);
+        // The band the readout below states is the band a typed number walks
+        // (`1.10`): one delta, computed once, told to the session and reported
+        // to the chrome, so the two cannot disagree.
+        app.sync_aim();
         app.pointer_readout()
     }
 
@@ -1012,7 +1027,13 @@ impl Aurora {
     /// model as though it were geometry.
     #[wasm_bindgen(js_name = clearPointer)]
     pub fn clear_pointer(&self) {
-        self.inner.borrow_mut().preview = None;
+        let mut app = self.inner.borrow_mut();
+        app.preview = None;
+        // The band goes with the preview: with the cursor off the canvas there
+        // is nothing to aim along, so a typed bare number is refused with the
+        // sentence that says why rather than resolved along a direction the
+        // user can no longer see (`1.10`).
+        app.sync_aim();
     }
 
     /// The selection's **anchor** object, or `undefined` when no object is
@@ -1141,6 +1162,7 @@ impl Aurora {
         // snap to changed too. Dropped rather than recomputed: this call has no
         // pointer position, and the next move re-acquires.
         app.preview = None;
+        app.sync_aim();
     }
 
     /// Is this kind of object snap armed?

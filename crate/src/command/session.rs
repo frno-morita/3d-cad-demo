@@ -6,6 +6,9 @@
 //! layer that holds the state each one needs:
 //!
 //! - **Relative points** resolve against [`Session::last_point`].
+//! - **Typed distances** (`3.5` at a point prompt) resolve along the rubber
+//!   band — [`Session::last_point`] plus the length, down the direction
+//!   [`Session::set_aim`] was last told (`1.10`).
 //! - **CPlane points** resolve through the active [`CPlane`].
 //! - **Abbreviated option keys** resolve against the running command's option
 //!   list, via [`super::registry::Registry::resolve_option`].
@@ -54,13 +57,35 @@
 //!
 //! - **An angle with no distance** (`<45`). The parser calls this a valid partial
 //!   input, and it is — angle locked, length dragged — but the length comes from
-//!   a cursor this layer cannot see. Phase 3's direction lock is where it starts
-//!   meaning something.
-//! - **A bare number at a point prompt.** Same reason: it is a length along a
-//!   locked direction, and there is no direction yet.
+//!   a cursor this layer cannot see. **Still reserved after `1.10`**, and
+//!   deliberately: the sibling reservation below was redeemed because the
+//!   *direction* can be handed in as one vector per pointer event, while this
+//!   one needs the cursor's *position* while the angle is held, which is a
+//!   different seam and a live constraint rather than a resolution.
+//! - **A negative distance at a point prompt** (`-3`). It has an obvious
+//!   reading — three metres the other way — and Rhino's is not certain to be
+//!   that one, so it is refused and reserved (**D12**: accepting a form later
+//!   is backwards-compatible, withdrawing one is not). `0` is accepted and
+//!   answers with the base point.
 //! - **A command name typed while another command is running.** Rhino nests
 //!   commands; doing that needs a session stack, and a stack that has to
 //!   unwind correctly is not something to bolt on beside an untested one.
+//!
+//! ## What was reserved and is now redeemed
+//!
+//! **A bare number at a point prompt** was refused here until `1.10` — "a length
+//! along a locked direction, and there is no direction yet". Phase 3 built the
+//! direction: `3.4`'s acquisition loop resolves the pointer to a snapped,
+//! constrained point every move, and the delta from [`Session::last_point`] to
+//! it is the rubber band on screen. So the reservation is spent, and typing
+//! `3.5` at a point prompt is Rhino's aim-and-type: the point 3.5 along the band
+//! (in the display unit, `1.7`).
+//!
+//! **The direction is told, never looked up** — [`Session::set_aim`], the same
+//! seam and the same reason as [`Session::set_display_unit`]: this module holds
+//! no camera, no snapper and no pointer, and every rule in it stays testable
+//! without one. It is stored against the base point it was measured from, so a
+//! band belonging to an older `last_point` is not spent on a newer one.
 
 use super::parser::{self, Angle, Frame, Length, Origin, ParseError, ParsedInput};
 use super::registry::{CommandId, Match, Registry, Resolution};
@@ -109,8 +134,12 @@ impl fmt::Display for Mode {
 ///
 /// Kept separate from [`Mode`] even though the mapping is currently one to one:
 /// `Mode` includes states no prompt can be in (`Idle`, `Running`), and a future
-/// `Expect` — a point with a locked direction, which also takes a bare number —
-/// lands on an existing mode rather than adding one.
+/// `Expect` lands on an existing mode rather than adding one. `1.10` is the
+/// worked example of why that separation was worth keeping — "a point prompt
+/// that also takes a bare number" turned out to need **no** new variant at all,
+/// because the direction is state the session is told rather than a different
+/// question being asked, so a prompt built before the row still accepts the
+/// distance and no producer was touched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Expect {
     /// A point, in any frame or origin the parser recognises.
@@ -366,6 +395,21 @@ pub enum SessionError {
     NoLastPoint,
     /// `<45` with no distance. Valid input, no meaning yet — see the module docs.
     AngleWithoutDistance,
+    /// A bare number at a point prompt with no rubber band to walk along
+    /// (`1.10`): the first pick of a command, or a pointer that has never been
+    /// over the canvas.
+    ///
+    /// **The refusal that survived the reservation**, and its message says what
+    /// supplies a direction rather than only that this one was not expected —
+    /// the old wording ("expected a point, found `3.5`") described the input,
+    /// which is the half the user could already see.
+    DistanceWithoutDirection,
+    /// A negative distance along the band (`-3`). Reserved rather than read as
+    /// "three the other way" — see the module docs (**D12**).
+    NegativeDistance {
+        /// What was typed.
+        text: String,
+    },
     /// A length that is finite as typed and not finite in metres: `1e308` under
     /// a kilometre document (`1.7`).
     ///
@@ -412,6 +456,12 @@ impl fmt::Display for SessionError {
             }
             Self::NoLastPoint => f.write_str("a relative point needs a previous point"),
             Self::AngleWithoutDistance => f.write_str("an angle alone needs a distance"),
+            Self::DistanceWithoutDirection => {
+                f.write_str("a distance needs a direction: pick a point, then aim with the pointer")
+            }
+            Self::NegativeDistance { text } => {
+                write!(f, "`{text}` is negative; aim the other way instead")
+            }
             Self::LengthOutOfRange { text } => {
                 write!(f, "`{text}` is too large to be a length")
             }
@@ -462,6 +512,22 @@ pub struct PromptState {
     pub error: Option<String>,
 }
 
+/// The rubber band as last reported: the base point it was measured from, and
+/// the unit direction it points in (`1.10`).
+///
+/// **Both halves, because a direction alone cannot be told from a stale one.**
+/// The base is compared against [`Session::last_point`] by exact equality, which
+/// is identity rather than geometry: the two are copies of the same `DVec3`
+/// unless a point has been taken since, and a band measured from a point that is
+/// no longer the base is not this band. That is what stops a typed distance
+/// spending a direction aimed during the *previous* command — `last_point`
+/// outlives a command, and the band does not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Aim {
+    from: DVec3,
+    direction: DVec3,
+}
+
 /// The running command and what has been collected for it.
 #[derive(Clone, Debug)]
 struct Active {
@@ -472,9 +538,12 @@ struct Active {
 
 /// The modal command line.
 ///
-/// Owns the registry, the active construction plane, the last point and the
-/// display unit, because those are exactly the four pieces of state input
-/// resolution needs. It does **not** own a `Document`: the caller applies
+/// Owns the registry, the active construction plane, the last point, the
+/// display unit and the rubber band's direction, because those are exactly the
+/// five pieces of state input resolution needs — and the last two are *told*
+/// to it ([`Session::set_display_unit`], [`Session::set_aim`]) rather than read
+/// off a document or a pointer it deliberately does not hold.
+/// It does **not** own a `Document`: the caller applies
 /// changes and tells this module the one document fact resolution needs, which
 /// is what keeps the whole module testable without one.
 #[derive(Clone, Debug)]
@@ -485,6 +554,7 @@ pub struct Session {
     active: Option<Active>,
     last_command: Option<CommandId>,
     last_point: Option<DVec3>,
+    aim: Option<Aim>,
     message: String,
     candidates: Vec<String>,
     error: Option<String>,
@@ -510,6 +580,7 @@ impl Session {
             active: None,
             last_command: None,
             last_point: None,
+            aim: None,
             message: String::new(),
             candidates: Vec::new(),
             error: None,
@@ -567,6 +638,46 @@ impl Session {
     /// command line — a click, a snap, a gumball drag.
     pub fn set_last_point(&mut self, point: DVec3) {
         self.last_point = Some(point);
+    }
+
+    /// Tell the session which way the rubber band points, so a typed bare number
+    /// is a distance along it (`1.10`).
+    ///
+    /// **Told, not looked up**, exactly as [`Session::set_display_unit`] is and
+    /// for the same reason: the direction comes from the pointer, and a module
+    /// that could see the pointer could not be tested without one. The boundary
+    /// computes it once per pointer event — `command/acquire.rs#fn
+    /// aim_direction`, over the point [`Acquire`](super::acquire::Acquire)
+    /// already resolved for the preview — so this costs no acquisition of its
+    /// own and nothing crosses per frame (invariant 6).
+    ///
+    /// `None` is "there is no band": no command asking for a point, the pointer
+    /// off the canvas, or a delta too short to have a direction. Anything that
+    /// cannot be normalised — a zero, a NaN, a magnitude outside the squaring
+    /// range — is stored as `None` too rather than kept as a direction that
+    /// would place a point somewhere arbitrary; the rule is
+    /// `kernel::tol::unit`'s, and re-running it here means a caller passing an
+    /// unnormalised delta gets the same answer as one passing a unit vector.
+    ///
+    /// The band is recorded against the **current** [`Session::last_point`], so
+    /// it stops applying the moment another point is taken by any other route —
+    /// see [`Aim`]. With no last point there is nothing to measure from, and the
+    /// call is stored as `None`.
+    pub fn set_aim(&mut self, direction: Option<DVec3>) {
+        self.aim = match (
+            self.last_point,
+            direction.and_then(crate::kernel::tol::unit),
+        ) {
+            (Some(from), Some(direction)) => Some(Aim { from, direction }),
+            _ => None,
+        };
+    }
+
+    /// The direction a typed distance would run along — `None` when there is no
+    /// live band, including when the one last reported belongs to an older
+    /// [`Session::last_point`].
+    pub fn aim(&self) -> Option<DVec3> {
+        self.live_aim().map(|aim| aim.direction)
     }
 
     /// The command that ran most recently, whether it completed or was cancelled.
@@ -794,9 +905,11 @@ impl Session {
                     Ok(metres) => self.answer(Answer::Number(metres)),
                     Err(error) => self.reject(error),
                 },
-                // A number at a point prompt is a length along a locked
-                // direction. There is no direction yet -- see the module docs.
-                _ => self.reject(SessionError::Unexpected {
+                // A number at a point prompt is a length along the rubber
+                // band's direction -- Rhino's aim-and-type, and the reservation
+                // `1.1` left that `1.10` redeems. See the module docs.
+                Expect::Point => self.answer_distance(length, text),
+                Expect::Keyword => self.reject(SessionError::Unexpected {
                     expected: expect,
                     text: text.trim().to_string(),
                 }),
@@ -981,6 +1094,53 @@ impl Session {
         let (sin, cos) = angle.radians().sin_cos();
         let local = DVec3::new(distance * cos, distance * sin, 0.0);
         self.place(local, frame, origin)
+    }
+
+    /// Aim-and-type (`1.10`): a bare number at a point prompt is a distance
+    /// along the rubber band, from the point the band starts at.
+    ///
+    /// **No frame and no origin are involved**, which is why this is not a call
+    /// to [`Session::place`]: the direction arrived as a *world* vector with
+    /// every constraint already applied by the acquisition loop, so an Ortho'd
+    /// band walks its axis and a CPlane rotation is already in the vector.
+    /// Re-deriving either here would be a second copy of a rule that lives in
+    /// `command/acquire.rs` and `command/constraint.rs`.
+    ///
+    /// The length is [`Session::metres`]'s, so `3500` under a millimetre
+    /// document is 3.5 m and `3500mm` still is (`1.7`) — a typed distance reads
+    /// exactly like every other typed length, which is the whole of this row's
+    /// `1.7` dependency.
+    ///
+    /// **The band is re-seated on the point just taken.** The cursor has not
+    /// moved, so the direction from the new base to it is the one just spent,
+    /// and typing `3.5` twice walks two spans — Rhino's behaviour, and it costs
+    /// nothing to hold because the next pointer move overwrites it anyway.
+    fn answer_distance(&mut self, length: Length, text: &str) -> Reply {
+        let Some(aim) = self.live_aim() else {
+            return self.reject(SessionError::DistanceWithoutDirection);
+        };
+        let distance = match self.metres(length) {
+            Ok(metres) => metres,
+            Err(error) => return self.reject(error),
+        };
+        if distance < 0.0 {
+            return self.reject(SessionError::NegativeDistance {
+                text: text.trim().to_string(),
+            });
+        }
+        let point = aim.from + aim.direction * distance;
+        let reply = self.answer_point(point);
+        self.aim = Some(Aim {
+            from: point,
+            direction: aim.direction,
+        });
+        reply
+    }
+
+    /// The band, if the one last reported is still the one hanging off
+    /// [`Session::last_point`]. See [`Aim`] for why the base is compared.
+    fn live_aim(&self) -> Option<Aim> {
+        self.aim.filter(|aim| Some(aim.from) == self.last_point)
     }
 
     fn start(&mut self, id: CommandId) -> Reply {
@@ -1321,6 +1481,212 @@ mod tests {
         ));
     }
 
+    // -- aim and type: a bare number is a distance along the band (`1.10`) --
+
+    /// The base point every aim-and-type test measures from. Away from the
+    /// origin in all three components, so a resolution that dropped the base or
+    /// re-framed the direction lands somewhere visibly wrong.
+    const BASE: DVec3 = DVec3::new(1.0, 2.0, 3.0);
+
+    /// A session at a point prompt with [`BASE`] taken and a band aimed along
+    /// `direction` — the state the pointer leaves behind on every move while a
+    /// command is asking for its second point.
+    fn aiming(direction: DVec3) -> Session {
+        let mut session = session();
+        session.set_last_point(BASE);
+        session.set_aim(Some(direction));
+        assert!(matches!(input(&mut session, "Line"), Reply::Started(_)));
+        assert!(session.ask(Prompt::point("Next point of line")));
+        session
+    }
+
+    /// **The row.** Aim with the pointer, type the length: the answer is the
+    /// point that far along the band, and it becomes the last point like any
+    /// other pick.
+    #[test]
+    fn a_typed_number_walks_the_band() {
+        let mut session = aiming(DVec3::Y);
+        let point = answered_point(&mut session, "4");
+        assert!(close(point, BASE + 4.0 * DVec3::Y), "{point}");
+        assert_eq!(session.last_point(), Some(point));
+    }
+
+    /// The direction is a **world** vector with the constraints already in it,
+    /// so the CPlane does not get a second say: aiming along world X under a
+    /// rotated plane walks world X, not the plane's.
+    ///
+    /// This is what makes `Session::answer_distance` not a call to
+    /// `Session::place` — a frame applied here would be `command/acquire.rs`'s
+    /// rotation applied twice.
+    #[test]
+    fn the_band_is_walked_in_world_space_whatever_the_cplane_is() {
+        let cplane = rotated();
+        let mut session = aiming(DVec3::X);
+        session.set_cplane(cplane);
+        let point = answered_point(&mut session, "5");
+        assert!(close(point, BASE + 5.0 * DVec3::X), "{point}");
+        assert!(
+            !close(point, BASE + 5.0 * cplane.x_axis()),
+            "the plane's X axis is a different direction, and not this one"
+        );
+    }
+
+    /// Whatever length the caller's delta had, the distance typed is the
+    /// distance walked: the session normalises what it is told, so a boundary
+    /// that hands over a raw base-to-pointer delta cannot scale every typed
+    /// number by the cursor's distance.
+    #[test]
+    fn the_band_direction_is_normalised_whatever_the_caller_passes() {
+        let mut long = aiming(DVec3::Y * 7.0);
+        let mut unit = aiming(DVec3::Y);
+        assert_eq!(long.aim(), unit.aim());
+        assert!(close(
+            answered_point(&mut long, "4"),
+            answered_point(&mut unit, "4")
+        ));
+    }
+
+    /// A typed distance is a typed length (`1.7`): unsuffixed it reads in the
+    /// display unit, suffixed it is not converted twice. Without this the row
+    /// would ship the 1000x trap a second way.
+    #[test]
+    fn a_typed_distance_reads_in_the_display_unit() {
+        let mut session = aiming(DVec3::Y);
+        session.set_display_unit(Unit::Millimetre);
+        let bare = answered_point(&mut session, "3500");
+        assert!(
+            close(bare, BASE + 3.5 * DVec3::Y),
+            "3500 under a millimetre document is 3.5 m, got {bare}"
+        );
+
+        let mut suffixed = aiming(DVec3::Y);
+        suffixed.set_display_unit(Unit::Millimetre);
+        assert!(close(answered_point(&mut suffixed, "3500mm"), bare));
+    }
+
+    /// No band, no distance — and the message names what would supply one.
+    /// Refusing must not consume the prompt: the user is still being asked for
+    /// the same point.
+    #[test]
+    fn a_typed_distance_needs_a_band() {
+        // A direction with nothing to measure it from is not a band.
+        let mut no_point = session();
+        no_point.set_aim(Some(DVec3::Y));
+        assert_eq!(no_point.aim(), None);
+        awaiting_point(&mut no_point);
+        assert_eq!(
+            input(&mut no_point, "4"),
+            Reply::Rejected(SessionError::DistanceWithoutDirection)
+        );
+        assert_eq!(no_point.mode(), Mode::AwaitingPoint);
+
+        // And a base point with no direction is not one either.
+        let mut no_aim = session();
+        no_aim.set_last_point(BASE);
+        awaiting_point(&mut no_aim);
+        assert_eq!(
+            input(&mut no_aim, "4"),
+            Reply::Rejected(SessionError::DistanceWithoutDirection)
+        );
+    }
+
+    /// A band hangs off the point it was measured from, so taking a point by any
+    /// other route retires it. Without this, `last_point` outliving a command
+    /// would let the *previous* command's aim place a point in the next one,
+    /// with no rubber band on screen to explain where it went.
+    #[test]
+    fn a_band_from_an_older_point_is_not_spent_on_a_newer_one() {
+        let mut session = aiming(DVec3::Y);
+        answered_point(&mut session, "w9,9,9");
+        assert_eq!(session.aim(), None, "the band was measured from elsewhere");
+        assert!(session.ask(Prompt::point("Next point of line")));
+        assert_eq!(
+            input(&mut session, "4"),
+            Reply::Rejected(SessionError::DistanceWithoutDirection)
+        );
+    }
+
+    /// The cursor has not moved, so the band still points the same way from the
+    /// point just taken: typing `4` twice walks two spans. Rhino's behaviour,
+    /// and the reason the band is re-seated rather than cleared.
+    #[test]
+    fn a_second_typed_distance_continues_along_the_band() {
+        let mut session = aiming(DVec3::Y);
+        answered_point(&mut session, "4");
+        assert!(session.ask(Prompt::point("Next point of line")));
+        let second = answered_point(&mut session, "4");
+        assert!(close(second, BASE + 8.0 * DVec3::Y), "{second}");
+    }
+
+    /// A negative distance is refused and reserved (**D12**): "three the other
+    /// way" is an obvious reading and not certainly the right one, and a form
+    /// accepted later breaks nobody. Zero is accepted and answers the base
+    /// point, which is what "no distance along the band" means.
+    #[test]
+    fn a_negative_distance_is_refused_and_reserved() {
+        let mut session = aiming(DVec3::Y);
+        assert_eq!(
+            input(&mut session, "-3"),
+            Reply::Rejected(SessionError::NegativeDistance {
+                text: "-3".to_string()
+            })
+        );
+        assert_eq!(session.mode(), Mode::AwaitingPoint);
+        assert_eq!(session.last_point(), Some(BASE), "and nothing was taken");
+
+        let zero = answered_point(&mut session, "0");
+        assert!(close(zero, BASE), "{zero}");
+    }
+
+    /// A delta with no usable direction leaves no band at all, rather than a
+    /// direction that would place the point somewhere arbitrary. The rule is
+    /// `kernel::tol::unit`'s; what is asserted here is that this module runs it.
+    #[test]
+    fn a_direction_that_cannot_be_normalised_leaves_no_band() {
+        for bad in [
+            DVec3::ZERO,
+            DVec3::new(f64::NAN, 0.0, 0.0),
+            DVec3::new(f64::INFINITY, 0.0, 0.0),
+        ] {
+            let mut session = aiming(bad);
+            assert_eq!(session.aim(), None, "{bad} is not a direction");
+            assert_eq!(
+                input(&mut session, "4"),
+                Reply::Rejected(SessionError::DistanceWithoutDirection)
+            );
+        }
+    }
+
+    /// The status bar's angle and the command line's `<45` are the same
+    /// convention, asserted against the resolver itself rather than by reading
+    /// both: `command/acquire.rs#fn plan_angle` measures in the CPlane's XY from
+    /// its X axis counter-clockwise, which is exactly how
+    /// [`Session::resolve_polar`] builds the point. `1.9` could not make this
+    /// check, because the angle then lived in a `#[cfg(target_arch = "wasm32")]`
+    /// module where no test compiles (**D40**).
+    #[test]
+    fn the_readout_angle_agrees_with_typed_polar_input() {
+        let cplane = rotated();
+        let tol = Tolerance::default();
+        for degrees in [0.0, 30.0, 45.0, 90.0, 180.0, 270.5] {
+            let mut session = session();
+            session.set_cplane(cplane);
+            session.set_last_point(BASE);
+            awaiting_point(&mut session);
+            let point = answered_point(&mut session, &format!("r7.5<{degrees}"));
+            let angle = crate::command::acquire::plan_angle(
+                cplane.from_world(BASE),
+                cplane.from_world(point),
+                &tol,
+            )
+            .expect("7.5 m is a direction");
+            assert!(
+                (angle - degrees).abs() <= 1e-9,
+                "typed {degrees}, read back {angle}"
+            );
+        }
+    }
+
     // -- the display unit (`1.7`) ------------------------------------------
 
     /// A session told `unit`, running `Line`, at a number prompt.
@@ -1523,16 +1889,16 @@ mod tests {
         );
     }
 
+    /// The kinds still do not mix — with one change since `1.10`: a number at a
+    /// point prompt is no longer "not a point", it is a distance along a band
+    /// that is not there yet, and the message says so.
     #[test]
-    fn a_number_is_refused_at_a_point_prompt_and_a_point_at_a_number_prompt() {
+    fn a_number_needs_a_band_at_a_point_prompt_and_a_point_is_refused_at_a_number_prompt() {
         let mut session = session();
         awaiting_point(&mut session);
         assert_eq!(
             input(&mut session, "5"),
-            Reply::Rejected(SessionError::Unexpected {
-                expected: Expect::Point,
-                text: "5".to_string()
-            })
+            Reply::Rejected(SessionError::DistanceWithoutDirection)
         );
         session.ask(Prompt::number("Height"));
         assert_eq!(
