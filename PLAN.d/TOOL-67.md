@@ -1,4 +1,4 @@
-### TOOL-67 — a conflicted `land` is finishable by the agent that hit it (promotes IDEA-189; user-ordered "Do fixes/actions", 2026-08-11)
+### TOOL-67 — a conflicted `land` is finishable by the agent that hit it (promotes IDEA-189; user-ordered "Do fixes/actions", 2026-08-11) … done 2026-08-11
 
 **Evidence — one session, five manual interventions.** `1.11` finished green,
 committed, and could not land: `1.7` had appended to the tail of
@@ -80,3 +80,34 @@ dirty tree, missing marker, and the five-loss race report.
 session's commits, replayed, regated, published — so put the continue/regate
 half behind a named function rather than inline in `land`, and a queue runner
 calls it instead of reimplementing it.
+
+**What shipped (2026-08-11).** All of the above, plus one thing the brief did
+not anticipate. `land` stops the replay in the tree and names the conflicted
+files, the two ways out, and why `git rebase` is not one of them;
+`land --continue` refuses while conflict markers remain, otherwise stages the
+resolution itself (`git add` is the only verb needed once the markers are
+gone), drives `rebase --continue` with **no editor at all** — the brief's
+measured `GIT_EDITOR=true`, plus `GIT_SEQUENCE_EDITOR` and `-c core.editor` so
+no environment can reintroduce vim — stops again on a later commit that
+conflicts, skips one the resolution emptied, then re-gates and pushes;
+`land --abort` restores exactly the state the old abort imposed. `commit`,
+`done` and a plain `land` all refuse mid-replay, naming the two ways out:
+`git commit` there folds the resolution into a rebase git is still driving,
+and a gate over a half-applied merge measures nothing. The publish half is
+`land_replay_and_push()`, which is the named function the D12 note asks for.
+
+The unanticipated part is the **regate debt**. D65's regate had been a
+consequence of *this command having rebased*, so a resolution that also left
+an unrelated file dirty — resolve, `commit`, `land` again — would have pushed
+an untested combination with no rebase in the final land to trigger a gate.
+The debt is now a file in the per-worktree git dir, written when a replay
+stops and cleared only by a green regate or by `--abort`, so it survives as
+many commands as the agent needs.
+
+`.gitattributes` (new file) gives `PLAN.d/*.md` and `SESSIONS.d/*.md`
+`merge=union`, scoped exactly as the brief argues and measured both ways: the
+union case rebases clean and keeps both blocks in order, the same fixture
+without the file conflicts. `task_selftest.sh` covers the conflict path end to
+end — stop, guards, marker refusal, abort-restores, resolve-and-continue with
+its regate and push, and the union merge — 969 checks pass, and a deliberately
+regressed copy of `task.sh` (conflict aborts again) turns 26 of them red.

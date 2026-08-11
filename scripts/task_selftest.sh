@@ -3485,6 +3485,14 @@ write_idea_rows "$COMMITBOX/.aurora" 'IDEA-1|open|tester|an idea|-'
 # whole-tree commit picks up.
 printf '%s\n' '.aurora/session/' 'board.git/' 'target/' '.citations-fail' \
   > "$COMMITBOX/.gitignore"
+# The REAL .gitattributes, taken from beside the script under test for
+# SCRIPT_UNDER_TEST's reason: the union-merge case below asserts what the
+# repo's own file does at a land, not what a copy of it in this suite would.
+# Absent (an older checkout, a bare script under test), the case skips itself.
+ATTRS_UNDER_TEST="$(dirname "$SCRIPT_UNDER_TEST")/../.gitattributes"
+if [[ -f "$ATTRS_UNDER_TEST" ]]; then
+  cp "$ATTRS_UNDER_TEST" "$COMMITBOX/.gitattributes"
+fi
 
 # A REAL green crate, unlike the loose .rs fixtures beside it (none of which
 # lib.rs declares, so cargo never reads them): the workspace/land cases below
@@ -3950,8 +3958,8 @@ else
   OUT=""; STATUS=0; fail "history is linear: the first land is an ancestor of the second"
 fi
 
-section "land: a CONFLICT refuses cleanly -- the rebase is aborted, the"
-echo    "workspace HEAD is untouched, and the board does not move"
+section "land: --continue and --abort are usage errors when NO replay is"
+echo    "stopped, and an unknown flag never falls through into the caller slot"
 
 wsp workspace U corona.20260809-000000-aaa
 WS_U="$WS_PATH"
@@ -3961,6 +3969,20 @@ printf 'U version\n' > "$WS_U/crate/src/f.rs"
 printf 'F version\n' > "$WS_F/crate/src/f.rs"
 cbox claim U corona.20260809-000000-aaa
 cbox claim F substorm.20260809-000000-sss
+
+wbox "$WS_U" land U corona.20260809-000000-aaa --continue
+expect_status 2 "--continue with nothing in progress"
+expect_out "nothing to continue" "says so"
+wbox "$WS_U" land U corona.20260809-000000-aaa --abort
+expect_status 2 "--abort with nothing in progress"
+expect_out "nothing to abort" "says so"
+wbox "$WS_U" land U corona.20260809-000000-aaa --nonsense
+expect_status 2 "an unknown flag is a usage error"
+expect_out "unknown flag" "named as one"
+
+section "land: a CONFLICT STOPS IN THE TREE (TOOL-67) -- the conflicted files"
+echo    "are left for the agent to edit, the board does not move, and the way"
+echo    "out is two task.sh commands, never the git rebase agents are denied"
 
 wbox "$WS_U" commit U corona.20260809-000000-aaa -m "u wip"
 wbox "$WS_U" land U corona.20260809-000000-aaa
@@ -3973,13 +3995,132 @@ F_HEAD_BEFORE="$(cenv git -C "$WS_F" rev-parse HEAD)"
 TIP_BEFORE="$(btip)"
 wbox "$WS_F" land F substorm.20260809-000000-sss
 expect_status 1 "the conflicting land refuses"
-expect_out "CONFLICTS" "naming the conflict"
-expect_out "rebase" "and the by-hand recovery"
+expect_out "CONFLICT" "naming the conflict"
+expect_out "crate/src/f.rs" "and the file that is the agent's to resolve"
+expect_out "land F substorm.20260809-000000-sss --continue" "pointing at the flow that finishes it"
+expect_out "land F substorm.20260809-000000-sss --abort" "and at the one that undoes it"
+expect_out "denied to agents" "saying why git rebase is not the answer"
+expect_eq "$(btip)" "$TIP_BEFORE" "the board did not move"
+OUT="$(cenv git -C "$WS_F" status --porcelain)"; STATUS=0
+expect_out "UU crate/src/f.rs" "the replay is STOPPED, with the file unmerged in the index"
+if grep -q '^<<<<<<< ' "$WS_F/crate/src/f.rs" && grep -q '^>>>>>>> ' "$WS_F/crate/src/f.rs"; then
+  pass "and both sides are in the working file, where Edit can reach them"
+else
+  OUT="$(cat "$WS_F/crate/src/f.rs")"; STATUS=0
+  fail "and both sides are in the working file, where Edit can reach them"
+fi
+
+section "mid-replay, the commands that would make it worse REFUSE and name"
+echo    "the two ways out: commit would fold the resolution into git's own"
+echo    "rebase, done would gate a half-applied merge, land would publish it"
+
+wbox "$WS_F" commit F substorm.20260809-000000-sss -m "on top of a replay"
+expect_status 1 "commit refuses mid-replay"
+expect_out "replay" "naming the state"
+expect_out "--abort" "and the way out"
+wbox "$WS_F" "done" F substorm.20260809-000000-sss
+expect_status 1 "done refuses mid-replay, before spending the gate"
+expect_out "replay" "naming the state"
+wbox "$WS_F" land F substorm.20260809-000000-sss
+expect_status 1 "a plain land re-run refuses mid-replay"
+expect_out "mid-replay" "naming the state"
+expect_out "crate/src/f.rs" "and still listing what is left to resolve"
+
+wbox "$WS_F" land F substorm.20260809-000000-sss --continue
+expect_status 1 "--continue refuses while conflict markers remain"
+expect_out "conflict markers" "naming exactly that"
+expect_out "crate/src/f.rs" "in the file that still holds them"
+
+section "land --abort: the tree goes back where the old abort-on-conflict"
+echo    "left it -- HEAD untouched, nothing half-rebased, nothing landed"
+
+wbox "$WS_F" land F substorm.20260809-000000-sss --abort
+expect_status 0 "the abort succeeds"
+expect_out "ABORTED" "and says so"
 expect_eq "$(cenv git -C "$WS_F" rev-parse HEAD)" "$F_HEAD_BEFORE" \
-  "the workspace HEAD is untouched (the rebase was aborted)"
-expect_eq "$(btip)" "$TIP_BEFORE" "and the board did not move"
+  "the workspace HEAD is back where it was"
+expect_eq "$(btip)" "$TIP_BEFORE" "and the board still did not move"
 OUT="$(cenv git -C "$WS_F" status --porcelain)"; STATUS=0
 expect_eq "$OUT" "" "no half-rebased state is left in the tree"
+
+section "land --continue: a conflict RESOLVED IN PLACE is staged, replayed,"
+echo    "RE-GATED (D65) and pushed -- the whole point of TOOL-67, end to end"
+
+wsp workspace D corona.20260809-000000-aaa
+WS_D="$WS_PATH"
+wsp workspace E keogram.20260809-000000-eee
+WS_E="$WS_PATH"
+cbox claim D corona.20260809-000000-aaa
+cbox claim E keogram.20260809-000000-eee
+mkdir -p "$WS_D/notes" "$WS_E/notes"
+printf 'D line\n' > "$WS_D/notes/pair.md"
+printf 'E line\n' > "$WS_E/notes/pair.md"
+
+wbox "$WS_D" commit D corona.20260809-000000-aaa -m "d wip"
+wbox "$WS_D" land D corona.20260809-000000-aaa
+expect_status 0 "the first side lands"
+wbox "$WS_E" commit E keogram.20260809-000000-eee -m "e wip"
+wbox "$WS_E" land E keogram.20260809-000000-eee
+expect_status 1 "the second side stops on the conflict"
+expect_out "notes/pair.md" "naming the file"
+
+# The resolution an agent performs with Edit: keep both additions.
+printf 'D line\nE line\n' > "$WS_E/notes/pair.md"
+E_TIP_BEFORE="$(btip)"
+wbox "$WS_E" land E keogram.20260809-000000-eee --continue
+expect_status 0 "the continue lands"
+expect_out "staged 1 resolved" "having staged the resolution itself (git add is all it needs)"
+expect_out "re-running the gate on the REBASED result" "and re-gated the result (D65)"
+expect_out "LANDED E" "before pushing"
+expect_out "resolved in place" "the report says which flow this was"
+expect_eq "$(btip)" "$(cenv git -C "$WS_E" rev-parse HEAD)" \
+  "the board is at the resolved commit"
+OUT="$(cgit show "$(btip):notes/pair.md")"; STATUS=0
+expect_out "D line" "the first side's line survived"
+expect_out "E line" "and so did the second's -- the resolution is what landed"
+OUT="$(cenv git -C "$WS_E" status --porcelain)"; STATUS=0
+expect_eq "$OUT" "" "the workspace is clean again: no replay is left in progress"
+if [[ "$E_TIP_BEFORE" == "$(btip)" ]]; then
+  OUT=""; STATUS=0; fail "the board tip moved at the continue"
+else
+  pass "the board tip moved at the continue"
+fi
+# The debt a stopped replay records must be gone, or every later land in this
+# workspace would re-run the gate forever.
+wbox "$WS_E" land E keogram.20260809-000000-eee
+expect_status 0 "a land with nothing to do afterwards"
+expect_no_out "re-running the gate" "no regate debt is left behind"
+
+section "the union-merge half (.gitattributes): two sessions APPENDING to one"
+echo    "PLAN.d brief do not conflict at all -- which is the shape that"
+echo    "stranded the finish TOOL-67 was filed for"
+
+WS_S=""
+WS_Z=""
+if [[ ! -f "$COMMITBOX/.gitattributes" ]]; then
+  skip "no .gitattributes beside the script under test"
+else
+wsp workspace S corona.20260809-000000-aaa
+WS_S="$WS_PATH"
+wsp workspace Z keogram.20260809-000000-eee
+WS_Z="$WS_PATH"
+cbox claim S corona.20260809-000000-aaa
+cbox claim Z keogram.20260809-000000-eee
+printf 'appended by S\n' >> "$WS_S/PLAN.d/BR.md"
+printf 'appended by Z\n' >> "$WS_Z/PLAN.d/BR.md"
+
+wbox "$WS_S" commit S corona.20260809-000000-aaa -m "s brief line"
+wbox "$WS_S" land S corona.20260809-000000-aaa
+expect_status 0 "the first appender lands"
+wbox "$WS_Z" commit Z keogram.20260809-000000-eee -m "z brief line"
+wbox "$WS_Z" land Z keogram.20260809-000000-eee
+expect_status 0 "the second appender lands too -- no conflict, no human"
+expect_out "rebasing onto" "it did rebase across the first"
+expect_no_out "CONFLICT" "but the union driver resolved the brief"
+OUT="$(cgit show "$(btip):PLAN.d/BR.md")"; STATUS=0
+expect_out "appended by S" "the first block is at the tip"
+expect_out "appended by Z" "and the second -- both, in order"
+fi
 
 section "done: --wait is REFUSED in a workspace -- there is no neighbour in"
 echo    "this tree to wait out (D75)"
@@ -4165,7 +4306,14 @@ fi
 # sweep above took them.
 cbox release U corona.20260809-000000-aaa
 cbox release DL corona.20260809-000000-aaa >/dev/null 2>&1 || true
-for wsp in "$WS_F" "$WS_U"; do
+# The conflict-resolution and union-merge pairs above landed work in progress,
+# so their claims are live by design (D75: the claim clears at the FINISHING
+# land) and their trees are kept by every sweep guard. Retire both here.
+for tid in D E S Z; do
+  cbox release "$tid" corona.20260809-000000-aaa >/dev/null 2>&1 || true
+done
+for wsp in "$WS_F" "$WS_U" "$WS_D" "$WS_E" "$WS_S" "$WS_Z"; do
+  [[ -n "$wsp" ]] || continue
   cgit worktree remove --force "$wsp" >/dev/null 2>&1 || true
 done
 

@@ -160,7 +160,14 @@ Workspaces:  ../aurora-work/<id> -- each session works in its OWN worktree
              (D75), detached at the integration line's board tip: private
              tree, private index, private build cache. `done` -> `commit`
              (whole tree) -> `land` (fast-forward push; rebase-and-regate on
-             a lost race). The primary checkout is the user's; `sync`
+             a lost race). A rebase that CONFLICTS stops in the workspace
+             for you to resolve, and `land --continue` finishes it --
+             `--abort` undoes it (TOOL-67); no `git rebase` is ever typed
+             by an agent, which is denied to it anyway (D58). The
+             conflicts worth having are narrowed by .gitattributes:
+             PLAN.d/*.md and SESSIONS.d/*.md merge=union, because two
+             sessions appending distinct blocks is the normal case there.
+             The primary checkout is the user's; `sync`
              fast-forwards it to the landed line and SWEEPS landed, clean,
              claim-free workspaces (TOOL-66) -- each holds ~1GB of build
              cache, so reclamation is the default, not a chore.
@@ -181,6 +188,8 @@ Usage:
   scripts/task.sh release <id> [who]        # abandon a claim
   scripts/task.sh commit <id> [who] -m "..." # the finishing commit (whole tree, D75)
   scripts/task.sh land <id> [who]           # publish to the integration line (D75)
+  scripts/task.sh land <id> --continue      # a conflicted land, resolved in place (TOOL-67)
+  scripts/task.sh land <id> --abort         # ...or undone; nothing lands
   scripts/task.sh sync                      # fast-forward the primary to the line
   scripts/task.sh log [n]                   # render the session log, newest first (D68)
   scripts/task.sh log path [who]            # mint the path for THIS session's entry
@@ -3875,6 +3884,19 @@ cmd_done() {
     exit 2
   fi
 
+  # Mid-replay the tree is git's half-applied merge, not the work: a gate run
+  # over it measures nothing, and the marker it might write would be committed
+  # by the replay's own continue (TOOL-67). Refused before the gate, so the
+  # 20-second cargo leg is not spent proving that.
+  if rebase_in_progress; then
+    echo "error: a land replay is stopped in this workspace -- the tree is" >&2
+    echo "  git's half-applied merge, so gating it measures nothing. Resolve" >&2
+    echo "  and finish, or undo it, then re-run done:" >&2
+    echo "    ./scripts/task.sh land $id ${who:-<your session id>} --continue" >&2
+    echo "    ./scripts/task.sh land $id ${who:-<your session id>} --abort" >&2
+    exit 1
+  fi
+
   # Whose claim is this? (TOOL-40.) Checked HERE, before the verification legs,
   # for two reasons that outweigh D41's "warnings print last" finding: this is
   # the last moment at which the completion can still be interrupted, and a
@@ -4262,6 +4284,19 @@ cmd_commit() {
 
   if ! git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
     echo "error: $ROOT is not a git repository, so there is nothing to commit to" >&2
+    exit 1
+  fi
+
+  # A stopped replay owns the index (TOOL-67): `git commit` there would fold
+  # the resolution into a rebase git is still driving, which is how a replay
+  # turns into a history nobody meant. The two ways out are land's, and this
+  # is where an agent hits the wall -- so it is where they are named.
+  if rebase_in_progress; then
+    echo "REFUSING: a land replay is stopped in this workspace, so the index is" >&2
+    echo "  git's, not yours -- committing on top of it would fold your" >&2
+    echo "  resolution into a rebase still in flight. Finish it, or undo it:" >&2
+    echo "    ./scripts/task.sh land $id ${who:-<your session id>} --continue" >&2
+    echo "    ./scripts/task.sh land $id ${who:-<your session id>} --abort" >&2
     exit 1
   fi
 
@@ -4746,55 +4781,269 @@ cmd_workspace_sweep() {
   return 0
 }
 
-cmd_land() {
-  local id="${1:-}" who="${2:-}"
-  [[ -n "$id" ]] || { echo "usage: task.sh land <id> [who]" >&2; exit 2; }
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
-  command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
-  board_sync
-  who="$(resolve_caller "$who")"
+# ------------------------------------------------- a CONFLICTED land (TOOL-67)
+#
+# A rebase conflict at `land` used to abort and print `git rebase <tip>` as the
+# recovery -- a command the agent reading it cannot run. Three things were
+# measured the day that stranded a finished task (IDEA-189): opencode.json
+# denies `git rebase*` (D58); flipping that deny mid-session changes nothing,
+# because the permission map is read once at session start; and the by-hand
+# run stops again at the commit-message editor on a machine with no vim. The
+# tool's own advice was the dead end.
+#
+# What an agent CAN do is the interesting half -- reading two hunks and keeping
+# both. So a conflict now STOPS IN THE TREE (conflicted paths for editing, the
+# rest staged) and `land --continue` stages the resolution, finishes the
+# rebase, RE-GATES (D65 is not optional: a resolved tree is one nobody has
+# tested) and pushes. `land --abort` puts the tree back exactly where the old
+# abort left it. No git verb is typed by the agent in either path -- driving
+# git from inside task.sh is D63, and this closes the last hole in it.
 
-  # Telemetry counters (D77): the numbers the Stage-D-or-stop accounting reads.
-  local land_t0 races=0 rebases=0 regate_secs=0 marker=no
-  land_t0="$(date +%s)"
+# Telemetry counters for one land attempt (D77). Script-level rather than
+# local, because the flow spans cmd_land and the two functions below, and each
+# terminal outcome records the same row.
+L_T0=0
+L_RACES=0
+L_REBASES=0
+L_REGATE_SECS=0
+L_MARKER=no
 
-  local branch
-  if ! branch="$(integration_branch)"; then
-    echo "error: the primary checkout is not on a branch; there is no" >&2
-    echo "  integration line to land on." >&2
-    exit 1
-  fi
+# Is a rebase in progress in THIS worktree? The state directory hangs off the
+# per-worktree git dir, not the shared common dir, so a neighbour's stopped
+# rebase never reads as ours.
+rebase_in_progress() {
+  local gd
+  gd="$(git -C "$ROOT" rev-parse --path-format=absolute --git-dir 2>/dev/null)" || return 1
+  [[ -n "$gd" ]] || return 1
+  [[ -d "$gd/rebase-merge" || -d "$gd/rebase-apply" ]]
+}
 
-  # Landing from the PRIMARY is the solo flow: the commits are already on the
-  # integration branch locally, so landing is pushing the branch to the board
-  # -- where every workspace bases on it -- and releasing the claim.
-  if ! in_linked_worktree; then
-    if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
-      echo "note: uncommitted changes in this checkout stay local -- landing" >&2
-      echo "  publishes COMMITS. Run 'task.sh commit $id' first if they are" >&2
-      echo "  part of the finish." >&2
+# The paths git stopped on: unmerged index entries, one per line.
+unmerged_paths() {
+  git -C "$ROOT" diff --name-only --diff-filter=U 2>/dev/null
+  return 0
+}
+
+# Of the paths on stdin, those still holding conflict markers. BOTH the
+# opening and the closing marker must be present, deliberately: a bare line of
+# seven '=' is legal prose, and a resolution that keeps one side verbatim must
+# not read as unresolved. -I skips binaries, which markers cannot express at
+# all -- there, staging the checked-out side is the only resolution git offers.
+conflict_marked_paths() {
+  local p
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    [[ -f "$ROOT/$p" ]] || continue
+    if LC_ALL=C grep -Iq '^<<<<<<< ' "$ROOT/$p" 2>/dev/null \
+       && LC_ALL=C grep -Iq '^>>>>>>> ' "$ROOT/$p" 2>/dev/null; then
+      printf '%s\n' "$p"
     fi
-    ensure_board_branch "$branch" || exit 1
-    git -C "$ROOT" cat-file -e "HEAD:.aurora/done/$id" 2>/dev/null && marker=yes
-    record_land_event "$id" "$who" landed primary 1 0 0 0 \
-      "$(( $(date +%s) - land_t0 ))" "$marker"
-    land_release_claim "$id" "$branch"
-    echo "LANDED: board '$branch' is at $(git -C "$ROOT" rev-parse --short "refs/heads/$branch") -- workspaces will base on it."
-    return 0
-  fi
+  done
+  return 0
+}
 
-  # The workspace flow. Everything to land must be committed: rebase rewrites
-  # the working tree, and a dirty tree turns that into a mess no retry fixes.
-  if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
-    echo "error: uncommitted changes in this workspace. Commit first:" >&2
-    echo "  ./scripts/task.sh commit $id ${who:-<your session id>} -m \"...\"" >&2
+# The regate debt a conflicted land leaves behind. Once a replay has started,
+# the tree this workspace will publish is one NO gate has seen -- and the agent
+# may well need two or three commands to get there (resolve, commit the extra
+# file, land again), so the debt cannot live in a shell variable. It is a file
+# in the per-worktree git dir: untracked by construction, invisible to
+# `git status`, and removed with the workspace. Cleared by a green regate,
+# by --abort, and by nothing else -- skipping it would land an untested
+# combination, which is precisely what D65 exists to prevent.
+land_regate_flag() {
+  local gd
+  gd="$(git -C "$ROOT" rev-parse --path-format=absolute --git-dir 2>/dev/null)" || return 1
+  [[ -n "$gd" ]] || return 1
+  printf '%s/aurora-land-regate\n' "$gd"
+}
+
+land_regate_mark() {
+  local f; f="$(land_regate_flag)" || return 0
+  : > "$f" 2>/dev/null || true
+  return 0
+}
+
+land_regate_owed() {
+  local f; f="$(land_regate_flag)" || return 1
+  [[ -f "$f" ]]
+}
+
+land_regate_clear() {
+  local f; f="$(land_regate_flag)" || return 0
+  rm -f "$f" 2>/dev/null || true
+  return 0
+}
+
+indent_lines() { # indent_lines <text>   -- to stderr, four spaces, skipping blanks
+  local l
+  while IFS= read -r l; do
+    [[ -n "$l" ]] && echo "    $l" >&2
+  done <<< "${1:-}"
+  return 0
+}
+
+# Stop AT the conflict and hand the tree to the agent. Never returns.
+land_conflict_stop() { # land_conflict_stop <id> <who> <onto> <attempt>
+  local id="$1" who="$2" onto="$3" attempt="$4" files n caller
+  caller="${who:-<your session id>}"
+  files="$(unmerged_paths)"
+  n="$(count_lines "$files")"
+  land_regate_mark
+  echo >&2
+  echo "CONFLICT: replaying your commits onto $onto stopped on $n file(s) that" >&2
+  echo "  your work and the landed work both changed. The rebase is STOPPED IN" >&2
+  echo "  THIS WORKSPACE -- not aborted -- because resolving it is yours to do," >&2
+  echo "  and this is where the files are:" >&2
+  echo >&2
+  indent_lines "$files"
+  echo >&2
+  echo "  1. Edit each file. Keep BOTH sides where they are independent" >&2
+  echo "     additions (two sessions appending to one brief is the common" >&2
+  echo "     case); read before dropping either side in source -- a silent" >&2
+  echo "     pick is how two green changes become one broken tree." >&2
+  echo "  2. ./scripts/task.sh land $id $caller --continue" >&2
+  echo "     stages what you resolved, finishes the replay, RE-RUNS the gate" >&2
+  echo "     on the result (D65) and pushes." >&2
+  echo >&2
+  echo "  Giving up instead -- tree back as it was, board untouched, commits" >&2
+  echo "  intact:" >&2
+  echo "    ./scripts/task.sh land $id $caller --abort" >&2
+  echo >&2
+  echo "  Do not run 'git rebase' yourself: it is denied to agents (D58), and" >&2
+  echo "  this flow is what replaces it (TOOL-67)." >&2
+  record_land_event "$id" "$who" conflict workspace "$attempt" \
+    "$L_RACES" "$L_REBASES" "$L_REGATE_SECS" "$(( $(date +%s) - L_T0 ))" "$L_MARKER"
+  exit 1
+}
+
+# Finish a stopped rebase: stage what the agent resolved, continue, and repeat
+# for every later commit that conflicts. Returns 0 with the replay complete;
+# every other outcome exits, saying which way out applies.
+land_resume_rebase() { # land_resume_rebase <id> <who>
+  local id="$1" who="$2" caller left marked err rc rounds=0 p
+  caller="${who:-<your session id>}"
+  while :; do
+    rounds=$(( rounds + 1 ))
+    if [[ "$rounds" -gt 100 ]]; then
+      echo "REFUSING: 100 continue rounds without finishing the replay -- that" >&2
+      echo "  is a loop, not a big rebase. Undo it and report:" >&2
+      echo "    ./scripts/task.sh land $id $caller --abort" >&2
+      exit 1
+    fi
+    left="$(unmerged_paths)"
+    if [[ -n "$left" ]]; then
+      marked="$(printf '%s\n' "$left" | conflict_marked_paths)"
+      if [[ -n "$marked" ]]; then
+        echo "REFUSING: conflict markers are still in $(count_lines "$marked") file(s):" >&2
+        indent_lines "$marked"
+        echo "  Resolve each one -- keeping both sides where both are additions" >&2
+        echo "  -- then re-run:" >&2
+        echo "    ./scripts/task.sh land $id $caller --continue" >&2
+        echo "  or undo the whole replay:" >&2
+        echo "    ./scripts/task.sh land $id $caller --abort" >&2
+        exit 1
+      fi
+      # Staging is mechanical once the markers are gone; the RESOLUTION was
+      # the agent's, which is the half a tool must not do for it.
+      while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        git -C "$ROOT" add -- "$p" >/dev/null 2>&1 || true
+      done <<< "$left"
+      echo "-- staged $(count_lines "$left") resolved file(s)"
+    fi
+
+    err="$(mktemp "${TMPDIR:-/tmp}/aurora-rebase.XXXXXX")"
+    rc=0
+    # No editor, at all: `rebase --continue` opens the commit message by
+    # default, and this machine has no vim -- measured, from a human shell.
+    GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true \
+      git -C "$ROOT" -c core.editor=true rebase --continue >/dev/null 2>"$err" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      rm -f "$err"
+      rebase_in_progress || break
+      continue
+    fi
+    if [[ -n "$(unmerged_paths)" ]]; then
+      rm -f "$err"
+      echo "-- a LATER commit conflicts too"
+      land_conflict_stop "$id" "$who" "the integration line" 1
+    fi
+    if grep -qiE 'no changes|did you forget|nothing to commit' "$err"; then
+      # The resolution left this commit with nothing to add: its content is
+      # already on the line. Skipping is git's own advice here and is not a
+      # silent pick -- there is no change left to apply.
+      rm -f "$err"
+      echo "-- that commit is empty after the resolution (already on the line); skipping it"
+      if ! GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true \
+           git -C "$ROOT" -c core.editor=true rebase --skip >/dev/null 2>&1; then
+        echo "REFUSING: git could not skip the emptied commit. Undo the replay" >&2
+        echo "  and report it: ./scripts/task.sh land $id $caller --abort" >&2
+        exit 1
+      fi
+      rebase_in_progress || break
+      continue
+    fi
+    echo "REFUSING: git could not continue the replay:" >&2
+    indent_lines "$(cat "$err")"
+    rm -f "$err"
+    echo "  Nothing was pushed. The way out, either way:" >&2
+    echo "    ./scripts/task.sh land $id $caller --continue   # after fixing the above" >&2
+    echo "    ./scripts/task.sh land $id $caller --abort      # tree back as it was" >&2
+    exit 1
+  done
+  echo "-- replay finished: your commits now sit on top of the integration line"
+  return 0
+}
+
+# Undo a stopped replay. The state the old abort-on-conflict left behind, now
+# reached on purpose rather than imposed.
+land_abort() { # land_abort <id> <who>
+  local id="$1" who="$2" err rc=0
+  if ! rebase_in_progress; then
+    echo "error: no replay is in progress in this workspace, so there is" >&2
+    echo "  nothing to abort. Plain 'task.sh land $id' is what publishes your" >&2
+    echo "  commits." >&2
+    exit 2
+  fi
+  err="$(mktemp "${TMPDIR:-/tmp}/aurora-rebase.XXXXXX")"
+  git -C "$ROOT" rebase --abort >/dev/null 2>"$err" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "error: git refused to undo the replay:" >&2
+    indent_lines "$(cat "$err")"
+    rm -f "$err"
     exit 1
   fi
+  rm -f "$err"
+  # The tree is back at the commits the gate already saw, so the debt the
+  # stopped replay recorded is settled by undoing it.
+  land_regate_clear
+  git -C "$ROOT" cat-file -e "HEAD:.aurora/done/$id" 2>/dev/null && L_MARKER=yes
+  record_land_event "$id" "$who" aborted workspace 0 \
+    "$L_RACES" "$L_REBASES" "$L_REGATE_SECS" "$(( $(date +%s) - L_T0 ))" "$L_MARKER"
+  echo "ABORTED: the replay is undone -- this workspace is back at $(git -C "$ROOT" rev-parse --short HEAD),"
+  echo "  the board did not move, and nothing landed. Your commits are intact."
+  echo "  Re-running 'task.sh land $id' hits the same conflict until the two"
+  echo "  versions of those files are reconciled; resolving in place is the"
+  echo "  shorter road (task.sh land $id --continue, TOOL-67)."
+  return 0
+}
 
-  local head tip attempt=0 rebased=0
-  head="$(git -C "$ROOT" rev-parse HEAD)"
+# The publish half of a land: replay onto the integration tip, gate the result,
+# push, retry the race. A named function rather than the body of cmd_land
+# because a future `land --queue` (MIGRATION.md Stage D, deferred by D78) needs
+# exactly this -- one session's commits, replayed, regated, published -- and a
+# second copy of it is how the two would drift (D12).
+land_replay_and_push() { # land_replay_and_push <id> <who> <branch> <regate-pending 0|1>
+  local id="$1" who="$2" branch="$3" regate_pending="${4:-0}"
+  local tip attempt=0 rebased="$regate_pending" resolved="$regate_pending"
+
+  # A debt recorded by an earlier conflicted land outlives the command that
+  # incurred it: resolve, commit an extra file, land again -- that last land
+  # still owes the gate a run on the combination.
+  if land_regate_owed; then regate_pending=1; rebased=1; resolved=1; fi
+
   if git -C "$ROOT" cat-file -e "HEAD:.aurora/done/$id" 2>/dev/null; then
-    marker=yes
+    L_MARKER=yes
   else
     echo "note: HEAD carries no completion marker for '$id', so this lands work" >&2
     echo "  in progress: the claim stays live and the task stays yours. Run" >&2
@@ -4809,7 +5058,7 @@ cmd_land() {
       echo "  (D65) -- wait a moment and re-run 'task.sh land $id'. Your commits" >&2
       echo "  are safe on this workspace's HEAD." >&2
       record_land_event "$id" "$who" max-attempts workspace "$LAND_MAX_ATTEMPTS" \
-        "$races" "$rebases" "$regate_secs" "$(( $(date +%s) - land_t0 ))" "$marker"
+        "$L_RACES" "$L_REBASES" "$L_REGATE_SECS" "$(( $(date +%s) - L_T0 ))" "$L_MARKER"
       exit 1
     fi
 
@@ -4825,38 +5074,55 @@ cmd_land() {
       # files can still be red combined and the gate must test what will
       # actually be at the tip (D65).
       echo "-- integration line moved: rebasing onto $(git -C "$ROOT" rev-parse --short "$tip")"
-      if ! git -C "$ROOT" rebase --quiet "$tip" >/dev/null 2>&1; then
-        git -C "$ROOT" rebase --abort >/dev/null 2>&1 || true
-        echo "REFUSING: the rebase onto the integration tip CONFLICTS -- your" >&2
-        echo "  work and a landed task edited the same lines. Nothing was" >&2
-        echo "  changed (the rebase was aborted). Resolve by hand:" >&2
-        echo "    git rebase $(git -C "$ROOT" rev-parse --short "$tip")   # in this workspace, fix conflicts as git directs" >&2
-        echo "  then re-run: ./scripts/task.sh land $id" >&2
-        record_land_event "$id" "$who" conflict workspace "$attempt" \
-          "$races" "$rebases" "$regate_secs" "$(( $(date +%s) - land_t0 ))" "$marker"
+      local rberr
+      rberr="$(mktemp "${TMPDIR:-/tmp}/aurora-rebase.XXXXXX")"
+      if ! git -C "$ROOT" rebase --quiet "$tip" >/dev/null 2>"$rberr"; then
+        if rebase_in_progress; then
+          rm -f "$rberr"
+          land_conflict_stop "$id" "$who" "$(git -C "$ROOT" rev-parse --short "$tip")" "$attempt"
+        fi
+        # Not a conflict: git refused the replay outright and left nothing in
+        # progress. Say which it was rather than print the conflict recipe at
+        # a tree that has no conflict to resolve.
+        echo "REFUSING: git could not start the replay onto the integration" >&2
+        echo "  tip, and left nothing in progress -- this workspace's HEAD is" >&2
+        echo "  untouched and the board did not move:" >&2
+        indent_lines "$(head -20 "$rberr")"
+        rm -f "$rberr"
+        record_land_event "$id" "$who" replay-failed workspace "$attempt" \
+          "$L_RACES" "$L_REBASES" "$L_REGATE_SECS" "$(( $(date +%s) - L_T0 ))" "$L_MARKER"
         exit 1
       fi
+      rm -f "$rberr"
       rebased=1
-      rebases=$(( rebases + 1 ))
+      L_REBASES=$(( L_REBASES + 1 ))
+      regate_pending=1
+    fi
+
+    if [[ "$regate_pending" -eq 1 ]]; then
       echo "-- re-running the gate on the REBASED result (D65)"
       local relog regate_t0
       relog="$(mktemp "${TMPDIR:-/tmp}/aurora-verify.XXXXXX")"
       regate_t0="$(date +%s)"
       run_verification "$id" "$relog"
-      regate_secs=$(( regate_secs + $(date +%s) - regate_t0 ))
+      L_REGATE_SECS=$(( L_REGATE_SECS + $(date +%s) - regate_t0 ))
       if [[ -n "$V_FAILED" ]]; then
         echo >&2
         echo "REFUSING: the gate is RED on the rebased result -- your work and" >&2
         echo "  the landed work are individually green but broken COMBINED:" >&2
         echo "  FAILED: $V_FAILED" >&2
         show_log "$relog"
-        echo "  The rebased commits stay on this workspace's HEAD; fix the" >&2
-        echo "  combination here, re-run done, commit, then land again." >&2
+        echo "  The rebased commits stay on this workspace's HEAD and NO replay" >&2
+        echo "  is left in progress; fix the combination here, re-run done," >&2
+        echo "  commit, then land again." >&2
         record_land_event "$id" "$who" regate-red workspace "$attempt" \
-          "$races" "$rebases" "$regate_secs" "$(( $(date +%s) - land_t0 ))" "$marker"
+          "$L_RACES" "$L_REBASES" "$L_REGATE_SECS" "$(( $(date +%s) - L_T0 ))" "$L_MARKER"
         exit 1
       fi
       rm -f "$relog"
+      regate_pending=0
+      # Green on the combination: the debt a conflicted land recorded is paid.
+      land_regate_clear
     fi
 
     # The push IS the compare-and-swap (D65): fast-forward-only for an
@@ -4872,7 +5138,7 @@ cmd_land() {
     if grep -Eq '\[(remote )?rejected\]' "$err"; then
       rm -f "$err"
       echo "-- lost the landing race (someone landed first); refetching"
-      races=$(( races + 1 ))
+      L_RACES=$(( L_RACES + 1 ))
       board_resync
       continue
     fi
@@ -4881,11 +5147,13 @@ cmd_land() {
 
   board_resync
   record_land_event "$id" "$who" landed workspace "$attempt" \
-    "$races" "$rebases" "$regate_secs" "$(( $(date +%s) - land_t0 ))" "$marker"
+    "$L_RACES" "$L_REBASES" "$L_REGATE_SECS" "$(( $(date +%s) - L_T0 ))" "$L_MARKER"
   land_release_claim "$id" "$branch"
 
   echo "LANDED $id at $(git -C "$ROOT" rev-parse --short HEAD) on board '$branch'"
-  if [[ "$rebased" -eq 1 ]]; then
+  if [[ "$resolved" -eq 1 ]]; then
+    echo "  (a conflict you resolved in place, re-gated, then pushed -- TOOL-67)"
+  elif [[ "$rebased" -eq 1 ]]; then
     echo "  (rebased across landed work and re-gated first)"
   fi
   echo
@@ -4893,6 +5161,120 @@ cmd_land() {
   echo "  ./scripts/task.sh sync    # fast-forward it -- also sweeps landed, claim-free"
   echo "                            # workspaces, this one included after a finishing land"
   echo "  (or target just this tree: ./scripts/task.sh workspace remove $id)"
+  return 0
+}
+
+land_usage() {
+  echo "usage: task.sh land <id> [who]              # publish to the integration line" >&2
+  echo "       task.sh land <id> [who] --continue   # finish a conflicted land (TOOL-67)" >&2
+  echo "       task.sh land <id> [who] --abort      # undo it; nothing lands" >&2
+  return 0
+}
+
+cmd_land() {
+  local id="" who="" mode=start a
+  for a in "$@"; do
+    case "$a" in
+      --continue) mode="continue" ;;
+      --abort)    mode="abort" ;;
+      -*)
+        echo "error: unknown flag '$a'" >&2
+        land_usage
+        exit 2 ;;
+      *)
+        if [[ -z "$id" ]]; then id="$a"
+        elif [[ -z "$who" ]]; then who="$a"
+        else
+          echo "error: too many arguments ('$a') -- the caller slot is single" >&2
+          land_usage
+          exit 2
+        fi ;;
+    esac
+  done
+  [[ -n "$id" ]] || { land_usage; exit 2; }
+  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
+  board_sync
+  who="$(resolve_caller "$who")"
+
+  # Telemetry counters (D77): the numbers the Stage-D-or-stop accounting reads.
+  L_T0="$(date +%s)"; L_RACES=0; L_REBASES=0; L_REGATE_SECS=0; L_MARKER=no
+
+  local branch
+  if ! branch="$(integration_branch)"; then
+    echo "error: the primary checkout is not on a branch; there is no" >&2
+    echo "  integration line to land on." >&2
+    exit 1
+  fi
+
+  if [[ "$mode" == abort ]]; then
+    land_abort "$id" "$who"
+    return 0
+  fi
+
+  # Landing from the PRIMARY is the solo flow: the commits are already on the
+  # integration branch locally, so landing is pushing the branch to the board
+  # -- where every workspace bases on it -- and releasing the claim.
+  if ! in_linked_worktree; then
+    if [[ "$mode" == continue ]]; then
+      echo "error: --continue belongs to the WORKSPACE flow -- it finishes a" >&2
+      echo "  conflicted replay (TOOL-67), and the primary never replays: it" >&2
+      echo "  pushes the branch it is already on." >&2
+      exit 2
+    fi
+    if rebase_in_progress; then
+      echo "error: a rebase is in progress in this checkout, so HEAD is a" >&2
+      echo "  half-replayed history nobody should publish. Finish or abort it" >&2
+      echo "  first, then land." >&2
+      exit 1
+    fi
+    if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+      echo "note: uncommitted changes in this checkout stay local -- landing" >&2
+      echo "  publishes COMMITS. Run 'task.sh commit $id' first if they are" >&2
+      echo "  part of the finish." >&2
+    fi
+    ensure_board_branch "$branch" || exit 1
+    git -C "$ROOT" cat-file -e "HEAD:.aurora/done/$id" 2>/dev/null && L_MARKER=yes
+    record_land_event "$id" "$who" landed primary 1 0 0 0 \
+      "$(( $(date +%s) - L_T0 ))" "$L_MARKER"
+    land_release_claim "$id" "$branch"
+    echo "LANDED: board '$branch' is at $(git -C "$ROOT" rev-parse --short "refs/heads/$branch") -- workspaces will base on it."
+    return 0
+  fi
+
+  # The workspace flow.
+  local pending_regate=0
+  if [[ "$mode" == continue ]]; then
+    if ! rebase_in_progress; then
+      echo "error: no replay is in progress in this workspace, so there is" >&2
+      echo "  nothing to continue. Plain 'task.sh land $id' publishes your" >&2
+      echo "  commits (and stops here again if it conflicts)." >&2
+      exit 2
+    fi
+    land_resume_rebase "$id" "$who"
+    pending_regate=1
+  elif rebase_in_progress; then
+    echo "REFUSING: this workspace is mid-replay from an earlier land that hit" >&2
+    echo "  a conflict (TOOL-67). Landing on top of that would publish a" >&2
+    echo "  half-replayed history. Files still to resolve:" >&2
+    indent_lines "$(unmerged_paths)"
+    echo "  Finish it, or undo it:" >&2
+    echo "    ./scripts/task.sh land $id ${who:-<your session id>} --continue" >&2
+    echo "    ./scripts/task.sh land $id ${who:-<your session id>} --abort" >&2
+    exit 1
+  fi
+
+  # Everything to land must be committed: the replay rewrites the working
+  # tree, and a dirty tree turns that into a mess no retry fixes. Checked
+  # AFTER a --continue too -- a resolution that also edited an unrelated file
+  # leaves work nobody committed.
+  if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+    echo "error: uncommitted changes in this workspace. Commit first:" >&2
+    echo "  ./scripts/task.sh commit $id ${who:-<your session id>} -m \"...\"" >&2
+    exit 1
+  fi
+
+  land_replay_and_push "$id" "$who" "$branch" "$pending_regate"
   return 0
 }
 

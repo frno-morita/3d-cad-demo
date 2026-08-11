@@ -1459,10 +1459,17 @@ shared-tree era's "a refusal is not proof you broke anything" is over.
 What collision means now, in declining order of cost:
 
 - **Same lines, two claims** — the land-time rebase CONFLICTS, and the second
-  lander resolves it by hand. The `files:` overlap lint (D66) exists to make
-  this structurally rare: overlapping rows must be ordered by a dependency
-  path, and `claim` warns when a live claim shares your files. Heed that
-  warning; the conflict it predicts arrives at your land.
+  lander resolves it **in place**: since TOOL-67 the replay stops in that
+  workspace with both sides in the file, and `land --continue` stages the
+  resolution, finishes the replay, re-gates and pushes (`--abort` undoes it).
+  No `git rebase` is typed by an agent, which is what D58 denies. The `files:`
+  overlap lint (D66) exists to make this structurally rare: overlapping rows
+  must be ordered by a dependency path, and `claim` warns when a live claim
+  shares your files. Heed that warning; the conflict it predicts arrives at
+  your land. The append-only prose files are exempt by `.gitattributes`
+  (`PLAN.d/*.md`, `SESSIONS.d/*.md` are `merge=union`), because two sessions
+  adding distinct blocks to one brief is the normal case there, not a
+  collision.
 - **Same files, different lines** — the rebase merges cleanly, but D65's
   regate is what catches the semantic version of this: two individually green
   changes red in combination (a signature change and a new caller). The

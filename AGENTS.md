@@ -166,9 +166,30 @@ separate act from recording (D75):
   rule is the compare-and-swap (D65). If someone landed since you based,
   `land` rebases your commits onto their tip and RE-RUNS the done gate on the
   result — two individually green changes can be red combined — then pushes.
-  A rebase conflict aborts cleanly: your HEAD is untouched, the board does not
-  move, and the by-hand recovery is printed. A lost race is a retry, bounded;
-  five losses in a row means too many agents are landing at once — report it.
+  A lost race is a retry, bounded; five losses in a row means too many agents
+  are landing at once — report it.
+- **A conflicted replay stops IN your workspace, and you finish it there**
+  (TOOL-67). When your work and the landed work touched the same lines, `land`
+  leaves the rebase in progress rather than aborting: the conflicted files sit
+  in your tree with both sides in them, and it names them. Resolve with your
+  ordinary editing tools — keep BOTH sides where they are independent
+  additions, read before dropping either side in source — then:
+
+  ```sh
+  ./scripts/task.sh land <id> corona.<tag> --continue   # stages, replays, RE-GATES, pushes
+  ./scripts/task.sh land <id> corona.<tag> --abort      # or undo it: tree back as it was
+  ```
+
+  `--continue` stages what you resolved (it refuses while conflict markers are
+  still in a file), finishes the replay and re-runs the gate before pushing —
+  the regate is not optional, and it is still owed if you need an extra commit
+  in between. Until you do one or the other, `commit`, `done` and a plain
+  `land` all refuse and say so: the index belongs to git mid-replay. **Do not
+  type `git rebase` yourself** — it is denied to agents (D58), relaxing that
+  mid-session does not work (the permission map is read once at session start),
+  and this flow is the replacement. Fewer conflicts reach you at all since
+  `.gitattributes` gives `PLAN.d/*.md` and `SESSIONS.d/*.md` `merge=union`:
+  two sessions appending distinct blocks to one brief merge with no human.
 - **The claim is released at `land`, not at `done`.** Between the marker
   existing in your tree and existing on the integration line the task is still
   yours; releasing earlier would let another checkout claim a finished task.
@@ -192,10 +213,12 @@ separate act from recording (D75):
   REFUSES outright when a dirty path is inside a live foreign claim, because
   that is two sessions’ work in one tree (the fe095c8 shape) — and `land`
   pushes the local branch up to the board so workspaces base on it.
-- **Never push to `origin`, never amend, never rebase by hand mid-ritual.**
-  The user reviews and pushes `origin`; every board push happens inside
-  `task.sh` (D63). The repo-local `opencode.json` still allows exactly
-  `git add` and `git commit` as typed git commands (tracked since D58).
+- **Never push to `origin`, never amend, never rebase by hand.** The user
+  reviews and pushes `origin`; every board push and every rebase happens
+  inside `task.sh` (D63) — including the conflicted one above, which is what
+  makes this rule followable rather than a dead end (TOOL-67). The repo-local
+  `opencode.json` still allows exactly `git add` and `git commit` as typed git
+  commands (tracked since D58).
 - A **released** (not completed) claim commits nothing — and its workspace
   KEEPS the abandoned work for inspection (`release` prints the path).
   `workspace remove` refuses unlanded work, so nothing is lost silently.
@@ -329,6 +352,7 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
 | `./scripts/task.sh workspace <id> <who>` | Your isolated worktree for the session (D75) |
 | `./scripts/task.sh land <id> <who>` | Publish commits to the integration line (D75) |
+| `./scripts/task.sh land <id> <who> --continue` | Finish a land whose replay stopped on a conflict you resolved (TOOL-67); `--abort` undoes it |
 | `./scripts/task.sh sync` | Fast-forward the primary checkout to the landed line; sweeps landed, claim-free workspaces (TOOL-66) |
 | `cargo fmt --manifest-path crate/Cargo.toml` | Reformat — crate-wide is SAFE since D75: the tree is yours alone |
 

@@ -1,0 +1,23 @@
+# Merge behaviour for the APPEND-ONLY prose this repo's coordination model
+# generates (TOOL-67, promotes IDEA-189).
+#
+# D71 gives every task its own brief and D68 every session its own log, so the
+# normal edit to these files is a block added at the end -- by their owner, and
+# increasingly by a neighbour folding a requirement into a row it does not
+# hold. Two such additions over one file conflict at `task.sh land`'s rebase,
+# and on 2026-08-11 exactly that stranded a finished task for five manual
+# interventions. The by-hand resolution was "keep both, in order", which is
+# what git's built-in union driver does without a human at all.
+#
+# Scoped deliberately, and NOT widened:
+#   * PLAN.md is excluded. It has sections that get edited in place, and
+#     interleaving two edits to one paragraph produces prose that reads as if
+#     someone wrote it.
+#   * Source is excluded, permanently. A union merge of two Rust functions
+#     compiles about as often as it means what either author intended, and
+#     land's regate (D65) would be checking a file nobody wrote.
+#
+# Union narrows WHICH lands conflict; `task.sh land --continue` decides whether
+# a conflict is survivable at all. Both, never one instead of the other.
+PLAN.d/*.md      merge=union
+SESSIONS.d/*.md  merge=union
