@@ -588,7 +588,7 @@ pub enum ModelIssue {
 }
 
 /// The semantic model of one building project.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Document {
     elements: Arena<Element>,
     levels: Arena<Level>,
@@ -600,6 +600,37 @@ pub struct Document {
     tolerance: Tolerance,
     display_unit: Unit,
     georef: Option<MapConversion>,
+    /// Bumped by every mutation that lands (`PERF-2`). See
+    /// [`Document::document_revision`].
+    document_revision: u64,
+}
+
+/// **Content, not provenance**: two documents holding the same elements, levels,
+/// curves, relations and settings are equal whatever their
+/// [`revision`](Document::document_revision) says.
+///
+/// Hand-written rather than derived for exactly the reason
+/// [`Topology`](crate::kernel::topo::Topology)'s is: a decoded document
+/// ([`Document::from_parts`], revision 0) must compare equal to the one it was
+/// saved from (revision *n*), and `F3b`'s "is this modified?" is a
+/// [`Snapshot`](crate::command::history::Snapshot) comparison that would
+/// otherwise report every loaded file dirty. The stamp answers "did this change
+/// since I last looked at *this* value", which is a question about one instance
+/// over time, not about two values.
+///
+/// Every field but the stamp is listed here, and [`Document::from_parts`] is the
+/// other place that lists them all — a field added to one and not the other is a
+/// document that compares equal while differing, so add it in both.
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.elements == other.elements
+            && self.levels == other.levels
+            && self.curves == other.curves
+            && self.relations == other.relations
+            && self.tolerance == other.tolerance
+            && self.display_unit == other.display_unit
+            && self.georef == other.georef
+    }
 }
 
 impl Document {
@@ -613,7 +644,70 @@ impl Document {
             tolerance: Tolerance::default(),
             display_unit: Unit::default(),
             georef: None,
+            document_revision: 0,
         }
+    }
+
+    // -- the revision stamp ---------------------------------------------------
+
+    /// How many mutations this document has accepted (`PERF-2`).
+    ///
+    /// **A change detector for one instance over time, and nothing else** — the
+    /// same shape as
+    /// [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision)
+    /// one level up. Every mutator below that lands bumps it; a *refused* call
+    /// does not, because nothing downstream of it changed. So a consumer that
+    /// remembers the number it last saw learns "the document I derived from is
+    /// still the document you hold" in O(1), where before it had to re-read the
+    /// data: `App::overlay_key` folded **every point of every drawn curve** into
+    /// the frame key on every idle frame, 10.7 µs at 50 curves against a 30 ns
+    /// stamps-only floor (`PERF-1`'s measurement, `geometry::draw`'s
+    /// `what_an_idle_frame_costs`).
+    ///
+    /// **A mutable borrow counts as a mutation.** [`Document::element_mut`],
+    /// [`Document::level_mut`] and [`Document::curve_mut`] bump when they hand
+    /// one out, because what the caller does with it is not observable from
+    /// here and [`DrawnCurve::transform`](super::DrawnCurve::transform) moving a
+    /// curve's points **in place** is exactly the edit a consumer must not miss.
+    /// A borrow taken and not written costs one needless rebuild, which is the
+    /// direction to be wrong in. The three settings setters bump for the same
+    /// reason without comparing first — unlike
+    /// [`ObjectStore::set_object_placement`](crate::geometry::objects::ObjectStore::set_object_placement),
+    /// which is re-handed the value it already holds by `sync_objects` after
+    /// every command. Nothing rewrites a document's tolerance, unit or
+    /// georeference per frame, so an equality test there would buy a comparison
+    /// and protect nothing.
+    ///
+    /// **Three things it deliberately is not**, all three inherited from the
+    /// topology's stamp because they are properties of the mechanism:
+    ///
+    /// - **Not a comparison between two documents.** Numbers from different
+    ///   instances mean nothing to each other: [`Document::new`] starts every one
+    ///   at 0, and a restored undo snapshot carries the number its clone was
+    ///   taken at. That is why [`PartialEq`] ignores it.
+    /// - **Not a per-entity signal.** It says *something* changed, never what, so
+    ///   it cannot tell a caller which curve to re-tessellate or which element to
+    ///   re-adopt. A stamp that named the entity would be a second index to keep
+    ///   in step, and nothing needs one.
+    /// - **Not persisted.** It describes this session's edits, not the document
+    ///   (`F1`, PERSISTENCE.md §4.3): [`Document::from_parts`] starts a decoded
+    ///   value at 0, and the edges a decoder then writes bump it like any other
+    ///   landed mutation.
+    ///
+    /// Named `document_revision` rather than `revision` for the reason
+    /// `topology_revision` carries: the two are read side by side in one key, and
+    /// a bare `revision` in that list says nothing.
+    ///
+    /// Wrapping: at one mutation per nanosecond a `u64` takes 584 years to wrap,
+    /// and a wrap costs one needless rebuild rather than a panic.
+    pub const fn document_revision(&self) -> u64 {
+        self.document_revision
+    }
+
+    /// Record that something changed. Called by every mutation that lands, and
+    /// by nothing else — see [`Document::document_revision`].
+    fn bump(&mut self) {
+        self.document_revision = self.document_revision.wrapping_add(1);
     }
 
     // -- document-wide settings ----------------------------------------------
@@ -631,6 +725,7 @@ impl Document {
     /// tolerance does not retroactively merge geometry: the tolerance applies to
     /// operations from now on, and existing topology was built under the old one.
     pub fn set_tolerance(&mut self, tolerance: Tolerance) {
+        self.bump();
         self.tolerance = tolerance;
     }
 
@@ -642,6 +737,7 @@ impl Document {
 
     /// Change the display unit. This rewrites nothing; see the module header.
     pub fn set_display_unit(&mut self, unit: Unit) {
+        self.bump();
         self.display_unit = unit;
     }
 
@@ -652,6 +748,7 @@ impl Document {
 
     /// Place the project on a map, or lift it off. Rewrites no coordinates.
     pub fn set_georef(&mut self, georef: Option<MapConversion>) {
+        self.bump();
         self.georef = georef;
     }
 
@@ -664,6 +761,7 @@ impl Document {
 
     /// Add a level and return its handle.
     pub fn add_level(&mut self, level: Level) -> LevelId {
+        self.bump();
         LevelId::new(self.levels.insert(level))
     }
 
@@ -673,7 +771,16 @@ impl Document {
     }
 
     /// Mutably borrow a level.
+    ///
+    /// Bumps [`Document::document_revision`] when the handle is live, because
+    /// what happens through the borrow is not observable from here — see that
+    /// method's note on mutable borrows. A dead handle borrows nothing and
+    /// changes nothing.
     pub fn level_mut(&mut self, id: LevelId) -> Option<&mut Level> {
+        if !self.levels.contains(id.entity()) {
+            return None;
+        }
+        self.bump();
         self.levels.get_mut(id.entity())
     }
 
@@ -711,6 +818,7 @@ impl Document {
         if self.levels.remove(id.entity()).is_none() {
             return false;
         }
+        self.bump();
         for element_id in self.elements.ids().collect::<Vec<_>>() {
             if let Some(element) = self.elements.get_mut(element_id) {
                 element.forget_level_unchecked(id);
@@ -723,6 +831,7 @@ impl Document {
 
     /// Add an element of the given class and return its handle.
     pub fn add_element(&mut self, class: ElementClass) -> ElementId {
+        self.bump();
         ElementId::new(self.elements.insert(Element::new(class)))
     }
 
@@ -737,7 +846,14 @@ impl Document {
     /// not stored on either endpoint at all, and the level reference keeps a
     /// crate-private setter. An edge cannot be maintained from one end. Use
     /// [`Document::assign_level`] and [`Document::void`].
+    ///
+    /// Bumps [`Document::document_revision`] when the handle is live — see
+    /// [`Document::level_mut`], which bumps for the same reason.
     pub fn element_mut(&mut self, id: ElementId) -> Option<&mut Element> {
+        if !self.elements.contains(id.entity()) {
+            return None;
+        }
+        self.bump();
         self.elements.get_mut(id.entity())
     }
 
@@ -768,8 +884,9 @@ impl Document {
             return false;
         }
         match self.elements.get_mut(element.entity()) {
-            Some(element) => {
-                element.set_level_unchecked(level);
+            Some(target) => {
+                target.set_level_unchecked(level);
+                self.bump();
                 true
             }
             None => false,
@@ -798,6 +915,7 @@ impl Document {
         if !self.elements.contains(id.entity()) {
             return false;
         }
+        self.bump();
         let openings = self.openings_of(id).to_vec();
         // Erase every edge touching this element **before** recursing, in both
         // directions and of every kind. That ordering is what makes the cascade
@@ -830,6 +948,7 @@ impl Document {
     /// checks were made at is this document's, because a tool reads it from
     /// here before it builds the curve.
     pub fn add_curve(&mut self, curve: DrawnCurve) -> DrawnCurveId {
+        self.bump();
         DrawnCurveId::new(self.curves.insert(curve))
     }
 
@@ -864,7 +983,18 @@ impl Document {
     /// [`Placement`](super::Placement) refuses to accept for elements, and
     /// withdrawing an accepted form is the breaking change D12 says to avoid.
     /// The borrow leaves that decision where the geometry is.
+    ///
+    /// **It bumps [`Document::document_revision`]** when the handle is live, and
+    /// this is the borrow that made bumping on a borrow the rule (`PERF-2`):
+    /// [`DrawnCurve::transform`] moves a curve's points **in place**, leaving
+    /// the count, the ids and the arena alone, so a frame key built from
+    /// anything this call did not move would leave a transformed curve drawn
+    /// where it used to be.
     pub fn curve_mut(&mut self, id: DrawnCurveId) -> Option<&mut DrawnCurve> {
+        if !self.curves.contains(id.entity()) {
+            return None;
+        }
+        self.bump();
         self.curves.get_mut(id.entity())
     }
 
@@ -886,7 +1016,11 @@ impl Document {
     /// which is what lets a selection outlive the thing it selected without
     /// aliasing another curve.
     pub fn remove_curve(&mut self, id: DrawnCurveId) -> bool {
-        self.curves.remove(id.entity()).is_some()
+        if self.curves.remove(id.entity()).is_none() {
+            return false;
+        }
+        self.bump();
+        true
     }
 
     /// Every drawn curve, in arena order.
@@ -1004,6 +1138,7 @@ impl Document {
             return Err(VoidError::HostCannotBeVoided);
         }
 
+        self.bump();
         self.relations.link(RelationKind::Voids, host, opening);
         Ok(())
     }
@@ -1014,6 +1149,7 @@ impl Document {
         let Some(host) = self.host_of(opening) else {
             return false;
         };
+        self.bump();
         self.relations.unlink(RelationKind::Voids, host, opening);
         true
     }
@@ -1221,13 +1357,22 @@ impl Document {
             Direction::Forward => &mut self.relations.forward,
             Direction::Backward => &mut self.relations.backward,
         };
-        match half.entry((kind, endpoint)) {
+        let stored = match half.entry((kind, endpoint)) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(counterparts);
                 true
             }
             std::collections::btree_map::Entry::Occupied(_) => false,
+        };
+        // A landed mutation like any other (`PERF-2`), decoder or not: the stamp
+        // is provenance for *this* instance, so a decoded document being at *n*
+        // rather than at 0 is not a number anything compares against the file it
+        // came from — what "not persisted" means is that nothing here is read
+        // out of the file, which `from_parts` starting at 0 is the whole of.
+        if stored {
+            self.bump();
         }
+        stored
     }
 
     /// A document from decoded parts, with an **empty** relation store — the
@@ -1266,6 +1411,10 @@ impl Document {
             tolerance,
             display_unit,
             georef,
+            // Not persisted: this session's edits are not the document's
+            // content (`F1`, PERSISTENCE.md §4.3). See
+            // [`Document::document_revision`].
+            document_revision: 0,
         }
     }
 
@@ -2549,5 +2698,236 @@ mod tests {
             Some((DVec3::new(-50.0, -1.0, 0.0), DVec3::new(1.0, 2.0, 4.0))),
             "two curves: the union, not the last one"
         );
+    }
+
+    // -- the revision stamp (`PERF-2`) ---------------------------------------
+
+    /// The stamp's whole contract (`PERF-2`): **every mutation that lands moves
+    /// it, and nothing else does.** A consumer that skips work while the number
+    /// holds still is correct exactly to the extent this is true, so it is
+    /// asserted over every mutator rather than over one — including the three
+    /// `_mut` borrows, whose caller this type cannot watch.
+    #[test]
+    fn every_mutation_that_lands_moves_the_document_revision() {
+        let mut document = Document::new();
+        let mut last = document.document_revision();
+
+        let moved = |document: &Document, last: &mut u64, what: &str| {
+            assert_ne!(
+                document.document_revision(),
+                *last,
+                "{what} changed the document and left the stamp behind"
+            );
+            *last = document.document_revision();
+        };
+
+        document.set_tolerance(Tolerance::new(1e-6, 1e-8, 1e-4).expect("join >= linear"));
+        moved(&document, &mut last, "set_tolerance");
+        document.set_display_unit(Unit::Millimetre);
+        moved(&document, &mut last, "set_display_unit");
+        document.set_georef(Some(utm32n()));
+        moved(&document, &mut last, "set_georef");
+
+        let ground = document.add_level(level("Ground Floor", 0.0));
+        moved(&document, &mut last, "add_level");
+        assert!(document.level_mut(ground).expect("live").set_elevation(0.5));
+        moved(&document, &mut last, "level_mut");
+
+        let wall = document.add_element(ElementClass::Wall);
+        moved(&document, &mut last, "add_element");
+        let opening = document.add_element(ElementClass::Opening);
+        last = document.document_revision();
+        assert!(document.assign_level(wall, Some(ground)));
+        moved(&document, &mut last, "assign_level");
+        document
+            .element_mut(wall)
+            .expect("live")
+            .set_name(Some("North wall".to_owned()));
+        moved(&document, &mut last, "element_mut");
+
+        document.void(wall, opening).expect("a wall can be voided");
+        moved(&document, &mut last, "void");
+        assert!(document.unvoid(opening));
+        moved(&document, &mut last, "unvoid");
+
+        let curve = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        moved(&document, &mut last, "add_curve");
+        let _ = document.curve_mut(curve).expect("live");
+        moved(&document, &mut last, "curve_mut");
+        assert!(document.remove_curve(curve));
+        moved(&document, &mut last, "remove_curve");
+
+        assert!(document.remove_element(wall));
+        moved(&document, &mut last, "remove_element");
+        assert!(document.remove_level(ground));
+        moved(&document, &mut last, "remove_level");
+
+        // The decoder's raw half-edge write is a mutation like any other: it is
+        // the one path that reaches the relation store without `void`.
+        let host = document.add_element(ElementClass::Wall);
+        let void = document.add_element(ElementClass::Opening);
+        last = document.document_revision();
+        assert!(document.link_half_unchecked(
+            Direction::Forward,
+            RelationKind::Voids,
+            host,
+            vec![void]
+        ));
+        moved(&document, &mut last, "link_half_unchecked");
+
+        // A read is not a mutation, however much of the document it walks.
+        let _ = document.validate();
+        let _ = document.curve_bounds();
+        let _ = document.elements().count();
+        let _ = document.openings_of(host);
+        assert_eq!(
+            document.document_revision(),
+            last,
+            "reading the document moved the stamp"
+        );
+    }
+
+    /// The other half of the contract: a **refused** call changed nothing, so a
+    /// consumer keyed on the stamp must not be told to rebuild. Cheap to get
+    /// wrong — bumping at the top of each mutator would compile, and would make
+    /// every rejected caller bug cost a frame's work.
+    #[test]
+    fn a_refused_mutation_leaves_the_document_revision_alone() {
+        let (mut document, ground, wall, opening) = wall_with_opening();
+        let curve = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+
+        // Dead handles of all three kinds — minted by this document and then
+        // spent, because a handle is only meaningful to the arena that issued
+        // it (invariant 7).
+        let dead_level = document.add_level(level("Gone", 1.0));
+        let dead_element = document.add_element(ElementClass::Column);
+        let dead_curve = document.add_curve(line(&document, DVec3::ZERO, DVec3::Y));
+        assert!(document.remove_level(dead_level));
+        assert!(document.remove_element(dead_element));
+        assert!(document.remove_curve(dead_curve));
+
+        let before = document.document_revision();
+
+        assert!(document.level_mut(dead_level).is_none());
+        assert!(document.element_mut(dead_element).is_none());
+        assert!(document.curve_mut(dead_curve).is_none());
+        assert!(!document.remove_level(dead_level));
+        assert!(!document.remove_element(dead_element));
+        assert!(!document.remove_curve(dead_curve));
+        assert!(!document.assign_level(dead_element, Some(ground)));
+        assert!(!document.assign_level(wall, Some(dead_level)));
+        assert_eq!(
+            document.void(wall, dead_element),
+            Err(VoidError::UnknownOpening)
+        );
+        assert_eq!(document.void(wall, wall), Err(VoidError::NotAnOpening));
+        assert_eq!(document.void(wall, opening), Err(VoidError::AlreadyVoids));
+        assert!(!document.unvoid(wall), "a wall voids nothing");
+        assert!(!document.link_half_unchecked(
+            Direction::Forward,
+            RelationKind::Voids,
+            wall,
+            vec![]
+        ));
+        assert!(
+            !document.link_half_unchecked(
+                Direction::Forward,
+                RelationKind::Voids,
+                wall,
+                vec![opening]
+            ),
+            "the endpoint already has an entry"
+        );
+
+        assert_eq!(
+            document.document_revision(),
+            before,
+            "a call that changed nothing must not cost a rebuild"
+        );
+        assert!(document.curve(curve).is_some(), "and nothing was harmed");
+    }
+
+    /// The stamp is **provenance, not content** — so equality ignores it, and a
+    /// clone keeps it. Both halves matter: `F3b` compares a saved
+    /// [`Snapshot`](crate::command::history::Snapshot) against the live one to
+    /// answer "modified?", and a decoded document (`from_parts`, stamp 0) must
+    /// compare equal to the document it was saved from, or every loaded file
+    /// would report unsaved changes.
+    #[test]
+    fn equality_is_content_and_ignores_the_document_revision() {
+        let (built, _, _, _) = wall_with_opening();
+
+        // The decoder's route, exactly: the three arenas and the settings as
+        // they were stored, handed over without replaying a single mutator.
+        let mut decoded = Document::from_parts(
+            built.element_arena().clone(),
+            built.level_arena().clone(),
+            built.curve_arena().clone(),
+            *built.tolerance(),
+            built.display_unit(),
+            built.georef().cloned(),
+        );
+        assert_eq!(
+            decoded.document_revision(),
+            0,
+            "a fresh value, a fresh stamp"
+        );
+
+        for direction in [Direction::Forward, Direction::Backward] {
+            for (kind, endpoint, counterparts) in built.relation_half(direction) {
+                assert!(decoded.link_half_unchecked(
+                    direction,
+                    kind,
+                    endpoint,
+                    counterparts.to_vec()
+                ));
+            }
+        }
+
+        assert_ne!(
+            built.document_revision(),
+            decoded.document_revision(),
+            "the mutators must be visible to a consumer watching the stamp"
+        );
+        assert!(
+            built == decoded,
+            "the same content is the same document, whatever their histories"
+        );
+        assert!(decoded.validate().is_empty(), "and it is a valid one");
+
+        let copy = built.clone();
+        assert_eq!(
+            copy.document_revision(),
+            built.document_revision(),
+            "a clone is the same value at the same point in its history"
+        );
+        assert_eq!(copy, built);
+    }
+
+    /// The case that made a *borrow* count as a mutation, and the one the
+    /// overlay's frame key rests on (`PERF-2`): `curve_mut` moves a curve's
+    /// points **in place**, leaving the count, the ids and the arena alone. A
+    /// key built from anything cheaper than the points themselves — which is
+    /// what the stamp now replaces — would leave a transformed curve drawn
+    /// where it used to be.
+    #[test]
+    fn a_curve_moved_in_place_moves_the_document_revision() {
+        let mut document = Document::new();
+        let id = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        let before = document.document_revision();
+
+        let tol = *document.tolerance();
+        document
+            .curve_mut(id)
+            .expect("live")
+            .transform(DAffine3::from_translation(DVec3::Z), &tol)
+            .expect("a translation is not degenerate");
+
+        assert_ne!(
+            document.document_revision(),
+            before,
+            "a moved curve draws elsewhere; the stamp must say so"
+        );
+        assert_eq!(document.curve_count(), 1, "and it is the same curve");
     }
 }

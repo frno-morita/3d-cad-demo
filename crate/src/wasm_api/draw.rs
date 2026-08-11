@@ -43,7 +43,7 @@ use glam::DVec3;
 use crate::camera::Projection;
 use crate::command::acquire::{marker_ring, screen_axes};
 use crate::geometry::draw::{self as model_draw, Frame};
-use crate::geometry::overlay::{digest_curves, digest_selection, Digest, OverlayKey};
+use crate::geometry::overlay::{digest_selection, Digest, OverlayKey};
 use crate::geometry::OverlayDepth;
 use crate::gumball::{Axis, Handle, HandleKind};
 use crate::model::DrawnCurveId;
@@ -264,7 +264,7 @@ impl App {
     /// *session* holds — pointer, camera, widget — is folded here, because those
     /// are the fields this boundary owns.
     ///
-    /// Three of the inputs are covered without being read at all, by a stamp on
+    /// Four of the inputs are covered without being read at all, by a stamp on
     /// the type that owns them:
     ///
     /// * every line derived from geometry, by
@@ -274,6 +274,10 @@ impl App {
     ///   — which is also what covers [`DocumentSolid::transform`], since
     ///   `App::move_object` writes the derived placement into the store in the
     ///   same statement it writes the entry;
+    /// * every drawn curve `draw_curves` walks, by
+    ///   [`Document::document_revision`](crate::model::Document::document_revision)
+    ///   (`PERF-2`) — which is what this key used to read point by point, at
+    ///   10.7 µs per *idle* frame with 50 ten-point curves;
     /// * the gumball's own frame, which is a function of the selection, those
     ///   placements, the CPlane and the pixel ratio — all of them below or in a
     ///   stamp — so the widget is keyed without being built.
@@ -286,9 +290,8 @@ impl App {
         let mut digest = Digest::new();
 
         // --- the model half (`geometry::overlay`) ---
-        // Drawn curves: `draw_curves`, and the one producer input with no
-        // revision stamp behind it.
-        digest_curves(&mut digest, &self.state.document);
+        // Drawn curves are *not* here: `Document::document_revision` carries
+        // them, in a field of its own below (`PERF-2`).
         // Selection: it decides which producer owns a solid's edges and what
         // colour a curve is drawn in, so it changes the picture with nothing in
         // the document moving.
@@ -336,6 +339,7 @@ impl App {
         OverlayKey::new(
             self.state.topology.topology_revision(),
             self.scene.object_revision(),
+            self.state.document.document_revision(),
             digest,
         )
     }

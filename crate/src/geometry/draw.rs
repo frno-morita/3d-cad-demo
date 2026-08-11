@@ -1469,16 +1469,30 @@ mod tests {
     /// idle frame pays instead). The uniform-write half of the row cannot be
     /// measured here — `queue.write_buffer` needs a GPU — and is reported as the
     /// call count it removes: one per drawn object per frame, to zero.
+    ///
+    /// **`PERF-2` moved the third figure.** The key used to fold every drawn
+    /// curve's points in, so its cost grew with the document — 10.7 µs at 50
+    /// ten-point curves against the 30 ns the two stamps alone reached with no
+    /// curves at all. The document's own revision stamp replaced that leg, so
+    /// the third measurement below is no longer a hypothetical floor: it is the
+    /// same key over a curveless document, and it must now come out at the cost
+    /// of the key measured above it. A gap that reopens means something started
+    /// reading the model per frame again.
     #[test]
     #[ignore = "a stopwatch, not an assertion: see the doc comment for the command"]
     fn what_an_idle_frame_costs() {
         use std::time::Instant;
 
-        use crate::geometry::overlay::{digest_curves, digest_selection, Digest, OverlayKey};
+        use crate::geometry::overlay::{digest_selection, Digest, OverlayKey};
 
         const OBJECTS: u32 = 2_000;
         const CURVES: u32 = 50;
         const FRAMES: u32 = 20;
+        /// The key's own loops run far more often than the rebuild's, because
+        /// `PERF-2` left the key at tens of *nanoseconds*: 20 samples of that is
+        /// a reading of [`Instant`]'s resolution rather than of the key, and it
+        /// was doubling between runs while the work stayed the same.
+        const KEY_SAMPLES: u32 = 200_000;
 
         let (topology, document, solids, store, mut meshes) = a_scene_of(OBJECTS, CURVES);
         let selected: Vec<ObjectId> = solids
@@ -1517,14 +1531,14 @@ mod tests {
         let started = Instant::now();
         let mut last = None;
         let mut skipped = 0;
-        for _ in 0..FRAMES {
+        for _ in 0..KEY_SAMPLES {
             let mut digest = Digest::new();
-            digest_curves(&mut digest, &document);
             digest_selection(&mut digest, &selected, &[]);
             digest.vec3(meshes.origin().offset());
             let key = OverlayKey::new(
                 topology.topology_revision(),
                 store.object_revision(),
+                document.document_revision(),
                 digest,
             );
             if last == Some(key) {
@@ -1532,37 +1546,38 @@ mod tests {
             }
             last = Some(key);
         }
-        let key = started.elapsed() / FRAMES;
+        let key = started.elapsed() / KEY_SAMPLES;
 
-        // The same key over a document with no drawn curves: the floor the
-        // stamps alone reach, and therefore what a `Document` revision stamp
-        // (D12, the row's named extension) would leave of the cost above.
+        // The same key over a document with no drawn curves. Before `PERF-2`
+        // this was the stamps-only floor the key above could not reach; it is
+        // now what that key *is*, and the two figures agreeing is the
+        // measurement that the frame no longer reads the model.
         let curveless = Document::new();
         let started = Instant::now();
-        for _ in 0..FRAMES {
+        for _ in 0..KEY_SAMPLES {
             let mut digest = Digest::new();
-            digest_curves(&mut digest, &curveless);
             digest_selection(&mut digest, &selected, &[]);
             digest.vec3(meshes.origin().offset());
             let _ = OverlayKey::new(
                 topology.topology_revision(),
                 store.object_revision(),
+                curveless.document_revision(),
                 digest,
             );
         }
-        let floor = started.elapsed() / FRAMES;
+        let floor = started.elapsed() / KEY_SAMPLES;
 
         println!(
-            "PERF-1 at {OBJECTS} objects / {CURVES} curves ({lines} overlay vertices):\n  \
+            "PERF-1/PERF-2 at {OBJECTS} objects / {CURVES} curves ({lines} overlay vertices):\n  \
              rebuild {rebuild:?} per frame\n  \
              key     {key:?} per frame\n  \
-             key (no curves, the stamps-only floor) {floor:?} per frame\n  \
+             key (no curves: since PERF-2 the same measurement) {floor:?} per frame\n  \
              skipped {skipped}/{} frames after the first",
-            FRAMES - 1
+            KEY_SAMPLES - 1
         );
         assert_eq!(
             skipped,
-            FRAMES - 1,
+            KEY_SAMPLES - 1,
             "an untouched scene must produce one key, or the measurement is of \
              a rebuild that would still happen"
         );
