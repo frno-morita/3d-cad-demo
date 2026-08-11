@@ -16,7 +16,7 @@ measured by injecting a deliberate type error into `scene.rs`'s test module and
 watching both `done` legs and `pnpm test:core` stay green. Seven tests were in
 that state; `2.1b` moved them out by hand into
 `crate/src/geometry/objects.rs`. Nothing prevents the eighth. The tree is
-**clean as of 2026-08-08** — `crate/src/renderer.rs`, `crate/src/scene.rs` and
+**clean as of 2026-08-08** — `crate-wasm/src/renderer.rs`, `crate-wasm/src/scene.rs` and
 `crate/src/wasm_api.rs` carry no `#[cfg(test)]` — so this is a regression guard
 and not a repair, which is exactly the state `TOOL-23` shipped in and the reason
 the synthetic fixtures below are not optional.
@@ -26,12 +26,12 @@ the synthetic fixtures below are not optional.
 1. **No file named in `crate/tests/purity.rs#BOUNDARY_MODULES` contains a
    `#[cfg(test)]` module.** Strip comments first, with the
    `crate/tests/purity.rs#fn strip_comments` that is already there: the module
-   header of `crate/src/scene.rs#cargo check` discusses the attribute in prose,
+   header of `crate-wasm/src/scene.rs#cargo check` discusses the attribute in prose,
    so a naive scan fires on a doc comment on day one.
 2. **`BOUNDARY_MODULES` is the set of modules `crate/src/lib.rs` actually
    gates**, read from that file as text. This is what makes leg 1 complete
    rather than merely true today: the gate is written on the `mod` line in
-   `lib.rs` — `crate/src/lib.rs#mod scene` — and *not* inside the gated file, so
+   `lib.rs` — `crate-wasm/src/lib.rs#mod scene` — and *not* inside the gated file, so
    a fourth gated module added later is invisible to leg 1 on its own. It is the
    same shape as the completeness argument the file's header already makes for
    invariant 2, where one constant is read by two checks in opposite directions.

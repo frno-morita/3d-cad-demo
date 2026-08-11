@@ -25,7 +25,7 @@ Read against the tree as it stands:
    substrate `PLAN.md`'s "You are here" calls the core of the project — none
    of which the README mentions.
 3. **`wasm_api.rs` is a directory.** Since `TOOL-64` the boundary is
-   `crate/src/wasm_api/` with eleven modules (`app`, `mirrors`, `view`,
+   `crate-wasm/src/wasm_api/` with eleven modules (`app`, `mirrors`, `view`,
    `draw`, `commands`, `pointer`, `gumball`, `objects`, `document`,
    `export`, `mod`). The README names a single file.
 4. **The Svelte layer is stale too.** The same tree missed
@@ -57,7 +57,7 @@ Read against the tree as it stands:
   do not invent a command that was not verified to run.
 - The architecture tree matches `ls crate/src` and `ls -R src/lib`, with
   `wasm_api/` shown as a directory. Per-file one-line descriptions stay
-  short; the module map in `crate/src/wasm_api/mod.rs` is not duplicated.
+  short; the module map in `crate-wasm/src/wasm_api/mod.rs` is not duplicated.
 - The scripts table matches `package.json`, and notes that
   `pnpm test:core:quiet` is the one to run mid-session.
 - The feature list reflects the shipped v0, and the status line no longer
@@ -91,7 +91,7 @@ Read against the tree as it stands:
 Keep the structural facts (the tree, the scripts table) in their own
 sections rather than woven through prose, so the eventual generated-from-
 source version — the module map already lives in
-`crate/src/wasm_api/mod.rs` — can replace one section without a rewrite.
+`crate-wasm/src/wasm_api/mod.rs` — can replace one section without a rewrite.
 That is a shape, not a build: write the prose by hand today, and do not add
 a generator as part of this row.
 
@@ -111,8 +111,8 @@ recording because they are the same failure mode as the seven above:
   guards where they actually live, which is also where the `dlx` ban is
   argued rather than asserted.
 - **The export surface is five formats, not three.** `PLAN.md` and
-  `crate/src/wasm_api/mod.rs`'s own module table both say "glTF, OBJ, STL and
-  DXF"; `crate/src/wasm_api/export.rs` also exports `export_ifc`. The README
+  `crate-wasm/src/wasm_api/mod.rs`'s own module table both say "glTF, OBJ, STL and
+  DXF"; `crate-wasm/src/wasm_api/export.rs` also exports `export_ifc`. The README
   says five. `mod.rs`'s table is stale by one and belongs to whoever owns
   that file — not fixed here, and not worth a row on its own.
 

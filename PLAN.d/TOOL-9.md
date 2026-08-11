@@ -24,7 +24,7 @@ are scattered across other ids' sections, and nothing points at them.
    the row it constrains.
 3. `IDEA-7`, `IDEA-29` and `IDEA-31` each end with a correction addressed to
    whoever next edits a file — widen `%-9s` to `%-11s`, fix the
-   `Capabilities::default()` comment at `crate/tests/shaders.rs#fn parse_and_validate`, print the top open
+   `Capabilities::default()` comment at `crate-wasm/tests/shaders.rs#fn parse_and_validate`, print the top open
    row — parked inside a **`rejected`** `ideas.tsv` row. `IDEA-31`'s own outcome
    says so: it is "`IDEA-30`'s shape one level down". Three deliberate decisions
    are currently stored where nothing will read them.

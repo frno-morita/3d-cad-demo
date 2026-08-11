@@ -39,7 +39,7 @@
 //! # Every shape here is a B-rep solid (`GATE`)
 //!
 //! The starter scene's three shapes each build one profile and hand it to
-//! [`kernel::ops::extrude`](crate::kernel::ops::extrude), then
+//! [`kernel::ops::extrude`](aurora::kernel::ops::extrude), then
 //! [`validate_solid`], then [`TessCache`]. Nothing in this file builds triangles.
 //! That path — footprint -> `Solid` -> validator -> `MeshData` -> vertex buffer —
 //! *is* the Phase 0 verification gate: the same three shapes as before, drawn from
@@ -54,12 +54,12 @@
 //!   choosing a local origin for every primitive and re-deriving it at every
 //!   edit. **A gumball drag keeps this true rather than breaking it** (`4.3`):
 //!   it moves the solid's own coordinates through
-//!   [`kernel::ops::transform`](crate::kernel::ops::transform) when the pointer
+//!   [`kernel::ops::transform`](aurora::kernel::ops::transform) when the pointer
 //!   is released, and the placement it used to preview the gesture goes back to
 //!   the identity.
 //! * **The material colour moved from the vertices to the object.** `tess.rs`
 //!   emits white vertices because `mesh.wgsl` multiplies the two, so
-//!   [`DEFAULT_COLOR`](crate::geometry::draw::DEFAULT_COLOR) is now an
+//!   [`DEFAULT_COLOR`](aurora::geometry::draw::DEFAULT_COLOR) is now an
 //!   `ObjectData` colour. Same pixels, one owner.
 //! * **A solid that does not validate is not drawn.** `validate_solid` reporting
 //!   a defect means the kernel disagrees with itself about the shape; rendering it
@@ -70,7 +70,7 @@
 //! # The starter scene is content, and content is not the chrome's (`D44`)
 //!
 //! [`Aurora::seed`] builds the first-load scene from
-//! [`crate::geometry::seed`] — plain f64 data in a pure module, so the host gate
+//! [`aurora::geometry::seed`] — plain f64 data in a pure module, so the host gate
 //! reads the same constants this exports. Nothing new crosses the boundary for
 //! it: `seed()` turns each constant into a footprint ring, hands it to
 //! [`Aurora::add_solid`], and returns the ids that come back.
@@ -84,14 +84,14 @@ use glam::DVec3;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::command::history::Snapshot;
-use crate::command::tools::mint::mint_extrusion;
-use crate::command::tools::{ElementOptions, Workspace};
-use crate::geometry::draw::DocumentSolid;
-use crate::geometry::seed;
-use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
-use crate::model::{Element, ElementId};
 use crate::scene::ObjectId;
+use aurora::command::history::Snapshot;
+use aurora::command::tools::mint::mint_extrusion;
+use aurora::command::tools::{ElementOptions, Workspace};
+use aurora::geometry::draw::DocumentSolid;
+use aurora::geometry::seed;
+use aurora::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
+use aurora::model::{Element, ElementId};
 
 use super::app::{App, Aurora};
 use super::set_value;
@@ -467,7 +467,7 @@ impl App {
     /// its first tessellation is not on screen, and listing it would be the same
     /// disagreement in the other direction.
     ///
-    /// The label is read from the live [`Element`](crate::model::Element) rather
+    /// The label is read from the live [`Element`](aurora::model::Element) rather
     /// than from [`DocumentSolid::label`], which retires the last read of that
     /// cache for a document-held solid: `Element::name` is the label's one
     /// source of truth (`F0a`), and its class is what names an unnamed one.
@@ -592,7 +592,7 @@ fn prism_ring(x: f64, y: f64, z: f64, radius: f64, sides: u32) -> Vec<DVec3> {
 
 /// A flat `[x0, y0, x1, y1, ...]` list of XY points as a ring at `z`.
 ///
-/// The seed's plan shapes are stored flat (`crate::geometry::seed::L_PLAN`), so
+/// The seed's plan shapes are stored flat (`aurora::geometry::seed::L_PLAN`), so
 /// this is the one place that pairing happens. Winding does not matter:
 /// `extrude` normalises it, so a clockwise footprint still yields outward
 /// normals.
@@ -607,7 +607,7 @@ fn flat_ring(points: &[f64], z: f64) -> Vec<DVec3> {
 impl Aurora {
     /// Build the starter scene, so the viewport is not empty on first load.
     ///
-    /// The shapes are [`crate::geometry::seed`]'s, in that module's order, each
+    /// The shapes are [`aurora::geometry::seed`]'s, in that module's order, each
     /// turned into a footprint ring above and swept by [`Aurora::add_solid`] —
     /// the same minting path a drawing tool takes. Returns the new objects'
     /// ids, which is all that crosses.
@@ -673,7 +673,7 @@ impl Aurora {
     /// screen at the next completed command. A button whose effect the next
     /// command silently reverses is worse than either honest answer.
     ///
-    /// A fresh [`Topology`](crate::kernel::topo::Topology) reissues
+    /// A fresh [`Topology`](aurora::kernel::topo::Topology) reissues
     /// `SolidId(0, 0)`, so the [`TessCache`] goes
     /// with it: a cache fed from two topologies silently serves the first one's
     /// mesh for the second one's solid — which `0.5b` found with a test, not by

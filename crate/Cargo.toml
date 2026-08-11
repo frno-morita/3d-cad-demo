@@ -1,55 +1,49 @@
+# Aurora's pure kernel (`SETUP-3`).
+#
+# **The point of this file is what is NOT in it.** AGENTS.md invariant 1 says
+# `geometry/`, `camera.rs`, `kernel/`, `model/`, `command/` and every other pure
+# module carry no wgpu / wasm-bindgen / web-sys dependency. Before the split that
+# was a target-gated section in one manifest: on the host the GPU stack was out
+# of the dependency graph, but a `cfg_attr(target_arch = "wasm32", ...)` on a
+# pure type still resolved, and `crate/tests/purity.rs` had to read source text
+# to catch it (it did catch one -- `camera.rs`'s two enums, D29). Here there is
+# no gated section to reach into: a pure module that names `wasm_bindgen` fails
+# to resolve on EVERY target, which is a compile error rather than a convention
+# with a detector behind it.
+#
+# The boundary lives in `crate-wasm/` (`aurora-wasm`), which depends on this
+# package. Nothing here depends on that: the edge is one-way, and cargo is what
+# holds it that way.
 [package]
-name = "aurora"
+name = "aurora-kernel"
 version = "0.1.0"
 edition = "2021"
 authors = ["frno-morita"]
-description = "Aurora - WebGPU/WASM core for the Aurora architecture 3D drawing tool"
+description = "Aurora - the pure geometry/topology/command kernel (no GPU, no DOM)"
 publish = false
 
+# The PACKAGE is `aurora-kernel` -- that is the artifact a second consumer (a
+# CLI, a headless geometry service, a native viewer) would name in its own
+# manifest, and naming it is half of what `SETUP-3` bought. The CRATE stays
+# `aurora`, because that is the name the code has always been written with:
+# `use aurora::kernel::tess`, in `crate/tests/*.rs`, in `crate/examples/dump.rs`
+# and now in `crate-wasm/`. Cargo separates the two for exactly this case, and
+# renaming the crate as well would have rewritten a thousand lines of import to
+# say the same thing.
+#
+# `crate-type` is back to the default rlib: the cdylib the browser loads is
+# `aurora-wasm`'s, and building one here produced a shared object nothing linked.
 [lib]
-crate-type = ["cdylib", "rlib"]
+name = "aurora"
 
-# Platform-independent dependencies. The `geometry` and `camera` modules use
-# only these, so `cargo test` on the host never has to build the GPU stack.
+# Platform-independent, and now the WHOLE dependency list rather than the half
+# that was not target-gated. `cargo test` on the host builds these three and
+# nothing else, which is what keeps the suite at ~1 s.
 [dependencies]
 glam = "0.30"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 
-# WebGPU / browser dependencies. Target-gated so a host `cargo test` does not
-# pull in wgpu or wasm-bindgen at all.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { version = "30", features = ["webgpu"] }
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
-console_log = "1"
-console_error_panic_hook = "0.1"
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
-version = "0.3"
-features = [
-    "Document",
-    "Window",
-    "Element",
-    "HtmlCanvasElement",
-]
-
-# Test-only. `crate/tests/shaders.rs` (TOOL-6) parses and validates every
-# shaders/*.wgsl on the host, because the shaders are otherwise compiled for the
-# first time by `create_shader_module` in the browser -- a typo used to pass all
-# four legs of `task.sh done` and surface as a blank canvas.
-#
-# This does NOT weaken invariant 1. naga is a WGSL front end, not the GPU stack:
-# no wgpu-core, no wgpu-hal, no wasm-bindgen, and nothing in `src/` may import
-# it. It is already in Cargo.lock as a transitive dependency of wgpu, so
-# declaring it here adds one edge and zero new packages. Measured cost of the
-# whole dev-dependency: clean `cargo test` 5.7s -> 9.5s, warm 0.55s -> 0.55s,
-# so the stated ~1s host test loop is untouched. Decision recorded in PLAN.md
-# under TOOL-6.
-[dev-dependencies]
-naga = { version = "30", default-features = false, features = ["wgsl-in"] }
-
-[profile.release]
-opt-level = "s"
-lto = true
+# There is no `[profile.release]` here on purpose: profiles are honoured only at
+# the workspace root, and cargo warns that a member's are ignored.
+# `opt-level = "s"` / `lto = true` moved to the root `Cargo.toml` unchanged.

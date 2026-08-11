@@ -1,11 +1,11 @@
 ### TOOL-6 — nothing in the repo validates WGSL (done 2026-08-06)
 
-Shipped as `crate/tests/shaders.rs`, four tests. The brief below is kept because
+Shipped as `crate-wasm/tests/shaders.rs`, four tests. The brief below is kept because
 it is the rationale; **the decision it asked for, and what the gate grew beyond
 it, are recorded at the end of this section.**
 
-**Evidence.** `0.8` added `crate/src/shaders/overlay.wgsl`. It is pulled in with
-`include_str!` at `crate/src/renderer.rs#include_str!("shaders/overlay.wgsl")` and handed to
+**Evidence.** `0.8` added `crate-wasm/src/shaders/overlay.wgsl`. It is pulled in with
+`include_str!` at `crate-wasm/src/renderer.rs#include_str!("shaders/overlay.wgsl")` and handed to
 `device.create_shader_module`, which compiles it **in the browser at runtime**.
 So a syntax error, a `@location` that does not match the vertex layout, or a
 struct field out of order passes `cargo test`, `clippy -D warnings`,
@@ -29,7 +29,7 @@ enters the tree either way, but adding it under `[dev-dependencies]` is still a
 new declared dependency and `AGENTS.md` requires that decision to be recorded
 here by whoever takes the row. The two shapes considered while filing:
 
-- **`crate/tests/shaders.rs` + `naga` as a dev-dependency.** Runs inside
+- **`crate-wasm/tests/shaders.rs` + `naga` as a dev-dependency.** Runs inside
   `pnpm test:core`, so it is covered by `done` *and* CI, and it is the only
   option that catches a broken shader before the offending agent marks the task
   done. Costs a dev-dependency and a little host build time. Note the host build
@@ -54,7 +54,7 @@ shader, report it and file a row; do not fix it here.
 
 **`naga` 30 is now a `[dev-dependencies]` entry of `crate/aurora`, with
 `default-features = false, features = ["wgsl-in"]`.** The first shape was taken —
-`crate/tests/shaders.rs` — because the measurement allowed it:
+`crate-wasm/tests/shaders.rs` — because the measurement allowed it:
 
 | | clean `cargo test` | warm `cargo test` | `Cargo.lock` |
 | --- | --- | --- | --- |

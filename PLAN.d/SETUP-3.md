@@ -1,4 +1,4 @@
-### SETUP-3 — split the crate: a kernel whose manifest cannot reach the GPU (2026-08-06, user-directed)
+### SETUP-3 — split the crate: a kernel whose manifest cannot reach the GPU (2026-08-06, user-directed; done 2026-08-11)
 
 **Filed at the user's direction after a `4.0` follow-up discussion**, not promoted
 from an idea, so nothing in `ideas.tsv` corresponds to it. It is the third
@@ -80,4 +80,27 @@ decision above — (a) the `session.rs`-style mirror, or (b) an `AGENTS.md`
 amendment — has been made and executed by some row**, whether that is this one or
 a smaller one carved out of it. If you release, say in the session log which row
 you are leaving `KNOWN`'s entry to. Nothing else in the repo will ask.
+
+**Done 2026-08-11 by `protonarc.20260811-181312-e79`. What shipped, and how the
+two questions above were answered** (the whole design is **D81**):
+
+* **The `camera.rs` question was already settled and executed** — `0.7b` chose
+  (a) under **D29** on 2026-08-07 and `crate/tests/purity.rs#const KNOWN` has
+  been empty since, so `crate/src/camera.rs` needed no edit here. The paragraph
+  above was written when the instance was still live; it is history now, not an
+  open obligation.
+* **Claimed for reasons 2 and 3, as the brief requires**, and the "cheaper
+  alternative" is consciously rejected: `TOOL-12`'s detector catches the class
+  and it stays — what it cannot do is make the class unwritable, or give a
+  second consumer of the kernel a package to name. `aurora-kernel` is a package
+  a CLI or a headless geometry service can depend on today without dragging
+  wgpu; `aurora-wasm` is the one artifact the JS surface owns, which is what
+  makes `src/lib/aurora/bridge.ts` being the sole import site structural.
+* **The layout.** `crate/` keeps the kernel and every pure path — the split
+  moved the *boundary* (`crate-wasm/`), because anchored citations must resolve
+  everywhere and 262 named those files against thousands naming the pure ones.
+* **What a reader of this brief should not re-derive:** the extension trait
+  (`crate-wasm/src/scene.rs#pub trait SceneExt`) exists because an inherent impl
+  on the kernel's `ObjectStore<GpuMesh>` is E0116 across a package boundary, and
+  the gate now runs `--workspace` on every cargo leg with `cargo fmt --all`.
 

@@ -57,7 +57,7 @@
 //!
 //! Most of what [`App::perform`] carries out moves the camera, the selection or
 //! the undo ring. Two commands change the [`Document`] itself, and both are
-//! here rather than in `command/tools/` because a [`Tool`](crate::command::tools::Tool)
+//! here rather than in `command/tools/` because a [`Tool`](aurora::command::tools::Tool)
 //! is a geometry pipeline — begin, ask, commit a solid — and neither of these
 //! builds one: `Units` sets a document field, and `Level` adds a datum to the
 //! document's level arena.
@@ -82,16 +82,16 @@ use std::collections::BTreeSet;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::command::history::{History, HistoryError};
-use crate::command::registry::{CommandId, CommandSpec, Registry};
-use crate::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
-use crate::command::tools::{
+use crate::scene::ObjectId;
+use aurora::command::history::{History, HistoryError};
+use aurora::command::registry::{CommandId, CommandSpec, Registry};
+use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
+use aurora::command::tools::{
     BoxTool, Circle, CopyTool, Effect, ExtrudeCrv, Line, MoveTool, Outcome, Polyline, Rectangle,
     Selection, ToolContext, ToolRunner,
 };
-use crate::kernel::topo::SolidId;
-use crate::model::{Document, DrawnCurveId, ElementId, Level, Unit};
-use crate::scene::ObjectId;
+use aurora::kernel::topo::SolidId;
+use aurora::model::{Document, DrawnCurveId, ElementId, Level, Unit};
 
 use super::app::{App, Aurora};
 use super::mirrors::{PromptKey, PromptState};
@@ -242,7 +242,7 @@ const NAME: &str = "Name";
 /// this holds only what the app can carry out today. The selection, visibility
 /// and history names — `Delete`, `Hide`, `Show`, `SelAll`, `SelNone`, `Undo`,
 /// `Redo` — are `2.5`'s, performed by [`App::perform`]; `Lock` stays
-/// unregistered, because [`Element`](crate::model::Element) has no lock field
+/// unregistered, because [`Element`](aurora::model::Element) has no lock field
 /// yet and a name with nothing behind it is exactly what this paragraph
 /// refuses. `Level` is `1.8`'s, and it is here rather than in `command/tools`
 /// for the same reason `Units` is: it edits the [`Document`] directly and asks
@@ -355,7 +355,7 @@ impl App {
     /// the `Snapshot`" — the ring holds `Snapshot`s, so a command that changed
     /// something outside one would push a snapshot identical to the last and
     /// cost the user a Ctrl+Z that appears to do nothing. The runner states that
-    /// same rule with a type, [`Effect::Model`](crate::command::tools::Effect),
+    /// same rule with a type, [`Effect::Model`](aurora::command::tools::Effect),
     /// and `1.3` recorded in writing that the type is the one that survives. So
     /// the `bool` is gone, and with it the second call site `1.2` put in one
     /// place.
@@ -424,7 +424,7 @@ impl App {
     ///
     /// The counterpart to [`App::dispatch`], and deliberately the *only* other
     /// way into the runner from this file:
-    /// [`ToolRunner::answer`](crate::command::tools::ToolRunner::answer) shares
+    /// [`ToolRunner::answer`](aurora::command::tools::ToolRunner::answer) shares
     /// the advance/commit path a typed line takes, so a command finished by a
     /// click records exactly once, refuses on the same terms, and sets
     /// `last_point` for the relative coordinate that may follow.
@@ -493,7 +493,7 @@ impl App {
     /// Three steps, and the middle one is the one that has always been here:
     ///
     /// 1. **The meshes of solids the document no longer references go.** A
-    ///    [`TessCache`](crate::kernel::tess::TessCache) entry cannot observe that
+    ///    [`TessCache`](aurora::kernel::tess::TessCache) entry cannot observe that
     ///    its solid was removed — `tess.rs` says so, and
     ///    [`App::delete_selection`] pays the same debt from the other direction
     ///    — so a `Move`, whose kernel op consumes the source, would otherwise
@@ -646,7 +646,7 @@ impl App {
     ///
     /// **Refused while a command is running**, naming the command. Two reasons,
     /// and the second is the one that decides it. A mid-flight tool has been
-    /// asked questions and has not yet been handed a [`Workspace`](crate::command::tools::Workspace),
+    /// asked questions and has not yet been handed a [`Workspace`](aurora::command::tools::Workspace),
     /// so its own state is not in the ring and would survive an undo it knows
     /// nothing about — it would then commit against a topology that moved under
     /// it. And `3.6`'s `Polyline` already answers `Undo` as a *prompt keyword*,
@@ -692,10 +692,10 @@ impl App {
     /// that replaces the whole [`Snapshot`] from outside the command line — a
     /// load, and a new document. A mid-flight tool has been asked questions and
     /// has not yet been handed a
-    /// [`Workspace`](crate::command::tools::Workspace), so its own state is not
+    /// [`Workspace`](aurora::command::tools::Workspace), so its own state is not
     /// in the ring and would survive a replacement it knows nothing about; it
-    /// would then commit into a [`Topology`](crate::kernel::topo::Topology) that
-    /// moved under it, writing an [`Element`](crate::model::Element) whose
+    /// would then commit into a [`Topology`](aurora::kernel::topo::Topology) that
+    /// moved under it, writing an [`Element`](aurora::model::Element) whose
     /// [`SolidId`] names geometry from a document that is no longer open.
     ///
     /// Escape is the way out and the message says so, because "finish it" is the
@@ -838,7 +838,7 @@ impl App {
     /// entry names: whatever the cascade took goes too, and a solid another
     /// element still references (nothing forbids two naming one, and
     /// [`App::adopt_document_solids`] says so) stays. The sweep itself is
-    /// `0.4e`'s [`Topology::remove_solid`](crate::kernel::topo::Topology::remove_solid),
+    /// `0.4e`'s [`Topology::remove_solid`](aurora::kernel::topo::Topology::remove_solid),
     /// whose contract also names the caller's half: nothing there can invalidate
     /// a mesh, so each orphan's entry is dropped from the [`TessCache`] here.
     ///
@@ -942,7 +942,7 @@ impl App {
     /// selection route need not share the pick's filter.
     ///
     /// **A curve cannot be hidden and the refusal says so**: visibility is an
-    /// [`Element`](crate::model::Element) fact, and a `DrawnCurve` has no
+    /// [`Element`](aurora::model::Element) fact, and a `DrawnCurve` has no
     /// display state to set. Refusing names the reason rather than reporting
     /// "nothing is selected" at a user who can see that something is.
     pub(super) fn hide_selection(&mut self) -> Option<String> {

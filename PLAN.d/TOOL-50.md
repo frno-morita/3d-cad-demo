@@ -1,6 +1,6 @@
 ### TOOL-50 — every `impl Tool` must be reachable from the registry (promoted from `IDEA-150`, 2026-08-08) — done 2026-08-08
 
-**Evidence.** `crate/src/wasm_api/commands.rs#fn command_registry` is the only place a
+**Evidence.** `crate-wasm/src/wasm_api/commands.rs#fn command_registry` is the only place a
 tool becomes typeable, and it is wasm32-gated: no runner executes it (`cargo
 check` type-checks it at best), and D40 bars a `#[cfg(test)]` beside it. So a
 tool left out of the list fails **silently, with a fully green board** —
@@ -11,7 +11,7 @@ this row is the regression guard for the seventh, in `TOOL-29`'s shape.
 
 **What done looks like.** A host-side source-scan test,
 `crate/tests/registry_reachability.rs`, pairing the two locations the way
-`crate/tests/shaders.rs` pairs each `.wgsl` with a pipeline (`TOOL-18`):
+`crate-wasm/tests/shaders.rs` pairs each `.wgsl` with a pipeline (`TOOL-18`):
 
 - Discover implementors by scanning `crate/src/command/tools/*.rs` for
   `impl Tool for <X>` (directory read, so a new tool file is covered the
@@ -23,7 +23,7 @@ this row is the regression guard for the seventh, in `TOOL-29`'s shape.
 
 **What it must not do.** No proper Rust parsing — a token/regex scan over
 source text is the established, sufficient pattern (`crate/tests/purity.rs`,
-`crate/tests/shaders.rs`). Do not compile, link or execute `wasm_api.rs`. Do
+`crate-wasm/tests/shaders.rs`). Do not compile, link or execute `wasm_api.rs`. Do
 not assert registration *order* — the registry issues ids on insertion and
 matches names on lookup, so order is the reader's concern, not correctness.
 The test file is this row's only writable path: `wasm_api.rs` and

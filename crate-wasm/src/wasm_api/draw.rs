@@ -1,7 +1,7 @@
 //! The boundary half of drawing: how a frame is composed, and the two producers
 //! that draw *pointer* state rather than document state.
 //!
-//! **The math moved to [`crate::geometry::draw`] in `TOOL-56`**, along the path
+//! **The math moved to [`aurora::geometry::draw`] in `TOOL-56`**, along the path
 //! `2.1b` cut when it moved object bookkeeping out of `scene.rs`. Everything
 //! this file used to compute about the document — where a solid sits, which
 //! solids a frame shows, which lines the wireframe, the selection outline and
@@ -15,7 +15,7 @@
 //! * **[`App::rebuild_overlay`], the composition.** Which producers run, in
 //!   what order, and the single clear that precedes them. That is a fact about
 //!   this boundary's frame — the pure module draws *into* an
-//!   [`OverlayLines`](crate::geometry::OverlayLines) it is handed and never
+//!   [`OverlayLines`](aurora::geometry::OverlayLines) it is handed and never
 //!   decides who else writes to one.
 //! * **[`App::draw_preview`] and [`App::draw_gumball`].** These read the
 //!   pointer, the camera, the device pixel ratio and the live drag — session
@@ -40,14 +40,14 @@
 
 use glam::DVec3;
 
-use crate::camera::Projection;
-use crate::command::acquire::{marker_ring, screen_axes};
-use crate::geometry::draw::{self as model_draw, Frame};
-use crate::geometry::overlay::{digest_selection, Digest, OverlayKey};
-use crate::geometry::OverlayDepth;
-use crate::gumball::{Axis, Handle, HandleKind};
-use crate::model::DrawnCurveId;
-use crate::scene::ObjectId;
+use crate::scene::{ObjectId, SceneExt};
+use aurora::camera::Projection;
+use aurora::command::acquire::{marker_ring, screen_axes};
+use aurora::geometry::draw::{self as model_draw, Frame};
+use aurora::geometry::overlay::{digest_selection, Digest, OverlayKey};
+use aurora::geometry::OverlayDepth;
+use aurora::gumball::{Axis, Handle, HandleKind};
+use aurora::model::DrawnCurveId;
 
 use super::app::App;
 
@@ -156,7 +156,7 @@ const fn handle_word(handle: Option<Handle>) -> u64 {
 impl App {
     /// Make the GPU scene match `self.solids`.
     ///
-    /// [`sync_objects`](crate::geometry::draw::sync_objects) with the one line a
+    /// [`sync_objects`](aurora::geometry::draw::sync_objects) with the one line a
     /// host cannot run supplied: the mesh upload, which is the whole of what
     /// this boundary contributes to the sync. Everything else — the render
     /// origin, the rebuild's re-pointing, the display-mirror pass — is decided
@@ -198,7 +198,7 @@ impl App {
     /// independently.
     ///
     /// **The cost it removes** is one
-    /// [`MeshData::edges`](crate::geometry::MeshData::edges) pass — a hash map
+    /// [`MeshData::edges`](aurora::geometry::MeshData::edges) pass — a hash map
     /// over every triangle, then a sort — per drawn solid per frame, plus two
     /// overlay vertices per boundary edge. At the roadmap's thousands of objects
     /// that is an O(triangles) CPU pass at 60 Hz with the wireframe on and the
@@ -260,7 +260,7 @@ impl App {
     /// reason each entry says which producer wants it.
     ///
     /// The split follows the producers' own: what the document holds is folded
-    /// by [`crate::geometry::overlay`], which is host-tested, and what the
+    /// by [`aurora::geometry::overlay`], which is host-tested, and what the
     /// *session* holds — pointer, camera, widget — is folded here, because those
     /// are the fields this boundary owns.
     ///
@@ -268,21 +268,21 @@ impl App {
     /// the type that owns them:
     ///
     /// * every line derived from geometry, by
-    ///   [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision);
+    ///   [`Topology::topology_revision`](aurora::kernel::topo::Topology::topology_revision);
     /// * every placement, colour, visibility and object arrival or departure, by
-    ///   [`ObjectStore::object_revision`](crate::geometry::objects::ObjectStore::object_revision)
+    ///   [`ObjectStore::object_revision`](aurora::geometry::objects::ObjectStore::object_revision)
     ///   — which is also what covers [`DocumentSolid::transform`], since
     ///   `App::move_object` writes the derived placement into the store in the
     ///   same statement it writes the entry;
     /// * every drawn curve `draw_curves` walks, by
-    ///   [`Document::document_revision`](crate::model::Document::document_revision)
+    ///   [`Document::document_revision`](aurora::model::Document::document_revision)
     ///   (`PERF-2`) — which is what this key used to read point by point, at
     ///   10.7 µs per *idle* frame with 50 ten-point curves;
     /// * the gumball's own frame, which is a function of the selection, those
     ///   placements, the CPlane and the pixel ratio — all of them below or in a
     ///   stamp — so the widget is keyed without being built.
     ///
-    /// Not included, deliberately: the [`Tolerance`](crate::kernel::tol::Tolerance),
+    /// Not included, deliberately: the [`Tolerance`](aurora::kernel::tol::Tolerance),
     /// which no producer's *output* depends on (the meshes it built are already
     /// in the cache and are not rebuilt by a frame), and `z_near`/`z_far`, which
     /// move nothing on the CPU side of an overlay line.
@@ -405,7 +405,7 @@ impl App {
     }
 
     /// Draw every curve the document holds, the selected ones highlighted
-    /// (`3.8`, `2.10`). See [`crate::geometry::draw::draw_curves`].
+    /// (`3.8`, `2.10`). See [`aurora::geometry::draw::draw_curves`].
     pub(super) fn draw_curves(&mut self) {
         // The selection is stored as an anchor and a remainder, and the producer
         // takes a plain set: putting the two back together is this boundary's
@@ -428,10 +428,10 @@ impl App {
     /// Draw the rubber band and the snap marker for the point under the pointer.
     ///
     /// **Render space, and the conversion is the whole of the care needed
-    /// here.** `0.8b` settled that [`OverlayLines`](crate::geometry::OverlayLines)
+    /// here.** `0.8b` settled that [`OverlayLines`](aurora::geometry::OverlayLines)
     /// does *not* subtract the render origin, and an acquired point is in model
     /// space — so every point below goes through
-    /// [`RenderOrigin::to_render`](crate::kernel::tess::RenderOrigin::to_render).
+    /// [`RenderOrigin::to_render`](aurora::kernel::tess::RenderOrigin::to_render).
     /// Skipping it draws the preview one full offset away from the cursor with
     /// no error reported anywhere, which is the failure `0.8b` corrected this
     /// row's brief to prevent.
@@ -494,7 +494,7 @@ impl App {
     //
     // Everything geometric below is `4.0`'s and is called, not restated: the
     // widget's handles, its hit test and its drag math all live in
-    // `crate::gumball`, where they are host-tested. What is this file's is the
+    // `aurora::gumball`, where they are host-tested. What is this file's is the
     // plumbing `4.0` could not have — a selection to attach the widget to, the
     // camera and viewport to scale it by, the overlay to draw it into, and the
     // pointer events to feed it (invariant 6, D1).
@@ -517,11 +517,11 @@ impl App {
     /// see is a handle you cannot grab — the case `OverlayDepth::OnTop`
     /// documents itself with.
     ///
-    /// **[`HandleShape::region`](crate::gumball::HandleShape::region) is not
+    /// **[`HandleShape::region`](aurora::gumball::HandleShape::region) is not
     /// drawn as a fill, and nothing is missing.** The overlay is a `LineList`
     /// pipeline (`0.8`), so there is no filled primitive to draw it with — and
     /// the region's outline is already in
-    /// [`strokes`](crate::gumball::HandleShape::strokes) precisely so a
+    /// [`strokes`](aurora::gumball::HandleShape::strokes) precisely so a
     /// line-only consumer still draws the handle. The region is what the *hit
     /// test* uses, so a planar handle is grabbable anywhere inside the square it
     /// outlines, which is more forgiving than it looks rather than less.

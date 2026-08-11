@@ -10,7 +10,7 @@ selection/gumball, exporters, view/camera) that different rows edit for
 different reasons.
 
 **What done looks like.** `crate/src/wasm_api.rs` becomes per-domain modules
-under `crate/src/wasm_api/` (the claimer names the exact partition —
+under `crate-wasm/src/wasm_api/` (the claimer names the exact partition —
 document/commands/selection/export is the shape the evidence suggests), every
 module still wasm-gated behind the unchanged `mod wasm_api` declaration; no
 exported signature changes — this is code motion, and the chrome must not
@@ -45,9 +45,9 @@ reads, and it said no registration is owed — which is exactly how `F5b`'s two
 DXF enums stayed out of `MIRRORS` until `TOOL-62` put them there. Whichever
 module the section lands in, it should say instead that a new mirror owes a
 `MIRRORS` row in the same edit. **Done**: the section is
-`crate/src/wasm_api/mirrors.rs`'s module header, and the bullet now states the
+`crate-wasm/src/wasm_api/mirrors.rs`'s module header, and the bullet now states the
 duty and names the row that measured the cost of its absence
-(`crate/src/wasm_api/mirrors.rs#no registration was owed`).
+(`crate-wasm/src/wasm_api/mirrors.rs#no registration was owed`).
 
 **Sequencing (why the deps point where they do).** `1.7` owns `wasm_api.rs`
 and is claimable now — the split lands immediately behind it, and `1.8`

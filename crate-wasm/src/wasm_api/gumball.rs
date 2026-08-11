@@ -1,7 +1,7 @@
 //! The transform widget at the boundary: hit test, drag, and the model edit a
 //! completed drag commits.
 //!
-//! `crate::gumball` is the pure half — handle geometry, hit testing and the
+//! `aurora::gumball` is the pure half — handle geometry, hit testing and the
 //! drag math, all host-tested — and this is the wiring: where the widget is
 //! ([`App::gumball`], from the selection's bounds), which handle the pointer is
 //! over ([`App::active_handle`]), and the three-call gesture the chrome drives
@@ -28,14 +28,14 @@ use wasm_bindgen::prelude::*;
 
 use super::app::{App, Aurora};
 use super::mirrors::GumballHandle;
-use crate::camera::Ray;
-use crate::command::tools::{copy_element, Workspace};
-use crate::geometry::draw::solid_placement;
-use crate::gumball::{self, Drag, Gumball, Handle, HandleHit};
-use crate::kernel::ops::transform::transform_solid;
-use crate::kernel::topo::SolidId;
-use crate::model::{ElementId, GeometryError};
 use crate::scene::ObjectId;
+use aurora::camera::Ray;
+use aurora::command::tools::{copy_element, Workspace};
+use aurora::geometry::draw::solid_placement;
+use aurora::gumball::{self, Drag, Gumball, Handle, HandleHit};
+use aurora::kernel::ops::transform::transform_solid;
+use aurora::kernel::topo::SolidId;
+use aurora::model::{ElementId, GeometryError};
 
 /// One gumball drag in progress: `4.0`'s [`Drag`], plus what it is moving.
 ///
@@ -101,7 +101,7 @@ impl App {
     ///
     /// Oriented to the session's construction plane, which is the Phase 4
     /// placement rule; "align to Object / World" is
-    /// [`Gumball::align_to`] with a different [`CPlane`](crate::cplane::CPlane)
+    /// [`Gumball::align_to`] with a different [`CPlane`](aurora::cplane::CPlane)
     /// and is the checklist item after this row.
     ///
     /// **Screen px -> device px before the widget is sized** (`4.7`), the same
@@ -262,7 +262,7 @@ impl App {
     /// **This is where a drag stops being a view and becomes an edit** (`4.3`).
     /// The preview [`DocumentSolid::transform`] the gesture accumulated is
     /// applied to the solid's own coordinates by
-    /// [`transform_solid`](crate::kernel::ops::transform::transform_solid), the
+    /// [`transform_solid`](aurora::kernel::ops::transform::transform_solid), the
     /// element is re-pointed at the image, and the preview goes back to the
     /// identity — so afterwards a save carries the move, an object snap snaps
     /// where the object now is, and one Ctrl+Z puts it back.
@@ -285,7 +285,7 @@ impl App {
     ///    the same "no change, no record" gate [`App::hide_selection`] applies.
     /// 3. **A rollback snapshot, then the two halves of the edit.** The kernel
     ///    op removes the source solid, so a failure *between* it and
-    ///    [`Element::set_solid`](crate::model::Element::set_solid) would leave an
+    ///    [`Element::set_solid`](aurora::model::Element::set_solid) would leave an
     ///    element pointing at a dead handle — geometry that silently vanishes,
     ///    the worst failure this file has. Restoring the [`Snapshot`] closes
     ///    that window outright, and costs the clone [`History::push`] was about
@@ -400,7 +400,7 @@ impl App {
     /// override, property sets), what it clears (the name — `4.5`'s decision,
     /// because a label is what leaves the program in `F5b`'s DXF and `F6b`'s
     /// IFC), what it refuses (a
-    /// [`Provenance::Derived`](crate::model::Provenance) source, **D25**) and
+    /// [`Provenance::Derived`](aurora::model::Provenance) source, **D25**) and
     /// what it does not follow (voiding relations) are documented — and
     /// *tested* — on that function. `4.5` wrote here that this should be the one
     /// duplication step and `4.6`'s typed `Copy` should call it; invariant 1
@@ -416,16 +416,16 @@ impl App {
     /// The boundary work, and only that. The [`Workspace`] the pure step takes
     /// is three of `App`'s own fields; the source solid is resolved from the
     /// element there rather than passed in, which is why this takes no
-    /// [`SolidId`]; and [`ToolError`](crate::command::tools::ToolError)'s
+    /// [`SolidId`]; and [`ToolError`](aurora::command::tools::ToolError)'s
     /// `Display` renders the refusal — the kernel's
-    /// [`AliasedName`](crate::kernel::ops::transform::TransformError::AliasedName)
+    /// [`AliasedName`](aurora::kernel::ops::transform::TransformError::AliasedName)
     /// included, which a body assembled from more than one feature really does
     /// produce — into the `String` [`App::end_gumball_drag`] logs. The
     /// [`SolidId`] returned is the image the caller re-seats the selection by.
     ///
     /// **The topology may have been written before a refusal**, exactly as
     /// before: the caller's
-    /// [`Snapshot`](crate::command::history::Snapshot) rollback is what closes
+    /// [`Snapshot`](aurora::command::history::Snapshot) rollback is what closes
     /// that window, which is why the copy branch sits inside the snapshot
     /// rather than around it.
     pub(super) fn apply_copy(

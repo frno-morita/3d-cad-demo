@@ -66,7 +66,7 @@ judgement D31 asks for, made in the direction that keeps the co-declarer count
 down. The `TOOL-20` dep this row gained is an **ordering** constraint, not a
 shared file: removing the entry *before* the section moves makes the baseline
 section live and fires all five of its frozen line citations at once — two into
-`crate/src/scene.rs`, one into `crate/src/renderer.rs` and two into
+`crate-wasm/src/scene.rs`, one into `crate-wasm/src/renderer.rs` and two into
 `crate/src/geometry/primitives.rs`. The reverse gap is harmless — an entry
 matching no heading is inert, not a
 finding — so there is no hurry between the two, only a direction. **Check the

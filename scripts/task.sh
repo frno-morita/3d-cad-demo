@@ -3289,8 +3289,16 @@ offending_files() { # offending_files <log>
         -e 's|^[[:space:]]*--> \([^: ]*\):[0-9]\{1,\}:[0-9]\{1,\}.*$|\1|p' \
     | while IFS= read -r path; do
         path="${path#"$ROOT"/}"
-        # cargo runs in the manifest directory, so its paths start at `src/`.
-        [[ "$path" == src/* ]] && path="crate/$path"
+        # cargo reports a span relative to the directory it ran in. At the
+        # WORKSPACE root (SETUP-3) that is already repo-relative -- `crate/src/…`
+        # or `crate-wasm/src/…` -- but a leg run against a member manifest, or an
+        # older log, starts at `src/`. Resolve it by asking the tree rather than
+        # by assuming either: a bare `src/…` is the chrome when it exists, and
+        # the kernel's when it does not. Guessing the other way is what would
+        # attribute a Svelte file to the crate.
+        if [[ "$path" == src/* && ! -e "$ROOT/$path" && -e "$ROOT/crate/$path" ]]; then
+          path="crate/$path"
+        fi
         printf '%s\n' "$path"
       done \
     | sort -u
@@ -3722,7 +3730,12 @@ test_totals() { # test_totals <log>  -> one sentence, or nothing
 }
 
 run_verification() { # run_verification <id> <log>
-  local id="$1" log="$2" manifest="$ROOT/crate/Cargo.toml"
+  # The WORKSPACE root manifest since SETUP-3, and `--workspace` beside it on
+  # every cargo leg: the crate is two packages now (`aurora-kernel` in crate/,
+  # `aurora-wasm` in crate-wasm/), and a gate pointed at either one alone would
+  # be a gate that cannot see half the tree -- the boundary package is exactly
+  # where a green host run is least informative.
+  local id="$1" log="$2" manifest="$ROOT/Cargo.toml"
   V_FAILED=""
   V_ADVICE=""
   V_LEG=""
@@ -3767,7 +3780,7 @@ the script rather than working around it."
   fi
 
   if [[ -z "$V_FAILED" ]]; then
-    if cargo test --manifest-path "$manifest" >"$log" 2>&1; then
+    if cargo test --manifest-path "$manifest" --workspace >"$log" 2>&1; then
       # Read the totals HERE, not later: every leg below writes the same $log,
       # and the success path deletes it. This is the only moment they exist.
       #
@@ -3787,7 +3800,7 @@ the script rather than working around it."
   fi
 
   if [[ -z "$V_FAILED" ]]; then
-    if cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings >"$log" 2>&1; then
+    if cargo clippy --manifest-path "$manifest" --workspace --all-targets -- -D warnings >"$log" 2>&1; then
       echo "  clippy     OK"
     else
       V_FAILED="clippy (pnpm lint:core)"; V_LEG=clippy
@@ -3795,7 +3808,11 @@ the script rather than working around it."
   fi
 
   if [[ -z "$V_FAILED" ]]; then
-    if cargo fmt --manifest-path "$manifest" --check >"$log" 2>&1; then
+    # `--all` is not decoration at a workspace root: without it `cargo fmt`
+    # formats "the current package", and a VIRTUAL manifest has none -- it exits
+    # non-zero with "Failed to find targets", which would read here as a
+    # rustfmt failure on a clean tree (measured while writing SETUP-3).
+    if cargo fmt --manifest-path "$manifest" --all --check >"$log" 2>&1; then
       echo "  fmt        OK"
     else
       # Crate-wide `cargo fmt` is the RIGHT advice since D75: a session's tree
@@ -3806,13 +3823,14 @@ the script rather than working around it."
       #
       # ONE line, deliberately: this string is also written into the done marker
       # as `forced_failure:`, which is a line-per-field file.
-      V_FAILED="rustfmt -- run: cargo fmt --manifest-path crate/Cargo.toml  (crate-wide is safe since D75: this tree carries no other session's work)"
+      V_FAILED="rustfmt -- run: cargo fmt --manifest-path Cargo.toml --all  (workspace-wide is safe since D75: this tree carries no other session's work)"
       V_LEG=fmt
     fi
   fi
 
   # The wasm32 build (TOOL-4). Host `cargo test` compiles neither renderer.rs,
-  # scene.rs nor wasm_api.rs -- all three are #[cfg(target_arch = "wasm32")] --
+  # scene.rs nor wasm_api/ -- all three are #[cfg(target_arch = "wasm32")] in
+  # `aurora-wasm`, whose GPU dependencies are target-gated with them (SETUP-3) --
   # so a task can turn the application into rubble with a fully green host gate.
   # 0.7 (f64 camera) is exactly that shape: it changes signatures those three
   # files call. Skipped rather than failed when the toolchain cannot do it, so a
@@ -3825,7 +3843,8 @@ the script rather than working around it."
   # widening: every breakage the old `cargo check` caught still fails here, under
   # the same label and the same "wasm32 build" refusal.
   #
-  # Deliberately NOT `--all-targets`: `crate/tests` are host tests and nothing
+  # Deliberately NOT `--all-targets`: the `tests/` of both members are host
+  # tests and nothing
   # builds #[cfg(test)] on this target anyway (D39), so it would buy nothing and
   # cost seconds. The clippy COMPONENT needs no probe of its own -- the host
   # clippy leg above runs first and refuses when it is missing.
@@ -3835,11 +3854,11 @@ the script rather than working around it."
     elif ! rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
       echo "  wasm       SKIPPED (target wasm32-unknown-unknown not installed)"
       echo "             install it with: rustup target add wasm32-unknown-unknown" >&2
-    elif cargo clippy --manifest-path "$manifest" --target wasm32-unknown-unknown \
-           -- -D warnings >"$log" 2>&1; then
+    elif cargo clippy --manifest-path "$manifest" --workspace \
+           --target wasm32-unknown-unknown -- -D warnings >"$log" 2>&1; then
       echo "  wasm       OK"
     else
-      V_FAILED="wasm32 build or lint -- renderer.rs / scene.rs / wasm_api.rs are cfg-gated, so neither host tests nor host clippy ever read them"
+      V_FAILED="wasm32 build or lint -- crate-wasm's renderer.rs / scene.rs / wasm_api/ are cfg-gated, so neither host tests nor host clippy ever read them"
       V_LEG=wasm
     fi
   fi

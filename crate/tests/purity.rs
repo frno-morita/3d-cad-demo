@@ -279,34 +279,62 @@ fn manifest_dir() -> String {
     std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string())
 }
 
-/// Root of the tree scanned. The environment variable rather than a relative
-/// path, so the test does not depend on the working directory either.
+/// The kernel package's source tree — the tree invariant 1 is *about*. The
+/// environment variable rather than a relative path, so the test does not
+/// depend on the working directory either.
 fn src_dir() -> String {
     format!("{}/src", manifest_dir())
 }
 
+/// The boundary package's source tree (`SETUP-3`): `renderer.rs`, `scene.rs`,
+/// `wasm_api/` and the WGSL are `aurora-wasm` now, a sibling member of the
+/// workspace rather than a `cfg`-gated corner of this one.
+///
+/// **This file stays in the kernel's tests and reaches across**, rather than
+/// splitting in two. Every check here compares the two sides of one boundary —
+/// a pure type against its mirror, a gated module against the constant that
+/// lists it — so a copy in each package would be two half-checks that cannot
+/// see what they are comparing against. Reaching across a package boundary to
+/// *read source text* costs nothing: nothing here links `aurora-wasm`, which is
+/// exactly why the host build of that package can stay empty.
+fn boundary_dir() -> String {
+    format!("{}/../crate-wasm/src", manifest_dir())
+}
+
+/// The two manifests the split turned into the enforcement (`SETUP-3`).
+fn kernel_manifest() -> String {
+    format!("{}/Cargo.toml", manifest_dir())
+}
+
+fn boundary_manifest() -> String {
+    format!("{}/../crate-wasm/Cargo.toml", manifest_dir())
+}
+
 /// The modules invariant 1 names as the GPU/DOM boundary, relative to
-/// `SRC_DIR`. These are the only files allowed to name the GPU stack, and all
-/// three are `#[cfg(target_arch = "wasm32")]` in `lib.rs`.
+/// [`boundary_dir`]. These are the files that may name the GPU stack, and all
+/// three modules are `#[cfg(target_arch = "wasm32")]` in that package's
+/// `lib.rs`.
 ///
 /// **Read by every check in this file, in opposite directions**, which is why
-/// there is one constant and not three. Invariant 1 *excludes* these files from
-/// its scan; invariant 2 scans *only* these files, for exported signatures; and
-/// D40 scans *only* these files, for tests. Each is complete because of the
-/// first — see the module header — so a module added here gains the export and
-/// test scans in the same edit that exempts it from the purity scan, and the
-/// three can never disagree about where the boundary is.
+/// there is one constant and not three. Invariant 2 scans *only* these files,
+/// for exported signatures; D40 scans *only* these files, for tests; and the
+/// D29 mirror check reads them as one text. So a module added here gains the
+/// export and test scans in one edit, and the checks can never disagree about
+/// where the boundary is.
 ///
 /// It is not maintained by hand either:
 /// `boundary_modules_are_exactly_the_modules_lib_rs_gates` asserts this list is
-/// the set of modules `crate/src/lib.rs` gates to `wasm32`, so a module gated
-/// there and forgotten here is a failure rather than a silent gap.
+/// the set of modules `crate-wasm/src/lib.rs` gates to `wasm32`, so a module
+/// gated there and forgotten here is a failure rather than a silent gap.
 ///
-/// `SETUP-3` replaces this list with "the wasm crate" once the kernel is its own
-/// package. It must **update** this test rather than delete it: a manifest
-/// enforces the dependency half, but nothing in a manifest stops a `cfg_attr` on
-/// a re-exported type, an `f32` in an exported signature, or a test written
-/// where nothing compiles it — precisely the three violations found here.
+/// **`SETUP-3` did what the note here said it would**, and the shape of the
+/// change is worth keeping: the list is no longer an *allow-list*. Invariant 1's
+/// scan runs over the kernel package with **nothing** allowed, because the
+/// boundary is not in that package any more — a manifest that cannot name
+/// `wasm-bindgen` is what exempts these files now. What a manifest cannot do is
+/// stop a `cfg_attr` on a re-exported type, an `f32` in an exported signature,
+/// or a test written where nothing compiles it, so the constant kept the other
+/// three jobs and the checks that read it are unchanged.
 ///
 /// **A gated module may be a directory, and then every file under it is
 /// listed** (`TOOL-64`). `lib.rs` gates the module, not the file, so the ten
@@ -604,13 +632,17 @@ fn strip(source: &str, literals: Literals) -> String {
     String::from_utf8(out).expect("blanking ASCII comment bytes preserves UTF-8")
 }
 
-/// Every `*.rs` file under `SRC_DIR`, as paths relative to it with `/`
+/// Every `*.rs` file under `root`, as paths relative to it with `/`
 /// separators, sorted so failures report in a stable order.
 ///
 /// The tree is walked rather than listed, so a module added tomorrow is covered
 /// without anyone remembering to add it here.
-fn rust_sources() -> Vec<String> {
-    let root = PathBuf::from(src_dir());
+///
+/// The root is a parameter since `SETUP-3`: there are two source trees now, and
+/// the scanner is pointed at the kernel's by the gate and at the boundary's by
+/// the test that proves the scanner is not vacuous.
+fn rust_sources(root: &str) -> Vec<String> {
+    let root = PathBuf::from(root);
     let mut stack = vec![root.clone()];
     let mut files = Vec::new();
 
@@ -640,14 +672,15 @@ fn relative(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-/// Scan the tree, skipping `allowed`. Taking the allow-list as a parameter is
-/// what lets `emptying_the_allow_list_finds_the_gpu_modules` prove the scanner
-/// can see anything at all.
-fn scan(allowed: &[&str]) -> Vec<Finding> {
-    let root = PathBuf::from(src_dir());
+/// Scan a source tree, skipping `allowed`. Taking the allow-list as a parameter
+/// is what lets `emptying_the_allow_list_finds_the_gpu_modules` prove the
+/// scanner can see anything at all — it now points the same scanner at the
+/// boundary package, where the GPU stack is written.
+fn scan(root: &str, allowed: &[&str]) -> Vec<Finding> {
+    let root = PathBuf::from(root);
     let mut findings = Vec::new();
 
-    for file in rust_sources() {
+    for file in rust_sources(root.to_str().expect("a UTF-8 source root")) {
         if allowed.contains(&file.as_str()) {
             continue;
         }
@@ -681,7 +714,10 @@ fn scan(allowed: &[&str]) -> Vec<Finding> {
 
 #[test]
 fn no_pure_module_names_the_gpu_or_dom_stack() {
-    let findings = scan(&BOUNDARY_MODULES);
+    // **Nothing is allowed**, and that is `SETUP-3`'s whole result stated in one
+    // argument: the files this list used to exempt are a different package now,
+    // and this one's manifest has no way to reach what they name.
+    let findings = scan(&src_dir(), &[]);
 
     // Every known violation must still be present, exactly as often as
     // recorded. Fewer means someone fixed it and this list is now lying about
@@ -724,11 +760,14 @@ fn no_pure_module_names_the_gpu_or_dom_stack() {
 
     assert!(
         new.is_empty(),
-        "invariant 1 violated -- {} pure module line(s) name the GPU or DOM stack:\n\n{}\n\n\
-         Only {} may name {:?}. Everything else in crate/src is pure by \
-         `AGENTS.md` invariant 1, and neither `cargo test` nor the wasm32 check \
-         can see a target-gated reference: the host compiles it out and wasm32 \
-         accepts it.\n\n\
+        "invariant 1 violated -- {} line(s) of the kernel package name the GPU \
+         or DOM stack:\n\n{}\n\n\
+         NOTHING in crate/src may name {:?}: since `SETUP-3` the boundary is a \
+         separate package (`aurora-wasm`, in crate-wasm/), and this package's \
+         manifest does not have the dependency. So a line like these does not \
+         compile -- unless it is inside a comment, a string or a `cfg_attr` \
+         whose target is never built, which is exactly what this scan reads and \
+         no compiler does.\n\n\
          The fix is to move the type across the boundary -- \
          `command/session.rs` and its mirror in `wasm_api/mirrors.rs` are the \
          worked \
@@ -738,7 +777,6 @@ fn no_pure_module_names_the_gpu_or_dom_stack() {
             .map(|f| format!("  {f}"))
             .collect::<Vec<_>>()
             .join("\n"),
-        BOUNDARY_MODULES.join(", "),
         FORBIDDEN,
     );
 
@@ -760,13 +798,94 @@ fn no_pure_module_names_the_gpu_or_dom_stack() {
 // trusted.
 // ---------------------------------------------------------------------------
 
+/// Everything outside a `#` comment, line by line, for a TOML manifest.
+///
+/// Deliberately not a TOML parser (no new dependency, D22, and none is
+/// warranted): the only construct that could fool this is a `#` inside a quoted
+/// string, and a *false* finding there is a manifest naming the crate in a
+/// string, which is a finding anyway. The direction that matters cannot be
+/// fooled: nothing outside a comment is dropped.
+fn strip_toml_comments(source: &str) -> String {
+    source
+        .lines()
+        .map(|line| match line.find('#') {
+            Some(at) => &line[..at],
+            None => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn the_kernel_manifest_cannot_name_the_gpu_or_dom_stack() {
+    // `SETUP-3`'s structural claim, as the one-line check it reduces to. Before
+    // the split this could not be written: `crate/Cargo.toml` named wgpu and
+    // wasm-bindgen in a `[target.'cfg(target_arch = "wasm32")'.dependencies]`
+    // block, so the GPU stack was a `cfg` away from every pure module and only
+    // the source scan above stood between the invariant and a `cfg_attr` (which
+    // is exactly the violation it caught, D29).
+    //
+    // The manifest is now the enforcement and this test is its witness: it is
+    // not what makes the invariant hold -- the compiler does that, since a name
+    // that is not a dependency does not resolve -- it is what makes a silent
+    // *re-addition* loud. Someone adding `wasm-bindgen = "0.2"` here to make one
+    // annotation compile would otherwise take the whole boundary back with it,
+    // and no other gate in the repo would say a word.
+    let manifest = std::fs::read_to_string(kernel_manifest())
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", kernel_manifest()));
+    let mut named = Vec::new();
+    for (index, line) in strip_toml_comments(&manifest).lines().enumerate() {
+        for name in names_in(line) {
+            named.push(format!("  {}:{} {}", "crate/Cargo.toml", index + 1, name));
+        }
+    }
+
+    assert!(
+        named.is_empty(),
+        "the kernel's manifest names the GPU or DOM stack:\n\n{}\n\n\
+         `aurora-kernel` is the pure package (AGENTS.md invariant 1). A \
+         dependency here is not a smaller version of the violation the source \
+         scan looks for -- it is what makes that violation compilable again, in \
+         every module at once. The boundary is `aurora-wasm`, in crate-wasm/, \
+         and the type that needs the annotation belongs there with a mirror \
+         here (D29).",
+        named.join("\n")
+    );
+
+    // Anti-vacuity, and the only honest way to have it: the SAME reader over
+    // the boundary's manifest must find the names, or this test proves nothing
+    // about manifests -- only that `names_in` was handed something it could not
+    // read.
+    let boundary = std::fs::read_to_string(boundary_manifest())
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", boundary_manifest()));
+    let found: Vec<&str> = strip_toml_comments(&boundary)
+        .lines()
+        .flat_map(names_in)
+        .collect();
+    for expected in ["wgpu", "wasm-bindgen", "web-sys"] {
+        assert!(
+            found.contains(&expected),
+            "the boundary manifest does not name `{expected}` outside a \
+             comment, so the reader above is not reading a manifest it can \
+             see anything in: {found:?}"
+        );
+    }
+}
+
 #[test]
 fn emptying_the_allow_list_finds_the_gpu_modules() {
     // The check `PLAN.md` asked for by name: with nothing allowed, the modules
     // that hold the GPU stack must light up. If this passes with an empty
     // allow-list producing no findings, the gate above is vacuous and proves
     // nothing.
-    let findings = scan(&[]);
+    //
+    // It is pointed at the BOUNDARY package since `SETUP-3`, because that is
+    // where those modules now live -- and the gate above runs with an empty
+    // allow-list too, so this is no longer a different *call*, only a different
+    // tree. That makes it a sharper test than it was: the scanner is shown
+    // finding real `wgpu` and `wasm_bindgen` lines in real files on the same
+    // run in which it reports none in the kernel.
+    let findings = scan(&boundary_dir(), &[]);
     let lit: Vec<&str> = BOUNDARY_MODULES
         .iter()
         .copied()
@@ -799,7 +918,7 @@ fn emptying_the_allow_list_finds_the_gpu_modules() {
 
 #[test]
 fn the_scan_reads_the_whole_tree() {
-    let files = rust_sources();
+    let files = rust_sources(&src_dir());
 
     assert!(
         files.len() > 20,
@@ -812,6 +931,18 @@ fn the_scan_reads_the_whole_tree() {
         assert!(
             files.iter().any(|f| f == expected),
             "`{expected}` is not in the scanned set: {files:?}"
+        );
+    }
+
+    // The other tree, walked by the same function: the boundary package is not
+    // a file list here, and a walk that returned nothing there would make
+    // `emptying_the_allow_list_finds_the_gpu_modules` pass by reading nothing.
+    let boundary = rust_sources(&boundary_dir());
+    for expected in ["lib.rs", "renderer.rs", "scene.rs", "wasm_api/mod.rs"] {
+        assert!(
+            boundary.iter().any(|f| f == expected),
+            "`{expected}` is not in the scanned set of the boundary package: \
+             {boundary:?}"
         );
     }
 }
@@ -1233,7 +1364,7 @@ fn wasm_api_source() -> String {
 
 /// Read one boundary module's source.
 fn boundary_source(module: &str) -> String {
-    let path = PathBuf::from(src_dir()).join(module);
+    let path = PathBuf::from(boundary_dir()).join(module);
     std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "cannot read {} -- `BOUNDARY_MODULES` names a file that is not \
@@ -1847,8 +1978,8 @@ fn mod_declaration(line: &str) -> Option<String> {
     (end > 0).then(|| name[..end].to_owned())
 }
 
-/// The files a module name resolves to, relative to `SRC_DIR`, in the same
-/// spelling `BOUNDARY_MODULES` uses.
+/// The files a module name resolves to, relative to [`boundary_dir`], in the
+/// same spelling `BOUNDARY_MODULES` uses.
 ///
 /// **A directory resolves to every `*.rs` under it, not to its `mod.rs`**
 /// (`TOOL-64`). `lib.rs` gates the module; what the gate covers is the whole
@@ -1856,7 +1987,7 @@ fn mod_declaration(line: &str) -> Option<String> {
 /// an export and for a test. Returning only `mod.rs` would let a sibling module
 /// be gated by `lib.rs`, exempt from nothing, and scanned by nothing.
 fn module_files(name: &str) -> Vec<String> {
-    let root = PathBuf::from(src_dir());
+    let root = PathBuf::from(boundary_dir());
     let flat = format!("{name}.rs");
     if root.join(&flat).is_file() {
         return vec![flat];
@@ -1885,8 +2016,16 @@ fn module_files(name: &str) -> Vec<String> {
     files
 }
 
+/// Read `crate-wasm/src/lib.rs` — the file that gates the boundary modules, and
+/// the one `BOUNDARY_MODULES` is compared against.
+fn boundary_lib_rs_source() -> String {
+    let path = PathBuf::from(boundary_dir()).join("lib.rs");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
 /// Read `crate/src/lib.rs`. **Read, never edit** — module registration happened
-/// once, in `SETUP-1`, and the file is closed.
+/// once, in `SETUP-1`, and the file is closed (`SETUP-3` re-opened it exactly
+/// once, to delete the declarations it moved out).
 fn lib_rs_source() -> String {
     let path = PathBuf::from(src_dir()).join("lib.rs");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
@@ -1929,15 +2068,28 @@ fn no_gated_module_holds_a_test() {
 
 #[test]
 fn boundary_modules_are_exactly_the_modules_lib_rs_gates() {
-    let gated = gated_modules(&lib_rs_source());
+    // The kernel gates NOTHING to wasm32 since `SETUP-3`, and that is checked
+    // here rather than assumed: a gated module in this package would be a
+    // second boundary, in a package whose manifest cannot supply what a
+    // boundary needs, listed by no constant and scanned by no check here.
+    let kernel_gated = gated_modules(&lib_rs_source());
+    assert!(
+        kernel_gated.is_empty(),
+        "crate/src/lib.rs gates {kernel_gated:?} to wasm32. The kernel package \
+         has no GPU or DOM dependency to gate on -- the boundary is \
+         `aurora-wasm`, in crate-wasm/. Move the module there rather than \
+         gating it here."
+    );
+
+    let gated = gated_modules(&boundary_lib_rs_source());
 
     // Anti-vacuity, and the first thing to check if this test ever goes
     // strange: an empty list would make the comparison below a comparison of
-    // nothing, and `lib.rs` has gated modules today.
+    // nothing, and `crate-wasm/src/lib.rs` has gated modules today.
     assert!(
         !gated.is_empty(),
-        "no `#[cfg(target_arch = \"wasm32\")] mod ...` was found in lib.rs -- \
-         the reader is broken, not the tree"
+        "no `#[cfg(target_arch = \"wasm32\")] mod ...` was found in \
+         crate-wasm/src/lib.rs -- the reader is broken, not the tree"
     );
 
     let mut found: Vec<String> = gated.iter().flat_map(|m| module_files(m)).collect();
@@ -1953,14 +2105,14 @@ fn boundary_modules_are_exactly_the_modules_lib_rs_gates() {
          scans them for tests -- so a gated module missing from it is exempt \
          from nothing and scanned by nothing, which is a silent hole rather \
          than a failure.\n\n\
-         If a module was just gated in lib.rs, add its file to \
+         If a module was just gated in crate-wasm/src/lib.rs, add its file to \
          `BOUNDARY_MODULES`. If one is a directory, **every** `*.rs` under it \
          belongs in the list -- `TOOL-64` split `wasm_api.rs` into ten such \
          files, and a new one added there is this failure until it is listed, \
-         which is the point: a boundary file nothing lists is exempt from \
-         nothing and scanned by nothing.\n\n\
-         Do not edit lib.rs to make this pass: it is closed (`SETUP-1`), and \
-         the constant is the side that follows."
+         which is the point: a boundary file nothing lists is scanned by \
+         nothing.\n\n\
+         Do not edit lib.rs to make this pass: both are registration points and \
+         nothing else, and the constant is the side that follows."
     );
 }
 
@@ -2171,14 +2323,14 @@ fn the_boundary_constant_resolves_to_real_files() {
     // `module_files` picks `x.rs` or every `*.rs` under `x/`, and the whole
     // comparison is wrong if it guesses. Every name lib.rs gates must resolve
     // to at least one file, and every file it names must be there.
-    for name in gated_modules(&lib_rs_source()) {
+    for name in gated_modules(&boundary_lib_rs_source()) {
         let files = module_files(&name);
         assert!(
             !files.is_empty(),
             "`mod {name}` in lib.rs resolves to no source file at all"
         );
         for file in files {
-            let path = PathBuf::from(src_dir()).join(&file);
+            let path = PathBuf::from(boundary_dir()).join(&file);
             assert!(
                 path.is_file(),
                 "`mod {name}` in lib.rs resolves to {}, which does not exist",

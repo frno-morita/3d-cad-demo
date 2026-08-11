@@ -114,7 +114,7 @@ Per-area depth:
   1–8 adherence and test posture. Read: `crate/src/lib.rs` module map, kernel
   entry points, `renderer.rs` frame loop, `wasm_api.rs` export surface,
   `command/` registry+session, `model/` document, PLAN.md phases vs the board.
-- **Performance** — read `crate/src/renderer.rs` (frame loop, uploads,
+- **Performance** — read `crate-wasm/src/renderer.rs` (frame loop, uploads,
   per-object work), `scene.rs` (draw order, slot density), `kernel/tess.rs`
   (asymptotics, chord budgets, cache invalidation), `pick.rs` (cost per
   click), `wasm_api.rs` (boundary crossings per frame and per command),

@@ -1,13 +1,13 @@
 ### TOOL-18 — pair every shader with the pipeline that uses it (promoted from `IDEA-28`, done 2026-08-07)
 
 **The evidence, and it is stated in the file itself.**
-`crate/tests/shaders.rs` ends its module docs with the property that makes this
+`crate-wasm/tests/shaders.rs` ends its module docs with the property that makes this
 possible: *"Shaders are discovered by reading the directory, not from a list, so
 a new `.wgsl` file is covered the moment it is added."* That is the right design
 for `TOOL-6`'s three failure classes and it is exactly what makes the fourth one
 invisible — the directory says which shaders **exist**, and nothing in the repo
 says which shaders are **used**. `renderer.rs` names three by hand
-(`crate/src/renderer.rs#include_str!("shaders/mesh.wgsl")`, `grid.wgsl`,
+(`crate-wasm/src/renderer.rs#include_str!("shaders/mesh.wgsl")`, `grid.wgsl`,
 `overlay.wgsl`), and the two lists are never compared. A shader renamed on one
 side, or left behind by a deleted pipeline, is parsed, validated and
 layout-checked on every `done` for the rest of the project's life while no
@@ -15,14 +15,14 @@ pipeline can reach it.
 
 **One thing worse than `IDEA-28` claimed, found while re-checking it.** The
 orphan does not merely go unnoticed — it is actively **mis-verified**.
-`crate/tests/shaders.rs#fn bound_vertex_layout` (then an inline `match`, moved
+`crate-wasm/tests/shaders.rs#fn bound_vertex_layout` (then an inline `match`, moved
 to its own function by `TOOL-24`) selects the expected vertex buffer by file
 name, and carried a `_` fallback arm to `geometry::Vertex`, so any shader that
 was not literally `overlay.wgsl` was asserted to match the mesh vertex struct. A new orphan therefore reports
 **green** against a buffer nothing binds, rather than being skipped. The gate
 says more than it knows.
 
-**Why it is claimable now, and why here.** `crate/tests/shaders.rs` is declared
+**Why it is claimable now, and why here.** `crate-wasm/tests/shaders.rs` is declared
 by `TOOL-6`, which is **done**, and by `SETUP-3`'s `crate/tests` directory in
 wave 8. Under **D31** a nearer row may co-declare it provided a dependency path
 orders the pair, so `TOOL-18` depends on `TOOL-6` and `SETUP-3` gained a
@@ -37,7 +37,7 @@ declares `mod renderer;` under `#[cfg(target_arch = "wasm32")]` and **without**
 constant out of it on any target. Reading the source as a string and matching
 `include_str!("shaders/…")` is the only route from a host test, and
 `shaders.rs` already reads files from disk through
-`crate/tests/shaders.rs#CARGO_MANIFEST_DIR`, so this adds no new capability and
+`crate-wasm/tests/shaders.rs#CARGO_MANIFEST_DIR`, so this adds no new capability and
 no dependency.
 
 **What done looks like.**
@@ -64,7 +64,7 @@ no dependency.
 - **Not the `@group` / `@binding` gap.** That is `IDEA-27`, it is a different
   defect, and closing it needs the bind-group layout tables moved into a pure
   module — `renderer.rs` and `scene.rs` surgery this row does not own.
-- **No new script and no new dependency.** `crate/tests/shaders.rs` already
+- **No new script and no new dependency.** `crate-wasm/tests/shaders.rs` already
   reads the directory; `naga` is already the only dev-dependency and this check
   does not need it.
 - **Do not edit `renderer.rs`.** It is read as text, never modified. If the

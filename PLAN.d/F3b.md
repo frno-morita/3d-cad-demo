@@ -2,7 +2,7 @@
 
 **Evidence.** Every byte source funnels through `#adopt` in
 `src/lib/aurora/state.svelte.ts`, which calls `loadDocument`;
-`crate/src/wasm_api/document.rs#fn adopt_file` then calls `mark_saved`. Right for the
+`crate-wasm/src/wasm_api/document.rs#fn adopt_file` then calls `mark_saved`. Right for the
 File-open picker — the on-disk file IS the just-loaded bytes. Wrong for
 `#recoverFromStore`: the recovery offer exists precisely because the autosave
 is NEWER than the last explicit save (`findRecovery`'s rule), yet the restored
@@ -39,8 +39,8 @@ later; keep the adopt path's signature change minimal so a second boundary
 fact can cross without a rewrite. Nothing else claimed.
 
 **Shipped as an argument, not a second export.** `loadDocument(bytes, adopt)`
-takes a `crate/src/wasm_api/mirrors.rs#pub enum Adopt` — `Saved` or `Modified` — and
-hands it to `crate/src/wasm_api/document.rs#fn adopt_file`. The brief left the choice
+takes a `crate-wasm/src/wasm_api/mirrors.rs#pub enum Adopt` — `Saved` or `Modified` — and
+hands it to `crate-wasm/src/wasm_api/document.rs#fn adopt_file`. The brief left the choice
 open; the argument won because **adoption and the baseline it leaves are one
 fact**, and a `markModified` export beside the load is two calls that can be
 half made — a future byte source that loads and forgets the second call
@@ -53,7 +53,7 @@ behind it, because *which* of the two a byte source is is a fact about the
 chrome's door, not about the document.
 
 **The baseline became `Option<Snapshot>`, which is stronger than the flag the
-brief expected.** `crate/src/wasm_api/document.rs#fn is_modified` is now
+brief expected.** `crate-wasm/src/wasm_api/document.rs#fn is_modified` is now
 `self.saved.as_ref() != Some(&self.state)`: one comparison, no special case,
 and `None` — "no saved state exists" — is unequal to every document, so a
 recovered autosave reports modified from boot and keeps reporting it if the

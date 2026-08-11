@@ -17,7 +17,7 @@ file while promoting the idea:
    enforcement: `next` merely prefers lower waves.
 2. **The documented overlap check is adjacent-pairs-only.** It sorts
    `file<TAB>id` and compares each line to the previous one, so for a file owned
-   by *n* rows it reports *n-1* of the *n(n-1)/2* pairs. `crate/src/renderer.rs`
+   by *n* rows it reports *n-1* of the *n(n-1)/2* pairs. `crate-wasm/src/renderer.rs`
    is owned by `0.7`, `0.8`, `2.1`, `2.3`, `GATE`; the snippet prints four pairs
    and stays silent about `0.7+2.1`, `0.7+GATE`, `0.8+GATE` and three more. Those
    six happen to be transitively ordered today — but the check did not establish

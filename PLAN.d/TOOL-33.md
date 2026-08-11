@@ -1,7 +1,7 @@
 ### TOOL-33 — register `3.6`'s three tools at the boundary (filed by `3.7`, 2026-08-08) — done 2026-08-08
 
 **Evidence, measured by `3.7`.** `command_registry` in
-`crate/src/wasm_api/commands.rs#fn command_registry` is the only place a tool becomes a
+`crate-wasm/src/wasm_api/commands.rs#fn command_registry` is the only place a tool becomes a
 name the user can type, and it is not in `crate/src/command/tools`. So `3.3`
 shipped `Box` and `ExtrudeCrv` complete, tested and merged, and **neither was
 typeable**: `3.7` found the registry still holding `Line` and `ZoomExtents`
@@ -29,7 +29,7 @@ registered, and the list is now grouped curve-tools-then-element-tools rather
 than by ship date — `Line`, `Polyline`, `Rectangle`, `Circle`, `BoxTool`,
 `ExtrudeCrv`. That reorder is safe and stays safe: a `CommandId` is issued on
 insertion, is opaque, lives only for the run, and nothing dispatches on one —
-`crate/src/wasm_api/commands.rs#fn perform` matches the canonical *name*. Abbreviation
+`crate-wasm/src/wasm_api/commands.rs#fn perform` matches the canonical *name*. Abbreviation
 was checked against the whole set: `l`, `p`, `r`, `c`, `b`, `e` and `z`/`ze` each
 resolve to exactly one command, so no existing input became ambiguous.
 

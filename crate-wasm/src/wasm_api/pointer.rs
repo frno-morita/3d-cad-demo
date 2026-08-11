@@ -33,7 +33,7 @@
 //! reserved Shift for), and a left-drag on empty space is the **marquee** D60
 //! reserved — left to right taking what it encloses, right to left taking what
 //! it touches ([`App::end_marquee`]). The rules for all of that are
-//! [`crate::pick`]'s, where a test of them compiles (D40); what is here is the
+//! [`aurora::pick`]'s, where a test of them compiles (D40); what is here is the
 //! camera, the viewport and the document walk they run over. A **panel row**
 //! is the fourth ([`Aurora::select_object`]), and it takes the same three
 //! modifiers for the same meanings (`2.14`) — one scheme, so a user who learns
@@ -64,17 +64,17 @@ use glam::{DVec2, DVec3};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::camera::Ray;
-use crate::command::acquire::{aim_direction, ndc_from_pixels, Acquired, PointerView, Readout};
-use crate::command::session::{self, Answer};
-use crate::geometry::draw::{entry_corners, entry_for, holds_object, DocumentSolid};
-use crate::kernel::topo::SolidId;
-use crate::model::{DrawnCurve, DrawnCurveId, ElementId};
-use crate::pick::{
+use crate::scene::{ObjectId, SceneExt};
+use aurora::camera::Ray;
+use aurora::command::acquire::{aim_direction, ndc_from_pixels, Acquired, PointerView, Readout};
+use aurora::command::session::{self, Answer};
+use aurora::geometry::draw::{entry_corners, entry_for, holds_object, DocumentSolid};
+use aurora::kernel::topo::SolidId;
+use aurora::model::{DrawnCurve, DrawnCurveId, ElementId};
+use aurora::pick::{
     marquee_points, marquee_segments, pixels_from_ndc, raycast_curves, Aabb, CurveHit, MarqueeMode,
     ScreenRect, DEFAULT_CURVE_RADIUS_PX,
 };
-use crate::scene::ObjectId;
 
 use super::app::{App, Aurora};
 use super::mirrors::{PromptState, SnapKind};
@@ -244,7 +244,7 @@ impl App {
     /// point a pick there would take.
     ///
     /// Everything this does that is not DOM-shaped is
-    /// [`crate::command::acquire`]'s, which is where the snap-beats-Ortho
+    /// [`aurora::command::acquire`]'s, which is where the snap-beats-Ortho
     /// precedence is written down and tested. What is left here is what only
     /// this file can do: read the viewport it was resized to, cast the ray from
     /// the camera it owns, and name the solids that are actually drawn.
@@ -252,7 +252,7 @@ impl App {
     /// **The drawn curves need no such naming** (`3.12`): they are the
     /// document's, they are drawn straight from it every frame
     /// ([`App::curve_at`] says so for the pick), and the acquisition loop reads
-    /// them from the same [`Snapshot`](crate::command::history::Snapshot) this
+    /// them from the same [`Snapshot`](aurora::command::history::Snapshot) this
     /// hands it. So a curve drawn a moment ago is snappable with no list to
     /// keep in step — which is exactly what `solids` below has to be, and why
     /// it is still passed.
@@ -401,7 +401,7 @@ impl App {
     /// The radius is [`DEFAULT_CURVE_RADIUS_PX`], scaled to **device** pixels
     /// before it is spent (`3.9`, `4.4`): the constant is screen pixels, while
     /// `viewport_px` and therefore every distance
-    /// [`raycast_curves`](crate::pick::raycast_curves) compares it against are
+    /// [`raycast_curves`](aurora::pick::raycast_curves) compares it against are
     /// device pixels, and the unscaled constant grabs at half feel on a 2x
     /// display.
     ///
@@ -590,7 +590,7 @@ impl App {
     }
 
     /// The elements the object selection names, anchor first — what a tool is
-    /// handed ([`Selection`](crate::command::tools::Selection)) and what a
+    /// handed ([`Selection`](aurora::command::tools::Selection)) and what a
     /// completed command re-seats by.
     pub(super) fn selected_elements(&self) -> Vec<ElementId> {
         self.selected_entries().map(|entry| entry.element).collect()
@@ -761,7 +761,7 @@ impl App {
     /// What a rectangle catches: the drawn objects and the document's curves
     /// that fall to `mode`.
     ///
-    /// **The rules are [`crate::pick`]'s and the walk is this file's**, which is
+    /// **The rules are [`aurora::pick`]'s and the walk is this file's**, which is
     /// D40's split: what a `Window` means, what an unprojectable point means and
     /// which edge is inclusive are all tested on the host, while naming the
     /// candidates — the objects the frame actually draws, the curves the
@@ -927,7 +927,7 @@ impl Aurora {
     ///
     /// **A click and a typed line are the same event by the time a tool sees
     /// one.** Both go through
-    /// [`ToolRunner`](crate::command::tools::ToolRunner), so a command finished
+    /// [`ToolRunner`](aurora::command::tools::ToolRunner), so a command finished
     /// by a click takes exactly one undo record, a tool refuses a picked point
     /// on the same terms as a typed one, and `r5,0` after a click is relative to
     /// **the click**. No tool can tell the two apart, which is the seam `3.2`
@@ -1229,7 +1229,7 @@ impl Aurora {
     /// Per kind rather than one master switch because that is what a snap bar
     /// is: `End` on and `Near` off is the state Rhino ships, and it is not
     /// expressible with a boolean. Turning every kind off *is* snapping off —
-    /// there is no separate flag ([`SnapKindSet::EMPTY`](crate::snap::SnapKindSet::EMPTY)).
+    /// there is no separate flag ([`SnapKindSet::EMPTY`](aurora::snap::SnapKindSet::EMPTY)).
     #[wasm_bindgen(js_name = setSnapKind)]
     pub fn set_snap_kind(&self, kind: SnapKind, on: bool) {
         let mut app = self.inner.borrow_mut();

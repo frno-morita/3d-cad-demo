@@ -64,9 +64,9 @@ semantics"): `4.7` -> `F6b`, `4.7` -> `F7a`, `0.7d` -> `F6b`, `0.7d` -> `4.7`,
 **Six edges added, none of them new work** — each states an overlap the
 dropped chain was carrying transitively, in the direction the chain already
 ran: `1.9` -> `F7a` and `2.8` -> `1.9` (`src/lib/aurora/state.svelte.ts`),
-`4.5` -> `4.7` (`crate/src/wasm_api/gumball.rs`), `4.5` -> `0.7d`
+`4.5` -> `4.7` (`crate-wasm/src/wasm_api/gumball.rs`), `4.5` -> `0.7d`
 (`src/lib/components/Viewport.svelte`), `2.12` -> `4.6`
-(`crate/src/wasm_api/commands.rs`), `1.10` -> `TOOL-56` (`pointer.rs` inside
+(`crate-wasm/src/wasm_api/commands.rs`), `1.10` -> `TOOL-56` (`pointer.rs` inside
 the directory `TOOL-56` owns), plus `TOOL-64` (done) on `4.7` and `0.7d`,
 which is what keeps two now-rootless rows ordered against the split that
 created their files.

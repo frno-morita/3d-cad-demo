@@ -199,6 +199,16 @@ edition = "2021"
 publish = false
 EOF
 
+# The workspace root the real repo has since SETUP-3, mirrored here because
+# `run_verification` points every cargo leg at `$ROOT/Cargo.toml --workspace`.
+# One member is enough: what the sandbox exercises is that the four legs run,
+# attribute and refuse, not how many packages they cover.
+cat > "$SANDBOX/Cargo.toml" <<'EOF'
+[workspace]
+resolver = "2"
+members = ["crate"]
+EOF
+
 # The fixture crate has no dependencies on purpose: `done` shells out to cargo
 # four times per invocation, and a dependency-free crate keeps that near-instant
 # and network-free.
@@ -4176,6 +4186,15 @@ name = "commitbox-fixture"
 version = "0.0.0"
 edition = "2021"
 publish = false
+EOF
+# ...and the workspace root that makes it reachable the way the real repo's is
+# (SETUP-3): every cargo leg of `done` runs against `$ROOT/Cargo.toml
+# --workspace`, and a worktree of this box with no root manifest would fail the
+# tests leg before any of these cases got to say anything.
+cat > "$COMMITBOX/Cargo.toml" <<'EOF'
+[workspace]
+resolver = "2"
+members = ["crate"]
 EOF
 cat > "$COMMITBOX/crate/src/lib.rs" <<'EOF'
 //! Fixture crate for the commit/workspace/land selftest cases.

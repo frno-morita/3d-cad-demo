@@ -6,7 +6,7 @@
 //! [`newDocument`](Aurora::new_document), [`saveDocument`](Aurora::save_document)
 //! and [`loadDocument`](Aurora::load_document) are the whole of the persistence
 //! boundary — PERSISTENCE.md's layer B, and nothing more than a call into
-//! [`crate::persist`], which is pure and host-tested. **No format knowledge is
+//! [`aurora::persist`], which is pure and host-tested. **No format knowledge is
 //! on either side of this line**: not here, and emphatically not in TypeScript,
 //! because the moment a second parser exists every schema change costs twice
 //! (§7.1).
@@ -27,8 +27,8 @@
 //! * **The feature counter.** [`Head::next_feature`] is written from
 //!   [`App::features`] on the way out and restored into it on the way in. Not
 //!   bookkeeping: `decode` refuses a file whose counter is not past every
-//!   [`FeatureId`](crate::kernel::topo::id::FeatureId) in it, because loading
-//!   one would mint a [`PersistentName`](crate::kernel::topo::id::PersistentName)
+//!   [`FeatureId`](aurora::kernel::topo::id::FeatureId) in it, because loading
+//!   one would mint a [`PersistentName`](aurora::kernel::topo::id::PersistentName)
 //!   that already names an entity. Forget either half and the failure is a file
 //!   that saved without complaint and will not open.
 //! * **What a load invalidates.** Everything derived from the *old* topology,
@@ -45,7 +45,7 @@
 //! drawing ("this file was written by a newer Aurora" and "this file is damaged"
 //! are different sentences, and `persist::LoadError` keeps them apart precisely
 //! so). It is deliberately **not** a D29 mirror enum, and that is a decision
-//! rather than an omission: [`LoadError`](crate::persist::LoadError) has
+//! rather than an omission: [`LoadError`](aurora::persist::LoadError) has
 //! twenty-eight variants carrying payloads, which a `wasm_bindgen` C-like enum
 //! cannot express at all, so any crossing type would be a *coarser*
 //! classification — and the function mapping twenty-eight variants onto it is
@@ -66,11 +66,11 @@
 
 use wasm_bindgen::prelude::*;
 
-use crate::command::history::{History, Snapshot};
-use crate::command::tools::FeatureSeq;
-use crate::kernel::tess::{ChordBudget, RenderOrigin, TessCache};
-use crate::model::DrawnCurve;
-use crate::persist::{
+use aurora::command::history::{History, Snapshot};
+use aurora::command::tools::FeatureSeq;
+use aurora::kernel::tess::{ChordBudget, RenderOrigin, TessCache};
+use aurora::model::DrawnCurve;
+use aurora::persist::{
     decode, encode, import_dxf, DocumentFile, DocumentId, DxfDrawing, Head, Timestamp,
 };
 
@@ -90,7 +90,7 @@ impl App {
     /// values `persist` cannot have: [`App::features`], the session's one
     /// issuer, and the caller's clock. Both are handed in as arguments.
     ///
-    /// `parent` stays [`RevisionHash::NONE`](crate::persist::RevisionHash): the
+    /// `parent` stays [`RevisionHash::NONE`](aurora::persist::RevisionHash): the
     /// lineage link is a hash of the parent revision's bytes, the crate has no
     /// hash function and no dependency to bring one in (P2), and §7.2 is where
     /// choosing it belongs. Zero is the honest value for "no parent recorded",
@@ -162,7 +162,7 @@ impl App {
     /// **Everything derived from the old topology goes, and that is the whole
     /// of the care this needs.** [`App::solids`] holds [`SolidId`]s, the
     /// [`TessCache`] is keyed by them and scoped to one
-    /// [`Topology`](crate::kernel::topo::Topology) (`0.5b`), and the scene's
+    /// [`Topology`](aurora::kernel::topo::Topology) (`0.5b`), and the scene's
     /// meshes were built from it — so keeping any of them across a load serves
     /// the *previous* document's geometry for this one's handles. Nothing
     /// errors; a box simply appears where a wall should be. This is
@@ -421,7 +421,7 @@ impl Aurora {
     ///
     /// One crossing per user action, carrying a byte string — invariant 6 kept
     /// rather than bent. What the bytes *are* is
-    /// [`crate::persist::encode`]'s and is not knowledge this file or the
+    /// [`aurora::persist::encode`]'s and is not knowledge this file or the
     /// chrome has.
     ///
     /// Saving marks the document unmodified ([`App::saved`]) and increments its
@@ -429,7 +429,7 @@ impl Aurora {
     /// work is safe when it is not.
     ///
     /// Throws a JavaScript `Error` carrying
-    /// [`SaveError`](crate::persist::SaveError)'s own text — a document holding
+    /// [`SaveError`](aurora::persist::SaveError)'s own text — a document holding
     /// something the format reserves but does not yet store — or the refusal
     /// above for a document with no identity.
     #[wasm_bindgen(js_name = saveDocument)]
@@ -482,7 +482,7 @@ impl Aurora {
     /// guess — because a second opinion about a byte string is a second parser.
     ///
     /// Throws a JavaScript `Error` carrying
-    /// [`LoadError`](crate::persist::LoadError)'s text, which is written to be
+    /// [`LoadError`](aurora::persist::LoadError)'s text, which is written to be
     /// shown to somebody whose file did not open. Nothing is changed when it
     /// throws: the open document survives a failed open.
     #[wasm_bindgen(js_name = loadDocument)]
@@ -524,7 +524,7 @@ impl Aurora {
     /// parser, with nothing about today's callers to change.
     ///
     /// Throws a JavaScript `Error` carrying
-    /// [`DxfImportError`](crate::persist::DxfImportError)'s own text,
+    /// [`DxfImportError`](aurora::persist::DxfImportError)'s own text,
     /// which names the line of the file it is about. Nothing is changed when it
     /// throws: the parse is total and completes before the document is touched.
     /// Refuses while a command is running, for [`App::refuse_while_running`]'s

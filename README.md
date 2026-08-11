@@ -56,7 +56,8 @@ JavaScript layer never builds a triangle.
 
 ```
 northern-lights/
-├── crate/                       # Rust core (crate name: aurora)
+├── Cargo.toml                   # the workspace: two members, one edge
+├── crate/                       # aurora-kernel — PURE (crate name: aurora)
 │   ├── src/
 │   │   ├── lib.rs               # module wiring (closed — do not edit)
 │   │   ├── kernel/              # PURE: the geometric substrate
@@ -76,7 +77,11 @@ northern-lights/
 │   │   ├── camera.rs            # PURE: Z-up orbit camera, persp + ortho
 │   │   ├── cplane.rs  snap.rs   # PURE: construction planes, object snaps,
 │   │   ├── pick.rs    gumball.rs#       picking, transform widget
-│   │   ├── uniforms.rs          # PURE: GPU uniform layouts
+│   │   └── uniforms.rs          # PURE: GPU uniform layouts
+│   └── tests/                   # gate, purity, undo, registry reachability
+├── crate-wasm/                  # aurora-wasm — the GPU/DOM boundary
+│   ├── src/
+│   │   ├── lib.rs               # the three gated modules, and nothing else
 │   │   ├── renderer.rs          # [wasm32] surface, depth, MSAA, pipelines
 │   │   ├── scene.rs             # [wasm32] meshes + placed objects
 │   │   ├── wasm_api/            # [wasm32] the JS boundary — one file per domain
@@ -91,7 +96,7 @@ northern-lights/
 │   │   │   ├── export.rs        #   the export formats
 │   │   │   └── mirrors.rs       #   JS-facing twins of pure types
 │   │   └── shaders/{mesh,grid,overlay}.wgsl
-│   └── tests/                   # gate, purity, shaders, undo, registry reach
+│   └── tests/                   # the WGSL gate
 ├── src/
 │   ├── main.ts                  # mounts the Svelte app
 │   ├── app.css                  # Tailwind v4 + shadcn zinc tokens
@@ -114,9 +119,14 @@ northern-lights/
 ```
 
 Everything marked **PURE** carries no `wgpu`/`wasm-bindgen`/`web-sys`
-dependency — those are target-gated in `crate/Cargo.toml` — so `cargo test`
-runs the whole kernel on the host in about a second without building the GPU
-stack. `crate/tests/purity.rs` enforces this rather than trusting it.
+dependency, and since `SETUP-3` that is the *manifest's* doing: `aurora-kernel`
+does not depend on them at all, so a pure module reaching for one does not
+compile. `aurora-wasm` is the only package that may, and it keeps those
+dependencies target-gated to `wasm32` — so `cargo test` runs the whole kernel
+on the host in about a second without building the GPU stack.
+`crate/tests/purity.rs` reads both packages and enforces the rest: no
+`cfg_attr`-smuggled annotation, no `f32` in an exported signature, no test in a
+module nothing compiles.
 
 ## Rendering
 

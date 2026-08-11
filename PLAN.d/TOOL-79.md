@@ -1,7 +1,7 @@
 ### TOOL-79 — the DXF importer owns its own chording (filed by `F7a`, 2026-08-11) — done 2026-08-11
 
 **Evidence.** `F7a` had to map `DxfGeometry` onto `DrawnCurve` inside
-`crate/src/wasm_api/document.rs` — in a private `curve_of`, deleted by this
+`crate-wasm/src/wasm_api/document.rs` — in a private `curve_of`, deleted by this
 row — because the row owned no pure module — its five files are two wasm-gated boundary files and three Svelte
 components. That file is `#[cfg(target_arch = "wasm32")]`, so **D40** guarantees
 no `#[cfg(test)]` module in it is ever compiled: `curve_of`, `chorded`,
@@ -41,7 +41,7 @@ fixtures rather than by eye. Do not fold this into `footprints` — a plan profi
 and a piece of linework are different answers about one entity and both callers
 exist. Do not widen `DrawnCurve`: an `Arc` variant is D17's reserved extension
 and needs a cylindrical `Surface` first, which is why the import chords at all.
-`crate/src/wasm_api/objects.rs` (the `ImportSummary` mirror) is untouched by
+`crate-wasm/src/wasm_api/objects.rs` (the `ImportSummary` mirror) is untouched by
 this row — the counts it reports do not change.
 
 **D12 room.** The same entry point is what a **caller-supplied unit override**
@@ -64,7 +64,7 @@ paths. Five tests in `dxf.rs` cover the four the brief named plus the
 outcome-per-entity contract, and one of them asserts the agreement that was
 only *measured* before: a mirrored bulged boundary's polyline, flattened, is
 corner for corner the footprint of the same boundary.
-`crate/src/wasm_api/document.rs#fn adopt_drawing` keeps the `DrawnCurve`
+`crate-wasm/src/wasm_api/document.rs#fn adopt_drawing` keeps the `DrawnCurve`
 construction and the `History::push` and nothing else; `ImportedPolyline` is
 re-exported through `persist/import/mod.rs` and `persist/mod.rs` (one
 identifier each — the only edit outside this row's two files, and the entry

@@ -1,7 +1,7 @@
 ### TOOL-24 — the shader gate's last blind half: `@group`/`@binding` and vertex formats (D31, promoted from `IDEA-27`, 2026-08-07) — done 2026-08-08
 
 **The evidence is a sentence in the gate's own header.**
-`crate/tests/shaders.rs` lists four failure classes it covers and then names the
+`crate-wasm/tests/shaders.rs` lists four failure classes it covers and then names the
 one it does not: *"`renderer.rs` and `scene.rs` are `#[cfg(target_arch =
 "wasm32")]`, so the `wgpu::VertexBufferLayout` and the bind group layouts cannot
 be read from here. […] The `@group` / `@binding` indices and the
@@ -17,7 +17,7 @@ could not reach.
 and compared never.** The doc line above `crate/src/uniforms.rs#pub struct Globals`
 stated the group index as **prose** in the pure module — *"Bound at group 0."*,
 until point 1 below replaced it with the value. The same index is spelled
-again as a `wgpu` value in `crate/src/renderer.rs#label: Some("aurora-globals-layout")`
+again as a `wgpu` value in `crate-wasm/src/renderer.rs#label: Some("aurora-globals-layout")`
 and a third time in each of the three shaders, all of which declare
 `@group(0) @binding(0)` for `globals` and `@group(1) @binding(0)` for `object`.
 Three copies, one of them a comment, and nothing in the repo puts any two of them
@@ -30,12 +30,12 @@ against rather than derive:
 | --- | --- | --- |
 | Globals bind group | `uniforms.rs` prose + `renderer.rs` descriptor + 3 shaders | group 0, binding 0 |
 | ObjectData bind group | `renderer.rs` descriptor + 3 shaders | group 1, binding 0 |
-| Mesh vertex buffer | `crate/src/scene.rs#pub fn vertex_layout` | `Float32x3, Float32x3, Float32x3` over `geometry::Vertex` |
-| Overlay vertex buffer | `crate/src/renderer.rs#fn overlay_vertex_layout` | `Float32x3, Float32x4` over `geometry::LineVertex` |
+| Mesh vertex buffer | `crate-wasm/src/scene.rs#pub fn vertex_layout` | `Float32x3, Float32x3, Float32x3` over `geometry::Vertex` |
+| Overlay vertex buffer | `crate-wasm/src/renderer.rs#fn overlay_vertex_layout` | `Float32x3, Float32x4` over `geometry::LineVertex` |
 
 `mesh.wgsl` and `grid.wgsl` take the three-attribute form; `overlay.wgsl` takes
 the two-attribute one. The mesh and overlay layouts live in **different files** —
-`renderer.rs` says why at `crate/src/renderer.rs#/// It lives here rather than beside` — which is
+`renderer.rs` says why at `crate-wasm/src/renderer.rs#/// It lives here rather than beside` — which is
 what makes `scene.rs` part of this row's file set rather than an intrusion.
 
 **Move data, not `wgpu`.** Non-negotiable invariant 1 forbids `uniforms.rs`
@@ -69,7 +69,7 @@ also the right sequence on the merits:
 - **behind `2.1`** (its brief is "must resolve the dense uniform-slot mapping in
   `renderer.rs`", which is the object bind group this row tables),
 - **behind `2.2`** (`scene.rs`),
-- **behind `TOOL-18`** (`crate/tests/shaders.rs`; it also carved this row out by
+- **behind `TOOL-18`** (`crate-wasm/tests/shaders.rs`; it also carved this row out by
   name — *"NOT the `@group`/`@binding` gap (`IDEA-27`)"* — so the residue was
   deliberate),
 - **ahead of `2.3`, `4.1` and `SETUP-3`**, which gained a dependency on this row
@@ -117,7 +117,7 @@ a literal would have been the third copy this row exists to delete.
 this boundary and the gate already refuses a non-f32 vertex input, so `Float32`
 and `Float32x2` would be code for nobody. D12 does not ask for them: adding an
 enum variant is backwards-compatible, so there is nothing to reserve. The
-`match` in `crate/src/scene.rs#pub const fn vertex_attributes` is exhaustive by
+`match` in `crate-wasm/src/scene.rs#pub const fn vertex_attributes` is exhaustive by
 hand precisely so that adding one is a build failure rather than a fallback.
 
 *The consumer half is the part to keep honest.* `scene.rs` gained a
@@ -128,7 +128,7 @@ overlay buffer; the pipeline layout's list is now **filled by index** from
 swapped pair of literals compiled fine. Every `set_bind_group` takes its group
 from the table.
 
-*What the gate can and cannot see.* `crate/tests/shaders.rs` now has six failure
+*What the gate can and cannot see.* `crate-wasm/tests/shaders.rs` now has six failure
 classes; classes 5 and 6 are new. The bind check runs **one direction** — every
 binding a shader declares must be in the table with the same struct type; a
 shader need not use every group — so an overlay-only shader added later stays

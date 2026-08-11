@@ -10,7 +10,7 @@ pure bookkeeping moved to `crate/src/geometry/objects.rs`, `scene.rs` kept the
 GPU half, callers changed by zero lines.
 
 **What done looks like.** `App`'s geometry-shaped pure logic — the overlay
-producers (`crate/src/wasm_api/draw.rs#fn rebuild_overlay` and the three `draw_*`
+producers (`crate-wasm/src/wasm_api/draw.rs#fn rebuild_overlay` and the three `draw_*`
 functions' math), the `DocumentSolid` sync/adoption bookkeeping, selection
 resolution — lives in a host-compiled module under `crate/src/geometry`
 (claimer names the file; `lib.rs` stays closed, so the module registers
@@ -37,21 +37,21 @@ lands on `wasm_api.rs` before this split so the move carries the finished
 producers, and `F6b` no longer waits on `PERF-1`. Contention order only.
 
 **Layout note added by `TOOL-64`, 2026-08-11.** The file this row was written
-against no longer exists: the boundary is `crate/src/wasm_api/`, ten per-domain
+against no longer exists: the boundary is `crate-wasm/src/wasm_api/`, ten per-domain
 modules, and this row now owns the whole directory. That makes the work
 narrower rather than wider — the pure half this row extracts is already
 gathered: every overlay producer (`sync_scene`, `rebuild_overlay`, the four
-`draw_*`) is in `crate/src/wasm_api/draw.rs`, which names **no** GPU or DOM
+`draw_*`) is in `crate-wasm/src/wasm_api/draw.rs`, which names **no** GPU or DOM
 symbol at all today (it reaches the stack only through `scene`), so it is the
 one boundary file that could move behind the purity line more or less whole.
-The state it reads is `crate/src/wasm_api/app.rs`'s `App`, whose fields are
+The state it reads is `crate-wasm/src/wasm_api/app.rs`'s `App`, whose fields are
 `pub(super)`; whatever moves out needs those as arguments, not as field
 access. Do not re-partition the directory — that was `TOOL-64`'s call, and the
 dep prune (`TOOL-68`) is keyed to it.
 
 **Dep audit 2026-08-11 (`TOOL-68`), the prune that layout note anticipated.**
 This row's own edges are unchanged and all three are **kept** by construction:
-owning `crate/src/wasm_api/` whole means every row under it overlaps this one,
+owning `crate-wasm/src/wasm_api/` whole means every row under it overlaps this one,
 so `2.8`, `2.11` and `2.12` are file locks, and the transitive reach they carry
 now covers `1.9`, `2.9`, `2.10`, `4.5`, `4.6`, `4.7`, `0.7d`, `3.11`, `F6b` and
 `F7a` — checked, not assumed. The 2026-08-09 "Contention order only" rider on
@@ -67,7 +67,7 @@ own), and the name is not free to change either —
 `crate/tests/purity.rs#PLAIN_OBJECT_WRITERS` is the literal list the
 interface-versus-builder gate scans for, so a writer called anything else makes
 every key it sets read as declared-but-never-written. It now lives once, at
-`crate/src/wasm_api/mod.rs#fn set_value`, as `pub(super)` beside the shared
+`crate-wasm/src/wasm_api/mod.rs#fn set_value`, as `pub(super)` beside the shared
 refusal helper.
 
 ## What shipped (2026-08-11)
@@ -88,15 +88,15 @@ frame composition, the two pointer/widget producers (`draw_preview`,
 `draw_gumball`, which reach `command::acquire`'s screen helpers — `geometry`
 sits below `command`, and `pick` already depends on `geometry`, so importing
 back would make the layering a cycle), and one `App` destructure per producer.
-`crate/src/wasm_api/` went 7,532 -> 6,991 lines.
+`crate-wasm/src/wasm_api/` went 7,532 -> 6,991 lines.
 
 **One edit outside this row's `files:`, and it is disclosed rather than
-silent.** `crate/src/scene.rs` re-exported `ObjectDesc` for the boundary's one
+silent.** `crate-wasm/src/scene.rs` re-exported `ObjectDesc` for the boundary's one
 consumer, which is now on the pure side; a private module's unused `pub use` is
 a warning, and the wasm clippy leg is `-D warnings`, so the name was dropped
 from that list (the same maintenance its own doc comment already prescribes for
 `Object`). `SETUP-3` owns the file and depends on this row, so it cannot have
-been in flight. No other file outside `crate/src/wasm_api/` and
+been in flight. No other file outside `crate-wasm/src/wasm_api/` and
 `crate/src/geometry/` was touched, `PLAN.d` citation repairs aside.
 
 **Left for `PERF-1` deliberately**: the producers now take their inputs

@@ -47,7 +47,7 @@ the file, and the rows that queued behind this one for it (`2.9`, `2.10`,
 
 Three files, no new type at the boundary and no new option anywhere.
 
-- **`crate/src/wasm_api/export.rs#pub fn export_ifc`** — `exportIfc()`,
+- **`crate-wasm/src/wasm_api/export.rs#pub fn export_ifc`** — `exportIfc()`,
   returning the `.ifc` text as bytes for `exportObj`'s stated reason (one
   destination path in the chrome for every format). It reuses `App::export`
   unchanged: the `DocumentId` rides the closure exactly as `F5b`'s

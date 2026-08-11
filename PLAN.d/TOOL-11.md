@@ -34,7 +34,7 @@ that neither is re-proposed here.
    is inside the leg that only fires when the row owns a `.svelte`/`.ts` file.
 
 **Evidence for item 7, measured this session rather than argued.** `0.7c` changed
-`add_extrusion`, then in `crate/src/wasm_api/objects.rs`, to take `&[f64]` and
+`add_extrusion`, then in `crate-wasm/src/wasm_api/objects.rs`, to take `&[f64]` and
 `src/lib/aurora/state.svelte.ts` to build a `Float64Array`. (Quoted rather than
 cited: `2.13` deleted that export, so the evidence is history and the anchor
 would not resolve. The item it argues for is unaffected — the two-step order

@@ -318,12 +318,20 @@ the work is complete when it is not.
 
 Violating any of these requires an explicit decision recorded in `PLAN.md`.
 
-1. **Purity split.** `geometry/`, `camera.rs`, `kernel/`, `model/`, `command/`,
-   and all other pure modules carry NO `wgpu` / `wasm-bindgen` / `web-sys`
-   dependency. Those deps are target-gated in `crate/Cargo.toml`, and
-   `renderer.rs` / `scene.rs` / `wasm_api.rs` are `#[cfg(target_arch = "wasm32")]`.
-   This is what keeps `cargo test` running on the host in ~1s without building
-   the GPU stack. Protect it.
+1. **Purity split — two packages since `SETUP-3`.** `geometry/`, `camera.rs`,
+   `kernel/`, `model/`, `command/` and every other pure module live in
+   **`crate/`** (`aurora-kernel`, the `aurora` crate), whose manifest names
+   glam, bytemuck and log and **cannot** name `wgpu` / `wasm-bindgen` /
+   `web-sys` / `js-sys`. The GPU/DOM boundary — `renderer.rs`, `scene.rs`,
+   `wasm_api/` and the WGSL — is **`crate-wasm/`** (`aurora-wasm`), which
+   depends on the kernel; there is no edge back. So a pure module naming the
+   GPU stack is a **compile error**, not a convention: that is what the split
+   bought, and it is why `crate/tests/purity.rs` now scans the kernel with an
+   empty allow-list.
+   Inside `aurora-wasm` the three modules stay `#[cfg(target_arch = "wasm32")]`
+   and its GPU dependencies stay target-gated with them, which is what keeps
+   `cargo test` running on the host in ~1s without building the GPU stack.
+   Protect both halves.
 
    The converse holds too (**D40**): a wasm-gated module holds only code that
    genuinely names the GPU/DOM stack, and never a `#[cfg(test)]` module — no
@@ -390,14 +398,17 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `./scripts/task.sh land <id> <who>` | Publish commits to the integration line (D75) |
 | `./scripts/task.sh land <id> <who> --continue` | Finish a land whose replay stopped on a conflict you resolved (TOOL-67); `--abort` undoes it |
 | `./scripts/task.sh sync` | Fast-forward the primary checkout to the landed line; sweeps landed, claim-free workspaces (TOOL-66) |
-| `cargo fmt --manifest-path crate/Cargo.toml` | Reformat — crate-wide is SAFE since D75: the tree is yours alone |
+| `cargo fmt --manifest-path Cargo.toml --all` | Reformat both members — workspace-wide is SAFE since D75: the tree is yours alone |
 
 `~/.cargo/bin` must be on `PATH`.
 
 ### Formatting (crate-wide since D75; the D35 leaf-file rule is superseded)
 
-`cargo fmt --manifest-path crate/Cargo.toml` is the normal way to format now.
-It rewrites every file in the crate — which is exactly why it was banned for
+`cargo fmt --manifest-path Cargo.toml --all` is the normal way to format now.
+**`--all` is not optional at a workspace root**: without it cargo formats "the
+current package", and the root manifest is virtual, so it exits with
+`Failed to find targets` (`SETUP-3`).
+It rewrites every file in both crates — which is exactly why it was banned for
 two days of this repo's history and why it is fine today: in the shared tree
 it twice reformatted (or nearly reformatted) other agents' in-flight work
 (`0.4d`'s near-miss became D35; on 2026-08-08 a session ran one with eight

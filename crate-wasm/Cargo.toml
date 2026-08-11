@@ -1,0 +1,80 @@
+# Aurora's GPU/DOM boundary (`SETUP-3`).
+#
+# This is the half of the old single crate that AGENTS.md invariant 1 names as
+# the boundary: `renderer.rs`, `scene.rs`, `wasm_api/` and the WGSL. It is the
+# only package in the workspace whose manifest may name wgpu, wasm-bindgen,
+# web-sys or js-sys, and it depends on `aurora-kernel`, never the other way
+# round.
+#
+# **The dependency section is still target-gated, and that is not a leftover.**
+# The split makes the KERNEL manifest unable to reach the GPU stack, which is
+# what `SETUP-3` was for; it does not change the reason the gate existed here,
+# which is the ~1 s host test loop. Both members are in the workspace's default
+# set, so `cargo test` at the root walks this package too -- and finds nothing
+# to build but `tests/shaders.rs`, because the modules below are
+# `#[cfg(target_arch = "wasm32")]` in `src/lib.rs` and every GPU dependency is
+# gated with them.
+[package]
+name = "aurora-wasm"
+version = "0.1.0"
+edition = "2021"
+authors = ["frno-morita"]
+description = "Aurora - the WebGPU renderer and the JavaScript boundary"
+publish = false
+
+# `cdylib` is what wasm-pack links into `pkg/`; `rlib` keeps the package usable
+# from a Rust consumer (and from its own tests).
+#
+# The generated bundle keeps the name the chrome imports: `package.json` builds
+# this crate with `--out-name aurora`, so `pkg/aurora.js` is unchanged by the
+# split and `src/lib/aurora/bridge.ts` -- the single import site -- did not have
+# to move a line.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# The kernel. Every pure type crossing this boundary comes from here, and the
+# path is the whole enforcement: there is no edge back, so kernel code naming
+# `renderer`, `scene` or `wasm_api` does not resolve.
+[dependencies]
+aurora-kernel = { path = "../crate" }
+glam = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+
+# WebGPU / browser. Target-gated for the reason in the header: a host build of
+# this package compiles no module that names them.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", features = ["webgpu"] }
+wasm-bindgen = "0.2"
+# Not named by a line of source, and not removable: `#[wasm_bindgen]` on an
+# `async fn` expands to a path into this crate, so dropping it fails the wasm32
+# build with an unresolved-module error in a macro.
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_log = "1"
+console_error_panic_hook = "0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+version = "0.3"
+features = [
+    "Document",
+    "Window",
+    "Element",
+    "HtmlCanvasElement",
+]
+
+# Test-only. `tests/shaders.rs` (TOOL-6) parses and validates every
+# `src/shaders/*.wgsl` on the host, because the shaders are otherwise compiled
+# for the first time by `create_shader_module` in the browser -- a typo used to
+# pass all four legs of `task.sh done` and surface as a blank canvas. The test
+# moved here with the shaders it reads (`SETUP-3`); it reads them as text, so it
+# runs on the host even though this package's lib is empty there.
+#
+# This does NOT weaken invariant 1, and it is doubly true now: naga is a WGSL
+# front end, not the GPU stack (no wgpu-core, no wgpu-hal, no wasm-bindgen), it
+# is a dev-dependency of the boundary package rather than of the kernel, and
+# nothing in any `src/` may import it. It is already in Cargo.lock as a
+# transitive dependency of wgpu, so declaring it adds one edge and zero new
+# packages. Decision recorded in PLAN.md under TOOL-6.
+[dev-dependencies]
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }

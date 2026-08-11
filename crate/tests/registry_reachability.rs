@@ -122,14 +122,24 @@ fn tools_dir() -> String {
 /// them ([`wasm_api_source`]), because which module holds `command_registry` or
 /// a given export is a detail of that partition and is expected to move again
 /// (`TOOL-56` extracts a pure half, `SETUP-3` splits the crate). A reader
-/// pointed at one file would go quietly vacuous the day either lands.
+/// pointed at one file would go quietly vacuous the day either lands — and
+/// `SETUP-3` did land: the directory is a sibling *package* now
+/// (`crate-wasm/`, `aurora-wasm`), which is a path change here and nothing
+/// more, because this file has always read it as text.
 fn wasm_api_dir() -> String {
-    format!("{}/src/wasm_api", manifest_dir())
+    format!("{}/../crate-wasm/src/wasm_api", manifest_dir())
 }
 
-/// Root of the tree, for the completeness check.
+/// The kernel's tree, for the completeness check.
 fn src_dir() -> String {
     format!("{}/src", manifest_dir())
+}
+
+/// The boundary package's tree, for the same check: a `Tool` implemented there
+/// would be as invisible to the gate as one implemented outside
+/// `command/tools/` here, and the split must not open that door quietly.
+fn boundary_src_dir() -> String {
+    format!("{}/../crate-wasm/src", manifest_dir())
 }
 
 /// The turbofish `command_registry` registers a tool with.
@@ -539,7 +549,10 @@ fn no_tool_is_implemented_outside_the_scan() {
     let mut outside = Vec::new();
     let tools_dir = PathBuf::from(tools_dir());
 
-    for path in rust_sources(&PathBuf::from(src_dir())) {
+    let both_trees = rust_sources(&PathBuf::from(src_dir()))
+        .into_iter()
+        .chain(rust_sources(&PathBuf::from(boundary_src_dir())));
+    for path in both_trees {
         if path.parent() == Some(tools_dir.as_path()) {
             continue;
         }

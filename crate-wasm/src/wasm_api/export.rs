@@ -42,14 +42,14 @@
 //!
 //! [`exportIfc`](Aurora::export_ifc) is the fifth, and the only writer that asks
 //! this side for something beyond "which model": the document's
-//! [`DocumentId`](crate::persist::DocumentId), because every IFC GlobalId is
+//! [`DocumentId`](aurora::persist::DocumentId), because every IFC GlobalId is
 //! derived from it. It rides the closure exactly as `exportDxf`'s options do —
 //! read from [`App::head`], the one identity the boundary holds — so
 //! [`App::export`] still knows nothing about it.
 //!
 //! **Read, never minted.** A document that has never been given an identity
 //! exports nothing: `persist::export_ifc` refuses
-//! [`DocumentId::NIL`](crate::persist::DocumentId) and its sentence says to save
+//! [`DocumentId::NIL`](aurora::persist::DocumentId) and its sentence says to save
 //! it, and the refusal crosses intact. Minting one here was the alternative and
 //! it is wrong twice over — an export is a read (above), so an export that wrote
 //! `head` would make `.ifc` the one format that changes the document; and the
@@ -61,8 +61,8 @@
 
 use wasm_bindgen::prelude::*;
 
-use crate::command::history::Snapshot;
-use crate::persist::{self, ExportError};
+use aurora::command::history::Snapshot;
+use aurora::persist::{self, ExportError};
 
 use super::app::{App, Aurora};
 use super::js_error;
@@ -81,7 +81,7 @@ impl App {
     ///
     /// `impl FnOnce` rather than the `fn` pointer this took until `F5b`, which
     /// is what keeps a writer's **options** off this seam: `export_dxf` takes a
-    /// [`DxfOptions`](crate::persist::DxfOptions) its caller composed, so the
+    /// [`DxfOptions`](aurora::persist::DxfOptions) its caller composed, so the
     /// closure carries them and "which model" stays the only question asked
     /// here. A second options-bearing format therefore adds nothing to this
     /// signature.
@@ -112,7 +112,7 @@ impl Aurora {
     /// format).
     ///
     /// Throws a JavaScript `Error` carrying
-    /// [`ExportError`](crate::persist::ExportError)'s text, which names the
+    /// [`ExportError`](aurora::persist::ExportError)'s text, which names the
     /// element that could not be meshed. A refusal produces **no file**: the
     /// alternative is one that opens, looks complete, and is missing a wall.
     #[wasm_bindgen(js_name = exportGlb)]
@@ -170,7 +170,7 @@ impl Aurora {
     /// # The options are arguments, and that is the decision `F5b` had to make
     ///
     /// Both of them come from the caller. The alternative — taking
-    /// [`DxfOptions::default`](crate::persist::DxfOptions::default) here and
+    /// [`DxfOptions::default`](aurora::persist::DxfOptions::default) here and
     /// exposing nothing — would put site coordinates out of the app's reach
     /// entirely, and PERSISTENCE.md §6 asks for that offset choice *at export*.
     /// It would also have to be unpicked the day an options dialog lands, which
@@ -181,7 +181,7 @@ impl Aurora {
     ///
     /// A *third* option — a plan elevation, a per-level file split — widens this
     /// argument list rather than adding a second entry point, which is the room
-    /// [`DxfOptions`](crate::persist::DxfOptions)'s own builder was written to
+    /// [`DxfOptions`](aurora::persist::DxfOptions)'s own builder was written to
     /// leave. `default()` is the builder's starting point here, not a policy:
     /// every field the boundary knows about is set from an argument below it.
     ///
@@ -219,7 +219,7 @@ impl Aurora {
     /// one destination path in the chrome for every format, whatever the
     /// encoding underneath.
     ///
-    /// # The [`DocumentId`](crate::persist::DocumentId) comes from [`App::head`]
+    /// # The [`DocumentId`](aurora::persist::DocumentId) comes from [`App::head`]
     ///
     /// Not from an argument, and not minted here. Every GlobalId in the file is
     /// a function of the document's identity, so two exports of *this* document

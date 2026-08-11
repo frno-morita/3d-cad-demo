@@ -4,7 +4,7 @@
 overlay is rebuilt. Every leg of it is O(1) — a stamp on `Topology`, a stamp on
 `ObjectStore`, a handful of session scalars — except one: `Document` carried no
 revision stamp, so `overlay::digest_curves` (deleted by this row; the key is
-assembled in `crate/src/wasm_api/draw.rs#fn overlay_key`) folded
+assembled in `crate-wasm/src/wasm_api/draw.rs#fn overlay_key`) folded
 **every point of every drawn curve** into the key on every idle frame. At the
 brief's own scale (`cargo test --release --manifest-path crate/Cargo.toml --lib
 -- --ignored --nocapture what_an_idle_frame_costs`, 2 000 objects) the key costs
@@ -14,7 +14,7 @@ whole of that difference is this row.
 It is not only the frame's cost. `crate/src/geometry/draw.rs#pub fn
 adopt_document_solids` has named the same missing stamp as its own mitigation
 since `3.7` — it rescans every element after every completed command — and
-`crate/src/wasm_api/app.rs`'s `saved` field names it a third time, for `F3b`'s
+`crate-wasm/src/wasm_api/app.rs`'s `saved` field names it a third time, for `F3b`'s
 "is this modified?" deep `Snapshot` comparison.
 
 **What done looks like.** [`Document`] carries a monotonically bumped revision,

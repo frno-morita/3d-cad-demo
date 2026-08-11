@@ -2,7 +2,7 @@
 //! `2.1`, `2.1b`.
 //!
 //! **The object id space and the draw walk are not here.** They are pure — no
-//! `wgpu`, no device — and they moved to [`crate::geometry::objects`] so their
+//! `wgpu`, no device — and they moved to [`aurora::geometry::objects`] so their
 //! tests could run (`2.1b`). `lib.rs` gates this module to `wasm32`, and
 //! `cargo check` does not compile `#[cfg(test)]` at all, so anything tested from
 //! here is tested nowhere. Keep that split: if a thing does not name `wgpu`, it
@@ -16,18 +16,18 @@
 //! `2.2` adds to that list on the same terms. The CPU geometry picking runs
 //! against is retained *here*, beside the vertex buffer it is a copy of, because
 //! that is where the `&MeshData` exists and where a re-upload replaces both at
-//! once. Every line of the intersection is in [`crate::pick`], which is pure and
+//! once. Every line of the intersection is in [`aurora::pick`], which is pure and
 //! host-tested; [`Scene::raycast`] is three lines of adapter.
 
 use glam::Vec3;
 use wgpu::util::DeviceExt;
 
-use crate::camera::Ray;
-use crate::geometry::objects::{DrawableMesh, ObjectStore};
-use crate::geometry::MeshData;
-use crate::kernel::tol::Tolerance;
-use crate::pick::{ObjectHit, PickMesh};
-use crate::uniforms::{self, MESH_VERTEX_LAYOUT};
+use aurora::camera::Ray;
+use aurora::geometry::objects::{DrawableMesh, ObjectStore};
+use aurora::geometry::MeshData;
+use aurora::kernel::tol::Tolerance;
+use aurora::pick::{ObjectHit, PickMesh};
+use aurora::uniforms::{self, MESH_VERTEX_LAYOUT};
 
 /// The names `renderer.rs` and `wasm_api.rs` import from here, kept working
 /// across `2.1b`'s move so neither had to be edited.
@@ -38,8 +38,8 @@ use crate::uniforms::{self, MESH_VERTEX_LAYOUT};
 /// consumers destructure `Object`, and since `TOOL-56` the one caller that
 /// built an `ObjectDesc` is `geometry::draw::sync_objects`, which is on the
 /// pure side and names it directly. Reach for
-/// `crate::geometry::objects::{Object, ObjectDesc}` if that ever changes.
-pub use crate::geometry::objects::{MeshId, ObjectId, RenderPlacement};
+/// `aurora::geometry::objects::{Object, ObjectDesc}` if that ever changes.
+pub use aurora::geometry::objects::{MeshId, ObjectId, RenderPlacement};
 
 /// The scene graph: [`ObjectStore`] holding meshes that live on the GPU.
 ///
@@ -166,13 +166,32 @@ impl DrawableMesh for GpuMesh {
     }
 }
 
-impl Scene {
+/// The two operations on the store that need a `wgpu::Device` or a `GpuMesh`'s
+/// CPU copy — everything else about a scene is decided in the pure module.
+///
+/// **A trait rather than an inherent impl, since `SETUP-3`.** [`ObjectStore`]
+/// belongs to `aurora-kernel` now, and Rust does not allow an inherent impl on a
+/// type from another package (E0116) — not even through the alias, which defines
+/// no new type. The extension trait says exactly what the inherent impl said and
+/// costs its callers one `use`: the alternative, a newtype wrapping the store,
+/// would have to delegate every method `2.1b` moved out of this file by hand,
+/// which is the wrapper that move existed to delete.
+///
+/// Implemented for `Scene` alone, not for `ObjectStore<M: DrawableMesh>`: both
+/// bodies name `GpuMesh`.
+pub trait SceneExt {
     /// Upload a mesh and return its handle.
     ///
-    /// The only method on the store that needs a `wgpu::Device`, which is why it
-    /// is an inherent impl on the concrete instantiation rather than part of
-    /// [`ObjectStore`]. The bookkeeping half is `ObjectStore::insert_mesh`.
-    pub fn add_mesh(&mut self, device: &wgpu::Device, label: &str, mesh: &MeshData) -> MeshId {
+    /// The bookkeeping half is `ObjectStore::insert_mesh`.
+    fn add_mesh(&mut self, device: &wgpu::Device, label: &str, mesh: &MeshData) -> MeshId;
+
+    /// Nearest object along `ray`, or `None` if it hits nothing. See the impl
+    /// below for what space `ray` is in — it is not the camera's.
+    fn raycast(&self, ray: &Ray, tol: &Tolerance) -> Option<ObjectHit>;
+}
+
+impl SceneExt for Scene {
+    fn add_mesh(&mut self, device: &wgpu::Device, label: &str, mesh: &MeshData) -> MeshId {
         self.insert_mesh(GpuMesh::upload(device, label, mesh))
     }
 
@@ -190,7 +209,7 @@ impl Scene {
     /// `translate(+offset)` in there — so `OrbitCamera::ray_from_ndc` inverts a
     /// model-space matrix and yields a model-space ray. A caller passes it
     /// through
-    /// [`RenderOrigin::to_render`](crate::kernel::tess::RenderOrigin::to_render)
+    /// [`RenderOrigin::to_render`](aurora::kernel::tess::RenderOrigin::to_render)
     /// first, exactly as the overlay producers do with their points. Skipping
     /// that picks nothing at all once a document sits far enough from the world
     /// origin for `RenderOrigin::for_bounds` to move it, and picks perfectly
@@ -202,14 +221,14 @@ impl Scene {
     /// that includes visibility: a hidden object is not returned here, because
     /// the walk skips it — picking geometry the user cannot see is the classic
     /// form of the divergence this composition prevents. All of the work is
-    /// [`crate::pick::raycast`]'s; the only thing this method knows that the pure
+    /// [`aurora::pick::raycast`]'s; the only thing this method knows that the pure
     /// module cannot is where a `GpuMesh` keeps its CPU copy.
     ///
     /// The whole of `2.2`'s definition-of-done is asserted against this shape in
     /// `pick.rs`'s tests, over a stub mesh and a real `ObjectStore`, because
     /// nothing in this file is compiled by `cargo test` (D40).
-    pub fn raycast(&self, ray: &Ray, tol: &Tolerance) -> Option<ObjectHit> {
-        crate::pick::raycast(
+    fn raycast(&self, ray: &Ray, tol: &Tolerance) -> Option<ObjectHit> {
+        aurora::pick::raycast(
             ray,
             self.draw_order()
                 .map(|(id, object, mesh)| (id, object.placement, &mesh.pick)),

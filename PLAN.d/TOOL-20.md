@@ -16,8 +16,8 @@ A fourth ("`Object` has no id, name, layer or visibility") has already been
 patched in place with a "now split across tasks" clause, which is the failure
 mode rather than a counter-example: the list is being *maintained* as if it were
 current, one bullet at a time, under a heading that promises currency. Four more
-bullets carry five raw line citations between them — into `crate/src/scene.rs`,
-`crate/src/renderer.rs` and `crate/src/geometry/primitives.rs` — which `TOOL-14`
+bullets carry five raw line citations between them — into `crate-wasm/src/scene.rs`,
+`crate-wasm/src/renderer.rs` and `crate/src/geometry/primitives.rs` — which `TOOL-14`
 deliberately **froze** rather than migrate to anchors under D24. That is the
 tell: the section is already treated as history by the one tool that had to
 classify it, while its heading still says "today".

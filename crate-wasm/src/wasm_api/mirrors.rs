@@ -45,11 +45,11 @@
 
 use wasm_bindgen::prelude::*;
 
-use crate::camera;
-use crate::command::session;
-use crate::gumball::{Axis, Handle, HandleKind};
-use crate::persist::{self};
-use crate::snap;
+use aurora::camera;
+use aurora::command::session;
+use aurora::gumball::{Axis, Handle, HandleKind};
+use aurora::persist::{self};
+use aurora::snap;
 
 /// JS-facing mirror of [`camera::Projection`].
 ///
@@ -271,7 +271,7 @@ impl From<PromptState> for session::PromptState {
 /// bar's checkboxes name them.
 ///
 /// **An enum rather than the bitset itself**, for the reason [`PromptKey`] is an
-/// enum rather than a key string. [`SnapKindSet`](crate::snap::SnapKindSet) is a `u32` whose bit positions
+/// enum rather than a key string. [`SnapKindSet`](aurora::snap::SnapKindSet) is a `u32` whose bit positions
 /// are `SnapKind`'s discriminants, and crossing it as a number would put a
 /// second copy of that encoding in TypeScript — the chrome would have to know
 /// that `End` is bit 0, and a variant reordered in Rust would silently re-point
@@ -366,7 +366,7 @@ impl From<LayerPolicy> for persist::LayerPolicy {
 /// writes its coordinates in (`F5b`).
 ///
 /// [`PlanCoordinates::Site`] is refused — as
-/// [`ExportError::NotGeoreferenced`](crate::persist::ExportError::NotGeoreferenced),
+/// [`ExportError::NotGeoreferenced`](aurora::persist::ExportError::NotGeoreferenced),
 /// which crosses as a thrown `Error` like every other refusal here — on a
 /// document with no georeference. That is a *user* condition rather than a bug,
 /// so the sentence has to arrive intact: it is the one export failure whose file
@@ -407,9 +407,9 @@ impl From<PlanCoordinates> for persist::PlanCoordinates {
 ///
 /// # This is a composition, not a mirror, and that is why it is not in `MIRRORS`
 ///
-/// [`Handle`](crate::gumball::Handle) is a *pair* —
-/// [`HandleKind`](crate::gumball::HandleKind) and
-/// [`Axis`](crate::gumball::Axis) — so there is no single pure declaration for
+/// [`Handle`](aurora::gumball::Handle) is a *pair* —
+/// [`HandleKind`](aurora::gumball::HandleKind) and
+/// [`Axis`](aurora::gumball::Axis) — so there is no single pure declaration for
 /// `crate/tests/purity.rs`'s mirror check to compare this against; it is
 /// `ObjectSummary`'s case rather than `SnapKind`'s. Two mirrors and a plain
 /// `{kind, axis}` object would have been the other shape, and it was refused for

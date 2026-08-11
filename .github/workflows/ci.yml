@@ -65,7 +65,7 @@ jobs:
       - run: pnpm verify:supply-chain
 
   # The WGSL gate (TOOL-6) deliberately has no job of its own. It lives in
-  # `crate/tests/shaders.rs` and therefore runs inside `pnpm test:core` below --
+  # `crate-wasm/tests/shaders.rs` and therefore runs inside `pnpm test:core` below --
   # and, more importantly, inside `scripts/task.sh done`, which is the only place
   # that can stop a broken shader before it is marked complete. A separate
   # CI-only `scripts/check_shaders.sh` was the rejected alternative; see PLAN.md
@@ -89,8 +89,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            crate/target
-          key: core-${{ runner.os }}-${{ hashFiles('crate/Cargo.lock') }}
+            target
+          key: core-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: core-${{ runner.os }}-
 
       # `pnpm install` is deliberately absent: test:core and lint:core are pure
@@ -105,19 +105,21 @@ jobs:
       - run: pnpm lint:core
 
       # No pnpm script exists for this one, deliberately (TOOL-31 keeps it that
-      # way; `package.json` is SETUP-3's). It mirrors the wasm leg of
-      # `scripts/task.sh done` (TOOL-4) and is not optional: renderer.rs,
-      # scene.rs and wasm_api.rs are all #[cfg(target_arch = "wasm32")], so a
-      # host `cargo test` never compiles them and the application can be broken
-      # with a fully green host gate.
+      # way). It mirrors the wasm leg of `scripts/task.sh done` (TOOL-4) and is
+      # not optional: renderer.rs, scene.rs and wasm_api/ are all
+      # #[cfg(target_arch = "wasm32")] in `aurora-wasm`, so a host `cargo test`
+      # never compiles them and the application can be broken with a fully green
+      # host gate. SETUP-3 changed which manifest this names and nothing else --
+      # the whole workspace is built for the target, which is the only way the
+      # boundary package's modules are compiled at all.
       #
       # `clippy`, not `check` (TOOL-31): `pnpm lint:core` above runs on the host,
       # where those three files are not compiled at all, so before this line no
       # lint had ever read the JS boundary. Clippy implies a check, so the step
-      # keeps its old meaning and gains lints. No `--all-targets` -- `crate/tests`
+      # keeps its old meaning and gains lints. No `--all-targets` -- the tests
       # are host tests and #[cfg(test)] is not built on this target (D39).
       - name: cargo clippy (wasm32)
-        run: cargo clippy --manifest-path crate/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy --manifest-path Cargo.toml --workspace --target wasm32-unknown-unknown -- -D warnings
 
   web:
     name: Svelte chrome — typecheck
@@ -138,8 +140,8 @@ jobs:
             ~/.cargo/bin/wasm-pack
             ~/.cargo/registry
             ~/.cargo/git
-            crate/target
-          key: web-${{ runner.os }}-${{ hashFiles('crate/Cargo.lock') }}
+            target
+          key: web-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: web-${{ runner.os }}-
 
       - name: Install wasm-pack if it is not cached
@@ -196,7 +198,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: scripts-${{ runner.os }}-${{ hashFiles('crate/Cargo.lock') }}
+          key: scripts-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: scripts-${{ runner.os }}-
 
       # Drives task.sh end to end in a temp sandbox against a synthetic graph

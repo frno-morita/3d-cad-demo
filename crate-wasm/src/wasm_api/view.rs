@@ -19,9 +19,11 @@
 use glam::DVec3;
 use wasm_bindgen::prelude::*;
 
+use crate::scene::SceneExt;
+
 use super::app::{App, Aurora};
 use super::mirrors::{Projection, StandardView};
-use crate::camera::Ray;
+use aurora::camera::Ray;
 
 impl App {
     /// Frame everything the document can show — meshes and drawn curves — or
@@ -87,7 +89,7 @@ impl App {
     /// Anchoring on the surface matters for more than accuracy: the eye travels
     /// *along* the cursor ray, so an anchor further away than the geometry under
     /// the cursor lets one wheel step carry the eye through a wall
-    /// ([`OrbitCamera::zoom_toward`](crate::camera::OrbitCamera::zoom_toward)
+    /// ([`OrbitCamera::zoom_toward`](aurora::camera::OrbitCamera::zoom_toward)
     /// spells the geometry out).
     ///
     /// `None` when the pixels are not usable — outside a viewport that has been
@@ -184,7 +186,7 @@ impl Aurora {
     /// site-scale model was zoom-then-pan-then-zoom. What the anchor *is* —
     /// the surface under the cursor, else the pivot plane — is
     /// [`App::zoom_anchor`]'s, and holding it is
-    /// [`OrbitCamera::zoom_toward`](crate::camera::OrbitCamera::zoom_toward)'s.
+    /// [`OrbitCamera::zoom_toward`](aurora::camera::OrbitCamera::zoom_toward)'s.
     ///
     /// **The cursor widens this call rather than arriving on a second export**,
     /// and the two reasons are the same reason: a `zoomAt` beside `zoom` would
@@ -250,7 +252,7 @@ impl Aurora {
     /// A view mode, so it is a setter and not a per-frame argument: the next
     /// frame reads the flag, and nothing crosses this boundary while the render
     /// loop runs (invariant 6). What "an edge" means is
-    /// [`MeshData::edges`](crate::geometry::MeshData::edges) — face boundaries,
+    /// [`MeshData::edges`](aurora::geometry::MeshData::edges) — face boundaries,
     /// not the triangulation.
     #[wasm_bindgen(js_name = setWireframe)]
     pub fn set_wireframe(&self, on: bool) {

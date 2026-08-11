@@ -16,7 +16,7 @@
 //! whole model shifts by a constant — a defect every screenshot hides and every
 //! pick reveals. So [`Renderer::render`] takes the origin as an argument rather
 //! than deriving one: the frame's vertices were tessellated against a specific
-//! origin ([`TessCache::origin`](crate::kernel::tess::TessCache::origin)), and
+//! origin ([`TessCache::origin`](aurora::kernel::tess::TessCache::origin)), and
 //! that is the only value this frame may use.
 //!
 //! Two consequences worth stating, because neither is visible in a screenshot:
@@ -48,12 +48,12 @@
 use glam::{DMat4, DVec3};
 use web_sys::HtmlCanvasElement;
 
-use crate::camera::OrbitCamera;
-use crate::geometry::overlay::{FrameCache, OverlayKey, UniformKey};
-use crate::geometry::{primitives, OverlayLines};
-use crate::kernel::tess::RenderOrigin;
 use crate::scene::{vertex_attributes, vertex_layout, GpuMesh, RenderPlacement, Scene};
-use crate::uniforms::{
+use aurora::camera::OrbitCamera;
+use aurora::geometry::overlay::{FrameCache, OverlayKey, UniformKey};
+use aurora::geometry::{primitives, OverlayLines};
+use aurora::kernel::tess::RenderOrigin;
+use aurora::uniforms::{
     align_to, Globals, ObjectData, BIND_GROUP_COUNT, GLOBALS_BLOCK, OBJECT_BLOCK,
     OVERLAY_VERTEX_LAYOUT,
 };

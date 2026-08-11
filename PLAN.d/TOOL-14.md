@@ -10,7 +10,7 @@ section, not the story of the sweep.
 **The form.** `` `crate/src/kernel/tol.rs#pub fn near_zero` `` — a repo-relative
 path, `#`, then a literal that must appear in that file. Split on the **first**
 `#`, so an anchor may contain anything but a backtick, including `#`, spaces and
-parentheses (`` `crate/src/wasm_api/view.rs#[wasm_bindgen(js_name = setProjection)]` ``
+parentheses (`` `crate-wasm/src/wasm_api/view.rs#[wasm_bindgen(js_name = setProjection)]` ``
 is a valid citation, and is checked). This example used to be `camera.rs`'s
 `cfg_attr` line, which `0.7b` deleted — and the gate reported it as an `anchor`
 finding the moment it did, which is the convention working: an anchor that names a

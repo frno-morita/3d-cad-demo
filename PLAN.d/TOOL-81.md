@@ -2,7 +2,7 @@
 
 **Evidence.** airglow.20260811-082751-87a (the 1.8 session) minted TOOL-70,
 TOOL-71 and TOOL-72 at 08:44:39-40Z for two wasm_api defect rows it could not
-file: a new row owning a `crate/src/wasm_api/*` file needed dep edges added
+file: a new row owning a `crate-wasm/src/wasm_api/*` file needed dep edges added
 into TOOL-56/SETUP-3's row files while `.aurora/tasks.d` sat inside TOOL-68's
 live claim. The content landed as IDEA-194/195 instead; the ids burned
 (`SESSIONS.d/20260811-084413Z-airglow.20260811-082751-87a.md`). A burn cannot

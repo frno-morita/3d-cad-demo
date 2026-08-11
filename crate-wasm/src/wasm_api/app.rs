@@ -25,7 +25,7 @@
 //! **The entry type itself moved out in `TOOL-56`.** [`DocumentSolid`] names no
 //! GPU or DOM type — a [`SolidId`], an [`ElementId`], an [`ObjectId`] and a
 //! transform — so it and the scan that maintains it live in
-//! [`crate::geometry::draw`], where `cargo test` can reach them. What is left
+//! [`aurora::geometry::draw`], where `cargo test` can reach them. What is left
 //! here is the sequencing: scan, prune, sync, in that order and in one place.
 
 use std::cell::RefCell;
@@ -36,20 +36,20 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
 
-use crate::camera::OrbitCamera;
-use crate::command::acquire::{Acquire, Acquired};
-use crate::command::history::{History, Snapshot};
-use crate::command::session::Session;
-use crate::command::tools::{FeatureSeq, ToolRunner};
-use crate::geometry::draw::{adopt_document_solids, DocumentSolid};
-use crate::gumball::Handle;
-use crate::kernel::tess::{RenderOrigin, TessCache};
-use crate::kernel::tol::Tolerance;
-use crate::model::DrawnCurveId;
-use crate::persist::{DocumentId, Head, Timestamp};
-use crate::pick::SelectionRest;
 use crate::renderer::Renderer;
 use crate::scene::{ObjectId, Scene};
+use aurora::camera::OrbitCamera;
+use aurora::command::acquire::{Acquire, Acquired};
+use aurora::command::history::{History, Snapshot};
+use aurora::command::session::Session;
+use aurora::command::tools::{FeatureSeq, ToolRunner};
+use aurora::geometry::draw::{adopt_document_solids, DocumentSolid};
+use aurora::gumball::Handle;
+use aurora::kernel::tess::{RenderOrigin, TessCache};
+use aurora::kernel::tol::Tolerance;
+use aurora::model::DrawnCurveId;
+use aurora::persist::{DocumentId, Head, Timestamp};
+use aurora::pick::SelectionRest;
 
 use super::commands::command_registry;
 use super::gumball::HandleDrag;
@@ -87,11 +87,11 @@ pub(super) struct App {
     /// share a `PersistentName` derivation within one session.
     ///
     /// **One issuer per `Topology`, and this is it** — `3.3`'s
-    /// [`FeatureSeq`](crate::command::tools::FeatureSeq) says why and names this
+    /// [`FeatureSeq`](aurora::command::tools::FeatureSeq) says why and names this
     /// field as the one to hand over. The app's own `add_solid` path and every
     /// minting tool draw from the same counter, because two issuers would both
     /// mint `FeatureId(1)` into one topology and give two derivations the same
-    /// [`PersistentName`](crate::kernel::topo::id::PersistentName). It is
+    /// [`PersistentName`](aurora::kernel::topo::id::PersistentName). It is
     /// deliberately **not** in the [`Snapshot`], so undo cannot rewind it and
     /// reissue a name over different geometry.
     pub(super) features: FeatureSeq,
