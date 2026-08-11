@@ -25,6 +25,19 @@ information an agent needs from a green run is one line: the totals.
    test binary), the wrapper does not grow post-processing to synthesize one
    — the per-binary summary lines are the deliverable, not a reformat.
 
+**The name is already decided, and the row is now a doc-vs-reality repair
+(measured by `0.7d`, 2026-08-11).** `AGENTS.md`'s Commands table in the primary
+checkout already advertises `pnpm test:core:quiet` — "run this one mid-session:
+it prints 48 lines where `test:core` prints 1,322" — while `package.json`
+defines no such script. Running it as instructed fails:
+`ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL Command "test:core:quiet" not found`, which
+is what a session following AGENTS.md hits before falling back to a bare
+`cargo test` and paying the ~12 k tokens this row exists to save. So take
+option (b), the named variant, rather than `-q` on `test:core`: the advised
+command must become real. Note the AGENTS.md line was not on the board's
+integration line when this was measured, so check whether item 2 above is
+already written before writing it twice.
+
 **Must not.** Do not change what `done`'s tests leg executes or how its
 `V_TESTS` totals are read. Do not silence failures anywhere. Do not add a JS
 test runner or any dependency — this is a flag, not a tool. AGENTS.md gets

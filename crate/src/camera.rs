@@ -311,10 +311,83 @@ impl OrbitCamera {
         self.target += right * (-dx * world_per_unit_x) + up * (dy * world_per_unit_y);
     }
 
-    /// Zoom multiplicatively. Positive `amount` moves closer.
+    /// Zoom multiplicatively about the pivot. Positive `amount` moves closer.
+    ///
+    /// The pivot stays where it is, so what the view closes in on is the orbit
+    /// target and nothing else. [`OrbitCamera::zoom_toward`] is the same dolly
+    /// with a point on screen held fixed instead; this one is what a zoom with
+    /// no cursor to speak of means (`0.7d`).
     pub fn zoom(&mut self, amount: f64) {
+        self.distance = self.scaled_distance(amount);
+    }
+
+    /// Dolly by `amount` while keeping `anchor` where it is on screen: the
+    /// wheel-zoom-at-the-cursor every CAD seat expects (`0.7d`).
+    ///
+    /// `anchor` is a **world-space** point on the cursor's ray — what the
+    /// pointer is over. Feeding it a point *off* that ray is not an error and
+    /// not useful: the anchor is what stays put, so an off-ray anchor holds
+    /// something the user is not pointing at.
+    ///
+    /// # Why one formula covers both projections
+    ///
+    /// Scaling `distance` by `k` and moving the pivot to
+    /// `anchor + k * (target - anchor)` moves the *eye* to
+    /// `anchor + k * (eye - anchor)` — the eye
+    /// slides along the line through the anchor, and the whole eye-to-anchor
+    /// vector scales by `k` with its direction unchanged. Under perspective the
+    /// divide is scale-invariant, so the anchor's NDC is untouched; under
+    /// orthographic the view half-height is `distance * tan(fov/2)`, which
+    /// scales by the same `k` as the anchor's offset from the pivot, so the
+    /// ratio that *is* the NDC is untouched too. No branch on
+    /// [`Projection`], and no second copy of the zoom factor: `k` is measured
+    /// from what [`OrbitCamera::zoom`]'s own clamp allowed, so a step that hits
+    /// [`MIN_DISTANCE`] or [`MAX_DISTANCE`] holds the anchor exactly rather
+    /// than over-shooting the pivot past a distance the camera refused.
+    ///
+    /// Every point on the cursor ray is held, not just the anchor — the eye
+    /// moves *along* that ray — so the anchor's **depth** decides the rate of
+    /// approach rather than what stays under the cursor. That is why the caller
+    /// anchors on the surface it hit: with the anchor further away than the
+    /// geometry under the cursor, a single step can carry the eye through it.
+    ///
+    /// Falls back to the pivot dolly, changing nothing else, when `anchor` is
+    /// not finite or the pivot has collapsed onto the eye — the same
+    /// fail-closed rule the rest of this file follows, and the reason
+    /// `zoom(amount)` remains the meaning of a zoom with no cursor.
+    pub fn zoom_toward(&mut self, amount: f64, anchor: DVec3) {
+        let next = self.scaled_distance(amount);
+        let scale = next / self.distance;
+        // `scale` is finite whenever both distances are, and `distance` is
+        // positive by the clamp; the guard is against a caller that assembled
+        // the camera by hand, and against an anchor that would carry the pivot
+        // to infinity.
+        if !anchor.is_finite() || !scale.is_finite() {
+            self.distance = next;
+            return;
+        }
+        let target = anchor + (self.target - anchor) * scale;
+        self.distance = next;
+        if target.is_finite() {
+            self.target = target;
+        }
+    }
+
+    /// What a zoom of `amount` leaves `distance` at: the multiplicative step and
+    /// the clamp, in one place because [`OrbitCamera::zoom_toward`] needs the
+    /// *allowed* change to hold its anchor and a second copy would drift.
+    ///
+    /// A non-finite `amount` leaves the distance alone rather than propagating:
+    /// `NaN.clamp(..)` is `NaN`, and a `NaN` distance blanks every matrix the
+    /// camera produces — a black viewport with no error anywhere, which is the
+    /// failure mode [`Ray::new`] and `RenderOrigin::new` are both shaped to
+    /// avoid.
+    fn scaled_distance(&self, amount: f64) -> f64 {
+        if !amount.is_finite() {
+            return self.distance;
+        }
         let factor = (-amount).exp();
-        self.distance = (self.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+        (self.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE)
     }
 
     pub fn set_projection(&mut self, projection: Projection) {
@@ -367,6 +440,9 @@ mod tests {
     /// tightening is the point of the migration, so the constants are named.
     const TIGHT: f64 = 1e-12;
     const LOOSE: f64 = 1e-9;
+    /// A representative viewport shape, so the anchored-zoom tests measure one
+    /// projection rather than a spread of them.
+    const ASPECT: f64 = 1.6;
 
     fn approx(a: f64, b: f64, eps: f64) -> bool {
         (a - b).abs() < eps
@@ -483,6 +559,193 @@ mod tests {
             cam.zoom(-1.0);
         }
         assert!(cam.distance <= MAX_DISTANCE);
+    }
+
+    // --- Anchored dolly (`0.7d`) -------------------------------------------
+
+    /// A world point on the cursor ray at `ndc`, `past_pivot` metres beyond the
+    /// plane through the pivot — what the pointer is over, which is the only
+    /// kind of anchor a caller should build.
+    ///
+    /// Measured from the pivot plane rather than from the ray's own origin
+    /// because the two projections put that origin in wildly different places:
+    /// the eye under perspective, but `z_far` *behind* the model under
+    /// orthographic (see `projection_matrix`). Anchoring at a fixed `t` would
+    /// therefore hand the orthographic cases a point kilometres behind a camera
+    /// whose view is centimetres wide, where NDC itself resolves to only ~1e-9
+    /// — a fixture artefact that says nothing about the dolly.
+    fn anchor_on_ray(cam: &OrbitCamera, ndc: DVec2, past_pivot: f64) -> DVec3 {
+        let ray = cam.ray_from_ndc(ndc, ASPECT).expect("invertible");
+        let forward = cam.forward();
+        let to_pivot = (cam.target - ray.origin()).dot(forward) / ray.direction().dot(forward);
+        ray.at(to_pivot + past_pivot)
+    }
+
+    #[test]
+    fn zooming_toward_an_anchor_holds_it_on_screen() {
+        // The defining invariant of `0.7d`: the world point under the cursor
+        // keeps its place on screen through a wheel step. Deliberately measured
+        // in NDC through `world_to_ndc` rather than against the formula, so a
+        // sign error or a projection-dependent term cannot pass.
+        for projection in both_projections() {
+            for ndc in sample_ndc() {
+                for depth in [2.0, 30.0, 400.0] {
+                    for amount in [0.75, -0.75, 0.05] {
+                        let mut cam = OrbitCamera::default();
+                        cam.set_projection(projection);
+                        let anchor = anchor_on_ray(&cam, ndc, depth);
+                        let before = cam.world_to_ndc(anchor, ASPECT).expect("visible");
+                        cam.zoom_toward(amount, anchor);
+                        let after = cam.world_to_ndc(anchor, ASPECT).expect("still visible");
+                        let drift = (after.truncate() - before.truncate()).length();
+                        assert!(
+                            drift < LOOSE,
+                            "{projection:?} anchor at {ndc:?}, depth {depth}, amount {amount} \
+                             drifted {drift} in NDC"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_anchor_still_holds_when_the_distance_clamps() {
+        // Where a second copy of the zoom factor would break: the pivot must be
+        // moved by the change the clamp *allowed*, not by the change asked for.
+        for (start, amount) in [
+            (MIN_DISTANCE * 1.01, 40.0),  // slams into the near clamp
+            (MAX_DISTANCE * 0.99, -40.0), // and into the far one
+        ] {
+            for projection in both_projections() {
+                let mut cam = OrbitCamera {
+                    distance: start,
+                    ..Default::default()
+                };
+                cam.set_projection(projection);
+                let anchor = anchor_on_ray(&cam, DVec2::new(0.6, -0.4), 3.0);
+                let before = cam.world_to_ndc(anchor, ASPECT).expect("visible");
+                cam.zoom_toward(amount, anchor);
+                assert!(
+                    (MIN_DISTANCE..=MAX_DISTANCE).contains(&cam.distance),
+                    "clamp broken: {}",
+                    cam.distance
+                );
+                let after = cam.world_to_ndc(anchor, ASPECT).expect("still visible");
+                let drift = (after.truncate() - before.truncate()).length();
+                assert!(
+                    drift < LOOSE,
+                    "{projection:?} clamped step drifted {drift} in NDC"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_anchor_at_the_pivot_is_the_plain_zoom() {
+        // The two entry points must not be two behaviours: anchoring on the
+        // pivot is exactly what `zoom` already does, so the chrome's fallback
+        // and its cursor path meet rather than diverge.
+        let mut anchored = OrbitCamera::default();
+        let mut plain = anchored.clone();
+        let pivot = anchored.target;
+        anchored.zoom_toward(0.37, pivot);
+        plain.zoom(0.37);
+        assert!(approx(anchored.distance, plain.distance, TIGHT));
+        assert!((anchored.target - plain.target).length() < TIGHT);
+    }
+
+    #[test]
+    fn an_unusable_anchor_falls_back_to_the_pivot_dolly() {
+        // What a zoom with no cursor means, and the shape the JS boundary
+        // relies on: a missing argument crosses as NaN, and today's behaviour
+        // must survive it unchanged rather than poisoning the camera.
+        for anchor in [
+            DVec3::new(f64::NAN, 0.0, 0.0),
+            DVec3::new(f64::INFINITY, 0.0, 0.0),
+        ] {
+            let mut anchored = OrbitCamera::default();
+            let mut plain = anchored.clone();
+            anchored.zoom_toward(0.4, anchor);
+            plain.zoom(0.4);
+            assert!(approx(anchored.distance, plain.distance, TIGHT));
+            assert!((anchored.target - plain.target).length() < TIGHT);
+            assert!(anchored.view_projection(ASPECT).is_finite());
+        }
+    }
+
+    #[test]
+    fn a_non_finite_amount_leaves_the_camera_alone() {
+        // A NaN distance blanks every matrix with no error anywhere, so both
+        // entry points refuse rather than propagate.
+        for amount in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let start = OrbitCamera::default();
+            let mut plain = start.clone();
+            plain.zoom(amount);
+            let mut anchored = start.clone();
+            anchored.zoom_toward(amount, DVec3::new(3.0, 4.0, 5.0));
+            for cam in [&plain, &anchored] {
+                assert!(
+                    cam.view_projection(ASPECT).is_finite(),
+                    "amount {amount} produced a non-finite camera"
+                );
+                assert!(
+                    (MIN_DISTANCE..=MAX_DISTANCE).contains(&cam.distance),
+                    "amount {amount} left distance {}",
+                    cam.distance
+                );
+            }
+            // Infinite amounts are a clamp away from meaningful, so only NaN is
+            // pinned to "changed nothing"; the others must merely stay sane.
+            if amount.is_nan() {
+                assert!(approx(plain.distance, start.distance, TIGHT));
+                assert!(approx(anchored.distance, start.distance, TIGHT));
+                assert!((anchored.target - start.target).length() < TIGHT);
+            }
+        }
+    }
+
+    #[test]
+    fn an_anchored_zoom_is_reversible() {
+        // Wheel down then wheel up returns the view, which is what makes the
+        // gesture explorable: a drifting pivot would leave the user somewhere
+        // else after a scroll they undid.
+        let mut cam = OrbitCamera::default();
+        let start = cam.clone();
+        let anchor = anchor_on_ray(&cam, DVec2::new(-0.5, 0.25), 12.0);
+        for _ in 0..8 {
+            cam.zoom_toward(0.25, anchor);
+        }
+        for _ in 0..8 {
+            cam.zoom_toward(-0.25, anchor);
+        }
+        assert!(approx(cam.distance, start.distance, 1e-9));
+        assert!(
+            (cam.target - start.target).length() < 1e-9,
+            "pivot drifted to {:?} from {:?}",
+            cam.target,
+            start.target
+        );
+    }
+
+    #[test]
+    fn zooming_toward_an_anchor_approaches_it() {
+        // The point of the feature, and not implied by the NDC invariant above:
+        // every point on the cursor ray keeps its place on screen, so what
+        // distinguishes an anchored dolly from a pivot one is that the eye ends
+        // up nearer the thing the cursor is over.
+        for projection in both_projections() {
+            let mut cam = OrbitCamera::default();
+            cam.set_projection(projection);
+            let anchor = anchor_on_ray(&cam, DVec2::new(0.8, 0.7), 6.0);
+            let before = (anchor - cam.eye()).length();
+            cam.zoom_toward(0.5, anchor);
+            let after = (anchor - cam.eye()).length();
+            assert!(
+                after < before,
+                "{projection:?}: eye went from {before} m to {after} m from the anchor"
+            );
+        }
     }
 
     #[test]

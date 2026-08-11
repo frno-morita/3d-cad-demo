@@ -815,8 +815,29 @@ will absorb more time than they appear to.
         premise. The caller-facing TS signature is unchanged (`number[]`), so
         `src/lib/components/ObjectPanel.svelte` and the seed scene were
         untouched; `pkg/` regenerated to `footprint: Float64Array` and
-        `pnpm typecheck` is clean. The last f32 on the way *in* is gone, so
-        invariant 2 now holds at the boundary as well as in the kernel.
+         `pnpm typecheck` is clean. The last f32 on the way *in* is gone, so
+         invariant 2 now holds at the boundary as well as in the kernel.
+  - [x] **0.7d Wheel zoom dollies toward the cursor — core half** —
+        `camera.rs`, `crate/src/wasm_api/view.rs`. Done 2026-08-11.
+        `crate/src/camera.rs#pub fn zoom_toward` holds a world anchor's screen
+        position through a dolly by moving the pivot to
+        `anchor + k * (target - anchor)`; the eye then slides *along* the cursor
+        ray, which preserves the anchor's NDC under **both** projections with no
+        branch, and `k` comes from `crate/src/camera.rs#fn scaled_distance` — the
+        single copy of the zoom factor — so a step into the distance clamp holds
+        the anchor exactly instead of over-shooting. The anchor is the surface
+        under the cursor, else the plane through the pivot facing the camera
+        (`crate/src/wasm_api/view.rs#pub(super) fn zoom_anchor`): the ground
+        plane was rejected because an elevation view's rays run parallel to it.
+        `crate/src/wasm_api/view.rs#pub fn zoom` widened with `Option<f64>`
+        pixels rather than gaining a `zoomAt` sibling — `TOOL-53` refuses an
+        export with no caller, and `Option` renders as an optional TS parameter
+        so the existing one-argument call still compiles. **The chrome half is
+        `0.7e`**, not an omission: `Viewport.svelte` reaches the core only
+        through `src/lib/aurora/state.svelte.ts#zoom(amount: number)`, which this
+        row does not own, and adding it here measured 8 `lint` overlap findings
+        against the `state.svelte.ts` chain (user-directed 2026-08-11). Until
+        `0.7e` lands the wheel keeps today's pivot-centred meaning. 1286 tests.
 - [x] **0.8 Overlay line pipeline** — `renderer.rs` + `shaders/overlay.wgsl`.
       Done 2026-08-05. Two `LineList` pipelines (depth `LessEqual`, and `Always`
       for the on-top class) over one persistent growable vertex buffer, two draws
