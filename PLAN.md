@@ -1105,7 +1105,22 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       deselects; drag L->R = window (enclosed), R->L = crossing — the gesture
       map for that drag is decided (D60): left-drag-on-empty becomes the
       marquee, orbit keeps its existing right-drag home (task `2.12`)
-- [ ] Selection outlines via the 0.8 overlay pipeline (task `2.10`)
+- [x] Selection outlines via the 0.8 overlay pipeline (task `2.10`, done
+      2026-08-11). `crate/src/wasm_api/draw.rs#fn draw_selection` is the
+      overlay's fourth producer: the selected solid's edges, through the same
+      `OverlayLines::wireframe` call and the same `solid_placement` the
+      wireframe uses, in `SELECTION_COLOR` (magenta — every other overlay
+      colour can be on screen with a selection, and the gumball's are drawn
+      *on* it), depth-**tested** like the wireframe and with no view-mode
+      toggle. `draw_wireframe` **skips** the selected entry so exactly one
+      producer owns those edges: the overlay pipelines do not write depth, so
+      two producers drawing them would blend and the visible colour would be an
+      artefact of call order. The selected *curve* (`2.9`'s second slot) is one
+      comparison inside `draw_curves` instead — replacing a segment's colour is
+      the only form that cannot double-draw coincident lines — and it is the
+      half that mattered most: a selected curve had no on-screen mark at all,
+      where a selected solid at least carried a gumball. `2.12`'s set widens
+      the two tests; nothing here pre-builds `PERF-1`'s skip logic
 - [x] Commands: `Delete`, `SelAll`, `SelNone`, `Hide`, `Show` — plus typed
       `Undo`/`Redo` (task `2.5`, done 2026-08-09). Performed in `App::perform`
       behind a finish-first reorder, each model-changing arm taking its own

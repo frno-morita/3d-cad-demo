@@ -3,14 +3,19 @@
 //!
 //! One module for one reason: **a frame is composed from several producers and
 //! they must not disagree.** [`App::sync_scene`] rebuilds the solids' meshes
-//! and placements, [`App::draw_wireframe`] outlines them, [`App::draw_curves`]
-//! draws the document's curves, [`App::draw_preview`] draws the rubber band and
-//! the snap marker, and [`App::draw_gumball`] draws the widget — and all five
-//! write through the same [`RenderPlacement`] derivation ([`solid_placement`])
-//! and the same [`OverlayDepth`] classes. Split across the domains that *cause*
-//! each of them, the pairs that have to agree would sit in different files:
-//! `sync_scene` and `draw_wireframe` place one solid twice, and a placement
-//! derived twice is a wireframe that drifts off the shape it outlines.
+//! and placements, [`App::draw_wireframe`] outlines them,
+//! [`App::draw_selection`] outlines the selected one in the highlight colour,
+//! [`App::draw_curves`] draws the document's curves, [`App::draw_preview`]
+//! draws the rubber band and the snap marker, and [`App::draw_gumball`] draws
+//! the widget — and all six write through the same [`RenderPlacement`]
+//! derivation ([`solid_placement`]) and the same [`OverlayDepth`] classes.
+//! Split across the domains that *cause* each of them, the pairs that have to
+//! agree would sit in different files: `sync_scene` and `draw_wireframe` place
+//! one solid twice, and a placement derived twice is a wireframe that drifts
+//! off the shape it outlines. `draw_wireframe` and `draw_selection` are that
+//! same pair one step further on — they outline the *same* solid, so which of
+//! them owns the selected one has to be one decision, stated once, and it is
+//! stated in `draw_wireframe`.
 //!
 //! **The overlay is a per-frame rebuild, not retained state.**
 //! [`App::rebuild_overlay`] clears it and re-runs the producers, which is why
@@ -62,6 +67,33 @@ const WIREFRAME_COLOR: [f32; 4] = [0.15, 0.16, 0.18, 0.85];
 /// preview's colour would leave the user unable to tell a live rubber band from
 /// the four curves already on screen.
 const CURVE_COLOR: [f32; 4] = [0.10, 0.11, 0.13, 1.0];
+
+/// Colour that says **this is what is selected** (`2.10`) — the selected
+/// solid's edges ([`App::draw_selection`]) and the segments of a selected drawn
+/// curve ([`App::draw_curves`]).
+///
+/// **One constant for both kinds, and that is the point**: selection is one
+/// state the user is in, and two highlight colours would have to be learned as
+/// two. It is also the single home a later theme and `2.11`'s colour work
+/// inherit, and the one a face/edge subset highlight (Phase 2 sub-object
+/// selection) reuses by filtering the producers rather than adding a colour.
+///
+/// **Magenta, and deliberately none of the five colours above it.** Every one
+/// of those can be on screen *at the same time as a selection* and most of them
+/// on top of it: the gumball hangs on the selected object, so its red/green/blue
+/// axes and its yellow [`GUMBALL_ACTIVE_COLOR`] handle are drawn over these very
+/// edges — a highlight in any of those would read as a widget rather than as the
+/// object — and a drawing command can run with something selected, which puts
+/// [`RUBBER_BAND_COLOR`] (amber) and [`SNAP_MARKER_COLOR`] (cyan) beside it.
+/// What is left, and what CAD tools that already spend yellow and orange
+/// elsewhere also land on, is magenta: nothing in the model is that hue, so the
+/// answer to "which object did my click take?" is the one thing on screen that
+/// is not grey, and it survives a solid drawn in an override colour.
+///
+/// Opaque, for [`CURVE_COLOR`]'s reason: this is not an annotation over a
+/// surface that should let the shading through, it is the answer to a question,
+/// and a translucent one is tinted by whatever it lands on.
+const SELECTION_COLOR: [f32; 4] = [0.93, 0.26, 0.86, 1.0];
 
 /// Colour of the rubber-band line from the last picked point to the pointer.
 ///
@@ -286,16 +318,23 @@ impl App {
     /// `Topology` — not a copy of the lines here.
     ///
     /// **The producers are separate functions and the clear is not one of
-    /// them.** There are three now — the wireframe view mode, the document's
-    /// drawn curves (`3.8`) and `3.4`'s drawing preview — and they are
-    /// independent: a rubber band must not vanish because the wireframe is off.
-    /// Clearing once here, and never inside a producer, is what let the third be
-    /// added by adding a call, and is what lets a fourth be.
+    /// them.** There are four now — the wireframe view mode, the document's
+    /// drawn curves (`3.8`), `2.10`'s selection outline and `3.4`'s drawing
+    /// preview — and they are independent: a rubber band must not vanish because
+    /// the wireframe is off, and the selection outline must not vanish because
+    /// it is. Clearing once here, and never inside a producer, is what let the
+    /// third and fourth be added by adding a call, and is what lets a fifth be.
     ///
-    /// **Order is blend order within a depth class, not a priority.** The two
+    /// **Order is blend order within a depth class, not a priority.** The three
     /// depth-tested producers overlap on screen, [`WIREFRAME_COLOR`] is
     /// translucent and [`CURVE_COLOR`] is not, so the curves go second and paint
-    /// over an outline that crosses them rather than being tinted by it.
+    /// over an outline that crosses them rather than being tinted by it — and
+    /// the selection outline goes after both, so the highlight wins where an
+    /// unselected object's lines cross it. Order is a *tiebreak* here and never
+    /// the mechanism: the selected solid's edges are drawn once, by
+    /// [`App::draw_selection`] alone, because `draw_wireframe` skips them —
+    /// leaving the colour to submission order would make it depend on which
+    /// producer a later row happens to add a call before.
     pub(super) fn rebuild_overlay(&mut self) {
         // Unconditionally, before any producer runs: the previous frame's lines
         // are still in there, so a producer that returns early would otherwise
@@ -303,6 +342,7 @@ impl App {
         self.renderer.overlay.clear();
         self.draw_wireframe();
         self.draw_curves();
+        self.draw_selection();
         self.draw_preview();
         // Last, so the widget paints over anything it overlaps within its depth
         // class: it is the one overlay the user aims a pointer at, and a rubber
@@ -311,7 +351,8 @@ impl App {
     }
 
     /// Outline every drawn solid with its face-boundary edges, if the view mode
-    /// is on. Does not clear: see [`App::rebuild_overlay`].
+    /// is on — **except the selected one, which [`App::draw_selection`] owns**
+    /// (`2.10`). Does not clear: see [`App::rebuild_overlay`].
     pub(super) fn draw_wireframe(&mut self) {
         // Destructured because the overlay lives in `renderer` while the meshes
         // live in `meshes`, and both are needed mutably at once.
@@ -323,8 +364,10 @@ impl App {
             tol,
             solids,
             wireframe,
+            selection,
             ..
         } = self;
+        let selection = *selection;
         let topo = &state.topology;
 
         if !*wireframe {
@@ -358,6 +401,21 @@ impl App {
             {
                 continue;
             }
+            // The selected solid's edges are [`App::draw_selection`]'s, and this
+            // skip is the whole of what makes that true (`2.10`). Both producers
+            // draw the same lines from the same mesh through the same placement,
+            // and the overlay pipelines do not write depth — so drawing them
+            // twice is not a z-fight but a blend, and the colour the user sees
+            // would be decided by which call `rebuild_overlay` happens to make
+            // last. One owner, stated here, is a rule that survives a fifth
+            // producer being inserted between them.
+            //
+            // `entry.object` is `Some` by the check above, so this cannot mean
+            // "both are `None`" — the one comparison that would silently skip
+            // every solid while nothing is selected.
+            if entry.object == selection {
+                continue;
+            }
             // A cache hit for every solid that reached here: `sync_scene` built
             // this mesh and dropped the solid outright if it could not. Skipped
             // rather than logged because this runs once a frame, and a producer
@@ -381,8 +439,92 @@ impl App {
         }
     }
 
-    /// Draw every curve the document holds, as its segments (`3.8`). Does not
-    /// clear: see [`App::rebuild_overlay`].
+    /// Outline the selected solid's edges in [`SELECTION_COLOR`] (`2.10`). Does
+    /// not clear: see [`App::rebuild_overlay`].
+    ///
+    /// **The overlay's promised fourth producer, and the answer to "which
+    /// object did my click take?"** Before this, a click's only feedback was a
+    /// gumball at the object's pivot — which says where the widget is, not what
+    /// it is attached to, and in a dense scene those are different questions.
+    ///
+    /// **[`App::draw_wireframe`] filtered to the selection, deliberately** —
+    /// the same [`OverlayLines::wireframe`](crate::geometry::OverlayLines) call
+    /// over the same cached [`MeshData`](crate::geometry::MeshData), placed
+    /// through the same [`solid_placement`], so a selected solid mid-drag is
+    /// outlined where its faces are for the reason that function exists. Not a
+    /// new pipeline and not a new geometry pass: the mesh is the one
+    /// `sync_scene` already built this frame.
+    ///
+    /// **No toggle, unlike the wireframe.** Selection is not a view mode: an
+    /// outline that appeared only in wireframe mode would leave the shaded view
+    /// — the default one — with no answer at all.
+    ///
+    /// **Depth-tested, with the wireframe rather than with the gumball.** The
+    /// highlight describes model geometry, so a wall in front of it hides it,
+    /// exactly as it hides the object itself; `OnTop` is for UI the user aims a
+    /// pointer at, and would draw a selected object's silhouette through the
+    /// wall standing in front of it.
+    ///
+    /// **One selected object today, and the shape of the loop is why `2.12` is
+    /// additive** (D12): a set arrives as a widened test on `entry`, not as a
+    /// second producer, and Phase 2's sub-object selection narrows the same walk
+    /// to a face or edge subset. This is a `find` rather than
+    /// [`App::selected_entry`] for a borrow reason only — the overlay and the
+    /// mesh cache are both needed at once, which is the destructure
+    /// `draw_wireframe` documents.
+    ///
+    /// The selected *curve* is highlighted in [`App::draw_curves`] instead of
+    /// here, and that is not an inconsistency: a curve's highlight replaces the
+    /// line it would have drawn anyway rather than adding one — see there.
+    pub(super) fn draw_selection(&mut self) {
+        let App {
+            renderer,
+            scene,
+            state,
+            meshes,
+            tol,
+            solids,
+            selection,
+            ..
+        } = self;
+        // Nothing selected, or a *curve* selected — `App::selected_curve` is the
+        // other slot and `draw_curves` reads it (`2.9`'s two-slot selection).
+        let Some(selected) = *selection else {
+            return;
+        };
+        // A generational id (invariant 7), so a selection held across an undo or
+        // a `clearObjects` finds nothing here rather than outlining whatever
+        // took the slot.
+        let Some(entry) = solids.iter().find(|entry| entry.object == Some(selected)) else {
+            return;
+        };
+        // The frame's own test, the one `draw_wireframe` explains: an element
+        // the document hides is not outlined either, or hiding the selection
+        // would leave a magenta ghost of it on screen.
+        if !scene.object_is_drawn(selected) {
+            return;
+        }
+        // Read before the mesh, for `draw_wireframe`'s reason: `meshes.mesh`
+        // borrows the cache for as long as the `&MeshData` it returns is alive,
+        // and the origin is a `Copy` scalar pair.
+        let origin = meshes.origin();
+        // A cache hit for a solid `sync_scene` kept — it drops the ones it
+        // cannot tessellate — and silent for the same reason as there: this runs
+        // once a frame.
+        let Ok(mesh) = meshes.mesh(&state.topology, entry.solid, tol) else {
+            return;
+        };
+        renderer.overlay.wireframe(
+            mesh,
+            solid_placement(origin, entry.transform),
+            SELECTION_COLOR,
+            OverlayDepth::Tested,
+        );
+    }
+
+    /// Draw every curve the document holds, as its segments (`3.8`), the
+    /// selected one in [`SELECTION_COLOR`] (`2.10`). Does not clear: see
+    /// [`App::rebuild_overlay`].
     ///
     /// **Read from the document every frame, which is what makes undo work
     /// here.** A drawn curve has been a document object since `3.5`, so it is in
@@ -396,6 +538,17 @@ impl App {
     /// that showed through would read as an x-ray of the model — the reason
     /// [`App::draw_wireframe`] gives — and the exception `OnTop` exists for is
     /// UI a user has to be able to grab.
+    ///
+    /// **The selected curve is the same loop with one comparison in it**
+    /// (`2.10`), not a producer of its own, and the difference is one line per
+    /// segment against two: a curve highlighted elsewhere would be drawn twice
+    /// at identical coordinates, in a pipeline that does not write depth, so
+    /// both copies survive and the visible colour becomes an artefact of
+    /// submission order. Replacing the colour is the only form of this that
+    /// cannot double-draw. It is also the more urgent half of the row: a
+    /// selected solid at least shows a gumball, while before this a selected
+    /// curve looked exactly like an unselected one — the click landed, `Delete`
+    /// removed it, and nothing on screen had said which.
     pub(super) fn draw_curves(&mut self) {
         // Destructured because the overlay lives in `renderer` while the
         // document lives in `state` and the render origin in `meshes`.
@@ -403,8 +556,10 @@ impl App {
             renderer,
             state,
             meshes,
+            selected_curve,
             ..
         } = self;
+        let selected_curve = *selected_curve;
         // Model space to render space, subtracted exactly once and by the
         // caller: `OverlayLines` takes render coordinates and never offsets them
         // itself (invariant 3, and `geometry/mod.rs` says so at length). A curve
@@ -412,12 +567,23 @@ impl App {
         // from `kernel::tess` it has not been through this yet.
         let origin = meshes.origin();
 
-        for (_, curve) in state.document.curves() {
+        for (id, curve) in state.document.curves() {
             // Irrefutable today, and deliberately written so that the day
             // `DrawnCurve::Arc` is minted this stops compiling: an arc drawn as
             // its defining polygon is the silent wrongness the enum exists to
             // prevent, and chording one belongs to whoever adds the variant.
             let DrawnCurve::Polyline(polyline) = curve;
+
+            // The whole of the selection half here (`2.10`). Compared by id, so
+            // a stale `selected_curve` — one held across an undo or a load —
+            // highlights nothing rather than whichever curve took the slot
+            // (invariant 7). Per curve rather than per segment: every segment of
+            // one curve is one selection.
+            let color = if Some(id) == selected_curve {
+                SELECTION_COLOR
+            } else {
+                CURVE_COLOR
+            };
 
             // A plain loop over the one definition of the curve's segments,
             // closing side included (`2.4`, folding `IDEA-164`). The wrap-around
@@ -429,7 +595,7 @@ impl App {
                 renderer.overlay.line(
                     origin.to_render(start),
                     origin.to_render(end),
-                    CURVE_COLOR,
+                    color,
                     OverlayDepth::Tested,
                 );
             }
