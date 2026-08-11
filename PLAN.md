@@ -1420,6 +1420,18 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       of the selection (`Aurora::selection()`), so gating on it would grey `Move`
       out whenever a **curve** was the thing selected. `4.13` adds the accessor,
       the mirror and the gate; `Toolbar.svelte` carries the whole argument
+- [x] **…and that group closes on an empty selection** (`4.13`, 2026-08-11):
+      `Move` and `Copy` are disabled while `selectionCount() === 0`, so the
+      click that used to be silent — `ToolError::NothingSelected` is raised at
+      commit and `App::settle` logs it rather than prompting — cannot be made.
+      Two thirds of the row were already standing: `2.12` published
+      `Aurora::selectionCount` and its `state.svelte.ts` mirror, which is the
+      count of **both** kinds, so the gate is the count and not
+      `aurora.selection` (the anchor solid, `undefined` while a curve is
+      selected) nor `aurora.objects.length` (solids in the document, so a
+      curves-only drawing would grey out with a movable curve on screen). The
+      gate is one `needsSelection` field on the toolbar's group table, so
+      `Rotate`/`Scale`/`Mirror`/`Array` inherit it as one line each
 
 ### Phase 5 — Named CPlanes
 

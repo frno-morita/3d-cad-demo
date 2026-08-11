@@ -1036,6 +1036,14 @@ impl Aurora {
     /// themselves stay in the core — [`Aurora::selection`] answers with the
     /// anchor, which is what the panel highlights — so nothing here owes a
     /// `free()`.
+    ///
+    /// **It is also the toolbar's gate** (`4.13`): `Move` and `Copy` are closed
+    /// on `selectionCount() === 0`, because this is the only read that counts
+    /// drawn curves — [`Aurora::selection`] is the anchor solid and is
+    /// `undefined` while a curve is selected, which would close the buttons on
+    /// a subject `command/tools/transform.rs` translates happily. So a zero
+    /// here means "nothing to transform", and narrowing this to solids would
+    /// grey a movable curve out rather than merely miscount.
     #[wasm_bindgen(js_name = selectionCount)]
     pub fn selection_count(&self) -> usize {
         self.inner.borrow().selection_len()

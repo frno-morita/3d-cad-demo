@@ -32,10 +32,24 @@
   //
   // The group is a table too, so the label travels with its commands: a button
   // that ends up under the wrong heading is a worse lie than no heading.
-  const groups: { label: string; tools: { command: string; title: string }[] }[] = [
+  //
+  // `needsSelection` is stated per group rather than per button, and it is
+  // required rather than optional, so a group added later has to answer the
+  // question instead of inheriting "no" by omission (`4.13`). It is the right
+  // grain for it: every verb under `Transform` acts on what is already
+  // selected, and `Rotate`, `Scale`, `Mirror` and `Array` join that group as
+  // one line each — inheriting the gate rather than each remembering it.
+  const groups: {
+    label: string;
+    needsSelection: boolean;
+    tools: { command: string; title: string }[];
+  }[] = [
     {
       // Curves first, then the solids that stand on one.
       label: "Draw",
+      // These make geometry out of the points they ask for, so an empty
+      // selection is the ordinary state to start one in.
+      needsSelection: false,
       tools: [
         { command: "Line", title: "Line between two picked points" },
         {
@@ -56,6 +70,7 @@
     },
     {
       label: "Transform",
+      needsSelection: true,
       tools: [
         // Both titles name the *selection* as the subject, because that is the
         // one thing these two ask for and never prompt about: the core takes
@@ -81,32 +96,32 @@
   // copy of "is something running" disagrees with the first one that does.
   const idle = $derived(aurora.prompt.mode === PromptMode.Idle);
 
-  // **Why the transform buttons are not *also* disabled when nothing is
-  // selected**, which is the one thing `4.12`'s brief asked for that this file
-  // cannot honestly do yet.
+  // Whether the document has nothing selected, which is what closes the
+  // transform buttons (`4.13`).
   //
   // `Move` and `Copy` act on the selection and refuse an empty one at commit
   // (`ToolError::NothingSelected`) — a refusal `App::settle` writes to the
-  // console rather than to the prompt, so with nothing selected the click is
-  // silent, which is exactly what a disabled button would have prevented.
+  // console rather than to the prompt, so with nothing selected the click was
+  // silent until this gate, which is the failure `4.12` recorded here and
+  // could not fix.
   //
-  // The gate is absent because the chrome cannot see the whole selection. The
-  // core's is one thing of two kinds — one solid, or one drawn curve, a pair
-  // of fields `wasm_api/pointer.rs` keeps in step — and the boundary publishes
-  // only the solid half (`Aurora::selection()` hands back an `ObjectHandle`),
-  // so `aurora.selection` is `undefined` for the whole time a *curve* is
-  // selected. Gating on it would grey `Move` out on a selected line, which is
-  // both a legitimate subject (`command/tools/transform.rs` translates curves,
-  // and `4.11` is about doing it better) and the commonest thing this app can
-  // draw today. A button disabled while the command would have worked is the
-  // worse of the two failures: it leaves no way round short of already knowing
-  // the verb to type, which is the discoverability this row exists to fix,
-  // where the silent click costs one selection and a retry.
+  // **The count, of both kinds, and deliberately not the other two readings.**
+  // `aurora.selection` is the anchor *solid* — `undefined` for the whole time a
+  // drawn curve is selected, which is both a legitimate subject
+  // (`command/tools/transform.rs` translates curves) and the commonest thing
+  // this app can draw, so gating on it would grey `Move` out exactly when it
+  // would have worked. `aurora.objects.length` is the solids in the *document*,
+  // so a curves-only drawing would grey out with a movable curve on screen.
+  // `selectionCount` is `2.12`'s one number for "how much is selected", curves
+  // included, so it answers the only question this row has — and it keeps
+  // answering it unchanged as the selection grows or the set gains a kind,
+  // which is why nothing here asks for the members.
   //
-  // Filed as `4.13` rather than fixed here: the accessor that reports whether
-  // anything is selected at all, its mirror in `state.svelte.ts` — the file
-  // `2.12` and `0.7e` are queueing for, which is why this row does not widen
-  // into it — and then the `disabled` this paragraph stands in for.
+  // The tooltip does not explain the closed button, because it cannot: the
+  // button primitive is `disabled:pointer-events-none`, so no `title` renders
+  // while it is off. What says why is the group's own titles, which name the
+  // selection as the subject in the sentence a user reads before clicking.
+  const nothingSelected = $derived(aurora.selectionCount === 0);
 
   // Orthographic plan/elevation views are the main reason to support both
   // projections, so the presets sit next to the projection toggle.
@@ -308,7 +323,10 @@
     One `{#each}` over the groups rather than a block of markup per group: how
     a command button looks, what it submits and when it is disabled are one
     decision each, and a second copy of them is how a group comes to be gated
-    differently from its neighbour by an edit nobody made twice.
+    differently from its neighbour by an edit nobody made twice. The selection
+    gate is the case in point: it is one term of the one `disabled`, keyed off
+    the group's own `needsSelection`, so a verb added to `Transform` is a line
+    in the table and nothing here (`4.13`).
 
     The separator is between the groups and not before each one, so the row
     still starts at its first label; `index` rather than a flag on the group,
@@ -329,7 +347,7 @@
         size="sm"
         class="font-mono"
         title={tool.title}
-        disabled={!aurora.ready || !idle}
+        disabled={!aurora.ready || !idle || (group.needsSelection && nothingSelected)}
         onclick={() => aurora.commandInput(tool.command)}
       >
         {tool.command}
