@@ -896,18 +896,41 @@ export class AuroraState {
    */
   selection = $state<ObjectHandle | undefined>(undefined);
   /**
+   * Every selected object, the anchor first — what the panel highlights
+   * (`2.14`).
+   *
+   * A mirror of the core's `selectedObjects()`, written by the same
+   * `refreshSelection` pull that writes `selection` and `selectionCount`, so
+   * the three can never disagree about what is selected. `selection` above
+   * stays the *anchor* — the current row, the object the gumball hangs on —
+   * and this is the membership; a panel that highlighted the anchor alone lit
+   * one row out of six after a marquee, which is the defect this closes.
+   *
+   * **Handles, not keys.** The core answers handles, so this holds handles;
+   * `objectKey` is how a consumer compares them (a handle compares by identity,
+   * so `===` says no to two handles for one object). A component that needs a
+   * membership test derives a `Set` of keys from this — presentation built from
+   * the core's answer, never a second store of what is selected: the reason
+   * `selection` is a mirror rather than a cached copy applies here in full,
+   * one drag or one undo later.
+   *
+   * **Objects only**, like the panel it feeds: a selected drawn curve is not
+   * here, so an empty array does not mean nothing is selected —
+   * `selectionCount` is the number that counts both kinds.
+   */
+  selectedObjects = $state<ObjectHandle[]>([]);
+  /**
    * How many things are selected, objects and drawn curves together (`2.12`).
    *
    * A mirror of `selectionCount()`, written by the same `refreshSelection` that
-   * writes `selection` — one pull, so the two can never disagree about whether
-   * anything is selected.
+   * writes `selection` and `selectedObjects` — one pull, so the three can never
+   * disagree about whether anything is selected.
    *
-   * **The count, and not the handles.** A marquee can catch dozens, and what
-   * the chrome does with the set is say how big it is: the outline that answers
-   * *which* objects is drawn by the core, in the viewport, where the geometry
-   * already is. `selection` above stays the selection's anchor — the object the
-   * panel highlights and the gumball hangs on — so a panel that highlights
-   * every member is a widening of that mirror, not of this one.
+   * **The count, and not the handles**, and it stays the count now that
+   * `selectedObjects` above holds them: this is the only one of the three that
+   * counts drawn curves, which is why the toolbar gates `Move`/`Copy` on it
+   * and the viewport hint states it. Narrowing it to solids would grey out a
+   * movable curve rather than merely miscount.
    */
   selectionCount = $state(0);
   /**
@@ -1397,9 +1420,16 @@ export class AuroraState {
    * rather than assumed from the argument (D1: pull, never push). Selection
    * is view state, not a model edit: the object list and the dirty flag have
    * nothing to re-read, so only the selection is pulled.
+   *
+   * `add` (Shift) and `remove` (Ctrl) are the viewport's own modifiers applied
+   * to a row click (`2.14`): omitted means "this and nothing else", which is
+   * what every caller before that row meant. The rules for combining them —
+   * Ctrl wins when both are held, a modified click that resolves to nothing
+   * changes nothing — are the core's, applied there and not re-implemented on
+   * this side.
    */
-  selectObject(id: ObjectHandle): void {
-    this.#aurora?.selectObject(id);
+  selectObject(id: ObjectHandle, add = false, remove = false): void {
+    this.#aurora?.selectObject(id, add, remove);
     this.refreshSelection();
   }
 
@@ -2237,14 +2267,18 @@ export class AuroraState {
   }
 
   /**
-   * Re-read which object is selected from the core.
+   * Re-read what is selected from the core: the anchor, the membership and the
+   * count.
    *
-   * The one write to `selection`, so the mirror can only ever hold what the
-   * core last answered — see the field's declaration for why a cached copy is
-   * wrong the moment a drag ends.
+   * The one write to all three, so the mirrors can only ever hold what the core
+   * last answered — see the fields' declarations for why a cached copy is wrong
+   * the moment a drag ends. One pull rather than three call sites for the same
+   * reason `2.12` put the count here: three reads taken together cannot
+   * disagree about whether anything is selected, and three taken apart can.
    */
   refreshSelection(): void {
     this.selection = this.#aurora?.selection();
+    this.selectedObjects = this.#aurora?.selectedObjects() ?? [];
     this.selectionCount = this.#aurora?.selectionCount() ?? 0;
   }
 

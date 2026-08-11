@@ -1190,8 +1190,9 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       would silently drag one member; the typed `Move`/`Copy` are the set's
       transform today. Shift+drag stays pan (D61), so a modified *marquee* is
       reserved rather than bound (`marqueeEnd` takes the flags already).
-      Follow-ups: the object panel highlights the anchor only, and a set-aware
-      pivot belongs to `4.x` — see `PLAN.d/2.12.md`
+      Follow-ups: the object panel highlighted the anchor only — closed by
+      `2.14`, below — and a set-aware pivot belongs to `4.x` — see
+      `PLAN.d/2.12.md`
 - [x] Selection outlines via the 0.8 overlay pipeline (task `2.10`, done
       2026-08-11). `crate/src/wasm_api/draw.rs#fn draw_selection` is the
       overlay's fourth producer: the selected solid's edges, through the same
@@ -1298,6 +1299,33 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       scan is repointed rather than weakened. Ten `file#anchor` citations in
       `PLAN.md` and four briefs named the deleted items and became quotes;
       D24's checker is what found every one
+- [x] The object panel highlights the whole selection (task `2.14`, done
+      2026-08-11) — `2.12` made the selection a set and the panel could ask the
+      core only for its **anchor**, so a marquee over six columns lit one row
+      and the list could not say what `Delete` was about to take. The core
+      gains `crate/src/wasm_api/pointer.rs#pub fn selected_objects` — every
+      selected object, anchor first, live members only — **beside**
+      `selection()` rather than replacing it: the anchor is a different
+      question (the gumball hangs on it, the panel calls it the current row),
+      and an added export breaks no caller where a changed signature breaks
+      every one (D12). Handles, not summaries, because the panel already
+      resolves a handle to its row and a future multi-edit of name/colour
+      wants the same list. The chrome mirrors it in the same
+      `src/lib/aurora/state.svelte.ts#refreshSelection` pull that writes
+      `selection` and `selectionCount`, so the three cannot disagree, and
+      `ObjectPanel.svelte` derives a `Set` of `objectKey`s from it — a handle
+      compares by identity, so a `Set` of handles would match nothing.
+      **A row click now takes the viewport's modifiers**: Shift adds, Ctrl
+      removes (`selectObject` gained the two optional flags `pointerClick`
+      already had, so `selectObject(id)` still means "this and nothing else"),
+      and a modified click that resolves to no live row does **nothing** —
+      clearing there would lose the five rows a user had while Shift-clicking
+      a sixth. A plain click on a row that is the *whole* selection still
+      deselects (the panel's "start again"); with several selected it narrows
+      to the row clicked. `selectionCount` stays the only read that counts
+      drawn curves. No test could pin this in the crate — `wasm_api/` compiles
+      none (D40) — and the set rules it walks are `pick.rs`'s, already
+      host-tested
 
 ### Phase 3 — Snaps + drawing tools
 

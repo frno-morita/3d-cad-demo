@@ -22,12 +22,24 @@
   // goes through the same command pipeline, not through a second boundary API.
   // -------------------------------------------------------------------------
 
-  // The selected row's key, from the core's answer and nothing else (`2.6`):
-  // `aurora.selection` is re-pulled after every event that can change it —
-  // including a gumball drag, which re-seats the selection onto the moved
-  // object's *new* handle — so deriving from it here is what keeps the
-  // highlight honest where a value cached at click time would go stale.
-  const selectedKey = $derived(aurora.selection ? objectKey(aurora.selection) : undefined);
+  // Every selected row's key, from the core's answer and nothing else
+  // (`2.6`, widened by `2.14`): `aurora.selectedObjects` is re-pulled after
+  // every event that can change the selection — including a gumball drag,
+  // which re-seats it onto the moved object's *new* handle — so deriving from
+  // it here is what keeps the highlight honest where a value cached at click
+  // time would go stale.
+  //
+  // A `Set` of *keys*, because a handle compares by identity: two handles
+  // naming one object are `!==`, so a `Set` of handles would match nothing
+  // (`objectKey`'s own reason). Rebuilt when the selection changes and not per
+  // row, which is what keeps a marquee over a long list one pass rather than
+  // rows × members.
+  //
+  // The anchor is deliberately not distinguished here. It is a real
+  // distinction in the core — the gumball hangs on it — but a second highlight
+  // style for it would state a difference the panel offers no action on;
+  // `aurora.selection` is where a row that needs the current object reads it.
+  const selectedKeys = $derived(new Set(aurora.selectedObjects.map(objectKey)));
 
   // Which row is being renamed, and the text in its field (`2.8`).
   //
@@ -149,6 +161,34 @@
     aurora.setObjectColor(object.id, rgba === null ? null : new Uint8Array(rgba));
   }
 
+  /**
+   * What a click on a row means (`2.14`).
+   *
+   * The modifiers are the viewport's, read the same way `Viewport.svelte`
+   * reads them — Shift adds, Ctrl (or Cmd) removes — so one scheme covers the
+   * list and the canvas. What they mean is the core's (`SelectOp`); nothing is
+   * decided here beyond which of the two calls to make.
+   *
+   * A plain click means "this and nothing else", *except* on a row that is
+   * already the whole selection, where it clears: that is the panel's "start
+   * again", which `clearSelection`'s own doc names it as, and it is the only
+   * gesture in the panel that reaches an empty selection. It is gated on the
+   * count rather than on the row being selected, because with six selected the
+   * useful meaning of a click on one of them is "narrow to this" — deselecting
+   * all six there would need the click *and* a way to get back.
+   */
+  function onRowClick(event: MouseEvent, object: ObjectEntry, selected: boolean) {
+    const add = event.shiftKey;
+    const remove = event.ctrlKey || event.metaKey;
+    if (add || remove) {
+      aurora.selectObject(object.id, add, remove);
+    } else if (selected && aurora.selectionCount === 1) {
+      aurora.clearSelection();
+    } else {
+      aurora.selectObject(object.id);
+    }
+  }
+
   function onRenameKey(event: KeyboardEvent, object: ObjectEntry) {
     if (event.key === "Enter") {
       event.preventDefault();
@@ -231,10 +271,16 @@
           identity rather than identity the key. The highlight compares the
           same string form, for the same reason.
 
-          A row click selects; clicking the highlighted row deselects — the
-          panel's "start again", per `clearSelection`'s own doc. The core is
-          the referee (`2.6`): a hidden or stale row clears instead of
-          selecting, exactly like a viewport click on nothing.
+          A row click selects; Shift adds and Ctrl removes, exactly as in the
+          viewport (`2.14`), and a plain click on a row that is the *whole*
+          selection deselects — the panel's "start again", per
+          `clearSelection`'s own doc. The core is the referee (`2.6`): a hidden
+          or stale row clears instead of selecting, exactly like a viewport
+          click on nothing.
+
+          **Every selected row is highlighted**, not just the anchor: the
+          selection has been a set since `2.12`, so a marquee over six columns
+          lights six rows and the list says what `Delete` is about to take.
 
           A hidden row says so (`2.8`, closing the seam `2.6` left). It is
           listed because the panel is the only place a hidden object can still
@@ -249,7 +295,7 @@
         -->
         {#each aurora.objects as object (objectKey(object.id))}
           {@const key = objectKey(object.id)}
-          {@const selected = key === selectedKey}
+          {@const selected = selectedKeys.has(key)}
           {@const hidden = !object.visible}
           <li>
             {#if editingKey === key}
@@ -277,13 +323,15 @@
                     : hidden
                       ? 'bg-muted/20 hover:bg-muted/40'
                       : 'bg-muted/40 hover:bg-muted/70'}"
+                  aria-pressed={selected}
                   title={hidden
                     ? "Hidden: not selectable — type Show to bring hidden objects back"
                     : selected
-                      ? "Deselect"
-                      : "Select"}
-                  onclick={() =>
-                    selected ? aurora.clearSelection() : aurora.selectObject(object.id)}
+                      ? aurora.selectionCount === 1
+                        ? "Deselect"
+                        : "Select only this · ctrl-click removes it"
+                      : "Select · shift-click adds"}
+                  onclick={(event) => onRowClick(event, object, selected)}
                 >
                   <span class="font-medium {hidden ? 'text-muted-foreground' : ''}">
                     {object.kind}

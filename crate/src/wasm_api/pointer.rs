@@ -34,7 +34,16 @@
 //! reserved — left to right taking what it encloses, right to left taking what
 //! it touches ([`App::end_marquee`]). The rules for all of that are
 //! [`crate::pick`]'s, where a test of them compiles (D40); what is here is the
-//! camera, the viewport and the document walk they run over.
+//! camera, the viewport and the document walk they run over. A **panel row**
+//! is the fourth ([`Aurora::select_object`]), and it takes the same three
+//! modifiers for the same meanings (`2.14`) — one scheme, so a user who learns
+//! Shift in the viewport does not learn a second rule for the list.
+//!
+//! **The set crosses as two reads, because they answer two questions**
+//! (`2.14`): [`Aurora::selection`] is the *anchor* — the current object, what
+//! the gumball hangs on — and [`Aurora::selected_objects`] is the whole object
+//! *membership*, which is what the panel highlights. [`Aurora::selectionCount`]
+//! is the third and the only one that counts drawn curves.
 //!
 //! **What a move sends back is the pick's numbers** ([`PointerReadout`], `1.9`):
 //! where the pointer resolved to, and how far and in what direction that is from
@@ -603,15 +612,28 @@ impl App {
     /// finding the entry *is* the liveness check a constructor would still owe.
     /// A pair that resolves to no live entry — or to one that is not drawn,
     /// which is the selectability rule [`App::select_all`] states — clears the
-    /// selection instead: the viewport's own click-on-nothing rule.
-    pub(super) fn select_by_handle(&mut self, index: u32, generation: u32) {
+    /// selection instead: the viewport's own click-on-nothing rule, and like
+    /// that rule it applies to an unmodified click alone (`op`, below).
+    ///
+    /// **`op` is the row click's modifier** (`2.14`), and the rules are
+    /// [`App::select_at`]'s rather than a second set: a plain click replaces,
+    /// Shift adds and Ctrl removes, and an unresolvable handle under a
+    /// *modified* click does **nothing at all**. A user Shift-clicking a
+    /// six-row selection who lands on a row an undo has since staled would
+    /// otherwise lose the five they had, which is exactly the case the viewport
+    /// refuses for a modified click on empty space.
+    pub(super) fn select_by_handle(&mut self, index: u32, generation: u32, op: SelectOp) {
         let target = self
             .solids
             .iter()
             .filter_map(|entry| entry.object)
             .find(|object| object.index() == index && object.generation() == generation)
             .filter(|&object| self.scene.object_is_drawn(object));
-        self.select(target);
+        match target {
+            Some(object) => self.select_many(&[object], &[], op),
+            None if op == SelectOp::Replace => self.select(None),
+            None => {}
+        }
     }
 
     /// The entry for the selection's **anchor**, if it still names one.
@@ -622,9 +644,11 @@ impl App {
     /// rather than to whatever took its slot (invariant 7) — and the widget then
     /// simply is not drawn, instead of appearing on an unrelated object.
     ///
-    /// The anchor alone, not the set: this is what the panel highlights and what
-    /// `wasm_api/gumball.rs` reads, and both are about one object. Everything
-    /// that acts on the whole selection walks [`App::selected_entries`].
+    /// The anchor alone, not the set: this is what `wasm_api/gumball.rs` reads
+    /// and what the panel calls its *current* row, and both are about one
+    /// object. Everything that acts on — or highlights — the whole selection
+    /// walks [`App::selected_entries`], which is what [`Aurora::selected_objects`]
+    /// answers from since `2.14`.
     pub(super) fn selected_entry(&self) -> Option<&DocumentSolid> {
         entry_for(&self.solids, self.selection?)
     }
@@ -1047,12 +1071,14 @@ impl Aurora {
     /// The selection's **anchor** object, or `undefined` when no object is
     /// selected (`4.1`, and see [`App::selection`] since `2.12`).
     ///
-    /// One handle, not the set: this answers the object panel's question —
-    /// which row is current — and the panel highlights one row. The whole set
-    /// is answered by [`Aurora::selectionCount`] and drawn by the viewport's
-    /// own outline, which is where "*which* six objects" is a question with a
-    /// useful answer; a panel that highlights every member is a widening of
-    /// this export's shape (an array beside it), not a change to it (D12).
+    /// One handle, not the set: this answers the question "which object is
+    /// **current**" — the row the panel shows as the anchor, and the object
+    /// `wasm_api/gumball.rs` hangs its widget on. Which objects are *members*
+    /// is [`Aurora::selected_objects`], added beside this rather than in place
+    /// of it (`2.14`, and the widening this doc reserved): an added export
+    /// breaks no caller where a changed signature breaks every one (D12), and
+    /// the two answers are different questions rather than two spellings of
+    /// one.
     ///
     /// Selection happens through [`Aurora::pointer_click`] — while no command
     /// is running, a click selects what is under it, Shift adds, Ctrl removes,
@@ -1071,6 +1097,40 @@ impl Aurora {
             .selected_entry()
             .and_then(|entry| entry.object)
             .map(ObjectHandle::from)
+    }
+
+    /// **Every selected object, the anchor first** (`2.14`).
+    ///
+    /// The read the object panel highlights from: `2.12` made the selection a
+    /// set, and until this export the panel could ask only for the anchor
+    /// ([`Aurora::selection`]) and a count ([`Aurora::selectionCount`]) — so a
+    /// marquee over six columns lit one row, and the list gave no way to tell
+    /// what `Delete` was about to take.
+    ///
+    /// **Handles, not summaries.** The panel already resolves a handle to its
+    /// row (it is keyed by one), so a list of handles is what a highlight, a
+    /// future multi-edit of name or colour (`2.8`/`2.11` applied to many) and a
+    /// selection filter all want; a list of summaries would be a second copy of
+    /// [`Aurora::listObjects`]' rows going stale against it (D12 room).
+    ///
+    /// **Objects only.** A selected drawn curve is not in this list, for the
+    /// reason it is not in the panel: the panel lists solids. The number that
+    /// counts both kinds is [`Aurora::selectionCount`], which is what the
+    /// viewport hint states and what the toolbar gates on — so this list being
+    /// empty does *not* mean nothing is selected.
+    ///
+    /// Only live, resolvable members, exactly as [`Aurora::selection`] answers
+    /// `undefined` for a stale anchor: a handle held across an undo or a
+    /// `clearObjects` names nothing, and reporting it would put a row in the
+    /// panel's highlight that the document no longer has. Plain values, so
+    /// nothing here owes a `free()`.
+    #[wasm_bindgen(js_name = selectedObjects)]
+    pub fn selected_objects(&self) -> Vec<ObjectHandle> {
+        let app = self.inner.borrow();
+        app.selected_entries()
+            .filter_map(|entry| entry.object)
+            .map(ObjectHandle::from)
+            .collect()
     }
 
     /// Deselect everything, taking the gumball off screen.
@@ -1094,14 +1154,28 @@ impl Aurora {
     /// A handle that is malformed, no longer names a live object, or names one
     /// that is hidden **clears the selection** instead — the click-on-nothing
     /// rule, and [`App::select_all`]'s "what is selectable is what is drawn".
-    /// The chrome re-reads [`Aurora::selection`] afterwards rather than
-    /// assuming the argument took (D1: pull, never push).
+    /// The chrome re-reads [`Aurora::selection`] and
+    /// [`Aurora::selected_objects`] afterwards rather than assuming the
+    /// argument took (D1: pull, never push).
+    ///
+    /// **The modifiers are [`Aurora::pointer_click`]'s** (`2.14`): `add` is
+    /// Shift and `remove` is Ctrl, they mean what they mean in the viewport
+    /// ([`SelectOp`]), and a modified row click that resolves to nothing does
+    /// nothing rather than clearing. Both are optional in TypeScript for the
+    /// reason `pointerClick`'s are: `selectObject(id)` still compiles and still
+    /// means "this and nothing else", so a caller adopts the modified forms by
+    /// passing an argument rather than by being broken until it does (D12).
     #[wasm_bindgen(js_name = selectObject)]
-    pub fn select_object(&self, id: ObjectHandle) {
+    pub fn select_object(&self, id: ObjectHandle, add: Option<bool>, remove: Option<bool>) {
         let mut app = self.inner.borrow_mut();
+        let op = SelectOp::from_modifiers(add.unwrap_or(false), remove.unwrap_or(false));
         match handle_parts(&id) {
-            Some((index, generation)) => app.select_by_handle(index, generation),
-            None => app.select(None),
+            Some((index, generation)) => app.select_by_handle(index, generation, op),
+            // A malformed handle is the same non-answer as a stale one, and it
+            // takes the same rule: it clears a plain click's selection and
+            // leaves a modified one's alone.
+            None if op == SelectOp::Replace => app.select(None),
+            None => {}
         }
     }
 
