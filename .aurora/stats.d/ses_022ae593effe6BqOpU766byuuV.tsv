@@ -11,10 +11,10 @@ agent	build
 parent	-
 started	2026-08-07T17:42:23Z
 ended	2026-08-07T21:43:42Z
-cut_at	2026-08-11T12:04:21Z
+cut_at	2026-08-11T14:13:32Z
 wall_s	14478
-llm_active_s	14321
-tool_s	0
+llm_active_s	14052
+tool_s	269
 tool_question_s	0
 stall_s	0
 stall_n	0

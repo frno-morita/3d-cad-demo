@@ -15,33 +15,106 @@
 # Nothing but NUMBERS, IDS and the session TITLE may leave it for the repo.
 # No message text, no tool output, no file paths from parts. Keep it that way.
 #
-# THE TIMING MODEL (measured 2026-08-11 against session ses_0126ae682ffe...,
-# the S5 migration run -- do not re-derive it from guesswork):
+# THE TIMING MODEL (re-measured 2026-08-11 for TOOL-84, against the live
+# 13.7 GB database and against a session run deliberately to time it -- do not
+# re-derive it from guesswork, and do NOT read `state.time` for it):
 #   - an assistant MESSAGE spans a whole step chain: its time.created ->
-#     time.completed window CONTAINS its tool calls' state.time windows
-#     (e.g. a 49.5 s message carrying 31.7 s of tool time);
+#     time.completed window CONTAINS that step's parts;
 #   - consecutive assistant messages within a turn chain nearly gap-free;
 #   - the gaps BETWEEN assistant activity are waiting: user input, menus,
-#     harness overhead.
+#     harness overhead;
+#   - a TOOL part's CALL WINDOW is the part row's own two columns:
+#     `time_created` is written when the call's arguments finish streaming --
+#     which is when the harness begins executing it -- and `time_updated`
+#     when the result is stored. Measured in ses_00eefcd5effe..., which ran
+#     sleeps of known length for this purpose: `sleep 5` recorded a 5,024 ms
+#     row window, and two PARALLEL sleeps of 3 s and 9 s recorded 3,582 ms and
+#     9,029 ms. The excess is the earlier call's argument-streaming lead,
+#     ~0.6 s at worst, so the window is an upper bound on execution and a
+#     tight one.
+#   - `state.time` is NOT that window and, in this corpus, never was. Its
+#     start stamp is written at COMPLETION, so the window collapses to
+#     nothing: over 19,126 tool parts the MEDIAN `state.time.end -
+#     state.time.start` is 4 ms on every single day from 2026-08-02 to
+#     2026-08-11, against a median row window of 1.0-2.0 s. The `sleep 5`
+#     above recorded 4 ms of it. Only tools that update their part mid-run
+#     keep a true state window -- `question` (the user thinking) and `task`
+#     (a subagent) -- which is why the shape looked sound wherever those
+#     dominated, and why 217 real tool calls could sum to 16.9 s (TOOL-84).
+#   - `time_updated`, by contrast, IS the harness's own completion stamp: it
+#     lands within 5 ms of `state.time.end` for 19,089 of those 19,126 parts
+#     and never more than 34 ms after it. Only the START of the window is an
+#     inference; the end is measured.
 # Hence:
+#   tool_s       = UNION of the tool parts' [time_created, time_updated]
+#                  windows                                   [execution]
+#                  -- a union, not a sum: parallel calls in one step overlap,
+#                  and summing them would bill the same seconds twice.
 #   llm_active_s = SUM(assistant spans) - tool - stall        [generation]
-#   tool_s       = SUM(tool windows)                          [execution]
 #   idle_s       = wall - SUM(assistant spans)                [waiting]
 # with two refinements measured on the same data:
 #   - `question` tool windows are the USER thinking, not execution; they stay
-#     inside tool_s (it is what the harness recorded) but are also broken out
-#     as tool_question_s so an analysis pass can reclassify them as waiting;
-#   - a STALL is a gap >= 30 s between consecutive part windows INSIDE one
-#     assistant message that no tool window covers. The database cannot say
-#     WHICH wait it was: a permission dialog held open, a provider queue or
-#     rate-limit retry, and a long cache-miss prefill all look identical (the
-#     permission table records project-level grants, not per-session waits).
-#     So read the two derived numbers as BOUNDS, both useful: llm_active_s is
-#     a lower bound on generation (short prefills stay inside it; the 30 s
-#     threshold is why), stall_s an upper bound on waiting. Measured example:
-#     the overnight S5 run shows wall 463m = llm 55m + stall 402m -- the
-#     stalls are its hours of rate-limit backoff, which no other number in
-#     the repo could previously see.
+#     inside tool_s (the harness ran a tool for that whole window) but are
+#     also broken out as tool_question_s so an analysis pass can reclassify
+#     them as waiting;
+#   - a STALL is a gap >= 30 s inside one assistant message that no part
+#     window covers -- measured against the running MAXIMUM end of the
+#     preceding windows, not the previous window's end, because parallel
+#     calls finish out of order and a short call landing beside a long one
+#     would otherwise open a gap the long one was covering.
+#     The database cannot say WHICH wait a stall was: a permission dialog
+#     held open, a provider queue or rate-limit retry, and a long cache-miss
+#     prefill all look identical (the permission table records project-level
+#     grants, not per-session waits). So read the derived numbers as BOUNDS:
+#     llm_active_s is a lower bound on generation (short prefills stay inside
+#     it; the 30 s threshold is why), tool_s an upper bound on execution (a
+#     call that waits on a permission dialog waits inside its own window),
+#     stall_s an upper bound on the waiting that is left.
+#
+# WHAT THIS CORRECTS. The pre-TOOL-84 model summed `state.time` windows, so
+# tool execution reached the row as ~0 and was billed to llm_active_s -- the
+# column TOOL-78 had just promoted to "the effort figure" -- while any tool
+# call over 30 s ALSO showed up as a stall, because its collapsed window left
+# an uncovered gap the length of the call. Both errors are measured on the
+# overnight S5 migration run (ses_0126ae682ffe...), whose numbers D76 quotes:
+#
+#   was:  wall 463m = llm 55m + tool  5m + stall 402m + idle 1m
+#                     ("hours of rate-limit backoff", D76)
+#   is:   wall 463m = llm 42m + tool 419m + stall   0m + idle 1m
+#
+# The 402 m was never backoff. 22,463 s of it -- 6.2 h -- is ONE bash call's
+# window, and 312 s more is the next: an overnight run whose tool call waited
+# for a human. That is a finding the old numbers could not express and the new
+# ones state plainly; nothing here can say whether the wait was a permission
+# dialog or a hung command, and the row does not guess.
+#
+# Over the whole corpus the same rewrite (209 rows, `--backfill --update`,
+# 2026-08-11) moves:
+#
+#   llm 112.7h -> 99.8h,  tool 48.2h -> 80.0h,  stall 17.4h -> 0.0h
+#
+# and that last figure is the one to read twice: all 406 "stalls" the old
+# model found were tool calls whose window had collapsed, and NOT ONE row of
+# the corpus now shows an in-message gap that no part covers. The metric is
+# kept -- it is still the only thing that would catch a provider queue or a
+# rate-limit retry inside a step, and a future harness may well produce one --
+# but nothing in this repo's history was ever measured to be one, and a reader
+# who meets `stall_s 0` should read it as "not seen", not as "impossible".
+# Waiting between steps is not a stall and never was: it lands in idle_s.
+#
+# THE SHAPE GUARD, and why tool_s may be `-`. A window source that stops
+# meaning what it meant is exactly how the bug above survived a green
+# selftest, so the derivation now refuses to report a number it cannot
+# believe: when a session made at least TOOL_SHAPE_MIN_CALLS tool calls and
+# the MEDIAN call window is under TOOL_SHAPE_MIN_MS, the shape is
+# unrecognised and `tool_s`, `tool_question_s`, `stall_s`, `stall_n` and
+# `llm_active_s` are all written `-` -- absent evidence, the sentinel TOOL-78
+# gave `compactions` -- rather than a zero that reads as "no tool ran". The
+# five degrade together because they read ONE source: with call windows
+# unreadable, a gap no window covers is not evidence of waiting either. The
+# thresholds are set from the measurement above: today's median call window
+# is 1.0-2.0 s, some 20x over the 50 ms floor, and the collapsed `state.time`
+# shape this replaces would have tripped it on every day of the corpus.
 #
 # PEAK CONTEXT is a PROXY, and saying so is the point of the name being long.
 # `peak_context` is MAX, over the session's assistant messages, of
@@ -153,6 +226,15 @@ SES_RE='^ses_[A-Za-z0-9]+$'
 # an extra candidate leaves `-` rather than guessing.
 ATTR_SLACK_S=900
 
+# The shape guard (TOOL-84, described in the header). A session with at least
+# this many tool calls whose MEDIAN call window is under this many
+# milliseconds is not measuring execution any more, and the whole part-window
+# family degrades to '-'. Measured floor: median call windows run 1.0-2.0 s
+# across this corpus, and the collapsed `state.time` shape that made this
+# guard necessary has a median of 4 ms every day of it.
+TOOL_SHAPE_MIN_CALLS=10
+TOOL_SHAPE_MIN_MS=50
+
 usage() {
   cat <<'EOF'
 agent_stats.sh -- derive per-session telemetry rows from the opencode database
@@ -219,6 +301,25 @@ row_set() { # row_set <row-file> <key> <value>
   return 0
 }
 
+# The UNION of a session's tool call windows, in ms (TOOL-84). Ordered by
+# start, each window contributes only what the windows before it did not
+# already cover -- so two calls dispatched in parallel bill their overlap
+# once, which a SUM would bill twice. `<tool>` empty means every tool.
+union_ms() { # union_ms <ses> [tool]
+  local filter=""
+  [[ -n "${2:-}" ]] && filter="AND json_extract(data,'\$.tool')='$2'"
+  q "WITH w AS (
+      SELECT time_created AS s, time_updated AS e FROM part
+      WHERE session_id='$1' AND json_extract(data,'\$.type')='tool' $filter),
+    u AS (
+      SELECT s, e, MAX(e) OVER (ORDER BY s, e
+        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS covered FROM w)
+    SELECT COALESCE(CAST(SUM(CASE
+        WHEN covered IS NULL OR s >= covered THEN e - s
+        WHEN e > covered THEN e - covered
+        ELSE 0 END) AS INTEGER), 0) FROM u;"
+}
+
 require_db() {
   command -v sqlite3 >/dev/null 2>&1 || {
     echo "error: sqlite3 not found -- session stats need it (CI runs without; that is the expected degrade)" >&2
@@ -273,42 +374,68 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
   title="$(q "SELECT replace(replace(title, char(9),' '), char(10),' ') FROM session WHERE id='$ses';")"
 
   # -- time (the measured model in the header) ------------------------------
-  local span_ms tool_ms
+  #
+  # Call windows are the tool part's OWN row columns, unioned so that parallel
+  # calls in one step are billed once (TOOL-84). `state.time` is not read for
+  # timing anywhere below: its start stamp is written at completion, which is
+  # the whole reason this file was re-measured.
+  local span_ms tool_ms tool_calls
   span_ms="$(n0 "$(q "SELECT CAST(SUM(COALESCE(json_extract(data,'\$.time.completed'), time_updated)
                                  - json_extract(data,'\$.time.created')) AS INTEGER)
       FROM message WHERE session_id='$ses' AND json_extract(data,'\$.role')='assistant';")")"
-  tool_ms="$(n0 "$(q "SELECT CAST(SUM(json_extract(data,'\$.state.time.end')
-                                 - json_extract(data,'\$.state.time.start')) AS INTEGER)
-      FROM part WHERE session_id='$ses' AND json_extract(data,'\$.type')='tool';")")"
-  # Stalls: intra-message gaps between part windows (see header). Every part
-  # kind carries SOME window -- state.time for tools, time for reasoning and
-  # text -- and time_created stands in for the kinds that carry none.
+  tool_calls="$(n0 "$(q "SELECT count(*) FROM part WHERE session_id='$ses' AND json_extract(data,'\$.type')='tool';")")"
+  tool_ms="$(n0 "$(union_ms "$ses" "")")"
+
+  # The guard: a median call window this small means the source stopped
+  # measuring execution, and every part-window figure below degrades with it
+  # (see "THE SHAPE GUARD" in the header). Absent evidence beats a zero.
+  local tool_shape="ok" median_ms=0
+  if (( tool_calls >= TOOL_SHAPE_MIN_CALLS )); then
+    median_ms="$(n0 "$(q "SELECT time_updated - time_created
+        FROM part WHERE session_id='$ses' AND json_extract(data,'\$.type')='tool'
+        ORDER BY time_updated - time_created
+        LIMIT 1 OFFSET $(( tool_calls / 2 ));")")"
+    (( median_ms < TOOL_SHAPE_MIN_MS )) && tool_shape="unreadable"
+  fi
+
+  # Stalls: intra-message gaps no part window covers (see header). Tool parts
+  # bring their row window; reasoning and text carry `time`; the kinds that
+  # carry neither fall back to the same two columns, which for them are a
+  # point. The comparison is against the running MAX end, so a short call
+  # finishing beside a long one cannot open a gap the long one covers.
   local stall_row question_ms
   stall_row="$(q "WITH p AS (
       SELECT message_id,
-        COALESCE(json_extract(data,'\$.state.time.start'),
-                 json_extract(data,'\$.time.start'), time_created) AS s,
-        COALESCE(json_extract(data,'\$.state.time.end'),
-                 json_extract(data,'\$.time.end'), time_created) AS e
+        COALESCE(json_extract(data,'\$.time.start'), time_created) AS s,
+        COALESCE(json_extract(data,'\$.time.end'), time_updated) AS e
       FROM part WHERE session_id='$ses'),
-    g AS (SELECT s - LAG(e) OVER (PARTITION BY message_id ORDER BY s, e) AS gap FROM p)
+    g AS (SELECT s - MAX(e) OVER (PARTITION BY message_id ORDER BY s, e
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS gap FROM p)
     SELECT COALESCE(CAST(SUM(gap) AS INTEGER),0) || '|' || COUNT(*) FROM g WHERE gap >= 30000;")"
   local stall_ms="${stall_row%%|*}" stall_n="${stall_row##*|}"
   stall_ms="$(n0 "$stall_ms")" stall_n="$(n0 "$stall_n")"
-  question_ms="$(n0 "$(q "SELECT CAST(SUM(json_extract(data,'\$.state.time.end')
-                                 - json_extract(data,'\$.state.time.start')) AS INTEGER)
-      FROM part WHERE session_id='$ses' AND json_extract(data,'\$.type')='tool'
-        AND json_extract(data,'\$.tool')='question';")")"
+  question_ms="$(n0 "$(union_ms "$ses" "question")")"
 
   local wall_ms=$(( t_updated - t_created ))
   local llm_ms=$(( span_ms - tool_ms - stall_ms )); (( llm_ms < 0 )) && llm_ms=0
   local idle_ms=$(( wall_ms - span_ms )); (( idle_ms < 0 )) && idle_ms=0
 
-  # -- activity -------------------------------------------------------------
-  local msgs_user msgs_assistant tool_calls tool_errors patches tool_top peak
+  # What the row will print for the five figures that read call windows: the
+  # seconds they measured, or the sentinel when the shape guard fired.
+  local tool_out stall_out stall_n_out question_out llm_out
+  if [[ "$tool_shape" == "ok" ]]; then
+    tool_out="$(( tool_ms / 1000 ))"; question_out="$(( question_ms / 1000 ))"
+    stall_out="$(( stall_ms / 1000 ))"; stall_n_out="$stall_n"
+    llm_out="$(( llm_ms / 1000 ))"
+  else
+    tool_out="-"; question_out="-"; stall_out="-"; stall_n_out="-"; llm_out="-"
+    [[ "$quiet" == "1" ]] || echo "note: $ses -- $tool_calls tool calls with a median window of ${median_ms} ms: the part-window shape is unreadable, so tool/stall/llm are '-' (see agent_stats.sh, THE SHAPE GUARD)" >&2
+  fi
+
+  # -- activity (tool_calls is counted above: the shape guard needs it) -----
+  local msgs_user msgs_assistant tool_errors patches tool_top peak
   msgs_user="$(n0 "$(q "SELECT count(*) FROM message WHERE session_id='$ses' AND json_extract(data,'\$.role')='user';")")"
   msgs_assistant="$(n0 "$(q "SELECT count(*) FROM message WHERE session_id='$ses' AND json_extract(data,'\$.role')='assistant';")")"
-  tool_calls="$(n0 "$(q "SELECT count(*) FROM part WHERE session_id='$ses' AND json_extract(data,'\$.type')='tool';")")"
   tool_errors="$(n0 "$(q "SELECT count(*) FROM part WHERE session_id='$ses' AND json_extract(data,'\$.type')='tool' AND json_extract(data,'\$.state.status')='error';")")"
   patches="$(n0 "$(q "SELECT count(*) FROM part WHERE session_id='$ses' AND json_extract(data,'\$.type')='patch';")")"
   tool_top="$(q "SELECT COALESCE(group_concat(t || ':' || c, ','), '-') FROM (
@@ -413,11 +540,11 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
     printf 'ended\t%s\n' "$(iso "$t_updated")"
     printf 'cut_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'wall_s\t%s\n' "$(( wall_ms / 1000 ))"
-    printf 'llm_active_s\t%s\n' "$(( llm_ms / 1000 ))"
-    printf 'tool_s\t%s\n' "$(( tool_ms / 1000 ))"
-    printf 'tool_question_s\t%s\n' "$(( question_ms / 1000 ))"
-    printf 'stall_s\t%s\n' "$(( stall_ms / 1000 ))"
-    printf 'stall_n\t%s\n' "$stall_n"
+    printf 'llm_active_s\t%s\n' "$llm_out"
+    printf 'tool_s\t%s\n' "$tool_out"
+    printf 'tool_question_s\t%s\n' "$question_out"
+    printf 'stall_s\t%s\n' "$stall_out"
+    printf 'stall_n\t%s\n' "$stall_n_out"
     printf 'idle_s\t%s\n' "$(( idle_ms / 1000 ))"
     printf 'msgs_user\t%s\n' "$msgs_user"
     printf 'msgs_assistant\t%s\n' "$msgs_assistant"
@@ -455,7 +582,10 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
 summary_block() { # summary_block <row-file>
   awk -F'\t' '
     { v[$1] = $2 }
-    function m(s) { return sprintf("%dm%02ds", s/60, s%60) }
+    # `-` is a value here, not a zero: the part-window family degrades to it
+    # when the shape guard fires (TOOL-84), and printing 0m00s would be the
+    # very claim that guard exists to refuse.
+    function m(s) { return (s == "-" || s == "") ? "-" : sprintf("%dm%02ds", s/60, s%60) }
     function k(t) { return t >= 10000000 ? sprintf("%.1fM", t/1000000) \
                          : t >= 10000 ? sprintf("%.0fk", t/1000) : t }
     END {
@@ -754,15 +884,21 @@ report() {
   # session ids do not sort by time.
   for f in "$OUT_DIR"/ses_*.tsv; do
     [[ -e "$f" ]] || continue
-    awk -F'\t' '{ v[$1]=$2 } END {
-      printf "%s\t%.10s %-16.16s %-10.10s %6dm %6dm %6dm %9d %9d %9d %8s\n", \
+    awk -F'\t' '{ v[$1]=$2 }
+    function mins(s) { return (s == "-" || s == "") ? sprintf("%7s", "-") : sprintf("%6dm", s/60) }
+    END {
+      printf "%s\t%.10s %-16.16s %-10.10s %s %s %s %9d %9d %9d %8s\n", \
         v["started"], v["started"], substr(v["session"],5), v["task"], \
-        v["llm_active_s"]/60, v["tool_s"]/60, v["wall_s"]/60, \
+        mins(v["llm_active_s"]), mins(v["tool_s"]), mins(v["wall_s"]), \
         v["tokens_output"], v["cache_read"], v["peak_context"], v["cost_est"]
     }' "$f"
   done | sort | cut -f2-
   awk -F'\t' '
     /^session\t/ { n++ }
+    # A row whose call windows were unreadable (TOOL-84) contributes no llm
+    # time, and the totals line says how many did that rather than folding
+    # them in as zero.
+    /^llm_active_s\t/ { if ($2 == "-") blind++ }
     /^tokens_output\t/ { out += $2 } /^tokens_input\t/ { tin += $2 }
     /^cache_read\t/ { cr += $2 } /^cache_write\t/ { cw += $2 }
     /^sub_tokens_out\t/ { out += $2 } /^sub_cache_read\t/ { cr += $2 }
@@ -772,8 +908,10 @@ report() {
     END {
       printf "\n%d session(s): llm %.1fh effort, wall %.1fh elapsed, out %.2fM tok, cache-read %.0fM tok, cache-write %.1fM tok, cost-est %.2f (subagents folded in)\n", \
         n, llm/3600, wall/3600, out/1e6, cr/1e6, cw/1e6, cost
+      if (blind > 0)
+        printf "  %d row(s) carry no readable call windows -- their llm/tool/stall read as absent, and they are OUT of the llm total above rather than counted as zero\n", blind
     }' "$OUT_DIR"/ses_*.tsv
-  echo "  llm = llm_active_s, the generation bound and the effort figure; wall = wall_s, elapsed, and it also holds tool time, stalls and idle"
+  echo "  llm = llm_active_s, the generation bound and the effort figure; tool = tool_s, the union of the call windows and an upper bound on execution; wall = wall_s, elapsed, and it also holds tool time, stalls and idle"
   echo "  peak-ctx = MAX per-turn input+cache_read+cache_write: a proxy for the prompt assembled, not a measured window occupancy"
   return 0
 }

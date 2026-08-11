@@ -55,3 +55,59 @@ result (D77). Do not widen `files` beyond the collector and its selftest.
 prefer a derivation that degrades to `-` on an unrecognised shape over one that
 silently sums to zero — the sentinel TOOL-78 documented on `compactions` is the
 precedent, and it costs no schema bump.
+
+**Shipped 2026-08-11 (moonbow.20260811-134348-1df).** All five conditions. No
+new metric, no schema bump — rows still read `schema 2`.
+
+1. **Re-measured first, against the live database and against a session run to
+   time itself.** `state.time` is not the call window and, in this corpus,
+   never was: its start stamp is written at COMPLETION, so over 19,126 tool
+   parts the median `end − start` is **4 ms on every single day** from 08-02 to
+   08-11. A deliberate `sleep 5` recorded 4 ms of it. Only tools that update
+   their part mid-run keep a true window — `question` (the user thinking) and
+   `task` (a subagent) — which is why the shape looked sound wherever those
+   dominated, and why the brief's 217 calls could sum to 16.9 s.
+2. **The window that IS recorded is the part row's own two columns.** Measured
+   in `ses_00eefcd5effe…`: `sleep 5` → a 5,024 ms row window; two PARALLEL
+   sleeps of 3 s and 9 s → 3,582 ms and 9,029 ms, the excess being the earlier
+   call's argument-streaming lead (~0.6 s at worst). `time_updated` is the
+   harness's own completion stamp — within 5 ms of `state.time.end` for 19,089
+   of 19,126 parts, never more than 34 ms — so only the START of the window is
+   an inference. `tool_s` is now the **union** of those windows, not their sum:
+   parallel calls in one step overlap, and a sum bills the same seconds twice.
+3. **`stall_s` reads the same source** (it must, or a long call would be
+   subtracted twice) and compares against the running MAX end rather than the
+   previous window's end, since parallel calls finish out of order.
+4. **The shape guard (D12's room).** ≥10 calls whose median window is <50 ms
+   means the source has stopped measuring, and `tool_s`, `tool_question_s`,
+   `stall_s`, `stall_n`, `llm_active_s` all write `-` — absent evidence,
+   TOOL-78's `compactions` precedent — with a note on stderr saying why. They
+   degrade together because they read one source. Today's median call window is
+   1.0–2.0 s, 20× over the floor; the shape this replaces would have tripped it
+   on every day of the corpus.
+5. **What the corpus says now** (209 rows, `--backfill --update`):
+   `llm 112.7h → 99.8h`, `tool 48.2h → 80.0h`, `stall 17.4h → 0.0h`. All 406
+   "stalls" were tool calls with collapsed windows, and **no row now shows an
+   in-message gap no part covers**. The overnight S5 run reads
+   `wall 463m = llm 42m + tool 419m + stall 0m + idle 1m`, against D76's
+   `llm 55m + stall 402m` "hours of rate-limit backoff": 6.2 h of it is ONE
+   bash call's window — a tool call that waited for a human — and nothing in
+   the database says whether that wait was a permission dialog or a hung
+   command, so the row does not guess. D76's decision row carries the
+   correction.
+
+Selftest: 1174 checks pass (was 1155). The eleven new ones were **watched
+fail** against the pre-change collector — including the headline one, where a
+fixture holding 50 s of real execution reported `tool_s 0`. Two fixture
+sessions were added rather than editing `ses_statA`, whose hand-built spans
+still pin the arithmetic: `ses_statShape` writes tool parts the way the harness
+writes them today, laid out so each wrong derivation gives a different number
+(summing `state.time` → 0, summing row windows → 79, the union → 50), and
+`ses_statBlind` writes twelve calls whose window is a point, which must degrade
+to `-`. `ses_statA`'s own stall moves 35 → 34 s, the honest consequence of
+measuring its gap from a call window instead of a state stamp.
+
+**Not done, deliberately:** the five rows a `--backfill` would have written for
+sessions still in flight were deleted before committing — each of those agents
+cuts its own row at its own finish, and an add/add conflict on their land is
+not a cost this row gets to impose on them. Filed as TOOL-86.

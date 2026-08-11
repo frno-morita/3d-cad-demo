@@ -3613,11 +3613,21 @@ rm -rf "$FRAG_DIR"
 # harness's SQLite database by scripts/agent_stats.sh with `task.sh stats` as
 # the claim-aware wrapper. The fixture database below is built to EXACT
 # arithmetic: a 100 s session whose one assistant message spans 60 s and
-# contains 6.1 s of tool windows and one 35 s uncovered gap, so every derived
-# figure (llm 18 s, stall 35 s, idle 40 s, peak 42005) is a computed
+# contains 6.4 s of call windows and one 34.9 s uncovered gap, so every derived
+# figure (llm 18 s, stall 34 s, idle 40 s, peak 42005) is a computed
 # expectation, not a copied observation. Cases skip as a group when sqlite3 is
 # not installed -- CI's expected degrade, and exactly what `stats` itself
 # reports as exit 3 there.
+#
+# `ses_statA`'s parts are hand-built spans and stay that way: they pin the
+# ARITHMETIC. Two further sessions pin the SHAPE (TOOL-84), which is a
+# different claim and the one that failed silently for a week --
+# `ses_statShape` carries tool parts as the harness really writes them today
+# (a `state.time` window collapsed to 3 ms at completion, the true window in
+# the part row's own columns, and two calls dispatched in parallel), and
+# `ses_statBlind` carries a source that has stopped measuring at all
+# (`time_updated == time_created`), which must degrade to `-` rather than sum
+# to zero.
 #
 # `prt_claim` carries the claim receipts TOOL-77's attribution reads, and it
 # hangs off the USER message on purpose: every derived figure above is
@@ -3660,15 +3670,23 @@ else
         '{\"id\":\"claude-test\",\"variant\":\"default\"}', 'general',
         0.25, 2, 100, 0, 5000, 300, 1786400010000, 1786400020000),
        ('ses_statB', 'p1', NULL, '$STATS_PRIMARY', 'Fixture B',
-        NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400200000, 1786400230000),
+         NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400200000, 1786400230000),
+       ('ses_statShape', 'p1', NULL, '$STATS_PRIMARY', 'Fixture shape',
+         NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400400000, 1786400520000),
+       ('ses_statBlind', 'p1', NULL, '$STATS_PRIMARY', 'Fixture blind',
+         NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400600000, 1786400700000),
        ('ses_statElse', 'p1', NULL, '/somewhere/else', 'Not ours',
-        NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400300000, 1786400330000);
+         NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400300000, 1786400330000);
      INSERT INTO message VALUES
        ('msg_u1', 'ses_statA', 1786400001000, 1786400001000,
         '{\"role\":\"user\",\"time\":{\"created\":1786400001000}}'),
        ('msg_a1', 'ses_statA', 1786400002000, 1786400062000,
         '{\"role\":\"assistant\",\"time\":{\"created\":1786400002000,\"completed\":1786400062000},
-          \"tokens\":{\"input\":5,\"output\":400,\"reasoning\":5,\"cache\":{\"read\":40000,\"write\":2000}}}');
+          \"tokens\":{\"input\":5,\"output\":400,\"reasoning\":5,\"cache\":{\"read\":40000,\"write\":2000}}}'),
+       ('msg_s1', 'ses_statShape', 1786400400000, 1786400500000,
+        '{\"role\":\"assistant\",\"time\":{\"created\":1786400400000,\"completed\":1786400500000}}'),
+       ('msg_x1', 'ses_statBlind', 1786400601000, 1786400661000,
+        '{\"role\":\"assistant\",\"time\":{\"created\":1786400601000,\"completed\":1786400661000}}');
      INSERT INTO part VALUES
        ('prt_r', 'msg_a1', 'ses_statA', 1786400002100, 1786400002500,
         '{\"type\":\"reasoning\",\"time\":{\"start\":1786400002100,\"end\":1786400002500}}'),
@@ -3681,8 +3699,25 @@ else
        ('prt_e', 'msg_a1', 'ses_statA', 1786400046900, 1786400047100,
          '{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"error\",\"time\":{\"start\":1786400047000,\"end\":1786400047100}}}'),
        ('prt_claim', 'msg_u1', 'ses_statA', 1786400001500, 1786400001500,
-         '{\"type\":\"text\",\"text\":\"CLAIMED A by corona.20260810-221400-aaa then CLAIMED B by corona.20260810-200000-bbb then CLAIMED D by tester\"}');
+         '{\"type\":\"text\",\"text\":\"CLAIMED A by corona.20260810-221400-aaa then CLAIMED B by corona.20260810-200000-bbb then CLAIMED D by tester\"}'),
+       ('prt_s1', 'msg_s1', 'ses_statShape', 1786400401000, 1786400441000,
+         '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400440997,\"end\":1786400441000}}}'),
+       ('prt_s2', 'msg_s1', 'ses_statShape', 1786400402000, 1786400431000,
+         '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400430997,\"end\":1786400431000}}}'),
+       ('prt_s3', 'msg_s1', 'ses_statShape', 1786400451000, 1786400461000,
+         '{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400460997,\"end\":1786400461000}}}');
      INSERT INTO session_context_epoch VALUES ('ses_statA', 1);"
+  # ses_statBlind: twelve calls whose window is a POINT -- the shape guard's
+  # trigger, and the one future this file cannot rule out (a harness that
+  # stops bumping time_updated). Generated rather than typed so the count sits
+  # visibly above TOOL_SHAPE_MIN_CALLS instead of being counted by hand.
+  sqlite3 "$STATSDB" \
+    "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+     WITH RECURSIVE i(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM i WHERE k < 12)
+     SELECT 'prt_x' || k, 'msg_x1', 'ses_statBlind', 1786400601000 + k * 1000, 1786400601000 + k * 1000,
+       '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":'
+       || (1786400601000 + k * 1000) || ',\"end\":' || (1786400601000 + k * 1000) || '}}}'
+     FROM i;"
   export AURORA_OPENCODE_DB="$STATSDB"
   row_val() { awk -F'\t' -v k="$1" '$1==k{print $2; exit}' "$2"; }
 
@@ -3704,11 +3739,11 @@ else
   STATS_ROW="$STATS_ROWS/ses_statA.tsv"
   expect_file "$STATS_ROW" "the row lands under .aurora/stats.d/"
   expect_eq "$(row_val wall_s "$STATS_ROW")" "100" "wall_s: time_updated - time_created"
-  expect_eq "$(row_val tool_s "$STATS_ROW")" "6" "tool_s: 5 s bash + 1 s question + 0.1 s read, floored"
+  expect_eq "$(row_val tool_s "$STATS_ROW")" "6" "tool_s: call windows 5.1 s bash + 1.1 s question + 0.2 s read, floored"
   expect_eq "$(row_val tool_question_s "$STATS_ROW")" "1" "tool_question_s breaks out the user's thinking"
-  expect_eq "$(row_val stall_s "$STATS_ROW")" "35" "stall_s: the one >=30 s uncovered in-span gap"
+  expect_eq "$(row_val stall_s "$STATS_ROW")" "34" "stall_s: the one >=30 s gap no call window covers"
   expect_eq "$(row_val stall_n "$STATS_ROW")" "1" "stall_n counts it once"
-  expect_eq "$(row_val llm_active_s "$STATS_ROW")" "18" "llm_active_s = span 60 - tool 6.1 - stall 35, floored"
+  expect_eq "$(row_val llm_active_s "$STATS_ROW")" "18" "llm_active_s = span 60 - tool 6.4 - stall 34.9, floored"
   expect_eq "$(row_val idle_s "$STATS_ROW")" "40" "idle_s = wall 100 - span 60"
   expect_eq "$(row_val peak_context "$STATS_ROW")" "42005" "peak_context = input + cache read + cache write"
   expect_eq "$(row_val tokens_output "$STATS_ROW")" "500" "session-aggregate tokens come from the session row"
@@ -3722,6 +3757,49 @@ else
   expect_eq "$(row_val model "$STATS_ROW")" "claude-test" "model unwraps the JSON id"
   expect_eq "$(row_val variant "$STATS_ROW")" "max" "variant rides along"
   expect_eq "$(row_val task "$STATS_ROW")" "-" "no claim, no task attribution"
+
+  # TOOL-84: the shape, which is a different assertion from the arithmetic
+  # above. `ses_statShape` is written the way the harness writes tool parts
+  # today -- the `state.time` window collapsed to 3 ms because its start stamp
+  # is stamped at completion, the real window in the part row's own columns --
+  # and its three calls are laid out so that each wrong derivation gives a
+  # different, recognisable number: summing `state.time` gives 0 (the defect
+  # this row fixes: 217 live calls summed to 16.9 s), summing the row windows
+  # gives 79 (40 + 29 + 10, double-billing the two parallel calls), and the
+  # union gives 50.
+  SHAPE_ROW="$STATS_ROWS/ses_statShape.tsv"
+  run_as - stats ses_statShape
+  expect_status 0 "a session in today's part shape cuts a row"
+  expect_eq "$(row_val tool_calls "$SHAPE_ROW")" "3" "three calls, two of them dispatched in parallel"
+  expect_eq "$(row_val tool_s "$SHAPE_ROW")" "50" \
+    "tool_s reads the part row's own window, not state.time (which sums to 0.009 s here)"
+  expect_ne "$(row_val tool_s "$SHAPE_ROW")" "79" \
+    "and unions the parallel pair rather than billing their overlap twice"
+  expect_eq "$(row_val stall_s "$SHAPE_ROW")" "0" \
+    "a 29 s call finishing inside a 40 s one opens no gap: the running max covers it"
+  expect_eq "$(row_val llm_active_s "$SHAPE_ROW")" "50" \
+    "llm_active_s = span 100 - tool 50 - stall 0: execution is no longer billed as generation"
+  expect_eq "$(row_val idle_s "$SHAPE_ROW")" "20" "idle_s = wall 120 - span 100, untouched by any of it"
+
+  # TOOL-84, the degrade (D12's room, and TOOL-78's `compactions` precedent):
+  # a source that has stopped measuring must say so. Twelve calls whose window
+  # is a point is what a harness that stops bumping `time_updated` looks like,
+  # and 0 s of tool time is exactly the answer that made this row necessary.
+  BLIND_ROW="$STATS_ROWS/ses_statBlind.tsv"
+  run_as - stats ses_statBlind
+  expect_status 0 "an unreadable part shape still cuts a row"
+  expect_eq "$(row_val tool_calls "$BLIND_ROW")" "12" "the calls are counted -- they happened"
+  expect_eq "$(row_val tool_s "$BLIND_ROW")" "-" "but tool_s is '-' (absent evidence), never 0"
+  expect_eq "$(row_val tool_question_s "$BLIND_ROW")" "-" "and so is the question breakout"
+  expect_eq "$(row_val stall_s "$BLIND_ROW")" "-" \
+    "and stall_s, which reads the same windows: an unreadable window is not evidence of waiting"
+  expect_eq "$(row_val stall_n "$BLIND_ROW")" "-" "and its count"
+  expect_eq "$(row_val llm_active_s "$BLIND_ROW")" "-" \
+    "and llm_active_s stops subtracting a number that is not there"
+  expect_eq "$(row_val wall_s "$BLIND_ROW")" "100" "what the session row measures is unaffected"
+  expect_eq "$(row_val idle_s "$BLIND_ROW")" "40" "so is idle_s = wall 100 - span 60"
+  expect_out "median window" "the cut says why it degraded"
+  expect_out "tool -" "and the pasted summary block shows the sentinel, not 0m00s"
 
   # TOOL-78: the table is younger than some databases, and its ABSENCE used
   # to reach the row as 0 -- the same value a session that never compacted
@@ -3778,7 +3856,7 @@ else
   rm -rf "$STATS_ROWS"
   run_as - stats --backfill
   expect_status 0 "backfill over the fixture database"
-  expect_out "2 row(s) written" "writes the two top-level sessions of THIS project"
+  expect_out "4 row(s) written" "writes the four top-level sessions of THIS project"
   expect_file "$STATS_ROWS/ses_statA.tsv" "the full session's row"
   expect_file "$STATS_ROWS/ses_statB.tsv" "the empty session's row"
   expect_no_file "$STATS_ROWS/ses_statChild.tsv" "no row for the subagent"
@@ -3799,14 +3877,19 @@ else
   expect_eq "$(row_val task "$STATS_ROWS/ses_statB.tsv")" "-" \
     "a session that claimed nothing stays unattributed, honestly"
   run_as - stats --backfill
-  expect_out "0 row(s) written, 2 existing kept" "a second backfill rewrites nothing"
+  expect_out "0 row(s) written, 4 existing kept" "a second backfill rewrites nothing"
   run_as - stats --backfill --update
-  expect_out "2 row(s) written" "--update rewrites them"
+  expect_out "4 row(s) written" "--update rewrites them"
   expect_eq "$(row_val task "$STATS_ROWS/ses_statA.tsv")" "A,D" \
     "and re-derives the same attribution: --update over an attributed corpus is idempotent"
   run_as - stats --report
   expect_status 0 "the report renders"
-  expect_out "2 session(s)" "and totals the rows (subagents folded in)"
+  expect_out "4 session(s)" "and totals the rows (subagents folded in)"
+  # TOOL-84: a row whose windows were unreadable must not be averaged in as a
+  # session that spent no time generating -- the report says how many it left
+  # out, which is the same refusal the row file makes.
+  expect_out_re "row\(s\) carry no readable call windows" \
+    "and names the rows it excluded from the llm total rather than counting them as zero"
   # TOOL-78: the column ORDER is the assertion. Leading with wall reads a
   # session that stalled 9 h on rate limits as nine hours of work, so effort
   # (llm) leads the time block and elapsed (wall) trails it.
