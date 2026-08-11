@@ -1681,7 +1681,31 @@ impl App {
     /// file — so [`App::perform`] carries it out and ends it. What comes back is
     /// what `perform` refused with, if it did — see [`App::settle`] for why the
     /// refusal rides the return value rather than the session.
+    ///
+    /// **It also carries the one document fact input resolution needs** (`1.7`):
+    /// the display unit an unsuffixed length is typed in. `Session` holds no
+    /// `Document` on purpose, so the fact is pushed in here, per event — see the
+    /// comment on the assignment for why that beats telling it at each of the
+    /// four places a document's unit can change.
     fn dispatch(&mut self, event: CommandEvent) -> Option<String> {
+        // The session reads an unsuffixed typed length in the document's
+        // display unit (`1.7`), and this is where it is told what that unit is:
+        // the one path in the app that hands *text* to the parser.
+        //
+        // **Read from the document per event, not cached and not pushed**, for
+        // [`App::draw_curves`]'s reason one layer up: the unit is a `Document`
+        // fact, so undo, a load, `newDocument` and the `Units` command each
+        // change it by replacing or editing the `Snapshot`, and a session told
+        // at those four sites would be four places to remember and one silent
+        // 1000x error the day a fifth appears. One assignment per keystroke
+        // costs nothing measurable beside parsing the line it precedes.
+        //
+        // [`App::answer`] deliberately does not do this: a click arrives as an
+        // `Answer` in metres, already resolved, with no text and no unit to
+        // read it in.
+        self.session
+            .set_display_unit(self.state.document.display_unit());
+
         let App {
             session,
             state,
@@ -2620,6 +2644,11 @@ impl App {
     ///
     /// A successful change says nothing, for [`Aurora::undo`]'s reason: the
     /// panel visibly re-reads, and `message` would overwrite the prompt label.
+    ///
+    /// **Typed input follows the new unit from the next keystroke on** (`1.7`)
+    /// with nothing to do here: [`App::dispatch`] hands the session the
+    /// document's unit on every event, so this arm changes the document and the
+    /// input layer follows, exactly as it does after an undo or a load.
     fn apply_display_unit(&mut self, keyword: &str) -> Option<String> {
         let Some(unit) = Unit::parse(keyword) else {
             // The session resolved the keyword against the prompt's own list,

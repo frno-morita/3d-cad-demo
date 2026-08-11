@@ -931,6 +931,18 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       abbreviated option keys. See the `1.1` section for the coroutine shape the
       Phase 3 tools have to drive, and for the undo seam left at
       `Session::finish`
+  - [x] **`1.7` a bare number is read in the display unit** — `parser.rs`,
+        `session.rs`, `wasm_api.rs`. Done 2026-08-11. `1.6` made the unit
+        visible and left typed bare input in metres, so a millimetre document
+        still turned `3500` into a 3.5 km wall. The parser now **tags** every
+        length it lexes — `crate/src/command/parser.rs#pub enum Length`, one
+        case per component, polar distance and bare number — and the session
+        resolves the untagged ones against a unit it is *told*
+        (`crate/src/command/session.rs#pub fn set_display_unit`), which is the
+        fourth resolution its module header owed the parser. Storage stays
+        metres; `Session` still holds no `Document`. See `PLAN.d/1.7.md` for
+        the three sub-decisions: the tag as a type, the per-event telling, and
+        `Expect::Number` settled as a length prompt.
 - [x] `history.rs` — undo/redo, **one record per completed command** (Rhino
       semantics). Coarse snapshots in a capped ring buffer. Done
       2026-08-07 (`1.2`), 16 tests, 19 mutations caught.

@@ -1,14 +1,20 @@
 //! Modal command state machine (`Idle | AwaitingPoint | AwaitingNumber | ...`)
 //! driven by `CommandEvent` and emitting `PromptState`. Owned by task `1.1`.
 //!
-//! [`super::parser`] answers "what shape did the user type?" and refuses three
-//! resolutions on purpose. This module performs all three, because it is the
+//! [`super::parser`] answers "what shape did the user type?" and refuses four
+//! resolutions on purpose. This module performs all four, because it is the
 //! layer that holds the state each one needs:
 //!
 //! - **Relative points** resolve against [`Session::last_point`].
 //! - **CPlane points** resolve through the active [`CPlane`].
 //! - **Abbreviated option keys** resolve against the running command's option
 //!   list, via [`super::registry::Registry::resolve_option`].
+//! - **Unsuffixed lengths** resolve against [`Session::display_unit`] (`1.7`):
+//!   `3500` under a millimetre document is 3.5 m, while `3500mm` is *already*
+//!   3.5 m and must not be scaled again. Which is which is the parser's
+//!   [`Length`] tag; the unit is [`Session::set_display_unit`]'s, **told** to
+//!   this module rather than read from a `Document` it deliberately does not
+//!   hold — see "The session does not run commands" below.
 //!
 //! ## The session does not run commands
 //!
@@ -56,9 +62,10 @@
 //!   commands; doing that needs a session stack, and a stack that has to
 //!   unwind correctly is not something to bolt on beside an untested one.
 
-use super::parser::{self, Angle, Frame, Origin, ParseError, ParsedInput};
+use super::parser::{self, Angle, Frame, Length, Origin, ParseError, ParsedInput};
 use super::registry::{CommandId, Match, Registry, Resolution};
 use crate::cplane::CPlane;
+use crate::model::unit::Unit;
 use glam::DVec3;
 use std::fmt;
 
@@ -108,7 +115,25 @@ impl fmt::Display for Mode {
 pub enum Expect {
     /// A point, in any frame or origin the parser recognises.
     Point,
-    /// A bare number.
+    /// A bare number, read as a **length**: an unsuffixed answer is in the
+    /// document's display unit, so `3500` under a millimetre document answers
+    /// 3.5 (`1.7`).
+    ///
+    /// **A length, not "a number", and that is a decision** (`1.7`'s brief asks
+    /// for it). Every prompt in the crate that asks for one asks for a length —
+    /// `Height` (`boxes.rs`), `Radius` and `Diameter` (`circle.rs`), the
+    /// extrusion distance (`extrude_crv.rs`) — so scaling them is right for
+    /// every producer that exists, and *not* scaling them is the 1000x trap the
+    /// `1.6`/`1.7` family exists to close.
+    ///
+    /// A count (`Number of copies`, an array's divisions) is a different
+    /// question and arrives as a **new variant** rather than by relaxing this
+    /// one, which is the additive change (**D12**): a new `Expect` is an
+    /// in-crate compile error at [`Expect::mode`] and at the resolution match in
+    /// [`Session::input_active`], so whoever adds it is asked where it stands on
+    /// unit scaling. Widening this variant to mean "either" would instead make
+    /// every existing length prompt silently ambiguous. Nothing asks for a count
+    /// today, so nothing is built for one today.
     Number,
     /// Keywords only.
     Keyword,
@@ -217,11 +242,14 @@ impl Prompt {
 /// An answer to a [`Prompt`], fully resolved.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
-    /// A point in **world** coordinates, f64. Frame and origin are already
-    /// applied, so the caller never sees `Frame` or `Origin` — that is the whole
-    /// point of routing input through here.
+    /// A point in **world** coordinates, f64 metres. Frame, origin and the
+    /// display unit are already applied, so the caller never sees `Frame`,
+    /// `Origin` or [`Length`] — that is the whole point of routing input
+    /// through here.
     Point(DVec3),
-    /// A bare number, in whatever unit the prompt asked for.
+    /// A bare number in **metres**, whether it was typed with a unit suffix or
+    /// read in the document's display unit (`1.7`). See [`Expect::Number`] for
+    /// why every such answer is a length.
     Number(f64),
     /// A keyword, in the prompt's canonical spelling rather than as typed.
     Keyword(String),
@@ -338,6 +366,22 @@ pub enum SessionError {
     NoLastPoint,
     /// `<45` with no distance. Valid input, no meaning yet — see the module docs.
     AngleWithoutDistance,
+    /// A length that is finite as typed and not finite in metres: `1e308` under
+    /// a kilometre document (`1.7`).
+    ///
+    /// The parser makes this same check after its own multiply and reports
+    /// [`ParseError::NotFinite`]; it cannot make *this* one, because the factor
+    /// comes from the display unit it must not see. Refused rather than clamped,
+    /// for `parser`'s reason: every comparison in `kernel::tol` is false for a
+    /// non-finite operand, so such a coordinate does not fail loudly, it
+    /// quietly fails every same-ness test downstream.
+    ///
+    /// The magnitude and unit are carried as text, already composed, so this
+    /// enum keeps the `Eq` its callers compare it with.
+    LengthOutOfRange {
+        /// The magnitude as typed, with the unit it was read in: `1e308km`.
+        text: String,
+    },
 }
 
 impl fmt::Display for SessionError {
@@ -368,6 +412,9 @@ impl fmt::Display for SessionError {
             }
             Self::NoLastPoint => f.write_str("a relative point needs a previous point"),
             Self::AngleWithoutDistance => f.write_str("an angle alone needs a distance"),
+            Self::LengthOutOfRange { text } => {
+                write!(f, "`{text}` is too large to be a length")
+            }
         }
     }
 }
@@ -425,14 +472,16 @@ struct Active {
 
 /// The modal command line.
 ///
-/// Owns the registry, the active construction plane and the last point, because
-/// those are exactly the three pieces of state input resolution needs. It does
-/// **not** own a `Document`: the caller applies changes, which is what keeps this
-/// whole module testable without one.
+/// Owns the registry, the active construction plane, the last point and the
+/// display unit, because those are exactly the four pieces of state input
+/// resolution needs. It does **not** own a `Document`: the caller applies
+/// changes and tells this module the one document fact resolution needs, which
+/// is what keeps the whole module testable without one.
 #[derive(Clone, Debug)]
 pub struct Session {
     registry: Registry,
     cplane: CPlane,
+    display_unit: Unit,
     active: Option<Active>,
     last_command: Option<CommandId>,
     last_point: Option<DVec3>,
@@ -442,15 +491,22 @@ pub struct Session {
 }
 
 impl Session {
-    /// A session over `registry`, idle, on the world CPlane.
+    /// A session over `registry`, idle, on the world CPlane, reading unsuffixed
+    /// lengths in metres.
     ///
     /// The plane is a plain [`CPlane`] rather than an `Option`: `Frame::Cplane`
     /// with no plane set means the world plane, and `CPlane::world()` *is* that,
     /// so there is no "unset" case to handle.
+    ///
+    /// Metres for the same reason (`Unit::default()`, the storage unit): a
+    /// session nobody has told anything reads a bare number exactly as every
+    /// kernel convention does, so a caller that never calls
+    /// [`Session::set_display_unit`] gets the behaviour that predates `1.7`.
     pub fn new(registry: Registry) -> Self {
         Self {
             registry,
             cplane: CPlane::world(),
+            display_unit: Unit::default(),
             active: None,
             last_command: None,
             last_point: None,
@@ -474,6 +530,32 @@ impl Session {
     /// tool that works on a face's plane, come through here.
     pub fn set_cplane(&mut self, cplane: CPlane) {
         self.cplane = cplane;
+    }
+
+    /// The unit an **unsuffixed** typed length is read in.
+    ///
+    /// Metres until told otherwise. This is a mirror of a `Document` fact (D8),
+    /// never the authority for it: storage stays metres (invariant 5), and this
+    /// is applied at input resolution only.
+    pub const fn display_unit(&self) -> Unit {
+        self.display_unit
+    }
+
+    /// Tell the session which unit unsuffixed lengths are typed in (`1.7`).
+    ///
+    /// **Told, not looked up**, and that is the load-bearing half. The unit
+    /// lives in the `Document`, which this module deliberately does not hold —
+    /// the split that lets every rule here be tested with no model, no renderer
+    /// and no browser (see the module docs). The boundary that *does* hold the
+    /// document (`wasm_api.rs`) passes the fact in; a `Document` reference here
+    /// would buy the same answer and cost that testability.
+    ///
+    /// Idempotent and cheap, so a caller may set it before every event rather
+    /// than tracking the ways a document's unit can change — undo, a load, a new
+    /// document and the `Units` command are all of them today, and a producer
+    /// that read it once would have to be told about each.
+    pub fn set_display_unit(&mut self, unit: Unit) {
+        self.display_unit = unit;
     }
 
     /// The last point resolved, in world coordinates. What `r5,0` measures from.
@@ -704,8 +786,14 @@ impl Session {
                     text: text.trim().to_string(),
                 }),
             },
-            ParsedInput::Number(value) => match expect {
-                Expect::Number => self.answer(Answer::Number(value)),
+            ParsedInput::Number(length) => match expect {
+                // A length prompt, always: see `Expect::Number`, which records
+                // why a count is a new variant rather than a widening of this
+                // one.
+                Expect::Number => match self.metres(length) {
+                    Ok(metres) => self.answer(Answer::Number(metres)),
+                    Err(error) => self.reject(error),
+                },
                 // A number at a point prompt is a length along a locked
                 // direction. There is no direction yet -- see the module docs.
                 _ => self.reject(SessionError::Unexpected {
@@ -781,7 +869,62 @@ impl Session {
         }
     }
 
-    /// Turn typed components into a world point.
+    /// One typed length in metres, reading an unsuffixed magnitude in the
+    /// display unit (`1.7`).
+    ///
+    /// **Only what the parser did not already convert.** `3500mm` left the lexer
+    /// as 3.5 m tagged [`Length::Metres`]; scaling that again under a millimetre
+    /// document would make it 3.5 mm, which is the double conversion the tag
+    /// exists to prevent. `Length::metres_in` is the one place that branch is
+    /// written.
+    ///
+    /// Finiteness is re-checked here for the reason `parser::length_number`
+    /// re-checks after *its* multiply: `1e308` is a finite number that a
+    /// kilometre document makes infinite, and a non-finite coordinate defeats
+    /// every comparison in `kernel::tol` instead of failing loudly.
+    fn metres(&self, length: Length) -> Result<f64, SessionError> {
+        let metres = length.metres_in(self.display_unit);
+        match metres.is_finite() {
+            true => Ok(metres),
+            // `{:?}` rather than `{}` for the magnitude: `Display` writes an
+            // f64 in full decimal, so the one number that reaches this arm
+            // would be echoed back as 309 digits. `Debug` is the shortest form
+            // that round-trips -- `1e308`, and `3.5` where that is what was
+            // typed -- which is exactly what a message quoting the input wants.
+            false => Err(SessionError::LengthOutOfRange {
+                text: format!(
+                    "{:?}{}",
+                    length.magnitude(),
+                    self.display_unit.abbreviation()
+                ),
+            }),
+        }
+    }
+
+    /// Turn typed components into a world point: the display unit first, then
+    /// the frame and origin.
+    ///
+    /// The order matters and is not arbitrary. A CPlane rotation and a relative
+    /// offset are both linear, so scaling after would give the same numbers
+    /// today — but the scale belongs to the *input*, not to the geometry, and
+    /// applying it before [`Session::place`] keeps every metre that reaches the
+    /// frame math a real metre. Invariant 5 stays a property of one function.
+    fn resolve_point(
+        &self,
+        coords: [Length; 3],
+        frame: Frame,
+        origin: Origin,
+    ) -> Result<DVec3, SessionError> {
+        let metres = DVec3::new(
+            self.metres(coords[0])?,
+            self.metres(coords[1])?,
+            self.metres(coords[2])?,
+        );
+        self.place(metres, frame, origin)
+    }
+
+    /// Place a point already in metres, in the frame and origin it was typed
+    /// with.
     ///
     /// Four cases, and the two relative ones are why this is not just a call to
     /// `CPlane::to_world`:
@@ -800,12 +943,7 @@ impl Session {
     /// rotation without the translation — subtracting the origin back off
     /// `to_world` would give the same vector in exact arithmetic but lose
     /// precision at site scale, where the origin is large and the delta is not.
-    fn resolve_point(
-        &self,
-        coords: DVec3,
-        frame: Frame,
-        origin: Origin,
-    ) -> Result<DVec3, SessionError> {
+    fn place(&self, coords: DVec3, frame: Frame, origin: Origin) -> Result<DVec3, SessionError> {
         match origin {
             Origin::Absolute => Ok(match frame {
                 Frame::World => coords,
@@ -824,19 +962,25 @@ impl Session {
 
     /// A distance and an angle are a point in the frame's own XY plane: the angle
     /// is measured from the frame's X axis, counter-clockwise about its Z. So
-    /// polar input is [`Session::resolve_point`] with the components worked out
-    /// first, and `z = 0` means "on the frame's plane" exactly as a 2-D
-    /// coordinate does.
+    /// polar input is [`Session::place`] with the components worked out first,
+    /// and `z = 0` means "on the frame's plane" exactly as a 2-D coordinate
+    /// does.
+    ///
+    /// The distance is a length like any other, so it is resolved through the
+    /// display unit before the angle is applied (`1.7`): `5000<45` under a
+    /// millimetre document is 5 m at 45 degrees. The angle is not — degrees are
+    /// degrees, whatever the document presents lengths in.
     fn resolve_polar(
         &self,
-        distance: f64,
+        distance: Length,
         angle: Angle,
         frame: Frame,
         origin: Origin,
     ) -> Result<DVec3, SessionError> {
+        let distance = self.metres(distance)?;
         let (sin, cos) = angle.radians().sin_cos();
         let local = DVec3::new(distance * cos, distance * sin, 0.0);
-        self.resolve_point(local, frame, origin)
+        self.place(local, frame, origin)
     }
 
     fn start(&mut self, id: CommandId) -> Reply {
@@ -972,6 +1116,21 @@ mod tests {
 
     fn close(a: DVec3, b: DVec3) -> bool {
         (a - b).length() <= 1e-12 * a.length().max(b.length()).max(1.0)
+    }
+
+    /// Relative comparison for a converted length: no imperial factor is a power
+    /// of two and the metric ones are powers of *ten*, so exact equality would
+    /// assert f64 rounding rather than the conversion (`model/unit.rs`'s own
+    /// test convention).
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    fn answered_number(session: &mut Session, text: &str) -> f64 {
+        match input(session, text) {
+            Reply::Answered(Answer::Number(value)) => value,
+            other => panic!("`{text}` should answer with a number, got {other:?}"),
+        }
     }
 
     // -- resolution: the four frame/origin combinations --------------------
@@ -1160,6 +1319,150 @@ mod tests {
             point,
             DVec3::new(FRAC_PI_2.cos(), FRAC_PI_2.sin(), 0.0)
         ));
+    }
+
+    // -- the display unit (`1.7`) ------------------------------------------
+
+    /// A session told `unit`, running `Line`, at a number prompt.
+    fn number_prompt(unit: Unit) -> Session {
+        let mut session = session();
+        session.set_display_unit(unit);
+        assert!(matches!(input(&mut session, "Line"), Reply::Started(_)));
+        assert!(session.ask(Prompt::number("Height")));
+        session
+    }
+
+    #[test]
+    fn an_unsuffixed_length_is_read_in_the_display_unit() {
+        // The trap the `1.6`/`1.7` family exists to close: an architect working
+        // in millimetres types 3500 for a wall and gets 3.5 m, not 3.5 km.
+        let mut session = number_prompt(Unit::Millimetre);
+        let height = answered_number(&mut session, "3500");
+        assert!(near(height, 3.5), "3500 mm answered {height} m");
+    }
+
+    #[test]
+    fn a_suffixed_length_is_not_converted_twice() {
+        // `3500mm` is already 3.5 m when it leaves the parser. Scaling it again
+        // under a millimetre document would answer 0.0035 -- three orders of
+        // magnitude, silently, and the whole reason `Length` carries a tag.
+        let mut session = number_prompt(Unit::Millimetre);
+        let suffixed = answered_number(&mut session, "3500mm");
+        assert!(near(suffixed, 3.5), "3500mm answered {suffixed} m");
+        // And a suffix in a *different* unit from the document's is that unit,
+        // not a second reading of the document's.
+        assert!(session.ask(Prompt::number("Height")));
+        let metres = answered_number(&mut session, "2m");
+        assert!(near(metres, 2.0), "2m answered {metres} m");
+    }
+
+    /// The rule as a property over every unit rather than as the millimetre
+    /// example: typing a bare magnitude under unit U is typing that magnitude
+    /// suffixed `U` under any document at all.
+    #[test]
+    fn a_bare_number_means_the_same_as_the_same_number_suffixed() {
+        for unit in Unit::ALL {
+            let bare = answered_number(&mut number_prompt(unit), "3500");
+            let suffixed = answered_number(
+                &mut number_prompt(Unit::Metre),
+                &format!("3500{}", unit.abbreviation()),
+            );
+            assert!(near(bare, suffixed), "{unit:?}: {bare} vs {suffixed}");
+        }
+    }
+
+    #[test]
+    fn point_components_and_polar_distances_scale_and_angles_do_not() {
+        let mut session = session();
+        session.set_display_unit(Unit::Millimetre);
+        awaiting_point(&mut session);
+        // World frame throughout, so the assertion is about the unit and not
+        // about the CPlane resolution the tests above already pin.
+        let point = answered_point(&mut session, "w1200,600");
+        assert!(close(point, DVec3::new(1.2, 0.6, 0.0)), "{point}");
+
+        // Per number, not per line: the suffixed component is metres already,
+        // the bare one is millimetres, and they land on the same point.
+        assert!(session.ask(Prompt::point("End of line")));
+        let mixed = answered_point(&mut session, "w1.2m,600");
+        assert!(close(mixed, DVec3::new(1.2, 0.6, 0.0)), "{mixed}");
+
+        // A polar distance is a length; the angle is degrees whatever the
+        // document presents lengths in.
+        assert!(session.ask(Prompt::point("End of line")));
+        let polar = answered_point(&mut session, "w5000<90");
+        assert!(close(polar, DVec3::new(0.0, 5.0, 0.0)), "{polar}");
+    }
+
+    #[test]
+    fn a_relative_offset_scales_with_the_display_unit() {
+        let mut session = session();
+        session.set_display_unit(Unit::Millimetre);
+        session.set_last_point(DVec3::new(1.0, 2.0, 3.0));
+        awaiting_point(&mut session);
+        let point = answered_point(&mut session, "rw5000,0,0");
+        assert!(close(point, DVec3::new(6.0, 2.0, 3.0)), "{point}");
+    }
+
+    /// The change must be invisible until someone sets another unit: storage is
+    /// metres (invariant 5), the default display unit is the storage unit, and a
+    /// session nobody told anything is the one every other test here uses.
+    #[test]
+    fn a_metre_document_reads_every_input_exactly_as_it_did_before() {
+        let mut session = session();
+        assert_eq!(session.display_unit(), Unit::Metre);
+        awaiting_point(&mut session);
+        assert_eq!(
+            answered_point(&mut session, "w1,2,3"),
+            DVec3::new(1.0, 2.0, 3.0)
+        );
+        for (text, value) in [("3.5", 3.5), ("-2", -2.0), ("3500mm", 3.5)] {
+            assert!(session.ask(Prompt::number("Height")));
+            let answered = answered_number(&mut session, text);
+            assert!(near(answered, value), "`{text}` -> {answered}");
+        }
+    }
+
+    #[test]
+    fn the_display_unit_is_told_and_read_back() {
+        // Told, never looked up: there is no `Document` here to look it up in,
+        // which is what keeps this module testable without a model.
+        let mut session = session();
+        for unit in Unit::ALL {
+            session.set_display_unit(unit);
+            assert_eq!(session.display_unit(), unit);
+        }
+    }
+
+    /// A length finite as typed and infinite in metres is refused, not clamped:
+    /// `kernel::tol`'s comparisons are all false for a non-finite operand, so
+    /// such a coordinate does not fail loudly, it fails every same-ness test
+    /// downstream. The parser makes this check after its own multiply; this is
+    /// the same rule at the layer that knows the factor.
+    #[test]
+    fn a_length_that_overflows_its_display_unit_is_refused() {
+        let mut counting = number_prompt(Unit::Kilometre);
+        assert_eq!(
+            input(&mut counting, "1e308"),
+            Reply::Rejected(SessionError::LengthOutOfRange {
+                text: "1e308km".to_string()
+            })
+        );
+        // Refused without losing the question, like every other rejection.
+        assert_eq!(counting.mode(), Mode::AwaitingNumber);
+        assert!(counting.prompt_state().error.is_some());
+
+        // The same rule inside a point, where the refusal comes from a
+        // component rather than from the whole input.
+        let mut placing = session();
+        placing.set_display_unit(Unit::Kilometre);
+        awaiting_point(&mut placing);
+        assert!(matches!(
+            input(&mut placing, "w1,1e308"),
+            Reply::Rejected(SessionError::LengthOutOfRange { .. })
+        ));
+        assert_eq!(placing.mode(), Mode::AwaitingPoint);
+        assert_eq!(placing.last_point(), None, "a refused input moved it");
     }
 
     // -- modality ----------------------------------------------------------
