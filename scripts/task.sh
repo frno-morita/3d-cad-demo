@@ -152,17 +152,29 @@ Session log: SESSIONS.d/<utc>-<session id>.md -- ONE file per session (D68),
              minted by `log path`, rendered newest-first by `log`.
              SESSIONS.md is frozen history and takes no new entries.
 
+Workspaces:  ../aurora-work/<id> -- each session works in its OWN worktree
+             (D75), detached at the integration line's board tip: private
+             tree, private index, shared build cache. `done` -> `commit`
+             (whole tree) -> `land` (fast-forward push; rebase-and-regate on
+             a lost race) -> `workspace remove`. The primary checkout is the
+             user's; `sync` fast-forwards it to the landed line.
+
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
   scripts/task.sh mint <task|idea> [who]    # allocate the next TOOL-<n> / IDEA-<n>
   scripts/task.sh status                    # full board
   scripts/task.sh next                      # tasks claimable right now
   scripts/task.sh claim <id> [who]          # atomically claim a task
+  scripts/task.sh workspace <id> [who]      # create/attach the task's worktree (D75)
+  scripts/task.sh workspace list            # every workspace and its state
+  scripts/task.sh workspace remove <id>     # retire a landed, clean workspace
   scripts/task.sh done <id> [who]           # verify (D23-scoped legs) then complete
   scripts/task.sh done <id> --wait [secs]   # re-verify while the break is outside your claim
   scripts/task.sh done <id> --force <why>   # complete despite failing verify
   scripts/task.sh release <id> [who]        # abandon a claim
-  scripts/task.sh commit <id> [who] -m "..." # the finishing commit (D59)
+  scripts/task.sh commit <id> [who] -m "..." # the finishing commit (whole tree, D75)
+  scripts/task.sh land <id> [who]           # publish to the integration line (D75)
+  scripts/task.sh sync                      # fast-forward the primary to the line
   scripts/task.sh log [n]                   # render the session log, newest first (D68)
   scripts/task.sh log path [who]            # mint the path for THIS session's entry
   scripts/task.sh show <id>                 # deps, files, title, state
@@ -180,11 +192,14 @@ Exit codes:
   4  `done` refused, but the break is NOT yours: every file named by the
      failing leg belongs to another LIVE claim. Wait it out with --wait, or
      loop on this code. Never --force it -- that marker means an overridden
-     red gate, not bad timing (TOOL-47).
+     red gate, not bad timing (TOOL-47). PRIMARY/shared tree only: in a
+     workspace no neighbour's edit is in your tree, so every red is yours
+     to read and --wait is refused (D75).
   5  `done` refused red in NOBODY'S files: every file the failing leg names
      is outside your claim AND outside every live claim, so it is either a
      neighbour's in-flight tree or your own cross-file break -- read the
      log. --wait covers the first; --force covers neither (TOOL-63).
+     Primary/shared tree only, like exit 4.
 EOF
   return 0
 }
@@ -539,8 +554,13 @@ board_sync() {
   # loser's fetch fail transiently (measured: four concurrent mints left three
   # dead at the first fetch). Five attempts spans any plausible pile-up; a
   # board that is actually gone still dies, just 2s later.
+  # Two refspecs, one fetch: the coordination namespace, and the board's copy
+  # of every branch -- the integration line workspaces base on and land into
+  # (D75). The remote holds no refs/aurora/heads/*, so the two mappings cannot
+  # collide inside the tracking buffer.
   while ! git -C "$ROOT" fetch --quiet --prune "$BOARD_REMOTE" \
-      "+refs/aurora/*:$BOARD_TRACK/*" 2>"$err"; do
+      "+refs/aurora/*:$BOARD_TRACK/*" \
+      "+refs/heads/*:$BOARD_TRACK/heads/*" 2>"$err"; do
     tries=$(( tries + 1 ))
     if [[ "$tries" -ge 5 ]]; then
       board_die "fetch failed" "$err"
@@ -573,6 +593,7 @@ board_sync() {
   done < <(git -C "$ROOT" for-each-ref "$BOARD_TRACK/ids/*" \
              --format='%(objectname) %(refname)')
   BOARD_SYNCED=1
+  load_board_done_ids
   return 0
 }
 
@@ -639,9 +660,157 @@ board_delete_ref() { # board_delete_ref <refname>
   return 0
 }
 
+# ------------------------------------------- workspaces + the integration line
+#
+# Stage B of MIGRATION.md (D75). Each agent session works in its OWN worktree
+# under ../aurora-work/<id>, detached at the integration branch's board tip.
+# That gives it a private working tree and a private index, which is what
+# retires the whole shared-mutable-state protocol: D35 (crate-wide fmt bans),
+# D45 (shared-doc sweeps), D54 (index races), D56/D59 (the pathspec commit
+# apparatus) all existed only because every agent edited one checkout.
+#
+# The integration line is the branch the PRIMARY checkout has checked out
+# (`migration` during the migration, `main` after the user merges). Since a
+# branch cannot be checked out in two worktrees, workspace commits happen on
+# detached HEADs and reach the integration line by LANDING: a fast-forward-only
+# push of the workspace HEAD to the board's copy of the branch. The push's own
+# fast-forward rule is the compare-and-swap (D65): it succeeds only if the
+# workspace HEAD contains the board tip, so a lost race is a rejected push --
+# rebase onto the new tip, re-run the gate on the result, push again.
+#
+# The board's copy of the branch is the one every workspace bases on and lands
+# into; the primary's local branch is a FOLLOWER, fast-forwarded by `sync` when
+# the user wants the landed work in their checkout. Landing never moves the
+# local branch ref: moving a ref that is checked out elsewhere leaves that
+# checkout comparing its tree against a commit it never saw -- phantom diffs,
+# and a user commit made on top would silently revert landed work.
+
+# The shared .git directory every worktree hangs off. In the primary checkout
+# this is .git itself; in a linked worktree it is the primary's .git.
+git_common_dir() {
+  git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null
+}
+
+# Is ROOT a linked worktree (an agent workspace), as opposed to the primary?
+in_linked_worktree() {
+  local common gitdir
+  common="$(git_common_dir)" || return 1
+  gitdir="$(git -C "$ROOT" rev-parse --path-format=absolute --git-dir 2>/dev/null)" || return 1
+  [[ -n "$common" && -n "$gitdir" && "$common" != "$gitdir" ]]
+}
+
+# The primary checkout's root -- the directory holding the shared .git.
+primary_root() {
+  local common; common="$(git_common_dir)" || return 1
+  [[ -n "$common" ]] || return 1
+  dirname "$common"
+}
+
+# Where agent workspaces live: a sibling of the primary checkout, beside the
+# board (../aurora.git, D63). Outside every working tree, so no checkout's
+# `git status` ever lists another agent's workspace.
+work_base() {
+  local prim; prim="$(primary_root)" || return 1
+  printf '%s/aurora-work\n' "$(dirname "$prim")"
+}
+
+workspace_path() { # workspace_path <id>
+  local base; base="$(work_base)" || return 1
+  printf '%s/%s\n' "$base" "$1"
+}
+
+# The integration branch: whatever the PRIMARY checkout has checked out. Read
+# from the shared .git's own HEAD, so the answer is the same asked from any
+# worktree. Empty (and return 1) when the primary is detached -- landing then
+# refuses rather than guessing at a branch nobody is on.
+integration_branch() {
+  local common head
+  common="$(git_common_dir)" || return 1
+  head="$(git --git-dir="$common" symbolic-ref --quiet --short HEAD 2>/dev/null)" || return 1
+  [[ -n "$head" ]] || return 1
+  printf '%s\n' "$head"
+}
+
+# The board's copy of the integration branch, from the tracking buffer the
+# last board_sync refreshed. Empty when the board has never been seeded.
+board_branch_tip() { # board_branch_tip <branch>
+  git -C "$ROOT" rev-parse --quiet --verify "$BOARD_TRACK/heads/$1" 2>/dev/null
+}
+
+# Make the board's branch AT LEAST the local branch: seed it when absent,
+# fast-forward it when the local branch is ahead, leave it alone when the
+# board is ahead, and REFUSE on divergence -- reconciling two histories is the
+# user's call, never an agent's. Requires a fresh board_sync first.
+ensure_board_branch() { # ensure_board_branch <branch>
+  local branch="$1" ltip btip err
+  ltip="$(git -C "$ROOT" rev-parse --quiet --verify "refs/heads/$branch" 2>/dev/null)" || ltip=""
+  btip="$(board_branch_tip "$branch")" || btip=""
+  if [[ -z "$ltip" && -z "$btip" ]]; then
+    echo "error: neither this clone nor the board has a branch '$branch'" >&2
+    return 1
+  fi
+  if [[ -z "$btip" || "$ltip" == "$btip" ]] ||
+     { [[ -n "$ltip" ]] && git -C "$ROOT" merge-base --is-ancestor "$ltip" "$btip" 2>/dev/null; }; then
+    if [[ -n "$ltip" && "$ltip" != "$btip" ]] &&
+       ! { [[ -n "$btip" ]] && git -C "$ROOT" merge-base --is-ancestor "$ltip" "$btip" 2>/dev/null; }; then
+      # Board absent or strictly behind the local branch: push it up. A plain
+      # push is fast-forward-only for an existing ref, which is the CAS.
+      err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
+      if ! git -C "$ROOT" push --quiet "$BOARD_REMOTE" "$ltip:refs/heads/$branch" 2>"$err"; then
+        board_die "seeding branch '$branch' failed" "$err"
+      fi
+      rm -f "$err"
+      board_resync
+      # stderr, deliberately: workspace's contract is "the path is the only
+      # stdout line", and this note can precede it.
+      echo "board branch '$branch' fast-forwarded to the local tip $(git -C "$ROOT" rev-parse --short "$ltip")" >&2
+    fi
+    return 0
+  fi
+  if git -C "$ROOT" merge-base --is-ancestor "$btip" "$ltip" 2>/dev/null; then
+    # Local strictly ahead: covered above; unreachable, kept for clarity.
+    return 0
+  fi
+  echo "error: local '$branch' and the board's copy have DIVERGED:" >&2
+  echo "  local  $(git -C "$ROOT" rev-parse --short "$ltip")" >&2
+  echo "  board  $(git -C "$ROOT" rev-parse --short "$btip")" >&2
+  echo "  Landed work and local commits disagree; reconciling them rewrites one" >&2
+  echo "  side's history, which is the user's call. Rebase the local branch onto" >&2
+  echo "  the board's tip (or vice versa) by hand, then re-run." >&2
+  return 1
+}
+
+# Every task done ON THE BOARD BRANCH, one id per line: the markers at the
+# board tip's .aurora/done/. What makes a checkout that is BEHIND the
+# integration line stop offering landed tasks as claimable -- the marker may
+# not be in this tree yet, but it is on the line every workspace bases on.
+BOARD_DONE_IDS=" "
+load_board_done_ids() { # requires board_sync to have run; safe to re-run
+  local branch tip id
+  BOARD_DONE_IDS=" "
+  branch="$(integration_branch)" || return 0
+  tip="$(board_branch_tip "$branch")" || return 0
+  [[ -n "$tip" ]] || return 0
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    BOARD_DONE_IDS="$BOARD_DONE_IDS$id "
+  done < <(git -C "$ROOT" ls-tree --name-only "$tip" -- .aurora/done/ 2>/dev/null |
+             sed 's|^\.aurora/done/||')
+  return 0
+}
+
 # ----------------------------------------------------------------- state logic
 
-is_done()    { [[ -f "$DONE/$1" ]]; }
+# Done is a UNION since D75: the marker file in THIS tree, or a marker at the
+# board branch tip (a task landed by a workspace this checkout has not synced
+# yet). Without the second half a stale primary re-offers a landed task as
+# claimable -- the split-brain shape Stage C removed for claims, reopened for
+# completions the moment landing exists. The board half only answers after a
+# board_sync has run; read-only local paths (lint in CI) keep the local answer.
+is_done() {
+  if [[ -f "$DONE/$1" ]]; then return 0; fi
+  case "$BOARD_DONE_IDS" in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 is_claimed() {
   board_sync
   case "$CLAIM_IDS" in *" $1 "*) return 0 ;; *) return 1 ;; esac
@@ -1029,6 +1198,33 @@ state_of() {
   fi
 }
 
+# One line, printed LAST (D41: warnings last), when this tree does not contain
+# the integration line's tip -- landed work exists that this checkout cannot
+# see except through the BOARD_DONE_IDS union. Advice differs by tree: the
+# primary fast-forwards with `sync`; a workspace rebases at `land` and needs
+# nothing now.
+warn_if_behind() {
+  local branch tip head n
+  branch="$(integration_branch)" || return 0
+  tip="$(board_branch_tip "$branch")" || tip=""
+  [[ -n "$tip" ]] || return 0
+  head="$(git -C "$ROOT" rev-parse --quiet --verify HEAD 2>/dev/null)" || return 0
+  if git -C "$ROOT" merge-base --is-ancestor "$tip" "$head" 2>/dev/null; then
+    return 0
+  fi
+  n="$(git -C "$ROOT" rev-list --count "$head..$tip" 2>/dev/null)" || n="?"
+  echo >&2
+  echo "note: the integration line ('$branch' on the board) has $n commit(s) this" >&2
+  if in_linked_worktree; then
+    echo "  tree does not contain. Nothing to do now: 'task.sh land' rebases" >&2
+    echo "  across them when you finish." >&2
+  else
+    echo "  checkout does not contain. Fast-forward when convenient:" >&2
+    echo "    ./scripts/task.sh sync" >&2
+  fi
+  return 0
+}
+
 # A task completed with --force despite failing verification. Surfaced on the
 # board so a forced completion cannot quietly look like a clean one.
 #
@@ -1040,6 +1236,11 @@ was_forced() { [[ -f "$DONE/$1" ]] && grep -q '^forced: yes$' "$DONE/$1"; }
 # --------------------------------------------------------------------- actions
 
 cmd_status() {
+  # The board first, is_done second: state_of consults the done UNION (local
+  # markers plus markers at the board branch tip), and the union is empty
+  # until a sync has run -- a stale checkout would otherwise print a landed
+  # task as claimable in the rows above the first claimed one.
+  board_sync
   # Ids are padded to 11, not 9: `RECUR-IDEAS` is 11 characters and used to break
   # every column to its right (IDEA-7, which was rejected as too small for a row
   # and delegated to whoever next edited this file). Widen this again, in all six
@@ -1068,10 +1269,13 @@ cmd_status() {
     esac
     printf '%-11s %-5s %-10s %s\n' "$id" "$wave" "$state" "$detail"
   done < <(rows)
+  warn_if_behind
   return 0
 }
 
 cmd_next() {
+  # Same reason as cmd_status: the done union answers only after a sync.
+  board_sync
   local id found=0
   while IFS=$'\t' read -r id _wave _deps files title; do
     if [[ "$(state_of "$id")" == "available" ]]; then
@@ -1090,6 +1294,7 @@ cmd_next() {
     cmd_status
     return 3
   fi
+  warn_if_behind
   return 0
 }
 
@@ -2455,8 +2660,20 @@ cmd_claim() {
     exit 2
   fi
 
+  # Synced BEFORE the done check, not after (D75): is_done is a union of this
+  # tree's markers and the markers at the board branch tip, and the union is
+  # what stops a checkout that has not synced a landed task from re-claiming
+  # it -- the duplicate-work window measured as IDEA-147's cousin.
+  board_sync
+
   if is_done "$id"; then
-    echo "error: '$id' is already done" >&2; exit 1
+    if [[ ! -f "$DONE/$id" ]]; then
+      echo "error: '$id' is already done -- LANDED on the integration line, though" >&2
+      echo "  this checkout has not synced it yet (./scripts/task.sh sync)" >&2
+    else
+      echo "error: '$id' is already done" >&2
+    fi
+    exit 1
   fi
 
   local unmet; unmet="$(unmet_deps "$id")"
@@ -2468,7 +2685,6 @@ cmd_claim() {
   # ref, and the loser's push is rejected because a blob target can never fast-
   # forward. The pre-check gives the common case a message without a push; the
   # push itself is the lock, so losing a race between the two still refuses.
-  board_sync
   local started epoch
   if is_claimed "$id"; then
     echo "error: '$id' is already claimed by $(owner_of "$id") since $(claimed_at "$id")" >&2
@@ -2507,6 +2723,15 @@ cmd_claim() {
   echo "CLAIMED $id by $who"
   echo
   cmd_show "$id"
+
+  # The workspace step (D75): the claim is board state, but the WORK happens in
+  # a worktree of your own -- private tree, private index, crate-wide commands
+  # safe. Printed as the next action because it is the next action.
+  echo
+  echo "Next: create your workspace and work THERE, not in this checkout --"
+  echo "  ./scripts/task.sh workspace $id $who"
+  echo "  (prints the path; cd there for the whole session, then finish with"
+  echo "   done -> commit -> land as usual)"
 
   # The two warnings below print AFTER cmd_show (IDEA-107, D41): show writes up
   # to ~45 lines to stdout, so warnings printed first scrolled off the top of a
@@ -2559,13 +2784,16 @@ cmd_claim() {
       printf '  %-11s claimed by %s\n' "$cid" "$cowner" >&2
       printf '  %-11s files: %s\n' "" "$cfiles" >&2
     done <<< "$conflicts"
-    echo "  A dependency edge orders the ROWS, not the SESSIONS: while both are" >&2
-    echo "  live the tree carries both halves, so whoever reaches 'done' first" >&2
-    echo "  compiles the other's work in progress." >&2
-    echo "  Talk to that owner before touching a shared file, or wait for them." >&2
+    echo "  A dependency edge orders the ROWS, not the SESSIONS. Your workspaces" >&2
+    echo "  are isolated (D75), so neither tree carries the other's half -- the" >&2
+    echo "  collision moves to LAND time: whoever lands second rebases across the" >&2
+    echo "  first's changes to the same files, and a textual conflict stops the" >&2
+    echo "  land until it is resolved by hand." >&2
+    echo "  Talk to that owner before starting, or wait for their land." >&2
     echo "  If their claim is stale: 'task.sh release <id>' then re-claim." >&2
   fi
 
+  warn_if_behind
   return 0
 }
 
@@ -3078,21 +3306,15 @@ run_verification() { # run_verification <id> <log>
     if cargo fmt --manifest-path "$manifest" --check >"$log" 2>&1; then
       echo "  fmt        OK"
     else
-      # Deliberately does NOT advise crate-wide `cargo fmt` (TOOL-5): it takes no
-      # path argument, so it rewrites every file in the crate including the ones
-      # other agents are editing right now. That has already damaged in-flight
-      # work once. `rustfmt` on your own paths is the safe equivalent.
-      #
-      # "leaf", and the parenthesis that says why (IDEA-158, the caveat AGENTS.md
-      # has carried since TOOL-46): `rustfmt path/to/mod.rs` DESCENDS into every
-      # module that file declares, so the scoped-looking command rewrites a
-      # neighbour's dirty child file just as a crate-wide run would.
-      # `--skip-children` is nightly-only -- stable rustfmt 1.9 rejects it, with
-      # or without `--unstable-features` -- so naming leaves is the whole fix.
+      # Crate-wide `cargo fmt` is the RIGHT advice since D75: a session's tree
+      # is its own (a workspace, or a primary with no co-tenant), so there is
+      # no neighbour's dirty file for a crate-wide run to rewrite. D35's
+      # leaf-file rule -- written after crate-wide runs damaged in-flight work
+      # in the shared tree, twice -- is superseded with the shared tree itself.
       #
       # ONE line, deliberately: this string is also written into the done marker
       # as `forced_failure:`, which is a line-per-field file.
-      V_FAILED="rustfmt -- run: rustfmt --edition 2021 <your LEAF files>  (NOT crate-wide cargo fmt, and NOT a mod.rs: rustfmt descends into the modules it declares, rewriting a neighbour's dirty child with it)"
+      V_FAILED="rustfmt -- run: cargo fmt --manifest-path crate/Cargo.toml  (crate-wide is safe since D75: this tree carries no other session's work)"
       V_LEG=fmt
     fi
   fi
@@ -3378,6 +3600,17 @@ cmd_done() {
     exit 2
   fi
 
+  # In a workspace there is no neighbour to wait out (D75): this tree holds
+  # exactly one session's work, so every red is either yours or was already
+  # red at the base you started from -- and the base was gated at its own
+  # land. Waiting cannot turn either green.
+  if [[ "$wait_mode" -eq 1 ]] && in_linked_worktree; then
+    echo "error: --wait waits out a NEIGHBOUR's in-flight edit in a shared tree," >&2
+    echo "  and this is an isolated workspace (D75): no neighbour's edits are in" >&2
+    echo "  it, so a red gate here is yours to read, not to wait on." >&2
+    exit 2
+  fi
+
   # Whose claim is this? (TOOL-40.) Checked HERE, before the verification legs,
   # for two reasons that outweigh D41's "warnings print last" finding: this is
   # the last moment at which the completion can still be interrupted, and a
@@ -3444,7 +3677,12 @@ cmd_done() {
     blamed="$(offending_files "$log")"
     foreign=""
     unheld=""
-    if [[ -z "$advice" ]] && leg_is_attributable "$leg"; then
+    # Attribution to a live neighbour is a SHARED-TREE inference (TOOL-47/
+    # TOOL-63): "their claim owns the file, so their in-flight edit broke it".
+    # In a workspace no neighbour's edit is in this tree, so the same
+    # inference would blame an innocent claim for a break that is entirely
+    # this session's cross-file effect -- skipped there, not softened (D75).
+    if [[ -z "$advice" ]] && leg_is_attributable "$leg" && ! in_linked_worktree; then
       foreign="$(foreign_breakage "$id" "$blamed")" || foreign=""
       if [[ -z "$foreign" ]]; then
         unheld="$(unheld_breakage "$id" "$blamed")" || unheld=""
@@ -3576,9 +3814,13 @@ cmd_done() {
     fi
   } > "$DONE/$id"
 
-  board_delete_ref "refs/aurora/claims/$id"
-  claim_table_drop "$id"
-  echo "DONE $id"
+  # The claim is NOT released here (D75). It ends at `land`, when the marker
+  # written above is actually visible on the integration line -- between this
+  # moment and that one, a released claim plus an unlanded marker would read
+  # as claimable from every other checkout, and the duplicated session is
+  # exactly what the claim exists to prevent. `release` still drops it
+  # explicitly when the work is being abandoned.
+  echo "DONE $id  (the claim stays yours until 'land' publishes the marker)"
   echo
   echo "Now: record $id as done in the plan --"
   plan_done_convention "$id"
@@ -3598,13 +3840,20 @@ cmd_done() {
     echo "its output could not be parsed. Say that in your session-log fragment. A"
     echo "number from another run, or another tree, is worse than no number."
   fi
-  # The next step of the ritual, printed where the agent is looking (TOOL-55).
-  # Hand-rolling it is what swept a live claim's half-written file to HEAD
-  # eight minutes after a `done` exactly like this one (D59).
+  # The next steps of the ritual, printed where the agent is looking (TOOL-55).
   echo
-  echo "Then commit -- this builds the pathspec, stages the marker and refuses"
-  echo "to publish a file another live claim is mid-edit in:"
+  echo "Then commit and land:"
   echo "  ./scripts/task.sh commit $id ${who:-<your session id>} -m \"<what shipped, one line>\""
+  echo "  ./scripts/task.sh land $id ${who:-<your session id>}"
+  if in_linked_worktree; then
+    echo "commit records this whole workspace tree (it is yours alone, D75);"
+    echo "land fast-forwards the integration line to it -- rebasing and re-running"
+    echo "this gate first if a neighbour landed since -- and releases the claim."
+  else
+    echo "commit records your work here on the integration branch itself; land"
+    echo "pushes the branch to the board so workspaces base on it, and releases"
+    echo "the claim."
+  fi
   stale_ideas "$id"
   echo
   echo "Newly unblocked:"
@@ -3619,7 +3868,7 @@ cmd_done() {
 }
 
 cmd_release() {
-  local id="${1:-}" owner
+  local id="${1:-}" owner wpath
   [[ -n "$id" ]] || { echo "usage: task.sh release <id> [who]" >&2; exit 2; }
   if is_claimed "$id"; then
     owner="$(owner_of "$id")"
@@ -3633,224 +3882,56 @@ cmd_release() {
   else
     echo "'$id' was not claimed"
   fi
+  # A released task's workspace is NOT removed (D75): it holds the abandoned
+  # work-in-progress, which is exactly what the next holder -- or the user --
+  # may want to inspect or salvage. Removal is a deliberate act.
+  wpath="$(workspace_path "$id" 2>/dev/null)" || wpath=""
+  if [[ -n "$wpath" && -d "$wpath" ]]; then
+    echo "note: the workspace for '$id' still exists and keeps its work:" >&2
+    echo "  $wpath" >&2
+    echo "  Inspect or salvage there. Remove it only deliberately:" >&2
+    echo "    ./scripts/task.sh workspace remove $id        # refuses unlanded work" >&2
+    echo "    git worktree remove --force $wpath            # destroys it, by hand" >&2
+  fi
   return 0
 }
 
-# ------------------------------------------------- commit (TOOL-55, D59)
+# ------------------------------------------------------ commit (D75; was D59)
 #
 # The finishing commit, as a command instead of a recipe an agent retypes.
 #
-# What it is for. D54 made commits go by pathspec because the INDEX is one
-# object shared by every agent; D59 measured the half that pathspecs do not
-# fix. fe095c8 (F2) committed `src/lib/aurora/state.svelte.ts` while `1.4` held
-# that file and was mid-edit, publishing another agent's half-written work at
-# HEAD under F2's message -- eight minutes AFTER F2's `done`, inside a fully
-# compliant ending ritual. Nobody broke a rule, so no rule change fixes it: the
-# window is built into the ending, because dependents unblock at the marker,
-# which `done` writes minutes before any commit can land. The pathspec is the
-# only place the check can live, and this is the only moment the pathspec
-# exists.
+# What this section USED to be: D54 made commits go by pathspec because the
+# index was ONE object shared by every agent; D56 and TOOL-58 grew staging
+# exceptions for paths git had never seen (the marker, new source files,
+# coordination rows, briefs, the session-log fragment -- five classes of
+# `git add`); D59 and TOOL-63 dropped paths a live neighbour held, after
+# fe095c8 published another agent's half-written file at HEAD from inside a
+# fully compliant ritual; and every write was retried around a shared
+# `index.lock`. All of it guarded one configuration: many sessions, one
+# working tree, one index.
 #
-# Held back, not refused (this is the choice D59 delegated to TOOL-55, recorded
-# in PLAN.md under that id). A source path a live foreign claim holds is
-# DROPPED from the pathspec and reported loudly; the rest of the commit lands.
-# Refusing the whole commit was the alternative and it loses on the invariant
-# D56 exists for: the done marker is the board's ground truth, so a refusal
-# would leave finished work reading as claimable in every clone -- and it would
-# leave the agent hand-rolling the very command this replaces, which is the
-# mechanism D59 rejected as (a). The cost is the one D59 named at decision
-# time: your finished edits to that file ride the neighbour's later commit, an
-# attribution smear in the harmless direction (no half-written HEAD, no wrongly
-# blamed CI), reported here so it can be named in the session report.
+# D75 retires that configuration, so the machinery is GONE, not gated off. A
+# session works in its own workspace -- or, for the user's solo flow, in a
+# primary checkout no other session shares -- so everything dirty in this tree
+# is this session's own work by construction, and the finishing commit is the
+# whole tree: `git add -A`, one commit, no pathspec. The five staging classes
+# collapse into the add; the index retry dies because no other session can
+# hold this tree's index; the held-path drop dies because a neighbour's
+# half-written work cannot be IN this tree.
 #
-# Held back per PATH, not per `files:` entry (TOOL-63). The first version
-# withheld the whole entry, and at directory granularity that is not a smear
-# but a lost feature: F7's only entry was the directory `crate/src/persist`,
-# F4a's live claim held one file inside it, and ba2439c therefore carried F7's
-# marker with none of its source -- the entire new import module missed HEAD
-# while dependents unblocked against it. A directory entry whose tree contains
-# a held file is now expanded to the concrete paths `git status` reports under
-# it, each tested alone: held ones are withheld (never staged, never named,
-# exactly as before), the rest land as file pathspecs. The directory itself is
-# never named in that case, so the held file is neither named nor contained by
-# anything committed. When every changed path under the entry is held, the
-# expansion contributes nothing and the marker still lands -- refusing would
-# strand it, which is the failure this command exists to prevent.
-#
-# The file your task CREATED (TOOL-58, widening D56's exception; the argument
-# is in PLAN.md under that id). `git commit -- <path>` does not merely skip an
-# untracked path, it ABORTS on one, so the first version of this command
-# filtered them out and reported them -- which meant a row whose whole output
-# is a new file was told, correctly and uselessly, that its work is not at
-# HEAD. This command therefore stages untracked paths at or under the finishing
-# claim's own `files:` column, and nothing else. Those paths have the four
-# properties D56 gave the marker: new, content-final at `done`, unique to this
-# task (`lint` orders every co-declarer by a dependency path), and already
-# dropped when a live foreign claim holds them, because the D59 filter runs
-# first. The index races D54 killed cannot reach them for D56's own reason --
-# a pathspec commit reads the working tree for the paths it names and ignores
-# every other index entry, so nothing staged here can be swept into a
-# neighbour's commit, and sweeping requires the bare `git commit` that stays
-# banned. Ownership is CONTAINMENT, as everywhere else in this script
-# (`shared_files`, `owned_shell_scripts`, `lint`): a row declaring a directory
-# owns the files under it, so a new module is staged whole rather than a row
-# having to pre-declare files it has not written yet. The cost is that a
-# scratch file left under an owned directory reaches HEAD, so the staged set is
-# printed by name in the report and not merely counted.
-
-# Files every finishing session may touch and that no row owns exclusively.
-# They are committed WHOLE under D45's name-the-sweep duty and are NEVER
-# dropped for a foreign claim -- D59 scopes the refusal to source files, and
-# dropping these would break the ending ritual for everyone at once.
-#
-# Since D69 the two row QUEUES are directories of per-row fragments and are
-# handled below as such -- staged per changed file, so a neighbour's
-# in-flight filing is a named whole file rather than an interleaved hunk.
-# What remains here is what is still genuinely whole-file: PLAN.md (sections
-# and the decision log), the waivers and the pins. SESSIONS.md left the list
-# at D68: it is frozen, so a dirty copy is a violation to report, never
-# something to sweep silently under a finishing message.
-SHARED_DOCS="PLAN.md .aurora/waivers .aurora/pins"
-COORD_DIRS=".aurora/tasks.d .aurora/ideas.d"
-# The briefs directory (D71): a pathspec class of its own, staged per changed
-# FILE like the row queues -- a brief is one id's whole file, so a neighbour's
-# in-flight brief riding along is a named file, never an interleaved hunk.
-# Distinct from COORD_DIRS because its report block reads differently (a brief
-# is prose, not a row) and because the citations rider below keys on it.
-BRIEFS_DIR="PLAN.d"
-
-is_shared_doc() { # is_shared_doc <path>
-  local p="$1" d
-  for d in $SHARED_DOCS; do
-    if [[ "$p" == "$d" ]]; then return 0; fi
-  done
-  return 1
-}
-
-# Does git already know this path? PREDICATE (see was_forced): the trailing
-# status is the return value.
-#
-# `ls-files` answers for a DIRECTORY too -- it lists the tracked files beneath
-# one -- which matters because the `files:` column owns directories as readily
-# as files. Measured 2026-08-09: naming an untracked path in a pathspec commit
-# is not a partial success but a hard `error: pathspec ... did not match any
-# file(s) known to git` that aborts the WHOLE commit, so this filter is what
-# keeps one new file from stranding the marker and the session log with it.
-path_known_to_git() { # path_known_to_git <path>
-  [[ -n "$(git -C "$ROOT" ls-files -- "$1" 2>/dev/null)" ]]
-}
-
-path_dirty() { # path_dirty <path>
-  [[ -n "$(git -C "$ROOT" status --porcelain -- "$1" 2>/dev/null)" ]]
-}
-
-# Untracked paths at or under <path>, one per line.
-#
-# `--untracked-files=all`, so a directory git has never seen is listed as its
-# FILES rather than collapsed to `dir/` (TOOL-58). The collapsed form was
-# adequate while these paths were only reported; it is not adequate now that
-# they are staged and named in the report, because "a new directory appeared"
-# does not tell an agent what is about to reach HEAD. Ignored files are still
-# excluded -- `status` never lists them -- so build output cannot arrive here.
-untracked_under() { # untracked_under <path>
-  git -C "$ROOT" status --porcelain --untracked-files=all -- "$1" 2>/dev/null |
-    sed -n 's/^?? //p'
-  return 0
-}
-
-# Every path `git status` reports at or under <path> -- tracked-and-dirty plus
-# untracked, one per line (TOOL-63). This is the expansion of a directory
-# entry: exactly the paths a `git commit -- <dir>` would pick up, as concrete
-# files a per-path hold test can run against. The second expression takes the
-# post-arrow half of a staged rename's `old -> new` form, which is the path
-# that exists in the working tree.
-changed_under() { # changed_under <path>
-  git -C "$ROOT" status --porcelain --untracked-files=all -- "$1" 2>/dev/null |
-    sed -e 's/^...//' -e 's/^.* -> //'
-  return 0
-}
-
-# Live claims other than <id>: "<id><TAB><owner>" per line.
-other_live_claims() { # other_live_claims <id>
-  local self="$1" id
-  while IFS=$'\t' read -r id _w _d _f _t; do
-    if [[ "$id" != "$self" ]] && is_claimed "$id"; then
-      printf '%s\t%s\n' "$id" "$(owner_of "$id")"
-    fi
-  done < <(rows)
-  return 0
-}
-
-# Sessions that have FINISHED but not yet committed: "<id><TAB><owner>" per
-# line, from the done markers git has never seen (TOOL-58).
-#
-# The shared-doc caution below cannot key on live claims alone, because the
-# neighbour it most needs to name holds no lock: `done` removes the claim, and
-# the write-up -- PLAN.md, SESSIONS.md, the follow-up rows -- happens AFTER it.
-# Measured 2026-08-09: TOOL-55's finishing commit swept F6's PLAN.md,
-# SESSIONS.md and both TSV entries with no warning printed at all, because F6's
-# claim had already ended. An untracked `.aurora/done/<id>` is the signal that
-# exists for exactly that window: the marker is written at `done` and stops
-# being untracked at that session's own commit.
-#
-# Our own marker is staged by the time this runs, so it is not untracked and
-# cannot appear; the `!= self` guard covers the work-in-progress commit, which
-# has no marker to stage.
-recent_finishers() { # recent_finishers <self-id>
-  local self="$1" p rid owner
-  while IFS= read -r p; do
-    [[ -n "$p" ]] || continue
-    rid="${p##*/}"
-    [[ -n "$rid" && "$rid" != "$self" ]] || continue
-    # `finished-by:` first: on a takeover it names the agent still holding the
-    # write-up, where `owner:` names the one who abandoned the row (IDEA-157).
-    owner="$(sed -n 's/^finished-by: //p' "$ROOT/$p" 2>/dev/null | head -1)"
-    if [[ -z "$owner" ]]; then
-      owner="$(sed -n 's/^owner: //p' "$ROOT/$p" 2>/dev/null | head -1)"
-    fi
-    [[ -n "$owner" ]] || owner="unknown"
-    printf '%s\t%s\n' "$rid" "$owner"
-  done < <(untracked_under ".aurora/done")
-  return 0
-}
-
-# Two agents can reach `git commit` in the same instant; the loser sees
-# `index.lock` and, per D54's named residue, has only to wait. Retried here so
-# that a benign collision is not a refusal an agent has to interpret.
-COMMIT_LOCK_TRIES=4
-COMMIT_LOCK_WAIT=2
-
-# A git command that takes the index lock, retried while the lock is somebody
-# else's. Output lands in GIT_LOCKED_OUT; the return value is git's.
-#
-# BOTH writing commands go through here, and that is the point: `git add` takes
-# the same lock as `git commit`, so retrying only the commit meant a contended
-# index failed at the marker instead -- one refusal earlier, with none of the
-# waiting the retry exists for. Caught by the selftest case for exactly this,
-# which is why it holds the lock rather than mocking it.
-git_locked() { # git_locked <git args...>
-  local attempt=0 rc
-  while :; do
-    attempt=$(( attempt + 1 ))
-    rc=0
-    GIT_LOCKED_OUT="$(git -C "$ROOT" "$@" 2>&1)" || rc=$?
-    if [[ "$rc" -eq 0 ]]; then return 0; fi
-    if [[ "$attempt" -ge "$COMMIT_LOCK_TRIES" ]]; then return "$rc"; fi
-    if ! printf '%s\n' "$GIT_LOCKED_OUT" | grep -q 'index\.lock'; then return "$rc"; fi
-    echo "  index.lock held -- another agent is committing right now; retrying in ${COMMIT_LOCK_WAIT}s" >&2
-    sleep "$COMMIT_LOCK_WAIT"
-  done
-}
-GIT_LOCKED_OUT=""
+# One guard survives, in the primary only: a dirty path that a LIVE foreign
+# claim owns is evidence the configurations have been mixed -- an old-style
+# session still sharing this checkout, or an edit across a claim boundary --
+# and publishing it under this session's message is exactly the fe095c8 smear.
+# The commit refuses whole. In a workspace the same evidence cannot exist, so
+# the guard does not run there.
 
 commit_usage() {
   echo 'usage: task.sh commit <id> [who] -m "<what shipped, one line>"' >&2
-  echo "  The finishing commit (D59): the pathspec is built from the claim's" >&2
-  echo "  files: column plus whichever of $SHARED_DOCS" >&2
-  echo "  actually changed, plus every changed row under $COORD_DIRS (D69)" >&2
-  echo "  and every changed brief under $BRIEFS_DIR/ (D71)." >&2
-  echo "  .aurora/done/<id> is staged for you (D56), and so are new files" >&2
-  echo "  under the paths your claim owns (TOOL-58)." >&2
+  echo "  The finishing commit (D75): records this tree WHOLE -- a workspace" >&2
+  echo "  holds nothing but this session's work, so there is no pathspec to" >&2
+  echo "  build and nothing to hold back. Then publish it:" >&2
+  echo "    ./scripts/task.sh land <id> [who]" >&2
   return 0
 }
 
@@ -3891,7 +3972,7 @@ cmd_commit() {
   done
 
   if [[ "$have_msg" -eq 0 ]]; then
-    echo "error: a commit message is required -- D45 wants '<id>: <what shipped>'" >&2
+    echo "error: a commit message is required -- the convention is '<id>: <what shipped>'" >&2
     commit_usage
     exit 2
   fi
@@ -3901,9 +3982,9 @@ cmd_commit() {
     exit 1
   fi
 
-  # One board snapshot for the whole commit (D73): the D59 held-path drop asks
-  # claim_owning_path per staged file, and each of those runs in a $( )
-  # subshell, which inherits this parent-shell sync instead of re-fetching.
+  # One board snapshot: the primary-tree guard below asks claim_owning_path
+  # per dirty file, and each of those runs in a $( ) subshell, which inherits
+  # this parent-shell sync instead of re-fetching.
   board_sync
 
   # Advisory, exactly as in `done` (TOOL-40): an unresolvable caller costs the
@@ -3915,9 +3996,9 @@ cmd_commit() {
   # `finished-by:` (IDEA-157). The marker records the LOCK's owner, so a
   # stale-claim takeover -- the recovery AGENTS.md documents -- credits the
   # agent that ABANDONED the row, permanently and in the committed record.
-  # Written here rather than in `done` because the lock is gone by now and the
-  # marker's own `owner:` line is what survives to compare against.
-  local marker="$DONE/$id" marker_rel=".aurora/done/$id" marker_owner="" credited="" staged_marker=0
+  # Written here rather than in `done` because the marker's own `owner:` line
+  # is what survives to compare against.
+  local marker="$DONE/$id" marker_owner="" credited=""
   if [[ -f "$marker" ]]; then
     marker_owner="$(sed -n 's/^owner: //p' "$marker" | head -1)"
     if [[ -n "$who" && -n "$marker_owner" && "$marker_owner" != "unknown" ]] &&
@@ -3926,405 +4007,101 @@ cmd_commit() {
       printf 'finished-by: %s\n' "$who" >> "$marker"
       credited="$who"
     fi
-    # The D56 exception, and the FIRST of the ritual's five `git add`s (the
-    # others: new paths under the claim's own files, TOOL-58; new coordination
-    # rows under the queue directories, D69; new briefs under PLAN.d/, D71;
-    # your session-log fragment, D68): a pathspec commit refuses a path git
-    # has never seen, and the marker is always new.
-    if ! git_locked add -- "$marker_rel"; then
-      echo >&2
-      printf '%s\n' "$GIT_LOCKED_OUT" >&2
-      echo >&2
-      echo "REFUSING: could not stage $marker_rel, so nothing was committed." >&2
-      echo "  The marker is the board's ground truth (D56): a commit without it" >&2
-      echo "  leaves finished work reading as claimable in every clone." >&2
-      exit 1
-    fi
-    staged_marker=1
   else
     echo "warning: '$id' has no completion marker, so this is not a finishing" >&2
     echo "  commit. Run 'task.sh done $id' first unless you meant to commit" >&2
     echo "  work in progress." >&2
   fi
 
-  # ------------------------------------------------------------- the pathspec
-  local paths=() owned=() fresh=() held="" untracked="" added="" swept="" p u hit
-  while IFS= read -r p; do
-    [[ -n "$p" ]] || continue
-    # A row may own a shared doc (PLAN.md never, D32; but the waivers or the
-    # pins are ownable). Handled with the other coordination files below, so
-    # it is never dropped and never listed twice.
-    if is_shared_doc "$p"; then continue; fi
-    # BEFORE the untracked scan, deliberately: a path a live foreign claim
-    # holds is withheld, so nothing under it is staged either (D59). Since
-    # TOOL-63 the drop is per PATH, not per `files:` entry: a FILE entry is
-    # one path and is withheld whole exactly as before, but a DIRECTORY entry
-    # containing a held file is expanded to the concrete changed paths under
-    # it and only the held ones are withheld -- the entry-level drop cost F7
-    # its entire import module (ba2439c carried the marker and no source,
-    # because F4a held one file elsewhere in crate/src/persist).
-    if hit="$(claim_owning_path "$id" "$p")"; then
-      if [[ ! -d "$ROOT/$p" ]]; then
-        held="$held$p"$'\t'"$hit"$'\n'
-        continue
-      fi
-      while IFS= read -r u; do
-        [[ -n "$u" ]] || continue
-        if hit="$(claim_owning_path "$id" "$u")"; then
-          # Held, so never staged and never named -- an untracked held path
-          # stays untracked, a dirty one stays dirty (D59, both directions).
-          held="$held$u"$'\t'"$hit"$'\n'
-        elif path_known_to_git "$u"; then
-          owned+=("$u")
-        else
-          # Both lists, deliberately: `fresh` is what gets staged and reported
-          # NEW, but -- unlike a plain entry, whose fresh files ride their
-          # parent directory into the pathspec -- an expanded path has no
-          # parent in the pathspec to ride, so it must enter `owned` itself.
-          fresh+=("$u")
-          owned+=("$u")
-        fi
-      done < <(changed_under "$p")
-      continue
-    fi
-    owned+=("$p")
-    while IFS= read -r u; do
-      [[ -n "$u" ]] || continue
-      fresh+=("$u")
-    done < <(untracked_under "$p")
-  done < <(owned_paths "$id")
-
-  # D56's exception as TOOL-58 widened it: the SECOND of the ritual's five
-  # `git add`s (D69 adds the third, for new coordination rows; D71 the fourth,
-  # for new PLAN.d briefs; D68 the fifth, for your session-log fragment), over
-  # paths this claim owns and git has never seen.
+  # ------------------------------------------------ the primary-tree guard
   #
-  # A failure here is a warning, never a refusal. The marker's `git add` above
-  # refuses because a commit without it leaves finished work reading as
-  # claimable in every clone; a source file is not that, and refusing would
-  # strand the marker to save a file the report can name instead. The paths are
-  # re-tested against git below, so whatever the add managed is what lands.
-  if [[ "${#fresh[@]}" -gt 0 ]]; then
-    if ! git_locked add -- "${fresh[@]}"; then
-      echo >&2
-      printf '%s\n' "$GIT_LOCKED_OUT" >&2
-      echo >&2
-      echo "warning: could not stage the new file(s) this claim created; the" >&2
-      echo "  commit continues without them rather than stranding the marker." >&2
-      echo "  They are listed under NOT COMMITTED below." >&2
-    fi
-  fi
-
-  if [[ "${#owned[@]}" -gt 0 ]]; then
-    for p in "${owned[@]}"; do
-      if path_known_to_git "$p"; then paths+=("$p"); fi
-    done
-  fi
-  if [[ "${#fresh[@]}" -gt 0 ]]; then
-    for u in "${fresh[@]}"; do
-      if path_known_to_git "$u"; then
-        added="$added$u"$'\n'
-      else
-        untracked="$untracked$u"$'\n'
+  # Kept from the old world, and the ONLY survivor of it: in the primary, a
+  # dirty path a live foreign claim owns means two sessions' work may be in
+  # one tree -- the fe095c8 configuration -- and a whole-tree commit would
+  # publish theirs under this message. Refused outright: unlike the old
+  # pathspec drop there is no marker to strand (`done` keeps the claim until
+  # `land` now), so refusal costs a re-run after the human sorts it out,
+  # not a board lie.
+  local dirty_path hit held=""
+  if ! in_linked_worktree; then
+    while IFS= read -r dirty_path; do
+      [[ -n "$dirty_path" ]] || continue
+      if hit="$(claim_owning_path "$id" "$dirty_path")"; then
+        held="$held  $dirty_path -- $hit"$'\n'
       fi
-    done
-  fi
-
-  local d
-  for d in $SHARED_DOCS; do
-    if path_dirty "$d"; then
-      paths+=("$d")
-      swept="$swept$d"$'\n'
-    fi
-  done
-
-  # The coordination fragments (D69): the finishing session's own filings and
-  # status flips under .aurora/tasks.d/ and .aurora/ideas.d/. Staged per
-  # changed FILE -- which is the whole point of the fragmentation: what used
-  # to be an interleaved hunk in a shared TSV is now a named whole file, so
-  # the report below can list exactly which rows ride this commit. A new
-  # fragment is `git add`ed like the marker (it is always new, and a pathspec
-  # commit aborts on a path git has never seen); a failure to stage one warns
-  # and continues, exactly as for a new source file.
-  local coord=""
-  for d in $COORD_DIRS; do
-    while IFS= read -r u; do
-      [[ -n "$u" ]] || continue
-      if ! path_known_to_git "$u"; then
-        if ! git_locked add -- "$u"; then
-          echo >&2
-          printf '%s\n' "$GIT_LOCKED_OUT" >&2
-          echo "warning: could not stage the coordination row $u; the commit" >&2
-          echo "  continues without it. It is listed under NOT COMMITTED below." >&2
-          untracked="$untracked$u"$'\n'
-          continue
-        fi
-      fi
-      paths+=("$u")
-      coord="$coord$u"$'\n'
-    done < <(changed_under "$d")
-  done
-
-  # The briefs (D71): the finishing session's own PLAN.d/<id>.md -- written at
-  # claim time or in the write-up, or created by a task-proposal filing -- plus
-  # any a neighbour left dirty, each a named whole file. Staged per changed
-  # file exactly as the row queues above: a new brief is `git add`ed (the
-  # ritual's FOURTH add; it is always new, and a pathspec commit aborts on a
-  # path git has never seen), and a failure to stage one warns and continues.
-  local briefs_c=""
-  while IFS= read -r u; do
-    [[ -n "$u" ]] || continue
-    if ! path_known_to_git "$u"; then
-      if ! git_locked add -- "$u"; then
-        echo >&2
-        printf '%s\n' "$GIT_LOCKED_OUT" >&2
-        echo "warning: could not stage the brief $u; the commit continues" >&2
-        echo "  without it. It is listed under NOT COMMITTED below." >&2
-        untracked="$untracked$u"$'\n'
-        continue
-      fi
-    fi
-    paths+=("$u")
-    briefs_c="$briefs_c$u"$'\n'
-  done < <(changed_under "$BRIEFS_DIR")
-
-  # Session-log fragments (D68): path-disjoint per session, so unlike the
-  # whole-file docs above they can be ATTRIBUTED -- the filename carries the
-  # session id. Yours (stem match, the key ownership uses everywhere) are
-  # staged and committed; a neighbour's dirty fragment is left for its own
-  # session's commit and named at the end, because a swept write-up under your
-  # message is the smear D45 documents, and for fragments it is avoidable.
-  local frag stem="" foreign_frags=""
-  if [[ -n "$who" ]]; then stem="$(stem_of "$who")"; fi
-  while IFS= read -r frag; do
-    [[ -n "$frag" ]] || continue
-    case "$frag" in
-      "SESSIONS.d/README.md") continue ;;
-    esac
-    if [[ -n "$stem" ]]; then
-      case "$frag" in
-        "SESSIONS.d/"*"-$stem."*".md"|"SESSIONS.d/"*"-$stem.md")
-          if ! path_known_to_git "$frag"; then
-            # The ritual's FIFTH and last `git add` (D68, widening D56 as
-            # TOOL-58 did): a fragment is always new, and a pathspec commit
-            # refuses a path git has never seen. Failure is a warning, exactly
-            # as for a new source file -- refusing would strand the marker.
-            if git_locked add -- "$frag"; then
-              added="$added$frag"$'\n'
-            else
-              echo >&2
-              printf '%s\n' "$GIT_LOCKED_OUT" >&2
-              echo "warning: could not stage your session-log fragment $frag;" >&2
-              echo "  the commit continues without it. It is listed under NOT" >&2
-              echo "  COMMITTED below." >&2
-              untracked="$untracked$frag"$'\n'
-              continue
-            fi
-          fi
-          paths+=("$frag")
-          ;;
-        *)
-          foreign_frags="$foreign_frags$frag"$'\n'
-          ;;
-      esac
-    else
-      foreign_frags="$foreign_frags$frag"$'\n'
-    fi
-  done < <(changed_under "SESSIONS.d")
-
-  if [[ -f "$marker" ]]; then paths+=("$marker_rel"); fi
-
-  # Nothing to say, said HERE rather than left to git. A pathspec naming only
-  # unchanged paths makes git print "no changes added to commit (use git add)"
-  # -- advice this repo forbids (D54) and which reads as though the commit was
-  # rejected for the wrong reason. The staged marker counts as a change, so a
-  # real finishing commit never reaches this.
-  local hp hid howner
-  if [[ "${#paths[@]}" -eq 0 ]] ||
-     [[ -z "$(git -C "$ROOT" status --porcelain -- "${paths[@]}" 2>/dev/null)" ]]; then
-    echo "error: nothing to commit for '$id'." >&2
-    echo "  Every path this command would name is unchanged, unstageable, or" >&2
-    echo "  held by a live claim, and no coordination file differs from HEAD." >&2
+    done < <(git -C "$ROOT" status --porcelain --untracked-files=all 2>/dev/null |
+               sed -e 's/^...//' -e 's/^.* -> //')
     if [[ -n "$held" ]]; then
-      echo "  Held by a live claim, so deliberately not named (D59):" >&2
-      while IFS=$'\t' read -r hp hid howner; do
-        [[ -n "$hp" ]] || continue
-        printf '    %-44s %s  (%s)\n' "$hp" "$hid" "$howner" >&2
-      done <<< "$held"
+      echo "REFUSING: this is the PRIMARY checkout and the tree carries changes" >&2
+      echo "inside a LIVE foreign claim's files -- a whole-tree commit would" >&2
+      echo "publish another session's work in progress under your message:" >&2
+      printf '%s' "$held" >&2
+      echo "  If that agent is working in this checkout, it must move to a" >&2
+      echo "  workspace (task.sh workspace <their id>). If the edit is yours," >&2
+      echo "  it crosses a claim boundary: talk to the holder. Nothing was" >&2
+      echo "  committed." >&2
+      exit 1
     fi
+  fi
+
+  # ------------------------------------------------------------- the commit
+  if [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=all 2>/dev/null)" ]]; then
+    echo "error: nothing to commit for '$id' -- the tree matches HEAD." >&2
     exit 1
   fi
 
-  # D45's convention, applied rather than remembered.
+  # The whole tree, including new files: this tree is this session's work and
+  # nothing else (D75), which is the invariant the workspace model buys.
+  if ! git -C "$ROOT" add -A 2>&1; then
+    echo "REFUSING: git add failed, so nothing was committed." >&2
+    exit 1
+  fi
+
+  # The message convention, applied rather than remembered.
   case "$msg" in
     "$id:"*) ;;
     *) msg="$id: $msg" ;;
   esac
 
-  if ! git_locked commit -m "$msg" -- "${paths[@]}"; then
-    echo >&2
-    printf '%s\n' "$GIT_LOCKED_OUT" >&2
-    echo >&2
-    echo "REFUSING: git commit failed, so nothing landed." >&2
-    if [[ "$staged_marker" -eq 1 ]]; then
-      echo "  $marker_rel stays staged, which is where D56 leaves it; the rest of" >&2
-      echo "  the tree is untouched." >&2
-    fi
-    if [[ -n "$added" ]]; then
-      echo "  The new file(s) this claim created stay staged too, for the same" >&2
-      echo "  reason: re-running this command commits them. Nothing else was" >&2
-      echo "  touched, and no other path is in the index because of this run." >&2
-    fi
+  if ! git -C "$ROOT" commit --quiet -m "$msg" 2>&1; then
+    echo "REFUSING: git commit failed, so nothing landed. The tree is staged;" >&2
+    echo "  re-running this command retries the commit." >&2
     exit 1
   fi
 
   echo "COMMITTED $(git -C "$ROOT" rev-parse --short HEAD)  $msg"
   echo
   git -C "$ROOT" show --name-status --format= HEAD | sed 's/^/  /'
+  echo
+  echo "READ THE LIST. Every path above is now recorded under your message;"
+  echo "a whole-tree commit stages scratch files as readily as work, and this"
+  echo "tree being yours alone is what makes that safe -- and yours to check."
   if [[ -n "$credited" ]]; then
     echo
     echo "finished-by: $credited -- the marker credited $marker_owner, who held the"
     echo "lock; you finished it. Both names are now in the committed record."
   fi
 
-  # Warnings LAST (D41/IDEA-107): the block above is long enough that anything
-  # printed before it scrolls off exactly when it matters.
-  local cid cowner any recent
-  if [[ -n "$added" ]]; then
-    echo >&2
-    echo "NEW FILES staged for you, and now at HEAD (D56 as TOOL-58 widened it):" >&2
-    while IFS= read -r p; do
-      [[ -n "$p" ]] || continue
-      printf '  %s\n' "$p" >&2
-    done <<< "$added"
-    echo "  git commits only paths it already knows, so a file your task CREATED" >&2
-    echo "  needs one 'git add' -- taken here because your claim owns the path" >&2
-    echo "  and no live claim holds it. READ THE LIST: ownership is containment," >&2
-    echo "  so anything left under a directory you own is in this commit too." >&2
-  fi
-
-  if [[ -n "$held" ]]; then
-    echo >&2
-    echo "HELD BACK -- yours to edit, but a LIVE claim holds them too, so" >&2
-    echo "committing them would publish another agent's work in progress (D59):" >&2
-    while IFS=$'\t' read -r hp hid howner; do
-      [[ -n "$hp" ]] || continue
-      printf '  %-44s %s  (%s)\n' "$hp" "$hid" "$howner" >&2
-    done <<< "$held"
-    echo "  Your edits stay in the working tree and will ride that claim's own" >&2
-    echo "  commit -- an attribution smear, not a lost change. NAME IT in your" >&2
-    echo "  session report: D45 accepts either answer and refuses silence." >&2
-  fi
-
-  # Still untracked AFTER the staging step, so the pathspec could not name them
-  # and git would have aborted on one. Reachable only when the `git add` above
-  # failed -- a permission, a filesystem or an index error, whose own output is
-  # printed there -- which is why this says "read that", not "the rule is
-  # narrow": since TOOL-58 the rule is not what kept the file out.
-  if [[ -n "$untracked" ]]; then
-    echo >&2
-    echo "NOT COMMITTED -- still untracked after staging, and git commits only" >&2
-    echo "paths it already knows:" >&2
-    while IFS= read -r p; do
-      [[ -n "$p" ]] || continue
-      printf '  %s\n' "$p" >&2
-    done <<< "$untracked"
-    echo "  The 'git add' this command ran for them FAILED; its output is above." >&2
-    echo "  They are not in this commit and not at HEAD. Say so in your report --" >&2
-    echo "  and do not widen the staging rule past your own claim to get them in." >&2
-  fi
-
-  # The coordination rows this commit carries (D69). Every one is a whole,
-  # named file, which is what the fragmentation bought: a row THIS session
-  # did not write can be spotted in this list and said out loud, where the
-  # whole-file TSVs could only ever be swept blind.
-  if [[ -n "$coord" ]]; then
-    echo >&2
-    echo "COORDINATION rows in this commit (yours, plus any a neighbour left dirty):" >&2
-    while IFS= read -r p; do
-      [[ -n "$p" ]] || continue
-      printf '  %s\n' "$p" >&2
-    done <<< "$coord"
-    echo "  A fragment carries no author, so one you did not write is a" >&2
-    echo "  neighbour's in-flight filing riding your message -- name it in your" >&2
-    echo "  report (D45's duty, per file instead of per hunk since D69)." >&2
-  fi
-
-  if [[ -n "$briefs_c" ]]; then
-    echo >&2
-    echo "PLAN.d briefs in this commit (yours, plus any a neighbour left dirty):" >&2
-    while IFS= read -r p; do
-      [[ -n "$p" ]] || continue
-      printf '  %s\n' "$p" >&2
-    done <<< "$briefs_c"
-    echo "  A brief is one id's whole file (D71): one you did not write is a" >&2
-    echo "  neighbour's in-flight design notes riding your message -- name it" >&2
-    echo "  in your report, exactly as for a row above." >&2
-  fi
-
-  if [[ -n "$swept" ]]; then
-    any="$(other_live_claims "$id")"
-    recent="$(recent_finishers "$id")"
-    if [[ -n "$any" || -n "$recent" ]]; then
-      echo >&2
-      echo "SHARED DOCS committed WHOLE (D45) while these sessions are mid-flight:" >&2
-      while IFS=$'\t' read -r cid cowner; do
-        [[ -n "$cid" ]] || continue
-        printf '  %-11s %-40s claim live\n' "$cid" "$cowner" >&2
-      done <<< "$any"
-      # The window a live claim cannot show (TOOL-58): `done` drops the lock,
-      # and the write-up that dirties these very files happens after it.
-      while IFS=$'\t' read -r cid cowner; do
-        [[ -n "$cid" ]] || continue
-        printf '  %-11s %-40s done, NOT yet committed\n' "$cid" "$cowner" >&2
-      done <<< "$recent"
-      echo "  A pathspec takes the whole file, so any hunk in" >&2
-      while IFS= read -r p; do
-        [[ -n "$p" ]] || continue
-        printf '  %s\n' "  $p" >&2
-      done <<< "$swept"
-      echo "  that you did not write has just been committed under your message." >&2
-      echo "  Name the sweep in your report -- silence is not acceptable (D45)." >&2
-    fi
-  fi
-
-  if [[ -n "$foreign_frags" ]]; then
-    echo >&2
-    echo "SESSION-LOG fragments left for their OWN sessions' commits (D68):" >&2
-    while IFS= read -r p; do
-      [[ -n "$p" ]] || continue
-      printf '  %s\n' "$p" >&2
-    done <<< "$foreign_frags"
-    if [[ -z "$stem" ]]; then
-      echo "  No session id resolved for this commit, so none could be matched to" >&2
-      echo "  you. If one is yours, re-run with your id, or 'git add' it and" >&2
-      echo "  commit again." >&2
-    else
-      echo "  A fragment names its session in its filename, so unlike the" >&2
-      echo "  whole-file docs above a neighbour's write-up is separable here and" >&2
-      echo "  is NOT swept under your message." >&2
-    fi
+  if [[ -f "$marker" ]]; then
+    echo
+    echo "Now publish it to the integration line -- this is what releases the"
+    echo "claim and lets dependents see the marker:"
+    echo "  ./scripts/task.sh land $id ${who:-<your session id>}"
   fi
 
   # PLAN.md's citations, re-run here because `done`'s leg ran BEFORE this
   # session wrote its PLAN.md section (TOOL-58; the rider is IDEA-181's fix).
   # The ritual is done-then-write-up, so an anchor added in the write-up is
   # first checked by the NEXT session's gate -- which goes red for a line that
-  # agent did not write and cannot attribute. Measured twice on 2026-08-09: F6's
-  # post-done anchor into ifc.rs failed TOOL-59's verify, and a claimless triage
-  # pass -- which runs no gate at all -- left a dead 2.5a anchor overnight.
+  # agent did not write and cannot attribute. Measured twice on 2026-08-09.
   #
-  # WARNS, and only after the commit has landed. A refusal here would strand the
-  # done marker, which is the failure this whole command exists to avoid; the
-  # point is that the author sees the broken anchor while the section is still
-  # theirs, not that the commit becomes a second gate.
-  local citations="$ROOT/scripts/check_citations.sh" clog plan_in=0
-  for p in "${paths[@]}"; do
-    # A brief carries anchors exactly as PLAN.md does (D71), so a commit that
-    # touches either re-runs the checker.
-    if [[ "$p" == "PLAN.md" || "$p" == "$BRIEFS_DIR"/* ]]; then plan_in=1; fi
-  done
-  if [[ "$plan_in" -eq 1 ]]; then
+  # WARNS, and only after the commit has landed: the point is that the author
+  # sees the broken anchor while the section is still theirs, not that the
+  # commit becomes a second gate. A brief carries anchors exactly as PLAN.md
+  # does (D71), so either path in the commit re-runs the checker.
+  local citations="$ROOT/scripts/check_citations.sh" clog
+  if git -C "$ROOT" show --name-only --format= HEAD 2>/dev/null |
+       grep -q '^PLAN\.md$\|^PLAN\.d/'; then
     if [[ ! -x "$citations" ]]; then
       echo >&2
       echo "citations NOT CHECKED -- scripts/check_citations.sh is missing or not" >&2
@@ -4340,6 +4117,443 @@ cmd_commit() {
     fi
   fi
 
+  return 0
+}
+
+# ----------------------------------------------- workspace / land / sync (D75)
+
+# How many times `land` re-fetches, rebases and retries a rejected push before
+# giving up. A rejection means someone landed in the window; five losses in a
+# row is not bad luck but the signal that too many agents are landing at once,
+# and D65 wants that reported rather than spun on.
+LAND_MAX_ATTEMPTS=5
+
+cmd_workspace() {
+  local sub="${1:-}"
+  case "$sub" in
+    "")
+      echo "usage: task.sh workspace <id> [who]   # create/attach the task's worktree" >&2
+      echo "       task.sh workspace list         # every workspace and its state" >&2
+      echo "       task.sh workspace remove <id>  # remove a landed, clean workspace" >&2
+      exit 2 ;;
+    list)
+      cmd_workspace_list; return 0 ;;
+    remove)
+      shift; cmd_workspace_remove "${1:-}"; return 0 ;;
+  esac
+
+  local id="$sub" who="${2:-}"
+  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+
+  command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
+  board_sync
+
+  if is_done "$id"; then
+    echo "error: '$id' is already done -- a workspace for it would have nothing to do" >&2
+    exit 1
+  fi
+
+  local branch
+  if ! branch="$(integration_branch)"; then
+    echo "error: the primary checkout is not on a branch, so there is no" >&2
+    echo "  integration line to base a workspace on. Check out the working" >&2
+    echo "  branch there first." >&2
+    exit 1
+  fi
+
+  # The board's copy of the branch is what workspaces base on (D75): it is
+  # where lands go, so it is the only tip guaranteed to contain every landed
+  # task -- the primary may lag it. Seed or fast-forward it from the local
+  # branch first, so the first workspace after a cutover needs no special case.
+  ensure_board_branch "$branch" || exit 1
+  local tip; tip="$(board_branch_tip "$branch")"
+  if [[ -z "$tip" ]]; then
+    echo "error: the board has no '$branch' branch even after seeding" >&2
+    exit 1
+  fi
+
+  local path
+  path="$(workspace_path "$id")" || { echo "error: cannot locate the primary checkout" >&2; exit 1; }
+
+  if [[ -d "$path" ]]; then
+    # Attach, idempotently: the workspace survives across sessions of one
+    # claim, and a re-run must hand back the same path rather than fail.
+    if git -C "$path" rev-parse --git-dir >/dev/null 2>&1 &&
+       [[ "$(git -C "$path" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" == "$(git_common_dir)" ]]; then
+      echo "$path"
+      echo >&2
+      echo "workspace for '$id' already exists -- attached, not recreated." >&2
+      if ! git -C "$path" merge-base --is-ancestor "$tip" HEAD 2>/dev/null; then
+        echo "  Its base is BEHIND the integration line; 'task.sh land' from" >&2
+        echo "  inside it will rebase across the landed work when you finish." >&2
+      fi
+      return 0
+    fi
+    echo "error: $path exists but is not a worktree of this repository." >&2
+    echo "  Move it aside, or remove it by hand, then re-run." >&2
+    exit 1
+  fi
+
+  mkdir -p "$(work_base)"
+  if ! git -C "$ROOT" worktree add --quiet --detach "$path" "$tip"; then
+    echo "error: git worktree add failed for $path" >&2
+    exit 1
+  fi
+
+  # The build cache is PER-WORKTREE -- cargo's default, left alone -- and that
+  # is a measured decision, not an omission (D75). A shared target dir was
+  # built first and looked good (11s first gate vs 20s cold, 2s steady), and
+  # then served the PRIMARY a stale test binary compiled from a REMOVED
+  # workspace's sources: cargo's freshness is mtime-based and its artifact
+  # slot is last-writer-wins, so trees whose files are older than another
+  # tree's build run that other tree's code -- 16 invariant-gate tests failed
+  # reading a deleted path, and a green gate over the WRONG tree's sources is
+  # the unacceptable version of the same accident. ~20s and ~857MB once per
+  # workspace (measured) buys gates that only ever test the tree they run in.
+  # sccache is the recorded upgrade path if the cold build ever matters.
+
+  # This session's identity records travel with it (D53/D74): resolve_caller
+  # in the workspace reads the workspace's own .aurora/session/, and an agent
+  # who minted an id in the primary would otherwise arrive nameless. `/.` so
+  # the dotfiles come too -- the directory ignores ITSELF via its .gitignore,
+  # and a copy that drops it leaves the records untracked-visible, which
+  # blocks `workspace remove` (same measurement).
+  if [[ -d "$SESSIONS" ]]; then
+    mkdir -p "$path/.aurora/session"
+    cp -R "$SESSIONS/." "$path/.aurora/session/" 2>/dev/null || true
+  fi
+
+  echo "$path"
+  echo >&2
+  echo "WORKSPACE for '$id' at $(git -C "$path" rev-parse --short HEAD) (board '$branch' tip)" >&2
+  if ! is_claimed "$id"; then
+    echo "  note: '$id' has no live claim -- claim it before working:" >&2
+    echo "    ./scripts/task.sh claim $id ${who:-<your session id>}" >&2
+  else
+    warn_foreign_claim "$id" "$(owner_of "$id")" "$(resolve_caller "$who")" "Building a workspace for"
+  fi
+  echo "  Work THERE for the whole session:" >&2
+  echo "    cd $path" >&2
+  echo "  Everything runs as usual from inside it (pnpm test:core, done, commit)." >&2
+  echo "  Its build cache is its own (D75: a shared one served stale binaries" >&2
+  echo "  across trees), so the FIRST gate pays a one-time cold build (~20s" >&2
+  echo "  measured; ~2s after) -- and crate-wide cargo fmt is safe: the tree" >&2
+  echo "  is yours alone." >&2
+  echo "  Rows owning .svelte/.ts files: pnpm install --offline --frozen-lockfile" >&2
+  echo "  (store-linked, measured 0.3s) before pnpm typecheck." >&2
+  echo "  Finish with: done -> write-up -> commit -> land, then from the primary:" >&2
+  echo "    ./scripts/task.sh workspace remove $id" >&2
+  return 0
+}
+
+cmd_workspace_list() {
+  local base wt_path wt_head line id state tip branch
+  base="$(work_base)" || { echo "error: cannot locate the primary checkout" >&2; exit 1; }
+  branch="$(integration_branch)" || branch=""
+  tip=""
+  if [[ -n "$branch" ]]; then
+    board_soft_sync >/dev/null 2>&1 || true
+    tip="$(board_branch_tip "$branch")" || tip=""
+  fi
+  wt_path=""; wt_head=""
+  local any=0
+  while IFS= read -r line; do
+    case "$line" in
+      worktree\ *)  wt_path="${line#worktree }" ;;
+      HEAD\ *)      wt_head="${line#HEAD }" ;;
+      "")
+        if [[ -n "$wt_path" ]] && [[ "$wt_path" == "$base"/* ]]; then
+          any=1
+          id="${wt_path##*/}"
+          state=""
+          if [[ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]]; then
+            state="dirty"
+          else
+            state="clean"
+          fi
+          if [[ -n "$tip" ]] && git -C "$wt_path" merge-base --is-ancestor HEAD "$tip" 2>/dev/null; then
+            state="$state, landed"
+          else
+            state="$state, UNLANDED work"
+          fi
+          printf '%-11s %s  (%s)  %s\n' "$id" "$(git -C "$wt_path" rev-parse --short "$wt_head" 2>/dev/null || echo '?')" "$state" "$wt_path"
+        fi
+        wt_path=""; wt_head="" ;;
+    esac
+  done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null; echo)
+  if [[ "$any" -eq 0 ]]; then
+    echo "no workspaces under $base"
+  fi
+  return 0
+}
+
+cmd_workspace_remove() {
+  local id="${1:-}" path tip branch
+  [[ -n "$id" ]] || { echo "usage: task.sh workspace remove <id>" >&2; exit 2; }
+  path="$(workspace_path "$id")" || { echo "error: cannot locate the primary checkout" >&2; exit 1; }
+  if [[ ! -d "$path" ]]; then
+    echo "no workspace at $path"
+    return 0
+  fi
+  if [[ "$(cd "$path" 2>/dev/null && pwd)" == "$(cd "$ROOT" && pwd)" ]]; then
+    echo "error: you are INSIDE this workspace; cd to the primary checkout first:" >&2
+    echo "  cd $(primary_root)" >&2
+    exit 1
+  fi
+  # Two refusals before the destructive step, so `remove` is safe to type:
+  # visible work (tracked edits or untracked non-ignored files), and commits
+  # the integration line does not contain. Ignored residue -- node_modules,
+  # .cargo, a private target/ -- is expected and is what the --force below is
+  # for, ONLY once both checks have passed.
+  if [[ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]]; then
+    echo "error: the workspace for '$id' has uncommitted work:" >&2
+    git -C "$path" status --porcelain 2>/dev/null | sed 's/^/  /' >&2
+    echo "  Commit and land it, or discard it by hand:" >&2
+    echo "    git worktree remove --force $path" >&2
+    exit 1
+  fi
+  board_sync
+  branch="$(integration_branch)" || branch=""
+  tip=""
+  if [[ -n "$branch" ]]; then tip="$(board_branch_tip "$branch")" || tip=""; fi
+  if [[ -z "$tip" ]] || ! git -C "$path" merge-base --is-ancestor HEAD "$tip" 2>/dev/null; then
+    echo "error: the workspace for '$id' holds commits the integration line does" >&2
+    echo "  not contain. Land them first ('task.sh land $id' from inside it), or" >&2
+    echo "  discard them by hand: git worktree remove --force $path" >&2
+    exit 1
+  fi
+  if ! git -C "$ROOT" worktree remove --force "$path" 2>&1; then
+    echo "error: git worktree remove failed" >&2
+    exit 1
+  fi
+  echo "removed workspace $path (its commits are on the integration line)"
+  return 0
+}
+
+cmd_land() {
+  local id="${1:-}" who="${2:-}"
+  [[ -n "$id" ]] || { echo "usage: task.sh land <id> [who]" >&2; exit 2; }
+  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
+  board_sync
+  who="$(resolve_caller "$who")"
+
+  local branch
+  if ! branch="$(integration_branch)"; then
+    echo "error: the primary checkout is not on a branch; there is no" >&2
+    echo "  integration line to land on." >&2
+    exit 1
+  fi
+
+  # Landing from the PRIMARY is the solo flow: the commits are already on the
+  # integration branch locally, so landing is pushing the branch to the board
+  # -- where every workspace bases on it -- and releasing the claim.
+  if ! in_linked_worktree; then
+    if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+      echo "note: uncommitted changes in this checkout stay local -- landing" >&2
+      echo "  publishes COMMITS. Run 'task.sh commit $id' first if they are" >&2
+      echo "  part of the finish." >&2
+    fi
+    ensure_board_branch "$branch" || exit 1
+    land_release_claim "$id" "$branch"
+    echo "LANDED: board '$branch' is at $(git -C "$ROOT" rev-parse --short "refs/heads/$branch") -- workspaces will base on it."
+    return 0
+  fi
+
+  # The workspace flow. Everything to land must be committed: rebase rewrites
+  # the working tree, and a dirty tree turns that into a mess no retry fixes.
+  if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+    echo "error: uncommitted changes in this workspace. Commit first:" >&2
+    echo "  ./scripts/task.sh commit $id ${who:-<your session id>} -m \"...\"" >&2
+    exit 1
+  fi
+
+  local head tip attempt=0 rebased=0
+  head="$(git -C "$ROOT" rev-parse HEAD)"
+  if ! git -C "$ROOT" cat-file -e "HEAD:.aurora/done/$id" 2>/dev/null; then
+    echo "note: HEAD carries no completion marker for '$id', so this lands work" >&2
+    echo "  in progress: the claim stays live and the task stays yours. Run" >&2
+    echo "  'task.sh done $id' before the finishing land." >&2
+  fi
+
+  while :; do
+    attempt=$(( attempt + 1 ))
+    if [[ "$attempt" -gt "$LAND_MAX_ATTEMPTS" ]]; then
+      echo "REFUSING after $LAND_MAX_ATTEMPTS attempts: every push lost its race." >&2
+      echo "  That many landings in a row is the too-many-agents-landing signal" >&2
+      echo "  (D65) -- wait a moment and re-run 'task.sh land $id'. Your commits" >&2
+      echo "  are safe on this workspace's HEAD." >&2
+      exit 1
+    fi
+
+    tip="$(board_branch_tip "$branch")" || tip=""
+    if [[ -z "$tip" ]]; then
+      ensure_board_branch "$branch" || exit 1
+      tip="$(board_branch_tip "$branch")"
+    fi
+
+    if ! git -C "$ROOT" merge-base --is-ancestor "$tip" HEAD 2>/dev/null; then
+      # The integration line moved since this workspace based (or last tried):
+      # rebase onto it, then RE-GATE, because two green gates over disjoint
+      # files can still be red combined and the gate must test what will
+      # actually be at the tip (D65).
+      echo "-- integration line moved: rebasing onto $(git -C "$ROOT" rev-parse --short "$tip")"
+      if ! git -C "$ROOT" rebase --quiet "$tip" >/dev/null 2>&1; then
+        git -C "$ROOT" rebase --abort >/dev/null 2>&1 || true
+        echo "REFUSING: the rebase onto the integration tip CONFLICTS -- your" >&2
+        echo "  work and a landed task edited the same lines. Nothing was" >&2
+        echo "  changed (the rebase was aborted). Resolve by hand:" >&2
+        echo "    git rebase $(git -C "$ROOT" rev-parse --short "$tip")   # in this workspace, fix conflicts as git directs" >&2
+        echo "  then re-run: ./scripts/task.sh land $id" >&2
+        exit 1
+      fi
+      rebased=1
+      echo "-- re-running the gate on the REBASED result (D65)"
+      local relog
+      relog="$(mktemp "${TMPDIR:-/tmp}/aurora-verify.XXXXXX")"
+      run_verification "$id" "$relog"
+      if [[ -n "$V_FAILED" ]]; then
+        echo >&2
+        echo "REFUSING: the gate is RED on the rebased result -- your work and" >&2
+        echo "  the landed work are individually green but broken COMBINED:" >&2
+        echo "  FAILED: $V_FAILED" >&2
+        show_log "$relog"
+        echo "  The rebased commits stay on this workspace's HEAD; fix the" >&2
+        echo "  combination here, re-run done, commit, then land again." >&2
+        exit 1
+      fi
+      rm -f "$relog"
+    fi
+
+    # The push IS the compare-and-swap (D65): fast-forward-only for an
+    # existing branch, so it succeeds only if HEAD still contains the tip the
+    # loop just checked. A rejection means someone landed in between.
+    local err rc=0
+    err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
+    git -C "$ROOT" push --quiet "$BOARD_REMOTE" "HEAD:refs/heads/$branch" 2>"$err" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      rm -f "$err"
+      break
+    fi
+    if grep -Eq '\[(remote )?rejected\]' "$err"; then
+      rm -f "$err"
+      echo "-- lost the landing race (someone landed first); refetching"
+      board_resync
+      continue
+    fi
+    board_die "landing push failed" "$err"
+  done
+
+  board_resync
+  land_release_claim "$id" "$branch"
+
+  echo "LANDED $id at $(git -C "$ROOT" rev-parse --short HEAD) on board '$branch'"
+  if [[ "$rebased" -eq 1 ]]; then
+    echo "  (rebased across landed work and re-gated first)"
+  fi
+  echo
+  echo "The primary checkout is now behind the integration line; from there:"
+  echo "  ./scripts/task.sh sync                    # fast-forward it"
+  echo "  ./scripts/task.sh workspace remove $id    # then retire this workspace"
+  return 0
+}
+
+# Release the claim iff the marker is actually ON the landed line -- the
+# moment D75 moves the release to. Landing WIP keeps the claim; landing the
+# finish clears it, and a claim left behind by a crashed session clears at
+# the next sync.
+land_release_claim() { # land_release_claim <id> <branch>
+  local id="$1" branch="$2" tip
+  tip="$(board_branch_tip "$branch")" || tip=""
+  [[ -n "$tip" ]] || return 0
+  if git -C "$ROOT" cat-file -e "$tip:.aurora/done/$id" 2>/dev/null; then
+    if is_claimed "$id"; then
+      board_delete_ref "refs/aurora/claims/$id"
+      claim_table_drop "$id"
+      echo "claim on '$id' released -- the marker is on the integration line."
+    fi
+  else
+    if is_claimed "$id"; then
+      echo "note: the claim on '$id' stays live -- no completion marker is on" >&2
+      echo "  the integration line yet ('task.sh done $id', commit, land)." >&2
+    fi
+  fi
+  return 0
+}
+
+cmd_sync() {
+  if in_linked_worktree; then
+    echo "error: sync is the PRIMARY checkout's command -- a workspace converges" >&2
+    echo "  at 'task.sh land' (it rebases across the integration line there)." >&2
+    exit 2
+  fi
+  command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
+  local branch
+  if ! branch="$(integration_branch)"; then
+    echo "error: this checkout is not on a branch; check out the integration" >&2
+    echo "  branch first." >&2
+    exit 1
+  fi
+  board_sync
+  local tip ltip
+  tip="$(board_branch_tip "$branch")" || tip=""
+  ltip="$(git -C "$ROOT" rev-parse --quiet --verify "refs/heads/$branch" 2>/dev/null)" || ltip=""
+  if [[ -z "$tip" ]]; then
+    ensure_board_branch "$branch" || exit 1
+    echo "board '$branch' seeded from this checkout."
+    sync_clear_landed_claims
+    return 0
+  fi
+  if [[ "$tip" == "$ltip" ]]; then
+    echo "in sync: '$branch' and the board agree at $(git -C "$ROOT" rev-parse --short "$tip")"
+    sync_clear_landed_claims
+    return 0
+  fi
+  if git -C "$ROOT" merge-base --is-ancestor "$tip" "$ltip" 2>/dev/null; then
+    ensure_board_branch "$branch" || exit 1
+    echo "local '$branch' was ahead; the board is fast-forwarded to it."
+    sync_clear_landed_claims
+    return 0
+  fi
+  if ! git -C "$ROOT" merge-base --is-ancestor "$ltip" "$tip" 2>/dev/null; then
+    ensure_board_branch "$branch" || exit 1   # prints the divergence refusal
+    exit 1
+  fi
+  # Board strictly ahead: fast-forward the checkout. Refused on a dirty tree:
+  # an FF rewrites the working copies of every file the landed commits touch,
+  # and mixing that into uncommitted local edits is how work gets mangled.
+  if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+    echo "error: this checkout has uncommitted changes; commit or stash them," >&2
+    echo "  then re-run sync. Fast-forwarding rewrites working files, and doing" >&2
+    echo "  that under local edits mangles them." >&2
+    exit 1
+  fi
+  if ! git -C "$ROOT" merge --ff-only --quiet "$tip" >/dev/null 2>&1; then
+    echo "error: fast-forward failed unexpectedly; inspect by hand:" >&2
+    echo "  git -C $ROOT merge --ff-only $tip" >&2
+    exit 1
+  fi
+  echo "fast-forwarded '$branch' to $(git -C "$ROOT" rev-parse --short HEAD) ($(git -C "$ROOT" rev-list --count "$ltip..$tip") landed commit(s))"
+  sync_clear_landed_claims
+  return 0
+}
+
+# Claims whose tasks are proven done on the integration line are residue -- a
+# session that landed but crashed before its release, or released by this very
+# sync's fast-forward bringing the marker in. Cleared here because sync is
+# where the primary reconciles with the line; said out loud, never silent.
+sync_clear_landed_claims() {
+  local line cid
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    cid="$(printf '%s\n' "$line" | cut -f1)"
+    [[ -n "$cid" ]] || continue
+    if is_done "$cid"; then
+      board_delete_ref "refs/aurora/claims/$cid"
+      claim_table_drop "$cid"
+      echo "cleared stale claim on '$cid' -- its marker is on the integration line."
+    fi
+  done <<< "$CLAIM_TABLE"
   return 0
 }
 
@@ -4555,6 +4769,27 @@ cmd_board() {
   # Prove the round trip BEFORE migrating anything into it.
   git -C "$ROOT" ls-remote --quiet "$BOARD_REMOTE" >/dev/null 2>&1 \
     || board_die "just-configured remote does not answer ls-remote"
+
+  # Harden a LOCAL bare board against non-fast-forward pushes (D75): the
+  # landing CAS is the client's own fast-forward rule, and this server-side
+  # config is the belt to that suspender -- a stray `push --force` cannot
+  # rewrite the integration line. Deletes stay allowed: releasing a claim IS
+  # a ref delete. Best-effort by construction: a network remote's config is
+  # not ours to set, and the client-side rule still holds there.
+  if [[ "$url" == /* && -d "$url" ]]; then
+    git --git-dir="$url" config receive.denyNonFastForwards true 2>/dev/null || true
+  fi
+
+  # Seed the integration line (D75): workspaces base on the BOARD's copy of
+  # the branch the primary has checked out, so a board without it would make
+  # the first `workspace` after a bootstrap carry the special case instead.
+  # Skipped quietly when the primary is detached or the branch is unborn.
+  local seed_branch
+  if seed_branch="$(integration_branch)" &&
+     git -C "$ROOT" rev-parse --quiet --verify "refs/heads/$seed_branch" >/dev/null 2>&1; then
+    board_resync
+    ensure_board_branch "$seed_branch" || true
+  fi
 
   # Migrate pre-D73 scratch: mint reservations first (they carry history the
   # lint still reads), then any claim locks (normally none -- the migration
@@ -4986,9 +5221,12 @@ case "${1:-status}" in
   status)  cmd_status ;;
   next)    shift; cmd_next "$@" ;;
   claim)   shift; cmd_claim "$@" ;;
+  workspace) shift; cmd_workspace "$@" ;;
   done)    shift; cmd_done "$@" ;;
   release) shift; cmd_release "$@" ;;
   commit)  shift; cmd_commit "$@" ;;
+  land)    shift; cmd_land "$@" ;;
+  sync)    shift; cmd_sync "$@" ;;
   log)     shift; cmd_log "$@" ;;
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;

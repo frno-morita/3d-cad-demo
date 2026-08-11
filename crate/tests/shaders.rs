@@ -92,13 +92,29 @@ use aurora::uniforms::{
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{Binding, Module, ScalarKind, StructMember, TypeInner};
 
+/// Resolved at RUNTIME, never baked at compile time (D75). The workspaces
+/// share one build cache, and cargo reuses a content-identical test binary
+/// across worktrees -- so a compile-time `env!("CARGO_MANIFEST_DIR")` carries
+/// whichever tree happened to build first, a path that may since have been
+/// removed (measured: the first two real workspaces left this binary pointing
+/// into a deleted `../aurora-work/1.7`). Cargo sets the same variable in the
+/// test process's ENVIRONMENT, per invocation, so the running tree answers;
+/// the compile-time value is only the fallback for a binary run bare.
+fn manifest_dir() -> String {
+    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string())
+}
+
 /// `include_str!` in `renderer.rs` resolves relative to `src/`, so the shaders
 /// live beside it rather than in a top-level `shaders/`.
-const SHADER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders");
+fn shader_dir() -> String {
+    format!("{}/src/shaders", manifest_dir())
+}
 
 /// The one file that says which shaders are *used*. Read as text: `mod renderer`
 /// is private and `#[cfg(target_arch = "wasm32")]`, so it cannot be linked here.
-const RENDERER_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/renderer.rs");
+fn renderer_src() -> String {
+    format!("{}/src/renderer.rs", manifest_dir())
+}
 
 /// The entry point names `renderer.rs` passes to `create_pipeline` for all three
 /// pipelines. Renaming one in WGSL validates cleanly and then fails at pipeline
@@ -120,7 +136,7 @@ struct UniformLayout {
 /// Every `*.wgsl` under `SHADER_DIR`, as `(file name, source)`, sorted so
 /// failures report in a stable order.
 fn shader_sources() -> Vec<(String, String)> {
-    let dir = PathBuf::from(SHADER_DIR);
+    let dir = PathBuf::from(shader_dir());
     let entries = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
         .map(|e| e.expect("cannot read a directory entry").path());
@@ -153,8 +169,9 @@ fn shader_sources() -> Vec<(String, String)> {
 
 /// The text of `renderer.rs`.
 fn renderer_source() -> String {
-    std::fs::read_to_string(RENDERER_SRC)
-        .unwrap_or_else(|e| panic!("cannot read {RENDERER_SRC}: {e}"))
+    let renderer_src = renderer_src();
+    std::fs::read_to_string(&renderer_src)
+        .unwrap_or_else(|e| panic!("cannot read {renderer_src}: {e}"))
 }
 
 /// Which shaders a pipeline can reach, and which it cannot.
@@ -556,17 +573,18 @@ fn every_shader_is_reached_by_a_pipeline_and_every_pipeline_finds_its_shader() {
     let sources = shader_sources();
     let names: Vec<&str> = sources.iter().map(|(name, _)| name.as_str()).collect();
     let pairing = pair_shaders(&names, &renderer_source());
+    let shader_dir = shader_dir();
 
     assert!(
         pairing.orphaned.is_empty(),
-        "{:?} under {SHADER_DIR} are validated by this gate but no `include_str!` \
+        "{:?} under {shader_dir} are validated by this gate but no `include_str!` \
          in renderer.rs reaches them -- no pipeline can use them. Delete the \
          shader, or add the pipeline.",
         pairing.orphaned
     );
     assert!(
         pairing.unresolved.is_empty(),
-        "renderer.rs includes {:?}, which do not exist under {SHADER_DIR}.",
+        "renderer.rs includes {:?}, which do not exist under {shader_dir}.",
         pairing.unresolved
     );
 

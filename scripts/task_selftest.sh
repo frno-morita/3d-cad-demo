@@ -1270,7 +1270,11 @@ else
   skip "wasm32 target not installed: wasm leg reports SKIPPED"
 fi
 expect_file "$DONE_DIR/A" "done writes the completion marker"
-expect_no_claim "$SANDBOX" A "done releases the claim"
+# D75: the claim survives `done` -- it is released at `land`, when the marker
+# is actually visible on the integration line. A released claim plus an
+# unlanded marker would read as claimable from every other checkout.
+expect_claim "$SANDBOX" A "done KEEPS the claim until land (D75)"
+expect_out "claim stays yours until 'land'" "and says so beside DONE"
 
 if [[ -f "$DONE_DIR/A" ]]; then
   OUT="$(cat "$DONE_DIR/A")"; STATUS=0
@@ -1360,12 +1364,11 @@ for mode in test_fail clippy_fail fmt_fail; do
   expect_no_file "$DONE_DIR/A" "$mode writes no completion marker"
   expect_claim "$SANDBOX" A "$mode keeps the claim (the work is not finished)"
   if [[ "$mode" == "fmt_fail" ]]; then
-    # The advice is the whole point of this leg's refusal, and it has two halves
-    # now (D35, and IDEA-158 folded into TOOL-49): not crate-wide, and not a
-    # mod.rs either -- rustfmt descends into the children a mod.rs declares, so
-    # the "scoped" command rewrites a neighbour's dirty file all the same.
-    expect_out "NOT crate-wide cargo fmt" "the fmt refusal still refuses to advise cargo fmt"
-    expect_out "NOT a mod.rs" "and warns that rustfmt descends into a mod.rs's children"
+    # The advice flipped with D75: a session's tree is its own (workspace, or
+    # a primary with no co-tenant), so crate-wide `cargo fmt` is exactly right
+    # and D35's leaf-file rule died with the shared tree it guarded.
+    expect_out "cargo fmt --manifest-path" "the fmt refusal advises crate-wide fmt (safe since D75)"
+    expect_no_out "NOT crate-wide" "the shared-tree caveat died with the shared tree"
   fi
 done
 
@@ -3209,7 +3212,46 @@ printf '# plan\n' > "$COMMITBOX/PLAN.md"
 printf '# sessions -- FROZEN (D68)\n' > "$COMMITBOX/SESSIONS.md"
 printf '# waivers\n' > "$COMMITBOX/.aurora/waivers"
 write_idea_rows "$COMMITBOX/.aurora" 'IDEA-1|open|tester|an idea|-'
-printf '%s\n' '.aurora/session/' 'board.git/' > "$COMMITBOX/.gitignore"
+# NO `.cargo/` entry here, deliberately: `workspace` writes its generated
+# .cargo/ as SELF-ignoring (a `*` .gitignore inside it), because a workspace's
+# checkout carries the BASE tip's .gitignore, which may predate the tracked
+# entry. Leaving it out of this fixture is what makes the isolation case below
+# prove the self-ignore actually works -- with it here, the case would pass
+# for the wrong reason. `.citations-fail` is the fixture checker's switch:
+# ignored so that flipping it between cases is not itself a tree change a
+# whole-tree commit picks up.
+printf '%s\n' '.aurora/session/' 'board.git/' 'target/' '.citations-fail' \
+  > "$COMMITBOX/.gitignore"
+
+# A REAL green crate, unlike the loose .rs fixtures beside it (none of which
+# lib.rs declares, so cargo never reads them): the workspace/land cases below
+# run the actual done gate and land's REGATE inside worktrees of this box,
+# and both shell out to cargo. Kept dependency-free for the same reason the
+# main fixture crate is.
+cat > "$COMMITBOX/crate/Cargo.toml" <<'EOF'
+[package]
+name = "commitbox-fixture"
+version = "0.0.0"
+edition = "2021"
+publish = false
+EOF
+cat > "$COMMITBOX/crate/src/lib.rs" <<'EOF'
+//! Fixture crate for the commit/workspace/land selftest cases.
+
+pub fn two() -> u32 {
+    2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::two;
+
+    #[test]
+    fn two_is_two() {
+        assert_eq!(two(), 2);
+    }
+}
+EOF
 
 # A stand-in for scripts/check_citations.sh, because `commit` re-runs that leg
 # whenever PLAN.md is in the pathspec (TOOL-58). The real checker needs a real
@@ -3230,14 +3272,20 @@ echo "citation check: 0 findings"
 EOF
 chmod +x "$COMMITBOX/scripts/check_citations.sh"
 
-# The box's git environment, in one place. HOME points INTO the box and system
-# config is off, so the runner's own ~/.gitconfig -- commit signing, hooks, a
-# default branch name, an autocrlf setting -- cannot decide whether these cases
-# pass. The identity has to come from somewhere once global config is gone, so
-# it comes from here rather than from `git config`, which writes a file this
-# suite would then own.
+# The box's git environment, in one place. Global config is pointed at
+# /dev/null and system config is off, so the runner's own ~/.gitconfig --
+# commit signing, hooks, a default branch name, an autocrlf setting -- cannot
+# decide whether these cases pass. The identity has to come from somewhere
+# once global config is gone, so it comes from here rather than from
+# `git config`, which writes a file this suite would then own.
+#
+# NOT a HOME redirect, any more: the workspace/land cases below run the real
+# done gate inside worktrees of this box, and rustup resolves its toolchain
+# through $HOME -- redirecting it made every cargo leg fail with "could not
+# choose a version of cargo to run" (measured). GIT_CONFIG_GLOBAL gives the
+# same git isolation without starving rustup.
 cenv() { # cenv <command...>
-  env -u AURORA_AGENT HOME="$COMMITBOX" GIT_CONFIG_NOSYSTEM=1 \
+  env -u AURORA_AGENT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     GIT_AUTHOR_NAME=selftest GIT_AUTHOR_EMAIL=selftest@example.invalid \
     GIT_COMMITTER_NAME=selftest GIT_COMMITTER_EMAIL=selftest@example.invalid \
     "$@"
@@ -3292,308 +3340,413 @@ expect_status 2 "an unknown flag is a usage error, never a caller"
 cbox commit A one two -m "x"
 expect_status 2 "a second bare word is refused (the caller slot is single)"
 
-section "commit: the green path -- the pathspec is the claim's files plus the"
-echo    "coordination files that CHANGED, and the marker is staged for you (D56)"
+section "commit: the green path is the WHOLE TREE (D75) -- a session's tree"
+echo    "holds nothing but its own work, so there is no pathspec to build,"
+echo    "and the marker rides with everything else"
 
 printf 'edited by A\n' >> "$COMMITBOX/crate/src/a.rs"
 printf 'a plan line\n' >> "$COMMITBOX/PLAN.md"
+printf 'scratch notes\n' > "$COMMITBOX/notes.txt"
 printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
   > "$COMMITBOX/.aurora/done/A"
 cbox commit A corona.20260809-000000-aaa -m "alpha shipped"
 expect_status 0 "the finishing commit lands"
 expect_out "COMMITTED" "and says so"
 expect_in_tip "crate/src/a.rs" "the claim's own file is committed"
-expect_in_tip "PLAN.md" "a changed coordination file rides along"
-expect_in_tip ".aurora/done/A" "the marker is staged and committed (D56: git add, once, for this)"
-expect_not_in_tip ".aurora/waivers" "an UNCHANGED coordination file is not named"
-expect_not_in_tip "crate/src/c.rs" "and a file this row does not own is never named"
+expect_in_tip "PLAN.md" "the write-up rides along"
+expect_in_tip ".aurora/done/A" "the marker is committed with everything else"
+expect_in_tip "notes.txt" "a stray file lands too -- the tree is committed WHOLE"
+expect_out "READ THE LIST" "and the report says to read the list, because of exactly that"
+expect_not_in_tip "crate/src/c.rs" "an unchanged file is not in the commit"
+expect_not_in_tip ".aurora/waivers" "unchanged coordination files are not in it either"
 expect_eq "$(cgit log -1 --format=%s)" "A: alpha shipped" \
-  "the id prefixes the subject (D45's convention, applied not remembered)"
+  "the id prefixes the subject (the convention, applied not remembered)"
 
 printf 'more from A\n' >> "$COMMITBOX/crate/src/a.rs"
 cbox commit A corona.20260809-000000-aaa -m "A: already prefixed"
 expect_status 0 "a second commit, message already carrying the id"
 expect_eq "$(cgit log -1 --format=%s)" "A: already prefixed" "the prefix is not doubled"
 
-section "commit: a source path a LIVE FOREIGN claim holds is HELD BACK -- the"
-echo    "rest of the commit still lands, which is why the marker survives (D59)"
+section "commit: the PRIMARY guard -- a dirty path a live foreign claim owns"
+echo    "is the fe095c8 configuration (two sessions' work in one tree), and a"
+echo    "whole-tree commit REFUSES rather than publish it (D75's one survivor)"
 
 cbox claim E keogram.20260809-000000-eee
 expect_status 0 "a neighbour claims E, which owns B's file"
 printf 'edited by B\n' >> "$COMMITBOX/crate/src/b.rs"
-printf '# a waiver line from B\n' >> "$COMMITBOX/.aurora/waivers"
-printf 'a sessions line\n' >> "$COMMITBOX/SESSIONS.md"
 printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
   > "$COMMITBOX/.aurora/done/B"
 cbox commit B corona.20260809-000000-aaa -m "beta shipped"
-expect_status 0 "the commit still lands"
-expect_out "HELD BACK" "and the drop is reported LOUDLY"
+expect_status 1 "the commit refuses whole -- nothing lands"
+expect_out "REFUSING" "loudly"
 expect_out "crate/src/b.rs" "naming the path"
-expect_out "keogram.20260809-000000-eee" "and the live owner it belongs to"
-expect_not_in_tip "crate/src/b.rs" "the held file is NOT at HEAD -- fe095c8 in one assertion"
-expect_in_tip ".aurora/done/B" "but the marker is, so the board's ground truth is committed"
-expect_in_tip ".aurora/waivers" "and so is the changed shared doc"
-expect_not_in_tip "SESSIONS.md" "the frozen log is NOT swept -- it left the shared list at D68/D69"
-cgit checkout -q -- SESSIONS.md
+expect_out "E" "and the claim that holds it"
+expect_out "keogram.20260809-000000-eee" "and the owner mid-flight"
+expect_eq "$(cgit log -1 --format=%s)" "A: already prefixed" \
+  "HEAD did not move: refusal means refusal, not a partial land"
 OUT="$(cgit status --porcelain -- crate/src/b.rs)"; STATUS=0
-expect_out "crate/src/b.rs" "the edit is not lost -- it stays dirty in the working tree"
+expect_out "crate/src/b.rs" "the edit is not lost -- it stays in the working tree"
 
-section "commit: the refusal is for SOURCE files only -- a shared doc a live"
-echo    "claim owns is still committed whole, under D45's name-the-sweep duty"
+cbox release E keogram.20260809-000000-eee
+expect_status 0 "the neighbour's claim is released"
+cbox commit B corona.20260809-000000-aaa -m "beta shipped"
+expect_status 0 "with no live claim on the path, the same commit lands"
+expect_in_tip "crate/src/b.rs" "and the file is at HEAD"
+expect_in_tip ".aurora/done/B" "with its marker"
 
-cbox claim S substorm.20260809-000000-sss
-expect_status 0 "a neighbour claims S, which owns .aurora/waivers"
-printf '# a waiver line from C\n' >> "$COMMITBOX/.aurora/waivers"
-printf 'IDEA-2\topen\ttester\tanother idea\t-\n' > "$COMMITBOX/.aurora/ideas.d/IDEA-2.tsv"
+section "commit: finished-by -- the marker credits the LOCK's owner, so a"
+echo    "takeover appends who actually finished (IDEA-157, unchanged by D75)"
+
 printf 'edited by C\n' >> "$COMMITBOX/crate/src/c.rs"
 printf 'owner: keogram.20260809-000000-eee\nfinished: 2026-08-09T00:00:00Z\n' \
   > "$COMMITBOX/.aurora/done/C"
 cbox commit C corona.20260809-000000-aaa -m "gamma shipped"
-expect_status 0 "the commit lands"
-expect_in_tip ".aurora/waivers" \
-  "the shared doc is committed although a live claim owns it (D59 scopes the drop to source)"
-expect_out "SHARED DOCS committed WHOLE" "and the sweep is named, with the live claims listed"
-expect_out "substorm.20260809-000000-sss" "naming who is mid-flight"
-expect_in_tip ".aurora/ideas.d/IDEA-2.tsv" \
-  "a NEW coordination row is staged and committed with it (D69)"
-expect_out "COORDINATION rows in this commit" "and named in the report, per file"
-
-section "commit: finished-by -- the marker credits the LOCK's owner, so a"
-echo    "takeover has to record who actually finished it (IDEA-157)"
-
+expect_status 0 "the takeover commit lands"
 expect_out "finished-by" "the takeover is reported"
-expect_eq "$(sed -n 's/^finished-by: //p' "$COMMITBOX/.aurora/done/C")" \
-  "corona.20260809-000000-aaa" "and written into the marker that was just committed"
-
-printf 'edited by F\n' >> "$COMMITBOX/crate/src/f.rs"
-printf 'owner: corona.20260809-111111-bbb\nfinished: 2026-08-09T00:00:00Z\n' \
-  > "$COMMITBOX/.aurora/done/F"
-cbox commit F corona.20260809-000000-aaa -m "phi shipped"
-expect_status 0 "an agent finishing its OWN claim (same stem, different session)"
-expect_no_out "finished-by" "records no finished-by: the stem is the ownership key (D33)"
-expect_eq "$(grep -c 'finished-by' "$COMMITBOX/.aurora/done/F")" "0" \
-  "and the marker stays as done wrote it"
-
-section "commit: an UNTRACKED path the claim OWNS is staged and committed --"
-echo    "D56's exception widened by TOOL-58, because naming one in a pathspec"
-echo    "aborts the whole commit and dropping it strands the row's only output"
-
-printf 'brand new\n' > "$COMMITBOX/crate/src/new.rs"
-printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
-  > "$COMMITBOX/.aurora/done/N"
-cbox commit N corona.20260809-000000-aaa -m "nu shipped"
-expect_status 0 "the commit lands rather than dying on the pathspec"
-expect_out "NEW FILES" "the staging is reported, not silent"
-expect_out "crate/src/new.rs" "by name"
-expect_in_tip "crate/src/new.rs" "and the file the task CREATED is at HEAD"
-expect_in_tip ".aurora/done/N" "with the marker beside it"
-expect_no_out "NOT COMMITTED" "nothing is reported as left behind"
-
-# Ownership is CONTAINMENT here as everywhere else in the script, so a row that
-# declares a directory gets its whole new module -- the case a files: column
-# cannot pre-declare, since the files do not exist when the row is written.
-mkdir -p "$COMMITBOX/crate/src/dir"
-printf 'new module\n' > "$COMMITBOX/crate/src/dir/mod.rs"
-printf 'new leaf\n' > "$COMMITBOX/crate/src/dir/leaf.rs"
-printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
-  > "$COMMITBOX/.aurora/done/DIR"
-cbox commit DIR corona.20260809-000000-aaa -m "a whole new module"
-expect_status 0 "a row owning a DIRECTORY git has never seen still commits"
-expect_in_tip "crate/src/dir/mod.rs" "every new file under it reaches HEAD"
-expect_in_tip "crate/src/dir/leaf.rs" "including the second one"
-# Anchored, and NOT a plain substring: `git show --name-status` prints these
-# same paths a few lines above, so a loose match would pass on the commit
-# summary while the report itself said only `crate/src/dir/` (the form
-# `git status` collapses to without --untracked-files=all).
-expect_out_re "^  crate/src/dir/leaf\.rs$" \
-  "and each is NAMED in the report -- a collapsed 'dir/' would hide what landed"
-
-# The staging widens to the finishing claim's OWN paths and no further: a new
-# file under a path a live foreign claim holds is dropped with that path (D59),
-# which is the property that keeps this from reopening fe095c8.
-cbox claim D keogram.20260809-000000-ddd
-expect_status 0 "a neighbour claims D, which owns A's file"
-cbox commit A corona.20260809-000000-aaa -m "alpha again"
-expect_status 1 "with A's only file held, A has nothing of its own to commit"
-expect_out "Held by a live claim" "and says which claim holds it"
-cbox release D keogram.20260809-000000-ddd
-
-section "commit: a DIRECTORY entry with a held file inside narrows to PATHS --"
-echo    "the held file is withheld, the rest of the module lands (TOOL-63: the"
-echo    "entry-level drop cost F7 its whole import module while its marker landed)"
-
-cbox claim DL australis.20260809-000000-lll
-expect_status 0 "a neighbour claims DL, one file inside DIR's directory"
-printf 'edited by DIR\n' >> "$COMMITBOX/crate/src/dir/mod.rs"
-printf 'neighbour in-flight edit\n' >> "$COMMITBOX/crate/src/dir/leaf.rs"
-printf 'third file, brand new\n' > "$COMMITBOX/crate/src/dir/third.rs"
-cbox commit DIR corona.20260809-000000-aaa -m "dir narrowed"
-expect_status 0 "the commit lands"
-expect_in_tip "crate/src/dir/mod.rs" "the dirty unheld file lands -- the entry-level drop lost exactly this"
-expect_in_tip "crate/src/dir/third.rs" "a NEW unheld file under the directory is staged and lands"
-expect_not_in_tip "crate/src/dir/leaf.rs" "while the held path does NOT land (D59, unchanged in both directions)"
-expect_out "HELD BACK" "the withholding is still reported loudly"
-expect_out_re "crate/src/dir/leaf\.rs +DL" "naming the held PATH and its row, not the directory entry"
-OUT="$(cgit status --porcelain -- crate/src/dir/leaf.rs)"; STATUS=0
-expect_out "crate/src/dir/leaf.rs" "and the held edit stays dirty in the working tree, not lost"
-
-# Every changed path under the directory held: the expansion contributes
-# nothing, and the MARKER still lands -- refusing here would strand it, which
-# is the failure the helper exists to prevent (TOOL-63's must-not).
-mkdir -p "$COMMITBOX/crate/src/dh"
-printf 'only change, and held\n' > "$COMMITBOX/crate/src/dh/held.rs"
-cbox claim DHL australis.20260809-000000-hhh
-expect_status 0 "a neighbour claims DHL, the only changed file under DH's directory"
-printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
-  > "$COMMITBOX/.aurora/done/DH"
-cbox commit DH corona.20260809-000000-aaa -m "delta-held shipped"
-expect_status 0 "the commit lands with everything under the directory held"
-expect_in_tip ".aurora/done/DH" "carrying the marker -- never stranded for a held source file"
-expect_not_in_tip "crate/src/dh/held.rs" "and not the held file"
-expect_out "HELD BACK" "which is reported"
-OUT="$(cgit status --porcelain -- crate/src/dh/held.rs)"; STATUS=0
-expect_out "?? crate/src/dh/held.rs" "the held NEW file is not even staged (D59: never staged, never named)"
-cbox release DL australis.20260809-000000-lll
-cbox release DHL australis.20260809-000000-hhh
-
-section "commit: a new file that CANNOT be staged is dropped and reported, and"
-echo    "the commit still lands -- the marker is never stranded for a source file"
-
-mkdir -p "$COMMITBOX/crate/src/unreadable"
-printf 'cannot be read\n' > "$COMMITBOX/crate/src/unreadable/locked.rs"
-chmod 000 "$COMMITBOX/crate/src/unreadable/locked.rs"
-printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
-  > "$COMMITBOX/.aurora/done/U"
-if [[ -r "$COMMITBOX/crate/src/unreadable/locked.rs" ]]; then
-  # Root, or a filesystem that ignores the mode bits: `git add` would succeed
-  # and the case would assert the opposite of what it means.
-  skip "this user can read a chmod-000 file, so the add cannot be made to fail"
-  rm -f "$COMMITBOX/crate/src/unreadable/locked.rs" "$COMMITBOX/.aurora/done/U"
-else
-  cbox commit U corona.20260809-000000-aaa -m "upsilon shipped"
-  expect_status 0 "the commit lands although the staging failed"
-  expect_out "NOT COMMITTED" "the file that could not be staged is reported"
-  expect_out "crate/src/unreadable/locked.rs" "by name"
-  expect_in_tip ".aurora/done/U" "and the marker still reaches HEAD (never stranded)"
-  expect_not_in_tip "crate/src/unreadable/locked.rs" "while the file itself is not at HEAD"
-  chmod 644 "$COMMITBOX/crate/src/unreadable/locked.rs"
-fi
-rm -rf "$COMMITBOX/crate/src/unreadable"
+OUT="$(cat "$COMMITBOX/.aurora/done/C")"; STATUS=0
+expect_out "owner: keogram.20260809-000000-eee" "the marker still credits the lock's owner"
+expect_out "finished-by: corona.20260809-000000-aaa" "and now names the finisher too"
 
 section "commit: a dead PLAN.md anchor written in the WRITE-UP is caught here,"
-echo    "warned about, and the commit still lands (TOOL-58: done's citations leg"
-echo    "ran before the section existed)"
+echo    "after the commit lands -- done's leg ran before the section existed"
 
-: > "$COMMITBOX/.citations-fail"
-printf 'edited by P\n' >> "$COMMITBOX/crate/src/p.rs"
-printf 'a citation of crate/src/p.rs#fn gone\n' >> "$COMMITBOX/PLAN.md"
+printf 'plan line with a bad anchor\n' >> "$COMMITBOX/PLAN.md"
 printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
   > "$COMMITBOX/.aurora/done/P"
+: > "$COMMITBOX/.citations-fail"
 cbox commit P corona.20260809-000000-aaa -m "pi shipped"
-expect_status 0 "the commit LANDS -- a refusal here would strand the marker"
+expect_status 0 "the commit LANDS -- a refusal here would strand the write-up"
 expect_out "CITATIONS are RED" "and the broken anchor is reported"
 expect_out "crate/src/p.rs#fn gone" "quoting the checker's own finding"
 expect_in_tip "PLAN.md" "the section is committed, which is why the author must see this now"
 rm -f "$COMMITBOX/.citations-fail"
 
-printf 'edited by P again\n' >> "$COMMITBOX/crate/src/p.rs"
-printf 'a second plan line\n' >> "$COMMITBOX/PLAN.md"
-cbox commit P corona.20260809-000000-aaa -m "pi again, anchors clean"
+printf 'a clean plan line\n' >> "$COMMITBOX/PLAN.md"
+cbox commit P corona.20260809-000000-aaa -m "pi again"
 expect_status 0 "with the anchors clean the commit is silent about citations"
-expect_no_out "CITATIONS are RED" "no warning when the leg passes"
+expect_no_out "CITATIONS are RED" "no red block"
 
-section "commit: PLAN.d briefs are a pathspec class of their own (D71) -- the"
-echo    "session's brief is staged (the fourth git add), a neighbour's dirty"
-echo    "brief rides along NAMED, and a brief-only pathspec re-runs citations"
+section "commit: a PLAN.d brief triggers the citations rider exactly as"
+echo    "PLAN.md does (D71) -- anchors live in briefs too"
 
 mkdir -p "$COMMITBOX/PLAN.d"
-printf '### BR -- the brief for BR\n' > "$COMMITBOX/PLAN.d/BR.md"
-printf '### ZZ -- a neighbour brief left dirty mid-flight\n' > "$COMMITBOX/PLAN.d/ZZ.md"
-: > "$COMMITBOX/.citations-fail"
+printf '### BR -- a brief with an anchor\n' > "$COMMITBOX/PLAN.d/BR.md"
 printf 'owner: corona.20260809-000000-aaa\nfinished: 2026-08-09T00:00:00Z\n' \
   > "$COMMITBOX/.aurora/done/BR"
+: > "$COMMITBOX/.citations-fail"
 cbox commit BR corona.20260809-000000-aaa -m "brief shipped"
-expect_status 0 "the finishing commit lands"
-expect_in_tip "PLAN.d/BR.md" "the session's own NEW brief is staged and committed (D71)"
-expect_in_tip "PLAN.d/ZZ.md" "a neighbour's dirty brief rides along, a named whole file like a row"
-expect_out "PLAN.d briefs in this commit" "the block names what rode"
-expect_out "PLAN.d/ZZ.md" "including the brief this session did not write"
-expect_out "CITATIONS are RED" "a brief in the pathspec re-runs the citations leg, with PLAN.md untouched"
-expect_not_in_tip "PLAN.md" "PLAN.md itself did not change and is not named"
+expect_status 0 "the brief-only commit lands"
+expect_in_tip "PLAN.d/BR.md" "the brief is at HEAD"
+expect_out "CITATIONS are RED" "a brief in the commit re-runs the citations leg, with PLAN.md untouched"
 rm -f "$COMMITBOX/.citations-fail"
 
-section "commit: the shared-doc caution also names a session that has FINISHED"
-echo    "and not yet committed -- its lock is gone, its PLAN.md hunks are not"
-echo    "(TOOL-58: an untracked .aurora/done/<id> is the only signal left)"
-
-# No live claims at all for this case, so the block cannot be firing on the
-# half it already had. E's marker is written but never committed: that is the
-# minutes-long window between a neighbour's `done` and their own commit, which
-# is exactly when their write-up sits dirty in the files this commit sweeps.
-cbox release E keogram.20260809-000000-eee
-cbox release S substorm.20260809-000000-sss
-printf 'owner: airglow.20260809-000000-fff\nfinished: 2026-08-09T00:00:00Z\n' \
-  > "$COMMITBOX/.aurora/done/E"
-printf 'a plan line the neighbour wrote\n' >> "$COMMITBOX/PLAN.md"
-printf 'edited by F again\n' >> "$COMMITBOX/crate/src/f.rs"
-cbox commit F corona.20260809-000000-aaa -m "phi again"
-expect_status 0 "the commit lands"
-expect_out "SHARED DOCS committed WHOLE" "and the sweep is named with no claim live"
-expect_out "done, NOT yet committed" "labelling the window a live claim cannot show"
-expect_out "airglow.20260809-000000-fff" "and naming the agent whose hunks were taken"
-expect_no_out "claim live" "no live claim is invented to say it"
-expect_not_in_tip ".aurora/done/E" "the neighbour's own marker is NOT swept in with it"
-rm -f "$COMMITBOX/.aurora/done/E"
-
 section "commit: nothing to commit is refused HERE, not left to git's own"
-echo    "message, which advises the bare 'git add' D54 bans"
+echo    "message"
 
 cbox commit Z corona.20260809-000000-aaa -m "zeta shipped"
-expect_status 1 "a row whose file never changed, with no marker"
+expect_status 1 "a clean tree has nothing to commit"
 expect_out "nothing to commit" "said in this script's own words"
 expect_no_out "no changes added to commit" "git's advice never reaches the reader"
 
-section "commit: index.lock is a NEIGHBOUR committing, so it is retried rather"
-echo    "than refused on the first try (D54's named residue, mechanized)"
+section "commit: WITHOUT a completion marker it commits work in progress,"
+echo    "and says that is what happened"
 
-printf 'locked edit\n' >> "$COMMITBOX/crate/src/a.rs"
-: > "$COMMITBOX/.git/index.lock"
-cbox commit A corona.20260809-000000-aaa -m "contended"
-expect_status 1 "an index.lock that never clears still ends in a refusal"
-expect_out "index.lock held" "having said what it was waiting for"
-expect_out "REFUSING" "and refused explicitly rather than silently"
-rm -f "$COMMITBOX/.git/index.lock"
+printf 'zeta wip\n' >> "$COMMITBOX/crate/src/z.rs"
+cbox commit Z corona.20260809-000000-aaa -m "zeta wip"
+expect_status 0 "the WIP commit lands"
+expect_out "not a finishing" "having said it is not a finishing commit"
+expect_in_tip "crate/src/z.rs" "and the work is at HEAD"
 
-section "commit: session-log FRAGMENTS -- yours is staged by stem match (the"
-echo    "fifth git add, D68), a neighbour's dirty one is LEFT for its own"
-echo    "session's commit and named, never swept under your message"
+# ------------------------------------------------- workspaces + landing (D75)
+#
+# The Stage B model end to end, in worktrees of the commit box: create,
+# isolation, the full finish (done in the workspace, whole-tree commit, land,
+# claim released at land), the landing race with its rebase-and-regate, the
+# conflict refusal, removal guards, and the primary's sync. The box's crate is
+# REAL and green, so `done` and land's regate run the actual gate.
 
-mkdir -p "$COMMITBOX/SESSIONS.d"
-printf '# readme fixture\n' > "$COMMITBOX/SESSIONS.d/README.md"
-printf 'corona shipped things\n' \
-  > "$COMMITBOX/SESSIONS.d/20260809-000100Z-corona.20260809-000000-aaa.md"
-printf 'keogram still writing\n' \
-  > "$COMMITBOX/SESSIONS.d/20260809-000200Z-keogram.20260809-000000-eee.md"
-cbox commit A corona.20260809-000000-aaa -m "with fragment"
-expect_status 0 "the finishing commit lands"
-expect_in_tip "SESSIONS.d/20260809-000100Z-corona.20260809-000000-aaa.md" \
-  "the caller's own fragment is staged and committed (stem match, D68)"
-expect_not_in_tip "SESSIONS.d/20260809-000200Z-keogram.20260809-000000-eee.md" \
-  "the neighbour's fragment is NOT swept under this commit's message"
-expect_not_in_tip "SESSIONS.d/README.md" "and the README is never treated as an entry"
-expect_out "SESSION-LOG fragments left" "the leaving is reported, not silent"
-expect_out "20260809-000200Z-keogram" "naming the fragment"
-OUT="$(cgit status --porcelain -- SESSIONS.d)"; STATUS=0
-expect_out "?? SESSIONS.d/20260809-000200Z-keogram.20260809-000000-eee.md" \
-  "the neighbour's fragment stays untracked in the working tree, not lost"
+# task.sh from INSIDE a workspace tree: same environment as cbox, different
+# checkout. $1 is the workspace path.
+wbox() { # wbox <workspace-path> <args...>
+  local wp="$1"; shift
+  OUT="$(cenv "$wp/scripts/task.sh" "$@" 2>&1)"
+  STATUS=$?
+}
 
-printf 'corona amended the entry\n' \
-  >> "$COMMITBOX/SESSIONS.d/20260809-000100Z-corona.20260809-000000-aaa.md"
-printf 'more a\n' >> "$COMMITBOX/crate/src/a.rs"
-cbox commit A corona.20260809-000000-aaa -m "amended fragment"
-expect_status 0 "a TRACKED fragment edited later still commits"
-expect_in_tip "SESSIONS.d/20260809-000100Z-corona.20260809-000000-aaa.md" \
-  "riding the pathspec with no second add"
+# `workspace <id>` prints the PATH as its only stdout line, with the notes on
+# stderr -- which is its contract, and cbox's merged capture would interleave
+# them. This variant keeps the streams apart: WS_PATH from stdout, OUT still
+# carrying both for the message assertions.
+wsp() { # wsp <args...> -> WS_PATH, OUT, STATUS
+  local of ef
+  of="$(mktemp "${TMPDIR:-/tmp}/aurora-selftest-out.XXXXXX")"
+  ef="$(mktemp "${TMPDIR:-/tmp}/aurora-selftest-err.XXXXXX")"
+  cenv "$COMMITBOX/scripts/task.sh" "$@" >"$of" 2>"$ef"
+  STATUS=$?
+  WS_PATH="$(head -1 "$of")"
+  OUT="$(cat "$of" "$ef")"
+  rm -f "$of" "$ef"
+}
+
+# The board's single branch tip (the integration line's remote copy).
+btip() {
+  cgit ls-remote board 'refs/heads/*' 2>/dev/null | head -1 | awk '{print $1}'
+}
+
+WORKBASE="$SANDBOX/aurora-work"
+
+section "workspace: created detached at the board tip, its build cache its"
+echo    "own, idempotent on re-run (D75)"
+
+wsp workspace N corona.20260809-000000-aaa
+expect_status 0 "workspace create"
+WS_N="$WS_PATH"
+expect_eq "$WS_N" "$WORKBASE/N" "the path is ../aurora-work/<id> beside the primary"
+expect_file "$WS_N/scripts/task.sh" "and it is a real checkout"
+# Per-worktree build caches are the DECISION, not a default nobody set (D75):
+# a shared target dir served the primary a stale binary compiled from a
+# REMOVED workspace's sources. Nothing may quietly re-wire this.
+expect_no_file "$WS_N/.cargo/config.toml" "no cache-sharing config is written"
+expect_eq "$(cenv git -C "$WS_N" rev-parse HEAD)" "$(btip)" \
+  "detached exactly at the board's branch tip"
+expect_eq "$(btip)" "$(cgit rev-parse HEAD)" \
+  "which init/seeding fast-forwarded to the primary's tip"
+
+wsp workspace N corona.20260809-000000-aaa
+expect_status 0 "a second create is an attach, not an error"
+expect_out "already exists" "and says so"
+expect_eq "$WS_PATH" "$WORKBASE/N" "printing the same path"
+
+section "workspace: ISOLATION -- an edit there is invisible here, which is"
+echo    "the whole stage (D75): git status in one tree shows one session's work"
+
+printf 'workspace edit\n' >> "$WS_N/crate/src/a.rs"
+OUT="$(cgit status --porcelain)"; STATUS=0
+expect_no_out "crate/src/a.rs" "the primary's git status does not see the workspace's edit"
+OUT="$(cat "$COMMITBOX/crate/src/a.rs")"; STATUS=0
+expect_no_out "workspace edit" "and the primary's file is untouched"
+wsp workspace DIR keogram.20260809-000000-eee
+WS_DIR="$WS_PATH"
+OUT="$(cenv git -C "$WS_DIR" status --porcelain)"; STATUS=0
+expect_no_out "crate/src/a.rs" "a second workspace does not see it either"
+
+section "workspace + land: the full finish -- done IN the workspace (real"
+echo    "gate), whole-tree commit, land fast-forwards the board, and the claim"
+echo    "is released AT LAND, when the marker is actually on the line (D75)"
+
+cbox claim N corona.20260809-000000-aaa
+expect_status 0 "the task is claimed"
+wbox "$WS_N" "done" N corona.20260809-000000-aaa
+expect_status 0 "done runs green inside the workspace (real cargo, shared cache)"
+expect_out "DONE N" "and completes"
+expect_out "claim stays yours until 'land'" "saying the claim survives until land"
+expect_claim "$COMMITBOX" N "and it does"
+expect_file "$WS_N/.aurora/done/N" "the marker is in the WORKSPACE tree"
+expect_no_file "$COMMITBOX/.aurora/done/N" "not in the primary's"
+
+wbox "$WS_N" commit N corona.20260809-000000-aaa -m "nu shipped"
+expect_status 0 "the whole-tree commit lands in the workspace"
+OUT="$(cenv git -C "$WS_N" show --name-only --format= HEAD)"; STATUS=0
+expect_out "crate/src/a.rs" "carrying the edit"
+expect_out ".aurora/done/N" "and the marker"
+expect_no_out ".cargo/config.toml" "but never the machine-local cache wiring (ignored)"
+
+BEFORE_LAND="$(btip)"
+wbox "$WS_N" land N corona.20260809-000000-aaa
+expect_status 0 "land succeeds"
+expect_out "LANDED N" "and says so"
+expect_eq "$(btip)" "$(cenv git -C "$WS_N" rev-parse HEAD)" \
+  "the board branch is fast-forwarded to the workspace HEAD"
+expect_no_claim "$COMMITBOX" N "the claim is released AT land"
+if [[ "$BEFORE_LAND" == "$(btip)" ]]; then
+  fail "the board tip did not move at land"
+else
+  pass "the board tip moved at land"
+fi
+
+section "claim: a LANDED task refuses to be re-claimed from a checkout that"
+echo    "has not synced it -- the marker is on the line even though it is not"
+echo    "in this tree (the done UNION, D75)"
+
+cbox claim N substorm.20260809-000000-sss
+expect_status 1 "claiming the landed task refuses"
+expect_out "LANDED on the integration line" "naming the reason"
+expect_out "sync" "and the recovery"
+
+section "sync: the primary fast-forwards to the landed line, and a claim left"
+echo    "on a landed task is cleared as residue"
+
+seed_claim_direct() { # seed_claim_direct <id>  (a crashed session's leftover)
+  local sha
+  sha="$(printf 'task: %s\nowner: ghost.20260809-000000-abc\nstarted: 2026-08-09T00:00:00Z\nepoch: 0\nnonce: fixture-%s\n' "$1" "$$" | cgit hash-object -w --stdin)"
+  cgit push --quiet board "$sha:refs/aurora/claims/$1"
+}
+seed_claim_direct N
+cbox sync
+expect_status 0 "sync fast-forwards the primary"
+expect_out "fast-forwarded" "and says so"
+expect_eq "$(cgit rev-parse HEAD)" "$(btip)" "the primary HEAD is at the board tip"
+expect_file "$COMMITBOX/.aurora/done/N" "the landed marker is now IN the primary tree"
+expect_out "cleared stale claim on 'N'" "the residue claim on the landed task is cleared"
+expect_no_claim "$COMMITBOX" N "and really gone"
+
+cbox sync
+expect_status 0 "sync again is a no-op"
+expect_out "in sync" "and says so"
+
+section "sync: refused on a dirty tree -- a fast-forward rewrites working"
+echo    "files, and doing that under local edits mangles them"
+
+# Land something the primary does not have, so sync would have to move files.
+cbox claim DIR keogram.20260809-000000-eee
+wbox "$WS_DIR" "done" DIR keogram.20260809-000000-eee >/dev/null 2>&1 || true
+wbox "$WS_DIR" commit DIR keogram.20260809-000000-eee -m "dir work"
+expect_status 0 "a second workspace commits its work"
+wbox "$WS_DIR" land DIR keogram.20260809-000000-eee
+expect_status 0 "and lands it"
+printf 'uncommitted primary edit\n' >> "$COMMITBOX/crate/src/f.rs"
+cbox sync
+expect_status 1 "sync refuses while the primary is dirty"
+expect_out "uncommitted changes" "naming the reason"
+cgit checkout -q -- crate/src/f.rs
+cbox sync
+expect_status 0 "clean again, sync fast-forwards"
+
+section "land: the RACE -- the loser rebases onto the winner, re-runs the"
+echo    "gate on the result, and lands second (D64/D65 in one case)"
+
+# Two workspaces based at the same tip, editing DIFFERENT files.
+wsp workspace DL corona.20260809-000000-aaa
+WS_DL="$WS_PATH"
+wsp workspace DH keogram.20260809-000000-eee
+WS_DH="$WS_PATH"
+printf 'dl line\n' > "$WS_DL/crate/src/dl_new.rs"
+printf 'dh line\n' > "$WS_DH/crate/src/dh_new.rs"
+cbox claim DL corona.20260809-000000-aaa
+cbox claim DH keogram.20260809-000000-eee
+
+wbox "$WS_DL" "done" DL corona.20260809-000000-aaa >/dev/null 2>&1 || true
+wbox "$WS_DL" commit DL corona.20260809-000000-aaa -m "dl shipped"
+wbox "$WS_DL" land DL corona.20260809-000000-aaa
+expect_status 0 "the first lander lands clean"
+expect_no_out "rebasing onto" "with no rebase -- its base was the tip"
+DL_TIP="$(btip)"
+
+wbox "$WS_DH" "done" DH keogram.20260809-000000-eee >/dev/null 2>&1 || true
+wbox "$WS_DH" commit DH keogram.20260809-000000-eee -m "dh shipped"
+wbox "$WS_DH" land DH keogram.20260809-000000-eee
+expect_status 0 "the second lander lands too"
+expect_out "rebasing onto" "after rebasing across the first's land"
+expect_out "re-running the gate on the REBASED result" "and re-gating the combination (D65)"
+expect_no_claim "$COMMITBOX" DH "its claim is released"
+TIP_NOW="$(btip)"
+OUT="$(cgit ls-tree --name-only "$TIP_NOW" -- crate/src/)"; STATUS=0
+expect_out "dl_new.rs" "the first land's file is at the tip"
+expect_out "dh_new.rs" "and so is the second's -- nothing was lost"
+if cgit merge-base --is-ancestor "$DL_TIP" "$TIP_NOW" 2>/dev/null; then
+  pass "history is linear: the first land is an ancestor of the second"
+else
+  OUT=""; STATUS=0; fail "history is linear: the first land is an ancestor of the second"
+fi
+
+section "land: a CONFLICT refuses cleanly -- the rebase is aborted, the"
+echo    "workspace HEAD is untouched, and the board does not move"
+
+wsp workspace U corona.20260809-000000-aaa
+WS_U="$WS_PATH"
+wsp workspace F substorm.20260809-000000-sss
+WS_F="$WS_PATH"
+printf 'U version\n' > "$WS_U/crate/src/f.rs"
+printf 'F version\n' > "$WS_F/crate/src/f.rs"
+cbox claim U corona.20260809-000000-aaa
+cbox claim F substorm.20260809-000000-sss
+
+wbox "$WS_U" commit U corona.20260809-000000-aaa -m "u wip"
+wbox "$WS_U" land U corona.20260809-000000-aaa
+expect_status 0 "the first side lands (WIP land: no marker, claim stays)"
+expect_out "no completion marker" "saying it landed work in progress"
+expect_claim "$COMMITBOX" U "so the claim stays live"
+
+wbox "$WS_F" commit F substorm.20260809-000000-sss -m "f wip"
+F_HEAD_BEFORE="$(cenv git -C "$WS_F" rev-parse HEAD)"
+TIP_BEFORE="$(btip)"
+wbox "$WS_F" land F substorm.20260809-000000-sss
+expect_status 1 "the conflicting land refuses"
+expect_out "CONFLICTS" "naming the conflict"
+expect_out "rebase" "and the by-hand recovery"
+expect_eq "$(cenv git -C "$WS_F" rev-parse HEAD)" "$F_HEAD_BEFORE" \
+  "the workspace HEAD is untouched (the rebase was aborted)"
+expect_eq "$(btip)" "$TIP_BEFORE" "and the board did not move"
+OUT="$(cenv git -C "$WS_F" status --porcelain)"; STATUS=0
+expect_eq "$OUT" "" "no half-rebased state is left in the tree"
+
+section "done: --wait is REFUSED in a workspace -- there is no neighbour in"
+echo    "this tree to wait out (D75)"
+
+wbox "$WS_F" "done" F --wait
+expect_status 2 "--wait in a workspace is a usage error"
+expect_out "isolated workspace" "with the reason"
+
+section "workspace remove: refuses dirty trees and unlanded commits, removes"
+echo    "a landed clean one -- and workspace list tells the states apart"
+
+cbox workspace list
+expect_status 0 "workspace list runs"
+expect_out "UNLANDED work" "the conflicted workspace shows as unlanded"
+
+printf 'dirt\n' > "$WS_U/scratch.txt"
+cbox workspace remove U
+expect_status 1 "remove refuses a dirty workspace"
+expect_out "uncommitted work" "naming the reason"
+rm -f "$WS_U/scratch.txt"
+
+cbox workspace remove F
+expect_status 1 "remove refuses unlanded commits"
+expect_out "Land them first" "naming the reason"
+
+cbox workspace remove N
+expect_status 0 "a landed, clean workspace is removed"
+expect_out "removed workspace" "and says so"
+if [[ -d "$WS_N" ]]; then
+  fail "the workspace directory is gone"
+else
+  pass "the workspace directory is gone"
+fi
+
+# Clean up the landing fixtures so nothing leaks into later sections: release
+# the WIP claims and drop the remaining worktrees by force (they hold work by
+# design).
+cbox release U corona.20260809-000000-aaa
+cbox release DL corona.20260809-000000-aaa >/dev/null 2>&1 || true
+for wsp in "$WS_F" "$WS_DL" "$WS_DH" "$WS_DIR"; do
+  cgit worktree remove --force "$wsp" >/dev/null 2>&1 || true
+done
+
+section "workspace: TWENTY at once (the Stage B acceptance count) -- each"
+echo    "created in well under a second, each isolated by construction"
+
+for i in $(seq 1 20); do
+  printf 'W%02d\t0\t-\tcrate/src/w%02d.rs\tWorkspace soak row %02d\n' "$i" "$i" "$i" \
+    > "$COMMITBOX/.aurora/tasks.d/W$(printf '%02d' "$i").tsv"
+done
+W_FAILED=0
+for i in $(seq 1 20); do
+  cbox workspace "W$(printf '%02d' "$i")" corona.20260809-000000-aaa
+  [[ "$STATUS" -eq 0 ]] || W_FAILED=$(( W_FAILED + 1 ))
+done
+if [[ "$W_FAILED" -eq 0 ]]; then
+  pass "20 workspaces created"
+else
+  OUT=""; STATUS=0; fail "20 workspaces created ($W_FAILED of 20 failed)"
+fi
+cbox workspace list
+expect_status 0 "workspace list over 20"
+expect_eq "$(printf '%s\n' "$OUT" | grep -c '^W[0-9]')" "20" "all twenty are listed"
+for i in $(seq 1 20); do
+  cbox workspace remove "W$(printf '%02d' "$i")"
+  [[ "$STATUS" -eq 0 ]] || break
+done
+expect_status 0 "and all twenty remove cleanly (nothing was dirty, nothing unlanded)"
 
 section "commit: outside a git repository it refuses instead of reporting a"
 echo    "success nobody can find"

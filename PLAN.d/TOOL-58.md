@@ -70,9 +70,11 @@ through, and do not widen this row to fix the selftest.
 2026-08-09; an agent's call under the delegation this row's "(c) something else
 the claimer argues for" grants, which is D36's precedent for recording one).
 `commit` now runs a second `git add`, over untracked paths at or under the
-finishing claim's own `files:` column and nothing else — implemented in
-`scripts/task.sh#D56's exception as TOOL-58 widened it`, reported by name in a
-`NEW FILES` block. (b) — keep the rule and make the report actionable — was
+finishing claim's own `files:` column and nothing else — implemented as the
+second of the ritual's five `git add` classes in `scripts/task.sh`, reported
+by name in a `NEW FILES` block. (Historical: D75 later collapsed all five
+classes into the whole-tree `git add -A`, so the staged-class code this
+paragraph describes is gone from the script.) (b) — keep the rule and make the report actionable — was
 refused because the remedy it would have to print is a bare `git add` of a path
 outside any pathspec discipline, typed by hand by the one agent in the ritual
 who has already been told twice not to hand-roll git; the report would be
@@ -117,11 +119,12 @@ COMMITTED` block — now meaning "the add failed, read its output" rather than
 chmods a new file unreadable, and skipped rather than inverted when the runner
 can read it anyway (root, or a filesystem ignoring the mode bits).
 
-**Both riders shipped with it.** `scripts/task.sh#recent_finishers` reads the
-untracked `.aurora/done/<id>` markers, so the `SHARED DOCS committed WHOLE`
-caution now names the neighbour whose lock is already gone — the window
+**Both riders shipped with it.** A `recent_finishers` scan in `scripts/task.sh`
+read the untracked `.aurora/done/<id>` markers, so the `SHARED DOCS committed
+WHOLE` caution named the neighbour whose lock was already gone — the window
 `TOOL-55` swept `F6`'s four files in, silently — labelled `done, NOT yet
-committed` beside the live claims. And `commit` re-runs the citations leg
+committed` beside the live claims. (Historical: the shared-doc sweep died with
+the shared tree at D75, and the scan with it.) And `commit` re-runs the citations leg
 whenever `PLAN.md` is in the pathspec, warning AFTER the commit has landed:
 `done` runs that leg before the section exists, so the anchor an agent writes in
 its own write-up is otherwise first seen by the next session's gate. It never

@@ -92,16 +92,34 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// Resolved at RUNTIME, never baked at compile time (D75). The workspaces
+/// share one build cache, and cargo reuses a content-identical test binary
+/// across worktrees -- so a compile-time `env!("CARGO_MANIFEST_DIR")` carries
+/// whichever tree happened to build first, a path that may since have been
+/// removed (measured: the first two real workspaces left this binary pointing
+/// into a deleted `../aurora-work/1.7`). Cargo sets the same variable in the
+/// test process's ENVIRONMENT, per invocation, so the running tree answers;
+/// the compile-time value is only the fallback for a binary run bare.
+fn manifest_dir() -> String {
+    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string())
+}
+
 /// The directory every tool lives in. Read, never written.
-const TOOLS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/command/tools");
+fn tools_dir() -> String {
+    format!("{}/src/command/tools", manifest_dir())
+}
 
 /// The one file that says which tools are *reachable*. Read as text:
 /// `mod wasm_api` is `#[cfg(target_arch = "wasm32")]`, so `command_registry`
 /// cannot be linked, called or reflected over from the host.
-const WASM_API_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/wasm_api.rs");
+fn wasm_api_src() -> String {
+    format!("{}/src/wasm_api.rs", manifest_dir())
+}
 
 /// Root of the tree, for the completeness check.
-const SRC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+fn src_dir() -> String {
+    format!("{}/src", manifest_dir())
+}
 
 /// The turbofish `command_registry` registers a tool with.
 const REGISTER_CALL: &str = "register::<";
@@ -130,7 +148,7 @@ const KNOWN_TOOLS: [&str; 6] = [
 /// Every `*.rs` under [`TOOLS_DIR`], as `(file name, source)`, sorted so
 /// failures report in a stable order.
 fn tool_sources() -> Vec<(String, String)> {
-    let dir = PathBuf::from(TOOLS_DIR);
+    let dir = PathBuf::from(tools_dir());
     let entries = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
         .map(|e| e.expect("cannot read a directory entry").path());
@@ -163,8 +181,9 @@ fn tool_sources() -> Vec<(String, String)> {
 
 /// The text of `wasm_api.rs`.
 fn wasm_api_source() -> String {
-    std::fs::read_to_string(WASM_API_SRC)
-        .unwrap_or_else(|e| panic!("cannot read {WASM_API_SRC}: {e}"))
+    let wasm_api_src = wasm_api_src();
+    std::fs::read_to_string(&wasm_api_src)
+        .unwrap_or_else(|e| panic!("cannot read {wasm_api_src}: {e}"))
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -450,9 +469,10 @@ fn every_tool_is_reachable_from_the_command_registry() {
     assert!(
         pairing.unimplemented.is_empty(),
         "crate/src/wasm_api.rs registers {:?}, which implement `Tool` nowhere \
-         under {TOOLS_DIR}. Either the type was renamed on one side only, or \
+         under {}. Either the type was renamed on one side only, or \
          the tool was deleted and its registration left behind.",
-        pairing.unimplemented
+        pairing.unimplemented,
+        tools_dir()
     );
 
     // Anti-vacuity, in both of the two ways this check can go quiet: a scanner
@@ -482,9 +502,9 @@ fn no_tool_is_implemented_outside_the_scan() {
     // rather than assumed -- an `impl Tool` this file never looks at is the one
     // way the whole check can be complete-looking and incomplete.
     let mut outside = Vec::new();
-    let tools_dir = PathBuf::from(TOOLS_DIR);
+    let tools_dir = PathBuf::from(tools_dir());
 
-    for path in rust_sources(Path::new(SRC_DIR)) {
+    for path in rust_sources(&PathBuf::from(src_dir())) {
         if path.parent() == Some(tools_dir.as_path()) {
             continue;
         }
@@ -499,10 +519,11 @@ fn no_tool_is_implemented_outside_the_scan() {
 
     assert!(
         outside.is_empty(),
-        "`impl Tool` outside {TOOLS_DIR}:\n\n{}\n\n\
+        "`impl Tool` outside {}:\n\n{}\n\n\
          The reachability gate reads that one directory, so a tool declared \
          anywhere else is never compared against the registry. Move it under \
          command/tools/, or widen the scan.",
+        tools_dir.display(),
         outside.join("\n")
     );
 
@@ -547,9 +568,10 @@ fn the_scan_reads_every_file_in_the_tools_directory() {
     }
     assert!(
         names.len() >= 6,
-        "found only {} file(s) under {TOOLS_DIR} -- the directory read is not \
+        "found only {} file(s) under {} -- the directory read is not \
          seeing the tools it exists to discover",
-        names.len()
+        names.len(),
+        tools_dir()
     );
 }
 
@@ -893,7 +915,9 @@ fn the_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
 ///
 /// Read as text like everything else here — there is no Rust in it to link,
 /// and no JS runtime in `cargo test` to ask.
-const CHROME_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../src");
+fn chrome_dir() -> String {
+    format!("{}/../src", manifest_dir())
+}
 
 /// What counts as a chrome source. `.css` and `.svg` cannot call an export.
 const CHROME_EXTENSIONS: [&str; 3] = ["js", "svelte", "ts"];
@@ -1164,7 +1188,7 @@ fn mentions(text: &str, name: &str) -> bool {
 
 /// Every chrome source, as `(path from the repo root, text)`, sorted.
 fn chrome_sources() -> Vec<(String, String)> {
-    let dir = PathBuf::from(CHROME_DIR);
+    let dir = PathBuf::from(chrome_dir());
     let mut sources: Vec<(String, String)> = files_under(&dir, &CHROME_EXTENSIONS)
         .into_iter()
         .map(|path| {
@@ -1222,10 +1246,11 @@ fn every_wasm_export_has_a_caller_in_the_chrome() {
 
     assert!(
         exports.len() >= EXPORT_FLOOR,
-        "the export scan found only {} name(s) in {WASM_API_SRC}, and the \
+        "the export scan found only {} name(s) in {}, and the \
          surface has not shrunk to that -- the scan has stopped matching, and \
          a scan that matches nothing passes this gate vacuously",
-        exports.len()
+        exports.len(),
+        wasm_api_src()
     );
     for known in KNOWN_REACHED {
         assert!(
@@ -1237,9 +1262,10 @@ fn every_wasm_export_has_a_caller_in_the_chrome() {
         assert!(
             mentions(&chrome, known),
             "`{known}` is called by the chrome and the chrome scan did not see \
-             it. Either the comment strip is eating code, or {CHROME_DIR} is \
+             it. Either the comment strip is eating code, or {} is \
              no longer where the callers live -- both make every other export \
-             below look dark for the wrong reason."
+             below look dark for the wrong reason.",
+            chrome_dir()
         );
     }
 
@@ -1288,9 +1314,10 @@ fn every_wasm_export_has_a_caller_in_the_chrome() {
         .collect();
     assert!(
         dead.is_empty(),
-        "`KNOWN_DARK` excuses {dead:?}, which {WASM_API_SRC} does not export at \
+        "`KNOWN_DARK` excuses {dead:?}, which {} does not export at \
          all. An entry naming nothing is an entry that will silently excuse the \
-         next export to take that name -- delete it, or fix the spelling."
+         next export to take that name -- delete it, or fix the spelling.",
+        wasm_api_src()
     );
 }
 
@@ -1315,8 +1342,9 @@ fn the_chrome_scan_reads_every_source_under_src() {
     }
     assert!(
         names.len() >= 10,
-        "found only {} chrome source(s) under {CHROME_DIR}",
-        names.len()
+        "found only {} chrome source(s) under {}",
+        names.len(),
+        chrome_dir()
     );
 }
 

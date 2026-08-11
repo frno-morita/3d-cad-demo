@@ -20,8 +20,9 @@ actually edits (the 18 chain rows from `1.8` through `3.12` — `TOOL-56` and
 `task.sh lint` green after the
 re-point — finer ownership is the row's entire product. The two path-anchored
 tests follow the layout and keep their teeth:
-`crate/tests/registry_reachability.rs#const WASM_API_SRC` hardcodes the source
-path, and `crate/tests/purity.rs#const BOUNDARY_MODULES` lists boundary
+`crate/tests/registry_reachability.rs#fn wasm_api_src` hardcodes the source
+path (a runtime-resolved function since D75), and
+`crate/tests/purity.rs#const BOUNDARY_MODULES` lists boundary
 filenames — widen each to the new layout, never into a no-op.
 
 **Must not.** `lib.rs` stays closed (`SETUP-3`'s alone): the split registers

@@ -12,6 +12,7 @@ never take the same work:
 ./scripts/task.sh session corona           # mint a session id; any UNUSED single-word stem (the six-name vocabulary is a convenience, not a closed set -- D53; 33 stems served one day)
 ./scripts/task.sh next                     # what is claimable right now
 ./scripts/task.sh claim <id> corona.<tag>  # atomic; fails if another agent won the race
+./scripts/task.sh workspace <id> corona.<tag>  # YOUR worktree (D75); cd there and work in it
 ```
 
 Pass the minted id to `claim` as the explicit argument — some agent harnesses do
@@ -19,8 +20,17 @@ not carry an exported `AURORA_AGENT` between commands, and a claim recorded unde
 a shell fallback name identifies nobody (measured twice, D37). Ownership keys on
 the **stem** (everything before the first dot), so a claim from your earlier
 session is still yours. The naming rules live in the `task-coordination` skill.
-Keep the id for the end of the session too: `done` and `release` take it in the
-same position — see "Finish the claim" below.
+Keep the id for the end of the session too: `done`, `release`, `commit` and
+`land` take it in the same position — see "Finish the claim" below.
+
+**Work in the workspace, not in this checkout** (D75). `workspace` prints the
+path of a worktree that is yours alone — private working tree, private index,
+private build cache (a shared one served stale cross-tree binaries — D75), so
+the FIRST gate pays a one-time cold build (~20 s measured; ~2 s after,
+creation 0.065 s). Everything runs the same from inside it:
+`pnpm test:core`, `task.sh done`, the finishing commit. The primary checkout
+is the user's; a session that edits it shares a tree with whoever else does,
+which is the configuration every superseded rule below existed to survive.
 
 Load the **`task-coordination`** skill for the full workflow. The task graph is
 `.aurora/tasks.d/` — one row per file, named by its id (D69), ordered for you
@@ -56,8 +66,8 @@ the session.
 `PLAN.md` and write your session-log fragment (one ~10-line file under
 `SESSIONS.d/` — mint the path with `./scripts/task.sh log path <your id>`;
 D42/D68; `SESSIONS.md` is frozen and takes no new entries), file any follow-up
-rows, commit your own work (D45, below), report — then end. Do not claim a
-second task in the same session, even when `next` is full and the second task
+rows, commit and **land** your work (D75, below), report — then end. Do not claim
+a second task in the same session, even when `next` is full and the second task
 looks small — including a row you just filed yourself.
 
 The reason is context, not tidiness. By the end of one task the window is already
@@ -74,9 +84,10 @@ Corollaries:
 
 - **Hold exactly one claim at a time.** `claim` warns when a name already holds a
   live claim — treat that warning as a stop, not a note.
-- **A blocked task is not a licence to start another.** If `done` refuses because
-  a neighbour's file is red, wait, or release and report. Do not fill the wait by
-  claiming something else.
+- **A blocked task is not a licence to start another.** If `done` refuses in
+  your workspace, the break is yours to read — fix it, or release and report.
+  (Only the primary/shared flow still has a neighbour to wait out, and `--wait`
+  covers it there.) Do not fill a wait by claiming something else.
 - **The user decides what comes next.** Report the board and stop, even if the
   next task is obvious.
 
@@ -93,6 +104,12 @@ takes it:
 ./scripts/task.sh release <id> corona.<tag>  # could not finish; hand it back
 ```
 
+`done` no longer releases the claim (D75): the task stays yours until `land`
+puts the completion marker on the integration line, because a released claim
+plus an unlanded marker would read as claimable from every other checkout.
+`release` still frees it immediately when you are abandoning the work — and
+says where the workspace holding that work is.
+
 Name yourself there for the same reason you name yourself when claiming (D37,
 above): it is the only thing that lets the tool tell the claim you hold from an
 id you mistyped, and a mistyped id completes someone else's task silently — the
@@ -105,92 +122,66 @@ dropped by the harness and several sessions recorded today, the tool cannot
 work out who you are and says nothing rather than guess. You just lose the one
 check, on the command where losing it costs the most.
 
-### Commit your work (D45; mechanics D54/D56, run by `task.sh commit` since D59)
+### Commit, then land (D75; the pathspec era D45/D54/D56/D59 is superseded)
 
 After `done`, the `PLAN.md`/session-log updates and any follow-up filings —
-and before the final report — commit what YOUR session touched, with the
-command that builds the pathspec for you:
+and before the final report — commit your workspace and land it on the
+integration line:
 
 ```sh
-git status --short          # know what is yours before committing anything
+git status --short          # READ the list: a whole-tree commit takes all of it
 ./scripts/task.sh commit <id> corona.<tag> -m "<what shipped, one line>"
+./scripts/task.sh land <id> corona.<tag>
 ```
 
-That is the whole recipe. Do not hand-roll the `git add` / `git commit` pair
-any more: the helper does what D54, D56 and D59 each had to be written down for,
-at the one moment the pathspec exists.
+That is the whole recipe, and it is two commands now because publishing is a
+separate act from recording (D75):
 
-- **What it names.** Your claim's `files:` list, plus whichever of `PLAN.md`,
-  `.aurora/waivers` and `.aurora/pins` actually changed, plus every changed row
-  file under `.aurora/tasks.d/` and `.aurora/ideas.d/` (your filings and status
-  flips — each a named whole file since D69, listed in the report so a
-  neighbour's in-flight row riding along is visible), plus every changed brief
-  under `PLAN.d/` (D71 — same per-file treatment, same visibility), plus your
-  own `SESSIONS.d/` fragment (matched on your stem — D68), plus
-  `.aurora/done/<id>` — which it stages first, because `git commit -- <path>`
-  refuses a pathspec git has never seen and the marker is always new (D56;
-  eight markers went uncommitted in one evening without it).
-- **What it refuses to name** (D59). A source file of yours that a LIVE claim
-  also holds is dropped from the commit and reported. This is not fussiness:
-  fe095c8 published another agent's half-written `state.svelte.ts` at HEAD
-  eight minutes after a completely compliant `done`, because dependents unblock
-  at the marker and the neighbour was already editing. Your edits to a dropped
-  file stay in the working tree and ride that claim's own commit — an
-  attribution smear, not a lost change. **Name it in your report.**
-- **A file your task CREATED is staged for you, and named in the report**
-  (`TOOL-58`, widening D56). Git commits only paths it already knows, and
-  naming an unknown one aborts the whole commit — so the helper runs a second
-  `git add`, over untracked paths at or under your own `files:` column and
-  nothing else, a third for your new coordination rows under
-  `.aurora/tasks.d/` and `.aurora/ideas.d/` (D69), a fourth for your new
-  briefs under `PLAN.d/` (D71), and a fifth for your own new `SESSIONS.d/`
-  fragment (D68).
-  Those five are the only `git add`s in the ritual, and the only ones you
-  should run. **Read the list it prints:** ownership is containment here as
-  everywhere, so a scratch file left under a directory you own is in the
-  commit too. If a path could not be staged at all it is reported as `NOT
-  COMMITTED` with git's own error — that one is yours to explain, and widening
-  the rule past your claim is still not the answer.
-- **Why a pathspec at all** (D54). The index is ONE object shared by every
-  agent, so stage-then-commit races in both directions: what you stage can be
-  swept into a neighbour's commit landing in your window, and what you staged
-  before a neighbour's commit silently *reverts them at the tip* when you
-  commit after. A pathspec commit reads the working tree for exactly the paths
-  named and disregards the index. Never `-A`, `.`, `-u`, and never a bare
-  `git commit`.
-- **`index.lock` is a neighbour committing right now.** The helper waits and
-  retries; if it still refuses, nothing landed and you can simply run it again.
-- **The shared docs are still a seam** (D45), though a smaller one since D69:
-  `PLAN.md`, `.aurora/waivers` and `.aurora/pins` are committed WHOLE and are
-  never dropped, so if `git status` shows hunks there you did not write,
-  another session is mid-flight and your commit takes them with it. The
-  helper lists who that can be — live claims, *and* sessions that have run
-  `done` but not committed (their lock is gone while their write-up sits
-  dirty; measured 2026-08-09, `TOOL-55` swept `F6`'s four files silently).
-  Name the sweep in your report. Silence is not acceptable. The session log
-  LEFT this seam under D68: fragments are per-session and stem-matched, so a
-  neighbour's dirty entry is left for their own commit and named, never swept.
-- **A broken `PLAN.md` anchor is reported here, after the commit has landed**
-  (`TOOL-58`). `done` runs the citations leg *before* you write your section, so
-  the helper re-runs it whenever `PLAN.md` is in the pathspec. It warns and
-  never refuses — a refusal would strand the marker. Fix the anchor and run the
-  same command again: left alone it turns the NEXT agent's `done` red for a
-  line they did not write.
-- **Never push, amend, or rebase, and do not touch the remote.** The user
-  reviews and pushes. These are also denied by config: the repo-local
-  `opencode.json` allows exactly `git add` and `git commit`, and it is
-  tracked since D58 so a fresh clone actually carries the guard it reads
-  about here.
-- A **released** (not completed) claim commits nothing — leave the tree as your
-  session-log fragment describes it, unless the user asks otherwise.
+- **`commit` records the WHOLE tree.** Your workspace holds nothing but this
+  session's work, so there is no pathspec to build and nothing to hold back —
+  the five `git add` classes of the old ritual collapsed into one `git add -A`.
+  The safety is containment, not magic: a scratch file left in the tree lands
+  at HEAD under your message, so read `git status` before and the printed
+  file list after.
+- **`land` publishes it.** A fast-forward-only push of your workspace HEAD to
+  the board’s copy of the integration branch — the push’s own fast-forward
+  rule is the compare-and-swap (D65). If someone landed since you based,
+  `land` rebases your commits onto their tip and RE-RUNS the done gate on the
+  result — two individually green changes can be red combined — then pushes.
+  A rebase conflict aborts cleanly: your HEAD is untouched, the board does not
+  move, and the by-hand recovery is printed. A lost race is a retry, bounded;
+  five losses in a row means too many agents are landing at once — report it.
+- **The claim is released at `land`, not at `done`.** Between the marker
+  existing in your tree and existing on the integration line the task is still
+  yours; releasing earlier would let another checkout claim a finished task.
+  Landing without a marker is allowed (work-in-progress) and keeps the claim.
+- **A broken `PLAN.md`/brief anchor is reported by `commit`, after the commit
+  lands** (`TOOL-58` unchanged): `done` ran the citations leg before you wrote
+  your section, so the helper re-runs it whenever `PLAN.md` or a `PLAN.d/`
+  brief is in the commit. It warns and never refuses. Fix the anchor and
+  commit again — left alone it turns the NEXT lander’s regate red for a line
+  they did not write.
+- **Afterwards, from the primary checkout:** `./scripts/task.sh sync`
+  fast-forwards the user’s checkout to the landed line when wanted, and
+  `./scripts/task.sh workspace remove <id>` retires the workspace — it
+  refuses while anything is uncommitted or unlanded, so it is safe to type.
+- **The primary checkout works too** (the user’s solo flow): `commit` is the
+  same whole-tree commit with ONE guard kept from the shared-tree era — it
+  REFUSES outright when a dirty path is inside a live foreign claim, because
+  that is two sessions’ work in one tree (the fe095c8 shape) — and `land`
+  pushes the local branch up to the board so workspaces base on it.
+- **Never push to `origin`, never amend, never rebase by hand mid-ritual.**
+  The user reviews and pushes `origin`; every board push happens inside
+  `task.sh` (D63). The repo-local `opencode.json` still allows exactly
+  `git add` and `git commit` as typed git commands (tracked since D58).
+- A **released** (not completed) claim commits nothing — and its workspace
+  KEEPS the abandoned work for inspection (`release` prints the path).
+  `workspace remove` refuses unlanded work, so nothing is lost silently.
 
-If the helper cannot run (no git, or a repo state it refuses), fall back to the
-pathspec form it replaces — `git add .aurora/done/<id> SESSIONS.d/<your
-fragment> <your new .aurora/tasks.d and .aurora/ideas.d rows> <your new PLAN.d
-briefs> <any file your task created>` then `git commit -m "<id>: …" -- <your
-files> PLAN.md SESSIONS.d/<your fragment> <those row files> <those briefs>
-.aurora/done/<id>` — and check the live claims yourself with
-`./scripts/task.sh status` before naming a source path.
+If the helper cannot run (no git, or a repo state it refuses), the fallback is
+now honest to the model: commit everything in YOUR OWN worktree with plain
+`git add -A` and `git commit -m "<id>: …"` — never in a tree another session
+might share — and leave landing for a re-run of `task.sh land`.
 
 ### Report the queue, every session, whatever the task was (D18)
 
@@ -314,34 +305,32 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
 | `pnpm verify:supply-chain` | Assert the install-time hardening is in force |
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
-| `rustfmt --edition 2021 <your files>` | Reformat — per-file ONLY, never crate-wide `cargo fmt` (D35, below) |
+| `./scripts/task.sh workspace <id> <who>` | Your isolated worktree for the session (D75) |
+| `./scripts/task.sh land <id> <who>` | Publish commits to the integration line (D75) |
+| `./scripts/task.sh sync` | Fast-forward the primary checkout to the landed line |
+| `cargo fmt --manifest-path crate/Cargo.toml` | Reformat — crate-wide is SAFE since D75: the tree is yours alone |
 
 `~/.cargo/bin` must be on `PATH`.
 
-### Format per file, never crate-wide (D35)
+### Formatting (crate-wide since D75; the D35 leaf-file rule is superseded)
 
-**`cargo fmt` takes no path argument.** It rewrites every file in the crate,
-including the ones other agents have dirty in this shared tree right now, so it
-is the one routine command that silently damages work you do not own. Reformat
-only what your claim owns:
+`cargo fmt --manifest-path crate/Cargo.toml` is the normal way to format now.
+It rewrites every file in the crate — which is exactly why it was banned for
+two days of this repo's history and why it is fine today: in the shared tree
+it twice reformatted (or nearly reformatted) other agents' in-flight work
+(`0.4d`'s near-miss became D35; on 2026-08-08 a session ran one with eight
+files across three live claims dirty), and in a D75 workspace there is no
+other agent's work in the tree to damage. The incidents stand in the decision
+log under D35, now superseded; the sharp edge that `rustfmt <file>` descends
+into declared child modules stopped mattering for the same reason.
 
-```sh
-rustfmt --edition 2021 crate/src/kernel/tess.rs   # the files from your claim
-```
+In a workspace: format freely. In the primary checkout: it is the user's tree
+— format crate-wide only when your session is the only thing editing it,
+which under D75 is what the primary is for.
 
-*Checking* is always safe — `pnpm lint:core` and `rustfmt --check` write
-nothing. It is the write that is banned crate-wide, and it has been run twice
-anyway: `0.4d`'s session recorded that a crate-wide run would have reformatted
-two other agents' dirty files (that record became D35), and on 2026-08-08 a
-session ran one with eight files across three live claims dirty. `task.sh done`
-prints this same advice, but only *after* its fmt leg fails — which is after the
-damage, and is why the rule is here instead.
-
-**One sharp edge, measured 2026-08-08:** `rustfmt` descends into the modules a
-file declares, so running it on a `mod.rs` you own also rewrites every child
-module, a neighbour's dirty file included (`--skip-children` is nightly-only;
-stable rustfmt 1.9 rejects it, and `--unstable-features` with it). Name the leaf
-files, and read `git status` afterwards.
+Rows owning `.svelte`/`.ts` files: `node_modules` is per-workspace and
+on-demand — `pnpm install --offline --frozen-lockfile` links it from the
+store in ~0.3 s (measured, D75) before `pnpm typecheck`.
 
 ### Never `npx`, `pnpm dlx`, or `npm install <pkg>` (D22)
 

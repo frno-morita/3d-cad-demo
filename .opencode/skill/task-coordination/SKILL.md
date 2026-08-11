@@ -59,11 +59,23 @@ invitation to take a second.
    and a very-short summary (task `F4a`, summary `glTF colour export`), so the
    TUI header says which agent holds which task. No such tool means a headless
    run, a subagent, or another harness: skip this, it gates nothing.
-3. Read the brief `claim` printed (`PLAN.d/<id>.md`, D71), and `AGENTS.md` for
+3. Build your workspace and work THERE (D75) — the claim is board state, the
+   work is not:
+   ```sh
+   ./scripts/task.sh workspace <id> <stem>.<session tag>   # prints the path
+   ```
+   cd to the printed path for the whole session. It is a worktree of the repo
+   that is yours alone, detached at the integration line's tip, with its own
+   build cache (first gate ~20 s cold, then ~2 s — measured; sharing one was
+   tried and served stale cross-tree binaries, D75). Everything
+   below runs from inside it. Rows owning `.svelte`/`.ts` files: run
+   `pnpm install --offline --frozen-lockfile` there once (~0.3 s) before
+   `pnpm typecheck`.
+4. Read the brief `claim` printed (`PLAN.d/<id>.md`, D71), and `AGENTS.md` for
    the invariants.
-4. Work **only inside the files the claim printed.** If you need a change in a
+5. Work **only inside the files the claim printed.** If you need a change in a
    file you do not own, stop and report it — do not edit it.
-5. When finished:
+6. When finished:
    ```sh
    ./scripts/task.sh done <id> <stem>.<session tag>
    ```
@@ -72,9 +84,12 @@ invitation to take a second.
    mistyped, and a mistyped id completes someone else's task silently. The
    check warns, never refuses, so a deliberate stale takeover still works.
    This refuses unless `cargo test`, `clippy -D warnings` + `fmt --check` and a
-   `cargo check --target wasm32-unknown-unknown` all pass (the wasm leg is
-   skipped, loudly, only when the target is not installed). Then mark the task
-   done in `PLAN.md` — a phase row ticks its checkbox,
+   `cargo clippy --target wasm32-unknown-unknown` all pass (the wasm leg is
+   skipped, loudly, only when the target is not installed). In your workspace
+   every red is YOURS — the neighbour-attribution exits (4/5) and `--wait`
+   belong to the primary/shared flow only (D75). `done` KEEPS the claim: it is
+   released at `land`, when the marker reaches the integration line. Then mark
+   the task done in `PLAN.md` — a phase row ticks its checkbox,
    a `TOOL-*` row appends `… done YYYY-MM-DD` to its `###` heading — and write
    your **~10-line** session-log fragment (D42/D68): mint its path with
    `./scripts/task.sh log path <your session id>` (one file per session under
@@ -82,7 +97,17 @@ invitation to take a second.
    next agent must know, and the test total from your own `done` run, never a
    delta (D41). Both are required — that is how the next session knows where
    things are.
-6. **Report the board to the user and stop.** Do not claim anything else.
+7. Commit and land — the two-step finish (D75, AGENTS.md "Commit, then land"):
+   ```sh
+   ./scripts/task.sh commit <id> <stem>.<session tag> -m "<what shipped>"
+   ./scripts/task.sh land <id> <stem>.<session tag>
+   ```
+   `commit` records your workspace's WHOLE tree (read `git status` first);
+   `land` fast-forwards the board's integration branch to it — rebasing and
+   re-running the gate if someone landed first — and releases the claim. Then,
+   from the primary checkout, `./scripts/task.sh workspace remove <id>`
+   retires the workspace (it refuses if anything is uncommitted or unlanded).
+8. **Report the board to the user and stop.** Do not claim anything else.
 
 ## If `next` prints `NOTHING AVAILABLE` (exit 3)
 
@@ -112,7 +137,10 @@ yourself the way `done` does — same position, same reason (TOOL-40):
 ```
 
 Leave a session-log fragment (`./scripts/task.sh log path <your id>`, D68)
-describing how far you got and what blocked you.
+describing how far you got and what blocked you. Your workspace is NOT removed
+by release: it keeps the abandoned work for whoever picks the task up
+(`release` prints the path; `workspace remove` refuses unlanded work, so
+nothing disappears silently).
 
 ## Rules that cause real damage if broken
 
@@ -149,8 +177,12 @@ describing how far you got and what blocked you.
 | `./scripts/task.sh status` | Full board with states and owners |
 | `./scripts/task.sh next` | Claimable tasks; exit 3 if none |
 | `./scripts/task.sh claim <id> [who]` | Atomic claim; refuses an owner naming nobody (D53) |
-| `./scripts/task.sh done <id> [who]` | Verify tests + clippy/fmt + wasm32 check, then complete; warns on another's claim (TOOL-40) |
-| `./scripts/task.sh release <id> [who]` | Abandon a claim; same owner check as `done` |
+| `./scripts/task.sh workspace <id> [who]` | Create/attach your isolated worktree; `list` and `remove <id>` too (D75) |
+| `./scripts/task.sh done <id> [who]` | Verify tests + clippy/fmt + wasm32 clippy, then complete; claim stays until land (D75) |
+| `./scripts/task.sh commit <id> [who] -m "…"` | Whole-tree finishing commit in your workspace (D75) |
+| `./scripts/task.sh land <id> [who]` | Fast-forward the integration line to your commits; releases the claim (D75) |
+| `./scripts/task.sh sync` | Primary checkout only: fast-forward it to the landed line |
+| `./scripts/task.sh release <id> [who]` | Abandon a claim; same owner check as `done`; the workspace keeps the work |
 | `./scripts/task.sh show <id>` | Deps, files, state for one task |
 | `./scripts/task.sh mine [who]` | Active claims |
 | `./scripts/task.sh claims` | Every live claim on the board, stale ones flagged |

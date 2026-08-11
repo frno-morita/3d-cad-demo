@@ -253,9 +253,23 @@
 
 use std::path::{Path, PathBuf};
 
-/// Root of the tree scanned. `CARGO_MANIFEST_DIR` rather than a relative path
-/// so the test does not depend on the working directory `cargo test` chose.
-const SRC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+/// Resolved at RUNTIME, never baked at compile time (D75). The workspaces
+/// share one build cache, and cargo reuses a content-identical test binary
+/// across worktrees -- so a compile-time `env!("CARGO_MANIFEST_DIR")` carries
+/// whichever tree happened to build first, a path that may since have been
+/// removed (measured: the first two real workspaces left this binary pointing
+/// into a deleted `../aurora-work/1.7`). Cargo sets the same variable in the
+/// test process's ENVIRONMENT, per invocation, so the running tree answers;
+/// the compile-time value is only the fallback for a binary run bare.
+fn manifest_dir() -> String {
+    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string())
+}
+
+/// Root of the tree scanned. The environment variable rather than a relative
+/// path, so the test does not depend on the working directory either.
+fn src_dir() -> String {
+    format!("{}/src", manifest_dir())
+}
 
 /// The modules invariant 1 names as the GPU/DOM boundary, relative to
 /// `SRC_DIR`. These are the only files allowed to name the GPU stack, and all
@@ -555,7 +569,7 @@ fn strip(source: &str, literals: Literals) -> String {
 /// The tree is walked rather than listed, so a module added tomorrow is covered
 /// without anyone remembering to add it here.
 fn rust_sources() -> Vec<String> {
-    let root = PathBuf::from(SRC_DIR);
+    let root = PathBuf::from(src_dir());
     let mut stack = vec![root.clone()];
     let mut files = Vec::new();
 
@@ -589,7 +603,7 @@ fn relative(root: &Path, path: &Path) -> String {
 /// what lets `emptying_the_allow_list_finds_the_gpu_modules` prove the scanner
 /// can see anything at all.
 fn scan(allowed: &[&str]) -> Vec<Finding> {
-    let root = PathBuf::from(SRC_DIR);
+    let root = PathBuf::from(src_dir());
     let mut findings = Vec::new();
 
     for file in rust_sources() {
@@ -728,9 +742,10 @@ fn the_scan_reads_the_whole_tree() {
 
     assert!(
         files.len() > 20,
-        "found only {} .rs files under {SRC_DIR} -- the walk is not descending \
+        "found only {} .rs files under {} -- the walk is not descending \
          into subdirectories",
-        files.len()
+        files.len(),
+        src_dir()
     );
     for expected in ["lib.rs", "camera.rs", "kernel/tol.rs", "kernel/topo/mod.rs"] {
         assert!(
@@ -1125,7 +1140,7 @@ fn exported_signatures(source: &str) -> Vec<Export> {
 
 /// Read one boundary module's source.
 fn boundary_source(module: &str) -> String {
-    let path = PathBuf::from(SRC_DIR).join(module);
+    let path = PathBuf::from(src_dir()).join(module);
     std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "cannot read {} -- `BOUNDARY_MODULES` names a file that is not \
@@ -1734,7 +1749,7 @@ fn mod_declaration(line: &str) -> Option<String> {
 /// spelling `BOUNDARY_MODULES` uses.
 fn module_file(name: &str) -> String {
     let flat = format!("{name}.rs");
-    if PathBuf::from(SRC_DIR).join(&flat).is_file() {
+    if PathBuf::from(src_dir()).join(&flat).is_file() {
         flat
     } else {
         format!("{name}/mod.rs")
@@ -1744,7 +1759,7 @@ fn module_file(name: &str) -> String {
 /// Read `crate/src/lib.rs`. **Read, never edit** — module registration happened
 /// once, in `SETUP-1`, and the file is closed.
 fn lib_rs_source() -> String {
-    let path = PathBuf::from(SRC_DIR).join("lib.rs");
+    let path = PathBuf::from(src_dir()).join("lib.rs");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
@@ -2026,7 +2041,7 @@ fn the_boundary_constant_resolves_to_real_files() {
     // wrong if it guesses. Every name lib.rs gates must resolve to a file that
     // is there.
     for name in gated_modules(&lib_rs_source()) {
-        let path = PathBuf::from(SRC_DIR).join(module_file(&name));
+        let path = PathBuf::from(src_dir()).join(module_file(&name));
         assert!(
             path.is_file(),
             "`mod {name}` in lib.rs resolves to {}, which does not exist",
@@ -2276,7 +2291,7 @@ fn undo_renames(ty: &str) -> String {
 
 /// Read one mirrored pure module's source.
 fn mirror_source(file: &str) -> String {
-    let path = PathBuf::from(SRC_DIR).join(file);
+    let path = PathBuf::from(src_dir()).join(file);
     std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "cannot read {} -- `MIRRORS` names a file that is not there. If a \
