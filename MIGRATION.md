@@ -35,7 +35,8 @@ in two worktrees. Details in D62.
 | C — claims/ids → refs on `board` | **done 2026-08-10** | `sundog.20260810-204113-06f`; D73/D74; claims/ids/sessions are `refs/aurora/*` on the `board` remote (bare `../aurora.git`, D63), created by nonce-carrying blob push (create-only CAS, both rejection spellings measured), read via one retried `fetch --prune` per invocation; unreachable board = refusal, no local fallback; `board init` seeded 25 reservations and removed `.aurora/ids/`+`claims/`; sessions-ref question answered YES (D74: local identity file stays, board ref adds visibility; IDEA-147 promoted to TOOL-65); `status`/`next`/`lint` byte-identical across the cutover; selftest 755 incl. two-clone race, fresh-clone status, unreachable-board and `board init` cases; every §5 pre-flight function converted (`is_claimed`/`owner_of`/`claimed_at` re-read the snapshot; `claim_file_conflicts`/`owner_other_claims`/`other_live_claims`/`claim_owning_path` unchanged above the choke points) |
 | B — worktrees + micro-land | **done 2026-08-11** | `cirrus.20260810-222408-5d4`; D75; measured first (worktree add 0.065 s / 7.9 MB; private target dir 19.9 s cold + 857 MB per tree vs shared 11.2 s first / 2.1 s steady; warm∥warm gates 2.6/2.8 s, rebuild∥warm 4.3/3.8 s; `pnpm install --offline` 0.3 s / 139 MB store links; supply-chain 8/8 from a worktree) → shared `CARGO_TARGET_DIR` wired, then REVERSED by its own acceptance run: cargo’s last-writer artifact slot + mtime freshness served the primary a stale purity binary from a removed workspace (16 tests red on a dead path), so build caches are PER-WORKTREE and the three scanner tests resolve `CARGO_MANIFEST_DIR` at runtime; `task.sh workspace <id>` (create/attach/list/remove, `../aurora-work/<id>`, detached at board tip, session records copied), `land` (FF-only push of workspace HEAD to the board's copy of the primary's branch = the CAS; rebase-and-REGATE on a lost race, bounded 5; releases the claim only when the marker is on the line — `done` keeps it, closing the claimable-while-unlanded window), `sync` (primary FF both ways + residue-claim clearing); `commit` = whole-tree (`git add -A`), pathspec/`git_locked`/held-path apparatus DELETED, one guard kept (primary refuses on a dirty path inside a live foreign claim); `is_done` = union(local markers, board-tip markers) so a stale checkout cannot re-claim a landed task; exit 4/5 + `--wait` scoped to primary (in a workspace every red is yours; the foreign-claim inference would misattribute); fmt advice flips to crate-wide; D35/D45/D54/D56/D59 superseded in the log; board init seeds the branch + sets `receive.denyNonFastForwards`; selftest 781 (2 skip) incl. isolation, full worktree finish with real gate, race+regate, conflict abort (HEAD and board untouched), remove guards, sync both directions (board-tip equality asserted, not the printed claim), 20-workspace soak; AGENTS.md/skill/PLAN.md rewritten (E rolling) |
 | T — session telemetry (added by user order 2026-08-11) | **done 2026-08-11** | `penumbra.20260811-054826-958`; D76; every session cuts a `.aurora/stats.d/` row between `done` and `commit` (`task.sh stats` + `scripts/agent_stats.sh` + `session_info` plugin tool); tokens, cost estimate, measured `llm/tool/stall/idle` split with `question`-tool time broken out; 166 historical top-level sessions backfilled from the harness database in the same commit (168h wall, 102.5h llm-active, 1.73B cache-read tokens, ~$2005 API-equivalent over four days; S5 alone: wall 463m = llm 55m + stall 402m of rate-limit backoff); selftest 831 (50-check stats box, skips as a group without sqlite3) |
-| D — branch-per-task landing | pending | bounded retries; fetch-before-claim dep revalidation; 10-agent soak |
+| U — orchestration telemetry + the Stage D soak (user-ordered 2026-08-11, instrumentation-first) | **done 2026-08-11** | `parhelion.20260811-061541-c0d`; D77; every done-gate outcome and every land outcome pushes one blob to `refs/aurora/stats/*` on the board (never load-bearing, never blocking); `task.sh events` reads them back with a summary; the 10-agent soak is a PERMANENT selftest box measured through its own events — 10/10 landed in 7 s, linear history, nothing lost, but 40 races / 40 rebase+regate rounds with 4 agents through the 5-attempt bound (details §11); two of D's three ledger items were found already live in B/C; selftest 865 |
+| D — branch-per-task landing | pending — now a USER call on D77's numbers (§11) | of the original scope, bounded retries (B) and fetch-before-claim dep revalidation (C+B: `claim` board-syncs, `unmet_deps` reads the local∪board-tip union) are LIVE, and the 10-agent soak ran under U; the remaining substance is per-task branch refs (visibility of in-flight work) and, if real `events` rows ever show soak-like pile-ups, a landing QUEUE — branch-per-task alone would not cut the measured contention (§11) |
 | E — docs | rolling | each stage ships its own doc updates |
 
 ---
@@ -485,3 +486,42 @@ throughput actually a bottleneck, what does a 10-agent soak cost in tokens
 and stalls, how much of a session is startup ritual — stop being matters of
 opinion the moment every session leaves a row. Stage D's acceptance should
 read its own soak's stats rows as evidence.
+
+---
+
+## 11. Addendum U — orchestration telemetry, and the soak that reframed D (user-ordered 2026-08-11, done; D77)
+
+The harness database (§10) sees tokens and time; it cannot see gate retries,
+landing races or regate costs, which are `task.sh`'s own events. D77 records
+them as board refs — `refs/aurora/stats/<done|land>/<task>-<epoch>-<pid>-<rand>`,
+one small blob per done-gate outcome and per land outcome, pushed create-only
+and NEVER load-bearing (a failed push is a note, the ritual continues; a
+land-time event cannot ride the finishing commit, and a committed event file
+would need a land of its own, which recurses). `task.sh events [done|land]`
+prints rows and a summary; `events clear --yes` wipes the namespace. This is
+the orchestration slice of `IDEA-187`; its harness-side metrics (per-phase
+token bracketing, re-read waste, compaction loss and the rest) remain an
+analysis-pass call, unbuilt here.
+
+**The 10-agent soak** (Stage D's acceptance experiment, now a permanent
+selftest box: ten concurrent full rituals in real worktrees, real gates,
+disjoint non-crate files, read back through the telemetry it just gained):
+
+- 10/10 landed in **7 s wall**; history linear; zero lost work; zero
+  leaked claims; ten green gates.
+- **40 races and 40 rebase+regate rounds for 10 landings**; 4 of 10 agents
+  exhausted the 5-attempt bound at least once and re-ran `land` (the
+  documented recovery — 14 land invocations total). Regates were warm
+  (~0.2 s); a real-crate pile-up would pay each one at full gate price,
+  ~N²/2 gates for N synchronized landers.
+
+**What this does to the D question.** CAS landing is CORRECT under maximum
+contention but quadratic when landings synchronize; at realistic rates
+(sessions land minutes-to-hours apart) contention is 0–1 rebases per land.
+Branch-per-task as §6 sketches it would NOT reduce the contention — every
+branch still lands into the same integration ref through the same CAS; what
+it adds is in-flight visibility. What WOULD cut a pile-up is a landing queue
+(serialize the rebase+regate behind a lock ref), worth building only if real
+`events` rows ever show soak-like pile-ups outside a soak. That accounting —
+stop here per §9.5, or build the queue, or build branch visibility — is the
+user's call, made with these numbers rather than instead of them.

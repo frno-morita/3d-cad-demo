@@ -183,6 +183,8 @@ Usage:
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # tasks currently claimed
   scripts/task.sh claims                    # every live claim on the board
+  scripts/task.sh events [done|land]        # gate/land telemetry rows + summary (D77)
+  scripts/task.sh events clear --yes        # wipe the telemetry namespace
   scripts/task.sh board init [path]         # bootstrap the board remote (D63/D73)
   scripts/task.sh lint                      # check the task graph and idea queue
   scripts/task.sh lint --waivers            # ...and name every waiver in force
@@ -660,6 +662,64 @@ board_delete_ref() { # board_delete_ref <refname>
     board_die "ref delete failed" "$err"
   fi
   rm -f "$err"
+  return 0
+}
+
+# ------------------------------------------------------ orchestration telemetry
+#
+# One tiny blob per done-gate outcome and per land outcome, pushed create-only
+# to refs/aurora/stats/<kind>/<task>-<epoch>-<pid>-<rand> on the board (D77,
+# the orchestration slice of IDEA-187). These are the numbers MIGRATION.md
+# section 10 says the Stage-D-or-stop call needs -- gate red->green retries
+# with their refusal reasons, landing races, regate durations -- recorded
+# where every checkout and machine can read them, with zero working-tree
+# writes (a committed event file would need its own land, which recurses).
+#
+# Telemetry, not state, and the distinction is load-bearing:
+#   * NEVER fatal and NEVER blocking. A failed push is one note line and the
+#     ritual continues -- an agent must not fail to finish a task because a
+#     measurement could not be recorded. Contrast board_create_ref's claim
+#     callers, where a failed push IS the answer.
+#   * Nothing anywhere reads these refs to decide anything. `events` prints
+#     them for analysis; deleting the whole namespace is always safe
+#     (`task.sh events clear --yes`, or any git push of :refs/aurora/stats/*).
+#   * Uniqueness lives in the REF NAME (epoch + pid + $RANDOM), where claim
+#     blobs put a nonce in the body: create-only pushes cannot collide, so
+#     there is no retry loop to get wrong.
+stats_event() { # stats_event <kind> <task>   (body lines on stdin)
+  local kind="$1" task="$2" ref rc=0
+  ref="refs/aurora/stats/$kind/${task}-$(date +%s)-$$-${RANDOM}"
+  { cat
+    printf 'at: %s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  } | board_create_ref "$ref" >/dev/null 2>&1 || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "note: telemetry event $kind/$task was not recorded (board push failed);" >&2
+    echo "  telemetry only (D77) -- nothing about the task is affected." >&2
+  fi
+  return 0
+}
+
+# The done-gate event (D77). Called at every terminal outcome of cmd_done's
+# verification phase -- green, red-refused (own / foreign / unheld), forced --
+# so "how many red runs preceded the green one, and why" is a query over
+# events rather than a memory. Pre-gate refusals (usage, RECUR, already-done)
+# record nothing: no gate ran, so there is no outcome to measure.
+record_done_event() { # <id> <by> <owner> <result> <verdict> <attempts> <wait> <secs> <leg> <failed>
+  local flow=primary
+  in_linked_worktree && flow=workspace
+  printf 'kind: done\ntask: %s\nby: %s\nowner: %s\nresult: %s\nverdict: %s\nattempts: %s\nwait: %s\nsecs: %s\nflow: %s\nleg: %s\nfailed: %s\nepoch: %s\n' \
+      "$1" "${2:-unknown}" "${3:-unknown}" "$4" "$5" "$6" "$7" "$8" "$flow" \
+      "${9:--}" "${10:--}" "$(date +%s)" \
+    | stats_event "done" "$1"
+  return 0
+}
+
+# The land event (D77): one per cmd_land outcome, carrying the race count,
+# rebase count and summed regate seconds the attempt loop measured.
+record_land_event() { # <id> <by> <result> <flow> <attempts> <races> <rebases> <regate-secs> <secs> <marker>
+  printf 'kind: land\ntask: %s\nby: %s\nresult: %s\nflow: %s\nattempts: %s\nraces: %s\nrebases: %s\nregate_secs: %s\nsecs: %s\nmarker: %s\nepoch: %s\n' \
+      "$1" "${2:-unknown}" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "$(date +%s)" \
+    | stats_event land "$1"
   return 0
 }
 
@@ -3626,10 +3686,11 @@ cmd_done() {
   # the last moment at which the completion can still be interrupted, and a
   # refusal path exits further down without reaching any closing block, which
   # is precisely when an agent is about to go and edit another task's files.
-  local lock_owner=""
+  local lock_owner="" d_by=""
+  d_by="$(resolve_caller "$who")"
   if is_claimed "$id"; then
     lock_owner="$(owner_of "$id")"
-    warn_foreign_claim "$id" "$lock_owner" "$(resolve_caller "$who")" "Completing"
+    warn_foreign_claim "$id" "$lock_owner" "$d_by" "Completing"
   else
     echo "warning: '$id' was never claimed; marking done anyway" >&2
   fi
@@ -3795,15 +3856,21 @@ cmd_done() {
       echo >&2
       if [[ "$is_foreign" -eq 1 ]]; then
         echo "REFUSING to mark '$id' done -- exit 4, not your break." >&2
+        record_done_event "$id" "$d_by" "$lock_owner" red foreign \
+          "$attempt" "$wait_mode" "$(( $(date +%s) - started ))" "$leg" "$failed"
         exit 4
       fi
       echo "REFUSING to mark '$id' done -- exit 5, red in files no live claim holds." >&2
+      record_done_event "$id" "$d_by" "$lock_owner" red unheld \
+        "$attempt" "$wait_mode" "$(( $(date +%s) - started ))" "$leg" "$failed"
       exit 5
     fi
 
     if [[ "$force" -eq 0 ]]; then
       echo >&2
       echo "REFUSING to mark '$id' done." >&2
+      record_done_event "$id" "$d_by" "$lock_owner" red own \
+        "$attempt" "$wait_mode" "$(( $(date +%s) - started ))" "$leg" "$failed"
       exit 1
     fi
     echo >&2
@@ -3813,6 +3880,18 @@ cmd_done() {
   else
     rm -f "$log"
   fi
+
+  # The gate's terminal outcome, as telemetry (D77): green, or forced past the
+  # failure printed above. The refusal paths recorded theirs before exiting.
+  local d_result=green d_verdict=-
+  if [[ -n "$failed" ]]; then
+    d_result=forced
+    d_verdict=own
+    [[ "${is_foreign:-0}" -eq 1 ]] && d_verdict=foreign
+    [[ "${is_unheld:-0}" -eq 1 ]] && d_verdict=unheld
+  fi
+  record_done_event "$id" "$d_by" "$lock_owner" "$d_result" "$d_verdict" \
+    "$attempt" "$wait_mode" "$(( $(date +%s) - started ))" "${leg:--}" "${failed:--}"
 
   {
     echo "owner: $(is_claimed "$id" && owner_of "$id" || echo unknown)"
@@ -4348,6 +4427,10 @@ cmd_land() {
   board_sync
   who="$(resolve_caller "$who")"
 
+  # Telemetry counters (D77): the numbers the Stage-D-or-stop accounting reads.
+  local land_t0 races=0 rebases=0 regate_secs=0 marker=no
+  land_t0="$(date +%s)"
+
   local branch
   if ! branch="$(integration_branch)"; then
     echo "error: the primary checkout is not on a branch; there is no" >&2
@@ -4365,6 +4448,9 @@ cmd_land() {
       echo "  part of the finish." >&2
     fi
     ensure_board_branch "$branch" || exit 1
+    git -C "$ROOT" cat-file -e "HEAD:.aurora/done/$id" 2>/dev/null && marker=yes
+    record_land_event "$id" "$who" landed primary 1 0 0 0 \
+      "$(( $(date +%s) - land_t0 ))" "$marker"
     land_release_claim "$id" "$branch"
     echo "LANDED: board '$branch' is at $(git -C "$ROOT" rev-parse --short "refs/heads/$branch") -- workspaces will base on it."
     return 0
@@ -4380,7 +4466,9 @@ cmd_land() {
 
   local head tip attempt=0 rebased=0
   head="$(git -C "$ROOT" rev-parse HEAD)"
-  if ! git -C "$ROOT" cat-file -e "HEAD:.aurora/done/$id" 2>/dev/null; then
+  if git -C "$ROOT" cat-file -e "HEAD:.aurora/done/$id" 2>/dev/null; then
+    marker=yes
+  else
     echo "note: HEAD carries no completion marker for '$id', so this lands work" >&2
     echo "  in progress: the claim stays live and the task stays yours. Run" >&2
     echo "  'task.sh done $id' before the finishing land." >&2
@@ -4393,6 +4481,8 @@ cmd_land() {
       echo "  That many landings in a row is the too-many-agents-landing signal" >&2
       echo "  (D65) -- wait a moment and re-run 'task.sh land $id'. Your commits" >&2
       echo "  are safe on this workspace's HEAD." >&2
+      record_land_event "$id" "$who" max-attempts workspace "$LAND_MAX_ATTEMPTS" \
+        "$races" "$rebases" "$regate_secs" "$(( $(date +%s) - land_t0 ))" "$marker"
       exit 1
     fi
 
@@ -4415,13 +4505,18 @@ cmd_land() {
         echo "  changed (the rebase was aborted). Resolve by hand:" >&2
         echo "    git rebase $(git -C "$ROOT" rev-parse --short "$tip")   # in this workspace, fix conflicts as git directs" >&2
         echo "  then re-run: ./scripts/task.sh land $id" >&2
+        record_land_event "$id" "$who" conflict workspace "$attempt" \
+          "$races" "$rebases" "$regate_secs" "$(( $(date +%s) - land_t0 ))" "$marker"
         exit 1
       fi
       rebased=1
+      rebases=$(( rebases + 1 ))
       echo "-- re-running the gate on the REBASED result (D65)"
-      local relog
+      local relog regate_t0
       relog="$(mktemp "${TMPDIR:-/tmp}/aurora-verify.XXXXXX")"
+      regate_t0="$(date +%s)"
       run_verification "$id" "$relog"
+      regate_secs=$(( regate_secs + $(date +%s) - regate_t0 ))
       if [[ -n "$V_FAILED" ]]; then
         echo >&2
         echo "REFUSING: the gate is RED on the rebased result -- your work and" >&2
@@ -4430,6 +4525,8 @@ cmd_land() {
         show_log "$relog"
         echo "  The rebased commits stay on this workspace's HEAD; fix the" >&2
         echo "  combination here, re-run done, commit, then land again." >&2
+        record_land_event "$id" "$who" regate-red workspace "$attempt" \
+          "$races" "$rebases" "$regate_secs" "$(( $(date +%s) - land_t0 ))" "$marker"
         exit 1
       fi
       rm -f "$relog"
@@ -4448,6 +4545,7 @@ cmd_land() {
     if grep -Eq '\[(remote )?rejected\]' "$err"; then
       rm -f "$err"
       echo "-- lost the landing race (someone landed first); refetching"
+      races=$(( races + 1 ))
       board_resync
       continue
     fi
@@ -4455,6 +4553,8 @@ cmd_land() {
   done
 
   board_resync
+  record_land_event "$id" "$who" landed workspace "$attempt" \
+    "$races" "$rebases" "$regate_secs" "$(( $(date +%s) - land_t0 ))" "$marker"
   land_release_claim "$id" "$branch"
 
   echo "LANDED $id at $(git -C "$ROOT" rev-parse --short HEAD) on board '$branch'"
@@ -4760,6 +4860,140 @@ cmd_claims() {
       printf '%-11s %s since %s\n' "$id" "$owner" "$started"
     fi
   done <<< "$CLAIM_TABLE"
+  return 0
+}
+
+# The telemetry events the done/land hooks recorded (D77), as rows plus a
+# summary -- the read side of stats_event. This is analysis output, not board
+# state: nothing gates on it, and `events clear --yes` may wipe the namespace
+# at any time (the refs are the only storage; nothing in the tree mirrors
+# them). The full red-gate sentence is in each blob's `failed:` line for
+# anyone who needs more than the leg key:
+#   git ls-remote board 'refs/aurora/stats/*'   # then git cat-file blob <sha>
+cmd_events() {
+  local sub="${1:-}" want="" rows
+  case "$sub" in
+    "")        ;;
+    done|land) want="$sub" ;;
+    clear)
+      board_sync
+      local refs n
+      refs="$(git -C "$ROOT" ls-remote "$BOARD_REMOTE" 'refs/aurora/stats/*' 2>/dev/null | awk '{print $2}')"
+      n="$(count_lines "$refs")"
+      if [[ "$n" -eq 0 ]]; then echo "no telemetry events to clear"; return 0; fi
+      if [[ "${2:-}" != "--yes" ]]; then
+        echo "This deletes all $n telemetry event refs from the board (history" >&2
+        echo "nothing re-creates). Nothing reads them to decide anything (D77)," >&2
+        echo "but the analysis they feed loses its past. Confirm with:" >&2
+        echo "  ./scripts/task.sh events clear --yes" >&2
+        exit 2
+      fi
+      # Chunked: one push can carry many deletions, but not unboundedly many.
+      local chunk=()
+      while IFS= read -r sub; do
+        [[ -n "$sub" ]] || continue
+        chunk+=(":$sub")
+        if [[ "${#chunk[@]}" -ge 100 ]]; then
+          git -C "$ROOT" push --quiet "$BOARD_REMOTE" "${chunk[@]}" || board_die "event clear failed"
+          chunk=()
+        fi
+      done <<< "$refs"
+      if [[ "${#chunk[@]}" -gt 0 ]]; then
+        git -C "$ROOT" push --quiet "$BOARD_REMOTE" "${chunk[@]}" || board_die "event clear failed"
+      fi
+      echo "cleared $n telemetry event refs"
+      return 0 ;;
+    *)
+      echo "usage: task.sh events [done|land]      # rows + summary" >&2
+      echo "       task.sh events clear --yes      # wipe the namespace" >&2
+      exit 2 ;;
+  esac
+
+  board_sync
+  # One `cat-file --batch` for every blob: the fetch already brought the
+  # namespace into the tracking buffer, so this reads local objects only.
+  rows="$(git -C "$ROOT" for-each-ref "$BOARD_TRACK/stats" --format='%(objectname)' \
+    | git -C "$ROOT" cat-file --batch 2>/dev/null \
+    | awk -v want="$want" '
+        function flush() {
+          if (f["kind"] == "") return
+          if (want != "" && f["kind"] != want) { delete f; return }
+          detail = "flow=" nz(f["flow"])
+          if (f["kind"] == "done") {
+            detail = detail " verdict=" nz(f["verdict"]) " leg=" nz(f["leg"])
+            if (f["wait"] == "1") detail = detail " wait"
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\t-\t-\t%s\t%s\n",
+              nz(f["epoch"]), nz(f["at"]), f["kind"], nz(f["task"]), nz(f["by"]),
+              nz(f["result"]), nz(f["attempts"]), nz(f["secs"]), detail
+          } else {
+            detail = detail " marker=" nz(f["marker"])
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+              nz(f["epoch"]), nz(f["at"]), f["kind"], nz(f["task"]), nz(f["by"]),
+              nz(f["result"]), nz(f["attempts"]), nz(f["races"]), nz(f["rebases"]),
+              nz(f["regate_secs"]), nz(f["secs"]), detail
+          }
+          delete f
+        }
+        function nz(v) { return v == "" ? "-" : v }
+        /^[0-9a-f]{40,} blob [0-9]+$/ { flush(); next }
+        /^[0-9a-f]{40,} missing$/     { flush(); next }
+        {
+          i = index($0, ": ")
+          if (i > 1) f[substr($0, 1, i - 1)] = substr($0, i + 2)
+        }
+        END { flush() }
+      ' \
+    | sort -n)"
+
+  if [[ -z "$rows" ]]; then
+    echo "no telemetry events recorded${want:+ of kind $want}"
+    echo "  (done/land record them automatically since D77; this board predates"
+    echo "   that, or the namespace was cleared)"
+    return 0
+  fi
+
+  printf '%-20s %-5s %-9s %-30s %-12s %4s %5s %4s %7s %5s  %s\n' \
+    "AT" "KIND" "TASK" "BY" "RESULT" "ATT" "RACES" "REB" "REGATE_S" "SECS" "DETAIL"
+  local _epoch at kind task by result att races reb regs secs detail
+  while IFS=$'\t' read -r _epoch at kind task by result att races reb regs secs detail; do
+    [[ -n "$kind" ]] || continue
+    printf '%-20s %-5s %-9s %-30s %-12s %4s %5s %4s %7s %5s  %s\n' \
+      "$at" "$kind" "$task" "$by" "$result" "$att" "$races" "$reb" "$regs" "$secs" "$detail"
+  done <<< "$rows"
+
+  echo
+  awk -F'\t' '
+    $3 == "done" {
+      dn += 1
+      if ($6 == "green") dg += 1
+      else if ($6 == "forced") df += 1
+      else { dr += 1
+             leg = $12; sub(/.* leg=/, "", leg); sub(/ .*/, "", leg)
+             red[leg] += 1 }
+    }
+    $3 == "land" {
+      ln_ += 1; lsum += $11
+      if ($6 == "landed") ll += 1; else lo[$6] += 1
+      races += $8 == "-" ? 0 : $8
+      rebs  += $9 == "-" ? 0 : $9
+      regs  += $10 == "-" ? 0 : $10
+      if (($7 + 0) > maxatt) maxatt = $7 + 0
+    }
+    END {
+      if (dn > 0) {
+        printf "done: %d gate runs -- %d green, %d red, %d forced", dn, dg, dr, df
+        first = 1
+        for (l in red) { printf "%s %s x%d", (first ? "; red legs:" : ","), l, red[l]; first = 0 }
+        printf "\n"
+      }
+      if (ln_ > 0) {
+        printf "land: %d -- %d landed", ln_, ll
+        for (o in lo) printf ", %d %s", lo[o], o
+        printf "; races %d, rebases %d, regate %ds, max attempts %d, mean land %.1fs\n",
+          races, rebs, regs, maxatt, lsum / ln_
+      }
+    }
+  ' <<< "$rows"
   return 0
 }
 
@@ -5291,6 +5525,7 @@ case "${1:-status}" in
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
   claims)  shift; cmd_claims "$@" ;;
+  events)  shift; cmd_events "$@" ;;
   board)   shift; cmd_board "$@" ;;
   session) shift; cmd_session "$@" ;;
   mint)    shift; cmd_mint "$@" ;;

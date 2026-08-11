@@ -3885,6 +3885,61 @@ else
   pass "the workspace directory is gone"
 fi
 
+section "telemetry (D77): every done-gate outcome and every land outcome in"
+echo    "the boxes above left one event ref on the board, and 'events' reads"
+echo    "them back -- rows, filters, and the clear guard"
+
+# One RED gate first, so the refusal side has an event too: the citations
+# fixture switch turns WS_F's gate red at its last leg, which is the own-break
+# refusal (exit 1) -- pre-gate refusals like the --wait usage error above must
+# record nothing, and the counts below would catch one if it did.
+: > "$WS_F/.citations-fail"
+wbox "$WS_F" "done" F
+expect_status 1 "the citations-red done refuses as an own break"
+rm -f "$WS_F/.citations-fail"
+
+# Field positions in an events row: 2=KIND 3=TASK 5=RESULT 7=RACES 8=REBASES
+# 9=REGATE_S; the detail tail is matched as text. The header and summary lines
+# never match a real KIND+TASK pair, so no offset arithmetic can drift here.
+ev_n() { # ev_n <kind> <task> <result> [extra-awk-condition]
+  printf '%s\n' "$OUT" | awk -v k="$1" -v t="$2" -v r="$3" \
+    "\$2==k && \$3==t && \$5==r ${4:+&& $4} {c++} END {print c+0}"
+}
+
+cbox events
+expect_status 0 "events prints the board's telemetry"
+expect_out "DETAIL" "with its header"
+expect_eq "$(ev_n "done" N green)" 1 "done N recorded exactly one green gate run"
+expect_eq "$(ev_n "done" F red)" 1 "the red gate on F recorded exactly one red run"
+expect_eq "$(ev_n "done" F red '/leg=citations/ && /verdict=own/')" 1 \
+  "naming the failing leg and the own-break verdict"
+expect_eq "$(ev_n land N landed '/marker=yes/')" 1 \
+  "N's finishing land carries marker=yes"
+expect_eq "$(ev_n land DH landed "\$8==1")" 1 \
+  "the race loser's land carries rebases=1 (the deterministic rebase above)"
+expect_eq "$(ev_n land DH landed "\$9 != \"-\"")" 1 \
+  "and a measured regate duration, not a dash"
+expect_eq "$(ev_n land U landed '/marker=no/')" 1 \
+  "the work-in-progress land carries marker=no"
+expect_eq "$(ev_n land F conflict)" 1 "the aborted rebase recorded a conflict event"
+expect_out "gate runs" "the done summary line is printed"
+expect_out "rebases" "and the land summary line"
+
+cbox events land
+expect_status 0 "the kind filter runs"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$2=="done" {c++} END {print c+0}')" 0 \
+  "and drops every done row"
+expect_out "landed" "while keeping the land rows"
+
+cbox events clear
+expect_status 2 "clear without --yes refuses"
+expect_out "--yes" "and names the confirmation it wants"
+if [[ "$(board_ls "$COMMITBOX" "stats/done" | grep -c '')" -gt 0 ]]; then
+  pass "the refused clear deleted nothing"
+else
+  OUT=""; STATUS=0; fail "the refused clear deleted nothing"
+fi
+
 # Clean up the landing fixtures so nothing leaks into later sections: release
 # the WIP claims and drop the remaining worktrees by force (they hold work by
 # design).
@@ -3919,6 +3974,128 @@ for i in $(seq 1 20); do
   [[ "$STATUS" -eq 0 ]] || break
 done
 expect_status 0 "and all twenty remove cleanly (nothing was dirty, nothing unlanded)"
+
+section "land: TEN agents finish and land CONCURRENTLY (the Stage D soak,"
+echo    "measured through D77's own telemetry) -- every land converges inside"
+echo    "the retry bound, nothing is lost, and the events are the report"
+
+# The soak reads only its own telemetry: clear the events the boxes above
+# accumulated -- which is also the success side of the clear guard.
+cbox events clear --yes
+expect_status 0 "events clear --yes empties the namespace"
+expect_out "cleared" "and says how many refs went"
+cbox events
+expect_out "no telemetry events recorded" "leaving the reader empty"
+
+# The 20-workspace rows above were fixtures of the PRIMARY's working tree
+# only, never committed anywhere; drop them and fast-forward the primary
+# across the work the boxes above landed, so the soak rows are committed on
+# the true tip rather than diverging from it.
+rm -f "$COMMITBOX/.aurora/tasks.d/W"*.tsv
+cbox sync
+expect_status 0 "the primary fast-forwards to the landed line first"
+
+# Ten rows owning disjoint NON-crate files, committed to the base the
+# workspaces will check out (a workspace reads the graph from its own tree).
+# Non-crate is deliberate: rebasing a neighbour's landed notes file does not
+# invalidate the workspace's cargo cache, so regates measure the landing
+# protocol rather than ten cold rebuilds.
+for i in $(seq 1 10); do
+  printf 'K%02d\t0\t-\tnotes/k%02d.md\tLand soak row %02d\n' "$i" "$i" "$i" \
+    > "$COMMITBOX/.aurora/tasks.d/K$(printf '%02d' "$i").tsv"
+done
+cgit add -A >/dev/null 2>&1
+cgit commit -qm "soak rows" >/dev/null 2>&1
+cbox sync
+expect_status 0 "the soak base (rows committed) reaches the board"
+
+# Bounded per-step retries, because contention is the EXPERIMENT: concurrent
+# board fetches share tracking-ref locks (the measured reason board_sync
+# itself retries five times), and a land losing every race exits 1 with its
+# commits intact, where re-running is the documented recovery.
+soak_try() { # soak_try <attempts> <sleep-secs> <cmd...>
+  local t="$1" s="$2" i
+  shift 2
+  for (( i = 1; i <= t; i++ )); do
+    "$@" && return 0
+    sleep "$s"
+  done
+  return 1
+}
+
+soak_agent() { # soak_agent <n>  -- the whole ritual, claim to land
+  local n="$1" id nn who ws log
+  nn="$(printf '%02d' "$n")"
+  id="K$nn"
+  who="soak$nn.20260811-000000-a$nn"
+  log="$SANDBOX/soak-$id.log"
+  {
+    soak_try 3 0.5 cenv "$COMMITBOX/scripts/task.sh" claim "$id" "$who" || exit 1
+    ws="$(cenv "$COMMITBOX/scripts/task.sh" workspace "$id" "$who" 2>&1 | head -1)"
+    [[ -d "$ws" ]] || { echo "no workspace: $ws"; exit 1; }
+    mkdir -p "$ws/notes"
+    printf 'soak %s\n' "$id" > "$ws/notes/k$nn.md"
+    soak_try 2 1 cenv "$ws/scripts/task.sh" "done" "$id" "$who" || exit 1
+    soak_try 2 1 cenv "$ws/scripts/task.sh" commit "$id" "$who" -m "$id soak" || exit 1
+    soak_try 6 1 cenv "$ws/scripts/task.sh" land "$id" "$who" || exit 1
+    : > "$SANDBOX/soak-$id.ok"
+  } >"$log" 2>&1
+}
+
+SOAK_BASE="$(btip)"
+SOAK_T0="$(date +%s)"
+SOAK_PIDS=()
+for i in $(seq 1 10); do
+  soak_agent "$i" &
+  SOAK_PIDS+=($!)
+done
+for p in "${SOAK_PIDS[@]}"; do wait "$p"; done
+SOAK_SECS=$(( $(date +%s) - SOAK_T0 ))
+
+SOAK_OK=0
+for i in $(seq 1 10); do
+  nn="$(printf '%02d' "$i")"
+  if [[ -f "$SANDBOX/soak-K$nn.ok" ]]; then
+    SOAK_OK=$(( SOAK_OK + 1 ))
+  else
+    OUT="$(tail -25 "$SANDBOX/soak-K$nn.log" 2>/dev/null)"; STATUS=1
+    fail "soak agent K$nn finished its ritual"
+  fi
+done
+if [[ "$SOAK_OK" -eq 10 ]]; then
+  pass "all ten agents finished their ritual (${SOAK_SECS}s wall for the ten)"
+fi
+
+TIP_SOAK="$(btip)"
+expect_eq "$(cgit ls-tree --name-only "$TIP_SOAK" -- .aurora/done/ | grep -c '^\.aurora/done/K')" \
+  10 "all ten completion markers are on the integration line"
+expect_eq "$(cgit ls-tree --name-only "$TIP_SOAK" -- notes/ | grep -c '^notes/k')" \
+  10 "and all ten payload files -- nothing was lost to any race"
+expect_eq "$(cenv git -C "$COMMITBOX" rev-list --count "$SOAK_BASE..$TIP_SOAK")" \
+  10 "history is linear: exactly ten commits, no merges, no duplicates"
+SOAK_CLAIMS=0
+for i in $(seq 1 10); do
+  if board_has_ref "$COMMITBOX" "claims/K$(printf '%02d' "$i")"; then
+    SOAK_CLAIMS=$(( SOAK_CLAIMS + 1 ))
+  fi
+done
+expect_eq "$SOAK_CLAIMS" 0 "every claim was released at its land"
+
+cbox events
+expect_status 0 "the soak's telemetry reads back"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$2=="done" && $5=="green" {c++} END {print c+0}')" \
+  10 "ten green gate runs"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$2=="land" && $5=="landed" {c++} END {print c+0}')" \
+  10 "ten landed events"
+expect_out "10 landed" "the summary agrees"
+SOAK_REB="$(printf '%s\n' "$OUT" | awk '$2=="land" && $8 != "-" {r += $8} END {print r+0}')"
+if [[ "$SOAK_REB" -ge 9 ]]; then
+  pass "at least nine landers rebased (ten agents based on one tip): $SOAK_REB rebases"
+else
+  STATUS=0; fail "at least nine landers rebased (ten agents based on one tip): got $SOAK_REB"
+fi
+# The measured numbers, in the transcript where the ledger can quote them.
+printf '%s\n' "$OUT" | awk '/^(done|land):/ {print "        soak  " $0}'
 
 section "commit: outside a git repository it refuses instead of reporting a"
 echo    "success nobody can find"
