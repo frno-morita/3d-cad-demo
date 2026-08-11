@@ -51,7 +51,7 @@ use wasm_bindgen::JsCast;
 use crate::camera::Ray;
 use crate::command::acquire::{ndc_from_pixels, Acquired, PointerView};
 use crate::command::session::{self, Answer};
-use crate::kernel::tess::solid_bounds;
+use crate::geometry::draw::{entry_corners, entry_for, holds_object, DocumentSolid};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::SolidId;
 use crate::model::{DrawnCurve, DrawnCurveId, ElementId};
@@ -61,9 +61,10 @@ use crate::pick::{
 };
 use crate::scene::ObjectId;
 
-use super::app::{App, Aurora, DocumentSolid};
+use super::app::{App, Aurora};
 use super::mirrors::{PromptState, SnapKind};
 use super::objects::{handle_parts, ObjectHandle};
+use super::set_value;
 
 /// The TypeScript the chrome sees for [`PointerReadout`] (`1.9`).
 ///
@@ -167,21 +168,6 @@ impl PointerReadout {
 /// as itself.
 fn optional_number(value: Option<f64>) -> JsValue {
     value.map_or(JsValue::NULL, JsValue::from_f64)
-}
-
-/// Write one field of any type onto a plain object under construction.
-///
-/// A second copy of `wasm_api/objects.rs`'s helper, and deliberately spelled
-/// with the **same name**: `crate/tests/purity.rs#PLAIN_OBJECT_WRITERS` is the
-/// list of functions that gate scans for, so a writer called anything else makes
-/// every field it sets read as declared-but-never-written. Sharing one helper
-/// would mean hoisting it into `wasm_api/mod.rs`, which this row does not own.
-fn set_value(object: &js_sys::Object, key: &str, value: &impl AsRef<JsValue>) {
-    let set = js_sys::Reflect::set(object.as_ref(), &JsValue::from_str(key), value.as_ref());
-    // Infallible on an extensible plain object built two lines ago;
-    // `Reflect::set` reports failure only for a frozen or exotic target.
-    debug_assert!(set.is_ok(), "setting `{key}` on a plain object cannot fail");
-    let _ = set;
 }
 
 impl App {
@@ -548,9 +534,7 @@ impl App {
             selected_curves,
             ..
         } = self;
-        selection_rest.retain(selection, |object| {
-            solids.iter().any(|entry| entry.object == Some(object))
-        });
+        selection_rest.retain(selection, |object| holds_object(solids, object));
         selected_curves.retain(selected_curve, |curve| {
             state.document.curve(curve).is_some()
         });
@@ -582,11 +566,8 @@ impl App {
     /// what puts the anchor's element first in [`App::selected_elements`], so a
     /// command that re-seats by element keeps the anchor the user chose.
     pub(super) fn selected_entries(&self) -> impl Iterator<Item = &DocumentSolid> + '_ {
-        self.selected_objects().filter_map(|object| {
-            self.solids
-                .iter()
-                .find(|entry| entry.object == Some(object))
-        })
+        self.selected_objects()
+            .filter_map(|object| entry_for(&self.solids, object))
     }
 
     /// The elements the object selection names, anchor first — what a tool is
@@ -635,10 +616,7 @@ impl App {
     /// `wasm_api/gumball.rs` reads, and both are about one object. Everything
     /// that acts on the whole selection walks [`App::selected_entries`].
     pub(super) fn selected_entry(&self) -> Option<&DocumentSolid> {
-        let selection = self.selection?;
-        self.solids
-            .iter()
-            .find(|entry| entry.object == Some(selection))
+        entry_for(&self.solids, self.selection?)
     }
 
     /// The selection's bounds in **model** space, with its drag transform
@@ -661,38 +639,15 @@ impl App {
     /// frame, its hit test and its drag deltas are all in — the render origin
     /// enters exactly once, on the way to the overlay ([`App::draw_gumball`]).
     ///
-    /// **Eight corners through the transform, not two.** Transforming `min` and
-    /// `max` alone is right only for a translation: a rotated box's extremes are
-    /// not the images of the old extremes, so the two-corner shortcut puts the
-    /// widget off-centre the moment anything is turned, and does it silently.
+    /// **Eight corners through the transform, not two** — see
+    /// [`entry_corners`], which is where that walk lives and is tested since
+    /// `TOOL-56`.
     pub(super) fn selection_bounds(&self) -> Option<Aabb> {
         if self.selection_len() != 1 {
             return None;
         }
         let entry = self.selected_entry()?;
-        Aabb::from_points(self.entry_corners(entry)?)
-    }
-
-    /// The eight corners of one entry's bounds in **model** space, its drag
-    /// transform applied.
-    ///
-    /// Shared by [`App::selection_bounds`] and the marquee walk
-    /// ([`App::marquee_catch`]) so that the widget and the rectangle agree about
-    /// where an object is while a drag is previewing it. `None` for a solid the
-    /// topology cannot bound.
-    fn entry_corners(&self, entry: &DocumentSolid) -> Option<[DVec3; 8]> {
-        let (min, max) = solid_bounds(&self.state.topology, entry.solid)?;
-        let corners = [
-            DVec3::new(min.x, min.y, min.z),
-            DVec3::new(max.x, min.y, min.z),
-            DVec3::new(min.x, max.y, min.z),
-            DVec3::new(max.x, max.y, min.z),
-            DVec3::new(min.x, min.y, max.z),
-            DVec3::new(max.x, min.y, max.z),
-            DVec3::new(min.x, max.y, max.z),
-            DVec3::new(max.x, max.y, max.z),
-        ];
-        Some(corners.map(|corner| entry.transform.transform_point3(corner)))
+        Aabb::from_points(entry_corners(&self.state.topology, entry)?)
     }
 
     // -----------------------------------------------------------------------
@@ -803,7 +758,7 @@ impl App {
             mode,
             self.solids.iter().filter_map(|entry| {
                 let object = entry.object.filter(|&id| self.scene.object_is_drawn(id))?;
-                Some((object, self.entry_corners(entry)?))
+                Some((object, entry_corners(&self.state.topology, entry)?))
             }),
             project,
         );

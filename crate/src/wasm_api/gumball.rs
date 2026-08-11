@@ -26,17 +26,16 @@
 use glam::DAffine3;
 use wasm_bindgen::prelude::*;
 
+use super::app::{App, Aurora};
+use super::mirrors::GumballHandle;
 use crate::camera::Ray;
 use crate::command::tools::{copy_element, Workspace};
+use crate::geometry::draw::solid_placement;
 use crate::gumball::{self, Drag, Gumball, Handle, HandleHit};
 use crate::kernel::ops::transform::transform_solid;
 use crate::kernel::topo::SolidId;
 use crate::model::{ElementId, GeometryError};
 use crate::scene::ObjectId;
-
-use super::app::{App, Aurora};
-use super::draw::solid_placement;
-use super::mirrors::GumballHandle;
 
 /// One gumball drag in progress: `4.0`'s [`Drag`], plus what it is moving.
 ///

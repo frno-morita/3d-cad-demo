@@ -87,3 +87,28 @@ use wasm_bindgen::prelude::*;
 fn js_error(message: impl AsRef<str>) -> JsValue {
     js_sys::Error::new(message.as_ref()).into()
 }
+
+/// Write one field of any type onto a plain object under construction.
+///
+/// **One helper for the whole boundary, hoisted here by `TOOL-56`** — it was a
+/// byte-for-byte copy in `objects.rs` and `pointer.rs`, because `TOOL-64` gave
+/// each domain its own private one and `1.9` owned a single file when it needed
+/// the second. Two things made the duplication awkward rather than merely
+/// untidy: the name is not free to change (`crate/tests/purity.rs`'s
+/// `PLAIN_OBJECT_WRITERS` is the literal list that gate scans for, so a writer
+/// called anything else makes every key it sets read as declared-but-never-
+/// written), and the third plain-object producer would have copied it again.
+///
+/// This file is where it belongs for the reason the module header gives: `mod`
+/// holds the map, the re-export list and the shared refusal helper, and this is
+/// the second of those helpers rather than a new export.
+pub(super) fn set_value(object: &js_sys::Object, key: &str, value: &impl AsRef<JsValue>) {
+    let set = js_sys::Reflect::set(object.as_ref(), &JsValue::from_str(key), value.as_ref());
+    // Infallible on an extensible plain object the caller just created;
+    // `Reflect::set` reports failure only for a frozen or exotic target. Checked
+    // in dev builds rather than ignored, because the failure mode — a handle
+    // missing a field — would reach the chrome as `undefined` and read as a
+    // different object.
+    debug_assert!(set.is_ok(), "setting `{key}` on a plain object cannot fail");
+    let _ = set;
+}

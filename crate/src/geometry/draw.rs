@@ -1,0 +1,1399 @@
+//! The drawn document: which solids a frame shows, where each one sits, and
+//! every line the model contributes to the overlay.
+//!
+//! **The pure half of `wasm_api/draw.rs`, moved here by `TOOL-56` along the
+//! path `2.1b` cut.** That row moved the object bookkeeping out of `scene.rs`
+//! into [`objects`](super::objects) and left the GPU half behind; this one does
+//! the same for the *frame*. What is here names no GPU and no DOM type, so
+//! `cargo test` compiles it — which is the whole point, because a
+//! `#[cfg(target_arch = "wasm32")]` module holds code no host runner builds and
+//! no test can reach (D40), and this logic had been accumulating there since
+//! `0.8b`.
+//!
+//! # What the boundary keeps, and why the split falls where it does
+//!
+//! `wasm_api/draw.rs` keeps three things and nothing else: the per-frame
+//! **composition** (`App::rebuild_overlay` — which producers run, in what
+//! order), the two producers that draw *pointer and widget* state rather than
+//! model state (the rubber band and the gumball, which read `command::acquire`
+//! helpers and the live drag), and the `App` field destructures that hand this
+//! module its arguments. Everything a frame draws *of the document* is here.
+//!
+//! The line is not "whatever compiles on the host" — it is **the state each
+//! producer reads**. A wireframe is a function of the topology, the entry list
+//! and the selection; a rubber band is a function of the pointer. Splitting
+//! there is what makes the arguments below a short list rather than `&App`
+//! with the GPU fields removed.
+//!
+//! # The pairs that must agree are still in one file
+//!
+//! `wasm_api/draw.rs` argued at length that [`sync_objects`] and
+//! [`Frame::wireframe`] must live together, because they place one solid twice
+//! and a placement derived twice is an outline that drifts off the shape it
+//! outlines. That argument survives the move intact — both are here, and both
+//! go through [`solid_placement`], which is the only function that derives a
+//! [`RenderPlacement`] for a document solid. [`Frame::wireframe`] and
+//! [`Frame::selection`] are the same pair one step on: they outline the *same*
+//! solid, so which of them owns a selected one is one decision, stated once, in
+//! `wireframe`.
+//!
+//! # The store is generic, so the tests run over a stub
+//!
+//! Every function that touches objects takes an
+//! [`ObjectStore<M>`](super::objects::ObjectStore) rather than the boundary's
+//! `Scene`, which is `ObjectStore<GpuMesh>` and nothing more. The one thing a
+//! host cannot do is *upload* a mesh, so [`sync_objects`] takes that as a
+//! closure — the single line of the sync that genuinely names the GPU, left at
+//! the boundary where it belongs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use glam::{DAffine3, DMat4, DVec3};
+
+use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
+use crate::kernel::tol::Tolerance;
+use crate::kernel::topo::{SolidId, Topology};
+use crate::model::{Document, DrawnCurve, DrawnCurveId, ElementId};
+
+use super::objects::{
+    DisplayMirror, DrawableMesh, MeshId, ObjectDesc, ObjectId, ObjectStore, RenderPlacement,
+};
+use super::{MeshData, OverlayDepth, OverlayLines};
+
+/// Default colour applied to new objects (a neutral architectural grey).
+///
+/// An **object** colour, not a vertex colour: tessellated vertices are white and
+/// `mesh.wgsl` computes `in.color * object.color.rgb`, so this is the same grey
+/// the f32 mesh builders used to bake into every vertex.
+///
+/// `f32` here is invariant 2's *correct* side and not a breach of it: this
+/// number's only destination is `ObjectData`'s upload. Invariant 2 forbids
+/// storing model **coordinates** narrow, and a colour is not a coordinate.
+pub const DEFAULT_COLOR: [f32; 4] = [0.72, 0.73, 0.76, 1.0];
+
+/// Colour of the wireframe overlay: a dark, slightly transparent grey.
+///
+/// Darker than [`DEFAULT_COLOR`] because it is drawn *over* it — an overlay the
+/// same value as the surface behind it is invisible on every lit face and
+/// visible only on the silhouette, which reads as a broken wireframe rather than
+/// as a subtle one.
+const WIREFRAME_COLOR: [f32; 4] = [0.15, 0.16, 0.18, 0.85];
+
+/// Colour of a curve the document holds — a line, polyline, rectangle or
+/// circle the user drew and committed (`3.8`).
+///
+/// Opaque and darker than [`WIREFRAME_COLOR`], because the two say different
+/// things and are drawn in the same depth class. A wireframe is an *annotation
+/// over* a surface, so it is translucent and lets the shading through; a drawn
+/// curve is a document object in its own right, with nothing behind it to show.
+/// Deliberately not the preview's amber either: the preview answers "where will
+/// this go?" and vanishes at commit, so a committed curve that kept the
+/// preview's colour would leave the user unable to tell a live rubber band from
+/// the four curves already on screen.
+const CURVE_COLOR: [f32; 4] = [0.10, 0.11, 0.13, 1.0];
+
+/// Colour that says **this is what is selected** (`2.10`) — the selected
+/// solids' edges ([`Frame::selection`]) and the segments of a selected drawn
+/// curve ([`draw_curves`]).
+///
+/// **One constant for both kinds, and that is the point**: selection is one
+/// state the user is in, and two highlight colours would have to be learned as
+/// two. It is also the single home a later theme and `2.11`'s colour work
+/// inherit, and the one a face/edge subset highlight (Phase 2 sub-object
+/// selection) reuses by filtering the producers rather than adding a colour.
+///
+/// **Magenta, and deliberately none of the colours the widget spends.** Every
+/// one of those can be on screen *at the same time as a selection* and most of
+/// them on top of it: the gumball hangs on the selected object, so its
+/// red/green/blue axes and its yellow active handle are drawn over these very
+/// edges — a highlight in any of those would read as a widget rather than as
+/// the object — and a drawing command can run with something selected, which
+/// puts the rubber band (amber) and the snap marker (cyan) beside it. What is
+/// left, and what CAD tools that already spend yellow and orange elsewhere also
+/// land on, is magenta: nothing in the model is that hue, so the answer to
+/// "which object did my click take?" is the one thing on screen that is not
+/// grey, and it survives a solid drawn in an override colour.
+///
+/// Opaque, for [`CURVE_COLOR`]'s reason: this is not an annotation over a
+/// surface that should let the shading through, it is the answer to a question,
+/// and a translucent one is tinted by whatever it lands on.
+const SELECTION_COLOR: [f32; 4] = [0.93, 0.26, 0.86, 1.0];
+
+/// One solid the document holds, and how it is drawn.
+///
+/// Kept alongside the object store rather than in it because the GPU side is
+/// derived: when the render origin moves every mesh is rebuilt, and this is the
+/// list the rebuild reads.
+///
+/// `object` is the *link* to the GPU side and is what makes an id handed to
+/// JavaScript stable (`2.1`). It used to be positional — `solids[i]` was drawn
+/// by `scene.objects[i]`, and a rebuild preserved ids only because it happened
+/// to walk this list in order. Now the handle is stored, the rebuild replaces
+/// meshes without touching objects, and the correspondence is a fact rather than
+/// a convention. `None` only between the push and the first successful
+/// tessellation.
+///
+/// **Every field is `pub` because this type crossed the purity line, not
+/// because its readers widened** (`TOOL-56`). It was `pub(super)` inside
+/// `wasm_api`, whose modules are its only readers still; `pub` is simply what
+/// `pub(super)` becomes when the definition moves out from under them.
+#[derive(Clone, Debug)]
+pub struct DocumentSolid {
+    pub solid: SolidId,
+    pub label: String,
+    /// The seed colour the [`ObjectDesc`] is created with, and the fallback a
+    /// defect is drawn in.
+    ///
+    /// Not the resolved colour of a live entry: that one's truth is
+    /// `Element::color_override` and it reaches the GPU through
+    /// [`DocumentSolid::display`], in the same [`sync_objects`] pass that
+    /// created the object, so no frame sees this value while the element
+    /// resolves.
+    pub color: [f32; 4],
+    pub object: Option<ObjectId>,
+    /// **The live drag's preview, and nothing else** (`4.3`): where a gumball
+    /// gesture *currently in progress* is showing this solid, in model space.
+    ///
+    /// [`DAffine3::IDENTITY`] at rest — before a drag, between drags, and
+    /// immediately after one — because at rest the model itself holds the move:
+    /// `App::end_gumball_drag` applies the gesture to the solid's own
+    /// coordinates through
+    /// [`transform_solid`](crate::kernel::ops::transform::transform_solid) and
+    /// puts this back to the identity in the same call. The solid is authored
+    /// where it belongs, and that stays true after every completed drag.
+    ///
+    /// # Why a preview at all, when the model can hold the move (`4.3`)
+    ///
+    /// Because a pointer move is not an edit. `pointermove` fires tens of times
+    /// a second, and committing each one would re-tessellate the solid, mint a
+    /// fresh `SolidId` and take an undo record per frame — a gesture would cost
+    /// a hundred Ctrl+Zs. So the gesture is drawn through the object's
+    /// [`RenderPlacement`], which [`solid_placement`] derives from this, and the
+    /// **whole** gesture becomes one model edit and one undo record when the
+    /// pointer is released.
+    ///
+    /// That is one record of one fact, not two: while a drag is running this is
+    /// the only place the move exists, and the moment it stops the topology is
+    /// the only place it exists.
+    ///
+    /// **A gesture that ends without committing must reset this**, or the object
+    /// would stand somewhere no part of the document agrees with. Every path
+    /// that abandons a drag therefore goes through `App::cancel_drag`, which
+    /// restores the value the gesture started from.
+    pub transform: DAffine3,
+    /// The element whose realised geometry this is: what keeps the entry alive,
+    /// and what says how it is drawn.
+    ///
+    /// **Re-seated on every [`adopt_document_solids`] scan, never assumed to
+    /// outlive one** (`2.3a`): an undo assigns a whole `Snapshot`, which
+    /// restores the element arena's slots and generations too, so the element
+    /// referencing this solid afterwards can be a different [`ElementId`] than
+    /// the one this entry was pushed with. Since `F4c` the scan is also the
+    /// only producer of this struct — the `add_*` boundary mints an element and
+    /// lets the scan draw it — so there is no entry the document cannot name:
+    /// the moment no element references the solid, the entry and its object go.
+    pub element: ElementId,
+}
+
+impl DocumentSolid {
+    /// What a frame should show for this solid: **every display channel, as one
+    /// value** (`2.3a`).
+    ///
+    /// One call rather than one per channel is `2.3`'s rule and the reason
+    /// [`DisplayMirror::from_element`] takes a whole
+    /// [`DisplayState`](crate::model::Element::display): a refresh that learned
+    /// visibility and left the colour behind would be a second reader of one
+    /// document fact, and `Lock` (D12) lands as a field there and a line here
+    /// rather than as a new call site.
+    pub fn display(&self, document: &Document) -> DisplayMirror {
+        match document.element(self.element) {
+            Some(element) => DisplayMirror::from_element(element.display(), DEFAULT_COLOR),
+            None => {
+                // [`adopt_document_solids`] re-seats this handle from the same
+                // scan that decides the entry survives at all, so a dead one
+                // means those two disagree — a defect here, not a state the
+                // document can present. Drawn, and said out loud: geometry that
+                // silently vanishes is the harder half to diagnose.
+                log::error!(
+                    "aurora: the {} names an element the document does not hold; drawing it shown",
+                    self.label
+                );
+                DisplayMirror::shown(self.color)
+            }
+        }
+    }
+}
+
+/// Where a solid sits, in render space.
+///
+/// **Was a constant identity until `4.1`, and the comment it carried predicted
+/// exactly this change**: the mesh carries absolute model coordinates with the
+/// render origin already subtracted, so a solid nobody has moved is placed by
+/// the identity and there was nothing to store. A gumball drag gives a solid a
+/// model-space transform, and this is the one function that narrows it — both
+/// consumers call it ([`sync_objects`] writes the object's placement,
+/// [`Frame::wireframe`] places the outline), so the wireframe cannot drift from
+/// the solid it outlines by one of the two being updated alone.
+///
+/// [`RenderPlacement::for_render_mesh`] rather than `from_model`, and that
+/// distinction is a whole offset: see its own docs. The transform is applied in
+/// model space, so it is the same number whatever the render origin currently
+/// is, which is what lets [`sync_objects`] re-derive every placement after the
+/// origin moves instead of trying to correct the old ones.
+pub fn solid_placement(origin: RenderOrigin, transform: DAffine3) -> RenderPlacement {
+    RenderPlacement::for_render_mesh(origin, DMat4::from(transform))
+}
+
+/// The document's model-space bounds, across every solid it holds.
+///
+/// Model space, not render space: this is the input
+/// [`RenderOrigin::for_bounds`] wants, and feeding it render-space bounds
+/// would make the origin chase itself.
+pub fn document_bounds(topology: &Topology, solids: &[DocumentSolid]) -> Option<(DVec3, DVec3)> {
+    solids
+        .iter()
+        .filter_map(|entry| solid_bounds(topology, entry.solid))
+        .reduce(|(a_min, a_max), (b_min, b_max)| (a_min.min(b_min), a_max.max(b_max)))
+}
+
+/// Re-derive the render origin from the document, dropping stale meshes.
+///
+/// Returns whether cached meshes were dropped — the signal
+/// [`TessCache::set_origin`] exists to give, and the reason a derived offset
+/// is safe. Without acting on it, the first frame after the origin moves mixes
+/// meshes built against two origins, which looks like geometry displaced by a
+/// constant with no error anywhere. [`sync_objects`] is the one caller, and it
+/// acts on the answer.
+pub fn retarget_origin(
+    topology: &Topology,
+    solids: &[DocumentSolid],
+    meshes: &mut TessCache,
+) -> bool {
+    let Some((min, max)) = document_bounds(topology, solids) else {
+        return false;
+    };
+    let Some(origin) = RenderOrigin::for_bounds(min, max) else {
+        // Non-finite bounds mean a solid escaped with a NaN vertex; keeping
+        // the old origin draws the rest of the document rather than blanking
+        // every frame.
+        log::error!("aurora: document bounds are not finite; keeping the render origin");
+        return false;
+    };
+    meshes.set_origin(origin)
+}
+
+/// Make `solids` name exactly the solids the document's elements reference, and
+/// drop the objects of the ones they no longer do.
+///
+/// This is the second half of the boundary `3.7` closed: a tool writes an
+/// `Element` with a [`SolidId`] into the topology, and until this existed
+/// nothing joined that to the entry list — so `3.3`'s `Box` built a correct,
+/// validated B-rep that never reached the GPU.
+///
+/// **A scan of the document, not a signal from the tool.** The alternative was
+/// for [`Workspace`](crate::command::tools::Workspace) to report what it
+/// created, and it was rejected on both counts that matter: it is a change to
+/// `command/tools`, and it puts the rule "what is drawn is what the document
+/// references" in the tools rather than here, where the only two things that
+/// can break it — undo assigning a whole `Snapshot`, and a `Delete` — are
+/// already visible. The cost is one pass over the elements per completed
+/// *command*, not per frame; if that ever measures badly the answer is a
+/// revision stamp on `Document`, not a second list to keep in step.
+///
+/// **Idempotent, and that is what makes undo work with no extra call.**
+/// `History::undo` assigns over the whole `Snapshot`, so the difference between
+/// the document before and after is exactly what this recomputes from scratch.
+///
+/// **It does not tessellate**, and the caller must follow it with
+/// [`sync_objects`] — `App::adopt_document_solids` is that caller and also
+/// prunes the selection in between, because what is drawn just changed and so
+/// did what may be selected (`2.12`). Kept as two calls rather than one so that
+/// a host test can watch the entry list agree with the document without a mesh
+/// cache in the picture at all.
+pub fn adopt_document_solids<M>(
+    document: &Document,
+    solids: &mut Vec<DocumentSolid>,
+    objects: &mut ObjectStore<M>,
+) {
+    // One entry per *solid*, not per element: nothing stops two elements
+    // naming one solid, and keying the other way would draw it twice and
+    // then remove it once. When two do, the last in arena order wins — the
+    // map is built by insertion — and it wins *both* the label and the
+    // display it contributes, which is the point of carrying the two
+    // together: a solid drawn with one element's colour and another's name
+    // would be a shape no element in the document describes.
+    let referenced: BTreeMap<SolidId, (ElementId, &'static str)> = document
+        .elements()
+        .filter_map(|(id, element)| Some((element.solid()?, (id, element.class().ifc_type()))))
+        .collect();
+
+    // Drop first, so a command that replaced one solid with another does not
+    // hold both for the width of this function.
+    solids.retain_mut(|entry| {
+        if let Some(&(element, _)) = referenced.get(&entry.solid) {
+            // Re-seated on every scan, not only at creation. An undo assigns
+            // a whole `Snapshot`, which restores the element arena's slots
+            // *and* its generations, so the element referencing this solid
+            // afterwards is a different `ElementId` than the one this entry
+            // was pushed with — and a stale handle resolves to nothing, which
+            // would strand the display mirror on the last value it happened
+            // to hold.
+            entry.element = element;
+            return true;
+        }
+        // The object goes with it. Left behind it would be a shape the user
+        // can see and nothing in the document can name, so no future
+        // selection, edit or delete could reach it.
+        if let Some(object) = entry.object {
+            objects.remove_object(object);
+        }
+        false
+    });
+
+    let drawn: BTreeSet<SolidId> = solids.iter().map(|entry| entry.solid).collect();
+    for (solid, (element, label)) in referenced {
+        if drawn.contains(&solid) {
+            continue;
+        }
+        solids.push(DocumentSolid {
+            solid,
+            // The IFC entity name, which is the one label for a class that is
+            // pinned rather than chosen: this reaches a GPU debug label and a
+            // tessellation error, and both want a name that means the same
+            // thing next year.
+            label: label.to_owned(),
+            // A seed, not this entry's colour: `sync_objects` resolves the
+            // element's own in the pass below. See [`DocumentSolid::color`].
+            color: DEFAULT_COLOR,
+            object: None,
+            // Authored where it belongs; a drag is what makes this anything
+            // else. See [`DocumentSolid::transform`].
+            transform: DAffine3::IDENTITY,
+            element,
+        });
+    }
+}
+
+/// Make the object store match `solids`, re-deriving the render origin first.
+///
+/// **Meshes are rebuilt; objects are not.** Every uploaded vertex buffer was
+/// built against the old origin, so when the origin moves they all go — but
+/// *which objects exist* has not changed, and dropping them would invalidate
+/// every [`ObjectId`] already handed to JavaScript. So the origin move clears
+/// [`ObjectStore::clear_meshes`] only, each surviving object is re-pointed at
+/// its new mesh, and the ids outlive the rebuild by construction.
+///
+/// The loop is therefore over *solids missing a drawable object*, which covers
+/// both jobs at once: a freshly pushed solid has no object yet, and a rebuilt
+/// one has an object whose mesh went away.
+///
+/// **`upload` is the one line of this that a host cannot run**, and it is a
+/// parameter for exactly that reason (`TOOL-56`): the boundary passes
+/// `Scene::add_mesh` closed over the wgpu device, a test passes one that inserts
+/// a stub. Its contract is exactly that method's — *insert one mesh and return
+/// its id* — and it is called at most once per solid per sync, never per frame.
+/// The store is an argument rather than something the closure captures because
+/// this function holds it mutably for the width of the walk; handing it in is
+/// what lets the boundary keep using the one method that knows how to upload.
+///
+/// **The display mirror is refreshed afterwards, over every entry** (`2.3a`).
+/// That is a second pass and not a line inside the loop above, because the two
+/// answer different questions: the loop asks *does this solid have geometry on
+/// the GPU*, and hiding an element changes neither the mesh nor the object nor
+/// the [`ObjectId`]. Folded into the loop, a hide would reach the frame only
+/// when something unrelated re-tessellated the solid — which is the shape of bug
+/// where the model is right and the screen is not.
+pub fn sync_objects<M: DrawableMesh>(
+    topology: &Topology,
+    document: &Document,
+    tol: &Tolerance,
+    meshes: &mut TessCache,
+    solids: &mut Vec<DocumentSolid>,
+    objects: &mut ObjectStore<M>,
+    upload: impl Fn(&mut ObjectStore<M>, &str, &MeshData) -> MeshId,
+) {
+    if retarget_origin(topology, solids, meshes) {
+        objects.clear_meshes();
+    }
+    let mut index = 0;
+    while index < solids.len() {
+        let entry = solids[index].clone();
+        if entry
+            .object
+            .is_some_and(|object| objects.object_is_drawable(object))
+        {
+            index += 1;
+            continue;
+        }
+        match meshes.mesh(topology, entry.solid, tol) {
+            Ok(mesh) => {
+                let mesh_id = upload(objects, &entry.label, mesh);
+                match entry.object {
+                    // Re-point, never re-create: this is the rebuild path and
+                    // the handle is the thing being preserved.
+                    Some(object) => {
+                        objects.set_object_mesh(object, mesh_id);
+                    }
+                    None => {
+                        let object = objects.add_object(ObjectDesc {
+                            mesh: mesh_id,
+                            placement: solid_placement(meshes.origin(), entry.transform),
+                            color: entry.color,
+                        });
+                        solids[index].object = Some(object);
+                    }
+                }
+                index += 1;
+            }
+            Err(err) => {
+                // Unreachable for anything `extrude` can build — it refuses
+                // curved profile edges — so this is a kernel disagreement,
+                // not user input. Drop the solid rather than spin on it.
+                log::error!(
+                    "aurora: {} could not be tessellated: {err}; dropping it",
+                    entry.label
+                );
+                if let Some(object) = entry.object {
+                    objects.remove_object(object);
+                }
+                solids.remove(index);
+            }
+        }
+    }
+
+    // Every entry that has an object, including the ones just created: an
+    // object is born [`DisplayMirror::shown`] in [`DEFAULT_COLOR`], and this
+    // is what makes a hidden element's object hidden — and an overridden
+    // colour its own — before the first frame that could show it otherwise.
+    //
+    // The placement is refreshed in the same pass, and for a reason the
+    // display half does not have: it is *derived from the render origin*
+    // ([`solid_placement`]), which the `retarget_origin` above may just have
+    // moved. A dragged object whose placement was written once would be
+    // correct until the document grew past the origin's threshold and then
+    // shift by the whole offset — the failure [`RenderPlacement`] exists to
+    // make impossible, arriving through the one door that is not a
+    // constructor. Re-deriving from the model-space transform costs a matrix
+    // multiply per object per sync, which is per completed command.
+    let origin = meshes.origin();
+    for entry in solids.iter() {
+        let Some(object) = entry.object else {
+            continue;
+        };
+        objects.set_object_display(object, entry.display(document));
+        objects.set_object_placement(object, solid_placement(origin, entry.transform));
+    }
+}
+
+/// Everything the solid overlay producers read, borrowed for the width of one
+/// producer call.
+///
+/// A struct rather than seven parameters repeated twice, and it earns its place
+/// twice over: [`Frame::wireframe`] and [`Frame::selection`] take *exactly* the
+/// same inputs and differ only in which entries they keep and what colour they
+/// use, so the struct is what lets both be one private walk
+/// ([`Frame::outline`]) with a predicate — which is in turn what makes "a
+/// selected solid's edges belong to one producer" a fact about one loop rather
+/// than an agreement between two.
+///
+/// Borrowed, never owned: it is built from the boundary's `App` fields inside a
+/// destructure and dropped at the end of the statement, so nothing here can be
+/// a second copy of state that goes stale.
+pub struct Frame<'a, M> {
+    pub topology: &'a Topology,
+    pub tol: &'a Tolerance,
+    pub meshes: &'a mut TessCache,
+    pub solids: &'a [DocumentSolid],
+    pub objects: &'a ObjectStore<M>,
+}
+
+impl<M: DrawableMesh> Frame<'_, M> {
+    /// Outline every drawn solid with its face-boundary edges — **except the
+    /// selected ones, which [`Frame::selection`] owns** (`2.10`). Does not
+    /// clear the overlay: the per-frame clear belongs to the composition, so a
+    /// producer that returns early cannot leave its last frame on screen.
+    ///
+    /// The view-mode toggle is the caller's: a producer that consulted a flag
+    /// would be a producer that cannot be tested without one.
+    pub fn wireframe(&mut self, overlay: &mut OverlayLines, selected: &[ObjectId]) {
+        // A selected solid's edges are [`Frame::selection`]'s, and this skip is
+        // the whole of what makes that true (`2.10`). Both producers draw the
+        // same lines from the same mesh through the same placement, and the
+        // overlay pipelines do not write depth — so drawing them twice is not a
+        // z-fight but a blend, and the colour the user sees would be decided by
+        // which call the composition happens to make last. One owner, stated
+        // here, is a rule that survives a fifth producer being inserted between
+        // them.
+        //
+        // A *set* since `2.12`, which is the widened test `2.10` said this loop
+        // would take rather than a second producer.
+        self.outline(overlay, WIREFRAME_COLOR, |object| {
+            !selected.contains(&object)
+        });
+    }
+
+    /// Outline every selected solid's edges in [`SELECTION_COLOR`] (`2.10`).
+    ///
+    /// **The overlay's promised fourth producer, and the answer to "which
+    /// object did my click take?"** Before this, a click's only feedback was a
+    /// gumball at the object's pivot — which says where the widget is, not what
+    /// it is attached to, and in a dense scene those are different questions.
+    ///
+    /// **[`Frame::wireframe`] filtered to the selection, deliberately** — the
+    /// same [`OverlayLines::wireframe`] call over the same cached [`MeshData`],
+    /// placed through the same [`solid_placement`], so a selected solid mid-drag
+    /// is outlined where its faces are for the reason that function exists. Not
+    /// a new pipeline and not a new geometry pass: the mesh is the one
+    /// [`sync_objects`] already built this frame.
+    ///
+    /// **No toggle, unlike the wireframe.** Selection is not a view mode: an
+    /// outline that appeared only in wireframe mode would leave the shaded view
+    /// — the default one — with no answer at all.
+    ///
+    /// **Depth-tested, with the wireframe rather than with the gumball.** The
+    /// highlight describes model geometry, so a wall in front of it hides it,
+    /// exactly as it hides the object itself; `OnTop` is for UI the user aims a
+    /// pointer at, and would draw a selected object's silhouette through the
+    /// wall standing in front of it.
+    ///
+    /// The walk is over the entries rather than over the selection so that the
+    /// outline is drawn in arena order, exactly once per entry, whatever order
+    /// the user clicked in. The selected *curves* are highlighted in
+    /// [`draw_curves`] instead of here, and that is not an inconsistency: a
+    /// curve's highlight replaces the line it would have drawn anyway rather
+    /// than adding one — see there.
+    pub fn selection(&mut self, overlay: &mut OverlayLines, selected: &[ObjectId]) {
+        if selected.is_empty() {
+            return;
+        }
+        self.outline(overlay, SELECTION_COLOR, |object| {
+            selected.contains(&object)
+        });
+    }
+
+    /// The one walk both outline producers are: every entry whose object the
+    /// frame is actually drawing and `keep` accepts, through the placement
+    /// [`sync_objects`] wrote.
+    fn outline(
+        &mut self,
+        overlay: &mut OverlayLines,
+        color: [f32; 4],
+        keep: impl Fn(ObjectId) -> bool,
+    ) {
+        // Read before the loop: `meshes.mesh` borrows the cache for as long as
+        // the `&MeshData` it returns is alive, and the origin is a `Copy` scalar
+        // pair that the loop cannot change.
+        let origin = self.meshes.origin();
+        for entry in self.solids {
+            // Only what the frame is actually drawing, asked through the one
+            // predicate that answers that question: `object_is_drawn` is false
+            // for the window between `clear_meshes` and the re-upload *and* for
+            // an element the document hides, and it agrees with `draw_order` by
+            // construction rather than by repeating its condition.
+            //
+            // This asked `object_is_drawable` until `2.3a`, under a comment
+            // claiming that was "the same test `draw_order` applies". True when
+            // `0.8b` wrote it, false the moment `2.3` made `draw_order`
+            // visibility-aware: a hidden solid was then shaded by nothing and
+            // outlined here, a wireframe ghost of an object that is not on
+            // screen. `object_is_drawable` is deliberately *not* visibility-aware
+            // — it is `sync_objects`' "already set up" test, and inverting that
+            // would re-upload a hidden mesh every sync — so the fix belongs to
+            // this caller, not to it.
+            let Some(object) = entry
+                .object
+                .filter(|&object| self.objects.object_is_drawn(object))
+            else {
+                continue;
+            };
+            if !keep(object) {
+                continue;
+            }
+            // A cache hit for every solid that reached here: `sync_objects`
+            // built this mesh and dropped the solid outright if it could not.
+            // Skipped rather than logged because this runs once a frame, and a
+            // producer that fills the console at 60 Hz costs more than the
+            // missing lines.
+            let Ok(mesh) = self.meshes.mesh(self.topology, entry.solid, self.tol) else {
+                continue;
+            };
+            overlay.wireframe(
+                mesh,
+                // The same derivation `sync_objects` wrote into the object, from
+                // the same model-space transform: a dragged solid's outline
+                // moves with its shaded faces, and there is one place that knows
+                // how ([`solid_placement`]).
+                solid_placement(origin, entry.transform),
+                color,
+                // Occluded by the solids in front of it: a wireframe that shows
+                // through walls reads as an x-ray of the model rather than as an
+                // outline of it.
+                OverlayDepth::Tested,
+            );
+        }
+    }
+}
+
+/// Draw every curve the document holds, as its segments (`3.8`), the selected
+/// ones in [`SELECTION_COLOR`] (`2.10`).
+///
+/// **Read from the document every frame, which is what makes undo work here.**
+/// A drawn curve has been a document object since `3.5`, so it is in the
+/// `Snapshot` the ring restores; a producer that read it once and cached would
+/// have to be told about undo, load and `newDocument` separately. There is no
+/// toggle either, unlike the wireframe: a curve is not a view mode, it is a
+/// thing the user drew and can save.
+///
+/// Depth-**tested**, with the wireframe rather than with the preview: a curve is
+/// model geometry, so a wall in front of it hides it. An overlay that showed
+/// through would read as an x-ray of the model — the reason [`Frame::wireframe`]
+/// gives — and the exception `OnTop` exists for is UI a user has to be able to
+/// grab.
+///
+/// **The selected curve is the same loop with one comparison in it** (`2.10`),
+/// not a producer of its own, and the difference is one line per segment against
+/// two: a curve highlighted elsewhere would be drawn twice at identical
+/// coordinates, in a pipeline that does not write depth, so both copies survive
+/// and the visible colour becomes an artefact of submission order. Replacing the
+/// colour is the only form of this that cannot double-draw. It is also the more
+/// urgent half of the row: a selected solid at least shows a gumball, while
+/// before this a selected curve looked exactly like an unselected one — the
+/// click landed, `Delete` removed it, and nothing on screen had said which.
+pub fn draw_curves(
+    overlay: &mut OverlayLines,
+    document: &Document,
+    origin: RenderOrigin,
+    selected: &[DrawnCurveId],
+) {
+    for (id, curve) in document.curves() {
+        // Irrefutable today, and deliberately written so that the day
+        // `DrawnCurve::Arc` is minted this stops compiling: an arc drawn as
+        // its defining polygon is the silent wrongness the enum exists to
+        // prevent, and chording one belongs to whoever adds the variant.
+        let DrawnCurve::Polyline(polyline) = curve;
+
+        // The whole of the selection half here (`2.10`), over the set `2.12`
+        // widened it to. Membership by id, so a stale handle — one held across
+        // an undo or a load — highlights nothing rather than whichever curve
+        // took the slot (invariant 7). Per curve rather than per segment: every
+        // segment of one curve is one selection.
+        let color = if selected.contains(&id) {
+            SELECTION_COLOR
+        } else {
+            CURVE_COLOR
+        };
+
+        // A plain loop over the one definition of the curve's segments,
+        // closing side included (`2.4`, folding `IDEA-164`). The wrap-around
+        // used to be restated here, in a wasm-gated body no runner compiles
+        // (D40), where dropping it would have drawn three sides of every
+        // rectangle on a green board; `Polyline::segments` states it once, and
+        // `a_closed_polyline_draws_its_closing_side` below is the frame-level
+        // pin `TOOL-56` owed that idea row.
+        for (start, end) in polyline.segments() {
+            // Model space to render space, subtracted exactly once and by the
+            // caller: `OverlayLines` takes render coordinates and never offsets
+            // them itself (invariant 3, and `geometry/mod.rs` says so at
+            // length). A curve is stored in absolute model coordinates, so
+            // unlike a mesh straight from `kernel::tess` it has not been through
+            // this yet.
+            overlay.line(
+                origin.to_render(start),
+                origin.to_render(end),
+                color,
+                OverlayDepth::Tested,
+            );
+        }
+    }
+}
+
+/// The entry an [`ObjectId`] names, or `None` when the handle no longer names a
+/// drawn solid.
+///
+/// **The one resolution every selection read goes through**, which is what makes
+/// a stale selection harmless: an `ObjectId` is generational (invariant 7), so a
+/// handle held across a `clearObjects`, an undo or a load resolves to nothing
+/// here rather than to whatever took its slot. A search rather than a map,
+/// because a selection is a handful of objects while the entry list is a
+/// document's worth: the cost is linear in the thing that is small.
+pub fn entry_for(solids: &[DocumentSolid], object: ObjectId) -> Option<&DocumentSolid> {
+    solids.iter().find(|entry| entry.object == Some(object))
+}
+
+/// Whether any entry is drawn by `object` — the liveness test
+/// `App::prune_selection` applies to every selected handle.
+///
+/// **Liveness, not visibility**, and the distinction is load-bearing:
+/// `object_is_drawn` is false for the window between `clear_meshes` and the
+/// re-upload, which is exactly where a resync prunes from, so pruning on
+/// visibility would empty the selection on every undo.
+pub fn holds_object(solids: &[DocumentSolid], object: ObjectId) -> bool {
+    entry_for(solids, object).is_some()
+}
+
+/// The eight corners of one entry's bounds in **model** space, its drag
+/// transform applied. `None` for a solid the topology cannot bound.
+///
+/// Shared by the gumball's pivot (`App::selection_bounds`) and the marquee walk
+/// so that the widget and the rectangle agree about where an object is while a
+/// drag is previewing it.
+///
+/// **Eight corners through the transform, not two.** Transforming `min` and
+/// `max` alone is right only for a translation: a rotated box's extremes are not
+/// the images of the old extremes, so the two-corner shortcut puts the widget
+/// off-centre the moment anything is turned, and does it silently.
+pub fn entry_corners(topology: &Topology, entry: &DocumentSolid) -> Option<[DVec3; 8]> {
+    let (min, max) = solid_bounds(topology, entry.solid)?;
+    let corners = [
+        DVec3::new(min.x, min.y, min.z),
+        DVec3::new(max.x, min.y, min.z),
+        DVec3::new(min.x, max.y, min.z),
+        DVec3::new(max.x, max.y, min.z),
+        DVec3::new(min.x, min.y, max.z),
+        DVec3::new(max.x, min.y, max.z),
+        DVec3::new(min.x, max.y, max.z),
+        DVec3::new(max.x, max.y, max.z),
+    ];
+    Some(corners.map(|corner| entry.transform.transform_point3(corner)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use glam::Vec3;
+
+    use crate::kernel::ops::extrude::{extrude, Profile};
+    use crate::kernel::topo::id::FeatureId;
+    use crate::model::ElementClass;
+
+    /// A mesh the host can hold: the two questions [`DrawableMesh`] asks,
+    /// answered from the [`MeshData`] the tessellator produced.
+    ///
+    /// `scene.rs`'s `GpuMesh` answers the same two from an uploaded buffer, so
+    /// every store predicate below behaves exactly as it does at the boundary —
+    /// which is what makes these tests about the producers rather than about the
+    /// stub.
+    #[derive(Clone, Debug)]
+    struct StubMesh {
+        indices: u32,
+        min: Vec3,
+        max: Vec3,
+    }
+
+    impl DrawableMesh for StubMesh {
+        fn index_count(&self) -> u32 {
+            self.indices
+        }
+
+        fn bounds(&self) -> (Vec3, Vec3) {
+            (self.min, self.max)
+        }
+    }
+
+    /// The upload closure [`sync_objects`] takes, with the GPU left out: it
+    /// records exactly what the real one would have uploaded, and inserts it
+    /// where `Scene::add_mesh` inserts the real thing.
+    fn upload(objects: &mut Store, _label: &str, mesh: &MeshData) -> MeshId {
+        let (min, max) = mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        objects.insert_mesh(StubMesh {
+            indices: u32::try_from(mesh.indices.len()).expect("a fixture mesh is small"),
+            min,
+            max,
+        })
+    }
+
+    type Store = ObjectStore<StubMesh>;
+
+    fn tol() -> Tolerance {
+        Tolerance::default()
+    }
+
+    /// A box `size` metres on a side with its lower corner at `at`, built by the
+    /// real extrusion so a failing producer test cannot be blamed on a
+    /// hand-assembled shell.
+    fn box_at(topology: &mut Topology, at: DVec3, size: f64, feature: u32) -> SolidId {
+        let ring = [
+            at,
+            at + DVec3::X * size,
+            at + DVec3::new(size, size, 0.0),
+            at + DVec3::Y * size,
+        ];
+        extrude(
+            topology,
+            &Profile::polygon(&ring, &[]),
+            DVec3::Z * size,
+            FeatureId::new(feature),
+            &tol(),
+        )
+        .expect("a closed square footprint extrudes")
+    }
+
+    /// A document holding one wall element over one box, and the topology that
+    /// box lives in — the smallest state every function here is about.
+    fn one_wall() -> (Topology, Document, SolidId, ElementId) {
+        let mut topology = Topology::new();
+        let solid = box_at(&mut topology, DVec3::ZERO, 2.0, 1);
+        let mut document = Document::new();
+        let element = document.add_element(ElementClass::Wall);
+        document
+            .element_mut(element)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("a wall may carry a solid");
+        (topology, document, solid, element)
+    }
+
+    /// Adopt and sync in the order `App::adopt_document_solids` does, so a test
+    /// that is about the drawn state gets the drawn state.
+    fn adopt_and_sync(
+        topology: &Topology,
+        document: &Document,
+        solids: &mut Vec<DocumentSolid>,
+        objects: &mut Store,
+        meshes: &mut TessCache,
+    ) {
+        adopt_document_solids(document, solids, objects);
+        sync_objects(topology, document, &tol(), meshes, solids, objects, upload);
+    }
+
+    fn cache() -> TessCache {
+        TessCache::new(RenderOrigin::ZERO)
+    }
+
+    // --- the adoption scan --------------------------------------------------
+
+    #[test]
+    fn an_element_with_a_solid_becomes_exactly_one_entry() {
+        let (_topology, document, solid, element) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+
+        adopt_document_solids(&document, &mut solids, &mut objects);
+
+        assert_eq!(solids.len(), 1, "one element referencing one solid");
+        assert_eq!(solids[0].solid, solid);
+        assert_eq!(solids[0].element, element);
+        assert_eq!(
+            solids[0].object, None,
+            "the scan does not tessellate, so nothing is drawn yet"
+        );
+    }
+
+    #[test]
+    fn two_elements_over_one_solid_are_drawn_once() {
+        let (_topology, mut document, solid, _) = one_wall();
+        let second = document.add_element(ElementClass::Slab);
+        document
+            .element_mut(second)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("a slab may carry a solid");
+
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        adopt_document_solids(&document, &mut solids, &mut objects);
+
+        assert_eq!(
+            solids.len(),
+            1,
+            "keying by solid is what stops one shape being drawn twice"
+        );
+        assert_eq!(
+            solids[0].element, second,
+            "the last element in arena order wins the entry, label and display together"
+        );
+    }
+
+    #[test]
+    fn the_scan_is_idempotent() {
+        let (_topology, document, _, _) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+
+        adopt_document_solids(&document, &mut solids, &mut objects);
+        let first = solids.clone();
+        adopt_document_solids(&document, &mut solids, &mut objects);
+
+        assert_eq!(solids.len(), first.len());
+        assert_eq!(solids[0].solid, first[0].solid);
+        assert_eq!(solids[0].element, first[0].element);
+    }
+
+    #[test]
+    fn an_element_that_stops_referencing_its_solid_takes_its_object_with_it() {
+        let (topology, mut document, _, element) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topology, &document, &mut solids, &mut objects, &mut meshes);
+        let object = solids[0].object.expect("the sync drew it");
+        assert_eq!(objects.object_count(), 1);
+
+        document
+            .element_mut(element)
+            .expect("still there")
+            .set_solid(None)
+            .expect("clearing a solid is allowed");
+        adopt_document_solids(&document, &mut solids, &mut objects);
+
+        assert!(solids.is_empty(), "nothing in the document names it");
+        assert_eq!(
+            objects.object_count(),
+            0,
+            "an object nothing can name is a shape no edit could ever reach"
+        );
+        assert!(!objects.object_is_drawable(object));
+    }
+
+    #[test]
+    fn a_re_seated_element_handle_follows_the_document() {
+        // The `2.3a` case: the entry survives, but the element it names is a
+        // different handle than the one it was pushed with.
+        let (_topology, mut document, solid, first) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        adopt_document_solids(&document, &mut solids, &mut objects);
+        assert_eq!(solids[0].element, first);
+
+        let second = document.add_element(ElementClass::Column);
+        document
+            .element_mut(second)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("a column may carry a solid");
+        adopt_document_solids(&document, &mut solids, &mut objects);
+
+        assert_eq!(
+            solids[0].element, second,
+            "the scan re-seats the handle rather than trusting the one it stored"
+        );
+    }
+
+    // --- the display mirror -------------------------------------------------
+
+    #[test]
+    fn a_hidden_element_is_not_drawn_and_a_shown_one_is() {
+        let (topology, mut document, _, element) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topology, &document, &mut solids, &mut objects, &mut meshes);
+        let object = solids[0].object.expect("the sync drew it");
+        assert!(objects.object_is_drawn(object));
+
+        document
+            .element_mut(element)
+            .expect("still there")
+            .set_visible(false);
+        sync_objects(
+            &topology,
+            &document,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            upload,
+        );
+
+        assert!(
+            !objects.object_is_drawn(object),
+            "hiding an element must reach the frame without re-tessellating it"
+        );
+        assert!(
+            objects.object_is_drawable(object),
+            "and without dropping the mesh, or the next unhide re-uploads"
+        );
+    }
+
+    #[test]
+    fn an_entry_naming_a_dead_element_is_drawn_shown_in_its_seed_colour() {
+        let (_topology, document, solid, _) = one_wall();
+        let orphan = DocumentSolid {
+            solid,
+            label: "IfcWall".to_owned(),
+            color: DEFAULT_COLOR,
+            object: None,
+            transform: DAffine3::IDENTITY,
+            element: Document::new().add_element(ElementClass::Wall),
+        };
+        // A handle from another document resolves to nothing here — the defect
+        // the fallback exists to make visible rather than silent.
+        assert_eq!(
+            orphan.display(&document),
+            DisplayMirror::shown(DEFAULT_COLOR)
+        );
+    }
+
+    // --- the sync -----------------------------------------------------------
+
+    #[test]
+    fn a_synced_entry_gets_one_object_and_keeps_it_across_a_resync() {
+        let (topology, document, _, _) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topology, &document, &mut solids, &mut objects, &mut meshes);
+        let object = solids[0].object.expect("the sync drew it");
+
+        sync_objects(
+            &topology,
+            &document,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            upload,
+        );
+
+        assert_eq!(objects.object_count(), 1, "a second sync uploads nothing");
+        assert_eq!(
+            solids[0].object,
+            Some(object),
+            "the handle JavaScript holds must outlive every rebuild"
+        );
+    }
+
+    #[test]
+    fn a_moved_render_origin_rebuilds_meshes_and_preserves_object_ids() {
+        // The rebuild `2.1` exists for: the document grows past a
+        // `RenderOrigin::GRID` cell, every uploaded vertex buffer is stale, and
+        // the `ObjectId` JavaScript already holds must survive it anyway.
+        let (mut topology, mut document, _, _) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topology, &document, &mut solids, &mut objects, &mut meshes);
+        let first = solids[0].object.expect("the sync drew it");
+        assert_eq!(
+            meshes.origin(),
+            RenderOrigin::ZERO,
+            "a document at the origin"
+        );
+
+        let far = DVec3::new(8000.0, 8000.0, 0.0);
+        let solid = box_at(&mut topology, far, 2.0, 2);
+        let element = document.add_element(ElementClass::Wall);
+        document
+            .element_mut(element)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("a wall may carry a solid");
+        adopt_and_sync(&topology, &document, &mut solids, &mut objects, &mut meshes);
+
+        assert_ne!(
+            meshes.origin(),
+            RenderOrigin::ZERO,
+            "the second solid is far enough out to move the render origin"
+        );
+        assert_eq!(objects.object_count(), 2);
+        let survivor = entry_for(&solids, first).expect("the first entry is still drawn");
+        assert_eq!(
+            survivor.object,
+            Some(first),
+            "the rebuild re-points objects at new meshes; it does not re-create them"
+        );
+        for entry in &solids {
+            let object = entry.object.expect("both are drawn");
+            assert!(
+                objects.object_is_drawable(object),
+                "every object was re-pointed at a mesh built against the new origin"
+            );
+        }
+    }
+
+    // --- the outline producers ---------------------------------------------
+
+    /// Two boxes, adopted and synced, with the entry list and store to draw
+    /// them from.
+    fn two_boxes() -> (Topology, Document, Vec<DocumentSolid>, Store, TessCache) {
+        let mut topology = Topology::new();
+        let mut document = Document::new();
+        for (index, at) in [DVec3::ZERO, DVec3::new(10.0, 0.0, 0.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let solid = box_at(
+                &mut topology,
+                at,
+                2.0,
+                u32::try_from(index + 1).expect("two fixtures"),
+            );
+            let element = document.add_element(ElementClass::Wall);
+            document
+                .element_mut(element)
+                .expect("just added")
+                .set_solid(Some(solid))
+                .expect("a wall may carry a solid");
+        }
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topology, &document, &mut solids, &mut objects, &mut meshes);
+        assert_eq!(solids.len(), 2, "the fixture draws two boxes");
+        (topology, document, solids, objects, meshes)
+    }
+
+    fn frame<'a>(
+        topology: &'a Topology,
+        solids: &'a [DocumentSolid],
+        objects: &'a Store,
+        meshes: &'a mut TessCache,
+        tol: &'a Tolerance,
+    ) -> Frame<'a, StubMesh> {
+        Frame {
+            topology,
+            tol,
+            meshes,
+            solids,
+            objects,
+        }
+    }
+
+    /// How many overlay vertices carry `color`, which is how a test asks "did
+    /// this producer draw that solid?" without depending on an edge count.
+    fn vertices_in(overlay: &OverlayLines, color: [f32; 4]) -> usize {
+        overlay
+            .depth_tested()
+            .iter()
+            .filter(|v| v.color == color)
+            .count()
+    }
+
+    #[test]
+    fn the_wireframe_outlines_every_unselected_solid() {
+        let (topology, _document, solids, objects, mut meshes) = two_boxes();
+        let mut overlay = OverlayLines::new();
+        let tol = tol();
+
+        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &[]);
+
+        let all = vertices_in(&overlay, WIREFRAME_COLOR);
+        assert!(all > 0, "two drawn solids contribute edges");
+        assert!(
+            overlay.on_top().is_empty(),
+            "a wireframe is model geometry and must be occluded by the model"
+        );
+
+        // Half the lines, because the two fixtures are congruent.
+        overlay.clear();
+        let selected = [solids[0].object.expect("drawn")];
+        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &selected);
+        assert_eq!(
+            vertices_in(&overlay, WIREFRAME_COLOR),
+            all / 2,
+            "a selected solid's edges belong to the selection producer alone"
+        );
+    }
+
+    #[test]
+    fn the_selection_outline_draws_the_selected_solids_and_only_those() {
+        let (topology, _document, solids, objects, mut meshes) = two_boxes();
+        let mut overlay = OverlayLines::new();
+        let tol = tol();
+
+        frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &[]);
+        assert!(
+            overlay.is_empty(),
+            "an empty selection is not a producer that draws everything"
+        );
+
+        let selected = [solids[1].object.expect("drawn")];
+        frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &selected);
+        let one = vertices_in(&overlay, SELECTION_COLOR);
+        assert!(one > 0, "the selected solid is outlined");
+        assert_eq!(
+            vertices_in(&overlay, WIREFRAME_COLOR),
+            0,
+            "the highlight replaces the wireframe's colour rather than adding to it"
+        );
+
+        overlay.clear();
+        let both = [
+            solids[0].object.expect("drawn"),
+            solids[1].object.expect("drawn"),
+        ];
+        frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &both);
+        assert_eq!(
+            vertices_in(&overlay, SELECTION_COLOR),
+            one * 2,
+            "every member of the set is outlined, not just the anchor"
+        );
+    }
+
+    #[test]
+    fn a_hidden_solid_is_outlined_by_neither_producer() {
+        let (topology, mut document, mut solids, mut objects, mut meshes) = two_boxes();
+        let tol = tol();
+        let every: Vec<ElementId> = document.elements().map(|(id, _)| id).collect();
+        for element in every {
+            document
+                .element_mut(element)
+                .expect("live")
+                .set_visible(false);
+        }
+        sync_objects(
+            &topology,
+            &document,
+            &tol,
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            upload,
+        );
+
+        let mut overlay = OverlayLines::new();
+        let selected: Vec<ObjectId> = solids.iter().filter_map(|entry| entry.object).collect();
+        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &[]);
+        frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &selected);
+
+        assert!(
+            overlay.is_empty(),
+            "a hidden element must not leave a wireframe ghost or a magenta one"
+        );
+    }
+
+    #[test]
+    fn a_dragged_solid_is_outlined_where_its_faces_are() {
+        let (topology, _document, mut solids, objects, mut meshes) = two_boxes();
+        let tol = tol();
+        let mut before = OverlayLines::new();
+        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut before, &[]);
+
+        let shift = DVec3::new(0.0, 0.0, 5.0);
+        solids[0].transform = DAffine3::from_translation(shift);
+        let mut after = OverlayLines::new();
+        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut after, &[]);
+
+        assert_eq!(before.vertex_count(), after.vertex_count());
+        let lifted = after
+            .depth_tested()
+            .iter()
+            .zip(before.depth_tested())
+            .filter(|(a, b)| (a.position[2] - b.position[2] - 5.0).abs() < 1e-4)
+            .count();
+        assert_eq!(
+            lifted,
+            before.vertex_count() / 2,
+            "exactly the dragged solid's vertices moved, and by the drag"
+        );
+    }
+
+    // --- the curve producer -------------------------------------------------
+
+    fn closed_square() -> DrawnCurve {
+        DrawnCurve::closed_polyline(
+            vec![DVec3::ZERO, DVec3::X, DVec3::new(1.0, 1.0, 0.0), DVec3::Y],
+            &tol(),
+        )
+        .expect("four distinct corners close")
+    }
+
+    #[test]
+    fn a_closed_polyline_draws_its_closing_side() {
+        // `IDEA-164`: the wrap-around used to be restated in a wasm-gated body
+        // no runner compiled, where dropping it drew three sides of every
+        // rectangle. Four corners must produce four segments, not three.
+        let mut document = Document::new();
+        document.add_curve(closed_square());
+        let mut overlay = OverlayLines::new();
+
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[]);
+
+        assert_eq!(
+            overlay.depth_tested().len(),
+            8,
+            "four segments, two vertices each — the fourth is the closing side"
+        );
+        assert!(overlay.on_top().is_empty(), "a curve is model geometry");
+    }
+
+    #[test]
+    fn a_selected_curve_is_drawn_in_the_selection_colour_and_drawn_once() {
+        let mut document = Document::new();
+        let selected = document.add_curve(closed_square());
+        let plain = document.add_curve(closed_square());
+        let mut overlay = OverlayLines::new();
+
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[selected]);
+
+        assert_eq!(vertices_in(&overlay, SELECTION_COLOR), 8);
+        assert_eq!(vertices_in(&overlay, CURVE_COLOR), 8);
+        assert_eq!(
+            overlay.depth_tested().len(),
+            16,
+            "the highlight replaces the curve's line rather than adding a second copy"
+        );
+        assert!(document.curve(plain).is_some());
+    }
+
+    #[test]
+    fn a_curve_is_drawn_in_render_space() {
+        let mut document = Document::new();
+        document.add_curve(closed_square());
+        let origin = RenderOrigin::new(DVec3::new(1000.0, 0.0, 0.0)).expect("a finite offset");
+        let mut overlay = OverlayLines::new();
+
+        draw_curves(&mut overlay, &document, origin, &[]);
+
+        let x = overlay.depth_tested()[0].position[0];
+        assert!(
+            (f64::from(x) + 1000.0).abs() < 1e-3,
+            "the origin is subtracted exactly once, by the producer: x was {x}"
+        );
+    }
+
+    // --- selection resolution ------------------------------------------------
+
+    #[test]
+    fn a_stale_object_handle_resolves_to_nothing() {
+        let (topology, document, _, _) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topology, &document, &mut solids, &mut objects, &mut meshes);
+        let object = solids[0].object.expect("drawn");
+        assert!(holds_object(&solids, object));
+
+        // What an undo or a `clearObjects` leaves behind: the handle survives in
+        // a selection, the entry does not.
+        solids.clear();
+        objects.clear();
+        assert!(
+            !holds_object(&solids, object),
+            "a generational handle must resolve to nothing, never to a survivor"
+        );
+        assert!(entry_for(&solids, object).is_none());
+    }
+
+    #[test]
+    fn a_rotated_entry_is_bounded_by_its_transformed_corners() {
+        let (topology, _document, solid, element) = one_wall();
+        let mut entry = DocumentSolid {
+            solid,
+            label: "IfcWall".to_owned(),
+            color: DEFAULT_COLOR,
+            object: None,
+            transform: DAffine3::IDENTITY,
+            element,
+        };
+
+        let plain = entry_corners(&topology, &entry).expect("a box is bounded");
+        // A quarter turn about Z: the two-corner shortcut would keep the old
+        // extremes, which for this box are not the images of the new ones.
+        entry.transform = DAffine3::from_rotation_z(std::f64::consts::FRAC_PI_2);
+        let turned = entry_corners(&topology, &entry).expect("still bounded");
+
+        let plain_max_x = plain.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        let turned_min_x = turned.iter().map(|p| p.x).fold(f64::MAX, f64::min);
+        assert!(
+            (plain_max_x - 2.0).abs() < 1e-9,
+            "the fixture is two metres on a side"
+        );
+        assert!(
+            (turned_min_x + 2.0).abs() < 1e-9,
+            "a quarter turn about Z puts the far corner at -2 in x, which two \
+             transformed corners cannot say"
+        );
+    }
+}

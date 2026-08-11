@@ -59,7 +59,8 @@
 //!   the identity.
 //! * **The material colour moved from the vertices to the object.** `tess.rs`
 //!   emits white vertices because `mesh.wgsl` multiplies the two, so
-//!   [`DEFAULT_COLOR`] is now an `ObjectData` colour. Same pixels, one owner.
+//!   [`DEFAULT_COLOR`](crate::geometry::draw::DEFAULT_COLOR) is now an
+//!   `ObjectData` colour. Same pixels, one owner.
 //! * **A solid that does not validate is not drawn.** `validate_solid` reporting
 //!   a defect means the kernel disagrees with itself about the shape; rendering it
 //!   anyway would turn the gate into decoration. The rejected solid does stay in
@@ -86,12 +87,14 @@ use wasm_bindgen::JsCast;
 use crate::command::history::Snapshot;
 use crate::command::tools::mint::mint_extrusion;
 use crate::command::tools::{ElementOptions, Workspace};
+use crate::geometry::draw::DocumentSolid;
 use crate::geometry::seed;
 use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
 use crate::model::{Element, ElementId};
 use crate::scene::ObjectId;
 
-use super::app::{App, Aurora, DocumentSolid};
+use super::app::{App, Aurora};
+use super::set_value;
 
 // ---------------------------------------------------------------------------
 // The object handle: a mirror, and a plain object rather than a class (`2.1a`)
@@ -446,18 +449,6 @@ fn get_u32(object: &JsValue, key: &str) -> Option<u32> {
 pub(super) fn handle_parts(handle: &ObjectHandle) -> Option<(u32, u32)> {
     let handle: &JsValue = handle.as_ref();
     Some((get_u32(handle, "index")?, get_u32(handle, "generation")?))
-}
-
-/// Write one field of any type onto a plain object under construction.
-fn set_value(object: &js_sys::Object, key: &str, value: &impl AsRef<JsValue>) {
-    let set = js_sys::Reflect::set(object.as_ref(), &JsValue::from_str(key), value.as_ref());
-    // Infallible on an extensible plain object the caller just created;
-    // `Reflect::set` reports failure only for a frozen or exotic target. Checked
-    // in dev builds rather than ignored, because the failure mode — a handle
-    // missing a field — would reach the chrome as `undefined` and read as a
-    // different object.
-    debug_assert!(set.is_ok(), "setting `{key}` on a plain object cannot fail");
-    let _ = set;
 }
 
 impl App {

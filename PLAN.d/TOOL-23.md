@@ -29,7 +29,7 @@ zero.
 
 **What it must not do.**
 
-- **Do not scan the file for `f32` wholesale.** `crate/src/wasm_api/draw.rs#const DEFAULT_COLOR`
+- **Do not scan the file for `f32` wholesale.** `crate/src/geometry/draw.rs#const DEFAULT_COLOR`
   is `[f32; 4]` and the per-object `color` field is f32 because that is what
   `ObjectData` uploads. Both are the **GPU** side of invariant 2 and are
   correct; a blanket scan fires on both and would be deleted by the first agent

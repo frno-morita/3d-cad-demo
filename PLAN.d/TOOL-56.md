@@ -1,4 +1,4 @@
-### TOOL-56 — split `wasm_api.rs`: the pure half moves out (filed from the 2026-08-09 general evaluation pass)
+### TOOL-56 — split `wasm_api.rs`: the pure half moves out (filed from the 2026-08-09 general evaluation pass) — done 2026-08-11
 
 **Evidence.** `crate/src/wasm_api.rs` is ~3,700 lines and named by seven of
 the eight rows in the current blocked chain — the chain *is* file contention,
@@ -59,16 +59,46 @@ now covers `1.9`, `2.9`, `2.10`, `4.5`, `4.6`, `4.7`, `0.7d`, `3.11`, `F6b` and
 edge arrived: `1.10` now depends on this row directly, having depended on
 `PERF-1` for the same `wasm_api.rs` ordering.
 
-**A helper is now duplicated inside the directory you own (left by `1.9`,
-2026-08-11).** `crate/src/wasm_api/pointer.rs#fn set_value` is a byte-for-byte
-copy of `crate/src/wasm_api/objects.rs#fn set_value`, and it had to be: plain
-objects need a writer, `objects.rs`'s is private to its module (`TOOL-64` gave
-each domain its own), and the name is not free to change either —
+**A helper was duplicated inside the directory you own (left by `1.9`,
+2026-08-11; hoisted 2026-08-11 by this row).** `pointer.rs`'s `set_value` was a
+byte-for-byte copy of `objects.rs`'s, and it had to be: plain objects need a
+writer, `objects.rs`'s was private to its module (`TOOL-64` gave each domain its
+own), and the name is not free to change either —
 `crate/tests/purity.rs#PLAIN_OBJECT_WRITERS` is the literal list the
 interface-versus-builder gate scans for, so a writer called anything else makes
-every key it sets read as declared-but-never-written. The cheap fix is to hoist
-one copy into `crate/src/wasm_api/mod.rs` as `pub(super)` — the file already
-holds the shared refusal helper, so it is the established home — and it is
-yours because nothing narrower owns `mod.rs`. Left rather than done: `1.9` owned
-one file in the directory. The third plain-object producer will otherwise copy
-it again.
+every key it sets read as declared-but-never-written. It now lives once, at
+`crate/src/wasm_api/mod.rs#fn set_value`, as `pub(super)` beside the shared
+refusal helper.
+
+## What shipped (2026-08-11)
+
+The pure half is `crate/src/geometry/draw.rs`, registered through
+`geometry/mod.rs` with `lib.rs` untouched. It holds `DocumentSolid` and its
+display mirror, `solid_placement`, `document_bounds`/`retarget_origin`, the
+adoption scan, `sync_objects`, the two outline producers (as `Frame`, so the
+pair that must agree is one walk with a predicate), `draw_curves`, and the
+selection resolution the entry list answers (`entry_for`, `holds_object`,
+`entry_corners`) — with **18 host tests** beside them, including the frame-level
+pin `IDEA-164` asked for (a closed polyline draws four sides, not three).
+
+Everything is generic over `ObjectStore<M>` rather than `Scene`, and the one
+line a host cannot run — the mesh upload — is a closure the boundary supplies
+as `Scene::add_mesh` closed over the wgpu device. `wasm_api/draw.rs` keeps the
+frame composition, the two pointer/widget producers (`draw_preview`,
+`draw_gumball`, which reach `command::acquire`'s screen helpers — `geometry`
+sits below `command`, and `pick` already depends on `geometry`, so importing
+back would make the layering a cycle), and one `App` destructure per producer.
+`crate/src/wasm_api/` went 7,532 -> 6,991 lines.
+
+**One edit outside this row's `files:`, and it is disclosed rather than
+silent.** `crate/src/scene.rs` re-exported `ObjectDesc` for the boundary's one
+consumer, which is now on the pure side; a private module's unused `pub use` is
+a warning, and the wasm clippy leg is `-D warnings`, so the name was dropped
+from that list (the same maintenance its own doc comment already prescribes for
+`Object`). `SETUP-3` owns the file and depends on this row, so it cannot have
+been in flight. No other file outside `crate/src/wasm_api/` and
+`crate/src/geometry/` was touched, `PLAN.d` citation repairs aside.
+
+**Left for `PERF-1` deliberately**: the producers now take their inputs
+explicitly, so the revision stamp gates `Frame::outline` and `sync_objects`
+from the pure side, host-testable, exactly as the D12 note above reserved.

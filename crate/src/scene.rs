@@ -32,11 +32,14 @@ use crate::uniforms::{self, MESH_VERTEX_LAYOUT};
 /// The names `renderer.rs` and `wasm_api.rs` import from here, kept working
 /// across `2.1b`'s move so neither had to be edited.
 ///
-/// `Object` is deliberately absent: `mod scene` is **private** (`lib.rs`), so an
-/// unused re-export is a warning rather than an API, and nothing outside the
-/// pure module names the type — `draw_order`'s consumers destructure it. Reach
-/// for `crate::geometry::objects::Object` if that ever changes.
-pub use crate::geometry::objects::{MeshId, ObjectDesc, ObjectId, RenderPlacement};
+/// `Object` and `ObjectDesc` are deliberately absent: `mod scene` is
+/// **private** (`lib.rs`), so an unused re-export is a warning rather than an
+/// API, and nothing outside the pure module names either type — `draw_order`'s
+/// consumers destructure `Object`, and since `TOOL-56` the one caller that
+/// built an `ObjectDesc` is `geometry::draw::sync_objects`, which is on the
+/// pure side and names it directly. Reach for
+/// `crate::geometry::objects::{Object, ObjectDesc}` if that ever changes.
+pub use crate::geometry::objects::{MeshId, ObjectId, RenderPlacement};
 
 /// The scene graph: [`ObjectStore`] holding meshes that live on the GPU.
 ///

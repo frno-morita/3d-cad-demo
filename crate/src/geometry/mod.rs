@@ -5,6 +5,7 @@
 //! convention (Revit/AutoCAD/Rhino). Footprints are drawn in the XY plane and
 //! extruded along +Z. One unit equals **one metre**.
 
+pub mod draw;
 pub mod objects;
 pub mod primitives;
 pub mod seed;

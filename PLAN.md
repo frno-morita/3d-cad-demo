@@ -32,6 +32,20 @@ map and the two rules for adding to it. Everything invariant 1 says about the
 boundary applies to every file under it, and `crate/tests/purity.rs` reads them
 all (`BOUNDARY_MODULES`, expanded from what `lib.rs` gates).
 
+**And since `TOOL-56` the frame's own logic is on the pure side of it.**
+`crate/src/geometry/draw.rs` holds `DocumentSolid`, the adoption scan that makes
+the drawn list agree with the document, `sync_objects`, `solid_placement`, the
+wireframe/selection/curve producers and the selection resolution over the entry
+list — host-compiled, and host-tested for the first time (D40: a `#[cfg(test)]`
+module inside a gated file compiles nowhere). It is generic over
+`ObjectStore<M>` rather than `Scene`, so a stub mesh exercises every store
+predicate the boundary uses; the one line a host cannot run, the mesh upload, is
+a closure `wasm_api/draw.rs` supplies. What stayed at the boundary is the frame
+*composition* and the two producers that draw pointer state — the rubber band
+and the gumball — plus one `App` destructure per producer. Read
+`crate/src/geometry/draw.rs` before adding a producer, and `PLAN.d/TOOL-56.md`
+for where the line falls and why.
+
 The kernel now has real algorithms, not just types: `Tolerance`'s comparison
 helpers, `PersistentName`, `Line`/`Arc`/`Plane` implementing the five geometry
 traits with exact closed-form projection, and a **B-rep with a validator** —
