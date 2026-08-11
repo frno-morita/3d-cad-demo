@@ -1,14 +1,15 @@
 ### F6c — colour overrides survive into the IFC (promoted from `IDEA-179`, triage 2026-08-11)
 
-**Evidence.** `Element::color_override` (`crate/src/model/element.rs:422`,
+**Evidence.** `Element::color_override`
+(`crate/src/model/element.rs#pub const fn color_override`, an
 `Option<[u8; 4]>`; D51: sRGB bytes, linear alpha) is the override channel
 `F0a` promised the first save would not silently drop.
 `crate/src/persist/export/ifc.rs` — the IFC4 Reference View writer (`F6`) —
 contains zero style entities (grep `style|colour|color`, 2026-08-11: no
 hits), so a colour-coded model opens uniform grey in every IFC viewer. `F4a`
-closed exactly this gap for glTF (`crate/src/persist/export/gltf.rs:43`
-through `:61`: `baseColorFactor`, one material shared per distinct colour),
-and IFC is the flagship BIM interchange, where colour coding carries
+closed exactly this gap for glTF (`crate/src/persist/export/gltf.rs`, whose
+module doc records the shape: `baseColorFactor`, one material shared per
+distinct colour), and IFC is the flagship BIM interchange, where colour coding carries
 discipline and status meaning.
 
 **What done looks like.** Every element with an override styles its shape
@@ -20,8 +21,8 @@ shape. Alpha maps to `Transparency`, and IFC transparency is `1 − alpha`: do
 not ship it inverted. Elements without an override get **no** style entity —
 viewer-default appearance is today's behaviour and the output stays
 byte-identical for unstyled documents. The in-file tests
-(`crate/src/persist/export/ifc.rs:912`) grow assertions on the chain and on
-the emitted component values over the existing fixtures.
+(`crate/src/persist/export/ifc.rs#mod tests`) grow assertions on the chain
+and on the emitted component values over the existing fixtures.
 
 **Colour space — decided here, overridable by evidence.** `IfcColourRgb`
 carries 0..1 reals with **no transfer-function mandate** — unlike glTF, whose
