@@ -1289,7 +1289,11 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       Object/CPlane/World — `relocate` and `align_to` landed with `4.0`, and
       numeric entry has its seam (`Drag::transform` takes a `DragDelta` the
       pointer and the command line both build); what is left is the *UI*, which
-      needs the widget drawn first
+      needs the widget drawn first. **Alt-drag copy's core half landed with
+      `4.5` (2026-08-11)**: `gumballDragBegin(x, y, clone?)` takes the press's
+      Alt and `App::apply_copy` lands the gesture on a duplicate as one undo
+      record. It is dark until the chrome forwards the flag — `state.svelte.ts`
+      is not `4.5`'s file — which is `4.9`
 - [x] Placed at selection bbox centre, oriented to the CPlane
       (`Gumball::at_bounds_centre`, taking `pick::Aabb`)
 - [x] Draw it and wire it up (`4.1`, 2026-08-08): the widget draws into the `0.8`

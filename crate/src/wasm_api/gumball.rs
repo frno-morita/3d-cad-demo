@@ -28,7 +28,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::camera::Ray;
 use crate::gumball::{self, Drag, Gumball, Handle, HandleHit};
-use crate::kernel::ops::transform::transform_solid;
+use crate::kernel::ops::transform::{copy_solid, transform_solid};
 use crate::kernel::topo::SolidId;
 use crate::model::{ElementId, GeometryError};
 use crate::scene::ObjectId;
@@ -70,6 +70,22 @@ pub(super) struct HandleDrag {
     /// [`App::drag_gumball_to`] never once succeeded leaves the entry holding
     /// this value bit for bit, and costs no undo record.
     pub(super) start: DAffine3,
+    /// Alt at the press: the gesture lands on a **duplicate**, and the source
+    /// stays where it is (`4.5`).
+    ///
+    /// **Captured at the press and not read again**, which is what makes the
+    /// modifier mean "Alt-drag" rather than "Alt-release": the user decides
+    /// what the gesture is when they start it, and a flag re-read at the end
+    /// would turn a key let go mid-drag into a move the object had already
+    /// been previewed out of.
+    ///
+    /// It changes nothing until then. The duplicate is made by
+    /// [`App::end_gumball_drag`], from this flag, in the same call that would
+    /// otherwise have moved the source — so the preview, the cancel path and
+    /// the "a gesture that measured nothing costs nothing" gate are the
+    /// gesture's own, unchanged, and a drag begun with Alt held that never
+    /// moves leaves no copy behind.
+    pub(super) clone: bool,
 }
 
 impl App {
@@ -178,7 +194,13 @@ impl App {
     /// a scale has no length to measure against, has no well-defined anchor, and
     /// every substitute for one moves geometry in a direction the user did not
     /// point at.
-    pub(super) fn begin_gumball_drag(&mut self, x_px: f64, y_px: f64) -> bool {
+    ///
+    /// `clone` is Alt at the press (`4.5`): the gesture will land on a
+    /// duplicate instead of on the object itself. It is recorded on the
+    /// [`HandleDrag`] and spent by [`App::end_gumball_drag`] — see the field —
+    /// so a refused grab carries no cost, and neither does a drag that never
+    /// measures anything.
+    pub(super) fn begin_gumball_drag(&mut self, x_px: f64, y_px: f64, clone: bool) -> bool {
         let Some((gumball, ray, hit)) = self.gumball_pick(x_px, y_px) else {
             return false;
         };
@@ -194,6 +216,7 @@ impl App {
             drag,
             object,
             start,
+            clone,
         });
         true
     }
@@ -244,6 +267,13 @@ impl App {
     /// identity — so afterwards a save carries the move, an object snap snaps
     /// where the object now is, and one Ctrl+Z puts it back.
     ///
+    /// **An Alt-drag lands the same gesture on a duplicate instead** (`4.5`):
+    /// [`App::apply_copy`] builds the image as a *second* solid under a fresh
+    /// element and leaves the source alone. Everything else on this path is
+    /// shared and deliberately so — one undo record, one re-seat, one refusal
+    /// route — because "copy" differs from "move" in exactly one step, and two
+    /// commit paths would be two places for that record to go missing.
+    ///
     /// # The order, and why each step is where it is
     ///
     /// 1. **The preview is reset first, whatever happens after.** Either the
@@ -259,7 +289,10 @@ impl App {
     ///    element pointing at a dead handle — geometry that silently vanishes,
     ///    the worst failure this file has. Restoring the [`Snapshot`] closes
     ///    that window outright, and costs the clone [`History::push`] was about
-    ///    to make on the same path anyway.
+    ///    to make on the same path anyway. The copy path has the mirror-image
+    ///    window — a solid nothing references, and an element with no geometry
+    ///    — and the same restore closes both, which is why the branch is inside
+    ///    the snapshot rather than around it.
     /// 4. **The record, then the adoption.** [`History::push`]'s contract is the
     ///    state *after* the change, and the adoption is the one route from "the
     ///    document changed" to "the GPU knows" — the same order `add_solid` and
@@ -267,7 +300,10 @@ impl App {
     /// 5. **The selection is re-seated by `SolidId`.** The image is a new solid,
     ///    so the adoption drops the old entry with its [`ObjectId`] and pushes a
     ///    new one; left alone, every drag would deselect the thing just dragged
-    ///    and take the gumball off screen with it.
+    ///    and take the gumball off screen with it. After an Alt-drag the image
+    ///    is the *copy*, so the selection lands there — which is both the
+    ///    unchanged rule and the right answer: the copy is what the user just
+    ///    positioned, and it is what a second Alt-drag should duplicate.
     pub(super) fn end_gumball_drag(&mut self) -> bool {
         let Some(drag) = self.drag.take() else {
             return false;
@@ -287,19 +323,30 @@ impl App {
         }
 
         let rollback = self.state.clone();
-        let image = match self.apply_move(solid, element, moved) {
+        let applied = if drag.clone {
+            self.apply_copy(solid, element, moved)
+        } else {
+            self.apply_move(solid, element, moved)
+        };
+        let image = match applied {
             Ok(image) => image,
             Err(reason) => {
                 self.state = rollback;
-                log::warn!("aurora: refusing to move the object: {reason}");
+                let gesture = if drag.clone { "copy" } else { "move" };
+                log::warn!("aurora: refusing to {gesture} the object: {reason}");
                 return false;
             }
         };
 
-        // The source handle is dead now, and a cache entry cannot observe that
-        // — `Topology::remove_solid` says so in its own contract, and
-        // `delete_selection` pays the same debt.
-        self.meshes.invalidate(solid);
+        if !drag.clone {
+            // The source handle is dead now, and a cache entry cannot observe
+            // that — `Topology::remove_solid` says so in its own contract, and
+            // `delete_selection` pays the same debt. A copy leaves the source
+            // live and untouched, so its mesh is still the mesh of the thing it
+            // describes: invalidating there would re-tessellate every source a
+            // user duplicates, for nothing.
+            self.meshes.invalidate(solid);
+        }
         self.history.push(&self.state);
         self.adopt_document_solids();
         self.selection = self
@@ -342,6 +389,104 @@ impl App {
             .map_err(|GeometryError::Derived| {
                 "a derived object cannot be dragged; explode it first".to_owned()
             })?;
+        Ok(image)
+    }
+
+    /// Duplicate `element` and its `solid`, putting the copy at `transform`, or
+    /// say why not. The source is left exactly as it was.
+    ///
+    /// **This is the one duplication step, and `4.6`'s typed `Copy` is meant to
+    /// call it** rather than grow a second one (D12): it is `pub(super)`, like
+    /// [`App::apply_move`], so `wasm_api::commands` reaches it, and the
+    /// transform is an argument precisely so a command with a base point and a
+    /// second point spends it the same way a gesture spends a drag. The
+    /// identity is admissible — "duplicate in place" is one call, not two.
+    ///
+    /// # What the copy carries, and what it does not
+    ///
+    /// The class, level, placement, visibility, colour override and property
+    /// sets, because a copy is the *same kind of thing* somewhere else and a
+    /// user who coloured a column red expects a red column. The geometry is
+    /// [`copy_solid`]'s image, named as a derivation of a **fresh**
+    /// [`FeatureId`](crate::kernel::topo::id::FeatureId) from [`App::features`]
+    /// — the kernel's own condition for the copy being legal, since two live
+    /// solids carrying one [`PersistentName`] could not be told apart.
+    ///
+    /// **The name is cleared, deliberately** — the question `4.5` was asked to
+    /// settle. `Element::name` is a label and not identity, so copying it is
+    /// *permitted*; it is refused anyway because the label is what leaves the
+    /// program. `F5b`'s DXF layers and `F6b`/`F7a`'s IFC both key human
+    /// meaning to it, and a file in which two elements both say "Column A3" is
+    /// a schedule nobody can reconcile — while an unnamed copy is a copy the
+    /// user names once, in the one place `2.8` gives them. Clearing is also the
+    /// reversible choice (invariant 8): a later "copy the name and disambiguate
+    /// it" is additive, whereas un-naming duplicates after the fact is not.
+    ///
+    /// **A [`Provenance::Derived`](crate::model::Provenance) source is refused**,
+    /// for the reason [`App::apply_move`] refuses to drag one (**D25**):
+    /// regeneration owns that geometry, and a copy of it into an
+    /// [`Provenance::Authored`](crate::model::Provenance) element is an
+    /// `Element::explode` performed as a side effect of a gesture. Refusing now
+    /// reserves the case; accepting it later is the additive direction.
+    ///
+    /// **Voiding relations are not copied.** A copied host keeps its geometry —
+    /// openings are cut into the solid before it gets here — but not its
+    /// [`Document::void`](crate::model::Document::void) edges, so its openings
+    /// would not follow it and an IFC export would emit the copy without them.
+    /// Nothing in the app creates a void yet (only tests do), so this is a
+    /// limitation and not a defect today; the command that first creates one
+    /// owes this step a decision about what a copied host means.
+    pub(super) fn apply_copy(
+        &mut self,
+        solid: SolidId,
+        element: ElementId,
+        transform: DAffine3,
+    ) -> Result<SolidId, String> {
+        let Some(source) = self.state.document.element(element) else {
+            return Err("the object is not in the document".to_owned());
+        };
+        if source.provenance().is_derived() {
+            return Err("a derived object cannot be copied; explode it first".to_owned());
+        }
+        // Read out before the topology is borrowed mutably, and by value: every
+        // one of these is `Copy` but the property sets, so the clone is one
+        // `Vec` and not a second borrow to sequence around.
+        let (class, level, placement) = (source.class(), source.level(), source.placement());
+        let (visible, color) = (source.visible(), source.color_override());
+        let properties = source.property_sets().to_vec();
+
+        // Issued before the op that may refuse, and *not* returned on refusal:
+        // `FeatureSeq` is monotonic and deliberately outside the undo ring, so
+        // a burnt id costs a number and a reused one costs two derivations the
+        // same name. The caller's rollback restores the document and leaves the
+        // counter where it is, which is exactly right.
+        let feature = self.features.issue();
+        let image = copy_solid(
+            &mut self.state.topology,
+            solid,
+            transform,
+            feature,
+            &self.tol,
+        )
+        .map_err(|err| err.to_string())?;
+
+        let copy = self.state.document.add_element(class);
+        self.state.document.assign_level(copy, level);
+        let Some(copy) = self.state.document.element_mut(copy) else {
+            return Err("the copy left the document".to_owned());
+        };
+        copy.set_placement(placement);
+        copy.set_visible(visible);
+        copy.set_color_override(color);
+        for set in properties {
+            copy.add_property_set(set);
+        }
+        // Unreachable: `Document::add_element` mints an `Authored` element, and
+        // only a derived one refuses geometry. Mapped rather than unwrapped so
+        // that a future provenance-carrying constructor turns this into a
+        // refusal the user reads, not a panic in a drag.
+        copy.set_solid(Some(image))
+            .map_err(|GeometryError::Derived| "the copy refused its geometry".to_owned())?;
         Ok(image)
     }
 
@@ -409,9 +554,42 @@ impl Aurora {
     /// scale has no length to measure against, has no anchor, and `4.0` refuses
     /// those precisely so a caller cannot move geometry in a direction the user
     /// did not point at.
+    ///
+    /// # `clone`: Alt-drag copies (`4.5`)
+    ///
+    /// Pass the press's Alt (Option on macOS) here and the gesture lands on a
+    /// **duplicate**: the source stays where it is, the copy takes the drag,
+    /// and the whole thing is one undo record. Repeated elements — a bay of
+    /// columns, a row of identical walls — are a drag each instead of a redraw
+    /// each, which is what this buys.
+    ///
+    /// **The modifier is read at the press and only here**, because only this
+    /// side knows the modifier keys at all — the same reason the button gate
+    /// above is the caller's. A key let go mid-drag does not change the gesture
+    /// the user started.
+    ///
+    /// **What the user sees mid-drag is the source moving**, and only on
+    /// release does it return and the copy appear where the pointer left it.
+    /// That is `4.3`'s preview rule holding rather than a bug: the document is
+    /// untouched until the release, so there is no clone yet *to* draw, and
+    /// minting one at the press would put an unrecorded element in every save
+    /// taken mid-gesture and leave a duplicate behind on a drag that measured
+    /// nothing. Previewing the copy instead of the source needs a second drawn
+    /// image of one solid, which is the overlay's to produce and not this
+    /// file's.
+    ///
+    /// **Optional in TypeScript, which is what makes the widening
+    /// non-breaking**, exactly as [`Aurora::zoom`]'s cursor pair is and for the
+    /// reason written there: `gumballDragBegin(x, y)` still compiles against
+    /// the generated `.d.ts` and still means the plain drag, so the chrome
+    /// adopts the copy gesture by adding an argument rather than by being
+    /// broken until it does. A third bare `bool` would have refused every
+    /// existing call site the moment this landed.
     #[wasm_bindgen(js_name = gumballDragBegin)]
-    pub fn gumball_drag_begin(&self, x_px: f64, y_px: f64) -> bool {
-        self.inner.borrow_mut().begin_gumball_drag(x_px, y_px)
+    pub fn gumball_drag_begin(&self, x_px: f64, y_px: f64, clone: Option<bool>) -> bool {
+        self.inner
+            .borrow_mut()
+            .begin_gumball_drag(x_px, y_px, clone.unwrap_or(false))
     }
 
     /// Continue the live drag at a new pointer position, in **device pixels**,

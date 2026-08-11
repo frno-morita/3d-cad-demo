@@ -1,0 +1,1 @@
+4.9	9	4.5,0.7e	src/lib/aurora/state.svelte.ts,src/lib/components/Viewport.svelte	Alt-drag copy reaches the viewport: 4.5 shipped gumballDragBegin(x, y, clone?) and the wrapper still forwards two arguments, so the gesture is unreachable in the running app -- pass the press event.altKey through; brief in PLAN.d
