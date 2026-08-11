@@ -1,4 +1,4 @@
-### TOOL-73 — status/next stop dumping the done majority of the board
+### TOOL-73 — status/next stop dumping the done majority of the board — done 2026-08-11
 
 **Evidence.** From the 2026-08-11 stats evaluation (zodiacal, over the 177
 rows in `.aurora/stats.d/`): `scripts/task.sh#cmd_status` prints every row via
@@ -41,3 +41,23 @@ sync exists to stop). `lint`'s own counting is separate and stays untouched.
 **Room left.** A later `--json` or `--porcelain` form for tooling can reuse
 the same row walk; the collapse decision lives in one place per command, so a
 machine format is an added branch, not a rewrite.
+
+**Shipped 2026-08-11** (sundog). `status` withholds clean done rows and ends
+the table with one line — `... plus 155 done rows, FORCED past a failing
+verify: 2.0, 2.3, TOOL-53 -- ./scripts/task.sh status --full lists them all`
+— measured on the real board at **2,379 bytes against 34,109** (28 lines
+against 182), a 93 % cut. The count is the TRUE done total, never the
+withheld count, so it reads the same under both views. FORCED ids are named
+INLINE rather than left as rows: the collapse must not be the one thing that
+hides an overridden red gate, and three ids in the summary are more visible
+than three flagged rows among 155. `next` is unchanged while work is
+available; its `NOTHING AVAILABLE` fallback calls the collapsed `status`, so
+an idle board prints the claimed-and-blocked frontier and no done row.
+`--full` on either command restores the old dump verbatim, and an unknown
+flag is exit 2 with a usage line. Nothing outside `scripts/` parses this
+output (checked: `.github/`, `package.json`, `scripts/`), so the derived
+order (D70) and every state predicate are untouched — the collapse is a
+truncation of a tail that already sorted last. Selftest: 1001 checks pass,
+2 skipped; the ordering cases now assert `--full` for the row-level order
+AND the plain view for the truncation, so neither can rot without the other
+going red.

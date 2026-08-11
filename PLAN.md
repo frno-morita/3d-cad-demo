@@ -1263,7 +1263,7 @@ each session then works in its own worktree and lands onto the integration
 line:
 
 ```sh
-./scripts/task.sh status          # the whole board
+./scripts/task.sh status          # the board; done rows are a count (--full lists them, TOOL-73)
 ./scripts/task.sh next            # what you may claim right now
 ./scripts/task.sh claim 0.1 me    # atomic; fails if another agent won
 ./scripts/task.sh workspace 0.1 me # your isolated worktree; cd there and work

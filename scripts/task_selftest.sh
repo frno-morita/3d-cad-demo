@@ -1341,6 +1341,85 @@ expect_status 3 "next with everything claimed or blocked"
 expect_out "NOTHING AVAILABLE" "next says so explicitly"
 expect_out "Do NOT invent work" "next warns against inventing work"
 
+section "TOOL-73: status collapses the DONE MAJORITY to one line, --full"
+echo    "restores it, and next's idle-board fallback shows no done row at all"
+
+# Markers are written directly here rather than driven through `done`. This is
+# a DISPLAY check -- what prints, what is withheld, what the count says -- and
+# routing it through the gate would run cargo three times to prove something
+# about printf. `is_done` reads exactly this: the marker's existence.
+reset_state
+marker() { # marker <id> [forced]
+  {
+    echo "owner: corona"
+    echo "finished: 2026-08-11T00:00:00Z"
+    if [[ "${2:-}" == "forced" ]]; then
+      echo "forced: yes"
+      echo "reason: fixture"
+    fi
+  } > "$DONE_DIR/$1"
+}
+# C and D, deliberately NOT A: A is B/SH/TS's dependency, and completing it
+# would turn the blocked rows available -- leaving no not-done row whose
+# detail could prove the collapse touches done rows only.
+marker C forced
+marker D
+
+run status
+expect_status 0 "status with done rows on the board"
+expect_out_re '^B +0 +blocked' "a not-done row still prints in full"
+expect_out "waiting on: A" "...with its detail intact -- the collapse is of DONE rows only"
+expect_no_out_re '^C +1 +done' "a done row does not print"
+expect_no_out_re '^D +1 +done' "nor a second one"
+expect_out "plus 2 done rows" "the summary line carries the TRUE done count"
+expect_out "status --full" "and names the flag that lists them"
+expect_out "FORCED past a failing verify: C" "a FORCED completion is named, not swallowed by the collapse"
+
+run status --full
+expect_status 0 "status --full"
+expect_out_re '^C +1 +done' "--full restores the done rows"
+expect_out_re '^D +1 +done' "...all of them"
+expect_out_re '^B +0 +blocked' "and still prints the not-done rows"
+expect_no_out "plus 2 done rows" "no collapse line when nothing was collapsed"
+
+# Non-vacuity for the count: it is counted, not a constant. One fewer marker
+# must move it, or the line is decoration (TOOL-49's lesson, same shape).
+rm -f "$DONE_DIR/D"
+run status
+expect_out "plus 1 done row," "the count follows the board"
+expect_no_out "1 done rows" "...and agrees with itself grammatically"
+expect_no_out "plus 2 done rows" "the earlier figure is gone -- nothing carried over"
+marker D
+
+run status --bogus
+expect_status 2 "status with an unknown flag is a usage error"
+expect_out "usage: scripts/task.sh status [--full]" "...and says what it accepts"
+
+# The idle board is the state this fallback prints in, and it is most of the
+# time: every remaining row claimed or blocked. It used to re-print the whole
+# table -- the done majority twice over when `status` followed.
+"$TASK" claim A corona >/dev/null 2>&1
+"$TASK" claim RECUR-X keogram >/dev/null 2>&1
+
+run next
+expect_status 3 "next still returns 3 on an idle board (the exit code is unchanged)"
+expect_out "NOTHING AVAILABLE" "the banner is unchanged"
+expect_no_out_re '^C +1 +done' "the fallback shows no done row"
+expect_no_out_re '^D +1 +done' "not one"
+expect_out_re '^A +0 +claimed' "it shows the claimed frontier"
+expect_out "corona" "...with the owner, which is what a waiting agent needs"
+expect_out_re '^B +0 +blocked' "and the blocked rows, which is what unblocks next"
+
+run next --full
+expect_status 3 "next --full also returns 3"
+expect_out_re '^C +1 +done' "--full restores the whole table under the banner"
+
+run next --bogus
+expect_status 2 "next with an unknown flag is a usage error"
+expect_out "usage: scripts/task.sh next [--full]" "...and says what it accepts"
+
+reset_state
+
 section "done, success path, end to end -- the check TOOL-5's mktemp bug"
 echo    "would have failed on before any verification leg even ran"
 
@@ -1396,11 +1475,16 @@ if [[ -f "$DONE_DIR/A" ]]; then
   expect_no_out "forced: yes" "a clean completion is not marked forced"
 fi
 
-run status
+run status --full
 # A regex, not a fixed string: this used to hard-code the exact column padding,
 # so widening the id column for RECUR-IDEAS (IDEA-7) turned it red for a reason
 # that has nothing to do with what it is checking.
-expect_out_re '^A +0 +done' "status shows the task done"
+#
+# `--full` since TOOL-73: the plain view collapses done rows to a count, and
+# the row-level assertion belongs to the view that still prints rows. That the
+# plain view accounts for the SAME completion is asserted in TOOL-73's own
+# section below.
+expect_out_re '^A +0 +done' "status --full shows the task done"
 expect_no_out "FORCED" "a clean completion carries no FORCED flag"
 
 run next
@@ -1880,8 +1964,16 @@ if [[ -f "$DONE_DIR/A" ]]; then
   expect_out "forced_failure: " "marker records which leg failed"
 fi
 
+run status --full
+expect_out "[FORCED past a failing verify]" "status --full flags a forced completion"
+
+# ...and the flag survives TOOL-73's collapse, which is the point of naming the
+# forced ids inline: a completion that overrode a red gate must not be the one
+# thing the summary hides. Asserted on the DEFAULT view, where 154 of 174 rows
+# are withheld in the real repo.
 run status
-expect_out "[FORCED past a failing verify]" "status flags a forced completion"
+expect_no_out_re '^A +0 +done' "the collapsed view withholds the done row itself"
+expect_out "FORCED past a failing verify: A" "but names the forced id in the summary line"
 
 section "recurring tasks are never done (a marker is permanent, so one done"
 echo    "would silently retire the row for good)"
@@ -2240,15 +2332,22 @@ expect_eq "$(printf '%s\n' "$OUT" | sed -n 's/^\([0-9A-Za-z.-]*\)  --  .*/\1/p' 
 
 mkdir -p "$LINTBOX/.aurora/done"
 : > "$LINTBOX/.aurora/done/A"
-OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+# `--full` from here down (TOOL-73): the plain view collapses done rows, and
+# an ordering assertion about where a done row LANDS needs the view that
+# still prints it. The collapse depends on this order being right -- it is a
+# truncation of the tail -- so the two are checked together, not instead.
+OUT="$("$LINTBOX/scripts/task.sh" status --full 2>&1)"; STATUS=$?
 expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "B W 1.7 1.11 C A" \
   "a DONE row sinks to the bottom, and B inherits the top on its own dependent count"
+OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "B W 1.7 1.11 C" \
+  "and the plain view is that same order with the done tail truncated"
 
 section "board order: pins are the USER's override -- a pinned row leads in the"
 echo    "pins file's order, and a stale pin is a lint finding (D70)"
 
 printf '%s\n' '# a comment' '1.11' 'W' > "$LINTBOX/.aurora/pins"
-OUT="$("$LINTBOX/scripts/task.sh" status 2>&1)"; STATUS=$?
+OUT="$("$LINTBOX/scripts/task.sh" status --full 2>&1)"; STATUS=$?
 expect_eq "$(order_ids | tr '\n' ' ' | sed 's/ $//')" "1.11 W B 1.7 C A" \
   "pinned rows lead in the pins file's own order, ahead of every derived rank"
 OUT="$("$LINTBOX/scripts/task.sh" next 2>&1)"; STATUS=$?

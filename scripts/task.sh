@@ -175,8 +175,10 @@ Workspaces:  ../aurora-work/<id> -- each session works in its OWN worktree
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
   scripts/task.sh mint <task|idea> [who]    # allocate the next TOOL-<n> / IDEA-<n>
-  scripts/task.sh status                    # full board
+  scripts/task.sh status                    # the board, done rows collapsed to a count
+  scripts/task.sh status --full             # ...every done row listed too (TOOL-73)
   scripts/task.sh next                      # tasks claimable right now
+  scripts/task.sh next --full               # ...and on an idle board, the full table
   scripts/task.sh claim <id> [who]          # atomically claim a task
   scripts/task.sh workspace <id> [who]      # create/attach the task's worktree (D75)
   scripts/task.sh workspace list            # every workspace and its state
@@ -1425,7 +1427,33 @@ was_forced() { [[ -f "$DONE/$1" ]] && grep -q '^forced: yes$' "$DONE/$1"; }
 
 # --------------------------------------------------------------------- actions
 
+# The board, with the DONE MAJORITY collapsed to one line (TOOL-73).
+#
+# Why the default flipped: completed rows only accumulate -- 154 of 174 when
+# this landed -- and printing them cost a measured 32.8 KB (~8 k tokens) per
+# call, re-billed as cache-read on every later turn of the session that ran
+# it. That is the largest single trimmable slice of fixed agent context, and
+# it grows with every task anyone finishes, forever. Nothing READS a done row
+# to decide anything: `next` already filters to available, `show <id>` answers
+# for one id, and the completion markers are the history. So the rows a
+# session acts on print, and the rest becomes a count plus how to get them.
+#
+# `--full` restores the old dump verbatim -- it is the audit view, and the
+# summary line names it so nobody has to know it exists beforehand. A FORCED
+# completion (an overridden red gate) is deliberately not lost in the
+# collapse: the ids are named inline, which is more visible than the flagged
+# row ever was among 154 siblings.
 cmd_status() {
+  local full=0
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --full) full=1; shift ;;
+      *)
+        echo "usage: scripts/task.sh status [--full]" >&2
+        echo "  --full  list every done row too (default: one collapsed count)" >&2
+        return 2 ;;
+    esac
+  done
   # The board first, is_done second: state_of consults the done UNION (local
   # markers plus markers at the board branch tip), and the union is empty
   # until a sync has run -- a stale checkout would otherwise print a landed
@@ -1438,14 +1466,24 @@ cmd_status() {
   printf '%-11s %-5s %-10s %s\n' "ID" "WAVE" "STATE" "DETAIL"
   printf '%-11s %-5s %-10s %s\n' "-----------" "----" "----------" "------"
   local id state detail
+  local done_total=0 done_hidden=0 forced_ids=""
   while IFS=$'\t' read -r id wave _deps _files title; do
     state="$(state_of "$id")"
     case "$state" in
       done)
+        done_total=$((done_total + 1))
         if was_forced "$id"; then
+          forced_ids="${forced_ids:+$forced_ids, }$id"
           detail="[FORCED past a failing verify] $(brief_of "$title")"
         else
           detail="$(brief_of "$title")"
+        fi
+        # The collapse, and the ONLY place a row is withheld. Derived order
+        # (D70) already sorts done rows last, so this is a truncation of the
+        # tail rather than a re-sort: everything above prints untouched.
+        if [[ "$full" -eq 0 ]]; then
+          done_hidden=$((done_hidden + 1))
+          continue
         fi ;;
       claimed)
         detail="[$(owner_of "$id") since $(claimed_at "$id")] $(brief_of "$title")"
@@ -1459,11 +1497,33 @@ cmd_status() {
     esac
     printf '%-11s %-5s %-10s %s\n' "$id" "$wave" "$state" "$detail"
   done < <(rows)
+  # The count is the TRUE done total, not the number withheld: a reader who
+  # wants "how far along is this board" must not have to add two numbers, and
+  # under --full the two differ.
+  if [[ "$done_hidden" -gt 0 ]]; then
+    local noun="done rows"
+    if [[ "$done_total" -eq 1 ]]; then noun="done row"; fi
+    if [[ -n "$forced_ids" ]]; then
+      echo "... plus $done_total $noun, FORCED past a failing verify: $forced_ids -- ./scripts/task.sh status --full lists them all"
+    else
+      echo "... plus $done_total $noun -- ./scripts/task.sh status --full lists them"
+    fi
+  fi
   warn_if_behind
   return 0
 }
 
 cmd_next() {
+  local full=0
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --full) full=1; shift ;;
+      *)
+        echo "usage: scripts/task.sh next [--full]" >&2
+        echo "  --full  when nothing is available, list the done rows too" >&2
+        return 2 ;;
+    esac
+  done
   # Same reason as cmd_status: the done union answers only after a sync.
   board_sync
   local id found=0
@@ -1481,7 +1541,12 @@ cmd_next() {
     echo "dependencies. Do NOT invent work and do NOT take a claimed task."
     echo "Report the board to the user and ask what to do next."
     echo
-    cmd_status
+    # The frontier, not the archive (TOOL-73): this fallback is what an idle
+    # board prints, which is most of the time, and it used to re-print the
+    # whole table -- the done majority twice in one command when `status`
+    # followed. Collapsed, it shows exactly the rows that can change state:
+    # who holds what, and what each blocked row waits on.
+    if [[ "$full" -eq 1 ]]; then cmd_status --full; else cmd_status; fi
     return 3
   fi
   warn_if_behind
@@ -6310,7 +6375,11 @@ cmd_mint() {
 }
 
 case "${1:-status}" in
-  status)  cmd_status ;;
+  # `shift || true`: this is the DEFAULT branch (`${1:-status}` above), so it
+  # is reached with zero positional parameters when the script is run bare,
+  # and a `shift` past the end returns 1 -- which `set -e` would turn into an
+  # abort before the board ever printed.
+  status)  shift || true; cmd_status "$@" ;;
   next)    shift; cmd_next "$@" ;;
   claim)   shift; cmd_claim "$@" ;;
   workspace) shift; cmd_workspace "$@" ;;
