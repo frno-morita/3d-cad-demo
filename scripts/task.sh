@@ -142,7 +142,11 @@ Session ids: .aurora/session/<stem> (local identity, written by `session`,
              read by `claim`/`done`/`release` when AURORA_AGENT did not
              survive to the next command) -- and refs/aurora/sessions/<id>
              on the board (D74), so a session is visible to agents that do
-             not share this working tree.
+             not share this working tree. `mine` lists today's, claimless
+             ones included, and `claim` warns when one shares your stem
+             (TOOL-65): a session holding no claim is invisible to every
+             guard that keys on claims, which is how two agents once ran
+             one stem for a whole session.
 Minted ids:  refs/aurora/ids/<id> on the board, allocated by `mint` as a
              ref-CAS create (D67: sequential ids survive multi-machine).
              Read back as the floor of the next mint and by `lint`, which
@@ -184,7 +188,7 @@ Usage:
                                             # ses_id from the session_info tool)
   scripts/task.sh stats --backfill|--report # regenerate/summarize .aurora/stats.d/
   scripts/task.sh show <id>                 # deps, files, title, state
-  scripts/task.sh mine [who]                # tasks currently claimed
+  scripts/task.sh mine [who]                # claims held + today's sessions (D74)
   scripts/task.sh claims                    # every live claim on the board
   scripts/task.sh events [done|land]        # gate/land telemetry rows + summary (D77)
   scripts/task.sh events clear --yes        # wipe the telemetry namespace
@@ -1109,6 +1113,110 @@ live_sessions() {
       *".$today-"*) printf '%s\n' "$id" ;;
     esac
   done
+  return 0
+}
+
+# ------------------------------------------------ the sessions namespace (D74)
+#
+# The BOARD's answer to "which sessions exist right now?", which live_sessions
+# above cannot give: `.aurora/session/` is one file per stem in ONE working
+# tree, so a session in another worktree (D75) or on another machine is
+# invisible to it -- and since D75 every session works in its own worktree, so
+# that is now the NORMAL case rather than the multi-machine one.
+#
+# That invisibility is what IDEA-147 measured: two agents ran under the stem
+# `airglow` undetected, because the guards key on live CLAIMS and the second
+# session held none (it had just released F1), and a whole session's
+# measurement was re-derived from scratch.
+#
+# Read from the REF NAMES alone -- no cat-file, no blob parse. The id IS the
+# ref name and already carries its stem and its UTC date, so the whole table
+# costs one for-each-ref over refs the sync already fetched. That matters
+# because nothing prunes this namespace: D74 ships visibility, not lifecycle,
+# so the ref count grows by one per mint forever and a per-ref blob read would
+# make every guard below scale with the repo's entire history of sessions.
+#
+# TODAY (UTC), by the same string comparison live_sessions uses and for the
+# same reason: an age in hours needs `date -d` (GNU) or `date -j -f` (BSD) and
+# bash 3.2 is this script's portability floor. Here the glob does the filtering
+# inside git, so the cost is bounded at the source.
+#
+# "Recorded today" is as close to RUNNING as this namespace gets, and every
+# message built on it says so instead of pretending otherwise: there is no
+# session END event by design (D74, and TOOL-65's brief forbids inventing
+# one), so a session that finished an hour ago still appears. The asymmetry is
+# deliberate -- over-reporting a finished session costs one line of warning,
+# under-reporting a live one cost the session IDEA-147 is written from.
+SESSIONS_TODAY=""
+SESSIONS_TODAY_LOADED=0
+board_sessions_today() {
+  local today ref
+  if [[ "$SESSIONS_TODAY_LOADED" -eq 0 ]]; then
+    SESSIONS_TODAY_LOADED=1
+    # Soft: a boardless checkout (CI, a fresh clone) has no sessions to report
+    # and must not die for asking, exactly like `lint`'s mint block. A
+    # CONFIGURED but unreachable board still dies inside board_soft_sync, like
+    # every other reader (D73) -- no guard here guesses from local leftovers.
+    if board_soft_sync; then
+      today="$(date -u +%Y%m%d)"
+      while IFS= read -r ref; do
+        [[ -n "$ref" ]] || continue
+        SESSIONS_TODAY="$SESSIONS_TODAY${ref##*/}
+"
+      done < <(git -C "$ROOT" for-each-ref --format='%(refname)' \
+                 "$BOARD_TRACK/sessions/*.$today-*" 2>/dev/null)
+    fi
+  fi
+  if [[ -n "$SESSIONS_TODAY" ]]; then printf '%s' "$SESSIONS_TODAY"; fi
+  return 0
+}
+
+# Today's sessions sharing <who>'s stem, minus <who>'s own id. One per line.
+#
+# Keyed on the stem for the reason every ownership question here is (D33): the
+# stem is what `mine`, `release` and stale-claim takeover split on, so two
+# sessions sharing one are one agent to all of them -- which is precisely why
+# two agents must not share a stem, and why this is worth a warning.
+#
+# A caller who claimed under a BARE stem excludes nothing, because no session
+# id equals a bare name; the warning says so rather than hiding the list.
+other_sessions_on_stem() { # other_sessions_on_stem <who>
+  local who="${1:-}" stem sid
+  stem="$(stem_of "$who")"
+  [[ -n "$stem" ]] || return 0
+  while IFS= read -r sid; do
+    [[ -n "$sid" ]] || continue
+    [[ "$sid" != "$who" ]] || continue
+    [[ "$(stem_of "$sid")" == "$stem" ]] || continue
+    printf '%s\n' "$sid"
+  done < <(board_sessions_today)
+  return 0
+}
+
+# The task ids one SESSION holds, comma separated, empty when it holds none.
+#
+# EXACT match on the owner string, not the stem: the question every caller
+# asks is "does this session, the one on this line, hold anything?" -- and a
+# stem match would credit an earlier run's claim to a session that never made
+# it, which is the misattribution the whole session-id scheme exists to end.
+session_claim_ids() { # session_claim_ids <session-id>
+  local sid="${1:-}" id owner out=""
+  board_sync
+  while IFS=$'\t' read -r id owner _started _epoch; do
+    [[ -n "$id" ]] || continue
+    [[ "$owner" == "$sid" ]] || continue
+    out="$out, $id"
+  done <<< "$CLAIM_TABLE"
+  printf '%s\n' "${out#, }"
+  return 0
+}
+
+# How a session is labelled wherever one is listed. One copy: `claim`'s warning
+# and `mine`'s listing must not drift into disagreeing about what "no claim"
+# looks like.
+session_label() { # session_label <session-id>
+  local held; held="$(session_claim_ids "$1")"
+  if [[ -n "$held" ]]; then printf 'holds %s\n' "$held"; else printf 'no claim\n'; fi
   return 0
 }
 
@@ -2166,7 +2274,9 @@ cmd_lint() {
   if [[ "$mint_unchecked" -eq 1 ]]; then
     echo "  mint reservations NOT checked: no board remote here (normal in CI;"
     echo "  on an agent machine run ./scripts/task.sh board init)."
+    echo "  The live-claim check below is skipped for the same reason (TOOL-65)."
   fi
+  lint_claims_blocked
   if [[ "$rc" -ne 0 ]]; then
     echo >&2
     echo "Fix the ROW, not the lint:" >&2
@@ -2195,6 +2305,49 @@ cmd_lint() {
     echo "This is advisory: 'done' deliberately does not gate on it, because a" >&2
     echo "graph defect is usually not the finishing agent's doing." >&2
     return 1
+  fi
+  return 0
+}
+
+# A dep added to a row somebody is INSIDE (TOOL-65, the second shape IDEA-147
+# measured): F1 was claimed, and about six minutes later a finishing session
+# added a dep to its row, flipping a held task to blocked with nothing anywhere
+# saying so. `status` cannot say it either -- state_of ranks claimed above
+# blocked, so such a row prints as a plain `claimed`.
+#
+# Detected as STATE, not as an edit, and the narrowing is honest rather than
+# convenient: any LIVE claim whose row has unmet deps. `claim` refuses a
+# blocked row, so a held-and-blocked row means the graph moved under its holder
+# (or a stale claim was taken over on an already-blocked row -- also worth the
+# line). What that cannot do is name the session that added the edge, or fire
+# at the moment of the edit. It fires for whoever runs `lint`, which the
+# task-proposal skill requires immediately after filing a row and AGENTS.md's
+# D18 duty requires once a session -- so the filer sees it, and so does
+# everyone else until it is resolved.
+#
+# A WARNING, never a finding: the new edge is usually CORRECT and the fix is a
+# conversation with the holder rather than a revert, and a finding would redden
+# `lint` -- and with it every session's D18 queue report -- until an unrelated
+# agent released a claim.
+lint_claims_blocked() {
+  local cid cowner cunmet warned=0
+  while IFS=$'\t' read -r cid cowner _started _epoch; do
+    [[ -n "$cid" ]] || continue
+    exists "$cid" || continue
+    cunmet="$(unmet_deps "$cid")"
+    [[ -n "$cunmet" ]] || continue
+    if [[ "$warned" -eq 0 ]]; then
+      warned=1
+      echo
+      echo "live claims on BLOCKED rows (a dep was added under the holder --"
+      echo "IDEA-147's second shape; 'status' prints these as plain 'claimed'):"
+    fi
+    printf '  %-11s held by %-28s waiting on: %s\n' "$cid" "$cowner" "$cunmet"
+  done <<< "$CLAIM_TABLE"
+  if [[ "$warned" -eq 1 ]]; then
+    echo "  Not a finding, and 'lint' stays green on it: the edge is usually right"
+    echo "  and the fix is to TELL the holder, whose row silently stopped being"
+    echo "  claimable. If the edge is wrong, drop it before they finish."
   fi
   return 0
 }
@@ -2834,6 +2987,44 @@ cmd_claim() {
     echo "  If a DIFFERENT agent is using your stem, stop and pick another name:" >&2
     echo "  ownership, 'mine' and stale-claim takeover all key on the stem, so a" >&2
     echo "  shared one makes all three meaningless however the suffixes differ." >&2
+  fi
+
+  # The same question's other half, and the half nothing could answer before
+  # D74 (TOOL-65, promotes IDEA-147): a session holding NO claim is invisible
+  # to the warning above, which reads live claims and nothing else. Two agents
+  # ran under `airglow` for a whole session that way -- the second had just
+  # released F1, so it owned nothing -- and one session's work was re-derived
+  # from scratch. The sessions namespace is what makes them visible; this is
+  # the guard that reads it.
+  #
+  # Warned, never refused, for the reason the block above warns: an agent that
+  # died and came back under its own stem is the documented recovery
+  # (AGENTS.md, "ownership keys on the stem"), and from here it is
+  # indistinguishable from a second agent. A refusal would trade the recovery
+  # for the collision.
+  local runmates sid
+  runmates="$(other_sessions_on_stem "$who")"
+  if [[ -n "$runmates" ]]; then
+    echo >&2
+    echo "warning: another session under stem '$(stem_of "$who")' was recorded on" >&2
+    echo "  the board TODAY (D74):" >&2
+    while IFS= read -r sid; do
+      printf '  %-30s %s\n' "$sid" "$(session_label "$sid")" >&2
+    done <<< "$runmates"
+    echo "  You are claiming as: $who" >&2
+    if [[ "$who" != *.* ]]; then
+      echo "  You claimed under a BARE stem, so your own session -- if you minted" >&2
+      echo "  one -- is in that list too and cannot be told apart from it." >&2
+    fi
+    echo "  A session holding NO claim is invisible to every other guard here:" >&2
+    echo "  the duplicate-owner warning keys on claims, and that gap is what let" >&2
+    echo "  two agents share one stem for a whole session (IDEA-147)." >&2
+    echo "  Your own earlier runs today land here too, and there is no session" >&2
+    echo "  END event (D74 ships visibility, not lifecycle), so a session that" >&2
+    echo "  has already finished still appears. If that is all this is, read on." >&2
+    echo "  If a DIFFERENT agent is on your stem: stop, mint under an unused name" >&2
+    echo "  ('task.sh session <stem>'), and re-claim -- every guard keys on the" >&2
+    echo "  stem, so a shared one blinds all of them at once." >&2
   fi
 
   # A dep edge orders the ROWS, not the SESSIONS. `lint` proves the static graph
@@ -4974,18 +5165,68 @@ cmd_show() {
 cmd_mine() {
   local who="${1:-${AURORA_AGENT:-}}"
   local stem; stem="$(stem_of "$who")"
-  local id any=0 owner
+  local id any=0 owner unmet
   while IFS=$'\t' read -r id _w _d _f t; do
     if is_claimed "$id"; then
       owner="$(owner_of "$id")"
       if [[ -z "$stem" || "$(stem_of "$owner")" == "$stem" ]]; then
         any=1; printf '%-11s %s (%s)\n' "$id" "$t" "$owner"
+        # A row you HOLD that is nonetheless blocked (TOOL-65). `claim`
+        # refuses a blocked row, so this can only mean the graph moved under
+        # you -- the F1 shape IDEA-147 measured, where a finishing session
+        # added a dep six minutes into someone else's claim. Said here
+        # because `status` cannot say it: state_of ranks claimed above
+        # blocked, so such a row prints as a plain `claimed`.
+        unmet="$(unmet_deps "$id")"
+        if [[ -n "$unmet" ]]; then
+          printf '%-11s ^ BLOCKED since you claimed it -- a dep was added: %s\n' \
+            "" "$unmet"
+        fi
       fi
     fi
   done < <(rows)
   if [[ "$any" -eq 0 ]]; then
     echo "no active claims${who:+ for $who}"
   fi
+  mine_sessions "$stem"
+  return 0
+}
+
+# "Is somebody else on my stem right now?" -- answerable by tool rather than by
+# incident (TOOL-65, promotes IDEA-147).
+#
+# In `mine` rather than `claims` because `claims` answers one question that the
+# run-mode menu and the evaluate agent both parse -- which TASKS are held, one
+# row each -- and a session printed among those rows would be read as a claim.
+# `claims` gets a one-line pointer instead (claims_session_note below).
+mine_sessions() { # mine_sessions <stem>
+  local stem="${1:-}" sid n=0 scope=""
+  # Built with printf rather than inline: `${stem:+ (stem '$stem')}` inside a
+  # double-quoted string DOES expand, but shellcheck reads the inner quotes as
+  # literal and emits SC2016 -- an info-level finding, which is still a
+  # non-zero exit and therefore a red `done` leg for every future row owning
+  # this file (TOOL-30's shape).
+  if [[ -n "$stem" ]]; then scope="$(printf " (stem '%s')" "$stem")"; fi
+  while IFS= read -r sid; do
+    [[ -n "$sid" ]] || continue
+    [[ -z "$stem" || "$(stem_of "$sid")" == "$stem" ]] || continue
+    if [[ "$n" -eq 0 ]]; then
+      echo
+      echo "sessions recorded on the board today$scope -- D74:"
+    fi
+    n=$(( n + 1 ))
+    printf '  %-30s %s\n' "$sid" "$(session_label "$sid")"
+  done < <(board_sessions_today)
+  if [[ "$n" -eq 0 ]]; then
+    echo
+    echo "no sessions recorded on the board today$scope"
+    return 0
+  fi
+  echo "  A session holding no claim is still an agent at work -- an ideas pass,"
+  echo "  an evaluation, or a session between claims -- and is invisible in every"
+  echo "  claim-keyed guard here (IDEA-147). There is no session END event (D74"
+  echo "  ships visibility, not lifecycle), so a finished session still appears."
+  echo "  Two concurrent agents must not share a stem: every guard splits on it."
   return 0
 }
 
@@ -4994,21 +5235,48 @@ cmd_mine() {
 # .aurora/claims/` and stopped meaning anything the moment claims left the
 # working tree (D73). The run-mode menu and the evaluate agent read this.
 cmd_claims() {
-  local line id owner started
+  local id owner started
   board_sync
   if [[ -z "${CLAIM_TABLE//[[:space:]]/}" ]]; then
     echo "no live claims"
-    return 0
+  else
+    while IFS=$'\t' read -r id owner started _epoch; do
+      [[ -n "$id" ]] || continue
+      if claim_is_stale "$id"; then
+        printf '%-11s %s since %s [STALE? >24h -- confirm with the user, then release + re-claim]\n' \
+          "$id" "$owner" "$started"
+      else
+        printf '%-11s %s since %s\n' "$id" "$owner" "$started"
+      fi
+    done <<< "$CLAIM_TABLE"
   fi
-  while IFS=$'\t' read -r id owner started _epoch; do
-    [[ -n "$id" ]] || continue
-    if claim_is_stale "$id"; then
-      printf '%-11s %s since %s [STALE? >24h -- confirm with the user, then release + re-claim]\n' \
-        "$id" "$owner" "$started"
-    else
-      printf '%-11s %s since %s\n' "$id" "$owner" "$started"
-    fi
-  done <<< "$CLAIM_TABLE"
+  claims_session_note
+  return 0
+}
+
+# One line, and only when it has something to say: how many of today's sessions
+# hold no claim at all (TOOL-65). That count is the IDEA-147 gap stated in the
+# exact command the run-mode menu reads to decide whether another agent is at
+# work -- a claimless session appears in none of the rows above, and the menu
+# would call the tree quiet.
+#
+# A COUNT and a pointer, deliberately, not a listing: the rows above are a
+# contract ("every listed row is another agent mid-task"), and this note is
+# prose that cannot be mistaken for one. It prints in the no-live-claims branch
+# too, which is the case that most needs it.
+claims_session_note() {
+  local sid n=0
+  while IFS= read -r sid; do
+    [[ -n "$sid" ]] || continue
+    [[ -z "$(session_claim_ids "$sid")" ]] || continue
+    n=$(( n + 1 ))
+  done < <(board_sessions_today)
+  [[ "$n" -gt 0 ]] || return 0
+  echo "note: $n session(s) recorded today hold NO claim, so none of them appears"
+  echo "  above -- an ideas pass, an evaluation or a session between claims is"
+  echo "  still an agent at work (D74, IDEA-147). List them, with the claims each"
+  echo "  session holds:"
+  echo "    ./scripts/task.sh mine [stem]"
   return 0
 }
 

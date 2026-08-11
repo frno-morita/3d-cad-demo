@@ -1,4 +1,4 @@
-### TOOL-65 — running-session guards on the sessions namespace (promotes IDEA-147)
+### TOOL-65 — running-session guards on the sessions namespace (promotes IDEA-147) — done 2026-08-11
 
 **Evidence.** IDEA-147 (2026-08-08, airglow): two agents ran concurrently under
 stem `airglow` undetected, because `mine` and `claim`'s duplicate-stem warning

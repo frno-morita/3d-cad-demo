@@ -956,6 +956,111 @@ expect_eq "$(cat "$SESSIONS_DIR/keogram")" "$SECOND" \
 reset_state
 reset_sessions
 
+section "running-session guards on the D74 sessions namespace (TOOL-65, promotes"
+echo    "IDEA-147): every guard above keys on live CLAIMS, so a session holding"
+echo    "none is invisible -- which is how two agents ran one stem for a whole"
+echo    "session and one of them re-derived the other's measurement from scratch"
+
+reset_state
+reset_sessions
+wipe_namespace "$SANDBOX" sessions
+
+# Seeded rather than minted, because the two properties under test are about
+# the DATE the id carries: a mint can only ever produce today's.
+TODAY_UTC="$(date -u +%Y%m%d)"
+RUNMATE="airglow.$TODAY_UTC-000000-aaa"
+OLDMATE="airglow.20200101-000000-bbb"
+seed_ref "$SANDBOX" "sessions/$RUNMATE" "session: $RUNMATE" 'stem: airglow' 'at: seeded'
+seed_ref "$SANDBOX" "sessions/$OLDMATE" "session: $OLDMATE" 'stem: airglow' 'at: seeded'
+
+run_as - claim A "airglow.$TODAY_UTC-120000-ccc"
+expect_status 0 \
+  "a claim beside a CLAIMLESS session of the same stem still succeeds (warn, never refuse: an agent that died and came back under its own stem is the documented recovery)"
+expect_claim "$SANDBOX" A "and the claim really is on the board"
+expect_out "$RUNMATE" \
+  "the warning names today's other session on the stem -- which holds nothing, so every claim-keyed guard above it is silent"
+expect_out "no claim" "and labels it as holding nothing, which IS the IDEA-147 gap"
+expect_no_out "$OLDMATE" \
+  "a session from another day is not today's: scope is the DATE inside the id (a string compare -- bash 3.2 has no date arithmetic)"
+
+# The duplicate-owner warning is the one this sits beside, and it must not be
+# what fired: no claim existed, so it had nothing to see.
+expect_no_out "already holds" \
+  "and the pre-existing duplicate-owner guard stayed silent, so this is a NEW signal rather than the old one re-worded"
+
+reset_state
+run_as - claim C "corona.$TODAY_UTC-120000-ddd"
+expect_status 0 "a claim under a different stem"
+expect_no_out "$RUNMATE" "a session on another stem is not reported: the guard keys on the stem, like every other ownership question (D33)"
+
+reset_state
+run_as - claim A "$RUNMATE"
+expect_status 0 "claiming AS that very session"
+expect_no_out "another session under stem" \
+  "your own id is excluded, or the warning would fire on every claim any session ever makes"
+
+section "and the same fact is available BY TOOL, not only at claim time:"
+echo    "'is somebody else on my stem right now?' is one command"
+
+reset_state
+run_as - mine airglow
+expect_status 0 "mine for a stem"
+expect_out "sessions recorded on the board today" "lists today's sessions beside the claims"
+expect_out "$RUNMATE" "including the claimless one no claim listing can show"
+expect_no_out "$OLDMATE" "and only today's"
+expect_out "no session END event" \
+  "saying what 'today' can and cannot mean, since D74 ships visibility and not lifecycle"
+
+"$TASK" claim A "$RUNMATE" >/dev/null 2>&1
+run_as - mine airglow
+expect_out "holds A" \
+  "a session that DOES hold a claim is labelled with it, so 'me, an hour ago' stays distinguishable from 'someone else'"
+
+reset_state
+run_as - claims
+expect_status 0 "claims with no live claim at all"
+expect_out "no live claims" "still leads with its own answer, unchanged"
+expect_out "hold NO claim" \
+  "and the one command the run-mode menu reads now says how many agents it cannot see"
+expect_out "task.sh mine" "pointing at the command that lists them"
+
+"$TASK" claim A "$RUNMATE" >/dev/null 2>&1
+run_as - claims
+expect_no_out "hold NO claim" \
+  "and the note stays quiet when every session today is accounted for by a claim"
+
+section "a dep added to a row a live claim holds (IDEA-147's SECOND shape: F1"
+echo    "was flipped to blocked six minutes into someone else's claim, and"
+echo    "'status' prints such a row as a plain 'claimed')"
+
+reset_state
+# Seeded directly, because `claim` REFUSES a blocked row -- which is the point:
+# B was claimable when it was claimed, and the edge to A appeared afterwards.
+seed_ref "$SANDBOX" claims/B 'task: B' "owner: $RUNMATE" \
+  'started: 2026-08-11T00:00:00Z' "epoch: $(date +%s)" 'nonce: seed-selftest'
+run lint
+LINT_RC_BLOCKED="$STATUS"
+expect_out "live claims on BLOCKED rows" "lint reports the held row that stopped being claimable"
+expect_out "waiting on: A" "and names the dependency that flipped it"
+expect_out "$RUNMATE" "and the holder nothing else will tell"
+
+drop_ref "$SANDBOX" claims/B
+run lint
+expect_eq "$LINT_RC_BLOCKED" "$STATUS" \
+  "the report is NOT a finding -- same exit code with and without it, because a finding would redden every session's D18 queue report until an unrelated agent released a claim"
+expect_no_out "live claims on BLOCKED rows" "and nothing is said when no claim is held at all"
+
+reset_state
+"$TASK" claim A "$RUNMATE" >/dev/null 2>&1
+run lint
+expect_no_out "live claims on BLOCKED rows" \
+  "nor when the held row's deps are met: the report is about rows that MOVED, not about claims"
+
+# Handed back, so nothing below inherits a session or a claim.
+reset_state
+reset_sessions
+wipe_namespace "$SANDBOX" sessions
+
 # --------------------------------------------- done: the citations leg (TOOL-11)
 #
 # `done` runs scripts/check_citations.sh on EVERY completion (D23 item 6), so
