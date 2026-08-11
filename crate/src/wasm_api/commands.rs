@@ -53,6 +53,23 @@
 //! clickable option chips. Those are affordances over `PromptState` and belong
 //! to the widget, not to the boundary.
 //!
+//! # A performed command that produces model state: `Level` (`1.8`)
+//!
+//! Most of what [`App::perform`] carries out moves the camera, the selection or
+//! the undo ring. Two commands change the [`Document`] itself, and both are
+//! here rather than in `command/tools/` because a [`Tool`](crate::command::tools::Tool)
+//! is a geometry pipeline — begin, ask, commit a solid — and neither of these
+//! builds one: `Units` sets a document field, and `Level` adds a datum to the
+//! document's level arena.
+//!
+//! `Level` is the *producer* the model had been missing since `0.6`:
+//! `Document::add_level` had no caller outside its own tests, so `Level=Ground`
+//! on a `Box` could only ever resolve against an empty list. It asks two
+//! questions ([`App::ask_level`], [`App::ask_level_elevation`]), takes the name
+//! from a `Name=` option because a [`Prompt`] cannot ask for free text, and
+//! adds the level with one [`History::push`] — the `F4c` pattern every
+//! non-tool document change here follows.
+//!
 //! **The registry and the performed commands are one file on purpose**
 //! (`TOOL-64`). [`command_registry`] is the only place a name becomes
 //! reachable, and [`App::perform`] is the only place a performed name becomes
@@ -63,6 +80,7 @@
 use std::collections::BTreeSet;
 
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::command::history::{History, HistoryError};
 use crate::command::registry::{CommandId, CommandSpec, Registry};
@@ -72,7 +90,7 @@ use crate::command::tools::{
     ToolRunner,
 };
 use crate::kernel::topo::SolidId;
-use crate::model::{Document, ElementId, Unit};
+use crate::model::{Document, ElementId, Level, Unit};
 use crate::scene::ObjectId;
 
 use super::app::{App, Aurora};
@@ -89,6 +107,31 @@ fn referenced_solids(document: &Document) -> BTreeSet<SolidId> {
         .elements()
         .filter_map(|(_, element)| element.solid())
         .collect()
+}
+
+/// One stored length as a prompt says it: converted into `unit`, trimmed of
+/// trailing zeros, and suffixed with the unit's abbreviation.
+///
+/// **Formatted in Rust because the reader is a Rust-composed sentence.** The
+/// chrome formats every length it renders itself (`state.svelte.ts`'s
+/// `extentText`), which is right for a panel that must re-render when the
+/// display unit changes; a prompt message is composed once, by the command that
+/// answers, and shipping it as structured data for the widget to reassemble
+/// would be a second copy of the sentence.
+///
+/// The conversion is `dimension = 1` — a level's elevation is a length, so the
+/// factor is linear. Negative zero is normalised, since a datum at the origin
+/// reads `0 m` rather than `-0 m` (the elevation of a level created at `-0` is
+/// still the origin).
+fn format_length(metres: f64, unit: Unit) -> String {
+    let value = unit.convert_from_metres(metres, 1);
+    let value = if value == 0.0 { 0.0 } else { value };
+    // Three decimals is a millimetre in metres and a micrometre in millimetres:
+    // finer than any elevation anyone types, and the trim keeps the common case
+    // (`0 m`, `3000 mm`) short.
+    let text = format!("{value:.3}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{text} {}", unit.abbreviation())
 }
 
 /// The canonical name of the one command the **app itself** performs.
@@ -129,6 +172,29 @@ const REDO: &str = "Redo";
 /// both places.
 const UNITS: &str = "Units";
 
+/// The level command (`1.8`): the producer for a list nothing could add to.
+///
+/// A constant for [`DELETE`]'s reason, and a *prompting* one like [`UNITS`] —
+/// [`App::ask_level`] asks, and [`App::settle`] routes both of its answers back
+/// here — so the name is matched in three places rather than one.
+const LEVEL: &str = "Level";
+
+/// The keyword that turns the `Level` listing into a creation (`1.8`).
+///
+/// The listing prompt's only keyword, so Enter (which has no default to give)
+/// ends the command and leaves the document untouched: `Level` on its own is a
+/// question, and answering it costs nothing.
+const NEW: &str = "New";
+
+/// `Level`'s one option: what to call the level being created (`1.8`).
+///
+/// An option rather than a second prompt because a prompt cannot ask for free
+/// text — [`Expect`] offers a point, a length or a keyword, and a level's name
+/// is none of the three. `Name=Ground` is Rhino's own idiom for exactly this,
+/// and the name it records is what `Level=Ground` resolves against afterwards
+/// (`command/tools/mint.rs`).
+const NAME: &str = "Name";
+
 /// The application's one [`Registry`], and the [`ToolRunner`] that drives the
 /// tools in it.
 ///
@@ -147,7 +213,10 @@ const UNITS: &str = "Units";
 /// `Redo` — are `2.5`'s, performed by [`App::perform`]; `Lock` stays
 /// unregistered, because [`Element`](crate::model::Element) has no lock field
 /// yet and a name with nothing behind it is exactly what this paragraph
-/// refuses. Phase 3's six drawing tools
+/// refuses. `Level` is `1.8`'s, and it is here rather than in `command/tools`
+/// for the same reason `Units` is: it edits the [`Document`] directly and asks
+/// its questions through the session, so there is no `Tool` to register.
+/// Phase 3's six drawing tools
 /// are all here as of `TOOL-33` — `Line` (`3.2`), `Box` and `ExtrudeCrv`
 /// (`3.3`), `Polyline`, `Rectangle` and `Circle` (`3.6`). Registering a name
 /// here before its tool exists would hand the user a command that starts, asks
@@ -202,6 +271,11 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         CommandSpec::new(UNDO).alias("u"),
         CommandSpec::new(REDO),
         CommandSpec::new(UNITS),
+        // `1.8`. No alias: `Le` already resolves it by unique prefix, `l` is
+        // `Line`'s exact alias and stays one, and an alias accepted once
+        // cannot be withdrawn (D12) — so the one that costs nothing is the one
+        // not taken.
+        CommandSpec::new(LEVEL).option(NAME),
     ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
@@ -380,28 +454,44 @@ impl App {
             }
         }
 
-        // The other reply this file owns (`1.6`): a keyword answered a command
-        // no tool is running, which today is exactly the `Units` prompt. The
-        // runner passed the answer through untouched — its `advance` is a no-op
-        // with no active tool, deliberately ("that command belongs to whoever
-        // else is driving this session"). The name check keeps a future
-        // prompting command from landing in the wrong arm, and every tool path
-        // is excluded twice over: a mid-run tool means `is_running`, and a
-        // committing one means `commit` is `Some`.
-        if let Reply::Answered(Answer::Keyword(keyword)) = &outcome.reply {
-            if !self.runner.is_running() && outcome.commit.is_none() {
-                let name = self
-                    .session
-                    .active_command()
-                    .and_then(|id| self.session.registry().get(id))
-                    .map(|spec| spec.name().to_owned());
-                if name.as_deref() == Some(UNITS) {
-                    let keyword = keyword.clone();
-                    return self.apply_display_unit(&keyword);
-                }
-            }
+        // The other replies this file owns (`1.6`, `1.8`): an answer to a
+        // command no tool is running, which today is the `Units` prompt and the
+        // two `Level` asks. The runner passed the answer through untouched —
+        // its `advance` is a no-op with no active tool, deliberately ("that
+        // command belongs to whoever else is driving this session"). The name
+        // check is what keeps two prompting commands from landing in each
+        // other's arm, and every tool path is excluded twice over: a mid-run
+        // tool means `is_running`, and a committing one means `commit` is
+        // `Some`.
+        if self.runner.is_running() || outcome.commit.is_some() {
+            return None;
         }
-        None
+        match (&outcome.reply, self.running_command().as_deref()) {
+            (Reply::Answered(Answer::Keyword(keyword)), Some(UNITS)) => {
+                let keyword = keyword.clone();
+                self.apply_display_unit(&keyword)
+            }
+            // `New` is the listing prompt's only keyword and the session
+            // resolves an answer against that list, so the keyword is not
+            // re-read here: there is nothing else it can be.
+            (Reply::Answered(Answer::Keyword(_)), Some(LEVEL)) => self.ask_level_elevation(),
+            (Reply::Answered(Answer::Number(elevation)), Some(LEVEL)) => {
+                let elevation = *elevation;
+                self.create_level(elevation)
+            }
+            _ => None,
+        }
+    }
+
+    /// The canonical name of the command the session is running, if any.
+    ///
+    /// Owned rather than borrowed because every caller goes on to take
+    /// `&mut self`, and the borrow of the spec would still be live.
+    fn running_command(&self) -> Option<String> {
+        self.session
+            .active_command()
+            .and_then(|id| self.session.registry().get(id))
+            .map(|spec| spec.name().to_owned())
     }
 
     /// Step the document one record along the undo ring and put the scene back
@@ -474,12 +564,7 @@ impl App {
     /// Escape is the way out and the message says so, because "finish it" is the
     /// other one and a user halfway through a `Polyline` will want to hear both.
     pub(super) fn refuse_while_running(&self) -> Result<(), String> {
-        match self
-            .session
-            .active_command()
-            .and_then(|id| self.session.registry().get(id))
-            .map(|spec| spec.name().to_owned())
-        {
+        match self.running_command() {
             Some(running) => Err(format!(
                 "{running} is running; finish it or press Escape first"
             )),
@@ -543,13 +628,13 @@ impl App {
     /// so an unanswered name cannot leave the user in a mode with no way out but
     /// Escape.
     ///
-    /// **`Units` is the one exception, and it runs before the finish** (`1.6`):
-    /// it has a question to ask, so finishing first would end the command the
-    /// prompt belongs to. It leaves the session running — in
-    /// `Mode::AwaitingKeyword`, on the session's own tested machinery — and its
-    /// answer comes back through [`App::settle`]'s keyword arm, the way a
-    /// tool's answers come back through the runner. Escape meanwhile is the
-    /// ordinary [`Session::cancel`], which applies nothing.
+    /// **The prompting commands are the exception, and they run before the
+    /// finish** (`1.6`, `1.8`): each has a question to ask, so finishing first
+    /// would end the command the prompt belongs to. They leave the session
+    /// running — in `Mode::AwaitingKeyword`, on the session's own tested
+    /// machinery — and their answers come back through [`App::settle`]'s answer
+    /// arms, the way a tool's answers come back through the runner. Escape
+    /// meanwhile is the ordinary [`Session::cancel`], which applies nothing.
     ///
     /// **A model-changing arm takes its own [`History::push`]**, after applying,
     /// which is `F4c`'s pattern at [`Aurora::add_solid`] — this doc used to say
@@ -572,8 +657,10 @@ impl App {
             .registry()
             .get(id)
             .map(|spec| spec.name().to_owned());
-        if name.as_deref() == Some(UNITS) {
-            return self.ask_display_unit();
+        match name.as_deref() {
+            Some(UNITS) => return self.ask_display_unit(),
+            Some(LEVEL) => return self.ask_level(),
+            _ => {}
         }
         self.session.finish();
         match name.as_deref() {
@@ -793,6 +880,179 @@ impl App {
         None
     }
 
+    /// `Level`, the listing half (`1.8`): say what levels the document holds,
+    /// and offer to add one.
+    ///
+    /// **The command that makes `Document::add_level` reachable at all.** The
+    /// model has carried levels since `0.6` and nothing outside its own tests
+    /// ever called that function, so `Level=Ground` on a `Box` resolved against
+    /// an empty candidate set, `D43`'s level-relative placement had no datum to
+    /// be relative to, and `F6`'s IFC storeys were built from a list that could
+    /// only ever be empty.
+    ///
+    /// The listing rides in the prompt's own message rather than in a second
+    /// channel: `PromptState` carries a message, keywords and an error, and the
+    /// message is the one of the three that is not already spoken for. The
+    /// panel is where the list *lives* (`listLevels` below); this is the answer
+    /// to someone who typed the command.
+    ///
+    /// **Enter ends it and changes nothing**, because the prompt declares no
+    /// default keyword — `Session::input_active` finishes a command whose
+    /// prompt has none. `Level` on its own is therefore a question, and asking
+    /// it costs neither an undo record nor a modified document.
+    pub(super) fn ask_level(&mut self) -> Option<String> {
+        let prompt = Prompt::new(self.level_listing(), Expect::Keyword).keyword(NEW);
+        if !self.session.ask(prompt) {
+            // Unreachable for `ask_display_unit`'s reason: `perform` runs on
+            // `Started`, so the command is active.
+            log::error!("aurora: the Level prompt could not be asked");
+            self.session.finish();
+        }
+        None
+    }
+
+    /// `Level`, the second question (`1.8`): `New` was answered, so ask where
+    /// the new level sits.
+    ///
+    /// A [`Expect::Number`] prompt, which means the elevation is read in the
+    /// document's display unit and arrives here in metres (`1.7`) — `3000`
+    /// under a millimetre document is a level at 3 m, and `3000mm` is the same
+    /// level, not one 3 km up. The unit is named in the message because that is
+    /// the fact the number depends on, and a negative answer is ordinary: a
+    /// basement is a level below the origin.
+    ///
+    /// The name is resolved for the *message* only. It is read again when the
+    /// level is created, so a `Name=` typed after this question still names the
+    /// level — the option outlives the prompt, and the last write wins.
+    fn ask_level_elevation(&mut self) -> Option<String> {
+        let name = self.new_level_name();
+        let unit = self.state.document.display_unit();
+        let prompt = Prompt::number(format!("Elevation of {name} ({})", unit.abbreviation()));
+        if !self.session.ask(prompt) {
+            log::error!("aurora: the Level elevation prompt could not be asked");
+            self.session.finish();
+        }
+        None
+    }
+
+    /// `Level`, the answer half (`1.8`): the elevation arrived, so add the
+    /// level, end the command, and record.
+    ///
+    /// Apply, then finish, then push — [`App::apply_display_unit`]'s order and
+    /// `F4c`'s primitive, because this change never goes through a tool. The
+    /// level lives in the [`Document`], so the snapshot carries it, one Ctrl+Z
+    /// removes it, a save round-trips it (`persist/doc.rs` encodes the level
+    /// arena) and [`Aurora::is_modified`] counts it — all by construction, and
+    /// none of it re-implemented here.
+    ///
+    /// **A name that a level already answers to is refused**, case-insensitively,
+    /// because `Level=` resolves a typed name through the same prefix match the
+    /// command line uses everywhere: two levels called `Ground` would make
+    /// *both* unnameable, and a datum nothing can be placed on is worse than a
+    /// refused command. Refused now and accepted later is the reversible
+    /// direction (`D12`) — the day levels carry a user-visible id, duplicate
+    /// names stop being ambiguous and this check can go.
+    ///
+    /// Rename, re-elevation and deletion are deliberately not here: each needs
+    /// an answer about what happens to the elements hosted on the level, and
+    /// `D43` already states the re-elevation semantics a later row implements.
+    /// Each arrives as another keyword on this command (`D12`).
+    fn create_level(&mut self, elevation: f64) -> Option<String> {
+        let name = self.new_level_name();
+        if self.level_named(&name) {
+            self.session.finish();
+            return Some(format!(
+                "a level called `{name}` already exists; \
+                 type `Level` again with {NAME}=<another name>"
+            ));
+        }
+        let Some(level) = Level::new(&name, elevation) else {
+            // Unreachable: `Expect::Number` refuses a length that is not finite
+            // in metres, so a non-finite elevation cannot arrive from the
+            // command line. Reported rather than unwrapped, because the one way
+            // it could change is a new answer route.
+            log::error!("aurora: the Level prompt answered a non-finite elevation");
+            self.session.finish();
+            return Some("that elevation is not a number a level can sit at".to_owned());
+        };
+        self.state.document.add_level(level);
+        self.session.finish();
+        self.history.push(&self.state);
+        // Nothing to say: the panel re-reads the list and the new level is in
+        // it — `Aurora::undo`'s reason for staying quiet on success.
+        None
+    }
+
+    /// The name the level being created will carry: what `Name=` set, or a
+    /// minted one.
+    ///
+    /// Trimmed, and an all-blank value counts as unset — the same reading
+    /// `ElementOptions` gives a bare `Level=`, so `Name=` and `Name=   ` mean
+    /// "you choose" rather than naming a level nobody can type.
+    fn new_level_name(&self) -> String {
+        match self.session.option(NAME) {
+            Some(Some(typed)) if !typed.trim().is_empty() => typed.trim().to_owned(),
+            _ => self.minted_level_name(),
+        }
+    }
+
+    /// `Level 1`, `Level 2`, … — the first such name no level answers to.
+    ///
+    /// Revit's convention, and it has to be unique for the same reason
+    /// [`App::create_level`] refuses a duplicate: a minted name that collided
+    /// would be a level the user could not name in `Level=`.
+    ///
+    /// The search is bounded by the pigeonhole principle rather than by a
+    /// guess: among `count + 1` candidates at most `count` can be taken, so one
+    /// of them is always free. The fallback is unreachable and total.
+    fn minted_level_name(&self) -> String {
+        (1..=self.state.document.level_count() + 1)
+            .map(|n| format!("{LEVEL} {n}"))
+            .find(|name| !self.level_named(name))
+            .unwrap_or_else(|| LEVEL.to_owned())
+    }
+
+    /// Whether a level already answers to `name`, ASCII-case-insensitively.
+    ///
+    /// Case-insensitive because that is how `Level=ground` resolves against
+    /// `Ground` — `command/registry.rs`'s `match_prefix` — so `ground` and
+    /// `Ground` are one name as far as the user can tell.
+    fn level_named(&self, name: &str) -> bool {
+        self.state
+            .document
+            .levels()
+            .any(|(_, level)| level.name().eq_ignore_ascii_case(name))
+    }
+
+    /// The document's levels as the `Level` prompt says them: lowest first,
+    /// each with its elevation in the display unit.
+    ///
+    /// Lowest first is [`Document::levels_by_elevation`]'s order, which is what
+    /// a storey selector shows and what a reader means by "the levels" —
+    /// insertion order would put a basement wherever it was typed.
+    fn level_listing(&self) -> String {
+        let unit = self.state.document.display_unit();
+        let levels: Vec<String> = self
+            .state
+            .document
+            .levels_by_elevation()
+            .into_iter()
+            .filter_map(|id| self.state.document.level(id))
+            .map(|level| {
+                format!(
+                    "{} {}",
+                    level.name(),
+                    format_length(level.elevation(), unit)
+                )
+            })
+            .collect();
+        let known = match levels.is_empty() {
+            true => "No levels yet".to_owned(),
+            false => format!("Levels: {}", levels.join(", ")),
+        };
+        format!("{known} — {NEW} adds one, {NAME}=<name> names it")
+    }
+
     /// `SelAll`: select the one drawn object, when there is exactly one (`2.5`).
     ///
     /// The selection holds a single object — `4.1` shaped the boundary so a
@@ -833,8 +1093,124 @@ impl App {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The level row: a plain object, for `ObjectHandle`'s reason (`1.8`)
+//
+// `wasm_api/objects.rs` records the choice in full — a `#[wasm_bindgen] pub
+// struct` crosses as a *class*, a pointer into linear memory with a `free()`
+// owed per row per refresh, and these rows are parked in a reactive list. A
+// plain JavaScript object owes nothing.
+//
+// The cost is the same one `2.1a` recorded: `wasm-bindgen` generates no type
+// for a shape it merely names, so the interface below is hand-written and the
+// object is hand-built, with no compiler between them. What closes that gap is
+// `crate/tests/purity.rs`, which checks containment both ways across the whole
+// boundary — a field declared here and never written, or written and never
+// declared, is a finding — so the pair is checked rather than merely paired.
+// ---------------------------------------------------------------------------
+
+/// The TypeScript the chrome sees for [`LevelSummary`].
+///
+/// Hand-written for the reason `wasm_api/objects.rs` states for `ObjectSummary`
+/// and pinned by the same test: every field named here must be one this file
+/// writes, and every key it writes must be declared here.
+#[wasm_bindgen(typescript_custom_section)]
+const LEVEL_SUMMARY_TS: &str = r#"
+/**
+ * One building level, as the object panel lists it: a plain value, with no
+ * `free()` and nothing to keep alive.
+ *
+ * **The document is what produces this**, so a level typed into the command
+ * line, one restored by an undo and one that arrived in a loaded file are all
+ * here on the same terms.
+ */
+export interface LevelSummary {
+    /**
+     * What the level is called: the name `Level=` resolves against.
+     *
+     * `label` rather than `name`, for the boundary's own vocabulary —
+     * `ObjectSummary.label` is already "what the model calls this thing" — and
+     * because `crate/tests/purity.rs`'s rename self-test perturbs `label` into
+     * `name` on the real source, so a boundary key spelled `name` turns that
+     * test red without saying anything about this file.
+     */
+    readonly label: string;
+    /**
+     * Model-space Z of the datum, in **metres** — not a height above a survey
+     * datum, which is the georeference's business.
+     *
+     * A number rather than a formatted string, like `ObjectSummary.extent` and
+     * for the same reason: which unit to show it in, and to how many decimals,
+     * changes with the document's display unit and is the chrome's business.
+     */
+    readonly elevation: number;
+}
+"#;
+
+#[wasm_bindgen]
+extern "C" {
+    /// One row of the panel's level list: `{name, elevation}`.
+    #[wasm_bindgen(typescript_type = "LevelSummary")]
+    pub type LevelSummary;
+}
+
+impl LevelSummary {
+    /// Build one row. Not a `From`, for `ObjectSummary::new`'s reason: it
+    /// composes two values that are not a pair anywhere else in the crate.
+    fn new(name: &str, elevation: f64) -> Self {
+        let summary = js_sys::Object::new();
+        set_value(&summary, "label", &JsValue::from_str(name));
+        set_value(&summary, "elevation", &JsValue::from_f64(elevation));
+        summary.unchecked_into()
+    }
+}
+
+/// Write one field onto a plain object under construction.
+///
+/// A second copy of `wasm_api/objects.rs`'s helper of the same name, and the
+/// name is load-bearing: `crate/tests/purity.rs` finds the keys the boundary
+/// writes by scanning for calls to the writers it knows, so a differently named
+/// helper would make every field here read as declared-but-never-written. The
+/// copy exists because that one is private to its module and this row owns
+/// neither it nor a shared home for both; hoisting them is a follow-up, not a
+/// widening of this claim.
+fn set_value(object: &js_sys::Object, key: &str, value: &impl AsRef<JsValue>) {
+    let set = js_sys::Reflect::set(object.as_ref(), &JsValue::from_str(key), value.as_ref());
+    debug_assert!(set.is_ok(), "setting `{key}` on a plain object cannot fail");
+    let _ = set;
+}
+
 #[wasm_bindgen]
 impl Aurora {
+    /// Every level in the document, lowest first.
+    ///
+    /// **The list the `Level` command produces into** (`1.8`), and the panel's
+    /// half of it: the command answers whoever typed it, this answers whoever
+    /// is looking at the sidebar. Derived from the document on every call, so
+    /// it covers every way a level can arrive or leave — the command, an undo,
+    /// a loaded file — rather than only the one that created it, which is the
+    /// rule `listObjects` had to be corrected into (`3.7`).
+    ///
+    /// A pull, like every other read here (**D1**): the chrome asks after doing
+    /// something that could have changed the model. One pass over a handful of
+    /// levels, and not something to call per frame.
+    ///
+    /// Ordered by elevation, ties by name — `Document::levels_by_elevation`,
+    /// the order `level.rs` documents as "the order a storey selector shows".
+    /// Sorting in the chrome instead would be a second copy of that rule, and
+    /// the sort key is a model fact.
+    #[wasm_bindgen(js_name = listLevels)]
+    pub fn list_levels(&self) -> Vec<LevelSummary> {
+        let app = self.inner.borrow();
+        let document = &app.state.document;
+        document
+            .levels_by_elevation()
+            .into_iter()
+            .filter_map(|id| document.level(id))
+            .map(|level| LevelSummary::new(level.name(), level.elevation()))
+            .collect()
+    }
+
     /// Submit one line of command input, exactly as typed, and read back the
     /// prompt it left behind.
     ///

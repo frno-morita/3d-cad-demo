@@ -16,7 +16,12 @@ import {
 // the generator would be a second copy of an ABI (D44's lesson, in miniature):
 // rename a field in Rust and this import fails, a hand-written interface would
 // not.
-import type { ObjectHandle, ObjectSummary, PromptState } from "../../../pkg/aurora.js";
+import type {
+  LevelSummary,
+  ObjectHandle,
+  ObjectSummary,
+  PromptState,
+} from "../../../pkg/aurora.js";
 // `PromptKey` and `PromptMode` are `wasm-bindgen` enums, so unlike the two
 // above they are needed as *values*: `PromptKey.Escape` is what `commandKey`
 // takes. Imported from the same module for the same reason, and it costs
@@ -62,6 +67,23 @@ export interface ObjectEntry {
    */
   id: ObjectHandle;
   kind: string;
+  detail: string;
+}
+
+/**
+ * A building level as the UI lists it (`1.8`).
+ *
+ * `elevation` stays a **number in metres**, the core's own storage unit, and is
+ * formatted for display beside it: the panel re-renders when the display unit
+ * changes, so baking the unit into the string here would be the same staleness
+ * `ObjectEntry.detail` avoids by being rebuilt on every refresh.
+ */
+export interface LevelEntry {
+  /** The level's name — what `Level=` resolves against in the command line. */
+  name: string;
+  /** Model-space Z of the datum, in metres. */
+  elevation: number;
+  /** The elevation as the panel shows it: converted, trimmed, unit suffixed. */
   detail: string;
 }
 
@@ -677,6 +699,16 @@ export class AuroraState {
    */
   wireframe = $state(false);
   objects = $state<ObjectEntry[]>([]);
+  /**
+   * The document's levels, lowest first (`1.8`).
+   *
+   * A mirror of `listLevels()`, re-read on every model change like `objects`
+   * and never appended to by whatever created a level: the typed `Level`
+   * command, an undo of one, and a loaded file all put levels in the document,
+   * and asking the core is what makes the panel see all three. The order is the
+   * core's (`levels_by_elevation`), so nothing here sorts.
+   */
+  levels = $state<LevelEntry[]>([]);
   /**
    * The selected object's handle, or `undefined` when nothing is selected.
    *
@@ -1731,9 +1763,12 @@ export class AuroraState {
   #afterModelChange(): void {
     // Unit before objects: the extent strings bake the unit in, so a `Units`
     // command (or an undo of one) must re-read the unit first or the list
-    // formats one refresh behind.
+    // formats one refresh behind. The level list is formatted the same way and
+    // is refreshed here for the same reason it is refreshed at all — `Level`,
+    // an undo and a load each change it, and none of them tells the panel.
     this.refreshDisplayUnit();
     this.refreshObjects();
+    this.refreshLevels();
     // The selection rides every one of these paths too: a click selects, a
     // typed command can select (`SelAll`) or delete the selected object, undo
     // can drop one, a load replaces it, and a finished drag re-seats it onto
@@ -1783,6 +1818,26 @@ export class AuroraState {
       id: summary.id,
       kind: capitalize(summary.label),
       detail: extentText(summary.extent, this.displayUnit, this.displayUnitScale),
+    }));
+  }
+
+  /**
+   * Re-read the level list from the core (`1.8`).
+   *
+   * The document is the source, for `refreshObjects`'s reason: a level arrives
+   * by the typed `Level` command, by an undo that brought one back, or in a
+   * loaded file, and a list appended to at creation time would be blind to two
+   * of the three.
+   */
+  refreshLevels(): void {
+    const summaries: LevelSummary[] = this.#aurora?.listLevels() ?? [];
+    this.levels = summaries.map((summary) => ({
+      // `label` is the boundary's word for "what the model calls this"; the
+      // panel's word for a level is its name, and the level's name is what it
+      // is (`LevelSummary` says why the field is spelled the other way).
+      name: summary.label,
+      elevation: summary.elevation,
+      detail: lengthText(summary.elevation, this.displayUnit, this.displayUnitScale),
     }));
   }
 
@@ -1838,6 +1893,19 @@ function extentText(extent: Float64Array, unit: string, scale: number): string {
   const [x = 0, y = 0, z = 0] = extent;
   if (x === 0 && y === 0 && z === 0) return "";
   return `${fmt(x / scale)} x ${fmt(y / scale)} x ${fmt(z / scale)} ${unit}`;
+}
+
+/**
+ * One stored length as the panel shows it: a level's elevation (`1.8`).
+ *
+ * The core hands over metres and the chrome converts, for `extentText`'s
+ * reason — the unit is a display fact, and dividing by `scale` here is the one
+ * piece of unit arithmetic this layer may do. Negative elevations are ordinary
+ * (a basement sits below the origin) and `-0` prints as `0`, which is what
+ * `String(-0)` already gives.
+ */
+function lengthText(metres: number, unit: string, scale: number): string {
+  return `${fmt(metres / scale)} ${unit}`;
 }
 
 /**

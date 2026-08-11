@@ -130,6 +130,45 @@
 
   <Separator />
 
+  <!--
+    Levels (`1.8`). Read-only, and deliberately so: the producer is the typed
+    `Level` command, which is where the naming (`Name=`) and the elevation
+    (in the display unit) are answered. A rename, a re-elevation or a delete
+    each need an answer about the elements hosted on the level, so none of them
+    is a button here yet.
+
+    The list is the core's, in the core's order (lowest first), so the empty
+    state names the command rather than offering a control the model has no
+    semantics for.
+  -->
+  <div class="space-y-1">
+    <div class="flex items-baseline justify-between">
+      <h2 class="text-sm font-medium">Levels</h2>
+      <span class="text-muted-foreground font-mono text-xs">{aurora.levels.length}</span>
+    </div>
+    {#if aurora.levels.length === 0}
+      <p class="text-muted-foreground text-xs">
+        No levels yet. Type <code class="font-mono">Level</code> in the command line to add one.
+      </p>
+    {:else}
+      <ul class="space-y-1">
+        <!--
+          Keyed on the name, which is what the user typed and what `Level=`
+          resolves against; the command refuses a duplicate name for exactly
+          that reason, so it is unique for as long as this list is rendered.
+        -->
+        {#each aurora.levels as level (level.name)}
+          <li class="bg-muted/40 flex items-baseline justify-between rounded-md px-2 py-1.5 text-xs">
+            <span class="font-medium">{level.name}</span>
+            <span class="text-muted-foreground font-mono text-[11px]">{level.detail}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+
+  <Separator />
+
   <div class="space-y-1">
     <div class="flex items-baseline justify-between">
       <h2 class="text-sm font-medium">Objects</h2>

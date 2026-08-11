@@ -983,6 +983,23 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
         `SolidId`; and the `add_*`/`clearObjects` paths rebase the ring, because
         they change `state.topology` without taking a record. See the `1.5`
         section.
+  - [x] **`1.8` levels get a producer** — `wasm_api/commands.rs`,
+        `state.svelte.ts`, `ObjectPanel.svelte`. Done 2026-08-11.
+        `Document::add_level` had no caller outside its own tests since `0.6`,
+        so every `Level=Ground` a minting tool advertised resolved against an
+        empty list. A typed `Level` command in `1.6`'s `Units` shape now lists
+        the document's levels in its prompt and creates one from a name and an
+        elevation — `crate/src/wasm_api/commands.rs#fn ask_level` and
+        `crate/src/wasm_api/commands.rs#fn create_level`, one `History::push`
+        each, so a level undoes and a save round-trips it with nothing new in
+        `persist`. The name arrives as `Name=` because a `Prompt` cannot ask
+        for free text, and an unnamed one is minted `Level 1`, `Level 2`, …;
+        the elevation is an `Expect::Number` prompt, so it reads in the display
+        unit (`1.7`) and a basement is a negative answer. The panel lists them
+        lowest first from `listLevels`
+        (`src/lib/components/ObjectPanel.svelte#Levels`), read-only: rename,
+        re-elevation and deletion each need an occupancy answer and arrive as
+        further keywords (`D12`). See `PLAN.d/1.8.md`.
 - [x] `src/lib/components/CommandLine.svelte` — docked top (Rhino convention).
       Done 2026-08-08 (`1.3`): the boundary plus a line the user can type into.
       The autocomplete dropdown, ArrowUp history, clickable option chips and
