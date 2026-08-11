@@ -7,6 +7,7 @@
 
 pub mod draw;
 pub mod objects;
+pub mod overlay;
 pub mod primitives;
 pub mod seed;
 pub mod triangulate;

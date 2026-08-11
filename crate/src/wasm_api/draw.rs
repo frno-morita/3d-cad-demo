@@ -40,10 +40,12 @@
 
 use glam::DVec3;
 
+use crate::camera::Projection;
 use crate::command::acquire::{marker_ring, screen_axes};
 use crate::geometry::draw::{self as model_draw, Frame};
+use crate::geometry::overlay::{digest_curves, digest_selection, Digest, OverlayKey};
 use crate::geometry::OverlayDepth;
-use crate::gumball::Axis;
+use crate::gumball::{Axis, Handle, HandleKind};
 use crate::model::DrawnCurveId;
 use crate::scene::ObjectId;
 
@@ -126,6 +128,31 @@ fn axis_color(axis: Axis) -> [f32; 4] {
     }
 }
 
+/// The highlighted handle as one number, for [`App::overlay_key`] (`PERF-1`).
+///
+/// Two `match`es rather than a cast, for [`axis_color`]'s reason one level on: a
+/// [`HandleKind`] added later stops this compiling, where a discriminant cast
+/// would have silently given the new kind an old number — and a widget whose
+/// highlight moved to a handle the key calls the same one is a highlight that
+/// does not appear until something else changes.
+const fn handle_word(handle: Option<Handle>) -> u64 {
+    let Some(handle) = handle else {
+        return 0;
+    };
+    let kind = match handle.kind() {
+        HandleKind::Translate => 1,
+        HandleKind::PlanarTranslate => 2,
+        HandleKind::Rotate => 3,
+        HandleKind::Scale => 4,
+    };
+    let axis = match handle.axis() {
+        Axis::X => 1,
+        Axis::Y => 2,
+        Axis::Z => 3,
+    };
+    kind * 8 + axis
+}
+
 impl App {
     /// Make the GPU scene match `self.solids`.
     ///
@@ -156,22 +183,27 @@ impl App {
         );
     }
 
-    /// Refill the renderer's overlay for the frame about to be drawn.
+    /// Refill the renderer's overlay for the frame about to be drawn — **unless
+    /// every producer's input is the one it was built from** (`PERF-1`).
     ///
-    /// **Rebuilt from scratch every frame, and deliberately not cached.** The
-    /// overlay is one buffer shared by every producer the roadmap names —
-    /// wireframe, selection outline, gumball, snap markers — and only a full
-    /// rebuild keeps that composition honest: a cache would need to know when
-    /// *any* of them changed, and `Topology` carries no revision stamp to hang
-    /// that on. What this does read is the mesh `TessCache` already holds, in
-    /// the same frame `sync_scene` obtained it, so there is no second copy of
-    /// the geometry and nothing that can go stale independently.
+    /// **Rebuilt from scratch, never patched.** The overlay is one buffer shared
+    /// by every producer the roadmap names — wireframe, selection outline,
+    /// gumball, snap markers — and only a full rebuild keeps that composition
+    /// honest. The stamp added by `PERF-1` decides *whether* to rebuild and
+    /// never *what* the rebuild composes, so a sixth producer is still one call
+    /// added below plus its inputs added to [`App::overlay_key`], and nothing
+    /// here holds a line from a previous frame. What this reads is the mesh
+    /// `TessCache` already holds, in the same frame `sync_scene` obtained it, so
+    /// there is no second copy of the geometry and nothing that can go stale
+    /// independently.
     ///
-    /// The cost is one [`MeshData::edges`](crate::geometry::MeshData::edges)
-    /// pass per drawn solid per frame, and it is paid only while the toggle is
-    /// on. If that ever shows up in a profile, the answer is a revision stamp on
-    /// `Topology` — `PERF-1` on the board — and since `TOOL-56` it lands in the
-    /// producers, which are host-testable, rather than in a wasm-gated body.
+    /// **The cost it removes** is one
+    /// [`MeshData::edges`](crate::geometry::MeshData::edges) pass — a hash map
+    /// over every triangle, then a sort — per drawn solid per frame, plus two
+    /// overlay vertices per boundary edge. At the roadmap's thousands of objects
+    /// that is an O(triangles) CPU pass at 60 Hz with the wireframe on and the
+    /// user doing nothing. What is left on an idle frame is the key: two `u64`
+    /// comparisons and a digest of the drawn curves' points.
     ///
     /// **The producers are separate calls and the clear is not one of them.**
     /// There are five now — the wireframe view mode, the document's drawn curves
@@ -193,6 +225,13 @@ impl App {
     /// leaving the colour to submission order would make it depend on which
     /// producer a later row happens to add a call before.
     pub(super) fn rebuild_overlay(&mut self) {
+        let key = self.overlay_key();
+        if !self.renderer.overlay_built.needs_work(&key) {
+            // Every producer would draw exactly what is already in the buffer.
+            // Returning *before* the clear is the whole skip: the lines from the
+            // frame that key was built for are still there and still current.
+            return;
+        }
         // Unconditionally, before any producer runs: the previous frame's lines
         // are still in there, so a producer that returns early would otherwise
         // leave its last frame on screen after it stopped drawing.
@@ -205,6 +244,100 @@ impl App {
         // class: it is the one overlay the user aims a pointer at, and a rubber
         // band drawn across a handle would hide the thing being grabbed.
         self.draw_gumball();
+        // After the producers, never before: a key recorded first would claim
+        // the composition happened if one of them panicked or an early return
+        // was added between the two.
+        self.renderer.overlay_built.done(key);
+    }
+
+    /// Everything the five producers above read, as one comparable value
+    /// (`PERF-1`).
+    ///
+    /// **The list below is the contract, and it is the thing to extend when a
+    /// producer is added or an existing one learns to read something new.** An
+    /// input left out of it is an overlay frozen on screen while the state
+    /// behind it moves — the failure this whole mechanism can produce, and the
+    /// reason each entry says which producer wants it.
+    ///
+    /// The split follows the producers' own: what the document holds is folded
+    /// by [`crate::geometry::overlay`], which is host-tested, and what the
+    /// *session* holds — pointer, camera, widget — is folded here, because those
+    /// are the fields this boundary owns.
+    ///
+    /// Three of the inputs are covered without being read at all, by a stamp on
+    /// the type that owns them:
+    ///
+    /// * every line derived from geometry, by
+    ///   [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision);
+    /// * every placement, colour, visibility and object arrival or departure, by
+    ///   [`ObjectStore::object_revision`](crate::geometry::objects::ObjectStore::object_revision)
+    ///   — which is also what covers [`DocumentSolid::transform`], since
+    ///   `App::move_object` writes the derived placement into the store in the
+    ///   same statement it writes the entry;
+    /// * the gumball's own frame, which is a function of the selection, those
+    ///   placements, the CPlane and the pixel ratio — all of them below or in a
+    ///   stamp — so the widget is keyed without being built.
+    ///
+    /// Not included, deliberately: the [`Tolerance`](crate::kernel::tol::Tolerance),
+    /// which no producer's *output* depends on (the meshes it built are already
+    /// in the cache and are not rebuilt by a frame), and `z_near`/`z_far`, which
+    /// move nothing on the CPU side of an overlay line.
+    fn overlay_key(&self) -> OverlayKey {
+        let mut digest = Digest::new();
+
+        // --- the model half (`geometry::overlay`) ---
+        // Drawn curves: `draw_curves`, and the one producer input with no
+        // revision stamp behind it.
+        digest_curves(&mut digest, &self.state.document);
+        // Selection: it decides which producer owns a solid's edges and what
+        // colour a curve is drawn in, so it changes the picture with nothing in
+        // the document moving.
+        let selected_objects: Vec<ObjectId> = self.selected_objects().collect();
+        let selected_curves: Vec<DrawnCurveId> =
+            self.selected_curves.iter(self.selected_curve).collect();
+        digest_selection(&mut digest, &selected_objects, &selected_curves);
+        // The render origin every producer subtracts. A move re-points every
+        // line in the frame.
+        digest.vec3(self.meshes.origin().offset());
+
+        // --- the session half ---
+        // `draw_wireframe`'s view mode.
+        digest.bool(self.wireframe);
+        // The camera: `draw_preview` and `draw_gumball` size and orient
+        // themselves through it (`pixels_per_metre_at`, `screen_axes`,
+        // `world_per_pixel`). Field by field rather than through a composed
+        // matrix, so what the key covers is legible — and so a field added to
+        // `OrbitCamera` shows up here as a hole rather than as a matrix that
+        // quietly stopped being total.
+        digest.vec3(self.camera.target);
+        digest.f64(self.camera.yaw);
+        digest.f64(self.camera.pitch);
+        digest.f64(self.camera.distance);
+        digest.f64(self.camera.fov_y);
+        digest.bool(matches!(self.camera.projection, Projection::Perspective));
+        // The viewport and the pixel ratio: both glyphs are a constant number of
+        // *screen* pixels, converted per frame through the height.
+        digest.f64(self.viewport_px.0);
+        digest.f64(self.viewport_px.1);
+        digest.f64(self.acquire.device_pixel_ratio());
+        // `draw_preview`: the point under the pointer, whether it snapped (the
+        // marker), and the point the rubber band stretches from.
+        digest.opt_vec3(self.preview.map(|preview| preview.point()));
+        digest.bool(self.preview.is_some_and(|preview| preview.is_snapped()));
+        digest.opt_vec3(self.session.last_point());
+        // `draw_gumball`: the CPlane it is oriented to, and the handle drawn
+        // highlighted.
+        let cplane = self.session.cplane();
+        digest.vec3(cplane.origin());
+        digest.vec3(cplane.x_axis());
+        digest.vec3(cplane.z_axis());
+        digest.u64(handle_word(self.active_handle()));
+
+        OverlayKey::new(
+            self.state.topology.topology_revision(),
+            self.scene.object_revision(),
+            digest,
+        )
     }
 
     /// Outline every drawn solid with its face-boundary edges, if the view mode

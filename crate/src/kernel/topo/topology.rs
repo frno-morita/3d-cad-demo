@@ -56,7 +56,7 @@ impl FaceUse {
 pub type EdgeAdjacency = BTreeMap<EdgeId, Vec<FaceUse>>;
 
 /// Every topological entity in a document, in six generational arenas.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Topology {
     vertices: Arena<VertexId, Vertex>,
     edges: Arena<EdgeId, Edge>,
@@ -64,6 +64,30 @@ pub struct Topology {
     faces: Arena<FaceId, Face>,
     shells: Arena<ShellId, Shell>,
     solids: Arena<SolidId, Solid>,
+    /// Bumped by every mutation that lands (`PERF-1`). See
+    /// [`Topology::topology_revision`].
+    topology_revision: u64,
+}
+
+/// **Content, not provenance**: two topologies holding the same six arenas are
+/// equal whatever their [`revision`](Topology::topology_revision) says.
+///
+/// Hand-written rather than derived for exactly that reason. A decoded document
+/// (`from_arenas`, revision 0) must compare equal to the one it was saved from
+/// (revision *n*), and `F3b`'s "is this modified?" is a
+/// [`Snapshot`](crate::command::history::Snapshot) comparison that would
+/// otherwise report every loaded file dirty. The stamp answers "did this change
+/// since I last looked at *this* value", which is a question about one instance
+/// over time, not about two values.
+impl PartialEq for Topology {
+    fn eq(&self, other: &Self) -> bool {
+        self.vertices == other.vertices
+            && self.edges == other.edges
+            && self.loops == other.loops
+            && self.faces == other.faces
+            && self.shells == other.shells
+            && self.solids == other.solids
+    }
 }
 
 impl Topology {
@@ -76,11 +100,52 @@ impl Topology {
             faces: Arena::new(),
             shells: Arena::new(),
             solids: Arena::new(),
+            topology_revision: 0,
         }
+    }
+
+    /// How many mutations this topology has accepted (`PERF-1`).
+    ///
+    /// **A change detector for one instance over time, and nothing else.** Every
+    /// builder that inserts, and every deletion that removes, bumps it; a
+    /// *refused* call does not, because nothing downstream of it changed. So a
+    /// consumer that remembers the number it last saw learns "the geometry I
+    /// derived from is still the geometry you hold" in O(1), which is what lets
+    /// an idle frame skip work proportional to the model — the whole of
+    /// `PERF-1`.
+    ///
+    /// **Three things it deliberately is not.**
+    ///
+    /// - **Not a comparison between two topologies.** Numbers from different
+    ///   instances mean nothing to each other: [`Topology::new`] starts every
+    ///   one at 0, and a restored undo snapshot carries the number its clone was
+    ///   taken at. That is why [`PartialEq`] ignores it.
+    /// - **Not a per-solid signal.** It says *something* changed, never what, so
+    ///   it cannot drive [`TessCache::invalidate`](crate::kernel::tess::TessCache::invalidate),
+    ///   whose caller must still name the solid it edited.
+    /// - **Not persisted.** It describes this session's edits, not the document;
+    ///   `F1` stores geometry, and a decoder's `from_arenas` starts at 0.
+    ///
+    /// Named `topology_revision` rather than `revision` because a `Document`
+    /// revision — the same shape one level up, for `adopt_document_solids`'s own
+    /// per-command scan — is the extension this leaves room for (**D12**), and
+    /// the two will be read side by side in one key.
+    ///
+    /// Wrapping: at one mutation per nanosecond a `u64` takes 584 years to wrap,
+    /// and a wrap costs one needless rebuild rather than a panic.
+    pub const fn topology_revision(&self) -> u64 {
+        self.topology_revision
+    }
+
+    /// Record that something changed. Called by every mutation that lands, and
+    /// by nothing else — see [`Topology::topology_revision`].
+    fn bump(&mut self) {
+        self.topology_revision = self.topology_revision.wrapping_add(1);
     }
 
     /// Add a vertex at `point`.
     pub fn add_vertex(&mut self, point: DVec3, name: PersistentName) -> VertexId {
+        self.bump();
         self.vertices.insert(Vertex::new(point, name))
     }
 
@@ -99,6 +164,7 @@ impl Topology {
         if !self.vertices.contains(start) || !self.vertices.contains(end) {
             return None;
         }
+        self.bump();
         Some(self.edges.insert(Edge::new(start, end, curve, name)))
     }
 
@@ -110,6 +176,7 @@ impl Topology {
         if uses.is_empty() || !uses.iter().all(|u| self.edges.contains(u.edge())) {
             return None;
         }
+        self.bump();
         Some(self.loops.insert(Loop::new(uses)))
     }
 
@@ -137,6 +204,7 @@ impl Topology {
         if !seen.iter().all(|id| self.loops.contains(*id)) {
             return None;
         }
+        self.bump();
         Some(
             self.faces
                 .insert(Face::new(surface, orientation, outer, inners, name)),
@@ -155,6 +223,7 @@ impl Topology {
         {
             return None;
         }
+        self.bump();
         Some(self.shells.insert(Shell::new(faces)))
     }
 
@@ -177,6 +246,7 @@ impl Topology {
         if !seen.iter().all(|id| self.shells.contains(*id)) {
             return None;
         }
+        self.bump();
         Some(self.solids.insert(Solid::new(outer, voids, name)))
     }
 
@@ -273,6 +343,9 @@ impl Topology {
             faces,
             shells,
             solids,
+            // A fresh instance, so a fresh stamp: the number counts *this*
+            // value's edits and is not part of what was stored (`PERF-1`).
+            topology_revision: 0,
         }
     }
 
@@ -298,9 +371,12 @@ impl Topology {
     ///   is in neither set. Collecting those is the same mark phase with a
     ///   different subtrahend (everything, less everything reachable), and it is
     ///   additive.
-    /// - **It does not stamp a revision.** Deletion is a mutation
-    ///   [`TessCache`](crate::kernel::tess::TessCache) cannot observe, so a
-    ///   caller that deletes a solid must invalidate that solid's mesh itself.
+    /// - **Its revision bump does not name the solid.** Deletion moves
+    ///   [`Topology::topology_revision`] like every other mutation, and that is
+    ///   all it says: `PERF-1`'s stamp reports *that* the topology changed, never
+    ///   which entity, so a caller that deletes a solid must still call
+    ///   [`TessCache::invalidate`](crate::kernel::tess::TessCache::invalidate)
+    ///   for it.
     ///
     /// The cost is O(live topology) rather than O(deleted), because the other
     /// roots are re-walked on every call. That is the price of holding no state;
@@ -310,6 +386,7 @@ impl Topology {
         if !self.solids.contains(solid) {
             return false;
         }
+        self.bump();
         let target = Root::Solid(solid);
         let doomed = self.reachable_from(std::iter::once(target));
         let kept = self.reachable_from(self.roots().filter(|&root| root != target));
@@ -444,6 +521,7 @@ impl Topology {
     #[cfg(test)]
     pub(crate) fn remove_for_test(&mut self, target: crate::kernel::topo::validate::EntityRef) {
         use crate::kernel::topo::validate::EntityRef;
+        self.bump();
         match target {
             EntityRef::Vertex(id) => {
                 self.vertices.remove(id);
@@ -1467,6 +1545,131 @@ mod tests {
             counts(&topo),
             [0; 6],
             "a dead handle contributes nothing and stops nothing"
+        );
+    }
+
+    /// The stamp's whole contract (`PERF-1`): **every mutation that lands moves
+    /// it, and nothing else does.** A consumer that skips work while the number
+    /// holds still is correct exactly to the extent this is true, so it is
+    /// asserted over every builder rather than over one.
+    #[test]
+    fn every_mutation_that_lands_moves_the_revision() {
+        let mut topo = Topology::new();
+        let start = topo.topology_revision();
+
+        let moved = |topo: &Topology, last: &mut u64, what: &str| {
+            assert_ne!(
+                topo.topology_revision(),
+                *last,
+                "{what} changed the topology and left the stamp behind"
+            );
+            *last = topo.topology_revision();
+        };
+
+        let mut last = start;
+        let (a, b) = two_vertices(&mut topo);
+        moved(&topo, &mut last, "add_vertex");
+
+        let curve = Curve::Line(Line3::new(DVec3::ZERO, DVec3::X));
+        let edge = topo.add_edge(a, b, curve, body()).expect("live vertices");
+        moved(&topo, &mut last, "add_edge");
+
+        let cycle = topo
+            .add_loop(vec![EdgeUse::new(edge, Orientation::Forward)])
+            .expect("live edge");
+        moved(&topo, &mut last, "add_loop");
+
+        let face = topo
+            .add_face(plane_xy(), Orientation::Forward, cycle, vec![], body())
+            .expect("live loop");
+        moved(&topo, &mut last, "add_face");
+
+        let shell = topo.add_shell(vec![face]).expect("live face");
+        moved(&topo, &mut last, "add_shell");
+
+        let solid = topo.add_solid(shell, vec![], body()).expect("live shell");
+        moved(&topo, &mut last, "add_solid");
+
+        assert!(topo.remove_solid(solid));
+        moved(&topo, &mut last, "remove_solid");
+
+        // A read is not a mutation, and neither is a traversal that allocates.
+        let _ = topo.solids().len();
+        let _ = topo.vertex(a);
+        assert_eq!(
+            topo.topology_revision(),
+            last,
+            "reading the topology moved the stamp"
+        );
+    }
+
+    /// The other half of the contract: a **refused** builder changed nothing, so
+    /// a consumer keyed on the stamp must not be told to rebuild. Cheap to get
+    /// wrong — bumping at the top of each builder would compile and would make
+    /// every rejected caller bug cost a frame's work.
+    #[test]
+    fn a_refused_mutation_leaves_the_revision_alone() {
+        use crate::kernel::topo::handle::TopoHandle;
+
+        let mut topo = Topology::new();
+        let (a, _) = two_vertices(&mut topo);
+        let before = topo.topology_revision();
+
+        let stranger = VertexId::from_entity(EntityId::new(999, 0));
+        let curve = Curve::Line(Line3::new(DVec3::ZERO, DVec3::X));
+        assert!(topo.add_edge(stranger, a, curve, body()).is_none());
+        assert!(topo.add_loop(vec![]).is_none());
+        assert!(topo.add_shell(vec![]).is_none());
+        assert!(!topo.remove_solid(SolidId::from_entity(EntityId::new(4, 0))));
+
+        assert_eq!(
+            topo.topology_revision(),
+            before,
+            "a call that changed nothing must not cost a rebuild"
+        );
+    }
+
+    /// The stamp is **provenance, not content** — so equality ignores it, and a
+    /// clone keeps it. Both halves matter: `F3b` compares a saved `Snapshot`
+    /// against the live one to answer "modified?", and a decoded document
+    /// (`from_arenas`, stamp 0) must compare equal to the topology it was saved
+    /// from, or every loaded file would report unsaved changes.
+    #[test]
+    fn equality_is_content_and_ignores_the_revision() {
+        let (built, _) = box_solid(1.0, 1.0, 1.0);
+        // The decoder's route, exactly: the six arenas as they were stored,
+        // handed over without replaying a single builder — so the stamp of the
+        // value that comes back is 0 while the one it was taken from is deep
+        // into its session's edits.
+        let decoded = Topology::from_arenas(
+            built.vertices().clone(),
+            built.edges().clone(),
+            built.loops().clone(),
+            built.faces().clone(),
+            built.shells().clone(),
+            built.solids().clone(),
+        );
+
+        assert_eq!(
+            decoded.topology_revision(),
+            0,
+            "a fresh value, a fresh stamp"
+        );
+        assert_ne!(
+            built.topology_revision(),
+            decoded.topology_revision(),
+            "the builders must be visible to a consumer watching the stamp"
+        );
+        assert!(
+            built == decoded,
+            "the same six arenas are the same topology, whatever their histories"
+        );
+
+        let copy = built.clone();
+        assert_eq!(
+            copy.topology_revision(),
+            built.topology_revision(),
+            "a clone is the same value at the same point in its history"
         );
     }
 }

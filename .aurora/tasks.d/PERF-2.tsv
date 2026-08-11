@@ -1,0 +1,1 @@
+PERF-2	9	PERF-1	crate/src/model/document.rs,crate/src/geometry/overlay.rs,crate/src/wasm_api/draw.rs	Document gains a revision stamp so the frame key stops digesting every drawn curve point: measured 10.7us per idle frame at 50 curves against PERF-1's 30ns stamps-only floor; brief in PLAN.d

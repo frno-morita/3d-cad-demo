@@ -49,6 +49,7 @@ use glam::{DMat4, DVec3};
 use web_sys::HtmlCanvasElement;
 
 use crate::camera::OrbitCamera;
+use crate::geometry::overlay::{FrameCache, OverlayKey, UniformKey};
 use crate::geometry::{primitives, OverlayLines};
 use crate::kernel::tess::RenderOrigin;
 use crate::scene::{vertex_attributes, vertex_layout, GpuMesh, RenderPlacement, Scene};
@@ -138,6 +139,22 @@ pub struct Renderer {
     /// frame; `render` uploads whatever it finds. Public because the producers
     /// (tool previews, selection, the gumball) live outside the renderer.
     pub overlay: OverlayLines,
+
+    /// What the lines now in [`Renderer::overlay`] were produced from, written
+    /// by the producers' caller (`PERF-1`). Public for the same reason
+    /// `overlay` is: composition lives at the boundary, and this is the
+    /// composition's record of its own last frame.
+    pub overlay_built: FrameCache<OverlayKey>,
+    /// What was last copied into `overlay_buffer`. A second cache over the same
+    /// key rather than a flag beside the first, because the two costs are
+    /// independent: a rebuild that produced identical lines still has to be
+    /// uploaded if a capacity growth threw the buffer away, and an unchanged
+    /// overlay must not be copied again just because a frame ran.
+    overlay_uploaded: FrameCache<OverlayKey>,
+    /// What the per-object uniform slots were last written from (`PERF-1`).
+    /// Every value in them is derived from the scene's objects and the render
+    /// origin, so when neither moved the whole write loop is skippable.
+    object_uniforms: FrameCache<UniformKey>,
 
     /// Ground quad carrying the procedural grid.
     ground: GpuMesh,
@@ -420,6 +437,9 @@ impl Renderer {
             overlay_buffer,
             overlay_capacity: INITIAL_OVERLAY_CAPACITY,
             overlay: OverlayLines::new(),
+            overlay_built: FrameCache::new(),
+            overlay_uploaded: FrameCache::new(),
+            object_uniforms: FrameCache::new(),
             ground,
         })
     }
@@ -467,6 +487,10 @@ impl Renderer {
         self.object_buffer = buffer;
         self.object_bind_group = bind_group;
         self.object_capacity = capacity;
+        // The old buffer's contents did not move into the new one: what the
+        // slots hold is now nothing, whatever the scene's stamp still says
+        // (`PERF-1`).
+        self.object_uniforms.invalidate();
     }
 
     /// Grow the overlay vertex buffer when a frame outgrows it. Capacity only
@@ -478,6 +502,8 @@ impl Renderer {
         let capacity = needed.next_power_of_two();
         self.overlay_buffer = create_overlay_buffer(&self.device, capacity);
         self.overlay_capacity = capacity;
+        // A fresh buffer holds no lines; see `ensure_object_capacity`.
+        self.overlay_uploaded.invalidate();
     }
 
     /// Draw one frame, with `origin` the render origin its vertex data was
@@ -523,60 +549,89 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
-        // The ground quad is built about the *model* origin, so its placement is
-        // where the offset shows up in a transform: `translate(-offset)` puts
-        // model z = 0 at render z = 0. Expressed as the narrowing it is, rather
-        // than as a matrix that happens to carry the right sign.
-        let ground_placement = RenderPlacement::from_model(origin, DMat4::IDENTITY);
-        self.queue.write_buffer(
-            &self.object_buffer,
-            GROUND_SLOT * self.object_stride,
-            bytemuck::bytes_of(&ObjectData::new(ground_placement.matrix(), [1.0; 4])),
-        );
-        // The overlay slot stays the identity: overlay positions arrive in render
-        // space (see `OVERLAY_SLOT`).
-        self.queue.write_buffer(
-            &self.object_buffer,
-            OVERLAY_SLOT * self.object_stride,
-            bytemuck::bytes_of(&ObjectData::new(DMat4::IDENTITY, [1.0; 4])),
-        );
-        // Slot = position in the walk; see `FIRST_OBJECT_SLOT`. The draw loop
-        // below enumerates the same iterator, so the two agree by construction
-        // rather than by both happening to skip the same objects.
-        for (position, (_, object, _)) in scene.draw_order().enumerate() {
-            // Already a render-space placement; see the module header.
-            let slot = (position as u64 + FIRST_OBJECT_SLOT) * self.object_stride;
+        // **Every per-object slot below is a function of the scene's objects and
+        // the render origin, so an unchanged pair is an unchanged buffer**
+        // (`PERF-1`). The uniform buffer is persistent, so what was written last
+        // frame is still in it — the write is not the frame's state, it is how
+        // the frame's state gets there. Skipping the loop when nothing moved is
+        // what stops an idle frame paying one `write_buffer` per object at
+        // 60 Hz; the *draw* loop below still runs, because a draw call is not a
+        // cache.
+        let uniform_key = UniformKey::new(scene.object_revision(), origin);
+        if self.object_uniforms.needs_work(&uniform_key) {
+            // The ground quad is built about the *model* origin, so its placement
+            // is where the offset shows up in a transform: `translate(-offset)`
+            // puts model z = 0 at render z = 0. Expressed as the narrowing it is,
+            // rather than as a matrix that happens to carry the right sign.
+            let ground_placement = RenderPlacement::from_model(origin, DMat4::IDENTITY);
             self.queue.write_buffer(
                 &self.object_buffer,
-                slot,
-                bytemuck::bytes_of(&ObjectData::new(
-                    object.placement.matrix(),
-                    // Already linear: `DisplayMirror` converted it from the
-                    // element's sRGB bytes (`2.3`, D51), so nothing here decodes
-                    // a colour space.
-                    object.display.color(),
-                )),
+                GROUND_SLOT * self.object_stride,
+                bytemuck::bytes_of(&ObjectData::new(ground_placement.matrix(), [1.0; 4])),
             );
+            // The overlay slot stays the identity: overlay positions arrive in
+            // render space (see `OVERLAY_SLOT`).
+            self.queue.write_buffer(
+                &self.object_buffer,
+                OVERLAY_SLOT * self.object_stride,
+                bytemuck::bytes_of(&ObjectData::new(DMat4::IDENTITY, [1.0; 4])),
+            );
+            // Slot = position in the walk; see `FIRST_OBJECT_SLOT`. The draw loop
+            // below enumerates the same iterator, so the two agree by construction
+            // rather than by both happening to skip the same objects.
+            for (position, (_, object, _)) in scene.draw_order().enumerate() {
+                // Already a render-space placement; see the module header.
+                let slot = (position as u64 + FIRST_OBJECT_SLOT) * self.object_stride;
+                self.queue.write_buffer(
+                    &self.object_buffer,
+                    slot,
+                    bytemuck::bytes_of(&ObjectData::new(
+                        object.placement.matrix(),
+                        // Already linear: `DisplayMirror` converted it from the
+                        // element's sRGB bytes (`2.3`, D51), so nothing here decodes
+                        // a colour space.
+                        object.display.color(),
+                    )),
+                );
+            }
+            self.object_uniforms.done(uniform_key);
         }
 
         // Overlay lines, rewritten into the persistent buffer. The two depth
         // classes go in back to back so each is one contiguous draw range.
+        //
+        // Skipped on the same principle as the uniforms above: the buffer keeps
+        // what it was given, so the copy is owed only when the lines differ from
+        // the ones already there. `overlay_built` is the producers' own record
+        // of what they last composed (`rebuild_overlay`); `None` means nothing
+        // has claimed a key for these lines, and an unkeyed overlay is uploaded
+        // every frame rather than trusted.
         let overlay_tested = self.overlay.depth_tested().len() as u64;
         let overlay_on_top = self.overlay.on_top().len() as u64;
         self.ensure_overlay_capacity(overlay_tested + overlay_on_top);
-        if overlay_tested > 0 {
-            self.queue.write_buffer(
-                &self.overlay_buffer,
-                0,
-                bytemuck::cast_slice(self.overlay.depth_tested()),
-            );
-        }
-        if overlay_on_top > 0 {
-            self.queue.write_buffer(
-                &self.overlay_buffer,
-                overlay_tested * LINE_VERTEX_SIZE,
-                bytemuck::cast_slice(self.overlay.on_top()),
-            );
+        let overlay_stale = match self.overlay_built.current() {
+            Some(key) => self.overlay_uploaded.needs_work(&key),
+            None => true,
+        };
+        if overlay_stale {
+            if overlay_tested > 0 {
+                self.queue.write_buffer(
+                    &self.overlay_buffer,
+                    0,
+                    bytemuck::cast_slice(self.overlay.depth_tested()),
+                );
+            }
+            if overlay_on_top > 0 {
+                self.queue.write_buffer(
+                    &self.overlay_buffer,
+                    overlay_tested * LINE_VERTEX_SIZE,
+                    bytemuck::cast_slice(self.overlay.on_top()),
+                );
+            }
+            match self.overlay_built.current() {
+                Some(key) => self.overlay_uploaded.done(key),
+                None => self.overlay_uploaded.invalidate(),
+            }
         }
 
         let frame = match self.surface.get_current_texture() {

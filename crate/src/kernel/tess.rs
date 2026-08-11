@@ -501,9 +501,15 @@ pub fn solid_bounds(topo: &Topology, solid: SolidId) -> Option<(DVec3, DVec3)> {
 ///   one frame, which looks like geometry displaced by a constant with no error
 ///   anywhere.
 /// - [`TessCache::invalidate`] drops one solid, and the caller must call it when
-///   that solid's topology changes. Nothing here can detect an edit —
-///   [`Topology`] carries no revision stamp — so this cache trades that for
-///   costing nothing to keep.
+///   that solid's topology changes. **The caller still names the solid, and
+///   `PERF-1`'s stamp does not change that.**
+///   [`Topology::topology_revision`] reports *that* the topology moved, never
+///   which entity moved, so driving this cache from it would mean dropping every
+///   mesh on every edit — turning a one-solid rebuild into a whole-document one,
+///   which is the opposite of what that stamp was added for. What the stamp is
+///   good for is the layer above: a consumer of the *drawn result* (the overlay,
+///   in `wasm_api/draw.rs`) asking in O(1) whether any of it can have changed.
+///   This cache goes on costing nothing to keep.
 ///
 /// A failed tessellation is not cached: the error is returned and the next call
 /// tries again.

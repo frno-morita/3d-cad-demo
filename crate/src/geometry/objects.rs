@@ -350,6 +350,9 @@ pub struct ObjectDesc {
 pub struct ObjectStore<M> {
     meshes: Arena<M>,
     objects: Arena<Object>,
+    /// Bumped whenever a mutation changes what a frame would draw (`PERF-1`).
+    /// See [`ObjectStore::object_revision`].
+    object_revision: u64,
 }
 
 /// Hand-written rather than derived: `#[derive(Default)]` on a generic struct
@@ -361,6 +364,7 @@ impl<M> Default for ObjectStore<M> {
         Self {
             meshes: Arena::new(),
             objects: Arena::new(),
+            object_revision: 0,
         }
     }
 }
@@ -370,11 +374,46 @@ impl<M> ObjectStore<M> {
         Self::default()
     }
 
+    /// How many times this store has changed what a frame would draw
+    /// (`PERF-1`), for a consumer that wants to know in O(1) whether it may
+    /// reuse last frame's work.
+    ///
+    /// **Every mutator moves it; a mutator that changed nothing does not.**
+    /// `set_object_placement` and `set_object_display` are the two that can be
+    /// handed the value already there — `sync_objects` refreshes both over
+    /// *every* entry after any command — and writing the same value is not a
+    /// change: treating it as one would rebuild the whole overlay each time a
+    /// user hid an unrelated object, which is exactly the O(model) idle cost
+    /// this stamp exists to remove.
+    ///
+    /// It counts **draw-visible** state: placements, display mirrors, mesh
+    /// links, and objects arriving or leaving. It is not a content hash of the
+    /// meshes themselves — geometry changes are
+    /// [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision)'s
+    /// to report, and the two are read side by side.
+    ///
+    /// Instance-local, like the topology's: the numbers of two stores mean
+    /// nothing to each other, and comparing across a `clear` is comparing one
+    /// store with itself, which is the only supported use.
+    pub const fn object_revision(&self) -> u64 {
+        self.object_revision
+    }
+
+    /// Record that what a frame draws has changed.
+    fn bump(&mut self) {
+        self.object_revision = self.object_revision.wrapping_add(1);
+    }
+
     /// Take ownership of a mesh and return its handle.
     ///
     /// The pure half of `Scene::add_mesh`, split out so the upload — the only
     /// part that needs a `wgpu::Device` — stays in `scene.rs`.
     pub fn insert_mesh(&mut self, mesh: M) -> MeshId {
+        // Bumped although no object points at this mesh yet: the caller is
+        // mid-upload and the `set_object_mesh` that follows bumps too, so the
+        // cost is nothing and the rule stays "every mutator", which is the one
+        // form of this that a later method cannot forget to follow.
+        self.bump();
         MeshId(self.meshes.insert(mesh))
     }
 
@@ -388,6 +427,7 @@ impl<M> ObjectStore<M> {
     /// reports and [`ObjectStore::draw_order`] skips, so a frame landing in the
     /// middle draws less rather than drawing garbage.
     pub fn clear_meshes(&mut self) {
+        self.bump();
         self.meshes = Arena::new();
     }
 
@@ -398,6 +438,7 @@ impl<M> ObjectStore<M> {
     /// is no window in which it appears — see [`ObjectDesc`] for why the flag is
     /// not a creation parameter.
     pub fn add_object(&mut self, desc: ObjectDesc) -> ObjectId {
+        self.bump();
         ObjectId(self.objects.insert(Object {
             mesh: desc.mesh,
             placement: desc.placement,
@@ -418,7 +459,16 @@ impl<M> ObjectStore<M> {
     pub fn set_object_display(&mut self, id: ObjectId, display: DisplayMirror) -> bool {
         match self.objects.get_mut(id.0) {
             Some(object) => {
+                // The write is unconditional, the *stamp* is not: `sync_objects`
+                // refreshes every entry's mirror after every command, and a
+                // frame's worth of skipped work should not turn on whether a
+                // caller happened to re-send the value already there
+                // (`PERF-1`).
+                let changed = object.display != display;
                 object.display = display;
+                if changed {
+                    self.bump();
+                }
                 true
             }
             None => false,
@@ -434,7 +484,11 @@ impl<M> ObjectStore<M> {
     pub fn set_object_mesh(&mut self, id: ObjectId, mesh: MeshId) -> bool {
         match self.objects.get_mut(id.0) {
             Some(object) => {
+                let changed = object.mesh != mesh;
                 object.mesh = mesh;
+                if changed {
+                    self.bump();
+                }
                 true
             }
             None => false,
@@ -463,7 +517,16 @@ impl<M> ObjectStore<M> {
     pub fn set_object_placement(&mut self, id: ObjectId, placement: RenderPlacement) -> bool {
         match self.objects.get_mut(id.0) {
             Some(object) => {
+                // Re-derived from the same model-space transform against the
+                // same origin, this is bit-identical to what is already stored —
+                // which is what makes the per-command refresh in `sync_objects`
+                // free to a consumer watching
+                // [`ObjectStore::object_revision`] (`PERF-1`).
+                let changed = object.placement != placement;
                 object.placement = placement;
+                if changed {
+                    self.bump();
+                }
                 true
             }
             None => false,
@@ -488,7 +551,11 @@ impl<M> ObjectStore<M> {
     /// rather than a removal — the same argument `0.4e` (D26) settled for the
     /// topology, and it has no caller here yet.
     pub fn remove_object(&mut self, id: ObjectId) -> Option<Object> {
-        self.objects.remove(id.0)
+        let removed = self.objects.remove(id.0);
+        if removed.is_some() {
+            self.bump();
+        }
+        removed
     }
 
     /// Drop every object *and* every mesh.
@@ -497,6 +564,7 @@ impl<M> ObjectStore<M> {
     /// buffer per object, which is the leak `GATE` avoided by reaching past the
     /// old `clear_objects` into both fields directly.
     pub fn clear(&mut self) {
+        self.bump();
         self.meshes = Arena::new();
         self.objects = Arena::new();
     }

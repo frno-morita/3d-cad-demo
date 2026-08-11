@@ -180,6 +180,23 @@ pub struct DocumentSolid {
     /// would stand somewhere no part of the document agrees with. Every path
     /// that abandons a drag therefore goes through `App::cancel_drag`, which
     /// restores the value the gesture started from.
+    ///
+    /// # Whoever writes this must place the object in the same statement
+    /// (`PERF-1`)
+    ///
+    /// There is one writer today — `App::move_object`, which sets this and calls
+    /// [`ObjectStore::set_object_placement`](super::objects::ObjectStore::set_object_placement)
+    /// with [`solid_placement`]'s derivation of it, and says so — plus
+    /// [`sync_objects`]'s refresh, which re-derives both together. **Keep it
+    /// that way.** [`Frame::outline`] draws the wireframe from this field while
+    /// the frame's skip decision watches
+    /// [`ObjectStore::object_revision`](super::objects::ObjectStore::object_revision),
+    /// so a writer that moved an entry without placing its object would leave
+    /// the outline of a moved solid drawn where the solid used to be, with the
+    /// shaded faces in the right place and nothing reporting anything. That is
+    /// not a new coupling — the two were already required to agree, which is
+    /// what `move_object`'s "written in the same statement" is about — but it is
+    /// now the thing an idle frame trusts.
     pub transform: DAffine3,
     /// The element whose realised geometry this is: what keeps the entry alive,
     /// and what says how it is drawn.
@@ -1394,6 +1411,160 @@ mod tests {
             (turned_min_x + 2.0).abs() < 1e-9,
             "a quarter turn about Z puts the far corner at -2 in x, which two \
              transformed corners cannot say"
+        );
+    }
+
+    // --- what an idle frame costs (`PERF-1`) --------------------------------
+
+    /// A document of `objects` boxes and `curves` drawn polylines, adopted and
+    /// synced the way the app does it, with every mesh already in the cache —
+    /// the state a frame finds when the user has stopped moving.
+    fn a_scene_of(
+        objects: u32,
+        curves: u32,
+    ) -> (Topology, Document, Vec<DocumentSolid>, Store, TessCache) {
+        let mut topology = Topology::new();
+        let mut document = Document::new();
+        for index in 0..objects {
+            let side = f64::from(index % 64) * 3.0;
+            let row = f64::from(index / 64) * 3.0;
+            let solid = box_at(&mut topology, DVec3::new(side, row, 0.0), 2.0, index + 1);
+            let element = document.add_element(ElementClass::Wall);
+            document
+                .element_mut(element)
+                .expect("just added")
+                .set_solid(Some(solid))
+                .expect("a wall may carry a solid");
+        }
+        let tolerance = *document.tolerance();
+        for index in 0..curves {
+            let base = f64::from(index);
+            let points: Vec<DVec3> = (0..10)
+                .map(|step| DVec3::new(base + f64::from(step), base, 0.0))
+                .collect();
+            document.add_curve(
+                crate::model::DrawnCurve::polyline(points, &tolerance).expect("distinct points"),
+            );
+        }
+
+        let mut solids = Vec::new();
+        let mut store = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topology, &document, &mut solids, &mut store, &mut meshes);
+        (topology, document, solids, store, meshes)
+    }
+
+    /// **`PERF-1`'s measurement, kept so the next agent can re-run it rather
+    /// than re-derive it.** Ignored by default because it is a stopwatch, not an
+    /// assertion — a timing threshold in the gate is a flaky gate:
+    ///
+    /// ```text
+    /// cargo test --release --manifest-path crate/Cargo.toml --lib \
+    ///     -- --ignored --nocapture what_an_idle_frame_costs
+    /// ```
+    ///
+    /// It prints the two costs the row trades against each other at the scale
+    /// the brief names: the overlay producers over ~2k objects (what *every*
+    /// frame paid) against the key that now decides whether to run them (what an
+    /// idle frame pays instead). The uniform-write half of the row cannot be
+    /// measured here — `queue.write_buffer` needs a GPU — and is reported as the
+    /// call count it removes: one per drawn object per frame, to zero.
+    #[test]
+    #[ignore = "a stopwatch, not an assertion: see the doc comment for the command"]
+    fn what_an_idle_frame_costs() {
+        use std::time::Instant;
+
+        use crate::geometry::overlay::{digest_curves, digest_selection, Digest, OverlayKey};
+
+        const OBJECTS: u32 = 2_000;
+        const CURVES: u32 = 50;
+        const FRAMES: u32 = 20;
+
+        let (topology, document, solids, store, mut meshes) = a_scene_of(OBJECTS, CURVES);
+        let selected: Vec<ObjectId> = solids
+            .iter()
+            .filter_map(|entry| entry.object)
+            .take(1)
+            .collect();
+
+        // Before: what `rebuild_overlay` did on every frame, wireframe on.
+        let mut overlay = OverlayLines::new();
+        let started = Instant::now();
+        for _ in 0..FRAMES {
+            overlay.clear();
+            Frame {
+                topology: &topology,
+                tol: &tol(),
+                meshes: &mut meshes,
+                solids: &solids,
+                objects: &store,
+            }
+            .wireframe(&mut overlay, &selected);
+            draw_curves(&mut overlay, &document, meshes.origin(), &[]);
+            Frame {
+                topology: &topology,
+                tol: &tol(),
+                meshes: &mut meshes,
+                solids: &solids,
+                objects: &store,
+            }
+            .selection(&mut overlay, &selected);
+        }
+        let rebuild = started.elapsed() / FRAMES;
+        let lines = overlay.vertex_count();
+
+        // After: what an idle frame pays to decide it can skip all of that.
+        let started = Instant::now();
+        let mut last = None;
+        let mut skipped = 0;
+        for _ in 0..FRAMES {
+            let mut digest = Digest::new();
+            digest_curves(&mut digest, &document);
+            digest_selection(&mut digest, &selected, &[]);
+            digest.vec3(meshes.origin().offset());
+            let key = OverlayKey::new(
+                topology.topology_revision(),
+                store.object_revision(),
+                digest,
+            );
+            if last == Some(key) {
+                skipped += 1;
+            }
+            last = Some(key);
+        }
+        let key = started.elapsed() / FRAMES;
+
+        // The same key over a document with no drawn curves: the floor the
+        // stamps alone reach, and therefore what a `Document` revision stamp
+        // (D12, the row's named extension) would leave of the cost above.
+        let curveless = Document::new();
+        let started = Instant::now();
+        for _ in 0..FRAMES {
+            let mut digest = Digest::new();
+            digest_curves(&mut digest, &curveless);
+            digest_selection(&mut digest, &selected, &[]);
+            digest.vec3(meshes.origin().offset());
+            let _ = OverlayKey::new(
+                topology.topology_revision(),
+                store.object_revision(),
+                digest,
+            );
+        }
+        let floor = started.elapsed() / FRAMES;
+
+        println!(
+            "PERF-1 at {OBJECTS} objects / {CURVES} curves ({lines} overlay vertices):\n  \
+             rebuild {rebuild:?} per frame\n  \
+             key     {key:?} per frame\n  \
+             key (no curves, the stamps-only floor) {floor:?} per frame\n  \
+             skipped {skipped}/{} frames after the first",
+            FRAMES - 1
+        );
+        assert_eq!(
+            skipped,
+            FRAMES - 1,
+            "an untouched scene must produce one key, or the measurement is of \
+             a rebuild that would still happen"
         );
     }
 }

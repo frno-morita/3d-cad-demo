@@ -1,4 +1,4 @@
-### PERF-1 — a revision stamp, so an idle frame stops paying O(model) (filed from the 2026-08-09 general evaluation pass)
+### PERF-1 — a revision stamp, so an idle frame stops paying O(model) (filed from the 2026-08-09 general evaluation pass) … done 2026-08-11
 
 **Evidence.** Three per-frame costs run whether or not anything changed, and
 two of them name their own mitigation in writing:
@@ -38,4 +38,20 @@ overlap: both rows own `crate/src/geometry`, and this row's
 It is also the extension `TOOL-56`'s own D12 note names. What changed: `1.10`
 no longer waits on this row (its edge here was contention ordering, and its
 brief said so) — it depends on `TOOL-56` directly now.
+
+**Landed 2026-08-11 (`sprite.20260811-172013-b8c`).** Two stamps, not one:
+`Topology::topology_revision` covers every line derived from geometry, and
+`ObjectStore::object_revision` covers placements, colour, visibility and which
+objects exist — the second was needed because the overlay reads placements the
+topology knows nothing about, and it is what also lets `renderer.rs` skip the
+per-object uniform writes. `crate/src/geometry/overlay.rs` holds the pure half
+(`FrameCache`, `OverlayKey`, `UniformKey`, `Digest`), so the decision logic is
+host-tested and the wasm-gated files hold only the comparison. **Measured at
+2 000 objects / 50 curves** (`cargo test --release --lib -- --ignored
+--nocapture what_an_idle_frame_costs`, kept in `geometry/draw.rs`): the
+producers cost **4.68 ms** per frame (96 900 overlay vertices), the key that
+now replaces them **10.7 µs** — and **30 ns** with no drawn curves, which is the
+stamps-only floor. The 10.7 µs is entirely `digest_curves`, the one producer
+input with no stamp behind it; a `Document` revision stamp (the D12 note above)
+takes it to the floor, and is filed as `PERF-2`.
 

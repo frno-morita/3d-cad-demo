@@ -28,3 +28,4 @@
 # lint-waive: idea-gap IDEA-174  -- burned 2026-08-09: minted by "unknown" (D37's shell-fallback owner, so the minting session cannot even be identified) and never filed; no row, no prose anywhere names it. Waived 2026-08-10 by zenith
 # lint-waive: overlap F1c F6c  -- F1c is DONE; its crate/src/persist dir lock is history, and F6c (filed 2026-08-11 from IDEA-179) extends F6's writer, reached via deps F6. No retroactive dep edge onto a done row
 # lint-waive: overlap F6c F7  -- F7 is DONE; same historical crate/src/persist dir lock, no design relation to F6c. No retroactive dep edge onto a done row
+# lint-waive: overlap 4.11 PERF-2  -- 4.11 is DONE (2026-08-11); its crate/src/model/document.rs work is the in-place curve transform, and PERF-2 (filed 2026-08-11 by PERF-1) adds a revision stamp to the same file for a reason 4.11 never touched. No retroactive dep edge onto a done row
