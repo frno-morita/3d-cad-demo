@@ -34,6 +34,7 @@ in two worktrees. Details in D62.
 | A4 — `PLAN.d/` briefs | **done 2026-08-10** | `floe.20260810-195808-e31`; D71/D72; 160 id-headed sections across 159 ids split by `scripts/migrate_plan_briefs.sh`, manifest rebuild proving the split byte-identical; decision log + narrative + Wave 2.5's `####` briefs stay in PLAN.md; `status`/`next`/`lint` byte-identical and 681 anchors unchanged across the cutover (3 PLAN.md-internal anchors re-pointed at the fragments now holding their literals); all five pre-flight PLAN readers + both `commit` behaviours covered in the selftest (708 checks); `mint decision` allocates `D<n>` atomically, landed by the decision-log row (D72) |
 | C — claims/ids → refs on `board` | **done 2026-08-10** | `sundog.20260810-204113-06f`; D73/D74; claims/ids/sessions are `refs/aurora/*` on the `board` remote (bare `../aurora.git`, D63), created by nonce-carrying blob push (create-only CAS, both rejection spellings measured), read via one retried `fetch --prune` per invocation; unreachable board = refusal, no local fallback; `board init` seeded 25 reservations and removed `.aurora/ids/`+`claims/`; sessions-ref question answered YES (D74: local identity file stays, board ref adds visibility; IDEA-147 promoted to TOOL-65); `status`/`next`/`lint` byte-identical across the cutover; selftest 755 incl. two-clone race, fresh-clone status, unreachable-board and `board init` cases; every §5 pre-flight function converted (`is_claimed`/`owner_of`/`claimed_at` re-read the snapshot; `claim_file_conflicts`/`owner_other_claims`/`other_live_claims`/`claim_owning_path` unchanged above the choke points) |
 | B — worktrees + micro-land | **done 2026-08-11** | `cirrus.20260810-222408-5d4`; D75; measured first (worktree add 0.065 s / 7.9 MB; private target dir 19.9 s cold + 857 MB per tree vs shared 11.2 s first / 2.1 s steady; warm∥warm gates 2.6/2.8 s, rebuild∥warm 4.3/3.8 s; `pnpm install --offline` 0.3 s / 139 MB store links; supply-chain 8/8 from a worktree) → shared `CARGO_TARGET_DIR` wired, then REVERSED by its own acceptance run: cargo’s last-writer artifact slot + mtime freshness served the primary a stale purity binary from a removed workspace (16 tests red on a dead path), so build caches are PER-WORKTREE and the three scanner tests resolve `CARGO_MANIFEST_DIR` at runtime; `task.sh workspace <id>` (create/attach/list/remove, `../aurora-work/<id>`, detached at board tip, session records copied), `land` (FF-only push of workspace HEAD to the board's copy of the primary's branch = the CAS; rebase-and-REGATE on a lost race, bounded 5; releases the claim only when the marker is on the line — `done` keeps it, closing the claimable-while-unlanded window), `sync` (primary FF both ways + residue-claim clearing); `commit` = whole-tree (`git add -A`), pathspec/`git_locked`/held-path apparatus DELETED, one guard kept (primary refuses on a dirty path inside a live foreign claim); `is_done` = union(local markers, board-tip markers) so a stale checkout cannot re-claim a landed task; exit 4/5 + `--wait` scoped to primary (in a workspace every red is yours; the foreign-claim inference would misattribute); fmt advice flips to crate-wide; D35/D45/D54/D56/D59 superseded in the log; board init seeds the branch + sets `receive.denyNonFastForwards`; selftest 781 (2 skip) incl. isolation, full worktree finish with real gate, race+regate, conflict abort (HEAD and board untouched), remove guards, sync both directions (board-tip equality asserted, not the printed claim), 20-workspace soak; AGENTS.md/skill/PLAN.md rewritten (E rolling) |
+| T — session telemetry (added by user order 2026-08-11) | **done 2026-08-11** | `penumbra.20260811-054826-958`; D76; every session cuts a `.aurora/stats.d/` row between `done` and `commit` (`task.sh stats` + `scripts/agent_stats.sh` + `session_info` plugin tool); tokens, cost estimate, measured `llm/tool/stall/idle` split with `question`-tool time broken out; 166 historical top-level sessions backfilled from the harness database in the same commit (168h wall, 102.5h llm-active, 1.73B cache-read tokens, ~$2005 API-equivalent over four days; S5 alone: wall 463m = llm 55m + stall 402m of rate-limit backoff); selftest 831 (50-check stats box, skips as a group without sqlite3) |
 | D — branch-per-task landing | pending | bounded retries; fetch-before-claim dep revalidation; 10-agent soak |
 | E — docs | rolling | each stage ships its own doc updates |
 
@@ -463,3 +464,24 @@ migration.** A stage that ships without its doc update has not shipped.
    Stage D is small, stopping there is a legitimate outcome — multi-machine
    claims work at the end of Stage C, and only *landing* is still serialized
    through one tree.
+
+---
+
+## 10. Addendum T — session telemetry (user-ordered 2026-08-11, done; D76)
+
+Not one of the original stages: added by user order when plan quota was
+exhausting fast with nothing recording where it went. Every agent session now
+cuts one row under `.aurora/stats.d/` between `done` and `commit` — tokens,
+cost estimate, peak per-turn context, and a measured `llm/tool/stall/idle`
+time split derived read-only from the opencode harness's own SQLite database
+(`scripts/agent_stats.sh`; `task.sh stats` adds claim attribution; the
+`session_info` plugin tool tells a session its own id). All 166 historical
+top-level sessions were backfilled in the same commit, so the analysis
+baseline predates the mechanism.
+
+Why it lives in this document: the numbers exist to tune THIS pipeline. The
+orchestration questions the remaining stage must answer — is landing
+throughput actually a bottleneck, what does a 10-agent soak cost in tokens
+and stalls, how much of a session is startup ritual — stop being matters of
+opinion the moment every session leaves a row. Stage D's acceptance should
+read its own soak's stats rows as evidence.

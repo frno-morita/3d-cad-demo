@@ -97,7 +97,17 @@ invitation to take a second.
    next agent must know, and the test total from your own `done` run, never a
    delta (D41). Both are required — that is how the next session knows where
    things are.
-7. Commit and land — the two-step finish (D75, AGENTS.md "Commit, then land"):
+7. Cut your stats row (D76) — after `done`, BEFORE the commit, so the row
+   rides it:
+   ```sh
+   # the session_info tool returns this session's opencode id (ses_...)
+   ./scripts/task.sh stats <ses_id> <stem>.<session tag>
+   ```
+   The claim you still hold becomes the row's task attribution, and the
+   printed block goes in your final report. No `session_info` tool in the
+   toolset (headless run, subagent)? Skip, and say so in the report — a
+   later `stats --backfill --update` writes the row from the database.
+8. Commit and land — the two-step finish (D75, AGENTS.md "Commit, then land"):
    ```sh
    ./scripts/task.sh commit <id> <stem>.<session tag> -m "<what shipped>"
    ./scripts/task.sh land <id> <stem>.<session tag>
@@ -107,7 +117,7 @@ invitation to take a second.
    re-running the gate if someone landed first — and releases the claim. Then,
    from the primary checkout, `./scripts/task.sh workspace remove <id>`
    retires the workspace (it refuses if anything is uncommitted or unlanded).
-8. **Report the board to the user and stop.** Do not claim anything else.
+9. **Report the board to the user and stop.** Do not claim anything else.
 
 ## If `next` prints `NOTHING AVAILABLE` (exit 3)
 
@@ -179,6 +189,7 @@ nothing disappears silently).
 | `./scripts/task.sh claim <id> [who]` | Atomic claim; refuses an owner naming nobody (D53) |
 | `./scripts/task.sh workspace <id> [who]` | Create/attach your isolated worktree; `list` and `remove <id>` too (D75) |
 | `./scripts/task.sh done <id> [who]` | Verify tests + clippy/fmt + wasm32 clippy, then complete; claim stays until land (D75) |
+| `./scripts/task.sh stats <ses_id> [who]` | Cut this session's telemetry row (D76); the id comes from the `session_info` tool |
 | `./scripts/task.sh commit <id> [who] -m "…"` | Whole-tree finishing commit in your workspace (D75) |
 | `./scripts/task.sh land <id> [who]` | Fast-forward the integration line to your commits; releases the claim (D75) |
 | `./scripts/task.sh sync` | Primary checkout only: fast-forward it to the landed line |

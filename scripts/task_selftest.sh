@@ -59,6 +59,14 @@ SESSIONS_DIR="$SANDBOX/.aurora/session"
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/.aurora" "$SANDBOX/crate/src"
 cp "$SCRIPT_UNDER_TEST" "$TASK"
 chmod +x "$TASK"
+# `stats` (D76) execs its collector by ROOT-relative path, so the sandboxed
+# task.sh needs the sibling beside it -- taken from beside the script under
+# test, so testing an edited task.sh tests its edited collector too.
+STATS_UNDER_TEST="$(dirname "$SCRIPT_UNDER_TEST")/agent_stats.sh"
+if [[ -f "$STATS_UNDER_TEST" ]]; then
+  cp "$STATS_UNDER_TEST" "$SANDBOX/scripts/agent_stats.sh"
+  chmod +x "$SANDBOX/scripts/agent_stats.sh"
+fi
 
 # ------------------------------------------------------------------ the board
 #
@@ -3162,6 +3170,156 @@ expect_no_out "OLD-ENTRY-MARKER" "and not the older -- reverse-lexicographic IS 
 run log nonsense
 expect_status 2 "a non-numeric count is a usage error"
 rm -rf "$FRAG_DIR"
+
+# ---------------------------------------------------------- session stats (D76)
+#
+# One telemetry row per top-level opencode session, derived read-only from the
+# harness's SQLite database by scripts/agent_stats.sh with `task.sh stats` as
+# the claim-aware wrapper. The fixture database below is built to EXACT
+# arithmetic: a 100 s session whose one assistant message spans 60 s and
+# contains 6.1 s of tool windows and one 35 s uncovered gap, so every derived
+# figure (llm 18 s, stall 35 s, idle 40 s, peak 42005) is a computed
+# expectation, not a copied observation. Cases skip as a group when sqlite3 is
+# not installed -- CI's expected degrade, and exactly what `stats` itself
+# reports as exit 3 there.
+
+section "stats: one telemetry row per session, derived from the opencode"
+echo    "database (D76) -- refusals, exact arithmetic, subagent fold, backfill"
+
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  skip "sqlite3 not installed -- the stats box needs it to build its fixture database"
+else
+  reset_state
+  STATSDB="$SANDBOX/opencode-fixture.db"
+  STATS_ROWS="$SANDBOX/.aurora/stats.d"
+  rm -f "$STATSDB"
+  rm -rf "$STATS_ROWS"
+  # Backfill matches the PRIMARY worktree path as git reports it, which on
+  # macOS is the realpath of $SANDBOX -- so the fixture asks git rather than
+  # assuming the two spellings agree.
+  STATS_PRIMARY="$(git -C "$SANDBOX" worktree list --porcelain | awk '/^worktree /{print substr($0,10); exit}')"
+  sqlite3 "$STATSDB" \
+    "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,
+       directory TEXT, title TEXT, model TEXT, agent TEXT, cost REAL DEFAULT 0,
+       tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0,
+       tokens_reasoning INTEGER DEFAULT 0, tokens_cache_read INTEGER DEFAULT 0,
+       tokens_cache_write INTEGER DEFAULT 0, time_created INTEGER, time_updated INTEGER);
+     CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT,
+       time_created INTEGER, time_updated INTEGER, data TEXT);
+     CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+       time_created INTEGER, time_updated INTEGER, data TEXT);
+     CREATE TABLE session_context_epoch (session_id TEXT, epoch INTEGER);
+     INSERT INTO session VALUES
+       ('ses_statA', 'p1', NULL, '$STATS_PRIMARY', 'Fixture A',
+        '{\"id\":\"claude-test\",\"variant\":\"max\"}', NULL,
+        1.5, 10, 500, 5, 40000, 2000, 1786400000000, 1786400100000),
+       ('ses_statChild', 'p1', 'ses_statA', '$STATS_PRIMARY', 'Fixture child',
+        '{\"id\":\"claude-test\",\"variant\":\"default\"}', 'general',
+        0.25, 2, 100, 0, 5000, 300, 1786400010000, 1786400020000),
+       ('ses_statB', 'p1', NULL, '$STATS_PRIMARY', 'Fixture B',
+        NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400200000, 1786400230000),
+       ('ses_statElse', 'p1', NULL, '/somewhere/else', 'Not ours',
+        NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400300000, 1786400330000);
+     INSERT INTO message VALUES
+       ('msg_u1', 'ses_statA', 1786400001000, 1786400001000,
+        '{\"role\":\"user\",\"time\":{\"created\":1786400001000}}'),
+       ('msg_a1', 'ses_statA', 1786400002000, 1786400062000,
+        '{\"role\":\"assistant\",\"time\":{\"created\":1786400002000,\"completed\":1786400062000},
+          \"tokens\":{\"input\":5,\"output\":400,\"reasoning\":5,\"cache\":{\"read\":40000,\"write\":2000}}}');
+     INSERT INTO part VALUES
+       ('prt_r', 'msg_a1', 'ses_statA', 1786400002100, 1786400002500,
+        '{\"type\":\"reasoning\",\"time\":{\"start\":1786400002100,\"end\":1786400002500}}'),
+       ('prt_b', 'msg_a1', 'ses_statA', 1786400004900, 1786400010000,
+        '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400005000,\"end\":1786400010000}}}'),
+       ('prt_q', 'msg_a1', 'ses_statA', 1786400044900, 1786400046000,
+        '{\"type\":\"tool\",\"tool\":\"question\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400045000,\"end\":1786400046000}}}'),
+       ('prt_p', 'msg_a1', 'ses_statA', 1786400046500, 1786400046500,
+        '{\"type\":\"patch\"}'),
+       ('prt_e', 'msg_a1', 'ses_statA', 1786400046900, 1786400047100,
+        '{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"error\",\"time\":{\"start\":1786400047000,\"end\":1786400047100}}}');
+     INSERT INTO session_context_epoch VALUES ('ses_statA', 1);"
+  export AURORA_OPENCODE_DB="$STATSDB"
+  row_val() { awk -F'\t' -v k="$1" '$1==k{print $2; exit}' "$2"; }
+
+  run_as - stats
+  expect_status 2 "stats with no session id is a usage error"
+  expect_out "session_info" "and names the tool that provides the id"
+  run_as - stats not-a-session-id
+  expect_status 2 "an id without the ses_ prefix is refused as usage"
+  run_as - stats ses_absent
+  expect_status 1 "an id the database does not hold is a refusal"
+  expect_out "not in" "naming the database it looked in"
+  OUT="$(env -u AURORA_AGENT AURORA_OPENCODE_DB="$SANDBOX/absent.db" "$TASK" stats ses_statA 2>&1)"; STATUS=$?
+  expect_status 3 "a missing database is exit 3 -- CI's expected degrade"
+  expect_out "no opencode database" "and says which path it wanted"
+
+  run_as - stats ses_statA
+  expect_status 0 "a top-level session cuts a row"
+  expect_out "session stats: ses_statA" "and prints the report block"
+  STATS_ROW="$STATS_ROWS/ses_statA.tsv"
+  expect_file "$STATS_ROW" "the row lands under .aurora/stats.d/"
+  expect_eq "$(row_val wall_s "$STATS_ROW")" "100" "wall_s: time_updated - time_created"
+  expect_eq "$(row_val tool_s "$STATS_ROW")" "6" "tool_s: 5 s bash + 1 s question + 0.1 s read, floored"
+  expect_eq "$(row_val tool_question_s "$STATS_ROW")" "1" "tool_question_s breaks out the user's thinking"
+  expect_eq "$(row_val stall_s "$STATS_ROW")" "35" "stall_s: the one >=30 s uncovered in-span gap"
+  expect_eq "$(row_val stall_n "$STATS_ROW")" "1" "stall_n counts it once"
+  expect_eq "$(row_val llm_active_s "$STATS_ROW")" "18" "llm_active_s = span 60 - tool 6.1 - stall 35, floored"
+  expect_eq "$(row_val idle_s "$STATS_ROW")" "40" "idle_s = wall 100 - span 60"
+  expect_eq "$(row_val peak_context "$STATS_ROW")" "42005" "peak_context = input + cache read + cache write"
+  expect_eq "$(row_val tokens_output "$STATS_ROW")" "500" "session-aggregate tokens come from the session row"
+  expect_eq "$(row_val msgs_assistant "$STATS_ROW")" "1" "one assistant message"
+  expect_eq "$(row_val tool_calls "$STATS_ROW")" "3" "three tool calls"
+  expect_eq "$(row_val tool_errors "$STATS_ROW")" "1" "one of them failed"
+  expect_eq "$(row_val patches "$STATS_ROW")" "1" "one patch part"
+  expect_eq "$(row_val subagents "$STATS_ROW")" "1" "the child session is counted"
+  expect_eq "$(row_val sub_tokens_out "$STATS_ROW")" "100" "and its tokens fold into sub_* fields"
+  expect_eq "$(row_val compactions "$STATS_ROW")" "1" "compactions read session_context_epoch"
+  expect_eq "$(row_val model "$STATS_ROW")" "claude-test" "model unwraps the JSON id"
+  expect_eq "$(row_val variant "$STATS_ROW")" "max" "variant rides along"
+  expect_eq "$(row_val task "$STATS_ROW")" "-" "no claim, no task attribution"
+
+  seed_ref "$SANDBOX" claims/A \
+    'task: A' 'owner: corona.20260811-000000-fff' 'started: 2026-08-11T00:00:00Z' \
+    'epoch: 1786406400' 'nonce: stats-selftest'
+  run_as - stats ses_statA corona.20260809-121212-abc
+  expect_status 0 "stats with a session id and a caller"
+  expect_eq "$(row_val aurora_session "$STATS_ROW")" "corona.20260809-121212-abc" "the aurora id is recorded"
+  expect_eq "$(row_val task "$STATS_ROW")" "A" "the caller's stem finds its live claim (D33: stem, not tag)"
+  expect_eq "$(row_val claimed_at "$STATS_ROW")" "2026-08-11T00:00:00Z" "with the claim's start time"
+  git -C "$SANDBOX" remote set-url board "$SANDBOX/no-such-board.git"
+  run_as - stats ses_statA corona.20260809-121212-abc
+  expect_status 0 "an unreachable board still cuts the row (garnish, not gate)"
+  expect_out "board unreachable" "but says the claim metadata is missing"
+  expect_eq "$(row_val task "$STATS_ROW")" "-" "and the row omits rather than guesses (D73)"
+  git -C "$SANDBOX" remote set-url board "$SANDBOX/board.git"
+  run release A
+  expect_status 0 "cleanup: release the garnish claim"
+
+  run_as - stats ses_statChild
+  expect_status 1 "a subagent session is refused a row of its own"
+  expect_out "folds into the parent" "because its burn is already in the parent's sub_* fields"
+
+  rm -rf "$STATS_ROWS"
+  run_as - stats --backfill
+  expect_status 0 "backfill over the fixture database"
+  expect_out "2 row(s) written" "writes the two top-level sessions of THIS project"
+  expect_file "$STATS_ROWS/ses_statA.tsv" "the full session's row"
+  expect_file "$STATS_ROWS/ses_statB.tsv" "the empty session's row"
+  expect_no_file "$STATS_ROWS/ses_statChild.tsv" "no row for the subagent"
+  expect_no_file "$STATS_ROWS/ses_statElse.tsv" "no row for another project's session"
+  expect_eq "$(row_val diff_files "$STATS_ROWS/ses_statA.tsv")" "-" "backfilled rows claim no working-tree diff"
+  run_as - stats --backfill
+  expect_out "0 row(s) written, 2 existing kept" "a second backfill rewrites nothing"
+  run_as - stats --backfill --update
+  expect_out "2 row(s) written" "--update rewrites them"
+  run_as - stats --report
+  expect_status 0 "the report renders"
+  expect_out "2 session(s)" "and totals the rows (subagents folded in)"
+
+  unset AURORA_OPENCODE_DB
+  rm -rf "$STATS_ROWS"
+  rm -f "$STATSDB"
+fi
 
 # ----------------------------------------------------------------- commit box
 #

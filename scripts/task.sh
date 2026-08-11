@@ -177,6 +177,9 @@ Usage:
   scripts/task.sh sync                      # fast-forward the primary to the line
   scripts/task.sh log [n]                   # render the session log, newest first (D68)
   scripts/task.sh log path [who]            # mint the path for THIS session's entry
+  scripts/task.sh stats <ses_id> [who]      # cut THIS session's telemetry row (D76;
+                                            # ses_id from the session_info tool)
+  scripts/task.sh stats --backfill|--report # regenerate/summarize .aurora/stats.d/
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # tasks currently claimed
   scripts/task.sh claims                    # every live claim on the board
@@ -4564,6 +4567,55 @@ sync_clear_landed_claims() {
   return 0
 }
 
+# ------------------------------------------------------- session stats (D76)
+#
+# One telemetry row per opencode session under .aurora/stats.d/, derived from
+# the harness's own SQLite database by scripts/agent_stats.sh -- tokens, cost,
+# generation/tool/stall/idle time, subagent burn. The heavy lifting (and the
+# measured timing model) lives in that script; this wrapper adds what only
+# task.sh knows: the caller's claim, so the row records WHICH task the burn
+# belongs to. The step runs after `done` and before `commit`, so the row lands
+# inside the session's own commit; the tail it misses (the final report) is
+# trued up by any later `stats --backfill --update`.
+#
+# The board is GARNISH here, not a gate: an unreachable board omits the claim
+# fields and says so, because a stats row with task '-' is still a stats row,
+# while refusing would teach agents to skip the step. Omission is not the D73
+# sin -- nothing local is presented as board state.
+cmd_stats() {
+  local first="${1:-}"
+  case "$first" in
+    --backfill|--report)
+      exec "$ROOT/scripts/agent_stats.sh" "$@"
+      ;;
+    "")
+      echo "usage: task.sh stats <opencode-session-id> [<who>]   (the id comes from the session_info tool)" >&2
+      echo "       task.sh stats --backfill [--update] | --report" >&2
+      exit 2
+      ;;
+  esac
+  local ses="$first" who="${2:-${AURORA_AGENT:-}}" stem="" task="-" at="-"
+  if [[ -n "$who" ]] && ! owner_names_somebody "$who"; then
+    echo "warning: '$who' names nobody (D53); the row keeps it verbatim" >&2
+  fi
+  stem="$(stem_of "$who")"
+  if [[ -n "$stem" ]]; then
+    if git -C "$ROOT" ls-remote --exit-code "$BOARD_REMOTE" >/dev/null 2>&1; then
+      board_sync
+      local cid cowner cwhen
+      while IFS=$'\t' read -r cid cowner cwhen _epoch; do
+        [[ -n "$cid" ]] || continue
+        if [[ "$(stem_of "$cowner")" == "$stem" ]]; then
+          if [[ "$task" == "-" ]]; then task="$cid"; at="$cwhen"; else task="$task,$cid"; fi
+        fi
+      done <<< "$CLAIM_TABLE"
+    else
+      echo "note: board unreachable -- stats row written without claim metadata" >&2
+    fi
+  fi
+  exec "$ROOT/scripts/agent_stats.sh" "$ses" --aurora "${who:--}" --task "$task" --claimed-at "$at"
+}
+
 # --------------------------------------------------------------- session log
 #
 # D68 (Stage A1 of MIGRATION.md): the session log is per-session FRAGMENTS, so
@@ -5235,6 +5287,7 @@ case "${1:-status}" in
   land)    shift; cmd_land "$@" ;;
   sync)    shift; cmd_sync "$@" ;;
   log)     shift; cmd_log "$@" ;;
+  stats)   shift; cmd_stats "$@" ;;
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
   claims)  shift; cmd_claims "$@" ;;

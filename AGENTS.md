@@ -122,6 +122,24 @@ dropped by the harness and several sessions recorded today, the tool cannot
 work out who you are and says nothing rather than guess. You just lose the one
 check, on the command where losing it costs the most.
 
+### Cut the session's stats row (D76)
+
+Between `done` and the finishing commit, record what this session cost:
+
+```sh
+# the session_info TOOL prints this session's opencode id (ses_...)
+./scripts/task.sh stats <ses_id> corona.<tag>
+```
+
+One row lands in `.aurora/stats.d/` — tokens, cost estimate, and a measured
+`llm/tool/stall/idle` time split, with your live claim recorded as the task
+attribution — and the printed block goes in your final report beside the D18
+queue block. The numbers come read-only from the harness's own database; the
+row rides your finishing commit, and a later `stats --backfill --update`
+trues up the tail no cut can see (your own closing turns). A session without
+the `session_info` tool (headless runs, subagents) skips the step and says so
+in the report — the backfill writes its row eventually either way.
+
 ### Commit, then land (D75; the pathspec era D45/D54/D56/D59 is superseded)
 
 After `done`, the `PLAN.md`/session-log updates and any follow-up filings —
