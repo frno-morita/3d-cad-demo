@@ -35,6 +35,32 @@
 //!   the composed absolute placement is exactly the element's own
 //!   [`Placement`](crate::model::element::Placement) — identity today — and the
 //!   face set's model coordinates land where the model says.
+//! - **Colour.** An element's
+//!   [`color_override`](crate::model::Element::color_override) styles its body
+//!   through IFC's minimal appearance chain — `IfcStyledItem` on the
+//!   representation item → `IfcSurfaceStyle` → `IfcSurfaceStyleRendering` —
+//!   with one style per **distinct** colour, which is `F4a`'s shape for glTF's
+//!   materials and holds for the same reasons. Three rules carry the
+//!   correctness. IFC states **transparency** where the model stores coverage,
+//!   so the alpha is written as `1 − alpha`, and omitted entirely when the
+//!   colour is opaque — `$` is the one spelling no reader can invert.
+//!   `IfcColourRgb` carries plain 0..1 reals and the schema mandates **no
+//!   transfer function**, unlike glTF, whose spec makes `baseColorFactor`
+//!   linear: the bytes here divide by 255 and are *not* linearised, so the
+//!   sRGB decode stays the two copies `F4d` is about rather than three. And an
+//!   element with no override gets **no style entity at all** — viewer-default
+//!   appearance is a different statement from "painted the default colour"
+//!   (D51) — so an uncoloured document's bytes are exactly what they were
+//!   before styles existed.
+//!
+//!   `IfcSurfaceStyleRendering` rather than its supertype
+//!   `IfcSurfaceStyleShading`, which in IFC4 carries the same two facts:
+//!   a consumer keyed on the supertype accepts either, one keyed on the
+//!   subtype accepts only this, so the subtype is the strictly wider read for
+//!   the price of seven `$`s and a `ReflectanceMethod` the model has no
+//!   opinion about (`.NOTDEFINED.`, the enumeration's own word for it).
+//!   `IfcPresentationStyleAssignment` is deprecated in IFC4 and is not
+//!   written: `IfcStyledItem.Styles` takes the style directly.
 //! - **GlobalIds** derive deterministically from the document's
 //!   [`DocumentId`] plus entity identity, so they are **stable across exports
 //!   of the same document** — consumers diff successive IFC drops by GlobalId,
@@ -43,13 +69,17 @@
 //!   that field appears with import work, not before (**D12**: named, not
 //!   built).
 //!
-//! Two more D12 rooms are named rather than built: the parametric
+//! Three more D12 rooms are named rather than built: the parametric
 //! `IfcExtrudedAreaSolid` body is the D25 dividend for *Derived* elements,
-//! later and additive; and a curved solid edge — impossible today, because
+//! later and additive; a curved solid edge — impossible today, because
 //! `extrude` rejects arc profiles and the Circle tool chords before extruding
 //! (D17) — is refused as [`ExportError::CurvedEdge`] rather than silently
 //! chorded, becoming chording under the shared
-//! [`ChordBudget`](crate::kernel::tess::ChordBudget) when curved carriers land.
+//! [`ChordBudget`](crate::kernel::tess::ChordBudget) when curved carriers land;
+//! and Phase 7's layered appearance resolves **through** the styled-item attach
+//! point above, so a colour that later comes from a layer or a material rather
+//! than the element's own override changes what [`Styles`] is asked for, not
+//! where the answer is hung.
 //!
 //! What this is **not**: no IFC2x3 (P7 — a second, lossy schema, built only
 //! when a real consumer is named), no `.ifczip`, no owner history (IFC4 makes
@@ -353,6 +383,7 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
     // Every visible element, in arena order: placement, body, entity, psets.
     let mut exported: BTreeMap<ElementId, SpfId> = BTreeMap::new();
     let mut rows: Vec<Row> = Vec::new();
+    let mut styles = Styles::default();
     for (id, element) in doc.elements() {
         if !element.visible() {
             continue;
@@ -386,7 +417,16 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
         );
 
         let representation = match element.solid() {
-            Some(solid) => Value::Id(body(&mut spf, context, topo, id, solid)?),
+            Some(solid) => {
+                // The style is minted here rather than beside the colour read
+                // so a coloured element with **no** body leaves no orphan in
+                // the file: `IfcStyledItem` is a style's only user, and it has
+                // nothing to attach to without a representation item.
+                let style = element
+                    .color_override()
+                    .map(|color| styles.style(&mut spf, color));
+                Value::Id(body(&mut spf, context, topo, id, solid, style)?)
+            }
             None => Value::Unset,
         };
 
@@ -612,6 +652,99 @@ struct Row {
     entity: SpfId,
 }
 
+/// The alpha byte of a colour a viewer may draw without blending.
+const OPAQUE: u8 = 255;
+
+/// The file's surface styles: one per **distinct** colour, minted on first use.
+///
+/// One style per colour rather than one per element is `F4a`'s shape for glTF
+/// materials, and holds for its two reasons: a hundred walls painted alike cost
+/// one style, and a viewer's appearance list stays readable. The lookup is a
+/// linear scan of a list holding one entry per distinct override in the
+/// document — short by construction — and a `Vec` rather than a map keeps the
+/// walk free of hash iteration order, which is what keeps two exports of one
+/// document byte-identical (§9).
+#[derive(Default)]
+struct Styles {
+    /// Colours in first-appearance order over the element walk (arena order,
+    /// hence stable across a save and a load), each with the style it minted.
+    minted: Vec<([u8; 4], SpfId)>,
+}
+
+impl Styles {
+    /// The `IfcSurfaceStyle` for `color`, writing its chain on first use.
+    fn style(&mut self, spf: &mut Spf, color: [u8; 4]) -> SpfId {
+        if let Some(&(_, id)) = self.minted.iter().find(|(seen, _)| *seen == color) {
+            return id;
+        }
+        let channel = |byte: u8| f64::from(byte) / 255.0;
+        // Plain 0..1 reals: `IfcColourRgb` mandates no transfer function, so
+        // the stored sRGB byte divides by 255 and is **not** linearised. See
+        // the module header for why a third copy of that decode is refused.
+        let rgb = spf.instance(
+            "IFCCOLOURRGB",
+            vec![
+                Value::Unset,
+                Value::Real(channel(color[0])),
+                Value::Real(channel(color[1])),
+                Value::Real(channel(color[2])),
+            ],
+        );
+        // IFC states transparency where the model stores coverage. An opaque
+        // colour says nothing rather than `0.0`: the attribute is optional,
+        // and `$` is the one spelling a reader cannot get inverted.
+        let transparency = if color[3] == OPAQUE {
+            Value::Unset
+        } else {
+            Value::Real(1.0 - channel(color[3]))
+        };
+        // The five optional colour factors and the specular highlight stay
+        // unset, and the reflectance method is the enumeration's own word for
+        // "not defined": the surface colour is the whole statement the model
+        // has, and a specular term nobody authored is invented shading data.
+        let rendering = spf.instance(
+            "IFCSURFACESTYLERENDERING",
+            vec![
+                Value::Id(rgb),
+                transparency,
+                Value::Unset, // DiffuseColour
+                Value::Unset, // TransmissionColour
+                Value::Unset, // DiffuseTransmissionColour
+                Value::Unset, // ReflectionColour
+                Value::Unset, // SpecularColour
+                Value::Unset, // SpecularHighlight
+                Value::Enumeration("NOTDEFINED"),
+            ],
+        );
+        let style = spf.instance(
+            "IFCSURFACESTYLE",
+            vec![
+                Value::text(color_name(color)),
+                // Both sides: a viewer that culls nothing would otherwise draw
+                // the inside of a cut-through-able wall in its default grey.
+                Value::Enumeration("BOTH"),
+                Value::List(vec![Value::Id(rendering)]),
+            ],
+        );
+        self.minted.push((color, style));
+        style
+    }
+}
+
+/// A style's name: the stored bytes as the hex a colour picker shows.
+///
+/// The **encoded** bytes, not the components beside them, for `gltf.rs`'s
+/// reason — a user recognises `#2E9F4AFF` in an appearance list, where
+/// `0.180392` is not a colour anybody knows by sight — and deliberately the
+/// same spelling as that writer's material names, so one document's two
+/// exports name one colour one way.
+fn color_name(color: [u8; 4]) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}{:02X}",
+        color[0], color[1], color[2], color[3]
+    )
+}
+
 /// An `IfcAxis2Placement3D` at `origin`, with `$` defaults where the axes are
 /// exactly the world's — which they are for every placement in existence today,
 /// keeping the common file compact.
@@ -684,7 +817,8 @@ fn contained(spf: &mut Spf, guid: String, elements: Vec<SpfId>, structure: SpfId
 
 /// One element's body: every shell of its solid — voids included — as a single
 /// closed `IfcPolygonalFaceSet` in exact f64 model coordinates, wrapped in a
-/// `Body`/`Tessellation` shape representation.
+/// `Body`/`Tessellation` shape representation, and carrying `style` as an
+/// `IfcStyledItem` when the element pinned a colour.
 ///
 /// One face set rather than one per shell, deliberately: the outer shell's
 /// faces wind outward and a void shell's wind into the cavity ("normals point
@@ -700,6 +834,7 @@ fn body(
     topo: &Topology,
     element: ElementId,
     solid: SolidId,
+    style: Option<SpfId>,
 ) -> Result<SpfId, ExportError> {
     let dead = ExportError::NoGeometry { element };
     let shells: Vec<_> = topo.solid(solid).ok_or(dead)?.shells().collect();
@@ -774,6 +909,20 @@ fn body(
             Value::Unset,
         ],
     );
+    // The appearance hangs on the face set, because `IfcStyledItem.Item` is a
+    // *representation item* and `IfcShapeRepresentation` — the wrapper below —
+    // is a representation, not one. `Styles` is written directly:
+    // `IfcPresentationStyleAssignment` is deprecated in IFC4.
+    if let Some(style) = style {
+        spf.instance(
+            "IFCSTYLEDITEM",
+            vec![
+                Value::Id(set),
+                Value::List(vec![Value::Id(style)]),
+                Value::Unset,
+            ],
+        );
+    }
     let representation = spf.instance(
         "IFCSHAPEREPRESENTATION",
         vec![
@@ -1185,6 +1334,10 @@ mod tests {
             ("IFCINDEXEDPOLYGONALFACEWITHVOIDS", 2),
             ("IFCSHAPEREPRESENTATION", 4),
             ("IFCPRODUCTDEFINITIONSHAPE", 3),
+            ("IFCSTYLEDITEM", 3),
+            ("IFCSURFACESTYLE", 3),
+            ("IFCSURFACESTYLERENDERING", 9),
+            ("IFCCOLOURRGB", 4),
             ("IFCGEOMETRICREPRESENTATIONCONTEXT", 6),
             ("IFCSIUNIT", 4),
             ("IFCUNITASSIGNMENT", 1),
@@ -1210,7 +1363,13 @@ mod tests {
                 instance.attributes
             );
         }
-        for entity in ["IFCSPACE", "IFCOPENINGELEMENT", "IFCMAPCONVERSION"] {
+        for entity in [
+            "IFCSPACE",
+            "IFCOPENINGELEMENT",
+            "IFCMAPCONVERSION",
+            "IFCSTYLEDITEM",
+            "IFCSURFACESTYLERENDERING",
+        ] {
             assert!(
                 instances(&text).iter().any(|i| i.entity == entity),
                 "the fixture was meant to exercise {entity}"
@@ -1301,6 +1460,7 @@ mod tests {
         let element = snapshot.document.element_mut(slab).expect("live");
         element.set_solid(Some(slab_solid)).expect("authored");
         element.set_name(Some("Holed slab".into()));
+        element.set_color_override(Some(GREEN));
         snapshot.document.assign_level(slab, Some(ground));
 
         // A wall with property sets, on the first level.
@@ -1309,6 +1469,7 @@ mod tests {
         let element = snapshot.document.element_mut(wall).expect("live");
         element.set_solid(Some(wall_solid)).expect("authored");
         element.set_name(Some("Wand mit Öffnung".into()));
+        element.set_color_override(Some(TRANSLUCENT));
         let mut set = PropertySet::new("Pset_WallCommon");
         set.set("IsExternal", PropertyValue::boolean(true));
         set.set("Height", PropertyValue::length(3.0).expect("finite"));
@@ -1701,6 +1862,217 @@ mod tests {
         let unnamed = export(&named(None));
         let all = instances(&unnamed);
         assert_eq!(split_top(&find(&all, "IFCWALL").attributes)[2], "$");
+    }
+
+    // ---- colour (`F6c`) ----
+
+    /// The colour `element.rs` and `gltf.rs` both use in their own tests, so
+    /// the two exporters' expectations can be read side by side.
+    const GREEN: [u8; 4] = [0x2e, 0x9f, 0x4a, 0xff];
+
+    /// The same hue at half coverage, which is the only case that exercises
+    /// the transparency attribute at all.
+    const TRANSLUCENT: [u8; 4] = [0x2e, 0x9f, 0x4a, 128];
+
+    /// A second, unmistakably different colour, for the dedup sweep.
+    const RED: [u8; 4] = [0xb2, 0x3f, 0x1f, 0xff];
+
+    /// [`box_snapshot`] with its wall painted `color`.
+    fn painted(color: [u8; 4]) -> Snapshot {
+        let mut snapshot = box_snapshot();
+        let id = only_element(&snapshot);
+        snapshot
+            .document
+            .element_mut(id)
+            .expect("live")
+            .set_color_override(Some(color));
+        snapshot
+    }
+
+    /// Every instance of `entity`, in file order.
+    fn all_of<'a>(all: &'a [Instance], entity: &str) -> Vec<&'a Instance> {
+        all.iter().filter(|i| i.entity == entity).collect()
+    }
+
+    /// The whole chain, joint by joint: the styled item hangs on the *face
+    /// set* (the representation item the schema demands, not the shape
+    /// representation above it), names the surface style directly — IFC4
+    /// deprecates `IfcPresentationStyleAssignment` — and the style carries one
+    /// rendering whose colour is the `IfcColourRgb`.
+    ///
+    /// `.BOTH.` is asserted beside it because a one-sided style leaves the
+    /// inside of every wall the viewer's default grey, which is the same
+    /// symptom as writing no colour at all.
+    #[test]
+    fn a_pinned_colour_styles_the_face_set_through_the_ifc4_chain() {
+        let text = export(&painted(GREEN));
+        let all = instances(&text);
+        let set = find(&all, "IFCPOLYGONALFACESET");
+        let styled = find(&all, "IFCSTYLEDITEM");
+        let style = find(&all, "IFCSURFACESTYLE");
+        let rendering = find(&all, "IFCSURFACESTYLERENDERING");
+        let rgb = find(&all, "IFCCOLOURRGB");
+
+        let attrs = split_top(&styled.attributes);
+        assert_eq!(
+            attrs[0],
+            format!("#{}", set.id),
+            "the style attaches to the representation item"
+        );
+        assert_eq!(attrs[1], format!("(#{})", style.id));
+
+        let attrs = split_top(&style.attributes);
+        assert_eq!(attrs[0], "'#2E9F4AFF'", "named as a colour picker shows it");
+        assert_eq!(attrs[1], ".BOTH.");
+        assert_eq!(attrs[2], format!("(#{})", rendering.id));
+
+        let attrs = split_top(&rendering.attributes);
+        assert_eq!(attrs[0], format!("#{}", rgb.id));
+        assert_eq!(attrs[1], "$", "an opaque colour states no transparency");
+        assert_eq!(attrs[8], ".NOTDEFINED.", "the model authored no shading");
+    }
+
+    /// `IfcColourRgb` carries plain 0..1 reals — the schema mandates no
+    /// transfer function — so the stored byte divides by 255 and is **not**
+    /// linearised. The second assertion is the failure this test exists for:
+    /// copying `gltf.rs`'s sRGB decode, which glTF's spec requires and IFC's
+    /// does not, would put the red channel nearly seven times too dark.
+    #[test]
+    fn the_colour_components_are_the_stored_bytes_over_255_and_not_linearised() {
+        let all = instances(&export(&painted(GREEN)));
+        let components = split_top(&find(&all, "IFCCOLOURRGB").attributes);
+        assert_eq!(
+            components[0], "$",
+            "the style carries the name, not the colour"
+        );
+        for (channel, byte) in GREEN[..3].iter().enumerate() {
+            let written: f64 = components[channel + 1].parse().expect("a real");
+            let expected = f64::from(*byte) / 255.0;
+            assert_eq!(
+                written, expected,
+                "channel {channel} came out {written} against {expected}"
+            );
+        }
+        let red: f64 = components[1].parse().expect("a real");
+        let linearised = ((red + 0.055) / 1.055).powf(2.4);
+        assert!(
+            red / linearised > 6.0,
+            "an sRGB decode would have passed this test: {red} against {linearised}"
+        );
+    }
+
+    /// IFC states transparency where the model stores coverage, so the two are
+    /// complements: half-covered is half-transparent. Shipping the alpha
+    /// straight through would make every translucent surface exactly as wrong
+    /// as it is transparent, and a viewer would be blamed for it.
+    #[test]
+    fn transparency_is_one_minus_the_stored_alpha() {
+        let all = instances(&export(&painted(TRANSLUCENT)));
+        let attrs = split_top(&find(&all, "IFCSURFACESTYLERENDERING").attributes);
+        let transparency: f64 = attrs[1].parse().expect("a real");
+        let alpha = f64::from(TRANSLUCENT[3]) / 255.0;
+        assert!(
+            (transparency - (1.0 - alpha)).abs() < 1.0e-12,
+            "{transparency} is not 1 - {alpha}"
+        );
+        assert!(
+            transparency < 0.5 && alpha > 0.5,
+            "the fixture must be able to tell the two apart"
+        );
+    }
+
+    /// One style per **distinct** colour, `F4a`'s shape: two walls painted
+    /// alike share one style and one colour, a third gets its own, and an
+    /// unpainted one is styled by nothing — the viewer default, which is a
+    /// different statement from painting it the default colour (D51).
+    #[test]
+    fn one_style_serves_every_element_painted_alike() {
+        let mut snapshot = painted(GREEN);
+        for (ordinal, color) in [Some(GREEN), Some(RED), None].into_iter().enumerate() {
+            let feature = u32::try_from(ordinal).expect("three") + 2;
+            let at = DVec3::new(10.0 * f64::from(feature), 0.0, 0.0);
+            let solid = test_add_box(&mut snapshot, at, 1.0, 1.0, feature);
+            let id = snapshot.document.add_element(ElementClass::Wall);
+            let element = snapshot.document.element_mut(id).expect("live");
+            element.set_solid(Some(solid)).expect("authored");
+            element.set_color_override(color);
+        }
+
+        let all = instances(&export(&snapshot));
+        assert_eq!(all_of(&all, "IFCSURFACESTYLE").len(), 2);
+        assert_eq!(all_of(&all, "IFCCOLOURRGB").len(), 2);
+        assert_eq!(all_of(&all, "IFCPOLYGONALFACESET").len(), 4);
+
+        let styled: Vec<Vec<String>> = all_of(&all, "IFCSTYLEDITEM")
+            .iter()
+            .map(|i| split_top(&i.attributes))
+            .collect();
+        assert_eq!(styled.len(), 3, "the unpainted wall is styled by nothing");
+        assert_eq!(
+            styled[0][1], styled[1][1],
+            "two walls painted alike must share one style"
+        );
+        assert_ne!(
+            styled[0][1], styled[2][1],
+            "a different colour, a different style"
+        );
+
+        // And the styles are attached to three *different* face sets — one
+        // shared style is not one shared body.
+        let items: BTreeSet<&String> = styled.iter().map(|a| &a[0]).collect();
+        assert_eq!(items.len(), 3);
+    }
+
+    /// An unpainted document is byte-for-byte the file it was before styles
+    /// existed: no chain entity appears anywhere. The second half is the
+    /// orphan check — a colour on an element with no body has no
+    /// representation item to hang on, so it mints nothing rather than
+    /// leaving an `IfcSurfaceStyle` no consumer can apply.
+    #[test]
+    fn an_unpainted_document_writes_no_style_entities() {
+        let text = export(&everything_snapshot_unpainted());
+        for entity in [
+            "IFCSTYLEDITEM(",
+            "IFCSURFACESTYLE(",
+            "IFCSURFACESTYLERENDERING(",
+            "IFCCOLOURRGB(",
+        ] {
+            assert!(!text.contains(entity), "{entity} in an unpainted document");
+        }
+
+        let mut snapshot = Snapshot::default();
+        let bodiless = snapshot.document.add_element(ElementClass::Space);
+        snapshot
+            .document
+            .element_mut(bodiless)
+            .expect("live")
+            .set_color_override(Some(GREEN));
+        let text = export(&snapshot);
+        assert!(!text.contains("IFCSURFACESTYLE("), "an orphan style");
+        assert!(!text.contains("IFCCOLOURRGB("));
+    }
+
+    /// [`everything_snapshot`] with both overrides cleared, for the test that
+    /// asserts the whole writer is silent about colour when nothing is
+    /// painted — every other path (levels, spaces, voids, psets, georef)
+    /// still walked.
+    fn everything_snapshot_unpainted() -> Snapshot {
+        let mut snapshot = everything_snapshot();
+        let painted: Vec<ElementId> = snapshot
+            .document
+            .elements()
+            .filter(|(_, e)| e.color_override().is_some())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(painted.len(), 2, "the fixture is meant to paint two");
+        for id in painted {
+            snapshot
+                .document
+                .element_mut(id)
+                .expect("live")
+                .set_color_override(None);
+        }
+        snapshot
     }
 
     // ---- GlobalIds ----
