@@ -64,19 +64,14 @@
 //! keyword it applies — belongs to [`commands`](super::commands), which is
 //! where every other performed command lives.
 
-use glam::DVec3;
 use wasm_bindgen::prelude::*;
 
 use crate::command::history::{History, Snapshot};
 use crate::command::tools::FeatureSeq;
-use crate::kernel::geom::Arc;
-use crate::kernel::geotrait::ParametricCurve;
 use crate::kernel::tess::{ChordBudget, RenderOrigin, TessCache};
-use crate::kernel::tol::Tolerance;
 use crate::model::DrawnCurve;
 use crate::persist::{
-    decode, encode, import_dxf, ChainVertex, DocumentFile, DocumentId, DxfDrawing, DxfGeometry,
-    Head, Timestamp,
+    decode, encode, import_dxf, DocumentFile, DocumentId, DxfDrawing, Head, Timestamp,
 };
 
 use super::app::{App, Aurora};
@@ -284,16 +279,39 @@ impl App {
     pub(super) fn adopt_drawing(&mut self, drawing: &DxfDrawing) -> (usize, usize) {
         let tol = self.tol;
         let (mut added, mut refused) = (0usize, 0usize);
-        for entity in drawing.entities() {
-            match curve_of(entity.geometry(), &tol) {
-                Some(curve) => {
+        // One outcome per entity, in file order, chorded at `ChordBudget::
+        // DEFAULT` by the parser's own entry point (`TOOL-79`): the geometry
+        // question — what an arc, a circle or a bulged span becomes when the
+        // model has one curve kind — is answered once, in a pure module where
+        // its tests compile (**D40**), and this side only mints curves.
+        for outcome in drawing.polylines(&tol, ChordBudget::DEFAULT) {
+            let line = match outcome {
+                Ok(line) => line,
+                // Names its own layer, which is what the user can act on.
+                Err(error) => {
+                    log::warn!("aurora: {error}");
+                    refused += 1;
+                    continue;
+                }
+            };
+            let layer = line.layer().to_string();
+            // Closed, so the points carry no repeat of the first corner: that
+            // is what `closed_polyline` refuses, and the closing span is
+            // implied — the convention `polylines` returns in.
+            let curve = if line.is_closed() {
+                DrawnCurve::closed_polyline(line.into_points(), &tol)
+            } else {
+                DrawnCurve::polyline(line.into_points(), &tol)
+            };
+            match curve {
+                Ok(curve) => {
                     self.state.document.add_curve(curve);
                     added += 1;
                 }
-                None => {
+                Err(error) => {
                     log::warn!(
-                        "aurora: a piece of linework on layer {} could not be imported",
-                        entity.layer()
+                        "aurora: a piece of linework on layer {layer} could not be imported: \
+                         {error}"
                     );
                     refused += 1;
                 }
@@ -572,153 +590,6 @@ impl Aurora {
     pub fn is_modified(&self) -> bool {
         self.inner.borrow().is_modified()
     }
-}
-
-// ---------------------------------------------------------------------------
-// Imported linework -> drawn curves (`F7a`)
-//
-// The model has one curve kind — `DrawnCurve::Polyline` — and DXF has four
-// geometries, so two of them (an `ARC`, a `CIRCLE`, a bulged span inside a
-// chain) have nowhere exact to land. They are **chorded** at
-// `ChordBudget::DEFAULT`, which is D17's own posture where a carrier is missing
-// and D47's currency for how finely: the same budget the tessellator and the
-// Circle tool spend, so an imported arc and a drawn one are broken into the
-// same number of pieces rather than into two answers about one bound.
-//
-// Nothing here decides a geometric question. The chord *count* is
-// `ChordBudget::segments_for` (TOOL-45's single entry point for that bound),
-// the arc a bulge encodes is rebuilt by `Arc::from_three_points`, and the
-// points come from the carrier's own `ParametricCurve::subs` — three pure,
-// tested calls with a loop between them. That matters here more than usual:
-// this file is `#[cfg(target_arch = "wasm32")]`, so **D40** guarantees no
-// `#[cfg(test)]` module in it is ever compiled, and anything that decided
-// something would be deciding it untested.
-//
-// The one formula written out is DXF's definition of a bulge, and it is written
-// here because the parser's copy of it (`persist::import::dxf`'s private
-// `chord_bulge_span`) is a *plan* helper that flattens to `z = 0` and cannot
-// serve linework at its own elevation. A follow-up row unifies them. Until it
-// lands the two are known to agree rather than assumed to: measured 2026-08-11
-// against the parser's own two bulge fixtures (`a_bulge_reconstructs_the_arc_it
-// _encodes` and `a_mirrored_bulge_bows_the_drawn_way`, whose truth is a
-// half-disc of area 2*pi), this mapping reproduces `DxfDrawing::footprints`'
-// ring **corner for corner** in both the `+Z` and the mirrored `-Z` OCS — which
-// is the one thing the two could disagree about, since a sign error here bows
-// every arc the wrong way and mirrors the survey.
-// ---------------------------------------------------------------------------
-
-/// One imported entity as a drawn curve, or `None` when this build cannot
-/// represent it.
-fn curve_of(geometry: &DxfGeometry, tol: &Tolerance) -> Option<DrawnCurve> {
-    match geometry {
-        DxfGeometry::Segment { from, to } => DrawnCurve::polyline(vec![*from, *to], tol).ok(),
-        DxfGeometry::Arc(arc) => DrawnCurve::polyline(chorded(arc, false)?, tol).ok(),
-        // Closed, so the ring carries no repeat of its first corner: that is
-        // what `closed_polyline` refuses, and the closing span is implied.
-        DxfGeometry::Circle(arc) => DrawnCurve::closed_polyline(chorded(arc, true)?, tol).ok(),
-        DxfGeometry::Chain {
-            vertices,
-            closed,
-            normal,
-        } => {
-            let points = chain_points(vertices, *closed, *normal, tol)?;
-            if *closed {
-                DrawnCurve::closed_polyline(points, tol).ok()
-            } else {
-                DrawnCurve::polyline(points, tol).ok()
-            }
-        }
-    }
-}
-
-/// An arc's corners at [`ChordBudget::DEFAULT`], or `None` when no chord count
-/// within budget honours it — the refusal
-/// [`FootprintError::Unchordable`](crate::persist::FootprintError)
-/// makes, for the same reason: a coarser polygon would be a silent lie about
-/// the curve.
-///
-/// `closed` drops the last sample, which for a full circle is the first one
-/// again.
-fn chorded(arc: &Arc, closed: bool) -> Option<Vec<DVec3>> {
-    let count = ChordBudget::DEFAULT.segments_for(arc.sweep(), arc.radius())?;
-    let (start, end) = arc.parameter_range();
-    let last = if closed { count } else { count + 1 };
-    Some(
-        (0..last)
-            .map(|i| arc.subs(start + (end - start) * (i as f64) / (count as f64)))
-            .collect(),
-    )
-}
-
-/// A chain's corners, with every bulged span chorded in the chain's own plane.
-///
-/// `None` when a span carries curvature no chord count can honour: the chain is
-/// refused whole rather than drawn with one side straight, because a boundary
-/// that is *nearly* the survey is the failure nobody notices.
-fn chain_points(
-    vertices: &[ChainVertex],
-    closed: bool,
-    normal: DVec3,
-    tol: &Tolerance,
-) -> Option<Vec<DVec3>> {
-    let mut points = Vec::with_capacity(vertices.len());
-    for (i, vertex) in vertices.iter().enumerate() {
-        points.push(vertex.point());
-        let next = match (vertices.get(i + 1), closed) {
-            (Some(next), _) => next,
-            (None, true) => vertices.first()?,
-            (None, false) => break,
-        };
-        if vertex.bulge() != 0.0 {
-            points.extend(bulge_interior(
-                vertex.point(),
-                next.point(),
-                vertex.bulge(),
-                normal,
-                tol,
-            )?);
-        }
-    }
-    Some(points)
-}
-
-/// The interior corners of one bulged span — the endpoints are the chain's own.
-///
-/// DXF stores `bulge = tan(sweep / 4)`, positive counter-clockwise about the
-/// chain's normal, which puts the arc's midpoint one **sagitta** off the chord
-/// on the *right* of travel (the centre sits on the left). The sagitta is
-/// `bulge * half-chord`, exactly: for an included angle `t`, the sagitta is
-/// `r (1 - cos(t/2))` and the half-chord is `r sin(t/2)`, whose ratio is
-/// `tan(t/4)`.
-///
-/// That midpoint is all the arc needs: [`Arc::from_three_points`] does the rest
-/// and refuses collinear, coincident or non-finite input. A refusal means the
-/// span is straight within `tol`'s angular band — which is an answer, not a
-/// failure, so the span keeps its two corners and no interior ones.
-fn bulge_interior(
-    from: DVec3,
-    to: DVec3,
-    bulge: f64,
-    normal: DVec3,
-    tol: &Tolerance,
-) -> Option<Vec<DVec3>> {
-    let chord = to - from;
-    // Right of travel in the chain's plane. `normalize_or_zero` rather than
-    // `normalize`: a zero-length span (the parser collapses these, but this
-    // must not depend on that) yields a zero vector, and the coincident
-    // endpoints are then refused by `from_three_points` below.
-    let right = chord.cross(normal).normalize_or_zero();
-    let midpoint = (from + to) * 0.5 + right * (bulge * chord.length() * 0.5);
-    let Some(arc) = Arc::from_three_points(from, midpoint, to, tol) else {
-        return Some(Vec::new());
-    };
-    let count = ChordBudget::DEFAULT.segments_for(arc.sweep(), arc.radius())?;
-    let (start, end) = arc.parameter_range();
-    Some(
-        (1..count)
-            .map(|i| arc.subs(start + (end - start) * (i as f64) / (count as f64)))
-            .collect(),
-    )
 }
 
 /// A JavaScript `Date.now()` as a [`Timestamp`].

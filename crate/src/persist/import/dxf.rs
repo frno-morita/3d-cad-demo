@@ -10,6 +10,16 @@
 //! linework — as the next consumer, and an underlay wants the arcs it was
 //! drawn with, not the chords a profile needs.
 //!
+//! [`DxfDrawing::polylines`] is the second question asked of that same model:
+//! **all** the linework as polylines, at the elevation it was drawn at, which
+//! is what the app hook mints document curves from. Two consumers, one
+//! chording rule — a plan profile is flattened and a piece of linework is not,
+//! but neither reconstructs a bulge its own way. The rule is stated once, in
+//! `chord_bulge_span`, and both callers go through it: a second expression of
+//! `bulge = tan(sweep / 4)` that drifted from this one would bow every
+//! imported arc the wrong way, which reads as a mirrored survey rather than as
+//! an error (`TOOL-79`).
+//!
 //! ## The posture: hostile input, refusals typed, nothing silent
 //!
 //! The bytes come from another program's writer via the user's disk, which is
@@ -109,10 +119,11 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::fmt;
 
-use glam::{DVec2, DVec3};
+use glam::DVec3;
 
 use crate::cplane::CPlane;
 use crate::kernel::geom::Arc;
+use crate::kernel::geotrait::ParametricCurve;
 use crate::kernel::tess::ChordBudget;
 use crate::kernel::tol::Tolerance;
 
@@ -270,50 +281,96 @@ impl DxfDrawing {
                     closed: true,
                     normal,
                 } if tol.parallel(*normal, DVec3::Z) => {
-                    // Bulge signs are counter-clockwise about the chain's own
-                    // normal; flattened into the XY plane they read about +Z,
-                    // so a mirrored boundary's arcs flip sign to keep bowing
-                    // the way AutoCAD drew them.
-                    let flip = normal.z < 0.0;
                     let mut ring = Vec::new();
                     for (i, vertex) in vertices.iter().enumerate() {
-                        ring.push(DVec3::new(vertex.point.x, vertex.point.y, 0.0));
+                        ring.push(flat(vertex.point));
                         if vertex.bulge != 0.0 {
-                            let next = &vertices[(i + 1) % vertices.len()];
-                            let bulge = if flip { -vertex.bulge } else { vertex.bulge };
+                            let next = next_vertex(vertices, i, true).unwrap_or(vertex);
+                            // Chorded in the chain's OWN plane, about its own
+                            // normal — which is what keeps a mirrored boundary
+                            // bowing the way AutoCAD drew it without a sign
+                            // rule of this module's invention — and flattened
+                            // afterwards, because the flattening is what makes
+                            // it a plan object rather than part of the arc.
+                            let mark = ring.len();
                             chord_bulge_span(
                                 &mut ring,
-                                xy(vertex.point),
-                                xy(next.point),
-                                bulge,
+                                vertex.point,
+                                next.point,
+                                vertex.bulge,
+                                *normal,
+                                tol,
                                 budget,
-                                entity.layer(),
-                            )?;
+                            )
+                            .map_err(|refusal| refusal.on(entity.layer()))?;
+                            for point in &mut ring[mark..] {
+                                *point = flat(*point);
+                            }
                         }
                     }
                     push_ring(&mut out, entity.layer(), ring, tol);
                 }
                 DxfGeometry::Circle(arc) if tol.parallel(arc.normal(), DVec3::Z) => {
-                    let count = budget.segments_for(TAU, arc.radius()).ok_or_else(|| {
-                        FootprintError::Unchordable {
-                            layer: entity.layer().to_string(),
-                            radius: arc.radius(),
-                        }
-                    })?;
-                    let mut ring = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let angle = TAU * (i as f64) / (count as f64);
-                        let p = arc.center()
-                            + arc.x_axis() * (arc.radius() * angle.cos())
-                            + arc.y_axis() * (arc.radius() * angle.sin());
-                        ring.push(DVec3::new(p.x, p.y, 0.0));
-                    }
+                    let ring = chord_arc(arc, true, budget)
+                        .map_err(|refusal| refusal.on(entity.layer()))?
+                        .into_iter()
+                        .map(flat)
+                        .collect();
                     push_ring(&mut out, entity.layer(), ring, tol);
                 }
                 _ => {}
             }
         }
         Ok(out)
+    }
+
+    /// Every entity of the drawing as a polyline, **at the elevation it was
+    /// drawn at** — the shape a caller that wants the linework itself takes,
+    /// where [`DxfDrawing::footprints`] answers the different question of
+    /// which boundaries are plan profiles.
+    ///
+    /// Both callers exist and neither is the other's special case (**D12**):
+    /// a footprint is flattened to `z = 0` because a storey is the level's
+    /// business, while imported linework keeps its own height because a survey
+    /// drawn over terrain means it. What they share is the *chording*, and
+    /// they share it by construction here rather than by two modules agreeing:
+    /// an `ARC`, a `CIRCLE` and a bulged span are broken at `budget` — the
+    /// same [`ChordBudget`] currency the tessellator and the Circle tool spend
+    /// (D47) — and a bulge is reconstructed through [`Arc::from_three_points`]
+    /// in the chain's own plane, so a mirrored OCS bows the way it was drawn
+    /// with no sign rule invented on either side.
+    ///
+    /// **One outcome per entity, in file order.** An entity no chord count
+    /// within budget can honour is [`FootprintError::Unchordable`] *in place*
+    /// rather than a refusal of the whole drawing: a caller that imports a
+    /// survey must be able to report "eleven of fourteen arrived, one is
+    /// unchordable" and land the rest, and one bad arc refusing a 900-entity
+    /// file is the behaviour that makes an importer unusable. Nothing is
+    /// dropped and nothing is silent — the count of `Err`s is exactly the
+    /// count of entities that did not make it.
+    ///
+    /// The points are what a polyline carrier needs and no more: both
+    /// endpoints of an open run, and **no repeat of the first corner** on a
+    /// closed one — the closing span is implied, which is the convention
+    /// [`DrawnCurve::closed_polyline`](crate::model::DrawnCurve::closed_polyline)
+    /// and [`Profile::polygon`](crate::kernel::ops::extrude::Profile::polygon)
+    /// both take. Consecutive duplicates are already collapsed by the parser;
+    /// a caller that needs a `tol`-clean run does that with its own tolerance.
+    ///
+    /// A caller-supplied **unit override** and a reference-only **underlay**
+    /// (PERSISTENCE.md §6.5) are the extensions this leaves room for: the
+    /// first scales before the corners are built, the second consumes exactly
+    /// this list without minting anything — both additive on an entry point
+    /// that returns geometry rather than one that writes to a document.
+    pub fn polylines(
+        &self,
+        tol: &Tolerance,
+        budget: ChordBudget,
+    ) -> Vec<Result<ImportedPolyline, FootprintError>> {
+        self.entities
+            .iter()
+            .map(|entity| polyline_of(entity, tol, budget))
+            .collect()
     }
 }
 
@@ -439,6 +496,45 @@ impl Footprint {
     /// expects. At least three corners, no two consecutive coincident.
     pub fn ring(&self) -> &[DVec3] {
         &self.ring
+    }
+}
+
+/// One piece of imported linework as a polyline, at its own elevation — see
+/// [`DxfDrawing::polylines`].
+///
+/// Fields are private behind accessors for [`DxfDrawing`]'s own reason
+/// (**D12**): the named next arrivals — an underlay's display attributes, a
+/// colour, the handle an entity was filed under — land as accessors rather
+/// than as a breaking change to a struct literal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedPolyline {
+    layer: String,
+    points: Vec<DVec3>,
+    closed: bool,
+}
+
+impl ImportedPolyline {
+    /// The layer the linework was drawn on — the survey's own classification.
+    pub fn layer(&self) -> &str {
+        &self.layer
+    }
+
+    /// The corners, in world space, in metres, at the elevation they were
+    /// drawn at. Two or more; on a closed run the first corner is **not**
+    /// repeated at the end.
+    pub fn points(&self) -> &[DVec3] {
+        &self.points
+    }
+
+    /// Whether the last corner connects back to the first.
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// The corners, moved out — the form a curve constructor takes, without
+    /// copying a chorded circle's seventy points to hand them over.
+    pub fn into_points(self) -> Vec<DVec3> {
+        self.points
     }
 }
 
@@ -1436,52 +1532,156 @@ fn finish_chain(
     })
 }
 
-/// The XY shadow of a model point.
-fn xy(p: DVec3) -> DVec2 {
-    DVec2::new(p.x, p.y)
+/// A model point dropped onto the ground plane — what makes a boundary a
+/// *plan* object (see [`DxfDrawing::footprints`]).
+fn flat(p: DVec3) -> DVec3 {
+    DVec3::new(p.x, p.y, 0.0)
 }
 
-/// Chord one bulged span into `ring` (intermediate points only — the corners
-/// are the chain's own), in the XY plane, bulge counter-clockwise about +Z.
-///
-/// The reconstruction is DXF's own: `bulge = tan(sweep / 4)`, so
-/// `sweep = 4 atan(bulge)`, the radius follows from the chord, and the centre
-/// sits on the chord's left normal at the signed apothem. The chord count is
-/// the shared budget's answer for that sweep and radius — the same number the
-/// tessellator would spend on the same arc (D47).
-fn chord_bulge_span(
-    ring: &mut Vec<DVec3>,
-    a: DVec2,
-    b: DVec2,
-    bulge: f64,
+/// One entity as a polyline — see [`DxfDrawing::polylines`], whose contract
+/// this is.
+fn polyline_of(
+    entity: &DxfEntity,
+    tol: &Tolerance,
     budget: ChordBudget,
-    layer: &str,
-) -> Result<(), FootprintError> {
-    let chord = b - a;
-    let chord_len = chord.length();
-    let sweep = 4.0 * bulge.atan();
-    let radius = chord_len * (1.0 + bulge * bulge) / (4.0 * bulge.abs());
-    let unchordable = || FootprintError::Unchordable {
-        layer: layer.to_string(),
-        radius,
+) -> Result<ImportedPolyline, FootprintError> {
+    let layer = entity.layer();
+    let (points, closed) = match entity.geometry() {
+        DxfGeometry::Segment { from, to } => (vec![*from, *to], false),
+        DxfGeometry::Arc(arc) => (
+            chord_arc(arc, false, budget).map_err(|refusal| refusal.on(layer))?,
+            false,
+        ),
+        // Closed, so the last sample — which for a whole turn is the first
+        // corner again — is dropped and the closing span implied.
+        DxfGeometry::Circle(arc) => (
+            chord_arc(arc, true, budget).map_err(|refusal| refusal.on(layer))?,
+            true,
+        ),
+        DxfGeometry::Chain {
+            vertices,
+            closed,
+            normal,
+        } => {
+            let mut points = Vec::with_capacity(vertices.len());
+            for (i, vertex) in vertices.iter().enumerate() {
+                points.push(vertex.point);
+                let Some(next) = next_vertex(vertices, i, *closed) else {
+                    break;
+                };
+                if vertex.bulge != 0.0 {
+                    chord_bulge_span(
+                        &mut points,
+                        vertex.point,
+                        next.point,
+                        vertex.bulge,
+                        *normal,
+                        tol,
+                        budget,
+                    )
+                    .map_err(|refusal| refusal.on(layer))?;
+                }
+            }
+            (points, *closed)
+        }
     };
-    if !radius.is_finite() || chord_len <= 0.0 {
-        return Err(unchordable());
+    Ok(ImportedPolyline {
+        layer: layer.to_string(),
+        points,
+        closed,
+    })
+}
+
+/// The corner a span starting at `i` runs to: the next one, or the first when
+/// the chain closes, and `None` at the end of an open one.
+///
+/// `first` rather than an index, so a chain the parser could not have produced
+/// (empty, at `i` past the end) is a `None` and never a panic — §4.3.3's "no
+/// unchecked index" holds for what is derived from the file too.
+fn next_vertex(vertices: &[ChainVertex], i: usize, closed: bool) -> Option<&ChainVertex> {
+    match vertices.get(i + 1) {
+        Some(next) => Some(next),
+        None if closed => vertices.first(),
+        None => None,
     }
+}
+
+/// A curve no chord count within `budget` could honour, carrying the radius
+/// that could not be broken up.
+///
+/// The layer is deliberately **not** here: the chording helpers do not know
+/// which entity they are serving, and the caller that does attaches it with
+/// [`Unchordable::on`]. That keeps the geometry free of the reporting, and it
+/// is why neither helper below takes a layer.
+struct Unchordable(f64);
+
+impl Unchordable {
+    /// The user-facing refusal: which boundary, and what radius.
+    fn on(self, layer: &str) -> FootprintError {
+        FootprintError::Unchordable {
+            layer: layer.to_string(),
+            radius: self.0,
+        }
+    }
+}
+
+/// An arc's corners at `budget`, both endpoints included — or, when `closed`,
+/// the last sample dropped because it repeats the first.
+///
+/// Refuses rather than drawing an arc coarser than the budget allows, because
+/// a polygon that is *nearly* the survey is the failure nobody notices.
+fn chord_arc(arc: &Arc, closed: bool, budget: ChordBudget) -> Result<Vec<DVec3>, Unchordable> {
     let count = budget
-        .segments_for(sweep.abs(), radius)
-        .ok_or_else(unchordable)?;
-    // Left normal of travel; the signed apothem puts the centre on the
-    // correct side for either bow direction.
-    let left = DVec2::new(-chord.y, chord.x) / chord_len;
-    let apothem = chord_len * (1.0 - bulge * bulge) / (4.0 * bulge);
-    let centre = (a + b) * 0.5 + left * apothem;
-    let start = (a - centre).to_angle();
-    for i in 1..count {
-        let angle = start + sweep * (i as f64) / (count as f64);
-        let p = centre + DVec2::from_angle(angle) * radius;
-        ring.push(DVec3::new(p.x, p.y, 0.0));
-    }
+        .segments_for(arc.sweep(), arc.radius())
+        .ok_or(Unchordable(arc.radius()))?;
+    let (start, end) = arc.parameter_range();
+    let last = if closed { count } else { count + 1 };
+    Ok((0..last)
+        .map(|i| arc.subs(start + (end - start) * (i as f64) / (count as f64)))
+        .collect())
+}
+
+/// Chord one bulged span into `out` — the interior corners only, since the
+/// endpoints are the chain's own — in the chain's own plane, at its own
+/// elevation.
+///
+/// DXF stores `bulge = tan(sweep / 4)`, positive counter-clockwise about the
+/// chain's `normal`, which puts the arc's midpoint one **sagitta** off the
+/// chord on the *right* of travel. The sagitta is `bulge * half-chord`,
+/// exactly: for an included angle `t` it is `r (1 - cos(t/2))` against a
+/// half-chord of `r sin(t/2)`, whose ratio is `tan(t/4)`.
+///
+/// That midpoint is all the arc needs — [`Arc::from_three_points`] does the
+/// rest, and doing it that way is what makes this work in **any** OCS rather
+/// than in the XY plane alone: nothing here names an axis, so a boundary drawn
+/// at 40 m or in a mirrored OCS is chorded by the same three lines. A refusal
+/// from `from_three_points` means the span is straight within `tol`'s angular
+/// band, which is an answer and not a failure: the span keeps its two corners
+/// and gains no interior ones.
+fn chord_bulge_span(
+    out: &mut Vec<DVec3>,
+    from: DVec3,
+    to: DVec3,
+    bulge: f64,
+    normal: DVec3,
+    tol: &Tolerance,
+    budget: ChordBudget,
+) -> Result<(), Unchordable> {
+    let chord = to - from;
+    // Right of travel in the chain's plane. `normalize_or_zero` rather than
+    // `normalize`: a zero-length span (the parser collapses these, but this
+    // must not depend on that) yields a zero vector, and the coincident
+    // endpoints are then refused by `from_three_points` below.
+    let right = chord.cross(normal).normalize_or_zero();
+    let midpoint = (from + to) * 0.5 + right * (bulge * chord.length() * 0.5);
+    let Some(arc) = Arc::from_three_points(from, midpoint, to, tol) else {
+        return Ok(());
+    };
+    let count = budget
+        .segments_for(arc.sweep(), arc.radius())
+        .ok_or(Unchordable(arc.radius()))?;
+    let (start, end) = arc.parameter_range();
+    out.extend((1..count).map(|i| arc.subs(start + (end - start) * (i as f64) / (count as f64))));
     Ok(())
 }
 
@@ -1538,6 +1738,18 @@ mod tests {
         drawing
             .footprints(&Tolerance::default(), ChordBudget::DEFAULT)
             .expect("chordable")
+    }
+
+    fn polylines_of(drawing: &DxfDrawing) -> Vec<Result<ImportedPolyline, FootprintError>> {
+        drawing.polylines(&Tolerance::default(), ChordBudget::DEFAULT)
+    }
+
+    /// The single polyline of a one-entity drawing.
+    fn one_polyline(text: &str) -> ImportedPolyline {
+        let drawing = parse_ok(text);
+        let mut polylines = polylines_of(&drawing);
+        assert_eq!(polylines.len(), 1, "one entity, one outcome");
+        polylines.remove(0).expect("chordable")
     }
 
     /// Signed area of a flat ring, positive counter-clockwise.
@@ -1787,6 +1999,147 @@ mod tests {
         assert!(vertices.iter().all(|v| v.point().z == 2.5));
         let footprints = footprints_of(&drawing);
         assert!(footprints[0].ring().iter().all(|p| p.z == 0.0));
+    }
+
+    /// The distinction the two entry points exist for: a bulged boundary
+    /// drawn at +5 m imports as linework **at 5 m** — chorded corners
+    /// included, which is the half that a flattened chord would silently get
+    /// wrong — while the same drawing's footprint is the same shape on the
+    /// ground plane.
+    #[test]
+    fn a_polyline_keeps_the_elevation_its_chords_were_drawn_at() {
+        let line = one_polyline(&dxf_of(
+            "0\nLWPOLYLINE\n8\nSurvey\n90\n2\n70\n1\n38\n5\n\
+             10\n-2\n20\n0\n42\n1\n10\n2\n20\n0\n",
+        ));
+        assert_eq!(line.layer(), "Survey");
+        assert!(line.is_closed(), "a closed chain imports closed");
+        assert!(
+            line.points().len() > 2,
+            "the bulge is chorded: {} corners",
+            line.points().len()
+        );
+        assert!(
+            line.points().iter().all(|p| p.z == 5.0),
+            "drawn at 5 m, imported at 5 m: {:?}",
+            line.points()
+        );
+    }
+
+    /// One convention, two callers: the polyline a boundary imports as, put
+    /// on the ground plane, is *corner for corner* the footprint that
+    /// boundary makes — in the mirrored OCS, where a sign error would show
+    /// as a survey bowed the wrong way rather than as an error.
+    #[test]
+    fn a_mirrored_polyline_bows_the_way_the_footprint_does() {
+        let drawing = parse_ok(&dxf_of(
+            "0\nLWPOLYLINE\n90\n2\n70\n1\n210\n0\n220\n0\n230\n-1\n\
+             10\n-2\n20\n0\n42\n1\n10\n2\n20\n0\n",
+        ));
+        let mut polylines = polylines_of(&drawing);
+        let line = polylines.remove(0).expect("chordable");
+        let flattened: Vec<DVec3> = line.points().iter().copied().map(flat).collect();
+        assert_eq!(
+            flattened,
+            footprints_of(&drawing)[0].ring(),
+            "the plan pass and the linework pass chord one arc one way"
+        );
+
+        // Concretely, not only by agreement: the arc bows to -y, which is
+        // where AutoCAD draws a positive bulge from (2,0) to (-2,0) about a
+        // -Z extrusion, and the half-disc area follows from it.
+        assert!(
+            line.points()[1..line.points().len() - 1]
+                .iter()
+                .all(|p| p.y < 0.0),
+            "interior corners bow to -y: {:?}",
+            line.points()
+        );
+        let area = shoelace(&flattened).abs();
+        let truth = PI * 2.0 * 2.0 / 2.0;
+        assert!(
+            (truth - area).abs() < PI * 2.0 * ChordBudget::DEFAULT.sagitta(),
+            "half-disc measured {area} against {truth}"
+        );
+    }
+
+    /// An `ARC` is open linework — never a footprint — and its polyline keeps
+    /// **both** endpoints at their own elevation: a chorded run that dropped
+    /// the far end would leave a survey's kerb short by one chord.
+    #[test]
+    fn an_arc_polyline_keeps_both_its_endpoints() {
+        let line = one_polyline(&dxf_of(
+            "0\nARC\n8\nKerb\n10\n0\n20\n0\n30\n5\n40\n2\n50\n0\n51\n180\n",
+        ));
+        assert_eq!(line.layer(), "Kerb");
+        assert!(!line.is_closed(), "an arc does not close");
+        let count = ChordBudget::DEFAULT
+            .segments_for(PI, 2.0)
+            .expect("a 2 m half-arc is chordable");
+        assert_eq!(line.points().len(), count + 1, "n chords carry n+1 corners");
+        assert_eq!(line.points()[0], DVec3::new(2.0, 0.0, 5.0));
+        let last = *line.points().last().expect("corners");
+        assert!(
+            (last - DVec3::new(-2.0, 0.0, 5.0)).length() < 1.0e-12,
+            "the far endpoint is the arc's own: {last}"
+        );
+        assert!(line.points().iter().all(|p| p.z == 5.0), "at its elevation");
+    }
+
+    /// A `CIRCLE` imports closed, and its first corner is **not** repeated at
+    /// the end: the closing span is implied, which is what
+    /// `DrawnCurve::closed_polyline` and `Profile::polygon` both take, and a
+    /// repeat would be a zero-length final edge in whatever consumes it.
+    #[test]
+    fn a_circle_polyline_does_not_repeat_its_first_corner() {
+        let line = one_polyline(&dxf_of(
+            "0\nCIRCLE\n8\nTanks\n10\n2\n20\n3\n30\n0\n40\n1.5\n",
+        ));
+        assert!(line.is_closed());
+        let count = ChordBudget::DEFAULT
+            .segments_for(TAU, 1.5)
+            .expect("a 1.5 m circle is chordable");
+        assert_eq!(line.points().len(), count, "n corners, not n+1");
+        let first = line.points()[0];
+        let last = *line.points().last().expect("corners");
+        assert!(
+            (first - last).length() > 1.0e-6,
+            "the ring does not repeat: {first} against {last}"
+        );
+        let centre = DVec3::new(2.0, 3.0, 0.0);
+        assert!(line
+            .points()
+            .iter()
+            .all(|p| ((*p - centre).length() - 1.5).abs() < 1.0e-12));
+    }
+
+    /// One outcome per entity, in file order, and a refusal **in place**: the
+    /// unchordable circle between two segments refuses itself and nothing
+    /// else, because a survey that lost one arc still imports and a caller
+    /// that must report "one of three did not arrive" needs to know which.
+    #[test]
+    fn every_entity_gets_one_outcome_and_a_refusal_is_local() {
+        let drawing = parse_ok(&dxf_of(
+            "0\nLINE\n8\nGrid\n10\n0\n20\n0\n11\n1\n21\n1\n\
+             0\nCIRCLE\n8\nSite\n10\n0\n20\n0\n40\n1e8\n\
+             0\nLWPOLYLINE\n8\nKerb\n90\n3\n70\n0\n10\n0\n20\n0\n10\n4\n20\n0\n10\n4\n20\n4\n",
+        ));
+        let polylines = polylines_of(&drawing);
+        assert_eq!(polylines.len(), drawing.entities().len());
+
+        let segment = polylines[0].as_ref().expect("a segment always chords");
+        assert_eq!(segment.points(), [DVec3::ZERO, DVec3::new(1.0, 1.0, 0.0)]);
+        assert!(!segment.is_closed());
+
+        assert!(
+            matches!(&polylines[1], Err(FootprintError::Unchordable { layer, .. }) if layer == "Site"),
+            "the absurd circle refuses by layer: {:?}",
+            polylines[1]
+        );
+
+        let open = polylines[2].as_ref().expect("chordable");
+        assert!(!open.is_closed(), "an open chain stays open");
+        assert_eq!(open.points().len(), 3, "no closing corner is invented");
     }
 
     /// What a footprint is not: open chains, lone arcs and tilted boundaries

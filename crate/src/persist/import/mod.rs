@@ -24,5 +24,5 @@ mod dxf;
 
 pub use dxf::{
     import_dxf, ChainVertex, DxfDrawing, DxfEntity, DxfGeometry, DxfImportError, DxfUnit,
-    Footprint, FootprintError, SkippedEntities,
+    Footprint, FootprintError, ImportedPolyline, SkippedEntities,
 };

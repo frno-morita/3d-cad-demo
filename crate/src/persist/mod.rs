@@ -202,5 +202,5 @@ pub use file::{decode, encode, DocumentFile, DOC, TOPO, VIEW};
 pub use head::{DocumentId, Head, RevisionHash, SchemaVersion, Timestamp, WriterVersion};
 pub use import::{
     import_dxf, ChainVertex, DxfDrawing, DxfEntity, DxfGeometry, DxfImportError, DxfUnit,
-    Footprint, FootprintError, SkippedEntities,
+    Footprint, FootprintError, ImportedPolyline, SkippedEntities,
 };
