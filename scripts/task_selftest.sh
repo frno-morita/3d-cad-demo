@@ -3233,6 +3233,172 @@ drop_ref "$MINTBOX" ids/TOOL-42
 drop_ref "$MINTBOX" ids/TOOL-43
 rm -f "$MINTBOX/.aurora/waivers"
 
+section "mint burn (TOOL-80): a reservation that will never be filed is"
+echo    "RECORDED as burned, on the day it burns -- which is the day a"
+echo    "lint-waive line could not do it, a waiver matching no finding being"
+echo    "itself stale-waiver red (measured 2026-08-11: TOOL-70/71/72)"
+
+wipe_namespace "$MINTBOX" ids
+wipe_namespace "$MINTBOX" burns
+rm -f "$MINTBOX/.aurora/waivers"
+write_idea_rows "$MINTBOX/.aurora" \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-2|open|tester|second|-'
+
+mint_run mint burn
+expect_status 2 "mint burn with no id"
+expect_out "task.sh mint burn <id> <who> -- <reason>" "and says what it wanted"
+mint_run mint burn TOOL-90 tester.20260808-000000-abc
+expect_status 2 "mint burn with no '--' and no reason"
+expect_out "wants '--'" "the separator it wanted is named"
+mint_run mint burn TOOL-90 tester.20260808-000000-abc --
+expect_status 2 "mint burn with an EMPTY reason"
+expect_out "needs a reason" "refused: the record is the only trace a burned number leaves"
+mint_run mint burn TOOL-90 tester.20260808-000000-abc -- never allocated here
+expect_status 2 "mint burn of an id the board never reserved"
+expect_out "no reservation for 'TOOL-90'" "named, with nothing invented about it"
+if [[ -z "$(board_ls "$MINTBOX" burns)" ]]; then
+  pass "and every refusal so far recorded nothing"
+else
+  fail "and every refusal so far recorded nothing"
+fi
+
+# The brief's error case: an id a coordination file already names. TOOL-7 is a
+# ROW on this box, so the refusal must name the file rather than the id alone
+# -- "it is already filed" is only actionable if the reader is told where.
+mint_run mint burn TOOL-7 tester.20260808-000000-abc -- filed long ago
+expect_status 2 "mint burn of an id a coordination file names"
+expect_out "is FILED" "refused"
+expect_out "tasks.d/TOOL-7.tsv" "and the FILE that names it is named"
+
+seed_ref "$MINTBOX" ids/TOOL-90 \
+  'id: TOOL-90' 'by: airglow.20260808-000000-fff' 'at: 2020-01-01T00:00:00Z'
+mint_run lint
+expect_status 1 "an aged, unburned reservation is mint-stale exactly as before"
+expect_out "FINDING  mint-stale" "the finding is unchanged"
+expect_out "mint burn TOOL-90" "and now names the command that answers it"
+
+mint_run mint burn TOOL-90 keogram.20260808-000000-ddd -- the row needed a dep edge into a locked file
+expect_status 0 "the burn is recorded"
+expect_out "BURNED TOOL-90" "and says so"
+expect_eq "$(board_blob_field "$MINTBOX" burns/TOOL-90 burned-by)" "keogram.20260808-000000-ddd" \
+  "the record on the board names the burner"
+expect_eq "$(board_blob_field "$MINTBOX" burns/TOOL-90 reason)" \
+  "the row needed a dep edge into a locked file" "and carries the reason whole"
+if board_has_ref "$MINTBOX" ids/TOOL-90; then
+  pass "the RESERVATION is untouched: a burn is a record about it, never its removal"
+else
+  fail "the RESERVATION is untouched: a burn is a record about it, never its removal"
+fi
+
+mint_run lint
+expect_status 0 "and lint is green the SAME DAY -- no waiver owed, and none possible"
+expect_no_out "FINDING" "no finding of any kind"
+expect_out "burned reservation(s)" "the burn is a NOTE in the queue block, never silence"
+expect_out_re 'TOOL-90 +burned by keogram\.20260808-000000-ddd' "naming the id and the burner"
+expect_out "dep edge into a locked file" "and the reason, which is the number's only explanation"
+
+expect_eq "$(mint_value mint task tester.20260808-000000-abc)" "TOOL-91" \
+  "a burned number is never reissued: the next mint still walks past it (TOOL-52)"
+drop_ref "$MINTBOX" ids/TOOL-91
+
+# The other check that can see a reservation: the id-GAP under the filed
+# ceiling, which reads the same records from the other side. One burn, one
+# reading -- a burned hole must not be an idea-gap FINDING either.
+write_idea_rows "$MINTBOX/.aurora" \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-2|open|tester|second|-' \
+  'IDEA-4|open|tester|fourth, so IDEA-3 is a hole under the ceiling|-'
+seed_ref "$MINTBOX" ids/IDEA-3 \
+  'id: IDEA-3' 'by: airglow.20260808-000000-fff' 'at: 2020-01-01T00:00:00Z'
+mint_run lint
+expect_status 1 "the aged hole is an idea-gap finding while nothing accounts for it"
+expect_out "FINDING  idea-gap" "reported by the gap check, as before"
+expect_out "mint burn IDEA-3" "which now names the command too"
+mint_run mint burn IDEA-3 keogram.20260808-000000-ddd -- content landed as IDEA-4 instead
+expect_status 0 "burning the hole"
+mint_run lint
+expect_status 0 "clears the gap check as well as the mint-records check"
+expect_no_out "FINDING" "one record, both readings"
+expect_no_out "IDEA-3 is missing" "the hole is accounted for, not reported"
+expect_out_re 'IDEA-3 +burned by' "and listed in the same burned block"
+
+# Same-day behaviour, both halves: an unburned reservation still lists as
+# pending (TOOL-52's window is untouched), and a burn is an answer on the
+# mint's OWN day -- the case the whole task exists for.
+# The id itself is whatever the floor scan hands out (the sections above left
+# prose in this box's PLAN.md), so the assertions name the variable: what is
+# under test is the same-day WINDOW, not the number.
+TODAY_MINT="$(mint_value mint idea tester.20260808-000000-abc)"
+expect_ne "$TODAY_MINT" "" "a fresh same-day reservation above the ceiling ($TODAY_MINT)"
+mint_run lint
+expect_status 0 "still green"
+expect_out "unfiled reservation(s) from today" "the unburned same-day mint lists as pending, unchanged"
+expect_out_re "$TODAY_MINT +minted by" "by id and minter"
+expect_out_re 'IDEA-3 +burned by' "beside the burned one, which is a different fact"
+mint_run mint burn "$TODAY_MINT" tester.20260808-000000-abc -- burned within the hour it was minted
+expect_status 0 "burning a reservation minted TODAY is allowed"
+mint_run lint
+expect_status 0 "and lint stays green"
+expect_no_out "unfiled reservation(s) from today" \
+  "it is no longer 'mid-flight or about to burn': the record says which it was"
+expect_out_re "$TODAY_MINT +burned by" "it moved to the burned block"
+
+# The migration case the brief names in its Must-not: a waiver written the old
+# way, for an id this mechanism now reports as burned. It waived a real
+# finding when it was written, so it must NOT turn stale-waiver red the day
+# the mechanism lands (TOOL-81's three lines are exactly this).
+write_waivers "$MINTBOX/.aurora" \
+  '# lint-waive: mint-stale TOOL-90  -- burned 2026-08-11, waived the only way there was' \
+  '# lint-waive: idea-gap IDEA-3  -- burned, same'
+mint_run lint
+expect_status 0 "a pre-existing waiver for a now-burned id keeps lint green"
+expect_no_out "stale waiver" "and is NOT flipped to stale-waiver red by the burn record"
+expect_out "redundant now" "the queue note says the line can go, and leaves it alone"
+rm -f "$MINTBOX/.aurora/waivers"
+
+mint_run mint burn TOOL-90 someone.20260808-000000-eee -- a second burn of the same id
+expect_status 0 "a double burn is benign, like a double release"
+expect_out "ALREADY recorded as burned" "and reports the record that stands"
+expect_eq "$(board_blob_field "$MINTBOX" burns/TOOL-90 burned-by)" "keogram.20260808-000000-ddd" \
+  "the first record is not overwritten -- create-only, so there is no lost update"
+
+wipe_namespace "$MINTBOX" ids
+wipe_namespace "$MINTBOX" burns
+write_idea_rows "$MINTBOX/.aurora" \
+  'IDEA-1|open|tester|first|-' \
+  'IDEA-2|open|tester|second|-'
+
+section "task.sh selftest (TOOL-80's rider): the repo's prose has always"
+echo    "spelled the suite's invocation this way, and until now it printed"
+echo    "usage and exited 2 (2026-08-11 orchestration evaluation, F4)"
+
+SELFBOX="$SANDBOX/selfbox"
+mkdir -p "$SELFBOX/scripts" "$SELFBOX/.aurora/tasks.d"
+cp "$SCRIPT_UNDER_TEST" "$SELFBOX/scripts/task.sh"
+chmod +x "$SELFBOX/scripts/task.sh"
+printf 'A\t0\t-\tcrate/src/x.rs\tAlpha\n' > "$SELFBOX/.aurora/tasks.d/A.tsv"
+# A STAND-IN suite, never the real one: `task.sh selftest` run from inside the
+# real suite is unbounded recursion. What is under test is the DISPATCH -- the
+# sibling is exec'd, its arguments reach it, its exit code comes back out.
+cat > "$SELFBOX/scripts/task_selftest.sh" <<'STANDIN'
+#!/usr/bin/env bash
+echo "stand-in suite ran; args: $*"
+exit 7
+STANDIN
+chmod +x "$SELFBOX/scripts/task_selftest.sh"
+
+OUT="$("$SELFBOX/scripts/task.sh" selftest /some/other/task.sh 2>&1)"; STATUS=$?
+expect_status 7 "task.sh selftest exits with the SUITE's code, not one of its own"
+expect_out "stand-in suite ran" "the sibling script is what ran"
+expect_out "args: /some/other/task.sh" "and its argument passed straight through"
+
+chmod -x "$SELFBOX/scripts/task_selftest.sh"
+OUT="$("$SELFBOX/scripts/task.sh" selftest 2>&1)"; STATUS=$?
+expect_status 2 "a suite that cannot be run is a usage error, not a shell error"
+expect_out "task_selftest.sh is missing" "and the file it wanted is named"
+chmod +x "$SELFBOX/scripts/task_selftest.sh"
+
 section "mint decision (D72): D-numbers join the mint families. The floor scan"
 echo    "matches D<n> as a whole WORD -- ID37 must not read as D37 -- and only"
 echo    "the decision-log ROW lands a reservation (TOOL-60's rule, third family)"

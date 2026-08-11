@@ -151,7 +151,11 @@ Minted ids:  refs/aurora/ids/<id> on the board, allocated by `mint` as a
              ref-CAS create (D67: sequential ids survive multi-machine).
              Read back as the floor of the next mint and by `lint`, which
              lists today's unfiled reservations in its queue block and
-             reports abandoned ones.
+             reports abandoned ones. A reservation that will never be filed
+             is recorded burned at refs/aurora/burns/<id> by `mint burn`
+             (TOOL-80) -- a record beside the reservation, never an edit of
+             it: lint then says burned instead of finding, on the day it
+             happens, and the number is still never reused.
 Session log: SESSIONS.d/<utc>-<session id>.md -- ONE file per session (D68),
              minted by `log path`, rendered newest-first by `log`.
              SESSIONS.md is frozen history and takes no new entries.
@@ -182,6 +186,7 @@ Fused ends:  `start <id> <who>` = session + claim + workspace; `finish <id>
 Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
   scripts/task.sh mint <task|idea> [who]    # allocate the next TOOL-<n> / IDEA-<n>
+  scripts/task.sh mint burn <id> <who> -- <why>  # an id that will never be filed (TOOL-80)
   scripts/task.sh status                    # the board, done rows collapsed to a count
   scripts/task.sh status --full             # ...every done row listed too (TOOL-73)
   scripts/task.sh next                      # tasks claimable right now
@@ -215,6 +220,7 @@ Usage:
   scripts/task.sh board init [path]         # bootstrap the board remote (D63/D73)
   scripts/task.sh lint                      # check the task graph and idea queue
   scripts/task.sh lint --waivers            # ...and name every waiver in force
+  scripts/task.sh selftest [path/to/task.sh] # run scripts/task_selftest.sh
 
 Exit codes:
   0  success
@@ -544,6 +550,12 @@ CLAIM_TABLE=""
 CLAIM_IDS=" "
 # One line per mint reservation: <id>\t<by>\t<at-iso>.
 MINT_TABLE=""
+# One line per BURN record (TOOL-80): <id>\t<by>\t<at-iso>\t<reason>. A burn is
+# a record ABOUT a reservation -- its own ref beside it, never an edit of it --
+# so an id that could not be filed says so on the DAY it burned. Before this,
+# the only way to say it was a lint waiver, which is stale-waiver red until the
+# finding it waives exists, i.e. never on the day of the mint.
+BURN_TABLE=""
 
 board_url() {
   git -C "$ROOT" config --get "remote.$BOARD_REMOTE.url" 2>/dev/null || true
@@ -579,7 +591,7 @@ board_sync() {
   [[ "$BOARD_SYNCED" -eq 1 ]] && return 0
   command -v git >/dev/null 2>&1 || board_die "git is not installed"
   [[ -n "$(board_url)" ]] || board_die "no remote configured"
-  local err sha ref id blob owner started epoch by at tries=0
+  local err sha ref id blob owner started epoch by at why tries=0
   err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
   # Retried, because CONCURRENT syncs contend: two task.sh invocations against
   # one .git update the same tracking refs, and git's per-ref locks make the
@@ -600,7 +612,7 @@ board_sync() {
     sleep 0.4
   done
   rm -f "$err"
-  CLAIM_TABLE=""; CLAIM_IDS=" "; MINT_TABLE=""
+  CLAIM_TABLE=""; CLAIM_IDS=" "; MINT_TABLE=""; BURN_TABLE=""
   while read -r sha ref; do
     [[ -n "$sha" ]] || continue
     id="${ref#"$BOARD_TRACK"/claims/}"
@@ -623,6 +635,23 @@ board_sync() {
     MINT_TABLE="$MINT_TABLE$id	${by:-unknown}	${at:-unknown}
 "
   done < <(git -C "$ROOT" for-each-ref "$BOARD_TRACK/ids/*" \
+             --format='%(objectname) %(refname)')
+  # Burn records (TOOL-80), read exactly like the reservations beside them.
+  # `by`/`at` are allowlisted as above; the REASON keeps its spaces and its
+  # punctuation but loses the two characters lint packs its records with -- a
+  # reason may not smuggle a separator into that list, which is the corruption
+  # TOOL-99's `evil,name;here` fixture measures for `by`.
+  while read -r sha ref; do
+    [[ -n "$sha" ]] || continue
+    id="${ref#"$BOARD_TRACK"/burns/}"
+    blob="$(git -C "$ROOT" cat-file blob "$sha" 2>/dev/null)" || blob=""
+    by="$(sed -n 's/^burned-by: //p' <<< "$blob" | head -1 | tr -cd 'A-Za-z0-9._:-')"
+    at="$(sed -n 's/^burned-at: //p' <<< "$blob" | head -1 | tr -cd 'A-Za-z0-9._:-')"
+    why="$(sed -n 's/^reason: //p' <<< "$blob" | head -1 | tr ',;' '  ' \
+             | tr -cd 'A-Za-z0-9 ._:()#@/+-')"
+    BURN_TABLE="$BURN_TABLE$id	${by:-unknown}	${at:-unknown}	${why:--}
+"
+  done < <(git -C "$ROOT" for-each-ref "$BOARD_TRACK/burns/*" \
              --format='%(objectname) %(refname)')
   BOARD_SYNCED=1
   load_board_done_ids
@@ -1655,6 +1684,23 @@ BEGIN {
     }
   }
 
+  # Burn records (TOOL-80), `id,by,at,reason` joined by ';' -- the same packing
+  # and the same separator reasoning as the mint records above, one field
+  # longer. A burn is the agent SAYING a reservation was abandoned on purpose,
+  # so the blocks below report it as burned instead of finding against it. That
+  # is what makes the burn recordable on the day it happens: a lint-waive line
+  # written then matches no finding and is itself stale-waiver red, so before
+  # this the burn was always owed to a later, uninvolved session (measured
+  # 2026-08-11 on TOOL-70/71/72; TOOL-81 exists to absorb that one by hand).
+  nb = split(burned, barr, ";")
+  for (i = 1; i <= nb; i++) {
+    if (split(barr[i], bp, ",") >= 4 && bp[1] != "") {
+      burnby[bp[1]] = bp[2]
+      burnat[bp[1]] = bp[3]
+      burnwhy[bp[1]] = bp[4]
+    }
+  }
+
   # Done markers, for the stale-pin check alone (D70): the lint never reads
   # completion state for row checks -- done rows lint like any other -- but a
   # pin on a done row is dead weight only this pass can report.
@@ -2053,12 +2099,26 @@ END {
   # graph section: the records are task.sh's own state, not rows of either
   # queue, and the graph section prints whether or not the ideas queue exists.
   GRP = "graph"
-  npend = 0
+  npend = 0; nburn = 0
   for (i = 1; i <= nmintids; i++) {
     gid = mintids[i]
+    # Burned on purpose (TOOL-80), and tested FIRST: a burn is an answer at any
+    # age, including the mint's own day, where the alternative reading --
+    # "mid-flight, about to burn" -- is exactly the thing the record denies.
+    if (gid in burnby) {
+      nburn++; burnlist[nburn] = gid
+      # A lint-waive line naming a burned id now matches nothing. It was legal
+      # when it was written -- it is the only mechanism that existed before
+      # this one -- so it is kept legal rather than flipped to stale-waiver red
+      # the day this lands (TOOL-81's three lines are precisely that case). The
+      # queue note below says it is redundant; nothing deletes it for you.
+      bkeep[fkey_of("mint-stale", gid)] = 1
+      bkeep[fkey_of("idea-gap", gid)] = 1
+      continue
+    }
     if (substr(mintat[gid], 1, 10) == today) { npend++; pend[npend] = gid; continue }
     if (gid ~ /^IDEA-[0-9]+$/ && substr(gid, 6) + 0 <= maxidea) continue
-    add("mint-stale", gid, gid " was minted by " mintby[gid] " at " mintat[gid] " and no coordination file names it -- a reservation abandoned without a row (TOOL-51's case; TOOL-52). If it burned, say so in a lint-waive line; the number is never reused either way")
+    add("mint-stale", gid, gid " was minted by " mintby[gid] " at " mintat[gid] " and no coordination file names it -- a reservation abandoned without a row (TOOL-51's case; TOOL-52). If it burned, record that: task.sh mint burn " gid " <who> -- <reason> (TOOL-80). The number is never reused either way")
   }
 
   # ------------------------------------------------------- pins, END (D70)
@@ -2111,9 +2171,13 @@ END {
     for (n = 1; n <= maxidea; n++) {
       if (n in iseen) continue
       gid = "IDEA-" n
+      # Burned (TOOL-80): the hole is accounted for, and the mint block above
+      # already listed it and kept any waiver of it legal. Never a finding here
+      # either -- one record, one reading, in both checks that can see it.
+      if (gid in burnby) continue
       if (gid in mintby) {
         if (substr(mintat[gid], 1, 10) == today) continue
-        add("idea-gap", gid, gid " is missing from .aurora/ideas.d/ while IDEA-" maxidea " exists, but .aurora/ids/ records it minted by " mintby[gid] " at " mintat[gid] " and never filed -- TOOL-51's case (TOOL-52). If it burned, say so in a lint-waive line; if the filing is somehow still in flight, it clears when the row lands. Never renumber, and never reuse the id")
+        add("idea-gap", gid, gid " is missing from .aurora/ideas.d/ while IDEA-" maxidea " exists, but .aurora/ids/ records it minted by " mintby[gid] " at " mintat[gid] " and never filed -- TOOL-51's case (TOOL-52). If it burned, record that: task.sh mint burn " gid " <who> -- <reason> (TOOL-80); if the filing is somehow still in flight, it clears when the row lands. Never renumber, and never reuse the id")
       } else
         add("idea-gap", gid, gid " is missing from .aurora/ideas.d/ while IDEA-" maxidea " exists. Ids are never reused, so a hole is a row lost to a dropped fragment (IDEA-24's race, now a whole missing file) -- recover it from git history rather than renumbering, and if it was never allocated, say so in a lint-waive line")
     }
@@ -2155,9 +2219,13 @@ END {
   }
 
   # A waiver that no longer matches anything is stale, and a stale waiver is a
-  # licence nobody remembers granting.
+  # licence nobody remembers granting. Except one: a waiver whose finding is
+  # gone because the id is now BURNED on the board (TOOL-80) waived a real
+  # finding until this mechanism existed, and turning those lines red the day
+  # it lands would punish the sessions that did the right thing with the only
+  # tool they had.
   for (key in waiver) {
-    if (key in used || wgrp[key] == "ideas") continue
+    if (key in used || key in bkeep || wgrp[key] == "ideas") continue
     gshown++
     printf "FINDING  %-8s %s line %d: stale waiver -- nothing matches '%s' any more, so delete it\n", "waiver", wsrc[key], wline[key], key
   }
@@ -2176,7 +2244,7 @@ END {
       printf "FINDING  %-13s %s\n", fchk[i], fmsg[i]
     }
     for (key in waiver) {
-      if (key in used || wgrp[key] != "ideas") continue
+      if (key in used || key in bkeep || wgrp[key] != "ideas") continue
       ishown++
       printf "FINDING  %-13s %s line %d: stale waiver -- nothing matches '%s' any more, so delete it\n", "waiver", wsrc[key], wline[key], key
     }
@@ -2209,6 +2277,20 @@ END {
       printf "  unfiled reservation(s) from today, mid-flight or about to burn:\n"
       for (i = 1; i <= npend; i++)
         printf "    %-9s minted by %s at %s\n", pend[i], mintby[pend[i]], mintat[pend[i]]
+    }
+    if (nburn > 0) {
+      # Burned reservations (TOOL-80): recorded, so never a finding and never
+      # owed a waiver -- but never silent either. The number stays taken for
+      # good (TOOL-52), and a reader who cannot see the burn cannot tell it
+      # from a reservation nobody has got to yet.
+      printf "  burned reservation(s), recorded on the board and never reused:\n"
+      for (i = 1; i <= nburn; i++) {
+        gid = burnlist[i]
+        printf "    %-9s burned by %s at %s -- %s\n",
+          gid, burnby[gid], burnat[gid], clip(burnwhy[gid], 60)
+        if (fkey_of("mint-stale", gid) in waiver || fkey_of("idea-gap", gid) in waiver)
+          printf "              a lint-waive line for it is redundant now (kept legal; delete it when convenient)\n"
+      }
     }
 
     if (ndecide > 0) {
@@ -2306,7 +2388,8 @@ cmd_lint() {
   # FILENAME dispatch, and the payload is a handful of short lines. Comma
   # and semicolon are safe in every field: ids are shape-checked below, and
   # `by`/`at` are allowlisted to [A-Za-z0-9._:-] on the way in (board_sync).
-  local minted="" srcs="" have_srcs=0 line rid rby rat mint_unchecked=0
+  local minted="" burned="" srcs="" have_srcs=0 line rid rby rat mint_unchecked=0
+  local bid bby bat bwhy
   if board_soft_sync; then
     while IFS=$'\t' read -r rid rby rat; do
       [[ -n "$rid" ]] || continue
@@ -2339,13 +2422,25 @@ cmd_lint() {
       fi
       minted="$minted${minted:+;}${rid},${rby:-unknown},${rat:-unknown}"
     done <<< "$MINT_TABLE"
+    # Burn records (TOOL-80), packed the same way with the reason as a fourth
+    # field. Passed whole, unfiltered by the landed scan above: the awk reads
+    # them only for ids that are still unfiled reservations, so a burn whose id
+    # somehow acquired a row later is simply never mentioned -- and no burn can
+    # silence a reservation the landed filter did not already silence.
+    while IFS=$'\t' read -r bid bby bat bwhy; do
+      [[ -n "$bid" ]] || continue
+      case "$bid" in
+        *[!A-Za-z0-9-]*) continue ;; # not a minted-id shape, so not ours to report
+      esac
+      burned="$burned${burned:+;}${bid},${bby:-unknown},${bat:-unknown},${bwhy:--}"
+    done <<< "$BURN_TABLE"
   else
     mint_unchecked=1
   fi
   awk -v TASKSD="$TASKS_D/" -v IDEASD="$IDEAS_D/" -v WAIVERSF="$WAIVERS" \
       -v ARCHF="$ARCH" -v PLANF="$PLAN" \
       -v have_ideas="$have_ideas" -v have_plan="$have_plan" \
-      -v show_waivers="$show_waivers" -v minted="$minted" \
+      -v show_waivers="$show_waivers" -v minted="$minted" -v burned="$burned" \
       -v pins_list="$pins_list" -v done_list="$done_list" \
       -v empty_frags="$empty_frags" \
       -v today="$(date -u +%Y-%m-%d)" \
@@ -2377,11 +2472,13 @@ cmd_lint() {
     echo "           dropped or never landed (IDEA-24). Recover it from git" >&2
     echo "           history; do NOT renumber, which destroys the evidence." >&2
     echo "           One attributed to a mint record (TOOL-52) never landed:" >&2
-    echo "           a burned id gets a waive line, and is never reused." >&2
+    echo "           record the burn (below), and never reuse the number." >&2
     echo "  mint-stale" >&2
     echo "           a minted id no coordination file names, older than today:" >&2
-    echo "           abandoned (TOOL-51's case). Waive it if it burned, or file" >&2
-    echo "           the row it was reserved for." >&2
+    echo "           abandoned (TOOL-51's case). File the row it was reserved" >&2
+    echo "           for, or say the id burned -- on the day it burns, which is" >&2
+    echo "           what a waiver could never do (TOOL-80):" >&2
+    echo "             ./scripts/task.sh mint burn <id> <who> -- <reason>" >&2
     echo "  idea-*   the rest are typos in .aurora/ideas.d/ rows. A triage pass" >&2
     echo "           owns that queue -- this lint never writes it." >&2
     echo >&2
@@ -6281,6 +6378,71 @@ scan_landed_ids() {
   return 0
 }
 
+# Which coordination file has LANDED an id, or nothing (exit 1) when none has.
+# The same notion of "landed" scan_landed_ids uses -- a ROW whose first field
+# is the id, a decision-log row of PLAN.md (D72), a completion marker -- but it
+# names the FILE, because `mint burn`'s refusal is only actionable if the
+# reader is told where the filing it did not know about is (TOOL-80).
+filing_source_of() { # filing_source_of <id>
+  local id="$1" f
+  local -a srcs=()
+  while IFS= read -r f; do
+    [[ -n "$f" && -s "$f" ]] || continue
+    srcs+=("$f")
+  done < <(task_fragments; idea_fragments)
+  if [[ -f "$ARCH" ]]; then srcs+=("$ARCH"); fi
+  for f in "${srcs[@]+"${srcs[@]}"}"; do
+    if awk -F'\t' -v id="$id" '
+          /^#/ { next }
+          /^[ \t]*$/ { next }
+          $1 == id { found = 1; exit }
+          END { exit(found ? 0 : 1) }
+        ' "$f" </dev/null; then
+      printf '%s\n' "${f#"$ROOT"/}"
+      return 0
+    fi
+  done
+  if [[ -f "$PLAN" ]] && awk -v id="$id" '
+        match($0, /^\| D[0-9]+ \|/) {
+          d = substr($0, 3, RLENGTH - 4)
+          gsub(/[ \t]/, "", d)
+          if (d == id) { found = 1; exit }
+        }
+        END { exit(found ? 0 : 1) }
+      ' "$PLAN" </dev/null; then
+    printf '%s\n' "${PLAN#"$ROOT"/}"
+    return 0
+  fi
+  if [[ -e "$DONE/$id" ]]; then
+    printf '.aurora/done/%s\n' "$id"
+    return 0
+  fi
+  return 1
+}
+
+# One reservation record as `<by>\t<at>`, or nothing (exit 1). Requires a
+# board_sync first, like every other reader of the tables.
+mint_record_of() { # mint_record_of <id>
+  local rid rby rat
+  while IFS=$'\t' read -r rid rby rat; do
+    [[ -n "$rid" && "$rid" == "$1" ]] || continue
+    printf '%s\t%s\n' "$rby" "$rat"
+    return 0
+  done <<< "$MINT_TABLE"
+  return 1
+}
+
+# One burn record as `<by>\t<at>\t<reason>`, or nothing (exit 1).
+burn_record_of() { # burn_record_of <id>
+  local bid bby bat bwhy
+  while IFS=$'\t' read -r bid bby bat bwhy; do
+    [[ -n "$bid" && "$bid" == "$1" ]] || continue
+    printf '%s\t%s\t%s\n' "$bby" "$bat" "$bwhy"
+    return 0
+  done <<< "$BURN_TABLE"
+  return 1
+}
+
 # What `mint` must clear: everything filed, plus every prior mint record --
 # the latter from the board since D73, so a number reserved on another machine
 # (or in another worktree) raises this machine's floor exactly as a local
@@ -6329,18 +6491,155 @@ next_free_number() { # next_free_number <TOOL|IDEA|D>
   echo $((max + 1))
 }
 
+mint_burn_usage() {
+  echo "usage: task.sh mint burn <id> <who> -- <reason>" >&2
+  echo "  Record that a minted id BURNED: reserved, never filed, never to be" >&2
+  echo "  reused (TOOL-80). lint then reports it as burned instead of" >&2
+  echo "  mint-stale, from the day it happens -- which is the day a waiver" >&2
+  echo "  could not do it, because a waiver matching no finding is itself a" >&2
+  echo "  finding. The reason is not decoration: it is the only trace of why" >&2
+  echo "  a number nobody may reuse exists." >&2
+  return 0
+}
+
+# `mint burn <id> <who> -- <reason>` (TOOL-80). The eighth instance of one
+# shape: an agent mints an id, cannot file the row (an ownership lock, a dep
+# edge into a claimed file), and has nowhere to SAY the number burned. lint
+# treats a same-day record as pending and an older one no coordination file
+# names as a mint-stale FINDING, while a lint-waive line written on the mint's
+# own day matches nothing and is stale-waiver red -- so the burn was always
+# owed to a later, uninvolved session (measured 2026-08-11: TOOL-70/71/72 burned
+# by airglow, absorbed by hand in TOOL-81; five `idea-gap` burn waivers before
+# that).
+#
+# The record is its OWN ref BESIDE the reservation -- refs/aurora/burns/<id>,
+# a create-only CAS push exactly like every other board write (D67/D73) --
+# rather than an edit of refs/aurora/ids/<id>. That is the mechanism choice the
+# brief asked to be made and noted:
+#
+#   * every board writer here is create-only; a read-modify-write force-push
+#     would be the single exception, and the one place a concurrent writer
+#     could silently lose an update;
+#   * the burn is a record ABOUT the reservation, which must survive untouched
+#     so the number stays taken for good (TOOL-52) -- deleting or rewriting it
+#     is how a burned number gets reissued;
+#   * create-only makes a double burn benign (the second reports the first),
+#     the same way a double release is.
+cmd_mint_burn() {
+  local id="${1:-}" who="" reason="" rec="" brec="" src="" by="" at=""
+  if [[ -z "$id" || "$id" == "--" ]]; then
+    if [[ -n "$id" ]]; then echo "error: mint burn names no id" >&2; fi
+    mint_burn_usage
+    exit 2
+  fi
+  shift
+  if [[ $# -gt 0 && "$1" != "--" ]]; then who="$1"; shift; fi
+  if [[ "${1:-}" != "--" ]]; then
+    echo "error: mint burn wants '--' before the reason" >&2
+    mint_burn_usage
+    exit 2
+  fi
+  shift
+  # One line, trimmed: the record is a `key: value` blob, so a newline in the
+  # reason would truncate it into a field nothing reads.
+  reason="$(printf '%s' "$*" | tr '\n\r\t' '   ' | sed 's/^ *//; s/ *$//')"
+  if [[ -z "$reason" ]]; then
+    echo "error: mint burn needs a reason after '--'" >&2
+    echo "  A burned number is permanent and its record is the only thing that" >&2
+    echo "  will ever explain it -- 'burned' alone says nothing the absence of" >&2
+    echo "  a row did not already say. Name what could not be filed and why." >&2
+    exit 2
+  fi
+
+  # Advisory, exactly as in `mint` (TOOL-40): filing -- and un-filing -- is
+  # claimless by design, so an unresolvable caller records 'unknown' and is
+  # told, never refused.
+  who="$(resolve_caller "$who")"
+
+  # The board is required: a burn against local state alone is a record no
+  # other checkout can read, which is the split-brain D73 closed.
+  board_sync
+
+  # Filed FIRST, because it is the more specific answer and the only one that
+  # can name a file: an id a coordination file landed is not a burn whatever
+  # the board says about its reservation.
+  if src="$(filing_source_of "$id")"; then
+    echo "error: $id is FILED -- $src names it" >&2
+    echo "  A filed id is not a burn: the reservation was discharged when that" >&2
+    echo "  row landed, and lint has been silent about it ever since. Recording" >&2
+    echo "  a burn here would say the opposite of what the file says. If the" >&2
+    echo "  row itself is wrong, that is a row to fix or withdraw." >&2
+    exit 2
+  fi
+
+  if ! rec="$(mint_record_of "$id")"; then
+    echo "error: the board holds no reservation for '$id'" >&2
+    echo "  A burn is a record ABOUT a reservation (refs/aurora/ids/$id), and" >&2
+    echo "  this one does not exist -- so there is nothing to burn and nothing" >&2
+    echo "  lint would ever have reported. Ids are allocated by:" >&2
+    echo "    ./scripts/task.sh mint <task|idea|decision> [who]" >&2
+    echo "  What the board does hold: git ls-remote $BOARD_REMOTE 'refs/aurora/ids/*'" >&2
+    exit 2
+  fi
+  by="${rec%%	*}"; at="${rec#*	}"
+
+  if brec="$(burn_record_of "$id")"; then
+    echo "$id was ALREADY recorded as burned -- nothing to do."
+    printf '  by: %s  at: %s\n' "${brec%%	*}" "$(printf '%s' "$brec" | cut -f2)"
+    printf '  reason: %s\n' "$(printf '%s' "$brec" | cut -f3-)"
+    echo "  A burn is permanent and single: re-recording it would rewrite"
+    echo "  history nobody asked to rewrite. The number stays taken (TOOL-52)."
+    return 0
+  fi
+
+  local rc=0
+  printf 'id: %s\nburned-by: %s\nburned-at: %s\nreason: %s\nminted-by: %s\nminted-at: %s\nnonce: %s-%s\n' \
+      "$id" "${who:-unknown}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$reason" \
+      "${by:-unknown}" "${at:-unknown}" "$$" "$RANDOM" \
+    | board_create_ref "refs/aurora/burns/$id" || rc=$?
+  if [[ "$rc" -eq 1 ]]; then
+    # Someone recorded the same burn between the read above and this push.
+    # The same answer, by another session: benign, like a double release.
+    board_resync
+    brec="$(burn_record_of "$id")" || brec="unknown	unknown	-"
+    echo "$id was recorded as burned by another session while this one was writing."
+    printf '  by: %s  at: %s\n' "${brec%%	*}" "$(printf '%s' "$brec" | cut -f2)"
+    return 0
+  fi
+  [[ "$rc" -eq 0 ]] || board_die "burn push failed"
+
+  echo "BURNED $id -- recorded at refs/aurora/burns/$id on the board"
+  printf '  reserved by %s at %s\n' "${by:-unknown}" "${at:-unknown}"
+  printf '  burned by   %s -- %s\n' "${who:-unknown}" "$reason"
+  echo
+  echo "  lint reports it as burned from now on -- never mint-stale, never an"
+  echo "  idea-gap -- so no waiver is owed today and none is owed tomorrow."
+  echo "  The reservation itself is untouched and the number is never reused"
+  echo "  (TOOL-52): a later mint still walks past it."
+  if [[ -z "$who" ]]; then
+    echo
+    echo "  No session id resolved, so the record says 'unknown' and the burn"
+    echo "  names nobody. Next time pass yours:"
+    echo "    ./scripts/task.sh mint burn $id <stem>.<session tag> -- <reason>"
+  fi
+  return 0
+}
+
 cmd_mint() {
   local kind="${1:-}" prefix who n id
   case "$kind" in
     task|tool) prefix="TOOL" ;;
     idea)      prefix="IDEA" ;;
     decision)  prefix="D" ;;
+    burn)      shift; cmd_mint_burn "$@"; return 0 ;;
     *)
       if [[ -n "$kind" ]]; then echo "error: unknown kind '$kind'" >&2; fi
       echo "usage: task.sh mint <task|idea|decision> [who]" >&2
+      echo "       task.sh mint burn <id> <who> -- <reason>" >&2
       echo "  task (or tool) allocates the next TOOL-<n> for a tasks.d/ row;" >&2
       echo "  idea allocates the next IDEA-<n> for an ideas.d/ row;" >&2
       echo "  decision allocates the next D<n> for PLAN.md's decision log (D72)." >&2
+      echo "  burn records an allocated id that will never be filed (TOOL-80)." >&2
       echo "  Phase-style ids (3.4, F5, 0.4b) are read off the roadmap, not" >&2
       echo "  minted -- a duplicate there is a lint finding, not a race." >&2
       exit 2 ;;
@@ -6397,7 +6696,10 @@ cmd_mint() {
     echo "  handed the same number. File the row NOW, in this same session:" >&2
   fi
   echo "  today lint lists this reservation in its queue block; from tomorrow," >&2
-  echo "  unfiled, it is a FINDING (TOOL-51's case) until someone waives it." >&2
+  echo "  unfiled, it is a FINDING (TOOL-51's case). If the row cannot be" >&2
+  echo "  filed after all, say so TODAY -- a burn is recordable the day it" >&2
+  echo "  happens (TOOL-80), which is what a waiver never was:" >&2
+  echo "    ./scripts/task.sh mint burn $id ${who:-<who>} -- <what could not be filed>" >&2
   echo "  Ids are never reused, so an abandoned number stays burned for good." >&2
   if [[ -z "$who" ]]; then
     echo "  No session id resolved, so the record says 'unknown' and a gap this" >&2
@@ -6643,6 +6945,19 @@ case "${1:-status}" in
   session) shift; cmd_session "$@" ;;
   mint)    shift; cmd_mint "$@" ;;
   lint)    shift; cmd_lint "$@" ;;
+  # The suite is a sibling script, and the repo's prose has always spelled its
+  # invocation `task.sh selftest` -- which printed usage and exited 2 until now
+  # (2026-08-11 orchestration evaluation, F4). exec, so the suite's own exit
+  # code IS this command's, and its argument (an alternative task.sh to test)
+  # passes straight through.
+  selftest)
+    shift
+    if [[ ! -x "$ROOT/scripts/task_selftest.sh" ]]; then
+      echo "error: scripts/task_selftest.sh is missing or not executable" >&2
+      echo "  It is the suite this command runs; nothing else here can stand in." >&2
+      exit 2
+    fi
+    exec "$ROOT/scripts/task_selftest.sh" "$@" ;;
   *)
     usage
     exit 2 ;;
