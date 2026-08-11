@@ -20,6 +20,9 @@
       "git reset*": "deny",
       "git checkout*": "deny",
       "git config*": "deny"
+    },
+    "external_directory": {
+      "~/fiddenordl/aurora-work/**": "allow"
     }
   }
 }

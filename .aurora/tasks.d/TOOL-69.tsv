@@ -1,0 +1,1 @@
+TOOL-69	9	-	opencode.json	Stop the external-directory prompt on D75 workspaces: opencode.json permission.external_directory allows ~/fiddenordl/aurora-work/**, everything else keeps asking (user-ordered 2026-08-11)
