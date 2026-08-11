@@ -991,7 +991,12 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
         registry-listing export slots in without a rewrite. The filter chooses
         what to **show**; `registry`'s `Match` stays the only thing that
         decides what an input **means**, which is why a chosen completion
-        submits the candidate's full text. See `PLAN.d/1.11.md`.
+        submits the candidate's full text. Also folded in, from `1.7`'s note
+        in this row's brief: the label names the display unit at the two
+        prompts that read one
+        (`src/lib/components/CommandLine.svelte#promptUnit`), so the line a
+        bare `3500` is typed into finally says what that number means. See
+        `PLAN.d/1.11.md`.
 
 ### Phase 2 — Selection
 

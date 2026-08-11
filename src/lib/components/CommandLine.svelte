@@ -12,9 +12,11 @@
   // returned, and the markup is `$derived` off that.
   //
   // `1.11` added the three affordances `1.3` left out — ArrowUp history, the
-  // completion dropdown and clickable keyword chips — and every one of them is
-  // built over the `PromptState` mirror this component already receives, with
-  // no new Rust and no `state.svelte.ts` edit. That is the load-bearing part:
+  // completion dropdown and clickable keyword chips — plus the unit `1.7` left
+  // unnamed on the line that reads it (`promptUnit` below), and every one of
+  // them is built over the `PromptState` mirror this component already
+  // receives, with no new Rust and no `state.svelte.ts` edit. The load-bearing
+  // part of that:
   // **none of them resolves anything.** A chip and a completion *submit the
   // keyword's full text* through the same `aurora.commandInput` Enter uses, so
   // prefix matching, abbreviation and ambiguity stay in
@@ -50,6 +52,31 @@
   // The core leaves `message` empty when idle precisely so the label is the
   // chrome's to choose; a running command's prompt text replaces it.
   const label = $derived(prompt.message === "" ? "Command" : prompt.message);
+
+  /**
+   * The unit a bare number typed *now* would be read in, or `""` when nothing
+   * is asking for a length.
+   *
+   * Folded in from `1.7`'s session, which recorded the requirement in this
+   * row's brief rather than opening a row over one string in this file. Since
+   * `1.7` a bare `3500` at a length prompt is 3500 *display units*, and the
+   * only place on screen that named the document's unit was `ObjectPanel`'s
+   * dev cards — so the line the number is typed into never mentioned the unit
+   * that number is read in, and the mistake is silent in both directions
+   * (`3.5` under millimetres is 3.5 mm, a plausible nothing).
+   *
+   * Shown only at a **length** prompt, which is exactly `AwaitingPoint` and
+   * `AwaitingNumber`: `1.7` settled `Expect::Number` as a length prompt, and
+   * the idle line takes no measurement, so a permanent badge there would be
+   * furniture. `aurora.displayUnit` is re-read after every submission by
+   * `state.svelte.ts`'s own model-change path, `Units` included, so this
+   * cannot lag the thing it names.
+   */
+  const promptUnit = $derived(
+    prompt.mode === PromptMode.AwaitingPoint || prompt.mode === PromptMode.AwaitingNumber
+      ? aurora.displayUnit
+      : "",
+  );
 
   // Whether the session is between commands, read from the prompt the core
   // hands back rather than from a flag kept here — the same rule `Toolbar`
@@ -300,7 +327,7 @@
   data-slot="command-line"
 >
   <label for="command-line-input" class="text-muted-foreground shrink-0 font-medium">
-    {label}
+    {label}{promptUnit === "" ? "" : ` (${promptUnit})`}
   </label>
 
   <!--
