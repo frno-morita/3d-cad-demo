@@ -1,4 +1,4 @@
-### TOOL-62 — `MIRRORS` does not name every mirror (filed by `F5b`, 2026-08-09)
+### TOOL-62 — `MIRRORS` does not name every mirror (filed by `F5b`, 2026-08-09) … done 2026-08-11
 
 **Evidence.** `crate/tests/purity.rs#const MIRRORS` is documented as the
 executable list of D29 mirrors — "**Adding one is adding a row here**" — and it

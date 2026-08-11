@@ -177,8 +177,18 @@
 //! directions. That is a deliberate duplication, and D29 wrote its price down
 //! rather than hoping: *"nothing checks that a pure type and its mirror have not
 //! drifted"*, with the check deferred until there were two instances to justify
-//! it (`PLAN.md`, `0.7b`). `1.3` mirrored `PromptState`, `Mode` and `Key`, so
-//! there are now four.
+//! it (`PLAN.md`, `0.7b`). `1.3` mirrored `PromptState`, `Mode` and `Key`, `3.4`
+//! added `SnapKind`, and `F5b` mirrored the two DXF option enums, so there are
+//! now eight.
+//!
+//! That count is worth stating because it went wrong in both of the ways it
+//! can. `1.3` mirrored three types and listed two, so `Key` was named in this
+//! paragraph and missing from `MIRRORS` — the prose and the constant disagreeing
+//! about what is mirrored is exactly what the constant's doc comment says must
+//! not happen. And `F5b` does not own this file, so its two mirrors could not be
+//! registered by the session that wrote them at all. `TOOL-62` added all three
+//! rows. **The constant is the authority, not this paragraph**: it is what runs,
+//! and a mirror that is not a row in it is not checked by anything.
 //!
 //! **The compiler sees exactly one of the four ways a mirror drifts.** The
 //! `From` impls are exhaustive — matches with no wildcard arm, struct literals
@@ -2083,11 +2093,24 @@ struct MirrorPair {
 /// fails rather than skips if either declaration stops existing, so the two
 /// cannot silently disagree about what is mirrored.
 ///
-/// `ObjectHandle` is deliberately **not** here and is not an omission: `2.1a`
-/// made it an imported TypeScript interface over a plain JS object rather than a
-/// Rust type, so there is no second declaration to drift from. Its shape is
-/// pinned where it is written, in `wasm_api.rs`'s `typescript_custom_section`.
-const MIRRORS: [MirrorPair; 5] = [
+/// Three annotated types in `wasm_api.rs` are deliberately **not** here, and
+/// none of the three is an omission — each says so in its own doc comment, and
+/// the reason differs:
+///
+/// * `ObjectHandle` (`2.1a`) is an imported TypeScript interface over a plain JS
+///   object rather than a Rust type, so there is no second declaration to drift
+///   from. Its shape is pinned where it is written, in `wasm_api.rs`'s
+///   `typescript_custom_section`, and checked by
+///   `every_hand_written_interface_matches_the_object_the_boundary_builds`.
+/// * `GumballHandle` (`4.1`) is a **composition** over two pure enums, not a
+///   copy of one: there is no single pure declaration whose member list it
+///   should equal, so a row here would compare the wrong halves.
+/// * `Adopt` (`F3b`) is boundary-only — it has no pure declaration at all.
+///
+/// The distinction that decides it is whether some pure type's member list *is*
+/// this type's member list. If it is, it is a row; anything else is a note in
+/// the type's own doc comment saying which of these three cases it is.
+const MIRRORS: [MirrorPair; 8] = [
     MirrorPair {
         file: "camera.rs",
         pure: "pub enum Projection",
@@ -2100,6 +2123,11 @@ const MIRRORS: [MirrorPair; 5] = [
     },
     MirrorPair {
         file: "command/session.rs",
+        pure: "pub enum Key",
+        mirror: "pub enum PromptKey",
+    },
+    MirrorPair {
+        file: "command/session.rs",
         pure: "pub enum Mode",
         mirror: "pub enum PromptMode",
     },
@@ -2107,6 +2135,16 @@ const MIRRORS: [MirrorPair; 5] = [
         file: "command/session.rs",
         pure: "pub struct PromptState",
         mirror: "pub struct PromptState",
+    },
+    MirrorPair {
+        file: "persist/export/dxf.rs",
+        pure: "pub enum LayerPolicy",
+        mirror: "pub enum LayerPolicy",
+    },
+    MirrorPair {
+        file: "persist/export/dxf.rs",
+        pure: "pub enum PlanCoordinates",
+        mirror: "pub enum PlanCoordinates",
     },
     MirrorPair {
         file: "snap.rs",

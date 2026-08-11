@@ -34,6 +34,18 @@ tranche so the move carries finished producers, and the manifest split is
 mirrors stay in the wasm surface with `MIRRORS` intact (`TOOL-62` lands first
 — hence the dep).
 
+**One stale line to fix while the mirrors move** (found by `TOOL-62`,
+2026-08-11). The mirror section's header in `wasm_api.rs` still tells its
+reader `crate/src/wasm_api.rs#**Nothing checks that a mirror and its kernel type have not drifted**`,
+and that a rename or a reorder "is still silent". Both were true when D29 wrote
+them and false since `1.3` shipped
+`crate/tests/purity.rs#fn every_mirror_matches_the_pure_type_it_mirrors`. That
+is not a cosmetic staleness: this paragraph is what a session *adding* a mirror
+reads, and it says no registration is owed — which is exactly how `F5b`'s two
+DXF enums stayed out of `MIRRORS` until `TOOL-62` put them there. Whichever
+module the section lands in, it should say instead that a new mirror owes a
+`MIRRORS` row in the same edit.
+
 **Sequencing (why the deps point where they do).** `1.7` owns `wasm_api.rs`
 and is claimable now — the split lands immediately behind it, and `1.8`
 gained this row as a dep (edge added 2026-08-10) so the rest of the chain
