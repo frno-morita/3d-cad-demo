@@ -1,0 +1,1 @@
+TOOL-88	9	-	README.md	Refresh README.md to the shipped state: it describes the pre-kernel prototype, omits kernel/model/command/persist and the wasm_api directory, and tells contributors to run pnpm dlx, which D22 bans.
