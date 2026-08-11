@@ -346,6 +346,7 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm dev` | Build WASM (dev) + Vite dev server |
 | `pnpm build` | Build WASM (release) + production build |
 | `pnpm test:core` | `cargo test` — the primary test suite |
+| `pnpm test:core:quiet` | The same suite, per-binary totals only — **run this one mid-session**: it prints 48 lines where `test:core` prints 1,322 (~26 k tokens a run, carried in context for the rest of the session), and a failure still prints in full |
 | `pnpm typecheck` | `svelte-check` |
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
 | `pnpm verify:supply-chain` | Assert the install-time hardening is in force |

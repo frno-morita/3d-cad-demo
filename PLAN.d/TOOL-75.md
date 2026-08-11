@@ -1,4 +1,4 @@
-### TOOL-75 — in-session test runs stop dumping 1,279 green lines
+### TOOL-75 — in-session test runs stop dumping 1,279 green lines … done 2026-08-11
 
 **Evidence.** `package.json#test:core` is plain
 `cargo test --manifest-path crate/Cargo.toml`; a green run prints ~1,279
@@ -29,3 +29,43 @@ information an agent needs from a green run is one line: the totals.
 `V_TESTS` totals are read. Do not silence failures anywhere. Do not add a JS
 test runner or any dependency — this is a flag, not a tool. AGENTS.md gets
 one line, not a section.
+
+---
+
+**Decided 2026-08-11 (`noctilucent.20260811-094920-072`): a `test:core:quiet`
+variant, not `-q` on `test:core`.** Requirement 1 offered both; requirement 3
+picks between them. `.github/workflows/ci.yml#- run: pnpm test:core` is the
+only caller of the script that is not an agent's terminal, that file is **not**
+in this row's ownership, and putting `-q` on `test:core` would therefore change
+CI's verbosity with no way to compensate in CI's own file. The additive form
+also matches invariant 8 / D12 directly — adding an accepted form is
+backwards-compatible, redefining one that `README.md`, the `task-coordination`
+skill, `PLAN.md` and `scripts/task.sh`'s failure string all name is not.
+
+`done`'s gate was never at risk either way: its tests leg is
+`scripts/task.sh#cargo test --manifest-path "$manifest"` — direct cargo, into
+a captured log — so it neither reads `package.json` nor sees this change, and
+`test_totals` parses the same `test result:` lines it always did.
+
+**Measured in this workspace, warm (`crate` at 1,279 tests across 7 binaries).**
+
+| run | lines | bytes |
+| --- | --- | --- |
+| `pnpm test:core` (green) | 1,322 | 105,371 |
+| `pnpm test:core:quiet` (green) | 49 | 2,264 |
+
+97.9 % fewer bytes, ~26 k transcript tokens saved per mid-session run. All
+seven per-binary `test result: ok. N passed; …` lines survive, so requirement 4
+needs nothing: the totals are cargo's own output, not a reformat.
+
+**Failure output is unchanged**, verified in a throwaway crate outside the repo
+(one deliberate `assert_eq!` failure): `-q` still prints the panic, the
+`left`/`right` diff, the `src/lib.rs:8:25` span, the `failures:` list, the
+`test result: FAILED` line and the `RUST_BACKTRACE` hint, and still exits 101.
+Compiler errors and warnings are diagnostics, not cargo status lines, so `-q`
+does not touch those either — also verified.
+
+**Left for whoever wants it.** `README.md`'s command table and the
+`task-coordination` skill still name `test:core` only; both are outside this
+row's two files. Neither is wrong — `test:core` is still the suite — so this is
+a discoverability nicety, not a defect, and it is not filed as a row.
