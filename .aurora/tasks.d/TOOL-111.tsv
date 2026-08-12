@@ -1,0 +1,1 @@
+TOOL-111	9	7.1	crate/src/model/regen.rs	Fix regen.rs module header: Document::add_derived_element and Document::regenerate shipped in 7.1, but the header still claims nothing can put a derived element into a document

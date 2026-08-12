@@ -1,0 +1,1 @@
+TOOL-113	9	TOOL-112	crate/src/model/document.rs,crate/src/geometry/overlay.rs	Two stale doc comments still describe the overlay as one key over five producers: PERF-4 split it in two (document.rs:662, overlay.rs:120)

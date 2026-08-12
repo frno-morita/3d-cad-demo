@@ -1,0 +1,1 @@
+TOOL-112	9	7.3	crate/src/model/document.rs	ModelIssue implements Debug but not Display, so two callers print an arena dump at a human: persist/error.rs:505 and the F8a check example

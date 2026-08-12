@@ -1,0 +1,21 @@
+### TOOL-112 — ModelIssue implements Display for human-readable error reporting
+
+**Evidence.**
+`crate/src/model/document.rs` `ModelIssue` derives `Debug` but not `Display`. Two callers print it at humans:
+- `persist/error.rs:505` already ships `"the document is inconsistent: DanglingLevel(ElementId(EntityId { index: 3, generation: 0 }))"` as a user-facing `LoadError` string
+- `crate/examples/check.rs` (F8a) had to do the same from outside the crate
+
+This is exactly the shape of **IDEA-185** (`GeometryError`), which was promoted to **F4d** and fixed by adding `impl fmt::Display`. `export/mod.rs` states the rule both violate: "an error a user cannot locate in their own model is one they cannot act on."
+
+**What done looks like.**
+- `ModelIssue` gains `impl fmt::Display` beside its `Debug` derive
+- `persist/error.rs:505` replaces the Debug interpolation with `Display`
+- The F8a example is updated to use `Display` if it still prints `ModelIssue`
+- A test asserts the output contains the element class and a human-friendly description, not the raw `EntityId` dump
+
+**What it must not do.**
+- Add or remove `ModelIssue` variants — this is a formatting-only change
+- Change the load/save semantics or error handling paths
+
+**Extension it leaves room for.**
+None.
