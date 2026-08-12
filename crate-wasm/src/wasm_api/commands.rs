@@ -433,7 +433,13 @@ impl App {
     /// [`App::click`], but a gumball drag and a `2.3` selection click answer the
     /// same way, and `Answer::Number` is what a future "pick the height" would
     /// send — a `DVec3` parameter would have to be widened for each of them.
-    pub(super) fn answer(&mut self, answer: &Answer) {
+    ///
+    /// **Returns the refusal the answer earned** (`2.15`), which on this route
+    /// is a *commit* refusal: the pick that completes a command is the pick that
+    /// can be refused by the kernel, and it is the last pick of the command, so
+    /// there is no next prompt to carry the sentence. [`App::click`] hands it on
+    /// to the export that can show it.
+    pub(super) fn answer(&mut self, answer: &Answer) -> Option<String> {
         let before = self.before_command();
         let curves = self.selected_curve_ids();
         let App {
@@ -457,28 +463,13 @@ impl App {
                 },
             },
         );
-        // `settle`'s return is a *performed* command's refusal, and a performed
-        // command starts from a typed name: `ToolRunner::answer` can only answer
-        // a command already running, never start one, so there is no refusal to
-        // carry on this route and nothing to hand the caller.
-        let _ = self.settle(outcome, &before);
+        // `settle`'s *other* return — `perform`'s refusal — cannot arise here:
+        // `ToolRunner::answer` can only answer a command already running, never
+        // start one. What is left is the commit refusal, which this route
+        // produces as readily as the typed one does.
+        self.settle(outcome, &before)
     }
 
-    /// Act on what one event did: report a refusal, redraw what the model now
-    /// holds, and carry out a command no tool answers to.
-    ///
-    /// **Shared by both routes into the runner, and that is the point.** A typed
-    /// line and a click produce the same [`Outcome`], so anything keyed on one —
-    /// the undo record, the adoption below — must be keyed in one place or the
-    /// two routes drift the first time either grows a step.
-    ///
-    /// Returns [`App::perform`]'s refusal when the event performed a command and
-    /// the command had something to refuse — `None` on every other path. It
-    /// rides the return value because the session cannot be handed an error from
-    /// outside: its error field belongs to the *input* path, is private with its
-    /// setter, and is cleared on the next event either way. The one export that
-    /// can put the text in front of the user ([`Aurora::command_input`]) is the
-    /// top of this call stack, so the value flows there and nowhere else.
     /// Read the two facts a completed command can destroy. See [`Before`].
     fn before_command(&self) -> Before {
         Before {
@@ -568,15 +559,46 @@ impl App {
         self.select_many(&objects, &[], SelectOp::Add);
     }
 
+    /// Act on what one event did: report a refusal, redraw what the model now
+    /// holds, and carry out a command no tool answers to.
+    ///
+    /// **Shared by both routes into the runner, and that is the point.** A typed
+    /// line and a click produce the same [`Outcome`], so anything keyed on one —
+    /// the undo record, the adoption below — must be keyed in one place or the
+    /// two routes drift the first time either grows a step.
+    ///
+    /// **Returns the sentence the event owes the user, from either of the two
+    /// places one can arise** (`2.15`): a tool's *commit* refusal, said in the
+    /// kernel's own terms (`ToolError`), or [`App::perform`]'s refusal of a
+    /// command no tool runs. `None` on every other path. The two cannot
+    /// collide, and the guards below are what make that a property rather than
+    /// a hope: `perform` is reached only while `outcome.commit` is `None`,
+    /// which is exactly when there is no commit refusal to carry.
+    ///
+    /// It rides the return value because the session cannot be handed an error
+    /// from outside: its error field belongs to the *input* path, is private
+    /// with its setter, and is cleared on the next event either way. Until
+    /// `2.15` that argument was read as "a command that is over has no
+    /// channel", so a commit refusal went to `log::warn!` and nowhere else —
+    /// and a `Circle ThreePoint` through three near-collinear picks ended with
+    /// nothing drawn and nothing said, which is indistinguishable from a broken
+    /// app. The channel is this return: **both** exports at the top of this call
+    /// stack ([`Aurora::command_input`] and [`Aurora::pointer_click`]) already
+    /// hand back a [`PromptState`], and both write it into
+    /// [`PromptState::error`].
     pub(super) fn settle(&mut self, outcome: Outcome, before: &Before) -> Option<String> {
         // A tool that refuses to commit says why in the kernel's own terms
         // (`ToolError`), and the command has already ended by the time it does.
-        // Logged rather than surfaced in the prompt: `PromptState::error` is the
-        // session's field for a *refused input*, and writing a commit failure
-        // into it would need `Session::ask` on a command that is over.
-        if let Some(Err(error)) = &outcome.commit {
-            log::warn!("aurora: the command could not be completed: {error}");
-        }
+        // The sentence is *both* logged and returned: the log is for whoever is
+        // reading the console, and the return is the only thing the user sees.
+        let refused = match &outcome.commit {
+            Some(Err(error)) => {
+                let sentence = error.to_string();
+                log::warn!("aurora: the command could not be completed: {sentence}");
+                Some(sentence)
+            }
+            _ => None,
+        };
 
         // The one effect that touches the `Snapshot` is the one that can change
         // which solids the document references — which is the same condition the
@@ -604,8 +626,12 @@ impl App {
         // other's arm, and every tool path is excluded twice over: a mid-run
         // tool means `is_running`, and a committing one means `commit` is
         // `Some`.
+        //
+        // `refused` leaves by this arm and only this one: a commit that refused
+        // is a `Some` commit, so the `perform` branch above cannot have run, and
+        // neither can the match below (`2.15`).
         if self.runner.is_running() || outcome.commit.is_some() {
-            return None;
+            return refused;
         }
         match (&outcome.reply, self.running_command().as_deref()) {
             (Reply::Answered(Answer::Keyword(keyword)), Some(UNITS)) => {
@@ -1436,8 +1462,11 @@ impl Aurora {
     #[wasm_bindgen(js_name = commandKey)]
     pub fn command_key(&self, key: PromptKey) -> PromptState {
         let mut app = self.inner.borrow_mut();
-        // The return is a performed command's refusal, and Escape cannot start
-        // a command — `dispatch` answers `None` here by construction.
+        // `dispatch` answers `None` here by construction, on both of the halves
+        // it can carry (`2.15`): Escape cannot start a command, so there is no
+        // performed-command refusal, and `Reply::Cancelled` commits nothing —
+        // "a cancelled command applies nothing", `tools/runner.rs#handle` — so
+        // there is no commit refusal either.
         let _ = app.dispatch(CommandEvent::Key(key.into()));
         app.session.prompt_state().into()
     }

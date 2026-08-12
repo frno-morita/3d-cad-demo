@@ -200,7 +200,14 @@ impl App {
     /// derived from a different reference than the one that produced the
     /// preview still on screen. Dropped outright when the pick ended the
     /// command, since there is then nothing left to preview.
-    pub(super) fn click(&mut self, x_px: f64, y_px: f64, op: SelectOp) {
+    ///
+    /// **Returns the refusal the pick earned, when it earned one** (`2.15`) —
+    /// the sentence a tool's commit refused with, from [`App::answer`]. `None`
+    /// on every path that answers nothing: a selection click, a click while a
+    /// number or a keyword is being asked for, and a pointer that resolves to no
+    /// point at all. The three states the refusal must not be confused with are
+    /// exactly those, and each of them leaves by its own `return` below.
+    pub(super) fn click(&mut self, x_px: f64, y_px: f64, op: SelectOp) -> Option<String> {
         match self.session.mode() {
             session::Mode::AwaitingPoint => {}
             // Nothing is being asked for, so the click is a **selection**
@@ -209,12 +216,12 @@ impl App {
             // clears it; a modified one keeps the set (`2.12`).
             session::Mode::Idle => {
                 self.select_at(x_px, y_px, op);
-                return;
+                return None;
             }
             // A command is running and wants a number or a keyword. A click
             // answers neither, and selecting mid-command would change what the
             // running tool is about to operate on — so it does nothing at all.
-            _ => return,
+            _ => return None,
         }
         // Re-acquired here rather than read out of `self.preview`: a click may
         // arrive with no pointer move before it — a stylus tap, or a pointer
@@ -224,9 +231,13 @@ impl App {
             // The pointer is above the horizon with nothing in snap range. A
             // refusal, not a guess: any substitute is a point the user did not
             // indicate.
-            return;
+            return None;
         };
-        self.answer(&Answer::Point(acquired.point()));
+        // Held, not returned yet: the preview and the aim below are what this
+        // pick leaves behind whether the tool committed, refused or asked
+        // again, and a refusal that skipped them would leave a rubber band
+        // running from a point no command holds any more.
+        let refusal = self.answer(&Answer::Point(acquired.point()));
 
         self.preview = if self.session.mode() == session::Mode::AwaitingPoint {
             self.acquire_at(x_px, y_px)
@@ -238,6 +249,7 @@ impl App {
         // just taken to the same cursor. Without it a typed distance after a
         // click would be refused until the user nudged the mouse (`1.10`).
         self.sync_aim();
+        refusal
     }
 
     /// Resolve a pointer position, in device pixels within the viewport, to the
@@ -938,6 +950,16 @@ impl Aurora {
     /// the widget would ask for the new one immediately. Still a pull, not a
     /// push (**D1**).
     ///
+    /// **A refusal the pick itself earned comes back in
+    /// [`PromptState::error`]** (`2.15`), written the way
+    /// [`Aurora::command_input`] writes a performed command's: the last pick of
+    /// a command is the one the kernel can refuse — three near-collinear picks
+    /// are no circle, a footprint the sweep cannot close is no solid — and it is
+    /// also the pick after which no prompt remains to say so. Only on refusal,
+    /// for `command_input`'s reason: on every other path the session's own
+    /// message stands, and a click must not dismiss one it had nothing to do
+    /// with.
+    ///
     /// Does nothing outside `AwaitingPoint`, and nothing when the pointer
     /// resolves to no point at all — see [`App::click`]. The prompt still comes
     /// back, so a caller needs no second call to find out.
@@ -959,8 +981,12 @@ impl Aurora {
     ) -> PromptState {
         let mut app = self.inner.borrow_mut();
         let op = SelectOp::from_modifiers(add.unwrap_or(false), remove.unwrap_or(false));
-        app.click(x_px, y_px, op);
-        app.session.prompt_state().into()
+        let refusal = app.click(x_px, y_px, op);
+        let mut prompt: PromptState = app.session.prompt_state().into();
+        if refusal.is_some() {
+            prompt.error = refusal;
+        }
+        prompt
     }
 
     /// Begin a marquee at a press on empty space, in **device pixels**. `false`

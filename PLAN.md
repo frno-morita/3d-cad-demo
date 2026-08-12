@@ -1342,6 +1342,38 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       drawn curves. No test could pin this in the crate — `wasm_api/` compiles
       none (D40) — and the set rules it walks are `pick.rs`'s, already
       host-tested
+- [x] A tool's commit refusal reaches the user (task `2.15`, done 2026-08-12,
+      promoting `IDEA-202`) — every `ToolError` the kernel writes for a reader
+      was going to `log::warn!` and nowhere else, so a `Circle ThreePoint`
+      through three near-collinear picks, an `ExtrudeCrv` whose sweep produced
+      an invalid solid, and `3.11`'s "this command takes one curve and 2 are
+      selected" all ended with nothing drawn and nothing said —
+      indistinguishable from a broken app, and the shape archived `IDEA-126`
+      recorded at an older boundary. The sentence now rides
+      `crate-wasm/src/wasm_api/commands.rs#pub(super) fn settle`'s **return**,
+      which already carried `perform`'s refusal for exactly this reason, and
+      the two cannot collide: `perform` is reached only while `outcome.commit`
+      is `None`. The click route stops discarding it —
+      `crate-wasm/src/wasm_api/commands.rs#pub(super) fn answer` and
+      `crate-wasm/src/wasm_api/pointer.rs#pub(super) fn click` both hand it on,
+      the latter *after* re-seating the preview and the aim, so a refused pick
+      still leaves a usable rubber band — and
+      `crate-wasm/src/wasm_api/pointer.rs#pub fn pointer_click` writes it into
+      the `PromptState` it already returned, only on refusal, by
+      `command_input`'s rule that a command must not dismiss a message it had
+      nothing to do with. **No chrome change and no new export**: both carriers
+      already return `PromptState`, `readPrompt` in
+      `src/lib/aurora/state.svelte.ts` already copies `error`, and
+      `src/lib/components/CommandLine.svelte` already renders it — the channel
+      existed end to end and only the boundary dropped the value.
+      **Ships no new test, and D40 is the reason**: both files are
+      `#[cfg(target_arch = "wasm32")]`, where no `#[cfg(test)]` module
+      compiles, and the sentences themselves are already pinned in
+      `crate/src/command/tools/mod.rs`. The `log::warn!` stays beside the
+      return for whoever is reading the console. One doc defect fixed in
+      passing: `settle`'s whole doc comment had come to sit on
+      `before_command` (its own one-liner merged into the tail), so the
+      function this row documents had none
 
 ### Phase 3 — Snaps + drawing tools
 
