@@ -1637,7 +1637,8 @@ does not own — and it must not, because `Workspace` is the undoable model and
 D38 keeps the CPlane out of the ring. Verbs are `World`, `ThreePoint`,
 `Object`, `Elevation` and `Named`; `ThreePoint` is spelt as a word for
 `Circle`'s reason (a bare word may not begin with a digit), `Object` takes the
-**anchor** of the selection — `wasm_api/pointer.rs#selected_elements` yields
+**anchor** of the selection —
+`crate-wasm/src/wasm_api/pointer.rs#pub(super) fn selected_elements` yields
 anchor first, so it is the object picked last rather than one of N — and
 `Named` reads `Name=` because a prompt cannot ask for free text (`1.8`'s
 `Level` set that precedent). Nothing is drawn: the grid is `5.3` and the
