@@ -62,10 +62,19 @@
 //! model at *different* depths, and under perspective a candidate twice as far
 //! away covers half as many pixels — so a single scale would make far geometry
 //! grabbable from far too great a screen distance and near geometry from far too
-//! small a one. Each candidate therefore gets its own
-//! [`OrbitCamera::pixels_per_metre_at`]. Under orthographic that call is
-//! constant and the two policies agree, which is why the mistake survives a
-//! plan-view test and only shows up in a perspective one.
+//! small a one. Each candidate therefore gets its own screen scale. Under
+//! orthographic that scale is constant and the two policies agree, which is why
+//! the mistake survives a plan-view test and only shows up in a perspective one.
+//!
+//! **Per candidate is the scale, not the camera frame** (`PERF-6`). The eye,
+//! the view direction and `tan(fov_y / 2)` are the same for every candidate in
+//! one query, so [`Snapper::best`] and the broad phase take one [`ViewBasis`]
+//! per query and evaluate [`ViewBasis::pixels_per_metre_at`] per point. Calling
+//! [`OrbitCamera::pixels_per_metre_at`] instead re-derives
+//! that frame every time — a `sin_cos` pair and a `tan` per candidate, measured
+//! at 40 ns against 5 ns — and no optimiser lifts it out (`TOOL-94`, `PERF-6`).
+//! The *values* are identical either way: the camera's method is one line over
+//! the frame's.
 //!
 //! # The broad phase, and why its radius is a screen quantity (`TOOL-91`)
 //!
@@ -136,7 +145,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use glam::DVec3;
 
-use crate::camera::{OrbitCamera, Ray};
+use crate::camera::{OrbitCamera, Ray, ViewBasis};
 use crate::kernel::geom::{Arc, Line3};
 use crate::kernel::geotrait::ParametricCurve;
 use crate::kernel::tol::Tolerance;
@@ -596,6 +605,11 @@ impl Snapper {
     /// caller's list, possibly gathered from several shells, and re-filtering
     /// would silently discard a kind a caller had legitimately produced with a
     /// different snapper.
+    ///
+    /// **The camera frame is taken once, here, and the scale per candidate**
+    /// (`PERF-6`, module docs): what varies down the list is the candidate's
+    /// depth, and [`OrbitCamera::pixels_per_metre_at`] would re-derive the
+    /// whole frame — eye, view direction, `tan(fov_y / 2)` — to use it.
     pub fn best(
         &self,
         candidates: &[SnapCandidate],
@@ -603,9 +617,25 @@ impl Snapper {
         camera: &OrbitCamera,
         viewport_height_px: f64,
     ) -> Option<SnapHit> {
+        self.best_in(candidates, ray, &camera.view_basis(), viewport_height_px)
+    }
+
+    /// [`Snapper::best`] over a frame the caller already holds — which
+    /// [`Snapper::snap`] does, having built a [`CaptureWindow`] from it.
+    ///
+    /// Private because the public entry points take a camera: a `ViewBasis` is
+    /// a snapshot, and a caller holding one across a camera mutation would rank
+    /// against the old view. Inside one query there is no such window.
+    fn best_in(
+        &self,
+        candidates: &[SnapCandidate],
+        ray: &Ray,
+        basis: &ViewBasis,
+        viewport_height_px: f64,
+    ) -> Option<SnapHit> {
         let mut best: Option<SnapHit> = None;
         for candidate in candidates {
-            let Some(per_metre) = camera.pixels_per_metre_at(candidate.point, viewport_height_px)
+            let Some(per_metre) = basis.pixels_per_metre_at(candidate.point, viewport_height_px)
             else {
                 continue;
             };
@@ -667,7 +697,9 @@ impl Snapper {
     where
         C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
     {
-        let window = CaptureWindow::new(self.radius_px, camera, viewport_height_px);
+        // One frame for the whole query: the broad phase reads it per box and
+        // the ranking below per candidate (`PERF-6`).
+        let window = CaptureWindow::new(self.radius_px, camera.view_basis(), viewport_height_px);
         let mut candidates = Vec::new();
         for &shell in shells {
             // A dead shell contributes nothing rather than the prefix it
@@ -707,7 +739,7 @@ impl Snapper {
                 Some(&window),
             );
         }
-        self.best(&candidates, ray, camera, viewport_height_px)
+        self.best_in(&candidates, ray, window.basis(), viewport_height_px)
     }
 
     /// The per-shell generator [`Snapper::shell_candidates`] and
@@ -758,7 +790,7 @@ impl Snapper {
         ray: &Ray,
         reference: Option<DVec3>,
         tol: &Tolerance,
-        window: Option<&CaptureWindow<'_>>,
+        window: Option<&CaptureWindow>,
     ) -> Option<()> {
         let edges = topo.shell_edges(shell)?;
         // Derived only when `End` is on, exactly as before: a shell whose vertex
@@ -872,7 +904,7 @@ impl Snapper {
         ray: &Ray,
         reference: Option<DVec3>,
         tol: &Tolerance,
-        window: Option<&CaptureWindow<'_>>,
+        window: Option<&CaptureWindow>,
     ) {
         let (min, max) = drawn.bounds();
         let capture = window.map_or(Capture::Everything, |window| window.over(min, max));
@@ -1080,23 +1112,31 @@ impl Capture {
 /// camera half of the broad phase, held for the whole of one
 /// [`Snapper::snap`] call.
 ///
-/// `forward` is taken once because [`OrbitCamera::forward`] is two `sin_cos`
-/// pairs and a normalise, and the broad phase needs it per box.
-struct CaptureWindow<'a> {
-    camera: &'a OrbitCamera,
-    forward: DVec3,
+/// The [`ViewBasis`] is taken once and is the *whole* camera here (`PERF-6`):
+/// the broad phase needs the view direction per box to pick the deepest corner,
+/// and the screen scale at that corner — both off one frame, where each would
+/// otherwise cost its own `sin_cos` pair. It is a snapshot of a camera the
+/// query holds still, which is why this borrows nothing and lives no longer
+/// than the call.
+struct CaptureWindow {
+    basis: ViewBasis,
     viewport_height_px: f64,
     radius_px: f64,
 }
 
-impl<'a> CaptureWindow<'a> {
-    fn new(radius_px: f64, camera: &'a OrbitCamera, viewport_height_px: f64) -> Self {
+impl CaptureWindow {
+    fn new(radius_px: f64, basis: ViewBasis, viewport_height_px: f64) -> Self {
         Self {
-            camera,
-            forward: camera.forward(),
+            basis,
             viewport_height_px,
             radius_px,
         }
+    }
+
+    /// The frame this window resolved its radii against, so that the ranking
+    /// pass after the gathering loops uses the same one.
+    fn basis(&self) -> &ViewBasis {
+        &self.basis
     }
 
     /// The capture radius in **metres**, valid anywhere inside `min..max`.
@@ -1126,13 +1166,14 @@ impl<'a> CaptureWindow<'a> {
     /// those candidates anyway, and a radius derived from a depth of zero is not
     /// a bound.
     fn over(&self, min: DVec3, max: DVec3) -> Capture {
+        let forward = self.basis.forward();
         let deepest = DVec3::new(
-            if self.forward.x >= 0.0 { max.x } else { min.x },
-            if self.forward.y >= 0.0 { max.y } else { min.y },
-            if self.forward.z >= 0.0 { max.z } else { min.z },
+            if forward.x >= 0.0 { max.x } else { min.x },
+            if forward.y >= 0.0 { max.y } else { min.y },
+            if forward.z >= 0.0 { max.z } else { min.z },
         );
         let Some(per_metre) = self
-            .camera
+            .basis
             .pixels_per_metre_at(deepest, self.viewport_height_px)
         else {
             return Capture::Everything;
@@ -1809,6 +1850,63 @@ mod tests {
             .with_radius_px(hit.distance_px() * 0.999)
             .expect("finite radius");
         assert!(mean.best(&only, &ray, &camera, 900.0).is_none());
+    }
+
+    /// **The hoist is a move, not a new rule** (`PERF-6`). `best` now takes one
+    /// [`ViewBasis`] per query instead of asking the camera per candidate, so
+    /// this ranks the same list the old way — `camera.pixels_per_metre_at` per
+    /// point, which is what the loop used to read — and demands the identical
+    /// hit and the identical pixel distance, bit for bit.
+    ///
+    /// The list mixes depths, both sides of the eye and both projections, and
+    /// includes cameras whose frame is degenerate: those are exactly the cases
+    /// where a frame lifted out of the loop could start answering where the
+    /// per-point call refused, or stop varying where it varied.
+    #[test]
+    fn a_hoisted_frame_ranks_exactly_as_a_per_candidate_camera_call_did() {
+        let snapper = all_kinds().with_radius_px(1e6).expect("finite radius");
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            for distance in [10.0, 250.0, 0.0, f64::INFINITY] {
+                let camera = camera(distance, projection);
+                let Some(ray) = Ray::new(DVec3::new(10.0, 0.0, 0.0), DVec3::NEG_X) else {
+                    unreachable!("a unit direction");
+                };
+                let candidates: Vec<SnapCandidate> =
+                    [0.0, 0.5, -3.0, -40.0, -400.0, 9.999, 10.0, 11.0, 1e6]
+                        .iter()
+                        .map(|&x| candidate(SnapKind::End, DVec3::new(x, 0.2, 0.0)))
+                        .collect();
+
+                // The pre-hoist loop, verbatim: the camera asked per candidate.
+                let mut expected: Option<(DVec3, f64)> = None;
+                for c in &candidates {
+                    let Some(per_metre) = camera.pixels_per_metre_at(c.point, 900.0) else {
+                        continue;
+                    };
+                    let distance_px = ray_point_distance(&ray, c.point) * per_metre;
+                    if !distance_px.is_finite() || distance_px > snapper.radius_px() {
+                        continue;
+                    }
+                    if expected.is_none_or(|(_, best)| distance_px < best) {
+                        expected = Some((c.point, distance_px));
+                    }
+                }
+
+                let got = snapper.best(&candidates, &ray, &camera, 900.0);
+                match (expected, got) {
+                    (None, None) => {}
+                    (Some((point, distance_px)), Some(hit)) => {
+                        assert_eq!(hit.point(), point, "{projection:?} at {distance}");
+                        assert_eq!(
+                            hit.distance_px().to_bits(),
+                            distance_px.to_bits(),
+                            "{projection:?} at {distance}: the pixel distance moved"
+                        );
+                    }
+                    (a, b) => panic!("{projection:?} at {distance}: {a:?} vs {b:?}"),
+                }
+            }
+        }
     }
 
     /// A candidate behind the perspective eye has no screen position, so it must
@@ -2772,7 +2870,7 @@ mod tests {
     fn the_broad_phase_rejects_what_is_out_of_reach() {
         let camera = camera(20.0, Projection::Perspective);
         let ray = axis_ray(&camera);
-        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, &camera, 900.0);
+        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, camera.view_basis(), 900.0);
         let admits = |min: DVec3, max: DVec3| window.over(min, max).admits(&ray, min, max);
 
         let (min, max) = (DVec3::new(-1.0, 30.0, 30.0), DVec3::new(1.0, 31.0, 31.0));
@@ -2896,7 +2994,8 @@ mod tests {
         // A degenerate viewport: `best` ranks nothing there, and the cull is not
         // the place that decides so.
         for height in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, &camera, height);
+            let window =
+                CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, camera.view_basis(), height);
             assert_eq!(
                 window.over(min, max),
                 Capture::Everything,
@@ -2904,7 +3003,7 @@ mod tests {
             );
         }
 
-        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, &camera, 900.0);
+        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, camera.view_basis(), 900.0);
         assert_ne!(
             window.over(min, max),
             Capture::Everything,
@@ -2938,7 +3037,7 @@ mod tests {
     fn the_cull_handles_flat_boxes_and_a_ray_that_starts_inside_one() {
         let camera = camera(20.0, Projection::Perspective);
         let ray = axis_ray(&camera);
-        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, &camera, 900.0);
+        let window = CaptureWindow::new(Snapper::DEFAULT_RADIUS_PX, camera.view_basis(), 900.0);
         let admits = |min: DVec3, max: DVec3| window.over(min, max).admits(&ray, min, max);
 
         let flat = (DVec3::new(0.0, -5.0, 0.0), DVec3::new(0.0, 5.0, 0.0));

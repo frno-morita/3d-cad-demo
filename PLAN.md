@@ -1415,7 +1415,13 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       shipped profile. The floor is 3.6 ns with the frame *and* `tan(fov/2)`
       hoisted out of the candidate loop, and nothing hoists them by itself —
       measured, not assumed — so that step is `PERF-6`, which owns the caller
-      files `TOOL-94` could not touch. **How often that cost is paid is the
+      files `TOOL-94` could not touch — **done 2026-08-12**: `ViewBasis` is
+      public and carries the projection's scale factor as well as the frame, so
+      `Snapper::best` and the broad phase take one per query and evaluate it per
+      point. **49.5 → 8.4 ns per candidate** (of which ~4.7 ns is
+      `ray_point_distance`, untouched), and the whole query −8 % at 200 solids
+      and −11 % at 1 000 — the share the loop was, so the walk is still where
+      the time is. **How often that cost is paid is the
       chrome's answer, and `PERF-5` (2026-08-12) changed it**: the hover branch
       of `Viewport.svelte` now schedules one `pointerMove` per animation frame
       carrying the newest position, where it used to call one per pointer

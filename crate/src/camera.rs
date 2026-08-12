@@ -151,10 +151,10 @@ impl Default for OrbitCamera {
     }
 }
 
-/// The camera's view frame — eye and view direction — derived from the orbit
-/// parameters **once**.
+/// The camera's view frame — eye, view direction and the projection's scale
+/// factor — derived from the orbit parameters **once**, then read many times.
 ///
-/// Both quantities come off the same unit vector `d = (cp*cy, cp*sy, sp)`:
+/// Eye and direction come off the same unit vector `d = (cp*cy, cp*sy, sp)`:
 /// `eye = target + distance * d`, and `forward = -d`, which is already unit by
 /// construction and so needs no normalise. Deriving them independently — which
 /// is what [`OrbitCamera::eye`] and [`OrbitCamera::forward`] did, `forward`
@@ -162,22 +162,65 @@ impl Default for OrbitCamera {
 /// a square root wherever both were wanted, which is every screen-scale query
 /// and so once per snap candidate per pointer move (`TOOL-94`).
 ///
-/// Private, and deliberately **not** a field of [`OrbitCamera`]: that struct is
-/// `Clone` with public fields, so a cached frame would have no invalidation
+/// **Take one per query, not one per point** (`PERF-6`). Everything in here is
+/// invariant across a candidate loop, and nothing lifts it for you: a loop
+/// holding one camera fixed and calling an *inlined*
+/// [`OrbitCamera::pixels_per_metre_at`] still measured 39.5 ns against a
+/// 3.6 ns floor, because LLVM does not hoist the `sin_cos` pair — nor the
+/// `tan(fov/2)`, which is ~12 ns of what remains — out of the loop by itself.
+/// Hence the projection's scale factor as a field beside the frame: a value
+/// carrying only `eye`/`forward` leaves most of the win on the table. Measured
+/// per candidate in
+/// [`Snapper::best`](crate::snap::Snapper::best): **40 ns -> 5 ns**.
+///
+/// A *value*, and deliberately **not** a field of [`OrbitCamera`]: that struct
+/// is `Clone` with public fields, so a cached frame would have no invalidation
 /// point — `orbit`, `pan`, `zoom`, `set_projection` and a bare field write are
-/// all mutations. This is a *value* instead, which is the seam the remaining
-/// win needs (D12): the trig is now ~1 ns of the ~37 ns that call cost, so what
-/// is left is hoisting one frame out of a candidate loop in `snap.rs`,
-/// `gumball.rs` or `command/acquire.rs`. Those files belong to other rows, so
-/// when a measurement justifies it that is a move of this type into a public
-/// batch API — not a re-derivation of the arithmetic.
+/// all mutations (the same reason `TOOL-91` refused a snap index). The caller
+/// takes one, uses it while it holds the camera still, and drops it. Holding
+/// one **across** a camera mutation is the one misuse the type allows, and it
+/// answers with the old camera's numbers when you do.
+///
+/// Fields are private so that the frame stays derivable by one rule: the room
+/// this leaves (D12) is a CPlane-relative screen scale in Phase 5, which adds a
+/// frame to the value rather than replacing it, and a screen-space ranking in
+/// `pick.rs`, which wants exactly the frame this already is.
 #[derive(Copy, Clone, Debug, PartialEq)]
-struct ViewBasis {
+pub struct ViewBasis {
     eye: DVec3,
     forward: DVec3,
+    scale: ViewScale,
+}
+
+/// How the projection turns a depth into the world height the viewport covers —
+/// the loop-invariant half of [`OrbitCamera::pixels_per_metre_at`].
+///
+/// Two variants because the two projections differ in *what the scale depends
+/// on*, not merely in a constant: orthographic covers the same world height
+/// everywhere, and perspective's grows linearly with depth along the view axis.
+/// Keeping the distinction in the type is what stops a hoisted frame from
+/// quietly making the ortho scale depend on the point (`PERF-6`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum ViewScale {
+    /// World height of the viewport, the same at every point.
+    Orthographic { world_height: f64 },
+    /// `world_height = 2 * depth * half_fov_tan`, with `depth` along the view
+    /// axis. `tan(fov_y / 2)` is taken once here, per frame.
+    Perspective { half_fov_tan: f64 },
 }
 
 impl ViewBasis {
+    /// Eye position of the frame — [`OrbitCamera::eye`]'s value, taken once.
+    pub const fn eye(&self) -> DVec3 {
+        self.eye
+    }
+
+    /// Unit vector from the eye toward the pivot — [`OrbitCamera::forward`]'s
+    /// value, taken once, [`DVec3::ZERO`] in exactly the same degenerate cases.
+    pub const fn forward(&self) -> DVec3 {
+        self.forward
+    }
+
     /// Depth of `point` along the view axis — *not* its euclidean distance to
     /// the eye, which is larger for anything off-axis. See
     /// [`OrbitCamera::pixels_per_metre_at`], whose second bullet is this
@@ -185,8 +228,37 @@ impl ViewBasis {
     ///
     /// Zero when the frame is degenerate (`forward` is [`DVec3::ZERO`]), which
     /// every caller must reject rather than divide by.
-    fn depth(&self, point: DVec3) -> f64 {
+    pub fn depth(&self, point: DVec3) -> f64 {
         (point - self.eye).dot(self.forward)
+    }
+
+    /// [`OrbitCamera::pixels_per_metre_at`] over an already-taken frame — the
+    /// same value, the same `None`s, without the trig.
+    ///
+    /// This is the implementation, not a second one: the camera's method is one
+    /// line over this. Read its doc for what the number means and when it
+    /// refuses.
+    pub fn pixels_per_metre_at(&self, point: DVec3, viewport_height_px: f64) -> Option<f64> {
+        if !viewport_height_px.is_finite() || viewport_height_px <= 0.0 || !point.is_finite() {
+            return None;
+        }
+        let world_height = match self.scale {
+            // Independent of `point`, deliberately: an orthographic viewport
+            // covers the same world height at every depth, including behind the
+            // pivot, where there is no eye to be behind.
+            ViewScale::Orthographic { world_height } => world_height,
+            ViewScale::Perspective { half_fov_tan } => {
+                let depth = self.depth(point);
+                if !depth.is_finite() || depth <= 0.0 {
+                    return None;
+                }
+                2.0 * depth * half_fov_tan
+            }
+        };
+        if !world_height.is_finite() || world_height <= 0.0 {
+            return None;
+        }
+        Some(viewport_height_px / world_height)
     }
 }
 
@@ -226,13 +298,27 @@ impl OrbitCamera {
         }
     }
 
-    /// Eye and view direction together, for the price of one (see
-    /// [`ViewBasis`]).
-    fn view_basis(&self) -> ViewBasis {
+    /// Eye, view direction and projection scale together, for the price of one
+    /// (see [`ViewBasis`]).
+    ///
+    /// **What a loop over many points takes once** (`PERF-6`): the frame is
+    /// invariant while the camera is, so a candidate loop takes one here and
+    /// calls [`ViewBasis::pixels_per_metre_at`] per point instead of
+    /// [`OrbitCamera::pixels_per_metre_at`], which re-derives the whole frame
+    /// every call. Nothing hoists it for you — see [`ViewBasis`].
+    pub fn view_basis(&self) -> ViewBasis {
         let dir = self.orbit_dir();
         ViewBasis {
             eye: self.target + self.distance * dir,
             forward: self.forward_along(dir),
+            scale: match self.projection {
+                Projection::Orthographic => ViewScale::Orthographic {
+                    world_height: 2.0 * self.ortho_half_height(),
+                },
+                Projection::Perspective => ViewScale::Perspective {
+                    half_fov_tan: (self.fov_y * 0.5).tan(),
+                },
+            },
         }
     }
 
@@ -356,27 +442,16 @@ impl OrbitCamera {
     /// `None` when the viewport is degenerate, or when the point is at or behind
     /// the eye under perspective, where the answer would be infinite.
     ///
-    /// **Hot enough to be worth the [`ViewBasis`]**: `snap.rs` calls this once
-    /// per candidate per pointer move, and taking `eye` and `forward` from the
-    /// same frame is the whole of `TOOL-94`.
+    /// **One point, one frame.** This derives a whole [`ViewBasis`] per call —
+    /// a `sin_cos` pair and a `tan` — which is the right trade for the callers
+    /// that ask once per frame or per interaction (`gumball.rs`,
+    /// `command/acquire.rs`). A loop asking per *point* takes
+    /// [`OrbitCamera::view_basis`] once instead and calls
+    /// [`ViewBasis::pixels_per_metre_at`]: measured 40 ns -> 5 ns per snap
+    /// candidate (`PERF-6`), and LLVM will not do it for you.
     pub fn pixels_per_metre_at(&self, point: DVec3, viewport_height_px: f64) -> Option<f64> {
-        if !viewport_height_px.is_finite() || viewport_height_px <= 0.0 || !point.is_finite() {
-            return None;
-        }
-        let world_height = match self.projection {
-            Projection::Orthographic => 2.0 * self.ortho_half_height(),
-            Projection::Perspective => {
-                let depth = self.view_basis().depth(point);
-                if !depth.is_finite() || depth <= 0.0 {
-                    return None;
-                }
-                2.0 * depth * (self.fov_y * 0.5).tan()
-            }
-        };
-        if !world_height.is_finite() || world_height <= 0.0 {
-            return None;
-        }
-        Some(viewport_height_px / world_height)
+        self.view_basis()
+            .pixels_per_metre_at(point, viewport_height_px)
     }
 
     /// Orbit by pointer deltas in radians.
@@ -1163,6 +1238,110 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// **What `PERF-6`'s hoist rests on**: a frame taken once answers, point by
+    /// point, exactly what the camera answers per point — same value, same
+    /// refusals — so a candidate loop that lifts it out cannot rank differently
+    /// from one that does not.
+    ///
+    /// Bitwise (`assert_eq!` on `Option<f64>`), not tolerant: the two are one
+    /// implementation today, and this is the test that fails the day someone
+    /// writes a second one.
+    #[test]
+    fn a_frame_taken_once_answers_what_the_camera_answers_per_point() {
+        let mut cameras = Vec::new();
+        for projection in both_projections() {
+            for (yaw, pitch, distance) in [
+                (0.0_f64, 0.0_f64, 12.5_f64),
+                (37.0, -42.0, 3.0),
+                (271.0, 88.5, 250.0),
+                // Degenerate frames the public fields allow: `forward` is ZERO
+                // for all three, and the orthographic scale survives the last
+                // two because it never reads the frame at all.
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, f64::INFINITY),
+                (f64::NAN, 0.0, 12.5),
+            ] {
+                cameras.push(OrbitCamera {
+                    target: DVec3::new(3.0, -7.5, 1.25),
+                    yaw: yaw.to_radians(),
+                    pitch: pitch.to_radians(),
+                    distance,
+                    projection,
+                    ..Default::default()
+                });
+            }
+            cameras.push(OrbitCamera {
+                target: DVec3::new(f64::NAN, 0.0, 0.0),
+                projection,
+                ..Default::default()
+            });
+        }
+
+        // Bit equality, because a degenerate camera's eye is `NaN` on two axes
+        // and `NaN != NaN` would pass this test for the wrong reason.
+        let bits = |v: DVec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for cam in &cameras {
+            let basis = cam.view_basis();
+            assert_eq!(
+                bits(basis.eye()),
+                bits(cam.eye()),
+                "the frame's eye is the camera's"
+            );
+            assert_eq!(
+                bits(basis.forward()),
+                bits(cam.forward()),
+                "and so is its direction"
+            );
+
+            for point in [
+                cam.target,
+                cam.eye(),                               // at the eye: no answer
+                cam.eye() - cam.forward() * 5.0,         // behind it: none either
+                cam.eye() + cam.forward() * 40.0,        // well in front
+                cam.target + DVec3::new(9.0, -4.0, 3.0), // off the view axis
+                DVec3::new(f64::NAN, 0.0, 0.0),
+            ] {
+                for height_px in [900.0, 1.0, 0.0, -900.0, f64::NAN] {
+                    assert_eq!(
+                        basis.pixels_per_metre_at(point, height_px),
+                        cam.pixels_per_metre_at(point, height_px),
+                        "{:?} at {point} over {height_px} px",
+                        cam.projection
+                    );
+                }
+            }
+        }
+    }
+
+    /// The hoist's one real hazard: carrying a depth-dependent scale into the
+    /// orthographic branch, where the answer is the same everywhere — including
+    /// behind the pivot, and including for a frame that has no direction at all.
+    #[test]
+    fn a_hoisted_orthographic_scale_still_ignores_the_point() {
+        let mut cam = OrbitCamera {
+            target: DVec3::new(f64::NAN, 0.0, 0.0),
+            ..Default::default()
+        };
+        cam.set_projection(Projection::Orthographic);
+        assert_eq!(cam.forward(), DVec3::ZERO, "the frame is degenerate");
+
+        let basis = cam.view_basis();
+        let reference = basis
+            .pixels_per_metre_at(DVec3::ZERO, 900.0)
+            .expect("ortho needs no frame");
+        for point in [
+            DVec3::new(1e4, 0.0, 0.0),
+            DVec3::new(0.0, -250.0, 0.0),
+            DVec3::new(-1e6, 3.0, 7.0),
+        ] {
+            assert_eq!(
+                basis.pixels_per_metre_at(point, 900.0),
+                Some(reference),
+                "the orthographic scale moved with the point"
+            );
         }
     }
 

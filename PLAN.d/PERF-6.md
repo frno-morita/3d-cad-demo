@@ -71,3 +71,70 @@ files belong to `0.2c`, `4.4`, `4.7` and `1.10`. Do not chase the topology walk
 screen scale (Phase 5) would extend with a frame field rather than replace — so
 name the type for the view frame it is, not for the one call site that first
 needs it.
+
+---
+
+**Landed 2026-08-12 by `kiruna.20260812-164923-e2a`.**
+
+`crate/src/camera.rs#ViewBasis` is public and now carries a third field, `ViewScale` —
+`Orthographic { world_height }` or `Perspective { half_fov_tan }` — so
+`tan(fov_y / 2)` is taken once per frame and the projection's *dependency
+structure* rides along with it, which is what stops a hoisted value from making
+the orthographic scale depend on depth. `ViewBasis::pixels_per_metre_at` is the
+implementation; `OrbitCamera::pixels_per_metre_at` is one line over it
+(`self.view_basis().pixels_per_metre_at(..)`), so there is still exactly one
+code path for the quantity and the one-shot callers (`gumball.rs`,
+`command/acquire.rs`) are untouched in cost as well as in signature.
+
+`snap.rs` takes one frame per query and reads it per point: `Snapper::best`
+derives it and delegates to a private `best_in`, `Snapper::snap` builds the
+`CaptureWindow` from the frame and hands the *same* frame to `best_in`, and
+`CaptureWindow` now holds a `ViewBasis` instead of a `&OrbitCamera` plus a
+separately-taken `forward` — so it lost its lifetime parameter and its second
+derivation of the same trig.
+
+**Measured** in a scratch harness outside the repo that path-depends on
+`aurora-kernel`, built with the shipped profile (`opt-level = "s"`,
+`lto = true`), native, this machine. Seven interleaved runs of the two binaries
+(HEAD before / after, alternating order); **medians**, because the machine
+drifted ~25 % across the session:
+
+| what | before | after |
+| --- | --- | --- |
+| `Snapper::best`, **per candidate** (1 200 real candidates from 60 boxes) | 49.5 ns | **8.4 ns** |
+| `OrbitCamera::pixels_per_metre_at`, per call (the one-shot callers' path) | 40.9 ns | 39.9 ns |
+| `Snapper::snap` per pointer move, 200 solids | 218.4 µs | 200.4 µs |
+| `Snapper::snap` per pointer move, 1 000 solids | 1 284.7 µs | 1 141.8 µs |
+| `pick::ray_point_distance`, per call — **the control, untouched by this row** | 6.5 ns | 4.7 ns |
+
+Read the table honestly, in three parts:
+
+1. **The candidate loop is 5.9x.** Of the 8.4 ns that remain, ~4.7 ns is the
+   `ray_point_distance` in the same loop, which this row does not touch — so the
+   screen scale itself went from ~45 ns to ~3.7 ns, which is the 3.6 ns floor
+   this brief predicted, reached.
+2. **The query is −8 % / −11 %,** and that is the arithmetic working, not a
+   disappointment: `TOOL-94`'s re-measurement put the whole candidate loop at
+   ~13 % of the query, and 13 % of the query is what was available to remove.
+   The other ~87 % is `PERF-3`'s topology walk and its named extension.
+3. **The control moved 1.8 ns between binaries** on code neither row touched, so
+   treat the two µs rows as carrying ~10 % of build/machine noise. The
+   per-candidate row is 6x, far outside it.
+
+Two tests pin the change where it could break rather than where it is fast:
+`crate/src/camera.rs#fn a_frame_taken_once_answers_what_the_camera_answers_per_point` asserts
+the frame's answer equals the camera's for both projections over degenerate
+cameras (zero, infinite and `NaN` orbit parameters), points at and behind the
+eye, and degenerate viewports — bitwise, including the eye/forward accessors;
+and `crate/src/snap.rs#fn a_hoisted_frame_ranks_exactly_as_a_per_candidate_camera_call_did`
+re-ranks a mixed-depth list with the *pre-hoist* loop (a `pixels_per_metre_at`
+per candidate) and demands the same hit and the same `distance_px`, bit for bit.
+`crate/src/camera.rs#fn a_hoisted_orthographic_scale_still_ignores_the_point` covers the one hazard the
+brief names.
+
+**Left for someone else**, deliberately: `gumball.rs` and
+`command/acquire.rs` still call the camera method — correct, since they ask once
+per frame or per interaction, and the new type is there the day one of them
+grows a loop. The public frame is now the seam `pick.rs`'s screen-space ranking
+would take, and a Phase 5 CPlane-relative scale extends `ViewScale` rather than
+replacing `ViewBasis`.

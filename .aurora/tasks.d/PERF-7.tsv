@@ -1,0 +1,1 @@
+PERF-7	9	PERF-6,PERF-3,PERF-1,TOOL-91,3.0,3.0a,3.12,3.9,3.4,0.2c,1.10,TOOL-89,SETUP-3	crate/src/snap.rs,crate/src/command/acquire.rs	Cache each shell's snap bounds on Topology::topology_revision: after PERF-6 the candidate loop is ~1% of a pointer move and the ~87% that remains is one full topology walk per shell per move (PERF-3's named extension)
