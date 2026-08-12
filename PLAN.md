@@ -2270,6 +2270,10 @@ unread — briefs in `PLAN.d/`, not here:
   that loads a document, runs `Document::validate` and `validate_solid` over
   it, exports any format and exits with the finding count. One new file, no
   dependency, and the seed of `PERSISTENCE.md`'s **P10** service.
+  **Done 2026-08-12** as `crate/examples/check.rs` — with the count *printed*
+  rather than used as the exit status (eight bits wrap at 256, and 1/2 already
+  mean "unreadable"/"wrong arguments"), which is what its brief asked for over
+  the row title. See `PLAN.d/F8a.md`.
 - **`F7b`** — site coordinates at the seat. `MapConversion` has been complete
   and bidirectional since D8 and `Document::set_georef` still has **no
   non-test caller**; this is the command that writes it and the readout that

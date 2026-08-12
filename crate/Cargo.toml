@@ -47,3 +47,20 @@ log = "0.4"
 # There is no `[profile.release]` here on purpose: profiles are honoured only at
 # the workspace root, and cargo warns that a member's are ignored.
 # `opt-level = "s"` / `lto = true` moved to the root `Cargo.toml` unchanged.
+
+# `check` is an example that carries its own tests, and cargo will not run them
+# without this stanza: the `test` flag of an example defaults to **false**, so a
+# `#[cfg(test)] mod tests` inside `examples/*.rs` is compiled by nothing and
+# silently does not exist -- measured here on 2026-08-12 with a probe example
+# whose test panicked and never ran. That is AGENTS.md D40's failure mode
+# (a test no runner compiles) arriving through cargo's defaults instead of a
+# `cfg`, and `F8a`'s brief requires the exit-code mapping to be asserted, so the
+# flag is set rather than the tests being moved out of the file that owns them.
+#
+# Explicit targets do not disable auto-discovery in edition 2018+, so
+# `examples/dump.rs` is still found without a stanza of its own -- verified with
+# `cargo build --example dump` beside this change. Adding one here would only be
+# needed the day `dump` grows tests too.
+[[example]]
+name = "check"
+test = true

@@ -1,1 +1,1 @@
-F8a	9	F1c	crate/examples/check.rs	aurora-check: one example binary that loads an .aurora, runs Document::validate and validate_solid over it, exports any supported format, and exits with the finding count
+F8a	9	F1c	crate/examples/check.rs,crate/Cargo.toml	aurora-check: one example binary that loads an .aurora, runs Document::validate and validate_solid over it, exports any supported format, and exits with the finding count

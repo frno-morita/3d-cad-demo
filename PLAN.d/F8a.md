@@ -1,4 +1,9 @@
-### F8a — `aurora-check`: the kernel's own validator as a headless binary
+### F8a — `aurora-check`: the kernel's own validator as a headless binary (done 2026-08-12)
+
+Shipped as `crate/examples/check.rs`, eleven tests. **The brief below is kept
+because it is the rationale; the three decisions it left open, and the one
+place the implementation departs from the row title, are recorded at the end
+of this section.**
 
 Filed 2026-08-11 by `aurorae.20260811-203908-c7b` from the user-ordered
 innovation evaluation, which ranked it first of five proposals: it is the
@@ -72,3 +77,54 @@ native translation service reusing `persist/` compiled natively; this binary is
 its seed, and IFC *import* — still unfiled — becomes another input to the same
 loop. Keep the load, the check and the export three separable steps and that
 stays additive.
+
+#### What shipped, and the four decisions the brief left open
+
+`crate/examples/check.rs`, plus a four-line `[[example]]` stanza in
+`crate/Cargo.toml` — the second file was **added to this row and waived against
+`SETUP-3`/`TOOL-6`** rather than edited quietly, because it is the only way the
+brief's "Tested" requirement can be met (see 2 below). `load`, `findings` and
+`export` are three functions with no pipeline between them, which is the P10
+seam above.
+
+1. **A damaged file is exit 3, the opposite of `dump`.** `dump.rs` exits 0 for a
+   document the loader refuses because *dumping* succeeded; `check`'s product is
+   the verdict, so a model that will not open must turn a CI step red. The full
+   contract — 0 sound, 1 unreadable/unwritable, 2 wrong arguments, 3 findings,
+   4 sound-but-export-refused — is the table in the file header, as the brief
+   asked.
+2. **The row title's "exits with the finding count" is not implemented, and the
+   brief is why.** Its own "done looks like" says "exits with a code a CI job can
+   gate on. Zero findings, zero exit", and the count cannot be the status: an exit
+   status is eight bits, so 256 findings would exit **0** (the wrap
+   `persist::wire::put_count` refuses a long list to avoid), and counts 1 and 2
+   would collide with "cannot read the file" and "wrong arguments". The count is
+   printed on the last line instead — where `dump.rs` puts its verdict.
+   Cargo's `test` flag for an example **defaults to false**, so a
+   `#[cfg(test)] mod tests` in `examples/*.rs` is compiled by nothing and
+   silently does not exist — D40's failure mode arriving through a cargo
+   default. Measured 2026-08-12 with a probe example whose test panicked and
+   never ran. Hence the stanza; the alternative was a `crate/tests/` file, which
+   is a *wider* ownership reach for the same result.
+3. **Reserved rather than accepted** (invariant 8, and the brief's last bullet):
+   `--export <fmt>` and `--out <path>` are given together or not at all — there
+   is no derived output name, so nothing overwrites a file nobody typed;
+   `--out -` (binary to stdout) is refused; `--export=obj` is refused so that
+   accepting the joined form later stays compatible; an **existing** `--out` path
+   is refused rather than clobbered, with `--force` named as the extension that
+   would relax it. `gltf` is not an alias for `glb` — different files.
+4. **The export runs only over a document with zero findings**, so damage is
+   never laundered into a second format that cannot describe it.
+
+**What the next agent should know.** `Document::validate` returns `ModelIssue`,
+which has **no `Display`** — the report prints it with `Debug`, which is the only
+thing available from outside the crate. That is the "finding to report" the brief
+predicted, filed as **`IDEA-213`** rather than a task row: the fix is one `impl`
+beside the enum, but `crate/src/model/document.rs` is owned by ten done rows and
+by live `5.2`, so it is nobody's to slip in. `persist/error.rs:505` already ships
+the same arena dump inside a user-facing `LoadError`. And note the standing
+redundancy: because `persist::file::decode` already runs both validators as its
+last gate, a file that opens at all reports zero findings today. `findings()`
+earns its place by reporting **all** of them where `decode` stops at the first,
+and by being the check that does not move the day a document arrives from
+somewhere other than `decode` (P10, an importer).
