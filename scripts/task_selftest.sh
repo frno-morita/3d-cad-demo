@@ -20,7 +20,12 @@
 # interface).
 #
 # Usage:
-#   scripts/task_selftest.sh [path/to/task.sh]
+#   scripts/task_selftest.sh [--jobs N] [--lint-chunks] [path/to/task.sh]
+#
+#   --jobs N       how many chunks run at once; default one per chunk, capped
+#                  by the core count. --jobs 1 runs the file top to bottom,
+#                  inline, which is the reference the parallel run must match.
+#   --lint-chunks  parse every chunk on its own and report; writes nothing.
 #
 # The optional argument runs the suite against a DIFFERENT copy of the script,
 # which is how the suite itself is verified: point it at a deliberately broken
@@ -36,7 +41,30 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRIPT_UNDER_TEST="${1:-$REPO_ROOT/scripts/task.sh}"
+
+# `--jobs` caps how many chunks run at once (TOOL-107; see "the chunks" below).
+# The default is one worker per chunk, capped by the core count -- and `1` is
+# the sequential file, inline, which is both the fallback and the reference the
+# parallel run is checked against.
+JOBS="${SELFTEST_JOBS:-0}"
+LINT_CHUNKS=0
+SCRIPT_UNDER_TEST=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -j|--jobs)     JOBS="${2:-}"; shift 2 ;;
+    --jobs=*)      JOBS="${1#*=}"; shift ;;
+    --lint-chunks) LINT_CHUNKS=1; JOBS=1; shift ;;
+    -h|--help)
+      sed -n '22,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    -*) echo "error: unknown option '$1'" >&2; exit 2 ;;
+    *)  SCRIPT_UNDER_TEST="$1"; shift ;;
+  esac
+done
+SCRIPT_UNDER_TEST="${SCRIPT_UNDER_TEST:-$REPO_ROOT/scripts/task.sh}"
+case "$JOBS" in
+  ''|*[!0-9]*) echo "error: --jobs wants a number, got '$JOBS'" >&2; exit 2 ;;
+esac
 
 [[ -f "$SCRIPT_UNDER_TEST" ]] || {
   echo "error: no script to test at $SCRIPT_UNDER_TEST" >&2
@@ -57,30 +85,35 @@ DONE_DIR="$SANDBOX/.aurora/done"
 SESSIONS_DIR="$SANDBOX/.aurora/session"
 
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/.aurora" "$SANDBOX/crate/src"
-# The retry poll, shortened in THIS COPY and nowhere else (TOOL-101).
+# The two DELAY constants, shortened in THIS COPY and nowhere else (TOOL-101,
+# widened to the second constant by TOOL-107).
 #
-# `done --wait` sleeps WAIT_POLL_SECS between attempts, and the two green cases
-# in the `--wait` section drive it with a fixer that clears the breakage five
-# seconds in. At the production 15s each of those cases sat in `sleep` until the
-# poll came round anyway: 33.6s of a 128.8s run -- a quarter of the whole suite
-# -- idling in a loop whose BEHAVIOUR is identical at any poll length. Measured
-# 2026-08-12 by timing each of this file's 111 sections.
+# `done --wait` sleeps WAIT_POLL_SECS between attempts, and `board_sync` sleeps
+# 0.4s between its five fetch retries. Neither delay has any behaviour attached
+# to its LENGTH: the poll exists so a neighbour's landing has time to happen,
+# and the backoff exists so two contending fetches do not collide on the same
+# tracking-ref lock. In this sandbox the neighbour is a fixer this file runs
+# and the board is a bare repo one directory away, so both delays are pure
+# idling -- 22.9s of a 119.9s run, measured 2026-08-12 with every `sleep`,
+# `git` and `cargo` subprocess of a whole run shimmed and timed:
 #
-# Rewritten into the copy rather than exposed as an environment variable, on
+#     sleep 5  x2   the --wait fixers   (now evidence-driven, see the --wait section)
+#     sleep 1  x8   the --wait poll     (WAIT_POLL_SECS, rewritten here)
+#     sleep 0.4 x12 board_sync's backoff (rewritten here; the unreachable-board
+#                   section pays five of them per refusing command)
+#
+# Rewritten into the copy rather than exposed as environment variables, on
 # purpose. The copy has to be made regardless -- it is how the sandbox exists at
-# all -- so changing one constant on the way through widens nothing a caller can
+# all -- so changing two constants on the way through widens nothing a caller can
 # reach, which is the reason the header above gives for refusing TASKS/DONE/board
-# overrides. What it must not do is quietly retire the shipped constant, so the
-# `--wait` section asserts BOTH that the script under test still declares 15 and
-# that this rewrite changed that one line and nothing else.
-#
-# The fixer's own `sleep 5` is deliberately NOT shortened with it. That delay is
-# the margin which makes "done really waited" (`expect_out_re '^  waiting '`) a
-# fact rather than a race against the first attempt's gate, and that check going
-# red would refuse every script-owning row's `done` -- a flake in the one file
-# whose redness blocks completions.
-SANDBOX_POLL_SECS=1
-sed "s/^WAIT_POLL_SECS=15\$/WAIT_POLL_SECS=$SANDBOX_POLL_SECS/" \
+# overrides. What it must not do is quietly retire the shipped constants, so the
+# `--wait` and unreachable-board sections assert BOTH that the script under test
+# still declares the production values and that this rewrite changed those two
+# lines and nothing else.
+SANDBOX_POLL_SECS=0.25
+SANDBOX_BACKOFF_SECS=0.02
+sed -e "s/^WAIT_POLL_SECS=15\$/WAIT_POLL_SECS=$SANDBOX_POLL_SECS/" \
+    -e "s/^    sleep 0\.4\$/    sleep $SANDBOX_BACKOFF_SECS/" \
   "$SCRIPT_UNDER_TEST" > "$TASK"
 chmod +x "$TASK"
 # `stats` (D76) execs its collector by ROOT-relative path, so the sandboxed
@@ -392,6 +425,62 @@ if command -v shellcheck >/dev/null 2>&1; then
   SHELLCHECK_READY=1
 fi
 
+# The commit/workspace/land chapters need a git repository, and said so with one
+# `if ... else` wrapping eleven hundred lines. That guard is a READINESS FLAG
+# here for the same reason WASM_READY and SHELLCHECK_READY are (TOOL-107): a
+# compound command may not span a `# @chunk` boundary, because a chunk is
+# `eval`ed on its own, and those chapters are the ones worth cutting apart.
+GIT_READY=0
+if command -v git >/dev/null 2>&1; then
+  GIT_READY=1
+fi
+
+# The citations fixture: the real checker, plus a PLAN.md for it to read.
+#
+# The REAL checker is copied in rather than stubbed. A stub would prove the
+# wiring and nothing else, and the wiring is the cheap half -- what has to be
+# true is that a broken anchor in this sandbox's PLAN.md actually reddens `done`.
+#
+# `clean` carries no citation at all, so it passes whatever write_crate last
+# wrote; `broken` adds one anchor naming a symbol the fixture crate does not
+# contain. Coupling the clean fixture to a real symbol would have made the
+# citations leg pass or fail depending on which crate mode a previous case left
+# behind, which is a fixture that tests the wrong thing intermittently.
+#
+# The headings also give the closing message something to name: `A` has BOTH a
+# checkbox and its own section (the phase-row shape), `C` has only a section (the
+# TOOL-row shape). No section names another row's id as a delimited token, so the
+# cross-reference scan stays out of these assertions.
+write_sandbox_plan() { # write_sandbox_plan clean|broken
+  cat > "$SANDBOX/PLAN.md" <<'EOF'
+# Fixture PLAN.md for scripts/task_selftest.sh. Not the real plan.
+
+## Parallel development
+
+Prose with no citation in it, so the always-on leg passes by default.
+
+### A -- alpha, whose completion is recorded by a checkbox
+
+- [ ] **A** -- tick this when alpha lands.
+
+### C -- gamma, whose section carries no checkbox at all
+
+This is the shape every TOOL row has: a dated heading, and no box.
+EOF
+  if [[ "$1" == "broken" ]]; then
+    cat >> "$SANDBOX/PLAN.md" <<'EOF'
+
+A renamed symbol: `crate/src/lib.rs#fn not_a_symbol_in_the_fixture`.
+EOF
+  fi
+}
+
+install_citations_fixture() {
+  cp "$REPO_ROOT/scripts/check_citations.sh" "$SANDBOX/scripts/check_citations.sh"
+  chmod +x "$SANDBOX/scripts/check_citations.sh"
+  write_sandbox_plan clean
+}
+
 # ------------------------------------------------------------------ assertions
 
 CHECKS=0
@@ -405,6 +494,35 @@ STATUS=0
 run() { # run <args...>   -- captures merged output in OUT, exit code in STATUS
   OUT="$("$TASK" "$@" 2>&1)"
   STATUS=$?
+}
+
+# As `run`, for the two `--wait` cases that need a neighbour's breakage to clear
+# WHILE the command is running (TOOL-107). The fixer is driven by the command's
+# own transcript rather than by a clock: it makes the tree green as soon as
+# `done` has printed the `waiting` line that proves attempt 1 failed, which
+# happens inside the poll sleep before attempt 2 reads a single file. So there
+# is no margin to tune and no window in which a gate and `write_crate` touch
+# lib.rs at once -- and the case costs one poll instead of five seconds.
+#
+# If `done` exits without ever waiting, the fixer stops with it and the tree
+# goes green anyway: the assertions that follow then fail loudly, which is the
+# correct outcome for a `--wait` that did not wait.
+run_waited() { # run_waited <args...>  -- as run, with a fixer that clears on cue
+  local log="$SANDBOX/wait-fixer.log" pid fixer
+  : > "$log"
+  "$TASK" "$@" > "$log" 2>&1 &
+  pid=$!
+  (
+    while kill -0 "$pid" 2>/dev/null; do
+      grep -q '^  waiting ' "$log" 2>/dev/null && break
+      sleep 0.02
+    done
+    write_crate green
+  ) &
+  fixer=$!
+  wait "$pid"; STATUS=$?
+  wait "$fixer" 2>/dev/null || true
+  OUT="$(cat "$log")"
 }
 
 # As `run`, with AURORA_AGENT controlled explicitly. `-` unsets it.
@@ -555,10 +673,144 @@ expect_no_claim() { # expect_no_claim <box> <id> <description>
 
 section() { printf '\n%s\n' "$1"; }
 
+# ------------------------------------------------------------------ the chunks
+#
+# The suite below is cut into CHUNKS, and by default they run at the same time
+# (TOOL-107). One sequential pass costs 119.9s on a twelve-core machine, and
+# `done` runs this file for every row that owns a shell script (task.sh's
+# selftest leg) -- which is every row that touches the coordination tooling, the
+# current head of the board. Two minutes per gate, times a re-run for every red,
+# is what made the tooling rows expensive to work on.
+#
+# A chunk is the text between two `# @chunk` marker lines, bounded by
+# `# @body-start` and `# @summary`. A worker is this same file re-executed with
+# SELFTEST_CHUNK set: it runs the whole prelude -- so it gets its OWN mktemp
+# sandbox, its own board, its own fixture crate and its own cargo cache, which
+# is what makes the chunks independent at all -- and then `eval`s just its own
+# chunk. Nothing is skipped: every chunk of every run executes exactly the text
+# it holds, and the transcripts are concatenated in file order, so what a reader
+# sees is what the sequential pass printed.
+#
+# Three rules, all of them load-bearing:
+#
+#   1. A compound command may not span a marker. A chunk is `eval`ed alone, so
+#      an `if` opened in one chunk and closed in another is a syntax error --
+#      which is why the git guard around the commit chapters is a GIT_READY flag
+#      now. `--jobs 1 --lint-chunks` asserts this for every chunk.
+#   2. State an earlier chunk establishes must be re-established by
+#      `chunk_prologue`, which is the honest list of what crosses a boundary.
+#      Keep it short: a boundary that needs much more than the citations fixture
+#      is a boundary in the wrong place.
+#   3. `--jobs 1` runs the file top to bottom, inline, exactly as it did before
+#      any of this existed -- no eval, no workers, no reassembly. It is the
+#      answer to "is the parallel result real?", and the two must agree check
+#      for check.
+SELF="${BASH_SOURCE[0]}"
+
+CHUNK_BOUNDS=()
+while read -r _cb; do CHUNK_BOUNDS+=("$_cb"); done < <(
+  grep -nE '^# @(body-start|chunk|summary)$' "$SELF" | cut -d: -f1
+)
+CHUNK_COUNT=$(( ${#CHUNK_BOUNDS[@]} - 1 ))
+if [[ "$JOBS" -eq 0 ]]; then
+  JOBS="$(nproc 2>/dev/null || echo 4)"
+  [[ "$JOBS" -gt "$CHUNK_COUNT" ]] && JOBS="$CHUNK_COUNT"
+fi
+
+chunk_text() { # chunk_text <n>  -- the lines of chunk n, 1-based
+  local n="$1"
+  sed -n "$(( CHUNK_BOUNDS[n - 1] + 1 )),$(( CHUNK_BOUNDS[n] - 1 ))p" "$SELF"
+}
+
+# What an earlier chunk would have left behind. The ONLY entry so far: the
+# citations checker and its fixture PLAN.md, installed at the top of chunk 2
+# because the chunk-1 assertions about `show` need a sandbox with no PLAN.md in
+# it. Every chunk after that runs `done`, and `done` runs the checker.
+chunk_prologue() { # chunk_prologue <n>
+  [[ "$1" -gt 1 ]] && install_citations_fixture
+  return 0
+}
+
+# ---- worker: one chunk, in a sandbox of its own -------------------------
+if [[ -n "${SELFTEST_CHUNK:-}" ]]; then
+  CHUNK_T0="$SECONDS"
+  chunk_prologue "$SELFTEST_CHUNK"
+  eval "$(chunk_text "$SELFTEST_CHUNK")"
+  printf '%d %d %d %d\n' "$CHECKS" "$FAILURES" "$SKIPPED" \
+    "$(( SECONDS - CHUNK_T0 ))" > "$SELFTEST_COUNTS"
+  exit 0
+fi
+
+# ---- --lint-chunks: rule 1, asserted rather than remembered -------------
+if [[ "$LINT_CHUNKS" -eq 1 ]]; then
+  echo "task.sh selftest: $CHUNK_COUNT chunk(s)"
+  _lc_bad=0
+  for _n in $(seq 1 "$CHUNK_COUNT"); do
+    if chunk_text "$_n" | bash -n 2>"$SANDBOX/lint.$_n"; then
+      printf '  ok    chunk %d parses on its own (%d lines)\n' \
+        "$_n" "$(chunk_text "$_n" | grep -c '')"
+    else
+      _lc_bad=$(( _lc_bad + 1 ))
+      printf '  FAIL  chunk %d does not parse on its own\n' "$_n"
+      sed 's/^/        /' "$SANDBOX/lint.$_n"
+    fi
+  done
+  [[ "$_lc_bad" -eq 0 ]] && exit 0
+  exit 1
+fi
+
+# ---- dispatcher: every chunk at once, one transcript out ----------------
+if [[ "$JOBS" -gt 1 && "$CHUNK_COUNT" -gt 1 ]]; then
+  echo "task.sh selftest -- script under test: $SCRIPT_UNDER_TEST"
+  echo "sandbox: $SANDBOX (chunks run in sandboxes of their own)"
+  echo "chunks: $CHUNK_COUNT, up to $JOBS at once"
+  CHUNK_DIR="$SANDBOX/chunks"
+  mkdir -p "$CHUNK_DIR"
+  CHUNK_BATCH=()
+  for _n in $(seq 1 "$CHUNK_COUNT"); do
+    SELFTEST_CHUNK="$_n" SELFTEST_COUNTS="$CHUNK_DIR/$_n.counts" \
+      bash "$SELF" "$SCRIPT_UNDER_TEST" > "$CHUNK_DIR/$_n.out" 2>&1 &
+    CHUNK_BATCH+=("$!")
+    if [[ "${#CHUNK_BATCH[@]}" -ge "$JOBS" ]]; then
+      for _p in "${CHUNK_BATCH[@]}"; do wait "$_p"; done
+      CHUNK_BATCH=()
+    fi
+  done
+  for _p in "${CHUNK_BATCH[@]}"; do wait "$_p"; done
+
+  CHUNK_SECS=""
+  for _n in $(seq 1 "$CHUNK_COUNT"); do
+    cat "$CHUNK_DIR/$_n.out"
+    if [[ -r "$CHUNK_DIR/$_n.counts" ]]; then
+      read -r _c _f _s _w < "$CHUNK_DIR/$_n.counts"
+      CHECKS=$(( CHECKS + _c )); FAILURES=$(( FAILURES + _f )); SKIPPED=$(( SKIPPED + _s ))
+      CHUNK_SECS="$CHUNK_SECS $_n:${_w}s"
+    else
+      # A chunk that died mid-way is a FAILURE, never a quiet shortfall: its
+      # transcript is above, and the count it never wrote cannot be inferred.
+      printf '\n  FAIL  chunk %d ended without writing its result\n' "$_n"
+      CHECKS=$(( CHECKS + 1 )); FAILURES=$(( FAILURES + 1 ))
+    fi
+  done
+
+  printf '\n%s\n' "-----------------------------------------------------------"
+  # The per-chunk wall times, because the total is the SLOWEST chunk and the
+  # only useful next question is which one that is.
+  printf 'chunks:%s\n' "$CHUNK_SECS"
+  if [[ "$FAILURES" -eq 0 ]]; then
+    printf 'task.sh selftest: %d checks passed, %d skipped\n' "$CHECKS" "$SKIPPED"
+    exit 0
+  fi
+  printf 'task.sh selftest: %d of %d checks FAILED (%d skipped)\n' \
+    "$FAILURES" "$CHECKS" "$SKIPPED"
+  exit 1
+fi
+
 # ------------------------------------------------------------------ the suite
 
 echo "task.sh selftest -- script under test: $SCRIPT_UNDER_TEST"
 echo "sandbox: $SANDBOX"
+# @body-start
 
 section "usage and unknown input (TOOL-1 shipped a regression here precisely"
 echo    "because it asserted the exit code and never the OUTPUT)"
@@ -748,6 +1000,17 @@ expect_no_claim "$SANDBOX" C "and clears the board"
 
 section "an unreachable board REFUSES, never guesses (MIGRATION.md section 5:"
 echo    "no command falls back to local state and calls it the board)"
+
+# This section is where `board_sync`'s retry backoff is PAID -- five fetches
+# and four sleeps for each of the three refusing commands below -- so it is
+# where the other half of the sandbox rewrite (TOOL-107, beside the copy at the
+# top of this file) is asserted, exactly as the `--wait` section asserts the
+# poll. The retry COUNT is untouched: five attempts is the behaviour, and the
+# refusals below still walk all five.
+expect_eq "$(grep -c '^    sleep 0\.4$' "$SCRIPT_UNDER_TEST")" "1" \
+  "the script under test still declares board_sync's production backoff, sleep 0.4"
+expect_eq "$(grep -c "^    sleep $SANDBOX_BACKOFF_SECS\$" "$TASK")" "1" \
+  "and the copy these cases drive backs off at ${SANDBOX_BACKOFF_SECS}s instead"
 
 reset_state
 run claim A corona
@@ -1144,6 +1407,8 @@ reset_state
 reset_sessions
 wipe_namespace "$SANDBOX" sessions
 
+# @chunk
+
 # --------------------------------------------- done: the citations leg (TOOL-11)
 #
 # `done` runs scripts/check_citations.sh on EVERY completion (D23 item 6), so
@@ -1153,47 +1418,11 @@ wipe_namespace "$SANDBOX" sessions
 # is asserted silent with no PLAN.md present, and that assertion would have been
 # satisfied for the wrong reason if a fixture plan had existed from the start.
 #
-# The REAL checker is copied in rather than stubbed. A stub would prove the
-# wiring and nothing else, and the wiring is the cheap half -- what has to be
-# true is that a broken anchor in this sandbox's PLAN.md actually reddens `done`.
-cp "$REPO_ROOT/scripts/check_citations.sh" "$SANDBOX/scripts/check_citations.sh"
-chmod +x "$SANDBOX/scripts/check_citations.sh"
-
-# `clean` carries no citation at all, so it passes whatever write_crate last
-# wrote; `broken` adds one anchor naming a symbol the fixture crate does not
-# contain. Coupling the clean fixture to a real symbol would have made the
-# citations leg pass or fail depending on which crate mode a previous case left
-# behind, which is a fixture that tests the wrong thing intermittently.
-#
-# The headings also give the closing message something to name: `A` has BOTH a
-# checkbox and its own section (the phase-row shape), `C` has only a section (the
-# TOOL-row shape). No section names another row's id as a delimited token, so the
-# cross-reference scan stays out of these assertions.
-write_sandbox_plan() { # write_sandbox_plan clean|broken
-  cat > "$SANDBOX/PLAN.md" <<'EOF'
-# Fixture PLAN.md for scripts/task_selftest.sh. Not the real plan.
-
-## Parallel development
-
-Prose with no citation in it, so the always-on leg passes by default.
-
-### A -- alpha, whose completion is recorded by a checkbox
-
-- [ ] **A** -- tick this when alpha lands.
-
-### C -- gamma, whose section carries no checkbox at all
-
-This is the shape every TOOL row has: a dated heading, and no box.
-EOF
-  if [[ "$1" == "broken" ]]; then
-    cat >> "$SANDBOX/PLAN.md" <<'EOF'
-
-A renamed symbol: `crate/src/lib.rs#fn not_a_symbol_in_the_fixture`.
-EOF
-  fi
-}
-
-write_sandbox_plan clean
+# The installer itself lives in the prelude (TOOL-107), because it is also what
+# `chunk_prologue` runs for every chunk after this one: under `--jobs` the later
+# chunks are separate processes that never execute this line, and `done` is the
+# first thing most of them do.
+install_citations_fixture
 
 section "mine / release / done accept a claim made by ANOTHER SESSION of the"
 echo    "same stem -- an agent that died and came back is the case, not an edge"
@@ -1423,6 +1652,8 @@ run next
 expect_status 3 "next with everything claimed or blocked"
 expect_out "NOTHING AVAILABLE" "next says so explicitly"
 expect_out "Do NOT invent work" "next warns against inventing work"
+
+# @chunk
 
 section "TOOL-73: status collapses the DONE MAJORITY to one line, --full"
 echo    "restores it, and next's idle-board fallback shows no done row at all"
@@ -1803,6 +2034,8 @@ expect_out "Do NOT --force this" "and the override is refused for it, which was 
 expect_no_file "$DONE_DIR/C" "an unheld breakage writes no completion marker"
 expect_claim "$SANDBOX" C "and keeps the claim"
 
+# @chunk
+
 section "--wait: the supported way through, and it waits on nothing else"
 
 # This section drives the ONE constant the sandbox copy rewrites (TOOL-101; the
@@ -1814,8 +2047,8 @@ expect_eq "$(grep -c '^WAIT_POLL_SECS=15$' "$SCRIPT_UNDER_TEST")" "1" \
   "the script under test still declares the production poll, WAIT_POLL_SECS=15"
 expect_eq "$(grep -c "^WAIT_POLL_SECS=$SANDBOX_POLL_SECS\$" "$TASK")" "1" \
   "and the copy these cases drive polls at ${SANDBOX_POLL_SECS}s instead"
-expect_eq "$(diff "$SCRIPT_UNDER_TEST" "$TASK" | grep -c '^[<>]')" "2" \
-  "the two differing by that one line and nothing else"
+expect_eq "$(diff "$SCRIPT_UNDER_TEST" "$TASK" | grep -c '^[<>]')" "4" \
+  "the two differing by that line, the backoff line, and nothing else"
 
 # On your own break it must refuse at once rather than sleep: this is what makes
 # the flag safe to pass by habit.
@@ -1839,15 +2072,20 @@ run "done" A --wait
 expect_status 1 "a bare --wait still parses (the seconds argument is optional)"
 
 # The whole point, end to end: a foreign breakage that CLEARS completes the task
-# from inside one command. The writer fires well before the first poll expires.
+# from inside one command. The fixer fires on EVIDENCE, not on a clock
+# (TOOL-107): it waits for `done` to print its first `waiting` line -- which IS
+# the proof that attempt 1 ran and failed -- and only then makes the tree green,
+# inside the poll sleep that follows. A clock did the same job with a five
+# second margin over a gate that takes under half of one, and the margin was the
+# whole cost: two of these cases were 12s of a 120s run. It is also strictly
+# safer than the clock was. The old race -- write_crate landing WHILE a gate
+# reads lib.rs -- could only be argued away by the size of the margin, and this
+# machine gets slower the more chunks run at once (see `--jobs`).
 reset_state
 write_crate clippy_fail
 "$TASK" claim C corona >/dev/null 2>&1
 "$TASK" claim D substorm >/dev/null 2>&1
-( sleep 5; write_crate green ) &
-WAIT_FIXER=$!
-run "done" C --wait 120
-wait "$WAIT_FIXER" 2>/dev/null || true
+run_waited "done" C --wait 120
 expect_status 0 "--wait completes the task once the neighbour's tree goes green"
 expect_out_re '^  waiting ' "having actually waited rather than passed on the first attempt"
 expect_out "attempt 2" "and re-run the WHOLE gate, not just the leg that was red"
@@ -1867,10 +2105,7 @@ fi
 reset_state
 write_crate clippy_fail
 "$TASK" claim C corona >/dev/null 2>&1
-( sleep 5; write_crate green ) &
-WAIT_FIXER=$!
-run "done" C --wait 120
-wait "$WAIT_FIXER" 2>/dev/null || true
+run_waited "done" C --wait 120
 expect_status 0 "--wait polls an UNHELD break too, and completes when it clears"
 expect_out_re '^  waiting ' "having actually waited on a file no live claim holds"
 expect_file "$DONE_DIR/C" "with an ordinary marker"
@@ -2102,6 +2337,8 @@ expect_out "release RECUR-X" "refusal points at release instead"
 run "done" RECUR-X --force "trying to sneak past"
 expect_status 2 "--force cannot override a RECUR- task"
 expect_no_file "$DONE_DIR/RECUR-X" "forced RECUR- attempt still writes no marker"
+
+# @chunk
 
 # ------------------------------------------------------------------ lint
 #
@@ -3035,6 +3272,8 @@ expect_no_out "README" "and the README is neither a brief nor a cross-reference"
 # (Wave 2.5's `####` briefs) keeps notes in PLAN.md, and an id may have both.
 expect_out "PLAN.md notes for 0.4" "the PLAN.md own-section block still prints beside the brief"
 
+# @chunk
+
 # ------------------------------------------------------------------- mint box
 #
 # TOOL-52 (promotes IDEA-148): task and idea ids were READ off the files, not
@@ -3728,6 +3967,8 @@ run log nonsense
 expect_status 2 "a non-numeric count is a usage error"
 rm -rf "$FRAG_DIR"
 
+# @chunk
+
 # ---------------------------------------------------------- session stats (D76)
 #
 # One telemetry row per top-level opencode session, derived read-only from the
@@ -4218,6 +4459,8 @@ else
   rm -rf "$SANDBOX/attr"
 fi
 
+# @chunk
+
 # ----------------------------------------------------------------- commit box
 #
 # TOOL-55 (promotes IDEA-163, absorbs IDEA-157, mechanizes D59): the finishing
@@ -4232,10 +4475,12 @@ fi
 
 COMMITBOX="$SANDBOX/commitbox"
 
-if ! command -v git >/dev/null 2>&1; then
+if [[ "$GIT_READY" -eq 0 ]]; then
   section "commit: SKIPPED -- git is not installed, so nothing here can run"
   skip "the whole commit section (TOOL-55) needs a git repository"
-else
+fi
+
+if [[ "$GIT_READY" -eq 1 ]]; then
 
 mkdir -p "$COMMITBOX/scripts" "$COMMITBOX/.aurora/done" "$COMMITBOX/crate/src"
 cp "$SCRIPT_UNDER_TEST" "$COMMITBOX/scripts/task.sh"
@@ -4528,6 +4773,15 @@ cbox commit Z corona.20260809-000000-aaa -m "zeta wip"
 expect_status 0 "the WIP commit lands"
 expect_out "not a finishing" "having said it is not a finishing commit"
 expect_in_tip "crate/src/z.rs" "and the work is at HEAD"
+
+fi  # git available
+
+# NOT a chunk boundary, though the shape here allows one: everything below
+# builds on the commit box the chapter above set up -- its repository, its
+# board, its landed commits and the cbox/cgit/wbox helpers. Cutting here needs
+# that setup hoisted into a `chunk_prologue` arm first, and it is the one place
+# left where the critical path could still be halved (TOOL-107).
+if [[ "$GIT_READY" -eq 1 ]]; then
 
 # ------------------------------------------------- workspaces + landing (D75)
 #
@@ -5201,14 +5455,14 @@ soak_agent() { # soak_agent <n>  -- the whole ritual, claim to land
   who="soak$nn.20260811-000000-a$nn"
   log="$SANDBOX/soak-$id.log"
   {
-    soak_try 3 0.5 cenv "$COMMITBOX/scripts/task.sh" claim "$id" "$who" || exit 1
+    soak_try 3 0.1 cenv "$COMMITBOX/scripts/task.sh" claim "$id" "$who" || exit 1
     ws="$(cenv "$COMMITBOX/scripts/task.sh" workspace "$id" "$who" 2>&1 | head -1)"
     [[ -d "$ws" ]] || { echo "no workspace: $ws"; exit 1; }
     mkdir -p "$ws/notes"
     printf 'soak %s\n' "$id" > "$ws/notes/k$nn.md"
-    soak_try 2 1 cenv "$ws/scripts/task.sh" "done" "$id" "$who" || exit 1
-    soak_try 2 1 cenv "$ws/scripts/task.sh" commit "$id" "$who" -m "$id soak" || exit 1
-    soak_try 6 1 cenv "$ws/scripts/task.sh" land "$id" "$who" || exit 1
+    soak_try 2 0.2 cenv "$ws/scripts/task.sh" "done" "$id" "$who" || exit 1
+    soak_try 2 0.2 cenv "$ws/scripts/task.sh" commit "$id" "$who" -m "$id soak" || exit 1
+    soak_try 6 0.2 cenv "$ws/scripts/task.sh" land "$id" "$who" || exit 1
     : > "$SANDBOX/soak-$id.ok"
   } >"$log" 2>&1
 }
@@ -5398,6 +5652,8 @@ else
 fi
 
 fi  # git available
+
+# @summary
 
 # ------------------------------------------------------------------ report
 

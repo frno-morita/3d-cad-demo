@@ -1,0 +1,1 @@
+TOOL-109	9	TOOL-107	scripts/task_selftest.sh	Cut the selftest chunk that could not be cut: hoist the commit box setup into a chunk_prologue arm so workspaces+landing+soak runs beside it -- 33s of the 35s wall is that one chunk

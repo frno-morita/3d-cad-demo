@@ -1,0 +1,1 @@
+TOOL-107	9	TOOL-96	scripts/task_selftest.sh	The coordination suite costs 120s per done gate: 23s of it is sleep, 18s cargo, and 61% of the wall is one sequential chapter -- cut the idle waits and run the suite in parallel chunks

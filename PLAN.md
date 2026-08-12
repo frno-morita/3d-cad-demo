@@ -2212,6 +2212,23 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       session did the unwritten recovery by hand)
 - [ ] `TOOL-98` — `task.sh file <task|idea>`: mint, row, brief and lint in one
       call; filing costs four turns today
+- [x] `TOOL-107` — the coordination suite runs in parallel, and stops sleeping
+      (ordered ahead of `TOOL-97`: both edit `scripts/task_selftest.sh`).
+      **Done 2026-08-12**: **119.9 s → 35.5 s**, same 1200 checks, and the
+      transcripts of a sequential and a parallel run are identical line for
+      line bar the soak's contention-dependent rebase count. Two changes.
+      *Idle time*: 22.9 s of the old run was `sleep` — the `--wait` fixers now
+      fire on the transcript evidence that attempt 1 failed instead of on a
+      five-second clock (which also retires a race the margin could only
+      argue away), and `board_sync`'s 0.4 s retry backoff joins
+      `WAIT_POLL_SECS` in the one-line rewrite the sandbox copy already did,
+      asserted in both directions. *Parallelism*: the file is cut at `# @chunk`
+      markers into eight chunks that run as separate processes, each with its
+      own mktemp sandbox, board and cargo cache; `--jobs 1` still runs the file
+      inline, unchanged, and is the reference. The critical path is now the one
+      chunk that could not be cut — commit box through the ten-agent land soak,
+      33 s of the 35 — and the seam where a future row cuts it is commented in
+      place.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
