@@ -9,40 +9,18 @@
 # Until D69 these lines lived as comments inside .aurora/tasks.tsv and
 # .aurora/ideas.tsv; the surrounding argument for the first three is
 # preserved in PLAN.d/TOOL-7.md and the git history of those files.
-# lint-waive: overlap TOOL-1 TOOL-3  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
-# lint-waive: overlap TOOL-1 TOOL-4  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
-# lint-waive: overlap TOOL-1 TOOL-5  -- historical: TOOL-1 predates the chain, both done, no retroactive dep edge
-# lint-waive: overlap 0.3b 0.4c  -- 0.4c is DONE; 0.3b took validate.rs for a 2-token pattern change its own struct variants force (see PLAN.md 0.3b session log). No retroactive dep edge onto a done row
-# lint-waive: overlap 2.1a 2.3  -- 2.1a is DONE; 2.3's files were widened (user-directed 2026-08-08) to geometry/objects.rs, where 2.1b moved draw_order AFTER 2.3's row was written. 2.1b is ordered via 2.3 -> 2.2 -> 2.1b; only 2.1a needs this. No retroactive dep edge onto a done row
-# lint-waive: overlap F3 1.6  -- F3 is DONE; the 1.6->2.6->F5b->F3 path existed until the user-ordered 2026-08-09 re-chain of 1.6 to sit directly after 2.5. No retroactive dep edge onto a done row
-# lint-waive: overlap 2.5a F2  -- F2 is DONE; the Clear confirm (filed 2026-08-09 from IDEA-170) postdates its Toolbar work. No retroactive dep edge onto a done row
-# lint-waive: overlap 2.5a 1.4  -- 1.4 is DONE; Toolbar.svelte overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap 2.5a 3.10  -- 3.10 is DONE; Toolbar.svelte overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap TOOL-61 TOOL-10  -- TOOL-10 is DONE; task-coordination SKILL.md overlap is historical only (TOOL-61 filed 2026-08-09, user-ordered). No retroactive dep edge onto a done row
-# lint-waive: overlap TOOL-61 TOOL-21  -- TOOL-21 is DONE; same SKILL.md history as the TOOL-10 pair. No retroactive dep edge onto a done row
-# lint-waive: overlap TOOL-61 TOOL-28  -- TOOL-28 is DONE; same SKILL.md history as the TOOL-10 pair. No retroactive dep edge onto a done row
+#
+# The 32 `overlap` lines this file carried until 2026-08-12 are GONE, and no
+# new one is owed for the case they all recorded: every one of them read
+# "X is DONE", and TOOL-96 narrowed the overlap check to pairs where BOTH
+# rows are still claimable. A done row cannot collide with anyone, so the
+# finding is no longer raised and a waiver for it would itself be stale.
+# What still belongs here is an overlap between two NOT-DONE rows that
+# genuinely cannot be ordered -- rare, and worth the sentence it costs.
+# The deleted lines are in this file's git history if a reason is ever
+# wanted (`git log -p -- .aurora/waivers`).
 # lint-waive: idea-gap IDEA-171  -- burned 2026-08-09: minted, never filed; no row, no mint record and no prose anywhere names it
 # lint-waive: idea-gap IDEA-172  -- burned 2026-08-09: re-filed as IDEA-176 (same defect, same session); PLAN.md/SESSIONS.md citations corrected to match
 # lint-waive: idea-gap IDEA-173  -- burned 2026-08-09: re-filed as IDEA-177 (same defect, same session); citations corrected with it
 # lint-waive: idea-gap IDEA-183  -- burned 2026-08-09 by F5b: the id was written into PLAN.md prose BEFORE minting, and mint counts a PLAN.md mention (scan_filed_sources), so it skipped to IDEA-184; 183 was never allocated, never filed, and the prose now names 184
 # lint-waive: idea-gap IDEA-174  -- burned 2026-08-09: minted by "unknown" (D37's shell-fallback owner, so the minting session cannot even be identified) and never filed; no row, no prose anywhere names it. Waived 2026-08-10 by zenith
-# lint-waive: overlap F1c F6c  -- F1c is DONE; its crate/src/persist dir lock is history, and F6c (filed 2026-08-11 from IDEA-179) extends F6's writer, reached via deps F6. No retroactive dep edge onto a done row
-# lint-waive: overlap F6c F7  -- F7 is DONE; same historical crate/src/persist dir lock, no design relation to F6c. No retroactive dep edge onto a done row
-# lint-waive: overlap 4.11 PERF-2  -- 4.11 is DONE (2026-08-11); its crate/src/model/document.rs work is the in-place curve transform, and PERF-2 (filed 2026-08-11 by PERF-1) adds a revision stamp to the same file for a reason 4.11 never touched. No retroactive dep edge onto a done row
-# lint-waive: overlap TOOL-89 TOOL-93  -- TOOL-89 is DONE (2026-08-11); its dead-citation sweep of crate-wasm/src/wasm_api/commands.rs landed hours before TOOL-93 was filed (by TOOL-90, whose fix voided the clause TOOL-93 removes) and could not have retired that clause: the fixture was still betting on `name` while TOOL-89 ran. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 0.7e  -- 0.7e is DONE; F3c (filed 2026-08-11 from IDEA-167) keys autosave storage by the document's own id, which 0.7e's state.svelte.ts work never touched. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 1.9  -- 1.9 is DONE; its state.svelte.ts work is the snap/status readout, unrelated to the storage lineage. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 2.8  -- 2.8 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 2.11  -- 2.11 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 2.12  -- 2.12 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 2.13  -- 2.13 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 2.14  -- 2.14 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 4.9  -- 4.9 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c 4.13  -- 4.13 is DONE; state.svelte.ts overlap is historical only. No retroactive dep edge onto a done row
-# lint-waive: overlap 5.4 F3c  -- F3c is DONE (2026-08-11); 5.4 (filed 2026-08-11 from the innovation evaluation) mirrors the active CPlane into the toolbar, which F3c's autosave-keying work never touched. 5.4 reaches every other state.svelte.ts owner through F7a and 4.13. No retroactive dep edge onto a done row
-# lint-waive: overlap F3c F7b  -- F3c is DONE (2026-08-11); F7b adds a map-coordinate readout mirror, unrelated to storage lineage, and is ordered against every other state.svelte.ts owner through 5.4 -> F7a/4.13. No retroactive dep edge onto a done row
-# lint-waive: overlap TOOL-59 TOOL-99  -- TOOL-59 is DONE (2026-08-09); TOOL-99 edits model eligibility in run-mode.md, unrelated to TOOL-59's innovation-area addition. No retroactive dep edge onto a done row
-# lint-waive: overlap TOOL-59 TOOL-100  -- TOOL-59 is DONE (2026-08-09); TOOL-100 enforces end-of-run question flow, unrelated to TOOL-59's innovation-area addition. No retroactive dep edge onto a done row
-# lint-waive: overlap TOOL-99 TOOL-100  -- TOOL-99 is DONE (2026-08-12); TOOL-100 enforces end-of-run question flow, a follow-up to TOOL-99's run-mode.md edit. No retroactive dep edge onto a done row
-# lint-waive: overlap F8a SETUP-3  -- SETUP-3 is DONE (2026-08-11); F8a's crate/Cargo.toml edit is four lines of `[[example]] test = true` for examples/check.rs, which SETUP-3's crate split never touched. Declared rather than edited silently: an example's `test` flag defaults to false, so a `#[cfg(test)]` module in one is compiled by nothing (measured 2026-08-12) and F8a's brief requires the exit-code mapping asserted. No retroactive dep edge onto a done row
-# lint-waive: overlap F8a TOOL-6  -- TOOL-6 is DONE (2026-08-06); its crate/Cargo.toml claim was the naga dev-dependency for the shader gate, and that gate moved to crate-wasm at SETUP-3. Nothing it owns is in F8a's `[[example]]` stanza. No retroactive dep edge onto a done row

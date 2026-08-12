@@ -1,4 +1,4 @@
-### TOOL-96 — lint's overlap check skips pairs where either row is done
+### TOOL-96 — lint's overlap check skips pairs where either row is done — done 2026-08-12
 
 Promoted from `IDEA-209`, sized by the task-orchestration evaluation of
 2026-08-12 (`diffuse.20260812-130308-3b6`).
@@ -74,3 +74,22 @@ natural next question — should a *claimed* row be treated like a live one for 
 stricter warning? — becomes a one-line change at the same site, because the
 state lookup is then already there. Do not build it now: `claim` already refuses
 a second claim on one id, and no measurement asks for it.
+
+**Shipped 2026-08-12** (`skerry.20260812-164339-20a`). The skip is two lines in
+the pair loop (`scripts/task.sh#Every pair of NOT-DONE rows`), placed before
+`shared_desc` because that call is the expensive half; `donemap` was already
+built in `BEGIN` for the D70 stale-pin check, so no plumbing was added. All
+**32** `overlap` waiver lines went stale under it and were deleted — the graph
+section now reads `0 waiver line(s), 0 finding(s) waived` where it read 32 and
+32. Five `idea-gap` waivers remain, untouched.
+
+One correction to item 3 of "What done looks like": `lint` does **not** end
+`0 finding(s)` on the graph half today, and that is not this row's doing. Two
+genuine overlaps between NOT-DONE rows are open on the board — `7.1 + TOOL-106`
+over `crate/src/model/document.rs` and `7.2 + TOOL-106` over
+`crate/src/persist/doc.rs` — filed hours apart by the `7.0` and `5.2` sessions,
+neither aware of the other. The pre-change lint reported both as well (verified
+by running `HEAD`'s `task.sh` against the same tree: `2 finding(s)`, plus the 32
+waived). They are exactly the collision the rule exists to prevent, so the fix
+is a dep edge whoever owns those rows judges the direction of — not a waiver,
+and not a guess from this session. Filed as `IDEA-218`.

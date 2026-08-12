@@ -1704,9 +1704,13 @@ BEGIN {
     }
   }
 
-  # Done markers, for the stale-pin check alone (D70): the lint never reads
-  # completion state for row checks -- done rows lint like any other -- but a
-  # pin on a done row is dead weight only this pass can report.
+  # Done markers. Two readers, and only two: the stale-pin check (D70), where a
+  # pin on a done row is dead weight only this pass can report, and the overlap
+  # pair loop (TOOL-96), which skips a pair either of whose rows is done --
+  # such a pair can no longer put two agents in one file, so its finding is
+  # noise. Every other row check is state-blind on purpose: a done row's
+  # fields, id, waves and deps lint like any other row's, because a malformed
+  # row that nobody will claim again is still a row every reader must parse.
   ndn = split(done_list, dna, /[ \t]+/)
   for (i = 1; i <= ndn; i++) if (dna[i] != "") donemap[dna[i]] = 1
 }
@@ -2078,10 +2082,34 @@ END {
     if ((ids[i], ids[i]) in reach)
       add("cycle", ids[i], ids[i] " is in a dependency cycle (it transitively depends on itself), so nothing can ever be claimed on that path")
 
-  # Every pair, both directions of containment.
+  # Every pair of NOT-DONE rows, both directions of containment (TOOL-96).
+  #
+  # The rule exists so that two rows claimable at the SAME MOMENT cannot both
+  # be editing one file -- the damage the task-proposal skill names: both
+  # agents edit it at once and the first to reach `done` compiles the other's
+  # half-written code. A done row is never claimable again (`claim` refuses
+  # it, `done` says "already marked done"), so a pair with a done side can
+  # produce no such collision and its finding is noise by construction.
+  #
+  # Measured on the 2026-08-12 board, at 221 rows: 529 of 538 dep edges point
+  # at a done row -- 360 of them naming a row they share a file with, i.e.
+  # written to satisfy this check rather than to record a prerequisite -- and
+  # every one of the 33 `lint-waive: overlap` lines then in .aurora/waivers
+  # read "X is DONE". That file grew 18 -> 33 in 28 hours and had no ceiling:
+  # the cost is (new row x done owners of its files), paid by every filing
+  # session over a long-lived file (state.svelte.ts had 34 prior owners,
+  # scripts/task.sh 30).
+  #
+  # What this does NOT do: stop a filer RECORDING lineage. A dep onto a done
+  # row that is a genuine prerequisite (6.0 -> 0.4b, because extrusion must
+  # exist first) stays valid and stays written; only the obligation to invent
+  # one is gone. Nor does it touch the wave, cycle, unknown-id or field
+  # checks, for which a done dep is still an ordinary dep.
   for (i = 1; i <= nid; i++) {
     for (j = i + 1; j <= nid; j++) {
       a = ids[i]; b = ids[j]
+      # Before shared_desc, which is the expensive half of the pair loop.
+      if ((a in donemap) || (b in donemap)) continue
       desc = shared_desc(files[a], files[b])
       if (desc == "") continue
       if ((a, b) in reach || (b, a) in reach) continue
@@ -2462,10 +2490,12 @@ cmd_lint() {
     echo >&2
     echo "Fix the ROW, not the lint:" >&2
     echo "  overlap  add the dep edge in the direction the work must happen, or" >&2
-    echo "           narrow one row's files: column. Do NOT add a retroactive dep" >&2
-    echo "           to an already-done task -- waive it instead." >&2
-    echo "  waiver   an overlap that is genuinely historical is recorded in" >&2
-    echo "           .aurora/waivers as a comment the lint reads (D69):" >&2
+    echo "           narrow one row's files: column. Both rows are still to be" >&2
+    echo "           done -- a pair with a DONE side is not reported at all" >&2
+    echo "           (TOOL-96), so no dep and no waiver is owed for history." >&2
+    echo "  waiver   an overlap between two live rows that genuinely cannot be" >&2
+    echo "           ordered is recorded in .aurora/waivers, as a comment the" >&2
+    echo "           lint reads (D69):" >&2
     echo "             # lint-waive: overlap <idA> <idB>  -- why" >&2
     echo "  fragment a row and its filename disagree (D69): the filename is the" >&2
     echo "           id every lookup reads, so rename the file or fix the row." >&2

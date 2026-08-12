@@ -68,3 +68,24 @@ brief and the mint record in one call; whatever this row decides about *which
 tree a row is written in* becomes that command's default, so state it as a rule
 ("rows are written in the tree that holds the claim") rather than as a special
 case of copying.
+
+**Rider from `TOOL-96` (2026-08-12, `skerry.20260812-164339-20a`) — two stale
+sentences in the skills this row already owns, so they belong here rather than
+in a row of their own.** `lint`'s overlap check now skips any pair with a
+**done** side, and all 32 `overlap` waiver lines were deleted with it. Two
+passages still describe the old world:
+
+- `.opencode/skill/task-proposal/SKILL.md`, under "Fix the row, not the lint":
+  "Waiving is only for an overlap that is genuinely historical … never a
+  retroactive dep edge onto an already-done row." A done-side overlap is no
+  longer *reported*, so neither a dep edge nor a waiver is owed for it. What a
+  waiver is for now is the rare pair of **not-done** rows that genuinely cannot
+  be ordered.
+- `.opencode/skill/task-coordination/SKILL.md`, rule 7: "the waived count
+  beside it, which grows legitimately as overlaps are recorded". It does not
+  grow any more — the graph half reads `0 waiver line(s), 0 finding(s) waived`
+  as of this change, and a climbing count is now a signal worth reading, not
+  background noise. "Read the last number" survives unchanged.
+
+Neither is wrong in a way that breaks a filing today; both re-teach the
+treadmill `TOOL-96` removed, which is why they should not wait for a third row.

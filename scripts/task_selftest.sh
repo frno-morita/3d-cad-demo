@@ -2120,16 +2120,19 @@ chmod +x "$LINTBOX/scripts/task.sh"
 # the field-count check for the wrong reason.
 #
 # A fixture line is dispatched by shape (D69): a `# lint-waive:` line goes to
-# the waivers file, any other comment or blank is dropped (a fragment board
-# has no shared header to hold one), and everything else is a row written to
-# tasks.d/<first-field>.tsv. `${arr[@]+...}` is the bash-3.2-safe expansion
-# of a possibly-empty array under `set -u`.
+# the waivers file, a `done: <id>` line writes that row's completion marker
+# (TOOL-96 made the overlap check read completion state), any other comment or
+# blank is dropped (a fragment board has no shared header to hold one), and
+# everything else is a row written to tasks.d/<first-field>.tsv.
+# `${arr[@]+...}` is the bash-3.2-safe expansion of a possibly-empty array
+# under `set -u`.
 lint_graph() { # lint_graph <line>...
-  local -a rows=() waivers=()
-  local line
+  local -a rows=() waivers=() dones=()
+  local line id
   for line in "$@"; do
     case "$line" in
       '# lint-waive:'*) waivers+=("$line") ;;
+      'done:'*) dones+=("$line") ;;
       '#'*|'') ;;
       *) rows+=("$line") ;;
     esac
@@ -2137,6 +2140,17 @@ lint_graph() { # lint_graph <line>...
   write_task_rows "$LINTBOX/.aurora" ${rows[@]+"${rows[@]}"}
   rm -rf "$LINTBOX/.aurora/ideas.d" "$LINTBOX/PLAN.md"
   rm -f "$LINTBOX/.aurora/waivers"
+  # Markers are STATE and they are per-fixture: one left behind by the previous
+  # case would silence the next case's overlap finding, which is precisely the
+  # failure this suite exists to catch.
+  rm -rf "$LINTBOX/.aurora/done"
+  if [[ "${#dones[@]}" -gt 0 ]]; then
+    mkdir -p "$LINTBOX/.aurora/done"
+    for line in "${dones[@]}"; do
+      id="$(printf '%s' "${line#done:}" | tr -d '[:space:]')"
+      [[ -n "$id" ]] && : > "$LINTBOX/.aurora/done/$id"
+    done
+  fi
   if [[ "${#waivers[@]}" -gt 0 ]]; then
     write_waivers "$LINTBOX/.aurora" "${waivers[@]}"
   fi
@@ -2236,6 +2250,67 @@ lint_graph \
   'C|2|B|crate/src/x.rs|Gamma, ordered against A only transitively'
 expect_status 0 "an overlap ordered only TRANSITIVELY is fine"
 expect_out "OK:" "the dep path is computed through B"
+
+section "lint: the overlap check reads STATE -- a pair with a DONE side cannot"
+echo    "put two agents in one file, so it is not a finding (TOOL-96)"
+
+# The rule protects rows that are claimable AT THE SAME MOMENT. `claim` refuses
+# a done row and `done` refuses to redo one, so a done side makes the collision
+# impossible and the finding noise -- 33 of the real board's waiver lines were
+# nothing but that noise, and the file grew 18 -> 33 in 28 hours because the
+# cost is (new row x done owners of its files).
+#
+# Both directions, because the pair loop walks ids in one order and a check
+# that only tested `a` would pass this suite while half-working on the board.
+lint_graph \
+  '# fixture' \
+  'done: B' \
+  'A|0|-|crate/src/x.rs|Alpha, still to be done' \
+  'B|1|-|crate/src/x.rs|Beta, already done'
+expect_status 0 "an unordered overlap whose SECOND row is done"
+expect_out "OK:" "is not reported"
+expect_no_out "FINDING" "and raises nothing at all"
+
+lint_graph \
+  '# fixture' \
+  'done: A' \
+  'A|0|-|crate/src/x.rs|Alpha, already done' \
+  'B|1|-|crate/src/x.rs|Beta, still to be done'
+expect_status 0 "the same pair with the FIRST row done"
+expect_no_out "FINDING" "is equally silent -- the skip is symmetric"
+
+# The half that must NOT weaken. This is the same fixture with no marker, and
+# it is asserted HERE as well as in the section above so that a future change
+# to the skip cannot go green by simply never reporting an overlap.
+lint_graph \
+  '# fixture' \
+  'A|0|-|crate/src/x.rs|Alpha, still to be done' \
+  'B|1|-|crate/src/x.rs|Beta, still to be done'
+expect_status 1 "two NOT-DONE rows over one file are still a finding"
+expect_out "FINDING  overlap" "the rule that matters is untouched"
+expect_out "A + B" "and it still names both rows"
+
+# A waiver for a pair the check no longer raises is stale -- which is what
+# retired all 32 `overlap` lines from .aurora/waivers when this landed. Asserted
+# so that re-adding one is a red suite rather than a silent licence.
+lint_graph \
+  '# fixture' \
+  '# lint-waive: overlap A B  -- B is DONE, the shape TOOL-96 retired' \
+  'done: B' \
+  'A|0|-|crate/src/x.rs|Alpha' \
+  'B|1|-|crate/src/x.rs|Beta'
+expect_status 1 "a waiver written for a done-side overlap"
+expect_out "stale waiver" "is reported as stale, so it gets deleted rather than kept"
+
+# The narrowing is the OVERLAP check's alone. A done row's fields, ids, waves
+# and deps still lint like any other row's: a malformed row nobody will claim
+# again is still a row every reader must parse.
+lint_graph \
+  '# fixture' \
+  'done: A' \
+  'A|0|GHOST|crate/src/x.rs|Alpha is done and depends on a row that does not exist'
+expect_status 1 "a done row with an unknown dependency"
+expect_out "FINDING  dep" "is still a dep finding -- only overlap reads state"
 
 section "lint: directory containment counts as an overlap in either direction"
 echo    "(the hand-run snippet compared exact strings and could not see this)"

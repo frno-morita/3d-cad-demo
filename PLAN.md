@@ -2111,10 +2111,13 @@ what these rows address.
 
 Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
 
-- [ ] `TOOL-96` — `lint`'s overlap check skips pairs where either row is done
+- [x] `TOOL-96` — `lint`'s overlap check skips pairs where either row is done
       (promotes `IDEA-209`; deletes the waiver treadmill, 18 → 33 lines in 28
       hours). Blocked only by `TOOL-95`, a two-comment fix, because both edit
-      `scripts/task.sh`.
+      `scripts/task.sh`. **Done 2026-08-12**: the pair loop skips any pair with
+      a done side, and all 32 `overlap` waiver lines went with it —
+      `.aurora/waivers` is five `idea-gap` lines and its header now. The graph
+      section reports **0 waived, 0 waiver lines**, against 33 waived before.
 - [ ] `TOOL-97` — a row filed during a session reaches that session's workspace
       (promotes `IDEA-192`; the defect hit `TOOL-69` and again `PERF-3`, whose
       session did the unwritten recovery by hand)
