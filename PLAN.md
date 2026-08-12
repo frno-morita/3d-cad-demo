@@ -1655,7 +1655,9 @@ else on the board. That also follows how extrusion actually shipped: `0.4b`
 built the operation, `3.3` built the tools, `3.7` registered them. The
 `Offset` command, and the row that turns a subtraction into a hosted
 `ElementClass::Opening`, are the follow-ons; they are named in the two briefs
-and deliberately unfiled, the same treatment `7.1`/`7.2` get.
+and deliberately unfiled. `7.1`/`7.2` had the same treatment until `7.0` landed
+on 2026-08-12 and filed both — see the Phase 7 section for why shipping the head
+is what turned two named follow-ons into two rows.
 
 `6.1` is where the substrate's longest-standing reservation is finally spent:
 voids have been in the topology since `0.4` because "Phase 6's boolean
@@ -1664,7 +1666,7 @@ is the test fixture `crate/src/kernel/topo/test_shapes.rs#pub fn box_with_void`.
 `crate/src/model/document.rs#pub fn void` likewise still has no non-test
 caller.
 
-### Phase 7 — parametric BIM elements: the first slice is filed
+### Phase 7 — parametric BIM elements: the first slice has shipped
 
 The phase D25 reserves (element types, material layer sets, regeneration,
 hosting, wall joins) is still what the Features table's
@@ -1691,8 +1693,37 @@ migration rather than an addition. The codec is deliberately **not** part of
 `7.0`; it is the next row, and `crate/src/persist/doc.rs#fn put_element`
 already shows the shape a reserved field takes here.
 
-Two follow-ons are named so D12 can cite them and no one builds them early: the
-command that edits a recipe (`7.1`) and the codec arm (`7.2`). A multi-feature
+- [x] `7.0` a recipe on a derived element, and a regeneration that replays it
+      under the same `ElementId` — done 2026-08-12
+
+`crate/src/model/regen.rs` is that loop — `recipe -> profile -> extrude ->
+validate -> swap` — and `crate/src/model/element.rs#pub struct Recipe` is the
+payload. Three things it settled, all argued at length in `PLAN.d/7.0.md`:
+
+- The recipe is a **field of `Element`**, not a payload inside
+  `Provenance::Derived`. That variant is destructured as a *unit* variant in
+  three files `7.0` did not own — the codec's tag both ways, and `dump.rs`'s
+  `{:?}` column — so a payload there is a compile error plus a silently changed
+  dump format. D25 is unweakened: only `Element::derived_from` sets a recipe and
+  `Element::explode` drops it, so `Some(recipe)` still implies `Derived`.
+- It carries the **`FeatureId`**, which nothing else stores and which is the
+  whole of "identity survives regeneration" on the geometry side: the replay
+  reuses it, so every `PersistentName` resolves after a rebuild while every
+  `FaceId` cached under it is dead. That is `0.3`'s scheme earning something for
+  the first time, and it is the test the row exists for.
+- `Placement` is **still applied by nothing**, regeneration included. A rebuild
+  produces model coordinates exactly as `mint_extrusion` does, because applying
+  the frame in one producer while every consumer ignores it would put derived
+  geometry in a different space from every authored solid. That change is one
+  coherent pass across tessellation, picking, the render mirror and the
+  exporters — `IDEA-216`.
+
+Both follow-ons are now rows, filed by the session that landed the head because
+shipping it is what made them real: `7.1` is the `Document` door (nothing can
+put a derived element *into* a document, so `regen` has no caller outside its
+tests), and `7.2` is the codec arm, which `PERSISTENCE.md`'s **P6** window wants
+landed before the first release turns it into a migration. The command that
+edits a recipe is the follow-on to `7.1` and stays unfiled. A multi-feature
 dependency graph — feature B consuming feature A's face — is **not** among
 them: it is where topological naming actually bleeds, and it waits for the
 single-feature loop to be proven.

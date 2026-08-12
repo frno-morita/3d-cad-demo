@@ -39,10 +39,13 @@
 //! a derived solid would be silently discarded by the next rebuild. Refusing it is
 //! the only honest answer available before that rebuild exists.
 //!
-//! The parametric layer itself — element types, parameters, materials,
-//! regeneration — is **Phase 7** and none of it is here. This module stores the
-//! distinction and the rule; nothing in the crate mints a [`Provenance::Derived`]
-//! element yet, so nothing changes behaviour today.
+//! The parametric layer itself — element types, parameters, materials — is
+//! **Phase 7**, and task `7.0` lands its first slice here: a derived element may
+//! now carry the [`Recipe`] that rebuilds its solid, and
+//! [`regen`](super::regen) replays it. Everything else of that layer is still
+//! ahead. Nothing in the crate *mints* a derived element yet — the door
+//! [`super::Document`] would need is a row of its own — so nothing changes
+//! behaviour today.
 //!
 //! ## Where is it? ([`Placement`], task `0.6c`)
 //!
@@ -102,9 +105,11 @@ use std::fmt;
 use glam::DVec3;
 
 use crate::cplane::CPlane;
+use crate::kernel::topo::id::FeatureId;
 use crate::kernel::topo::SolidId;
 
 use super::property::PropertySet;
+use super::DrawnCurveId;
 
 /// What kind of thing an element is, aligned with IFC 4.
 ///
@@ -225,11 +230,27 @@ impl ElementClass {
 /// other way to obtain `Derived` is [`Element::derived`], which mints a *new*
 /// element rather than converting one.
 ///
-/// **D12 — the extension is Phase 7's element types.** `Derived` carries no payload
-/// on purpose: the type and parameters it will eventually name are additive to the
-/// variant, whereas the `bool is_derived` this could have been would have to be
-/// replaced outright. A *third* variant is not reserved — if something needs one,
-/// that is Phase 7 arriving early and it should be reported, not added here.
+/// **D12 — the payload the variant reserved is [`Recipe`], and task `7.0` built
+/// it beside the variant rather than inside it.** The reservation was the right
+/// call and the reasoning is unchanged — a `bool is_derived` would have had to be
+/// replaced outright, where this is an addition — but the payload landed as
+/// [`Element::recipe`] for a reason external to the design: `Provenance::Derived`
+/// is matched as a **unit** variant in files `7.0` does not own, and the codec is
+/// a separate row by that row's own instruction. `persist/doc.rs` maps the two
+/// variants to a tag byte and back, and `persist/dump.rs` prints
+/// `{:?}` of this enum as a document's provenance column; a payload here would
+/// have been a compile error in the first and a silently changed dump format in
+/// the second.
+///
+/// Nothing about D25 weakens for it. A recipe is reachable only through a derived
+/// element ([`Element::derived_from`] is the only constructor that sets one),
+/// [`Element::explode`] drops it with the ownership it belonged to, and no
+/// authored element can hold one. Moving it inside the variant later is a change
+/// to this file and to the codec row, not to any caller of
+/// [`Provenance::is_derived`].
+///
+/// A *third* variant is still not reserved — if something needs one, that is a
+/// third object kind D25 does not have, and it should be reported, not added here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Provenance {
     /// The user drew this solid and owns it. The default, and the only kind
@@ -255,11 +276,137 @@ impl Provenance {
     }
 }
 
+/// Where the profile a [`Recipe`] sweeps comes from (task `7.0`).
+///
+/// A [`Profile`](crate::kernel::ops::extrude::Profile) is a **transient value**,
+/// not an arena entity: it is built, swept and dropped, and nothing issues a
+/// handle to one. So a recipe cannot store the profile — it stores what rebuilds
+/// it, and what rebuilds it is a thing the document *does* keep by id.
+///
+/// One variant, for the reason [`DrawnCurve`](super::DrawnCurve) has one: the
+/// siblings are reserved rather than forgotten, and a reader that would treat a
+/// future source as this one should be a compile error rather than a wrong solid.
+/// Two are already named by the roadmap and neither changes this variant:
+///
+/// - **Holes.** [`extrude`](crate::kernel::ops::extrude::extrude) sweeps an outer
+///   ring *and* hole rings today; a recipe reaches them by gaining a `holes` field
+///   here, which is why the ring it does carry is a named field rather than a
+///   tuple member called "the curve".
+/// - **A profile no curve was drawn for.** The box tool sweeps a footprint it
+///   computed and stores no [`DrawnCurve`](super::DrawnCurve), so a derived box
+///   needs a literal source. That is a second variant, added beside this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ProfileSource {
+    /// Traced from one **closed** drawn curve, which is the profile's outer
+    /// boundary. An open curve bounds no area and is refused at regeneration —
+    /// see [`regen`](super::regen).
+    Curve {
+        /// The closed curve the boundary is traced from.
+        outer: DrawnCurveId,
+    },
+}
+
+/// What rebuilds a derived element's solid: the whole input to one replay
+/// (**D25**, task `7.0`).
+///
+/// This is the payload [`Provenance::Derived`] reserved, and the thing that makes
+/// a parametric element parametric — geometry the user did not draw and cannot
+/// edit, described by parameters that *can* be edited and re-swept. The replay
+/// itself is [`regen::rebuild`](super::regen::rebuild).
+///
+/// # What is in it, and what deliberately is not
+///
+/// - The **[`ProfileSource`]** — see there for why a profile is named rather than
+///   stored.
+/// - The **sweep vector**, in model space, exactly as
+///   [`extrude`](crate::kernel::ops::extrude::extrude) takes it. A vector and not
+///   a height: `extrude`'s own D12 note reserves the leaning wall, and a recipe
+///   that stored a scalar would be the one place that could not express one.
+/// - The **[`FeatureId`]**, which is the load-bearing field and the one with no
+///   other home. Every
+///   [`PersistentName`](crate::kernel::topo::id::PersistentName) the replay mints
+///   is derived from it, so a rebuild that issued a *fresh* feature id would
+///   rename every face, edge and vertex of the solid it rebuilt — and every
+///   downstream reference to them would resolve to nothing. Keeping it is the
+///   whole of "identity survives regeneration" on the geometry side, exactly as
+///   the element's own [`super::ElementId`] is on the semantic side.
+///
+/// **Not the element's class, its placement or its level.** Those are
+/// [`Element`]'s own fields and a copy here would be a second answer to a question
+/// the element already answers — the first edit to one of them would make the two
+/// disagree, and nothing would say which won.
+///
+/// # A dumb carrier
+///
+/// Infallible to construct and validated nowhere, on
+/// [`Profile`](crate::kernel::ops::extrude::Profile)'s precedent: every
+/// diagnostic a bad recipe deserves — a curve that is gone, a ring that does not
+/// close, a sweep in the profile's plane — is one the replay produces with the
+/// measurement attached, and a second opinion here would either duplicate that or
+/// contradict it.
+///
+/// **D12 — the extension is a second operation.** The op is named by the
+/// constructor ([`Recipe::extrusion`]), not by a field, so `Recipe::revolution`
+/// arrives beside it with a private tag and no change to this type's public
+/// shape. It is `Clone` and deliberately **not** `Copy`: the first hole ring puts
+/// a `Vec` in here, and withdrawing `Copy` afterwards would be the breaking change
+/// D12 exists to avoid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recipe {
+    feature: FeatureId,
+    profile: ProfileSource,
+    sweep: DVec3,
+}
+
+impl Recipe {
+    /// Sweep `profile` along `sweep`, naming everything it derives from
+    /// `feature`.
+    ///
+    /// `feature` must be an id nothing else has used — one issued by the app's
+    /// single `FeatureSeq` (`command::tools::mint`), which is monotonic and
+    /// deliberately outside the undo ring. Two recipes sharing one feature id are
+    /// two solids whose names a
+    /// [`NameIndex`](crate::kernel::topo::NameIndex) cannot tell apart, and this
+    /// type cannot check that: uniqueness is a property of the issuer, not of any
+    /// one value it issued.
+    pub const fn extrusion(feature: FeatureId, profile: ProfileSource, sweep: DVec3) -> Self {
+        Self {
+            feature,
+            profile,
+            sweep,
+        }
+    }
+
+    /// The feature every name the replay mints is derived from. **Constant across
+    /// rebuilds** — see the type's documentation.
+    pub const fn feature(&self) -> FeatureId {
+        self.feature
+    }
+
+    /// Where the swept profile comes from.
+    pub const fn profile(&self) -> ProfileSource {
+        self.profile
+    }
+
+    /// The sweep vector, in model space and metres.
+    pub const fn sweep(&self) -> DVec3 {
+        self.sweep
+    }
+}
+
 /// Why a write to an element's geometry was refused.
 ///
 /// An enum rather than a `bool` for [`VoidError`](super::VoidError)'s reason: a
 /// caller that cannot tell refusals apart cannot report anything useful, and this
 /// one has exactly one cause today and room for the ones Phase 7 will add.
+///
+/// **Adding that second variant is not free, and the cost is not in this file**
+/// (measured by `7.0`): three call sites outside `model/` destructure the error
+/// *irrefutably* — `|GeometryError::Derived| …` in `persist/doc.rs`,
+/// `command/tools/transform.rs` and `crate-wasm`'s `wasm_api/gumball.rs` — so a
+/// second variant is a compile error in each of them until it is matched. That is
+/// the right failure (a caller must decide what to say about a new refusal), but
+/// it means the row that adds one owns those three files too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GeometryError {
     /// The element is [`Provenance::Derived`], so its solid is regeneration's to
@@ -468,6 +615,11 @@ pub struct Element {
     level: Option<super::LevelId>,
     solid: Option<SolidId>,
     provenance: Provenance,
+    /// The recipe that rebuilds [`Element::solid`], for a derived element that
+    /// has one. **`Some` implies [`Provenance::Derived`]** — see
+    /// [`Element::recipe`] for why the converse does not hold, and
+    /// [`Element::explode`] for the one thing that clears it.
+    recipe: Option<Recipe>,
     placement: Placement,
     visible: bool,
     color_override: Option<[u8; 4]>,
@@ -501,6 +653,7 @@ impl Element {
             level: None,
             solid: None,
             provenance,
+            recipe: None,
             placement: Placement::identity(),
             // Visible, and this is the only defensible default: an element the
             // user has just committed to must appear. `false` would make every
@@ -521,11 +674,37 @@ impl Element {
     /// [`Element::explode`] is the one-way exit. A `set_provenance` would be the
     /// inverse D25 rules out, so it does not exist.
     ///
-    /// Nothing in the crate calls this yet. It is here so that the rule
-    /// [`Element::set_solid`] enforces is reachable and testable rather than
-    /// aspirational; the regeneration that would use it in earnest is Phase 7.
+    /// **With no [`Recipe`], so nothing can rebuild it** — [`Element::derived_from`]
+    /// is the constructor that gives one, and this is the door for the caller that
+    /// has no recipe to give. There is exactly one today and it is not a
+    /// placeholder: `persist`'s decoder reads a provenance tag from a **version 1**
+    /// file, a format that predates the recipe and stores none, so the element it
+    /// rebuilds is honestly "derived, and this file does not say from what".
+    /// [`regen`](super::regen) refuses it by name rather than guessing.
     pub const fn derived(class: ElementClass) -> Self {
         Self::with_provenance(class, Provenance::Derived)
+    }
+
+    /// A [`Provenance::Derived`] element with the [`Recipe`] that rebuilds its
+    /// geometry — the constructor a parametric element is actually born through
+    /// (task `7.0`).
+    ///
+    /// A constructor and not a setter, for [`Element::derived`]'s reason carried
+    /// one step further: a recipe on an *authored* element would be a set of
+    /// parameters nothing replays, which reads as parametric and is not. There is
+    /// therefore no `set_recipe` and no way to attach one after birth — the field
+    /// is written here and cleared by [`Element::explode`], and nowhere else.
+    ///
+    /// **Editing** a parameter — the thing a user does to a parametric element all
+    /// day — is not blocked by that and does not belong here: it replaces the
+    /// element's recipe wholesale, which is a `Document`-level command with an undo
+    /// snapshot around it, not a mutation this type can validate. The row that adds
+    /// it adds the setter with the rebuild in the same breath, so a document can
+    /// never hold a recipe its solid does not match.
+    pub fn derived_from(class: ElementClass, recipe: Recipe) -> Self {
+        let mut element = Self::with_provenance(class, Provenance::Derived);
+        element.recipe = Some(recipe);
+        element
     }
 
     /// What kind of element this is.
@@ -622,6 +801,55 @@ impl Element {
         self.provenance
     }
 
+    /// The [`Recipe`] that rebuilds this element's geometry, if it has one
+    /// (task `7.0`).
+    ///
+    /// **`Some` implies [`Provenance::Derived`]**, because
+    /// [`Element::derived_from`] is the only thing that sets one and
+    /// [`Element::explode`] clears it. The converse is *not* implied: a derived
+    /// element with no recipe is a real state — see [`Element::derived`] — and it
+    /// is the reason this is an `Option` rather than a value every derived element
+    /// is assumed to hold.
+    ///
+    /// By reference and not by value: the first hole ring puts a `Vec` inside a
+    /// recipe (see [`ProfileSource`]), so a `Copy` return would have to be
+    /// withdrawn later, and withdrawing is the breaking change D12 exists to
+    /// avoid.
+    pub const fn recipe(&self) -> Option<&Recipe> {
+        self.recipe.as_ref()
+    }
+
+    /// **Regeneration's write path**: attach the solid a replay of this element's
+    /// [`Recipe`] just produced (task `7.0`).
+    ///
+    /// This is the additive counterpart [`Element::set_solid`]'s documentation
+    /// reserves, and the two refuse in **opposite** directions on purpose — a
+    /// derived element's geometry is regeneration's, so a hand-edit of it is
+    /// refused there, and an authored element's is the user's, so a *rebuild* of it
+    /// is refused here. Returning `false` rather than the geometry it was asked to
+    /// write is what keeps the pair total: neither path can be talked into the
+    /// other's job, whatever a caller passes.
+    ///
+    /// `bool` and not [`GeometryError`], for a reason outside this file: three call
+    /// sites destructure that error irrefutably (see its documentation), so a
+    /// second variant is a compile error in files this row does not own. The
+    /// answer here is the same shape [`Element::explode`] and
+    /// [`Element::set_visible`] already return, and its one caller —
+    /// [`regen::rebuild`](super::regen::rebuild) — has established the element is
+    /// derived before it gets here, so the `false` is a guard rather than a
+    /// diagnostic.
+    ///
+    /// `pub(super)` and no wider. Regeneration lives in [`regen`](super::regen),
+    /// which is a sibling module, and D25's refusal would be worth nothing if any
+    /// caller outside the model could claim to be a rebuild.
+    pub(super) fn set_derived_solid(&mut self, solid: SolidId) -> bool {
+        if !self.provenance.is_derived() {
+            return false;
+        }
+        self.solid = Some(solid);
+        true
+    }
+
     /// Take ownership of derived geometry: [`Provenance::Derived`] becomes
     /// [`Provenance::Authored`]. Returns whether anything changed.
     ///
@@ -636,16 +864,25 @@ impl Element {
     /// error. It is a question with a true answer — *is this geometry mine?* — and
     /// the answer is already yes.
     ///
-    /// Only the provenance moves. The solid, the class, the level, the
-    /// [`Placement`], the properties and the voiding relation are all untouched,
-    /// because none of them was ever the thing regeneration owned — the placement
-    /// least of all, since it is regeneration's *input* (see
+    /// The provenance moves and **the [`Recipe`] goes with it**. The solid, the
+    /// class, the level, the [`Placement`], the properties and the voiding relation
+    /// are all untouched, because none of them was ever the thing regeneration
+    /// owned — the placement least of all, since it is regeneration's *input* (see
     /// [`Element::set_placement`]) and an exploded element keeps standing where it
-    /// stood. When Phase 7 gives an element a type and parameters, dropping
-    /// *those* belongs here too, and that is additive.
+    /// stood.
+    ///
+    /// The recipe is the exception this method's own documentation reserved before
+    /// `7.0` built one, and dropping it is what makes the one-way rule true rather
+    /// than merely stated: a set of parameters kept on an authored element would
+    /// describe geometry nobody may replace, so the first thing to read it would
+    /// have to decide whether the user's edits or the parameters were the truth.
+    /// Keeping the *solid* and dropping the recipe answers that once — the user
+    /// took the geometry, and how it was originally derived is no longer a fact
+    /// about this element.
     pub fn explode(&mut self) -> bool {
         let was_derived = self.provenance.is_derived();
         self.provenance = Provenance::Authored;
+        self.recipe = None;
         was_derived
     }
 
@@ -1282,6 +1519,202 @@ mod tests {
             "an exploded element stands where it stood"
         );
         assert_eq!(wall, expected, "provenance moved and nothing else did");
+    }
+
+    // -- the recipe: the payload `Derived` reserved (`7.0`, D25) --------------
+
+    /// A recipe over a real curve in a real document, because a
+    /// [`DrawnCurveId`] is only mintable by the arena that issues it — the same
+    /// reason [`two_solids`] extrudes instead of conjuring a [`SolidId`].
+    fn a_recipe() -> (super::super::Document, Recipe) {
+        use super::super::{Document, DrawnCurve};
+        use crate::kernel::topo::id::FeatureId;
+
+        let mut document = Document::new();
+        let square = vec![
+            DVec3::ZERO,
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        ];
+        let outer = document.add_curve(
+            DrawnCurve::closed_polyline(square, document.tolerance()).expect("a square is a ring"),
+        );
+        let recipe = Recipe::extrusion(
+            FeatureId::new(4),
+            ProfileSource::Curve { outer },
+            DVec3::Z * 2.0,
+        );
+        (document, recipe)
+    }
+
+    /// A recipe is carried verbatim and answers the three questions a replay
+    /// asks. Nothing here is normalised, defaulted or re-derived: the type is a
+    /// carrier, and every diagnostic about it belongs to the replay.
+    #[test]
+    fn a_recipe_carries_exactly_what_a_replay_asks_for() {
+        use crate::kernel::topo::id::FeatureId;
+
+        let (_document, recipe) = a_recipe();
+        assert_eq!(recipe.feature(), FeatureId::new(4));
+        assert_eq!(recipe.sweep(), DVec3::Z * 2.0);
+        let ProfileSource::Curve { outer } = recipe.profile();
+        assert_eq!(recipe.profile(), ProfileSource::Curve { outer });
+
+        // A sweep is a vector, not a height: an oblique one survives unchanged,
+        // which is the extension `extrude`'s own interface reserves.
+        let oblique = Recipe::extrusion(
+            FeatureId::new(4),
+            recipe.profile(),
+            DVec3::new(0.2, -0.1, 3.0),
+        );
+        assert_eq!(oblique.sweep(), DVec3::new(0.2, -0.1, 3.0));
+        assert_ne!(oblique, recipe, "the sweep is part of the recipe");
+    }
+
+    /// **A recipe implies derived geometry**, in the only direction the type can
+    /// enforce: the constructor that sets one is the derived one, and no public
+    /// mutator adds, replaces or clears it. The converse is deliberately open —
+    /// [`Element::derived`] is a derived element with no recipe, which is what a
+    /// version 1 file decodes to.
+    #[test]
+    fn only_a_derived_element_can_carry_a_recipe() {
+        let (_document, recipe) = a_recipe();
+
+        for class in ElementClass::ALL {
+            assert_eq!(Element::new(class).recipe(), None, "{class:?} authored");
+            assert_eq!(
+                Element::derived(class).recipe(),
+                None,
+                "{class:?} derived without one"
+            );
+            let parametric = Element::derived_from(class, recipe.clone());
+            assert_eq!(parametric.recipe(), Some(&recipe), "{class:?} parametric");
+            assert_eq!(parametric.provenance(), Provenance::Derived);
+        }
+
+        // The two derived constructors differ in exactly that field, which is what
+        // makes "recipe-less derived" a state rather than a different kind of
+        // element.
+        let mut with = Element::derived_from(ElementClass::Wall, recipe);
+        with.recipe = None;
+        assert_eq!(with, Element::derived(ElementClass::Wall));
+    }
+
+    /// **Explode drops the recipe and keeps the solid** — the half of D25's
+    /// one-way rule that `7.0` had to build rather than merely state.
+    ///
+    /// The geometry is the thing the user takes ownership of; the parameters that
+    /// derived it are not a fact about an authored element, and keeping them would
+    /// leave the first reader to decide whether the user's edits or the recipe
+    /// were the truth. Afterwards the element is `==` to the authored element it
+    /// has become, which is the strongest form of "nothing of the parametric layer
+    /// is left".
+    #[test]
+    fn explode_drops_the_recipe_and_keeps_the_geometry() {
+        let (solid, _) = two_solids();
+        let (_document, recipe) = a_recipe();
+
+        let mut wall = Element::derived_from(ElementClass::Wall, recipe);
+        assert!(wall.set_derived_solid(solid), "regeneration's write path");
+        wall.set_name(Some("Party wall".to_string()));
+
+        assert!(wall.explode());
+        assert_eq!(wall.recipe(), None, "the parameters survived the explosion");
+        assert_eq!(wall.solid(), Some(solid), "the geometry did not survive it");
+        assert_eq!(wall.provenance(), Provenance::Authored);
+
+        let mut authored = Element::new(ElementClass::Wall);
+        assert_eq!(authored.set_solid(Some(solid)), Ok(()));
+        authored.set_name(Some("Party wall".to_string()));
+        assert_eq!(wall, authored, "an exploded element is an authored element");
+
+        // And there is no way back: no public mutator returns a recipe to it.
+        assert!(!wall.explode());
+        assert_eq!(wall.recipe(), None);
+    }
+
+    /// The recipe is regeneration's **input**, so every edit that is not an
+    /// explosion leaves it alone — the same asymmetry [`Element::set_placement`]
+    /// documents, and for the same reason: a rebuild reads these, so an edit to
+    /// them survives one.
+    #[test]
+    fn a_recipe_survives_every_edit_but_the_explosion() {
+        let (_document, recipe) = a_recipe();
+        let mut wall = Element::derived_from(ElementClass::Wall, recipe.clone());
+
+        wall.set_name(Some("Type A".to_string()));
+        wall.set_placement(Placement::at(DVec3::new(1.0, 2.0, 3.0)).expect("finite"));
+        wall.set_color_override(Some([10, 20, 30, 255]));
+        wall.set_visible(false);
+        wall.add_property_set(PropertySet::new("Pset_WallCommon"));
+        wall.set_level_unchecked(None);
+        assert_eq!(wall.set_solid(None), Err(GeometryError::Derived));
+
+        assert_eq!(wall.recipe(), Some(&recipe), "an edit rewrote the recipe");
+        assert_eq!(wall.provenance(), Provenance::Derived);
+    }
+
+    /// **The two write paths refuse in opposite directions**, which is what keeps
+    /// the pair total: a hand-edit of derived geometry is refused by
+    /// [`Element::set_solid`], and a *rebuild* of authored geometry is refused by
+    /// [`Element::set_derived_solid`]. Neither can be talked into the other's job.
+    #[test]
+    fn regeneration_writes_exactly_where_a_hand_edit_is_refused() {
+        let (first, second) = two_solids();
+        let (_document, recipe) = a_recipe();
+
+        let mut parametric = Element::derived_from(ElementClass::Wall, recipe);
+        assert_eq!(
+            parametric.set_solid(Some(first)),
+            Err(GeometryError::Derived)
+        );
+        assert!(parametric.set_derived_solid(first));
+        assert_eq!(parametric.solid(), Some(first));
+        // A rebuild replaces wholesale, which is the whole of what `Derived` means.
+        assert!(parametric.set_derived_solid(second));
+        assert_eq!(parametric.solid(), Some(second));
+
+        let mut authored = Element::new(ElementClass::Wall);
+        assert!(
+            !authored.set_derived_solid(first),
+            "regeneration must not write geometry the user owns"
+        );
+        assert_eq!(authored.solid(), None, "the refusal must not half-apply");
+        assert_eq!(authored.set_solid(Some(first)), Ok(()));
+
+        // And exploding closes the derived door behind it.
+        assert!(parametric.explode());
+        assert!(!parametric.set_derived_solid(first));
+        assert_eq!(parametric.solid(), Some(second), "the refusal wrote anyway");
+    }
+
+    /// A recipe is part of the element in the `PartialEq` sense, so `1.2`'s undo
+    /// ring can see a parameter edit at all — the argument
+    /// [`one_unit_of_any_channel_is_a_different_element`] makes for colour,
+    /// applied to the field a parametric command will actually edit.
+    #[test]
+    fn a_recipe_is_visible_to_a_snapshot() {
+        use crate::kernel::topo::id::FeatureId;
+
+        let (_document, recipe) = a_recipe();
+        let base = Element::derived_from(ElementClass::Wall, recipe.clone());
+
+        for other in [
+            Recipe::extrusion(FeatureId::new(4), recipe.profile(), DVec3::Z * 2.001),
+            Recipe::extrusion(FeatureId::new(5), recipe.profile(), recipe.sweep()),
+        ] {
+            let edited = Element::derived_from(ElementClass::Wall, other);
+            assert_ne!(base, edited, "a snapshot cannot see the parameter edit");
+        }
+
+        let restored = base.clone();
+        assert_eq!(
+            restored.recipe(),
+            Some(&recipe),
+            "it did not survive a clone"
+        );
+        assert_eq!(restored, base);
     }
 
     // -- placement: the frame an element is defined in (`0.6c`, D25) ----------

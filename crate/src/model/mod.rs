@@ -55,7 +55,8 @@
 //! | [`property`] | Typed `PropertyValue` / `PropertySet` |
 //! | [`georef`] | `MapConversion` / `ProjectedCrs` (D8) |
 //! | [`level`] | `Level`: a named horizontal datum |
-//! | [`element`] | `ElementClass`, `Element`, `Provenance`, `Placement` |
+//! | [`element`] | `ElementClass`, `Element`, `Provenance`, `Placement`, `Recipe` |
+//! | [`regen`] | Replaying a derived element's `Recipe` under the same id (`7.0`) |
 //! | [`document`] | `Document` root, the relation store, validation |
 //!
 //! ## What `use crate::model::…` reaches
@@ -75,6 +76,7 @@ pub mod element;
 pub mod georef;
 pub mod level;
 pub mod property;
+pub mod regen;
 pub mod store;
 pub mod unit;
 
@@ -82,9 +84,12 @@ pub use curve::{CurveError, DrawnCurve, Polyline};
 pub use document::{
     Document, DrawnCurveId, ElementId, LevelId, ModelIssue, Relation, RelationKind, VoidError,
 };
-pub use element::{Element, ElementClass, GeometryError, Placement, Provenance};
+pub use element::{
+    Element, ElementClass, GeometryError, Placement, ProfileSource, Provenance, Recipe,
+};
 pub use georef::{MapConversion, ProjectedCrs};
 pub use level::Level;
 pub use property::{PropertySet, PropertyValue};
+pub use regen::{regenerate, RegenError};
 pub use store::Arena;
 pub use unit::Unit;
