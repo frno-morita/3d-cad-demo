@@ -1,4 +1,4 @@
-### PERF-5 — coalesce the hover pointer move to one per animation frame
+### PERF-5 — coalesce the hover pointer move to one per animation frame … done 2026-08-12
 
 Filed 2026-08-12 by `zenith.20260812-091845-d74` from the user-ordered
 **performance** evaluation, alongside `PERF-3` (shipped in that session) and

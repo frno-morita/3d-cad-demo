@@ -1400,7 +1400,15 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       bounds cache on `Topology::topology_revision`, named as the extension in
       `PLAN.d/PERF-3.md` and deliberately not built there. `TOOL-94` addresses
       the 13 %, and its brief now carries the same measurement so it is not
-      claimed expecting the other 87 %
+      claimed expecting the other 87 %. **How often that cost is paid is the
+      chrome's answer, and `PERF-5` (2026-08-12) changed it**: the hover branch
+      of `Viewport.svelte` now schedules one `pointerMove` per animation frame
+      carrying the newest position, where it used to call one per pointer
+      event — so a 1 000 Hz mouse no longer runs eight snap queries whose
+      answers are overwritten before the single per-frame `draw_preview` reads
+      one. Clicks and drags are untouched, and the scheduled call is cancelled
+      when the pointer leaves, the preview is cleared, or a gesture takes the
+      pointer
 - [x] Constraints: Ortho + Planar in v1 — `crate/src/command/constraint.rs`,
       pure, 19 tests (`3.1`, 2026-08-08). Both are measured **from the
       reference** in the CPlane frame, so the plane's origin is never read;

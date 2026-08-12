@@ -125,6 +125,9 @@
     return () => {
       observer.disconnect();
       dprQuery?.removeEventListener("change", onDprChange);
+      // The last scheduled hover would otherwise run against a canvas this
+      // component no longer owns (`PERF-5`).
+      cancelHover();
     };
   });
 
@@ -183,6 +186,66 @@
   }
 
   /**
+   * The hover position waiting to be handed to the core, in **device pixels**,
+   * and the `requestAnimationFrame` handle that will hand it over (`PERF-5`).
+   *
+   * Pointer events are delivered at the input *device's* sampling rate — many
+   * per frame from an ordinary 500–1000 Hz mouse — while what `pointerMove`
+   * computes (`App::preview`) is read exactly once per frame, by the overlay
+   * rebuild that draws the preview. Every event past the first in a frame
+   * therefore ran a whole `Snapper::snap` — 180 µs at 200 boxes, 946 µs at
+   * 1000, measured native — for an answer overwritten before anything rendered
+   * it. Only the **last** position in a frame is sent, because it is the only
+   * one that frame could have shown. The visible change is that the status-bar
+   * readout updates at frame rate instead of at event rate.
+   *
+   * Two rules this shape lives or dies by:
+   *
+   * 1. **Only the hover path is coalesced.** Clicks, gumball drags and the
+   *    marquee keep firing on their own events: a click that waits for a frame
+   *    is a click that feels late, and `App::click` re-acquires the point
+   *    itself, so it never depends on a pending hover call having landed.
+   * 2. **A scheduled call must not outlive the hover it belongs to.** Once the
+   *    pointer has left the canvas, the preview has been cleared, or a gesture
+   *    has claimed the pointer, a callback that still ran would paint a rubber
+   *    band from a pointer that is gone. Every one of those transitions
+   *    cancels, and {@link flushHover} re-reads {@link dragMode} for the
+   *    ordering a cancel cannot see.
+   *
+   * Position and scheduling stay in one helper rather than inlined in the
+   * handler because that is the seam an *interpolated* preview would extend —
+   * drawing at the frame's timestamp rather than at the last event's (D12).
+   */
+  let hoverPending: [number, number] | null = null;
+  let hoverFrame = 0;
+
+  function scheduleHover(x: number, y: number) {
+    hoverPending = [x, y];
+    // Already scheduled: this position simply replaces the one that frame would
+    // have sent. Requesting a second frame here is what would make the path one
+    // call per *event* again.
+    if (hoverFrame !== 0) return;
+    hoverFrame = requestAnimationFrame(flushHover);
+  }
+
+  function flushHover() {
+    hoverFrame = 0;
+    const point = hoverPending;
+    hoverPending = null;
+    // `dragMode` is re-read here, not trusted from schedule time: a press
+    // between the two would have claimed the pointer (rule 2).
+    if (!point || dragMode || !aurora.ready) return;
+    aurora.pointerMove(point[0], point[1]);
+  }
+
+  /** Drop a scheduled hover — rule 2 above. Safe when none is due. */
+  function cancelHover() {
+    if (hoverFrame !== 0) cancelAnimationFrame(hoverFrame);
+    hoverFrame = 0;
+    hoverPending = null;
+  }
+
+  /**
    * A press opens a gesture, and the gumball is offered it first (`4.2`).
    *
    * **The core is asked once, on the press, and its answer decides the
@@ -234,6 +297,11 @@
         dragMode = "marquee";
       }
     }
+    // The gesture owns the pointer from here, so a hover scheduled by the last
+    // move must not fire behind it (rule 2 on {@link hoverPending}). The
+    // preview itself is deliberately NOT cleared — see the paragraph above on
+    // why clearing on press blinked the rubber band under every click.
+    cancelHover();
     dragButton = event.button;
     dragMoved = false;
     downX = event.clientX;
@@ -250,15 +318,18 @@
 
   function onPointerMove(event: PointerEvent) {
     if (!dragMode) {
-      // Not dragging: this is the acquisition path. The core decides whether
-      // there is anything to do — the snap query runs only while a command is
-      // asking for a point, and since `4.1` a hover also hit-tests the gumball
-      // for its highlight, work that is bounded (a dozen handles) and exists
-      // only while something is selected — so this stays cheap while merely
-      // hovering.
+      // Not dragging: this is the acquisition path, and it is scheduled rather
+      // than called (`PERF-5`) — at most one crossing per animation frame,
+      // carrying the newest position. The core decides whether there is
+      // anything to do: the snap query runs only while a command is asking for
+      // a point, and since `4.1` a hover also hit-tests the gumball for its
+      // highlight, work that is bounded (a dozen handles) and exists only while
+      // something is selected. The *hovering* case was always cheap; the case
+      // this coalescing exists for is the other one, where a command is asking
+      // for a point and every discarded event cost a full snap query.
       if (aurora.ready) {
         const [x, y] = devicePixels(event);
-        aurora.pointerMove(x, y);
+        scheduleHover(x, y);
       }
       return;
     }
@@ -373,8 +444,13 @@
    *
    * Without this the last rubber band stays on screen anchored to a cursor that
    * is somewhere else entirely — over the snap bar, or outside the window.
+   *
+   * The pending hover goes first: a frame callback that fired after this would
+   * re-acquire the point the clear just dropped, putting the band back with the
+   * cursor no longer on the canvas (rule 2 on {@link hoverPending}).
    */
   function onPointerLeave() {
+    cancelHover();
     aurora.clearPointer();
   }
 
