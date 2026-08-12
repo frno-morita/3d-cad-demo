@@ -63,6 +63,8 @@
 //! bare `DVec3`. SmartTrack (the Phase 3 stretch) arrives as a second source of
 //! `reference`, which is already a parameter here and not a field.
 
+use std::cell::RefCell;
+
 use glam::{DVec2, DVec3};
 
 use crate::camera::{OrbitCamera, Ray};
@@ -73,7 +75,7 @@ use crate::kernel::geom::ray::ray_plane;
 use crate::kernel::tol::{unit, Tolerance};
 use crate::kernel::topo::SolidId;
 use crate::model::unit::Unit;
-use crate::snap::{SnapHit, SnapKindSet, Snapper};
+use crate::snap::{ShellBoundsCache, SnapHit, SnapKindSet, Snapper};
 
 /// What the view contributes to one acquisition: the ray under the pointer, the
 /// camera it was cast from, and the viewport height the pixel radius is measured
@@ -152,7 +154,32 @@ impl Acquired {
 /// the device-px radius the query space needs. At ratio 1.0 the two units
 /// coincide and nothing changes, which is why the defect survived on 1x
 /// displays.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// # One thing here is not a setting: the snap bounds cache (`PERF-7`)
+///
+/// [`ShellBoundsCache`] is a memo, not state — the broad-phase box of each shell
+/// at one [`Topology`](crate::kernel::topo::Topology) revision, which
+/// [`Snapper::snap_cached`] would otherwise re-derive by walking every shell on
+/// every pointer move. It lives here because **this is the one value on the snap
+/// path that lives as long as the session**: a `Snapper` is copied out per query
+/// and a `Topology` is the kernel's own model, so neither can hold a reader's
+/// cache with a lifetime (`TOOL-91`, `PERF-3`, `PERF-6` each recorded that in
+/// turn).
+///
+/// Two consequences, both deliberate:
+///
+/// - **It sits behind a [`RefCell`], so [`Acquire::point`] and [`Acquire::snap`]
+///   keep taking `&self`.** Acquiring a point is a read of the settings, and the
+///   boundary calls it that way from a shared borrow of the app; making the
+///   whole query `&mut` to memoise a box would spread this row into files it
+///   does not own. The borrow is taken and dropped inside one call, never held
+///   across one, so it cannot alias.
+/// - **It is excluded from [`PartialEq`] and reset by [`Clone`].** Two
+///   `Acquire`s are equal when they are armed the same way; what either has
+///   happened to bound is provenance, and comparing it would make "the same
+///   settings" depend on where the pointer had been. `Topology`'s own
+///   `PartialEq` makes the same call about its revision, for the same reason.
+#[derive(Debug)]
 pub struct Acquire {
     snapper: Snapper,
     constraints: Constraints,
@@ -162,6 +189,10 @@ pub struct Acquire {
     /// Device pixels per screen pixel, as last told to
     /// [`Acquire::set_device_pixel_ratio`]. 1.0 until the boundary reports one.
     device_pixel_ratio: f64,
+    /// The memo, not a setting — see the type docs above. Dropped and refilled
+    /// by the topology's own revision stamp, so nothing here has to remember to
+    /// invalidate it.
+    bounds: RefCell<ShellBoundsCache>,
 }
 
 impl Default for Acquire {
@@ -171,6 +202,36 @@ impl Default for Acquire {
             constraints: Constraints::default(),
             radius_screen_px: Snapper::DEFAULT_RADIUS_PX,
             device_pixel_ratio: 1.0,
+            bounds: RefCell::new(ShellBoundsCache::new()),
+        }
+    }
+}
+
+/// The settings, and only the settings: see the type docs on why the memo is not
+/// part of the value.
+impl PartialEq for Acquire {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapper == other.snapper
+            && self.constraints == other.constraints
+            && self.radius_screen_px == other.radius_screen_px
+            && self.device_pixel_ratio == other.device_pixel_ratio
+    }
+}
+
+/// A clone is the same settings with an **empty** memo.
+///
+/// Hand-written for that: a copied `Acquire` is about to be used against some
+/// other caller's topology, and carrying boxes derived from this one's would be
+/// betting that a revision number means the same thing in both (it does not —
+/// `Topology::topology_revision` says so). Refilling costs one query.
+impl Clone for Acquire {
+    fn clone(&self) -> Self {
+        Self {
+            snapper: self.snapper,
+            constraints: self.constraints,
+            radius_screen_px: self.radius_screen_px,
+            device_pixel_ratio: self.device_pixel_ratio,
+            bounds: RefCell::new(ShellBoundsCache::new()),
         }
     }
 }
@@ -330,6 +391,14 @@ impl Acquire {
     /// A dead `SolidId` is skipped, not propagated: the same rule
     /// [`Snapper::snap`] applies to a dead shell, and for the same reason — a
     /// stale handle must not stop the pointer snapping to the rest of the model.
+    ///
+    /// **The shell boxes are remembered across calls** (`PERF-7`,
+    /// [`ShellBoundsCache`]): this is a pointer-move handler's query, so the
+    /// broad phase's own input — one box per shell, a full walk of the shell to
+    /// derive — is memoised against the topology's revision stamp rather than
+    /// rebuilt for every move. The hit is the one [`Snapper::snap`] returns; the
+    /// cache changes only what is walked to reject a shell the pointer is
+    /// nowhere near.
     pub fn snap(
         &self,
         state: &Snapshot,
@@ -346,7 +415,7 @@ impl Acquire {
             .filter_map(|&solid| state.topology.solid(solid))
             .flat_map(|solid| solid.shells().collect::<Vec<_>>())
             .collect();
-        self.snapper.snap(
+        self.snapper.snap_cached(
             &state.topology,
             &shells,
             state.document.curves(),
@@ -355,7 +424,28 @@ impl Acquire {
             view.viewport_height_px,
             reference,
             tol,
+            &mut self.bounds.borrow_mut(),
         )
+    }
+
+    /// How many shells the snap bounds memo is holding right now (`PERF-7`).
+    ///
+    /// Introspection for tests and for anyone measuring: a warm query leaves one
+    /// entry per shell it looked at, and an edit to the topology drops the lot
+    /// at the next query. Nothing about a *hit* is readable here — the memo
+    /// holds boxes, never candidates.
+    pub fn snap_bounds_cached(&self) -> usize {
+        self.bounds.borrow().len()
+    }
+
+    /// Drop the snap bounds memo.
+    ///
+    /// Not needed for an edit — the revision stamp covers that, which is the
+    /// whole point of keying on it. This is for the case a stamp cannot express:
+    /// the caller is about to query a **different** topology whose revision
+    /// numbers mean nothing to this one's (a file opened, a document switched).
+    pub fn clear_snap_bounds(&mut self) {
+        self.bounds.get_mut().clear();
     }
 }
 
@@ -808,6 +898,81 @@ mod tests {
             vec![DVec3::new(-30.0, -30.0, 0.0), DVec3::new(-30.0, -20.0, 0.0)],
         );
         assert_eq!(aim(&state), Some(before), "a distant curve moved the pick");
+    }
+
+    // -- the snap bounds memo (`PERF-7`) -------------------------------------
+
+    /// **What the memo may not change.** A second query over the same model
+    /// answers what the first did, and geometry added afterwards is snappable on
+    /// the very next move — the boxes are remembered against the topology's own
+    /// revision stamp, so an edit drops them without anyone here remembering to.
+    #[test]
+    fn a_warm_query_answers_what_a_cold_one_did_and_an_edit_is_seen_at_once() {
+        let (mut state, solids) = box_topology();
+        let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
+        let corner = DVec3::new(4.0, 4.0, 3.0);
+        let ray = ray_at(&camera, corner, DVec2::new(2.0, -1.0));
+        let acquire = Acquire::new();
+        assert_eq!(acquire.snap_bounds_cached(), 0, "nothing bounded yet");
+
+        let aim = |state: &Snapshot, solids: &[SolidId], ray: &Ray| {
+            acquire.snap(state, solids, &view(ray, &camera), None, &tol())
+        };
+        let cold = aim(&state, &solids, &ray).expect("the pointer is over the corner");
+        assert_eq!(acquire.snap_bounds_cached(), 1, "one shell, bounded once");
+        assert_eq!(aim(&state, &solids, &ray), Some(cold), "the warm query");
+
+        // The edit: a second box 10 m along +X, which bumps the stamp.
+        let ring = [
+            DVec3::new(10.0, 0.0, 0.0),
+            DVec3::new(14.0, 0.0, 0.0),
+            DVec3::new(14.0, 4.0, 0.0),
+            DVec3::new(10.0, 4.0, 0.0),
+        ];
+        let second = extrude(
+            &mut state.topology,
+            &Profile::polygon(&ring, &[]),
+            DVec3::Z * 3.0,
+            FeatureId::new(2),
+            &tol(),
+        )
+        .expect("a box extrudes");
+        let both = [solids[0], second];
+        let ray = ray_at(&camera, ring[0], DVec2::new(2.0, -1.0));
+
+        let hit = aim(&state, &both, &ray).expect("the corner of the box just added");
+        assert_eq!(hit.kind(), SnapKind::End);
+        assert!(
+            hit.point().abs_diff_eq(ring[0], 1e-9),
+            "snapped to {} rather than the new corner",
+            hit.point()
+        );
+        assert_eq!(acquire.snap_bounds_cached(), 2, "both shells, re-bounded");
+    }
+
+    /// The memo is provenance, not state: two `Acquire`s armed the same way are
+    /// equal whatever either has happened to bound, a clone starts empty rather
+    /// than carrying boxes into another caller's topology, and
+    /// [`Acquire::clear_snap_bounds`] is the escape hatch for the one thing a
+    /// stamp cannot express — a *different* topology, whose revision numbers
+    /// mean nothing to this one's.
+    #[test]
+    fn the_bounds_memo_is_provenance_and_not_part_of_the_value() {
+        let (state, solids) = box_topology();
+        let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
+        let ray = ray_at(&camera, DVec3::new(4.0, 4.0, 3.0), DVec2::ZERO);
+        let mut warm = Acquire::new();
+        warm.snap(&state, &solids, &view(&ray, &camera), None, &tol())
+            .expect("the pointer is over the corner");
+        assert_eq!(warm.snap_bounds_cached(), 1);
+
+        assert_eq!(warm, Acquire::new(), "the same settings, differently used");
+        let copy = warm.clone();
+        assert_eq!(copy.snap_bounds_cached(), 0, "a clone starts cold");
+        assert_eq!(copy, warm);
+
+        warm.clear_snap_bounds();
+        assert_eq!(warm.snap_bounds_cached(), 0);
     }
 
     /// Rhino's precedence, and the reason this module exists: Ortho does **not**

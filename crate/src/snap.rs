@@ -112,6 +112,48 @@
 //! an edge (an arc's `Near` alone is 24 samples and 72 refinements), a curve, a
 //! segment.
 //!
+//! # A shell's box is remembered between pointer moves (`PERF-7`)
+//!
+//! The cull needs a box, the box needs the shell's vertices and the carriers of
+//! its edges, and getting those is [`Topology::shell_edges`] — an
+//! `edge_adjacency` build, a `BTreeMap` with one heap allocation per edge. So
+//! until this row a shell the pointer was nowhere near still cost a full walk of
+//! itself on **every** move: 1 141 µs per move over 1 000 solids, against the
+//! ~10 µs of ranking `PERF-6` left in it.
+//!
+//! Nothing about that box changes unless the model does, and
+//! [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision)
+//! is the stamp that says so. [`ShellBoundsCache`] is that box per [`ShellId`],
+//! held for exactly one revision, and [`Snapper::snap_cached`] reads it **before**
+//! the walk: a culled shell costs one map lookup and one ray/box test, and a
+//! shell the pointer is over is walked exactly as before, because its candidates
+//! need the walk anyway.
+//!
+//! Three properties are what make it safe to keep:
+//!
+//! - **It decides whether to walk, never what a walk produces.** Every candidate
+//!   still comes from the live topology. A wrong box can therefore cost one
+//!   narrow-phase evaluation (too large) or miss a snap (too small); it can
+//!   never move a snapped point, which is the failure a cache of *geometry*
+//!   would have.
+//! - **A revision that is not the one the entries were taken at drops all of
+//!   them**, so the box of a shell that no longer exists is gone rather than
+//!   merely unused.
+//! - **The box depends on the armed kinds, so the entry records the one it was
+//!   taken under.** Vertex points are unioned in only when `End` is armed
+//!   (they are what it generates from), and a snap-bar toggle must not leave a
+//!   box bounding less than the candidates it is culling.
+//!
+//! **What a stamp cannot see** is two *different* topologies carrying the same
+//! number — `topology_revision` says so itself: an undo restores a clone with
+//! the number it was taken at, so draw / undo / draw-something-else can land a
+//! different shell on the same `(revision, ShellId)` pair. Any query at an
+//! intervening revision drops the cache, which is what the pointer moving
+//! between those two edits does, and what is left is a snap that can be missed
+//! until the next edit — never a point in the wrong place. Closing it wants an
+//! instance-unique stamp on `Topology`, which is that module's to add and is
+//! the same hole `PERF-1`'s frame key carries with a heavier consequence.
+//!
 //! # Exactness, and the single exception
 //!
 //! Every candidate but one is closed form: a vertex point, a parameter midpoint,
@@ -140,7 +182,7 @@
 //! change of caller: the predicate, and the derivation of its radius, are what
 //! an index would have to reproduce and do not change.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use glam::DVec3;
@@ -546,7 +588,7 @@ impl Snapper {
         tol: &Tolerance,
     ) -> Option<Vec<SnapCandidate>> {
         let mut out = Vec::new();
-        self.push_shell(&mut out, topo, shell, ray, reference, tol, None)?;
+        self.push_shell(&mut out, topo, shell, ray, reference, tol, None, None)?;
         Some(out)
     }
 
@@ -682,6 +724,12 @@ impl Snapper {
     /// quantity. The two public generators above answer *what the geometry
     /// offers* and keep answering it in full, so the cull cannot change what a
     /// caller ranking candidates itself is handed.
+    ///
+    /// **It bounds every shell it is given, every call.** A caller that queries
+    /// repeatedly against one topology — a pointer-move handler — wants
+    /// [`Snapper::snap_cached`] instead, which is this function with the boxes
+    /// remembered (`PERF-7`). The two answer identically; the difference is the
+    /// walk they pay for.
     #[allow(clippy::too_many_arguments)]
     pub fn snap<'c, C>(
         &self,
@@ -697,9 +745,90 @@ impl Snapper {
     where
         C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
     {
+        self.snap_in(
+            topo,
+            shells,
+            curves,
+            ray,
+            camera,
+            viewport_height_px,
+            reference,
+            tol,
+            None,
+        )
+    }
+
+    /// [`Snapper::snap`], over a [`ShellBoundsCache`] the caller keeps between
+    /// queries (`PERF-7`).
+    ///
+    /// The hit is the one [`Snapper::snap`] returns — the cache holds only the
+    /// broad phase's boxes, and the boxes are a function of the topology at the
+    /// revision they were taken at. What changes is the cost: a shell whose box
+    /// is already known and out of reach is rejected without
+    /// [`Topology::shell_edges`](crate::kernel::topo::Topology::shell_edges)
+    /// being called on it at all, which over an unedited document is every shell
+    /// the pointer is not over.
+    ///
+    /// The cache is a `&mut` **argument rather than a field** for the reason
+    /// [`Snapper`] holds no document: a snapper is a settings value, copied out
+    /// of `command::acquire::Acquire` per query, so a field on it would have no
+    /// lifetime and no invalidation point (`TOOL-91`, `TOOL-94`, `PERF-6` all
+    /// say so). The owner is the caller that lives as long as the session —
+    /// `Acquire` itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_cached<'c, C>(
+        &self,
+        topo: &Topology,
+        shells: &[ShellId],
+        curves: C,
+        ray: &Ray,
+        camera: &OrbitCamera,
+        viewport_height_px: f64,
+        reference: Option<DVec3>,
+        tol: &Tolerance,
+        bounds: &mut ShellBoundsCache,
+    ) -> Option<SnapHit>
+    where
+        C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
+    {
+        self.snap_in(
+            topo,
+            shells,
+            curves,
+            ray,
+            camera,
+            viewport_height_px,
+            reference,
+            tol,
+            Some(bounds),
+        )
+    }
+
+    /// The body both entry points run; `bounds` is what tells them apart.
+    #[allow(clippy::too_many_arguments)]
+    fn snap_in<'c, C>(
+        &self,
+        topo: &Topology,
+        shells: &[ShellId],
+        curves: C,
+        ray: &Ray,
+        camera: &OrbitCamera,
+        viewport_height_px: f64,
+        reference: Option<DVec3>,
+        tol: &Tolerance,
+        mut bounds: Option<&mut ShellBoundsCache>,
+    ) -> Option<SnapHit>
+    where
+        C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
+    {
         // One frame for the whole query: the broad phase reads it per box and
         // the ranking below per candidate (`PERF-6`).
         let window = CaptureWindow::new(self.radius_px, camera.view_basis(), viewport_height_px);
+        // Once per query, not once per shell: the revision cannot move while
+        // this borrow of the topology is held.
+        if let Some(cache) = bounds.as_mut() {
+            cache.sync(topo.topology_revision());
+        }
         let mut candidates = Vec::new();
         for &shell in shells {
             // A dead shell contributes nothing rather than the prefix it
@@ -722,6 +851,7 @@ impl Snapper {
                     reference,
                     tol,
                     Some(&window),
+                    bounds.as_deref_mut(),
                 )
                 .is_none()
             {
@@ -773,14 +903,15 @@ impl Snapper {
     /// by construction, because [`Topology::edge_adjacency`] answers `None` the
     /// moment it meets an edge use whose handle the arena no longer holds.
     ///
-    /// The broad phase cannot be moved in front of this walk, and that is not an
-    /// oversight to fix later: the cull needs the shell's box, the box needs the
-    /// vertices and the carriers, so a culled shell has already been walked.
-    /// Removing the *remaining* walk means not walking at all — a per-shell
-    /// bounds cache keyed on
-    /// [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision),
-    /// which is why [`Snapper::shell_bounds`] below hands the box back as a
-    /// value rather than folding it into this function.
+    /// The broad phase cannot be moved in front of this walk *for a shell this
+    /// query has to bound itself*: the cull needs the box, the box needs the
+    /// vertices and the carriers, so bounding a shell has already walked it.
+    /// What `PERF-7` removes is the bounding, not the walk — given a
+    /// [`ShellBoundsCache`] holding this shell's box at this revision, the
+    /// rejection above happens **before** `shell_edges` is called, and a shell
+    /// the pointer is nowhere near costs a lookup and a ray/box test. That is
+    /// why [`Snapper::shell_bounds`] below hands the box back as a value rather
+    /// than folding it into this function.
     #[allow(clippy::too_many_arguments)]
     fn push_shell(
         &self,
@@ -791,14 +922,47 @@ impl Snapper {
         reference: Option<DVec3>,
         tol: &Tolerance,
         window: Option<&CaptureWindow>,
+        bounds: Option<&mut ShellBoundsCache>,
     ) -> Option<()> {
+        // Whether vertex points are unioned into the box, which is exactly
+        // whether they are generated from: the entry records it, so a snap-bar
+        // toggle cannot cull against a box that predates it (module docs).
+        let ends = self.kinds.contains(SnapKind::End);
+
+        // **The remembered box, read before the walk** (`PERF-7`). Only under a
+        // window: the camera-free generator culls nothing, so it has no use for
+        // a box and must not fill the cache with one.
+        //
+        // A hit implies a live shell, so nothing is skipped here that the walk
+        // below would have reported: an entry exists only for a shell this
+        // revision bounded successfully, and no handle dies without the
+        // revision moving. Even were it stale, both paths contribute nothing —
+        // `snap` discards a failed shell's candidates for exactly that reason.
+        let remembered = match (window, bounds.as_deref()) {
+            (Some(window), Some(cache)) => match cache.get(shell, ends) {
+                // A shell that bounds nothing offers nothing — the same early
+                // return the freshly-bounded path takes below.
+                Some(None) => return Some(()),
+                Some(Some((min, max))) => {
+                    let capture = window.over(min, max);
+                    if !capture.admits(ray, min, max) {
+                        return Some(());
+                    }
+                    // Admitted: the walk below is the one generation needs.
+                    Some(capture)
+                }
+                None => None,
+            },
+            _ => None,
+        };
+
         let edges = topo.shell_edges(shell)?;
         // Derived only when `End` is on, exactly as before: a shell whose vertex
         // walk fails must keep failing in the same cases and no others — and it
         // does, because the one failure `shell_vertices` could add on top of
         // `shell_edges`' own (an edge handle the arena has dropped) is
         // unreachable through a set `shell_edges` returned. See the doc comment.
-        let vertices = match self.kinds.contains(SnapKind::End) {
+        let vertices = match ends {
             true => {
                 let mut vertices = BTreeSet::new();
                 for &edge in &edges {
@@ -811,11 +975,19 @@ impl Snapper {
             false => None,
         };
 
-        let capture = match window {
-            None => Capture::Everything,
-            Some(window) => {
+        let capture = match (window, remembered) {
+            (None, _) => Capture::Everything,
+            (Some(_), Some(capture)) => capture,
+            (Some(window), None) => {
+                let bounded = Self::shell_bounds(topo, vertices.as_ref(), &edges)?;
+                // Recorded before it is used, and only once it is known to be
+                // derivable: a dead handle propagates through the `?` above and
+                // caches nothing, so the next query fails in the same place.
+                if let Some(cache) = bounds {
+                    cache.insert(shell, ends, bounded);
+                }
                 // An empty shell offers nothing, so there is nothing to cull.
-                let Some((min, max)) = Self::shell_bounds(topo, vertices.as_ref(), &edges)? else {
+                let Some((min, max)) = bounded else {
                     return Some(());
                 };
                 let capture = window.over(min, max);
@@ -854,14 +1026,15 @@ impl Snapper {
     /// inline loops used to propagate it. `Some(None)` is a shell that bounds
     /// nothing, which is not a failure and must not be culled as one.
     ///
-    /// **A value rather than an inlined loop, deliberately** (D12, `PERF-3`).
-    /// This box is the quantity a per-shell cache keyed on
+    /// **A value rather than an inlined loop** (D12, `PERF-3`), and `PERF-7` is
+    /// what it was kept as one for: this box is exactly what
+    /// [`ShellBoundsCache`] holds, keyed on
     /// [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision)
-    /// would hold — the stamp `PERF-1` added for exactly this class of skip —
-    /// and it is the only way left to make a pointer move cheaper than the
-    /// document is large, since the broad phase itself cannot run before the
-    /// walk that feeds it. Kept as one call so that adding the cache is a move
-    /// of this call rather than a re-derivation of its arithmetic.
+    /// — the stamp `PERF-1` added for this class of skip — so the cache is one
+    /// call moved rather than a second derivation of the same arithmetic to keep
+    /// in step. It is the only way a pointer move gets cheaper than the document
+    /// is large, since the broad phase itself cannot run before the walk that
+    /// feeds it.
     ///
     /// The vertices are unioned in **separately from the edges, not implied by
     /// them**: a vertex is not necessarily inside its edge's carrier box, which
@@ -1045,6 +1218,126 @@ impl Snapper {
                 push(out, SnapKind::Near, point, source);
             }
         }
+    }
+}
+
+/// Every shell's broad-phase box at one topology revision, kept between pointer
+/// moves (`PERF-7`).
+///
+/// The quantity is [`Snapper::shell_bounds`]'s: one box per [`ShellId`],
+/// containing every candidate that shell can offer. Computing it is a full walk
+/// of the shell ([`Topology::shell_edges`](crate::kernel::topo::Topology::shell_edges),
+/// an `edge_adjacency` build), and it is the same box every move until the model
+/// changes — which is what
+/// [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision)
+/// reports in O(1).
+///
+/// # The lifetime is the caller's, and the caller is a session
+///
+/// Not [`Snapper`] (a settings value copied per query, with no invalidation
+/// point — `TOOL-91`, `TOOL-94`, `PERF-6`), and not [`Topology`], which is the
+/// kernel's own model: this is a **reader's** cache of a quantity a reader
+/// derives, so it is held by whoever does the reading.
+/// `command::acquire::Acquire` is that owner in this codebase — the one value on
+/// the snap path that lives as long as the session — and
+/// [`Snapper::snap_cached`] takes it as an argument so no other caller is forced
+/// to grow a field to use one.
+///
+/// # What it can and cannot get wrong
+///
+/// The cache decides **whether to walk a shell, never what the walk produces**:
+/// every candidate still comes from the live topology on every query. So a box
+/// that is wrong costs a narrow-phase evaluation when it is too large and misses
+/// a snap when it is too small — it can never place a snapped point where no
+/// geometry is. See the module docs for the one thing a revision stamp cannot
+/// see (two topologies carrying the same number, which an undo can produce) and
+/// why the residue is bounded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShellBoundsCache {
+    /// The revision every entry was taken at. `None` is an empty cache, which
+    /// is not the same as "taken at a revision that happens to differ" only in
+    /// that there is nothing to drop.
+    revision: Option<u64>,
+    entries: BTreeMap<ShellId, ShellBoundsEntry>,
+}
+
+/// One remembered box, and the arming it was taken under.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShellBoundsEntry {
+    /// Whether [`SnapKind::End`] was armed when this was computed — which
+    /// decides whether vertex *points* are unioned in, since they are what that
+    /// kind generates from. An entry taken with `End` off bounds less, so it
+    /// cannot be reused once `End` is on: reusing it would cull a corner against
+    /// a box that never contained it.
+    ends: bool,
+    /// `None` is a shell that bounds nothing — an empty shell, which offers no
+    /// candidates and is therefore skipped rather than culled. Not a failure:
+    /// a dead handle is never recorded at all.
+    bounds: Option<(DVec3, DVec3)>,
+}
+
+impl ShellBoundsCache {
+    /// An empty cache: the first query over any shell bounds it.
+    pub const fn new() -> Self {
+        Self {
+            revision: None,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// How many shells are remembered — the memory this holds, and what a test
+    /// reads to see that a query filled or dropped it.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether nothing is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The revision the entries were taken at, if there are any.
+    pub const fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
+    /// Forget everything. For the case no stamp can express — the caller knows
+    /// it has changed *which* topology it is querying, not merely edited one.
+    pub fn clear(&mut self) {
+        self.revision = None;
+        self.entries.clear();
+    }
+
+    /// Drop every entry unless it was taken at `revision`.
+    ///
+    /// **Any difference, not an increase.** An undo restores a clone carrying
+    /// the number it was taken at, so the revision a query sees can go backwards
+    /// as legitimately as forwards, and either way the boxes were derived from
+    /// geometry this query is not looking at.
+    fn sync(&mut self, revision: u64) {
+        if self.revision != Some(revision) {
+            self.entries.clear();
+            self.revision = Some(revision);
+        }
+    }
+
+    /// The box remembered for `shell` under this arming, if one is.
+    ///
+    /// Two levels of absence: the outer `None` is "not remembered — bound it",
+    /// the inner one is "remembered as bounding nothing".
+    fn get(&self, shell: ShellId, ends: bool) -> Option<Option<(DVec3, DVec3)>> {
+        self.entries
+            .get(&shell)
+            .filter(|entry| entry.ends == ends)
+            .map(|entry| entry.bounds)
+    }
+
+    /// Remember `bounds` for `shell`. The revision is the one [`Self::sync`]
+    /// established for the query, so nothing here can record a box against a
+    /// revision the cache is not on.
+    fn insert(&mut self, shell: ShellId, ends: bool, bounds: Option<(DVec3, DVec3)>) {
+        self.entries
+            .insert(shell, ShellBoundsEntry { ends, bounds });
     }
 }
 
@@ -2877,6 +3170,265 @@ mod tests {
         assert!(!admits(min, max), "a box 30 m off the aim is not reachable");
         let (min, max) = (DVec3::new(-1.0, -0.01, -0.01), DVec3::new(1.0, 0.01, 0.01));
         assert!(admits(min, max), "a box the ray passes through is");
+    }
+
+    // -- the remembered box (`PERF-7`) ---------------------------------------
+
+    /// A 2 m box built by one fixed sequence, so two calls agree on **every
+    /// id** — which is what lets the tests below put one cache in front of two
+    /// topologies, the way an undo does.
+    fn box_at(at: DVec3) -> (Topology, ShellId) {
+        use glam::DVec2;
+        let profile = test_shapes::rectangle(DVec2::ZERO, DVec2::splat(2.0));
+        let (topo, solid) =
+            test_shapes::prism_placed(test_shapes::Placement::at(at), &profile, &[], 2.0);
+        let shell = test_shapes::outer_shell(&topo, solid);
+        (topo, shell)
+    }
+
+    /// **The invariant this row is judged on**, and the same one the broad phase
+    /// itself is judged on one level up: remembering a box cannot change the
+    /// chosen hit, because the box decides only whether a shell is walked and
+    /// every candidate still comes from the live topology.
+    ///
+    /// One cache across the whole sweep, deliberately: it is reused over both
+    /// projections, two camera distances, two ray shapes, a grid of aims, five
+    /// snappers and both reference states, so an entry taken under one query is
+    /// asked for under all the others. The fifth snapper is the one with `End`
+    /// **off**, which is what makes the sweep cross the arming the box depends
+    /// on rather than only the radius, which it does not.
+    #[test]
+    fn the_remembered_box_cannot_change_the_chosen_hit() {
+        let (topo, shell, document) = site();
+        let shells = [shell];
+        let snappers = [
+            Snapper::default(),
+            all_kinds(),
+            Snapper::new(SnapKindSet::EMPTY.with(SnapKind::End)),
+            Snapper::new(SnapKindSet::DEFAULT.without(SnapKind::End)),
+            all_kinds().with_radius_px(60.0).expect("finite radius"),
+        ];
+        let mut cache = ShellBoundsCache::new();
+        let mut hits = 0usize;
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            for distance in [8.0, 60.0] {
+                let camera = camera(distance, projection);
+                for i in -3i32..=3 {
+                    for j in -3i32..=3 {
+                        let (y, z) = (f64::from(i) * 0.8, f64::from(j) * 0.8);
+                        let aim = DVec3::new(0.0, y, z);
+                        let rays = [
+                            Ray::new(camera.eye(), aim - camera.eye()).expect("a direction"),
+                            Ray::new(DVec3::new(distance, y, z), camera.forward())
+                                .expect("a unit forward"),
+                        ];
+                        for ray in rays {
+                            for snapper in &snappers {
+                                for reference in [None, Some(DVec3::new(3.0, 4.0, 1.0))] {
+                                    let warm = snapper.snap_cached(
+                                        &topo,
+                                        &shells,
+                                        document.curves(),
+                                        &ray,
+                                        &camera,
+                                        900.0,
+                                        reference,
+                                        &tol(),
+                                        &mut cache,
+                                    );
+                                    let cold = snapper.snap(
+                                        &topo,
+                                        &shells,
+                                        document.curves(),
+                                        &ray,
+                                        &camera,
+                                        900.0,
+                                        reference,
+                                        &tol(),
+                                    );
+                                    assert_eq!(
+                                        warm, cold,
+                                        "the remembered box changed the hit at {aim} \
+                                         ({projection:?}, distance {distance})"
+                                    );
+                                    hits += usize::from(warm.is_some());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hits > 200, "the sweep barely hit anything: {hits}");
+        assert_eq!(cache.len(), 1, "one shell, one box");
+        assert_eq!(cache.revision(), Some(topo.topology_revision()));
+    }
+
+    /// **The invalidation, proven rather than inspected.** A cache that ignored
+    /// [`Topology::topology_revision`] would cull the second query against the
+    /// first query's box — geometry that is under the pointer, rejected because
+    /// of where it used to be — and this test is what fails when it does.
+    ///
+    /// The edit is the shape `History::undo` produces and the one that can
+    /// actually re-point a `ShellId`: the arenas are add-and-remove only, so
+    /// within a single topology a live shell's box never changes, and a *whole
+    /// restored snapshot* is where the same id comes back over different
+    /// geometry. Both fixtures are built by one sequence, so the id is
+    /// genuinely the same; the extra vertex is what moves the stamp, exactly as
+    /// the mutation that produced the restored state would have.
+    #[test]
+    fn an_edit_drops_the_box_the_pointer_was_culling_against() {
+        let snapper = Snapper::default();
+        let camera = camera(8.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let mut cache = ShellBoundsCache::new();
+
+        let (far, far_shell) = box_at(DVec3::new(0.0, 30.0, 0.0));
+        let (mut near, near_shell) = box_at(DVec3::ZERO);
+        near.add_vertex(DVec3::new(5.0, 5.0, 5.0), a_name());
+        assert_eq!(far_shell, near_shell, "the same id is what makes this bite");
+        assert_ne!(
+            far.topology_revision(),
+            near.topology_revision(),
+            "the stamp is the only thing that can tell these apart"
+        );
+
+        let miss = snapper.snap_cached(
+            &far,
+            &[far_shell],
+            no_curves(),
+            &ray,
+            &camera,
+            900.0,
+            None,
+            &tol(),
+            &mut cache,
+        );
+        assert_eq!(miss, None, "30 m off the aim");
+        assert_eq!(cache.len(), 1, "the box was taken and kept");
+
+        let hit = snapper
+            .snap_cached(
+                &near,
+                &[near_shell],
+                no_curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+                &mut cache,
+            )
+            .expect("the corner at the origin is under the pointer");
+        assert_eq!(hit.kind(), SnapKind::End);
+        assert!(
+            hit.point().abs_diff_eq(DVec3::ZERO, EPS),
+            "snapped to {} rather than the corner",
+            hit.point()
+        );
+        assert_eq!(cache.revision(), Some(near.topology_revision()));
+        assert_eq!(cache.len(), 1, "the stale entry was replaced, not added to");
+    }
+
+    /// **The boundary of a stamped cache, asserted so it stays visible.**
+    ///
+    /// Two topologies can carry the same revision and disagree about the
+    /// geometry — `Topology::topology_revision` says so itself, and draw / undo
+    /// / draw-something-else is how a session reaches it. The cache then serves
+    /// the first one's box for the second one's shell, and the pointer misses a
+    /// snap it would otherwise make. Nothing here can detect that; closing it
+    /// wants an instance-unique stamp on `Topology`, which is that module's to
+    /// add — and the day it exists, this test flips to a hit and the module docs
+    /// lose a paragraph.
+    ///
+    /// It earns its place twice over: it is also the proof that the cache is
+    /// consulted **before** the walk. A query that bounded the shell itself
+    /// could not answer `None` here, which is exactly what the uncached call at
+    /// the end shows.
+    #[test]
+    fn a_topology_swapped_at_one_revision_is_what_a_stamp_cannot_see() {
+        let snapper = Snapper::default();
+        let camera = camera(8.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let mut cache = ShellBoundsCache::new();
+
+        let (far, far_shell) = box_at(DVec3::new(0.0, 30.0, 0.0));
+        let (near, near_shell) = box_at(DVec3::ZERO);
+        assert_eq!(far_shell, near_shell);
+        assert_eq!(
+            far.topology_revision(),
+            near.topology_revision(),
+            "one construction sequence, one bump count"
+        );
+
+        let query = |topo: &Topology, shell: ShellId, cache: &mut ShellBoundsCache| {
+            snapper.snap_cached(
+                topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+                cache,
+            )
+        };
+        assert_eq!(query(&far, far_shell, &mut cache), None, "30 m off the aim");
+        assert_eq!(
+            query(&near, near_shell, &mut cache),
+            None,
+            "the known hole: the box says the shell is 30 m away, so it is culled"
+        );
+        assert!(
+            snapper
+                .snap(
+                    &near,
+                    &[near_shell],
+                    no_curves(),
+                    &ray,
+                    &camera,
+                    900.0,
+                    None,
+                    &tol()
+                )
+                .is_some(),
+            "and the uncached query, which bounds the shell itself, finds it"
+        );
+    }
+
+    /// The arming is part of the key, because it is part of the box: `End`
+    /// generates from vertex *points*, which are unioned in only when it is
+    /// armed. Reusing a box taken without them would cull a corner against a
+    /// box that never contained it.
+    #[test]
+    fn a_box_taken_without_end_is_not_served_to_a_query_that_has_it_armed() {
+        let (_, shell) = box_at(DVec3::ZERO);
+        let bounds = Some((DVec3::ZERO, DVec3::splat(2.0)));
+        let mut cache = ShellBoundsCache::new();
+        cache.sync(7);
+        cache.insert(shell, false, bounds);
+
+        assert_eq!(cache.get(shell, false), Some(bounds), "the arming it took");
+        assert_eq!(cache.get(shell, true), None, "and not the other one");
+    }
+
+    /// Any *difference* in the stamp drops everything, not an increase: a
+    /// restored snapshot carries the number its clone was taken at, so the
+    /// revision a query sees goes backwards as legitimately as forwards.
+    #[test]
+    fn a_revision_that_moved_either_way_drops_every_box() {
+        let (_, shell) = box_at(DVec3::ZERO);
+        let mut cache = ShellBoundsCache::new();
+        cache.sync(7);
+        cache.insert(shell, true, Some((DVec3::ZERO, DVec3::splat(2.0))));
+
+        cache.sync(8);
+        assert!(cache.is_empty(), "a later revision");
+        cache.insert(shell, true, Some((DVec3::ZERO, DVec3::splat(2.0))));
+        cache.sync(6);
+        assert!(cache.is_empty(), "and an earlier one");
+        assert_eq!(cache.revision(), Some(6));
     }
 
     /// **The derivation the row turns on.** The capture radius is a *pixel*

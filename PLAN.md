@@ -1546,7 +1546,18 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       point. **49.5 → 8.4 ns per candidate** (of which ~4.7 ns is
       `ray_point_distance`, untouched), and the whole query −8 % at 200 solids
       and −11 % at 1 000 — the share the loop was, so the walk is still where
-      the time is. **How often that cost is paid is the
+      the time is. **And then the walk stopped happening** — `PERF-7`
+      (2026-08-12) remembers each shell's broad-phase box against
+      `Topology::topology_revision`, in `snap::ShellBoundsCache`, owned by
+      `Acquire` (the one value on the snap path that lives as long as the
+      session) and read *before* `shell_edges`, so a shell the pointer is
+      nowhere near costs a map lookup and a ray/box test: **177.4 → 7.3 µs per
+      move at 200 solids and 967.4 → 38.0 µs at 1 000**, with the first move
+      after an edit paying +5 %/+9 % to refill. A stamp cannot tell two
+      topologies carrying one number apart (an undo restores a clone with the
+      number it was taken at), and the module docs say so — the cache decides
+      only *whether to walk*, so the residue is a snap that can be missed, never
+      a point in the wrong place. **How often that cost is paid is the
       chrome's answer, and `PERF-5` (2026-08-12) changed it**: the hover branch
       of `Viewport.svelte` now schedules one `pointerMove` per animation frame
       carrying the newest position, where it used to call one per pointer

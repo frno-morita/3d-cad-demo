@@ -1,4 +1,4 @@
-### PERF-7 — cache the per-shell snap bounds on `Topology::topology_revision`
+### PERF-7 — cache the per-shell snap bounds on `Topology::topology_revision` … done 2026-08-12
 
 Filed 2026-08-12 by `kiruna.20260812-164923-e2a` from `PERF-6`'s own
 measurements. `PERF-3` named this extension and deliberately did not build it
@@ -61,3 +61,70 @@ that `crate/src/snap.rs`'s module docs already name — the `Capture::admits`
 predicate is written to be asked by *any* caller, so an index replaces the
 linear scan without changing the predicate. Write the cache so its
 invalidation rule (the revision stamp) is the same one an index would use.
+
+---
+
+## What shipped, 2026-08-12 (`alpenglow.20260812-192949-663`)
+
+**The decision item 2 asked for: the home is `Acquire`, the lifetime is the
+session, and the type is `snap::ShellBoundsCache`.**
+
+- `ShellBoundsCache` is `snap.rs`'s: it holds `Snapper::shell_bounds`' own value
+  (one box per `ShellId`) plus the revision they were taken at. The *owner* is
+  `command::acquire::Acquire`, which is the only value on the snap path that
+  lives as long as the session — a `Snapper` is copied out per query
+  (`TOOL-91`/`TOOL-94`/`PERF-6`) and a `Topology` is the kernel's model, so
+  neither can hold a reader's cache with a lifetime.
+- **`Snapper::snap_cached` takes it as a `&mut` argument** rather than reading a
+  field, so `Snapper` stays the settings value it is and no other caller has to
+  grow a field to use one. `Snapper::snap` is unchanged and uncached; the two
+  answer identically and differ only in what they walk.
+- **It sits behind a `RefCell` inside `Acquire`.** `Acquire::point`/`snap` are
+  called through `&self` from `crate-wasm/src/wasm_api/pointer.rs` — a file this
+  row does not own — so making the query `&mut` would have spread the row across
+  the boundary. The borrow is taken and dropped inside one call. `Acquire` loses
+  `Copy` (nothing required it), keeps `Debug`, and gets a hand-written
+  `PartialEq` (settings only) and `Clone` (settings, empty memo): the memo is
+  provenance, and two `Acquire`s armed the same way are equal whatever either has
+  bounded.
+- **Entry key is `(ShellId, End armed)`, dropped wholesale when the revision
+  moves in *either* direction.** The arming is part of the key because it is part
+  of the box: `End` generates from vertex points, which are unioned in only when
+  it is armed, so a snap-bar toggle must not cull against a box taken without
+  them.
+
+**Measured** (item 4; same harness shape as the table above — outside the repo,
+`opt-level = "s"`, `lto = true`, medians of 7 interleaved runs, N unit boxes on a
+4 m grid, `SnapKindSet::DEFAULT`, one `snap` per move):
+
+| solids | uncached (`snap`) | cold cache (first move after an edit) | warm cache | warm speedup |
+| --- | --- | --- | --- | --- |
+| 200 | 177.4 µs | 187.1 µs | **7.3 µs** | 24.3x |
+| 1 000 | 967.4 µs | 1 055.0 µs | **38.0 µs** | 25.5x |
+
+The cold column is the honest cost of the fill: +5 % at 200 solids, +9 % at
+1 000, paid once per edit and repaid by the first move after it. The warm column
+is still linear in shells (~38 ns each: a `BTreeMap` lookup and a ray/box test),
+which is the level the spatial index above would attack next — the invalidation
+rule it would use is the one this cache uses.
+
+**Invalidation** (item 3) is `snap.rs`'s
+`an_edit_drops_the_box_the_pointer_was_culling_against`: a shell bounded 30 m off
+the aim, then a restored snapshot in which the *same* `ShellId` sits under the
+pointer. It goes red when the stamp is ignored (verified by disabling the
+comparison in `ShellBoundsCache::sync`). The edit had to be a whole restored
+snapshot rather than a vertex move, and that is a fact about the kernel worth
+recording: `Topology`'s arenas are add-and-remove only and ids are generational,
+so **within one instance a live shell's box can never change** — the stamp is
+what covers instance *replacement*, which is what `History::undo` does.
+
+**The hole that leaves**, stated in the module docs and pinned by
+`a_topology_swapped_at_one_revision_is_what_a_stamp_cannot_see`: two topologies
+can carry the same revision and disagree (draw / undo / draw-something-else), and
+the cache then serves the first one's box for the second one's shell. The
+consequence is bounded — the cache decides *whether to walk*, never what a walk
+produces, so every candidate still comes from live geometry and the residue is a
+snap that can be missed, never a point in the wrong place — and any query at an
+intervening revision clears it. Closing it wants an instance-unique stamp on
+`Topology` (`0.4*`'s file, and the same hole `PERF-1`'s frame key carries with a
+heavier consequence); filed as `IDEA-221`.
