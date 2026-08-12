@@ -37,12 +37,16 @@
 //!    an element's frame and a face's plane are rebuilt against (invariant 4:
 //!    the band is explicit, never a literal in a decoder).
 //! 3. **The feature counter**, cross-checked against the largest
-//!    [`FeatureId`](crate::kernel::topo::id::FeatureId) the topology holds. A
-//!    counter behind the file mints a
+//!    [`FeatureId`](crate::kernel::topo::id::FeatureId) *anywhere in the file* —
+//!    the topology's names and every derived element's
+//!    [`Recipe`](crate::model::Recipe) (`F1d`), composed with `Option::max` so
+//!    one refusal covers both halves. A counter behind either mints a
 //!    [`PersistentName`](crate::kernel::topo::id::PersistentName) that already
 //!    names an entity — silent corruption of the one reference that survives a
 //!    regeneration (PERSISTENCE.md §2), which is why it is checked and not
-//!    trusted.
+//!    trusted. The recipe's half is not hypothetical: its feature is *adopted*
+//!    on load and never reissued (§4.3.5), so the very first regeneration of
+//!    that element mints the duplicates.
 //! 4. **The validators the model already has**:
 //!    [`Document::validate`](crate::model::Document::validate) and
 //!    [`validate_solid`]. §4.3.3: a save/load cycle must not be the way an
@@ -63,6 +67,7 @@ use super::{doc, topo, view};
 use crate::camera::OrbitCamera;
 use crate::command::history::Snapshot;
 use crate::kernel::topo::validate_solid;
+use crate::model::Document;
 
 /// The `DOC ` chunk: the semantic model. Critical — a build that cannot read it
 /// has no document.
@@ -152,7 +157,7 @@ pub fn decode(bytes: &[u8]) -> Result<DocumentFile, LoadError> {
         document.tolerance(),
     )?;
 
-    if let Some(found) = topo::highest_feature(&topology) {
+    if let Some(found) = topo::highest_feature(&topology).max(highest_recipe_feature(&document)) {
         if head.next_feature <= found {
             return Err(LoadError::FeatureCounterBehind {
                 next: head.next_feature,
@@ -176,4 +181,34 @@ pub fn decode(bytes: &[u8]) -> Result<DocumentFile, LoadError> {
         snapshot: Snapshot { document, topology },
         view: container.payload(VIEW).and_then(view::decode),
     })
+}
+
+/// The largest [`FeatureId`](crate::kernel::topo::id::FeatureId) any
+/// [`Recipe`](crate::model::Recipe) in `document` carries, or `None` if it holds
+/// no derived element built from one.
+///
+/// The second half of [`decode`]'s feature-counter cross-check, and the reason
+/// the topology's own walk ([`topo::highest_feature`]) is not the whole answer
+/// since `7.2`: a recipe stores the feature every name a rebuild derives, that
+/// id is **adopted** on load rather than reissued (§4.3.5), and so a counter
+/// behind it produces duplicate [`PersistentName`](crate::kernel::topo::id::PersistentName)s
+/// at the first regeneration — the same silent corruption a counter behind the
+/// topology produces at the first extrude. The bytes are hostile input by
+/// §4.3.3, so "nothing we write does that" is not the standard either half is
+/// held to.
+///
+/// It walks the document through its public accessors and lives here rather than
+/// beside the topology's walk, which is an ownership fact rather than a taste:
+/// `doc.rs` belongs to another row, and nothing about the composition depends on
+/// which file the walk sits in.
+///
+/// **D12 — the extension is a second recipe-bearing chunk.** The call site
+/// composes one `Option<u32>` per chunk with [`Option::max`], so an assembly or
+/// a linked document adds a term there rather than a rule.
+pub(super) fn highest_recipe_feature(document: &Document) -> Option<u32> {
+    document
+        .elements()
+        .filter_map(|(_, element)| element.recipe())
+        .map(|recipe| recipe.feature().get())
+        .max()
 }

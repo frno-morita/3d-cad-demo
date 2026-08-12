@@ -1,4 +1,4 @@
-### F1d — the feature-counter cross-check ignores a recipe's `FeatureId`
+### F1d — the feature-counter cross-check ignores a recipe's `FeatureId` — done 2026-08-12
 
 Filed 2026-08-12 by `tromso.20260812-164737-5c3`, the session that landed `7.2`
 and put the first `FeatureId` into the `DOC ` chunk.

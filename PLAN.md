@@ -1975,7 +1975,18 @@ taken here on the user's decision once `7.1` had landed and released, with the
 row's `deps` and `files` columns updated to record the ordering (`lint` clean).
 The counter check that `7.2` leaves open — `HEAD`'s `next_feature` is
 cross-checked against the topology's names only, never against a recipe's
-`FeatureId` — is filed as `F1d`.
+`FeatureId` — was filed as `F1d` and **closed** on 2026-08-12: `decode` now
+composes the topology's walk with a walk of every recipe in the document
+(`Option::max`, `persist/file.rs#highest_recipe_feature`), so one
+`LoadError::FeatureCounterBehind` — the same variant, the same two numbers —
+covers both halves of the file. The refusal fires on the half that was silent:
+a recipe's feature is *adopted* on load and never reissued (§4.3.5), so a
+counter behind it minted duplicate `PersistentName`s at the very first
+regeneration. The test fixtures now stamp the header the way a real save does
+(`saved()` advances `next_feature` past every feature the snapshot names,
+through the production walks), which is why `parametric()` — whose
+`RECIPE_FEATURE` is deliberately huge — is a document that opens rather than
+one the loader must refuse.
 
 ## Parallel development (multi-agent)
 

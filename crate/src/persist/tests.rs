@@ -59,8 +59,27 @@ fn head() -> Head {
     }
 }
 
+/// [`head`] over `snapshot`, with the feature counter advanced past every
+/// feature the snapshot names — the topology's and every recipe's, through the
+/// same walks [`decode`] cross-checks with, so a fixture cannot drift from the
+/// check.
+///
+/// A real save stamps exactly this (`Head::for_save` reads the session's issuer,
+/// which is monotonic and past everything the session minted), so the counter is
+/// not a fixture detail to be held fixed: [`parametric`]'s `RECIPE_FEATURE` is a
+/// large distinctive number on purpose, and a header frozen at
+/// [`head`]'s literal 9 would make that document unopenable rather than
+/// representative. The fixtures whose features are small — every other one here,
+/// including the frozen v1 fixture's — keep [`head`]'s value untouched and
+/// therefore their bytes.
 fn saved(snapshot: Snapshot) -> DocumentFile {
-    DocumentFile::new(head(), snapshot)
+    let highest = topo::highest_feature(&snapshot.topology)
+        .max(file::highest_recipe_feature(&snapshot.document));
+    let mut head = head();
+    if let Some(highest) = highest {
+        head.next_feature = head.next_feature.max(highest.saturating_add(1));
+    }
+    DocumentFile::new(head, snapshot)
 }
 
 /// The whole-file refusal, for the tests that assert one. [`DocumentFile`] holds
@@ -393,7 +412,8 @@ fn representative() -> Vec<(&'static str, Snapshot)> {
 #[test]
 fn every_representative_document_round_trips() {
     for (name, snapshot) in representative() {
-        let bytes = encode(&saved(snapshot.clone())).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let file = saved(snapshot.clone());
+        let bytes = encode(&file).unwrap_or_else(|e| panic!("{name}: {e}"));
         let back = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
 
         assert_eq!(
@@ -405,7 +425,7 @@ fn every_representative_document_round_trips() {
             "{name}: topology"
         );
         assert_eq!(back.snapshot, snapshot, "{name}");
-        assert_eq!(back.head, head(), "{name}: header");
+        assert_eq!(back.head, file.head, "{name}: header");
     }
 }
 
@@ -637,6 +657,77 @@ fn a_feature_counter_behind_the_file_is_refused() {
     // One past is the boundary, and it loads.
     source.head.next_feature = highest + 1;
     assert!(decode(&encode(&source).expect("a document")).is_ok());
+}
+
+/// The other half of the same corruption (`F1d`). Since `7.2` a **recipe**
+/// carries a [`FeatureId`] as well, and the decoder adopts it verbatim (§4.3.5),
+/// so a counter behind *it* mints duplicate [`PersistentName`]s at the first
+/// regeneration rather than at the first extrude — later, and just as silent.
+/// This fixture's topology is empty, so the recipe is the only thing that can
+/// raise the refusal: before `F1d` the file below loaded clean.
+#[test]
+fn a_recipe_naming_a_spent_feature_is_refused() {
+    let snapshot = parametric();
+    assert!(
+        topo::highest_feature(&snapshot.topology).is_none(),
+        "the fixture must name its feature in the recipe alone, or this proves nothing"
+    );
+
+    // The head is stamped, never the recipe: the id in the file is what every
+    // name a rebuild mints is derived from, so a test that moved it would be
+    // testing a document no session could have produced.
+    let mut source = saved(snapshot);
+    source.head.next_feature = RECIPE_FEATURE;
+    let bytes = encode(&source).expect("a parametric document");
+
+    assert_eq!(
+        refusal(&bytes),
+        LoadError::FeatureCounterBehind {
+            next: RECIPE_FEATURE,
+            found: RECIPE_FEATURE,
+        },
+        "the same refusal the topology's half raises, with the same two numbers"
+    );
+
+    // One past is the boundary, and it loads.
+    source.head.next_feature = RECIPE_FEATURE + 1;
+    assert!(decode(&encode(&source).expect("a parametric document")).is_ok());
+}
+
+/// The two halves **compose** rather than shadow each other: a counter
+/// comfortably past every name the topology holds is still refused when a recipe
+/// names a spent feature. That is the whole shape of the defect `F1d` closed —
+/// the topology arm answering for a file it had only half read.
+#[test]
+fn a_counter_past_the_topology_is_still_refused_by_a_recipe() {
+    let mut snapshot = wall_with_opening();
+    let (curve, _) = snapshot
+        .document
+        .curves()
+        .next()
+        .expect("the fixture draws setting-out curves");
+    snapshot
+        .document
+        .add_derived_element(ElementClass::Wall, the_recipe(curve));
+
+    let in_topology = topo::highest_feature(&snapshot.topology).expect("the fixture is extruded");
+    assert!(
+        in_topology < RECIPE_FEATURE,
+        "the recipe must be the higher of the two, or the composition is untested"
+    );
+
+    let mut source = saved(snapshot);
+    source.head.next_feature = in_topology + 1;
+    let bytes = encode(&source).expect("a document with one derived element");
+
+    assert_eq!(
+        refusal(&bytes),
+        LoadError::FeatureCounterBehind {
+            next: in_topology + 1,
+            found: RECIPE_FEATURE,
+        },
+        "the reported `found` is the largest feature in the file, whichever half holds it"
+    );
 }
 
 // -- the reserved arc ---------------------------------------------------------

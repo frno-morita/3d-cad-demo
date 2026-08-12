@@ -1,0 +1,1 @@
+F1e	9	F1d	crate/src/persist/dump.rs	The dump command still reports the topology-only feature counter: after F1d a file whose recipe names a spent feature prints "next N is past M" and is then refused by decode -- brief in PLAN.d
