@@ -1972,6 +1972,54 @@ reason the workspace model makes moot rather than wrong):
   D75**. The deferral record stands as the reason the stages ran in the order
   they did.
 
+### The orchestration tax — measured 2026-08-12
+
+A user-ordered task-orchestration evaluation (`diffuse.20260812-130308-3b6`,
+run-mode menu; user override, Opus family rather than the Fable-pinned
+`evaluate` agent) measured what the pipeline costs the sessions that use it.
+Sources: `.aurora/stats.d/` at 243 rows and the harness's own database at
+21,330 recorded tool calls.
+
+- **`task.sh` is 20.5 % of every assistant turn this repo has ever taken** —
+  3,726 of 18,187, about $527 at the measured $0.142/turn average. In the 18
+  product sessions since `TOOL-76`, it is 18.6 %, from 11.8 % on a large row
+  (`1.10`) to **47.2 %** on a small one (`4.10`, $1.68). The tax is regressive:
+  it is heaviest on exactly the small rows one-task-per-session produces.
+- **`TOOL-76`'s fusion did not reduce it.** 14.7 `task.sh` calls per product
+  session before, **15.6** after, at 18/18 adoption of `start` and `finish`.
+  It fused the two *fixed* ends (~4 turns); the distribution is dominated by
+  variable calls it did not touch — `lint` 3.28/session, `done` 1.78, `next`
+  1.33, `log` 1.33, `status` 1.22, `claims` 1.11. **The lesson is directional:
+  fuse along the write path, not along the ritual.** Another ritual-end fusion
+  is measured to be worth approximately nothing, and that is the reason
+  `TOOL-98` is shaped as a filing command rather than a bigger `finish`.
+- **98 % of the dependency graph carries no scheduling information**: of 538
+  edges, 529 point at rows that are already done and only nine gate anything;
+  67 % name a row they share a file with. That is `TOOL-96`'s subject, and
+  filing the three rows below demonstrated it live — the first `lint` returned
+  nine findings, every one against a done row, cleared by re-pointing one edge
+  at the most recent owner of the same file.
+
+What is **not** wrong, and should not be re-litigated: claims as board refs
+(D73) recorded zero double-claims in 243 sessions; workspaces (D75) left no
+stranded trees; the `done` gate caught ~24 compile/test failures before they
+reached the integration line; the tool error rate is 0.3 % (73 of 21,330);
+`lint` is 1.9 s and a warm `cargo test` 6.5 s, so latency is nowhere the
+problem. The pipeline's correctness is in good shape; its cost per session is
+what these rows address.
+
+Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
+
+- [ ] `TOOL-96` — `lint`'s overlap check skips pairs where either row is done
+      (promotes `IDEA-209`; deletes the waiver treadmill, 18 → 33 lines in 28
+      hours). Blocked only by `TOOL-95`, a two-comment fix, because both edit
+      `scripts/task.sh`.
+- [ ] `TOOL-97` — a row filed during a session reaches that session's workspace
+      (promotes `IDEA-192`; the defect hit `TOOL-69` and again `PERF-3`, whose
+      session did the unwritten recovery by hand)
+- [ ] `TOOL-98` — `task.sh file <task|idea>`: mint, row, brief and lint in one
+      call; filing costs four turns today
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation
