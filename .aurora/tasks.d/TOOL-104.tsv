@@ -1,0 +1,1 @@
+TOOL-104	9	TOOL-102	scripts/task_selftest.sh	Stub cargo for the done cases testing bash logic, not the cargo legs: 390 real invocations are 33s of the suite 110s, and a stub ASSERTING its argv also catches the missing --all SETUP-3 hit
