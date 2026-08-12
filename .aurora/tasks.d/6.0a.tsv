@@ -1,0 +1,1 @@
+6.0a	9	6.0,5.1,F7b,3.3	crate/src/command/tools/offset.rs,crate/src/command/tools/mod.rs,crate-wasm/src/wasm_api/commands.rs	The Offset command: pick a drawn curve, take a signed distance, and write the result of kernel::ops::offset back as a new DrawnCurve -- the DrawnCurve/PlanarCurve bridge 6.0 deliberately left to the command layer

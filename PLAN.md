@@ -1630,7 +1630,7 @@ point — and **Trim/Extend** for curves. Both are pure 2D curve work over the
 segment-intersection predicate (`0.2b`'s home), need no boolean machinery, and
 become rows when wall tooling first wants them.
 
-- [ ] `6.0` `kernel::ops::offset` — a planar polyline offset by a signed
+- [x] `6.0` `kernel::ops::offset` — a planar polyline offset by a signed
       distance, over `crate/src/kernel/geom/intersect.rs`'s predicates
 - [ ] `6.1` `kernel::ops::subtract` — one planar-faced solid removed from
       another, the phase's head
