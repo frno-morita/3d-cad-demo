@@ -673,14 +673,279 @@ expect_no_claim() { # expect_no_claim <box> <id> <description>
 
 section() { printf '\n%s\n' "$1"; }
 
+# ----------------------------------------------------------------- commit box
+#
+# TOOL-55 (promotes IDEA-163, absorbs IDEA-157, mechanizes D59): the finishing
+# commit is a command, not a recipe. fe095c8 published another agent's
+# half-written file at HEAD eight minutes after a compliant `done`, so the
+# check has to live where the pathspec is built.
+#
+# A THIRD box, and a git repository this time: every case below is about what
+# git ends up holding, which the other two fixtures cannot express. Identity
+# comes from GIT_* environment variables rather than `git config` so the box
+# needs no writable global config and inherits none of the runner's.
+#
+# The BOX ITSELF lives up here, in the prelude, rather than at the top of the
+# chapter that first uses it (TOOL-109). Five chunks share it now, and a chunk
+# is `eval`ed on its own in a sandbox of its own: what an earlier chunk built,
+# `chunk_prologue` has to be able to rebuild. Construction is therefore a
+# FUNCTION, and the helpers that read the box are defined beside it -- the
+# `COMMITBOX: unbound variable` that killed the first attempt at this boundary
+# during TOOL-107 was exactly this code being unreachable from the chunk that
+# needed it.
+
+COMMITBOX="$SANDBOX/commitbox"
+WORKBASE="$SANDBOX/aurora-work"
+
+# The box's git environment, in one place. Global config is pointed at
+# /dev/null and system config is off, so the runner's own ~/.gitconfig --
+# commit signing, hooks, a default branch name, an autocrlf setting -- cannot
+# decide whether these cases pass. The identity has to come from somewhere
+# once global config is gone, so it comes from here rather than from
+# `git config`, which writes a file this suite would then own.
+#
+# NOT a HOME redirect, any more: the workspace/land cases below run the real
+# done gate inside worktrees of this box, and rustup resolves its toolchain
+# through $HOME -- redirecting it made every cargo leg fail with "could not
+# choose a version of cargo to run" (measured). GIT_CONFIG_GLOBAL gives the
+# same git isolation without starving rustup.
+cenv() { # cenv <command...>
+  env -u AURORA_AGENT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    GIT_AUTHOR_NAME=selftest GIT_AUTHOR_EMAIL=selftest@example.invalid \
+    GIT_COMMITTER_NAME=selftest GIT_COMMITTER_EMAIL=selftest@example.invalid \
+    "$@"
+}
+
+# `git -C`, so no case depends on the shell's working directory.
+cgit() { cenv git -C "$COMMITBOX" "$@"; }
+
+# task.sh in the commit box, under that same environment: the `commit` path
+# shells out to `git commit`, and AURORA_AGENT is stripped for IDEA-101's
+# reason -- the agent most likely to run this suite is the one with it set.
+cbox() { # cbox <args...>
+  OUT="$(cenv "$COMMITBOX/scripts/task.sh" "$@" 2>&1)"
+  STATUS=$?
+}
+
+# task.sh from INSIDE a workspace tree: same environment as cbox, different
+# checkout. $1 is the workspace path.
+wbox() { # wbox <workspace-path> <args...>
+  local wp="$1"; shift
+  OUT="$(cenv "$wp/scripts/task.sh" "$@" 2>&1)"
+  STATUS=$?
+}
+
+# `workspace <id>` prints the PATH as its only stdout line, with the notes on
+# stderr -- which is its contract, and cbox's merged capture would interleave
+# them. This variant keeps the streams apart: WS_PATH from stdout, OUT still
+# carrying both for the message assertions.
+wsp() { # wsp <args...> -> WS_PATH, OUT, STATUS
+  local of ef
+  of="$(mktemp "${TMPDIR:-/tmp}/aurora-selftest-out.XXXXXX")"
+  ef="$(mktemp "${TMPDIR:-/tmp}/aurora-selftest-err.XXXXXX")"
+  cenv "$COMMITBOX/scripts/task.sh" "$@" >"$of" 2>"$ef"
+  STATUS=$?
+  WS_PATH="$(head -1 "$of")"
+  OUT="$(cat "$of" "$ef")"
+  rm -f "$of" "$ef"
+}
+
+# The board's single branch tip (the integration line's remote copy).
+btip() {
+  cgit ls-remote board 'refs/heads/*' 2>/dev/null | head -1 | awk '{print $1}'
+}
+
+# What the tip commit touched, one path per line.
+tip_files() { cgit show --name-only --format= HEAD; }
+
+expect_in_tip() { # expect_in_tip <path> <description>
+  if tip_files | grep -qx -- "$1"; then pass "$2"; else
+    OUT="$(tip_files)"; STATUS=0; fail "$2 (not in the tip commit: $1)"
+  fi
+}
+
+expect_not_in_tip() { # expect_not_in_tip <path> <description>
+  if tip_files | grep -qx -- "$1"; then
+    OUT="$(tip_files)"; STATUS=0; fail "$2 (unexpectedly in the tip commit: $1)"
+  else pass "$2"; fi
+}
+
+# Build the box: its tree, its repository, its board remote. Idempotent, so a
+# chunk that calls it after `chunk_prologue` already has is a no-op rather than
+# a second fixture on top of the first.
+install_commitbox() {
+  [[ "$GIT_READY" -eq 1 ]] || return 0
+  [[ -d "$COMMITBOX/.git" ]] && return 0
+
+mkdir -p "$COMMITBOX/scripts" "$COMMITBOX/.aurora/done" "$COMMITBOX/crate/src"
+cp "$SCRIPT_UNDER_TEST" "$COMMITBOX/scripts/task.sh"
+chmod +x "$COMMITBOX/scripts/task.sh"
+
+# One row per case, and two DELIBERATE overlaps (D shares A's file, E shares
+# B's) so a live foreign claim can be held over a file the finishing row also
+# owns -- which is the whole of D59 in one fixture.
+write_task_rows "$COMMITBOX/.aurora" \
+  'A|0|-|crate/src/a.rs|Alpha, the green path' \
+  'B|0|-|crate/src/b.rs|Beta, whose file a live claim also holds' \
+  'C|0|-|crate/src/c.rs|Gamma, finished by another stem' \
+  'D|0|-|crate/src/a.rs|Delta shares Alpha file on purpose' \
+  'E|0|-|crate/src/b.rs|Epsilon shares Beta file on purpose' \
+  'F|0|-|crate/src/f.rs|Phi, finished by its own owner' \
+  'N|0|-|crate/src/new.rs|Nu owns a file that does not exist yet' \
+  'S|0|-|.aurora/waivers|Sigma owns a SHARED doc on purpose' \
+  'Z|0|-|crate/src/z.rs|Zeta, never edited' \
+  'DIR|0|-|crate/src/dir|Delta-dir owns a DIRECTORY git has never seen' \
+  'DL|0|-|crate/src/dir/leaf.rs|Delta-leaf holds one file inside DIR on purpose (TOOL-63)' \
+  'DH|0|-|crate/src/dh|Delta-held owns a directory whose only change is held' \
+  'DHL|0|-|crate/src/dh/held.rs|Delta-held-leaf holds the only changed file inside DH on purpose' \
+  'U|0|-|crate/src/unreadable|Upsilon owns a directory whose new file cannot be added' \
+  'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor' \
+  'BR|0|-|crate/src/br.rs|Rho, whose whole output is a PLAN.d brief (D71)'
+
+for f in a b c f p z; do printf 'original %s\n' "$f" > "$COMMITBOX/crate/src/$f.rs"; done
+printf '# plan\n' > "$COMMITBOX/PLAN.md"
+printf '# sessions -- FROZEN (D68)\n' > "$COMMITBOX/SESSIONS.md"
+printf '# waivers\n' > "$COMMITBOX/.aurora/waivers"
+write_idea_rows "$COMMITBOX/.aurora" 'IDEA-1|open|tester|an idea|-'
+# NO `.cargo/` entry here, deliberately: `workspace` writes its generated
+# .cargo/ as SELF-ignoring (a `*` .gitignore inside it), because a workspace's
+# checkout carries the BASE tip's .gitignore, which may predate the tracked
+# entry. Leaving it out of this fixture is what makes the isolation case below
+# prove the self-ignore actually works -- with it here, the case would pass
+# for the wrong reason. `.citations-fail` is the fixture checker's switch:
+# ignored so that flipping it between cases is not itself a tree change a
+# whole-tree commit picks up.
+printf '%s\n' '.aurora/session/' 'board.git/' 'target/' '.citations-fail' \
+  > "$COMMITBOX/.gitignore"
+# The REAL .gitattributes, taken from beside the script under test for
+# SCRIPT_UNDER_TEST's reason: the union-merge case below asserts what the
+# repo's own file does at a land, not what a copy of it in this suite would.
+# Absent (an older checkout, a bare script under test), the case skips itself.
+ATTRS_UNDER_TEST="$(dirname "$SCRIPT_UNDER_TEST")/../.gitattributes"
+if [[ -f "$ATTRS_UNDER_TEST" ]]; then
+  cp "$ATTRS_UNDER_TEST" "$COMMITBOX/.gitattributes"
+fi
+
+# A REAL green crate, unlike the loose .rs fixtures beside it (none of which
+# lib.rs declares, so cargo never reads them): the workspace/land cases below
+# run the actual done gate and land's REGATE inside worktrees of this box,
+# and both shell out to cargo. Kept dependency-free for the same reason the
+# main fixture crate is.
+cat > "$COMMITBOX/crate/Cargo.toml" <<'EOF'
+[package]
+name = "commitbox-fixture"
+version = "0.0.0"
+edition = "2021"
+publish = false
+EOF
+# ...and the workspace root that makes it reachable the way the real repo's is
+# (SETUP-3): every cargo leg of `done` runs against `$ROOT/Cargo.toml
+# --workspace`, and a worktree of this box with no root manifest would fail the
+# tests leg before any of these cases got to say anything.
+cat > "$COMMITBOX/Cargo.toml" <<'EOF'
+[workspace]
+resolver = "2"
+members = ["crate"]
+EOF
+cat > "$COMMITBOX/crate/src/lib.rs" <<'EOF'
+//! Fixture crate for the commit/workspace/land selftest cases.
+
+pub fn two() -> u32 {
+    2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::two;
+
+    #[test]
+    fn two_is_two() {
+        assert_eq!(two(), 2);
+    }
+}
+EOF
+
+# A stand-in for scripts/check_citations.sh, because `commit` re-runs that leg
+# whenever PLAN.md is in the pathspec (TOOL-58). The real checker needs a real
+# PLAN.md full of real anchors; what these cases assert is what `commit` does
+# with a RED result, so the fixture is a switch: red while `.citations-fail`
+# exists, green otherwise. Tracked with the other fixtures so the green path is
+# the default for every case in this box.
+cat > "$COMMITBOX/scripts/check_citations.sh" <<'EOF'
+#!/usr/bin/env bash
+# Fixture for scripts/task_selftest.sh -- not the real citation checker.
+set -uo pipefail
+box="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -f "$box/.citations-fail" ]]; then
+  echo "PLAN.md:12  FINDING  anchor: crate/src/p.rs#fn gone -- no such literal"
+  exit 1
+fi
+echo "citation check: 0 findings"
+EOF
+chmod +x "$COMMITBOX/scripts/check_citations.sh"
+
+cgit init -q . >/dev/null 2>&1
+cgit add -A >/dev/null 2>&1
+cgit commit -qm "fixtures" >/dev/null 2>&1
+# The box's own board (D73): `commit` reads live claims for the D59 held-path
+# drop, and the neighbour claims these cases hold are refs now.
+git init --quiet --bare "$COMMITBOX/board.git"
+cgit remote add board "$COMMITBOX/board.git"
+return 0
+}
+
+# The one thing the COMMIT chapter leaves behind that the chapters after it
+# read: the row BR's brief, tracked, under the box's own PLAN.d directory. The
+# commit chapter's brief-only case creates it (D71), and the union-merge case
+# two chapters later appends to it from two workspaces at once -- which needs
+# it to exist in their checkouts. Re-established here, and here only, because a
+# chunk that starts at the workspaces chapter never ran the case that wrote it.
+install_commitbox_brief() {
+  [[ "$GIT_READY" -eq 1 ]] || return 0
+  [[ -f "$COMMITBOX/PLAN.d/BR.md" ]] && return 0
+  mkdir -p "$COMMITBOX/PLAN.d"
+  printf '### BR -- a brief with an anchor\n' > "$COMMITBOX/PLAN.d/BR.md"
+  cgit add -A >/dev/null 2>&1
+  cgit commit -qm "BR: brief shipped" >/dev/null 2>&1
+  return 0
+}
+
+# The soak chapter opens by CLEARING the telemetry every chapter above it
+# accumulated, and asserts the clear reported a count -- which is the success
+# side of the confirmation guard, and the only place that side is proved. Run
+# as a chunk of its own there is nothing on the board to clear and the command
+# correctly says so instead, so the prologue puts events back. Blobs, not gate
+# runs: what the case reads is the COUNT, and the soak's own assertions further
+# down read only the events its ten agents write after the clear.
+seed_commitbox_events() {
+  [[ "$GIT_READY" -eq 1 ]] || return 0
+  local n
+  for n in 1 2 3; do
+    seed_ref "$COMMITBOX" "stats/done/prologue-$n" \
+      "kind: done" "task: PRO$n" "result: green" "leg: -"
+  done
+  return 0
+}
+
 # ------------------------------------------------------------------ the chunks
 #
 # The suite below is cut into CHUNKS, and by default they run at the same time
-# (TOOL-107). One sequential pass costs 119.9s on a twelve-core machine, and
-# `done` runs this file for every row that owns a shell script (task.sh's
-# selftest leg) -- which is every row that touches the coordination tooling, the
-# current head of the board. Two minutes per gate, times a re-run for every red,
-# is what made the tooling rows expensive to work on.
+# (TOOL-107). `done` runs this file for every row that owns a shell script
+# (task.sh's selftest leg) -- which is every row that touches the coordination
+# tooling, the current head of the board -- so its wall time is paid again for
+# every red, by the agent least able to afford the round trip. Measured on a
+# twelve-core machine:
+#
+#   sequential (--jobs 1)   95.5s   the reference, and still what --jobs 1 runs
+#   8 chunks  (TOOL-107)    35.6s   chunk 8 alone was 35s of it
+#   11 chunks (TOOL-109)    24.1s   the commit-box chapter cut into five
+#
+# The floor now is the workspaces+landing chapter, which is 16.1s run on its own
+# and inflates to ~24s beside ten other chunks. It is ONE chunk because its
+# telemetry section reads back the events every case above it produced, so a
+# boundary inside it would have to seed those events instead of earning them --
+# which is the assertion, not the fixture. Splitting it needs that chapter
+# rethought, not another marker.
 #
 # A chunk is the text between two `# @chunk` marker lines, bounded by
 # `# @body-start` and `# @summary`. A worker is this same file re-executed with
@@ -699,8 +964,11 @@ section() { printf '\n%s\n' "$1"; }
 #      now. `--jobs 1 --lint-chunks` asserts this for every chunk.
 #   2. State an earlier chunk establishes must be re-established by
 #      `chunk_prologue`, which is the honest list of what crosses a boundary.
-#      Keep it short: a boundary that needs much more than the citations fixture
-#      is a boundary in the wrong place.
+#      Keep it FIXTURE, never assertion: a prologue may build the box a chapter
+#      works in, and may not perform the act a case downstream is there to
+#      prove. When re-establishing a boundary's state starts needing the second
+#      kind, the boundary is in the wrong place -- say so and leave it uncut
+#      (TOOL-109, which left the workspaces chapter whole for exactly that).
 #   3. `--jobs 1` runs the file top to bottom, inline, exactly as it did before
 #      any of this existed -- no eval, no workers, no reassembly. It is the
 #      answer to "is the parallel result real?", and the two must agree check
@@ -722,12 +990,56 @@ chunk_text() { # chunk_text <n>  -- the lines of chunk n, 1-based
   sed -n "$(( CHUNK_BOUNDS[n - 1] + 1 )),$(( CHUNK_BOUNDS[n] - 1 ))p" "$SELF"
 }
 
-# What an earlier chunk would have left behind. The ONLY entry so far: the
-# citations checker and its fixture PLAN.md, installed at the top of chunk 2
-# because the chunk-1 assertions about `show` need a sandbox with no PLAN.md in
-# it. Every chunk after that runs `done`, and `done` runs the checker.
+# Which chunk holds a given line of the suite, by ANCHOR rather than by number
+# (TOOL-109). `chunk_prologue` has to name the chunks it seeds, and naming them
+# `9`, `10`, `11` would mean that inserting one `# @chunk` marker anywhere above
+# silently re-points every arm at the wrong chapter -- a failure that shows up
+# as an unrelated case going red. The anchors are section headers, which are
+# unique and which nobody renames without reading the case.
+chunk_holding() { # chunk_holding <fixed-string>  -> chunk number, or 0
+  local ln n
+  # Searched from `# @body-start` DOWN, never from the top of the file: the
+  # caller below passes these anchors as string literals, so a plain grep finds
+  # `chunk_prologue`'s own source first and every arm resolves to chunk 0 --
+  # measured, as 205 red checks in chapters whose fixture was never built.
+  ln="$(awk -v pat="$1" -v from="${CHUNK_BOUNDS[0]}" \
+    'NR > from && index($0, pat) { print NR; exit }' "$SELF")"
+  [[ -n "$ln" ]] || { echo 0; return 0; }
+  for (( n = 1; n <= CHUNK_COUNT; n++ )); do
+    if [[ "$ln" -gt "${CHUNK_BOUNDS[n - 1]}" && "$ln" -lt "${CHUNK_BOUNDS[n]}" ]]; then
+      echo "$n"; return 0
+    fi
+  done
+  echo 0
+}
+
+# What an earlier chunk would have left behind, and the honest list of what
+# crosses a boundary:
+#
+#   every chunk but the first  the citations checker and its fixture PLAN.md,
+#     installed at the top of chunk 2 because the chunk-1 assertions about
+#     `show` need a sandbox with no PLAN.md in it. Every chunk after that runs
+#     `done`, and `done` runs the checker.
+#   the three commit-box chapters  the box itself (TOOL-109). It is built by
+#     the commit chapter in a sequential run and by this function otherwise --
+#     one function call, because the construction was hoisted into
+#     `install_commitbox` for exactly this.
+#   the workspaces chapter  plus the tracked PLAN.d brief its union-merge case
+#     appends to, which the commit chapter's own BR case is what creates.
+#   the soak chapter  plus telemetry events for its opening `events clear` to
+#     report a count for. The soak reads only the events its own ten agents
+#     write, after that clear.
 chunk_prologue() { # chunk_prologue <n>
-  [[ "$1" -gt 1 ]] && install_citations_fixture
+  local n="$1" c_ws c_soak c_fused
+  [[ "$n" -gt 1 ]] && install_citations_fixture
+  c_ws="$(chunk_holding 'section "workspace: created detached at the board tip')"
+  c_soak="$(chunk_holding 'section "workspace: TWENTY at once')"
+  c_fused="$(chunk_holding 'section "start/finish (TOOL-76)')"
+  case "$n" in
+    "$c_ws"|"$c_soak"|"$c_fused") install_commitbox ;;
+  esac
+  [[ "$n" == "$c_ws" ]] && install_commitbox_brief
+  [[ "$n" == "$c_soak" ]] && seed_commitbox_events
   return 0
 }
 
@@ -766,17 +1078,20 @@ if [[ "$JOBS" -gt 1 && "$CHUNK_COUNT" -gt 1 ]]; then
   echo "chunks: $CHUNK_COUNT, up to $JOBS at once"
   CHUNK_DIR="$SANDBOX/chunks"
   mkdir -p "$CHUNK_DIR"
-  CHUNK_BATCH=()
+  # A POOL, not batches (TOOL-109). The loop here used to launch $JOBS workers
+  # and then wait for ALL of them before launching any of the next $JOBS, so a
+  # single slow chunk left every other worker idle until it finished. Measured
+  # on the eleven chunks below, whose longest is 16s: `--jobs 6` took 33.1s
+  # batched, against 24.2s for the same work with every chunk started at once.
+  # A free slot is waited for by polling the job table rather than with
+  # `wait -n`, which needs bash 4.3 -- the granularity is 50ms against chunks
+  # that run for seconds, and it costs no version branch to get wrong.
   for _n in $(seq 1 "$CHUNK_COUNT"); do
+    while [[ "$(jobs -rp | grep -c '')" -ge "$JOBS" ]]; do sleep 0.05; done
     SELFTEST_CHUNK="$_n" SELFTEST_COUNTS="$CHUNK_DIR/$_n.counts" \
       bash "$SELF" "$SCRIPT_UNDER_TEST" > "$CHUNK_DIR/$_n.out" 2>&1 &
-    CHUNK_BATCH+=("$!")
-    if [[ "${#CHUNK_BATCH[@]}" -ge "$JOBS" ]]; then
-      for _p in "${CHUNK_BATCH[@]}"; do wait "$_p"; done
-      CHUNK_BATCH=()
-    fi
   done
-  for _p in "${CHUNK_BATCH[@]}"; do wait "$_p"; done
+  wait
 
   CHUNK_SECS=""
   for _n in $(seq 1 "$CHUNK_COUNT"); do
@@ -4463,17 +4778,11 @@ fi
 
 # ----------------------------------------------------------------- commit box
 #
-# TOOL-55 (promotes IDEA-163, absorbs IDEA-157, mechanizes D59): the finishing
-# commit is a command, not a recipe. fe095c8 published another agent's
-# half-written file at HEAD eight minutes after a compliant `done`, so the
-# check has to live where the pathspec is built.
-#
-# A THIRD box, and a git repository this time: every case here is about what
-# git ends up holding, which the other two fixtures cannot express. Identity
-# comes from GIT_* environment variables rather than `git config` so the box
-# needs no writable global config and inherits none of the runner's.
-
-COMMITBOX="$SANDBOX/commitbox"
+# The box itself -- its tree, its repository, its board remote -- is built by
+# `install_commitbox` up in the prelude (TOOL-109). It used to be built right
+# here, inline, which is what pinned this whole 33s chapter into ONE chunk:
+# the four chapters below are chunks of their own now, and a chunk that starts
+# at one of them has to be able to rebuild the box from `chunk_prologue`.
 
 if [[ "$GIT_READY" -eq 0 ]]; then
   section "commit: SKIPPED -- git is not installed, so nothing here can run"
@@ -4482,165 +4791,7 @@ fi
 
 if [[ "$GIT_READY" -eq 1 ]]; then
 
-mkdir -p "$COMMITBOX/scripts" "$COMMITBOX/.aurora/done" "$COMMITBOX/crate/src"
-cp "$SCRIPT_UNDER_TEST" "$COMMITBOX/scripts/task.sh"
-chmod +x "$COMMITBOX/scripts/task.sh"
-
-# One row per case, and two DELIBERATE overlaps (D shares A's file, E shares
-# B's) so a live foreign claim can be held over a file the finishing row also
-# owns -- which is the whole of D59 in one fixture.
-write_task_rows "$COMMITBOX/.aurora" \
-  'A|0|-|crate/src/a.rs|Alpha, the green path' \
-  'B|0|-|crate/src/b.rs|Beta, whose file a live claim also holds' \
-  'C|0|-|crate/src/c.rs|Gamma, finished by another stem' \
-  'D|0|-|crate/src/a.rs|Delta shares Alpha file on purpose' \
-  'E|0|-|crate/src/b.rs|Epsilon shares Beta file on purpose' \
-  'F|0|-|crate/src/f.rs|Phi, finished by its own owner' \
-  'N|0|-|crate/src/new.rs|Nu owns a file that does not exist yet' \
-  'S|0|-|.aurora/waivers|Sigma owns a SHARED doc on purpose' \
-  'Z|0|-|crate/src/z.rs|Zeta, never edited' \
-  'DIR|0|-|crate/src/dir|Delta-dir owns a DIRECTORY git has never seen' \
-  'DL|0|-|crate/src/dir/leaf.rs|Delta-leaf holds one file inside DIR on purpose (TOOL-63)' \
-  'DH|0|-|crate/src/dh|Delta-held owns a directory whose only change is held' \
-  'DHL|0|-|crate/src/dh/held.rs|Delta-held-leaf holds the only changed file inside DH on purpose' \
-  'U|0|-|crate/src/unreadable|Upsilon owns a directory whose new file cannot be added' \
-  'P|0|-|crate/src/p.rs|Pi, whose write-up breaks a PLAN.md anchor' \
-  'BR|0|-|crate/src/br.rs|Rho, whose whole output is a PLAN.d brief (D71)'
-
-for f in a b c f p z; do printf 'original %s\n' "$f" > "$COMMITBOX/crate/src/$f.rs"; done
-printf '# plan\n' > "$COMMITBOX/PLAN.md"
-printf '# sessions -- FROZEN (D68)\n' > "$COMMITBOX/SESSIONS.md"
-printf '# waivers\n' > "$COMMITBOX/.aurora/waivers"
-write_idea_rows "$COMMITBOX/.aurora" 'IDEA-1|open|tester|an idea|-'
-# NO `.cargo/` entry here, deliberately: `workspace` writes its generated
-# .cargo/ as SELF-ignoring (a `*` .gitignore inside it), because a workspace's
-# checkout carries the BASE tip's .gitignore, which may predate the tracked
-# entry. Leaving it out of this fixture is what makes the isolation case below
-# prove the self-ignore actually works -- with it here, the case would pass
-# for the wrong reason. `.citations-fail` is the fixture checker's switch:
-# ignored so that flipping it between cases is not itself a tree change a
-# whole-tree commit picks up.
-printf '%s\n' '.aurora/session/' 'board.git/' 'target/' '.citations-fail' \
-  > "$COMMITBOX/.gitignore"
-# The REAL .gitattributes, taken from beside the script under test for
-# SCRIPT_UNDER_TEST's reason: the union-merge case below asserts what the
-# repo's own file does at a land, not what a copy of it in this suite would.
-# Absent (an older checkout, a bare script under test), the case skips itself.
-ATTRS_UNDER_TEST="$(dirname "$SCRIPT_UNDER_TEST")/../.gitattributes"
-if [[ -f "$ATTRS_UNDER_TEST" ]]; then
-  cp "$ATTRS_UNDER_TEST" "$COMMITBOX/.gitattributes"
-fi
-
-# A REAL green crate, unlike the loose .rs fixtures beside it (none of which
-# lib.rs declares, so cargo never reads them): the workspace/land cases below
-# run the actual done gate and land's REGATE inside worktrees of this box,
-# and both shell out to cargo. Kept dependency-free for the same reason the
-# main fixture crate is.
-cat > "$COMMITBOX/crate/Cargo.toml" <<'EOF'
-[package]
-name = "commitbox-fixture"
-version = "0.0.0"
-edition = "2021"
-publish = false
-EOF
-# ...and the workspace root that makes it reachable the way the real repo's is
-# (SETUP-3): every cargo leg of `done` runs against `$ROOT/Cargo.toml
-# --workspace`, and a worktree of this box with no root manifest would fail the
-# tests leg before any of these cases got to say anything.
-cat > "$COMMITBOX/Cargo.toml" <<'EOF'
-[workspace]
-resolver = "2"
-members = ["crate"]
-EOF
-cat > "$COMMITBOX/crate/src/lib.rs" <<'EOF'
-//! Fixture crate for the commit/workspace/land selftest cases.
-
-pub fn two() -> u32 {
-    2
-}
-
-#[cfg(test)]
-mod tests {
-    use super::two;
-
-    #[test]
-    fn two_is_two() {
-        assert_eq!(two(), 2);
-    }
-}
-EOF
-
-# A stand-in for scripts/check_citations.sh, because `commit` re-runs that leg
-# whenever PLAN.md is in the pathspec (TOOL-58). The real checker needs a real
-# PLAN.md full of real anchors; what these cases assert is what `commit` does
-# with a RED result, so the fixture is a switch: red while `.citations-fail`
-# exists, green otherwise. Tracked with the other fixtures so the green path is
-# the default for every case in this box.
-cat > "$COMMITBOX/scripts/check_citations.sh" <<'EOF'
-#!/usr/bin/env bash
-# Fixture for scripts/task_selftest.sh -- not the real citation checker.
-set -uo pipefail
-box="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ -f "$box/.citations-fail" ]]; then
-  echo "PLAN.md:12  FINDING  anchor: crate/src/p.rs#fn gone -- no such literal"
-  exit 1
-fi
-echo "citation check: 0 findings"
-EOF
-chmod +x "$COMMITBOX/scripts/check_citations.sh"
-
-# The box's git environment, in one place. Global config is pointed at
-# /dev/null and system config is off, so the runner's own ~/.gitconfig --
-# commit signing, hooks, a default branch name, an autocrlf setting -- cannot
-# decide whether these cases pass. The identity has to come from somewhere
-# once global config is gone, so it comes from here rather than from
-# `git config`, which writes a file this suite would then own.
-#
-# NOT a HOME redirect, any more: the workspace/land cases below run the real
-# done gate inside worktrees of this box, and rustup resolves its toolchain
-# through $HOME -- redirecting it made every cargo leg fail with "could not
-# choose a version of cargo to run" (measured). GIT_CONFIG_GLOBAL gives the
-# same git isolation without starving rustup.
-cenv() { # cenv <command...>
-  env -u AURORA_AGENT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-    GIT_AUTHOR_NAME=selftest GIT_AUTHOR_EMAIL=selftest@example.invalid \
-    GIT_COMMITTER_NAME=selftest GIT_COMMITTER_EMAIL=selftest@example.invalid \
-    "$@"
-}
-
-# `git -C`, so no case depends on the shell's working directory.
-cgit() { cenv git -C "$COMMITBOX" "$@"; }
-
-# task.sh in the commit box, under that same environment: the `commit` path
-# shells out to `git commit`, and AURORA_AGENT is stripped for IDEA-101's
-# reason -- the agent most likely to run this suite is the one with it set.
-cbox() { # cbox <args...>
-  OUT="$(cenv "$COMMITBOX/scripts/task.sh" "$@" 2>&1)"
-  STATUS=$?
-}
-
-# What the tip commit touched, one path per line.
-tip_files() { cgit show --name-only --format= HEAD; }
-
-expect_in_tip() { # expect_in_tip <path> <description>
-  if tip_files | grep -qx -- "$1"; then pass "$2"; else
-    OUT="$(tip_files)"; STATUS=0; fail "$2 (not in the tip commit: $1)"
-  fi
-}
-
-expect_not_in_tip() { # expect_not_in_tip <path> <description>
-  if tip_files | grep -qx -- "$1"; then
-    OUT="$(tip_files)"; STATUS=0; fail "$2 (unexpectedly in the tip commit: $1)"
-  else pass "$2"; fi
-}
-
-cgit init -q . >/dev/null 2>&1
-cgit add -A >/dev/null 2>&1
-cgit commit -qm "fixtures" >/dev/null 2>&1
-# The box's own board (D73): `commit` reads live claims for the D59 held-path
-# drop, and the neighbour claims these cases hold are refs now.
-git init --quiet --bare "$COMMITBOX/board.git"
-cgit remote add board "$COMMITBOX/board.git"
+install_commitbox
 
 section "commit: usage errors refuse before touching the repository"
 
@@ -4776,11 +4927,14 @@ expect_in_tip "crate/src/z.rs" "and the work is at HEAD"
 
 fi  # git available
 
-# NOT a chunk boundary, though the shape here allows one: everything below
-# builds on the commit box the chapter above set up -- its repository, its
-# board, its landed commits and the cbox/cgit/wbox helpers. Cutting here needs
-# that setup hoisted into a `chunk_prologue` arm first, and it is the one place
-# left where the critical path could still be halved (TOOL-107).
+# @chunk
+
+# THE boundary TOOL-107 could not cut, and TOOL-109 did: everything below
+# builds on the commit box the chapter above set up, so the cut needed that
+# construction hoisted into `install_commitbox` and called from
+# `chunk_prologue` -- which is where it lives now. The chapter that follows is
+# the longest single stretch left in the file, and it used to run AFTER the
+# commit chapter rather than beside it.
 if [[ "$GIT_READY" -eq 1 ]]; then
 
 # ------------------------------------------------- workspaces + landing (D75)
@@ -4790,36 +4944,6 @@ if [[ "$GIT_READY" -eq 1 ]]; then
 # claim released at land), the landing race with its rebase-and-regate, the
 # conflict refusal, removal guards, and the primary's sync. The box's crate is
 # REAL and green, so `done` and land's regate run the actual gate.
-
-# task.sh from INSIDE a workspace tree: same environment as cbox, different
-# checkout. $1 is the workspace path.
-wbox() { # wbox <workspace-path> <args...>
-  local wp="$1"; shift
-  OUT="$(cenv "$wp/scripts/task.sh" "$@" 2>&1)"
-  STATUS=$?
-}
-
-# `workspace <id>` prints the PATH as its only stdout line, with the notes on
-# stderr -- which is its contract, and cbox's merged capture would interleave
-# them. This variant keeps the streams apart: WS_PATH from stdout, OUT still
-# carrying both for the message assertions.
-wsp() { # wsp <args...> -> WS_PATH, OUT, STATUS
-  local of ef
-  of="$(mktemp "${TMPDIR:-/tmp}/aurora-selftest-out.XXXXXX")"
-  ef="$(mktemp "${TMPDIR:-/tmp}/aurora-selftest-err.XXXXXX")"
-  cenv "$COMMITBOX/scripts/task.sh" "$@" >"$of" 2>"$ef"
-  STATUS=$?
-  WS_PATH="$(head -1 "$of")"
-  OUT="$(cat "$of" "$ef")"
-  rm -f "$of" "$ef"
-}
-
-# The board's single branch tip (the integration line's remote copy).
-btip() {
-  cgit ls-remote board 'refs/heads/*' 2>/dev/null | head -1 | awk '{print $1}'
-}
-
-WORKBASE="$SANDBOX/aurora-work"
 
 section "workspace: created detached at the board tip, its build cache its"
 echo    "own, idempotent on re-run (D75)"
@@ -5374,6 +5498,16 @@ for wsp in "$WS_F" "$WS_U" "$WS_D" "$WS_E" "$WS_S" "$WS_Z"; do
   cgit worktree remove --force "$wsp" >/dev/null 2>&1 || true
 done
 
+fi  # git available
+
+# @chunk
+
+# A chunk of its own (TOOL-109): the twenty-workspace acceptance and the
+# ten-agent land soak are the two heaviest stretches left, they need no state
+# from the chapter above beyond the box itself, and the soak deliberately
+# clears the telemetry before reading it back.
+if [[ "$GIT_READY" -eq 1 ]]; then
+
 section "workspace: TWENTY at once (the Stage B acceptance count) -- each"
 echo    "created in well under a second, each isolated by construction"
 
@@ -5521,6 +5655,14 @@ else
 fi
 # The measured numbers, in the transcript where the ledger can quote them.
 printf '%s\n' "$OUT" | awk '/^(done|land):/ {print "        soak  " $0}'
+
+fi  # git available
+
+# @chunk
+
+# A chunk of its own (TOOL-109): the fusion cases build their own fixture rows
+# on a fresh commit box and share nothing with the soak above but the box.
+if [[ "$GIT_READY" -eq 1 ]]; then
 
 # ---------------------------------------------- the fused ritual (TOOL-76)
 #

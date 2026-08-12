@@ -2229,6 +2229,28 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       chunk that could not be cut — commit box through the ten-agent land soak,
       33 s of the 35 — and the seam where a future row cuts it is commented in
       place.
+- [x] `TOOL-109` — cut that last chunk (the seam `TOOL-107` commented in place).
+      **Done 2026-08-12**: **35.6 s → 24.1 s**, same 1200 checks, same two-mode
+      acceptance — a sequential and a parallel transcript identical line for
+      line bar the soak's two contention-dependent numbers. The commit box's
+      construction is a prelude function (`install_commitbox`) with its
+      `cbox`/`cgit`/`wbox`/`wsp`/`btip` helpers beside it, so `chunk_prologue`
+      can rebuild it; the 35 s chapter is now five chunks — commit, workspaces
+      + landing, twenty-workspace + soak, and the fused ritual — at 3/24/18/5 s
+      under load. Two things the row learned rather than assumed. *The
+      dispatcher was batching*: it launched `$JOBS` workers then waited for
+      **all** of them before launching any of the next, so one slow chunk idled
+      every other worker; it is a pool now, worth 33.1 s → 28.0 s at
+      `--jobs 6`. *A shared cargo target dir for the fixture crate was measured
+      and REJECTED* — it looked like 16.3 s → 9.9 s until the run was read: that
+      run had 110 red checks and was fast because it skipped the work. Honestly
+      re-measured it is 16.1 s against 16.3 s, noise, and the complexity was
+      reverted. The floor is now the workspaces + landing chapter: 16.1 s alone,
+      ~24 s beside ten neighbours, and ONE chunk because its telemetry section
+      reads back events every case above it produced — a boundary inside it
+      would have to seed those events instead of earning them, which is the
+      assertion, not the fixture. `chunk_prologue`'s rule is written down that
+      way now: fixture, never assertion.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
