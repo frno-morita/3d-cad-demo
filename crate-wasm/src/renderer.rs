@@ -101,6 +101,24 @@ const INITIAL_OVERLAY_CAPACITY: u64 = 4_096;
 /// the layout table rather than from `size_of` a second time (`TOOL-24`).
 const LINE_VERTEX_SIZE: u64 = OVERLAY_VERTEX_LAYOUT.stride;
 
+/// What one half of the overlay was last **copied into the buffer** from
+/// (`PERF-4`): the key its producers composed it under, and the vertex offset it
+/// was written at.
+///
+/// The offset is half of the key because the two halves share one buffer. The
+/// camera-dependent half is written after the camera-free one, so a document
+/// edit that changes how many wireframe vertices there are *moves* the
+/// camera-dependent half without changing a single one of its lines — and
+/// unchanged lines at a new offset are still a copy that is owed. Keying the
+/// upload on `(key, base)` is what makes that case impossible to forget; keying
+/// it on the key alone would leave the gumball drawn from whatever the previous
+/// tenant of those vertices was.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OverlaySpan {
+    key: OverlayKey,
+    base: u64,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
@@ -131,26 +149,55 @@ pub struct Renderer {
     /// One persistent, growable vertex buffer for every overlay line in the
     /// frame — never a buffer per frame, which would allocate 60 times a second
     /// and leave the driver to reclaim them.
+    ///
+    /// **Two halves share it, in the order [`Renderer::render`] uploads them**
+    /// (`PERF-4`): the camera-free half first, from vertex 0, and the
+    /// camera-dependent half straight after it. See
+    /// [`Renderer::overlay_model`].
     overlay_buffer: wgpu::Buffer,
-    /// Capacity of `overlay_buffer`, in vertices.
+    /// Capacity of `overlay_buffer`, in vertices — both halves together.
     overlay_capacity: u64,
 
-    /// Overlay lines for the next frame. Callers `clear()` and refill this each
-    /// frame; `render` uploads whatever it finds. Public because the producers
-    /// (tool previews, selection, the gumball) live outside the renderer.
-    pub overlay: OverlayLines,
+    /// Overlay lines that **no camera field is an input to** (`PERF-4`): the
+    /// wireframe, the selection outline and the document's drawn curves.
+    ///
+    /// Callers `clear()` and refill this when its own key moves; `render`
+    /// uploads whatever it finds. Public because the producers live outside the
+    /// renderer.
+    ///
+    /// **Which half a producer writes into is decided by
+    /// `wasm_api/draw.rs#rebuild_overlay`, and it is the same split as the two
+    /// keys below.** A producer in this half that started reading the camera
+    /// would freeze on screen while the camera moved — that is what the split
+    /// costs, and why the assignment is stated at both ends.
+    pub overlay_model: OverlayLines,
+    /// Overlay lines that **are** a function of the camera (`PERF-4`): the snap
+    /// marker and the rubber band, and the gumball — both sized or oriented in
+    /// screen pixels, so an orbit redraws them and nothing else.
+    ///
+    /// Small and bounded by construction (one marker, one widget), which is
+    /// what makes rebuilding it every camera frame cheap enough to be the
+    /// default.
+    pub overlay_session: OverlayLines,
 
-    /// What the lines now in [`Renderer::overlay`] were produced from, written
-    /// by the producers' caller (`PERF-1`). Public for the same reason
-    /// `overlay` is: composition lives at the boundary, and this is the
+    /// What the lines now in [`Renderer::overlay_model`] were produced from,
+    /// written by the producers' caller (`PERF-1`). Public for the same reason
+    /// the lines are: composition lives at the boundary, and this is the
     /// composition's record of its own last frame.
-    pub overlay_built: FrameCache<OverlayKey>,
-    /// What was last copied into `overlay_buffer`. A second cache over the same
-    /// key rather than a flag beside the first, because the two costs are
-    /// independent: a rebuild that produced identical lines still has to be
-    /// uploaded if a capacity growth threw the buffer away, and an unchanged
-    /// overlay must not be copied again just because a frame ran.
-    overlay_uploaded: FrameCache<OverlayKey>,
+    pub overlay_model_built: FrameCache<OverlayKey>,
+    /// The same record for [`Renderer::overlay_session`] (`PERF-4`). Two
+    /// records rather than one because the two halves are rebuilt
+    /// independently, which is the whole of what this row buys.
+    pub overlay_session_built: FrameCache<OverlayKey>,
+    /// What was last copied into `overlay_buffer` for the camera-free half. A
+    /// second cache over the same key rather than a flag beside the first,
+    /// because the two costs are independent: a rebuild that produced identical
+    /// lines still has to be uploaded if a capacity growth threw the buffer
+    /// away, and an unchanged overlay must not be copied again just because a
+    /// frame ran.
+    overlay_model_uploaded: FrameCache<OverlaySpan>,
+    /// The same, for the camera-dependent half.
+    overlay_session_uploaded: FrameCache<OverlaySpan>,
     /// What the per-object uniform slots were last written from (`PERF-1`).
     /// Every value in them is derived from the scene's objects and the render
     /// origin, so when neither moved the whole write loop is skippable.
@@ -436,9 +483,12 @@ impl Renderer {
             object_capacity: INITIAL_OBJECT_CAPACITY,
             overlay_buffer,
             overlay_capacity: INITIAL_OVERLAY_CAPACITY,
-            overlay: OverlayLines::new(),
-            overlay_built: FrameCache::new(),
-            overlay_uploaded: FrameCache::new(),
+            overlay_model: OverlayLines::new(),
+            overlay_session: OverlayLines::new(),
+            overlay_model_built: FrameCache::new(),
+            overlay_session_built: FrameCache::new(),
+            overlay_model_uploaded: FrameCache::new(),
+            overlay_session_uploaded: FrameCache::new(),
             object_uniforms: FrameCache::new(),
             ground,
         })
@@ -502,8 +552,61 @@ impl Renderer {
         let capacity = needed.next_power_of_two();
         self.overlay_buffer = create_overlay_buffer(&self.device, capacity);
         self.overlay_capacity = capacity;
-        // A fresh buffer holds no lines; see `ensure_object_capacity`.
-        self.overlay_uploaded.invalidate();
+        // A fresh buffer holds no lines; see `ensure_object_capacity`. Both
+        // halves live in it, so both records are void — the growth is the one
+        // event neither key can see.
+        self.overlay_model_uploaded.invalidate();
+        self.overlay_session_uploaded.invalidate();
+    }
+
+    /// Copy one half of the overlay into `buffer` at `base`, unless exactly
+    /// those lines are already there at exactly that offset (`PERF-1`,
+    /// `PERF-4`).
+    ///
+    /// The two depth classes go in back to back, so the caller can draw each as
+    /// one contiguous range. `built` is the producers' own record of what they
+    /// last composed; `None` means nothing has claimed a key for these lines,
+    /// and an unkeyed half is uploaded every frame rather than trusted.
+    ///
+    /// A free function over the four fields it needs, rather than a method:
+    /// `render` holds `&mut self` and the caches, the queue and the lines are
+    /// disjoint fields of it.
+    fn upload_overlay_half(
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+        lines: &OverlayLines,
+        base: u64,
+        built: &FrameCache<OverlayKey>,
+        uploaded: &mut FrameCache<OverlaySpan>,
+    ) {
+        let span = built.current().map(|key| OverlaySpan { key, base });
+        if let Some(span) = span {
+            if !uploaded.needs_work(&span) {
+                // The buffer is persistent: these vertices are still the ones
+                // this key produced, at this offset.
+                return;
+            }
+        }
+        let tested = lines.depth_tested();
+        if !tested.is_empty() {
+            queue.write_buffer(
+                buffer,
+                base * LINE_VERTEX_SIZE,
+                bytemuck::cast_slice(tested),
+            );
+        }
+        let on_top = lines.on_top();
+        if !on_top.is_empty() {
+            queue.write_buffer(
+                buffer,
+                (base + tested.len() as u64) * LINE_VERTEX_SIZE,
+                bytemuck::cast_slice(on_top),
+            );
+        }
+        match span {
+            Some(span) => uploaded.done(span),
+            None => uploaded.invalidate(),
+        }
     }
 
     /// Draw one frame, with `origin` the render origin its vertex data was
@@ -597,42 +700,44 @@ impl Renderer {
             self.object_uniforms.done(uniform_key);
         }
 
-        // Overlay lines, rewritten into the persistent buffer. The two depth
-        // classes go in back to back so each is one contiguous draw range.
+        // Overlay lines, rewritten into the persistent buffer — **one half at a
+        // time** (`PERF-4`). The camera-free half occupies the front of the
+        // buffer and the camera-dependent half follows it, each with its two
+        // depth classes back to back, which is what leaves every class one
+        // contiguous draw range below.
         //
         // Skipped on the same principle as the uniforms above: the buffer keeps
         // what it was given, so the copy is owed only when the lines differ from
-        // the ones already there. `overlay_built` is the producers' own record
-        // of what they last composed (`rebuild_overlay`); `None` means nothing
-        // has claimed a key for these lines, and an unkeyed overlay is uploaded
-        // every frame rather than trusted.
-        let overlay_tested = self.overlay.depth_tested().len() as u64;
-        let overlay_on_top = self.overlay.on_top().len() as u64;
-        self.ensure_overlay_capacity(overlay_tested + overlay_on_top);
-        let overlay_stale = match self.overlay_built.current() {
-            Some(key) => self.overlay_uploaded.needs_work(&key),
-            None => true,
-        };
-        if overlay_stale {
-            if overlay_tested > 0 {
-                self.queue.write_buffer(
-                    &self.overlay_buffer,
-                    0,
-                    bytemuck::cast_slice(self.overlay.depth_tested()),
-                );
-            }
-            if overlay_on_top > 0 {
-                self.queue.write_buffer(
-                    &self.overlay_buffer,
-                    overlay_tested * LINE_VERTEX_SIZE,
-                    bytemuck::cast_slice(self.overlay.on_top()),
-                );
-            }
-            match self.overlay_built.current() {
-                Some(key) => self.overlay_uploaded.done(key),
-                None => self.overlay_uploaded.invalidate(),
-            }
-        }
+        // the ones already there — or when the offset they sit at moved, which
+        // is what [`OverlaySpan`] carries. An orbit frame rewrites the widget
+        // and the marker — 4 480 B measured — and re-copies nothing else;
+        // before the split it re-copied every wireframe vertex in the scene
+        // alongside them, 1 369 200 B at a thousand solids.
+        let model_tested = self.overlay_model.depth_tested().len() as u64;
+        let model_on_top = self.overlay_model.on_top().len() as u64;
+        let session_tested = self.overlay_session.depth_tested().len() as u64;
+        let session_on_top = self.overlay_session.on_top().len() as u64;
+        let model_len = model_tested + model_on_top;
+        let session_len = session_tested + session_on_top;
+        // Before either upload: a growth throws the buffer away, and
+        // `ensure_overlay_capacity` voids both records when it does.
+        self.ensure_overlay_capacity(model_len + session_len);
+        Self::upload_overlay_half(
+            &self.queue,
+            &self.overlay_buffer,
+            &self.overlay_model,
+            0,
+            &self.overlay_model_built,
+            &mut self.overlay_model_uploaded,
+        );
+        Self::upload_overlay_half(
+            &self.queue,
+            &self.overlay_buffer,
+            &self.overlay_session,
+            model_len,
+            &self.overlay_session_built,
+            &mut self.overlay_session_uploaded,
+        );
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
@@ -726,8 +831,13 @@ impl Renderer {
             pass.draw_indexed(0..self.ground.index_count, 0, 0..1);
 
             // Overlay lines last, over both the solids and the grid. One vertex
-            // buffer, two draws: depth-tested first, then the on-top class.
-            if overlay_tested + overlay_on_top > 0 {
+            // buffer, one draw per (half, depth class) — grouped by pipeline, so
+            // each overlay pipeline is still bound at most once per frame, and
+            // ordered camera-free half first *within* each class, which is the
+            // blend order the single buffer produced before `PERF-4` split it:
+            // the gumball and the rubber band still paint over the model lines
+            // they cross.
+            if model_len + session_len > 0 {
                 // The overlay slot: identity transform, white tint. Set
                 // explicitly rather than inherited from the grid draw above, so
                 // reordering the passes cannot silently tint — or, now that the
@@ -738,14 +848,22 @@ impl Renderer {
                     &[(OVERLAY_SLOT * self.object_stride) as u32],
                 );
                 pass.set_vertex_buffer(0, self.overlay_buffer.slice(..));
-                if overlay_tested > 0 {
+                // The four spans, in buffer order — the same arithmetic the
+                // uploads above used, written once here so a range and its copy
+                // cannot disagree.
+                let model_tested_span = 0..model_tested;
+                let model_on_top_span = model_tested..model_len;
+                let session_tested_span = model_len..model_len + session_tested;
+                let session_on_top_span = model_len + session_tested..model_len + session_len;
+                if model_tested + session_tested > 0 {
                     pass.set_pipeline(&self.overlay_pipeline);
-                    pass.draw(0..overlay_tested as u32, 0..1);
+                    draw_span(&mut pass, model_tested_span);
+                    draw_span(&mut pass, session_tested_span);
                 }
-                if overlay_on_top > 0 {
+                if model_on_top + session_on_top > 0 {
                     pass.set_pipeline(&self.overlay_on_top_pipeline);
-                    let end = (overlay_tested + overlay_on_top) as u32;
-                    pass.draw(overlay_tested as u32..end, 0..1);
+                    draw_span(&mut pass, model_on_top_span);
+                    draw_span(&mut pass, session_on_top_span);
                 }
             }
         }
@@ -770,6 +888,18 @@ impl core::fmt::Display for RenderError {
             Self::Validation => write!(f, "surface validation error"),
         }
     }
+}
+
+/// Draw one overlay span, if it holds anything.
+///
+/// An empty range is not a free draw call — it is a legal no-op the encoder
+/// still records — and `PERF-4` took the frame from two spans to four, so the
+/// emptiness test is written once here rather than at each of them.
+fn draw_span(pass: &mut wgpu::RenderPass<'_>, span: core::ops::Range<u64>) {
+    if span.is_empty() {
+        return;
+    }
+    pass.draw(span.start as u32..span.end as u32, 0..1);
 }
 
 struct PipelineOptions {

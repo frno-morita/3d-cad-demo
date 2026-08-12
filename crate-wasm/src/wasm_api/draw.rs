@@ -13,8 +13,9 @@
 //! Three things stayed, and each for a stated reason:
 //!
 //! * **[`App::rebuild_overlay`], the composition.** Which producers run, in
-//!   what order, and the single clear that precedes them. That is a fact about
-//!   this boundary's frame — the pure module draws *into* an
+//!   what order, which of the two halves each writes into (`PERF-4`), and the
+//!   clear that precedes each half. That is a fact about this boundary's frame
+//!   — the pure module draws *into* an
 //!   [`OverlayLines`](aurora::geometry::OverlayLines) it is handed and never
 //!   decides who else writes to one.
 //! * **[`App::draw_preview`] and [`App::draw_gumball`].** These read the
@@ -29,10 +30,13 @@
 //!   explicit arguments instead of `&App`: the fields they read are disjoint
 //!   from the ones they write, and only this file can say so.
 //!
-//! **The overlay is a per-frame rebuild, not retained state.**
-//! [`App::rebuild_overlay`] clears it and re-runs the producers, which is why
-//! every `draw_*` is idempotent and why none of them caches: a preview that
-//! survived the frame that drew it would be a second copy of pointer state.
+//! **The overlay is a rebuild, not retained state.**
+//! [`App::rebuild_overlay`] clears a half and re-runs *all* of that half's
+//! producers whenever that half's key moves, which is why every `draw_*` is
+//! idempotent and why none of them caches: a preview that survived the frame
+//! that drew it would be a second copy of pointer state. What a half keeps
+//! between the frames its key holds still for is the whole of that half — never
+//! part of one.
 //!
 //! **Screen-space sizes here are in CSS pixels.** `3.9` and `4.4` both landed
 //! as "x the device pixel ratio at the draw site": the overlay is sized in
@@ -128,7 +132,8 @@ fn axis_color(axis: Axis) -> [f32; 4] {
     }
 }
 
-/// The highlighted handle as one number, for [`App::overlay_key`] (`PERF-1`).
+/// The highlighted handle as one number, for [`App::overlay_session_key`]
+/// (`PERF-1`, moved to the camera-dependent key by `PERF-4`).
 ///
 /// Two `match`es rather than a cast, for [`axis_color`]'s reason one level on: a
 /// [`HandleKind`] added later stops this compiling, where a discriminant cast
@@ -183,16 +188,46 @@ impl App {
         );
     }
 
-    /// Refill the renderer's overlay for the frame about to be drawn — **unless
-    /// every producer's input is the one it was built from** (`PERF-1`).
+    /// Refill the renderer's overlay for the frame about to be drawn — **each
+    /// half of it, unless that half's producers' inputs are the ones it was
+    /// built from** (`PERF-1`, split in `PERF-4`).
     ///
-    /// **Rebuilt from scratch, never patched.** The overlay is one buffer shared
-    /// by every producer the roadmap names — wireframe, selection outline,
-    /// gumball, snap markers — and only a full rebuild keeps that composition
-    /// honest. The stamp added by `PERF-1` decides *whether* to rebuild and
-    /// never *what* the rebuild composes, so a sixth producer is still one call
-    /// added below plus its inputs added to [`App::overlay_key`], and nothing
-    /// here holds a line from a previous frame. What this reads is the mesh
+    /// # Two halves, and which producer is in which
+    ///
+    /// | half | producers | rebuilt when |
+    /// | --- | --- | --- |
+    /// | camera-free ([`Renderer::overlay_model`](crate::renderer::Renderer::overlay_model)) | [`App::draw_wireframe`], [`App::draw_curves`], [`App::draw_selection`] | [`App::overlay_model_key`] moves |
+    /// | camera-dependent ([`Renderer::overlay_session`](crate::renderer::Renderer::overlay_session)) | [`App::draw_preview`], [`App::draw_gumball`] | [`App::overlay_session_key`] moves |
+    ///
+    /// **The line between them is "does this producer read the camera", and
+    /// nothing else.** Three of the five do not: overlay vertices are in render
+    /// space, not screen space (see [`App::draw_preview`]'s note on `0.8b`), so
+    /// an orbit moves the *view* of a wireframe line and never the line. The
+    /// other two size themselves in screen pixels — the snap marker through
+    /// `pixels_per_metre_at`, the widget through `world_per_pixel` and
+    /// `screen_axes` — so an orbit genuinely changes what they draw.
+    ///
+    /// **A producer added later picks a half by that test**, adds its inputs to
+    /// that half's key, and adds its call to that half's block below. Putting a
+    /// camera-reading producer in the camera-free half is the failure this
+    /// buys: it would freeze on screen while the camera moved, which is
+    /// [`App::overlay_model_key`]'s incompleteness failure wearing a different
+    /// hat.
+    ///
+    /// **What the split is worth**, measured native at 1000 boxes with the
+    /// wireframe on and one solid selected: an orbit frame's overlay CPU went
+    /// from 2.5 ms to 1.9 µs, and its upload from 1 369 200 B to 4 480 B —
+    /// because the half an orbit changes is the small one, and it is small
+    /// because it holds a marker and a widget rather than a walk over the
+    /// model. See `PLAN.d/PERF-4.md` for the table and the harness.
+    ///
+    /// **Each half is rebuilt from scratch, never patched.** A half is cleared
+    /// and refilled by all of its producers or by none of them, which is what
+    /// keeps the composition honest: the stamp added by `PERF-1` decides
+    /// *whether* to rebuild and never *what* the rebuild composes, so a sixth
+    /// producer is still one call added below plus its inputs added to its
+    /// half's key, and nothing here holds a line from a previous frame. What
+    /// this reads is the mesh
     /// `TessCache` already holds, in the same frame `sync_scene` obtained it, so
     /// there is no second copy of the geometry and nothing that can go stale
     /// independently.
@@ -202,17 +237,19 @@ impl App {
     /// over every triangle, then a sort — per drawn solid per frame, plus two
     /// overlay vertices per boundary edge. At the roadmap's thousands of objects
     /// that is an O(triangles) CPU pass at 60 Hz with the wireframe on and the
-    /// user doing nothing. What is left on an idle frame is the key: two `u64`
-    /// comparisons and a digest of the drawn curves' points.
+    /// user doing nothing. `PERF-1` removed it from the *idle* frame; `PERF-4`
+    /// removed it from the frames the user spends the most time in, the ones
+    /// where the camera is moving and the model is not. What is left on such a
+    /// frame is the two keys and the small half's producers.
     ///
     /// **The producers are separate calls and the clear is not one of them.**
     /// There are five now — the wireframe view mode, the document's drawn curves
     /// (`3.8`), `2.10`'s selection outline, `3.4`'s drawing preview and `4.1`'s
     /// gumball — and they are independent: a rubber band must not vanish because
     /// the wireframe is off, and the selection outline must not vanish because
-    /// it is. Clearing once here, and never inside a producer, is what let the
-    /// third, fourth and fifth be added by adding a call, and is what lets a
-    /// sixth be.
+    /// it is. Clearing once per half here, and never inside a producer, is what
+    /// let the third, fourth and fifth be added by adding a call, and is what
+    /// lets a sixth be.
     ///
     /// **Order is blend order within a depth class, not a priority.** The three
     /// depth-tested producers overlap on screen, the wireframe's colour is
@@ -224,48 +261,90 @@ impl App {
     /// [`App::draw_selection`] alone, because `draw_wireframe` skips them —
     /// leaving the colour to submission order would make it depend on which
     /// producer a later row happens to add a call before.
+    ///
+    /// **The split preserves that order rather than reopening it**: the
+    /// camera-free half is drawn before the camera-dependent one within each
+    /// depth class (`renderer.rs`'s four spans), which is exactly the order the
+    /// five calls appended in when one buffer held them all.
     pub(super) fn rebuild_overlay(&mut self) {
-        let key = self.overlay_key();
-        if !self.renderer.overlay_built.needs_work(&key) {
-            // Every producer would draw exactly what is already in the buffer.
-            // Returning *before* the clear is the whole skip: the lines from the
-            // frame that key was built for are still there and still current.
-            return;
+        // What both keys are built on, folded once: the selection walk it
+        // starts with is O(the selection), and a marquee can select thousands.
+        // Two keys must not mean two walks — this row is here to take work out
+        // of the orbit frame.
+        let shared = self.overlay_shared_digest();
+
+        // The camera-free half: everything derived from the document, none of
+        // it a function of where the camera is.
+        let model_key = self.overlay_model_key(shared);
+        if self.renderer.overlay_model_built.needs_work(&model_key) {
+            // Before any producer of this half runs: the previous frame's lines
+            // are still in there, so a producer that returns early would
+            // otherwise leave its last frame on screen after it stopped drawing.
+            self.renderer.overlay_model.clear();
+            self.draw_wireframe();
+            self.draw_curves();
+            self.draw_selection();
+            // After the producers, never before: a key recorded first would
+            // claim the composition happened if one of them panicked or an early
+            // return was added between the two.
+            self.renderer.overlay_model_built.done(model_key);
         }
-        // Unconditionally, before any producer runs: the previous frame's lines
-        // are still in there, so a producer that returns early would otherwise
-        // leave its last frame on screen after it stopped drawing.
-        self.renderer.overlay.clear();
-        self.draw_wireframe();
-        self.draw_curves();
-        self.draw_selection();
-        self.draw_preview();
-        // Last, so the widget paints over anything it overlaps within its depth
-        // class: it is the one overlay the user aims a pointer at, and a rubber
-        // band drawn across a handle would hide the thing being grabbed.
-        self.draw_gumball();
-        // After the producers, never before: a key recorded first would claim
-        // the composition happened if one of them panicked or an early return
-        // was added between the two.
-        self.renderer.overlay_built.done(key);
+
+        // The camera-dependent half: one marker, one widget, both sized in
+        // screen pixels. This is the one an orbit frame pays for.
+        let session_key = self.overlay_session_key(shared);
+        if self.renderer.overlay_session_built.needs_work(&session_key) {
+            self.renderer.overlay_session.clear();
+            self.draw_preview();
+            // Last, so the widget paints over anything it overlaps within its
+            // depth class: it is the one overlay the user aims a pointer at, and
+            // a rubber band drawn across a handle would hide the thing being
+            // grabbed.
+            self.draw_gumball();
+            self.renderer.overlay_session_built.done(session_key);
+        }
     }
 
-    /// Everything the five producers above read, as one comparable value
-    /// (`PERF-1`).
+    /// What **both** halves read, folded into a fresh digest (`PERF-4`).
     ///
-    /// **The list below is the contract, and it is the thing to extend when a
-    /// producer is added or an existing one learns to read something new.** An
-    /// input left out of it is an overlay frozen on screen while the state
-    /// behind it moves — the failure this whole mechanism can produce, and the
-    /// reason each entry says which producer wants it.
+    /// Two inputs are shared, and neither is a camera field:
     ///
-    /// The split follows the producers' own: what the document holds is folded
-    /// by [`aurora::geometry::overlay`], which is host-tested, and what the
-    /// *session* holds — pointer, camera, widget — is folded here, because those
-    /// are the fields this boundary owns.
+    /// * the **selection**, which decides which producer owns a solid's edges
+    ///   and what colour a curve is drawn in on the camera-free side, and
+    ///   whether there is a gumball at all — and where — on the other;
+    /// * the **render origin** every producer subtracts. A move re-points every
+    ///   line in the frame, in both halves.
     ///
-    /// Four of the inputs are covered without being read at all, by a stamp on
-    /// the type that owns them:
+    /// Shared *inputs* are not a shared key: each half folds these and then its
+    /// own, so a camera change moves one key and leaves the other where it was,
+    /// which is the whole of what `PERF-4` bought.
+    ///
+    /// Folded **once per frame** by [`App::rebuild_overlay`] and handed to both
+    /// key builders, because the selection walk it opens with is O(the
+    /// selection) and a marquee selection is not small.
+    fn overlay_shared_digest(&self) -> Digest {
+        let mut digest = Digest::new();
+        // Drawn curves are *not* here: `Document::document_revision` carries
+        // them, in a field of its own in `overlay_key_from` (`PERF-2`).
+        let selected_objects: Vec<ObjectId> = self.selected_objects().collect();
+        let selected_curves: Vec<DrawnCurveId> =
+            self.selected_curves.iter(self.selected_curve).collect();
+        digest_selection(&mut digest, &selected_objects, &selected_curves);
+        digest.vec3(self.meshes.origin().offset());
+        digest
+    }
+
+    /// Finish either key: `digest` against the three revision stamps.
+    ///
+    /// **Both halves carry all three**, even though only the camera-free one
+    /// walks the model. The camera-dependent half reads the *selection's
+    /// bounds* through [`App::gumball`] — `entry_corners` over the topology,
+    /// against a [`DocumentSolid::transform`](aurora::geometry::draw::DocumentSolid)
+    /// the object store's stamp covers — so a geometry edit under an unmoved
+    /// selection moves the widget. Three `u64` comparisons is the wrong thing
+    /// to economise on against a gumball that stops following its object.
+    ///
+    /// Each stamp is exact and O(1), and covers an input without reading it:
     ///
     /// * every line derived from geometry, by
     ///   [`Topology::topology_revision`](aurora::kernel::topo::Topology::topology_revision);
@@ -277,35 +356,70 @@ impl App {
     /// * every drawn curve `draw_curves` walks, by
     ///   [`Document::document_revision`](aurora::model::Document::document_revision)
     ///   (`PERF-2`) — which is what this key used to read point by point, at
-    ///   10.7 µs per *idle* frame with 50 ten-point curves;
-    /// * the gumball's own frame, which is a function of the selection, those
-    ///   placements, the CPlane and the pixel ratio — all of them below or in a
-    ///   stamp — so the widget is keyed without being built.
+    ///   10.7 µs per *idle* frame with 50 ten-point curves.
+    fn overlay_key_from(&self, digest: Digest) -> OverlayKey {
+        OverlayKey::new(
+            self.state.topology.topology_revision(),
+            self.scene.object_revision(),
+            self.state.document.document_revision(),
+            digest,
+        )
+    }
+
+    /// Everything the **camera-free** producers read, as one comparable value
+    /// (`PERF-1`, halved by `PERF-4`).
+    ///
+    /// Covers [`App::draw_wireframe`], [`App::draw_curves`] and
+    /// [`App::draw_selection`] — and nothing else. Adding a producer to that
+    /// list means adding its inputs here; adding one that reads the camera
+    /// means putting it in the other half instead
+    /// ([`App::rebuild_overlay`]'s table).
+    ///
+    /// **The list below is the contract, and it is the thing to extend when a
+    /// producer is added or an existing one learns to read something new.** An
+    /// input left out of it is an overlay frozen on screen while the state
+    /// behind it moves — the failure this whole mechanism can produce, and the
+    /// reason each entry says which producer wants it. The split doubled the
+    /// number of places that can be incomplete, which is what these two
+    /// paragraphs are here to price.
+    ///
+    /// **What it must never read is a camera field.** Overlay vertices are in
+    /// render space, so an orbit changes none of these lines — that fact is
+    /// what makes the whole half skippable while the user is orbiting, and
+    /// folding `self.camera` in here would silently restore the pre-`PERF-4`
+    /// cost with every doc comment still claiming otherwise.
     ///
     /// Not included, deliberately: the [`Tolerance`](aurora::kernel::tol::Tolerance),
     /// which no producer's *output* depends on (the meshes it built are already
     /// in the cache and are not rebuilt by a frame), and `z_near`/`z_far`, which
     /// move nothing on the CPU side of an overlay line.
-    fn overlay_key(&self) -> OverlayKey {
-        let mut digest = Digest::new();
-
-        // --- the model half (`geometry::overlay`) ---
-        // Drawn curves are *not* here: `Document::document_revision` carries
-        // them, in a field of its own below (`PERF-2`).
-        // Selection: it decides which producer owns a solid's edges and what
-        // colour a curve is drawn in, so it changes the picture with nothing in
-        // the document moving.
-        let selected_objects: Vec<ObjectId> = self.selected_objects().collect();
-        let selected_curves: Vec<DrawnCurveId> =
-            self.selected_curves.iter(self.selected_curve).collect();
-        digest_selection(&mut digest, &selected_objects, &selected_curves);
-        // The render origin every producer subtracts. A move re-points every
-        // line in the frame.
-        digest.vec3(self.meshes.origin().offset());
-
-        // --- the session half ---
-        // `draw_wireframe`'s view mode.
+    fn overlay_model_key(&self, shared: Digest) -> OverlayKey {
+        let mut digest = shared;
+        // `draw_wireframe`'s view mode — the one input this half has that the
+        // other does not.
         digest.bool(self.wireframe);
+        self.overlay_key_from(digest)
+    }
+
+    /// Everything the **camera-dependent** producers read, as one comparable
+    /// value (`PERF-4`).
+    ///
+    /// Covers [`App::draw_preview`] and [`App::draw_gumball`]: the marker, the
+    /// rubber band and the widget, each sized or oriented in screen pixels. It
+    /// is the key an orbit frame moves, and rebuilding what it guards is
+    /// deliberately cheap — one marker and one widget, both independent of how
+    /// many objects the document holds. Keep it that way when the roadmap's
+    /// next screen-space overlay arrives (SmartTrack's inference lines, which
+    /// [`App::draw_preview`] already reserves room for): a producer here that
+    /// walked the model would put an O(objects) pass back in the orbit frame
+    /// through the other door.
+    ///
+    /// The same completeness contract as [`App::overlay_model_key`] applies,
+    /// and this is the half where it is easy to under-read: the gumball is
+    /// keyed **without being built**, so every input `gumball()` consults is
+    /// either below or in one of [`App::overlay_key_from`]'s stamps.
+    fn overlay_session_key(&self, shared: Digest) -> OverlayKey {
+        let mut digest = shared;
         // The camera: `draw_preview` and `draw_gumball` size and orient
         // themselves through it (`pixels_per_metre_at`, `screen_axes`,
         // `world_per_pixel`). Field by field rather than through a composed
@@ -335,13 +449,7 @@ impl App {
         digest.vec3(cplane.x_axis());
         digest.vec3(cplane.z_axis());
         digest.u64(handle_word(self.active_handle()));
-
-        OverlayKey::new(
-            self.state.topology.topology_revision(),
-            self.scene.object_revision(),
-            self.state.document.document_revision(),
-            digest,
-        )
+        self.overlay_key_from(digest)
     }
 
     /// Outline every drawn solid with its face-boundary edges, if the view mode
@@ -377,7 +485,7 @@ impl App {
             solids,
             objects: scene,
         }
-        .wireframe(&mut renderer.overlay, &selected);
+        .wireframe(&mut renderer.overlay_model, &selected);
     }
 
     /// Outline every selected solid's edges in the highlight colour (`2.10`).
@@ -401,7 +509,7 @@ impl App {
             solids,
             objects: scene,
         }
-        .selection(&mut renderer.overlay, &selected);
+        .selection(&mut renderer.overlay_model, &selected);
     }
 
     /// Draw every curve the document holds, the selected ones highlighted
@@ -418,7 +526,7 @@ impl App {
             ..
         } = self;
         model_draw::draw_curves(
-            &mut renderer.overlay,
+            &mut renderer.overlay_model,
             &state.document,
             meshes.origin(),
             &selected,
@@ -458,7 +566,7 @@ impl App {
         // file keeps. `None` is the first pick of a command, where a rubber band
         // would have nothing to stretch from.
         if let Some(reference) = self.session.last_point() {
-            self.renderer.overlay.line(
+            self.renderer.overlay_session.line(
                 origin.to_render(reference),
                 live,
                 RUBBER_BAND_COLOR,
@@ -486,7 +594,7 @@ impl App {
         let half_device_px = SNAP_MARKER_HALF_PX * self.acquire.device_pixel_ratio();
         let ring = marker_ring(live, half_device_px / per_metre, right, up);
         self.renderer
-            .overlay
+            .overlay_session
             .polyline(&ring, SNAP_MARKER_COLOR, OverlayDepth::OnTop);
     }
 
@@ -551,7 +659,7 @@ impl App {
             for stroke in shape.strokes() {
                 let points: Vec<DVec3> = stroke.iter().map(|p| origin.to_render(*p)).collect();
                 self.renderer
-                    .overlay
+                    .overlay_session
                     .polyline(&points, color, OverlayDepth::OnTop);
             }
             // A scale handle is a point, and a point is not a line: it is drawn
@@ -569,7 +677,7 @@ impl App {
                     up,
                 );
                 self.renderer
-                    .overlay
+                    .overlay_session
                     .polyline(&ring, color, OverlayDepth::OnTop);
             }
         }

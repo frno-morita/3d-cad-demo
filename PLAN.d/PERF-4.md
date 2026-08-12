@@ -1,4 +1,4 @@
-### PERF-4 — split the overlay key, so orbiting does not rebuild what did not move
+### PERF-4 — split the overlay key, so orbiting does not rebuild what did not move … done 2026-08-12
 
 Filed 2026-08-12 by `zenith.20260812-091845-d74` from the user-ordered
 **performance** evaluation, alongside `PERF-3` (which shipped in that session)
@@ -91,3 +91,60 @@ one widget), so it is the natural home for the *next* screen-space overlay the
 roadmap names — SmartTrack's inference lines, which `draw_preview`'s doc comment
 already reserves room for. Keep that block's rebuild independent of object count
 so adding one costs a constant, not a walk.
+
+---
+
+## Measured, after — `lyngen.20260812-162305-2b9`, 2026-08-12
+
+**What shipped.** Two keys (`App::overlay_model_key`, `App::overlay_session_key`
+over a shared `overlay_shared_digest`), two `OverlayLines` and two `FrameCache`
+records on the `Renderer` (`overlay_model` / `overlay_session`), and one buffer
+holding both halves — the camera-free one from vertex 0, the camera-dependent one
+straight after it. Four draw spans, grouped by pipeline so the frame still
+switches pipelines exactly twice and still blends camera-free before
+camera-dependent *within* each depth class, which is the order the single
+appended buffer produced.
+
+The upload record is keyed on `(key, base)`, not on the key
+(`crate-wasm/src/renderer.rs#struct OverlaySpan`): the two halves share a buffer, so a document edit
+that changes the wireframe's vertex count moves the camera-dependent half
+without changing one of its lines, and unchanged lines at a new offset are still
+a copy that is owed. Keying on the key alone would have drawn the gumball from
+whatever previously occupied those vertices — the one new failure the shared
+buffer introduces, and the reason the offset is in the key rather than in a
+comment.
+
+**The measurement.** `renderer.rs` and `wasm_api/draw.rs` are
+`#[cfg(target_arch = "wasm32")]`, so an orbit frame cannot run on the host. The
+harness re-runs the same producers in the same order, native, release, on this
+machine — `Frame::wireframe` + `draw_curves` + `Frame::selection` for the
+camera-free half, and the rubber band, `marker_ring` snap marker and
+`Gumball::shapes` walk for the camera-dependent one — with both keys computed
+every frame, the camera's yaw moving every frame, wireframe on, one solid
+selected, 50 ten-point curves. It lives outside the repo
+(`/tmp/opencode/perf4`); it is the `what_an_idle_frame_costs` recipe from
+`crate/src/geometry/draw.rs` with the camera moving instead of standing still,
+so it can be rebuilt from that test in a few minutes.
+
+| boxes | orbit frame CPU before | after | overlay bytes uploaded per orbit frame |
+| --- | --- | --- | --- |
+| 200 | 516 µs (443–676 over 3 runs) | 2.1 µs | 294 000 B → 4 480 B |
+| 1000 | 2.5 ms (2.3–3.0 over 3 runs) | 1.9 µs | 1 369 200 B → 4 480 B |
+
+The "before" column is larger than this brief's filing table (1819 µs at 1000)
+because that table timed `OverlayLines::wireframe` alone, while this one times
+the whole frame's overlay work — the curves and the selection outline too, and
+the camera-dependent half, which runs in both columns. The "after" column *is*
+the camera-dependent half plus both keys: it does not grow with the model, which
+is the property the D12 note above asks the next screen-space overlay to keep.
+
+At 1000 boxes that is ~15 % of a 16 ms budget returned to every orbit frame in
+native CPU time, before wasm32's 1.5–3× factor.
+
+**What did not change.** The depth-tested/on-top split inside `OverlayLines` is
+untouched and is still a different axis from this one — each half carries both
+depth classes, which is why the buffer holds four spans rather than two. No
+stamp moved (`PERF-1`/`PERF-2` unchanged), no producer learned to read a camera,
+and the pure crate was not edited: both keys are assembled from the existing
+`OverlayKey::new` and `Digest`, and the second `FrameCache` is the same generic
+instantiated over a boundary-local type.

@@ -1225,7 +1225,15 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       the only form that cannot double-draw coincident lines — and it is the
       half that mattered most: a selected curve had no on-screen mark at all,
       where a selected solid at least carried a gumball. `2.12`'s set widens
-      the two tests; nothing here pre-builds `PERF-1`'s skip logic
+      the two tests; nothing here pre-builds `PERF-1`'s skip logic.
+      **The overlay is two halves since `PERF-4`** (2026-08-12): this producer,
+      `draw_wireframe` and `draw_curves` read no camera field — overlay
+      vertices are in render space — so they sit behind a key of their own and
+      an *orbit* now rebuilds only the snap marker and the gumball. Measured
+      native at 1 000 boxes with the wireframe on: 2.5 ms of overlay CPU per
+      orbit frame to 1.9 µs, and 1 369 200 B re-uploaded to 4 480 B. A sixth
+      producer picks its half by one question — does it read the camera? — and
+      `PLAN.d/PERF-4.md` carries the table
 - [x] Commands: `Delete`, `SelAll`, `SelNone`, `Hide`, `Show` — plus typed
       `Undo`/`Redo` (task `2.5`, done 2026-08-09). Performed in `App::perform`
       behind a finish-first reorder, each model-changing arm taking its own
