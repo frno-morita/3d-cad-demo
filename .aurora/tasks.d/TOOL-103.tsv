@@ -1,0 +1,1 @@
+TOOL-103	9	TOOL-102	scripts/task.sh	board_resync reads every board ref with its own git cat-file blob -- 95 spawns and 1.7s for one status, on every command: batch them, as the events reader in the same file already does

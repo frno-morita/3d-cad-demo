@@ -57,7 +57,31 @@ DONE_DIR="$SANDBOX/.aurora/done"
 SESSIONS_DIR="$SANDBOX/.aurora/session"
 
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/.aurora" "$SANDBOX/crate/src"
-cp "$SCRIPT_UNDER_TEST" "$TASK"
+# The retry poll, shortened in THIS COPY and nowhere else (TOOL-101).
+#
+# `done --wait` sleeps WAIT_POLL_SECS between attempts, and the two green cases
+# in the `--wait` section drive it with a fixer that clears the breakage five
+# seconds in. At the production 15s each of those cases sat in `sleep` until the
+# poll came round anyway: 33.6s of a 128.8s run -- a quarter of the whole suite
+# -- idling in a loop whose BEHAVIOUR is identical at any poll length. Measured
+# 2026-08-12 by timing each of this file's 111 sections.
+#
+# Rewritten into the copy rather than exposed as an environment variable, on
+# purpose. The copy has to be made regardless -- it is how the sandbox exists at
+# all -- so changing one constant on the way through widens nothing a caller can
+# reach, which is the reason the header above gives for refusing TASKS/DONE/board
+# overrides. What it must not do is quietly retire the shipped constant, so the
+# `--wait` section asserts BOTH that the script under test still declares 15 and
+# that this rewrite changed that one line and nothing else.
+#
+# The fixer's own `sleep 5` is deliberately NOT shortened with it. That delay is
+# the margin which makes "done really waited" (`expect_out_re '^  waiting '`) a
+# fact rather than a race against the first attempt's gate, and that check going
+# red would refuse every script-owning row's `done` -- a flake in the one file
+# whose redness blocks completions.
+SANDBOX_POLL_SECS=1
+sed "s/^WAIT_POLL_SECS=15\$/WAIT_POLL_SECS=$SANDBOX_POLL_SECS/" \
+  "$SCRIPT_UNDER_TEST" > "$TASK"
 chmod +x "$TASK"
 # `stats` (D76) execs its collector by ROOT-relative path, so the sandboxed
 # task.sh needs the sibling beside it -- taken from beside the script under
@@ -1780,6 +1804,18 @@ expect_no_file "$DONE_DIR/C" "an unheld breakage writes no completion marker"
 expect_claim "$SANDBOX" C "and keeps the claim"
 
 section "--wait: the supported way through, and it waits on nothing else"
+
+# This section drives the ONE constant the sandbox copy rewrites (TOOL-101; the
+# sed sits beside the copy at the top of this file). Both halves of that trade
+# are asserted here, because a suite that got faster by quietly ceasing to test
+# the shipped value would be the worse bargain -- and because this is where a
+# reader wondering why the section is quick will look.
+expect_eq "$(grep -c '^WAIT_POLL_SECS=15$' "$SCRIPT_UNDER_TEST")" "1" \
+  "the script under test still declares the production poll, WAIT_POLL_SECS=15"
+expect_eq "$(grep -c "^WAIT_POLL_SECS=$SANDBOX_POLL_SECS\$" "$TASK")" "1" \
+  "and the copy these cases drive polls at ${SANDBOX_POLL_SECS}s instead"
+expect_eq "$(diff "$SCRIPT_UNDER_TEST" "$TASK" | grep -c '^[<>]')" "2" \
+  "the two differing by that one line and nothing else"
 
 # On your own break it must refuse at once rather than sleep: this is what makes
 # the flag safe to pass by habit.
