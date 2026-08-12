@@ -87,8 +87,8 @@ use aurora::command::history::{History, HistoryError};
 use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
-    BoxTool, Circle, CopyTool, Effect, ExtrudeCrv, Line, MoveTool, Outcome, Polyline, Rectangle,
-    Selection, ToolContext, ToolRunner,
+    BoxTool, CPlaneTool, Circle, CopyTool, Effect, ExtrudeCrv, Line, MoveTool, Outcome, Polyline,
+    Rectangle, Selection, ToolContext, ToolRunner,
 };
 use aurora::kernel::topo::SolidId;
 use aurora::model::{Document, DrawnCurveId, ElementId, Level, Unit};
@@ -249,9 +249,12 @@ const NAME: &str = "Name";
 /// its questions through the session, so there is no `Tool` to register.
 /// Phase 3's six drawing tools
 /// are all here as of `TOOL-33` — `Line` (`3.2`), `Box` and `ExtrudeCrv`
-/// (`3.3`), `Polyline`, `Rectangle` and `Circle` (`3.6`). Registering a name
-/// here before its tool exists would hand the user a command that starts, asks
-/// nothing and never ends.
+/// (`3.3`), `Polyline`, `Rectangle` and `Circle` (`3.6`). `CPlane` is `5.1`'s,
+/// and it is the first registered tool that writes no model state at all: it
+/// reports [`Effect::Context`], which the runner applies to the session's
+/// construction plane and the undo ring deliberately does not hold (D38).
+/// Registering a name here before its tool exists would hand the user a command
+/// that starts, asks nothing and never ends.
 ///
 /// **A tool is registered by a row that owns this file, never by the row that
 /// built it** — a seam in the ownership graph rather than a delay anyone chose.
@@ -287,6 +290,12 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // from `Undo`.
         runner.register::<MoveTool>(&mut registry),
         runner.register::<CopyTool>(&mut registry),
+        // `5.1`'s `CPlane`, the first tool that writes drawing context rather
+        // than the model: it reports `Effect::Context` and the runner sets the
+        // session's plane from it, so nothing here changes. No alias — `cp`
+        // reaches it by unique prefix, and D12 makes the reservation the right
+        // way round.
+        runner.register::<CPlaneTool>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");

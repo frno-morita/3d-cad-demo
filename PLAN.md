@@ -1595,7 +1595,7 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] `crate/src/cplane.rs` — `CPlane { origin, x_axis, y_axis }`,
       `from_three_points`, `from_normal` using Rhino's arbitrary-axis algorithm
       (stable X when normal ~= +/-Z), `to_world`/`from_world`, `elevate`
-- [ ] `5.1` Commands: `CPlane World/3Point/Object/Elevation/Named`
+- [x] `5.1` Commands: `CPlane World/3Point/Object/Elevation/Named` (2026-08-12)
 - [x] `5.2` Unify with `model::Level` — the architectural payoff
 - [ ] `5.3` Grid follows the CPlane: transform the ground quad, which already
       occupies object slot 0 (`crate-wasm/src/renderer.rs#fn new`)
@@ -1622,6 +1622,27 @@ over `crate/src/model/level.rs#pub fn frame` —
 those two methods and nothing else; a named frame that is *not* a level is a
 second source appended to the same sequence, which `TOOL-106` carries together
 with the file-format question it raises.
+
+`5.1` landed 2026-08-12: `crate/src/command/tools/cplane.rs#pub struct CPlaneTool`
+is the first tool to report `Effect::Context`, so
+`crate/src/command/session.rs#pub fn set_cplane` finally has a caller —
+`crate/src/command/tools/runner.rs#fn commit` applies it, and nothing else in
+the crate may. **The seam it added is a symmetric pair of defaulted `Tool`
+methods** (`crate/src/command/tools/mod.rs#pub trait Tool`): `set_context` hands
+the run the plane it starts on, beside `set_selection` and before `begin`,
+because `CPlane Elevation` shifts along *that* plane's normal; `context` hands
+the runner back what the commit built. The plane could not ride on `Workspace` —
+that struct is also built by `crate-wasm/src/wasm_api/objects.rs`, which `5.1`
+does not own — and it must not, because `Workspace` is the undoable model and
+D38 keeps the CPlane out of the ring. Verbs are `World`, `ThreePoint`,
+`Object`, `Elevation` and `Named`; `ThreePoint` is spelt as a word for
+`Circle`'s reason (a bare word may not begin with a digit), `Object` takes the
+**anchor** of the selection — `wasm_api/pointer.rs#selected_elements` yields
+anchor first, so it is the object picked last rather than one of N — and
+`Named` reads `Name=` because a prompt cannot ask for free text (`1.8`'s
+`Level` set that precedent). Nothing is drawn: the grid is `5.3` and the
+indicator `5.4`, so a plane you can set and not see is this row's correct
+output.
 
 ### Phase 6 — Planar booleans -> openings
 

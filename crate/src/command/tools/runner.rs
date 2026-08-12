@@ -289,6 +289,13 @@ impl ToolRunner {
         // dropping this line is a silent failure and why two tests below fail
         // without it.
         tool.set_selection(ctx.selection);
+        // The drawing context, for the same reason and at the same moment
+        // (`5.1`): `CPlane Elevation` measures from the plane the run started
+        // on, and `begin` is where the first prompt is composed. Copied out of
+        // the session because a tool holds none — the seam `3.2` drew — and
+        // pushed here rather than put on `Workspace`, which is the undoable
+        // model and is not where D38 keeps the CPlane.
+        tool.set_context(*ctx.session.cplane());
         let step = tool.begin();
         self.active = Some(tool);
         self.step(step, ctx)
@@ -346,6 +353,17 @@ impl ToolRunner {
             features: &mut *ctx.features,
             tol,
         });
+        // Apply, then end the command, then record — and the drawing context is
+        // applied in the same first step as the model, because it is the same
+        // act: what the tool built takes effect before the command is over
+        // (`5.1`). `Tool::context` is `None` for every tool that did not set a
+        // plane, so this arm is the whole of `Effect::Context`'s handling and
+        // there is deliberately no second place a CPlane reaches the session.
+        if matches!(result, Ok(Effect::Context)) {
+            if let Some(cplane) = tool.context() {
+                ctx.session.set_cplane(cplane);
+            }
+        }
         let reply = ended.cloned().unwrap_or_else(|| ctx.session.finish());
         if matches!(result, Ok(Effect::Model)) {
             ctx.history.record(&reply, ctx.state);
@@ -361,11 +379,13 @@ mod tests {
     use crate::command::session::{Key, Mode, Prompt};
     use crate::command::tools::boxes::BoxTool;
     use crate::command::tools::circle::Circle;
+    use crate::command::tools::cplane::CPlaneTool;
     use crate::command::tools::extrude_crv::ExtrudeCrv;
     use crate::command::tools::line::Line;
     use crate::command::tools::polyline::Polyline;
     use crate::command::tools::rectangle::Rectangle;
     use crate::command::tools::transform::MoveTool;
+    use crate::cplane::CPlane;
     // The model's `Polyline` is the geometry; this module's `Polyline` is the
     // *tool*. The only two names in the crate that meet, and they meet only
     // here, in the file that drives every tool.
@@ -504,6 +524,9 @@ mod tests {
                 .register::<ExtrudeCrv>(&mut registry)
                 .expect("ExtrudeCrv");
             runner.register::<MoveTool>(&mut registry).expect("Move");
+            runner
+                .register::<CPlaneTool>(&mut registry)
+                .expect("CPlane");
             registry
                 .insert(CommandSpec::new("Wall"))
                 .expect("a command with no tool");
@@ -1340,6 +1363,119 @@ mod tests {
             after_first,
             "undo restores the model, never the name issuer"
         );
+    }
+
+    /// **The `Effect::Context` path, end to end** (`5.1`): a `CPlane` command
+    /// reaches the *session's* plane and nothing else. The runner is the only
+    /// thing that calls `Session::set_cplane`, so this is where the seam is
+    /// asserted rather than at the tool, which cannot see a session.
+    #[test]
+    fn a_cplane_command_sets_the_session_plane() {
+        let mut bench = Bench::new();
+        bench.input("CPlane");
+        assert_eq!(bench.session.mode(), Mode::AwaitingKeyword);
+        bench.input("Elevation");
+        assert_eq!(bench.session.mode(), Mode::AwaitingNumber);
+
+        let outcome = bench.input("3");
+        assert_eq!(outcome.commit, Some(Ok(Effect::Context)));
+        assert_eq!(bench.session.mode(), Mode::Idle, "the command ended itself");
+        assert_eq!(bench.session.cplane().origin(), DVec3::new(0.0, 0.0, 3.0));
+    }
+
+    /// D38's rule, asserted where a user would feel it: setting a plane costs no
+    /// undo record, and the Ctrl+Z after it reaches the line drawn *before* it
+    /// rather than the plane change.
+    #[test]
+    fn a_cplane_command_takes_no_undo_record() {
+        let mut bench = Bench::new();
+        bench.input("Line");
+        bench.input("0,0,0");
+        bench.input("5,0,0");
+        assert_eq!(bench.history.undo_depth(), 1);
+
+        bench.input("CPlane");
+        bench.input("Elevation");
+        bench.input("3");
+        assert_eq!(
+            bench.history.undo_depth(),
+            1,
+            "the plane is not in the ring (D38)"
+        );
+
+        bench.history.undo(&mut bench.state).expect("the line");
+        assert_eq!(bench.curve_count(), 0, "one Ctrl+Z reaches the line");
+        assert_eq!(
+            bench.session.cplane().origin(),
+            DVec3::new(0.0, 0.0, 3.0),
+            "and leaves the plane where the command put it"
+        );
+    }
+
+    /// Escape mid-command changes nothing, the plane included: a cancelled
+    /// `CPlane` is a cancelled command like any other.
+    #[test]
+    fn escape_leaves_the_plane_alone() {
+        let mut bench = Bench::new();
+        bench.input("CPlane");
+        bench.input("Elevation");
+        let outcome = bench.escape();
+
+        assert!(matches!(outcome.reply, Reply::Cancelled(_)));
+        assert_eq!(bench.session.cplane(), &CPlane::world());
+    }
+
+    /// **What the whole row is for**: once a tilted plane is set, a typed
+    /// coordinate is read in it and the geometry lands on it — with no edit to
+    /// `Line`, to the parser or to the acquisition loop, which is the property
+    /// the CPlane was already read by everything for.
+    #[test]
+    fn drawing_after_a_cplane_command_lands_on_that_plane() {
+        let mut bench = Bench::new();
+        bench.input("CPlane");
+        bench.input("ThreePoint");
+        bench.input("0,0,0");
+        bench.input("1,0,0");
+        // A point off the world XY plane, so the frame stands up: X stays world
+        // X, Y becomes world Z, and the normal is -Y.
+        bench.input("0,0,1");
+        let plane = *bench.session.cplane();
+        assert_eq!(plane.z_axis(), DVec3::NEG_Y);
+
+        bench.input("Line");
+        bench.input("0,0");
+        bench.input("2,3");
+
+        let points = bench.only_curve().points().to_vec();
+        assert_eq!(points, [DVec3::ZERO, DVec3::new(2.0, 0.0, 3.0)]);
+        for point in points {
+            assert!(
+                plane.contains_point(point, bench.state.document.tolerance()),
+                "{point} is off the plane it was drawn on"
+            );
+        }
+    }
+
+    /// A plane the tool refused never reaches the session, and the refusal is
+    /// the sentence the app shows — `2.15`'s channel, carrying `5.1`'s
+    /// measurement.
+    #[test]
+    fn a_refused_cplane_leaves_the_session_plane_untouched() {
+        let mut bench = Bench::new();
+        bench.input("CPlane");
+        bench.input("ThreePoint");
+        bench.input("0,0,0");
+        bench.input("1,0,0");
+        let outcome = bench.input("2,0,0");
+
+        assert_eq!(
+            outcome.commit,
+            Some(Err(ToolError::NoFrameThrough { deviation: 0.0 })),
+            "three points on one line span no plane"
+        );
+
+        assert_eq!(bench.session.cplane(), &CPlane::world());
+        assert_eq!(bench.session.mode(), Mode::Idle, "the command is over");
     }
 
     /// Two runs of a model tool are two records, and undo walks back through

@@ -598,8 +598,19 @@ impl Session {
         &self.cplane
     }
 
-    /// Set the active construction plane. Phase 5's `CPlane` command, and any
-    /// tool that works on a face's plane, come through here.
+    /// Set the active construction plane.
+    ///
+    /// **The one writer, and since `5.1` it has one caller**:
+    /// [`ToolRunner::commit`](super::tools::ToolRunner), applying the
+    /// [`Effect::Context`](super::tools::Effect::Context) that
+    /// [`CPlaneTool`](super::tools::CPlaneTool) reports. Until that row this
+    /// setter had no caller outside its own tests — the plane was read
+    /// everywhere and writable by nothing — which is the gap `5.1` closed.
+    ///
+    /// **Not in the undo ring** (D38): the CPlane is session-scoped drawing
+    /// context, so `Ctrl+Z` after a `CPlane` command undoes what was drawn
+    /// before it rather than the plane change. A tool that works from a face's
+    /// plane, and a viewport that carries its own, arrive through here too.
     pub fn set_cplane(&mut self, cplane: CPlane) {
         self.cplane = cplane;
     }

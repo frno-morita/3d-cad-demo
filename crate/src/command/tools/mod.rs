@@ -64,6 +64,7 @@
 
 pub mod boxes;
 pub mod circle;
+pub mod cplane;
 pub mod extrude_crv;
 pub mod line;
 pub mod mint;
@@ -74,6 +75,7 @@ pub mod transform;
 
 pub use boxes::BoxTool;
 pub use circle::Circle;
+pub use cplane::CPlaneTool;
 pub use extrude_crv::ExtrudeCrv;
 pub use line::Line;
 pub use mint::{ElementOptions, FeatureSeq};
@@ -82,9 +84,14 @@ pub use rectangle::Rectangle;
 pub use runner::{Outcome, ToolContext, ToolRunner};
 pub use transform::{copy_element, CopyTool, MoveTool};
 
+// The option name `CPlane Name=` registers, borrowed for the refusal that has to
+// name it: a literal in the sentence would drift from the option the registry
+// actually accepts.
+use self::cplane::NAME;
 use crate::command::history::Snapshot;
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
+use crate::cplane::CPlane;
 use crate::kernel::ops::extrude::ExtrudeError;
 use crate::kernel::ops::transform::TransformError;
 use crate::kernel::tol::Tolerance;
@@ -225,6 +232,49 @@ pub trait Tool: fmt::Debug {
         let _ = selection;
     }
 
+    /// Take the drawing context this run starts in: the session's active
+    /// construction plane. Task `5.1`.
+    ///
+    /// **Called once, where [`Tool::set_selection`] is — at the runner's
+    /// `start`, before [`Tool::begin`]** — and for the same two reasons: the
+    /// first prompt is composed in `begin`, and a tool that measures from the
+    /// active plane has to know it before it asks.
+    ///
+    /// **Pushed rather than pulled, because a tool holds no
+    /// [`Session`](crate::command::session::Session)** — that is `3.2`'s seam,
+    /// and it is what stops a tool asking its own questions out of turn. The
+    /// plane is *not* on [`Workspace`]: `Workspace` is the undoable model, and
+    /// D38 keeps the CPlane out of the ring.
+    ///
+    /// Defaults to doing nothing: every tool but [`CPlaneTool`] draws in world
+    /// coordinates that the session has already resolved (the seam in the module
+    /// docs above), so there is nothing here for them to read.
+    ///
+    /// A bare [`CPlane`] rather than a context struct, deliberately. The
+    /// extension `5.1` names — `CPlane Previous`, which needs the plane before
+    /// this one — would widen this to a struct, and that is a one-line change at
+    /// each of the three sites that mention it, because the default means no
+    /// other implementation is touched.
+    fn set_context(&mut self, cplane: CPlane) {
+        let _ = cplane;
+    }
+
+    /// The construction plane this run set, read by the runner **exactly when
+    /// [`Tool::commit`] reported [`Effect::Context`]**. Task `5.1`.
+    ///
+    /// The return half of [`Tool::set_context`], and the reason it is a separate
+    /// method rather than a payload on [`Effect::Context`]: the effect is the
+    /// *category* the undo rule keys on (see [`Effect`]), and a category that
+    /// carried geometry would make the runner's one-record rule depend on what
+    /// the tool built rather than on what kind of state it wrote.
+    ///
+    /// `None` from every other tool, and from a `CPlane` run that ended before
+    /// it described a plane — which is why the runner applies nothing on
+    /// [`Effect::Nothing`] without needing a second check.
+    fn context(&self) -> Option<CPlane> {
+        None
+    }
+
     /// Apply what was collected. Called exactly once, at the end of the run,
     /// whether the tool asked to commit or the user ended the command with
     /// Enter — so a tool that does not have everything it needs reports
@@ -260,18 +310,21 @@ pub enum Step {
 /// | [`Context`](Effect::Context) | session-scoped drawing context — D38's `cplane`, `last_point` | no |
 /// | [`Nothing`](Effect::Nothing) | nothing | no |
 ///
-/// **No tool reports `Context` as of `3.5`**, and that is the outcome D48
-/// predicted rather than a variant left over. Drawn curves were the only
-/// session-scoped thing a tool wrote; `3.5` moved them into the
-/// [`Document`](crate::model::Document), so every drawing tool reports `Model`
-/// and every drawn curve is undoable — with no change to the runner, which is
-/// the property `3.2` built for.
+/// **`Context` has exactly one producer, and it is `5.1`'s**
+/// [`CPlaneTool`](cplane::CPlaneTool). Between `3.5` and that row it had none,
+/// which is the outcome D48 predicted rather than a variant left over: drawn
+/// curves were the only session-scoped thing a tool wrote, and `3.5` moved them
+/// into the [`Document`](crate::model::Document), so every drawing tool reports
+/// `Model` and every drawn curve is undoable — with no change to the runner,
+/// which is the property `3.2` built for.
 ///
-/// The variant stays because the *category* did not go away: D38 keeps
-/// `Session`'s active CPlane and `last_point` out of the ring, so the Phase 5
-/// `CPlane` command is a tool that changes drawing context and nothing else.
-/// It is the honest report that the thing a tool wrote is not in the ring —
-/// never a loophole for a tool that would rather not be undoable.
+/// The variant survived that emptying because the *category* did not go away:
+/// D38 keeps `Session`'s active CPlane and `last_point` out of the ring, so the
+/// `CPlane` command is a tool that changes drawing context and nothing else, and
+/// Ctrl+Z after it undoes what was drawn *before* it. What the runner then
+/// applies is [`Tool::context`]. It is the honest report that the thing a tool
+/// wrote is not in the ring — never a loophole for a tool that would rather not
+/// be undoable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Effect {
     /// The undoable model changed. The runner takes exactly one record.
@@ -361,7 +414,10 @@ pub enum ToolError {
         /// The radius asked for, in metres.
         radius: f64,
     },
-    /// The command transforms what is selected, and nothing is. Task `4.6`.
+    /// The command works on what is selected, and nothing is. Task `4.6`, and
+    /// `5.1`'s `CPlane Object` is the second caller — which is why the sentence
+    /// below says "works on" rather than "transforms": setting a plane from an
+    /// object changes no geometry, and the user's move is the same either way.
     ///
     /// Refused at the *start* of the run rather than after two picks: `Move`
     /// with nothing selected has no answer either question could change, and
@@ -413,6 +469,46 @@ pub enum ToolError {
         /// three.
         deviation: f64,
     },
+    /// Three points that fix no construction plane. Task `5.1`, and
+    /// [`NoCircleThrough`](ToolError::NoCircleThrough)'s counterpart for a
+    /// frame: three points on one line span no plane, and two picks in one place
+    /// are the same failure measured.
+    NoFrameThrough {
+        /// How far the third pick is from the line through the first two, in
+        /// metres — a length, which is what the user can act on, rather than the
+        /// cross product's magnitude, which is an area and would depend on how
+        /// far apart the picks happened to be.
+        deviation: f64,
+    },
+    /// `Name=` named no construction plane this document knows. Task `5.1`.
+    ///
+    /// [`UnknownLevel`](ToolError::UnknownLevel)'s shape, for the same reason: a
+    /// mistyped name is a question the candidate list answers. The empty `typed`
+    /// is `CPlane Named` with no name at all, and the sentence asks for the
+    /// syntax rather than quoting an empty string back.
+    UnknownFrame {
+        /// What `Name=` was given, trimmed. Empty when it was not given.
+        typed: String,
+        /// The frames the document knows, in the order
+        /// [`Document::named_frames`](crate::model::Document::named_frames)
+        /// lists them — which is the storey order the toolbar shows. Empty is
+        /// the ordinary case for a document with no levels, and worth saying out
+        /// loud.
+        candidates: Vec<String>,
+    },
+    /// An elevation that moves the construction plane's origin off the end of
+    /// f64. Task `5.1`.
+    ///
+    /// Unreachable at any scale anyone models at — D8 bounds the model to ~1e4 m
+    /// and the prompt already refuses a length that is not finite — and refused
+    /// rather than clamped for `parser`'s reason: a non-finite coordinate makes
+    /// every comparison in [`crate::kernel::tol`] answer `false`, so a frame
+    /// carrying one does not fail loudly, it quietly fails every same-ness test
+    /// downstream.
+    ElevationOutOfRange {
+        /// The distance asked for along the plane's normal, in metres.
+        height: f64,
+    },
 }
 
 impl fmt::Display for ToolError {
@@ -459,7 +555,7 @@ impl fmt::Display for ToolError {
             ),
             Self::NothingSelected => write!(
                 f,
-                "this command transforms what is selected and nothing is; select an object or a \
+                "this command works on what is selected and nothing is; select an object or a \
                  curve first"
             ),
             Self::SelectedObjectGone => write!(
@@ -477,6 +573,22 @@ impl fmt::Display for ToolError {
                 "no circle passes through those three points: they are within {deviation} m of \
                  one line"
             ),
+            Self::NoFrameThrough { deviation } => write!(
+                f,
+                "no construction plane passes through those three points: they are within \
+                 {deviation} m of one line"
+            ),
+            Self::UnknownFrame { typed, candidates } => {
+                let known = or_no_frames(candidates);
+                match typed.is_empty() {
+                    true => write!(f, "which CPlane? type {NAME}=<name>; {known}"),
+                    false => write!(f, "no CPlane called {typed}; {known}"),
+                }
+            }
+            Self::ElevationOutOfRange { height } => write!(
+                f,
+                "a CPlane {height} m from this one has no origin a coordinate can hold"
+            ),
         }
     }
 }
@@ -487,6 +599,20 @@ fn or_none(candidates: &[String]) -> String {
         "one of none: this document has no levels".to_string()
     } else {
         candidates.join(", ")
+    }
+}
+
+/// The named frames as prose, or an honest "there are none".
+///
+/// Separate from [`or_none`] because the two say different true things: a
+/// document with no levels has no named frames *either*, and `5.2` records that
+/// the world frame is deliberately not an entry — so "try one of none" would
+/// leave the user looking for a list that does not exist.
+fn or_no_frames(candidates: &[String]) -> String {
+    if candidates.is_empty() {
+        "this document has no named CPlanes".to_string()
+    } else {
+        format!("try {}", candidates.join(", "))
     }
 }
 
