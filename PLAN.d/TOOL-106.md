@@ -63,3 +63,13 @@ both files, so it can do it the way `F1b` did.
 frame came from that wall face", so moving the wall moves the plane — is Phase 7
 regeneration's shape, not this row's. Keep an entry a name plus a frame, and that
 stays additive.
+
+**Ordering added 2026-08-12 by `zenith.20260812-162341-60a`** (`7.0`'s session),
+because this row and Phase 7's two follow-ons share both files and nothing
+ordered them: `7.1` adds `Document::add_derived_element` and a document-level
+regeneration to `crate/src/model/document.rs`, and `7.2` puts `7.0`'s `Recipe`
+into the element record in `crate/src/persist/doc.rs`. Both go **first** — `7.2`
+because `PERSISTENCE.md`'s **P6** window closes at the first release and this row
+is blocked behind `5.1` meanwhile, `7.1` because it is unblocked the moment `5.2`
+lands. Nothing about this row's design changes; the DOC chunk it adds is a
+sibling of the element record, not an edit to it.
