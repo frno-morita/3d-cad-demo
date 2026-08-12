@@ -641,6 +641,54 @@ Out of scope, unchanged from D25: multi-discipline (MEP, structural analysis,
 rebar), phasing, design options, worksharing. An IFC that carries those lands
 their geometry and drops their semantics, and says so.
 
+### Roadmap entries from the 2026-08-12 cloud-service evaluation
+
+Two more directions the user accepted from a second innovation pass, this one
+run under the lens "Aurora as a cloud service for architects." Both are larger
+than one session and each has a stated precondition that is not met yet, so
+neither is a task row. The board row from the same pass — `TOOL-115`, a
+headless validation/conversion service that is `aurora-kernel`'s second
+consumer — is not here precisely because it *is* a row.
+
+#### Compare-and-swap sync rides the lineage fields every file already carries
+
+`crate/src/persist/head.rs` reserves 56 bytes per file — `DocumentId`,
+`revision`, and `RevisionHash` — and documents the extension by name: *"a sync
+service does compare-and-swap on the parent revision and detects forks with
+zero migration, because every file ever saved already carries the fields."*
+Locally today they are only a lineage stamp. The direction is multi-device and
+collaborative document sync where the server accepts a blob only if its
+declared `parent` matches the stored HEAD.
+
+**The precondition is a second live writer, and it is a product decision
+before it is a task.** The app is single-writer in one tab; there is no
+concurrency profile to build the protocol against yet. Building CAS sync now
+would guess at the merge semantics. The 56-byte investment is exactly what
+makes waiting free — every file already carries the fields, so adopting the
+extension later costs no migration. When the product gains a second writer
+(a share link, a second tab against one document), the fields are waiting.
+
+One substrate gap is worth naming now so it is not discovered mid-build: undo
+history is a per-session ring of **full snapshots** (`command/history.rs`,
+`Snapshot { document, topology }`), not operation deltas. That is correct for
+single-user undo and wrong for merging concurrent edits, which needs deltas.
+It is this entry's child, not today's work.
+
+#### Server-side derived-element regeneration is a hosted parametric engine, gated on TOOL-114
+
+`crate/src/model/regen.rs` is pure and host-tested: it rebuilds a derived
+element's solid from its recipe with the element's identity and every
+`PersistentName` intact, so *"a downstream reference re-resolves through
+`NameIndex` rather than the stale `FaceId`"* — the FreeCAD topological-naming
+failure, avoided. A service that re-runs recipes server-side ("recompute this
+wall's openings against an updated site model") is a genuine differentiator.
+
+**The precondition is `TOOL-114`** — promoting `NameIndex::collisions` from a
+query to a gate in `regen::rebuild`. A hosted regeneration that silently
+produces colliding names is worse than none, and the gate is what makes the
+refusal typed rather than silent. This entry is also gated on Phase 7 being
+broad enough to be worth hosting. Real ceiling; wrong quarter.
+
 ## Phase 0 — Substrate
 
 No visible output until the verification gate. Three sub-tasks (0.1, 0.3, 0.5)

@@ -1,0 +1,1 @@
+TOOL-115	9	F0,F1,F4,F5,F7	crate-service,Cargo.toml	A headless validation/conversion service: aurora-kernel's second consumer, a pure host binary around encode/decode/import_*/export_* that validates uploaded files against the sixteen invariants and converts (IFC/DXF in, .aurora/glTF/DXF out) with typed refusals

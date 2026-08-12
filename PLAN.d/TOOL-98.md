@@ -75,6 +75,25 @@ recorded tool calls).
   still to extend an existing row's brief rather than file a new row; a `file`
   command that also edits would make the wrong choice cheaper.
 
+**A filing that is written is not yet a filing that exists** (added 2026-08-12
+by `fjell.20260812-191851-4bd`, which recovered one). An innovation pass minted
+`TOOL-115` on the board, wrote its row and brief and a `PLAN.md` roadmap
+section — and exited without committing any of it. The reservation was live,
+the row was on disk, `lint` was clean, and every other checkout saw nothing: a
+workspace cuts at the board tip, so the row was invisible exactly where an
+agent would claim it. It survived only because the user noticed a dirty
+`git status` and ordered this session to land it.
+
+`lint` already runs inside `file` (point 1), so it is the cheap place to say
+so: report untracked or uncommitted files under `.aurora/tasks.d/`,
+`.aurora/ideas.d/` and `PLAN.d/` as a finding. That keeps filing a separate act
+from committing — which the section above is right to insist on — while making
+the gap between them visible on the command the filer is already running.
+Cross-check the `files` column while there: `TOOL-115` shipped with a column
+reading `service`, which names no path, so the row owned nothing and lint's
+overlap check could never fire on it. Point 2 refuses to *guess* that column;
+refusing a value that resolves to no path costs nothing and is not guessing.
+
 **The extension it leaves room for (D12).** If the same shape later serves the
 third filing kind — a decision number, which D72 says must be minted and
 `IDEA-210` says no agent-facing doc mentions — `file decision` is a case in the
