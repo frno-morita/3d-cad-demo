@@ -1727,8 +1727,8 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       (stable X when normal ~= +/-Z), `to_world`/`from_world`, `elevate`
 - [x] `5.1` Commands: `CPlane World/3Point/Object/Elevation/Named` (2026-08-12)
 - [x] `5.2` Unify with `model::Level` — the architectural payoff
-- [ ] `5.3` Grid follows the CPlane: transform the ground quad, which already
-      occupies object slot 0 (`crate-wasm/src/renderer.rs#fn new`)
+- [x] `5.3` Grid follows the CPlane: transform the ground quad, which already
+      occupies object slot 0 (`crate-wasm/src/renderer.rs#fn new`) (2026-08-12)
 - [ ] `5.4` Toolbar CPlane indicator + named-CPlane dropdown
 
 > Sequencing note: `CPlane` is defined in Phase 0 (0.2/0.6) and threaded through

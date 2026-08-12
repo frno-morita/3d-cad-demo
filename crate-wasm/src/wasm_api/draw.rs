@@ -190,7 +190,16 @@ impl App {
 
     /// Refill the renderer's overlay for the frame about to be drawn — **each
     /// half of it, unless that half's producers' inputs are the ones it was
-    /// built from** (`PERF-1`, split in `PERF-4`).
+    /// built from** (`PERF-1`, split in `PERF-4`) — and push the frame's
+    /// non-overlay session state with it (`5.3`: the grid's CPlane).
+    ///
+    /// **It is the per-frame hook this boundary owns.** `app.rs` calls exactly
+    /// this and then [`Renderer::render`](crate::renderer::Renderer::render),
+    /// which takes the scene, the camera and the render origin; anything else
+    /// the renderer needs from the *session* — which is not document state and
+    /// so is not in the scene — arrives here. Today that is one assignment, and
+    /// it is stated at the top of the body rather than folded into a producer,
+    /// because it is not a producer: it draws no line and clears nothing.
     ///
     /// # Two halves, and which producer is in which
     ///
@@ -267,6 +276,14 @@ impl App {
     /// depth class (`renderer.rs`'s four spans), which is exactly the order the
     /// five calls appended in when one buffer held them all.
     pub(super) fn rebuild_overlay(&mut self) {
+        // The grid's frame, before either half (`5.3`): the ground quad is
+        // drawn in the active CPlane, so the plane the user draws on is the
+        // plane they see. Pushed rather than pulled — `Renderer::render` takes
+        // the origin and the scene, and this boundary is what holds a
+        // `Session`. An assignment of twelve f64s per frame, gated at the GPU
+        // by the renderer's own key, so an unchanged plane costs no upload.
+        self.renderer.ground_frame = self.session.cplane().to_world_transform();
+
         // What both keys are built on, folded once: the selection walk it
         // starts with is O(the selection), and a marquee can select thousands.
         // Two keys must not mean two walks — this row is here to take work out

@@ -30,10 +30,15 @@
 //!   and it is built through [`RenderPlacement::from_model`] so the sign of the
 //!   offset is written down in one place.
 //! * The grid in `grid.wgsl` derives its lines and its red/green axis highlight
-//!   from the position it receives, which is render-space. It adds
-//!   `Globals::render_origin` back to recover model coordinates, so a 10 m line
-//!   and the world axes stay where the model says they are (`0.7a`). Until that
-//!   field existed the axes followed the render origin.
+//!   from the ground quad's **own** coordinates, which the vertex stage passes
+//!   through untouched — so they are metres on whatever plane the quad is
+//!   drawn in, and the offset never enters the arithmetic (`5.3`). Before the
+//!   quad carried a frame the fragment stage reconstructed model coordinates as
+//!   `render_position + Globals::render_origin` instead (`0.7a`), which is the
+//!   same thing while the frame is the world plane and wrong the moment it
+//!   tilts: it would read a *projection* of the plane onto world XY. Earlier
+//!   still, before `render_origin` existed at all, the axes followed the render
+//!   origin.
 //!
 //! # This file no longer composes the offset (`0.7a`)
 //!
@@ -45,7 +50,7 @@
 //! of the formula in `crate/tests/gate.rs`, checking itself. The gate now calls
 //! the real one, and a mutated sign fails on the host.
 
-use glam::{DMat4, DVec3};
+use glam::{DAffine3, DMat4, DVec3};
 use web_sys::HtmlCanvasElement;
 
 use crate::scene::{vertex_attributes, vertex_layout, GpuMesh, RenderPlacement, Scene};
@@ -67,9 +72,12 @@ const GRID_MINOR_M: f32 = 1.0;
 const GRID_MAJOR_M: f32 = 10.0;
 /// How many objects the per-object uniform buffer can hold before it grows.
 const INITIAL_OBJECT_CAPACITY: u64 = 256;
-/// Uniform slot of the ground quad. Its placement is `translate(-offset)`: the
-/// quad is a *model-local* mesh centred on the model origin, so it is the one
-/// draw in the frame that carries the offset in its transform.
+/// Uniform slot of the ground quad. Its placement is
+/// `translate(-offset) * cplane`: the quad is a *model-local* mesh centred on
+/// the model origin, so it is the one draw in the frame that carries the offset
+/// in its transform — and since `5.3` it also carries the active CPlane's
+/// local-to-model frame, which is how the grid follows the plane the user draws
+/// on ([`Renderer::ground_frame`], [`Renderer::write_ground_slot`]).
 const GROUND_SLOT: u64 = 0;
 /// Uniform slot the overlay draws use — the identity, on its own slot rather
 /// than borrowing the ground's.
@@ -117,6 +125,31 @@ const LINE_VERTEX_SIZE: u64 = OVERLAY_VERTEX_LAYOUT.stride;
 struct OverlaySpan {
     key: OverlayKey,
     base: u64,
+}
+
+/// What the per-object uniform block was last written from: the pure key
+/// (`PERF-1`) and the ground quad's frame (`5.3`).
+///
+/// [`UniformKey`] covers the scene's objects and the render origin, which is
+/// every input the *object* slots have. The ground slot has one more — the
+/// active CPlane — and a CPlane change moves nothing else: the same objects at
+/// the same origin, so the pure key holds still while the grid must move. A
+/// wrapper here rather than a field there because the frame is render state
+/// this file owns, and because the comparison is all the pure side would be
+/// asked for.
+///
+/// The whole block is rewritten when the frame moves, not just slot 0. A
+/// `CPlane` command is a user action, not a per-frame event, so the cost is one
+/// write per object on the frame the plane changes; splitting the gate in two
+/// would buy that back and put a second cache on the idle path to keep correct.
+#[derive(Clone, Copy, PartialEq)]
+struct ObjectSlotKey {
+    /// Objects and render origin — everything `PERF-1` keyed on.
+    uniforms: UniformKey,
+    /// The ground quad's local-to-model frame, compared exactly. This is a
+    /// change detector, not geometry: a frame that differs in the last bit is a
+    /// frame worth re-uploading.
+    ground_frame: DAffine3,
 }
 
 pub struct Renderer {
@@ -198,10 +231,27 @@ pub struct Renderer {
     overlay_model_uploaded: FrameCache<OverlaySpan>,
     /// The same, for the camera-dependent half.
     overlay_session_uploaded: FrameCache<OverlaySpan>,
-    /// What the per-object uniform slots were last written from (`PERF-1`).
-    /// Every value in them is derived from the scene's objects and the render
-    /// origin, so when neither moved the whole write loop is skippable.
-    object_uniforms: FrameCache<UniformKey>,
+    /// What the per-object uniform slots were last written from (`PERF-1`,
+    /// widened by `5.3`). Every value in them is derived from the scene's
+    /// objects, the render origin and the ground frame, so when none of the
+    /// three moved the whole write loop is skippable.
+    object_uniforms: FrameCache<ObjectSlotKey>,
+
+    /// The active CPlane's **local-to-model** transform: the frame the ground
+    /// quad — and so the grid painted on it — is drawn in (`5.3`).
+    ///
+    /// Public and written from outside for the same reason the overlay lines
+    /// are: the session's plane is `wasm_api/draw.rs`'s to read, and this file
+    /// must not reach into a `Session` to find one.
+    /// [`CPlane::to_world_transform`](aurora::cplane::CPlane::to_world_transform)
+    /// is the supplier; `DAffine3::IDENTITY` is the world plane, which is what a
+    /// renderer nobody has told anything draws.
+    ///
+    /// **Model space, not render space.** It is composed with the render
+    /// origin at the write ([`Renderer::write_ground_slot`]) rather than
+    /// carrying the offset itself, so invariant 3 stays the business of one
+    /// constructor.
+    pub ground_frame: DAffine3,
 
     /// Ground quad carrying the procedural grid.
     ground: GpuMesh,
@@ -490,6 +540,8 @@ impl Renderer {
             overlay_model_uploaded: FrameCache::new(),
             overlay_session_uploaded: FrameCache::new(),
             object_uniforms: FrameCache::new(),
+            // The world plane until something sets one; see `ground_frame`.
+            ground_frame: DAffine3::IDENTITY,
             ground,
         })
     }
@@ -609,6 +661,34 @@ impl Renderer {
         }
     }
 
+    /// Write the ground quad's uniform slot: the quad drawn in `frame`, placed
+    /// against `origin` (`5.3`).
+    ///
+    /// The composition is `translate(-offset) * frame`, and the order is the
+    /// whole content of this method:
+    ///
+    /// * `frame` is **model**-space local-to-world — the CPlane's own
+    ///   transform, straight from
+    ///   [`CPlane::to_world_transform`](aurora::cplane::CPlane::to_world_transform)
+    ///   — so it takes the quad's local metres to model coordinates;
+    /// * [`RenderPlacement::from_model`] then subtracts the render origin,
+    ///   which is where invariant 3 lives. The CPlane **composes** with the
+    ///   offset and never replaces it: putting the frame on the other side, or
+    ///   dropping the offset because a frame arrived, is a precision bug that
+    ///   only shows at site scale and looks fine at a zero origin.
+    ///
+    /// All of it is f64 (invariant 2). The single narrowing is
+    /// [`ObjectData::new`]'s, one line down, exactly as it was before a frame
+    /// existed.
+    fn write_ground_slot(&self, origin: RenderOrigin, frame: DAffine3) {
+        let ground_placement = RenderPlacement::from_model(origin, DMat4::from(frame));
+        self.queue.write_buffer(
+            &self.object_buffer,
+            GROUND_SLOT * self.object_stride,
+            bytemuck::bytes_of(&ObjectData::new(ground_placement.matrix(), [1.0; 4])),
+        );
+    }
+
     /// Draw one frame, with `origin` the render origin its vertex data was
     /// tessellated against.
     ///
@@ -652,26 +732,23 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
-        // **Every per-object slot below is a function of the scene's objects and
-        // the render origin, so an unchanged pair is an unchanged buffer**
-        // (`PERF-1`). The uniform buffer is persistent, so what was written last
-        // frame is still in it — the write is not the frame's state, it is how
-        // the frame's state gets there. Skipping the loop when nothing moved is
-        // what stops an idle frame paying one `write_buffer` per object at
-        // 60 Hz; the *draw* loop below still runs, because a draw call is not a
-        // cache.
-        let uniform_key = UniformKey::new(scene.object_revision(), origin);
+        // **Every per-object slot below is a function of the scene's objects,
+        // the render origin and the ground frame, so an unchanged triple is an
+        // unchanged buffer** (`PERF-1`, `5.3`). The uniform buffer is
+        // persistent, so what was written last frame is still in it — the write
+        // is not the frame's state, it is how the frame's state gets there.
+        // Skipping the loop when nothing moved is what stops an idle frame
+        // paying one `write_buffer` per object at 60 Hz; the *draw* loop below
+        // still runs, because a draw call is not a cache.
+        let uniform_key = ObjectSlotKey {
+            uniforms: UniformKey::new(scene.object_revision(), origin),
+            ground_frame: self.ground_frame,
+        };
         if self.object_uniforms.needs_work(&uniform_key) {
-            // The ground quad is built about the *model* origin, so its placement
-            // is where the offset shows up in a transform: `translate(-offset)`
-            // puts model z = 0 at render z = 0. Expressed as the narrowing it is,
-            // rather than as a matrix that happens to carry the right sign.
-            let ground_placement = RenderPlacement::from_model(origin, DMat4::IDENTITY);
-            self.queue.write_buffer(
-                &self.object_buffer,
-                GROUND_SLOT * self.object_stride,
-                bytemuck::bytes_of(&ObjectData::new(ground_placement.matrix(), [1.0; 4])),
-            );
+            // The frame is passed in rather than read inside the write: a
+            // per-viewport CPlane is one call per viewport from here, and never
+            // a second field this method has to remember to consult (D12).
+            self.write_ground_slot(origin, self.ground_frame);
             // The overlay slot stays the identity: overlay positions arrive in
             // render space (see `OVERLAY_SLOT`).
             self.queue.write_buffer(

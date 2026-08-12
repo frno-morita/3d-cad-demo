@@ -1,25 +1,57 @@
-// Procedural ground grid, painted onto a large quad in the XY plane at z = 0.
+// Procedural ground grid, painted onto a large quad that lies in its own XY
+// plane at z = 0 — placed in the world by `object.model`, which since 5.3 is the
+// active CPlane's frame (see below), so "ground" is the plane being drawn on.
 //
-// Lines are derived analytically from model coordinates and anti-aliased with
-// screen-space derivatives, so they stay one pixel wide at any zoom instead of
-// aliasing like line geometry would. Distance fade makes the finite quad read
-// as an infinite ground plane.
+// Lines are derived analytically from the quad's own coordinates and
+// anti-aliased with screen-space derivatives, so they stay one pixel wide at any
+// zoom instead of aliasing like line geometry would. Distance fade makes the
+// finite quad read as an infinite ground plane.
 //
 // Spacing is metric: 1 m minor, 10 m major (supplied via uniforms).
 //
-// # Model coordinates, in a pipeline that is otherwise render-space (0.7a)
+// # The lines live on the PLANE, not in world XY (5.3)
+//
+// `object.model` places this quad, and since 5.3 it carries the active CPlane's
+// frame as well as the render offset (renderer.rs, `write_ground_slot`). So the
+// quad's *local* coordinates are metres on the plane the user is drawing on --
+// which is what the grid must be measured in (AGENTS.md invariant 5 does not
+// bend because the plane tilted). The vertex stage passes them through
+// untouched as `plane_position`, and `fs_main` derives every line from that and
+// nothing else.
+//
+// **The red and green lines are therefore the CPlane's X and Y axes, through
+// the CPlane's origin** -- deliberately, and this is 5.3's one behaviour change
+// on the world plane's own terms: there they still fall exactly on the world
+// axes, because `CPlane::world()`'s transform is the identity. A CPlane is the
+// frame the user draws in, so the axes worth drawing are its own; world axes
+// under a tilted plane would be a pair of lines at whatever angle the plane cuts
+// them, marking coordinates no drawing operation uses.
+//
+// # Why the render origin no longer enters this shader
 //
 // Everything the renderer submits is in *render* space -- model space minus the
 // document origin offset, which is what keeps f32 near zero at site scale
-// (AGENTS.md invariant 3). This shader is the one place that has to undo that:
-// a grid line and a red/green world axis mean nothing unless they are drawn at
-// *model* x and y. `globals.render_origin` carries the offset for exactly this,
-// and `fs_main` adds it back.
+// (invariant 3). Until 5.3 this shader was the one place that undid that: it
+// took the interpolated render position and added `globals.render_origin` back
+// to recover model x and y for the lines. That is exactly right while the quad's
+// frame is the world plane, and wrong the moment it tilts -- world XY of a point
+// on a tilted plane is a *projection*, whose spacing is not metres on the plane
+// and whose degenerate case (a vertical plane) collapses to a line.
 //
-// Before that field existed the lines followed the render origin: the 1 m minor
-// lines survived (the origin snaps to 1024 m, an integer number of them) but the
-// 10 m major lines slipped by 0.4 m and the "world axes" were drawn wherever the
-// render origin happened to be.
+// Local coordinates are the same values on the world plane, arrived at without
+// the round trip, and they interpolate in the range the quad spans (+-2 km)
+// rather than at site coordinates. `render_position` survives for the distance
+// fade alone, which is offset-invariant.
+//
+// `globals.render_origin` therefore stays declared and unread here. The struct
+// must match `uniforms::Globals` field for field -- crate-wasm/tests/shaders.rs
+// compares offsets and size -- and mesh.wgsl and overlay.wgsl declare the same
+// block.
+//
+// The history is worth keeping: before `render_origin` existed at all, the lines
+// followed the render origin. The 1 m minor lines survived (the origin snaps to
+// 1024 m, an integer number of them) but the 10 m major lines slipped by 0.4 m
+// and the "world axes" were drawn wherever the render origin happened to be.
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -47,11 +79,13 @@ struct VertexInput {
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    // Render space, not model space -- see the header. Kept small on purpose:
-    // the offset is added back in the fragment shader rather than here, so the
-    // value interpolated across a 4 km quad is metres rather than site
-    // coordinates and keeps its f32 precision.
+    // Render space -- for the camera distance fade only, which is a difference
+    // of two positions and so offset-invariant. Not the lines: see the header.
     @location(0) render_position: vec3<f32>,
+    // The quad's own coordinates: metres on the CPlane `object.model` places it
+    // in, spanning the quad's half-extent about the plane origin. Every line and
+    // both axes are derived from this, and from nothing else (5.3).
+    @location(1) plane_position: vec2<f32>,
 };
 
 @vertex
@@ -59,6 +93,10 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     let render = object.model * vec4<f32>(in.position, 1.0);
     out.render_position = render.xyz;
+    // Untransformed on purpose. `object.model` is what carries the plane's
+    // frame and the render offset; the fragment stage wants the quad before
+    // either, which is the plane's own parameter space.
+    out.plane_position = in.position.xy;
     out.clip_position = globals.view_proj * render;
     return out;
 }
@@ -74,11 +112,9 @@ fn grid_coverage(p: vec2<f32>, spacing: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Back to model space, for the lines and the axes only. The offset is an
-    // exact multiple of 1024 m in f32 (uniforms.rs states why), so this adds no
-    // error beyond quantising p to the f32 spacing at site coordinates -- ~1 mm
-    // at 12 km, against a line one pixel wide.
-    let p = in.render_position.xy + globals.render_origin.xy;
+    // Metres on the plane, interpolated across the quad and nothing else --
+    // no offset to add back, no matrix to undo (5.3, see the header).
+    let p = in.plane_position;
 
     let minor_spacing = globals.grid.x;
     let major_spacing = globals.grid.y;
@@ -106,7 +142,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         alpha = max(alpha, major * 0.8);
     }
 
-    // Highlight the world axes: X in red, Y in green (CAD convention).
+    // Highlight the CPlane's axes: X in red, Y in green (CAD convention). On
+    // the world plane these are the world axes, which is what they were before
+    // the quad carried a frame; see the header for why they follow the plane.
     let deriv = max(fwidth(p), vec2<f32>(1e-8));
     let to_y_axis = 1.0 - min(abs(p.x) / deriv.x, 1.0);
     let to_x_axis = 1.0 - min(abs(p.y) / deriv.y, 1.0);
