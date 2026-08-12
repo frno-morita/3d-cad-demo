@@ -121,8 +121,9 @@ which has **no `Display`** — the report prints it with `Debug`, which is the o
 thing available from outside the crate. That is the "finding to report" the brief
 predicted, filed as **`IDEA-213`** rather than a task row: the fix is one `impl`
 beside the enum, but `crate/src/model/document.rs` is owned by ten done rows and
-by live `5.2`, so it is nobody's to slip in. `persist/error.rs:505` already ships
-the same arena dump inside a user-facing `LoadError`. And note the standing
+by live `5.2`, so it is nobody's to slip in.
+`crate/src/persist/error.rs#impl fmt::Display for LoadError` already ships the
+same arena dump inside a user-facing message. And note the standing
 redundancy: because `persist::file::decode` already runs both validators as its
 last gate, a file that opens at all reports zero findings today. `findings()`
 earns its place by reporting **all** of them where `decode` stops at the first,
