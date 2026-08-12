@@ -115,6 +115,47 @@ id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
   is lost by keeping the title short. (Titles written before D42 are longer;
   they stand until their rows die, and are not the example to follow.)
 
+## Which tree the file goes in
+
+**Rows are written in the tree that holds the claim** — since D75 that is your
+workspace, the directory `task.sh start` printed and told you to `cd` into. Not
+the primary checkout, even if that is where your shell happens to be.
+
+The reason is mechanical. A workspace is a worktree cut at the **board tip**, so
+a row file written in the primary and never committed does not exist there at
+all: that workspace's `show`, `lint`, `done` and `commit` all answer as though
+the row were never filed. Measured twice — `TOOL-69` (2026-08-11) and `PERF-3`
+(2026-08-12) each spent a session hunting an `unknown task` for an id they could
+see on screen. Worse, the finishing commit records **this tree**, so a row left
+in the primary lands nowhere, and as an untracked file it makes the user's
+`task.sh sync` refuse afterwards.
+
+So: `.aurora/tasks.d/<new-id>.tsv` and `PLAN.d/<new-id>.md` go **in your
+workspace**, beside the code you just changed. They ride your finishing commit
+with everything else (`task.sh commit` takes the tree whole).
+
+If you already wrote one in the primary:
+
+- **the id you CLAIMED** — re-run `./scripts/task.sh workspace <your-id> <who>`.
+  It carries that row and its brief across for you and deletes the primary's
+  untracked copy, and it is safe to re-run (it attaches, it does not recreate).
+- **any other row** — move it by hand, both files, and leave no copy behind:
+
+  ```sh
+  mv <primary>/.aurora/tasks.d/<new-id>.tsv .aurora/tasks.d/
+  mv <primary>/PLAN.d/<new-id>.md PLAN.d/
+  ```
+
+  **Move, never copy.** Two divergent copies of one row is the worse failure,
+  and the copy left in the primary is what makes `sync` refuse there.
+
+Refusals help you now rather than leaving you to guess: `unknown task '<id>'`
+names the tree it looked in and, when the row is in the other tree, says which
+and prints the `mv`. `task.sh commit` warns before committing when the primary
+holds untracked coordination files (rows, briefs, session-log fragments), so a
+stray filing is caught while moving it still costs nothing. `task.sh mint` is
+unaffected either way — ids are allocated on the board, not in a tree.
+
 There is no position to choose (D70): `status`/`next` DERIVE the order —
 the user's pins first, then not-done rows by how many not-done rows each
 transitively unblocks, ties by wave then id, done rows last. A leaf is still
@@ -149,15 +190,17 @@ cycles.
 A clean run exits 0 and ends each section with **`0 finding(s)`**:
 
 ```
-graph lint: 60 rows, 4 waiver line(s), 4 finding(s) waived, 0 finding(s)
+graph lint: 248 rows, 0 waiver line(s), 0 finding(s) waived, 0 finding(s)
 OK: fields, ids, deps and waves check out, and every overlapping file pair is ordered by a dependency path.
 ```
 
-**Read the last number, not the waived one.** Waived findings are recorded
-historical overlaps and grow as the board does — three when `lint` shipped, four
-now — so a fixed count is wrong within a fortnight. Anything other than `0` in
-the final position, or any `FINDING` line, is yours; `lint` prints what to do
-about each check as it exits.
+**Read the last number, not the waived one.** Anything other than `0` in the
+final position, or any `FINDING` line, is yours; `lint` prints what to do about
+each check as it exits. The waived count used to climb with the board and is
+now expected to stay put — `TOOL-96` deleted all 32 `overlap` waivers with the
+check that raised them — so a graph half that reads anything but
+`0 waiver line(s), 0 finding(s) waived` is worth reading rather than background
+noise.
 
 `lint` is **advisory**: `done` deliberately does not gate on it, because a graph
 defect is usually not the finishing agent's doing. Nothing else will run it for
@@ -166,11 +209,13 @@ you.
 **Fix the row, not the lint.** Add the dep edge in the direction the work must
 happen, or narrow one row's `files` column. A **wave difference is not
 enforcement** — `next` merely *prefers* lower waves, and any available row can be
-claimed by anyone. Waiving is only for an overlap that is genuinely historical: a
-`# lint-waive: overlap <idA> <idB>  -- why` line in `.aurora/waivers` (D69),
-never a retroactive dep edge onto an already-done row. The four properties of
-that syntax are recorded once, in `PLAN.md`'s `TOOL-7` section — read them there
-rather than re-deriving them.
+claimed by anyone. Waiving is for the rare pair of **not-done** rows that
+genuinely cannot be ordered: a `# lint-waive: overlap <idA> <idB>  -- why` line
+in `.aurora/waivers` (D69). An overlap with a **done** side is not reported at
+all since `TOOL-96` — the done row will never be edited again, so it owes
+neither a dep edge nor a waiver, and a waiver written for one would itself be
+stale. The four properties of that syntax are recorded once, in `PLAN.md`'s
+`TOOL-7` section — read them there rather than re-deriving them.
 
 ## The `PLAN.d/<id>.md` brief is mandatory
 
@@ -194,6 +239,7 @@ Also tick nothing. The row is unstarted; the checkbox belongs to whoever does it
 ## Sequence
 
 ```sh
+# ...all of it IN YOUR WORKSPACE, the tree that holds your claim (D75/TOOL-97)
 ./scripts/task.sh done <your-id>     # first: finish what you were doing
 ./scripts/task.sh mint task          # a TOOL row's id -- allocated, never read off the board
 # ... write .aurora/tasks.d/<new-id>.tsv: ONE line, five tab-separated fields ...
@@ -203,6 +249,9 @@ Also tick nothing. The row is unstarted; the checkbox belongs to whoever does it
 ./scripts/task.sh next               # appears where you expect in the order?
 ./scripts/task.sh status             # whole board still coherent?
 ```
+
+`show <new-id>` answering `unknown task` here means the file went into the other
+tree — read its message, which names the tree it looked in.
 
 Creating a fresh file cannot drop a neighbour's row — that is what D69 bought;
 the stale-read hazard this step used to warn about is gone with the shared

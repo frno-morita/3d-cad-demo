@@ -1,4 +1,4 @@
-### TOOL-97 — a row filed during a session reaches that session's workspace
+### TOOL-97 — a row filed during a session reaches that session's workspace — done 2026-08-12
 
 Promoted from `IDEA-192` (filed by `substorm.20260811-082130-cec`, corrected by
 `keogram2.20260811-185129-179` when the ownership blocker lifted), sized by the
@@ -89,3 +89,47 @@ passages still describe the old world:
 
 Neither is wrong in a way that breaks a filing today; both re-teach the
 treadmill `TOOL-96` removed, which is why they should not wait for a third row.
+
+**Shipped 2026-08-12** (`zenithal.20260812-192639-e20`). One rule, stated in
+the tool and in both skills: **rows are written in the tree that holds the
+claim.** Three mechanisms carry it, and none of them copies untracked paths
+wholesale — the containment this brief forbids breaking is intact.
+
+1. **`carry_claim_files`** (`scripts/task.sh`), called by `workspace` on both
+   the create and the attach path, and so by `start`. It carries exactly two
+   files, both named by the CLAIMED id — `.aurora/tasks.d/<id>.tsv` and
+   `PLAN.d/<id>.md` — and only when the workspace does not already have them.
+   Untracked in the source tree means MOVE (one copy survives, and the copy
+   that used to strand in the primary is what made `sync` refuse there);
+   tracked means copy, because a tracked file is the tree's history, not this
+   command's to delete. Nothing moves for an **unclaimed** id: a workspace may
+   be built speculatively and never worked — the suite builds twenty in one
+   pass — and taking the only copy of a row into a tree nobody claimed would
+   strand it and make the tree unreclaimable. Re-attaching after the claim
+   carries it, and the no-claim note says so when the row is untracked here.
+2. **`die_unknown_task`**, now the single body of all eight `exists` refusals.
+   It names the tree it looked in, and `row_elsewhere` looks in the one other
+   place a row can be — the primary from a workspace, the workspaces from the
+   primary — printing the `mv` (and why MOVE, not copy) when it finds one.
+3. **`warn_stranded_rows`**, run by `commit` from a workspace, before staging:
+   untracked files under `.aurora/tasks.d`, `.aurora/ideas.d`, `PLAN.d` and
+   `SESSIONS.d` **in the primary** are named, because this commit records this
+   tree alone. A warning, never a refusal — the files may be another session's
+   filing in a tree this command does not own.
+
+Both skills gained the rule, the recovery and the "move, never copy" reason;
+`task-coordination`'s "Add a task" bullet now ends at `start`, which is what
+closes the loop the incident opened. The `TOOL-96` rider is done in the same
+pass, including the sibling sentence in `task-proposal`'s lint block (the
+example output there still showed the four-waiver era). The row's `files`
+column gained `.opencode/skill/task-coordination/SKILL.md`, which the rider
+requires and the column had never listed; every other row owning that file is
+done, so `lint` stays at `0 finding(s)`.
+
+25 new selftest checks in the fused-ritual chapter run the whole round trip in
+the commit box: a row filed in the primary and carried by `start`, an
+unrelated untracked row that must NOT travel, the workspace's own `show`
+finding the carried row and its brief, a row filed inside the workspace, the
+refusal naming the tree for a row that reached neither, the stranding warning
+at `commit`, and the filed row reaching the integration line at `land`.
+Suite: 1233 checks, 2 skipped. Gate: 1561 tests pass, 1 ignored.

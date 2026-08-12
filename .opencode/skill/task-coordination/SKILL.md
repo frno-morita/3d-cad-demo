@@ -159,7 +159,11 @@ Report the board to the user and ask what they want. Offer concretely:
   file under `.aurora/tasks.d/` with explicit deps and file ownership, and
   its brief in `PLAN.d/<id>.md` (D71), before starting. Run
   `./scripts/task.sh lint` on the result (rule 7 below); the `task-proposal`
-  skill has the row format.
+  skill has the row format. **Then `start` it** — the row is uncommitted, so
+  it exists only in the tree you wrote it in, and `start`/`workspace` carry
+  the claimed id's row and brief into the workspace for you (TOOL-97). Filing
+  it in the primary and then working in a workspace that never received it is
+  what made `done` there refuse `unknown task` for an id on screen, twice.
 - **Non-graph work** — review, docs, CI, or answering questions needs no claim.
 
 ## Abandoning work
@@ -201,7 +205,11 @@ nothing disappears silently).
    with nothing ordering them means two agents editing it at once, and the first
    to reach `done` compiles the other's half-written code. A clean run exits 0
    and ends each section with **`0 finding(s)`**; read that last number, not the
-   waived count beside it, which grows legitimately as overlaps are recorded.
+   waived count beside it. That count no longer climbs with the board: since
+   `TOOL-96` an overlap with a **done** side is not reported at all, and all 32
+   `overlap` waivers went with the check that raised them, so the graph half
+   reads `0 waiver line(s), 0 finding(s) waived` and a number that has moved is
+   worth reading rather than background noise.
    `done` does **not** gate on `lint` — see the `task-proposal` skill, which is
    where the rest of this lives.
 

@@ -63,7 +63,7 @@ pre-TOOL-82 wording).
 **Decided, 2026-08-11 (the answer the row asked for): the primary checkout,
 plain git, published by `sync`.** Read off the helper rather than argued:
 `commit` and `land` both require an id that `exists` in the graph
-(`scripts/task.sh#exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }`),
+(`scripts/task.sh#exists "$id" || die_unknown_task "$id"`),
 so a claimless pass can only reach them by naming a task it does not own —
 the misattribution measured above — and `workspace` needs an id to name a
 tree at all. The primary route is complete without one: `git add` +

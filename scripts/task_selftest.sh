@@ -5777,6 +5777,93 @@ expect_out "ft1.md" "the work is on the integration line"
 OUT="$(cgit ls-tree --name-only "$(btip)" -- .aurora/done/)"; STATUS=0
 expect_out ".aurora/done/FT1" "with its completion marker"
 
+section "TOOL-97: FILING and the workspace. A row filed in the primary is"
+echo    "carried into the workspace the claim gets, a row filed INSIDE that"
+echo    "workspace rides its finishing commit, and a row that reached neither"
+echo    "tree is refused with the tree it looked in NAMED (IDEA-192, hit twice)"
+
+# The IDEA-192 shape exactly: the documented "Add a task" path writes the row
+# in the checkout the agent is standing in, and never commits it -- so a
+# workspace cut at the BOARD TIP does not have it, and `done` there answered
+# `unknown task` for an id on screen. Both measured incidents recovered by
+# hand (TOOL-69 2026-08-11, PERF-3 2026-08-12).
+mkdir -p "$COMMITBOX/PLAN.d"
+printf 'FT4\t0\t-\tnotes/ft4.md\tFiled in the primary, before its workspace existed\n' \
+  > "$COMMITBOX/.aurora/tasks.d/FT4.tsv"
+printf '### FT4 -- a brief filed beside its row\n' > "$COMMITBOX/PLAN.d/FT4.md"
+# ...and a row that is NOBODY's business here: containment is the whole safety
+# of the carry, so a general untracked sweep would be the D75 violation.
+printf 'FT9\t0\t-\tnotes/ft9.md\tAn unrelated filing that must not be dragged along\n' \
+  > "$COMMITBOX/.aurora/tasks.d/FT9.tsv"
+
+cbox start FT4 corona.20260809-000000-aaa
+expect_status 0 "start on a row that exists only as an UNTRACKED file here"
+expect_out "carried into the workspace" "the carry is reported, not silent"
+expect_out "MOVED" "and says the untracked row was moved, not copied"
+expect_file "$WORKBASE/FT4/.aurora/tasks.d/FT4.tsv" "the row is IN the workspace"
+expect_file "$WORKBASE/FT4/PLAN.d/FT4.md" "with its brief beside it"
+expect_no_file "$COMMITBOX/.aurora/tasks.d/FT4.tsv" \
+  "and NOT left behind here, where it would block the primary's sync"
+expect_no_file "$COMMITBOX/PLAN.d/FT4.md" "the brief likewise"
+expect_file "$COMMITBOX/.aurora/tasks.d/FT9.tsv" \
+  "an unrelated untracked row stays put -- the carry is the CLAIMED id's own"
+expect_no_file "$WORKBASE/FT4/.aurora/tasks.d/FT9.tsv" "and never reaches the workspace"
+
+wbox "$WORKBASE/FT4" show FT4
+expect_status 0 "the workspace's own show finds the carried row (this exited 2)"
+expect_out "a brief filed beside its row" "and prints the brief that came with it"
+
+# The rule the skills now state, exercised: a row filed INSIDE the workspace.
+printf 'FT5\t0\t-\tnotes/ft5.md\tFiled from inside the workspace, per TOOL-97\n' \
+  > "$WORKBASE/FT4/.aurora/tasks.d/FT5.tsv"
+printf '### FT5 -- filed where the claim is\n' > "$WORKBASE/FT4/PLAN.d/FT5.md"
+wbox "$WORKBASE/FT4" show FT5
+expect_status 0 "a row filed in the workspace is visible to that workspace"
+expect_out "filed where the claim is" "brief included"
+
+section "TOOL-97: the refusal NAMES the tree -- a bare 'unknown task' for an"
+echo    "id the agent can see on screen is what sent two sessions hunting"
+
+printf 'FT6\t0\t-\tnotes/ft6.md\tFiled in the primary AFTER the cut, so nothing carried it\n' \
+  > "$COMMITBOX/.aurora/tasks.d/FT6.tsv"
+wbox "$WORKBASE/FT4" show FT6
+expect_status 2 "a row that reached only the primary is still unknown in the workspace"
+expect_out "unknown task 'FT6'" "the id, as ever"
+expect_out "looked in THIS tree" "but now the tree it looked in"
+expect_out "the primary checkout" "the tree that HAS it"
+expect_out "mv " "and the move that fixes it"
+expect_out "MOVE, not copy" "spelling out why a copy is the wrong recovery"
+cbox show FT6
+expect_status 0 "and from the primary the same row is perfectly findable"
+
+section "TOOL-97: the finishing commit carries what was filed in this tree,"
+echo    "and WARNS about coordination files stranded in the primary"
+
+mkdir -p "$WORKBASE/FT4/notes"
+printf 'ft4 shipped\n' > "$WORKBASE/FT4/notes/ft4.md"
+wbox "$WORKBASE/FT4" "done" FT4 corona.20260809-000000-aaa
+expect_status 0 "done runs green for a row that was never committed anywhere"
+expect_out "DONE FT4" "and completes"
+
+wbox "$WORKBASE/FT4" commit FT4 corona.20260809-000000-aaa -m "ft4 shipped"
+expect_status 0 "the finishing commit succeeds -- the stranding is a WARNING"
+expect_out "UNCOMMITTED coordination files" "which it prints"
+expect_out ".aurora/tasks.d/FT9.tsv" "naming the stranded row"
+expect_out ".aurora/tasks.d/FT6.tsv" "and the other one"
+OUT="$(cenv git -C "$WORKBASE/FT4" show --name-only --format= HEAD)"; STATUS=0
+expect_out ".aurora/tasks.d/FT5.tsv" "the row filed INSIDE the workspace rides the commit"
+expect_out "PLAN.d/FT5.md" "with its brief"
+expect_out ".aurora/tasks.d/FT4.tsv" "as does the carried row itself"
+expect_out ".aurora/done/FT4" "beside the completion marker"
+
+wbox "$WORKBASE/FT4" land FT4 corona.20260809-000000-aaa
+expect_status 0 "and it lands"
+OUT="$(cgit ls-tree --name-only "$(btip)" -- .aurora/tasks.d/)"; STATUS=0
+expect_out ".aurora/tasks.d/FT5.tsv" "so the filed row is on the integration line"
+expect_no_claim "$COMMITBOX" FT4 "with the claim released at the land, as ever"
+
+rm -f "$COMMITBOX/.aurora/tasks.d/FT6.tsv" "$COMMITBOX/.aurora/tasks.d/FT9.tsv"
+
 # Leave nothing claimed or half-landed behind: FT2 was never worked, FT3
 # holds work in progress by design.
 cbox release FT2 keogram.20260809-000000-eee >/dev/null 2>&1 || true

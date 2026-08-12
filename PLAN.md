@@ -2341,9 +2341,20 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       a done side, and all 32 `overlap` waiver lines went with it —
       `.aurora/waivers` is five `idea-gap` lines and its header now. The graph
       section reports **0 waived, 0 waiver lines**, against 33 waived before.
-- [ ] `TOOL-97` — a row filed during a session reaches that session's workspace
+- [x] `TOOL-97` — a row filed during a session reaches that session's workspace
       (promotes `IDEA-192`; the defect hit `TOOL-69` and again `PERF-3`, whose
-      session did the unwritten recovery by hand)
+      session did the unwritten recovery by hand). **Done 2026-08-12**: the
+      rule is stated once — **rows are written in the tree that holds the
+      claim** — and the three places that used to leave an agent guessing now
+      enforce it. `workspace`/`start` carry the CLAIMED id's own row and brief
+      into the workspace (moved when untracked, so exactly one copy survives,
+      and nothing else travels); every `unknown task` refusal names the tree it
+      looked in and, when the row is in the other tree, prints the `mv`; and
+      `commit` warns from a workspace when the primary still holds untracked
+      coordination files. Both skills say where the file goes and how to
+      recover a stranded one; 25 new selftest checks cover the round trip
+      (file in the primary → carry → file inside the workspace → `done` →
+      commit → land).
 - [ ] `TOOL-98` — `task.sh file <task|idea>`: mint, row, brief and lint in one
       call; filing costs four turns today
 - [x] `TOOL-107` — the coordination suite runs in parallel, and stops sleeping

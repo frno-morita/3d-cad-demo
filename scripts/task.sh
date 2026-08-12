@@ -349,6 +349,76 @@ exists() {
   [[ -f "$f" ]]
 }
 
+# ------------------------------------------- a row is in ONE tree (TOOL-97)
+#
+# Since D75 there are several working trees -- the primary checkout and one
+# workspace per live claim -- and a row FILE is ordinary tree content, so an
+# uncommitted row exists only in the tree it was typed in. A workspace is cut
+# at the board tip, so a row filed in the primary after that cut is not in the
+# workspace at all, and every `exists` check there answers no for an id the
+# agent can see on screen. Measured twice: TOOL-69 on 2026-08-11 (IDEA-192)
+# and PERF-3 on 2026-08-12, both of which spent the session hunting a bare
+# "unknown task" whose real cause was which tree they were standing in.
+#
+# The rule this pair enforces, in prose because TOOL-98 inherits it: ROWS ARE
+# WRITTEN IN THE TREE THAT HOLDS THE CLAIM. The refusal below says which tree
+# it looked in; `carry_claim_files` (in the workspaces section) moves the
+# claimed id's own row and brief into the workspace at cut time so the ordinary
+# path never reaches this message at all.
+
+# Which OTHER tree holds a row for this id, as "<label><TAB><tree root>", or
+# nothing (exit 1). Deliberately cheap and deliberately narrow: the primary
+# from a workspace, the workspaces from the primary, and nothing recursive.
+row_elsewhere() { # row_elsewhere <id>
+  local id="$1" prim base d
+  case "$id" in ''|*/*|.*) return 1 ;; esac
+  if in_linked_worktree; then
+    prim="$(primary_root)" || return 1
+    [[ -f "$prim/.aurora/tasks.d/$id.tsv" ]] || return 1
+    printf 'the primary checkout\t%s\n' "$prim"
+    return 0
+  fi
+  base="$(work_base)" || return 1
+  for d in "$base"/*; do
+    [[ -d "$d" && -f "$d/.aurora/tasks.d/$id.tsv" ]] || continue
+    printf "the workspace for '%s'\t%s\n" "${d##*/}" "$d"
+    return 0
+  done
+  return 1
+}
+
+# The refusal every `exists` check makes, in ONE place so all eight say the
+# same thing. Exit 2 (usage), unchanged -- what is new is the second half.
+die_unknown_task() { # die_unknown_task <id>
+  local id="$1" hit="" label tree
+  echo "error: unknown task '$id'" >&2
+  echo "  no row at .aurora/tasks.d/$id.tsv -- looked in THIS tree: $ROOT" >&2
+  if hit="$(row_elsewhere "$id")"; then
+    label="${hit%%$'\t'*}"
+    tree="${hit##*$'\t'}"
+    echo "  The row IS in $label:" >&2
+    echo "    $tree/.aurora/tasks.d/$id.tsv" >&2
+    if in_linked_worktree; then
+      echo "  This tree is a D75 workspace, cut at the board tip, so a row written" >&2
+      echo "  in the primary and never committed is not here at all (TOOL-97)." >&2
+      echo "  Rows live in the tree that holds the claim: MOVE it here and re-run." >&2
+      echo "    mv $tree/.aurora/tasks.d/$id.tsv $ROOT/.aurora/tasks.d/" >&2
+      if [[ -f "$tree/PLAN.d/$id.md" ]]; then
+        echo "    mv $tree/PLAN.d/$id.md $ROOT/PLAN.d/" >&2
+      fi
+      echo "  MOVE, not copy: the copy left behind is untracked in the primary," >&2
+      echo "  which makes 'task.sh sync' refuse there, and it rides no commit." >&2
+      echo "  ('task.sh workspace <id> <who>' carries this across by itself, but" >&2
+      echo "  only for the CLAIMED id whose workspace it builds -- never for a" >&2
+      echo "  row you filed for somebody else.)" >&2
+    else
+      echo "  That tree holds the claim, so the row belongs there (TOOL-97): it" >&2
+      echo "  reaches this checkout when that session lands and you 'task.sh sync'." >&2
+    fi
+  fi
+  exit 2
+}
+
 # The board order, DERIVED instead of maintained (D70). The whole-file board
 # was its own priority list ("not-done rows lead, ordered by how much they
 # unblock" -- D41) and that order rotted measurably in a file every filer had
@@ -3058,7 +3128,7 @@ CLAIM_NEXT_HINT=1
 cmd_claim() {
   local id="${1:-}" who="${2:-${AURORA_AGENT:-}}"
   [[ -n "$id" ]] || { echo "usage: task.sh claim <id> [owner]" >&2; exit 2; }
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  exists "$id" || die_unknown_task "$id"
 
   # ------------------------------------------------ who is claiming? (TOOL-28)
   #
@@ -4036,7 +4106,7 @@ WAIT_POLL_SECS=15
 cmd_done() {
   local id="${1:-}"
   [[ -n "$id" ]] || { echo "usage: task.sh done <id> [who] [--force <reason>] [--wait [secs]]" >&2; exit 2; }
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  exists "$id" || die_unknown_task "$id"
   is_done "$id" && { echo "'$id' already marked done"; return 0; }
 
   # Recurring tasks (RECUR-*) are standing work and must never carry a done
@@ -4486,11 +4556,50 @@ commit_usage() {
   return 0
 }
 
+# Coordination files an agent filed in the PRIMARY while working in a
+# workspace (TOOL-97). A whole-tree commit records THIS tree, so such a file
+# is in no commit of this session's: it does not land, the row it holds is
+# invisible to every workspace, and as an untracked path it makes the
+# primary's own `task.sh sync` refuse until someone deals with it.
+#
+# A WARNING, never a refusal, for the reason the primary-tree guard above is
+# the opposite: that guard fires on this tree, which the caller owns; this one
+# reports another tree, where the file may belong to a session doing its own
+# filing (an ideas pass commits in the primary by design). Refusing would let
+# a neighbour's untracked row block this session's finish.
+#
+# The four coordination directories only. A general untracked-file report from
+# the primary would be noise -- the user's scratch, a half-written note -- and
+# noise is what makes a warning unread.
+warn_stranded_rows() {
+  in_linked_worktree || return 0
+  local prim line path listed=""
+  prim="$(primary_root)" || return 0
+  [[ -n "$prim" && "$prim" != "$ROOT" ]] || return 0
+  while IFS= read -r line; do
+    case "$line" in '??'*) ;; *) continue ;; esac
+    path="${line#?? }"
+    [[ -n "$path" ]] || continue
+    listed="$listed    $path"$'\n'
+  done < <(git -C "$prim" status --porcelain --untracked-files=all \
+             -- .aurora/tasks.d .aurora/ideas.d PLAN.d SESSIONS.d 2>/dev/null)
+  [[ -n "$listed" ]] || return 0
+  echo "note: the PRIMARY checkout holds UNCOMMITTED coordination files:" >&2
+  printf '%s' "$listed" >&2
+  echo "  Rows are written in the tree that holds the claim (TOOL-97). If any" >&2
+  echo "  of those are yours, move them here BEFORE committing -- this commit" >&2
+  echo "  records this tree alone, so a row left there lands nowhere, and it" >&2
+  echo "  makes the primary's own 'task.sh sync' refuse:" >&2
+  echo "    mv $prim/<path> $ROOT/<path>" >&2
+  echo "  If another session is filing in the primary, this is not yours." >&2
+  return 0
+}
+
 cmd_commit() {
   local id="${1:-}" who="" msg="" have_msg=0
   [[ -n "$id" ]] || { commit_usage; exit 2; }
   case "$id" in -*) commit_usage; exit 2 ;; esac
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  exists "$id" || die_unknown_task "$id"
   shift || true
 
   # Same shape as `done <id> [who] [--flag]`: a bare word is the caller, and an
@@ -4608,6 +4717,14 @@ cmd_commit() {
     fi
   fi
 
+  # ------------------------------------- rows stranded in the primary (TOOL-97)
+  #
+  # The mirror of the primary-tree guard above, and the reason it is a WARNING
+  # rather than a refusal: what it reports may be another session's filing, in
+  # a tree this command does not own and must not write to. Said BEFORE the
+  # commit so moving a row and re-running is the whole recovery.
+  warn_stranded_rows
+
   # ------------------------------------------------------------- the commit
   if [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=all 2>/dev/null)" ]]; then
     echo "error: nothing to commit for '$id' -- the tree matches HEAD." >&2
@@ -4692,6 +4809,67 @@ cmd_commit() {
 # and D65 wants that reported rather than spun on.
 LAND_MAX_ATTEMPTS=5
 
+# The claimed id's OWN row and brief, carried into the workspace being cut --
+# and nothing else (TOOL-97, promotes IDEA-192).
+#
+# The case this exists for is the documented "Add a task" path: file the row,
+# claim it, work on it. The row file is untracked in the tree it was written
+# in, the workspace is cut at the BOARD TIP, so the workspace's own `show`,
+# `lint`, `done` and `commit` never see it -- and, because the finishing
+# commit records the workspace whole, the row never lands either. Both halves
+# were measured (TOOL-69, PERF-3), and both were recovered by hand.
+#
+# Scope is the whole safety here. D75's value is that a workspace holds this
+# session's work and NOTHING else, so a general sync of untracked paths from
+# the primary would reintroduce exactly the shared-tree contamination the
+# stage exists to end. Two paths move, both named by the claimed id:
+# `.aurora/tasks.d/<id>.tsv` and `PLAN.d/<id>.md`.
+#
+# MOVE when the source is untracked, copy when it is tracked. An untracked
+# copy left behind makes the primary's `task.sh sync` refuse (a dirty tree is
+# a refusal there, and rightly), and two divergent copies of one row is the
+# worse failure -- while a TRACKED file belongs to the tree's history and is
+# never this command's to delete.
+#
+# Nothing moves for an UNCLAIMED id, and that is the rule stated exactly:
+# rows live in the tree that holds the claim, so with no claim there is no
+# such tree. A workspace may be built speculatively and never worked -- the
+# suite builds twenty in one pass -- and taking the primary's only copy of a
+# row into a tree nobody has claimed would strand it there and make the tree
+# unreclaimable. Claim first, then the workspace, which is what `start` does;
+# a workspace cut before the claim carries the row when it is re-attached.
+carry_claim_files() { # carry_claim_files <id> <workspace-path>
+  local id="$1" path="$2" rel src dst carried=0 moved=0
+  is_claimed "$id" || return 0
+  for rel in ".aurora/tasks.d/$id.tsv" "PLAN.d/$id.md"; do
+    src="$ROOT/$rel"
+    dst="$path/$rel"
+    [[ -f "$src" ]] || continue
+    [[ -e "$dst" ]] && continue
+    mkdir -p "$(dirname "$dst")"
+    cp "$src" "$dst" || continue
+    carried=$(( carried + 1 ))
+    if [[ -z "$(git -C "$ROOT" ls-files -- "$rel" 2>/dev/null)" ]]; then
+      rm -f "$src"
+      moved=$(( moved + 1 ))
+      echo "  carried into the workspace: $rel (MOVED -- untracked in $ROOT)" >&2
+    else
+      echo "  carried into the workspace: $rel (copied -- tracked here, so this" >&2
+      echo "    tree keeps its own; the workspace's base predates the commit)" >&2
+    fi
+  done
+  if [[ "$carried" -gt 0 ]]; then
+    echo "  A row filed here is untracked and absent from the board tip this" >&2
+    echo "  workspace is cut at, so leaving it behind is what made 'done' inside" >&2
+    echo "  a workspace refuse 'unknown task' for an id on screen (TOOL-97)." >&2
+    if [[ "$moved" -gt 0 ]]; then
+      echo "  Rows live in the tree that holds the claim, so there is now exactly" >&2
+      echo "  ONE copy -- in the workspace, where it rides your finishing commit." >&2
+    fi
+  fi
+  return 0
+}
+
 cmd_workspace() {
   local sub="${1:-}"
   case "$sub" in
@@ -4711,7 +4889,7 @@ cmd_workspace() {
   esac
 
   local id="$sub" who="${2:-}"
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  exists "$id" || die_unknown_task "$id"
 
   command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
   board_sync
@@ -4755,6 +4933,10 @@ cmd_workspace() {
         echo "  Its base is BEHIND the integration line; 'task.sh land' from" >&2
         echo "  inside it will rebase across the landed work when you finish." >&2
       fi
+      # On the ATTACH path too (TOOL-97): a row filed after the workspace was
+      # cut is the same stranding, and re-running this command is then the
+      # whole recovery -- which is what "never copy a row by hand" needs.
+      carry_claim_files "$id" "$path"
       return 0
     fi
     echo "error: $path exists but is not a worktree of this repository." >&2
@@ -4794,9 +4976,21 @@ cmd_workspace() {
   echo "$path"
   echo >&2
   echo "WORKSPACE for '$id' at $(git -C "$path" rev-parse --short HEAD) (board '$branch' tip)" >&2
+  # The claimed row and its brief, if this tree is the only place they exist
+  # (TOOL-97). Printed here, inside the workspace block, because it changes
+  # which tree the agent's own row is in and that is not a detail.
+  carry_claim_files "$id" "$path"
   if ! is_claimed "$id"; then
     echo "  note: '$id' has no live claim -- claim it before working:" >&2
     echo "    ./scripts/task.sh claim $id ${who:-<your session id>}" >&2
+    # The row is in THIS tree only, and nothing carried it: the carry runs for
+    # a claimed id alone (TOOL-97), so say what the re-run is for rather than
+    # leaving the agent to meet `unknown task` inside the workspace.
+    if [[ -f "$TASKS_D/$id.tsv" && -z "$(git -C "$ROOT" ls-files -- ".aurora/tasks.d/$id.tsv" 2>/dev/null)" ]]; then
+      echo "    ./scripts/task.sh workspace $id ${who:-<your session id>}   # then re-run THIS:" >&2
+      echo "  '$id' is filed here and committed nowhere, so the workspace above does" >&2
+      echo "  not have its row yet; the re-run carries the row and brief across." >&2
+    fi
   else
     warn_foreign_claim "$id" "$(owner_of "$id")" "$(resolve_caller "$who")" "Building a workspace for"
   fi
@@ -4809,6 +5003,9 @@ cmd_workspace() {
   echo "  is yours alone." >&2
   echo "  Rows owning .svelte/.ts files: pnpm install --offline --frozen-lockfile" >&2
   echo "  (store-linked, measured 0.3s) before pnpm typecheck." >&2
+  echo "  FILE HERE, not in the primary (TOOL-97): a task row, an idea row, a" >&2
+  echo "  PLAN.d brief or your session-log fragment written in the primary is" >&2
+  echo "  invisible to this tree's show/lint/done and rides no commit of yours." >&2
   echo "  Finish with: done -> write-up -> stats -> finish (commit+land+the D18" >&2
   echo "  queue block, TOOL-76), then from the primary:" >&2
   echo "    ./scripts/task.sh sync   # sweeps this workspace once it is landed" >&2
@@ -5439,7 +5636,7 @@ cmd_land() {
     esac
   done
   [[ -n "$id" ]] || { land_usage; exit 2; }
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  exists "$id" || die_unknown_task "$id"
   command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; exit 1; }
   board_sync
   who="$(resolve_caller "$who")"
@@ -5764,7 +5961,7 @@ cmd_log() {
 cmd_show() {
   local id="${1:-}"
   [[ -n "$id" ]] || { echo "usage: task.sh show <id>" >&2; exit 2; }
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  exists "$id" || die_unknown_task "$id"
   echo "id:    $id"
   echo "title: $(title_of "$id")"
   echo "wave:  $(wave_of "$id")"
@@ -6820,7 +7017,7 @@ cmd_start() {
     start_usage
     exit 2
   fi
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  exists "$id" || die_unknown_task "$id"
 
   # A BARE stem is read here as "mint one", which is the one place this script
   # reads it differently from `claim` -- where D33 keeps a bare vocabulary name
@@ -6883,7 +7080,7 @@ cmd_finish() {
   local id="${1:-}" who="" msg="" have_msg=0
   [[ -n "$id" ]] || { finish_usage; exit 2; }
   case "$id" in -*) finish_usage; exit 2 ;; esac
-  exists "$id" || { echo "error: unknown task '$id'" >&2; exit 2; }
+  exists "$id" || die_unknown_task "$id"
   shift || true
 
   # `commit`'s parser, argument for argument: a bare word is the caller, an

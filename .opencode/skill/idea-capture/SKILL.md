@@ -96,6 +96,20 @@ scannable surface; the argument belongs in the row that promotes it.
    history: grep it to avoid re-filing a known duplicate, never append to it or
    edit it. A defect it holds that you just re-hit is re-filed HERE, fresh id,
    with today's evidence.
+9. **Write the file in the tree that holds your claim** — your D75 workspace,
+   the directory `task.sh start` printed, not the primary checkout (TOOL-97).
+   A workspace is cut at the board tip, so a row written in the primary is
+   invisible to that workspace's `lint` and `show`, rides none of your commits,
+   and sits there untracked making the user's `task.sh sync` refuse. If you
+   already wrote one in the primary, **move** it — never leave a second copy:
+
+   ```sh
+   mv <primary>/.aurora/ideas.d/IDEA-<n>.tsv .aurora/ideas.d/
+   ```
+
+   Claimless sessions (an ideas pass, a session between claims) work in the
+   primary and file there as usual; the rule bites only when you have a
+   workspace, which is exactly when this skill runs.
 
 ## Format
 
