@@ -1,4 +1,4 @@
-### TOOL-111 — Fix regen.rs module header to match 7.1's shipped API
+### TOOL-111 — Fix regen.rs module header to match 7.1's shipped API — done 2026-08-12
 
 **Evidence.**
 `crate/src/model/regen.rs`'s module header still states:

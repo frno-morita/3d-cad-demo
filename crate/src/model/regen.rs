@@ -1,4 +1,5 @@
-//! Regeneration: rebuilding a derived element's solid from its [`Recipe`].
+//! Regeneration: rebuilding a derived element's solid from its
+//! [`Recipe`](super::Recipe).
 //! Task `7.0`, the first slice of **Phase 7**.
 //!
 //! [`Provenance::Derived`](super::Provenance::Derived) has meant "this geometry
@@ -50,18 +51,38 @@
 //! would report the whole solid. The overlap exists only between the `extrude`
 //! and the `remove_solid` inside [`rebuild`], where no index is built.
 //!
-//! # What this row deliberately does not do
+//! # The door in [`Document`], since `7.1`
+//!
+//! `7.0` shipped with none: [`Document::add_element`](super::Document::add_element)
+//! minted an authored element and there was no other way in, so the entry points
+//! here take the [`Element`] by reference and the caller owns where it lives.
+//! Task `7.1` opened both halves —
+//! [`Document::add_derived_element`](super::Document::add_derived_element) mints a
+//! derived element carrying its [`Recipe`](super::Recipe) (born with no solid: a
+//! recipe is not geometry until it is replayed), and
+//! [`Document::regenerate_element`](super::Document::regenerate_element) replays
+//! one by [`ElementId`](super::ElementId). The pipeline below is therefore
+//! reachable from a document, and no longer only from this module's tests.
+//!
+//! That door is why [`profile_of`] and [`rebuild`] are split rather than one
+//! function: an element living *inside* a document cannot be handed the document
+//! and itself-mutably at once, so the document-level composition reads the profile,
+//! drops that borrow, then takes the element mutably. [`regenerate`] is the same
+//! two calls in the same order for the caller who holds the element *apart* from
+//! the document — which after `7.1` is the narrower of the two paths, not the only
+//! one.
+//!
+//! # What regeneration deliberately still does not do
 //!
 //! - **No dependency between features.** One recipe, one element, one solid.
 //!   Feature B consuming feature A's face is where topological naming actually
 //!   bleeds, and it wants `NameIndex::collisions` promoted to a gate first.
-//! - **No door in [`Document`].** Nothing can put a derived element *into* a
-//!   document today — [`Document::add_element`](super::Document::add_element)
-//!   mints an authored one and there is no other way in — so the entry points
-//!   here take the [`Element`] by reference and the caller owns where it lives.
-//!   The document-level command (`add_derived_element`, and the `Regenerate` that
-//!   walks a whole document) is a row of its own, on a file this one does not
-//!   own.
+//! - **No walk of a whole document.** Every entry point — [`rebuild`] and
+//!   [`regenerate`] here, [`Document::regenerate_element`] there — rebuilds one
+//!   element, named by the caller. There is no "regenerate everything that
+//!   depends on X", because that
+//!   is the feature-to-feature graph the bullet above rules out, and a walk built
+//!   before the graph exists would have to be replaced rather than extended.
 //! - **No placement resolution.** The profile is resolved in **model
 //!   coordinates**, exactly as [`mint_extrusion`](crate::command::tools::mint)
 //!   builds an authored one, and [`Placement`](super::Placement) is neither read
@@ -70,7 +91,8 @@
 //!   would put derived geometry in a different space from every authored solid in
 //!   the same document, since nothing downstream (tessellation, picking, the
 //!   render mirror, every exporter) resolves a solid through its frame yet.
-//!   Moving all of them is one coherent change and it is not this row's.
+//!   Moving all of them is one coherent change, and it belongs to the row that
+//!   moves them rather than to regeneration.
 //!
 //! [`extrude`]: crate::kernel::ops::extrude::extrude
 //! [`Document`]: super::Document
@@ -157,8 +179,9 @@ impl std::error::Error for RegenError {}
 /// Separate from [`rebuild`] because the two borrow differently and a caller with
 /// the element *inside* the document cannot do both at once: this reads the
 /// document, that writes the element. The composition is [`regenerate`], for the
-/// caller holding the element apart from the document; the document-level command
-/// will run these two in this order for the same reason.
+/// caller holding the element apart from the document;
+/// [`Document::regenerate_element`](super::Document::regenerate_element) runs
+/// these two in this order for the same reason (`7.1`).
 ///
 /// # Errors
 ///
