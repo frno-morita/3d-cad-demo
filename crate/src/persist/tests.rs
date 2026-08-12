@@ -28,8 +28,9 @@ use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::{Curve, SolidId, Topology};
 use crate::model::{
-    Document, DrawnCurve, ElementClass, ElementId, Level, MapConversion, Placement, ProjectedCrs,
-    PropertySet, PropertyValue, Unit,
+    Arena, Document, DrawnCurve, DrawnCurveId, Element, ElementClass, ElementId, Level,
+    MapConversion, Placement, ProfileSource, ProjectedCrs, PropertySet, PropertyValue, Provenance,
+    Recipe, Unit,
 };
 use glam::DVec3;
 
@@ -308,6 +309,70 @@ fn void_shell() -> Snapshot {
     Snapshot { document, topology }
 }
 
+/// A **parametric** document (`7.2`): one derived element carrying the
+/// [`Recipe`] that rebuilds it, one derived element carrying none, and one
+/// authored element, over the closed curve the recipe sweeps.
+///
+/// Built through [`Document::from_parts`] rather than through a mutator,
+/// because there is no door into the element arena that mints a derived element
+/// — `Document::add_element` calls `Element::new` and `add_derived_element` is
+/// `7.1`'s. The arena is the same one the decoder rebuilds, so a fixture
+/// assembled this way is exactly the document a file has to be able to carry.
+fn parametric() -> Snapshot {
+    let mut document = Document::new();
+    let curve_tol = *document.tolerance();
+    let outer = document.add_curve(
+        DrawnCurve::closed_polyline(
+            vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(4.0, 0.0, 0.0),
+                DVec3::new(4.0, 0.3, 0.0),
+                DVec3::new(0.0, 0.3, 0.0),
+            ],
+            &curve_tol,
+        )
+        .expect("a ring of four"),
+    );
+
+    let mut elements = Arena::new();
+    elements.insert(Element::derived_from(ElementClass::Wall, the_recipe(outer)));
+    // The other derived state, and the one a v1 file's provenance tag decodes
+    // to: derived, and this file does not say from what.
+    elements.insert(Element::derived(ElementClass::Slab));
+    elements.insert(Element::new(ElementClass::Column));
+
+    let document = Document::from_parts(
+        elements,
+        document.level_arena().clone(),
+        document.curve_arena().clone(),
+        *document.tolerance(),
+        document.display_unit(),
+        document.georef().cloned(),
+    );
+
+    Snapshot {
+        document,
+        topology: Topology::new(),
+    }
+}
+
+/// The recipe [`parametric`] carries: a distinctive feature id, an oblique
+/// sweep — a leaning wall, which is exactly what a stored *vector* can express
+/// and a stored height cannot — and the curve it traces.
+fn the_recipe(outer: DrawnCurveId) -> Recipe {
+    Recipe::extrusion(
+        FeatureId::new(RECIPE_FEATURE),
+        ProfileSource::Curve { outer },
+        DVec3::new(0.35, -0.15, 2.7),
+    )
+}
+
+/// The feature id [`the_recipe`] names. Distinctive on purpose: it is what a
+/// rebuild derives every persistent name from, so a codec that dropped or
+/// reissued it would rename every face of the solid the next regeneration
+/// produced.
+const RECIPE_FEATURE: u32 = 0x5a3c_1907;
+
 /// Every document the round-trip and determinism tests sweep.
 fn representative() -> Vec<(&'static str, Snapshot)> {
     vec![
@@ -316,6 +381,7 @@ fn representative() -> Vec<(&'static str, Snapshot)> {
         ("worked free lists", worked_free_lists()),
         ("a through hole", through_hole()),
         ("a void shell", void_shell()),
+        ("a parametric element", parametric()),
     ]
 }
 
@@ -800,6 +866,18 @@ fn no_mutation_of_a_payload_can_panic_its_codec() {
             let _ = topo::decode(&damaged, &tol());
         }
     }
+
+    // And the arm `wall_with_opening` cannot reach, because nothing in it is
+    // derived: a recipe's two tags, its feature id and its curve handle are as
+    // much hostile input as any other field (`7.2`).
+    let parametric = doc::encode(&parametric().document).expect("a parametric document");
+    for byte in 0..parametric.len() {
+        for bit in [0x01u8, 0x40, 0x80] {
+            let mut damaged = parametric.clone();
+            damaged[byte] ^= bit;
+            let _ = doc::decode(&damaged);
+        }
+    }
 }
 
 /// The allocation guard, at the level a chunk checksum would not catch: an empty
@@ -1117,6 +1195,221 @@ fn a_solid_that_fails_validation_is_refused() {
 
     let bytes = encode(&saved(snapshot)).expect("the arenas are still coherent");
     assert!(matches!(refusal(&bytes), LoadError::InvalidTopology { .. }));
+}
+
+// -- a derived element's recipe (`7.2`) ---------------------------------------
+
+/// Where [`parametric`]'s first element record puts its provenance tag: the
+/// prefix, the empty level arena, the element arena's slot count, then slot
+/// zero's generation and presence flag, then the class tag and the three
+/// presence flags — name, level, solid — that precede it.
+const PROVENANCE_TAG: usize = DOC_PREFIX + EMPTY_ARENA + 4 + (4 + 1) + (1 + 1 + 1 + 1);
+
+/// The recipe's presence flag, written **only** because that tag says derived.
+const RECIPE_FLAG: usize = PROVENANCE_TAG + 1;
+
+/// And the recipe itself: which operation, from which feature, over which
+/// profile source, swept how far.
+const RECIPE_OPERATION: usize = RECIPE_FLAG + 1;
+const RECIPE_FEATURE_AT: usize = RECIPE_OPERATION + 1;
+const PROFILE_TAG: usize = RECIPE_FEATURE_AT + 4;
+const PROFILE_CURVE: usize = PROFILE_TAG + 1;
+const RECIPE_SWEEP: usize = PROFILE_CURVE + 8;
+
+/// Everything after the presence flag: operation tag, feature id, profile tag,
+/// the curve handle whole (§4.3.5), and the sweep vector.
+const RECIPE_BYTES: usize = 1 + 4 + 1 + 8 + 3 * 8;
+
+/// The recipe a derived element carries survives a save — **and it is the whole
+/// recipe**, because each of its three fields is a different kind of loss.
+///
+/// A dropped feature id renames every face the next rebuild mints
+/// (PERSISTENCE.md §2); a dropped profile source leaves an element that says it
+/// is regeneration's and carries nothing to regenerate from
+/// (`RegenError::NoRecipe`, the state this row exists to make unreachable); a
+/// sweep rounded through anything but its own IEEE-754 bytes moves the wall.
+#[test]
+fn a_derived_elements_recipe_survives_a_round_trip() {
+    let snapshot = parametric();
+    let outer = only_curve(&snapshot.document);
+    let before: Vec<_> = snapshot
+        .document
+        .elements()
+        .map(|(id, element)| (id, element.provenance(), element.recipe().cloned()))
+        .collect();
+    assert_eq!(
+        before.len(),
+        3,
+        "the fixture must carry all three states or this proves nothing"
+    );
+    assert!(before
+        .iter()
+        .any(|(_, provenance, recipe)| *provenance == Provenance::Derived && recipe.is_some()));
+    assert!(before
+        .iter()
+        .any(|(_, provenance, recipe)| *provenance == Provenance::Derived && recipe.is_none()));
+    assert!(before
+        .iter()
+        .any(|(_, provenance, _)| *provenance == Provenance::Authored));
+
+    let bytes = encode(&saved(snapshot)).expect("a parametric document");
+    let document = decode(&bytes).expect("its own bytes").snapshot.document;
+
+    for (id, provenance, recipe) in before {
+        let element = document.element(id).expect("the handle survives a load");
+        assert_eq!(element.provenance(), provenance, "{id:?}");
+        assert_eq!(element.recipe(), recipe.as_ref(), "{id:?}");
+    }
+
+    // And the fields by name, so a symmetric pair of codec bugs cannot pass:
+    // the curve handle comes back as the *same* handle, not a renumbered one.
+    let recipe = the_only_recipe(&document);
+    assert_eq!(recipe.feature().get(), RECIPE_FEATURE);
+    assert_eq!(recipe.profile(), ProfileSource::Curve { outer });
+    assert_eq!(recipe.sweep(), the_recipe(outer).sweep());
+    assert_ne!(
+        recipe.sweep(),
+        DVec3::Z * recipe.sweep().z,
+        "the fixture's sweep must be oblique, or a stored height would pass"
+    );
+}
+
+/// A recipe may legitimately name a curve the document no longer holds —
+/// `Document::remove_curve` cascades nothing — so the decoder **adopts the
+/// handle without resolving it**. Refusing here would refuse a file the app can
+/// write, and would replace a diagnosis the user can act on
+/// (`RegenError::MissingCurve`, with the id in it) with a drawing that will not
+/// open.
+#[test]
+fn a_recipe_outliving_its_curve_loads_and_is_diagnosed_rather_than_refused() {
+    let mut snapshot = parametric();
+    let outer = only_curve(&snapshot.document);
+    assert!(snapshot.document.remove_curve(outer), "the curve was live");
+
+    let bytes = encode(&saved(snapshot)).expect("a recipe may outlive its curve");
+    let document = decode(&bytes).expect("its own bytes").snapshot.document;
+
+    let recipe = the_only_recipe(&document);
+    assert_eq!(recipe.profile(), ProfileSource::Curve { outer });
+    assert!(
+        document.curve(outer).is_none(),
+        "the curve stayed removed across the save"
+    );
+    assert!(
+        matches!(
+            crate::model::regen::profile_of(&document, recipe.profile()),
+            Err(crate::model::RegenError::MissingCurve(missing)) if missing == outer
+        ),
+        "the loaded document must reach regeneration's own diagnosis"
+    );
+}
+
+/// **An authored element pays nothing for this field**, which is the whole of
+/// the version answer (§4.3.2): the recipe is written inside the provenance
+/// tag's derived arm, so every file written before this row encodes to the same
+/// bytes it did — `this_build_still_writes_the_frozen_fixture` is the evidence,
+/// and this is the accounting behind it.
+#[test]
+fn the_recipe_costs_an_authored_element_no_bytes() {
+    let one = |element: Element| {
+        let mut elements = Arena::new();
+        elements.insert(element);
+        let blank = Document::new();
+        doc::encode(&Document::from_parts(
+            elements,
+            blank.level_arena().clone(),
+            blank.curve_arena().clone(),
+            *blank.tolerance(),
+            blank.display_unit(),
+            None,
+        ))
+        .expect("one element")
+    };
+
+    let authored = one(Element::new(ElementClass::Wall));
+    let derived = one(Element::derived(ElementClass::Wall));
+    // A handle to a curve this document does not hold: the encoder stores what
+    // it is given (§4.3.5) and the length is what is being measured.
+    let dangling = DrawnCurveId::from_entity(crate::kernel::topo::id::EntityId::new(0, 0));
+    let parametric = one(Element::derived_from(
+        ElementClass::Wall,
+        the_recipe(dangling),
+    ));
+
+    assert_eq!(
+        derived.len(),
+        authored.len() + 1,
+        "a derived element pays one presence flag"
+    );
+    assert_eq!(
+        parametric.len(),
+        derived.len() + RECIPE_BYTES,
+        "and a recipe pays exactly its fields"
+    );
+}
+
+/// A tag from a newer Aurora is refused rather than read as the one variant this
+/// build knows — the rule the whole format is built on, at the two places `7.2`
+/// adds. A revolution taken for an extrusion, or a literal footprint taken for a
+/// traced curve, is a wrong solid nobody is told about.
+#[test]
+fn a_recipe_tag_this_build_does_not_know_is_refused() {
+    let clean = doc::encode(&parametric().document).expect("a parametric document");
+
+    assert_eq!(
+        clean[PROVENANCE_TAG], 1,
+        "the derived tag is where it is said"
+    );
+    assert_eq!(clean[RECIPE_FLAG], 1, "the recipe is present");
+    assert_eq!(clean[RECIPE_OPERATION], 0, "the extrusion tag");
+    assert_eq!(
+        clean[RECIPE_FEATURE_AT..RECIPE_FEATURE_AT + 4],
+        RECIPE_FEATURE.to_le_bytes(),
+        "or these offsets hit the wrong byte"
+    );
+    assert_eq!(clean[PROFILE_TAG], 0, "the drawn-curve profile tag");
+    assert_eq!(
+        clean[RECIPE_SWEEP..RECIPE_SWEEP + 8],
+        the_recipe(only_curve(&parametric().document))
+            .sweep()
+            .x
+            .to_le_bytes(),
+        "the sweep vector follows the handle"
+    );
+
+    for (offset, tag, part) in [
+        (RECIPE_OPERATION, 1, Part::Recipe),
+        (PROFILE_TAG, 1, Part::ProfileSource),
+        // The presence flag is a tag as well: `2` is neither present nor
+        // absent, and accepting it would let two files encode one document.
+        (RECIPE_FLAG, 2, Part::Optional),
+    ] {
+        let mut damaged = clean.clone();
+        damaged[offset] = tag;
+        assert_eq!(
+            doc::decode(&damaged),
+            Err(LoadError::UnknownVariant { part, tag }),
+            "byte {offset} set to {tag}"
+        );
+    }
+}
+
+/// The document's only drawn curve, by handle.
+fn only_curve(document: &Document) -> DrawnCurveId {
+    let mut curves = document.curves();
+    let (id, _) = curves.next().expect("the fixture holds a curve");
+    assert!(curves.next().is_none(), "the fixture holds exactly one");
+    id
+}
+
+/// The document's only recipe.
+fn the_only_recipe(document: &Document) -> Recipe {
+    let mut recipes = document
+        .elements()
+        .filter_map(|(_, element)| element.recipe().cloned());
+    let recipe = recipes.next().expect("the fixture holds a recipe");
+    assert!(recipes.next().is_none(), "the fixture holds exactly one");
+    recipe
 }
 
 // -- the frozen fixture (P6) --------------------------------------------------

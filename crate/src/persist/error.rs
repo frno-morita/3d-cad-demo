@@ -63,6 +63,17 @@ pub enum Part {
     ElementClass,
     /// A [`Provenance`](crate::model::Provenance) tag.
     Provenance,
+    /// A derived element's [`Recipe`](crate::model::Recipe): the operation tag
+    /// that says what a rebuild replays.
+    ///
+    /// Distinct from [`Part::Provenance`], which says only *whose* the geometry
+    /// is: a file may carry a provenance this build knows and a recipe it does
+    /// not, and the two refusals send a reader to different halves of the same
+    /// element record.
+    Recipe,
+    /// A [`ProfileSource`](crate::model::ProfileSource) tag: where the profile a
+    /// recipe sweeps comes from.
+    ProfileSource,
     /// An element's [`Placement`](crate::model::Placement) frame.
     Placement,
     /// A [`PropertyValue`](crate::model::PropertyValue).
@@ -131,6 +142,8 @@ impl Part {
             Self::Elements => "the element arena",
             Self::ElementClass => "an element class",
             Self::Provenance => "an element's provenance",
+            Self::Recipe => "a derived element's recipe",
+            Self::ProfileSource => "a recipe's profile source",
             Self::Placement => "an element's placement",
             Self::PropertyValue => "a property value",
             Self::RelationKind => "a relation kind",
@@ -747,6 +760,8 @@ mod tests {
             Part::Elements,
             Part::ElementClass,
             Part::Provenance,
+            Part::Recipe,
+            Part::ProfileSource,
             Part::Placement,
             Part::PropertyValue,
             Part::RelationKind,

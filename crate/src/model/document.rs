@@ -117,6 +117,21 @@ impl DrawnCurveId {
     pub(super) const fn new(id: EntityId) -> Self {
         Self(id)
     }
+
+    /// Adopt a stored handle. `persist` only — see [`ElementId::from_entity`].
+    ///
+    /// The third of these, and the one `F1` did not need: the curve arena is
+    /// written positionally, so nothing had to *name* a curve until `7.2` stored
+    /// a [`Recipe`](super::Recipe)'s
+    /// [`ProfileSource`](super::ProfileSource). §4.3.5 forbids remapping ids on
+    /// load, and resolving the handle against the decoded arena instead would
+    /// refuse a document the app can hold — a recipe may legitimately outlive
+    /// the curve it traces ([`Document::remove_curve`] cascades nothing), and
+    /// that state is regeneration's `MissingCurve` diagnosis rather than a
+    /// damaged file.
+    pub(crate) const fn from_entity(id: EntityId) -> Self {
+        Self(id)
+    }
 }
 
 /// Which relation an edge belongs to.

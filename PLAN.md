@@ -1793,6 +1793,52 @@ registry, `wasm_api` surface) stays unfiled on purpose: it would own
 hold, and three dependency edges invented to satisfy the overlap rule would
 serialise four agents for a file-locking reason rather than a real one.
 
+- [x] `7.2` a derived element's `Recipe` survives a save, inside the **P6**
+      window — done 2026-08-12
+
+The recipe is written **inside the provenance tag's derived arm**: operation
+tag, `FeatureId`, profile-source tag, the `DrawnCurveId` whole, sweep vector —
+and an authored element's record still ends at the tag, byte for byte as `F1`
+wrote it. That is the version question the brief demanded be answered before any
+bytes were written, and the answer is the **reserved-field** one:
+`SchemaVersion::CURRENT` stays 1, `crate/src/persist/fixtures/v1.aurora` is
+untouched, and `this_build_still_writes_the_frozen_fixture` still passes — which
+is the evidence, not the claim, that no existing file's bytes moved. It is
+available only because no file written before this row can hold a derived
+element at all (nothing could put one into a `Document` until `7.1`), so the new
+bytes sit at a position no v1 file reaches. A bump was the other honest option
+and costs a new frozen fixture, a widened window and a migration arm; P6 spends
+those when a *released* file changes meaning, which this is not.
+
+Three things it settled, beyond the bytes:
+
+- **A recipe is adopted, never resolved.** The `DrawnCurveId` comes back as the
+  handle the file carried (§4.3.5). Resolving it against the decoded arena
+  instead would refuse a document the app can legitimately write: a recipe may
+  outlive the curve it traces — `Document::remove_curve` cascades nothing — and
+  that state is `RegenError::MissingCurve`, a diagnosis with the id in it, not a
+  damaged file. Pinned by
+  `a_recipe_outliving_its_curve_loads_and_is_diagnosed_rather_than_refused`.
+- **`Some(recipe)` implies `Derived` is now a property of the format**, not a
+  rule anyone has to keep: an authored element has nowhere in the byte stream to
+  put one, so no hand-edited file can produce the state `Element::derived_from`
+  exists to make unrepresentable in memory.
+- **The operation tag is the one tag table in `doc.rs` with no compile-time
+  guard.** `Recipe` names its operation by constructor and exposes no
+  discriminant, so `Recipe::revolution` would save as an extrusion with no
+  compile error; the row that adds it must add an accessor and the arm together
+  — `IDEA-219`.
+
+`DrawnCurveId::from_entity` is the door this needed, and the third of its kind:
+`ElementId` and `LevelId` have had one since `F1`, and the curve arena is
+written positionally, so nothing had to *name* a curve until a recipe did. It
+sits in `crate/src/model/document.rs`, which `7.2`'s brief scoped to `7.1`;
+taken here on the user's decision once `7.1` had landed and released, with the
+row's `deps` and `files` columns updated to record the ordering (`lint` clean).
+The counter check that `7.2` leaves open — `HEAD`'s `next_feature` is
+cross-checked against the topology's names only, never against a recipe's
+`FeatureId` — is filed as `F1d`.
+
 ## Parallel development (multi-agent)
 
 Most of this roadmap is pure, self-contained math in separate files, so it
