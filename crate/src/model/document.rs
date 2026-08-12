@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 
 use glam::DVec3;
 
+use crate::cplane::CPlane;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::EntityId;
 
@@ -825,6 +826,77 @@ impl Document {
             }
         }
         true
+    }
+
+    // -- named frames (Phase 5, task `5.2`) -----------------------------------
+
+    /// Every named construction plane in the document, as `(name, frame)` pairs,
+    /// ordered the way [`Document::levels_by_elevation`] orders levels.
+    ///
+    /// This is the one store `CPlane Named` (`5.1`) resolves through and the
+    /// toolbar dropdown (`5.4`) lists, so neither has to know where a frame came
+    /// from. Today **every entry is a level**: a named CPlane is a name plus a
+    /// frame, a level is a name plus an elevation, and
+    /// [`Level::frame`](super::Level::frame) is the derivation that makes the
+    /// second the horizontal case of the first — the unification
+    /// `crate/src/cplane.rs#Room left for Phase 5` described, which "adds a map
+    /// from name to `CPlane` rather than changing `CPlane`".
+    ///
+    /// # Levels are *a* source, not *the* source (**D12**)
+    ///
+    /// A named frame that is neither a level nor derivable from one — a saved
+    /// wall face, a section plane, which is what Phase 6 will want — is a second
+    /// source appended to this sequence. That is why an item is `(&str, CPlane)`
+    /// and not a [`LevelId`] or an elevation: adding that source adds entries,
+    /// and every caller above compiles unchanged. `5.2` deliberately does not
+    /// build it, and until something does, nothing here needs a field, a
+    /// constructor argument or a byte in the file format.
+    ///
+    /// # Order, and why a duplicate name resolves to the first entry
+    ///
+    /// Level names are **not unique** — an architectural and a structural datum
+    /// may share both a name and an elevation, and `level.rs` records that
+    /// nothing treats a name as identity. So [`Document::frame_named`] takes the
+    /// first entry in this order, and the order is elevation-then-name rather
+    /// than arena order precisely so the answer is a function of what the
+    /// document *contains* rather than of the sequence of edits that built it: a
+    /// document cloned, restored from undo or decoded from a file resolves a
+    /// name exactly as the original did.
+    ///
+    /// # Undo
+    ///
+    /// These frames are **document** state, so they are inside the undo
+    /// [`Snapshot`](crate::command::history::Snapshot) with everything else here
+    /// — undoing the command that added a level withdraws its frame too. **D38**
+    /// left exactly that open ("whether a CPlane that is *document* state rather
+    /// than session state is snapshotted"), and the answer falls out of the
+    /// store being derived from the document rather than held on the session.
+    /// The *active* CPlane stays outside the ring, untouched by this row.
+    pub fn named_frames(&self) -> impl Iterator<Item = (&str, CPlane)> + '_ {
+        self.levels_by_elevation()
+            .into_iter()
+            .filter_map(|id| self.level(id))
+            .map(|level| (level.name(), level.frame()))
+    }
+
+    /// The frame called `name`, or `None` when nothing is called that.
+    ///
+    /// The match is **exact**, byte for byte, and deliberately narrow
+    /// (`AGENTS.md` invariant 8): a case-insensitive or whitespace-trimming form
+    /// can be *added* later without breaking a name that resolves today, whereas
+    /// accepting one now could not be withdrawn once documents depend on it.
+    ///
+    /// The **world frame is not an entry**, and `"World"` is not reserved:
+    /// `CPlane World` is its own verb in `5.1`, and reserving the string here
+    /// would shadow a level a user legitimately called that. A document with no
+    /// levels therefore has no named frames at all, which is why this returns
+    /// `Option` rather than falling back to [`CPlane::world`] — "nothing is
+    /// called that" is precisely what the command must re-ask about, with
+    /// [`Document::named_frames`] as the candidate list.
+    pub fn frame_named(&self, name: &str) -> Option<CPlane> {
+        self.named_frames()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, frame)| frame)
     }
 
     // -- elements -------------------------------------------------------------
@@ -1755,6 +1827,150 @@ mod tests {
             ]),
             expected
         );
+    }
+
+    /// The unification, from the document's side: every level is an entry in the
+    /// named-frame store, in the order the storey selector shows, and each entry
+    /// is that level's own frame rather than a second copy of it.
+    #[test]
+    fn every_level_is_a_named_frame_in_the_level_order() {
+        let mut document = Document::new();
+        assert_eq!(document.named_frames().count(), 0, "no levels, no frames");
+        assert_eq!(document.frame_named("Ground Floor"), None);
+
+        let mut ids = Vec::new();
+        for (name, elevation) in [
+            ("Ground Floor", 0.0),
+            ("Roof", 40.0),
+            ("Basement", -3.5),
+            ("Level 2", 7.0),
+        ] {
+            ids.push(document.add_level(level(name, elevation)));
+        }
+
+        let frames: Vec<(&str, f64)> = document
+            .named_frames()
+            .map(|(name, frame)| (name, frame.origin().z))
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                ("Basement", -3.5),
+                ("Ground Floor", 0.0),
+                ("Level 2", 7.0),
+                ("Roof", 40.0),
+            ],
+            "named frames list in elevation order, like the storey selector"
+        );
+
+        // Not a copy: the entry is the level's frame, whichever way it is read.
+        for id in ids {
+            let level = document.level(id).expect("live");
+            assert_eq!(document.frame_named(level.name()), Some(level.frame()));
+            assert_eq!(level.frame().origin().z, level.elevation());
+        }
+    }
+
+    /// The lookup is exact and narrow (`AGENTS.md` invariant 8): a form it
+    /// refuses today can be accepted later, and the refusal is what makes
+    /// `CPlane Named` able to say "nothing is called that" instead of silently
+    /// resolving to a plane the user did not mean.
+    #[test]
+    fn frame_named_matches_a_name_exactly_and_offers_the_rest_as_candidates() {
+        let mut document = Document::new();
+        document.add_level(level("Level 2", 7.0));
+        document.add_level(level("Ground Floor", 0.0));
+
+        assert_eq!(
+            document.frame_named("Level 2").map(|f| f.origin().z),
+            Some(7.0)
+        );
+        for miss in ["level 2", "LEVEL 2", " Level 2", "Level 2 ", "Level", ""] {
+            assert_eq!(document.frame_named(miss), None, "{miss:?} must not match");
+        }
+        // What the command re-asks with.
+        let candidates: Vec<&str> = document.named_frames().map(|(name, _)| name).collect();
+        assert_eq!(candidates, ["Ground Floor", "Level 2"]);
+
+        // The world frame is not an entry, and "World" is not reserved: a level
+        // called that is an ordinary level, and `CPlane World` is 5.1's verb.
+        assert_eq!(document.frame_named("World"), None);
+        document.add_level(level("World", 12.0));
+        assert_eq!(
+            document.frame_named("World").map(|f| f.origin().z),
+            Some(12.0)
+        );
+    }
+
+    /// Two datums may share a name, so the lookup has to pick one — and it must
+    /// pick the same one whatever order the document was built in, or a saved,
+    /// reloaded or undone document would resolve a name differently from the one
+    /// the user typed it into.
+    #[test]
+    fn a_duplicate_name_resolves_deterministically_whatever_the_build_order() {
+        let build = |order: [(&str, f64); 3]| -> Option<f64> {
+            let mut document = Document::new();
+            for (name, elevation) in order {
+                document.add_level(level(name, elevation));
+            }
+            document.frame_named("Level 2").map(|f| f.origin().z)
+        };
+        let forwards = build([("Level 2", 7.0), ("Level 2", 10.5), ("Roof", 40.0)]);
+        let backwards = build([("Roof", 40.0), ("Level 2", 10.5), ("Level 2", 7.0)]);
+        assert_eq!(forwards, Some(7.0), "the first entry in elevation order");
+        assert_eq!(forwards, backwards);
+    }
+
+    /// Named frames are **document** state — derived, never stored — so they
+    /// follow every edit to the levels they come from, and a clone taken before
+    /// an edit does not have it. That is the whole of D38's open question:
+    /// document state is inside the undo snapshot, so this store is undoable
+    /// while the session's active plane is not.
+    #[test]
+    fn named_frames_follow_the_levels_and_undo_with_the_document() {
+        let mut document = Document::new();
+        let before = document.clone();
+        let id = document.add_level(level("Level 2", 7.0));
+        assert_eq!(
+            document.frame_named("Level 2").map(|f| f.origin().z),
+            Some(7.0)
+        );
+        assert_eq!(
+            before.frame_named("Level 2"),
+            None,
+            "a snapshot taken before the level does not carry its frame"
+        );
+
+        // Moving the level moves the frame: one number, one fact.
+        assert!(document.level_mut(id).expect("live").set_elevation(10.25));
+        assert_eq!(
+            document.frame_named("Level 2").map(|f| f.origin().z),
+            Some(10.25)
+        );
+
+        // Renaming moves the key, and nothing answers to the old name.
+        document.level_mut(id).expect("live").rename("Second Floor");
+        assert_eq!(document.frame_named("Level 2"), None);
+        assert_eq!(
+            document.frame_named("Second Floor").map(|f| f.origin().z),
+            Some(10.25)
+        );
+
+        // Removing the level removes the frame. Undo replaces the whole document
+        // with a snapshot rather than reversing the edit
+        // (`crate/src/command/history.rs`), so "it comes back" is a property of
+        // the snapshot: it still resolves the name the live document no longer
+        // does.
+        let snapshot = document.clone();
+        assert!(document.remove_level(id));
+        assert_eq!(document.named_frames().count(), 0);
+        assert_eq!(document.frame_named("Second Floor"), None);
+        assert_eq!(
+            snapshot.frame_named("Second Floor").map(|f| f.origin().z),
+            Some(10.25),
+            "the snapshot still holds the frame the live document dropped"
+        );
+        assert_eq!(before.named_frames().count(), 0);
     }
 
     /// **D8**, in the only place it can be measured: georeferencing is bookkeeping
