@@ -3,7 +3,13 @@
   import Maximize from "@lucide/svelte/icons/maximize";
   import Trash2 from "@lucide/svelte/icons/trash-2";
 
-  import { aurora, Projection, PromptMode, StandardView } from "$lib/aurora/state.svelte";
+  import {
+    aurora,
+    CPlaneKind,
+    Projection,
+    PromptMode,
+    StandardView,
+  } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Separator } from "$lib/components/ui/separator";
   import { Toggle } from "$lib/components/ui/toggle";
@@ -182,6 +188,84 @@
     if (!globalThis.confirm(`Delete all ${objects}? This cannot be undone.`)) return;
     aurora.clear();
   }
+
+  // The construction-plane control: one `<select>` that both says which plane
+  // geometry is being drawn on and switches to another (`5.4`).
+  //
+  // **One control and not an indicator plus a picker**, because the two would be
+  // two renderings of one core answer sitting next to each other — and the day
+  // they disagree is the day the readout is a lie. A closed `<select>` shows its
+  // selected option, so the indicator *is* the picker at rest.
+  //
+  // **A native `<select>` and not a component.** `components/ui/` holds eight
+  // wrappers (button, card, input, label, separator, toggle, toggle-group,
+  // tooltip) and none of them is a menu; writing a ninth is a file this row does
+  // not own, and D22 forbids fetching one. The header bar's `ToggleGroup` is the
+  // established non-button selector here and was the other candidate — it is
+  // wrong for this: a toggle group is as wide as the sum of its options, so a
+  // building with twelve storeys would push the row past the 1440 px this
+  // toolbar already fills. A `<select>` is one fixed-width control however many
+  // frames the document holds, and it comes with keyboard navigation and
+  // type-ahead that a hand-rolled menu would have to reimplement.
+  //
+  // **Right-aligned, past the command buttons.** It is the context those verbs
+  // draw *in* rather than another verb, so it must not read as a third group —
+  // and the left of this row is where the registry's next commands go, which the
+  // row's own comment above says is what it is for.
+  //
+  // Every option's text is what a user would type to reach it: the keyword for
+  // the world frame, the frame's name for the rest. That is this row's rule
+  // ("the label is the word to type next time"), and it is why the control is
+  // monospace like the buttons beside it.
+
+  // Option values, which are deliberately *not* the labels. Two levels may share
+  // a name and a level may legitimately be called `World`
+  // (`model/document.rs` — the name is not reserved), so labels are ambiguous
+  // and the row's position in the core's list is not.
+  const WORLD_OPTION = "world";
+  const CUSTOM_OPTION = "custom";
+
+  // Which option the core's answer selects.
+  //
+  // Derived from `aurora.cplane`, never from the last click: a `CPlane` command
+  // typed into the command line, three picks that finish `CPlane ThreePoint`,
+  // and an undo that removes the level whose frame is active all move this
+  // without touching the control.
+  //
+  // The `Named` case reads its row from `active` rather than by matching the
+  // label, because the core decides which row is active — duplicate names would
+  // otherwise select the wrong one, and equal frames tick two.
+  const cplaneValue = $derived.by(() => {
+    const active = aurora.cplane;
+    // Only before the core is attached, when the control is closed anyway:
+    // `attach` reads the plane in the same synchronous block that sets `ready`,
+    // so nothing renders in between.
+    if (!active) return WORLD_OPTION;
+    if (active.kind === CPlaneKind.Custom) return CUSTOM_OPTION;
+    if (active.kind === CPlaneKind.World) return WORLD_OPTION;
+    const index = aurora.cplanes.findIndex((plane) => plane.active);
+    return index < 0 ? CUSTOM_OPTION : String(index);
+  });
+
+  // Run the command the chosen option names.
+  //
+  // The control is put back on what the core last answered *before* the command
+  // runs, and that is what makes it a mirror rather than a second source of
+  // truth: a refused command — a frame deleted between the last refresh and this
+  // click — leaves the readout on the plane that is actually active, with the
+  // core's own sentence in the prompt. A command that succeeds moves
+  // `cplaneValue`, and the reactive update lands after this handler returns.
+  function selectCPlane(select: HTMLSelectElement) {
+    const chosen = select.value;
+    select.value = cplaneValue;
+    if (chosen === CUSTOM_OPTION) return;
+    if (chosen === WORLD_OPTION) {
+      aurora.setCPlaneWorld();
+      return;
+    }
+    const plane = aurora.cplanes[Number(chosen)];
+    if (plane) aurora.setCPlaneNamed(plane.label);
+  }
 </script>
 
 <header
@@ -354,4 +438,39 @@
       </Button>
     {/each}
   {/each}
+
+  <div class="flex-1"></div>
+
+  <span class="text-muted-foreground mr-1 text-xs font-medium tracking-wide uppercase">
+    CPlane
+  </span>
+
+  <!--
+    Closed while a command is running, for the command buttons' reason and one
+    more: picking a frame submits three inputs, the last of which is Enter, so
+    mid-command it would end whatever tool was asking. `state.svelte.ts` refuses
+    the same case rather than trusting this gate.
+  -->
+  <select
+    class="border-input focus-visible:border-ring focus-visible:ring-ring/50 h-7 rounded-md border bg-transparent px-2 font-mono text-sm outline-none focus-visible:ring-3 disabled:pointer-events-none disabled:opacity-50 dark:bg-input/30"
+    value={cplaneValue}
+    onchange={(event) => selectCPlane(event.currentTarget)}
+    disabled={!aurora.ready || !idle}
+    title="The construction plane new geometry is drawn on. Levels are named planes; World is the ground XY frame."
+    aria-label="Active construction plane"
+  >
+    <!--
+      The frame the document cannot name — three picked points, an object's
+      face — is shown and not offered: there is nothing to submit for it, since
+      the command that made it took picks rather than a name. Present only while
+      it is the active one, so the list is otherwise exactly what can be chosen.
+    -->
+    {#if cplaneValue === CUSTOM_OPTION}
+      <option value={CUSTOM_OPTION} disabled>{aurora.cplane?.label ?? "Custom"}</option>
+    {/if}
+    <option value={WORLD_OPTION}>World</option>
+    {#each aurora.cplanes as plane, index (index)}
+      <option value={String(index)}>{plane.label}</option>
+    {/each}
+  </select>
 </div>

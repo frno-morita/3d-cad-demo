@@ -17,6 +17,7 @@ import {
 // rename a field in Rust and this import fails, a hand-written interface would
 // not.
 import type {
+  CPlaneSummary,
   ImportSummary,
   LevelSummary,
   ObjectHandle,
@@ -32,8 +33,13 @@ import type {
 // `Projection` and `StandardView` and would be the tidier door, but it is not
 // this row's file. `Adopt` joins them for `loadDocument`'s second argument
 // (`F3b`), and `LayerPolicy`/`PlanCoordinates` for `exportDxf`'s two (`F5b`).
+// `CPlaneKind` joins them for the toolbar's construction-plane readout (`5.4`):
+// the chrome switches on it to tell "the world frame" from "a frame the
+// document can name" from "a frame it cannot", which is the one decision that
+// would otherwise be a string comparison against a label.
 import {
   Adopt,
+  CPlaneKind,
   LayerPolicy,
   PlanCoordinates,
   PromptKey,
@@ -889,6 +895,38 @@ export class AuroraState {
    */
   levels = $state<LevelEntry[]>([]);
   /**
+   * The construction plane geometry is being drawn on, or `undefined` before
+   * the core is attached (`5.4`).
+   *
+   * A mirror of `activeCPlane()`, pulled on mount and after every model change,
+   * and **never assumed** — the rule `#readConstraints` states for the ortho and
+   * planar toggles, one step stronger. Ortho can only change through its own
+   * setter; this changes through the `CPlane` command, through the three
+   * viewport picks that finish `CPlane ThreePoint`, and through a `Level`
+   * command or an undo that renames the frame under it without moving it. There
+   * is no setter to hang a read on, which is why there is no local copy to go
+   * stale.
+   *
+   * `undefined` rather than a guessed `World` row: every document does start on
+   * the world frame, but the label and the kind are the core's answer, and
+   * writing them here would put a second copy of that answer in the chrome for
+   * the few hundred milliseconds before the first read — the window in which a
+   * recovery prompt can hold the boot open.
+   */
+  cplane = $state<CPlaneSummary | undefined>(undefined);
+  /**
+   * Every construction plane the document knows by name, in the order
+   * `CPlane Name=` resolves them (`5.4`).
+   *
+   * A mirror of `listCPlanes()`, re-read on every model change for
+   * `levels`'s reason: named frames are document state, so a `Level` command, an
+   * undo and a loaded file each change this list and none of them tells the
+   * toolbar. Exactly one row is `active` when the active plane is one of them,
+   * and none is when it is the world frame or a frame with no name — the core
+   * decides which, because a frame carries no identity to compare here.
+   */
+  cplanes = $state<CPlaneSummary[]>([]);
+  /**
    * The selected object's handle, or `undefined` when nothing is selected.
    *
    * A mirror of the core's `selection()` (`2.6`), pulled after every call that
@@ -1124,6 +1162,12 @@ export class AuroraState {
       // settings no document change touches.
       this.refreshPointerSettings();
       this.refreshViewMode();
+      // The active construction plane is session state like those two, so it is
+      // read here for their reason: `#openOnBoot` can sit on the recovery prompt
+      // indefinitely, and the toolbar's readout should say what the core holds
+      // rather than nothing meanwhile (`5.4`). The named-frame list it also
+      // reads is empty until a document opens, which is the truth.
+      this.refreshCPlanes();
       await this.#openOnBoot(restore);
       this.refreshPrompt();
     } catch (error) {
@@ -1254,6 +1298,50 @@ export class AuroraState {
    * caller's business.
    */
   enterCommand(): void {
+    this.commandInput("");
+  }
+
+  /**
+   * Draw on the world XY frame — `CPlane World`, typed (`5.4`).
+   *
+   * **Two submissions, because one submission is one input**: the core's parser
+   * never splits on whitespace, so `"CPlane World"` would arrive as a single
+   * command word that no registry entry answers to. The command name starts the
+   * tool and the keyword answers its first prompt, which is exactly the pair a
+   * user types.
+   *
+   * Refused unless the session is idle, and that is a guard rather than a second
+   * copy of the toolbar's `disabled`: mid-command these strings are *answers* to
+   * whatever a tool just asked, and the sequence below ends in one that would be
+   * read as Enter — which commits a running tool with what it has. The toolbar
+   * closes its control for the same reason its command buttons are closed; this
+   * is what makes a caller that forgets harmless instead of destructive.
+   */
+  setCPlaneWorld(): void {
+    if (this.prompt.mode !== PromptMode.Idle) return;
+    this.commandInput("CPlane");
+    this.commandInput("World");
+  }
+
+  /**
+   * Draw on the frame the document calls `name` — `CPlane Name=<name>`, typed
+   * (`5.4`).
+   *
+   * Three submissions, for `setCPlaneWorld`'s reason plus one: naming a frame
+   * sets an *option*, and setting an option does not answer the pending prompt,
+   * so the empty third input is the Enter that commits. Preconditions are that
+   * method's too.
+   *
+   * **Not validated here.** A name the document does not know comes back as the
+   * core's own refusal in `prompt.error` — "no CPlane called X; try …" — which
+   * is the sentence a typed command produces, and the list this is called from
+   * came from the core one refresh ago. Checking it here would be a second copy
+   * of a lookup that can go stale between the check and the command anyway.
+   */
+  setCPlaneNamed(name: string): void {
+    if (this.prompt.mode !== PromptMode.Idle) return;
+    this.commandInput("CPlane");
+    this.commandInput(`Name=${name}`);
     this.commandInput("");
   }
 
@@ -2265,6 +2353,12 @@ export class AuroraState {
     this.refreshDisplayUnit();
     this.refreshObjects();
     this.refreshLevels();
+    // The construction plane rides these paths too, and by two routes rather
+    // than one: the `CPlane` command and its viewport picks move the active
+    // plane, while `Level`, an undo and a load change which frames the document
+    // can name — and a renamed or deleted level changes what the *active* one is
+    // called without moving it (`5.4`).
+    this.refreshCPlanes();
     // The selection rides every one of these paths too: a click selects, a
     // typed command can select (`SelAll`) or delete the selected object, undo
     // can drop one, a load replaces it, and a finished drag re-seats it onto
@@ -2350,6 +2444,28 @@ export class AuroraState {
       elevation: summary.elevation,
       detail: lengthText(summary.elevation, this.displayUnit, this.displayUnitScale),
     }));
+  }
+
+  /**
+   * Re-read the construction plane — which one is active, and which ones the
+   * document can name (`5.4`).
+   *
+   * One method for both, because they are one answer: the core resolves the
+   * active frame against the same list it returns, so reading them apart is how
+   * a readout comes to name a plane no row of the dropdown is ticked for. Kept
+   * as a straight copy of what the boundary hands over — the rows carry a
+   * `kind`, so nothing here has to decide what a frame is (invariant 6).
+   *
+   * Called from `#afterModelChange` and from `attach`, and the two are not the
+   * same case: the list is document state, so it moves with every model change,
+   * while the *active* plane is session state that no document change need touch
+   * — `refreshPointerSettings`'s case, and the reason the mount-time read exists
+   * at all. Between `status = "ready"` and the first document opening, a
+   * recovery prompt can hold the boot for as long as the user leaves it up.
+   */
+  refreshCPlanes(): void {
+    this.cplane = this.#aurora?.activeCPlane();
+    this.cplanes = this.#aurora?.listCPlanes() ?? [];
   }
 
   /**
@@ -2471,4 +2587,5 @@ function capitalize(label: string): string {
 }
 
 export const aurora = new AuroraState();
-export { Projection, PromptMode, SnapKind, StandardView };
+export { CPlaneKind, Projection, PromptMode, SnapKind, StandardView };
+export type { CPlaneSummary };

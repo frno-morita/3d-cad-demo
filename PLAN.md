@@ -1730,7 +1730,7 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] `5.2` Unify with `model::Level` — the architectural payoff
 - [x] `5.3` Grid follows the CPlane: transform the ground quad, which already
       occupies object slot 0 (`crate-wasm/src/renderer.rs#fn new`) (2026-08-12)
-- [ ] `5.4` Toolbar CPlane indicator + named-CPlane dropdown
+- [x] `5.4` Toolbar CPlane indicator + named-CPlane dropdown (2026-08-12)
 - [ ] `5.5` The verb that **stores** a named CPlane: `TOOL-106` built the map,
       the codec and the lookup, and nothing in the app can put a frame into it
 
