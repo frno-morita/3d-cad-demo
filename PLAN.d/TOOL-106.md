@@ -15,8 +15,9 @@ same extension and instructs the row not to build it; `PLAN.d/6.1.md`'s planar
 booleans are where a section plane first has a use.
 
 The reason `5.2` could not simply add the field is measured, not aesthetic: a new
-field on `Document` cannot reach `crate/src/model/document.rs#pub(crate) fn
-from_parts` without editing `crate/src/persist/doc.rs`, which `5.2` did not own.
+field on `Document` cannot reach
+`crate/src/model/document.rs#pub(crate) const fn from_parts` without editing
+`crate/src/persist/doc.rs`, which `5.2` did not own.
 That constructor's own doc comment records what defaulting a field there costs —
 `3.5`'s curve arena defaulted empty, and "the consequence was a save/load cycle
 that dropped every drawn curve without a word", closed by `F1b`. This row owns
