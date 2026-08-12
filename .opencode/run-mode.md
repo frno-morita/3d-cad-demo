@@ -89,9 +89,16 @@ The evaluation pass and the normal run both END with a question, not a bare
 stop: AGENTS.md's corollary "the user decides what comes next" is, in an
 opencode session, an interactive choice presented with the question tool. A
 pick counts as the user ordering that work — what is being kept is only the
-guard that the agent never *continues on its own*. The sign-off line moves to
-the Exit branch: while a menu is open the session is offering options, which
-AGENTS.md says is not a sign-off moment.
+guard that the agent never *continues on its own*.
+
+**The session ends with a question, never a bare sign-off.** The sign-off
+line (`Done for now 🎉 ...`) lives ONLY inside the Exit branch described
+below. It is the final action of the Exit branch, and it must never appear
+while a menu is open, after a question, or in any other circumstance.
+
+**Guard rule:** if the agent has already signed off, it MUST NOT present a
+question afterward. Conversely, if presenting a question, the agent MUST NOT
+sign off. These are mutually exclusive end states.
 
 ### After an evaluation pass
 
@@ -117,7 +124,8 @@ On the answer:
   instruction. Plan them (todo list), then execute: board work through a
   task-coordination claim with the full AGENTS.md finishing duties, new work
   as task-proposal rows, doc fixes directly. When finished, report and
-  present the normal-run end menu below.
+  present the normal-run end menu below. **Do not sign off here** — the
+  normal-run menu owns the eventual exit.
 - **Run another evaluation pass** -> repeat the evaluation flow from its area
   question (step 2).
 - **Exit** -> close per "Ending a session" in AGENTS.md: the closing message
@@ -161,3 +169,12 @@ On the answer:
   cleanly, say so and recommend Exit instead of starting it.
 - **Something else** (or any typed answer) -> treat it as the session's next
   instruction.
+
+### Fallback: when the question tool is unavailable
+
+If the `question` tool is not in your toolset (headless run, subagent, or
+other harness limitation), you cannot present the end-of-run menu. In that
+case, say: "I should ask you to exit or continue, but I cannot present a
+menu in this environment. Please type `exit` or tell me what should happen
+next." — and do NOT sign off. The session remains open until the user
+replies or the harness ends it.

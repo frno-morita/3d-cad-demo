@@ -1,0 +1,1 @@
+TOOL-100	9	-	.opencode/run-mode.md	Enforce the end-of-run question: after any task (including run-mode-menu sessions), present the exit/continue choice and do NOT sign off until the user answers (D18)
