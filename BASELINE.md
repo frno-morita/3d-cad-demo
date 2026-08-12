@@ -21,8 +21,11 @@ file like any other.
 **The line-number citations below are frozen and deliberately unmigrated.** They
 describe the tree at `d283600` and were verified against it on 2026-08-07 — all
 six resolve exactly. Re-anchoring them to today's symbols under D24 would be
-fiction, because the code they point at has moved or gone. `scripts/check_citations.sh`
-reads `PLAN.md` alone, so this file is outside the citation gate (`IDEA-80`).
+fiction, because the code they point at has moved or gone. This file is outside
+the citation gate (`IDEA-80`): `scripts/check_citations.sh` scans `PLAN.md`,
+the `PLAN.d/` briefs (D71) and source comments (`TOOL-92`) — never this file.
+(It read `PLAN.md` alone when that sentence was written; the *conclusion* has
+held through both widenings, the stated reason had not.)
 
 ## The snapshot
 

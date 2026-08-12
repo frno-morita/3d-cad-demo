@@ -1,0 +1,1 @@
+6.0	9	0.2b,0.4b,0.4d,0.4g,4.3	crate/src/kernel/ops/offset.rs,crate/src/kernel/ops/mod.rs	kernel::ops::offset: offset a planar polyline by a signed distance over geom::intersect -- the curve op Phase 6 section names first, and what a 200 mm wall from a centreline needs today

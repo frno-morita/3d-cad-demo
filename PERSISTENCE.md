@@ -98,13 +98,15 @@ Gaps a save/load implementation collides with — these are requirements, not
 observations:
 
 - **The running app does not hold a `Snapshot` yet.**
-  `crate/src/wasm_api.rs#struct App` holds a bare `Topology` plus a
+  `crate-wasm/src/wasm_api/app.rs#struct App` holds a bare `Topology` plus a
   `Vec<DocumentSolid>` side-table; wiring `Document`/`Snapshot` into the app
   is Phase 1/3 work (task `1.3` onward). Save/load lands *after* that
   rewiring, and should be specified against `Snapshot`, not against today's
-  `App` fields.
+  `App` fields. (Both halves of that sentence are history: `F1` did the
+  rewiring, and `SETUP-3`/`TOOL-64` moved the type — `wasm_api` is a
+  directory in the `aurora-wasm` crate now, not `crate/src/wasm_api.rs`.)
 - **Object colour and label live only in the render mirror**
-  (`DocumentSolid` in `wasm_api.rs`), not in the model. Resolved (P5): both
+  (`DocumentSolid`, since `TOOL-56` in `crate/src/geometry/draw.rs`), not in the model. Resolved (P5): both
   move model-side before F1, as F1's dependency (the F0a row in §10).
   Label: `Element.name` already exists and becomes the single source of
   truth; the JS-side duplicate dies at F2. Colour: a per-element override,
@@ -124,7 +126,7 @@ observations:
   of F2) so the model stays the single source of truth rather than JS
   replaying creation calls.
 - **The starter scene is unconditional.** `attach()` seeds on boot
-  (`crate/src/wasm_api.rs#pub fn seed`); a load path must bypass or clear it
+  (`crate-wasm/src/wasm_api/objects.rs#pub fn seed`); a load path must bypass or clear it
   (`clear_objects` exists). "Open file" on boot and "open into a dirty
   document" both need defined behaviour (§5).
 - **History interplay**: `crate/src/command/history.rs#pub fn push` already

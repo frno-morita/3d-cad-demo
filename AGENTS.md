@@ -425,6 +425,17 @@ Rows owning `.svelte`/`.ts` files: `node_modules` is per-workspace and
 on-demand — `pnpm install --offline --frozen-lockfile` links it from the
 store in ~0.3 s (measured, D75) before `pnpm typecheck`.
 
+**And `pnpm build:wasm:dev` before that typecheck, every time** (`IDEA-203`):
+`svelte-check` reads the GENERATED `pkg/*.d.ts`, so it is comparing the chrome
+against whatever WASM surface was last built — not against your source. A
+fresh workspace has no `pkg/` at all and prints unresolved-module errors that
+read as your own breakage; a `pkg/` left over from an earlier commit prints
+*false* type errors against a boundary that has since changed. Both were
+measured on 2026-08-12, when a stale `pkg/` in the primary checkout produced
+**23 phantom errors** naming methods that exist in Rust. The build is ~10 s.
+`task.sh done` already does this for you (it runs the build first, then the
+typecheck) — it is only the hand-run mid-session check that misleads.
+
 ### Never `npx`, `pnpm dlx`, or `npm install <pkg>` (D22)
 
 **Not even to check your own work, and not with `--yes`.** If a tool is not

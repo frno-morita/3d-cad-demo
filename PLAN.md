@@ -1588,6 +1588,34 @@ point — and **Trim/Extend** for curves. Both are pure 2D curve work over the
 segment-intersection predicate (`0.2b`'s home), need no boolean machinery, and
 become rows when wall tooling first wants them.
 
+- [ ] `6.0` `kernel::ops::offset` — a planar polyline offset by a signed
+      distance, over `crate/src/kernel/geom/intersect.rs`'s predicates
+- [ ] `6.1` `kernel::ops::subtract` — one planar-faced solid removed from
+      another, the phase's head
+
+The first two boxes became rows on 2026-08-12, filed from a user-ordered
+general evaluation which measured that `crate/src/kernel/ops/` holds exactly
+two operations (`extrude`, `transform`) and that the ten rows then open would
+all land without adding a third — the board could be drained without the
+product gaining a modelling capability. Briefs are `PLAN.d/6.0.md` and
+`PLAN.d/6.1.md`.
+
+**Both are kernel-only on purpose.** Neither owns a tool, a command or
+`crate-wasm/src/wasm_api/commands.rs`, so neither inherits the `5.1 -> 5.4 ->
+F7b` chain that file creates — they are claimable in parallel with everything
+else on the board. That also follows how extrusion actually shipped: `0.4b`
+built the operation, `3.3` built the tools, `3.7` registered them. The
+`Offset` command, and the row that turns a subtraction into a hosted
+`ElementClass::Opening`, are the follow-ons; they are named in the two briefs
+and deliberately unfiled, the same treatment `7.1`/`7.2` get.
+
+`6.1` is where the substrate's longest-standing reservation is finally spent:
+voids have been in the topology since `0.4` because "Phase 6's boolean
+subtraction produces them directly", and the only thing that has ever built one
+is the test fixture `crate/src/kernel/topo/test_shapes.rs#pub fn box_with_void`.
+`crate/src/model/document.rs#pub fn void` likewise still has no non-test
+caller.
+
 ### Phase 7 — parametric BIM elements: the first slice is filed
 
 The phase D25 reserves (element types, material layer sets, regeneration,

@@ -53,3 +53,43 @@ waiver, which is the state this row ends.
 **Room left (D12).** The `cite:unchecked` marker is the extension already built
 for this: whoever writes the next sentence about a deleted file needs no change
 to the checker and no row here.
+
+---
+
+**Added 2026-08-12 by `vesper.20260812-055035-a21` (user-ordered general
+evaluation) — a second, unrelated stale-text fix in a file this row already
+owns.** Filed here rather than as a new row because a second row over
+`scripts/task.sh` would be two agents queueing for one file; take it or leave
+it, but it is three lines and you will have the file open.
+
+`scripts/task.sh` tells agents the stem vocabulary is **closed**, in the three
+places an agent actually reads, while the rule and the code both say it is
+open:
+
+- `scripts/task.sh` — `session`'s usage line: "The suffix is optional; a bare
+  VOCABULARY name works as before."
+- `scripts/task.sh` — the claim-refusal advice: "Pick an UNUSED name from the
+  aurora vocabulary -- $AURORA_STEMS".
+- `scripts/task.sh` — the `session` epilogue: "Stems come from the aurora
+  vocabulary: $AURORA_STEMS."
+
+Against them: `AGENTS.md` says "**Use any UNUSED single-word stem**: the
+six-name vocabulary is a convenience, not a closed set (D53)", and
+`scripts/task.sh`'s own comment above `owner_names_somebody` agrees — "The
+vocabulary is therefore a convenience, not a cage: a seventh name is one
+`session seventh` away from being claimable." The implementation accepts any
+stem carrying a minted session tag.
+
+**Consequence, measured this session:** `./scripts/task.sh session vesper`
+minted `vesper.20260812-055035-a21` successfully and *then* printed "Stems come
+from the aurora vocabulary: borealis australis corona airglow substorm keogram."
+An agent that believes the message picks from six stems that are almost
+certainly taken — 48 distinct stems appear in `SESSIONS.d/` already, 43 of them
+on 2026-08-11 alone, so the six-name list has been wrong for longer than it has
+been right. D53 is the decision; these three strings are the last place it did
+not land.
+
+**Suggested shape:** keep `$AURORA_STEMS` as the *suggestion* it is — e.g.
+"Stems are free-form; the aurora vocabulary is a convenience: $AURORA_STEMS" —
+rather than deleting the list, which is genuinely useful to an agent with no
+opinion. Do not change `owner_names_somebody`; it is already correct.
