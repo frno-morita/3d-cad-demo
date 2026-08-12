@@ -38,3 +38,7 @@ skewed axis triple) is invisible in the dump that is supposed to explain it.
 - Do not make the dump refuse anything: it is the reader that reports rather
   than obeys, and that is the property `F1c` exists for.
 - Ownership: `crate/src/persist/dump.rs` alone.
+
+**Ordering.** `F1e` was filed over the same file within the same minute (the
+dump still reports the topology-only feature counter), so this row depends on it
+— two rows over one file, and this one is the later, smaller edit.
