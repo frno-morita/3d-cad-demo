@@ -1,0 +1,1 @@
+TOOL-119	9	TOOL-106,F1d,TOOL-113	crate/src/model/document.rs,crate/src/persist/doc.rs,crate/src/persist/tests.rs	Fold the stored named-frame map into Document::from_parts: TOOL-106 had to default it there and fill it from the decoder, because two callers live in persist/tests.rs and F1d held that file

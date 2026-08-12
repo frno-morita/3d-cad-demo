@@ -621,6 +621,19 @@ pub struct Document {
     /// snapshot all the same. See [`curve`](super::curve) for why it is an
     /// arena of its own rather than a kind of [`Element`].
     curves: Arena<DrawnCurve>,
+    /// Named construction planes that are **not** levels — a saved wall face, a
+    /// section plane (`TOOL-106`, **D83**). The second source
+    /// [`Document::named_frames`] was built to take.
+    ///
+    /// A [`BTreeMap`] and not a `Vec` of pairs for two reasons that are both
+    /// about determinism rather than lookup speed, which nothing here needs:
+    /// the order it iterates in is a function of the *names*, so a document
+    /// cloned, restored from undo or decoded from a file encodes to the same
+    /// bytes (PERSISTENCE.md §4.3.1) and resolves a name the same way; and one
+    /// name holds one stored frame, so "which of the two did the user mean" is
+    /// not a question this half can ask. Levels are the half where a name
+    /// repeats — see [`Document::named_frames`].
+    stored_frames: BTreeMap<String, CPlane>,
     relations: Relations,
     tolerance: Tolerance,
     display_unit: Unit,
@@ -651,6 +664,7 @@ impl PartialEq for Document {
         self.elements == other.elements
             && self.levels == other.levels
             && self.curves == other.curves
+            && self.stored_frames == other.stored_frames
             && self.relations == other.relations
             && self.tolerance == other.tolerance
             && self.display_unit == other.display_unit
@@ -665,6 +679,7 @@ impl Document {
             elements: Arena::new(),
             levels: Arena::new(),
             curves: Arena::new(),
+            stored_frames: BTreeMap::new(),
             relations: Relations::default(),
             tolerance: Tolerance::default(),
             display_unit: Unit::default(),
@@ -852,55 +867,131 @@ impl Document {
         true
     }
 
-    // -- named frames (Phase 5, task `5.2`) -----------------------------------
+    // -- named frames (Phase 5, tasks `5.2` and `TOOL-106`) -------------------
 
-    /// Every named construction plane in the document, as `(name, frame)` pairs,
-    /// ordered the way [`Document::levels_by_elevation`] orders levels.
+    /// Every named construction plane in the document, as `(name, frame)` pairs:
+    /// **the levels first**, ordered the way [`Document::levels_by_elevation`]
+    /// orders them, then the frames [`Document::store_frame`] stored, in name
+    /// order.
     ///
     /// This is the one store `CPlane Named` (`5.1`) resolves through and the
     /// toolbar dropdown (`5.4`) lists, so neither has to know where a frame came
-    /// from. Today **every entry is a level**: a named CPlane is a name plus a
-    /// frame, a level is a name plus an elevation, and
-    /// [`Level::frame`](super::Level::frame) is the derivation that makes the
-    /// second the horizontal case of the first — the unification
+    /// from. A named CPlane is a name plus a frame, a level is a name plus an
+    /// elevation, and [`Level::frame`](super::Level::frame) is the derivation
+    /// that makes the second the horizontal case of the first — the unification
     /// `crate/src/cplane.rs#Room left for Phase 5` described, which "adds a map
     /// from name to `CPlane` rather than changing `CPlane`".
     ///
-    /// # Levels are *a* source, not *the* source (**D12**)
+    /// # Two sources, and levels are still one of them (**D83**)
     ///
-    /// A named frame that is neither a level nor derivable from one — a saved
-    /// wall face, a section plane, which is what Phase 6 will want — is a second
-    /// source appended to this sequence. That is why an item is `(&str, CPlane)`
-    /// and not a [`LevelId`] or an elevation: adding that source adds entries,
-    /// and every caller above compiles unchanged. `5.2` deliberately does not
-    /// build it, and until something does, nothing here needs a field, a
-    /// constructor argument or a byte in the file format.
+    /// `5.2` built this as a derivation over the levels alone and said in
+    /// writing that a frame "which is neither a level nor derivable from one — a
+    /// saved wall face, a section plane" would be "a second source appended to
+    /// this sequence". `TOOL-106` is that source: [`Document::stored_frames`].
+    /// The prediction held exactly — an item is still `(&str, CPlane)` and not a
+    /// [`LevelId`] or an elevation, so the source arrived as extra *entries* and
+    /// every caller above compiled unchanged.
     ///
-    /// # Order, and why a duplicate name resolves to the first entry
+    /// Levels did **not** stop being a source, which is the point of the
+    /// unification: a document with nothing stored still lists every level, and
+    /// a level's frame still moves when its elevation does, because it is
+    /// derived on read rather than copied into the map.
     ///
-    /// Level names are **not unique** — an architectural and a structural datum
-    /// may share both a name and an elevation, and `level.rs` records that
-    /// nothing treats a name as identity. So [`Document::frame_named`] takes the
-    /// first entry in this order, and the order is elevation-then-name rather
-    /// than arena order precisely so the answer is a function of what the
-    /// document *contains* rather than of the sequence of edits that built it: a
-    /// document cloned, restored from undo or decoded from a file resolves a
-    /// name exactly as the original did.
+    /// # Order, and which entry a repeated name resolves to
+    ///
+    /// **A level wins.** [`Document::frame_named`] takes the first entry in this
+    /// order and the levels come first, so a stored frame sharing a name with a
+    /// level is listed — the dropdown shows it — and is not what the name
+    /// resolves to. That is the reading `5.2` documented before either source
+    /// could collide ("a second source *appended* to this sequence"), and it is
+    /// the additive one: adding this source changes the answer for **no** name
+    /// that resolved before it, which is what `AGENTS.md` invariant 8 asks of a
+    /// widening. The surface that *creates* a stored frame (`5.1`'s successor)
+    /// is where a name already held by a level is best refused, since a refusal
+    /// there is a sentence the user can act on and a shadowed entry here is not.
+    ///
+    /// Within the levels the order is elevation-then-name rather than arena
+    /// order, and within the stored frames it is name order, both for one
+    /// reason: the answer is then a function of what the document *contains*
+    /// rather than of the sequence of edits that built it, so a document cloned,
+    /// restored from undo or decoded from a file resolves a name exactly as the
+    /// original did. Level names are **not** unique — an architectural and a
+    /// structural datum may share a name and an elevation, and `level.rs`
+    /// records that nothing treats a name as identity — which is why "the first
+    /// entry" is a rule this half needs at all; the stored half holds one frame
+    /// per name by construction.
     ///
     /// # Undo
     ///
     /// These frames are **document** state, so they are inside the undo
     /// [`Snapshot`](crate::command::history::Snapshot) with everything else here
-    /// — undoing the command that added a level withdraws its frame too. **D38**
-    /// left exactly that open ("whether a CPlane that is *document* state rather
-    /// than session state is snapshotted"), and the answer falls out of the
-    /// store being derived from the document rather than held on the session.
-    /// The *active* CPlane stays outside the ring, untouched by this row.
+    /// — undoing the command that added a level withdraws its frame too, and so
+    /// does undoing the command that stored one. **D38** left exactly that open
+    /// ("whether a CPlane that is *document* state rather than session state is
+    /// snapshotted"), and the answer falls out of both sources living in the
+    /// document rather than on the session. The *active* CPlane stays outside
+    /// the ring, untouched by this row.
     pub fn named_frames(&self) -> impl Iterator<Item = (&str, CPlane)> + '_ {
         self.levels_by_elevation()
             .into_iter()
             .filter_map(|id| self.level(id))
             .map(|level| (level.name(), level.frame()))
+            .chain(self.stored_frames())
+    }
+
+    /// The named frames that are **not** levels, in name order — the source
+    /// `TOOL-106` added and [`Document::named_frames`] appends.
+    ///
+    /// Separate from [`Document::named_frames`] rather than folded into it
+    /// because the two answer different questions: a lookup wants every frame
+    /// whatever its origin, and an editor that means to *rename or delete* one
+    /// wants only the frames a document actually stores — a level's name belongs
+    /// to the level, and [`Document::level_mut`] is where it changes.
+    pub fn stored_frames(&self) -> impl Iterator<Item = (&str, CPlane)> + '_ {
+        self.stored_frames
+            .iter()
+            .map(|(name, frame)| (name.as_str(), *frame))
+    }
+
+    /// Store `frame` under `name`, returning the frame that name held before, if
+    /// any.
+    ///
+    /// **A name holds one stored frame**, so this replaces rather than appends:
+    /// the alternative is a document with two answers to one name and no rule
+    /// for choosing, which is the state [`Document::frame_named`] would then
+    /// have to guess at. Replacing is also what makes "store the current CPlane
+    /// as *Section A*" idempotent, which is how the verb reads.
+    ///
+    /// Nothing is checked, because nothing here *can* be: a [`CPlane`] is
+    /// already orthonormal-within-tolerance by construction (`crate/src/cplane.rs`
+    /// is the only door), and a name is a string the user typed — including the
+    /// empty one, which is a name a level may also carry. A name a level already
+    /// holds is accepted here and **shadowed** on lookup; see
+    /// [`Document::named_frames`] for why that refusal belongs to the command
+    /// surface rather than to the model.
+    ///
+    /// The extension this leaves room for (**D12**) is the one `TOOL-106`'s
+    /// brief names: a per-frame *provenance* — "this frame came from that wall
+    /// face", so moving the wall moves the plane — is Phase 7 regeneration's
+    /// shape. An entry stays a name plus a frame, so growing one is additive.
+    pub fn store_frame(&mut self, name: impl Into<String>, frame: CPlane) -> Option<CPlane> {
+        self.bump();
+        self.stored_frames.insert(name.into(), frame)
+    }
+
+    /// Forget the stored frame called `name`, returning it. `None` — and no
+    /// mutation — when nothing was stored under that name.
+    ///
+    /// This removes only a **stored** frame: a level's frame is the level's, and
+    /// [`Document::remove_level`] is what withdraws one. So a name held by both
+    /// sources still resolves after this call, to the level it always resolved
+    /// to.
+    pub fn remove_stored_frame(&mut self, name: &str) -> Option<CPlane> {
+        let removed = self.stored_frames.remove(name);
+        if removed.is_some() {
+            self.bump();
+        }
+        removed
     }
 
     /// The frame called `name`, or `None` when nothing is called that.
@@ -912,11 +1003,16 @@ impl Document {
     ///
     /// The **world frame is not an entry**, and `"World"` is not reserved:
     /// `CPlane World` is its own verb in `5.1`, and reserving the string here
-    /// would shadow a level a user legitimately called that. A document with no
-    /// levels therefore has no named frames at all, which is why this returns
-    /// `Option` rather than falling back to [`CPlane::world`] — "nothing is
-    /// called that" is precisely what the command must re-ask about, with
-    /// [`Document::named_frames`] as the candidate list.
+    /// would shadow a level a user legitimately called that. A document with
+    /// neither a level nor a stored frame therefore has no named frames at all,
+    /// which is why this returns `Option` rather than falling back to
+    /// [`CPlane::world`] — "nothing is called that" is precisely what the
+    /// command must re-ask about, with [`Document::named_frames`] as the
+    /// candidate list.
+    ///
+    /// When both sources hold the name, this is the **level's** frame: see
+    /// [`Document::named_frames`], which states the precedence and the reason
+    /// for it.
     pub fn frame_named(&self, name: &str) -> Option<CPlane> {
         self.named_frames()
             .find(|(candidate, _)| *candidate == name)
@@ -1625,6 +1721,33 @@ impl Document {
     /// consequence was a save/load cycle that dropped every drawn curve without
     /// a word. `F1b` closed it: the arena is a parameter, so the sentence above
     /// is true of the whole struct rather than of all of it but one field.
+    ///
+    /// # The two fields that arrive *after* this call, and why they are not a
+    /// third exception
+    ///
+    /// [`Document::stored_frames`] and the relation store are defaulted empty
+    /// here and filled immediately afterwards, by
+    /// [`Document::store_frame`] and [`Document::link_half_unchecked`]
+    /// respectively — the same shape an element's level takes, which arrives
+    /// through [`Document::assign_level`]. What made `3.5` a data-loss bug was
+    /// not the default: it was that **nothing filled it**, so the field could
+    /// only ever be empty after a load. A default the decoder fills two lines
+    /// later is the ordinary decoding of a value that is not simply an arena —
+    /// a relation half needs the document to exist before it can be checked
+    /// against it, and the stored frames are read from the *end* of the `DOC `
+    /// payload (`TOOL-106`), which is what keeps a file written before that
+    /// block existed readable byte for byte.
+    ///
+    /// The guard is therefore the round trip, not the signature:
+    /// `stored_frames_survive_the_round_trip` in `crate/src/persist/doc.rs`
+    /// fails if the fill loop is ever dropped, exactly as
+    /// `every_representative_document_round_trips` covers the relations.
+    /// `TOOL-106` would have made the map a parameter as `F1b` did — the
+    /// stronger guard — and could not: the two other callers of this
+    /// constructor live in `crate/src/persist/tests.rs`, which was claimed by
+    /// `F1d` ninety seconds after that row was, and a row does not edit a file
+    /// it does not own. Folding the map into this signature is a mechanical
+    /// change the day both files are free.
     pub(crate) const fn from_parts(
         elements: Arena<Element>,
         levels: Arena<Level>,
@@ -1637,6 +1760,9 @@ impl Document {
             elements,
             levels,
             curves,
+            // Filled by `Document::store_frame` from the tail of the `DOC `
+            // chunk — see this constructor's note on the two late fields.
+            stored_frames: BTreeMap::new(),
             relations: Relations {
                 forward: BTreeMap::new(),
                 backward: BTreeMap::new(),
@@ -2135,6 +2261,146 @@ mod tests {
             "the snapshot still holds the frame the live document dropped"
         );
         assert_eq!(before.named_frames().count(), 0);
+    }
+
+    /// A frame that is not a level and is not derivable from one — a section
+    /// plane, a saved wall face — is the **second source** `5.2` left room for
+    /// (`TOOL-106`, **D83**). It joins the same sequence, after the levels, in
+    /// name order, and resolves through the same lookup.
+    #[test]
+    fn a_stored_frame_is_a_named_frame_after_the_levels() {
+        let mut document = Document::new();
+        let tol = *document.tolerance();
+        document.add_level(level("Roof", 40.0));
+        document.add_level(level("Ground Floor", 0.0));
+
+        // A genuinely oblique plane: the case a level can never express, which is
+        // why the source exists at all.
+        let section = CPlane::new(
+            DVec3::new(1.0, 2.0, 3.0),
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::Z,
+            &tol,
+        )
+        .expect("independent directions");
+        assert_eq!(document.store_frame("Section A", section), None);
+        assert_eq!(
+            document.store_frame("Wall face", CPlane::world()),
+            None,
+            "a second name is a second entry"
+        );
+
+        let listed: Vec<&str> = document.named_frames().map(|(name, _)| name).collect();
+        assert_eq!(
+            listed,
+            ["Ground Floor", "Roof", "Section A", "Wall face"],
+            "levels in elevation order, then the stored frames in name order"
+        );
+        assert_eq!(document.frame_named("Section A"), Some(section));
+        assert_eq!(
+            document.frame_named("Roof").map(|f| f.origin().z),
+            Some(40.0),
+            "the levels still resolve, unchanged by the new source"
+        );
+
+        // The stored half is separately readable, because an editor that renames
+        // or deletes one may touch only frames the document actually stores.
+        let stored: Vec<&str> = document.stored_frames().map(|(name, _)| name).collect();
+        assert_eq!(stored, ["Section A", "Wall face"]);
+    }
+
+    /// The precedence rule, stated in [`Document::named_frames`] and measured
+    /// here: **a level wins**, so adding this source changes the answer for no
+    /// name that resolved before it — and it wins identically in a clone, in an
+    /// undo snapshot, and whichever order the document was built in.
+    #[test]
+    fn a_level_wins_a_name_a_stored_frame_repeats() {
+        let build = |store_first: bool| -> Document {
+            let mut document = Document::new();
+            let stored =
+                CPlane::from_normal(DVec3::new(0.0, 0.0, 99.0), DVec3::X).expect("a unit normal");
+            if store_first {
+                document.store_frame("Level 2", stored);
+                document.add_level(level("Level 2", 7.0));
+            } else {
+                document.add_level(level("Level 2", 7.0));
+                document.store_frame("Level 2", stored);
+            }
+            document
+        };
+
+        for document in [build(true), build(false), build(true).clone()] {
+            assert_eq!(
+                document.frame_named("Level 2").map(|f| f.origin().z),
+                Some(7.0),
+                "the level's frame, not the stored one"
+            );
+            // Shadowed, not swallowed: the dropdown still lists both, and the
+            // stored half still holds its own.
+            let listed: Vec<&str> = document.named_frames().map(|(name, _)| name).collect();
+            assert_eq!(listed, ["Level 2", "Level 2"]);
+            assert_eq!(document.stored_frames().count(), 1);
+        }
+
+        // And the shadow lifts when the level goes: nothing about the stored
+        // frame changed, so the name resolves to it again.
+        let mut document = build(false);
+        let id = document.levels_by_elevation()[0];
+        assert!(document.remove_level(id));
+        assert_eq!(
+            document.frame_named("Level 2").map(|f| f.origin().z),
+            Some(99.0)
+        );
+    }
+
+    /// Stored frames are document state like the levels: one frame per name,
+    /// inside the undo snapshot, and part of the equality `F3b`'s "is this
+    /// modified?" asks — a document that stored a section plane is **not** equal
+    /// to the one it was stored into.
+    #[test]
+    fn storing_a_frame_replaces_by_name_and_undoes_with_the_document() {
+        let mut document = Document::new();
+        let before = document.clone();
+        let first = CPlane::from_normal(DVec3::ZERO, DVec3::X).expect("a unit normal");
+        let second =
+            CPlane::from_normal(DVec3::new(0.0, 0.0, 2.5), DVec3::Y).expect("a unit normal");
+
+        let revision = document.document_revision();
+        assert_eq!(document.store_frame("Section A", first), None);
+        assert!(
+            document.document_revision() > revision,
+            "storing a frame is a mutation consumers must see"
+        );
+        assert_ne!(document, before, "and one the modified check must see");
+
+        assert_eq!(
+            document.store_frame("Section A", second),
+            Some(first),
+            "one name holds one stored frame, so this replaces and hands back"
+        );
+        assert_eq!(document.stored_frames().count(), 1);
+        assert_eq!(document.frame_named("Section A"), Some(second));
+
+        let snapshot = document.clone();
+        assert_eq!(document.remove_stored_frame("Section A"), Some(second));
+        assert_eq!(document.named_frames().count(), 0);
+        assert_eq!(
+            snapshot.frame_named("Section A"),
+            Some(second),
+            "undo replaces the document, so the snapshot still resolves it"
+        );
+
+        let quiet = document.document_revision();
+        assert_eq!(document.remove_stored_frame("Section A"), None);
+        assert_eq!(
+            document.document_revision(),
+            quiet,
+            "a removal that removed nothing is not a mutation"
+        );
+        assert_eq!(
+            document, before,
+            "and the document is back where it started"
+        );
     }
 
     /// **D8**, in the only place it can be measured: georeferencing is bookkeeping

@@ -90,6 +90,16 @@ pub enum Part {
     /// different types with different tag tables, and a refusal that named the
     /// wrong one would send a reader to the wrong half of the file.
     DrawnCurve,
+    /// A **stored** named construction plane: the name-to-`CPlane` entries a
+    /// document carries beside its levels (`TOOL-106`,
+    /// [`Document::stored_frames`](crate::model::Document::stored_frames)).
+    ///
+    /// Distinct from [`Part::Placement`], which is an *element's* frame, and
+    /// from [`Part::Level`], whose frame is derived from an elevation and never
+    /// stored: all three are refused for different reasons — a skewed axis
+    /// triple here, a `NaN` elevation there — and a reader sent to the wrong one
+    /// is a reader looking for a plane the file does not contain.
+    NamedFrame,
     /// The vertex arena.
     Vertices,
     /// The edge arena.
@@ -150,6 +160,7 @@ impl Part {
             Self::Relations => "the relation store",
             Self::Curves => "the drawn-curve arena",
             Self::DrawnCurve => "a drawn curve",
+            Self::NamedFrame => "a stored named construction plane",
             Self::Vertices => "the vertex arena",
             Self::Edges => "the edge arena",
             Self::Loops => "the loop arena",
@@ -768,6 +779,7 @@ mod tests {
             Part::Relations,
             Part::Curves,
             Part::DrawnCurve,
+            Part::NamedFrame,
             Part::Vertices,
             Part::Edges,
             Part::Loops,

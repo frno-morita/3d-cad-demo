@@ -8,6 +8,7 @@
 //! elements           arena of Element
 //! curves             arena of { kind tag | closed | corners }
 //! relations          forward half | backward half
+//! stored frames      [ count | { name | origin | x | y | z } ... ]   (may be absent)
 //! ```
 //!
 //! ## Why the tolerance is first
@@ -96,6 +97,48 @@
 //! nothing, and [`regenerate`](crate::model::regenerate) reports that as
 //! `RegenError::MissingCurve` with the id in it — so a decoder that refused a
 //! dangling handle would refuse a document the app can hold.
+//!
+//! ## The stored named frames ride at the **end**, and an empty map writes
+//! nothing (`TOOL-106`)
+//!
+//! A document carries named construction planes that are not levels — a saved
+//! wall face, a section plane
+//! ([`Document::stored_frames`](crate::model::Document::stored_frames), **D83**).
+//! They are written last, as a count and that many `name | origin | x | y | z`
+//! entries, and **a document with none writes no bytes at all**.
+//!
+//! **That is the version answer this row owes §4.3.2**, and it is `7.2`'s
+//! answer applied to a whole block rather than to a field:
+//! [`SchemaVersion::CURRENT`](super::SchemaVersion) stays at 1,
+//! `fixtures/v1.aurora` is untouched, and both fixture tests still pass —
+//! `the_frozen_v1_fixture_still_decodes` because no byte position that exists
+//! in a v1 file changed meaning, and `this_build_still_writes_the_frozen_fixture`
+//! because that document has no stored frame, so it encodes to the bytes it
+//! encoded to yesterday. As with the recipe, the option is available only
+//! because **no file written before this row can contain one**: nothing in the
+//! crate could put a stored frame into a [`Document`], so the new bytes sit at a
+//! position no existing file reaches.
+//!
+//! Absence, rather than a `0` count, is what "no stored frames" looks like, and
+//! the decoder refuses a count of `0` for the reason [`put_element`]'s presence
+//! flags are tags: two byte strings that encode one document make
+//! `hash(bytes)`-as-identity (§7.2) answer differently for the same content.
+//! The entries are also required to be in **strictly ascending name order** —
+//! the order [`Document::stored_frames`](crate::model::Document::stored_frames)
+//! iterates in — which refuses a repeated name in the same check. A repeat has
+//! no defined reading (a `BTreeMap` would silently keep the last), and guessing
+//! now is exactly the unwithdrawable acceptance `AGENTS.md` invariant 8 warns
+//! about.
+//!
+//! **Why in `DOC ` and not in a chunk of its own.** A stored frame is document
+//! content: `Document`'s own [`PartialEq`] compares it, so P4's critical-chunk
+//! identity hash and `F3b`'s "is this modified?" must cover it, and only a
+//! critical chunk qualifies. A *new* critical chunk would say so more loudly to
+//! an older build — `UnknownCritical` names the chunk, where a trailing block in
+//! `DOC ` reports [`LoadError::TrailingBytes`] — but a chunk id is
+//! `crate/src/persist/file.rs`'s to add and that file is not this row's. Both
+//! are refusals, and an older build can no more carry a stored frame than it can
+//! name one, so what differs is the sentence, not the outcome.
 //!
 //! ## Both halves of the relation store are written
 //!
@@ -193,6 +236,8 @@ pub(super) fn encode(document: &Document) -> Result<Vec<u8>, SaveError> {
         }
     }
 
+    put_stored_frames(&mut out, document)?;
+
     Ok(out)
 }
 
@@ -280,6 +325,14 @@ pub(super) fn decode(payload: &[u8]) -> Result<Document, LoadError> {
                 });
             }
         }
+    }
+
+    // The named frames a document stores beside its levels — read through the
+    // same door the app stores one through, for `link_half_unchecked`'s reason
+    // above: what the model does with a name is the model's rule, and a decoder
+    // that assembled the map itself would be a second copy of it.
+    for (name, frame) in take_stored_frames(&mut reader, &tolerance)? {
+        document.store_frame(name, frame);
     }
 
     // What a decoder did not read, it did not check. The container refuses bytes
@@ -754,4 +807,233 @@ const fn relation_kind_tag(kind: RelationKind) -> u8 {
 fn take_relation_kind(reader: &mut Reader<'_>) -> Result<RelationKind, LoadError> {
     reader.tag(Part::RelationKind, 1)?;
     Ok(RelationKind::Voids)
+}
+
+// -- stored named frames (`TOOL-106`) -----------------------------------------
+
+/// Fewest bytes one stored frame can occupy: a name length — the empty string is
+/// a name — and the frame's four vectors.
+const FRAME_ENTRY_BYTES: usize = 4 + 4 * (3 * 8);
+
+/// Write the frames the document stores by name, and **write nothing when it
+/// stores none** — the module header says why absence rather than a zero count
+/// is what an empty map looks like.
+///
+/// The four vectors go out verbatim, exactly as an element's placement does: a
+/// frame rebuilt through `CPlane::new` would re-normalise, and `F1a` measured
+/// what that costs — 94% of rotated frames come back unequal, so
+/// `decode(encode(s)) == s` (§4.3.4) would be false for a document whose section
+/// plane is not axis-aligned, which is every section plane worth storing.
+fn put_stored_frames(out: &mut Vec<u8>, document: &Document) -> Result<(), SaveError> {
+    let count = document.stored_frames().count();
+    if count == 0 {
+        return Ok(());
+    }
+
+    put_count(out, Part::NamedFrame, count)?;
+    // `Document::stored_frames` iterates a `BTreeMap`, so this is ascending name
+    // order — which `take_stored_frames` requires, and which is what makes equal
+    // documents encode to identical bytes (§4.3.1).
+    for (name, frame) in document.stored_frames() {
+        put_text(out, Part::NamedFrame, name)?;
+        put_dvec3(out, frame.origin());
+        put_dvec3(out, frame.x_axis());
+        put_dvec3(out, frame.y_axis());
+        put_dvec3(out, frame.z_axis());
+    }
+    Ok(())
+}
+
+/// Read the stored frames, or none at all when the chunk ends here.
+///
+/// **Ending here is the v1 case and not an error**: a file written before this
+/// block existed stops after the relation halves, and the trailing-bytes check
+/// in [`decode`] is what keeps that permissiveness honest — anything left over
+/// that is not a well-formed block still refuses the file.
+///
+/// Refused, in order: a count of `0` (absence is the empty map's spelling, and
+/// two encodings of one document would break §7.2's content addressing), a name
+/// that does not sort strictly after the one before it (a repeat has no defined
+/// reading, and unsorted entries are a second encoding of the same map), and an
+/// axis triple `CPlane::from_parts` will not accept in the document's own
+/// tolerance band — §4.3.3, a file is not a way past a check.
+fn take_stored_frames(
+    reader: &mut Reader<'_>,
+    tolerance: &Tolerance,
+) -> Result<Vec<(String, CPlane)>, LoadError> {
+    if reader.remaining() == 0 {
+        return Ok(Vec::new());
+    }
+
+    let refused = LoadError::Refused {
+        part: Part::NamedFrame,
+    };
+    let count = take_len(reader, Part::NamedFrame, FRAME_ENTRY_BYTES)?;
+    if count == 0 {
+        return Err(refused);
+    }
+
+    let mut frames: Vec<(String, CPlane)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = take_text(reader)?;
+        if frames.last().is_some_and(|(previous, _)| *previous >= name) {
+            return Err(refused);
+        }
+        let frame = CPlane::from_parts(
+            reader.dvec3()?,
+            reader.dvec3()?,
+            reader.dvec3()?,
+            reader.dvec3()?,
+            tolerance,
+        )
+        .ok_or(refused)?;
+        frames.push((name, frame));
+    }
+    Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DVec3;
+
+    /// The axes of a frame turned 30° about Z, as **stored** — not
+    /// reconstructed. `F1a` measured that re-normalising loses 94% of rotated
+    /// frames bit for bit, so a codec that rebuilt through `CPlane::new` would
+    /// make `decode(encode(s)) == s` false for exactly the planes worth storing.
+    fn turned() -> [DVec3; 4] {
+        let (sin, cos) = (30.0f64).to_radians().sin_cos();
+        [
+            DVec3::new(1.5, -2.0, 3.25),
+            DVec3::new(cos, sin, 0.0),
+            DVec3::new(-sin, cos, 0.0),
+            DVec3::Z,
+        ]
+    }
+
+    /// A document with a level *and* two stored frames, one of them oblique —
+    /// the shape `TOOL-106` adds, and the shape a v1 file cannot contain.
+    fn with_stored_frames() -> Document {
+        let mut document = Document::new();
+        let tolerance = *document.tolerance();
+        document.add_level(Level::new("Ground Floor", 0.0).expect("a finite elevation"));
+
+        let [origin, x, y, z] = turned();
+        document.store_frame(
+            "Section A",
+            CPlane::from_parts(origin, x, y, z, &tolerance).expect("orthonormal within tolerance"),
+        );
+        // The empty string is a name and not an absence — `put_text` writes it,
+        // and it sorts first, so it also pins the ordering rule's lower end.
+        document.store_frame("", CPlane::world());
+        document
+    }
+
+    /// The same document with nothing stored: the byte prefix every file written
+    /// before this block existed stops at.
+    fn without_stored_frames() -> Document {
+        let mut document = with_stored_frames();
+        document.remove_stored_frame("Section A");
+        document.remove_stored_frame("");
+        assert_eq!(document.stored_frames().count(), 0);
+        document
+    }
+
+    /// §4.3.4 for the new block, and `F1a`'s verbatim rule with it: the frames
+    /// come back as the document's own `PartialEq` compares them, and each axis
+    /// is the `f64` triple that was written rather than a re-derived one.
+    #[test]
+    fn stored_frames_survive_the_round_trip() {
+        let document = with_stored_frames();
+        let back = decode(&encode(&document).expect("a small document")).expect("its own bytes");
+        assert_eq!(back, document);
+
+        let (_, frame) = back
+            .stored_frames()
+            .find(|(name, _)| *name == "Section A")
+            .expect("the oblique frame");
+        let [origin, x, y, z] = turned();
+        assert_eq!(frame.origin(), origin);
+        assert_eq!(frame.x_axis(), x, "axes must not be re-derived");
+        assert_eq!(frame.y_axis(), y, "axes must not be re-derived");
+        assert_eq!(frame.z_axis(), z, "axes must not be re-derived");
+    }
+
+    /// **An empty map costs nothing**, which is the whole of the version answer
+    /// (§4.3.2): the block is appended, so no byte position that exists in a v1
+    /// file changed meaning, and a payload that stops where a v1 payload stops
+    /// still decodes — as a document with no stored frames.
+    #[test]
+    fn a_document_with_no_stored_frames_writes_no_block_at_all() {
+        let document = without_stored_frames();
+        let without = encode(&document).expect("no stored frames");
+        let with = encode(&with_stored_frames()).expect("two stored frames");
+
+        assert!(
+            with.starts_with(&without),
+            "the block is appended: every earlier byte is where it was"
+        );
+        assert!(
+            without.len() < with.len(),
+            "and the frames cost their bytes"
+        );
+
+        let back = decode(&without).expect("the shape every v1 file has");
+        assert_eq!(back, document);
+        assert_eq!(back.stored_frames().count(), 0);
+    }
+
+    /// Every way the block can be a thing this build would never write is a
+    /// refusal, not a repair (§4.3.3) — and each one is a document that would
+    /// otherwise have had two encodings, or a name with two answers, or a frame
+    /// no `CPlane` constructor accepts.
+    #[test]
+    fn a_stored_frame_block_this_build_would_not_write_is_refused() {
+        let refused = Err(LoadError::Refused {
+            part: Part::NamedFrame,
+        });
+        let prefix = encode(&without_stored_frames()).expect("no stored frames");
+        let entry = |out: &mut Vec<u8>, name: &str, axes: [DVec3; 4]| {
+            put_text(out, Part::NamedFrame, name).expect("a short name");
+            for axis in axes {
+                put_dvec3(out, axis);
+            }
+        };
+        let block = |entries: &[(&str, [DVec3; 4])]| {
+            let mut out = prefix.clone();
+            put_count(&mut out, Part::NamedFrame, entries.len()).expect("a short list");
+            for (name, axes) in entries {
+                entry(&mut out, name, *axes);
+            }
+            out
+        };
+
+        let world = [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z];
+        // A block that declares nothing: absence is how an empty map is spelt,
+        // and a second spelling is a second encoding of one document.
+        assert_eq!(decode(&block(&[])), refused);
+        // A repeated name has no defined reading, and a `BTreeMap` would keep
+        // the last silently.
+        assert_eq!(decode(&block(&[("A", world), ("A", world)])), refused);
+        // Descending — or merely unsorted — entries are the same map written a
+        // second way, which §4.3.1's determinism cannot have.
+        assert_eq!(decode(&block(&[("B", world), ("A", world)])), refused);
+        // An axis triple no `CPlane` constructor would accept: a file is not a
+        // way past a check.
+        let skewed = [DVec3::ZERO, DVec3::X, DVec3::X, DVec3::Z];
+        assert_eq!(decode(&block(&[("A", skewed)])), refused);
+
+        // A well-formed block still ends the chunk: what a decoder did not read,
+        // it did not check.
+        let mut trailing = block(&[("A", world)]);
+        assert!(decode(&trailing).is_ok(), "the block itself is fine");
+        trailing.push(0);
+        assert_eq!(
+            decode(&trailing),
+            Err(LoadError::TrailingBytes {
+                part: Part::Document,
+                extra: 1,
+            })
+        );
+    }
 }
