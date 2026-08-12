@@ -1,0 +1,1 @@
+PERF-6	9	TOOL-94,PERF-3,TOOL-91,3.0,3.0a,3.12,3.9,0.7,0.7b,0.7d,SETUP-3,TOOL-89	crate/src/camera.rs,crate/src/snap.rs	Hoist the view basis out of Snapper::best's candidate loop: pixels_per_metre_at is 41.1 ns per candidate against a 3.6 ns floor with basis and tan(fov/2) lifted -- LLVM hoists neither (TOOL-94)

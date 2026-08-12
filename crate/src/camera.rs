@@ -151,17 +151,103 @@ impl Default for OrbitCamera {
     }
 }
 
+/// The camera's view frame — eye and view direction — derived from the orbit
+/// parameters **once**.
+///
+/// Both quantities come off the same unit vector `d = (cp*cy, cp*sy, sp)`:
+/// `eye = target + distance * d`, and `forward = -d`, which is already unit by
+/// construction and so needs no normalise. Deriving them independently — which
+/// is what [`OrbitCamera::eye`] and [`OrbitCamera::forward`] did, `forward`
+/// calling `eye` and then normalising the result — cost **four** `sin_cos` and
+/// a square root wherever both were wanted, which is every screen-scale query
+/// and so once per snap candidate per pointer move (`TOOL-94`).
+///
+/// Private, and deliberately **not** a field of [`OrbitCamera`]: that struct is
+/// `Clone` with public fields, so a cached frame would have no invalidation
+/// point — `orbit`, `pan`, `zoom`, `set_projection` and a bare field write are
+/// all mutations. This is a *value* instead, which is the seam the remaining
+/// win needs (D12): the trig is now ~1 ns of the ~37 ns that call cost, so what
+/// is left is hoisting one frame out of a candidate loop in `snap.rs`,
+/// `gumball.rs` or `command/acquire.rs`. Those files belong to other rows, so
+/// when a measurement justifies it that is a move of this type into a public
+/// batch API — not a re-derivation of the arithmetic.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct ViewBasis {
+    eye: DVec3,
+    forward: DVec3,
+}
+
+impl ViewBasis {
+    /// Depth of `point` along the view axis — *not* its euclidean distance to
+    /// the eye, which is larger for anything off-axis. See
+    /// [`OrbitCamera::pixels_per_metre_at`], whose second bullet is this
+    /// distinction.
+    ///
+    /// Zero when the frame is degenerate (`forward` is [`DVec3::ZERO`]), which
+    /// every caller must reject rather than divide by.
+    fn depth(&self, point: DVec3) -> f64 {
+        (point - self.eye).dot(self.forward)
+    }
+}
+
 impl OrbitCamera {
-    /// Eye position derived from the orbit parameters (Z-up spherical coords).
-    pub fn eye(&self) -> DVec3 {
+    /// Unit vector from the pivot toward the eye, in Z-up spherical coords.
+    ///
+    /// One `sin_cos` pair, and unit by construction — the length is
+    /// `cp^2*cy^2 + cp^2*sy^2 + sp^2 = cp^2 + sp^2 = 1` — which is what lets
+    /// [`OrbitCamera::forward`] skip a normalise.
+    fn orbit_dir(&self) -> DVec3 {
         let (sp, cp) = self.pitch.sin_cos();
         let (sy, cy) = self.yaw.sin_cos();
-        self.target + self.distance * DVec3::new(cp * cy, cp * sy, sp)
+        DVec3::new(cp * cy, cp * sy, sp)
+    }
+
+    /// [`OrbitCamera::forward`] from an already-computed [`orbit_dir`], keeping
+    /// the degenerate cases the old `normalize_or_zero` produced as a side
+    /// effect of its square root.
+    ///
+    /// `target - eye` is `-distance * dir`, so normalising it returned
+    /// `-dir * signum(distance)` — and [`DVec3::ZERO`] whenever that vector had
+    /// no usable length: `distance` zero, or any input non-finite. The public
+    /// fields allow all of those even though `zoom` clamps to `MIN_DISTANCE`,
+    /// and `snap.rs`, `gumball.rs` and `command/acquire.rs` all read the result,
+    /// so the guard is explicit here rather than dropped (`TOOL-94`).
+    ///
+    /// [`orbit_dir`]: OrbitCamera::orbit_dir
+    fn forward_along(&self, dir: DVec3) -> DVec3 {
+        if self.distance.is_finite()
+            && self.distance != 0.0
+            && dir.is_finite()
+            && self.target.is_finite()
+        {
+            -dir * self.distance.signum()
+        } else {
+            DVec3::ZERO
+        }
+    }
+
+    /// Eye and view direction together, for the price of one (see
+    /// [`ViewBasis`]).
+    fn view_basis(&self) -> ViewBasis {
+        let dir = self.orbit_dir();
+        ViewBasis {
+            eye: self.target + self.distance * dir,
+            forward: self.forward_along(dir),
+        }
+    }
+
+    /// Eye position derived from the orbit parameters (Z-up spherical coords).
+    pub fn eye(&self) -> DVec3 {
+        self.target + self.distance * self.orbit_dir()
     }
 
     /// Unit vector from the eye toward the pivot.
+    ///
+    /// [`DVec3::ZERO`] when the pivot has collapsed onto the eye or an input is
+    /// non-finite — unchanged from the `normalize_or_zero` this used to be, and
+    /// relied on by every caller that checks the result before dividing.
     pub fn forward(&self) -> DVec3 {
-        (self.target - self.eye()).normalize_or_zero()
+        self.forward_along(self.orbit_dir())
     }
 
     pub fn view(&self) -> DMat4 {
@@ -269,6 +355,10 @@ impl OrbitCamera {
     ///
     /// `None` when the viewport is degenerate, or when the point is at or behind
     /// the eye under perspective, where the answer would be infinite.
+    ///
+    /// **Hot enough to be worth the [`ViewBasis`]**: `snap.rs` calls this once
+    /// per candidate per pointer move, and taking `eye` and `forward` from the
+    /// same frame is the whole of `TOOL-94`.
     pub fn pixels_per_metre_at(&self, point: DVec3, viewport_height_px: f64) -> Option<f64> {
         if !viewport_height_px.is_finite() || viewport_height_px <= 0.0 || !point.is_finite() {
             return None;
@@ -276,7 +366,7 @@ impl OrbitCamera {
         let world_height = match self.projection {
             Projection::Orthographic => 2.0 * self.ortho_half_height(),
             Projection::Perspective => {
-                let depth = (point - self.eye()).dot(self.forward());
+                let depth = self.view_basis().depth(point);
                 if !depth.is_finite() || depth <= 0.0 {
                     return None;
                 }
@@ -1022,6 +1112,101 @@ mod tests {
         assert!(cam.pixels_per_metre_at(cam.eye(), 1000.0).is_none());
         let behind = cam.eye() - cam.forward() * 5.0;
         assert!(cam.pixels_per_metre_at(behind, 1000.0).is_none());
+    }
+
+    #[test]
+    fn the_screen_scale_agrees_with_the_naive_eye_and_forward() {
+        // `TOOL-94` replaced four `sin_cos` and a normalise with one
+        // `ViewBasis`. What must not move is the *value*, so this recomputes the
+        // expression that was replaced — verbatim, not through the accessors it
+        // now shares code with — over a spread of yaw/pitch.
+        for yaw in [0.0_f64, 37.0, 135.0, 271.0, 359.9] {
+            for pitch in [-89.0_f64, -42.0, 0.0, 17.0, 88.5] {
+                let cam = OrbitCamera {
+                    target: DVec3::new(3.0, -7.5, 1.25),
+                    yaw: yaw.to_radians(),
+                    pitch: pitch.to_radians(),
+                    distance: 12.5,
+                    ..Default::default()
+                };
+                // The old bodies of `eye` and `forward`, kept here as the
+                // reference the rewrite is checked against.
+                let (sp, cp) = cam.pitch.sin_cos();
+                let (sy, cy) = cam.yaw.sin_cos();
+                let eye = cam.target + cam.distance * DVec3::new(cp * cy, cp * sy, sp);
+                let forward = (cam.target - eye).normalize_or_zero();
+
+                assert!(
+                    (cam.eye() - eye).length() < TIGHT,
+                    "eye moved at yaw {yaw} pitch {pitch}"
+                );
+                assert!(
+                    (cam.forward() - forward).length() < TIGHT,
+                    "forward moved at yaw {yaw} pitch {pitch}"
+                );
+                // The identity the rewrite rests on: `forward` is unit without
+                // a normalise, and antiparallel to the pivot->eye vector.
+                assert!(approx(cam.forward().length(), 1.0, TIGHT));
+                let out = (eye - cam.target).normalize();
+                assert!(approx(cam.forward().dot(out), -1.0, TIGHT));
+
+                for offset in [4.0, 10.0, 250.0] {
+                    // Off the view axis as well, so a depth/euclidean mix-up
+                    // would show here and not only in the dedicated test.
+                    let point = eye + forward * offset + DVec3::new(0.4, -1.2, 2.0);
+                    let depth = (point - eye).dot(forward);
+                    let naive = 1000.0 / (2.0 * depth * (cam.fov_y * 0.5).tan());
+                    let got = cam.pixels_per_metre_at(point, 1000.0).expect("in front");
+                    assert!(
+                        approx(got / naive, 1.0, TIGHT),
+                        "screen scale drifted at yaw {yaw} pitch {pitch}: {got} vs {naive}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_collapsed_or_non_finite_frame_still_has_no_direction() {
+        // The `normalize_or_zero` behaviour `TOOL-94` had to keep by hand once
+        // the square root went away: `snap.rs`, `gumball.rs` and
+        // `command/acquire.rs` all read `forward()` and branch on it, and the
+        // public fields reach every state below even though `zoom` clamps to
+        // `MIN_DISTANCE`.
+        let base = OrbitCamera::default();
+        for distance in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cam = OrbitCamera {
+                distance,
+                ..base.clone()
+            };
+            assert_eq!(cam.forward(), DVec3::ZERO, "distance {distance}");
+            // And nothing downstream divides by it.
+            assert!(cam
+                .pixels_per_metre_at(cam.target + DVec3::X, 1000.0)
+                .is_none());
+        }
+        for (yaw, pitch) in [(f64::NAN, 0.0), (0.0, f64::NAN), (f64::INFINITY, 0.0)] {
+            let cam = OrbitCamera {
+                yaw,
+                pitch,
+                ..base.clone()
+            };
+            assert_eq!(cam.forward(), DVec3::ZERO, "yaw {yaw} pitch {pitch}");
+        }
+        let cam = OrbitCamera {
+            target: DVec3::new(f64::NAN, 0.0, 0.0),
+            ..base.clone()
+        };
+        assert_eq!(cam.forward(), DVec3::ZERO, "non-finite target");
+
+        // A negative distance is a hand-assembled camera — no method produces
+        // one — and it still looks back at the pivot, as the normalise did.
+        let cam = OrbitCamera {
+            distance: -8.0,
+            ..base.clone()
+        };
+        let out = (cam.eye() - cam.target).normalize();
+        assert!(approx(cam.forward().dot(out), -1.0, TIGHT));
     }
 
     /// A spread of NDC positions including the corners, where projection error

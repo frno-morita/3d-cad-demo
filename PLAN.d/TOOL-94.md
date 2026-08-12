@@ -1,4 +1,4 @@
-### TOOL-94 — the screen scale costs four `sin_cos` per candidate
+### TOOL-94 — the screen scale costs four `sin_cos` per candidate — done 2026-08-12
 
 Found while building `TOOL-91`'s snap broad phase, which needs the same
 quantity and had to be designed around this cost.
@@ -105,3 +105,36 @@ supports — 1 ns against 37 ns says the remaining win is in *hoisting* the basi
 and a `ViewBasis` threaded through a candidate loop is worth more to
 `crate/src/gumball.rs` and `crate/src/command/acquire.rs`, which call it outside
 any walk at all.
+
+---
+
+**Landed 2026-08-12 by `kelvin.20260812-162551-164`.** A private `ViewBasis`
+value (`eye` + `forward`, one `sin_cos` pair, no normalise) now serves
+`pixels_per_metre_at`; `eye()`, `forward()` and the basis all derive from one
+`orbit_dir()`, and `forward()`'s `normalize_or_zero` cases — zero/non-finite
+`distance`, non-finite `target`/`yaw`/`pitch`, and the sign flip a negative
+`distance` produced — are kept as an explicit guard (`forward_along`) and pinned
+by `a_collapsed_or_non_finite_frame_still_has_no_direction`. No API change.
+
+**Measured here, release profile (`opt-level = "s"`, `lto = true`), idle
+machine, 2 000 000 calls** — with `#[inline(never)]` on both sides, which is
+what a caller in another module makes:
+
+| variant | per call |
+| --- | --- |
+| before (two `eye()`, one normalise) | 69.4 ns |
+| after (one `ViewBasis`) | **41.1 ns** |
+| basis inline, `tan(fov/2)` hoisted | 29.1 ns |
+| basis **and** `tan` hoisted out of the loop | 3.6 ns |
+
+Two findings the next agent should not have to re-derive:
+
+1. **The win is only real out of line.** Fully *inlined* into the measuring
+   loop, LLVM already CSE'd the duplicated `eye()`, so before and after
+   measured identically (42 ns both). The 1.7x above is the out-of-line call.
+2. **Nothing hoists the invariant frame by itself.** A loop holding one camera
+   fixed and calling the inlined `pixels_per_metre_at` still measured 39.5 ns
+   against the 3.6 ns floor — LLVM does not lift the `sin_cos` pair out, so the
+   remaining ~10x needs the explicit caller-side hoist the D12 note describes,
+   and `tan(fov/2)` (~12 ns of what is left) must ride along with it. Filed as
+   `PERF-6`, which owns the caller files this row does not.

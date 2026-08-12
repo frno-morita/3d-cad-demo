@@ -1409,7 +1409,13 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       bounds cache on `Topology::topology_revision`, named as the extension in
       `PLAN.d/PERF-3.md` and deliberately not built there. `TOOL-94` addresses
       the 13 %, and its brief now carries the same measurement so it is not
-      claimed expecting the other 87 %. **How often that cost is paid is the
+      claimed expecting the other 87 % — **done 2026-08-12**: `eye` and
+      `forward` come off one `ViewBasis` (one `sin_cos` pair, no normalise), so
+      the per-candidate screen scale costs **41.1 ns against 69.4** out of line,
+      shipped profile. The floor is 3.6 ns with the frame *and* `tan(fov/2)`
+      hoisted out of the candidate loop, and nothing hoists them by itself —
+      measured, not assumed — so that step is `PERF-6`, which owns the caller
+      files `TOOL-94` could not touch. **How often that cost is paid is the
       chrome's answer, and `PERF-5` (2026-08-12) changed it**: the hover branch
       of `Viewport.svelte` now schedules one `pointerMove` per animation frame
       carrying the newest position, where it used to call one per pointer
