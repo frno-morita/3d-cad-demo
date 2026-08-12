@@ -1,4 +1,4 @@
-### TOOL-115 — a headless validation/conversion service, the pure crate's second consumer
+### TOOL-115 — a headless validation/conversion service, the pure crate's second consumer — done 2026-08-12
 
 Filed 2026-08-12 from the user-ordered innovation evaluation, on the "Cloud
 service for architects" lens. Accepted by the user as a board row.
@@ -68,3 +68,59 @@ compare-and-swap sync (which `head.rs` already reserves 56 bytes of lineage
 fields for) and server-side derived-element regeneration. Neither is built
 here; both become cheaper the moment a headless host exists. Named so the next
 agent does not re-derive the placement.
+
+---
+
+## What shipped, 2026-08-12 (`lodestar`)
+
+`crate-service/` — package **`aurora-service`**, the workspace's third member,
+one dependency and it is `aurora-kernel = { path = "../crate" }`. No serde, no
+server framework, no `wgpu`, no `wasm-bindgen`: the manifest is the enforcement,
+exactly as `SETUP-3` made it for the kernel. Two operations as pure functions
+from bytes to a value, plus a reference transport:
+
+- `validate(&Request) -> Report` — **cannot fail**. A file that will not open is
+  a report carrying the [`Refusal`] that stopped it, so a caller reads one
+  question in one place. `.aurora` runs both kernel validators over the *whole*
+  document (`decode` stops at the first fault; a service hands over the list),
+  at the document's own tolerance. DXF reports the parse plus what could not be
+  carried. IFC is refused by name.
+- `convert(&Request, OutputFormat) -> Result<Conversion, Refusal>` — `.aurora`
+  in; `.aurora` / DXF / glTF-binary / IFC / OBJ / STL out, through `persist`'s
+  own writers. A document with findings is refused rather than written into a
+  format that cannot describe the damage.
+- `src/bin/aurora-service.rs` — body on stdin, JSON report or converted bytes on
+  stdout, `check.rs`'s exit codes (1 io, 2 arguments, 3 refused-or-findings,
+  4 writer refused).
+
+**The version gate, split.** `decode` returns one `UnsupportedSchema` for both
+"newer than this build" and "older than the migration window", and one
+`UnsupportedContainer` for the envelope. `input::classify` splits them into
+`SchemaTooNew` / `SchemaTooOld` / `ContainerTooNew`, because the next action
+differs. Tested against files the kernel's own `Writer` produced — the only way
+to reach the schema gate at all, since every integrity check runs before it.
+
+**Four decisions worth knowing before extending this.**
+
+1. **DXF conversion is refused, by name** (`Refusal::NoPipeline`). `import_dxf`
+   yields a neutral `DxfDrawing`, not a `Document`, and assembling one is a
+   modelling step above `persist` that does not exist on any surface this
+   package may call. The brief's "IFC/DXF in" is therefore *validate*-only
+   today. Refusing now keeps the name free (D12).
+2. **A DXF needs an explicit tolerance** (`Request::with_tolerance`, `--join`),
+   and is refused without one. A drawing carries none of its own, and invariant
+   4 forbids inventing one; the app passes its document's.
+3. **A nil `DocumentId` never reaches a writer** — `decode` refuses it (§4.3.6),
+   so `ExportError::NoDocumentIdentity` is unreachable through this service.
+   That is the stronger property: no conversion here can emit IFC with invented
+   `GlobalId`s.
+4. **The JSON is ~90 lines of writer with no floats.** Every measured quantity
+   is already inside a kernel-written sentence, so the writer cannot be handed a
+   `NaN`. Its escaper is the boundary between an uploaded DXF layer name and the
+   caller's parser; a test asserts a hostile subject cannot forge a second
+   `outcome` field.
+
+**Not done, deliberately:** no transport, no auth/tenancy/storage, no IFC
+import, no server-side regeneration, no CAS sync.
+
+[`Refusal`]: ../crate-service/src/refusal.rs

@@ -1,30 +1,40 @@
 # The Cargo workspace (`SETUP-3`).
 #
-# Two members, and the split between them is AGENTS.md invariant 1 expressed as
-# a dependency edge rather than a convention:
+# Three members, and the split between them is AGENTS.md invariant 1 expressed
+# as a dependency edge rather than a convention:
 #
-#   crate/       aurora-kernel -- pure. Its manifest names glam, bytemuck and
-#                log. It CANNOT name wgpu, wasm-bindgen, web-sys or js-sys,
-#                because it does not, and a module that reaches for one now
-#                fails to resolve rather than being caught by a reviewer.
-#   crate-wasm/  aurora-wasm -- the GPU/DOM boundary: renderer.rs, scene.rs,
-#                wasm_api/ and the WGSL. Depends on the kernel; nothing depends
-#                on it.
+#   crate/         aurora-kernel -- pure. Its manifest names glam, bytemuck and
+#                  log. It CANNOT name wgpu, wasm-bindgen, web-sys or js-sys,
+#                  because it does not, and a module that reaches for one now
+#                  fails to resolve rather than being caught by a reviewer.
+#   crate-wasm/    aurora-wasm -- the GPU/DOM boundary: renderer.rs, scene.rs,
+#                  wasm_api/ and the WGSL. Depends on the kernel; nothing
+#                  depends on it.
+#   crate-service/ aurora-service -- the headless validate/convert service
+#                  (`TOOL-115`), the kernel's SECOND consumer: a host binary
+#                  over `persist`'s encode/decode/import/export. Depends on the
+#                  kernel and on nothing else, and in particular not on
+#                  `aurora-wasm` -- the two consumers do not know about each
+#                  other, which is what makes the kernel's purity worth
+#                  something rather than merely true.
 #
 # The edge is one-way and cargo enforces it in the direction that matters:
 # `aurora-kernel` does not list `aurora-wasm`, so kernel code naming
 # `renderer`/`scene`/`wasm_api` does not compile. That is the half a `cfg` gate
 # could never give -- `crate::renderer` inside a gated block resolved fine.
 #
-# Both members stay in the DEFAULT set on purpose. `aurora-wasm` keeps its GPU
+# Every member stays in the DEFAULT set on purpose. `aurora-wasm` keeps its GPU
 # dependencies target-gated to wasm32 exactly as the single crate did, so a host
 # `cargo test` over the whole workspace still builds neither wgpu nor
 # wasm-bindgen (~1 s host loop, invariant 1's stated reason). What the host run
 # does build there is `crate-wasm/tests/shaders.rs`, which reads the WGSL as
 # text and validates it with naga -- it travels with the shaders it checks.
+# `aurora-service` is in the default set for the plainer reason that it is
+# ordinary host Rust with one path dependency: `pnpm test:core` and
+# `pnpm lint:core` are `--workspace`, so it is covered the moment it is listed.
 [workspace]
 resolver = "2"
-members = ["crate", "crate-wasm"]
+members = ["crate", "crate-service", "crate-wasm"]
 
 # Profile settings are honoured only at the workspace root; cargo warns and
 # ignores them in a member manifest. These are the values `crate/Cargo.toml`

@@ -42,6 +42,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-service"
+version = "0.1.0"
+dependencies = [
+ "aurora-kernel",
+]
+
+[[package]]
 name = "aurora-wasm"
 version = "0.1.0"
 dependencies = [

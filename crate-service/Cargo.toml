@@ -1,0 +1,41 @@
+# Aurora's headless validation and conversion service (`TOOL-115`).
+#
+# **The kernel's second consumer.** `crate/Cargo.toml` named this package before
+# it existed: "the PACKAGE is `aurora-kernel` -- that is the artifact a second
+# consumer (a CLI, a headless geometry service, a native viewer) would name in
+# its own manifest, and naming it is half of what `SETUP-3` bought." This is the
+# other half. The whole geometry/topology/document/command core compiles
+# host-side with no wgpu, no wasm-bindgen and no DOM (invariant 1), so a server
+# that validates and converts uploaded files is a dependency edge, not a port.
+#
+# It sits BESIDE `crate-wasm`, never inside it: `aurora-wasm` is the GPU/DOM
+# boundary and this package touches neither. The workspace now has three members
+# and exactly one edge each into the kernel; there is still no edge back, and no
+# edge between the two consumers.
+#
+# **One dependency, and it is a path.** D22 and P2 both hold here: the transport
+# is the caller's (an HTTP handler, a queue worker), so nothing in this package
+# needs a server framework, and the report renders its own JSON in ~90 lines
+# rather than pulling serde in behind the quarantine. A package that accepts
+# files from strangers is the last place to widen a supply chain.
+[package]
+name = "aurora-service"
+version = "0.1.0"
+edition = "2021"
+authors = ["frno-morita"]
+description = "Aurora - the headless validation and conversion service (the kernel's second consumer)"
+publish = false
+
+# The kernel, by package name. `aurora-kernel` sets `[lib] name = "aurora"`, so
+# the manifest says `aurora-kernel` and the source says `use aurora::...`.
+[dependencies]
+aurora-kernel = { path = "../crate" }
+
+# The reference transport: bytes on standard input, a report or a converted
+# document on standard output. A `[[bin]]` rather than an example (which is what
+# `crate/examples/check.rs` is, and says why) because THIS package exists to be
+# deployed -- a service whose driver only runs from a cargo checkout is not one.
+# It carries its own tests, which cargo builds for a bin by default.
+[[bin]]
+name = "aurora-service"
+path = "src/bin/aurora-service.rs"

@@ -651,6 +651,14 @@ neither is a task row. The board row from the same pass — `TOOL-115`, a
 headless validation/conversion service that is `aurora-kernel`'s second
 consumer — is not here precisely because it *is* a row.
 
+**`TOOL-115` shipped 2026-08-12**, so both entries below now have a host to
+land in: `crate-service/` (`aurora-service`) is the workspace's third member,
+depends on `aurora-kernel` and nothing else, and validates or converts an
+uploaded document without a GPU. Its brief records what it deliberately does
+not do — no transport, no auth, no storage, no IFC import, and no DXF *to*
+document, because the importer yields neutral linework rather than a
+`Document`.
+
 #### Compare-and-swap sync rides the lineage fields every file already carries
 
 `crate/src/persist/head.rs` reserves 56 bytes per file — `DocumentId`,
