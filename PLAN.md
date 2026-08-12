@@ -1977,7 +1977,7 @@ The counter check that `7.2` leaves open — `HEAD`'s `next_feature` is
 cross-checked against the topology's names only, never against a recipe's
 `FeatureId` — was filed as `F1d` and **closed** on 2026-08-12: `decode` now
 composes the topology's walk with a walk of every recipe in the document
-(`Option::max`, `persist/file.rs#highest_recipe_feature`), so one
+(`Option::max`, `crate/src/persist/file.rs#pub(super) fn highest_recipe_feature`), so one
 `LoadError::FeatureCounterBehind` — the same variant, the same two numbers —
 covers both halves of the file. The refusal fires on the half that was silent:
 a recipe's feature is *adopted* on load and never reissued (§4.3.5), so a
