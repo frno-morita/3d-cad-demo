@@ -1718,15 +1718,52 @@ payload. Three things it settled, all argued at length in `PLAN.d/7.0.md`:
   coherent pass across tessellation, picking, the render mirror and the
   exporters — `IDEA-216`.
 
-Both follow-ons are now rows, filed by the session that landed the head because
-shipping it is what made them real: `7.1` is the `Document` door (nothing can
-put a derived element *into* a document, so `regen` has no caller outside its
+Both follow-ons were filed as rows by the session that landed the head, because
+shipping it is what made them real: `7.1` is the `Document` door (nothing could
+put a derived element *into* a document, so `regen` had no caller outside its
 tests), and `7.2` is the codec arm, which `PERSISTENCE.md`'s **P6** window wants
-landed before the first release turns it into a migration. The command that
-edits a recipe is the follow-on to `7.1` and stays unfiled. A multi-feature
+landed before the first release turns it into a migration. A multi-feature
 dependency graph — feature B consuming feature A's face — is **not** among
 them: it is where topological naming actually bleeds, and it waits for the
 single-feature loop to be proven.
+
+- [x] `7.1` `Document::add_derived_element` and `Document::regenerate_element` —
+      the door, and the composition `regen` could not make — done 2026-08-12
+
+The door is **two methods and no third way in**, which is D25's one-way rule
+restated as an API: `add_derived_element` mints `Provenance::Derived` with the
+recipe at birth, `add_element` mints `Authored`, `Element::explode` is the exit,
+and no `set_provenance` exists. `regenerate_element` is the composition that
+`regen::regenerate` cannot be for an element the document owns — that function
+wants `&mut Element` *and* `&Document` at once, which is impossible when the
+element lives inside the document, and it is exactly why `7.0` split its loop
+into `profile_of` (reads the document) and `rebuild` (writes the element). The
+document-level entry runs them in that order, and the order buys more than
+compiling: every refusal settled before the element is borrowed — authored
+geometry, a missing recipe, a curve that is gone or was never closed — costs no
+`document_revision` bump, so nothing downstream rebuilds for a regeneration that
+never happened.
+
+Two shapes it deliberately keeps small. The return is
+`Option<Result<SolidId, RegenError>>`: a dead `ElementId` is `None` — the answer
+`element_mut` already gives for the same input — and is *not* a regeneration
+that failed, while every real failure stays in `regen`'s own vocabulary rather
+than a second set of words for "the curve this was derived from is gone". And it
+regenerates **one element, by id**: a walk of the whole document needs the
+multi-feature dependency graph ruled out above, so a walk built now would be
+replaced rather than extended.
+
+The recipe arrives at birth for the D12 reason: the parameter edit a user
+performs all day lands later as a `replace_recipe` that rebuilds in the same
+call, not as a widening of a setter written now without one — a document holding
+a recipe its solid does not match is the state this whole design makes
+unrepresentable. Its **model half** is now `7.3` — `Document::replace_recipe`,
+swapping and rebuilding in one call, blocked behind `TOOL-106` only because that
+is the other not-done row owning `document.rs`. The keystroke half (parser, tool,
+registry, `wasm_api` surface) stays unfiled on purpose: it would own
+`command/tools/mod.rs` and `wasm_api/commands.rs`, which `5.1`, `6.0a` and `F7b`
+hold, and three dependency edges invented to satisfy the overlap rule would
+serialise four agents for a file-locking reason rather than a real one.
 
 ## Parallel development (multi-agent)
 
