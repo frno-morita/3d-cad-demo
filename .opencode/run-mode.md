@@ -39,8 +39,9 @@ Present with the question tool — these rows, this order, appending
 1. Normal run — claim one task via task-coordination and follow AGENTS.md end
    to end
 2. Recurring ideas pass — triage .aurora/ideas.d/ (D42/D55: user-ordered,
-   Fable-family model only)
-3. Evaluation pass — read-only project review on the `evaluate` agent (Fable):
+   Fable-family, moonshotai/Kimi-K2.6, or Kimi 3)
+3. Evaluation pass — read-only project review on the `evaluate` agent (Fable,
+   moonshotai/Kimi-K2.6, or Kimi 3):
    performance, future-proofing, architect usability, orchestration, innovation
 
 The question tool's own "type your own answer" row covers custom input; add no
@@ -52,13 +53,13 @@ On the answer:
 - **Normal run** -> load the `task-coordination` skill and proceed exactly per
   AGENTS.md; when the task is finished and the final report is composed,
   present the end-of-run menu (see "End-of-run menus" below).
-- **Recurring ideas pass** -> D55 gates this pass to Fable-family models. If
-  your system prompt names a Fable-family model, read
+- **Recurring ideas pass** -> D55 gates this pass to Fable-family, moonshotai/Kimi-K2.6, and Kimi 3 models. If
+   your system prompt names one of these models, read
   `.opencode/command/ideas-pass.md` and follow its template as your
   instructions. Otherwise decline per D55 and tell the user to run
   `/ideas-pass`, which pins the model.
-- **Evaluation pass** -> the area choice happens here, the analysis on the
-  Fable-pinned agent:
+- **Evaluation pass** -> the area choice happens here, the analysis on a
+  Fable, moonshotai/Kimi-K2.6, or Kimi 3 agent:
   1. quick scan — PLAN.md head, `./scripts/task.sh log 3` (the session log,
      newest first — D68), `./scripts/task.sh status` — just enough to pick a
      recommendation, no deep reading;
