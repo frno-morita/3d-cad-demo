@@ -1,0 +1,1 @@
+PERF-3	9	3.0,3.0a,3.12,3.9,TOOL-91,PERF-1	crate/src/snap.rs	Snapper::push_shell walks each shell twice per pointer move (shell_vertices calls shell_edges, then line 746 calls it again), against a doc comment saying "walked once, not twice": 43-46% of the whole snap path, measured

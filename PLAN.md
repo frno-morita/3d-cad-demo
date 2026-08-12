@@ -1385,7 +1385,22 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       2026-08-07). 45 tests. The pixel scale is taken **per candidate**, not
       once per query — see the Session log for why that is the decision this
       module was most likely to get wrong. `Int` is not built; the room left for
-      it is named in the module docs
+      it is named in the module docs.
+      **What a pointer move actually costs, measured** (`PERF-3`, 2026-08-12):
+      the query is Θ(the whole document), and the per-candidate loop the
+      sentence above is about was never where the time went — at 1 000 solids it
+      is ~13 %, and the other ~87 % is the topology walk that `TOOL-91`'s broad
+      phase cannot skip, because the cull needs a bounding box and the box needs
+      the walk. `PERF-3` removed the *duplicated* half of that walk —
+      `push_shell` asked `Topology` for the vertex set that
+      `Topology::shell_vertices` derives from the very edge set it had just been
+      given — for **37 % off the whole path** at both 200 and 1 000 solids
+      (288.8 → 182.4 µs and 1469.1 → 946.1 µs per move, native, shipped
+      profile). Removing the walk that remains means not walking: a per-shell
+      bounds cache on `Topology::topology_revision`, named as the extension in
+      `PLAN.d/PERF-3.md` and deliberately not built there. `TOOL-94` addresses
+      the 13 %, and its brief now carries the same measurement so it is not
+      claimed expecting the other 87 %
 - [x] Constraints: Ortho + Planar in v1 — `crate/src/command/constraint.rs`,
       pure, 19 tests (`3.1`, 2026-08-08). Both are measured **from the
       reference** in the CPlane frame, so the plane's origin is never read;

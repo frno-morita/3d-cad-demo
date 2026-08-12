@@ -66,3 +66,42 @@ through a candidate loop, would be built on: 1 ns against 37 ns says the
 remaining 10x is in *hoisting*, not in the trig. Write the internal fix so the
 basis is computed in one place, so lifting it into a value later is a move and
 not a re-derivation.
+
+---
+
+**Re-measured 2026-08-12 by `zenith.20260812-091845-d74`** (user-ordered
+performance evaluation), and one sentence above is now known to be wrong about
+*size* while remaining right about everything else. **Read this before claiming;
+nothing about the fix changes.**
+
+The per-call figure reproduces: **57.3 ns** here against the 37 ns above (a
+different machine, same shipped profile, same order of magnitude), and
+`ray_point_distance` beside it is still the cheap one. The identity, the
+`normalize_or_zero` caveat and the four numbered done-conditions all stand
+exactly as written.
+
+What does not stand is *"it is the dominant per-candidate cost there"* as a claim
+about `Snapper::snap`'s budget. It is dominant **per candidate** and a small
+share **per query**, because the candidate loop is not where the time goes:
+
+| boxes | `Snapper::snap` per pointer move | the topology walk before the loop |
+| --- | --- | --- |
+| 200 | 311.0 µs | 241.7 µs (78 %) |
+| 1000 | 1416.2 µs | 1229.8 µs (87 %) |
+
+`Snapper::best`'s whole candidate loop — every `pixels_per_metre_at` in it
+included — is the remaining 13 % at 1000 objects. `PERF-3` has since removed the
+duplicated half of that walk (measured **37 %** off the whole path at 200 and
+1000 objects), which raises this row's share of what is left without changing
+its absolute value.
+
+**So: still worth doing, still correctly specified, and still parallel-safe** —
+it owns `crate/src/camera.rs` and `PERF-3` owned `crate/src/snap.rs`. Just do not
+claim it expecting the snap query to get dramatically faster, and do not widen it
+to chase the walk when it does not: the walk is `PERF-3`'s brief and the named
+extension there (a per-shell bounds cache on `Topology::topology_revision`).
+The "Room left (D12)" paragraph above is the part this measurement most
+supports — 1 ns against 37 ns says the remaining win is in *hoisting* the basis,
+and a `ViewBasis` threaded through a candidate loop is worth more to
+`crate/src/gumball.rs` and `crate/src/command/acquire.rs`, which call it outside
+any walk at all.

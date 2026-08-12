@@ -131,6 +131,7 @@
 //! change of caller: the predicate, and the derivation of its radius, are what
 //! an index would have to reproduce and do not change.
 
+use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use glam::DVec3;
@@ -722,10 +723,32 @@ impl Snapper {
     /// shell's, so the radius taken at the shell's deepest point is at least the
     /// one the edge would have taken (see [`CaptureWindow::over`]).
     ///
-    /// The vertices and edges are gathered before the box is taken so the
-    /// topology is walked once, not twice. That is also what keeps the dead-handle
+    /// The vertices and edges are gathered before the box is taken, so the box
+    /// costs no walk of its own. That is also what keeps the dead-handle
     /// behaviour identical: exactly the handles the generation pass would have
     /// resolved are resolved here, so the same broken shell fails and no other.
+    ///
+    /// **The vertex set is derived from the edge set rather than asked of the
+    /// topology, and that is this function's whole per-move budget** (`PERF-3`).
+    /// [`Topology::shell_vertices`] is *itself* a loop over
+    /// [`Topology::shell_edges`], so asking for both walked every shell twice —
+    /// two [`Topology::edge_adjacency`] builds, each a `BTreeMap` with a `Vec`
+    /// per edge — on every pointer move, for every shell in the document,
+    /// whether or not the broad phase below then culled it. Measured at 43-46%
+    /// of the entire snap path (`PLAN.d/PERF-3.md`). Deriving here gives the
+    /// identical set by the identical rule: `shell_vertices` inserts each live
+    /// edge's `start` and `end`, and every edge in `shell_edges`' result is live
+    /// by construction, because [`Topology::edge_adjacency`] answers `None` the
+    /// moment it meets an edge use whose handle the arena no longer holds.
+    ///
+    /// The broad phase cannot be moved in front of this walk, and that is not an
+    /// oversight to fix later: the cull needs the shell's box, the box needs the
+    /// vertices and the carriers, so a culled shell has already been walked.
+    /// Removing the *remaining* walk means not walking at all — a per-shell
+    /// bounds cache keyed on
+    /// [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision),
+    /// which is why [`Snapper::shell_bounds`] below hands the box back as a
+    /// value rather than folding it into this function.
     #[allow(clippy::too_many_arguments)]
     fn push_shell(
         &self,
@@ -737,27 +760,30 @@ impl Snapper {
         tol: &Tolerance,
         window: Option<&CaptureWindow<'_>>,
     ) -> Option<()> {
-        // Walked only when `End` is on, exactly as before: a shell whose vertex
-        // walk fails must keep failing in the same cases and no others.
+        let edges = topo.shell_edges(shell)?;
+        // Derived only when `End` is on, exactly as before: a shell whose vertex
+        // walk fails must keep failing in the same cases and no others — and it
+        // does, because the one failure `shell_vertices` could add on top of
+        // `shell_edges`' own (an edge handle the arena has dropped) is
+        // unreachable through a set `shell_edges` returned. See the doc comment.
         let vertices = match self.kinds.contains(SnapKind::End) {
-            true => Some(topo.shell_vertices(shell)?),
+            true => {
+                let mut vertices = BTreeSet::new();
+                for &edge in &edges {
+                    let edge = topo.edge(edge)?;
+                    vertices.insert(edge.start());
+                    vertices.insert(edge.end());
+                }
+                Some(vertices)
+            }
             false => None,
         };
-        let edges = topo.shell_edges(shell)?;
 
         let capture = match window {
             None => Capture::Everything,
             Some(window) => {
-                let mut bounds = None;
-                for &vertex in vertices.iter().flatten() {
-                    let point = topo.vertex(vertex)?.point();
-                    bounds = Some(union(bounds, (point, point)));
-                }
-                for &edge in &edges {
-                    bounds = Some(union(bounds, curve_bounds(topo.edge(edge)?.curve())));
-                }
                 // An empty shell offers nothing, so there is nothing to cull.
-                let Some((min, max)) = bounds else {
+                let Some((min, max)) = Self::shell_bounds(topo, vertices.as_ref(), &edges)? else {
                     return Some(());
                 };
                 let capture = window.over(min, max);
@@ -786,6 +812,42 @@ impl Snapper {
             self.push_edge(out, topo, edge, per_edge, ray, reference, tol)?;
         }
         Some(())
+    }
+
+    /// One box containing every candidate [`Snapper::push_shell`] can emit from
+    /// a shell: its vertices as points, and the carrier of each of its edges.
+    ///
+    /// Two levels of absence, and they mean different things. `None` is a dead
+    /// handle — the caller's own failure, propagated with `?` exactly where the
+    /// inline loops used to propagate it. `Some(None)` is a shell that bounds
+    /// nothing, which is not a failure and must not be culled as one.
+    ///
+    /// **A value rather than an inlined loop, deliberately** (D12, `PERF-3`).
+    /// This box is the quantity a per-shell cache keyed on
+    /// [`Topology::topology_revision`](crate::kernel::topo::Topology::topology_revision)
+    /// would hold — the stamp `PERF-1` added for exactly this class of skip —
+    /// and it is the only way left to make a pointer move cheaper than the
+    /// document is large, since the broad phase itself cannot run before the
+    /// walk that feeds it. Kept as one call so that adding the cache is a move
+    /// of this call rather than a re-derivation of its arithmetic.
+    ///
+    /// The vertices are unioned in **separately from the edges, not implied by
+    /// them**: a vertex is not necessarily inside its edge's carrier box, which
+    /// [`curve_bounds`] states as an obligation on exactly this caller.
+    fn shell_bounds(
+        topo: &Topology,
+        vertices: Option<&BTreeSet<VertexId>>,
+        edges: &BTreeSet<EdgeId>,
+    ) -> Option<Option<(DVec3, DVec3)>> {
+        let mut bounds = None;
+        for &vertex in vertices.into_iter().flatten() {
+            let point = topo.vertex(vertex)?.point();
+            bounds = Some(union(bounds, (point, point)));
+        }
+        for &edge in edges {
+            bounds = Some(union(bounds, curve_bounds(topo.edge(edge)?.curve())));
+        }
+        Some(bounds)
     }
 
     /// The per-curve generator [`Snapper::curve_candidates`] and
@@ -2072,6 +2134,53 @@ mod tests {
         let mut sources: Vec<SnapSource> = candidates.iter().map(|c| c.source).collect();
         sources.dedup();
         assert_eq!(sources.len(), 8, "and every one names a distinct vertex");
+    }
+
+    /// The vertex set `push_shell` derives from the edge set is **exactly** the
+    /// set [`Topology::shell_vertices`] returns (`PERF-3`).
+    ///
+    /// That equality used to hold by construction, because `push_shell` called
+    /// `shell_vertices` — at the cost of a second full
+    /// [`Topology::edge_adjacency`] build per shell per pointer move, since
+    /// `shell_vertices` is itself a loop over `shell_edges`. It is now derived
+    /// in `push_shell` from the edge set already in hand, which makes this the
+    /// one property a reader can no longer check by eye. Asserted against the
+    /// kernel query rather than against a hand-written corner list, so it keeps
+    /// being the *same* question if either side's traversal changes.
+    ///
+    /// Over a holed prism as well as a box: two rings, so the outer shell's
+    /// vertices are not reachable from any single face's loop, which is the
+    /// shape a derivation that quietly walked one ring would pass a box on.
+    ///
+    /// **What it does not discriminate, stated so nobody reads more into a green
+    /// run than is there.** Verified by mutation while writing it: deriving the
+    /// edge set wrongly fails this (an empty walk and a one-edge walk both do),
+    /// but dropping `edge.end()` from the derivation does **not** — every
+    /// fixture in [`test_shapes`] is built by one prism generator whose every
+    /// vertex is already some edge's `start`, so `{starts}` and
+    /// `{starts} ∪ {ends}` are the same set there. Catching that needs a shell
+    /// holding a vertex no edge starts at, which is a new fixture in
+    /// `crate/src/kernel/topo/test_shapes.rs` — a file `PERF-3` does not own.
+    #[test]
+    fn derived_end_vertices_are_exactly_topology_shell_vertices() {
+        for (topo, solid) in [
+            test_shapes::box_solid(2.0, 3.0, 4.0),
+            test_shapes::holed_prism(),
+        ] {
+            let shell = test_shapes::outer_shell(&topo, solid);
+            let ray = Ray::new(DVec3::new(20.0, 1.0, 2.0), -DVec3::X).expect("unit direction");
+            let emitted: BTreeSet<VertexId> = Snapper::new(SnapKindSet::EMPTY.with(SnapKind::End))
+                .shell_candidates(&topo, shell, &ray, None, &tol())
+                .expect("a live shell")
+                .iter()
+                .map(|candidate| match candidate.source {
+                    SnapSource::Vertex(vertex) => vertex,
+                    other => panic!("an `End` from a shell names a vertex, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(emitted, topo.shell_vertices(shell).expect("a live shell"));
+            assert!(!emitted.is_empty(), "and the shape offers corners at all");
+        }
     }
 
     /// A box has no arcs, so it offers no `Center` or `Tangent` however the

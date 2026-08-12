@@ -1,0 +1,1 @@
+PERF-4	9	PERF-1,PERF-2,TOOL-56,TOOL-89	crate-wasm/src/wasm_api/draw.rs,crate-wasm/src/renderer.rs	Split the overlay key: three of five producers read no camera, yet six OrbitCamera fields are in the one key, so every orbit frame rebuilds and re-uploads lines that did not move -- 1819 us/frame at 1000 boxes, measured
