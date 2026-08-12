@@ -2,4 +2,5 @@
 
 pub mod extrude;
 pub mod offset;
+pub mod subtract;
 pub mod transform;

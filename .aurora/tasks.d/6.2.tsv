@@ -1,0 +1,1 @@
+6.2	9	6.1	crate/src/command/tools/mint.rs	Phase 6 delivery: host an ElementClass::Opening and cut its host with kernel::ops::subtract -- Document::void has no non-test caller and Box Class=Opening mints an unhosted opening that exports as one
