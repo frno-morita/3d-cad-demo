@@ -132,7 +132,9 @@ Claims:      refs/aurora/claims/<id> on the `board` remote (D73) -- a ref
 Completions: .aurora/done/<id>   (a FILE, still in-tree: it is history)
 Agent id:    <stem>.<session tag>, e.g. corona.20260807-124512-1f3
              Ownership keys on the STEM, so a claim survives a new session.
-             The suffix is optional; a bare VOCABULARY name works as before.
+             The suffix is optional for a vocabulary name, and ANY other
+             stem is legal once `session` has minted it (D53) -- the six
+             names are a convenience, not a closed set.
              `claim` REFUSES an owner that is neither (D53) -- there is no
              whoami fallback, because it recorded owners naming nobody.
              `done` and `release` only WARN on a stem mismatch (TOOL-40):
@@ -1611,8 +1613,9 @@ cmd_next() {
 # the finishing agent's doing -- IDEA-17 is the open question there), and it does
 # not look at row ORDER, which is the priority signal and a human judgement.
 #
-# TOOL-8 added the second half: `.aurora/ideas.tsv`, the queue task rows come
-# from, which until then nothing in scripts/ or .github/ read at all -- the only
+# TOOL-8 added the second half: `.aurora/ideas.d/`, the queue task rows come
+# from (one row per file since D69, like the graph itself), which until then
+# nothing in scripts/ or .github/ read at all -- the only
 # check that existed was an awk one-liner the idea-capture skill asked agents to
 # run by hand, which is the exact arrangement TOOL-7 was promoted to end.
 #
@@ -6189,7 +6192,8 @@ cmd_session() {
         done <<< "$live"
       fi
       echo "usage: task.sh session [stem]" >&2
-      echo "  Pick an UNUSED name from the aurora vocabulary -- $AURORA_STEMS" >&2
+      echo "  Pick any UNUSED single-word stem -- the aurora vocabulary is a" >&2
+      echo "  convenience, not a closed set: $AURORA_STEMS" >&2
       echo "  -- and mint from it:" >&2
       echo "    ./scripts/task.sh session corona" >&2
       exit 2
@@ -6266,7 +6270,8 @@ cmd_session() {
   echo "  'done' and 'release' take the id in the same position and WARN when" >&2
   echo "  the claim you name is another agent's -- never refuse (TOOL-40), so" >&2
   echo "  a takeover still works. Pass it there too, or that check cannot fire." >&2
-  echo "  Stems come from the aurora vocabulary: $AURORA_STEMS." >&2
+  echo "  Stems are free-form; the aurora vocabulary is a convenience --" >&2
+  echo "  $AURORA_STEMS -- and this id is minted whatever stem you named." >&2
   echo "  Two concurrent agents must not share one." >&2
   return 0
 }

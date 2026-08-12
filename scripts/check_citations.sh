@@ -128,8 +128,11 @@
 #            reason on every row. TOOL-92 owns `scripts/check_citations.sh`
 #            alone, so the nine sites (seven rows) that already existed when
 #            the scan was written could not be given a marker by the row that
-#            found them -- five are prose about a deletion or an illustration,
-#            and two are real rot in a comment this row may not edit.
+#            found them -- five rows are prose about a deletion or an
+#            illustration, and two named real rot in comments TOOL-92 could
+#            not edit. TOOL-95 owned those two files, fixed both comments and
+#            deleted their rows, which is the mechanism working: five rows
+#            remain, and the shrink came from a fix, not from a re-classing.
 #            A waiver is transitional by construction: the durable form is the
 #            marker (or a fix), and a waiver matching nothing is reported as
 #            stale on every run so the list cannot quietly outlive its sites.
@@ -790,8 +793,6 @@ COMMENT_WAIVERS=(
   "crate/tests/purity.rs|x.rs|illustration: x.rs and x/ are the two shapes module_files picks between, not files"
   "scripts/task.sh|crate/src/kernel/ops_test.rs|illustration: a sibling path the token rule must NOT match, hypothetical on purpose"
   "scripts/task.sh|ops.rs|illustration: the other hypothetical sibling in that same sentence"
-  "crate/src/kernel/mod.rs|.aurora/tasks.tsv|ROT, real: D69 replaced the file with .aurora/tasks.d/ -- TOOL-95 fixes the comment and drops this row"
-  "scripts/task.sh|.aurora/ideas.tsv|ROT, real: D69 replaced the file with .aurora/ideas.d/ -- TOOL-95 fixes the comment and drops this row"
 )
 
 # Directories git ignores, read from the repo's own .gitignore rather than

@@ -7,7 +7,8 @@
 //! Nothing here may depend on `wgpu`, `wasm-bindgen` or `web-sys`; the whole
 //! module tree unit-tests on the host with plain `cargo test`.
 //!
-//! Module map, with the owning task from `.aurora/tasks.tsv`:
+//! Module map, with the owning task from `.aurora/tasks.d/` (one row per file
+//! since D69):
 //!
 //! | Module | Task | Contents |
 //! | --- | --- | --- |

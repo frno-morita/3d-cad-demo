@@ -1,4 +1,4 @@
-### TOOL-95 — two dead `.aurora/*.tsv` pointers, and the waivers holding them
+### TOOL-95 — two dead `.aurora/*.tsv` pointers, and the waivers holding them — done 2026-08-12
 
 Filed by `nacreous.20260811-194737-403` at the end of **TOOL-92**, which is both
 the evidence and the reason this is a separate row: TOOL-92 taught
