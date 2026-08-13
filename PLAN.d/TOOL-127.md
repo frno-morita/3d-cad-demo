@@ -11,12 +11,12 @@ F7b's owned files were `wasm_api/commands.rs`, `wasm_api/pointer.rs`,
 `SnapBar.svelte` and `state.svelte.ts`. Typed point input resolves in
 `crate/src/command/session.rs#fn place`, which reads a `Frame` from
 `crate/src/command/parser.rs#pub enum Frame` — and neither file was F7b's.
-`parser.rs` is `1.0`'s, and its grammar note states plainly that a prefix is
-only a prefix when something numeric follows it: adding `m` is an **accepted
-syntax**, which D12 says cannot be withdrawn, so it had to be chosen
-deliberately rather than shipped from a row that could not test it. The
-third file, `crate/src/command/acquire.rs#pub struct Readout`, is where the
-map-space readout belongs if the bar should show the *typed* frame — D40
+`crate/src/command/parser.rs` is `1.0`'s, and its grammar note states plainly
+that a prefix is only a prefix when something numeric follows it: adding `m`
+is an **accepted syntax**, which D12 says cannot be withdrawn, so it had to
+be chosen deliberately rather than shipped from a row that could not test it.
+The third file, `crate/src/command/acquire.rs#pub struct Readout`, is where
+the map-space readout belongs if the bar should show the *typed* frame — D40
 says that logic is pure and host-tested, and the wasm boundary is not.
 
 **What done looks like.**
@@ -59,8 +59,9 @@ says that logic is pure and host-tested, and the wasm boundary is not.
   cost (error four orders above the 1e-7 m linear tolerance at a 1e6 m
   easting), which is the accuracy accepted by typing in projected space at
   all — the row's tests should say so.
-- **`@` stays reserved** (`parser.rs#const RESERVED_LEADING`): AutoCAD's
-  relative spelling is a different reservation and this row does not spend it.
+- **`@` stays reserved** (`crate/src/command/parser.rs#const RESERVED_LEADING`):
+  AutoCAD's relative spelling is a different reservation and this row does not
+  spend it.
 - Do not widen `Frame` for polar input without deciding what `m5<45` means —
   refusing it (as this row should, at first) is additive; accepting it is the
   hard-to-withdraw direction (D12).
