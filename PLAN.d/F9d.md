@@ -23,7 +23,7 @@ element.
 **What to build.**
 
 - A `wasm_api` import entry point (in `objects.rs`, beside the existing import
-  record machinery at `objects.rs:249-266` that already reports "what one
+  record machinery at `crate-wasm/src/wasm_api/objects.rs#IMPORT_SUMMARY_TS` that already reports "what one
   import brought in, and what it did not"): takes the DEM bytes the chrome
   read from a user-picked file, plus the document's georef, runs F9b's reader,
   applies F9c's datum resolution, and mints the **Derived `Site` element**

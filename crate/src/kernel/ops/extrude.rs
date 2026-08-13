@@ -1821,7 +1821,9 @@ mod tests {
                         profile_edge: k as u32,
                     },
                 );
-                let Surface::Plane(plane) = wall.surface();
+                let Surface::Plane(plane) = wall.surface() else {
+                    unreachable!("extrude builds only planar faces")
+                };
                 for end in [line.start, line.end] {
                     assert!(
                         plane.contains_point(end, &tol()),

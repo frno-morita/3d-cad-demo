@@ -157,6 +157,19 @@ pub enum SubtractError {
         /// The edge.
         edge: EdgeId,
     },
+    /// A face carries a surface this operation cannot intersect exactly.
+    ///
+    /// F9a's heightfield is the first carrier that reaches this: a plane/plane
+    /// boolean has no exact answer against a bilinear grid (the intersection
+    /// curve is not an edge any `Curve` variant holds), so the op refuses the
+    /// solid rather than chord the terrain into an approximation of itself —
+    /// the same refusal, and the same reasoning, as [`SubtractError::CurvedEdge`].
+    /// Plane/heightfield booleans are the follow-up row this leaves room for,
+    /// and accepting them then is additive.
+    NonPlanarFace {
+        /// The face.
+        face: FaceId,
+    },
     /// The tool solid has a void of its own, so "inside the tool" is not the
     /// region its outer shell bounds.
     ///
@@ -327,6 +340,11 @@ impl fmt::Display for SubtractError {
                 f,
                 "edge {} is not straight, and curved edges are not intersected yet",
                 edge.entity().index()
+            ),
+            Self::NonPlanarFace { face } => write!(
+                f,
+                "face {} is not planar, and non-planar surfaces are not intersected yet",
+                face.entity().index()
             ),
             Self::ToolHasVoid => write!(f, "the tool solid is hollow"),
             Self::CoplanarFaces {
@@ -548,12 +566,16 @@ impl Body {
             let faces = topo.shell(shell).ok_or(malformed)?.faces().to_vec();
             for &face_id in &faces {
                 let face = topo.face(face_id).ok_or(malformed)?;
-                // Irrefutable today and deliberately written as if it were not:
-                // the day `Surface` grows a curved variant (D17 puts a cylinder
-                // in Phase 6) this line fails to compile, which is exactly where
-                // the decision to refuse or to intersect it belongs. A catch-all
-                // arm here would instead take a wrong branch in silence.
-                let Surface::Plane(plane) = face.surface();
+                // Refutable the day `Surface` grew its second variant (F9a's
+                // heightfield): a boolean against a non-planar face is not a
+                // plane/plane intersection and this op refuses it rather than
+                // guessing. Written as a match, not a catch-all `let else`,
+                // because the variant set is the decision — a third variant
+                // fails to compile here, which is where the decision to refuse
+                // or to intersect it belongs.
+                let Surface::Plane(plane) = face.surface() else {
+                    return Err(SubtractError::NonPlanarFace { face: face_id });
+                };
                 if plane.is_degenerate(tol) {
                     return Err(malformed);
                 }

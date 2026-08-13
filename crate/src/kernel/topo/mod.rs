@@ -57,7 +57,7 @@ pub mod test_shapes;
 pub mod topology;
 pub mod validate;
 
-pub use carrier::{Curve, PCurve, Surface};
+pub use carrier::{Curve, Heightfield, PCurve, Surface};
 pub use entity::{Edge, EdgeUse, Face, Loop, Orientation, Shell, Solid, Vertex};
 pub use handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, TopoHandle, VertexId};
 pub use name_index::{Collision, NameIndex};

@@ -30,6 +30,7 @@
 //! | --- | --- |
 //! | Every handle resolves | [`Defect::Dangling`], [`Defect::Unknown`] |
 //! | Loops are non-empty closed cycles *of shared vertices* | [`Defect::EmptyLoop`], [`Defect::OpenLoop`] |
+//! | A face on a grid-bounded surface records a pcurve per use | [`Defect::MissingPCurve`] |
 //! | Boundaries wind anticlockwise about the surface, holes clockwise | [`Defect::LoopWindingReversed`] |
 //! | Curves and surfaces are non-degenerate | [`Defect::DegenerateCurve`], [`Defect::DegenerateSurface`] |
 //! | An edge's vertices are its curve's endpoints | [`Defect::VertexOffCurve`] |
@@ -102,6 +103,7 @@
 //! implies it has none: a caller may read "no defects" as "these invariants
 //! hold", never as "this solid is sound in every respect".
 
+use super::carrier::Surface;
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
 use super::id::{FaceRole, FaceSet, NameRole};
 use super::topology::Topology;
@@ -268,6 +270,22 @@ pub enum Defect {
         edge: EdgeId,
         /// The largest deviation found, in metres.
         distance: f64,
+    },
+    /// A face on a grid-bounded surface has an edge use with no pcurve.
+    ///
+    /// Planar faces need no pcurve (the surface's own projection recovers one
+    /// exactly), but a heightfield's grid is bounded and its parameter space
+    /// *is* model `(x, y)`: without the recorded pcurve there is no exact
+    /// winding or containment question to ask of a loop at all, and
+    /// `check_loop_winding`'s 3D vector-area fallback is only a tangent-plane
+    /// approximation on this carrier. F9a makes the pcurve the heightfield
+    /// face's contract rather than its option — which is what the slot on
+    /// [`EdgeUse`](super::entity::EdgeUse) was reserved for (D17).
+    MissingPCurve {
+        /// The face whose parameter space the pcurve should live in.
+        face: FaceId,
+        /// The edge whose use carries no pcurve.
+        edge: EdgeId,
     },
     /// An edge of a closed shell is not used by exactly two faces.
     NonManifoldEdge {
@@ -512,6 +530,12 @@ impl fmt::Display for Defect {
             } => write!(
                 f,
                 "the pcurve for edge {} on face {} strays {distance} m from the edge",
+                edge.entity().index(),
+                face.entity().index()
+            ),
+            Self::MissingPCurve { face, edge } => write!(
+                f,
+                "edge {} on face {} records no pcurve, which a grid-bounded surface requires",
                 edge.entity().index(),
                 face.entity().index()
             ),
@@ -1071,6 +1095,11 @@ fn check_face(
     // the containment answers *about it* the nonzero-winding reading of a shape
     // with no inside — one defensible answer among several, and the reader who
     // sees both defects knows which to fix first.
+    //
+    // On a pcurve-carrying carrier (F9a's heightfield, the first) the rings
+    // are the pcurves themselves: the parameter space is an isometry of model
+    // `(x, y)` there, so the answers stay exact — the tangent-frame flattening
+    // is a plane's luxury and an approximation anywhere else.
     if let Some(loops) = flatten_face_loops(topo, face_id, tol) {
         check_loop_self_crossing(face_id, &loops, tol, defects);
         check_loop_containment(face_id, &loops, tol, defects);
@@ -1078,15 +1107,29 @@ fn check_face(
 }
 
 /// Every loop of a face — outer first, then its holes in order — projected into
-/// one orthonormal frame of the face's surface.
+/// one 2D frame in which containment questions are asked.
 ///
-/// One frame for the whole face, about a corner of its outer loop, because the
-/// questions asked of the result compare loops *with each other*: two loops
-/// flattened about different origins would be compared in different coordinates.
-/// Orthonormal rather than the surface's own `(u, v)` — a plane's axes may be
-/// skewed and are not unit length, so a distance measured in parameter space is
-/// not a distance in metres and every tolerance band downstream would mean
-/// something different on each face.
+/// Two frames, chosen by the carrier:
+///
+/// - **A heightfield face** flattens to its loops' recorded pcurves. The grid's
+///   parameter space *is* model `(x, y)` in metres, so the pcurve ring needs no
+///   frame at all and is exact by construction — it is built from the edge
+///   endpoints, not from a projection that could drift. A use without one is
+///   [`Defect::MissingPCurve`]'s, recorded by [`check_edge_on_face`]; here it
+///   skips the loop to the geometric form so the question still gets *an*
+///   answer rather than none.
+/// - **Anything else** — every planar face, which records no pcurve — flattens
+///   into one orthonormal frame of the surface about a corner of the outer
+///   loop, computed here rather than by each pass: the frame costs a
+///   `search_nearest_parameter` per face, and `0.4m` made it every face's cost
+///   rather than only a holed face's. Orthonormal rather than the surface's own
+///   `(u, v)` — a plane's axes may be skewed and are not unit length, so a
+///   distance measured in parameter space is not a distance in metres and every
+///   tolerance band downstream would mean something different on each face.
+///
+/// One frame for the whole face, because the questions asked of the result
+/// compare loops *with each other*: two loops flattened about different origins
+/// would be compared in different coordinates.
 ///
 /// `None` when the face, its outer loop or a usable frame does not resolve; the
 /// defects for those are [`check_face`]'s, and reporting them again here would
@@ -1095,15 +1138,49 @@ fn check_face(
 /// `0.4m` hoisted this out of [`check_loop_containment`]: one broken hole must
 /// not silence the checks on its siblings.
 ///
-/// The polygons are **chords** — [`Topology::loop_polygon`] returns one point per
-/// edge use — which is exact for the straight edges Phase 0 has. See
-/// [`ring_self_crosses`] for the arc extension that reaches (**D12**).
+/// The geometric polygons are **chords** — [`Topology::loop_polygon`] returns
+/// one point per edge use — which is exact for the straight edges Phase 0 has.
+/// See [`ring_self_crosses`] for the arc extension that reaches (**D12**).
 fn flatten_face_loops(
     topo: &Topology,
     face_id: FaceId,
     tol: &Tolerance,
 ) -> Option<Vec<(LoopId, Vec<DVec2>)>> {
     let face = topo.face(face_id)?;
+
+    if matches!(face.surface(), Surface::Heightfield(_)) {
+        // A pcurve's contribution is its *start* point, respecting the use's
+        // traversal direction: `loop_polygon` takes each use's starting vertex,
+        // and this ring must address the same points in the same order.
+        let pcurve_ring = |id: LoopId| -> Option<Vec<DVec2>> {
+            topo.edge_loop(id)?
+                .uses()
+                .iter()
+                .map(|edge_use| {
+                    let pcurve = edge_use.pcurve()?;
+                    let (t0, t1) = pcurve.parameter_range();
+                    Some(pcurve.subs(if edge_use.orientation().is_reversed() {
+                        t1
+                    } else {
+                        t0
+                    }))
+                })
+                .collect()
+        };
+        if let Some(outer) = pcurve_ring(face.outer()) {
+            let mut loops: Vec<(LoopId, Vec<DVec2>)> = Vec::with_capacity(1 + face.inners().len());
+            loops.push((face.outer(), outer));
+            for &inner in face.inners() {
+                let Some(ring) = pcurve_ring(inner) else {
+                    continue;
+                };
+                loops.push((inner, ring));
+            }
+            return Some(loops);
+        }
+        // A loop with a missing pcurve falls through to the geometric form.
+    }
+
     let outer = topo.loop_polygon(face.outer())?;
     let &origin = outer.first()?;
     let surface = face.surface();
@@ -1451,20 +1528,29 @@ fn polygon_contains_point(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Option<b
 }
 
 /// A face's outer loop runs anticlockwise about its **surface's** normal and
-/// its holes run clockwise. Checked by the sign of the loop's vector area
-/// against that normal.
+/// its holes run clockwise. Checked by the sign of the loop's area against that
+/// normal, in one of two exact forms:
+///
+/// - **A heightfield loop with every pcurve recorded**: the sign of the pcurve
+///   ring's signed area in `(u, v)`. The grid's normal has a strictly positive
+///   z component everywhere and its parameter space is model `(x, y)` — an
+///   orientation-preserving isometry — so a pcurve ring wound anticlockwise in
+///   `(u, v)` is a loop wound anticlockwise about the normal, exactly. This is
+///   the form the note below reserved, landed by F9a with the carrier it names.
+/// - **Anything else** (every planar face): the sign of the loop's 3D vector
+///   area dotted with the surface normal at the first corner.
 ///
 /// **Sign only, no tolerance** — the question is orientation, not magnitude, and
 /// an area compared against a tolerance in metres would be a category error. A
-/// loop of exactly zero vector area is skipped rather than guessed at; it is
+/// loop of exactly zero area is skipped rather than guessed at; it is
 /// degenerate, and the degenerate-curve and coincident-vertex checks are what
 /// describe it.
 ///
-/// Exact for planar faces, which is all of Phase 0. When curved faces arrive the
-/// right form of this check is the sign of the **pcurve** loop's area in `(u, v)`
-/// space, which is exact for any surface — that is the extension the pcurve slot
-/// on [`EdgeUse`](super::entity::EdgeUse) leaves room for, and it wants a
-/// decision recorded rather than a silent change of meaning here.
+/// Exact for planar faces, and exact for a heightfield through its pcurves. A
+/// heightfield loop *without* a full set of pcurves falls back to the 3D form,
+/// whose normal-at-first-corner reading is only a tangent approximation on a
+/// curved carrier — conservative, and beside the point: that loop is already
+/// reported by [`Defect::MissingPCurve`], which is the defect to fix first.
 fn check_loop_winding(
     topo: &Topology,
     face_id: FaceId,
@@ -1473,7 +1559,55 @@ fn check_loop_winding(
     tol: &Tolerance,
     defects: &mut Vec<Defect>,
 ) {
-    let (Some(face), Some(polygon)) = (topo.face(face_id), topo.loop_polygon(loop_id)) else {
+    let Some(face) = topo.face(face_id) else {
+        return;
+    };
+
+    if matches!(face.surface(), Surface::Heightfield(_)) {
+        let pcurve_ring: Option<Vec<DVec2>> = topo.edge_loop(loop_id).and_then(|boundary| {
+            boundary
+                .uses()
+                .iter()
+                .map(|edge_use| {
+                    let pcurve = edge_use.pcurve()?;
+                    let (t0, t1) = pcurve.parameter_range();
+                    Some(pcurve.subs(if edge_use.orientation().is_reversed() {
+                        t1
+                    } else {
+                        t0
+                    }))
+                })
+                .collect()
+        });
+        if let Some(ring) = pcurve_ring {
+            if ring.len() < 3 {
+                return;
+            }
+            // Twice the signed area, by the shoelace formula. Positive is
+            // anticlockwise in `(u, v)`, which the heightfield's up-normal
+            // reads as anticlockwise about the surface normal.
+            let mut twice_area = 0.0;
+            for (index, &point) in ring.iter().enumerate() {
+                let next = ring[(index + 1) % ring.len()];
+                twice_area += point.perp_dot(next);
+            }
+            if !twice_area.is_finite() || twice_area == 0.0 {
+                return;
+            }
+            if (outer && twice_area < 0.0) || (!outer && twice_area > 0.0) {
+                defects.push(Defect::LoopWindingReversed {
+                    face: face_id,
+                    boundary: loop_id,
+                    outer,
+                });
+            }
+            return;
+        }
+        // Missing pcurve: the 3D form below answers approximately; the loop's
+        // real defect is already recorded.
+    }
+
+    let Some(polygon) = topo.loop_polygon(loop_id) else {
         return;
     };
     if polygon.len() < 3 {
@@ -1534,10 +1668,20 @@ fn check_edge_on_face(
         });
     }
 
-    // A pcurve is optional (planar faces do not need one), but a *recorded* one
-    // that disagrees with its edge is worse than none: it is the version curved
-    // geometry will trust.
+    // A pcurve is optional on a planar face (the surface's own projection
+    // recovers one exactly), and **required** on a heightfield: the grid's
+    // parameter space is model `(x, y)`, the winding and containment checks
+    // read the recorded ring, and without it those checks have only the
+    // tangent-plane fallback — an approximation on the one carrier that can
+    // answer exactly. But a *recorded* one that disagrees with its edge is
+    // worse than none: it is the version curved geometry will trust.
     let Some(pcurve) = edge_use.pcurve() else {
+        if matches!(surface, Surface::Heightfield(_)) {
+            defects.push(Defect::MissingPCurve {
+                face: face_id,
+                edge: edge_use.edge(),
+            });
+        }
         return;
     };
     let mut worst = 0.0f64;
@@ -3797,5 +3941,356 @@ mod tests {
         // any topology is built around it.
         assert!(ring_self_crosses(&bow_tie(), &tol()));
         assert!(ring_self_crosses(&lopsided_bow_tie(), &tol()));
+    }
+
+    // -- F9a: the heightfield carrier ----------------------------------------
+
+    /// A solid whose top face is a heightfield: a 2×2-cell pyramid grid (only
+    /// the centre sample raised, to 1.0) over the unit square, walls and a
+    /// flat base closing it at `z = -1`.
+    ///
+    /// The shape is deliberately *flat-topped*: the pyramid lifts no boundary
+    /// corner, so every boundary edge is horizontal and lies on the surface
+    /// exactly — a slanted chord would cut the bilinear interpolant's sag,
+    /// which is a real property of the carrier and no shape for a validation
+    /// fixture (measuring that deviation is what the off-surface defect is
+    /// for). The interior lift is what keeps the fixture honest: the top face
+    /// is genuinely the curved grid, its tessellation genuinely triangulates
+    /// four slopes, and its volume genuinely exceeds the flat box's.
+    ///
+    /// Built by hand, not through `extrude`, because no op builds this shape
+    /// yet — F9a is the carrier, and the op that reaches it is a follow-up.
+    /// The construction is the contract the brief states: straight `Line3`
+    /// boundary edges hugging the surface, and a recorded pcurve per use on
+    /// the heightfield face — the corner's own `(x, y)` — which is what makes
+    /// the winding and containment questions exact.
+    ///
+    /// Vertex layout (the letters are used in the comments below): `A`–`D` the
+    /// grid corners anticlockwise from the origin (all at z = 0 — the lift is
+    /// the interior sample), `E`–`H` the same (x, y) at z = -1.
+    ///
+    /// ```text
+    /// D ---- C        H ---- G
+    /// |      |        |      |
+    /// A ---- B        E ---- F
+    /// ```
+    fn heightfield_topped_solid() -> (Topology, SolidId) {
+        let t = tol();
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(1), role);
+        let wall = |j: usize| FaceRole::Sweep {
+            profile_edge: j as u32,
+        };
+        let top = FaceRole::Cap(CapEnd::End);
+        let base = FaceRole::Cap(CapEnd::Start);
+
+        let grid = crate::kernel::topo::Heightfield::new(
+            DVec3::ZERO,
+            0.5,
+            0.5,
+            3,
+            3,
+            // Only the centre sample is lifted: a four-sided pyramid of height
+            // 1 over the square, zero on every boundary corner.
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a 3x3 pyramid");
+        // A, B, C, D anticlockwise from the origin, all at z = 0.
+        let corner = |j: usize| {
+            let (x, y) = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)][j];
+            DVec3::new(x, y, 0.0)
+        };
+        let ground = |j: usize| DVec3::new(corner(j).x, corner(j).y, -1.0);
+
+        let mut topo = Topology::new();
+        let top_v: Vec<VertexId> = (0..4)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(wall((j + 3) % 4), wall(j), top).expect("distinct faces");
+                topo.add_vertex(corner(j), name(role))
+            })
+            .collect();
+        let base_v: Vec<VertexId> = (0..4)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(wall((j + 3) % 4), wall(j), base).expect("distinct faces");
+                topo.add_vertex(ground(j), name(role))
+            })
+            .collect();
+
+        let straight = |topo: &Topology, a: VertexId, b: VertexId| {
+            Curve::Line(Line3::new(
+                topo.vertex(a).expect("just inserted").point(),
+                topo.vertex(b).expect("just inserted").point(),
+            ))
+        };
+
+        // Top edges t_j = wall j ∩ top, A→B, B→C, C→D, D→A; base edges
+        // b_j = wall j ∩ base, E→F, F→G, G→H, H→E; verticals s_j =
+        // wall (j-1) ∩ wall j, A→E, B→F, C→G, D→H.
+        let mut top_e = Vec::with_capacity(4);
+        let mut base_e = Vec::with_capacity(4);
+        let mut side_e = Vec::with_capacity(4);
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let role = NameRole::edge(wall(j), top).expect("distinct faces");
+            let curve = straight(&topo, top_v[j], top_v[next]);
+            top_e.push(
+                topo.add_edge(top_v[j], top_v[next], curve, name(role))
+                    .expect("live vertices"),
+            );
+            let role = NameRole::edge(wall(j), base).expect("distinct faces");
+            let curve = straight(&topo, base_v[j], base_v[next]);
+            base_e.push(
+                topo.add_edge(base_v[j], base_v[next], curve, name(role))
+                    .expect("live vertices"),
+            );
+            let role = NameRole::edge(wall((j + 3) % 4), wall(j)).expect("distinct faces");
+            let curve = straight(&topo, top_v[j], base_v[j]);
+            side_e.push(
+                topo.add_edge(top_v[j], base_v[j], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+
+        // The heightfield face: outer loop anticlockwise about its up normal —
+        // t_0, t_1, t_2, t_3 forward — every use carrying the edge's own
+        // `(x, y)` as its pcurve, stored in the direction this loop walks it.
+        // The pcurve check walks it by the use's sense, so one record serves;
+        // `flatten_face_loops` and `check_loop_winding` read its start point
+        // by the same sense, which is what makes their rings exact.
+        let pcurve = |topo: &Topology, edge: EdgeId, sense: Orientation| {
+            let (a, b) = topo.edge(edge).expect("live").vertices(sense);
+            let pa = topo.vertex(a).expect("live").point();
+            let pb = topo.vertex(b).expect("live").point();
+            PCurve::Line(Line2::new(pa.truncate(), pb.truncate()))
+        };
+        let top_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| {
+                        EdgeUse::with_pcurve(
+                            top_e[j],
+                            Orientation::Forward,
+                            pcurve(&topo, top_e[j], Orientation::Forward),
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("live edges");
+        let top_face = topo
+            .add_face(
+                Surface::Heightfield(grid),
+                Orientation::Forward,
+                top_loop,
+                vec![],
+                name(NameRole::Face(top)),
+            )
+            .expect("live loop");
+
+        // The base: the same square at z = -1, outward normal down — `add_prism`'s
+        // own convention: both caps' surfaces face +Z, the start cap is the
+        // reversed one, and its loops still wind anticlockwise about the
+        // *surface* normal (E→F→G→H, the base edges forward).
+        let base_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| EdgeUse::new(base_e[j], Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let base_face = topo
+            .add_face(
+                Surface::Plane(
+                    Plane::new(DVec3::new(0.0, 0.0, -1.0), DVec3::X, DVec3::Y, &t)
+                        .expect("valid plane"),
+                ),
+                Orientation::Reversed,
+                base_loop,
+                vec![],
+                name(NameRole::Face(base)),
+            )
+            .expect("live loop");
+
+        // Walls, `add_prism`'s convention read with this fixture's edges
+        // (its "bottom" is my base, its "up" runs base→top here): wall j is
+        // walked b_j forward, up the far vertical s_{j+1} reversed (it is
+        // stored top→base), t_j reversed, and down s_j forward — each use
+        // starting where the last ended, opposite the caps on both shared
+        // edges, and anticlockwise about `along × up`, the outward normal.
+        let mut faces = vec![top_face, base_face];
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let wall_loop = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_e[j], Orientation::Forward),
+                    EdgeUse::new(side_e[next], Orientation::Reversed),
+                    EdgeUse::new(top_e[j], Orientation::Reversed),
+                    EdgeUse::new(side_e[j], Orientation::Forward),
+                ])
+                .expect("live edges");
+            let along = corner(next).truncate() - corner(j).truncate();
+            let plane = Plane::new(ground(j), along.extend(0.0), DVec3::Z, &t)
+                .expect("a wall has independent axes");
+            faces.push(
+                topo.add_face(
+                    Surface::Plane(plane),
+                    Orientation::Forward,
+                    wall_loop,
+                    vec![],
+                    name(NameRole::Face(wall(j))),
+                )
+                .expect("live loop"),
+            );
+        }
+
+        let shell = topo.add_shell(faces).expect("live faces");
+        let solid = topo.add_solid(shell, vec![], body()).expect("live shell");
+        (topo, solid)
+    }
+
+    /// **The row's "done looks like":** a solid with a heightfield top face
+    /// reports no defects at all. Every check runs against the new carrier —
+    /// winding through the pcurve ring, edge-on-surface against the bilinear
+    /// interpolant, names against the adjacency — and passes as built.
+    #[test]
+    fn a_heightfield_topped_solid_validates_clean() {
+        let (topo, solid) = heightfield_topped_solid();
+        assert_valid(&topo, solid);
+    }
+
+    /// The winding check's pcurve form is load-bearing, not decorative: walk
+    /// the heightfield loop the other way and the defect fires — which it
+    /// could not do through the 3D vector-area fallback, whose answer here
+    /// would be a tangent approximation with no exact standing.
+    #[test]
+    fn a_reversed_heightfield_loop_is_caught_through_its_pcurves() {
+        let (mut topo, solid) = heightfield_topped_solid();
+        let face_id = topo
+            .solid(solid)
+            .expect("live")
+            .shells()
+            .next()
+            .and_then(|shell| topo.shell(shell))
+            .expect("live")
+            .faces()[0];
+        let face = topo.face(face_id).expect("live");
+        let surface = face.surface().clone();
+        let outer = face.outer();
+        let name = face.name();
+        let reversed: Vec<EdgeUse> = topo
+            .edge_loop(outer)
+            .expect("live")
+            .uses()
+            .iter()
+            .rev()
+            .map(|edge_use| {
+                let flipped = edge_use.orientation().reversed();
+                let (a, b) = topo.edge(edge_use.edge()).expect("live").vertices(flipped);
+                let pa = topo.vertex(a).expect("live").point();
+                let pb = topo.vertex(b).expect("live").point();
+                EdgeUse::with_pcurve(
+                    edge_use.edge(),
+                    flipped,
+                    PCurve::Line(Line2::new(pa.truncate(), pb.truncate())),
+                )
+            })
+            .collect();
+        let loop_id = topo.add_loop(reversed).expect("live edges");
+        let wrong = topo
+            .add_face(surface, Orientation::Forward, loop_id, vec![], name)
+            .expect("live loop");
+        let original_faces: Vec<FaceId> = topo
+            .solid(solid)
+            .expect("live")
+            .shells()
+            .next()
+            .and_then(|s| topo.shell(s))
+            .expect("live")
+            .faces()
+            .to_vec();
+        let swapped: Vec<FaceId> = original_faces
+            .iter()
+            .map(|&f| if f == face_id { wrong } else { f })
+            .collect();
+        let shell = topo.add_shell(swapped).expect("live faces");
+        let solid = topo.add_solid(shell, vec![], body()).expect("live shell");
+
+        let defects = validate_solid(&topo, solid, &tol());
+        assert!(
+            defects.iter().any(|d| matches!(
+                d,
+                Defect::LoopWindingReversed { face, outer: true, .. } if *face == wrong
+            )),
+            "the reversed heightfield loop must be caught: {}",
+            report(&defects)
+        );
+    }
+
+    /// The pcurve is the heightfield face's contract, not its option: a use
+    /// without one is reported by name, because without the recorded ring the
+    /// winding and containment checks have only the tangent-plane fallback —
+    /// an approximation on the one carrier that can answer exactly.
+    #[test]
+    fn a_heightfield_face_without_a_pcurve_is_reported() {
+        let (mut topo, solid) = heightfield_topped_solid();
+        let face_id = topo
+            .solid(solid)
+            .expect("live")
+            .shells()
+            .next()
+            .and_then(|shell| topo.shell(shell))
+            .expect("live")
+            .faces()[0];
+        let outer = topo.face(face_id).expect("live").outer();
+        let stripped: Vec<EdgeUse> = topo
+            .edge_loop(outer)
+            .expect("live")
+            .uses()
+            .iter()
+            .enumerate()
+            .map(|(k, edge_use)| {
+                if k == 0 {
+                    EdgeUse::new(edge_use.edge(), edge_use.orientation())
+                } else {
+                    edge_use.clone()
+                }
+            })
+            .collect();
+        let loop_id = topo.add_loop(stripped).expect("live edges");
+        let face = topo.face(face_id).expect("live");
+        let wrong = topo
+            .add_face(
+                face.surface().clone(),
+                Orientation::Forward,
+                loop_id,
+                vec![],
+                face.name(),
+            )
+            .expect("live loop");
+        let original_faces: Vec<FaceId> = topo
+            .solid(solid)
+            .expect("live")
+            .shells()
+            .next()
+            .and_then(|s| topo.shell(s))
+            .expect("live")
+            .faces()
+            .to_vec();
+        let swapped: Vec<FaceId> = original_faces
+            .iter()
+            .map(|&f| if f == face_id { wrong } else { f })
+            .collect();
+        let shell = topo.add_shell(swapped).expect("live faces");
+        let solid = topo.add_solid(shell, vec![], body()).expect("live shell");
+
+        let defects = validate_solid(&topo, solid, &tol());
+        assert!(
+            defects.iter().any(|d| matches!(
+                d,
+                Defect::MissingPCurve { face, .. } if *face == wrong
+            )),
+            "the missing pcurve must be named: {}",
+            report(&defects)
+        );
     }
 }

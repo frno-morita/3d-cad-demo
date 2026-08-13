@@ -85,7 +85,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use glam::{DVec3, Vec2};
+use glam::{DVec2, DVec3, Vec2};
 
 use crate::geometry::triangulate::{triangulate_with_holes, TriangulationError};
 use crate::geometry::{MeshData, Vertex as MeshVertex};
@@ -93,7 +93,7 @@ use crate::kernel::geotrait::{ParametricCurve, ParametricSurface};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::carrier::Curve;
 use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId};
-use crate::kernel::topo::Topology;
+use crate::kernel::topo::{Surface, Topology};
 
 /// Per-vertex colour of every tessellated triangle.
 ///
@@ -665,6 +665,16 @@ fn append_face(
     tol: &Tolerance,
 ) -> Result<(), TessError> {
     let face = topo.face(face_id).ok_or(TessError::DeadHandle)?;
+
+    // A heightfield face tessellates by grid, not by projection: the surface's
+    // own samples are the vertices, there is no plane to triangulate in, and
+    // the loops only cut the cell set. Flat-shaded like every face, so the
+    // interior vertices are emitted per face rather than welded — the note at
+    // the module header is why.
+    if let Surface::Heightfield(grid) = face.surface() {
+        return append_heightfield_face(mesh, topo, face_id, grid, origin, budget, tol);
+    }
+
     // The face's outward normal, which is the surface's times its sense -- not
     // the surface's. A reversed face sharing one surface with its neighbour is
     // exactly the case that makes this distinction load-bearing.
@@ -710,6 +720,196 @@ fn append_face(
     mesh.vertices.extend(vertices);
     for [a, b, c] in triangles {
         mesh.push_indices(base + a, base + b, base + c);
+    }
+    Ok(())
+}
+
+/// Is `p` inside the 2D ring? A private signed-angle-sum test in the style of
+/// `validate.rs`'s `polygon_contains_point`, kept here rather than imported:
+/// that one is the topological validator's private helper, and the day two
+/// modules share it is the day it moves to `geom` — this row uses it for one
+/// predicate and does not widen a fifth file for it.
+///
+/// `None` when `p` lies within `tol.join()` of the ring — the boundary case
+/// this predicate must not decide, which the cell test below reads as *kept*
+/// (conservative: the mesh then holds the whole cell rather than gap the
+/// boundary).
+fn ring_contains(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Option<bool> {
+    if ring.len() < 3 || !p.is_finite() {
+        return None;
+    }
+    let mut turned = 0.0;
+    for (index, &from) in ring.iter().enumerate() {
+        let to = ring[(index + 1) % ring.len()];
+        // Segment distance, inline: the point is within the band when the
+        // perpendicular foot falls inside the segment and near it.
+        let edge = to - from;
+        let span = edge.length_squared();
+        let near = if span > 0.0 {
+            let t = ((p - from).dot(edge) / span).clamp(0.0, 1.0);
+            (from + edge * t - p).length()
+        } else {
+            (from - p).length()
+        };
+        if near <= tol.join() {
+            return None;
+        }
+        let (a, b) = (from - p, to - p);
+        turned += a.perp_dot(b).atan2(a.dot(b));
+    }
+    turned
+        .is_finite()
+        .then_some(turned.abs() > std::f64::consts::PI)
+}
+
+/// Tessellate a heightfield face: the grid's own samples, cut to the face's
+/// boundary.
+///
+/// **The refinement policy is the grid.** Every interior sample becomes two
+/// triangles per cell at the surface's own resolution — bilinear interpolation
+/// is exact *at* the samples, so refining further would subdivide an
+/// interpolant, not measure terrain, and coarsening would drop measured
+/// elevations. The consequence for size is the one the brief names: a large
+/// grid meshes as roughly `2 · cols · rows` triangles whether or not the face
+/// uses the whole tile, so the answer for a Stockholm tile is that the grid a
+/// face is built on *is* the level of detail — tiling, clipping and any
+/// adaptive LOD belong to the import and render rows (F9b and beyond), not to
+/// this function, whose contract is fidelity to the surface it is given.
+///
+/// The cells kept are those whose **centre** the face covers, in `(x, y)` —
+/// read off the pcurves, which the heightfield face's contract
+/// ([`Defect::MissingPCurve`](crate::kernel::topo::Defect)) guarantees: a face
+/// without a full pcurve ring is refused rather than guessed at. Boundary
+/// cells make this a *conservative* tessellation: a half-covered cell is kept
+/// whole, so the mesh meets the face's neighbours exactly along the shared
+/// boundary polyline (the clipped corners are the boundary vertices, which the
+/// two faces agree on bit-for-bit) and nothing that the face covers is left
+/// open. The sliver of a covered cell that lies outside the loop renders as a
+/// skirt at the boundary — the price of an exact shared edge, and the reason
+/// terrain boundaries are meant to be resampled to the grid at import (F9b).
+///
+/// Winding follows the face's outward normal, which for a heightfield is the
+/// up-side for `Orientation::Forward`: cells are emitted counter-clockwise seen
+/// from above, and flipped for a reversed face — the same contract
+/// [`MeshData::signed_volume`](crate::geometry::MeshData::signed_volume) reads.
+fn append_heightfield_face(
+    mesh: &mut MeshData,
+    topo: &Topology,
+    face_id: FaceId,
+    grid: &crate::kernel::topo::Heightfield,
+    origin: RenderOrigin,
+    // The chord budget does not reach here: the grid is the refinement (see
+    // above), and every edge on a heightfield face is a `Line3`, which takes
+    // exactly one chord by construction.
+    _budget: ChordBudget,
+    tol: &Tolerance,
+) -> Result<(), TessError> {
+    let face = topo.face(face_id).ok_or(TessError::DeadHandle)?;
+
+    // The boundary in `(x, y)`: outer ring and holes, one point per edge use.
+    // Taken from the pcurves — the exact record — and refused without them,
+    // which a face passing `validate_solid` can never reach.
+    let ring_xy = |loop_id: LoopId| -> Result<Vec<DVec2>, TessError> {
+        topo.edge_loop(loop_id)
+            .ok_or(TessError::DeadHandle)?
+            .uses()
+            .iter()
+            .map(|edge_use| {
+                let pcurve = edge_use.pcurve().ok_or(TessError::Untriangulable {
+                    face: face_id,
+                    source: TriangulationError::DegenerateOuter,
+                })?;
+                let (t0, t1) = pcurve.parameter_range();
+                Ok(pcurve.subs(if edge_use.orientation().is_reversed() {
+                    t1
+                } else {
+                    t0
+                }))
+            })
+            .collect()
+    };
+    let outer_xy = ring_xy(face.outer())?;
+    let mut holes_xy = Vec::with_capacity(face.inners().len());
+    for &inner in face.inners() {
+        holes_xy.push(ring_xy(inner)?);
+    }
+
+    // Cell centres inside the outer ring and outside every hole are kept.
+    // `ring_contains`' `None` (a centre within join of a ring) reads
+    // as *kept*: the conservative direction — a boundary cell is emitted whole
+    // rather than leaving a gap against the neighbour face.
+    let inside = |p: DVec2| -> bool {
+        let in_outer = ring_contains(&outer_xy, p, tol).unwrap_or(true);
+        let in_hole = holes_xy
+            .iter()
+            .any(|ring| ring_contains(ring, p, tol).unwrap_or(false));
+        in_outer && !in_hole
+    };
+
+    let (cols, rows) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    let corner = grid.origin();
+    let sign = face.orientation().sign();
+
+    // Sample indices of kept cells, and a flat vertex slot per kept sample.
+    // Samples are shared between cells of *this* face (never between faces) —
+    // the mesh stays flat-shaded per face, and the normal written is the
+    // surface's own at each sample, which is the analytic bilinear normal.
+    let mut slot: Vec<Option<u32>> = vec![None; cols * rows];
+    let mut keep = |i: usize, j: usize, mesh: &mut MeshData| -> Result<u32, TessError> {
+        if let Some(index) = slot[j * cols + i] {
+            return Ok(index);
+        }
+        let point = corner
+            + DVec3::new(
+                i as f64 * dx,
+                j as f64 * dy,
+                grid.elevations()[j * cols + i],
+            );
+        let normal = face.normal(i as f64 * dx, j as f64 * dy);
+        let position = origin.to_render(point).as_vec3();
+        if !position.is_finite() {
+            return Err(TessError::Overflow { face: face_id });
+        }
+        let index = mesh.push_vertex(MeshVertex::new(position, normal.as_vec3(), VERTEX_COLOR));
+        slot[j * cols + i] = Some(index);
+        Ok(index)
+    };
+
+    let mut triangles = 0usize;
+    for j in 0..rows - 1 {
+        for i in 0..cols - 1 {
+            let centre = DVec2::new((i as f64 + 0.5) * dx, (j as f64 + 0.5) * dy);
+            if !inside(centre) {
+                continue;
+            }
+            let a = keep(i, j, mesh)?;
+            let b = keep(i + 1, j, mesh)?;
+            let c = keep(i + 1, j + 1, mesh)?;
+            let d = keep(i, j + 1, mesh)?;
+            // Counter-clockwise seen from the up side for a Forward face;
+            // `sign` flips the winding for a Reversed one, keeping the volume
+            // convention the shell's other faces hold.
+            if sign > 0.0 {
+                mesh.push_indices(a, b, c);
+                mesh.push_indices(a, c, d);
+            } else {
+                mesh.push_indices(a, c, b);
+                mesh.push_indices(a, d, c);
+            }
+            triangles += 2;
+        }
+    }
+
+    // A face that covers no cell at all is not a face: the boundary fits inside
+    // one cell, or every centre was refused. Refuse rather than emit nothing —
+    // a solid whose face tessellates to zero triangles is missing from the
+    // model, and this module's errors are how that is said.
+    if triangles == 0 {
+        return Err(TessError::Untriangulable {
+            face: face_id,
+            source: TriangulationError::DegenerateOuter,
+        });
     }
     Ok(())
 }
@@ -1911,5 +2111,291 @@ mod tests {
         let face = topo_first_face(topo, solid);
         let boundary = topo.face(face).expect("live").outer();
         topo.edge_loop(boundary).expect("live").uses()[0].edge()
+    }
+
+    // -- F9a: the heightfield face --------------------------------------------
+
+    /// The heightfield-topped solid of `validate.rs`'s fixture block, repeated
+    /// here rather than imported: `test_shapes` is a fifth file this row does
+    /// not own, and the builder is thirty statements that want to live beside
+    /// the volume arithmetic they feed. Same shape, same conventions: a 2×2
+    /// pyramid grid over the unit square (centre sample at 1.0, boundary flat
+    /// at 0), walls and a base at z = -1, pcurves on the top face's uses.
+    ///
+    /// Analytic volume: the 1 m³ box plus the pyramid's `⅓ · 1 · 1 = 1/3`.
+    fn heightfield_topped_solid() -> (Topology, SolidId) {
+        let t = tol();
+        let feature = FeatureId::new(1);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        let wall = |j: usize| crate::kernel::topo::id::FaceRole::Sweep {
+            profile_edge: j as u32,
+        };
+        let top_role = crate::kernel::topo::id::FaceRole::Cap(crate::kernel::topo::id::CapEnd::End);
+        let base_role =
+            crate::kernel::topo::id::FaceRole::Cap(crate::kernel::topo::id::CapEnd::Start);
+
+        let grid = crate::kernel::topo::Heightfield::new(
+            DVec3::ZERO,
+            0.5,
+            0.5,
+            3,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a 3x3 pyramid");
+        let corner = |j: usize| {
+            let (x, y) = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)][j];
+            DVec3::new(x, y, 0.0)
+        };
+        let ground = |j: usize| DVec3::new(corner(j).x, corner(j).y, -1.0);
+
+        let mut topo = Topology::new();
+        let top_v: Vec<_> = (0..4)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(wall((j + 3) % 4), wall(j), top_role).expect("distinct faces");
+                topo.add_vertex(corner(j), name(role))
+            })
+            .collect();
+        let base_v: Vec<_> = (0..4)
+            .map(|j| {
+                let role = NameRole::vertex(wall((j + 3) % 4), wall(j), base_role)
+                    .expect("distinct faces");
+                topo.add_vertex(ground(j), name(role))
+            })
+            .collect();
+
+        let straight = |topo: &Topology, a, b| {
+            crate::kernel::topo::Curve::Line(Line3::new(
+                topo.vertex(a).expect("just inserted").point(),
+                topo.vertex(b).expect("just inserted").point(),
+            ))
+        };
+        let mut top_e = Vec::with_capacity(4);
+        let mut base_e = Vec::with_capacity(4);
+        let mut side_e = Vec::with_capacity(4);
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let role = NameRole::edge(wall(j), top_role).expect("distinct faces");
+            let curve = straight(&topo, top_v[j], top_v[next]);
+            top_e.push(
+                topo.add_edge(top_v[j], top_v[next], curve, name(role))
+                    .expect("live vertices"),
+            );
+            let role = NameRole::edge(wall(j), base_role).expect("distinct faces");
+            let curve = straight(&topo, base_v[j], base_v[next]);
+            base_e.push(
+                topo.add_edge(base_v[j], base_v[next], curve, name(role))
+                    .expect("live vertices"),
+            );
+            let role = NameRole::edge(wall((j + 3) % 4), wall(j)).expect("distinct faces");
+            let curve = straight(&topo, top_v[j], base_v[j]);
+            side_e.push(
+                topo.add_edge(top_v[j], base_v[j], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+
+        let pcurve = |topo: &Topology, edge: EdgeId, sense: Orientation| {
+            let (a, b) = topo.edge(edge).expect("live").vertices(sense);
+            let pa = topo.vertex(a).expect("live").point();
+            let pb = topo.vertex(b).expect("live").point();
+            crate::kernel::topo::PCurve::Line(crate::kernel::geom::Line2::new(
+                pa.truncate(),
+                pb.truncate(),
+            ))
+        };
+        let top_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| {
+                        EdgeUse::with_pcurve(
+                            top_e[j],
+                            Orientation::Forward,
+                            pcurve(&topo, top_e[j], Orientation::Forward),
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("live edges");
+        let top_face = topo
+            .add_face(
+                Surface::Heightfield(grid),
+                Orientation::Forward,
+                top_loop,
+                vec![],
+                name(NameRole::Face(top_role)),
+            )
+            .expect("live loop");
+
+        let base_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| EdgeUse::new(base_e[j], Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let base_face = topo
+            .add_face(
+                Surface::Plane(
+                    Plane::new(DVec3::new(0.0, 0.0, -1.0), DVec3::X, DVec3::Y, &t)
+                        .expect("valid plane"),
+                ),
+                Orientation::Reversed,
+                base_loop,
+                vec![],
+                name(NameRole::Face(base_role)),
+            )
+            .expect("live loop");
+
+        let mut faces = vec![top_face, base_face];
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let wall_loop = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_e[j], Orientation::Forward),
+                    EdgeUse::new(side_e[next], Orientation::Reversed),
+                    EdgeUse::new(top_e[j], Orientation::Reversed),
+                    EdgeUse::new(side_e[j], Orientation::Forward),
+                ])
+                .expect("live edges");
+            let along = corner(next).truncate() - corner(j).truncate();
+            let plane = Plane::new(ground(j), along.extend(0.0), DVec3::Z, &t)
+                .expect("a wall has independent axes");
+            faces.push(
+                topo.add_face(
+                    Surface::Plane(plane),
+                    Orientation::Forward,
+                    wall_loop,
+                    vec![],
+                    name(NameRole::Face(wall(j))),
+                )
+                .expect("live loop"),
+            );
+        }
+
+        let shell = topo.add_shell(faces).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+        (topo, solid)
+    }
+
+    /// **The brief's done-condition:** a solid with a heightfield top face
+    /// tessellates to a finite mesh whose signed volume matches the analytic
+    /// volume within tolerance — and the fixture validates clean first, so the
+    /// mesh cannot be blamed on the topology.
+    ///
+    /// The mesh volume is measured against the **closed form of the surface
+    /// itself**: the volume under a bilinear cell is the mean of its four
+    /// corner heights times its area, so the top adds
+    /// `Σ (z₁+z₂+z₃+z₄)/4 · dx·dy` = 4 · ¼ · 0.25 = 0.25 m³ to the 1 m³ box.
+    /// (A flat-sided pyramid over the square would add ⅓ — a different solid,
+    /// and the one a naive reading of the fixture pictures. The grid's own
+    /// surface is the bilinear one, and the triangulation's cellwise error
+    /// against it cancels on this symmetric fixture to the f32 band.)
+    #[test]
+    fn a_heightfield_topped_solid_tessellates_to_its_analytic_volume() {
+        let (topo, solid) = heightfield_topped_solid();
+        assert!(
+            validate_solid(&topo, solid, &tol()).is_empty(),
+            "the fixture itself is not a valid solid"
+        );
+        let mesh = mesh_of(&topo, solid, RenderOrigin::ZERO);
+        assert!(!mesh.is_empty());
+        // 6 faces: 8 triangles of pyramid top, 4×2 of walls, 2 of base = 18.
+        assert_eq!(mesh.triangle_count(), 18);
+        let analytic = 1.25;
+        let measured = f64::from(mesh.signed_volume());
+        assert!(
+            (measured - analytic).abs() < 1e-5,
+            "mesh volume {measured} against the analytic {analytic}"
+        );
+    }
+
+    /// A heightfield face whose grid the loop only partially covers
+    /// tessellates the cells its boundary covers — the conservative whole-cell
+    /// rule — and a face covering no cell at all is refused rather than
+    /// silently absent from the model.
+    #[test]
+    fn a_heightfield_face_tessellates_only_the_cells_its_loop_covers() {
+        let (mut topo, solid) = heightfield_topped_solid();
+        let full = mesh_of(&topo, solid, RenderOrigin::ZERO);
+        assert_eq!(full.triangle_count(), 18);
+
+        // Shrink the top loop to the south-west quarter: one cell's boundary
+        // (0,0)-(0.5,0)-(0.5,0.5)-(0,0.5), hugging the surface (flat there),
+        // with pcurves recorded as the contract wants. New edges and vertices,
+        // so the rest of the solid is untouched; the top face is rebuilt on
+        // the new loop and swapped into the shell.
+        let feature = FeatureId::new(9);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        let top_role = crate::kernel::topo::id::FaceRole::Cap(crate::kernel::topo::id::CapEnd::End);
+        let quarter = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.5, 0.0, 0.0),
+            DVec3::new(0.5, 0.5, 0.0),
+            DVec3::new(0.0, 0.5, 0.0),
+        ];
+        // Vertices named of the top face alone three times over — a real
+        // producer would mint the generating set; a fixture asserting cell
+        // coverage needs only live handles, and `NameAdjacencyMismatch` is not
+        // under test here.
+        let role = NameRole::Face(top_role);
+        let vs: Vec<_> = quarter
+            .iter()
+            .map(|&p| topo.add_vertex(p, name(role)))
+            .collect();
+        let mut es = Vec::with_capacity(4);
+        for j in 0..4 {
+            let k = (j + 1) % 4;
+            let curve = crate::kernel::topo::Curve::Line(Line3::new(quarter[j], quarter[k]));
+            es.push(
+                topo.add_edge(vs[j], vs[k], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+        let uses: Vec<EdgeUse> = (0..4)
+            .map(|j| {
+                EdgeUse::with_pcurve(
+                    es[j],
+                    Orientation::Forward,
+                    crate::kernel::topo::PCurve::Line(crate::kernel::geom::Line2::new(
+                        quarter[j].truncate(),
+                        quarter[(j + 1) % 4].truncate(),
+                    )),
+                )
+            })
+            .collect();
+        let loop_id = topo.add_loop(uses).expect("live edges");
+        let old_top = topo_first_face(&topo, solid);
+        let old = topo.face(old_top).expect("live");
+        let shrunk = topo
+            .add_face(
+                old.surface().clone(),
+                Orientation::Forward,
+                loop_id,
+                vec![],
+                old.name(),
+            )
+            .expect("live loop");
+        let shell = topo.solid(solid).expect("live").outer();
+        let swapped: Vec<FaceId> = topo
+            .shell(shell)
+            .expect("live")
+            .faces()
+            .iter()
+            .map(|&f| if f == old_top { shrunk } else { f })
+            .collect();
+        let shell = topo.add_shell(swapped).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+
+        // One cell covered: 2 triangles of top (the rest of the mesh is
+        // unchanged). The mesh no longer closes — the walls still meet the
+        // old boundary — and this test asserts the *cell* rule, not volume.
+        let mesh = mesh_of(&topo, solid, RenderOrigin::ZERO);
+        assert_eq!(mesh.triangle_count(), 18 - 8 + 2);
     }
 }

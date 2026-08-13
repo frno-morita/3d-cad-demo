@@ -1,23 +1,23 @@
 ### F9c — Model carries terrain: `Site` element class and CRS vertical datum
 
-**Evidence.** `crate/src/model/element.rs:126` — `ElementClass` is a closed,
+**Evidence.** `crate/src/model/element.rs#pub enum ElementClass` — `ElementClass` is a closed,
 IFC-aligned set (Wall…Generic) whose docs say "adding a variant later is
 additive; that is why the exhaustive checks go through `ElementClass::ALL`".
 Terrain is a *site* concern: IFC's own entity is `IfcSite` (already named in
-the exporter's spatial-structure comment at `persist/export/ifc.rs:13`), and
+the exporter's spatial-structure comment at `crate/src/persist/export/ifc.rs`), and
 an imported ground surface is not a Wall/Slab/Proxy. Two things must land
 together because one is meaningless without the other:
 
 1. **A `Site` element class** so imported ground has an honest IFC mapping and
    a real home in the model.
 2. **A vertical datum on the georeference** so the *z* of an imported surface
-   means something. `MapConversion` (`model/georef.rs:110`) carries the
+   means something. `MapConversion` (`crate/src/model/georef.rs#pub struct MapConversion`) carries the
    horizontal similarity and `orthogonal_height` but **no vertical CRS**: a
    Lantmäteriet DEM arrives on RH2000 (metres over the Swedish height datum),
    the document sits on its own sea-level convention, and without a recorded
    datum the import would silently offset every elevation by the datum
    difference (~tens of metres). That is the "site in the wrong country"
-   failure the georef module's own docs (`georef.rs:28-30`) exist to prevent —
+   failure the georef module's own docs (`crate/src/model/georef.rs#pub struct ProjectedCrs`) exist to prevent —
    in the *vertical*.
 
 **Depends on.** `F9b` — the importer is the datum's first real consumer: it

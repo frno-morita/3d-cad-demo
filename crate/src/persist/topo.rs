@@ -60,7 +60,7 @@
 //! arm, and P6 says to spend those when a *released* file's bytes change
 //! meaning — which is not this.
 
-use super::bytes::{put_dvec2, put_dvec3, put_present, put_u32, put_u8, Reader};
+use super::bytes::{put_dvec2, put_dvec3, put_f64, put_present, put_u32, put_u8, Reader};
 use super::error::{LoadError, Part, SaveError};
 use super::wire::{
     put_arena, put_count, put_entities, put_entity, take_arena, take_count, take_entities,
@@ -72,7 +72,7 @@ use crate::kernel::topo::entity::{Edge, EdgeUse, Face, Loop, Orientation, Shell,
 use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, VertexId};
 use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::store::Arena;
-use crate::kernel::topo::{Curve, PCurve, Surface, TopoHandle, Topology};
+use crate::kernel::topo::{Curve, Heightfield, PCurve, Surface, TopoHandle, Topology};
 
 /// Fewest bytes one edge use can occupy: an edge handle, an orientation tag and
 /// a pcurve presence flag.
@@ -389,22 +389,65 @@ fn put_surface(out: &mut Vec<u8>, surface: &Surface) {
             put_dvec3(out, plane.u_axis());
             put_dvec3(out, plane.v_axis());
         }
+        Surface::Heightfield(grid) => {
+            put_u8(out, 1);
+            put_dvec3(out, grid.origin());
+            let (dx, dy) = grid.spacing();
+            put_f64(out, dx);
+            put_f64(out, dy);
+            let (cols, rows) = grid.dimensions();
+            put_u32(out, cols as u32);
+            put_u32(out, rows as u32);
+            let elevations = grid.elevations();
+            put_count(out, Part::Surface, elevations.len())
+                .expect("an existing grid's length already fit a u32");
+            for &z in elevations {
+                put_f64(out, z);
+            }
+        }
     }
 }
 
-/// Rebuild a face's surface through [`Plane::new`], which stores the axes it is
-/// given — skew and unequal lengths included, because a face's parameterisation
-/// is its own (see `geom/plane.rs`). What it refuses is a plane with no usable
-/// direction, which is the only reading of those nine numbers that is not a
-/// plane at all.
+/// Rebuild a face's surface. A plane goes through [`Plane::new`], which stores
+/// the axes it is given — skew and unequal lengths included, because a face's
+/// parameterisation is its own (see `geom/plane.rs`) — and a heightfield
+/// through [`Heightfield::new`], which holds the elevations it is given
+/// verbatim. What each refuses is a reading of its numbers that is not a
+/// surface at all, which is exactly what the checked constructors exist to
+/// say: the round trip is exact because both store rather than re-derive.
 fn take_surface(reader: &mut Reader<'_>, tolerance: &Tolerance) -> Result<Surface, LoadError> {
-    reader.tag(Part::Surface, 1)?;
-    let origin = reader.dvec3()?;
-    let u_axis = reader.dvec3()?;
-    let v_axis = reader.dvec3()?;
-    let plane = Plane::new(origin, u_axis, v_axis, tolerance)
-        .ok_or(LoadError::Refused { part: Part::Plane })?;
-    Ok(Surface::Plane(plane))
+    match reader.tag(Part::Surface, 2)? {
+        0 => {
+            let origin = reader.dvec3()?;
+            let u_axis = reader.dvec3()?;
+            let v_axis = reader.dvec3()?;
+            let plane = Plane::new(origin, u_axis, v_axis, tolerance)
+                .ok_or(LoadError::Refused { part: Part::Plane })?;
+            Ok(Surface::Plane(plane))
+        }
+        _ => {
+            let origin = reader.dvec3()?;
+            let dx = reader.f64()?;
+            let dy = reader.f64()?;
+            let cols = reader.u32()? as usize;
+            let rows = reader.u32()? as usize;
+            let declared = reader.u32()?;
+            // Eight bytes per elevation is the exact stride, so the guard is
+            // also the completeness check: a count the remaining bytes cannot
+            // hold is `ImplausibleCount`, never a surprise end-of-input halfway
+            // through the loop (§4.3.3).
+            let count = take_count(reader, Part::Surface, declared, 8)?;
+            let mut z = Vec::with_capacity(count);
+            for _ in 0..count {
+                z.push(reader.f64()?);
+            }
+            let grid =
+                Heightfield::new(origin, dx, dy, cols, rows, z).ok_or(LoadError::Refused {
+                    part: Part::Surface,
+                })?;
+            Ok(Surface::Heightfield(grid))
+        }
+    }
 }
 
 // -- persistent names ---------------------------------------------------------
@@ -508,6 +551,132 @@ fn take_face_set(reader: &mut Reader<'_>) -> Result<Vec<FaceRole>, LoadError> {
         faces.push(take_face_role(reader)?);
     }
     Ok(faces)
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use glam::DVec3;
+
+    fn saddle() -> Heightfield {
+        // z = xy/12 on a 4x3 cell: interpolates exactly, twists, and is not
+        // symmetric, so a transposed or re-derived read cannot pass by luck.
+        Heightfield::new(
+            DVec3::new(100.0, -40.0, 7.0),
+            4.0,
+            3.0,
+            2,
+            2,
+            vec![0.0, 1.0, -2.0, 0.5],
+        )
+        .expect("a 2x2 grid")
+    }
+
+    /// §4.3.4's `decode(encode(s)) == s` at the carrier this row added, with
+    /// the byte layout pinned beside it: tag 1, the header, then the
+    /// elevations row-major. A codec that re-derived anything (a re-sorted
+    /// grid, a recomputed spacing) would fail the equality; a layout change
+    /// fails the length, which is the sum a reader of the format can check.
+    #[test]
+    fn a_heightfield_surface_round_trips_byte_identically() {
+        let surface = Surface::Heightfield(saddle());
+        let mut out = Vec::new();
+        put_surface(&mut out, &surface);
+        // 1 tag + 3 origin + 2 spacing + 2 dims + 1 count + 4 elevations.
+        assert_eq!(out.len(), 1 + 24 + 16 + 8 + 4 + 32);
+        assert_eq!(out[0], 1, "the heightfield takes surface tag 1");
+
+        let back = take_surface(&mut Reader::new(&out), &Tolerance::default())
+            .expect("a surface this build wrote");
+        assert_eq!(back, surface);
+        // And the re-encode is the same bytes: determinism is the property
+        // §4.3.1 actually states, and equality of values only implies it.
+        let mut again = Vec::new();
+        put_surface(&mut again, &back);
+        assert_eq!(again, out);
+    }
+
+    /// The plane arm must not move: tag 0, the same nine numbers, and a tag
+    /// bound that now admits exactly two variants. The existing fixture pins
+    /// the file format end to end; this pins the arm the new variant sits
+    /// beside, which the fixture's age cannot cover.
+    #[test]
+    fn a_plane_surface_keeps_its_tag_and_layout() {
+        let surface = Surface::Plane(
+            Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &Tolerance::default()).expect("valid"),
+        );
+        let mut out = Vec::new();
+        put_surface(&mut out, &surface);
+        assert_eq!(out.len(), 1 + 72);
+        assert_eq!(out[0], 0);
+        let back = take_surface(&mut Reader::new(&out), &Tolerance::default())
+            .expect("a surface this build wrote");
+        assert_eq!(back, surface);
+
+        // Tag 2 is refused as unknown, not read as a heightfield.
+        let error = take_surface(&mut Reader::new(&[2u8; 1]), &Tolerance::default())
+            .expect_err("tag 2 is unknown");
+        assert!(matches!(
+            error,
+            LoadError::UnknownVariant {
+                part: Part::Surface,
+                tag: 2
+            }
+        ));
+    }
+
+    /// A malformed grid is refused by the *constructor*, not by an ad-hoc
+    /// check here: the count disagreeing with the dimensions, a non-finite
+    /// elevation, and a count that cannot fit the remaining bytes all land as
+    /// typed refusals, never a panic and never a half-read.
+    #[test]
+    fn a_heightfield_surface_refuses_a_malformed_grid() {
+        let good = |cols: u32, rows: u32, count: u32, z: &[f64]| -> Vec<u8> {
+            let mut out = vec![1u8];
+            put_dvec3(&mut out, DVec3::ZERO);
+            put_f64(&mut out, 1.0);
+            put_f64(&mut out, 1.0);
+            put_u32(&mut out, cols);
+            put_u32(&mut out, rows);
+            put_u32(&mut out, count);
+            for &h in z {
+                put_f64(&mut out, h);
+            }
+            out
+        };
+
+        // 2x2 declared, 3 elevations given.
+        let bytes = good(2, 2, 3, &[0.0; 3]);
+        assert!(matches!(
+            take_surface(&mut Reader::new(&bytes), &Tolerance::default()),
+            Err(LoadError::Refused {
+                part: Part::Surface
+            })
+        ));
+        // A NaN elevation.
+        let bytes = good(2, 2, 4, &[0.0, 1.0, f64::NAN, 2.0]);
+        assert!(matches!(
+            take_surface(&mut Reader::new(&bytes), &Tolerance::default()),
+            Err(LoadError::Refused {
+                part: Part::Surface
+            })
+        ));
+        // The declared count cannot fit the bytes that remain (§4.3.3).
+        let bytes = good(2, 2, u32::MAX, &[0.0; 4]);
+        assert!(matches!(
+            take_surface(&mut Reader::new(&bytes), &Tolerance::default()),
+            Err(LoadError::ImplausibleCount { .. })
+        ));
+        // A zero spacing is not a grid.
+        let mut bytes = good(2, 2, 4, &[0.0; 4]);
+        bytes[25..33].copy_from_slice(&0.0f64.to_le_bytes());
+        assert!(matches!(
+            take_surface(&mut Reader::new(&bytes), &Tolerance::default()),
+            Err(LoadError::Refused {
+                part: Part::Surface
+            })
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,1 @@
+IDEA-226	open	ragnarok.20260813-120812-cda	Surface::try_transform refuses Heightfield wholesale, including pure translations -- terrain cannot be moved at all today. A rigid-motion arm (translate, or translate+rotate about Z) preserves the grid exactly and is additive; the first user who nudges imported terrain hits a typed refusal with no path around it	-
