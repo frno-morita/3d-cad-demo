@@ -1,0 +1,1 @@
+TOOL-125	9	0.4o	crate/src/kernel/topo/topology.rs	Topology gains an instance-unique stamp so ShellBoundsCache (PERF-7) and PERF-1's frame key can tell two topologies carrying one revision apart: draw/undo/draw-else restores a clone with the number it was taken at, and one shell's box is then served for another's -- brief in PLAN.d
