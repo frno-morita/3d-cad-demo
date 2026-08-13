@@ -4272,11 +4272,8 @@ mod tests {
             .recipe()
             .expect("the snapshot holds a recipe")
             .clone();
-        let reassigned = Recipe::extrusion(
-            FeatureId::new(8),
-            old_recipe.profile(),
-            old_recipe.sweep(),
-        );
+        let reassigned =
+            Recipe::extrusion(FeatureId::new(8), old_recipe.profile(), old_recipe.sweep());
         restored
             .replace_recipe(wall, reassigned, &mut topology)
             .expect("live")
