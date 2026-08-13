@@ -2512,6 +2512,21 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
        assertion, not the fixture. `chunk_prologue`'s rule is written down that
        way now: fixture, never assertion.
 
+- [x] `TOOL-129` — heightfield tessellation clips boundary cells to the loop
+      instead of keeping them whole. **Done 2026-08-13**
+      (`noctilucent.20260813-160055-39a`): the covered region is the pcurve
+      rings *triangulated* (`0.5a`, in the grid's own frame — a non-convex
+      boundary cannot be composed of half-planes directly, an infinite cut
+      past a notch edge removes cells the segment never reaches), each cell
+      clips against the triangles overlapping it, cells covered whole keep
+      F9a's exact mesh (the SW–NE diagonal is pinned: a bilinear patch's
+      triangulation is not diagonal-invariant), and partial cells fan their
+      clipped pieces with cut corners evaluated on the bilinear patch in the
+      cell's own frame. The boundary renders its own edge — the L-shaped
+      fixture contributes exactly the loop's area — and `clip_half_plane`'s
+      certified-side band rules keep a hairline the worst case and a skirt
+      structurally impossible. See `PLAN.d/TOOL-129.md`.
+
 - [x] `TOOL-131` — the benchmark harness: zero-dependency perf probes as
       `crate/examples/perf/*.rs` behind one `pnpm perf:core` entry point.
       **Done 2026-08-13** (`twilight.20260813-140805-b60`): four files —

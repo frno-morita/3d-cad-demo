@@ -724,42 +724,204 @@ fn append_face(
     Ok(())
 }
 
-/// Is `p` inside the 2D ring? A private signed-angle-sum test in the style of
-/// `validate.rs`'s `polygon_contains_point`, kept here rather than imported:
-/// that one is the topological validator's private helper, and the day two
-/// modules share it is the day it moves to `geom` — this row uses it for one
-/// predicate and does not widen a fifth file for it.
+/// What the convex clipper did with one ring, so [`append_heightfield_face`]
+/// can keep its band policies apart.
+enum Clip {
+    /// The ring never came within `tol.join()` of the polygon — the
+    /// intersection is exact.
+    Exact(Vec<DVec2>),
+    /// The ring came within `tol.join()` of a vertex or an edge, so the
+    /// intersection may have been computed against an offset half-plane:
+    /// it is then the polygon possibly reduced but never enlarged (see
+    /// [`clip_half_plane`]'s monotonicity note), and never more than
+    /// `tol.join()` away from the exact clip.
+    Near(Vec<DVec2>),
+}
+
+/// One half-plane cut of `poly` (a closed ring, last point implicitly joined
+/// to first): keep the side `inside(p) >= 0` of the directed line `from → to`,
+/// where `inside(p) = (to - from) × (p - from)`. The caller's rings are the
+/// region triangulation's triangles — counter-clockwise, so the triangle's
+/// interior is the kept side of every edge, and composing the three cuts is
+/// exact (convex clip region).
 ///
-/// `None` when `p` lies within `tol.join()` of the ring — the boundary case
-/// this predicate must not decide, which the cell test below reads as *kept*
-/// (conservative: the mesh then holds the whole cell rather than gap the
-/// boundary).
-fn ring_contains(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Option<bool> {
-    if ring.len() < 3 || !p.is_finite() {
-        return None;
-    }
-    let mut turned = 0.0;
-    for (index, &from) in ring.iter().enumerate() {
-        let to = ring[(index + 1) % ring.len()];
-        // Segment distance, inline: the point is within the band when the
-        // perpendicular foot falls inside the segment and near it.
-        let edge = to - from;
-        let span = edge.length_squared();
-        let near = if span > 0.0 {
-            let t = ((p - from).dot(edge) / span).clamp(0.0, 1.0);
-            (from + edge * t - p).length()
+/// A point or an intersection is emitted at most once — the intersection
+/// replaces the leaving endpoint — so a convex cell clips to at most
+/// `4 + cuts` vertices, and only an exit emits an intersection (the exact
+/// points shared boundary faces must agree on; an entry's corner is emitted by
+/// the following edge, not duplicated here).
+///
+/// The `tol.join()` band, and what the clip **cannot** do wrong in it. A
+/// point in the band is *undecidable*: it is kept (a decided exit's band
+/// endpoint is itself the exit to any certifiable tolerance), and a crossing
+/// is decided — and intersected exactly — only when both endpoints are
+/// certified on opposite sides. So against the *exact* cut the polygon can
+/// gain at most the band's width (a kept point that truly sits a hairline
+/// outside) and can lose at most the same — a hairline, what the tolerance
+/// is for. A skirt *through* the ring past the band is structurally
+/// impossible, and a polygon wholly inside the ring keeps its own vertices —
+/// never gains the ring's. That last property is what keeps a ring *near* a
+/// cell from growing it.
+///
+/// The returned bool records whether any point fell in the band.
+fn clip_half_plane(poly: &[DVec2], from: DVec2, to: DVec2, tol: &Tolerance) -> (Vec<DVec2>, bool) {
+    let edge = to - from;
+    let band = tol.join();
+    let inside = |p: DVec2| edge.perp_dot(p - from);
+    // Distance from `p` to the cut's own line (not the segment): a point is
+    // band-tested against the cut it is actually clipped by.
+    let near = |p: DVec2| {
+        let span = edge.length();
+        span > 0.0 && inside(p).abs() / span <= band
+    };
+    // The certified side of a point: inside, outside, or undecidable (the
+    // band). A segment's crossing is *decided* only when both endpoints are
+    // certified on opposite sides; everything else keeps what it has, which
+    // is the monotone direction — the polygon can lose a hairline through
+    // the band, never gain one.
+    let side = |p: DVec2| -> Option<bool> {
+        if near(p) {
+            None
         } else {
-            (from - p).length()
-        };
-        if near <= tol.join() {
-            return None;
+            Some(inside(p) >= 0.0)
         }
-        let (a, b) = (from - p, to - p);
-        turned += a.perp_dot(b).atan2(a.dot(b));
+    };
+    let sides: Vec<Option<bool>> = poly.iter().map(|&p| side(p)).collect();
+    let touched = sides.iter().any(Option::is_none);
+
+    // No point certified inside and no decided crossing: the cut does not
+    // split the polygon. What remains is exact where it is certifiable and
+    // conservative only where nothing is:
+    //
+    // * **Every point in the band** — the polygon lies along the cut (a
+    //   cell wholly under a boundary line, say): kept *unchanged*, the
+    //   conservative direction, and the boundary vertices stay exact, which
+    //   the shared-edge contract needs.
+    // * **Every point certified outside** — the cut removes all of it.
+    // * **A mix of outside and band** — the polygon touches the kept side
+    //   only through the band: keep the kept-side run (band points and any
+    //   certified inside, which a collinear case can still hold). The run
+    //   is what the exact clip certifies to the band; the caller fans
+    //   nothing from fewer than three corners, so a cell the loop only
+    //   *touches* is not rendered — the same answer the centre rule gave.
+    let splits = poly.iter().enumerate().any(|(index, &a)| {
+        let b = poly[(index + 1) % poly.len()];
+        matches!((side(a), side(b)), (Some(x), Some(y)) if x != y)
+    });
+    if !splits && touched {
+        if sides.iter().all(Option::is_none) {
+            return (poly.to_vec(), true);
+        }
+        let kept_run: Vec<DVec2> = poly
+            .iter()
+            .zip(sides.iter())
+            .filter(|(_, s)| **s != Some(false))
+            .map(|(&p, _)| p)
+            .collect();
+        return (kept_run, true);
     }
-    turned
-        .is_finite()
-        .then_some(turned.abs() > std::f64::consts::PI)
+
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    for (index, &a) in poly.iter().enumerate() {
+        let b = poly[(index + 1) % poly.len()];
+        let (sa, sb) = (sides[index], sides[(index + 1) % poly.len()]);
+        // The start point stays unless it is certified outside; a crossing
+        // emits only when both ends are certified on opposite sides — the
+        // undecidable cases (an endpoint in the band) keep the band endpoint
+        // itself, which *is* the exit or entry point to the tolerance anyone
+        // can certify, and is often the ring's own vertex, the point the
+        // neighbour face agrees on bit-for-bit.
+        if sa != Some(false) {
+            out.push(a);
+        }
+        if let (Some(ia), Some(ib)) = (sa, sb) {
+            if ia != ib {
+                let t = (inside(a) / (inside(a) - inside(b))).clamp(0.0, 1.0);
+                out.push(a + (b - a) * t);
+            }
+        }
+    }
+    // A cut through the band can emit the same point twice (the band
+    // endpoint for both legs of a corner on the line): drop consecutive
+    // duplicates within the band, so what returns is a genuine polygon or
+    // genuinely empty — never a degenerate spike that fans to nothing.
+    let mut deduped: Vec<DVec2> = Vec::with_capacity(out.len());
+    for &p in &out {
+        let duplicate = deduped
+            .last()
+            .is_some_and(|&q| q.distance_squared(p) <= band * band);
+        if !duplicate {
+            deduped.push(p);
+        }
+    }
+    if deduped.len() > 1
+        && deduped
+            .first()
+            .zip(deduped.last())
+            .is_some_and(|(&f, &l)| f.distance_squared(l) <= band * band)
+    {
+        deduped.pop();
+    }
+    (deduped, touched)
+}
+
+/// Clip `cell` against one ring's kept sides, in ring order. The ring is
+/// convex — a region triangle — so composing its cuts is exact. `outside`
+/// flips the kept side (reserved for a ring read against its winding; the
+/// triangulation's triangles are already counter-clockwise, so the caller
+/// never flips). The cell is convex, the intersection of half-planes is
+/// convex, and four vertices plus one per effective cut bounds the result,
+/// so nothing here allocates more than a handful of points.
+fn clip_with_ring(cell: &[DVec2], ring: &[DVec2], outside: bool, tol: &Tolerance) -> Clip {
+    let mut poly: Vec<DVec2> = cell.to_vec();
+    let mut near_any = false;
+    for (index, &from) in ring.iter().enumerate() {
+        if poly.is_empty() {
+            break;
+        }
+        let to = ring[(index + 1) % ring.len()];
+        let (from, to) = if outside { (to, from) } else { (from, to) };
+        let (clipped, near) = clip_half_plane(&poly, from, to, tol);
+        near_any |= near;
+        poly = clipped;
+    }
+    if near_any {
+        Clip::Near(poly)
+    } else {
+        Clip::Exact(poly)
+    }
+}
+
+/// The surface point of a heightfield grid sample, in model space.
+fn grid_point(grid: &crate::kernel::topo::Heightfield, i: usize, j: usize) -> DVec3 {
+    let (cols, _) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    grid.origin()
+        + DVec3::new(
+            i as f64 * dx,
+            j as f64 * dy,
+            grid.elevations()[j * cols + i],
+        )
+}
+
+/// The surface point of the cell-local parameter `q` (metres from the cell's
+/// south-west corner) on cell `(i, j)`, in model space. The evaluation is
+/// local — `q` against the cell's own samples — so a clipped boundary corner
+/// lands on the bilinear patch at the clip's own precision, whatever the grid
+/// origin's magnitude: no site-scale world-coordinate passes through the
+/// interpolation.
+fn cell_point(grid: &crate::kernel::topo::Heightfield, i: usize, j: usize, q: DVec2) -> DVec3 {
+    let (cols, _) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    let z = grid.elevations();
+    let (z00, z10) = (z[j * cols + i], z[j * cols + i + 1]);
+    let (z11, z01) = (z[(j + 1) * cols + i + 1], z[(j + 1) * cols + i]);
+    let (tx, ty) = (q.x / dx, q.y / dy);
+    let height = z00 * (1.0 - tx) * (1.0 - ty)
+        + z10 * tx * (1.0 - ty)
+        + z11 * tx * ty
+        + z01 * (1.0 - tx) * ty;
+    grid_point(grid, i, j) + DVec3::new(q.x, q.y, height - z00)
 }
 
 /// Tessellate a heightfield face: the grid's own samples, cut to the face's
@@ -776,21 +938,43 @@ fn ring_contains(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Option<bool> {
 /// adaptive LOD belong to the import and render rows (F9b and beyond), not to
 /// this function, whose contract is fidelity to the surface it is given.
 ///
-/// The cells kept are those whose **centre** the face covers, in `(x, y)` —
-/// read off the pcurves, which the heightfield face's contract
+/// The cells kept are those the face covers, in `(x, y)` — read off the
+/// pcurves, which the heightfield face's contract
 /// ([`Defect::MissingPCurve`](crate::kernel::topo::Defect)) guarantees: a face
-/// without a full pcurve ring is refused rather than guessed at. Boundary
-/// cells make this a *conservative* tessellation: a half-covered cell is kept
-/// whole, so the mesh meets the face's neighbours exactly along the shared
-/// boundary polyline (the clipped corners are the boundary vertices, which the
-/// two faces agree on bit-for-bit) and nothing that the face covers is left
-/// open. The sliver of a covered cell that lies outside the loop renders as a
-/// skirt at the boundary — the price of an exact shared edge, and the reason
-/// terrain boundaries are meant to be resampled to the grid at import (F9b).
+/// without a full pcurve ring is refused rather than guessed at. Each covered
+/// cell is **clipped to the boundary** (`TOOL-129`) and the clipped pieces are
+/// evaluated on the surface and fanned, so the face renders its own edge
+/// rather than the nearest cell edge. The clip region is the pcurve rings
+/// **triangulated** (`0.5a`, the planar-face component): a non-convex
+/// boundary cannot be composed of half-planes directly — an infinite cut
+/// past a notch edge would remove cells the segment never reaches — while a
+/// triangle is convex, where half-plane clipping is exact. The rings make
+/// the trip through `0.5a`'s f32 in the grid's own frame and back (an f32 is
+/// an f64, so the return is exact); the f32 rounding of a ring point is
+/// sub-millimetre at tile scale, below the quantisation the render upload
+/// applies anyway.
+///
+/// A cell the region covers *whole* is emitted whole — the grid's own
+/// diagonal, not the triangulation's: the triangulation of a bilinear patch
+/// is not diagonal-invariant, and interior cells keep the convention the
+/// rest of the grid holds. A cell the boundary crosses is emitted as its
+/// clipped pieces, whose cut corners are the ring's own vertices and
+/// intersections, so the mesh meets the face's neighbours along the shared
+/// boundary polyline (bit-for-bit where the cut is certifiable, within
+/// `tol.join()` where it is not — the clip's band rules in
+/// [`clip_half_plane`]). A cell the boundary only *touches* covers nothing
+/// and is not rendered.
+///
+/// The evaluation is local-frame, not world-frame: the surface point of a
+/// clipped corner is computed in the corner's own cell (against the cell's
+/// four samples), so the boundary vertex lands exactly on the bilinear
+/// patch regardless of how far the grid origin sits from the face — a
+/// site-scale grid keeps f64's full precision at the boundary rather than
+/// the f32 band of a world-frame parameter.
 ///
 /// Winding follows the face's outward normal, which for a heightfield is the
-/// up-side for `Orientation::Forward`: cells are emitted counter-clockwise seen
-/// from above, and flipped for a reversed face — the same contract
+/// up-side for `Orientation::Forward`: polygons are emitted counter-clockwise
+/// seen from above, and flipped for a reversed face — the same contract
 /// [`MeshData::signed_volume`](crate::geometry::MeshData::signed_volume) reads.
 fn append_heightfield_face(
     mesh: &mut MeshData,
@@ -808,7 +992,10 @@ fn append_heightfield_face(
 
     // The boundary in `(x, y)`: outer ring and holes, one point per edge use.
     // Taken from the pcurves — the exact record — and refused without them,
-    // which a face passing `validate_solid` can never reach.
+    // which a face passing `validate_solid` can never reach. Each ring is
+    // translated into the frame of the cell under clip when it is used: the
+    // pcurve coordinates are model `(x, y)`, and subtracting the cell origin
+    // keeps the clip's arithmetic at the cell's own scale.
     let ring_xy = |loop_id: LoopId| -> Result<Vec<DVec2>, TessError> {
         topo.edge_loop(loop_id)
             .ok_or(TessError::DeadHandle)?
@@ -834,78 +1021,215 @@ fn append_heightfield_face(
         holes_xy.push(ring_xy(inner)?);
     }
 
-    // Cell centres inside the outer ring and outside every hole are kept.
-    // `ring_contains`' `None` (a centre within join of a ring) reads
-    // as *kept*: the conservative direction — a boundary cell is emitted whole
-    // rather than leaving a gap against the neighbour face.
-    let inside = |p: DVec2| -> bool {
-        let in_outer = ring_contains(&outer_xy, p, tol).unwrap_or(true);
-        let in_hole = holes_xy
-            .iter()
-            .any(|ring| ring_contains(ring, p, tol).unwrap_or(false));
-        in_outer && !in_hole
-    };
+    // The covered region, triangulated. The clip against a *non-convex*
+    // boundary cannot be composed of half-planes — an infinite cut past a
+    // notch edge would remove cells the segment never reaches — so the
+    // region is decomposed into triangles first (`0.5a`, the same component
+    // planar faces use), and each cell is clipped by the triangles that
+    // overlap it: a triangle is convex, where half-plane composition is
+    // exact. The frame is the grid's own, the conversion to `0.5a`'s f32
+    // and back is exact in the f64 direction (an f32 is an f64), and the
+    // f32 rounding of a ring point is sub-millimetre at tile scale — below
+    // the f32 quantisation the render upload applies anyway.
+    let frame = grid.origin().truncate();
+    let to_frame =
+        |ring: &[DVec2]| -> Vec<Vec2> { ring.iter().map(|&p| (p - frame).as_vec2()).collect() };
+    let outer_f32 = to_frame(&outer_xy);
+    let holes_f32: Vec<Vec<Vec2>> = holes_xy.iter().map(|r| to_frame(r)).collect();
+    let region = triangulate_with_holes(&outer_f32, &holes_f32).map_err(|source| {
+        TessError::Untriangulable {
+            face: face_id,
+            source,
+        }
+    })?;
+    let points_f32: Vec<Vec2> = outer_f32
+        .iter()
+        .chain(holes_f32.iter().flatten())
+        .copied()
+        .collect();
+    // The triangles in grid coordinates, f64: the f32 ring points convert
+    // back exactly, so every cell's clip arithmetic is f64 against the same
+    // values every other cell sees — intersections on a shared triangle
+    // edge are bit-identical from both sides.
+    let triangles_xy: Vec<[DVec2; 3]> = region
+        .iter()
+        .map(|&[a, b, c]| {
+            [
+                points_f32[a as usize].as_dvec2(),
+                points_f32[b as usize].as_dvec2(),
+                points_f32[c as usize].as_dvec2(),
+            ]
+        })
+        .collect();
 
     let (cols, rows) = grid.dimensions();
     let (dx, dy) = grid.spacing();
-    let corner = grid.origin();
     let sign = face.orientation().sign();
 
-    // Sample indices of kept cells, and a flat vertex slot per kept sample.
-    // Samples are shared between cells of *this* face (never between faces) —
-    // the mesh stays flat-shaded per face, and the normal written is the
-    // surface's own at each sample, which is the analytic bilinear normal.
+    // A flat vertex slot per kept grid sample. Samples are shared between
+    // cells of *this* face (never between faces) — the mesh stays flat-shaded
+    // per face, and the normal written is the surface's own at each sample,
+    // the analytic bilinear normal. Clipped corners are *not* slotted: each
+    // cell emits its own copy (clipping is per-cell, and two clipped polygons
+    // share at most a cut point, which the fan duplicates).
     let mut slot: Vec<Option<u32>> = vec![None; cols * rows];
-    let mut keep = |i: usize, j: usize, mesh: &mut MeshData| -> Result<u32, TessError> {
-        if let Some(index) = slot[j * cols + i] {
-            return Ok(index);
-        }
-        let point = corner
-            + DVec3::new(
-                i as f64 * dx,
-                j as f64 * dy,
-                grid.elevations()[j * cols + i],
-            );
-        let normal = face.normal(i as f64 * dx, j as f64 * dy);
+    let push = |mesh: &mut MeshData, point: DVec3, normal: DVec3| -> Result<u32, TessError> {
         let position = origin.to_render(point).as_vec3();
         if !position.is_finite() {
             return Err(TessError::Overflow { face: face_id });
         }
-        let index = mesh.push_vertex(MeshVertex::new(position, normal.as_vec3(), VERTEX_COLOR));
+        Ok(mesh.push_vertex(MeshVertex::new(position, normal.as_vec3(), VERTEX_COLOR)))
+    };
+    let mut keep = |i: usize, j: usize, mesh: &mut MeshData| -> Result<u32, TessError> {
+        if let Some(index) = slot[j * cols + i] {
+            return Ok(index);
+        }
+        let (dx, dy) = grid.spacing();
+        let normal = face.normal(i as f64 * dx, j as f64 * dy);
+        let index = push(mesh, grid_point(grid, i, j), normal)?;
         slot[j * cols + i] = Some(index);
         Ok(index)
     };
 
-    let mut triangles = 0usize;
-    for j in 0..rows - 1 {
-        for i in 0..cols - 1 {
-            let centre = DVec2::new((i as f64 + 0.5) * dx, (j as f64 + 0.5) * dy);
-            if !inside(centre) {
-                continue;
+    // Which region triangles can meet each cell, pruned by bounding box
+    // (expanded by the band): a cell outside a triangle's box is either
+    // untouched by every one of its cuts or removed by all of them.
+    let corner = |i: usize, j: usize| DVec2::new(i as f64 * dx, j as f64 * dy);
+    let band = tol.join();
+    let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); (cols - 1) * (rows - 1)];
+    for (t, tri) in triangles_xy.iter().enumerate() {
+        let (mut min, mut max) = (tri[0], tri[0]);
+        for p in &tri[1..] {
+            min = min.min(*p);
+            max = max.max(*p);
+        }
+        let i0 = ((min.x - band) / dx).floor().max(0.0) as usize;
+        let j0 = ((min.y - band) / dy).floor().max(0.0) as usize;
+        let i1 = (((max.x + band) / dx).ceil() as usize).min(cols - 1);
+        let j1 = (((max.y + band) / dy).ceil() as usize).min(rows - 1);
+        for j in j0..j1 {
+            for i in i0..i1 {
+                cell_tris[j * (cols - 1) + i].push(t);
             }
-            let a = keep(i, j, mesh)?;
-            let b = keep(i + 1, j, mesh)?;
-            let c = keep(i + 1, j + 1, mesh)?;
-            let d = keep(i, j + 1, mesh)?;
-            // Counter-clockwise seen from the up side for a Forward face;
-            // `sign` flips the winding for a Reversed one, keeping the volume
-            // convention the shell's other faces hold.
-            if sign > 0.0 {
-                mesh.push_indices(a, b, c);
-                mesh.push_indices(a, c, d);
-            } else {
-                mesh.push_indices(a, c, b);
-                mesh.push_indices(a, d, c);
-            }
-            triangles += 2;
         }
     }
 
-    // A face that covers no cell at all is not a face: the boundary fits inside
-    // one cell, or every centre was refused. Refuse rather than emit nothing —
-    // a solid whose face tessellates to zero triangles is missing from the
-    // model, and this module's errors are how that is said.
-    if triangles == 0 {
+    let mut emitted = 0usize;
+    for j in 0..rows - 1 {
+        for i in 0..cols - 1 {
+            // The cell in grid coordinates, counter-clockwise from above.
+            let sw = corner(i, j);
+            let cell = [
+                sw,
+                sw + DVec2::new(dx, 0.0),
+                sw + DVec2::new(dx, dy),
+                sw + DVec2::new(0.0, dy),
+            ];
+
+            // The cell's pieces, one per region triangle that cuts it: the
+            // pieces tile the cell's coverage exactly (the triangulation
+            // partitions the region) and meet at shared triangle edges
+            // bit-for-bit, so the mesh has neither gaps nor duplicated
+            // surface.
+            let mut pieces: Vec<Vec<DVec2>> = Vec::new();
+            for &t in &cell_tris[j * (cols - 1) + i] {
+                let polygon = match clip_with_ring(&cell, &triangles_xy[t], false, tol) {
+                    Clip::Exact(poly) | Clip::Near(poly) => poly,
+                };
+                // A piece needs three corners to fan; a degenerate clip
+                // (the triangle only touches the cell along a line or at a
+                // point) covers nothing.
+                if polygon.len() >= 3 {
+                    pieces.push(polygon);
+                }
+            }
+            if pieces.is_empty() {
+                continue;
+            }
+
+            // A *whole* cell is emitted as the whole cell — the old diagonal,
+            // not the region triangulation's: the triangulation of a bilinear
+            // patch is not diagonal-invariant, and the interior cells keep
+            // the convention the rest of the grid holds. Wholeness is
+            // measured by area: the pieces' shoelace sum against the cell's,
+            // with a perimeter-times-band allowance for the clip's hairlines.
+            let covered: f64 = pieces
+                .iter()
+                .map(|piece| {
+                    piece
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &p)| p.perp_dot(piece[(k + 1) % piece.len()]))
+                        .sum::<f64>()
+                        / 2.0
+                })
+                .sum();
+            if covered >= dx * dy - 2.0 * (dx + dy) * band {
+                // Whole: the four samples, the SW–NE diagonal, `sign` for
+                // the reversed face — exactly the mesh F9a emitted.
+                let a = keep(i, j, mesh)?;
+                let b = keep(i + 1, j, mesh)?;
+                let c = keep(i + 1, j + 1, mesh)?;
+                let d = keep(i, j + 1, mesh)?;
+                if sign > 0.0 {
+                    mesh.push_indices(a, b, c);
+                    mesh.push_indices(a, c, d);
+                } else {
+                    mesh.push_indices(a, c, b);
+                    mesh.push_indices(a, d, c);
+                }
+                emitted += 2;
+                continue;
+            }
+
+            for piece in &pieces {
+                // The cell's own corners come from the slot (shared with the
+                // neighbouring cell); clipped corners are evaluated on the
+                // surface in the cell's own frame (`cell_point`) and emitted
+                // per piece.
+                let corners: [DVec2; 4] = cell;
+                let mut indices: Vec<u32> = Vec::with_capacity(piece.len());
+                for &q in piece {
+                    // The corner's sample: `corners` is ordered SW, SE, NE,
+                    // NW — index s maps to (i + [0,1,1,0][s], j + [0,0,1,1][s]).
+                    let sample = corners
+                        .iter()
+                        .position(|&c| c.distance_squared(q) <= band * band)
+                        .map(|s| (i + [0, 1, 1, 0][s], j + [0, 0, 1, 1][s]));
+                    let index = match sample {
+                        Some((si, sj)) => keep(si, sj, mesh)?,
+                        None => {
+                            // Grid coordinates *are* the surface parameters
+                            // (the heightfield's `(u, v)` is model `(x, y)`
+                            // less the grid origin, which the frame already
+                            // subtracted).
+                            push(mesh, cell_point(grid, i, j, q - sw), face.normal(q.x, q.y))?
+                        }
+                    };
+                    indices.push(index);
+                }
+                // Fan from vertex 0: counter-clockwise seen from the up side
+                // for a Forward face; `sign` flips the winding for a
+                // Reversed one, keeping the volume convention the shell's
+                // other faces hold.
+                for k in 1..indices.len().saturating_sub(1) {
+                    let (a, b, c) = (indices[0], indices[k], indices[k + 1]);
+                    if sign > 0.0 {
+                        mesh.push_indices(a, b, c);
+                    } else {
+                        mesh.push_indices(a, c, b);
+                    }
+                    emitted += 1;
+                }
+            }
+        }
+    }
+
+    // A face that covers no cell at all is not a face: every clip came back
+    // empty. Refuse rather than emit nothing — a solid whose face tessellates
+    // to zero triangles is missing from the model, and this module's errors
+    // are how that is said.
+    if emitted == 0 {
         return Err(TessError::Untriangulable {
             face: face_id,
             source: TriangulationError::DegenerateOuter,
@@ -2314,9 +2638,9 @@ mod tests {
     }
 
     /// A heightfield face whose grid the loop only partially covers
-    /// tessellates the cells its boundary covers — the conservative whole-cell
-    /// rule — and a face covering no cell at all is refused rather than
-    /// silently absent from the model.
+    /// tessellates the cells its boundary covers — clipped to the loop — and
+    /// a face covering no cell at all is refused rather than silently absent
+    /// from the model.
     #[test]
     fn a_heightfield_face_tessellates_only_the_cells_its_loop_covers() {
         let (mut topo, solid) = heightfield_topped_solid();
@@ -2397,5 +2721,208 @@ mod tests {
         // old boundary — and this test asserts the *cell* rule, not volume.
         let mesh = mesh_of(&topo, solid, RenderOrigin::ZERO);
         assert_eq!(mesh.triangle_count(), 18 - 8 + 2);
+    }
+
+    /// The half-plane clip on the cases the L-shaped boundary exercises:
+    /// a cell corner exactly on the cut with the segment exiting, entering,
+    /// and running along it, plus a clean exit whose intersection is exact.
+    #[test]
+    fn the_half_plane_clip_keeps_what_the_cut_keeps() {
+        let t = tol();
+        let cell = [
+            DVec2::ZERO,
+            DVec2::new(0.5, 0.0),
+            DVec2::new(0.5, 0.5),
+            DVec2::new(0.0, 0.5),
+        ];
+        // The cut x >= 0.5 (the L's east edge of its south-west notch):
+        // directed *south* — the kept side is the directed line's left, and
+        // left of south is east.
+        let cut =
+            |poly: &[DVec2]| clip_half_plane(poly, DVec2::new(0.5, 1.0), DVec2::new(0.5, -1.0), &t);
+        // Whole cell clipped to its east half: the west corners are
+        // certified outside and go, and the corners on the line are the
+        // band — kept as the exits themselves (no certified crossing, so no
+        // intersection: the band endpoint *is* the exit to any certifiable
+        // tolerance).
+        let (poly, _) = cut(&cell);
+        assert_eq!(poly, vec![DVec2::new(0.5, 0.0), DVec2::new(0.5, 0.5)]);
+        // A clean exit well outside the band: exact intersections — the
+        // corner west of the line goes, its two incident edges are cut
+        // exactly where they cross.
+        let tri = [
+            DVec2::new(0.6, 0.1),
+            DVec2::new(0.6, 0.4),
+            DVec2::new(0.3, 0.25),
+        ];
+        let (poly, near) = cut(&tri);
+        assert!(!near);
+        let expected = [
+            DVec2::new(0.6, 0.1),
+            DVec2::new(0.6, 0.4),
+            DVec2::new(0.5, 0.35),
+            DVec2::new(0.5, 0.15),
+        ];
+        assert_eq!(poly.len(), expected.len());
+        for (p, e) in poly.iter().zip(expected.iter()) {
+            assert!(p.distance(*e) < 1e-12, "{p} against {e}");
+        }
+        // A point in the band on the wrong side is kept, not decided.
+        let hairline = [
+            DVec2::new(0.6, 0.1),
+            DVec2::new(0.6, 0.4),
+            DVec2::new(0.5 - 5e-6, 0.25),
+        ];
+        let (poly, near) = cut(&hairline);
+        assert!(near);
+        assert_eq!(
+            poly.len(),
+            3,
+            "the band point stays, losing at most the band"
+        );
+    }
+
+    /// Rebuild the fixture's top face on `outline` (an anticlockwise `(x, y)`
+    /// ring hugging the surface, as the existing shrunken-loop test states
+    /// it) and tessellate. The ring lives on the heightfield's flat boundary
+    /// collar, so the off-surface contract the walls would check is kept —
+    /// but the walls are *not* rebuilt, so no solid is swapped together: this
+    /// is a face-level rule under test, and the rest of the mesh is read as
+    /// a fixed backdrop.
+    fn mesh_with_top_outline(
+        topo: &mut Topology,
+        solid: SolidId,
+        outline: &[(f64, f64)],
+    ) -> MeshData {
+        let feature = FeatureId::new(9);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        let top_role = crate::kernel::topo::id::FaceRole::Cap(crate::kernel::topo::id::CapEnd::End);
+        let ring: Vec<DVec3> = outline
+            .iter()
+            .map(|&(x, y)| DVec3::new(x, y, 0.0))
+            .collect();
+        // Named of the top face alone, like the shrunken-loop fixture: live
+        // handles are all a coverage assertion needs.
+        let role = NameRole::Face(top_role);
+        let vs: Vec<_> = ring
+            .iter()
+            .map(|&p| topo.add_vertex(p, name(role)))
+            .collect();
+        let mut es = Vec::with_capacity(ring.len());
+        for j in 0..ring.len() {
+            let k = (j + 1) % ring.len();
+            let curve = crate::kernel::topo::Curve::Line(Line3::new(ring[j], ring[k]));
+            es.push(
+                topo.add_edge(vs[j], vs[k], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+        let uses: Vec<EdgeUse> = (0..ring.len())
+            .map(|j| {
+                EdgeUse::with_pcurve(
+                    es[j],
+                    Orientation::Forward,
+                    crate::kernel::topo::PCurve::Line(crate::kernel::geom::Line2::new(
+                        ring[j].truncate(),
+                        ring[(j + 1) % ring.len()].truncate(),
+                    )),
+                )
+            })
+            .collect();
+        let loop_id = topo.add_loop(uses).expect("live edges");
+        let old_top = topo_first_face(topo, solid);
+        let old = topo.face(old_top).expect("live");
+        let shrunk = topo
+            .add_face(
+                old.surface().clone(),
+                Orientation::Forward,
+                loop_id,
+                vec![],
+                old.name(),
+            )
+            .expect("live loop");
+        let shell = topo.solid(solid).expect("live").outer();
+        let swapped: Vec<FaceId> = topo
+            .shell(shell)
+            .expect("live")
+            .faces()
+            .iter()
+            .map(|&f| if f == old_top { shrunk } else { f })
+            .collect();
+        let shell = topo.add_shell(swapped).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+        mesh_of(topo, solid, RenderOrigin::ZERO)
+    }
+
+    /// Every `(x, y)` in the mesh's first vertices — the top face
+    /// tessellates first, so its vertices precede any other face's. The
+    /// count is the caller's: how many the top emitted is part of what is
+    /// asserted, not something to assume.
+    fn top_xy(mesh: &MeshData, count: usize) -> Vec<(f64, f64)> {
+        mesh.vertices
+            .iter()
+            .take(count)
+            .map(|v| (f64::from(v.position[0]), f64::from(v.position[1])))
+            .collect()
+    }
+
+    /// **The row's done-condition.** A boundary not aligned to the grid is
+    /// rendered at the loop, not at the nearest cell edge: the shrunken
+    /// three-quarter-square loop of the fixture (cutting the four corner
+    /// cells at their centres) contributes exactly the loop's own 3/4 m² of
+    /// horizontal area — no skirt — and every boundary corner the clip
+    /// computed appears in the mesh to the f32 band.
+    #[test]
+    fn a_heightfield_face_clips_its_boundary_cells_to_the_loop() {
+        let (mut topo, solid) = heightfield_topped_solid();
+        // The unit square less its south-west quarter: a six-corner
+        // anticlockwise ring whose corners sit on cell centres, so the clip
+        // has real work to do in all four grid directions.
+        let outline = [
+            (0.5, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (0.0, 0.5),
+            (0.5, 0.5),
+        ];
+        let mesh = mesh_with_top_outline(&mut topo, solid, &outline);
+
+        // The clip's own arithmetic: the notch cell (0,0) is only *touched*
+        // by the loop (at the re-entrant corner) and covers nothing; the
+        // other three cells are covered whole — the notch's edges reach
+        // cells (1,0) and (0,1) only along their own boundary lines. Six
+        // triangles of top against the fixture's eight; the backdrop is
+        // unchanged.
+        assert_eq!(mesh.triangle_count(), 18 - 8 + 6);
+
+        // The loop's own area is what the top renders: 3/4 m², measured as
+        // the mesh's horizontal projection. The top tessellates first: its
+        // six triangles are the mesh's first eighteen indices, and every
+        // vertex they name is a top vertex.
+        let top_indices = &mesh.indices[..18];
+        let top_len = *top_indices.iter().max().expect("non-empty") as usize + 1;
+        let top = MeshData {
+            vertices: mesh.vertices[..top_len].to_vec(),
+            indices: top_indices.to_vec(),
+        };
+        assert!(
+            (mesh_double_area_xy(&top) - 1.5).abs() < 1e-5,
+            "clipped top area {} against the loop's 1.5",
+            mesh_double_area_xy(&top) / 2.0
+        );
+
+        // Every corner of the loop is a mesh vertex (to the f32 band the
+        // render coordinates carry) — the boundary renders its own edge.
+        let xy = top_xy(&mesh, top_len);
+        for &(x, y) in &outline {
+            assert!(
+                xy.iter()
+                    .any(|&(px, py)| (px - x).abs() < 1e-5 && (py - y).abs() < 1e-5),
+                "loop corner ({x}, {y}) is not a mesh vertex"
+            );
+        }
     }
 }
