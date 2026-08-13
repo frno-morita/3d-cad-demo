@@ -8,9 +8,11 @@
 //! Since task `7.1` that includes **parametric** elements:
 //! [`Document::add_derived_element`] is the second and last door into the element
 //! arena, and [`Document::regenerate_element`] replays one element's
-//! [`Recipe`] in place. The loop itself is [`regen`]'s — this file owns only the
-//! composition, and has to, because an element living *inside* a document cannot
-//! be handed the document and itself-mutably at once.
+//! [`Recipe`] in place; task `7.3` added [`Document::replace_recipe`], the
+//! parameter edit that swaps the recipe and rebuilds in the same call. The loop
+//! itself is [`regen`]'s — this file owns only the composition, and has to,
+//! because an element living *inside* a document cannot be handed the document
+//! and itself-mutably at once.
 //!
 //! Three properties this type has to have, and they shape the whole design:
 //!
@@ -1050,11 +1052,11 @@ impl Document {
     ///
     /// **The recipe is given at birth rather than set afterwards**, and that is
     /// the extension this row leaves room for (**D12**): the parameter edit a
-    /// user performs all day arrives later as a `replace_recipe` that rebuilds in
-    /// the same call, not as a widening of a setter written now without one. A
-    /// bare setter would make "a document holding a recipe its solid does not
-    /// match" representable, and that state is exactly what the whole design
-    /// avoids.
+    /// user performs all day arrives as [`Document::replace_recipe`] (task
+    /// `7.3`), which rebuilds in the same call, not as a widening of a setter
+    /// written without one. A bare setter would make "a document holding a
+    /// recipe its solid does not match" representable, and that state is exactly
+    /// what the whole design avoids.
     ///
     /// The element is born with **no solid**: a recipe is not geometry until it
     /// is replayed. [`Document::regenerate_element`] is what builds it, and until
@@ -1260,6 +1262,97 @@ impl Document {
         let tolerance = *self.tolerance();
         let element = self.element_mut(id)?;
         Some(regen::rebuild(element, &profile, topology, &tolerance))
+    }
+
+    /// **The parameter edit** (task `7.3`): swap one derived element's [`Recipe`]
+    /// for `recipe` and rebuild from it, **in the same call**.
+    ///
+    /// This is the extension [`Document::add_derived_element`] was written to
+    /// leave room for, and the reason the recipe arrives at birth rather than
+    /// through a setter: editing a parameter is what a user does to a parametric
+    /// element all day, and until now the only route was delete-and-recreate —
+    /// which spends the [`ElementId`] and with it the element's name, level,
+    /// properties, placement and every relation it takes part in, the whole of
+    /// what `7.0`/`7.1` built regeneration to preserve. Here nothing is removed
+    /// and nothing is re-added: the recipe is swapped through
+    /// [`Element::replace_recipe`], the rebuild runs exactly as
+    /// [`Document::regenerate_element`] composes it, and identity survives
+    /// because identity was never touched.
+    ///
+    /// # The refusal is total
+    ///
+    /// If the new recipe does not build, the element keeps **both** the geometry
+    /// and the recipe it had: [`regen::rebuild`] already leaves the old solid
+    /// attached on failure, and the old recipe — handed back by the swap — is
+    /// restored in place. A half-applied edit (new parameters over an old solid)
+    /// is the state this row exists to make unreachable, because a document in
+    /// that state looks parametric and lies. After any `Some(Err(_))` from this
+    /// call the element is `==` to what it was before it.
+    ///
+    /// The order is chosen so that a refusal settled *before* the element is
+    /// borrowed — an authored element (D25's one-way rule is unweakened: the edit
+    /// refuses it exactly as [`Document::regenerate_element`] does), a dead
+    /// handle, or a profile that does not resolve — costs no swap and no
+    /// [`document_revision`](Document::document_revision) bump, for the same
+    /// reason that method documents: nothing downstream rebuilds for an edit that
+    /// never happened.
+    ///
+    /// # What it deliberately does not do
+    ///
+    /// - **One element, by id** — the same boundary [`Document::regenerate_element`]
+    ///   documents. The multi-feature dependency graph stays ruled out until the
+    ///   single-feature loop is proven.
+    /// - **No `set_provenance`, no recipe on an authored element.** `Some(recipe)`
+    ///   still implies [`Provenance::Derived`]; see [`Element::replace_recipe`].
+    ///
+    /// # Errors
+    ///
+    /// The same two layers as [`Document::regenerate_element`], for the same
+    /// reason: `None` is a dead handle, and every `Some(Err(_))` is a
+    /// [`RegenError`] in that method's order — the element is consulted, then the
+    /// profile, then the rebuild.
+    pub fn replace_recipe(
+        &mut self,
+        id: ElementId,
+        recipe: Recipe,
+        topology: &mut Topology,
+    ) -> Option<Result<SolidId, RegenError>> {
+        let element = self.element(id)?;
+        // The same dispatch `regenerate_element` makes, made here for the same
+        // reason: an authored element has no recipe, so there is no
+        // `ProfileSource` to resolve and nothing to hand `profile_of` at all.
+        if !element.provenance().is_derived() {
+            return Some(Err(RegenError::NotDerived));
+        }
+        if element.recipe().is_none() {
+            return Some(Err(RegenError::NoRecipe));
+        }
+        let profile = match regen::profile_of(self, recipe.profile()) {
+            Ok(profile) => profile,
+            Err(error) => return Some(Err(error)),
+        };
+        let tolerance = *self.tolerance();
+        let element = self.element_mut(id)?;
+        // The swap and the rebuild, in one borrow: the setter hands the old
+        // recipe back precisely so a refusal can restore it without a second
+        // borrow. The `expect` is `debug_assert`ed in spirit — provenance was
+        // checked above and no public mutator changes it — and written as a
+        // restore instead: a recipe that could not be swapped is a recipe that
+        // must not be rebuilt from, and the refusal stays total either way.
+        let previous = element
+            .replace_recipe(recipe)
+            .expect("a derived element accepts a recipe swap");
+        match regen::rebuild(element, &profile, topology, &tolerance) {
+            Ok(solid) => Some(Ok(solid)),
+            Err(error) => {
+                let restored = element.replace_recipe(previous);
+                debug_assert!(
+                    restored.is_some(),
+                    "the recipe just swapped in is a recipe a derived element holds"
+                );
+                Some(Err(error))
+            }
+        }
     }
 
     // -- drawn curves ---------------------------------------------------------
@@ -1818,6 +1911,7 @@ impl Default for Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::ops::extrude::ExtrudeError;
     use crate::kernel::topo::id::FeatureId;
     use crate::kernel::topo::validate_solid;
     use crate::model::element::{Placement, ProfileSource, Provenance};
@@ -3890,6 +3984,297 @@ mod tests {
                 .recipe(),
             Some(&recipe),
             "the recipe did not survive the snapshot"
+        );
+    }
+
+    // -- the parameter edit: swap the recipe and rebuild in one call (`7.3`) ----
+
+    /// **The edit.** A new recipe goes in and the element rebuilds under its own
+    /// id — and *everything* that identifies the object survives, because the
+    /// element was mutated in place rather than removed and re-added: name,
+    /// level, properties, placement, colour, visibility, and every relation it
+    /// takes part in. The geometry is the edit's *output* and moves; the recipe
+    /// is its input and is the other thing that moved. Nothing else did.
+    #[test]
+    fn a_recipe_edit_rebuilds_in_place_and_preserves_everything_else() {
+        let (mut document, recipe) = parametric_bench();
+        let mut topology = Topology::new();
+        let ground = document.add_level(level("Ground", 0.0));
+
+        let wall = document.add_derived_element(ElementClass::Wall, recipe.clone());
+        assert!(document.assign_level(wall, Some(ground)));
+        let opening = document.add_element(ElementClass::Opening);
+        document.void(wall, opening).expect("a wall can be voided");
+        let born = document.element_mut(wall).expect("just added");
+        born.set_name(Some("Party wall".to_string()));
+        born.add_property_set(PropertySet::new("Pset_WallCommon"));
+        born.set_placement(Placement::at(DVec3::new(1.0, 2.0, 0.0)).expect("finite"));
+        born.set_color_override(Some([0x2e, 0x9f, 0x4a, 0xff]));
+        assert!(born.set_visible(false), "visible by default");
+
+        let before = document.element(wall).expect("live").clone();
+        assert_eq!(before.solid(), None, "born with no solid");
+
+        // The edit: same footprint, twice the height.
+        let edited = Recipe::extrusion(FEATURE, recipe.profile(), DVec3::Z * (HEIGHT * 2.0));
+        let solid = document
+            .replace_recipe(wall, edited.clone(), &mut topology)
+            .expect("the handle is live")
+            .expect("a closed ring sweeps");
+
+        let after = document.element(wall).expect("the id still resolves");
+        assert_eq!(document.element_count(), 2, "the edit minted an element");
+        assert_eq!(after.solid(), Some(solid), "the element holds the rebuild");
+        assert_ne!(after.solid(), before.solid(), "the geometry was rebuilt");
+        assert_eq!(after.recipe(), Some(&edited), "the new parameters are held");
+        assert_eq!(after.name(), before.name());
+        assert_eq!(after.class(), before.class());
+        assert_eq!(after.level(), Some(ground), "the level assignment survived");
+        assert_eq!(after.provenance(), Provenance::Derived);
+        assert_eq!(after.property_sets(), before.property_sets());
+        assert_eq!(after.placement(), before.placement());
+        assert_eq!(after.color_override(), before.color_override());
+        assert_eq!(after.visible(), before.visible());
+        assert_eq!(
+            document.host_of(opening),
+            Some(wall),
+            "every relation it takes part in survived"
+        );
+
+        let volume = topology.solid_volume(solid).expect("a live solid");
+        assert!(
+            (volume - VOLUME * 2.0).abs() < 1e-9,
+            "{volume} m^3, expected {}",
+            VOLUME * 2.0
+        );
+        assert!(validate_solid(&topology, solid, document.tolerance()).is_empty());
+        assert!(document.validate().is_empty());
+    }
+
+    /// **A further edit replaces wholesale**, which is what `Derived` means
+    /// carried into the edit: the first edit's solid is freed, exactly one solid
+    /// is live, and the recipe is the second edit's. The id never moved.
+    #[test]
+    fn a_second_edit_replaces_the_first_wholesale() {
+        let (mut document, recipe) = parametric_bench();
+        let mut topology = Topology::new();
+        let wall = document.add_derived_element(ElementClass::Wall, recipe.clone());
+
+        let first_edit = Recipe::extrusion(FEATURE, recipe.profile(), DVec3::Z * 1.5);
+        let first = document
+            .replace_recipe(wall, first_edit, &mut topology)
+            .expect("live")
+            .expect("a closed ring sweeps");
+
+        let second_edit = Recipe::extrusion(FEATURE, recipe.profile(), DVec3::Z * 4.0);
+        let second = document
+            .replace_recipe(wall, second_edit.clone(), &mut topology)
+            .expect("the id survives an edit")
+            .expect("a closed ring sweeps");
+
+        assert_ne!(second, first, "a rebuild reissues the handle");
+        assert!(
+            topology.solid(first).is_none(),
+            "the first edit's solid was freed"
+        );
+        assert_eq!(topology.solids().len(), 1, "an edit leaked a solid");
+        let element = document.element(wall).expect("the id still resolves");
+        assert_eq!(element.solid(), Some(second));
+        assert_eq!(element.recipe(), Some(&second_edit));
+        let volume = topology.solid_volume(second).expect("a live solid");
+        assert!(
+            (volume - VOLUME / HEIGHT * 4.0).abs() < 1e-9,
+            "{volume} m^3"
+        );
+    }
+
+    /// **The refusal is total**: a recipe that does not build leaves the element
+    /// with *both* the geometry and the recipe it had — `==` to what it was, not
+    /// merely the same solid. The half-applied edit (new parameters, old solid)
+    /// is the state this row exists to make unreachable, because that document
+    /// looks parametric and lies.
+    #[test]
+    fn a_refused_edit_keeps_both_the_geometry_and_the_recipe() {
+        let (mut document, recipe) = parametric_bench();
+        let mut topology = Topology::new();
+        let wall = document.add_derived_element(ElementClass::Wall, recipe.clone());
+        let first = document
+            .regenerate_element(wall, &mut topology)
+            .expect("live")
+            .expect("a closed ring sweeps");
+        let before = document.element(wall).expect("live").clone();
+
+        // A zero sweep: `extrude` refuses a sweep shorter than the tolerance at
+        // which two points are one point — the user edited a parameter into an
+        // illegal value.
+        let illegal = Recipe::extrusion(FEATURE, recipe.profile(), DVec3::ZERO);
+        let stamp = document.document_revision();
+        let refused = document
+            .replace_recipe(wall, illegal, &mut topology)
+            .expect("the handle is live")
+            .expect_err("a zero sweep builds nothing");
+        assert_eq!(refused, RegenError::Extrude(ExtrudeError::DegenerateSweep));
+
+        let after = document.element(wall).expect("live");
+        assert_eq!(after, &before, "the element is exactly what it was");
+        assert_eq!(after.recipe(), Some(&recipe), "the old recipe is held");
+        assert_eq!(after.solid(), Some(first), "the old solid is attached");
+        assert!(topology.solid(first).is_some(), "the solid was not freed");
+        assert_eq!(topology.solids().len(), 1, "a refusal left an orphan");
+        assert!(
+            document.document_revision() > stamp,
+            "the edit landed before it was refused, and consumers must see that"
+        );
+
+        // And the element still works: a legal edit after a refused one rebuilds.
+        let legal = Recipe::extrusion(FEATURE, recipe.profile(), DVec3::Z * 3.0);
+        document
+            .replace_recipe(wall, legal, &mut topology)
+            .expect("live")
+            .expect("the element was not poisoned by the refusal");
+    }
+
+    /// The dispatch, in [`Document::regenerate_element`]'s words and for its
+    /// reasons: a dead handle is `None`, geometry the user owns is refused (D25),
+    /// an exploded element is refused on the same grounds, and a derived element
+    /// with no recipe — the version 1 decode — is refused by name. None of them
+    /// swaps anything, and none of them moves the stamp.
+    #[test]
+    fn a_recipe_edit_refuses_what_the_document_cannot_rebuild() {
+        let (mut document, recipe) = parametric_bench();
+        let mut topology = Topology::new();
+
+        // A refusal settled before the borrow changed nothing, so it costs no
+        // stamp: the stamp is captured around each call, since the *setup*
+        // between them mutates the document legitimately.
+        let quiet = |document: &Document, before: u64, what: &str| {
+            assert_eq!(
+                document.document_revision(),
+                before,
+                "{what} was settled before the borrow and moved the stamp"
+            );
+        };
+
+        let ghost = document.add_derived_element(ElementClass::Wall, recipe.clone());
+        assert!(document.remove_element(ghost));
+        let stamp = document.document_revision();
+        assert!(
+            document
+                .replace_recipe(ghost, recipe.clone(), &mut topology)
+                .is_none(),
+            "a stale id must not read as a refusal"
+        );
+        quiet(&document, stamp, "a dead handle");
+
+        let authored = document.add_element(ElementClass::Wall);
+        let stamp = document.document_revision();
+        assert_eq!(
+            document.replace_recipe(authored, recipe.clone(), &mut topology),
+            Some(Err(RegenError::NotDerived))
+        );
+        quiet(&document, stamp, "an authored element");
+        assert_eq!(document.element(authored).expect("live").recipe(), None);
+
+        let exploded = document.add_derived_element(ElementClass::Wall, recipe.clone());
+        assert!(document.element_mut(exploded).expect("live").explode());
+        let stamp = document.document_revision();
+        assert_eq!(
+            document.replace_recipe(exploded, recipe.clone(), &mut topology),
+            Some(Err(RegenError::NotDerived))
+        );
+        quiet(&document, stamp, "an exploded element");
+
+        let mut elements: Arena<Element> = Arena::new();
+        let recipeless = ElementId::new(elements.insert(Element::derived(ElementClass::Wall)));
+        let mut decoded = Document::from_parts(
+            elements,
+            Arena::new(),
+            Arena::new(),
+            Tolerance::default(),
+            Unit::default(),
+            None,
+        );
+        assert_eq!(
+            decoded.replace_recipe(recipeless, recipe.clone(), &mut topology),
+            Some(Err(RegenError::NoRecipe))
+        );
+
+        // A new recipe whose curve is gone is refused before the swap: the old
+        // recipe — which still resolves — is never touched.
+        let wall = document.add_derived_element(ElementClass::Wall, recipe.clone());
+        let gone = document.add_curve(
+            DrawnCurve::closed_polyline(rectangle(), document.tolerance()).expect("a ring"),
+        );
+        assert!(document.remove_curve(gone));
+        let stamp = document.document_revision();
+        let dangling = Recipe::extrusion(FEATURE, ProfileSource::Curve { outer: gone }, DVec3::Z);
+        assert_eq!(
+            document.replace_recipe(wall, dangling, &mut topology),
+            Some(Err(RegenError::MissingCurve(gone)))
+        );
+        quiet(&document, stamp, "a recipe whose curve is gone");
+        assert_eq!(
+            document.element(wall).expect("live").recipe(),
+            Some(&recipe),
+            "the refusal reached the element anyway"
+        );
+
+        assert_eq!(topology.solids().len(), 0, "a refusal built something");
+        assert_eq!(
+            topology.topology_revision(),
+            0,
+            "a refusal touched the arena"
+        );
+    }
+
+    /// **An undo snapshot restores the old parameters** — the guarantee the whole
+    /// composition exists to give: `1.2` records one snapshot per completed
+    /// command, so the edit being a single landed mutation is what makes Ctrl-Z
+    /// take back the *whole* edit (recipe and rebuild together) rather than half
+    /// of it.
+    #[test]
+    fn an_undo_snapshot_restores_the_old_parameters() {
+        let (mut document, recipe) = parametric_bench();
+        let mut topology = Topology::new();
+        let wall = document.add_derived_element(ElementClass::Wall, recipe.clone());
+
+        let snapshot = document.clone();
+        let edited = Recipe::extrusion(FEATURE, recipe.profile(), DVec3::Z * 6.0);
+        document
+            .replace_recipe(wall, edited, &mut topology)
+            .expect("live")
+            .expect("a closed ring sweeps");
+        assert_ne!(document, snapshot, "the edit is visible to a snapshot");
+
+        // Restoring is a whole-document assignment (`command::history`): the
+        // snapshot holds the old recipe, and its element is `==` to the one the
+        // edit was asked of.
+        let mut restored = snapshot.clone();
+        assert_eq!(
+            restored
+                .element(wall)
+                .expect("the handle resolves in the snapshot")
+                .recipe(),
+            Some(&recipe),
+            "the snapshot holds the old parameters"
+        );
+        // And the restored document still regenerates from them.
+        restored
+            .regenerate_element(wall, &mut topology)
+            .expect("live")
+            .expect("the old recipe still sweeps");
+        let volume = topology
+            .solid_volume(
+                restored
+                    .element(wall)
+                    .expect("live")
+                    .solid()
+                    .expect("rebuilt"),
+            )
+            .expect("a live solid");
+        assert!(
+            (volume - VOLUME).abs() < 1e-9,
+            "{volume} m^3, expected {VOLUME}"
         );
     }
 }

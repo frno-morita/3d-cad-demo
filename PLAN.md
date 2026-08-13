@@ -2000,6 +2000,22 @@ registry, `wasm_api` surface) stays unfiled on purpose: it would own
 hold, and three dependency edges invented to satisfy the overlap rule would
 serialise four agents for a file-locking reason rather than a real one.
 
+- [x] `7.3` `Document::replace_recipe` — the parameter edit, swapping the
+      recipe and rebuilding in the same call — done 2026-08-13
+
+One call, and the refusal is **total**: the profile of the *new* recipe is
+resolved before the element is borrowed (the same order `regenerate_element`
+runs `profile_of` then `rebuild`, and for the same borrow reason), the swap
+happens through `Element::replace_recipe` — `pub(super)`, handing the old recipe
+back — and a failed rebuild restores it in place, so after any `Err` the element
+is `==` to what it was, **both** fields. A half-applied edit is unreachable, and
+an undo snapshot taken before the edit restores the old parameters, because the
+edit is one landed mutation and `1.2` snapshots the whole document. D25 is
+unweakened: an authored element is refused as `NotDerived` exactly as
+`regenerate_element` refuses it, and an edit attempted on one stores nothing.
+The command surface that drives this from a keystroke remains the further row
+the paragraph above describes.
+
 - [x] `7.2` a derived element's `Recipe` survives a save, inside the **P6**
       window — done 2026-08-12
 

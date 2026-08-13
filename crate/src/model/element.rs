@@ -698,9 +698,10 @@ impl Element {
     /// **Editing** a parameter — the thing a user does to a parametric element all
     /// day — is not blocked by that and does not belong here: it replaces the
     /// element's recipe wholesale, which is a `Document`-level command with an undo
-    /// snapshot around it, not a mutation this type can validate. The row that adds
-    /// it adds the setter with the rebuild in the same breath, so a document can
-    /// never hold a recipe its solid does not match.
+    /// snapshot around it, not a mutation this type can validate. Task `7.3` adds
+    /// it as [`Document::replace_recipe`], over this type's
+    /// [`Element::replace_recipe`] — the setter with the rebuild in the same
+    /// breath, so a document can never hold a recipe its solid does not match.
     pub fn derived_from(class: ElementClass, recipe: Recipe) -> Self {
         let mut element = Self::with_provenance(class, Provenance::Derived);
         element.recipe = Some(recipe);
@@ -817,6 +818,40 @@ impl Element {
     /// avoid.
     pub const fn recipe(&self) -> Option<&Recipe> {
         self.recipe.as_ref()
+    }
+
+    /// **The parameter edit's write path** (task `7.3`): swap this element's
+    /// [`Recipe`] for `recipe`, returning the one it replaced.
+    ///
+    /// This is the setter [`Element::derived_from`]'s documentation reserves —
+    /// "the row that adds it adds the setter with the rebuild in the same breath"
+    /// — and the breath is [`Document::replace_recipe`], the only caller: it
+    /// replays the new recipe against the document and puts the old one back
+    /// itself when the rebuild refuses, so a document can never hold a recipe its
+    /// solid does not match. A *bare* setter — one without the rebuild beside it —
+    /// is precisely the design this type was written to rule out, so nothing here
+    /// checks or rebuilds anything: that composition cannot be written at this
+    /// level (an element cannot be handed its own document mutably), and the
+    /// visibility below is what keeps it from being written anywhere else.
+    ///
+    /// `bool` rather than a richer refusal, on [`Element::set_derived_solid`]'s
+    /// precedent and for its reason: the one caller establishes the element is
+    /// derived before it gets here — a recipe implies one, and an authored element
+    /// or an exploded one is refused at the document in the same words
+    /// [`regen::rebuild`](super::regen::rebuild) uses — so the `false` is a guard,
+    /// not a diagnostic. Returning the old recipe is what makes the refusal
+    /// *total* without a second mutable borrow of the element: the caller holds it
+    /// and restores it in place, so the element an edit was refused on is `==` to
+    /// the one it was asked of, both fields.
+    ///
+    /// `pub(super)` and no wider, for D25's reason stated on
+    /// [`Element::set_derived_solid`]: the refusal is worth nothing if any caller
+    /// outside the model can claim to be an edit.
+    pub(super) fn replace_recipe(&mut self, recipe: Recipe) -> Option<Recipe> {
+        if !self.provenance.is_derived() {
+            return None;
+        }
+        self.recipe.replace(recipe)
     }
 
     /// **Regeneration's write path**: attach the solid a replay of this element's
@@ -1687,6 +1722,58 @@ mod tests {
         assert!(parametric.explode());
         assert!(!parametric.set_derived_solid(first));
         assert_eq!(parametric.solid(), Some(second), "the refusal wrote anyway");
+    }
+
+    /// **The edit's setter swaps the recipe and hands the old one back**, which
+    /// is what lets the one caller restore it in place when the rebuild refuses
+    /// (`7.3`). The element stays derived, the solid it may carry is untouched —
+    /// swapping the parameters is not swapping the geometry, which is the rebuild
+    /// beside this call — and nothing else moves.
+    #[test]
+    fn replace_recipe_swaps_the_recipe_and_returns_the_old_one() {
+        use crate::kernel::topo::id::FeatureId;
+
+        let (_document, recipe) = a_recipe();
+        let edited = Recipe::extrusion(FeatureId::new(4), recipe.profile(), DVec3::Z * 3.5);
+        let (solid, _) = two_solids();
+
+        let mut wall = Element::derived_from(ElementClass::Wall, recipe.clone());
+        assert!(wall.set_derived_solid(solid), "regeneration's write path");
+        wall.set_name(Some("Party wall".to_string()));
+
+        assert_eq!(wall.replace_recipe(edited.clone()), Some(recipe.clone()));
+        assert_eq!(wall.recipe(), Some(&edited), "the new parameters are held");
+        assert_eq!(wall.solid(), Some(solid), "the geometry was not the edit");
+        assert_eq!(wall.provenance(), Provenance::Derived);
+        assert_eq!(wall.name(), Some("Party wall"));
+
+        // And restoring the old one is the same call the other way, which is
+        // exactly what the document does when a rebuild refuses.
+        assert_eq!(wall.replace_recipe(recipe.clone()), Some(edited));
+        assert_eq!(wall.recipe(), Some(&recipe));
+    }
+
+    /// **A recipe implies a derived element, so the setter refuses an authored
+    /// one exactly as the rebuild does** (D25): no recipe is stored, and the
+    /// element is unchanged. The refusal is the guard, not the diagnostic — the
+    /// document names the refusal before it ever gets here.
+    #[test]
+    fn replace_recipe_refuses_an_authored_element() {
+        let (_document, recipe) = a_recipe();
+
+        let mut authored = Element::new(ElementClass::Wall);
+        let before = authored.clone();
+        assert_eq!(authored.replace_recipe(recipe.clone()), None);
+        assert_eq!(authored.recipe(), None, "the refusal stored anyway");
+        assert_eq!(authored, before);
+
+        // Exploding is the exit, and it closes this door with the rest: an
+        // exploded element refuses on the same grounds an authored one does.
+        let mut exploded = Element::derived_from(ElementClass::Wall, recipe.clone());
+        assert!(exploded.explode());
+        let before = exploded.clone();
+        assert_eq!(exploded.replace_recipe(recipe), None);
+        assert_eq!(exploded, before);
     }
 
     /// A recipe is part of the element in the `PartialEq` sense, so `1.2`'s undo
