@@ -2571,6 +2571,18 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       work; the `crate::bench::` absolute path (never a sibling `bench::`) is
       load-bearing — a relative path names a second, distinct `Row` type under
       the driver that its `Vec<bench::Row>` cannot hold.
+- [x] `TOOL-135` — `classify` never answers `Site`, pinned as a tested
+      invariant. **Done 2026-08-13** (`substorm.20260813-230056-b1a`): the
+      decision is **never** — a plan footprint swept along `+Z` cannot be
+      terrain, and imported ground arrives as a `Site` element minted
+      directly by `F9d`'s DEM import, so no third measurement is added.
+      A terrain-shaped sweep (the 1 km grid case) honestly classifies
+      `Slab`; `Site` stays reachable for authored geometry only through
+      `Class=Site`. Pinned in
+      `crate/src/command/tools/mint.rs#no_footprint_ever_classifies_as_site`
+      — the sweep covers the shapes the heuristic could be accused of
+      misreading — with the reasoning in `classify`'s doc so the absence of
+      `Site` in its body reads as a decision, not a gap.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 

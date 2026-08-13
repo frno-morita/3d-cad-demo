@@ -369,6 +369,16 @@ const WALL_SLENDERNESS: f64 = 4.0;
 /// the class for "anything unclassified" precisely so that nothing has to invent
 /// one. A user who disagrees types `Class=`.
 ///
+/// **[`ElementClass::Site`] is a non-answer here, deliberately (TOOL-135).**
+/// Two footprints measure as "flat" and so does a terrain grid, so a DEM-shaped
+/// sweep would classify `Slab` — but no sweep this function ever sees *is*
+/// terrain: [`mint_extrusion`] sweeps a plan footprint along `+Z`, which cannot
+/// produce a varying surface, and imported ground arrives as a `Site` element
+/// minted directly by `F9d`'s DEM import, never through this heuristic. The
+/// class stays reachable for authoring only as an explicit `Class=Site`
+/// override. A test pins the invariant so the absence of `Site` in this body
+/// reads as a decision, not a gap.
+///
 /// **D12 — this is the seam Phase 7's element types replace.** It is one named
 /// function taking measurements and returning a class, so replacing a guess with
 /// a chosen wall type is one edit, and `Column` and `Beam` — the two classes a
@@ -873,6 +883,59 @@ mod tests {
         // A square-plan prism: a column, which this rule declines to guess.
         assert_eq!(classify(&square(0.3), 3.0), ElementClass::Generic);
         assert_eq!(classify(&square(1.0), 1.0), ElementClass::Generic);
+    }
+
+    /// TOOL-135's pinned decision: no footprint swept by `mint_extrusion` is
+    /// ever `Site`. A plan footprint swept along `+Z` cannot be terrain —
+    /// terrain arrives as a `Site` element minted directly by `F9d`'s DEM
+    /// import — so `classify` answers `Slab` for a DEM-shaped grid and that is
+    /// correct, not a gap. `Site` remains reachable for authored geometry only
+    /// as an explicit `Class=Site` override. The sweep here covers the shapes
+    /// the heuristic could ever be accused of misreading, including the large
+    /// flat grid a terrain most resembles.
+    #[test]
+    fn no_footprint_ever_classifies_as_site() {
+        // The terrain-shaped case: a 1 km grid swept 50 m is "flat", and the
+        // honest answer is Slab — it is not imported ground.
+        assert_eq!(
+            classify(&square(1000.0), 50.0),
+            ElementClass::Slab,
+            "terrain-shaped, but authored: Slab, not Site"
+        );
+        for thickness in [0.01, 0.05, 0.2, 1.0, 3.0, 50.0] {
+            for length in [0.01, 0.05, 0.2, 1.0, 5.0, 20.0, 1000.0] {
+                for height in [0.01, 0.05, 0.2, 1.0, 3.0, 12.0, -3.0] {
+                    let class = classify(&rectangle(length, thickness, 0.0, 0.3), height);
+                    assert_ne!(
+                        class,
+                        ElementClass::Site,
+                        "{length} x {thickness} x {height}"
+                    );
+                }
+            }
+        }
+        // Degenerate footprints take the early exit, which is also not Site.
+        assert_ne!(classify(&[], 3.0), ElementClass::Site);
+        assert_ne!(classify(&[DVec3::ZERO, DVec3::X], 3.0), ElementClass::Site);
+
+        // ...but the override can still name it, so the class is never
+        // unreachable: `Class=Site` mints a Site element from an authored
+        // sweep when the user insists.
+        let mut bench = Bench::default();
+        let mut options = ElementOptions::default();
+        options.set("Class", Some("Site"));
+        let id = mint_extrusion(&mut bench.workspace(), &square(4.0), 0.2, &options)
+            .expect("a square sweeps");
+        assert_eq!(
+            bench
+                .state
+                .document
+                .element(id)
+                .expect("just minted")
+                .class(),
+            ElementClass::Site,
+            "Class=Site reaches Site explicitly"
+        );
     }
 
     /// The same wall drawn at any angle is the same wall. A bounding-box rule
