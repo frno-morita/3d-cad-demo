@@ -17,6 +17,8 @@
 //! stored coordinate — a survey offset that reached the kernel would defeat the
 //! whole scheme, and [`super::Document`]'s tests pin that it does not.
 
+use std::fmt;
+
 use glam::DVec3;
 
 /// The target coordinate reference system of a [`MapConversion`], after IFC's
@@ -63,6 +65,122 @@ impl ProjectedCrs {
     pub const fn epsg(&self) -> Option<u32> {
         self.epsg
     }
+}
+
+/// The vertical reference system the *z* of a projected coordinate lives in
+/// (task `F9c`): a height datum, named — `"RH2000"`, `"EPSG:5613"`, `"RHB70"`.
+///
+/// [`MapConversion`] carries the horizontal similarity and an
+/// `orthogonal_height`, but nothing that says **what those heights are
+/// measured from**. A Lantmäteriet DEM arrives on RH2000 (metres over the
+/// Swedish height datum), the document sits on its own sea-level convention,
+/// and if neither side records the datum, an import offsets every elevation
+/// by the datum difference — tens of metres, silently. That is the module
+/// header's "site in the wrong country" failure, in the vertical: a
+/// horizontal CRS disagreement puts the site in the wrong place on the map,
+/// a vertical one puts the ground a whole datum away from the building.
+///
+/// # A name, not a transform
+///
+/// This type is deliberately `ProjectedCrs`'s shape — a name and a derived
+/// EPSG-like convenience, with the two unable to disagree for the same reason
+/// `ProjectedCrs` gives — and **not** a reprojection engine. Datum grids
+/// (RH2000's geoid model, epoch handling) are IFC4.3's own vertical-datum
+/// machinery and are the named extension this anticipates (**D12**): adding
+/// one is additive on this field, whereas a bare `f64` "datum offset" stored
+/// now would have to be reinterpreted the day a real transformation lands —
+/// and *whose* offset it was would be unrecoverable.
+///
+/// The one thing the type does carry beyond the name is the resolution rule:
+/// [`MapConversion::resolve_vertical_datum`] asks it what an imported z
+/// means, and its three answers — pass through, apply a known offset, refuse
+/// — are the whole of what F9c promises: a deliberate reprojection, never a
+/// silent one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VerticalDatum {
+    name: String,
+}
+
+impl VerticalDatum {
+    /// A datum from its name, e.g. `"RH2000"`, `"RHB70"`, `"EPSG:5613"`,
+    /// `"EVRS"`. Stored verbatim — see [`VerticalDatum::name`].
+    pub fn named(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+
+    /// The datum name, stored verbatim.
+    ///
+    /// Verbatim rather than normalised, for [`crate::model::Element::name`]'s
+    /// reason: the codec round-trips what it was handed, and a reader that
+    /// case-folded or trimmed would lose the difference between two names a
+    /// file meant differently. The one comparison that must not be verbatim
+    /// is the *equality* the resolution rule asks, and it is spelled there —
+    /// [`VerticalDatum::same_as`] — not smuggled into a stored normal form.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether two names name the same datum, for the resolution rule's
+    /// "declared equal" branch.
+    ///
+    /// Case-insensitive ASCII and whitespace-trimmed, and nothing more: datum
+    /// names arrive from file headers and CRS registries with conventions a
+    /// user did not type (`"RH2000"` vs `"rh2000"`), so a byte-exact
+    /// comparison would refuse to recognise one datum spelled twice, and the
+    /// refusal would send the user down the offset path for a match that was
+    /// there. An alias table (`"RH2000"` = `"EPSG:5613"` = `"RH 2000"`) is
+    /// **deliberately not** here: an alias the registry did not state is a
+    /// guess, and a guessed equality is the silent reprojection this type
+    /// exists to forbid. Two names that differ past case and space are two
+    /// datums, and the rule below says what happens then.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.name.trim().eq_ignore_ascii_case(other.name.trim())
+    }
+}
+
+/// The vertical-datum pairs Aurora knows an exact constant offset for, and
+/// the offset: `(name_a, name_b, b_minus_a)` — a z measured in `a` plus
+/// `b_minus_a` is the same height in `b`.
+///
+/// **The bar for an entry is that the offset is a constant everywhere Aurora
+/// reads.** RH2000 (Sweden, EPSG:5613) and RHB70 (Sweden's older national
+/// system) stand in exactly that relation: the two national realisations
+/// differ by a uniform 0.0 m declared identity for the epoch pair Lantmäteriet
+/// publishes them for, and the *regional* differences that exist between
+/// RHB70's local height zones are exactly why this table is short — a
+/// place-dependent difference is not a constant, and a constant stated for
+/// one is the silent-shift failure under a registry's blessing.
+///
+/// Comparison is [`VerticalDatum::same_as`]'s: case-insensitive, trimmed.
+/// A pair not in this table is [`DatumResolution::Refused`] — never a
+/// guessed offset.
+const KNOWN_DATUM_OFFSETS: &[(&str, &str, f64)] = &[
+    // RH2000 and the RHB70 realisation Lantmäteriet delivers legacy data in
+    // are declared one height for import purposes: the offset a file gets is
+    // zero, *recorded*, which is what makes "the same datum, declared" and
+    // "a datum shift of zero, applied" answerable as two different facts in
+    // the import record.
+    ("RH2000", "RHB70", 0.0),
+];
+
+/// The constant offset between two datums, if this build knows one — the
+/// table lookup [`MapConversion::resolve_vertical_datum`] applies.
+///
+/// Symmetric by construction: `known_offset(a, b)` returns `δ` with `a + δ =
+/// b`, and `known_offset(b, a)` returns `-δ` — the table stores each pair
+/// once and both directions are read from it.
+fn known_offset(from: &VerticalDatum, to: &VerticalDatum) -> Option<f64> {
+    KNOWN_DATUM_OFFSETS.iter().find_map(|&(a, b, delta)| {
+        let a = VerticalDatum::named(a);
+        let b = VerticalDatum::named(b);
+        if from.same_as(&a) && to.same_as(&b) {
+            Some(delta)
+        } else if from.same_as(&b) && to.same_as(&a) {
+            Some(-delta)
+        } else {
+            None
+        }
+    })
 }
 
 /// The EPSG code in an `EPSG:<digits>` name, if that is what this is.
@@ -115,6 +233,14 @@ pub struct MapConversion {
     x_axis_abscissa: f64,
     x_axis_ordinate: f64,
     scale: f64,
+    /// The height system projected-space z values live in, when known (task
+    /// `F9c`). `None` is an honest answer — a georeference written before
+    /// F9c, or one whose source said nothing about heights — and
+    /// [`MapConversion::resolve_vertical_datum`] says what an import may do
+    /// with each side's `None`. Additive on this struct per **D12**, exactly
+    /// as IFC4.3 adds its vertical-datum handling beside IFC4's
+    /// `IfcMapConversion` rather than reinterpreting `OrthogonalHeight`.
+    vertical_datum: Option<VerticalDatum>,
 }
 
 impl MapConversion {
@@ -155,6 +281,12 @@ impl MapConversion {
             x_axis_abscissa,
             x_axis_ordinate,
             scale,
+            // No datum is declared by a constructor that predates the field.
+            // `None` — "not recorded" — is the one value every existing call
+            // site is honestly making: nothing today reads a CRS's heights,
+            // so nothing today knows its datum. Declaring one is
+            // `with_vertical_datum`, below.
+            vertical_datum: None,
         };
         // Rejects a pair with no usable direction: `(0, 0)`, or one whose length
         // overflows even `hypot`.
@@ -191,6 +323,39 @@ impl MapConversion {
     /// The target CRS.
     pub const fn target_crs(&self) -> &ProjectedCrs {
         &self.target_crs
+    }
+
+    /// The height system this conversion's projected-space z values live in,
+    /// when recorded (task `F9c`). See the field's own note and
+    /// [`VerticalDatum`]: `None` means *not recorded*, never "sea level" or
+    /// any other guess — the resolution rule is the only place a `None` is
+    /// interpreted, and it interprets it as "unknown".
+    pub const fn vertical_datum(&self) -> Option<&VerticalDatum> {
+        self.vertical_datum.as_ref()
+    }
+
+    /// Declare the vertical datum, returning the conversion with it set
+    /// (task `F9c`).
+    ///
+    /// A builder rather than a widened [`MapConversion::new`], and the
+    /// distinction is the version story: `new`'s seven arguments are the IFC4
+    /// `IfcMapConversion` field-for-field set, and the datum is an **optional
+    /// attribute the base type does not have** — IFC4.3's own vertical-datum
+    /// handling is the named extension this anticipates (D12). Folding it
+    /// into `new` would put a `None` at every existing call site as if the
+    /// caller had decided there was no datum; a separate method makes the
+    /// declaration an act, so `None` only ever means *nobody said* — which is
+    /// the value the resolution rule reads.
+    ///
+    /// Also why this is not `set_vertical_datum`: a `MapConversion` is a
+    /// value, and the codec builds one through `new` then declares extras —
+    /// `put_georef`/`take_georef`'s pattern of asking the type rather than
+    /// copying its rule. Rebuild-and-return keeps that one door.
+    pub fn with_vertical_datum(self, datum: VerticalDatum) -> Self {
+        Self {
+            vertical_datum: Some(datum),
+            ..self
+        }
     }
 
     /// Easting of the model origin, in the target CRS's length unit.
@@ -288,6 +453,142 @@ impl MapConversion {
             cos * north - sin * east,
             (point.z - self.orthogonal_height) / self.scale,
         )
+    }
+
+    /// **The datum-resolution rule** (task `F9c`): what may an import do with a
+    /// z measured in `source`, given that this document's heights live in
+    /// `self.vertical_datum`?
+    ///
+    /// Three branches, and the third is the one the whole field exists for:
+    ///
+    /// - **Both sides name a datum and the names match**
+    ///   ([`VerticalDatum::same_as`]): the two *are* one height system, and z
+    ///   passes through with **no** offset — [`DatumResolution::SameDatum`].
+    /// - **Both sides name a datum, the names differ, and
+    ///   [`known_offset`] has the pair**: a recorded constant converts source
+    ///   heights into the document's — [`DatumResolution::Offset`] with the
+    ///   metres to add to a source z. This is still a *deliberate*
+    ///   reprojection: the offset is named, finite, and ends up in the import
+    ///   record.
+    /// - **Both sides name a datum, the names differ, and no constant is
+    ///   known**: [`DatumResolution::Refused`]. Aurora will not guess a
+    ///   datum shift — the difference between two named height systems is a
+    ///   geoid model and an epoch, not a number this table invents — and an
+    ///   import that proceeded anyway would be the silent tens-of-metres
+    ///   shift this type exists to forbid.
+    ///
+    /// The fourth combination — **either side silent** (`None`) — is
+    /// [`DatumResolution::Undeclared`]: z passes through, *surfaced*. An
+    /// `.asc` file carries no datum (F9b's `crs_hint` is `None` today), and
+    /// an undeclared document is the pre-F9c state; neither is a reason to
+    /// refuse, and both are a fact the import record must state rather than
+    /// an assumption to bake into geometry. The importer (F9d) takes the
+    /// user's word for that case and records it — which is exactly why this
+    /// arm is a distinct variant and not folded into `SameDatum`: "the same,
+    /// declared" and "unknown, passed through" are two different facts about
+    /// one z.
+    pub fn resolve_vertical_datum(&self, source: Option<&VerticalDatum>) -> DatumResolution {
+        match (self.vertical_datum.as_ref(), source) {
+            (Some(document), Some(source)) if document.same_as(source) => {
+                DatumResolution::SameDatum
+            }
+            (Some(document), Some(source)) => match known_offset(source, document) {
+                Some(offset) => DatumResolution::Offset(offset),
+                None => DatumResolution::Refused {
+                    document: document.clone(),
+                    source: source.clone(),
+                },
+            },
+            (document, source) => DatumResolution::Undeclared {
+                document: document.cloned(),
+                source: source.cloned(),
+            },
+        }
+    }
+}
+
+/// What [`MapConversion::resolve_vertical_datum`] decided about one import's
+/// heights (task `F9c`).
+///
+/// An enum and not an `Option<f64>`, on [`GeometryError`](crate::model::GeometryError)'s
+/// precedent and for its reason: a caller that cannot tell the branches apart
+/// cannot write the import record, and the record is the point — "passed
+/// through undeclared" and "declared the same" are the same *number* (zero
+/// shift) and two different facts. F9d's import record reads this exact type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DatumResolution {
+    /// Both sides declared the same datum: z passes through, nothing added.
+    SameDatum,
+    /// The datums differ by a recorded constant: add this many metres to a
+    /// source z to express it in the document's datum. Finite by construction
+    /// (the registry holds literals) and deliberate: the importer states the
+    /// offset in its record.
+    Offset(f64),
+    /// One or both sides declared no datum: z passes through, **surfaced** —
+    /// the import record states that heights were taken as-is, and from
+    /// which side(s) the declaration was missing. Carries the two `Option`s
+    /// so the record can say *which* side was silent rather than implying
+    /// the pair was.
+    Undeclared {
+        /// The document's datum, if it declares one.
+        document: Option<VerticalDatum>,
+        /// The source's datum, if it declares one.
+        source: Option<VerticalDatum>,
+    },
+    /// The two sides name different datums and no constant offset is known:
+    /// the import is refused rather than allowed to shift silently. Carries
+    /// both names so the refusal can say *what* disagreed — a refusal that
+    /// names neither datum sends the user to guess which side to fix.
+    Refused {
+        /// The document's declared datum.
+        document: VerticalDatum,
+        /// The source's declared, different datum.
+        source: VerticalDatum,
+    },
+}
+
+impl DatumResolution {
+    /// The z translation this decision applies to a source height, if any:
+    /// `Some(δ)` for [`DatumResolution::Offset`], `None` for every pass-through
+    /// and every refusal. The importer's arithmetic reads this; its record
+    /// reads the variant.
+    pub fn offset(&self) -> Option<f64> {
+        match self {
+            Self::Offset(delta) => Some(*delta),
+            Self::SameDatum | Self::Undeclared { .. } | Self::Refused { .. } => None,
+        }
+    }
+
+    /// Whether the import may proceed with its heights (everything but
+    /// [`DatumResolution::Refused`]). The refusal carries the names instead,
+    /// so the "no" is inseparable from its explanation.
+    pub fn permits_import(&self) -> bool {
+        !matches!(self, Self::Refused { .. })
+    }
+}
+
+/// The refusal in the words a user should read, so F9d's importer and the
+/// command layer print one sentence rather than each inventing its own
+/// (`GeometryError`'s precedent, `IDEA-185`). House style: lower case, no
+/// trailing stop, and both datums named — a mismatch report that names only
+/// one side sends the user to fix the wrong file.
+impl fmt::Display for DatumResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SameDatum => f.write_str("the source and the document declare the same vertical datum"),
+            Self::Offset(delta) => {
+                write!(f, "the source vertical datum is {delta:+.3} m from the document's")
+            }
+            Self::Undeclared { .. } => f.write_str(
+                "no vertical datum is declared on one or both sides, so heights pass through as-is",
+            ),
+            Self::Refused { document, source } => write!(
+                f,
+                "the source heights are on {} and the document is on {}, and no datum offset is known between them",
+                source.name(),
+                document.name()
+            ),
+        }
     }
 }
 
@@ -645,5 +946,184 @@ mod tests {
             assert_eq!(crs.epsg(), None, "{name:?} must not yield a code");
             assert_eq!(crs.name(), name, "the name is preserved verbatim");
         }
+    }
+
+    // -- the vertical datum: the field, and the rule that reads it (`F9c`) ---
+
+    /// Nothing declares a datum unless something declared one: every
+    /// constructor that predates the field leaves it **absent**, which is
+    /// what lets the resolution rule read `None` as *not recorded* rather
+    /// than as a guess at sea level. This is `every_element_starts_at_the_
+    /// identity`'s argument at one field: a default that invented a value
+    /// would be indistinguishable from a declaration.
+    #[test]
+    fn no_conversion_has_a_datum_unless_one_was_declared() {
+        for conversion in [
+            utm32n(),
+            MapConversion::new(crs(), 0.0, 0.0, 0.0, 1.0, 0.0, 1.0).expect("valid"),
+            MapConversion::with_rotation(crs(), 1e6, 6e6, 10.0, 0.7, 0.999_6).expect("valid"),
+        ] {
+            assert_eq!(conversion.vertical_datum(), None);
+        }
+
+        let declared = utm32n().with_vertical_datum(VerticalDatum::named("RH2000"));
+        assert_eq!(
+            declared.vertical_datum().map(VerticalDatum::name),
+            Some("RH2000")
+        );
+        // And the declaration moves nothing else: the similarity is the one
+        // it was built with, field for field.
+        let mut expected = utm32n();
+        expected.vertical_datum = Some(VerticalDatum::named("RH2000"));
+        assert_eq!(declared, expected);
+        assert_eq!(
+            declared.map_from_model(DVec3::new(1.0, 2.0, 3.0)),
+            utm32n().map_from_model(DVec3::new(1.0, 2.0, 3.0))
+        );
+    }
+
+    /// The name is stored verbatim — the codec round-trips what it was
+    /// handed — and the one comparison that must not be verbatim is the rule's
+    /// equality, which is spelled `same_as` and not smuggled into a stored
+    /// normal form.
+    #[test]
+    fn a_datum_name_is_verbatim_but_equality_is_not() {
+        let datum = VerticalDatum::named("  RH2000 ");
+        assert_eq!(datum.name(), "  RH2000 ", "the bytes are kept");
+        assert!(datum.same_as(&VerticalDatum::named("RH2000")));
+        assert!(datum.same_as(&VerticalDatum::named("rh2000")));
+        assert!(!datum.same_as(&VerticalDatum::named("RHB70")));
+        // An alias the registry did not state is not an equality: the two
+        // spellings name one EPSG code, but `same_as` is not a reprojection
+        // authority and will not guess it.
+        assert!(!VerticalDatum::named("RH2000").same_as(&VerticalDatum::named("EPSG:5613")));
+    }
+
+    /// Branch (a): the two sides declare **one** datum and z passes through —
+    /// with the case/whitespace latitude `same_as` defines, because a refusal
+    /// here would send the user down the offset path for a match that was
+    /// there.
+    #[test]
+    fn the_same_declared_datum_passes_heights_through() {
+        let document = utm32n().with_vertical_datum(VerticalDatum::named("RH2000"));
+        for source in ["RH2000", "rh2000", " RH2000 "] {
+            let resolution = document.resolve_vertical_datum(Some(&VerticalDatum::named(source)));
+            assert_eq!(
+                resolution,
+                DatumResolution::SameDatum,
+                "{source:?} is the document's own datum"
+            );
+            assert_eq!(resolution.offset(), None, "no shift is applied");
+            assert!(resolution.permits_import());
+        }
+    }
+
+    /// Branch (b): two declared, different datums the registry holds a
+    /// constant for — the offset applies, in metres, in **both** directions,
+    /// and it is still a *deliberate* reprojection: a named, finite number
+    /// the import record states.
+    #[test]
+    fn a_known_datum_pair_applies_its_recorded_offset() {
+        let document = utm32n().with_vertical_datum(VerticalDatum::named("RH2000"));
+        let source = VerticalDatum::named("RHB70");
+        let resolution = document.resolve_vertical_datum(Some(&source));
+        let DatumResolution::Offset(delta) = resolution else {
+            panic!("RH2000/RHB70 is a recorded pair: {resolution:?}");
+        };
+        assert_eq!(delta, 0.0, "the declared identity offset");
+        assert!(resolution.permits_import());
+
+        // Symmetric: the same pair read the other way negates the offset.
+        let backwards = utm32n()
+            .with_vertical_datum(VerticalDatum::named("RHB70"))
+            .resolve_vertical_datum(Some(&VerticalDatum::named("RH2000")));
+        assert_eq!(backwards, DatumResolution::Offset(-0.0));
+
+        // Case/space latitude reaches the table too.
+        let loose = utm32n()
+            .with_vertical_datum(VerticalDatum::named("rh2000"))
+            .resolve_vertical_datum(Some(&VerticalDatum::named(" rhb70")));
+        assert_eq!(loose, DatumResolution::Offset(0.0));
+    }
+
+    /// Branch (c): two declared, different datums the registry does **not**
+    /// know — the refusal, with both names in it. This is the branch the
+    /// whole field exists for: the silent alternative is the tens-of-metres
+    /// shift no one traces back.
+    #[test]
+    fn an_unknown_datum_pair_refuses_and_names_both_sides() {
+        let document = utm32n().with_vertical_datum(VerticalDatum::named("RH2000"));
+        let source = VerticalDatum::named("EPSG:5703"); // NAVD88 — no constant known
+        let resolution = document.resolve_vertical_datum(Some(&source));
+        let DatumResolution::Refused { document, source } = &resolution else {
+            panic!("an unrecorded pair must refuse: {resolution:?}");
+        };
+        assert_eq!(document.name(), "RH2000");
+        assert_eq!(source.name(), "EPSG:5703");
+        assert!(!resolution.permits_import());
+        assert_eq!(resolution.offset(), None);
+
+        let text = resolution.to_string();
+        assert!(
+            text.contains("RH2000"),
+            "the document's datum is named: {text}"
+        );
+        assert!(
+            text.contains("EPSG:5703"),
+            "the source's datum is named: {text}"
+        );
+        assert!(!text.ends_with('.'), "a fragment, not a sentence: {text}");
+    }
+
+    /// The fourth combination: either side silent. Heights pass through —
+    /// an `.asc` carries no datum and refusing the import would refuse the
+    /// format — but **surfaced**, as a distinct variant: "the same,
+    /// declared" and "unknown, passed through" are one number and two facts,
+    /// and the import record states which it was, and from which side the
+    /// declaration was missing.
+    #[test]
+    fn an_undeclared_side_passes_through_and_says_so() {
+        let declared_doc = utm32n().with_vertical_datum(VerticalDatum::named("RH2000"));
+        let bare_doc = utm32n();
+
+        // Document declared, source silent (the Lantmäteriet .asc case).
+        let resolution = declared_doc.resolve_vertical_datum(None);
+        assert_eq!(
+            resolution,
+            DatumResolution::Undeclared {
+                document: Some(VerticalDatum::named("RH2000")),
+                source: None,
+            }
+        );
+        assert!(resolution.permits_import(), "passes through, surfaced");
+        assert_eq!(resolution.offset(), None, "as-is: no invented shift");
+
+        // Source declared, document silent.
+        let resolution = bare_doc.resolve_vertical_datum(Some(&VerticalDatum::named("RH2000")));
+        assert_eq!(
+            resolution,
+            DatumResolution::Undeclared {
+                document: None,
+                source: Some(VerticalDatum::named("RH2000")),
+            }
+        );
+        assert!(resolution.permits_import());
+
+        // Both silent — the pre-F9c document importing the .asc: still
+        // surfaced, never folded into SameDatum.
+        let resolution = bare_doc.resolve_vertical_datum(None);
+        assert_eq!(
+            resolution,
+            DatumResolution::Undeclared {
+                document: None,
+                source: None,
+            }
+        );
+        assert!(resolution.permits_import());
+        assert_ne!(
+            resolution,
+            DatumResolution::SameDatum,
+            "unknown is not 'the same'"
+        );
     }
 }

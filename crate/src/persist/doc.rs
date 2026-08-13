@@ -3,7 +3,7 @@
 //! ```text
 //! tolerance          linear | angular | join
 //! display unit       tag
-//! georef             flag [ crs name | eastings | northings | height | ax | ay | scale ]
+//! georef             flag [ crs name | eastings | northings | height | ax | ay | scale | datum flag [datum name] ]
 //! levels             arena of { name | elevation }
 //! elements           arena of Element
 //! curves             arena of { kind tag | closed | corners }
@@ -107,6 +107,25 @@
 //! They are written last, as a count and that many `name | origin | x | y | z`
 //! entries, and **a document with none writes no bytes at all**.
 //!
+//! ## The georef's vertical datum took the schema bump `7.2` avoided (`F9c`)
+//!
+//! `MapConversion` gained an optional [`VerticalDatum`] after the format
+//! froze, and `7.2`'s reserved-field answer was considered and **rejected**:
+//! it is available only where the new bytes sit at a position no existing
+//! file reaches, and a georeferenced document is the format's ordinary case
+//! — its next bytes after `scale` are the level arena's header, whose first
+//! byte (a slot count of 2 or 3, or an arena count) is a valid optional-flag
+//! value. A v1 reader handed v2 bytes would misread the datum flag as arena
+//! data; a v2 reader handed v1 bytes would misread the arena as a datum. So
+//! [`SchemaVersion::CURRENT`](super::SchemaVersion) moved to **2**, the
+//! georef record carries `datum flag [datum name]` after `scale` at v2, and
+//! a v1 file decodes the datum as *absent* — the honest reading of a file
+//! that never recorded one. The class tag's bound moved with it (`Site` is
+//! tag 8): a v1 walk uses the v1 bound, and a `Site` written at v1 degrades
+//! to `Generic`, which is the tag table's own spelling of "a class this
+//! format does not know". `fixtures/v1.aurora` stands and decodes forever;
+//! `fixtures/v2.aurora` landed beside it.
+//!
 //! **That is the version answer this row owes §4.3.2**, and it is `7.2`'s
 //! answer applied to a whole block rather than to a field:
 //! [`SchemaVersion::CURRENT`](super::SchemaVersion) stays at 1,
@@ -153,6 +172,7 @@
 
 use super::bytes::{put_dvec3, put_f64, put_i64, put_present, put_raw, put_u32, put_u8, Reader};
 use super::error::{LoadError, Part, SaveError};
+use super::head::SchemaVersion;
 use super::wire::{
     put_arena, put_count, put_entity, put_text, take_arena, take_entity, take_len, take_text,
 };
@@ -165,7 +185,7 @@ use crate::model::store::Arena;
 use crate::model::{
     Document, DrawnCurve, DrawnCurveId, Element, ElementClass, ElementId, GeometryError, Level,
     LevelId, MapConversion, ModelIssue, Placement, ProfileSource, ProjectedCrs, PropertySet,
-    PropertyValue, Provenance, Recipe, RelationKind, Unit,
+    PropertyValue, Provenance, Recipe, RelationKind, Unit, VerticalDatum,
 };
 
 /// Bytes a generational handle occupies.
@@ -184,8 +204,19 @@ const PROPERTY_BYTES: usize = 4 + 1;
 /// Bytes one curve corner occupies: three `f64`s.
 const POINT_BYTES: usize = 3 * 8;
 
-/// Encode a document.
-pub(super) fn encode(document: &Document) -> Result<Vec<u8>, SaveError> {
+/// Encode a document, at the schema version the file's head declares.
+///
+/// `schema` is normally [`SchemaVersion::CURRENT`]; an *older* one is the
+/// migration-writer's case — a build re-encoding a v1 document as a v1 file
+/// (the check example's round trip is exactly that) must not write the v2
+/// georef tail into a file whose head says 1, or the file it produces reads
+/// its own level arena as a datum. Writing at an older schema than the model
+/// carries is lossy in exactly one field: a declared vertical datum is
+/// **dropped** — v1 has nowhere to put it — which is the honest reading of
+/// "save as the old format": the format cannot hold the fact, and the
+/// alternative, refusing to save a v1 document at v1, strands the migration
+/// window P6 promises.
+pub(super) fn encode(document: &Document, schema: SchemaVersion) -> Result<Vec<u8>, SaveError> {
     let mut out = Vec::new();
 
     let tolerance = document.tolerance();
@@ -194,7 +225,7 @@ pub(super) fn encode(document: &Document) -> Result<Vec<u8>, SaveError> {
     put_f64(&mut out, tolerance.join());
 
     put_u8(&mut out, unit_tag(document.display_unit()));
-    put_georef(&mut out, document.georef())?;
+    put_georef(&mut out, document.georef(), schema)?;
 
     let levels = document.level_arena();
     put_arena(
@@ -211,7 +242,7 @@ pub(super) fn encode(document: &Document) -> Result<Vec<u8>, SaveError> {
         Part::Elements,
         elements.slots(),
         elements.free_list(),
-        put_element,
+        |out, element| put_element(out, element, schema),
     )?;
 
     let curves = document.curve_arena();
@@ -244,7 +275,13 @@ pub(super) fn encode(document: &Document) -> Result<Vec<u8>, SaveError> {
 /// Decode a document, structurally. [`file`](super::file) runs
 /// [`Document::validate`] over the result, which is where consistency — live
 /// endpoints, symmetric halves, legal classes, cardinality — is decided.
-pub(super) fn decode(payload: &[u8]) -> Result<Document, LoadError> {
+///
+/// `schema` is the file's own version, read off its head: the georef record
+/// and the element-class tag both changed at v2 (`F9c`), and the only honest
+/// reading of a v1 file is the v1 walk — a reader that applied the v2 walk
+/// would misread the level arena as a datum, which is the failure the bump
+/// exists to prevent (see the module header's georef note).
+pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, LoadError> {
     let mut reader = Reader::new(payload);
 
     let tolerance =
@@ -252,7 +289,7 @@ pub(super) fn decode(payload: &[u8]) -> Result<Document, LoadError> {
             part: Part::Tolerance,
         })?;
     let display_unit = take_unit(&mut reader)?;
-    let georef = take_georef(&mut reader)?;
+    let georef = take_georef(&mut reader, schema)?;
 
     let (level_slots, level_free) = take_arena(&mut reader, Part::Levels, take_level)?;
     let levels = Arena::from_raw_parts(level_slots, level_free)
@@ -265,7 +302,7 @@ pub(super) fn decode(payload: &[u8]) -> Result<Document, LoadError> {
     // means a file naming a level that is not there is refused by the model's
     // own rule rather than by a second copy of it here.
     let (element_slots, element_free) = take_arena(&mut reader, Part::Elements, |reader| {
-        take_element(reader, &tolerance)
+        take_element(reader, &tolerance, schema)
     })?;
     let mut assignments = Vec::new();
     let element_slots = element_slots
@@ -416,7 +453,11 @@ fn take_unit(reader: &mut Reader<'_>) -> Result<Unit, LoadError> {
 /// [`ProjectedCrs`] is its name alone, because its EPSG code is *derived* from
 /// the name — storing both would store one fact twice and invite the two to
 /// disagree, which is the failure that type was built to make unrepresentable.
-fn put_georef(out: &mut Vec<u8>, georef: Option<&MapConversion>) -> Result<(), SaveError> {
+fn put_georef(
+    out: &mut Vec<u8>,
+    georef: Option<&MapConversion>,
+    schema: SchemaVersion,
+) -> Result<(), SaveError> {
     put_present(out, georef.is_some());
     let Some(georef) = georef else {
         return Ok(());
@@ -428,10 +469,25 @@ fn put_georef(out: &mut Vec<u8>, georef: Option<&MapConversion>) -> Result<(), S
     put_f64(out, georef.x_axis_abscissa());
     put_f64(out, georef.x_axis_ordinate());
     put_f64(out, georef.scale());
+    // The vertical datum (task `F9c`, schema v2): an optional text riding
+    // *after* the seven IFC4 fields. A v1 write stops at `scale` — the
+    // reserved-field trick `7.2` used is not available where the next bytes
+    // (the level arena's header) are a valid optional-flag pair, which is
+    // why this field took the bump: see the module header.
+    if schema < SchemaVersion::new(2) {
+        return Ok(());
+    }
+    put_present(out, georef.vertical_datum().is_some());
+    if let Some(datum) = georef.vertical_datum() {
+        put_text(out, Part::Georef, datum.name())?;
+    }
     Ok(())
 }
 
-fn take_georef(reader: &mut Reader<'_>) -> Result<Option<MapConversion>, LoadError> {
+fn take_georef(
+    reader: &mut Reader<'_>,
+    schema: SchemaVersion,
+) -> Result<Option<MapConversion>, LoadError> {
     if !reader.present(Part::Optional)? {
         return Ok(None);
     }
@@ -446,6 +502,28 @@ fn take_georef(reader: &mut Reader<'_>) -> Result<Option<MapConversion>, LoadErr
         reader.f64()?,
     )
     .ok_or(LoadError::Refused { part: Part::Georef })?;
+    // A v1 file's georef ends at `scale` — its next bytes are the level
+    // arena, and reading a datum flag here would misread them (that
+    // ambiguity is exactly why the field took a schema bump rather than
+    // `7.2`'s reserved-field trick; see the module header). The honest
+    // reading of a file that predates the field is *no datum recorded*.
+    if schema < SchemaVersion::new(2) {
+        return Ok(Some(georef));
+    }
+    // Declared through the model's own builder, not assembled — the module
+    // header's rule that a save/load cycle is not how an invariant-violating
+    // state enters. `VerticalDatum` itself is a verbatim carrier with no
+    // invariant to violate (see `georef.rs`: the name is stored as given,
+    // and it is the *resolution rule* that interprets), so there is no
+    // refusal here to route through a constructor.
+    let georef = match reader
+        .present(Part::Optional)?
+        .then(|| take_text(reader))
+        .transpose()?
+    {
+        Some(datum) => georef.with_vertical_datum(VerticalDatum::named(datum)),
+        None => georef,
+    };
     Ok(Some(georef))
 }
 
@@ -464,7 +542,11 @@ fn take_level(reader: &mut Reader<'_>) -> Result<Level, LoadError> {
 
 // -- elements -----------------------------------------------------------------
 
-const fn class_tag(class: ElementClass) -> u8 {
+/// The class tag this schema writes. `Site` is v2 (`F9c`): a v1 file has no
+/// tag for it, and the v1 spelling of "a class this format does not know" is
+/// `Generic` — the same answer `take_class` gives a tag past its bound, so
+/// the write and the read agree about what a downgrade means.
+const fn class_tag(class: ElementClass, schema: SchemaVersion) -> u8 {
     match class {
         ElementClass::Wall => 0,
         ElementClass::Slab => 1,
@@ -474,11 +556,29 @@ const fn class_tag(class: ElementClass) -> u8 {
         ElementClass::Opening => 5,
         ElementClass::Space => 6,
         ElementClass::Generic => 7,
+        ElementClass::Site => {
+            if schema.get() < 2 {
+                7 // Generic: v1 cannot hold the class (see above)
+            } else {
+                8
+            }
+        }
     }
 }
 
-fn take_class(reader: &mut Reader<'_>) -> Result<ElementClass, LoadError> {
-    Ok(match reader.tag(Part::ElementClass, 8)? {
+fn take_class(reader: &mut Reader<'_>, schema: SchemaVersion) -> Result<ElementClass, LoadError> {
+    // The bound moved from 8 to 9 with `ElementClass::Site` (task `F9c`,
+    // schema v2): tags 0..=8 are the nine classes, and a tag **past 8**
+    // decodes to `Generic`. That fallback is the pre-existing rule —
+    // `take_class` never refused an unknown tag, because `Generic` exists
+    // precisely to receive a class a reader does not know — but its meaning
+    // shifted with the bound: a file written by a *later* build carrying a
+    // class this build does not have (tag 9+) reads as `Generic`, which is
+    // the honest answer for "classified as nothing this build knows". A v1
+    // file is read with its own bound, 8 — the tag it wrote means the same
+    // thing either way, but the walk must match the writer's.
+    let bound = if schema < SchemaVersion::new(2) { 8 } else { 9 };
+    Ok(match reader.tag(Part::ElementClass, bound)? {
         0 => ElementClass::Wall,
         1 => ElementClass::Slab,
         2 => ElementClass::Column,
@@ -486,12 +586,17 @@ fn take_class(reader: &mut Reader<'_>) -> Result<ElementClass, LoadError> {
         4 => ElementClass::Roof,
         5 => ElementClass::Opening,
         6 => ElementClass::Space,
+        8 => ElementClass::Site,
         _ => ElementClass::Generic,
     })
 }
 
-fn put_element(out: &mut Vec<u8>, element: &Element) -> Result<(), SaveError> {
-    put_u8(out, class_tag(element.class()));
+fn put_element(
+    out: &mut Vec<u8>,
+    element: &Element,
+    schema: SchemaVersion,
+) -> Result<(), SaveError> {
+    put_u8(out, class_tag(element.class(), schema));
 
     put_present(out, element.name().is_some());
     if let Some(name) = element.name() {
@@ -559,8 +664,9 @@ fn put_element(out: &mut Vec<u8>, element: &Element) -> Result<(), SaveError> {
 fn take_element(
     reader: &mut Reader<'_>,
     tolerance: &Tolerance,
+    schema: SchemaVersion,
 ) -> Result<(Element, Option<EntityId>), LoadError> {
-    let class = take_class(reader)?;
+    let class = take_class(reader, schema)?;
     let name = reader
         .present(Part::Optional)?
         .then(|| take_text(reader))
@@ -975,7 +1081,11 @@ mod tests {
     #[test]
     fn stored_frames_survive_the_round_trip() {
         let document = with_stored_frames();
-        let back = decode(&encode(&document).expect("a small document")).expect("its own bytes");
+        let back = decode(
+            &encode(&document, SchemaVersion::CURRENT).expect("a small document"),
+            SchemaVersion::CURRENT,
+        )
+        .expect("its own bytes");
         assert_eq!(back, document);
 
         let (_, frame) = back
@@ -996,8 +1106,9 @@ mod tests {
     #[test]
     fn a_document_with_no_stored_frames_writes_no_block_at_all() {
         let document = without_stored_frames();
-        let without = encode(&document).expect("no stored frames");
-        let with = encode(&with_stored_frames()).expect("two stored frames");
+        let without = encode(&document, SchemaVersion::CURRENT).expect("no stored frames");
+        let with =
+            encode(&with_stored_frames(), SchemaVersion::CURRENT).expect("two stored frames");
 
         assert!(
             with.starts_with(&without),
@@ -1008,7 +1119,7 @@ mod tests {
             "and the frames cost their bytes"
         );
 
-        let back = decode(&without).expect("the shape every v1 file has");
+        let back = decode(&without, SchemaVersion::CURRENT).expect("the shape every v1 file has");
         assert_eq!(back, document);
         assert_eq!(back.stored_frames().count(), 0);
     }
@@ -1022,7 +1133,8 @@ mod tests {
         let refused = Err(LoadError::Refused {
             part: Part::NamedFrame,
         });
-        let prefix = encode(&without_stored_frames()).expect("no stored frames");
+        let prefix =
+            encode(&without_stored_frames(), SchemaVersion::CURRENT).expect("no stored frames");
         let entry = |out: &mut Vec<u8>, name: &str, axes: [DVec3; 4]| {
             put_text(out, Part::NamedFrame, name).expect("a short name");
             for axis in axes {
@@ -1041,25 +1153,43 @@ mod tests {
         let world = [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z];
         // A block that declares nothing: absence is how an empty map is spelt,
         // and a second spelling is a second encoding of one document.
-        assert_eq!(decode(&block(&[])), refused);
+        assert_eq!(decode(&block(&[]), SchemaVersion::CURRENT), refused);
         // A repeated name has no defined reading, and a `BTreeMap` would keep
         // the last silently.
-        assert_eq!(decode(&block(&[("A", world), ("A", world)])), refused);
+        assert_eq!(
+            decode(
+                &block(&[("A", world), ("A", world)]),
+                SchemaVersion::CURRENT
+            ),
+            refused
+        );
         // Descending — or merely unsorted — entries are the same map written a
         // second way, which §4.3.1's determinism cannot have.
-        assert_eq!(decode(&block(&[("B", world), ("A", world)])), refused);
+        assert_eq!(
+            decode(
+                &block(&[("B", world), ("A", world)]),
+                SchemaVersion::CURRENT
+            ),
+            refused
+        );
         // An axis triple no `CPlane` constructor would accept: a file is not a
         // way past a check.
         let skewed = [DVec3::ZERO, DVec3::X, DVec3::X, DVec3::Z];
-        assert_eq!(decode(&block(&[("A", skewed)])), refused);
+        assert_eq!(
+            decode(&block(&[("A", skewed)]), SchemaVersion::CURRENT),
+            refused
+        );
 
         // A well-formed block still ends the chunk: what a decoder did not read,
         // it did not check.
         let mut trailing = block(&[("A", world)]);
-        assert!(decode(&trailing).is_ok(), "the block itself is fine");
+        assert!(
+            decode(&trailing, SchemaVersion::CURRENT).is_ok(),
+            "the block itself is fine"
+        );
         trailing.push(0);
         assert_eq!(
-            decode(&trailing),
+            decode(&trailing, SchemaVersion::CURRENT),
             Err(LoadError::TrailingBytes {
                 part: Part::Document,
                 extra: 1,

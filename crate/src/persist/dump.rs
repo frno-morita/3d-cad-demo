@@ -59,7 +59,7 @@ use super::container::{CONTAINER_VERSION, MAGIC};
 use super::crc::crc32;
 use super::error::escaped;
 use super::file::{decode, highest_recipe_feature, DOC, TOPO, VIEW};
-use super::head::Head;
+use super::head::{Head, SchemaVersion};
 use super::{doc, topo, view};
 use crate::cplane::CPlane;
 use crate::kernel::tol::Tolerance;
@@ -381,7 +381,19 @@ fn document_section(report: &mut Report, framing: &Framing<'_>) -> Option<Docume
         return None;
     };
 
-    let document = match doc::decode(payload) {
+    // The dump walks at the file's *own* schema, read off the head the
+    // section above reported: a v1 file walked at v2 misreads its level
+    // arena as a datum flag — the very ambiguity the bump exists to refuse
+    // — and a dump that reports a spurious datum where the loader reads none
+    // is lying about the file it was opened on. A damaged file whose head
+    // will not decode falls back to CURRENT: the walk's purpose then is to
+    // read past the damage, and a wrong guess is reported as what it is.
+    let schema = framing
+        .payload(ChunkId::HEAD)
+        .and_then(|head| super::head::Head::decode(head).ok())
+        .map(|head| head.schema)
+        .unwrap_or(super::head::SchemaVersion::CURRENT);
+    let document = match doc::decode(payload, schema) {
         Ok(document) => document,
         Err(error) => {
             report.field("DOC", &format!("refused — {error}"));
@@ -389,7 +401,7 @@ fn document_section(report: &mut Report, framing: &Framing<'_>) -> Option<Docume
             // skewed axis triple refuses the whole chunk, and a dump that said
             // nothing about those frames would hide the fault it exists to
             // show. Read what is readable, in place, in the tool's style.
-            report_wire_stored_frames(report, payload);
+            report_wire_stored_frames(report, payload, schema);
             return None;
         }
     };
@@ -548,8 +560,8 @@ fn report_stored_frames(report: &mut Report, frames: &[(String, CPlane)], note: 
 /// The document section's stored-frame rows when `DOC ` was refused: the
 /// block is read straight off the wire, in place, because the refusal the
 /// reader came to understand may live in exactly these entries.
-fn report_wire_stored_frames(report: &mut Report, payload: &[u8]) {
-    let walked = wire_stored_frames(payload);
+fn report_wire_stored_frames(report: &mut Report, payload: &[u8], schema: SchemaVersion) {
+    let walked = wire_stored_frames(payload, schema);
     let note = if walked.note.is_empty() {
         None
     } else {
@@ -579,13 +591,13 @@ struct WireFrames {
 /// chunk's own layout with the codec's own `take_*` primitives
 /// (`stored_frame_block`), so this reading drifts from the decoder's only
 /// where the layout itself changes.
-fn wire_stored_frames(payload: &[u8]) -> WireFrames {
+fn wire_stored_frames(payload: &[u8], schema: SchemaVersion) -> WireFrames {
     let mut out = WireFrames {
         frames: Vec::new(),
         note: vec!["read off a refused chunk".to_string()],
     };
 
-    let entries = match stored_frame_block(payload) {
+    let entries = match stored_frame_block(payload, schema) {
         Ok(entries) => entries,
         Err(error) => {
             out.note.push(format!("unreadable — {error}"));
@@ -639,7 +651,7 @@ fn wire_stored_frames(payload: &[u8]) -> WireFrames {
 /// stopped. What is left is the block `take_stored_frames` reads, count and
 /// entries together, or the walk's own refusal where the layout itself ran
 /// out.
-fn stored_frame_block(payload: &[u8]) -> Result<&[u8], String> {
+fn stored_frame_block(payload: &[u8], schema: SchemaVersion) -> Result<&[u8], String> {
     let mut reader = Reader::new(payload);
     let walk = (|| -> Result<(), super::error::LoadError> {
         use super::error::Part;
@@ -653,6 +665,13 @@ fn stored_frame_block(payload: &[u8]) -> Result<&[u8], String> {
             take_text(&mut reader)?;
             for _ in 0..6 {
                 reader.f64()?;
+            }
+            // The v2 georef tail (`F9c`): a datum flag and maybe a name,
+            // present only where the file's own schema reaches it — a v1
+            // georef ends at `scale`, and reading its level arena as a flag
+            // is the misread the bump exists to prevent.
+            if schema.get() >= 2 && reader.present(Part::Optional)? {
+                take_text(&mut reader)?;
             }
         }
 
@@ -686,7 +705,7 @@ fn stored_frame_block(payload: &[u8]) -> Result<&[u8], String> {
             reader.f64()?;
             Ok(())
         })?;
-        skip_arena(&mut reader, &mut skip_element)?;
+        skip_arena(&mut reader, &mut |reader| skip_element(reader, schema))?;
         skip_arena(&mut reader, &mut |reader| {
             reader.tag(Part::DrawnCurve, 2)?;
             reader.present(Part::Boolean)?;
@@ -745,11 +764,18 @@ fn stored_frame_block(payload: &[u8]) -> Result<&[u8], String> {
 /// `take_len`, exactly as `take_element` reads them — but no class, frame or
 /// property value is checked, because the walk's only question is where the
 /// block starts.
-fn skip_element(reader: &mut Reader<'_>) -> Result<(), super::error::LoadError> {
+fn skip_element(
+    reader: &mut Reader<'_>,
+    schema: SchemaVersion,
+) -> Result<(), super::error::LoadError> {
     use super::error::Part;
     use super::wire::{take_entity, take_len, take_text};
 
-    reader.tag(Part::ElementClass, 8)?;
+    // The class tag's bound tracks `doc.rs`'s `take_class` (8 at v1, 9 since
+    // `F9c`'s `Site` at v2): the walk checks nothing about the class, but the
+    // tag itself is range-checked, and a stale bound here would refuse a file
+    // `doc.rs` accepts.
+    reader.tag(Part::ElementClass, if schema.get() >= 2 { 9 } else { 8 })?;
     if reader.present(Part::Optional)? {
         take_text(reader)?;
     }
@@ -1400,7 +1426,8 @@ mod tests {
         // locates it. The codec refuses a repeated name — and the whole
         // document with it — and the dump must still say what the block
         // carried.
-        let block = stored_frame_block(&payload).expect("a locatable block");
+        let block =
+            stored_frame_block(&payload, SchemaVersion::CURRENT).expect("a locatable block");
         let prefix_len = payload.len() - block.len() - 4; // entries, then their count
         let mut duplicated = payload[..prefix_len].to_vec();
         duplicated.extend_from_slice(&2u32.to_le_bytes());
@@ -1480,7 +1507,7 @@ mod tests {
     #[test]
     fn no_mutation_of_a_payload_can_panic_the_dump() {
         let snapshot = wall();
-        let document = doc::encode(&snapshot.document).expect("a document");
+        let document = doc::encode(&snapshot.document, SchemaVersion::CURRENT).expect("a document");
         let topology = topo::encode(&snapshot.topology).expect("a topology");
 
         let rebuilt = |doc_bytes: &[u8], topo_bytes: &[u8]| {

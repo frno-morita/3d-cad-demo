@@ -334,6 +334,7 @@ const fn class_keyword(class: ElementClass) -> &'static str {
         ElementClass::Roof => "Roof",
         ElementClass::Opening => "Opening",
         ElementClass::Space => "Space",
+        ElementClass::Site => "Site",
         ElementClass::Generic => "Generic",
     }
 }

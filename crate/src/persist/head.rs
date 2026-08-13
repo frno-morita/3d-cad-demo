@@ -47,15 +47,29 @@ pub struct SchemaVersion(u32);
 impl SchemaVersion {
     /// What this build writes. The writer only ever writes the current version
     /// (§4.3.2); older ones exist only to be read.
-    pub const CURRENT: Self = Self(1);
+    ///
+    /// `2` since task `F9c`: the `DOC ` georef record carries the vertical
+    /// datum, two bytes that change the meaning of every position after them,
+    /// which is exactly the shape P6 spends a bump on. The reserved-field
+    /// trick `7.2` and `TOOL-106` used is **not available here**: both appended
+    /// at a position a prior file provably never reached (no derived element /
+    /// no stored frame could exist), where a georeferenced document is the
+    /// format's ordinary case since `0.6` and its next bytes — the level
+    /// arena's header — are a valid optional-flag pair, so a v1 reader would
+    /// misread the datum as arena data and a v2 reader would misread the arena
+    /// as a datum. The encoder cannot have it both ways on one version number,
+    /// so the number moves.
+    pub const CURRENT: Self = Self(2);
 
     /// The oldest this build reads.
     ///
     /// P6's window: **current and current−1 until the first release real users
     /// store work in, then every shipped version forever**, via a migration chain
-    /// over the decoded form. Today those are the same number because there has
-    /// only ever been one. Widening this constant is how a migration lands, and
-    /// the frozen fixture that pins the old version lands with it.
+    /// over the decoded form. Today that is `1..=2`: there has been no release,
+    /// so `OLDEST_SUPPORTED` widens with `CURRENT` rather than a migration arm
+    /// landing — the decoder reads a v1 georef as *no datum recorded*, which is
+    /// the honest meaning of a file that predates the field (see `doc.rs`'s
+    /// georef note), and no bytes are rewritten.
     pub const OLDEST_SUPPORTED: Self = Self(1);
 
     /// Name a version, including one this build cannot read — a fixture

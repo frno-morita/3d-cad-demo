@@ -123,7 +123,10 @@ impl DocumentFile {
 pub fn encode(file: &DocumentFile) -> Result<Vec<u8>, SaveError> {
     let mut writer = Writer::new(&file.head);
     writer
-        .push(DOC, &doc::encode(&file.snapshot.document)?)
+        .push(
+            DOC,
+            &doc::encode(&file.snapshot.document, file.head.schema)?,
+        )
         .expect("DOC is pushed once and is not a reserved id");
     writer
         .push(TOPO, &topo::encode(&file.snapshot.topology)?)
@@ -149,6 +152,7 @@ pub fn decode(bytes: &[u8]) -> Result<DocumentFile, LoadError> {
         container
             .payload(DOC)
             .ok_or(LoadError::MissingChunk { id: DOC })?,
+        head.schema,
     )?;
     let topology = topo::decode(
         container

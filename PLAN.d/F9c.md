@@ -1,4 +1,4 @@
-### F9c — Model carries terrain: `Site` element class and CRS vertical datum
+### F9c — Model carries terrain: `Site` element class and CRS vertical datum ... done 2026-08-13
 
 **Evidence.** `crate/src/model/element.rs#pub enum ElementClass` — `ElementClass` is a closed,
 IFC-aligned set (Wall…Generic) whose docs say "adding a variant later is

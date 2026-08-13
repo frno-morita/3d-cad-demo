@@ -475,6 +475,70 @@ fn a_georeference_survives_with_its_axis_pair_unnormalised() {
         .is_georeferenced());
 }
 
+/// The datum rides the georef record end-to-end (`F9c`): a declared one
+/// round-trips verbatim, and an absent one stays absent — the distinction the
+/// resolution rule reads. The fixture documents declare none, so the frozen
+/// v2 bytes pin only the absent half; this is the declared half.
+#[test]
+fn a_vertical_datum_survives_the_round_trip() {
+    let mut snapshot = wall_with_opening();
+    let declared = snapshot
+        .document
+        .georef()
+        .cloned()
+        .expect("the fixture is georeferenced")
+        .with_vertical_datum(crate::model::VerticalDatum::named("RH2000"));
+    snapshot.document.set_georef(Some(declared));
+
+    let bytes = encode(&saved(snapshot)).expect("a datum-bearing document");
+    let georef = decode(&bytes)
+        .expect("its own bytes")
+        .snapshot
+        .document
+        .georef()
+        .cloned()
+        .expect("the georeference was set");
+    assert_eq!(
+        georef
+            .vertical_datum()
+            .map(crate::model::VerticalDatum::name),
+        Some("RH2000")
+    );
+
+    // Absent stays absent — never a guess, and never conflated with the
+    // declared case above.
+    let plain = encode(&saved(wall_with_opening())).expect("no datum declared");
+    assert_eq!(
+        decode(&plain)
+            .expect("its own bytes")
+            .snapshot
+            .document
+            .georef()
+            .and_then(|g| g.vertical_datum().cloned()),
+        None
+    );
+}
+
+/// Every element class survives the codec, including `Site` (`F9c`): the tag
+/// is the class's own, not `Generic`'s fallback — which is the assertion that
+/// would fail if the `Site` arm ever collided with the unknown-tag rule.
+#[test]
+fn every_element_class_survives_the_codec() {
+    for class in ElementClass::ALL {
+        let mut snapshot = empty();
+        snapshot.document.add_element(class);
+        let bytes = encode(&saved(snapshot)).expect("a one-element document");
+        let back = decode(&bytes).expect("its own bytes");
+        let (_, element) = back
+            .snapshot
+            .document
+            .elements()
+            .next()
+            .expect("the element was set");
+        assert_eq!(element.class(), class, "{class:?} came back changed");
+    }
+}
+
 /// `F1a`'s whole reason, at the level that motivated it: a **rotated** frame
 /// comes back bit for bit. Rebuilt through `CPlane::new` instead, this fails —
 /// measured at 188 476 of 200 000 random frames before the row landed.
@@ -900,7 +964,10 @@ fn an_unreadable_view_costs_the_viewpoint_not_the_document() {
 
         let mut writer = Writer::new(&head());
         writer
-            .push(DOC, &doc::encode(&document.document).expect("a document"))
+            .push(
+                DOC,
+                &doc::encode(&document.document, SchemaVersion::CURRENT).expect("a document"),
+            )
             .expect("a fresh id");
         writer
             .push(TOPO, &topo::encode(&document.topology).expect("a topology"))
@@ -957,14 +1024,14 @@ fn no_single_bit_of_damage_can_panic_a_decode() {
 #[test]
 fn no_mutation_of_a_payload_can_panic_its_codec() {
     let snapshot = wall_with_opening();
-    let document = doc::encode(&snapshot.document).expect("a document");
+    let document = doc::encode(&snapshot.document, SchemaVersion::CURRENT).expect("a document");
     let topology = topo::encode(&snapshot.topology).expect("a topology");
 
     for byte in 0..document.len() {
         for bit in [0x01u8, 0x40, 0x80] {
             let mut damaged = document.clone();
             damaged[byte] ^= bit;
-            let _ = doc::decode(&damaged);
+            let _ = doc::decode(&damaged, SchemaVersion::CURRENT);
         }
     }
     for byte in 0..topology.len() {
@@ -978,12 +1045,13 @@ fn no_mutation_of_a_payload_can_panic_its_codec() {
     // And the arm `wall_with_opening` cannot reach, because nothing in it is
     // derived: a recipe's two tags, its feature id and its curve handle are as
     // much hostile input as any other field (`7.2`).
-    let parametric = doc::encode(&parametric().document).expect("a parametric document");
+    let parametric =
+        doc::encode(&parametric().document, SchemaVersion::CURRENT).expect("a parametric document");
     for byte in 0..parametric.len() {
         for bit in [0x01u8, 0x40, 0x80] {
             let mut damaged = parametric.clone();
             damaged[byte] ^= bit;
-            let _ = doc::decode(&damaged);
+            let _ = doc::decode(&damaged, SchemaVersion::CURRENT);
         }
     }
 }
@@ -993,7 +1061,8 @@ fn no_mutation_of_a_payload_can_panic_its_codec() {
 /// offset and made hostile.
 #[test]
 fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
-    let mut payload = doc::encode(&Document::new()).expect("an empty document");
+    let mut payload =
+        doc::encode(&Document::new(), SchemaVersion::CURRENT).expect("an empty document");
     // tolerance (3 f64) | unit tag | georef flag | 6 counts, all zero
     // (slots and free list for each of the three arenas) | 2 relation halves
     assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4);
@@ -1002,7 +1071,7 @@ fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
     payload[level_slots..level_slots + 4].copy_from_slice(&u32::MAX.to_le_bytes());
 
     assert_eq!(
-        doc::decode(&payload),
+        doc::decode(&payload, SchemaVersion::CURRENT),
         Err(LoadError::ImplausibleCount {
             part: Part::Levels,
             declared: u32::MAX,
@@ -1018,11 +1087,12 @@ fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
 /// a drawing that is off by a thousand.
 #[test]
 fn a_variant_tag_this_build_does_not_know_is_refused() {
-    let mut payload = doc::encode(&Document::new()).expect("an empty document");
+    let mut payload =
+        doc::encode(&Document::new(), SchemaVersion::CURRENT).expect("an empty document");
     payload[3 * 8] = 6;
 
     assert_eq!(
-        doc::decode(&payload),
+        doc::decode(&payload, SchemaVersion::CURRENT),
         Err(LoadError::UnknownVariant {
             part: Part::DisplayUnit,
             tag: 6,
@@ -1074,17 +1144,20 @@ const FIRST_CORNER: usize = CORNER_COUNT + 4;
 /// say nothing.
 #[test]
 fn a_reserved_curve_kind_is_refused_rather_than_read_as_a_polyline() {
-    let mut payload = doc::encode(&one_curve()).expect("one curve");
+    let mut payload = doc::encode(&one_curve(), SchemaVersion::CURRENT).expect("one curve");
     assert_eq!(payload[KIND_TAG], 0, "the polyline tag is where it is said");
 
     payload[KIND_TAG] = 1;
-    assert_eq!(doc::decode(&payload), Err(LoadError::ReservedCurve));
+    assert_eq!(
+        doc::decode(&payload, SchemaVersion::CURRENT),
+        Err(LoadError::ReservedCurve)
+    );
 
     // And a kind neither this build nor the reservation knows is a refusal that
     // names the drawn curve, not the edge carrier that shares the word.
     payload[KIND_TAG] = 2;
     assert_eq!(
-        doc::decode(&payload),
+        doc::decode(&payload, SchemaVersion::CURRENT),
         Err(LoadError::UnknownVariant {
             part: Part::DrawnCurve,
             tag: 2,
@@ -1098,14 +1171,14 @@ fn a_reserved_curve_kind_is_refused_rather_than_read_as_a_polyline() {
 /// rather than from a second copy of its rule in the codec.
 #[test]
 fn a_curve_its_own_constructor_refuses_does_not_enter_through_a_file() {
-    let clean = doc::encode(&one_curve()).expect("one curve");
+    let clean = doc::encode(&one_curve(), SchemaVersion::CURRENT).expect("one curve");
     let second_corner = FIRST_CORNER + 3 * 8;
 
     // Two corners in one place: a segment with no direction.
     let mut collapsed = clean.clone();
     collapsed.copy_within(FIRST_CORNER..FIRST_CORNER + 3 * 8, second_corner);
     assert_eq!(
-        doc::decode(&collapsed),
+        doc::decode(&collapsed, SchemaVersion::CURRENT),
         Err(LoadError::Refused {
             part: Part::DrawnCurve
         })
@@ -1115,7 +1188,7 @@ fn a_curve_its_own_constructor_refuses_does_not_enter_through_a_file() {
     let mut infinite = clean.clone();
     infinite[FIRST_CORNER..FIRST_CORNER + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
     assert_eq!(
-        doc::decode(&infinite),
+        doc::decode(&infinite, SchemaVersion::CURRENT),
         Err(LoadError::Refused {
             part: Part::DrawnCurve
         })
@@ -1127,7 +1200,7 @@ fn a_curve_its_own_constructor_refuses_does_not_enter_through_a_file() {
     let mut single = clean;
     single[CORNER_COUNT..CORNER_COUNT + 4].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
-        doc::decode(&single),
+        doc::decode(&single, SchemaVersion::CURRENT),
         Err(LoadError::Refused {
             part: Part::DrawnCurve
         })
@@ -1160,16 +1233,19 @@ fn closedness_is_stored_and_its_flag_is_checked() {
     assert_ne!(open, closed, "the flag is what distinguishes them");
 
     for document in [&open, &closed] {
-        let payload = doc::encode(document).expect("one curve");
-        assert_eq!(&doc::decode(&payload).expect("its own bytes"), document);
+        let payload = doc::encode(document, SchemaVersion::CURRENT).expect("one curve");
+        assert_eq!(
+            &doc::decode(&payload, SchemaVersion::CURRENT).expect("its own bytes"),
+            document
+        );
     }
 
     // The flag itself is a tag, not a truthiness test: `2` is refused rather
     // than taken for `true`, or two files would encode one document (§4.3.1).
-    let mut payload = doc::encode(&open).expect("one curve");
+    let mut payload = doc::encode(&open, SchemaVersion::CURRENT).expect("one curve");
     payload[CLOSED_FLAG] = 2;
     assert_eq!(
-        doc::decode(&payload),
+        doc::decode(&payload, SchemaVersion::CURRENT),
         Err(LoadError::UnknownVariant {
             part: Part::Boolean,
             tag: 2,
@@ -1204,7 +1280,7 @@ fn a_curve_handle_still_resolves_after_a_load() {
 /// the type.
 #[test]
 fn a_value_its_own_constructor_refuses_is_refused() {
-    let clean = doc::encode(&Document::new()).expect("an empty document");
+    let clean = doc::encode(&Document::new(), SchemaVersion::CURRENT).expect("an empty document");
 
     for (offset, value) in [
         (0, f64::NAN), // linear
@@ -1216,7 +1292,7 @@ fn a_value_its_own_constructor_refuses_is_refused() {
         let mut payload = clean.clone();
         payload[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         assert_eq!(
-            doc::decode(&payload),
+            doc::decode(&payload, SchemaVersion::CURRENT),
             Err(LoadError::Refused {
                 part: Part::Tolerance
             }),
@@ -1232,7 +1308,7 @@ fn a_value_its_own_constructor_refuses_is_refused() {
 #[test]
 fn a_document_whose_relation_halves_disagree_is_refused() {
     let snapshot = wall_with_opening();
-    let payload = doc::encode(&snapshot.document).expect("a document");
+    let payload = doc::encode(&snapshot.document, SchemaVersion::CURRENT).expect("a document");
 
     // The backward half is the last thing in the payload, and its last four
     // bytes are its one counterpart's generation. Moving that on leaves the
@@ -1240,7 +1316,7 @@ fn a_document_whose_relation_halves_disagree_is_refused() {
     let mut damaged = payload;
     let at = damaged.len() - 4;
     damaged[at..].copy_from_slice(&9u32.to_le_bytes());
-    let asymmetric = doc::decode(&damaged).expect("structurally sound");
+    let asymmetric = doc::decode(&damaged, SchemaVersion::CURRENT).expect("structurally sound");
     assert!(
         !asymmetric.validate().is_empty(),
         "the halves must disagree, or this proves nothing"
@@ -1267,7 +1343,7 @@ fn an_element_on_a_level_that_is_not_there_is_refused() {
     let level = document.add_level(Level::new("Ground Floor", 0.0).expect("finite"));
     let wall = document.add_element(ElementClass::Wall);
     assert!(document.assign_level(wall, Some(level)));
-    let payload = doc::encode(&document).expect("a document");
+    let payload = doc::encode(&document, SchemaVersion::CURRENT).expect("a document");
 
     // Move the level's slot on: the element's stored handle then names a
     // generation the arena does not have.
@@ -1276,7 +1352,7 @@ fn an_element_on_a_level_that_is_not_there_is_refused() {
     damaged[level_generation..level_generation + 4].copy_from_slice(&9u32.to_le_bytes());
 
     assert!(matches!(
-        doc::decode(&damaged),
+        doc::decode(&damaged, SchemaVersion::CURRENT),
         Err(LoadError::InvalidDocument(
             crate::model::ModelIssue::DanglingLevel(_)
         ))
@@ -1423,15 +1499,18 @@ fn the_recipe_costs_an_authored_element_no_bytes() {
         let mut elements = Arena::new();
         elements.insert(element);
         let blank = Document::new();
-        doc::encode(&Document::from_parts(
-            elements,
-            blank.level_arena().clone(),
-            blank.curve_arena().clone(),
-            std::collections::BTreeMap::new(),
-            *blank.tolerance(),
-            blank.display_unit(),
-            None,
-        ))
+        doc::encode(
+            &Document::from_parts(
+                elements,
+                blank.level_arena().clone(),
+                blank.curve_arena().clone(),
+                std::collections::BTreeMap::new(),
+                *blank.tolerance(),
+                blank.display_unit(),
+                None,
+            ),
+            SchemaVersion::CURRENT,
+        )
         .expect("one element")
     };
 
@@ -1463,7 +1542,8 @@ fn the_recipe_costs_an_authored_element_no_bytes() {
 /// traced curve, is a wrong solid nobody is told about.
 #[test]
 fn a_recipe_tag_this_build_does_not_know_is_refused() {
-    let clean = doc::encode(&parametric().document).expect("a parametric document");
+    let clean =
+        doc::encode(&parametric().document, SchemaVersion::CURRENT).expect("a parametric document");
 
     assert_eq!(
         clean[PROVENANCE_TAG], 1,
@@ -1496,7 +1576,7 @@ fn a_recipe_tag_this_build_does_not_know_is_refused() {
         let mut damaged = clean.clone();
         damaged[offset] = tag;
         assert_eq!(
-            doc::decode(&damaged),
+            doc::decode(&damaged, SchemaVersion::CURRENT),
             Err(LoadError::UnknownVariant { part, tag }),
             "byte {offset} set to {tag}"
         );
@@ -1563,11 +1643,47 @@ fn the_frozen_v1_fixture_still_decodes() {
 }
 
 /// The fixture is not a snapshot of whatever the encoder happened to do: it is
-/// the document [`wall_with_opening`] describes, and this build still writes
-/// exactly those bytes. When a schema bump makes that false, **this** assertion
-/// is the one to delete — [`the_frozen_v1_fixture_still_decodes`] stays.
+/// the document [`wall_with_opening`] describes, and the build that froze it
+/// wrote exactly those bytes. **Retired by the v2 bump (`F9c`)** — this build
+/// writes v2, and [`the_frozen_v1_fixture_still_decodes`] is the standing
+/// promise about v1. The v2 pair lives beside the fixture below.
+///
+/// The bytes of the **second** schema version, committed with `F9c`: the
+/// georef record carries the vertical datum (here: absent — the fixture
+/// document declares none, so the whole of the format change in this file is
+/// one flag byte after `scale`), and the class tag's bound is 9.
+///
+/// The bump itself is documented at [`SchemaVersion::CURRENT`]: the
+/// reserved-field trick `7.2` and `TOOL-106` used is not available where the
+/// next bytes — a level arena's header — are a valid optional-flag pair.
+const FIXTURE_V2: &[u8] = include_bytes!("fixtures/v2.aurora");
+
+/// v2 decodes, and decodes as the same document v1 did: a datum the file does
+/// not record is *absent*, never invented — that is the whole of what the v1
+/// walk reads into the model.
 #[test]
-fn this_build_still_writes_the_frozen_fixture() {
+fn the_frozen_v2_fixture_still_decodes() {
+    let file = decode(FIXTURE_V2).expect("v2 must keep opening forever");
+
+    assert_eq!(file.head.schema, SchemaVersion::new(2));
+    assert_eq!(file.snapshot, wall_with_opening());
+    assert_eq!(
+        file.snapshot
+            .document
+            .georef()
+            .and_then(|georef| georef.vertical_datum()),
+        None,
+        "a file that records no datum has none"
+    );
+    assert_eq!(file.view.as_ref().map(|camera| camera.distance), Some(42.0));
+    assert!(!file.head.document.is_nil());
+}
+
+/// This build writes exactly the v2 bytes for the fixture document — the pair
+/// of [`the_frozen_v2_fixture_still_decodes`], and the assertion that the
+/// encoder change rode the bump rather than slipping past it.
+#[test]
+fn this_build_writes_the_v2_fixture() {
     let mut source = saved(wall_with_opening());
     source.view = Some(OrbitCamera {
         distance: 42.0,
@@ -1576,7 +1692,7 @@ fn this_build_still_writes_the_frozen_fixture() {
 
     assert_eq!(
         encode(&source).expect("the fixture document"),
-        FIXTURE_V1,
+        FIXTURE_V2,
         "the encoder changed without a schema bump and a new fixture"
     );
 }

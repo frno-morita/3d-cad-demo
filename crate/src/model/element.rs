@@ -139,6 +139,9 @@ pub enum ElementClass {
     Opening,
     /// `IfcSpace` — a bounded volume (a room), not a physical thing.
     Space,
+    /// `IfcSite` — the ground a project sits on, as an element: imported
+    /// terrain (a DEM surface) is this, never a Wall/Slab/Proxy (task `F9c`).
+    Site,
     /// `IfcBuildingElementProxy` — classified as nothing more specific.
     Generic,
 }
@@ -146,7 +149,7 @@ pub enum ElementClass {
 impl ElementClass {
     /// Every class. Adding a variant without extending this makes the exhaustive
     /// tests fail, which is the intent.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Wall,
         Self::Slab,
         Self::Column,
@@ -154,6 +157,7 @@ impl ElementClass {
         Self::Roof,
         Self::Opening,
         Self::Space,
+        Self::Site,
         Self::Generic,
     ];
 
@@ -171,6 +175,7 @@ impl ElementClass {
             Self::Roof => "IfcRoof",
             Self::Opening => "IfcOpeningElement",
             Self::Space => "IfcSpace",
+            Self::Site => "IfcSite",
             Self::Generic => "IfcBuildingElementProxy",
         }
     }
@@ -186,6 +191,12 @@ impl ElementClass {
     /// material, and neither should appear in a material takeoff. This is IFC's own
     /// split — `IfcOpeningElement` is a feature subtraction and `IfcSpace` is a
     /// spatial structure element, and neither is an `IfcBuildingElement`.
+    ///
+    /// A [`Site`](Self::Site) is physical: `IfcSite` is an `IfcElement` with a
+    /// shape, the ground a project stands on is a thing a section cut passes
+    /// through, and an imported terrain surface belongs in a takeoff of the
+    /// site works. It is the one class here that is not an `IfcBuildingElement`
+    /// and is still matter — the match excludes exactly the two absences.
     pub const fn is_physical(&self) -> bool {
         !matches!(self, Self::Opening | Self::Space)
     }
@@ -1250,6 +1261,7 @@ mod tests {
             ElementClass::Column,
             ElementClass::Beam,
             ElementClass::Roof,
+            ElementClass::Site,
             ElementClass::Generic,
         ] {
             assert!(

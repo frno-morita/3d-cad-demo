@@ -117,6 +117,7 @@ mod tag {
     pub const CONTAINED_STOREY: u8 = 13;
     pub const CONTAINED_BUILDING: u8 = 14;
     pub const REL_VOIDS: u8 = 15;
+    pub const AGG_SITE_ELEMENTS: u8 = 16;
 }
 
 /// Export the whole document as an IFC4 (Reference View) STEP Part 21 text.
@@ -397,7 +398,11 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
             .and_then(|level| storey_of_level.get(&level).copied());
         let (parent_placement, parent_elevation) = match storey_index {
             Some(i) => (storeys[i].placement, storeys[i].elevation),
-            None if class == ElementClass::Space => (site_placement, 0.0),
+            // A space with no storey aggregates to the site; a `Site` element
+            // IS the site's ground, so it hangs off the site placement too.
+            None if class == ElementClass::Space || class == ElementClass::Site => {
+                (site_placement, 0.0)
+            }
             None => (building_placement, 0.0),
         };
 
@@ -443,6 +448,21 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
         if class == ElementClass::Space {
             // …, CompositionType, PredefinedType, ElevationWithFlooring.
             attributes.push(Value::Enumeration("ELEMENT"));
+            attributes.push(Value::Unset);
+            attributes.push(Value::Unset);
+        } else if class == ElementClass::Site {
+            // `IfcSite` is an `IfcSpatialStructureElement`, not an
+            // `IfcBuildingElement`, and takes no `PredefinedType`: after the
+            // shared `IfcProduct` eight come CompositionType, then
+            // RefLatitude, RefLongitude, RefElevation, LandTitleNumber and
+            // SiteAddress (IFC4 Add2 TC1 arities, as the test table records).
+            // The exporter invents no geodetic facts — the document's
+            // georeference is the `IfcMapConversion`, already written — so
+            // all five site-specifics stay unset.
+            attributes.push(Value::Enumeration("ELEMENT"));
+            attributes.push(Value::Unset);
+            attributes.push(Value::Unset);
+            attributes.push(Value::Unset);
             attributes.push(Value::Unset);
             attributes.push(Value::Unset);
         } else {
@@ -527,12 +547,20 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
     // a modelling anomaly — is contained normally rather than orphaned.
     let mut building_contained = Vec::new();
     let mut site_spaces = Vec::new();
+    let mut site_elements = Vec::new();
     for row in &rows {
         let voided = row.class.is_void()
             && doc
                 .host_of(row.id)
                 .is_some_and(|host| exported.contains_key(&host));
         if voided {
+            continue;
+        }
+        // A `Site` element is the site's own ground: it aggregates to the
+        // site, beside the level-less spaces — never into a storey or the
+        // building's containment, neither of which is where terrain lives.
+        if row.class == ElementClass::Site {
+            site_elements.push(row.entity);
             continue;
         }
         let is_space = row.class == ElementClass::Space;
@@ -583,6 +611,14 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
             guids.derive(tag::AGG_SITE_SPACES, 0, 0, 0),
             site,
             site_spaces,
+        );
+    }
+    if !site_elements.is_empty() {
+        aggregates(
+            &mut spf,
+            guids.derive(tag::AGG_SITE_ELEMENTS, 0, 0, 0),
+            site,
+            site_elements,
         );
     }
     for storey in &storeys {
@@ -1733,6 +1769,72 @@ mod tests {
             .iter()
             .any(|a| a[4] == format!("#{site_id}") && a[5] == format!("(#{})", spaces[1])));
         assert!(!text.contains("IFCRELCONTAINEDINSPATIALSTRUCTURE("));
+    }
+
+    /// A `Site` element exports as `IfcSite` with that entity's own arity —
+    /// not a building-element-shaped record with the wrong attribute count
+    /// (`F9c`) — and aggregates to the site backbone, beside the level-less
+    /// spaces, rather than into a storey or the building's containment.
+    #[test]
+    fn a_site_element_exports_as_an_ifc_site_on_the_site() {
+        let mut snapshot = box_snapshot();
+        let ground = snapshot.document.add_element(ElementClass::Site);
+        let solid = test_add_box(&mut snapshot, DVec3::new(30.0, 30.0, 1.0), 1.0, 1.0, 11);
+        snapshot
+            .document
+            .element_mut(ground)
+            .expect("live")
+            .set_solid(Some(solid))
+            .expect("authored");
+
+        let text = export(&snapshot);
+        let all = instances(&text);
+        // Two `IfcSite` records: the synthesized spatial backbone's and the
+        // element's. The element's carries the fourteen attributes IFC4 Add2
+        // TC1 gives the entity — pinned by the arity test's table.
+        let sites: Vec<&Instance> = all.iter().filter(|i| i.entity == "IFCSITE").collect();
+        assert_eq!(sites.len(), 2, "{text}");
+        for site in &sites {
+            assert_eq!(
+                split_top(&site.attributes).len(),
+                14,
+                "#{}={}({})",
+                site.id,
+                site.entity,
+                site.attributes
+            );
+        }
+
+        // The element aggregates to the backbone site and is contained
+        // nowhere — terrain is not inside the building it surrounds. The
+        // backbone site is the one the project aggregates; the element's id
+        // must appear in some aggregation's related list off a site.
+        let site_ids: Vec<u32> = sites.iter().map(|i| i.id).collect();
+        let aggregations: Vec<Vec<String>> = all
+            .iter()
+            .filter(|i| i.entity == "IFCRELAGGREGATES")
+            .map(|i| split_top(&i.attributes))
+            .collect();
+        let aggregated_to_a_site = |id: u32| {
+            aggregations.iter().any(|a| {
+                site_ids.iter().any(|s| a[4] == format!("#{s}")) && a[5].contains(&format!("#{id}"))
+            })
+        };
+        assert!(
+            site_ids.iter().any(|&id| aggregated_to_a_site(id)),
+            "one site record carries the other: {text}"
+        );
+        for containment in all
+            .iter()
+            .filter(|i| i.entity == "IFCRELCONTAINEDINSPATIALSTRUCTURE")
+        {
+            for id in &site_ids {
+                assert!(
+                    !split_top(&containment.attributes)[4].contains(&format!("#{id}")),
+                    "a site element is not contained: {text}"
+                );
+            }
+        }
     }
 
     /// A hosted opening participates through IfcRelVoidsElement alone — never
