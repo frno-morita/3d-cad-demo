@@ -167,10 +167,7 @@ one undo record, so a save carries it, an object snap snaps where the object now
 is and Ctrl+Z puts it back. `crate/src/kernel/ops/transform.rs` is the operation
 and `crate-wasm/src/wasm_api/gumball.rs#fn end_gumball_drag` its one caller; read the `4.3` section
 before either, and note it **replaces** the solid, so the `SolidId` changes and
-everything holding one is re-seated. One seam is open and filed:
-`src/lib/aurora/state.svelte.ts#gumballDragEnd` still skips `#afterModelChange`
-on the strength of a comment `4.3` made false, so the object panel and the dirty
-flag do not refresh after a drag. Read the `4.0` entry before touching the
+everything holding one is re-seated. Read the `4.0` entry before touching the
 widget itself: its scale is taken **once, at its origin**, and passing a
 per-point scale would shear it; hit testing ranks by kind before distance, with
 `Rotate` deliberately last so edge-on arcs cannot steal an axis arrow in a plan

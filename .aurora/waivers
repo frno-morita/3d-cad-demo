@@ -25,3 +25,6 @@
 # lint-waive: idea-gap IDEA-183  -- burned 2026-08-09 by F5b: the id was written into PLAN.md prose BEFORE minting, and mint counts a PLAN.md mention (scan_filed_sources), so it skipped to IDEA-184; 183 was never allocated, never filed, and the prose now names 184
 # lint-waive: idea-gap IDEA-174  -- burned 2026-08-09: minted by "unknown" (D37's shell-fallback owner, so the minting session cannot even be identified) and never filed; no row, no prose anywhere names it. Waived 2026-08-10 by zenith
 # lint-waive: idea-gap IDEA-215  -- never minted, never filed, no prose names it; discovered as a gap during 2026-08-12 triage pass by nordlicht
+# lint-waive: idea-gap IDEA-212  -- never minted, never filed: no commit ever held the row (git log --all empty), no prose in .aurora/, PLAN.md or SESSIONS.d names it; same burn class as IDEA-215. Waived 2026-08-13
+# lint-waive: idea-gap IDEA-220  -- never minted, never filed: no commit ever held the row (git log --all empty), no prose in .aurora/, PLAN.md or SESSIONS.d names it; same burn class as IDEA-215. Waived 2026-08-13
+# lint-waive: idea-gap IDEA-222  -- never minted, never filed: no commit ever held the row (git log --all empty), no prose in .aurora/, PLAN.md or SESSIONS.d names it; same burn class as IDEA-215. Waived 2026-08-13
