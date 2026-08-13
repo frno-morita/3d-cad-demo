@@ -290,6 +290,16 @@ pub(super) struct App {
     pub(super) hover: Option<Handle>,
     /// The drag in progress, or `None` when nothing is being dragged.
     pub(super) drag: Option<HandleDrag>,
+    /// The answers `SiteLocation` has collected so far (`F7b`).
+    ///
+    /// **Mid-flight state, held here rather than in the session** for the reason
+    /// a tool holds its own (`D38`): the session is the parser and the prompt,
+    /// and a value it has not been asked to remember is not its business.
+    /// Cleared when the command starts and read when it ends; an Escape between
+    /// the two drops the command without reading it, which costs nothing. The
+    /// field is `commands.rs`'s own type — the only file that reads or writes
+    /// it is the one that defines it.
+    pub(super) site_scratch: super::commands::SiteScratch,
 }
 
 #[wasm_bindgen]
@@ -365,6 +375,7 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             marquee: None,
             hover: None,
             drag: None,
+            site_scratch: super::commands::SiteScratch::default(),
         })),
     })
 }

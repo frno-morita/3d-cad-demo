@@ -193,6 +193,13 @@ export interface Readout {
   distance: string | null;
   /** Direction from that base point in degrees, or `null` when there is none. */
   angle: string | null;
+  /**
+   * The resolved point as eastings/northings/height in the projected CRS, or
+   * `null` when the document has no georeference (`F7b`). The values are in
+   * the CRS's own length unit, so they carry no display-unit suffix — `crs`
+   * names what they are measured against.
+   */
+  site: { eastings: string; northings: string; height: string; crs: string } | null;
 }
 
 /**
@@ -2565,6 +2572,19 @@ function readoutNumber(value: number): string {
 function readoutText(raw: PointerReadout | undefined): Readout | null {
   if (raw === undefined) return null;
   const [x = 0, y = 0, z = 0] = raw.position;
+  // The survey triple arrives in the CRS's own length unit, not the display
+  // unit, so it gets no unit suffix — the CRS name labels it instead. Checked
+  // as `null` for `distance`'s reason below: a coordinate of exactly 0 is a
+  // real answer, and the georeference being absent is what `null` says.
+  const site =
+    raw.site === null || raw.siteCrs === null
+      ? null
+      : {
+          eastings: readoutNumber(raw.site[0] ?? 0),
+          northings: readoutNumber(raw.site[1] ?? 0),
+          height: readoutNumber(raw.site[2] ?? 0),
+          crs: raw.siteCrs,
+        };
   return {
     position: `${readoutNumber(x)}, ${readoutNumber(y)}, ${readoutNumber(z)} ${raw.unit}`,
     // `null`, not zero, and checked as `null` rather than as falsy: a distance
@@ -2572,6 +2592,7 @@ function readoutText(raw: PointerReadout | undefined): Readout | null {
     // and `0 m` is what a user watching for it needs to see.
     distance: raw.distance === null ? null : `${readoutNumber(raw.distance)} ${raw.unit}`,
     angle: raw.angle === null ? null : `${readoutNumber(raw.angle)}°`,
+    site,
   };
 }
 

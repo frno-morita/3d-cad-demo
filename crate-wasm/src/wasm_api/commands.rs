@@ -91,7 +91,7 @@ use aurora::command::tools::{
     Rectangle, Selection, ToolContext, ToolRunner,
 };
 use aurora::kernel::topo::SolidId;
-use aurora::model::{Document, DrawnCurveId, ElementId, Level, Unit};
+use aurora::model::{Document, DrawnCurveId, ElementId, Level, MapConversion, ProjectedCrs, Unit};
 
 use super::app::{App, Aurora};
 use super::mirrors::{PromptKey, PromptState};
@@ -108,6 +108,47 @@ fn referenced_solids(document: &Document) -> BTreeSet<SolidId> {
         .elements()
         .filter_map(|(_, element)| element.solid())
         .collect()
+}
+
+/// The five answers `SiteLocation` is collecting, held between its prompts
+/// (`F7b`).
+///
+/// **A struct rather than five fields**, because the five are one value with one
+/// invariant: they are collected in a fixed order, and `collected` is the only
+/// read the command makes of "how far through am I". `Copy` so the whole thing
+/// is cleared by assigning `SiteScratch::default()` when the command starts —
+/// one assignment, and no path can carry a previous run's easting into this
+/// one's scale.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SiteScratch {
+    /// Easting of the model origin, in metres.
+    easting: Option<f64>,
+    /// Northing of the model origin, in metres.
+    northing: Option<f64>,
+    /// Height of the model origin above the datum, in metres.
+    height: Option<f64>,
+    /// Rotation from grid east to the model's +X, in degrees. Optional.
+    rotation: Option<f64>,
+    /// Scale of the map grid. Optional.
+    scale: Option<f64>,
+}
+
+impl SiteScratch {
+    /// How many answers have been collected, which is which question the next
+    /// one belongs to. The count is the state: the questions come in a fixed
+    /// order, so "the easting is in" and "one answer is in" are the same fact.
+    fn collected(&self) -> usize {
+        [
+            self.easting,
+            self.northing,
+            self.height,
+            self.rotation,
+            self.scale,
+        ]
+        .iter()
+        .filter(|value| value.is_some())
+        .count()
+    }
 }
 
 /// What the app knew before an event reached the runner, and cannot work out
@@ -226,6 +267,36 @@ const NEW: &str = "New";
 /// (`command/tools/mint.rs`).
 const NAME: &str = "Name";
 
+/// The site-location command (`F7b`): the producer for a georeference nothing
+/// could set.
+///
+/// A constant for [`DELETE`]'s reason, and a *prompting* one like [`UNITS`] —
+/// [`App::ask_site_location`] asks, and [`App::settle`] routes its answers
+/// back here — so the name is matched in three places rather than one.
+const SITE_LOCATION: &str = "SiteLocation";
+
+/// `SiteLocation`'s CRS option (`F7b`): what the projected coordinate system
+/// is called, e.g. `Crs=EPSG:25832`.
+///
+/// An option for [`NAME`]'s reason: a CRS name is free text — a local
+/// engineering grid is legitimate and has no list to match against — and a
+/// prompt cannot ask for free text. A `Crs=EPSG:27700` typed at any point in
+/// the command replaces the default, which is the one the prompt already
+/// holds or `"EPSG:25832"` when there is none.
+const CRS: &str = "Crs";
+
+/// The keyword that clears the georeference instead of setting one (`F7b`).
+///
+/// The first prompt's only keyword, so Enter (which has no default to give)
+/// ends the command and leaves the document untouched. Clearing is a setting
+/// the document holds like any other — one record, one Ctrl+Z restores it.
+const CLEAR: &str = "Clear";
+
+/// The keyword that leaves a `SiteLocation` optional answer at its default
+/// (`F7b`): `Skip` at the rotation question keeps north as north, and at the
+/// scale question keeps the grid at 1×.
+const SKIP: &str = "Skip";
+
 /// The application's one [`Registry`], and the [`ToolRunner`] that drives the
 /// tools in it.
 ///
@@ -323,6 +394,10 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // cannot be withdrawn (D12) — so the one that costs nothing is the one
         // not taken.
         CommandSpec::new(LEVEL).option(NAME),
+        // `F7b`. No alias: `Si` already resolves it by unique prefix, and an
+        // alias once accepted cannot be withdrawn (D12). One option: the CRS
+        // is free text (`Crs=EPSG:25832`), for `Name=`'s reason.
+        CommandSpec::new(SITE_LOCATION).option(CRS),
     ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
@@ -655,6 +730,26 @@ impl App {
                 let elevation = *elevation;
                 self.create_level(elevation)
             }
+            // Two keywords ride this command (`F7b`): `Clear` on the first
+            // prompt, `Skip` on the two optional ones. The scratch count is
+            // what tells them apart — `Clear` is only offered before anything
+            // is collected, `Skip` only at the rotation and scale questions —
+            // and each prompt declares only its own, so a word that resolved
+            // is the one that prompt offered.
+            (Reply::Answered(Answer::Keyword(_)), Some(SITE_LOCATION)) => {
+                match self.site_scratch.collected() {
+                    0 => self.clear_georef(),
+                    // Rotation skipped: ask the scale question instead of
+                    // answering it.
+                    3 => self.ask_site_scale(),
+                    // Scale skipped: place with the defaults.
+                    _ => self.place_site_location(),
+                }
+            }
+            (Reply::Answered(Answer::Number(value)), Some(SITE_LOCATION)) => {
+                let value = *value;
+                self.answer_site_location(value)
+            }
             _ => None,
         }
     }
@@ -836,6 +931,7 @@ impl App {
         match name.as_deref() {
             Some(UNITS) => return self.ask_display_unit(),
             Some(LEVEL) => return self.ask_level(),
+            Some(SITE_LOCATION) => return self.ask_site_location(),
             _ => {}
         }
         self.session.finish();
@@ -1279,6 +1375,251 @@ impl App {
             false => format!("Levels: {}", levels.join(", ")),
         };
         format!("{known} — {NEW} adds one, {NAME}=<name> names it")
+    }
+
+    /// `SiteLocation`, the question half (`F7b`): say where the document sits,
+    /// and start collecting the five numbers that would move it.
+    ///
+    /// **The command that makes `Document::set_georef` reachable at all.** The
+    /// model has carried a georeference since `0.6` and nothing outside its own
+    /// tests and the exporters ever set one, so every IFC export landed
+    /// `NotGeoreferenced` and `PlanCoordinates::Site` could only refuse. This is
+    /// the producer the model had been missing, for `Level`'s reason at
+    /// [`App::ask_level`], and it is here rather than in `command/tools` for
+    /// the same reason `Units` and `Level` are: it edits the [`Document`]
+    /// directly and asks its questions through the session, so there is no
+    /// `Tool` to register.
+    ///
+    /// The current location rides in the prompt's own message, for `ask_level`'s
+    /// reason. The prompt itself is the **first question** — the easting — with
+    /// `Clear` as its one keyword: a number answers it and starts the sequence,
+    /// `Clear` lifts the georeference off, and Enter (no default) ends the
+    /// command and changes nothing. One prompt serves all three because
+    /// `answer_keyword` resolves a typed word against the prompt's keywords
+    /// whatever the prompt otherwise expects, so a `Clear` typed at a number
+    /// prompt is still the `Clear` keyword.
+    fn ask_site_location(&mut self) -> Option<String> {
+        self.site_scratch = SiteScratch::default();
+        let message = format!(
+            "{} — {}",
+            self.georef_listing(),
+            self.site_location_prompt(0)
+        );
+        let prompt = Prompt::number(message).keyword(CLEAR);
+        if !self.session.ask(prompt) {
+            // Unreachable for `ask_display_unit`'s reason: `perform` runs on
+            // `Started`, so the command is active.
+            log::error!("aurora: the SiteLocation prompt could not be asked");
+            self.session.finish();
+        }
+        None
+    }
+
+    /// `SiteLocation`, the answers (`F7b`): the numbers arrive one at a time,
+    /// so collect each into the scratch and ask the next question, or place
+    /// the site once the fifth is in.
+    ///
+    /// **The collected answers ride in [`App::site_scratch`], not in the
+    /// session.** A tool keeps its mid-flight state on itself and the session
+    /// holds none (`D38`), and this command is a tool in that respect if no
+    /// other: the session is the parser and the prompt, and a value it has not
+    /// been asked to remember is not its business. The scratch is cleared by
+    /// `ask_site_location` when the command starts and read by
+    /// `place_site_location` when it ends, and an Escape between the two drops
+    /// the command without reading it, which costs nothing.
+    ///
+    /// The first three numbers are lengths, so they arrive in metres through
+    /// the display unit (`1.7`) — an easting typed under a millimetre document
+    /// is a real number of millimetres, which is the reading every length
+    /// prompt gives and the one the `1.7` tag exists to keep. The last two are
+    /// **dimensionless** — degrees, and a ratio — and `Expect::Number` is a
+    /// *length* (`1.7`'s own doc says a count is a new variant rather than a
+    /// widening of this one), so both arrive multiplied by the display unit's
+    /// scale, and the multiply is undone here. `convert_from_metres` recovers
+    /// the typed digits exactly: the unitless case is the multiply itself
+    /// reversed, and a suffixed `0.9996mm` — meaningless, but lexable — lands
+    /// on the same digits, which is the only reading a dimensionless answer
+    /// can honestly give.
+    fn answer_site_location(&mut self, value: f64) -> Option<String> {
+        let step = self.site_scratch.collected();
+        let unit = self.state.document.display_unit();
+        match step {
+            0 => self.site_scratch.easting = Some(value),
+            1 => self.site_scratch.northing = Some(value),
+            2 => self.site_scratch.height = Some(value),
+            3 => self.site_scratch.rotation = Some(unit.convert_from_metres(value, 1)),
+            4 => {
+                let scale = unit.convert_from_metres(value, 1);
+                // Refused at the prompt, not discovered at the placement: a
+                // non-positive scale is no similarity (`MapConversion::new`
+                // says why), and a refusal here leaves the command running so
+                // the user can answer again, which a build error at the end
+                // could not.
+                if scale <= 0.0 {
+                    return self.ask_site_scale_with("scale must be positive");
+                }
+                self.site_scratch.scale = Some(scale);
+                return self.place_site_location();
+            }
+            _ => unreachable!("five questions are all there are"),
+        }
+        self.ask_site_step(step + 1)
+    }
+
+    /// Ask the `step`-th question, plain.
+    fn ask_site_step(&mut self, step: usize) -> Option<String> {
+        self.ask_site_prompt(self.site_location_prompt(step))
+    }
+
+    /// The scale question, from the rotation answer or a `Skip`.
+    fn ask_site_scale(&mut self) -> Option<String> {
+        self.ask_site_prompt(self.site_location_prompt(4))
+    }
+
+    /// The scale question again, after a refused answer, with the reason said.
+    fn ask_site_scale_with(&mut self, reason: &str) -> Option<String> {
+        self.ask_site_prompt(format!("{reason} — {}", self.site_location_prompt(4)))
+    }
+
+    /// Ask one `SiteLocation` number question, attaching `Skip` to the two
+    /// optional ones.
+    ///
+    /// `Skip` rather than a default keyword: a default answers Enter with the
+    /// keyword, which is the same routing either way — but a keyword chip that
+    /// reads `0` or `1` would state a *value*, and `Skip` states what the user
+    /// means, which is "leave it". Enter still ends the command at these two
+    /// prompts (no default), and ending mid-sequence changes nothing.
+    fn ask_site_prompt(&mut self, message: String) -> Option<String> {
+        let mut prompt = Prompt::number(message);
+        if self.site_scratch.collected() >= 3 {
+            prompt = prompt.keyword(SKIP);
+        }
+        if !self.session.ask(prompt) {
+            log::error!("aurora: the SiteLocation prompt could not be asked");
+            self.session.finish();
+        }
+        None
+    }
+
+    /// `SiteLocation`, the `Clear` half (`F7b`): lift the georeference off.
+    ///
+    /// Apply, then finish, then push — `apply_display_unit`'s order and `F4c`'s
+    /// primitive. Gated on *changed*, for `apply_display_unit`'s reason:
+    /// clearing a document with no georeference must not cost a Ctrl+Z that
+    /// visibly does nothing.
+    fn clear_georef(&mut self) -> Option<String> {
+        let changed = self.state.document.is_georeferenced();
+        if changed {
+            self.state.document.set_georef(None);
+        }
+        self.session.finish();
+        if changed {
+            self.history.push(&self.state);
+        }
+        None
+    }
+
+    /// Place the site: build the conversion from the collected answers, end
+    /// the command, and record.
+    ///
+    /// The values come out of [`App::site_scratch`], and
+    /// `MapConversion::with_rotation` re-checks them, for `create_level`'s
+    /// reason: the number prompts refuse a non-finite value and the scale
+    /// prompt refuses a non-positive one (see `site_location_prompt`), so a
+    /// `None` here is a programming error, not user input. The CRS rides in as
+    /// a `Crs=` option, defaulting to the document's current one when the user
+    /// types nothing.
+    fn place_site_location(&mut self) -> Option<String> {
+        let scratch = self.site_scratch;
+        let crs = self.site_location_crs();
+        // Rotation and scale default rather than unwrap: the two optional
+        // answers, 0° and 1×, which the prompts state. The three lengths are
+        // always present — the question sequence collects them in order — so
+        // a missing one is a programming error, reported rather than unwrapped.
+        let (Some(easting), Some(northing), Some(height)) =
+            (scratch.easting, scratch.northing, scratch.height)
+        else {
+            log::error!("aurora: SiteLocation ended with a length uncollected");
+            self.session.finish();
+            return Some("the site location was not fully answered".to_owned());
+        };
+        let conversion = MapConversion::with_rotation(
+            ProjectedCrs::named(crs),
+            easting,
+            northing,
+            height,
+            scratch.rotation.unwrap_or(0.0).to_radians(),
+            scratch.scale.unwrap_or(1.0),
+        );
+        let Some(conversion) = conversion else {
+            log::error!("aurora: the SiteLocation answers could not build a georeference");
+            self.session.finish();
+            return Some("that georeference is not one the document can hold".to_owned());
+        };
+        self.state.document.set_georef(Some(conversion));
+        self.session.finish();
+        self.history.push(&self.state);
+        // Nothing to say: the status bar's site readout and the IFC export's
+        // `NotGeoreferenced` both re-read the document — `Aurora::undo`'s
+        // reason for staying quiet on success.
+        None
+    }
+
+    /// The CRS the conversion being built will carry: what `Crs=` set, or the
+    /// document's current one, or the default.
+    ///
+    /// Trimmed, and an all-blank value counts as unset — the same reading
+    /// `new_level_name` gives a bare `Name=`, so `Crs=` and `Crs=   ` mean
+    /// "keep what is there" rather than naming a grid nobody can type.
+    fn site_location_crs(&self) -> String {
+        match self.session.option(CRS) {
+            Some(Some(typed)) if !typed.trim().is_empty() => typed.trim().to_owned(),
+            _ => match self.state.document.georef() {
+                Some(map) => map.target_crs().name().to_owned(),
+                None => "EPSG:25832".to_owned(),
+            },
+        }
+    }
+
+    /// The document's georeference as the `SiteLocation` prompt says it.
+    ///
+    /// One line naming the CRS, the point it puts the model origin at, and the
+    /// rotation and scale it applies — the four numbers a user needs to confirm
+    /// before changing them, in metres and degrees as the readout states them.
+    fn georef_listing(&self) -> String {
+        let known = match self.state.document.georef() {
+            Some(map) => {
+                format!(
+                    "{}: easting {:.3}, northing {:.3}, height {:.3}, rotation {:.2}°, scale {}",
+                    map.target_crs().name(),
+                    map.eastings(),
+                    map.northings(),
+                    map.orthogonal_height(),
+                    map.rotation().to_degrees(),
+                    map.scale(),
+                )
+            }
+            None => "No georeference".to_owned(),
+        };
+        format!("{known} — answer five numbers to place it, {CLEAR} lifts it off")
+    }
+
+    /// The message for the `step`-th question, in the order they are asked.
+    ///
+    /// The unit is named in the length questions because that is the fact the
+    /// number depends on (`1.7`), and degrees are named in the rotation one
+    /// because an angle is no kind of length. The two optional answers state
+    /// their default, so the user knows Enter stands for something.
+    fn site_location_prompt(&self, step: usize) -> String {
+        let unit = self.state.document.display_unit();
+        match step {
+            0 => format!("Easting of the model origin ({})", unit.abbreviation()),
+            1 => format!("Northing of the model origin ({})", unit.abbreviation()),
+            2 => format!("Height of the model origin ({})", unit.abbreviation()),
+            3 => format!("Rotation from grid east to the model's +X (degrees, {SKIP} keeps 0)"),
+            4 => format!("Scale of the map grid ({SKIP} keeps 1)"),
+            _ => unreachable!("five questions are all there are"),
+        }
     }
 
     /// `SelAll`: select everything the document draws — every object and every

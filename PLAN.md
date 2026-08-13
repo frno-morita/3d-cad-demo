@@ -2722,7 +2722,14 @@ unread — briefs in `PLAN.d/`, not here:
 - **`F7b`** — site coordinates at the seat. `MapConversion` has been complete
   and bidirectional since D8 and `Document::set_georef` still has **no
   non-test caller**; this is the command that writes it and the readout that
-  shows it.
+  shows it. **Done 2026-08-13**: `SiteLocation` (registered in
+  `wasm_api/commands.rs`, on the `Level`/`Units` precedent — a performed
+  command, not a `Tool`) asks five numbers, writes the conversion through
+  `MapConversion::with_rotation`, and is `set_georef`'s first non-test
+  caller; `PointerReadout` carries a `site`/`siteCrs` pair the SnapBar shows
+  as E/N/H beside the model-space point. Typed map-space *input* was
+  **reserved**, not accepted — the syntax belongs to the parser, which this
+  row did not own — and is filed as `TOOL-127`. See `PLAN.d/F7b.md`.
 - **`F8`** — the lineage browser. Every `.aurora` records the document id, the
   parent revision hash and a revision counter
   (`crate/src/persist/head.rs#pub struct Head`) and nothing reads them; this

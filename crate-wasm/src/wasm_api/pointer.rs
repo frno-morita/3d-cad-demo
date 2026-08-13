@@ -137,12 +137,32 @@ export interface PointerReadout {
      * degrees under a still cursor says less than a blank does.
      */
     readonly angle: number | null;
+    /**
+     * The resolved point as `[easting, northing, height]` in the projected
+     * CRS, through the document's georeference (`F7b`) — the numbers a survey
+     * drawing would state for the same point.
+     *
+     * `null` when the document has no georeference: there is then nothing to
+     * convert through, and inventing an identity would state coordinates that
+     * no survey agreed to. **Not in `unit`** — projected coordinates are
+     * measured in the CRS's own length unit, which the georeference declares,
+     * so the chrome labels them with the CRS name rather than the display
+     * unit.
+     */
+    readonly site: Float64Array | null;
+    /**
+     * The name of the projected CRS `site` is stated in — the georeference's
+     * own declaration, e.g. `"EPSG:25832"`. `null` whenever `site` is: the
+     * pair answer one question, and a CRS with no coordinates through it is a
+     * fact the bar would only mis-show.
+     */
+    readonly siteCrs: string | null;
 }
 "#;
 
 #[wasm_bindgen]
 extern "C" {
-    /// The pointer's numeric readout: `{position, unit, distance, angle}` (`1.9`).
+    /// The pointer's numeric readout: `{position, unit, distance, angle, site}` (`1.9`, `F7b`).
     ///
     /// A plain object rather than a `wasm_bindgen` class, for the reason
     /// `ObjectSummary` is one and one step stronger: this crosses on **every
@@ -153,13 +173,19 @@ extern "C" {
 }
 
 impl PointerReadout {
-    /// Build one readout. Not a `From`, because it composes four values that
+    /// Build one readout. Not a `From`, because it composes five values that
     /// have no reason to be a tuple anywhere else in the crate
     /// (`ObjectSummary::new`'s reason).
     ///
     /// Every number here has already been converted; nothing about the display
     /// unit is decided at this level.
-    fn new(position: DVec3, unit: &str, distance: Option<f64>, angle: Option<f64>) -> Self {
+    fn new(
+        position: DVec3,
+        unit: &str,
+        distance: Option<f64>,
+        angle: Option<f64>,
+        site: Option<(DVec3, &str)>,
+    ) -> Self {
         let readout = js_sys::Object::new();
         set_value(
             &readout,
@@ -169,6 +195,22 @@ impl PointerReadout {
         set_value(&readout, "unit", &JsValue::from_str(unit));
         set_value(&readout, "distance", &optional_number(distance));
         set_value(&readout, "angle", &optional_number(angle));
+        set_value(
+            &readout,
+            "site",
+            &match site {
+                Some((point, _)) => js_sys::Float64Array::from(&point.to_array()[..]).into(),
+                None => JsValue::NULL,
+            },
+        );
+        set_value(
+            &readout,
+            "siteCrs",
+            &match site {
+                Some((_, crs)) => JsValue::from_str(crs),
+                None => JsValue::NULL,
+            },
+        );
         readout.unchecked_into()
     }
 }
@@ -330,11 +372,22 @@ impl App {
             unit,
             &self.tol,
         );
+        // The survey triple, through the georeference (`F7b`): the same point
+        // the position field states, converted through `map_from_model` into
+        // the projected CRS. `None` when there is no georeference — an absent
+        // value, not an identity, so the chrome cannot state coordinates no
+        // survey agreed to.
+        let site = self
+            .state
+            .document
+            .georef()
+            .map(|map| (map.map_from_model(point), map.target_crs().name()));
         Some(PointerReadout::new(
             readout.position(),
             unit.abbreviation(),
             readout.distance(),
             readout.angle(),
+            site,
         ))
     }
 

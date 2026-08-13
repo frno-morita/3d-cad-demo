@@ -1,4 +1,4 @@
-### F7b — site coordinates at the seat: `SiteLocation`, and a survey readout
+### F7b — site coordinates at the seat: `SiteLocation`, and a survey readout … done 2026-08-13
 
 Filed 2026-08-11 by `aurorae.20260811-203908-c7b` from the user-ordered
 innovation evaluation. Filed on the F-track because georeferencing is, today,

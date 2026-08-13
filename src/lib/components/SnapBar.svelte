@@ -94,6 +94,25 @@
     <span class="font-mono" title="The point this pick would take, in the document's unit">
       {readout.position}
     </span>
+    <!--
+      The same point in survey coordinates (`F7b`): eastings/northings/height
+      through the document's georeference, beside the model-space one rather
+      than instead of it — the pair are two readings of one pick, and the
+      model-space one is what the command line reads back. Absent when the
+      document has no georeference: a bar that always shows one is a bar
+      nobody reads.
+    -->
+    {#if readout.site !== null}
+      <span
+        class="font-mono"
+        title="The same point as eastings/northings/height in {readout.site.crs}"
+      >
+        <span class="mr-0.5 opacity-60">E</span>{readout.site.eastings}<span
+          class="mx-0.5 opacity-60">N</span
+        >{readout.site.northings}<span class="mx-0.5 opacity-60">H</span>{readout.site.height}
+        <span class="ml-0.5 opacity-60">{readout.site.crs}</span>
+      </span>
+    {/if}
     {#if readout.distance !== null}
       <span class="font-mono" title="Distance from the last point">
         <span class="mr-0.5 opacity-60">dist</span>{readout.distance}
