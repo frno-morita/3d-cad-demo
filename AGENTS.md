@@ -166,7 +166,12 @@ git status --short          # READ the list: a whole-tree commit takes all of it
 `finish` is the closing sequence in one call (TOOL-76): the whole-tree
 **commit**, the **land** that publishes it and releases the claim, and the
 **D18 queue block** your final message owes the user, printed at the moment
-you are writing that message. It is a thin sequencer over
+you are writing that message. The filings those steps land are themselves
+one call each (TOOL-98): `./scripts/task.sh file <task|idea> <who> --deps
+<csv|-> --files <csv|-> -- <title>` mints the id, writes the row (and a
+task's `PLAN.d/<id>.md` stub), and runs `lint`, so a follow-up row costs one
+turn, not four — the skills name it as the normal route. `finish` is a thin
+sequencer over
 
 ```sh
 ./scripts/task.sh commit <id> corona.<tag> -m "<what shipped, one line>"
@@ -392,6 +397,7 @@ Violating any of these requires an explicit decision recorded in `PLAN.md`.
 | `pnpm lint:core` | `cargo clippy -D warnings` + `cargo fmt --check` |
 | `pnpm verify:supply-chain` | Assert the install-time hardening is in force |
 | `./scripts/task.sh lint` | Assert the task graph is coherent |
+| `./scripts/task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> -- <title>` | File a follow-up row: mint + write row/brief + lint in one call (TOOL-98) |
 | `./scripts/task.sh start <id> <who>` | Open the session: mint + claim + workspace in one call (TOOL-76) |
 | `./scripts/task.sh finish <id> <who> -m "…"` | Close it: commit + land + the D18 queue block, in one call (TOOL-76) |
 | `./scripts/task.sh workspace <id> <who>` | Your isolated worktree for the session (D75) |

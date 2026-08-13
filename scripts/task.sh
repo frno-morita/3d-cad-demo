@@ -189,6 +189,8 @@ Usage:
   scripts/task.sh session [stem]            # mint this session's AURORA_AGENT
   scripts/task.sh mint <task|idea> [who]    # allocate the next TOOL-<n> / IDEA-<n>
   scripts/task.sh mint burn <id> <who> -- <why>  # an id that will never be filed (TOOL-80)
+  scripts/task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> -- <title>
+                                            # mint+write row/brief+lint in ONE call (TOOL-98)
   scripts/task.sh status                    # the board, done rows collapsed to a count
   scripts/task.sh status --full             # ...every done row listed too (TOOL-73)
   scripts/task.sh next                      # tasks claimable right now
@@ -6960,6 +6962,329 @@ cmd_mint() {
   return 0
 }
 
+# ------------------------------------------------- filing in one call (TOOL-98)
+#
+# Filing a follow-up row used to be four turns: `mint`, the row file, the
+# brief, `lint` -- run at the end of a session, when the window is fullest,
+# and the read-back between them burned ids (2026-08-12: TOOL-70/71/72/85/87,
+# one "minted twice in a row while reading the id back out"). `file` is the
+# same shape as the ritual fusions (TOOL-76): one call that mints, writes,
+# and lints. It is deliberately NOT a sequencer over cmd_mint/cmd_lint --
+# cmd_mint's id is buried mid-paragraph and cmd_lint prints the D18 queue
+# block, which belongs to `finish` and to `lint` itself, never to a
+# mid-session command. What survives is the act order and the refusals: the
+# CAS create is still the allocation, a finding never rolls the row back,
+# and a refusal before the write burns the mint it just made so no path
+# leaves a reservation nothing will file (TOOL-80).
+#
+# Which tree is NOT decided here: TOOL-97's rule (rows are written in the
+# tree that holds the claim) makes every path this command writes relative
+# to $ROOT, the checkout the invocation is standing in. An agent in its
+# workspace files into the workspace; a claimless session in the primary
+# files there. Saying so out loud is the fjell rider below.
+
+file_usage() {
+  echo "usage: task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> -- <title>" >&2
+  echo "  Mint the id, write the row (and a task's PLAN.d/<id>.md stub), and" >&2
+  echo "  run lint on the result, in ONE call (TOOL-98) -- the measured saving" >&2
+  echo "  is the mint and lint round trips, not the writing: the brief and the" >&2
+  echo "  idea text are still yours." >&2
+  echo "  --deps/--files are required for a TASK, and refused rather than" >&2
+  echo "  guessed: a wrong files: column is the one field that can put two" >&2
+  echo "  agents in one file. An idea names neither -- a triage pass shapes it." >&2
+  echo "  File in the tree that holds your claim (TOOL-97); the hand-written" >&2
+  echo "  route in the skills stays documented and stays working." >&2
+  return 0
+}
+
+cmd_file() {
+  local kind="${1:-}"
+  case "$kind" in
+    task|idea) ;;
+    *) file_usage; exit 2 ;;
+  esac
+  shift
+
+  local who="" deps="" files="" have_deps=0 have_files=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --deps)
+        [[ $# -ge 2 ]] || { echo "error: --deps wants a value ('-' for none)" >&2; exit 2; }
+        deps="$2"; have_deps=1; shift 2 ;;
+      --files)
+        [[ $# -ge 2 ]] || { echo "error: --files wants a value ('-' for none)" >&2; exit 2; }
+        files="$2"; have_files=1; shift 2 ;;
+      --)
+        shift; break ;;
+      -*)
+        echo "error: unexpected option '$1'" >&2
+        file_usage
+        exit 2 ;;
+      *)
+        if [[ -n "$who" ]]; then
+          echo "error: unexpected argument '$1' (the caller is already '$who')" >&2
+          file_usage
+          exit 2
+        fi
+        who="$1"
+        shift ;;
+    esac
+  done
+  local title="$*"
+
+  if [[ "$kind" == "task" ]]; then
+    if [[ "$have_deps" -eq 0 || "$have_files" -eq 0 ]]; then
+      echo "error: a task row is filed with BOTH --deps and --files ('-' for none)." >&2
+      echo "  Neither is ever guessed: a wrong files: column is the one field that" >&2
+      echo "  can let two agents edit one file, and a guessed dep edge serialises" >&2
+      echo "  two agents for nothing (task-proposal). An idea names neither." >&2
+      file_usage
+      exit 2
+    fi
+    # A files: column that resolves to no path is a row that owns nothing, so
+    # lint's overlap check can never fire on it -- TOOL-115 shipped with
+    # `service` there and was invisible to exactly the guard it needed. The
+    # directories are exempt on purpose: tasks.d/ and PLAN.d/ are where the
+    # graph's own rows live, and ideas.d/ holds rows whose text is the point.
+    local p bad=""
+    local -a farr=()
+    IFS=',' read -ra farr <<< "$files"
+    for p in ${farr[@]+"${farr[@]}"}; do
+      [[ -n "$p" && "$p" != "-" ]] || continue
+      if [[ ! -e "$ROOT/$p" ]]; then
+        case "$p" in
+          .aurora/tasks.d/*|.aurora/ideas.d/*|PLAN.d/*) ;;
+          *) bad="$bad    $p"$'\n' ;;
+        esac
+      fi
+    done
+    if [[ -n "$bad" ]]; then
+      echo "error: files: entries resolve to no path in this tree ($ROOT):" >&2
+      printf '%s' "$bad" >&2
+      echo "  The column owns files the task may EDIT (task-proposal): name real" >&2
+      echo "  paths, or '-' when the task edits no source. Nothing was minted." >&2
+      exit 2
+    fi
+  else
+    if [[ "$have_deps" -eq 1 || "$have_files" -eq 1 ]]; then
+      echo "error: an idea row names no --deps/--files -- it is a defect, a" >&2
+      echo "  blocker or a requirement, and a triage pass shapes it (D42)." >&2
+      echo "  The FILES go in the text, which is what a later reader judges." >&2
+      file_usage
+      exit 2
+    fi
+  fi
+  if [[ -z "$title" ]]; then
+    echo "error: file wants a title after '--'" >&2
+    file_usage
+    exit 2
+  fi
+  who="$(resolve_caller "$who")"
+
+  # ------------------------------------------------------------------ mint
+  # cmd_mint's body, minus its prose: the id must land in a variable here, not
+  # inside a paragraph an agent then reads back off the screen (the shape that
+  # burned five ids in one day).
+  board_sync
+  local prefix sep="-" n id rc tries=0
+  case "$kind" in
+    task) prefix="TOOL" ;;
+    idea) prefix="IDEA" ;;
+  esac
+  n="$(next_free_number "$prefix")"
+  id="$prefix$sep$n"
+  while :; do
+    rc=0
+    printf 'id: %s\nby: %s\nat: %s\nnonce: %s-%s\n' \
+        "$id" "${who:-unknown}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$$" "$RANDOM" \
+      | board_create_ref "refs/aurora/ids/$id" || rc=$?
+    [[ "$rc" -eq 0 ]] && break
+    [[ "$rc" -eq 1 ]] || board_die "mint push failed"
+    n=$((n + 1))
+    id="$prefix$sep$n"
+    tries=$((tries + 1))
+    if [[ "$tries" -ge 200 ]]; then
+      echo "error: 200 consecutive ids already reserved on the board -- not a" >&2
+      echo "  race at any plausible agent count. Inspect: git ls-remote $BOARD_REMOTE 'refs/aurora/ids/*'" >&2
+      exit 1
+    fi
+  done
+
+  # From here to the write, a refusal BURNS the mint in the same call (brief
+  # point 4): no path through this command may leave a reservation nothing
+  # will ever file. Once the row exists the reservation is discharged by it.
+  #
+  # Not cmd_mint_burn: it re-syncs the board and re-reads its tables, but
+  # this process synced BEFORE the mint, so the reservation it just made is
+  # in no table of ours yet and cmd_mint_burn would refuse "no reservation".
+  # The burn is recorded with the same CAS create and the same blob shape
+  # instead, against the id this process still holds in a variable -- which
+  # is also exactly why the whole command exists: nothing is read back.
+  file_burn() { # file_burn <why>
+    printf 'id: %s\nburned-by: %s\nburned-at: %s\nreason: %s\nminted-by: %s\nminted-at: %s\nnonce: %s-%s\n' \
+        "$id" "${who:-unknown}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$1" \
+        "${who:-unknown}" "this call" "$$" "$RANDOM" \
+      | board_create_ref "refs/aurora/burns/$id" >/dev/null 2>&1 || true
+    echo "  (the minted id $id was burned in the same call: $1)" >&2
+  }
+  local field2 field3 field4 field5 brief=""
+  if [[ "$kind" == "task" ]]; then
+    # The wave is DERIVED (D70), like the board's order: never below any
+    # dependency's, one above the highest when it has deps, the wave its
+    # files already sit in when it has none. Computing it here is what makes
+    # the hand-written "never lower than" rule unfailable rather than
+    # advice -- and it is also the first REFUSAL, because a dep that does
+    # not exist has no wave to read.
+    local wave=0 dw="" d
+    if [[ "$deps" != "-" ]]; then
+      local -a darr=()
+      IFS=',' read -ra darr <<< "$deps"
+      for d in ${darr[@]+"${darr[@]}"}; do
+        [[ -n "$d" && "$d" != "-" ]] || continue
+        if ! exists "$d"; then
+          file_burn "refused before the write: dep '$d' names no row"
+          echo "error: dep '$d' names no row in this tree ($ROOT/.aurora/tasks.d)." >&2
+          echo "  Deps are real ordering constraints (task-proposal), and lint" >&2
+          echo "  would find against the row the moment it existed. Nothing is" >&2
+          echo "  reserved, so a corrected retry mints fresh:" >&2
+          echo "    ./scripts/task.sh file task $who --deps <csv> --files <csv> -- <title>" >&2
+          exit 2
+        fi
+        dw="$(wave_of "$d")"
+        case "$dw" in ''|*[!0-9]*) dw=0 ;; esac
+        if [[ "$dw" -gt "$wave" ]]; then wave="$dw"; fi
+      done
+      if [[ "$wave" -gt 0 ]]; then wave=$((wave + 1)); fi
+    fi
+    if [[ "$files" != "-" ]]; then
+      local fw owner
+      while IFS= read -r owner; do
+        [[ -n "$owner" ]] || continue
+        fw="$(wave_of "$owner")"
+        case "$fw" in ''|*[!0-9]*) fw=0 ;; esac
+        if [[ "$fw" -gt "$wave" ]]; then wave="$fw"; fi
+      done < <(shared_files "- " "$files" | tr ' ' '\n')
+    fi
+    field2="$wave"; field3="$deps"; field4="$files"; field5="$title"
+    brief="$PLAN_D/$id.md"
+  else
+    # The idea text is the only prose this command writes whole (an idea has
+    # no brief -- idea-capture), so it gets the row's only hygiene checks:
+    # the shape that breaks a line, and the ~500 characters the queue's only
+    # scannable surface keeps.
+    if [[ "$title" == *$'\n'* || "$title" == *$'\r'* || "$title" == *$'\t'* ]]; then
+      file_burn "refused before the write: the idea text breaks the line"
+      echo "error: an idea text is ONE LINE -- no newlines or tabs; the row is" >&2
+      echo "  five tab-separated fields, and what breaks the line breaks it." >&2
+      echo "  Retry with the text joined." >&2
+      exit 2
+    fi
+    if [[ "${#title}" -gt 500 ]]; then
+      file_burn "refused before the write: idea text past 500 chars"
+      echo "error: the idea column is ~500 characters at most (idea-capture):" >&2
+      echo "  it is the queue's only scannable surface, and the argument" >&2
+      echo "  belongs in the row that promotes it. This one is ${#title}." >&2
+      echo "  Retry shorter." >&2
+      exit 2
+    fi
+    field2="open"; field3="${who:-unknown}"; field4="$title"; field5="-"
+  fi
+
+  # ------------------------------------------------------------------ write
+  # Fields 2..4 are flag-supplied or fixed here, so a tab in one is a bug in
+  # this command, not user input; the title is taken whole and can hold one,
+  # and the row is five TAB-separated fields, so it is refused rather than
+  # silently writing a six-field row.
+  local row="$id"$'\t'"$field2"$'\t'"$field3"$'\t'"$field4"$'\t'"$field5"
+  if [[ "$row" == *$'\n'* || "$row" == *$'\r'* ]]; then
+    file_burn "refused before the write: the title breaks the line"
+    echo "error: the title must be one line (a row is one line of five" >&2
+    echo "  tab-separated fields). Retry with the title joined." >&2
+    exit 2
+  fi
+  local rowpath
+  if [[ "$kind" == "task" ]]; then
+    rowpath="$TASKS_D/$id.tsv"
+  else
+    mkdir -p "$IDEAS_D"
+    rowpath="$IDEAS_D/$id.tsv"
+  fi
+  printf '%s\n' "$row" > "$rowpath"
+  if [[ -n "$brief" ]]; then
+    mkdir -p "$PLAN_D"
+    cat > "$brief" <<EOF
+### $id -- $title
+
+Filed by ${who:-unknown} on $(date -u +%Y-%m-%d) via \`task.sh file\` (TOOL-98).
+The heading shape is D71's; the four sections are the task-proposal skill's,
+and filling them is still the session's work -- the command mints, writes and
+lints, it does not invent design notes.
+
+**The evidence.** What you hit, in which file, at which line. This is what
+stops the row being re-litigated as speculation later.
+
+**What done looks like.** The observable condition, not a vibe.
+
+**What it must not do.** Ownership boundaries, invariants in play, and any
+design already ruled out, so the next agent does not re-derive it.
+
+**The extension it leaves room for (D12).** If D12 applies, named explicitly;
+if you cannot name one, the simpler design wins and this section says so.
+EOF
+  fi
+  echo "FILED $id"
+  echo "  row:    ${rowpath#"$ROOT"/}"
+  if [[ -n "$brief" ]]; then
+    echo "  brief:  ${brief#"$ROOT"/}  (a stub: fill the four sections)"
+  fi
+
+  # ------------------------------------------------------------------ lint
+  # The third measured turn. A finding is reported with the row STILL WRITTEN
+  # (brief point 3): a filer fixing a dep edge edits a file that exists, and
+  # the mint must not be silently un-minted either. Stdout only, exit code
+  # observed, never fatal here.
+  local qout="" qrc=0
+  qout="$(cmd_lint 2>/dev/null)" || qrc=$?
+  # Everything up to the D18 queue block, which is NOT this command's to
+  # print (brief, must-not): the block is the session's standing report and
+  # belongs to `finish` and to a bare `lint` (TOOL-76).
+  printf '%s\n' "$qout" | sed -n '/^idea queue:/q; p'
+  if [[ "$qrc" -ne 0 ]]; then
+    echo
+    echo "lint reports finding(s) ABOVE -- the row stays on disk and the id" >&2
+    echo "  stays minted: edit the row (a dep edge, a narrowed files: column)" >&2
+    echo "  and re-run ./scripts/task.sh lint until it is clean. Do NOT" >&2
+    echo "  delete-and-refile: the id is this filing's record." >&2
+  fi
+
+  # A filing that is written is not yet a filing that EXISTS (the fjell rider
+  # on the brief): TOOL-115 was minted, written and lint-clean -- and never
+  # committed, so every other checkout saw nothing and only a dirty
+  # `git status` saved it. lint runs above regardless, so the check rides
+  # this command, the one the filer is already running. Said here, in this
+  # tree, because this is the tree the row went into.
+  local strays="" line path
+  while IFS= read -r line; do
+    case "$line" in '??'*) ;; *) continue ;; esac
+    path="${line#?? }"
+    [[ -n "$path" ]] || continue
+    strays="$strays    $path"$'\n'
+  done < <(git -C "$ROOT" status --porcelain --untracked-files=all \
+             -- .aurora/tasks.d .aurora/ideas.d PLAN.d 2>/dev/null)
+  if [[ -n "$strays" ]]; then
+    echo
+    echo "note: UNTRACKED coordination file(s) in this tree -- written is not"
+    echo "  yet committed (TOOL-115 was lint-clean and invisible to every other"
+    echo "  checkout for exactly this):"
+    printf '%s' "$strays"
+    echo "  They ride the session's finishing commit whole. Filing in a tree"
+    echo "  that never commits -- an ad-hoc tree, a scratch checkout -- strands"
+    echo "  them the same way, so file where the claim lives (TOOL-97)."
+  fi
+  if [[ "$qrc" -ne 0 ]]; then return 1; fi
+  return 0
+}
+
 # ------------------------------------------------ the fused ritual (TOOL-76)
 #
 # The coordination ritual's two ENDS are fixed sequences. AGENTS.md prints them
@@ -7195,6 +7520,7 @@ case "${1:-status}" in
   board)   shift; cmd_board "$@" ;;
   session) shift; cmd_session "$@" ;;
   mint)    shift; cmd_mint "$@" ;;
+  file)    shift; cmd_file "$@" ;;
   lint)    shift; cmd_lint "$@" ;;
   # The suite is a sibling script, and the repo's prose has always spelled its
   # invocation `task.sh selftest` -- which printed usage and exited 2 until now

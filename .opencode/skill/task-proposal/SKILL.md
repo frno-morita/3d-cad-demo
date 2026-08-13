@@ -64,39 +64,59 @@ A task that has become blocking needs no move under D70: the moment rows
 depend on it, its dependent count lifts it — the reorder the old file-order
 scheme did by hand happens by construction.
 
-## Row format
+## The normal route: one `file` call
+
+```sh
+# ...IN YOUR WORKSPACE, the tree that holds your claim (D75/TOOL-97)
+./scripts/task.sh file task <who> --deps <csv|-> --files <csv|-> -- <title>
+```
+
+mints the id, writes the row, opens the `PLAN.d/<id>.md` brief stub with the
+`### <id> — <title>` heading, and runs `lint` on the result — in **one call**
+(TOOL-98). This is the normal route: filing used to be four turns (`mint`,
+the row file, the brief, `lint`), and the read-back between them burned ids.
+`--deps` and `--files` are required and are **refused rather than guessed**,
+because a wrong `files:` column is the one field that can put two agents in
+one file. The wave is derived for you (never below a dependency's, one above
+the highest when it has deps). A finding is reported **with the row still
+written** — edit the row and re-run `lint`; a refusal *before* the write
+burns the mint in the same call, so nothing is ever reserved unfilled. The
+command does **not** invent design notes: filling the brief's four sections
+is still your work.
+
+Then fill the brief (below), and stop. **Do not claim what you just filed.**
+
+## Row format (the hand-written route)
 
 A row is ONE FILE: `.aurora/tasks.d/<id>.tsv`, holding a single line of five
 **tab**-separated fields whose first field equals the filename's stem (`lint`
-checks both — D69). Filing is creating that file; nothing else is edited, so
-a concurrent filer cannot drop your row and you cannot drop theirs.
+checks both — D69). `file` writes exactly this; the hand-written route below
+stays documented and stays working for the cases that are not a plain
+follow-up (a row whose id is a roadmap phase number like `3.1`, which is
+read off the roadmap rather than minted).
 
 ```
 id <TAB> wave <TAB> deps(comma or -) <TAB> files(comma or -) <TAB> title
 ```
 
 - **id** — `TOOL-<n>` for tooling and process work, and the number is
-  **minted, never read off the file**:
-
-  ```sh
-  ./scripts/task.sh mint task
-  ```
-
-  allocates the next `TOOL-<n>` atomically (mkdir, like a claim), so a
-  concurrent filing cannot take the same number — read-and-pick is how
-  `TOOL-33` landed as two rows and three renumberings raced to a `TOOL-45`
-  jump (TOOL-52). The roadmap's phase number (`3.1`, `5.2`) still names
-  implementation work and is not minted; a collision there is a duplicate-id
-  lint finding. Never reuse an id, including a done one: ids appear in
-  `.aurora/done/` markers and in `PLAN.md` section headings. A minted number
-  you end up not filing burns — record it the day it happens with
+  **minted, never read off the file**. `file` mints it for you; by hand it is
+  `./scripts/task.sh mint task`, which allocates the next `TOOL-<n>`
+  atomically (a ref-CAS create, like a claim), so a concurrent filing cannot
+  take the same number — read-and-pick is how `TOOL-33` landed as two rows
+  and three renumberings raced to a `TOOL-45` jump (TOOL-52). The roadmap's
+  phase number (`3.1`, `5.2`) still names implementation work and is not
+  minted; a collision there is a duplicate-id lint finding. Never reuse an
+  id, including a done one: ids appear in `.aurora/done/` markers and in
+  `PLAN.md` section headings. A minted number you end up not filing burns —
+  record it the day it happens with
   `./scripts/task.sh mint burn <id> <who> -- <reason>`, whose reason is the
   only trace of why a number nobody may reuse exists, and lint reports it as
   burned rather than `mint-stale` (TOOL-80). So file the row in the same
   breath, and never hand-pick to "save" a number.
 - **wave** — the priority band. Never lower than the highest wave among its
   `deps`. If it depends on nothing and unblocks nothing, it belongs in the wave
-  its files belong to, at the bottom.
+  its files belong to, at the bottom. (`file` derives this.)
 - **deps** — real ordering constraints only, comma separated, `-` for none. A dep
   you add "to be safe" serialises two agents for nothing.
 - **files** — every file or directory the task may edit, comma separated. A
@@ -239,25 +259,26 @@ Also tick nothing. The row is unstarted; the checkbox belongs to whoever does it
 ## Sequence
 
 ```sh
-# ...all of it IN YOUR WORKSPACE, the tree that holds your claim (D75/TOOL-97)
+# ...IN YOUR WORKSPACE, the tree that holds your claim (D75/TOOL-97)
 ./scripts/task.sh done <your-id>     # first: finish what you were doing
-./scripts/task.sh mint task          # a TOOL row's id -- allocated, never read off the board
-# ... write .aurora/tasks.d/<new-id>.tsv: ONE line, five tab-separated fields ...
-# ... write PLAN.d/<new-id>.md: the brief, opening "### <new-id> — ..." (D71) ...
-./scripts/task.sh lint               # fragments, fields, ids, deps, waves, cycles, overlaps
+./scripts/task.sh file task <who> --deps <csv|-> --files <csv|-> -- <title>
+# ... one call (TOOL-98): mint + row + PLAN.d/<id>.md stub + lint ...
+# ... then fill the brief's four sections in PLAN.d/<new-id>.md ...
 ./scripts/task.sh show <new-id>      # parses? deps, files, and the brief as intended?
 ./scripts/task.sh next               # appears where you expect in the order?
-./scripts/task.sh status             # whole board still coherent?
 ```
 
-`show <new-id>` answering `unknown task` here means the file went into the other
-tree — read its message, which names the tree it looked in.
+`file` runs `lint` inside the call and prints the result, so the graph check
+the hand-written route ran as its own step is already done — a finding is
+reported with the row still written, and you fix the row, not the lint. `show
+<new-id>` answering `unknown task` means the file went into the other tree —
+read its message, which names the tree it looked in.
 
 Creating a fresh file cannot drop a neighbour's row — that is what D69 bought;
 the stale-read hazard this step used to warn about is gone with the shared
-file. What remains yours to check is the graph itself: `lint` after every
-filing, because your new row's `files:` column is what orders it against
-every other row.
+file. What remains yours to check is the graph itself: `lint` (which `file`
+runs for you) after every filing, because your new row's `files:` column is
+what orders it against every other row.
 
 `lint` covers the field count of everything you touched, so there is no by-hand
 check left to run. Two checks for one property is how the weaker one keeps

@@ -111,20 +111,36 @@ scannable surface; the argument belongs in the row that promotes it.
    primary and file there as usual; the rule bites only when you have a
    workspace, which is exactly when this skill runs.
 
-## Format
+## The normal route: one `file` call
 
-Five tab-separated fields — tabs, not spaces:
+```sh
+# ...IN YOUR WORKSPACE, the tree that holds your claim (D75/TOOL-97)
+./scripts/task.sh file idea <who> -- <idea: what, and why it matters>
+```
+
+mints the id, writes the row (`open`, your raised-by, the text, outcome `-`),
+and runs `lint` on the result — in **one call** (TOOL-98). The text is one
+line and stays under ~500 characters; `file` refuses a tab, a newline, or
+500+ characters and burns the mint in the same call, so nothing is ever left
+reserved unfilled. An idea has **no** `PLAN.d` brief and names no
+`--deps`/`--files` — a triage pass shapes it. Then stop.
+
+## Format (the hand-written route)
+
+`file` writes exactly this; the hand-written route below stays documented and
+stays working. Five tab-separated fields — tabs, not spaces:
 
 ```
 id <TAB> status <TAB> raised-by <TAB> idea: what, and why it matters <TAB> outcome
 ```
 
-- `id` — **minted, never read off the queue**: `./scripts/task.sh mint idea`
-  prints the next free `IDEA-<n>` and records it atomically, so two sessions
-  filing at once cannot take one number (TOOL-52 — the read-and-pick workflow
-  is how ids collided four times in two days). Mint immediately before
-  creating the file: your reservation fills its slot for today, and a number
-  you end up not filing is recorded burned the day it happens —
+- `id` — **minted, never read off the queue**. `file` mints it for you; by
+  hand it is `./scripts/task.sh mint idea`, which prints the next free
+  `IDEA-<n>` and records it atomically, so two sessions filing at once cannot
+  take one number (TOOL-52 — the read-and-pick workflow is how ids collided
+  four times in two days). Mint immediately before creating the file: your
+  reservation fills its slot for today, and a number you end up not filing is
+  recorded burned the day it happens —
   `./scripts/task.sh mint burn <id> <who> -- <reason>`, reason required
   (TOOL-80) — instead of becoming tomorrow's attributed gap finding.
   Never reuse an id, including rejected and burned ones.
@@ -139,14 +155,16 @@ id <TAB> status <TAB> raised-by <TAB> idea: what, and why it matters <TAB> outco
   six of those serve dozens of sessions — 18 rows here already say `corona` and
   14 say `borealis` with nothing telling the runs apart (**D33**). If you have no
   id yet, `./scripts/task.sh session <stem>` mints one and needs no claim, which
-  is the case this duty is: you are filing rows holding nothing.
+  is the case this duty is: you are filing rows holding nothing. `file` takes
+  it as its `<who>` and resolves it the same way.
 - `idea` — one line covering **what** and **why it matters**. The "why" is what
   lets a later reader judge it without re-deriving your session.
 - `outcome` — `-`.
 
-Verify before you finish with **`./scripts/task.sh lint`** — its ideas half
-checks fields, ids (unique and gapless), status vocabulary and outcomes, and it
-prints the `idea queue` block the queue report needs. Do not hand-roll `awk` or
+`file` runs `lint` inside the call. The hand-written route verifies before you
+finish with **`./scripts/task.sh lint`** — its ideas half checks fields, ids
+(unique and gapless), status vocabulary and outcomes, and it prints the
+`idea queue` block the queue report needs. Do not hand-roll `awk` or
 `grep -c` counts: a typo'd status is invisible to a grep but is a lint finding.
 
 The queue report itself is **not this skill's duty** — it belongs to `AGENTS.md`,

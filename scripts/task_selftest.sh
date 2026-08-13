@@ -4044,6 +4044,170 @@ write_idea_rows "$MINTBOX/.aurora" \
   'IDEA-1|open|tester|first|-' \
   'IDEA-2|open|tester|second|-'
 
+# ------------------------------------------------------------------- file box
+#
+# TOOL-98: `file <task|idea>` mints, writes the row (and a task's brief), and
+# runs lint in ONE call -- the write-path half of TOOL-76's ritual fusion,
+# because filing cost four turns and the read-back between them burned ids.
+# The suite's three cases are the brief's: a clean filing, a filing whose
+# files: column collides with a live row (the finding is reported and the row
+# stays on disk), and a refusal BEFORE the write leaving no live reservation
+# (the mint burns in the same call).
+#
+# Its own box, for the mint box's reason: the floor scan reads every
+# coordination file, so a fixture here must not shift meaning when a case
+# above edits one. A seeded row X gives the dep/overlap fixtures something to
+# point at.
+
+FILEBOX="$SANDBOX/filebox"
+mkdir -p "$FILEBOX/scripts" "$FILEBOX/.aurora"
+cp "$SCRIPT_UNDER_TEST" "$FILEBOX/scripts/task.sh"
+chmod +x "$FILEBOX/scripts/task.sh"
+make_box_board "$FILEBOX"
+
+write_task_rows "$FILEBOX/.aurora" \
+  'X|1|-|scripts/x.sh|a seeded row the file fixtures point at'
+: > "$FILEBOX/scripts/x.sh"
+
+# The floor scan reads PROSE too (TOOL-60: over-counting is correct for the
+# floor -- burning a number costs nothing), and this box's own brief stubs and
+# titles name ids, so the number a `file` mint lands on is not stable to pin.
+# What is under test is the BEHAVIOUR, so each case reads the id it was handed
+# out of the command's own output and asserts against that. `file` prints
+# "FILED <id>" on stdout; a refusal burns and says "(the minted id <id> was
+# burned ...)" on stderr -- both are captured merged in OUT.
+file_minted_id() { # file_minted_id  -> the id OUT's last FILED/burn named
+  printf '%s\n' "$OUT" \
+    | sed -n 's/^FILED \([A-Z]*-[0-9]*\).*/\1/p; s/.*(the minted id \([A-Z]*-[0-9]*\) was burned.*/\1/p' \
+    | tail -1
+}
+
+file_run() { # file_run <args...>  -- merged output, like run()
+  OUT="$(env -u AURORA_AGENT "$FILEBOX/scripts/task.sh" "$@" 2>&1)"
+  STATUS=$?
+}
+
+section "file: usage errors refuse before touching anything"
+
+file_run file
+expect_status 2 "file with no kind"
+expect_out "task.sh file <task|idea>" "and says what it wanted"
+file_run file widget tester.20260813-000000-abc -- a title
+expect_status 2 "file with an unknown kind"
+expect_out "task.sh file <task|idea>" "the bad kind is still shown the shape"
+file_run file task tester.20260813-000000-abc --deps - -- a title
+expect_status 2 "a task with no --files"
+expect_out "BOTH --deps and --files" "refused rather than guessed (the field that can collide)"
+file_run file idea tester.20260813-000000-abc --files x.rs -- a title
+expect_status 2 "an idea naming --files"
+expect_out "names no --deps/--files" "an idea is shaped by a triage pass, not filed with files"
+file_run file task tester.20260813-000000-abc --deps - --files scripts/x.sh --
+expect_status 2 "a task with an empty title"
+expect_out "wants a title after '--'" "named"
+if [[ -z "$(board_ls "$FILEBOX" ids)" ]]; then
+  pass "every refusal above minted and reserved NOTHING"
+else
+  fail "every refusal above minted and reserved NOTHING"
+fi
+
+section "file task: a clean filing -- mint, row, brief stub, lint, all in one"
+
+file_run file task tester.20260813-000000-abc --deps X --files scripts/task.sh -- a clean filing
+expect_status 0 "the clean filing succeeds"
+FT="$(file_minted_id)"
+expect_ne "$FT" "" "a minted id is printed"
+expect_out "FILED $FT" "as FILED <id>"
+expect_out "row:    .aurora/tasks.d/$FT.tsv" "and the row's path"
+expect_out "brief:  PLAN.d/$FT.md" "and the brief stub's path"
+expect_eq "$(cat "$FILEBOX/.aurora/tasks.d/$FT.tsv")" \
+  "$(printf '%s\t2\tX\tscripts/task.sh\ta clean filing' "$FT")" \
+  "the row is five tab-separated fields, wave derived one above the dep's"
+expect_eq "$(head -1 "$FILEBOX/PLAN.d/$FT.md")" \
+  "### $FT -- a clean filing" "the brief opens with the D71 heading"
+expect_out "0 finding(s)" "lint ran inside the call and is clean"
+expect_out "UNTRACKED coordination file(s)" \
+  "and the written-is-not-committed note fires, the row still uncommitted"
+expect_no_out "idea queue:" \
+  "the D18 queue block is NOT this command's to print (it belongs to finish/lint)"
+expect_eq "$(board_blob_field "$FILEBOX" ids/"$FT" by)" "tester.20260813-000000-abc" \
+  "the reservation on the board names the filer"
+
+section "file idea: mint, the row, lint -- and NO brief (an idea has none)"
+
+file_run file idea tester.20260813-000000-abc -- scene.rs raycast has no caller
+expect_status 0 "the idea filing succeeds"
+FI="$(file_minted_id)"
+expect_ne "$FI" "" "a minted id is printed"
+expect_eq "$(cat "$FILEBOX/.aurora/ideas.d/$FI.tsv")" \
+  "$(printf '%s\topen\ttester.20260813-000000-abc\tscene.rs raycast has no caller\t-' "$FI")" \
+  "the row is open/raised-by/text/outcome"
+expect_no_out "brief:" "no PLAN.d brief is named for an idea"
+expect_no_file "$FILEBOX/PLAN.d/$FI.md" "and none was written for the idea"
+
+section "file: a finding is reported WITH THE ROW STILL WRITTEN, never rolled"
+echo    "back (brief point 3): a filer fixing a dep edge edits a file that"
+echo    "exists, and the minted id is not silently un-minted"
+
+file_run file task tester.20260813-000000-abc --deps - --files scripts/x.sh -- collides with X
+expect_status 1 "the overlap is a finding, so the call exits 1"
+FO="$(file_minted_id)"
+expect_out "FINDING  overlap" "the finding is printed"
+expect_out "$FO + X" "naming both rows"
+expect_out "the row stays on disk" "and says the row is NOT rolled back"
+expect_eq "$(cat "$FILEBOX/.aurora/tasks.d/$FO.tsv")" \
+  "$(printf '%s\t0\t-\tscripts/x.sh\tcollides with X' "$FO")" \
+  "the row IS still on disk, ready to be edited"
+if [[ -f "$FILEBOX/PLAN.d/$FO.md" ]]; then
+  pass "and its brief stub too"
+else
+  fail "and its brief stub too"
+fi
+expect_eq "$(board_blob_field "$FILEBOX" ids/"$FO" by)" "tester.20260813-000000-abc" \
+  "the reservation stands -- discharged by the row, not un-minted"
+
+section "file: a refusal BEFORE the write burns the mint in the same call"
+echo    "(brief point 4) -- no path leaves a reservation nothing will file"
+
+file_run file task tester.20260813-000000-abc --deps NOPE --files scripts/task.sh -- refused
+expect_status 2 "a dep naming no row refuses"
+expect_out "dep 'NOPE' names no row" "the missing dep is named"
+expect_out "was burned in the same call" "and the burn is said out loud"
+FB="$(file_minted_id)"
+expect_ne "$FB" "" "the burned id is named"
+expect_no_file "$FILEBOX/.aurora/tasks.d/$FB.tsv" "no row was written"
+expect_eq "$(board_blob_field "$FILEBOX" burns/"$FB" burned-by)" "tester.20260813-000000-abc" \
+  "the burn record names the burner"
+if board_has_ref "$FILEBOX" ids/"$FB"; then
+  pass "the RESERVATION is untouched beside it (a burn is a record about it)"
+else
+  fail "the RESERVATION is untouched beside it (a burn is a record about it)"
+fi
+file_run lint
+expect_status 1 "and lint sees the unfixed overlap from the case above"
+expect_no_out "$FB was minted" "but nothing about the burned id is a finding"
+
+section "file: the idea text's own hygiene -- what breaks the line, and the"
+echo    "queue's scannable surface (idea-capture), each burning its mint"
+
+file_run file idea tester.20260813-000000-abc -- "$(printf 'a\tb')"
+expect_status 2 "a tab in the idea text"
+expect_out "ONE LINE" "refused: the row is five tab-separated fields"
+FTAB="$(file_minted_id)"
+expect_eq "$(board_blob_field "$FILEBOX" burns/"$FTAB" reason)" \
+  "refused before the write: the idea text breaks the line" \
+  "and the mint burned rather than reserved"
+
+LONG_TEXT="$(awk 'BEGIN { for (i = 0; i < 501; i++) printf "x" }')"
+file_run file idea tester.20260813-000000-abc -- "$LONG_TEXT"
+expect_status 2 "a 501-character idea text"
+expect_out "500 characters" "refused: the queue's only scannable surface"
+FLONG="$(file_minted_id)"
+expect_eq "$(board_blob_field "$FILEBOX" burns/"$FLONG" reason)" \
+  "refused before the write: idea text past 500 chars" "and burned again"
+
+wipe_namespace "$FILEBOX" ids
+wipe_namespace "$FILEBOX" burns
+
 section "task.sh selftest (TOOL-80's rider): the repo's prose has always"
 echo    "spelled the suite's invocation this way, and until now it printed"
 echo    "usage and exited 2 (2026-08-11 orchestration evaluation, F4)"

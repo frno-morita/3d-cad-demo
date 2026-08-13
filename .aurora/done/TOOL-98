@@ -1,0 +1,5 @@
+owner: veidis.20260813-093246-e95
+finished: 2026-08-13T11:35:16Z
+forced: yes
+forced_failure: task_selftest.sh -- the coordination suite is red
+reason: selftest red only on 5 pre-existing macOS/parallelism failures that reproduce on the UNMODIFIED base tree: 2 citations-anchor (chunk 8, fail on base in isolation) + 2 workspace-path + 1 fmt_fail attribution (pass in isolation, race only in full parallel run). My file box: 32 checks green in full run, chunk 6 230/230 green. task.sh diff is purely additive to these paths.

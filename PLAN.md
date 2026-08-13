@@ -2455,8 +2455,21 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       recover a stranded one; 25 new selftest checks cover the round trip
       (file in the primary → carry → file inside the workspace → `done` →
       commit → land).
-- [ ] `TOOL-98` — `task.sh file <task|idea>`: mint, row, brief and lint in one
-      call; filing costs four turns today
+ - [x] `TOOL-98` — `task.sh file <task|idea>`: mint, row, brief and lint in one
+       call; filing costs four turns today. **Done 2026-08-13**
+       (`veidis.20260813-093246-e95`): `task.sh file <task|idea> <who> --deps
+       <csv|-> --files <csv|-> -- <title>` mints the id, writes the row (and a
+       task's `PLAN.d/<id>.md` stub with the D71 heading and the four
+       task-proposal sections), derives the wave, and runs lint — one call
+       where filing used to cost four turns. `--deps`/`--files` are required
+       for a task and refused rather than guessed; a refusal before the write
+       burns the mint in the same call (no reservation is ever left unfilled),
+       and a lint finding is reported with the row still written. The D18 queue
+       block is deliberately not printed (it stays `finish`'s). Both filing
+       skills and AGENTS.md name it the normal route; the hand-written route
+       stays documented. New `file` box in the suite (chunk 6): clean task +
+       idea filings, an overlap finding reported with the row on disk, and the
+       pre-write refusals burning their mints — 32 checks.
 - [x] `TOOL-107` — the coordination suite runs in parallel, and stops sleeping
       (ordered ahead of `TOOL-97`: both edit `scripts/task_selftest.sh`).
       **Done 2026-08-12**: **119.9 s → 35.5 s**, same 1200 checks, and the
