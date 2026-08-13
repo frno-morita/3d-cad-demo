@@ -1,5 +1,5 @@
-//! The interchange imports: the first is ASCII DXF (task `F7`,
-//! PERSISTENCE.md §6.5).
+//! The interchange imports: ASCII DXF (task `F7`, PERSISTENCE.md §6.5) and
+//! gridded DEM elevation (task `F9b`).
 //!
 //! Import is **not export run backwards** (§6.5): the exporters walk our
 //! invariant-checked model, while an importer receives arbitrary foreign
@@ -8,20 +8,27 @@
 //! hostile, every refusal is typed, nothing panics, and nothing allocates on a
 //! count it read out of the file.
 //!
-//! One importer lives here today — [`import_dxf`], the parser half of the
-//! trace-the-survey workflow. The module is a directory rather than a file
-//! because §6.5 names the second importer already (IFC in, geometry-as-imported)
-//! and it will arrive beside this one, not inside it (**D12**). What is shared
-//! between importers when there are two is decided then, not guessed now — the
-//! export side's shared walk earned its place in `export/mod.rs` because three
-//! writers consumed it on the day it was written.
+//! Two importers live here today — [`import_dxf`], the parser half of the
+//! trace-the-survey workflow, and [`import_dem`], the terrain pipeline's
+//! file-based DEM reader (`F9b`). The module is a directory rather than a file
+//! because §6.5 names the second importer already and it arrived beside the
+//! first, not inside it (**D12**). What two importers share, measured on the
+//! day the second landed: the **posture** (hostile bytes, typed refusals, no
+//! allocation on a declared count), which is a rule each module states in its
+//! own words rather than a trait — the two read different families (entity
+//! soup vs. regular grid), produce different models (drawing vs. data), and a
+//! shared abstraction over two instances would be the guessed-at coupling the
+//! reservation above refused to build early.
 //!
 //! Nothing here is wired to anything: no boundary, no drag-drop, no
-//! `History::push`. The app hook follows `F2`'s surface as a separate filing —
-//! the `F7` brief is explicit that this row is the pure parser only.
+//! `History::push`. The DXF app hook follows `F2`'s surface; the DEM's is
+//! `F9d`'s wasm seam. Both rows are explicit that this layer is the pure
+//! parser only.
 
+mod dem;
 mod dxf;
 
+pub use dem::{import_dem, DemGrid, DemHeader, DemImportError, DemQuery, NodataFill};
 pub use dxf::{
     import_dxf, ChainVertex, DxfDrawing, DxfEntity, DxfGeometry, DxfImportError, DxfUnit,
     Footprint, FootprintError, ImportedPolyline, SkippedEntities,

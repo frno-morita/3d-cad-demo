@@ -1,0 +1,1327 @@
+//! DEM reading: the second importer. Task `F9b` (terrain pipeline `F9a`–`F9d`).
+//!
+//! [`import_dem`] is the format-detecting front door the `F9b` brief reserves:
+//! one backend lives behind it today — ESRI ASCII grid (`.asc`), the export
+//! every GIS tool and Lantmäteriet's elevation service hand you as a file —
+//! and a GeoTIFF backend slots in beside it the day a recorded decision adds a
+//! codec (D12; the manifest cannot take one unrecorded, and D22's hardening is
+//! why that decision exists). The door is what grows arms; callers never name
+//! a format.
+//!
+//! What the caller gets is a [`DemGrid`]: **data**, not model — georeferenced
+//! elevations on a regular grid, with the file's own conventions normalised
+//! into the kernel's (Z-up, metres, row-major over a south-west origin, so
+//! [`DemGrid::into_heightfield`] feeds `F9a`'s `Heightfield::new` without a
+//! copy). Minting the `Site` element is `F9d`'s job, resolving the vertical
+//! datum is `F9c`'s; this row reads bytes and refuses what it cannot stand
+//! behind.
+//!
+//! ## The posture: hostile input, refusals typed, nothing silent
+//!
+//! Same rule as the native loader (PERSISTENCE.md §4.3.3) and the DXF importer
+//! beside this file: the bytes come from another program's writer via the
+//! user's disk, so **no panic, no unchecked index, no allocation on a declared
+//! count** — `ncols × nrows` is checked against the samples actually present
+//! before any `Vec` is sized by it. Every refusal is a typed
+//! [`DemImportError`] that says, in words, what to fix.
+//!
+//! Well-formedness is not the only refusal; grid conventions that would make
+//! the read a *lie* refuse too:
+//!
+//! - **`yllcenter`/`xllcenter` refuse.** ESRI's corner-vs-centre convention
+//!   decides what the coordinates of every sample *are*; the corner form is
+//!   what Lantmäteriet and the GDAL default write. Extending the reader to
+//!   centre registration is additive when a real file demands it — guessing
+//!   half a cell today shifts the whole site half a cell, which never reports.
+//! - **Non-finite, missing or excess samples refuse.** A hole you cannot see
+//!   is the missing-wall lie §6.1 forbids exporters; an importer is the same
+//!   boundary from the other side. (`dx ≠ dy` cannot refuse by file shape —
+//!   ESRI ASCII defines a single square `cellsize`; the rectangular `xdim`/
+//!   `ydim` variant simply does not parse as this format.)
+//!
+//! ## Nodata: holes are kept, never smoothed over
+//!
+//! Cells equal to the file's `NODATA_value` arrive as `None` in
+//! [`DemGrid::elevation`] — Stockholm archipelago grids are nodata over open
+//! water, and clamping that to zero would build a seabed at sea level that
+//! reads as ground. `Heightfield` is a finite surface and cannot hold a hole,
+//! so the *resolution* is the caller's declared choice at the kernel boundary
+//! — [`DemGrid::into_heightfield`] takes a [`NodataFill`] and applies it
+//! verbatim, countable via [`DemGrid::nodata_count`] so `F9d`'s import record
+//! can say what was filled, never silently:
+//!
+//! - [`NodataFill::Constant`] — sea level over water is the honest fill for a
+//!   coastal site, and the constant is the caller's to name;
+//! - [`NodataFill::LowestMeasured`] — a quarry floor or a lakebed survey reads
+//!   down from its rim;
+//! - a grid with holes and no fill **refuses** rather than invent terrain.
+//!
+//! ## Windows and decimation: a county never crosses the boundary
+//!
+//! A 1–2 m national grid over Stockholm municipality is hundreds of millions
+//! of cells; a site model wants the cutout the building stands on. The reader
+//! applies both reductions **during the scan**, so the bytes are streamed once
+//! and the full grid never exists in memory:
+//!
+//! - [`DemQuery::window`] is an axis-aligned bbox in the file's own easting /
+//!   northing; the caller reads [`DemHeader`] first to place it. Samples
+//!   outside are parsed and dropped. The window *clips the grid*: the result's
+//!   origin and header extent are the samples that survived, not the window —
+//!   an import record that reports the window would claim coverage the grid
+//!   does not have. (The `F9d` flow lands the site bbox *on* the grid
+//!   boundary it wants, so clip and request coincide.)
+//! - [`DemQuery::stride`] keeps blocks of *n* × *n* source cells and
+//!   **averages each block into one kept sample** (nodata cells skipped; an
+//!   all-nodata block stays a hole). A nearest-sample decimation aliases a
+//!   2 m ridge into a cliff that never existed; block-averaging is the
+//!   bilinear-family resample the brief records, and the kept spacing is
+//!   `n × cellsize`, exactly. A partial block at the window's far edge keeps
+//!   its smaller average — the window is the caller's bbox and does not owe
+//!   the stride an alignment.
+//!
+//! The two compose: a 1 m grid windowed to 400 × 400 m at stride 5 streams the
+//! county and lands an 80 × 80 grid at 5 m — the overview a first import
+//! wants, with the full-resolution window one query away.
+//!
+//! ## What this module is not
+//!
+//! - **Not the app hook.** Nothing here opens a file, picks a window, or
+//!   mints an element — `F9d` owns the wasm seam and the import record.
+//! - **Not a datum authority.** The `.asc` format carries no CRS and no
+//!   vertical datum; [`DemHeader::crs_hint`] is `None` today and stays a hint
+//!   channel (a `.prj` sidecar or GeoTIFF tag later), never an interpretation.
+//! - **Not a resampler unto itself.** Rotated grids do not parse; the stride
+//!   average is a decimation filter, not a general warp.
+//!
+//! ## Reading a Stockholm tile, end to end
+//!
+//! ```
+//! use aurora::kernel::topo::Heightfield;
+//! use aurora::persist::{import_dem, DemQuery, NodataFill};
+//! use glam::DVec2;
+//!
+//! // A 3 m grid over water (nodata at the west edge) — ESRI ASCII grid.
+//! let asc = "ncols 4\nnrows 3\nxllcorner 658000\nyllcorner 6582000\ncellsize 3\n\
+//!            NODATA_value -9999\n\
+//!            12.0 12.5 13.0 13.5\n\
+//!            -9999 12.2 12.8 13.2\n\
+//!            -9999 -9999 12.4 12.9\n";
+//!
+//! let grid = import_dem(asc.as_bytes(), &DemQuery::default()).expect("a well-formed grid");
+//! assert_eq!(grid.dimensions(), (4, 3));
+//! assert_eq!(grid.header().origin(), DVec2::new(658000.0, 6582000.0));
+//! assert_eq!(grid.elevation(0, 1), None, "open water stays a hole");
+//!
+//! // The kernel boundary: fill the water at sea level, hand the same Vec to
+//! // F9a's constructor — no copy.
+//! let surface: Heightfield = grid
+//!     .into_heightfield(DVec2::ZERO, NodataFill::Constant(0.0))
+//!     .expect("a finite grid with a fill declared");
+//! assert_eq!(surface.dimensions(), (4, 3));
+//! ```
+
+use std::fmt;
+
+use glam::{DVec2, DVec3};
+
+use crate::kernel::topo::Heightfield;
+
+/// How many lines a valid ESRI ASCII grid header can occupy before its first
+/// sample row: the six known keys in any order. A seventh key-shaped line is
+/// malformed; a non-key line opens the samples.
+const HEADER_KEYS_MAX: usize = 6;
+
+/// A window into, and a decimation of, the grid a file carries.
+///
+/// `Default` is the whole file at full resolution — the query a small tile
+/// wants. Both reductions apply during the scan; see the module docs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DemQuery {
+    /// The bbox to keep, `(min, max)` in the file's own easting/northing.
+    /// `None` keeps the whole grid. A window that misses every sample is an
+    /// error ([`DemImportError::WindowEmpty`]), not an empty grid — a silent
+    /// empty import is the county-scale version of the missing-wall lie.
+    pub window: Option<(DVec2, DVec2)>,
+    /// Keep one averaged sample per `stride × stride` source block. `None`
+    /// and `Some(1)` are full resolution; `Some(0)` is
+    /// [`DemImportError::ZeroStride`].
+    pub stride: Option<usize>,
+}
+
+/// The grid's georeferencing, as the file declared it — normalised to a
+/// south-west origin but otherwise verbatim.
+///
+/// This is what a caller reads to place a window and to build the import
+/// record: extent, cell size, declared nodata sentinel, and whatever CRS hint
+/// the format carried (none for `.asc`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DemHeader {
+    /// Easting/northing of the south-west **corner of the south-west cell** —
+    /// the xllcorner/yllcorner convention, which the scan has already
+    /// normalised the grid into (first sample at `origin + (cell/2, cell/2)`).
+    origin: DVec2,
+    /// Square cell size in metres (strictly positive).
+    cell: f64,
+    /// Declared nodata sentinel, if the file named one.
+    nodata: Option<f64>,
+    /// The samples surviving the query: `(cols, rows)`, each at least 1.
+    /// (A 1-wide cutout is valid *data*; `Heightfield` refusing it at the
+    /// kernel boundary is `F9a`'s own rule, not a reason to lie here.)
+    cols: usize,
+    rows: usize,
+    /// What the format said about its coordinate reference system. `.asc`
+    /// says nothing; a `.prj` sidecar or a GeoTIFF tag fills this later (D12).
+    crs_hint: Option<&'static str>,
+}
+
+impl DemHeader {
+    /// South-west corner of the (queried) grid, easting/northing.
+    pub fn origin(&self) -> DVec2 {
+        self.origin
+    }
+
+    /// Cell size in metres — after decimation (`stride ×` the file's).
+    pub fn cell_size(&self) -> f64 {
+        self.cell
+    }
+
+    /// The sentinel the file declares for nodata, if it declares one. Kept
+    /// for the import record; the grid's holes are `None` regardless of
+    /// whether a sentinel was declared.
+    pub fn nodata_value(&self) -> Option<f64> {
+        self.nodata
+    }
+
+    /// `(cols, rows)` of the grid this header describes.
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.cols, self.rows)
+    }
+
+    /// North-east corner of the (queried) grid: `origin + cols·cell` in
+    /// easting, `origin + rows·cell` in northing — the far edge of the far
+    /// cell, matching the `xllcorner` convention.
+    pub fn extent_ne(&self) -> DVec2 {
+        self.origin + DVec2::new(self.cols as f64 * self.cell, self.rows as f64 * self.cell)
+    }
+
+    /// Whatever CRS identification the format carried — always `None` for
+    /// `.asc`, which defines none. Surfaced, never interpreted: the datum
+    /// decision is `F9c`'s.
+    pub fn crs_hint(&self) -> Option<&'static str> {
+        self.crs_hint
+    }
+}
+
+/// The fill a caller declares for nodata holes at the kernel boundary — see
+/// the module docs for why the choice is the caller's and never silent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NodataFill {
+    /// Fill every hole with this elevation (sea level over open water is the
+    /// Stockholm case: `Constant(0.0)`).
+    Constant(f64),
+    /// Fill every hole with the grid's lowest measured elevation (a lakebed
+    /// or quarry reads down from its rim). A grid whose every cell is a hole
+    /// has no such elevation and refuses.
+    LowestMeasured,
+}
+
+/// A DEM read out of a file: georeferenced elevations, normalised to the
+/// kernel's conventions, **with its holes kept**.
+///
+/// Row-major over a south-west origin: `elevation(col, row)` is the height at
+/// easting `origin.x + (col + ½)·cell`, northing `origin.y + (row + ½)·cell`,
+/// or `None` where the file declared nodata. ESRI's file order (north row
+/// first) is flipped at scan time, so `row 0` is the **southernmost** row —
+/// the orientation `Heightfield`'s row-major contract already carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DemGrid {
+    header: DemHeader,
+    /// Row-major, `elevations[row * cols + col]`, south-west first.
+    elevations: Vec<Option<f64>>,
+}
+
+impl DemGrid {
+    /// What the file declared, normalised: origin, cell size, nodata
+    /// sentinel, extent. Read this to place a window.
+    pub fn header(&self) -> &DemHeader {
+        &self.header
+    }
+
+    /// `(cols, rows)` of this grid.
+    pub fn dimensions(&self) -> (usize, usize) {
+        self.header.dimensions()
+    }
+
+    /// The measured elevation at `(col, row)`, or `None` on a nodata cell.
+    /// `None` for an out-of-range index too — this is the host-facing query
+    /// surface, and a bad index is a bug in the caller, not in the file, so
+    /// it costs the caller an answer rather than the process.
+    pub fn elevation(&self, col: usize, row: usize) -> Option<f64> {
+        let (cols, rows) = self.dimensions();
+        if col >= cols || row >= rows {
+            return None;
+        }
+        self.elevations[row * cols + col]
+    }
+
+    /// The elevations, row-major south-west first, holes as `None`.
+    pub fn elevations(&self) -> &[Option<f64>] {
+        &self.elevations
+    }
+
+    /// Count of nodata cells in this grid — what the import record reports so
+    /// a fill never passes silently.
+    pub fn nodata_count(&self) -> usize {
+        self.elevations.iter().filter(|e| e.is_none()).count()
+    }
+
+    /// Hand the grid to `F9a`'s [`Heightfield`], nodata resolved by the
+    /// caller's declared `fill` — **moving** the elevation storage, so a
+    /// Stockholm tile crosses the kernel boundary without a copy.
+    ///
+    /// `model_origin` is the document-origin easting/northing the model
+    /// already lives relative to (invariant 3): the `Heightfield` is built in
+    /// model coordinates, and the DEM's map coordinates land relative to it —
+    /// the georeferencing itself is metadata on the `Site` element, `F9c`'s
+    /// field, not a translation baked into geometry.
+    ///
+    /// Refuses (typed, never a panic) when the grid cannot span a surface:
+    /// holes with no fill declared, a non-finite fill, `LowestMeasured` on an
+    /// all-nodata grid, or fewer than two samples in a direction — the last
+    /// being `Heightfield::new`'s own refusal surfaced as
+    /// [`DemImportError::DegenerateGrid`] rather than an `Option` the caller
+    /// has to re-explain.
+    pub fn into_heightfield(
+        self,
+        model_origin: DVec2,
+        fill: NodataFill,
+    ) -> Result<Heightfield, DemImportError> {
+        let (cols, rows) = self.dimensions();
+        let cell = self.header.cell_size();
+        let fill_value = match fill {
+            NodataFill::Constant(v) => {
+                if !v.is_finite() {
+                    return Err(DemImportError::NonFiniteFill { value: v });
+                }
+                Some(v)
+            }
+            NodataFill::LowestMeasured => {
+                let lowest = self.elevations.iter().flatten().copied().reduce(f64::min);
+                match lowest {
+                    Some(v) => Some(v),
+                    None if self.elevations.iter().all(Option::is_none) => {
+                        return Err(DemImportError::AllNodata);
+                    }
+                    // No holes: the fill never applies, so there is nothing
+                    // to measure — the grid hands over untouched.
+                    None => None,
+                }
+            }
+        };
+        let nodatas = self.nodata_count();
+        if nodatas > 0 && fill_value.is_none() {
+            return Err(DemImportError::NodataUnresolved { cells: nodatas });
+        }
+        // Every slot is Some by the check above: a measured cell is itself,
+        // a hole takes the declared fill. `expect` with the invariant named —
+        // the alternative is silently inventing a zero, which is the lie this
+        // whole type exists to prevent.
+        let z: Vec<f64> = self
+            .elevations
+            .into_iter()
+            .map(|e| {
+                e.or(fill_value)
+                    .expect("nodata check above guarantees a value in every cell")
+            })
+            .collect();
+        let origin = DVec3::new(
+            self.header.origin().x - model_origin.x,
+            self.header.origin().y - model_origin.y,
+            0.0,
+        );
+        Heightfield::new(origin, cell, cell, cols, rows, z)
+            .ok_or(DemImportError::DegenerateGrid { cols, rows })
+    }
+}
+
+/// Why a DEM could not be imported.
+///
+/// Every variant says, in its `Display`, what the file or the query did and
+/// what to do about it — an import refusal the chrome can print verbatim.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DemImportError {
+    /// The opening lines do not name a format this importer reads. ESRI ASCII
+    /// grid is the accepted encoding today; a GeoTIFF is the reserved backend
+    /// (D12), not a silently-misparsed one.
+    UnknownFormat,
+    /// A header key this reader needs is absent (`ncols` present, one of
+    /// `nrows` / `xllcorner` / `yllcorner` / `cellsize` missing).
+    MissingHeaderKey {
+        /// The key, lower-case as the reader normalises it.
+        key: &'static str,
+    },
+    /// A header line is not `key value`, or a value does not parse as the
+    /// number its key holds.
+    MalformedHeader {
+        /// The line (1-based, as an editor numbers it).
+        line: usize,
+    },
+    /// `ncols` or `nrows` is not a positive sample count.
+    BadDimensions {
+        /// The offending key.
+        key: &'static str,
+        /// What the header declared for it.
+        declared: i64,
+    },
+    /// `cellsize` is not a positive finite number of metres.
+    UnsupportedCell {
+        /// Why.
+        detail: &'static str,
+    },
+    /// The file registers its grid by cell centre (`xllcenter`/`yllcenter`) —
+    /// the corner registration this reader normalises is the other
+    /// convention, and guessing half a cell shifts the whole site silently.
+    UnsupportedRegistration,
+    /// Fewer samples than `ncols × nrows` survived the scan — a truncated
+    /// export. The count actually found is reported, never trusted blindly.
+    Truncated {
+        /// Samples the header promised (post-window).
+        expected: usize,
+        /// Samples the file carried (inside the window).
+        found: usize,
+    },
+    /// More samples than the grid holds — the export and its header disagree,
+    /// and silently dropping the tail could drop the site's row.
+    ExcessSamples {
+        /// Samples the header promised (post-window).
+        expected: usize,
+    },
+    /// A header value or sample does not parse as a finite number.
+    MalformedSample {
+        /// The line (1-based).
+        line: usize,
+    },
+    /// The query's window kept no sample — it misses the grid entirely.
+    WindowEmpty,
+    /// `stride: Some(0)` — a decimation of nothing keeps nothing.
+    ZeroStride,
+    /// The grid read clean but has nodata holes and the caller declared no
+    /// [`NodataFill`] for them at the kernel boundary.
+    NodataUnresolved {
+        /// How many cells are holes.
+        cells: usize,
+    },
+    /// `NodataFill::LowestMeasured` on a grid with no measured cell at all.
+    AllNodata,
+    /// A non-finite `NodataFill::Constant` — a fill that names no elevation.
+    NonFiniteFill {
+        /// What was passed.
+        value: f64,
+    },
+    /// The grid passed to [`DemGrid::into_heightfield`] has fewer than two
+    /// samples in a direction — `Heightfield::new`'s refusal, surfaced with
+    /// the dimensions that caused it.
+    DegenerateGrid {
+        /// What the grid carried.
+        cols: usize,
+        /// What the grid carried.
+        rows: usize,
+    },
+}
+
+impl fmt::Display for DemImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownFormat => f.write_str(
+                "these bytes name no DEM format this importer reads; ESRI ASCII grid (.asc) is \
+                 the accepted encoding today",
+            ),
+            Self::MissingHeaderKey { key } => write!(
+                f,
+                "the header never declares {key}, so the grid's own shape is unknown"
+            ),
+            Self::MalformedHeader { line } => write!(
+                f,
+                "line {line}: expected a DEM header key and its value (ncols, nrows, xllcorner, \
+                 yllcorner, cellsize, NODATA_value)"
+            ),
+            Self::BadDimensions { key, declared } => write!(
+                f,
+                "the header declares {key} = {declared}, which is not a positive sample count"
+            ),
+            Self::UnsupportedCell { detail } => write!(f, "unsupported grid cell: {detail}"),
+            Self::UnsupportedRegistration => f.write_str(
+                "the grid is registered by cell centre (xllcenter/yllcenter), which this importer \
+                 does not read; re-export with corner registration (xllcorner/yllcorner)",
+            ),
+            Self::Truncated { expected, found } => write!(
+                f,
+                "the header promises {expected} samples and the file ends after {found} — the \
+                 export is truncated"
+            ),
+            Self::ExcessSamples { expected } => write!(
+                f,
+                "the header promises {expected} samples and the file carries more — the export \
+                 and its header disagree"
+            ),
+            Self::MalformedSample { line } => {
+                write!(f, "line {line}: a value is not a finite number of metres")
+            }
+            Self::WindowEmpty => f.write_str(
+                "the window keeps no sample of this grid — it misses the terrain entirely",
+            ),
+            Self::ZeroStride => f.write_str("a decimation stride of 0 keeps no samples"),
+            Self::NodataUnresolved { cells } => write!(
+                f,
+                "the grid has {cells} nodata cell(s); declare a fill (sea level, lowest \
+                 measured) so no terrain is invented silently"
+            ),
+            Self::AllNodata => {
+                f.write_str("every cell is nodata, so there is no measured elevation to fill from")
+            }
+            Self::NonFiniteFill { value } => {
+                write!(f, "a nodata fill of {value} names no elevation")
+            }
+            Self::DegenerateGrid { cols, rows } => write!(
+                f,
+                "the queried grid is {cols} × {rows}; a heightfield needs at least 2 × 2 samples \
+                 to span a surface"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DemImportError {}
+
+/// Import the DEM in `bytes`, reduced by `query` — the format-detecting front
+/// door. Today the one backend behind it is ESRI ASCII grid; see the module
+/// docs for the reservation.
+///
+/// No `&Tolerance`: nothing here is a tolerant comparison — the grid is the
+/// file's, exactly, and the kernel's own tolerance takes over the moment
+/// [`DemGrid::into_heightfield`] hands it across.
+pub fn import_dem(bytes: &[u8], query: &DemQuery) -> Result<DemGrid, DemImportError> {
+    read_esri_ascii(bytes, query)
+}
+
+/// The declared geometry of a file, resolved from its header before the scan:
+/// every bound below is derived from these, never from a count read
+/// mid-stream.
+struct DeclaredGrid {
+    ncols: usize,
+    nrows: usize,
+    xll: f64,
+    yll: f64,
+    cell: f64,
+    nodata: Option<f64>,
+}
+
+/// The query resolved against a declared grid: which source columns/rows
+/// survive, and the shape of the output they accumulate into.
+struct ScanPlan {
+    col_range: std::ops::Range<usize>,
+    row_range: std::ops::Range<usize>,
+    stride: usize,
+    kept_cols: usize,
+    kept_rows: usize,
+}
+
+/// The scan's mutable state: where the stream is, and what the kept blocks
+/// have accumulated. One value, moved through the loop — two closures over
+/// the same fields is a borrow fight the type system is right to refuse.
+struct ScanCursor<'a> {
+    declared: &'a DeclaredGrid,
+    plan: &'a ScanPlan,
+    sums: Vec<f64>,
+    counts: Vec<usize>,
+    /// Sample rows seen, north first (file order).
+    file_row: usize,
+    /// Samples seen on the current row.
+    col_in_row: usize,
+    /// Samples parsed inside the window.
+    seen: usize,
+    /// The file carried more samples than the header promises.
+    excess: bool,
+}
+
+impl ScanCursor<'_> {
+    /// One whitespace-separated token of the sample stream.
+    fn word(&mut self, word: &str, line_no: usize) -> Result<(), DemImportError> {
+        let v = parse_finite(word, line_no)?;
+        if self.file_row >= self.declared.nrows || self.col_in_row >= self.declared.ncols {
+            self.excess = true;
+            return Ok(());
+        }
+        let j = self.declared.nrows - 1 - self.file_row;
+        let i = self.col_in_row;
+        self.col_in_row += 1;
+        if self.col_in_row == self.declared.ncols {
+            self.file_row += 1;
+            self.col_in_row = 0;
+        }
+        if !self.plan.col_range.contains(&i) || !self.plan.row_range.contains(&j) {
+            return Ok(());
+        }
+        self.seen += 1;
+        if self.declared.nodata == Some(v) {
+            return Ok(()); // a hole: neither sum nor count
+        }
+        let bi = (i - self.plan.col_range.start) / self.plan.stride;
+        let bj = (j - self.plan.row_range.start) / self.plan.stride;
+        let slot = bj * self.plan.kept_cols + bi;
+        self.sums[slot] += v;
+        self.counts[slot] += 1;
+        Ok(())
+    }
+}
+
+/// The ESRI ASCII grid backend: header keys case-insensitive in any order,
+/// `NODATA_value` optional, samples whitespace-separated, north row first.
+fn read_esri_ascii(bytes: &[u8], query: &DemQuery) -> Result<DemGrid, DemImportError> {
+    // UTF-8 with replacement, as `import_dxf`: every byte this reader acts on
+    // (keys, digits, signs, `e`, `.`) is ASCII, so a damaged byte becomes a
+    // replacement character and fails the number parse as a typed refusal
+    // rather than corrupting an elevation silently.
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines().enumerate();
+
+    // ── Header ──────────────────────────────────────────────────────────
+    // The header is the run of `key value` lines that opens the file; the
+    // first line that is not one is where samples begin. Presence is tracked
+    // per key rather than by position: ESRI writes them in any order.
+    let mut ncols: Option<usize> = None;
+    let mut nrows: Option<usize> = None;
+    let mut xll: Option<f64> = None;
+    let mut yll: Option<f64> = None;
+    let mut cell: Option<f64> = None;
+    let mut nodata: Option<f64> = None;
+    let mut first_samples: Option<(usize, String)> = None;
+    let mut keys_seen = 0usize;
+
+    for (line_no, line) in lines.by_ref() {
+        let line_no = line_no + 1; // 1-based, as an editor numbers it
+        let mut words = line.split_whitespace();
+        let Some(key) = words.next() else { continue }; // blank line
+        let lower = key.to_ascii_lowercase();
+        let known = matches!(
+            lower.as_str(),
+            "ncols"
+                | "nrows"
+                | "xllcorner"
+                | "yllcorner"
+                | "xllcenter"
+                | "yllcenter"
+                | "cellsize"
+                | "nodata_value"
+        );
+        if !known {
+            // A sample row holds numbers, never a key — the header is done.
+            first_samples = Some((line_no, line.to_string()));
+            break;
+        }
+        keys_seen += 1;
+        if keys_seen > HEADER_KEYS_MAX {
+            // ESRI defines six keys; a longer key-run is a foreign format
+            // wearing a similar header, not a grid with extra metadata.
+            return Err(DemImportError::MalformedHeader { line: line_no });
+        }
+        if lower == "xllcenter" || lower == "yllcenter" {
+            return Err(DemImportError::UnsupportedRegistration);
+        }
+        let value = words
+            .next()
+            .ok_or(DemImportError::MalformedHeader { line: line_no })?;
+        match lower.as_str() {
+            "ncols" => ncols = Some(parse_count(value, line_no, "ncols")?),
+            "nrows" => nrows = Some(parse_count(value, line_no, "nrows")?),
+            "xllcorner" => xll = Some(parse_finite(value, line_no)?),
+            "yllcorner" => yll = Some(parse_finite(value, line_no)?),
+            "cellsize" => {
+                let c = parse_finite(value, line_no)?;
+                if c <= 0.0 {
+                    return Err(DemImportError::UnsupportedCell {
+                        detail: "cellsize is not a positive number of metres",
+                    });
+                }
+                cell = Some(c);
+            }
+            "nodata_value" => nodata = Some(parse_finite(value, line_no)?),
+            _ => unreachable!("the `known` gate above names every key here"),
+        }
+    }
+
+    // `ncols` is the one key a DEM of this family cannot do without: absent,
+    // the bytes never named the format at all.
+    let Some(ncols) = ncols else {
+        return Err(DemImportError::UnknownFormat);
+    };
+    let nrows = nrows.ok_or(DemImportError::MissingHeaderKey { key: "nrows" })?;
+    let xll = xll.ok_or(DemImportError::MissingHeaderKey { key: "xllcorner" })?;
+    let yll = yll.ok_or(DemImportError::MissingHeaderKey { key: "yllcorner" })?;
+    let cell = cell.ok_or(DemImportError::MissingHeaderKey { key: "cellsize" })?;
+    let declared = DeclaredGrid {
+        ncols,
+        nrows,
+        xll,
+        yll,
+        cell,
+        nodata,
+    };
+
+    // ── Plan ────────────────────────────────────────────────────────────
+    let plan = plan_scan(&declared, query)?;
+    // A hostile header can declare 10¹² × 10¹²: `expected` exists only to be
+    // compared against a count of samples actually parsed, so saturate rather
+    // than overflow — the refusal (truncation, or excess) reads the same.
+    let expected = (plan.col_range.end - plan.col_range.start)
+        .saturating_mul(plan.row_range.end - plan.row_range.start);
+
+    // ── Scan ────────────────────────────────────────────────────────────
+    // Samples stream north row first; source row j (south = 0) is
+    // `nrows - 1 - file_row`. Kept blocks accumulate in row-major order over
+    // the OUTPUT grid: a source sample (i, j) lands in block
+    // ((i - col0) / stride, (j - row0) / stride).
+    let mut scan = ScanCursor {
+        declared: &declared,
+        plan: &plan,
+        sums: vec![0.0f64; plan.kept_cols * plan.kept_rows],
+        counts: vec![0usize; plan.kept_cols * plan.kept_rows],
+        file_row: 0,
+        col_in_row: 0,
+        seen: 0,
+        excess: false,
+    };
+
+    let scan_line = |line_no: usize, line: &str, scan: &mut ScanCursor| {
+        for word in line.split_whitespace() {
+            scan.word(word, line_no)?;
+        }
+        Ok::<_, DemImportError>(())
+    };
+
+    if let Some((line_no, first)) = first_samples {
+        scan_line(line_no, &first, &mut scan)?;
+    }
+    for (line_no, line) in lines {
+        scan_line(line_no + 1, line, &mut scan)?;
+    }
+
+    if scan.excess {
+        return Err(DemImportError::ExcessSamples { expected });
+    }
+    if scan.seen < expected {
+        return Err(DemImportError::Truncated {
+            expected,
+            found: scan.seen,
+        });
+    }
+
+    let elevations: Vec<Option<f64>> = scan
+        .sums
+        .iter()
+        .zip(scan.counts.iter())
+        .map(|(&sum, &count)| {
+            if count == 0 {
+                None
+            } else {
+                let v = sum / count as f64;
+                debug_assert!(v.is_finite(), "an average of finite samples is finite");
+                Some(v)
+            }
+        })
+        .collect();
+
+    Ok(DemGrid {
+        header: DemHeader {
+            origin: DVec2::new(
+                declared.xll + plan.col_range.start as f64 * declared.cell,
+                declared.yll + plan.row_range.start as f64 * declared.cell,
+            ),
+            cell: declared.cell * plan.stride as f64,
+            nodata: declared.nodata,
+            cols: plan.kept_cols,
+            rows: plan.kept_rows,
+            crs_hint: None,
+        },
+        elevations,
+    })
+}
+
+/// Resolve the query against the declared grid, before any sample is read:
+/// the kept source ranges, the stride, and the output's shape.
+fn plan_scan(declared: &DeclaredGrid, query: &DemQuery) -> Result<ScanPlan, DemImportError> {
+    let stride = match query.stride {
+        None => 1,
+        Some(0) => return Err(DemImportError::ZeroStride),
+        Some(s) => s,
+    };
+    let (col_range, row_range) = match query.window {
+        None => (0..declared.ncols, 0..declared.nrows),
+        Some((min, max)) => {
+            if !(min.is_finite() && max.is_finite()) || min.x >= max.x || min.y >= max.y {
+                return Err(DemImportError::WindowEmpty);
+            }
+            // Sample (i, j) covers the cell [xll + i·cell, xll + (i+1)·cell):
+            // the window keeps every column/row it touches, so the grid's own
+            // edge is what the import reports — never the requested bbox
+            // claiming coverage the grid does not have.
+            let i0 = ((min.x - declared.xll) / declared.cell)
+                .floor()
+                .clamp(0.0, declared.ncols as f64) as usize;
+            let i1 = ((max.x - declared.xll) / declared.cell)
+                .ceil()
+                .clamp(0.0, declared.ncols as f64) as usize;
+            let j0 = ((min.y - declared.yll) / declared.cell)
+                .floor()
+                .clamp(0.0, declared.nrows as f64) as usize;
+            let j1 = ((max.y - declared.yll) / declared.cell)
+                .ceil()
+                .clamp(0.0, declared.nrows as f64) as usize;
+            if i0 >= i1 || j0 >= j1 {
+                return Err(DemImportError::WindowEmpty);
+            }
+            (i0..i1, j0..j1)
+        }
+    };
+    // Partial blocks at the range's far edge keep their smaller average.
+    let kept_cols = col_range.len().div_ceil(stride);
+    let kept_rows = row_range.len().div_ceil(stride);
+    if kept_cols == 0 || kept_rows == 0 {
+        return Err(DemImportError::WindowEmpty);
+    }
+    Ok(ScanPlan {
+        col_range,
+        row_range,
+        stride,
+        kept_cols,
+        kept_rows,
+    })
+}
+
+/// The largest dimension this reader plans for: 2³⁰ samples on a side. The
+/// accumulation buffers are sized `kept_cols × kept_rows` BEFORE the scan
+/// (windows arrive with the query, so a cutout of a huge grid is fine), and
+/// an uncapped declaration is the "allocation on a count read out of the
+/// file" §4.3.3 forbids. 2³⁰ × 2³⁰ at stride 1 is 2⁶⁰ samples — past any
+/// real DEM (a 1 m grid of the whole Earth is ~5 × 10¹⁴) and past any
+/// addressable buffer — so a larger claim is the file lying, not the reader
+/// being small.
+const MAX_DIMENSION: i64 = 1 << 30;
+
+/// `ncols`/`nrows` must be a positive count within the planning cap.
+fn parse_count(word: &str, line: usize, key: &'static str) -> Result<usize, DemImportError> {
+    let v = word
+        .parse::<i64>()
+        .map_err(|_| DemImportError::MalformedHeader { line })?;
+    if !(1..=MAX_DIMENSION).contains(&v) {
+        return Err(DemImportError::BadDimensions { key, declared: v });
+    }
+    Ok(v as usize)
+}
+
+/// A header or sample value must be a finite number; `NaN`/`inf` in a file
+/// would pass Rust's parser and poison every average downstream.
+fn parse_finite(word: &str, line: usize) -> Result<f64, DemImportError> {
+    match word.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(DemImportError::MalformedSample { line }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The doc example's Stockholm coastal tile: 4 × 3 at 3 m, nodata west.
+    const COASTAL: &str = "ncols 4\nnrows 3\nxllcorner 658000\nyllcorner 6582000\ncellsize 3\n\
+                           NODATA_value -9999\n\
+                           12.0 12.5 13.0 13.5\n\
+                           -9999 12.2 12.8 13.2\n\
+                           -9999 -9999 12.4 12.9\n";
+
+    fn parse(text: &str) -> DemGrid {
+        import_dem(text.as_bytes(), &DemQuery::default()).expect("a well-formed grid")
+    }
+
+    // ── The fixture parses to the expected grid ─────────────────────────
+
+    #[test]
+    fn fixture_parses_normalised() {
+        let grid = parse(COASTAL);
+        assert_eq!(grid.dimensions(), (4, 3));
+        let header = grid.header();
+        assert_eq!(header.origin(), DVec2::new(658000.0, 6582000.0));
+        assert_eq!(header.cell_size(), 3.0);
+        assert_eq!(header.nodata_value(), Some(-9999.0));
+        assert_eq!(header.extent_ne(), DVec2::new(658012.0, 6582009.0));
+        assert_eq!(header.crs_hint(), None);
+    }
+
+    #[test]
+    fn north_row_in_file_is_top_row_of_grid() {
+        // The file's first sample row is its NORTHERN row; the grid's row 0
+        // is the southernmost. Reversal that is not done is the classic
+        // upside-down-terrain bug, and it is invisible until a valley reads
+        // as a ridge.
+        let grid = parse(COASTAL);
+        // South row (file's last): holes at west, then 12.4, 12.9.
+        assert_eq!(grid.elevation(0, 0), None);
+        assert_eq!(grid.elevation(1, 0), None);
+        assert_eq!(grid.elevation(2, 0), Some(12.4));
+        assert_eq!(grid.elevation(3, 0), Some(12.9));
+        // North row (file's first): no holes, ascending eastward.
+        assert_eq!(grid.elevation(0, 2), Some(12.0));
+        assert_eq!(grid.elevation(3, 2), Some(13.5));
+    }
+
+    #[test]
+    fn nodata_cells_are_holes_and_counted() {
+        let grid = parse(COASTAL);
+        assert_eq!(grid.nodata_count(), 3);
+        assert_eq!(grid.elevation(0, 1), None, "open water stays a hole");
+        assert_eq!(grid.elevation(1, 1), Some(12.2));
+    }
+
+    #[test]
+    fn grid_without_nodata_key_has_no_holes() {
+        let text = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    1 2\n3 4\n";
+        let grid = parse(text);
+        assert_eq!(grid.nodata_count(), 0);
+        assert_eq!(grid.header().nodata_value(), None);
+        assert_eq!(grid.elevation(0, 0), Some(3.0));
+    }
+
+    #[test]
+    fn out_of_range_query_is_none_not_panic() {
+        let grid = parse(COASTAL);
+        assert_eq!(grid.elevation(4, 0), None);
+        assert_eq!(grid.elevation(0, 3), None);
+        assert_eq!(grid.elevation(usize::MAX, usize::MAX), None);
+    }
+
+    // ── The kernel boundary ─────────────────────────────────────────────
+
+    #[test]
+    fn into_heightfield_moves_the_storage_without_a_copy() {
+        let grid = parse(COASTAL);
+        let surface = grid
+            .into_heightfield(DVec2::ZERO, NodataFill::Constant(0.0))
+            .expect("a finite grid with a fill declared");
+        assert_eq!(surface.dimensions(), (4, 3));
+        // The model-origin offset is invariant 3's: map coordinates land
+        // relative to it in the heightfield's origin.
+        let origin = surface.origin();
+        assert_eq!(origin, DVec3::new(658000.0, 6582000.0, 0.0));
+        // Holes filled at sea level, measured cells verbatim (row-major).
+        let z = surface.elevations();
+        assert_eq!(
+            z[0], 0.0,
+            "the water cell is filled, not zeroed by accident"
+        );
+        assert_eq!(z[2], 12.4);
+        assert_eq!(z[8], 12.0);
+    }
+
+    #[test]
+    fn model_origin_offsets_the_heightfield_origin() {
+        let grid = parse(COASTAL);
+        let site = DVec2::new(658000.0, 6582000.0);
+        let surface = grid
+            .into_heightfield(site, NodataFill::Constant(0.0))
+            .expect("fill declared");
+        assert_eq!(surface.origin(), DVec3::ZERO);
+    }
+
+    #[test]
+    fn holes_are_the_callers_declared_choice_never_silent() {
+        // The policy the brief asks this row to state and test: a hole is
+        // data (`None`) all the way through the read, and crossing into the
+        // kernel REQUIRES a named fill. There is deliberately no "no fill"
+        // path — the enum has no such variant — so the refusal cases are the
+        // fills that cannot resolve: non-finite, or lowest-of-nothing.
+        let grid = parse(COASTAL);
+        assert_eq!(grid.nodata_count(), 3);
+        let surface = grid
+            .into_heightfield(DVec2::ZERO, NodataFill::Constant(0.0))
+            .expect("a declared fill resolves the holes");
+        assert_eq!(surface.elevations()[0], 0.0, "filled at sea level, by name");
+    }
+
+    #[test]
+    fn lowest_measured_fills_from_the_rim() {
+        let grid = parse(COASTAL);
+        let surface = grid
+            .into_heightfield(DVec2::ZERO, NodataFill::LowestMeasured)
+            .expect("a measured minimum exists");
+        // Lowest measured on the tile is 12.0 (the north-west corner).
+        assert_eq!(surface.elevations()[0], 12.0);
+        assert_eq!(surface.elevations()[1], 12.0);
+    }
+
+    #[test]
+    fn all_nodata_grid_refuses_lowest_measured() {
+        let text = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    NODATA_value -9999\n\
+                    -9999 -9999\n-9999 -9999\n";
+        let grid = parse(text);
+        assert_eq!(
+            grid.into_heightfield(DVec2::ZERO, NodataFill::LowestMeasured),
+            Err(DemImportError::AllNodata)
+        );
+    }
+
+    #[test]
+    fn non_finite_fill_refuses() {
+        // `assert!(matches!)`, not assert_eq on a NaN-carrying variant:
+        // NaN != NaN, so PartialEq can never observe this refusal.
+        let grid = parse(COASTAL);
+        assert!(matches!(
+            grid.into_heightfield(DVec2::ZERO, NodataFill::Constant(f64::NAN)),
+            Err(DemImportError::NonFiniteFill { .. })
+        ));
+    }
+
+    #[test]
+    fn one_wide_cutout_is_valid_data_but_degenerate_topology() {
+        // A 1-column window is legitimate survey data; `Heightfield`'s own
+        // rule (≥ 2 × 2 to span a surface) refuses it AT THE BOUNDARY, with
+        // the dimensions named — not as a read error.
+        let text = "ncols 3\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    1 2 3\n4 5 6\n";
+        let grid = import_dem(
+            text.as_bytes(),
+            &DemQuery {
+                window: Some((DVec2::new(0.0, 0.0), DVec2::new(1.0, 2.0))),
+                stride: None,
+            },
+        )
+        .expect("the window keeps a column");
+        assert_eq!(grid.dimensions(), (1, 2));
+        assert_eq!(
+            grid.into_heightfield(DVec2::ZERO, NodataFill::Constant(0.0)),
+            Err(DemImportError::DegenerateGrid { cols: 1, rows: 2 })
+        );
+    }
+
+    // ── Windows ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn window_clips_to_grid_edges_and_reports_kept_extent() {
+        let text = "ncols 4\nnrows 4\nxllcorner 100\nyllcorner 200\ncellsize 10\n\
+                    1 2 3 4\n5 6 7 8\n9 10 11 12\n13 14 15 16\n";
+        // A window inset from the grid edge by half a cell on each side.
+        let grid = import_dem(
+            text.as_bytes(),
+            &DemQuery {
+                window: Some((DVec2::new(105.0, 205.0), DVec2::new(135.0, 225.0))),
+                stride: None,
+            },
+        )
+        .expect("the window keeps samples");
+        // Cells are [100,110)…[130,140) in x: a max of 135 touches the fourth
+        // column, and the kept range — not the requested bbox — is what the
+        // header reports.
+        assert_eq!(grid.dimensions(), (4, 3));
+        assert_eq!(grid.header().origin(), DVec2::new(100.0, 200.0));
+        assert_eq!(grid.header().extent_ne(), DVec2::new(140.0, 230.0));
+    }
+
+    #[test]
+    fn window_interior_reads_the_right_subgrid() {
+        let text = "ncols 4\nnrows 4\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    1 2 3 4\n5 6 7 8\n9 10 11 12\n13 14 15 16\n";
+        let grid = import_dem(
+            text.as_bytes(),
+            &DemQuery {
+                window: Some((DVec2::new(1.0, 1.0), DVec2::new(3.0, 3.0))),
+                stride: None,
+            },
+        )
+        .expect("window");
+        assert_eq!(grid.dimensions(), (2, 2));
+        assert_eq!(grid.header().origin(), DVec2::new(1.0, 1.0));
+        // South-west of the window = source (col 1, row 1). File rows are
+        // north-first: source row 1 is the file's THIRD row ("9 10 11 12"),
+        // so (1, 1) = 10 and the window reads:
+        assert_eq!(grid.elevation(0, 0), Some(10.0));
+        assert_eq!(grid.elevation(1, 0), Some(11.0));
+        assert_eq!(grid.elevation(0, 1), Some(6.0));
+        assert_eq!(grid.elevation(1, 1), Some(7.0));
+    }
+
+    #[test]
+    fn window_missing_the_grid_refuses() {
+        let err = import_dem(
+            COASTAL.as_bytes(),
+            &DemQuery {
+                window: Some((DVec2::new(0.0, 0.0), DVec2::new(1.0, 1.0))),
+                stride: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, DemImportError::WindowEmpty);
+    }
+
+    // ── Decimation ──────────────────────────────────────────────────────
+
+    #[test]
+    fn stride_averages_blocks_and_rescales_the_cell() {
+        // 4 × 4 of distinct values; stride 2 averages each 2 × 2 block.
+        let text = "ncols 4\nnrows 4\nxllcorner 0\nyllcorner 0\ncellsize 2\n\
+                    1 2 3 4\n5 6 7 8\n9 10 11 12\n13 14 15 16\n";
+        let grid = import_dem(
+            text.as_bytes(),
+            &DemQuery {
+                window: None,
+                stride: Some(2),
+            },
+        )
+        .expect("stride");
+        assert_eq!(grid.dimensions(), (2, 2));
+        assert_eq!(grid.header().cell_size(), 4.0);
+        // File is north-first: source rows 0,1 are the file's LAST two rows.
+        // South-west block = {9, 10, 13, 14}, average 11.5.
+        assert_eq!(grid.elevation(0, 0), Some(11.5));
+        assert_eq!(grid.elevation(1, 0), Some(13.5));
+        assert_eq!(grid.elevation(0, 1), Some(3.5));
+        assert_eq!(grid.elevation(1, 1), Some(5.5));
+    }
+
+    #[test]
+    fn stride_skips_nodata_and_keeps_all_nodata_blocks_as_holes() {
+        let text = "ncols 4\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    NODATA_value -9999\n\
+                    1 -9999 3 4\n5 6 -9999 -9999\n";
+        let grid = import_dem(
+            text.as_bytes(),
+            &DemQuery {
+                window: None,
+                stride: Some(2),
+            },
+        )
+        .expect("stride");
+        assert_eq!(grid.dimensions(), (2, 1));
+        // West block: {1, -9999, 5, 6} → average of the three measured = 4.
+        assert_eq!(grid.elevation(0, 0), Some(4.0));
+        // East block: {3, 4, -9999, -9999} → 3.5.
+        assert_eq!(grid.elevation(1, 0), Some(3.5));
+        let text = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    NODATA_value -9999\n\
+                    -9999 -9999\n-9999 -9999\n";
+        let grid = import_dem(
+            text.as_bytes(),
+            &DemQuery {
+                window: None,
+                stride: Some(2),
+            },
+        )
+        .expect("stride");
+        assert_eq!(grid.elevation(0, 0), None, "an all-water block stays water");
+    }
+
+    #[test]
+    fn partial_block_at_the_far_edge_keeps_its_average() {
+        // 3 columns at stride 2: the last block is one column wide.
+        let text = "ncols 3\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    2 4 8\n6 10 12\n";
+        let grid = import_dem(
+            text.as_bytes(),
+            &DemQuery {
+                window: None,
+                stride: Some(2),
+            },
+        )
+        .expect("stride");
+        // 3 columns ÷ stride 2 = a full block plus a 1-wide partial; 2 rows
+        // ÷ stride 2 = one block row holding BOTH file rows. The partial
+        // keeps what it holds.
+        assert_eq!(grid.dimensions(), (2, 1));
+        // West block = {2, 4, 6, 10} (cols 0,1 of both rows), average 5.5;
+        // east block = {8, 12} (the partial column of both rows), average 10.
+        assert_eq!(grid.elevation(0, 0), Some(5.5));
+        assert_eq!(grid.elevation(1, 0), Some(10.0));
+    }
+
+    #[test]
+    fn zero_stride_refuses() {
+        assert_eq!(
+            import_dem(
+                COASTAL.as_bytes(),
+                &DemQuery {
+                    window: None,
+                    stride: Some(0),
+                },
+            ),
+            Err(DemImportError::ZeroStride)
+        );
+    }
+
+    // ── Hostile input: typed refusals, nothing silent ───────────────────
+
+    #[test]
+    fn not_a_dem_is_unknown_format() {
+        assert_eq!(
+            import_dem(b"\x89PNG\r\n\x1a\n not a grid", &DemQuery::default()),
+            Err(DemImportError::UnknownFormat)
+        );
+        assert_eq!(
+            import_dem(b"", &DemQuery::default()),
+            Err(DemImportError::UnknownFormat)
+        );
+        assert_eq!(
+            import_dem(b"ncols", &DemQuery::default()),
+            Err(DemImportError::MalformedHeader { line: 1 })
+        );
+    }
+
+    #[test]
+    fn missing_header_keys_refuse_by_name() {
+        let no_rows = "ncols 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n";
+        assert_eq!(
+            import_dem(no_rows.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::MissingHeaderKey { key: "nrows" })
+        );
+        let no_cell = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\n1 2\n3 4\n";
+        assert_eq!(
+            import_dem(no_cell.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::MissingHeaderKey { key: "cellsize" })
+        );
+    }
+
+    #[test]
+    fn centre_registration_refuses_with_words() {
+        let text = "ncols 2\nnrows 2\nxllcenter 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n";
+        assert_eq!(
+            import_dem(text.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::UnsupportedRegistration)
+        );
+    }
+
+    #[test]
+    fn non_positive_cellsize_refuses() {
+        let text = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 0\n1 2\n3 4\n";
+        assert!(matches!(
+            import_dem(text.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::UnsupportedCell { .. })
+        ));
+    }
+
+    #[test]
+    fn bad_dimensions_refuse() {
+        let text = "ncols -3\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n";
+        assert!(matches!(
+            import_dem(text.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::BadDimensions { .. })
+        ));
+    }
+
+    #[test]
+    fn truncation_refuses_with_counts() {
+        // Promises 4 × 2 = 8 samples, carries 7 — every carried sample lands
+        // inside the full-file window, so `found` counts them all.
+        let text = "ncols 4\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    1 2 3 4\n5 6 7\n";
+        assert_eq!(
+            import_dem(text.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::Truncated {
+                expected: 8,
+                found: 7
+            })
+        );
+    }
+
+    #[test]
+    fn excess_samples_refuse() {
+        let text = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    1 2\n3 4\n5\n";
+        assert_eq!(
+            import_dem(text.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::ExcessSamples { expected: 4 })
+        );
+    }
+
+    #[test]
+    fn garbage_and_non_finite_samples_refuse_at_their_line() {
+        let text = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    1 banana\n3 4\n";
+        assert_eq!(
+            import_dem(text.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::MalformedSample { line: 6 })
+        );
+        let text = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n\
+                    1 inf\n3 4\n";
+        assert_eq!(
+            import_dem(text.as_bytes(), &DemQuery::default()),
+            Err(DemImportError::MalformedSample { line: 6 })
+        );
+    }
+
+    #[test]
+    fn header_keys_are_case_insensitive_and_order_free() {
+        // GDAL writes `NODATA_value`; ESRI writes keys in any order. Both
+        // parse to the same grid.
+        let text = "YLLCORNER 6582000\nNROWS 3\nNODATA_value -9999\nCELLSIZE 3\n\
+                    NCOLS 4\nXLLCORNER 658000\n\
+                    12.0 12.5 13.0 13.5\n\
+                    -9999 12.2 12.8 13.2\n\
+                    -9999 -9999 12.4 12.9\n";
+        let shuffled = parse(text);
+        let reference = parse(COASTAL);
+        assert_eq!(shuffled, reference);
+    }
+
+    #[test]
+    fn declared_counts_never_size_an_allocation() {
+        // The hostile case §4.3.3 names: a header claiming 10^12 columns is
+        // refused AT THE DECLARATION — nothing is ever sized by a count the
+        // file read out of itself (the cap is 2^30, past any real DEM).
+        let text = "ncols 1000000000000\nnrows 1000000000000\nxllcorner 0\nyllcorner 0\n\
+                    cellsize 1\n1 2 3\n";
+        let err = import_dem(text.as_bytes(), &DemQuery::default()).unwrap_err();
+        assert!(matches!(err, DemImportError::BadDimensions { .. }));
+        // And a plausible-but-truncated claim refuses on the sample count,
+        // having allocated only its (small, real) plan.
+        let text = "ncols 1000\nnrows 1000\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2 3\n";
+        let err = import_dem(text.as_bytes(), &DemQuery::default()).unwrap_err();
+        assert!(matches!(err, DemImportError::Truncated { .. }));
+    }
+
+    #[test]
+    fn a_realistic_stockholm_window_flow() {
+        // The F9d flow in miniature: read the header, window the site,
+        // decimate for an overview, fill the water, build the surface.
+        let header_only = import_dem(COASTAL.as_bytes(), &DemQuery::default())
+            .expect("header")
+            .header()
+            .extent_ne();
+        assert_eq!(header_only, DVec2::new(658012.0, 6582009.0));
+
+        let site = DVec2::new(658000.0, 6582000.0);
+        let window = Some((site, site + DVec2::splat(6.0)));
+        let grid = import_dem(
+            COASTAL.as_bytes(),
+            &DemQuery {
+                window,
+                stride: Some(2),
+            },
+        )
+        .expect("windowed and decimated");
+        assert_eq!(grid.dimensions(), (1, 1)); // 2×2 cells at stride 2 → 1 block
+                                               // …and the full-resolution window of the same site:
+        let full = import_dem(
+            COASTAL.as_bytes(),
+            &DemQuery {
+                window,
+                stride: None,
+            },
+        )
+        .expect("windowed");
+        assert_eq!(full.dimensions(), (2, 2));
+        let surface = full
+            .into_heightfield(site, NodataFill::Constant(0.0))
+            .expect("surface");
+        assert_eq!(surface.dimensions(), (2, 2));
+        assert_eq!(surface.origin(), DVec3::ZERO);
+    }
+}

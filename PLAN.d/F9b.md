@@ -1,4 +1,4 @@
-### F9b — DEM file importer into kernel heightfield topology
+### F9b — DEM file importer into kernel heightfield topology — done 2026-08-13
 
 **Evidence.** `crate/src/persist/import/` holds exactly one importer — the
 ASCII DXF parser from F7 — and `crate/src/persist/import/mod.rs` *already
