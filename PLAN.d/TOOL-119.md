@@ -1,4 +1,4 @@
-### TOOL-119 — fold the stored named-frame map into `Document::from_parts`
+### TOOL-119 — fold the stored named-frame map into `Document::from_parts` … done 2026-08-13
 
 Filed 2026-08-12 by `skyglow.20260812-192757-f1f`, finishing `TOOL-106`. This is
 the one done-condition that row could not meet, and the reason is ownership

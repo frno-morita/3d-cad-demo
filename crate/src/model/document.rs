@@ -799,8 +799,9 @@ impl Document {
     ///   in step, and nothing needs one.
     /// - **Not persisted.** It describes this session's edits, not the document
     ///   (`F1`, PERSISTENCE.md §4.3): [`Document::from_parts`] starts a decoded
-    ///   value at 0, and the edges a decoder then writes bump it like any other
-    ///   landed mutation.
+    ///   value at 0, and what a decoder then writes through the model's doors —
+    ///   the relation edges, the stored frames — bumps it like any other landed
+    ///   mutation.
     ///
     /// Named `document_revision` rather than `revision` for the reason
     /// `topology_revision` carries: the two are read side by side in one key, and
@@ -1880,37 +1881,28 @@ impl Document {
     /// consequence was a save/load cycle that dropped every drawn curve without
     /// a word. `F1b` closed it: the arena is a parameter, so the sentence above
     /// is true of the whole struct rather than of all of it but one field.
+    /// `TOOL-106` had to default [`Document::stored_frames`] the same way, for
+    /// the same reason — `crate/src/persist/tests.rs` was claimed elsewhere —
+    /// and `TOOL-119` closed that one: the map is a parameter too.
     ///
-    /// # The two fields that arrive *after* this call, and why they are not a
-    /// third exception
+    /// # The one field that still arrives *after* this call
     ///
-    /// [`Document::stored_frames`] and the relation store are defaulted empty
-    /// here and filled immediately afterwards, by
-    /// [`Document::store_frame`] and [`Document::link_half_unchecked`]
-    /// respectively — the same shape an element's level takes, which arrives
-    /// through [`Document::assign_level`]. What made `3.5` a data-loss bug was
-    /// not the default: it was that **nothing filled it**, so the field could
-    /// only ever be empty after a load. A default the decoder fills two lines
-    /// later is the ordinary decoding of a value that is not simply an arena —
-    /// a relation half needs the document to exist before it can be checked
-    /// against it, and the stored frames are read from the *end* of the `DOC `
-    /// payload (`TOOL-106`), which is what keeps a file written before that
-    /// block existed readable byte for byte.
-    ///
-    /// The guard is therefore the round trip, not the signature:
-    /// `stored_frames_survive_the_round_trip` in `crate/src/persist/doc.rs`
-    /// fails if the fill loop is ever dropped, exactly as
-    /// `every_representative_document_round_trips` covers the relations.
-    /// `TOOL-106` would have made the map a parameter as `F1b` did — the
-    /// stronger guard — and could not: the two other callers of this
-    /// constructor live in `crate/src/persist/tests.rs`, which was claimed by
-    /// `F1d` ninety seconds after that row was, and a row does not edit a file
-    /// it does not own. Folding the map into this signature is a mechanical
-    /// change the day both files are free.
+    /// The relation store is defaulted empty here and filled immediately
+    /// afterwards, by [`Document::link_half_unchecked`] — the same shape an
+    /// element's level takes, which arrives through [`Document::assign_level`].
+    /// What made `3.5` a data-loss bug was not the default: it was that
+    /// **nothing filled it**, so the field could only ever be empty after a
+    /// load. A default the decoder fills two lines later is the ordinary
+    /// decoding of a value that is not simply an arena — a relation half needs
+    /// the document to exist before it can be checked against it. The guard is
+    /// therefore the round trip, not the signature:
+    /// `every_representative_document_round_trips` in
+    /// `crate/src/persist/tests.rs` covers the halves.
     pub(crate) const fn from_parts(
         elements: Arena<Element>,
         levels: Arena<Level>,
         curves: Arena<DrawnCurve>,
+        stored_frames: BTreeMap<String, CPlane>,
         tolerance: Tolerance,
         display_unit: Unit,
         georef: Option<MapConversion>,
@@ -1919,9 +1911,7 @@ impl Document {
             elements,
             levels,
             curves,
-            // Filled by `Document::store_frame` from the tail of the `DOC `
-            // chunk — see this constructor's note on the two late fields.
-            stored_frames: BTreeMap::new(),
+            stored_frames,
             relations: Relations {
                 forward: BTreeMap::new(),
                 backward: BTreeMap::new(),
@@ -3734,12 +3724,14 @@ mod tests {
     fn equality_is_content_and_ignores_the_document_revision() {
         let (built, _, _, _) = wall_with_opening();
 
-        // The decoder's route, exactly: the three arenas and the settings as
-        // they were stored, handed over without replaying a single mutator.
+        // The decoder's route, exactly: the three arenas, the stored frames and
+        // the settings as they were stored, handed over without replaying a
+        // single mutator.
         let mut decoded = Document::from_parts(
             built.element_arena().clone(),
             built.level_arena().clone(),
             built.curve_arena().clone(),
+            built.stored_frames.clone(),
             *built.tolerance(),
             built.display_unit(),
             built.georef().cloned(),
@@ -4002,6 +3994,7 @@ mod tests {
             elements,
             Arena::new(),
             Arena::new(),
+            BTreeMap::new(),
             Tolerance::default(),
             Unit::default(),
             None,
@@ -4316,6 +4309,7 @@ mod tests {
             elements,
             Arena::new(),
             Arena::new(),
+            BTreeMap::new(),
             Tolerance::default(),
             Unit::default(),
             None,

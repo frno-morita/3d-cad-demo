@@ -297,18 +297,14 @@ pub(super) fn decode(payload: &[u8]) -> Result<Document, LoadError> {
     let curves = Arena::from_raw_parts(curve_slots, curve_free)
         .ok_or(LoadError::MalformedArena { part: Part::Curves })?;
 
-    let mut document =
-        Document::from_parts(elements, levels, curves, tolerance, display_unit, georef);
-
-    for (element, level) in assignments {
-        let element = ElementId::from_entity(element);
-        if !document.assign_level(element, Some(LevelId::from_entity(level))) {
-            return Err(LoadError::InvalidDocument(ModelIssue::DanglingLevel(
-                element,
-            )));
-        }
-    }
-
+    // The relation halves are BUFFERED, not yet linked: `from_parts` takes
+    // the stored-frame map, and that block is read from the *end* of the
+    // payload (`TOOL-106`) — the layout that keeps a file written before the
+    // block existed readable byte for byte — so the document cannot exist
+    // until the tail has been read past. Linking needs the document, so the
+    // halves wait in a `Vec` exactly as an element's level assignment did
+    // above, and are applied through the same checked door afterwards.
+    let mut halves = Vec::new();
     for direction in [Direction::Forward, Direction::Backward] {
         let entries = take_len(&mut reader, Part::Relations, RELATION_ENTRY_BYTES)?;
         for _ in 0..entries {
@@ -319,21 +315,11 @@ pub(super) fn decode(payload: &[u8]) -> Result<Document, LoadError> {
             for _ in 0..count {
                 counterparts.push(ElementId::from_entity(take_entity(&mut reader)?));
             }
-            if !document.link_half_unchecked(direction, kind, endpoint, counterparts) {
-                return Err(LoadError::Refused {
-                    part: Part::Relations,
-                });
-            }
+            halves.push((direction, kind, endpoint, counterparts));
         }
     }
 
-    // The named frames a document stores beside its levels — read through the
-    // same door the app stores one through, for `link_half_unchecked`'s reason
-    // above: what the model does with a name is the model's rule, and a decoder
-    // that assembled the map itself would be a second copy of it.
-    for (name, frame) in take_stored_frames(&mut reader, &tolerance)? {
-        document.store_frame(name, frame);
-    }
+    let stored = take_stored_frames(&mut reader, &tolerance)?;
 
     // What a decoder did not read, it did not check. The container refuses bytes
     // after `END` for the same reason, and a chunk is no different.
@@ -342,6 +328,50 @@ pub(super) fn decode(payload: &[u8]) -> Result<Document, LoadError> {
             part: Part::Document,
             extra: reader.remaining(),
         });
+    }
+
+    // The map arrives whole: the block reads in strictly ascending name order,
+    // so collecting it can never replace — a duplicate name was refused before
+    // it could overwrite — and assembling it here is no second copy of the
+    // model's rule, because there is nothing to rule on: a name is a string
+    // and a `CPlane` is checked by construction (`Document::store_frame`'s own
+    // words). What the handover must NOT skip is the stamp: a stored frame is
+    // a mutation that lands, so the map goes BACK through the model's door one
+    // entry at a time — to keep "the edges a decoder then writes bump it like
+    // any other landed mutation" true of every byte of the tail.
+    let stored: std::collections::BTreeMap<String, CPlane> = stored.into_iter().collect();
+    let mut document = Document::from_parts(
+        elements,
+        levels,
+        curves,
+        stored,
+        tolerance,
+        display_unit,
+        georef,
+    );
+    let handed_over: Vec<(String, CPlane)> = document
+        .stored_frames()
+        .map(|(name, frame)| (name.to_owned(), frame))
+        .collect();
+    for (name, frame) in handed_over {
+        document.store_frame(name, frame);
+    }
+
+    for (element, level) in assignments {
+        let element = ElementId::from_entity(element);
+        if !document.assign_level(element, Some(LevelId::from_entity(level))) {
+            return Err(LoadError::InvalidDocument(ModelIssue::DanglingLevel(
+                element,
+            )));
+        }
+    }
+
+    for (direction, kind, endpoint, counterparts) in halves {
+        if !document.link_half_unchecked(direction, kind, endpoint, counterparts) {
+            return Err(LoadError::Refused {
+                part: Part::Relations,
+            });
+        }
     }
 
     Ok(document)

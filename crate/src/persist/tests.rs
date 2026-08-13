@@ -360,10 +360,27 @@ fn parametric() -> Snapshot {
     elements.insert(Element::derived(ElementClass::Slab));
     elements.insert(Element::new(ElementClass::Column));
 
+    // One stored frame (`TOOL-106`'s block), so the shared round-trip and
+    // determinism sweeps cover what `persist::doc`'s own tests pin byte for
+    // byte — and `from_parts` hands the map over exactly as the decoder does.
+    let mut stored_frames = std::collections::BTreeMap::new();
+    stored_frames.insert(
+        "Section A".to_owned(),
+        CPlane::from_parts(
+            DVec3::new(1.5, -2.0, 3.25),
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Z,
+            &curve_tol,
+        )
+        .expect("orthonormal within tolerance"),
+    );
+
     let document = Document::from_parts(
         elements,
         document.level_arena().clone(),
         document.curve_arena().clone(),
+        stored_frames,
         *document.tolerance(),
         document.display_unit(),
         document.georef().cloned(),
@@ -1410,6 +1427,7 @@ fn the_recipe_costs_an_authored_element_no_bytes() {
             elements,
             blank.level_arena().clone(),
             blank.curve_arena().clone(),
+            std::collections::BTreeMap::new(),
             *blank.tolerance(),
             blank.display_unit(),
             None,
