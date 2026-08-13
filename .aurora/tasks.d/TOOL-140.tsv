@@ -1,0 +1,1 @@
+TOOL-140	11	F9b	crate/src/persist/import/dem.rs	Model-origin policy for DEM import: choose/validate model_origin so the imported window lands inside the D8 +/-1e4m model domain, refuse or re-anchor otherwise -- into_heightfield takes the origin but nothing checks the far-away-window case that silently degrades kernel tolerances

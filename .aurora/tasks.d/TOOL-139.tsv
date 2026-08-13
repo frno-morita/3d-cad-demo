@@ -1,0 +1,1 @@
+TOOL-139	11	TOOL-140	crate/src/persist/import/dem.rs	GeoTIFF DEM backend behind import_dem's reserved format door -- .asc carries no CRS and is not Lantmäteriet's default Markhöjdmodell delivery (TIFF+world file is); a codec/dependency decision in PLAN.md comes first per D22, so this row starts as a decision, not code

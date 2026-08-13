@@ -1,0 +1,1 @@
+TOOL-136	0	-	PLAN.md,PLAN.d/F9d.md	DECIDE how an imported terrain Site carries its solid: Authored element vs Recipe::heightfield+regen arm vs a third provenance door -- F9d's brief mints a Derived Site but set_derived_solid is pub(super) and regen replays extrusion-only Recipes, so F9d cannot complete as written; record the decision in PLAN.md
