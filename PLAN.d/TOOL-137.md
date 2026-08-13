@@ -4,20 +4,23 @@ Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
 
 **The evidence.** No production code builds a heightfield-topped solid: every
-`Surface::Heightfield` construction outside machinery is in tests
-(`crate/src/kernel/topo/validate.rs:4082`, `crate/src/kernel/tess.rs:2547`,
-`crate/src/kernel/topo/topology.rs:1477`). F9d must hand-build the shell --
+`Surface::Heightfield` construction outside machinery is in tests (the
+`Surface::Heightfield(grid)` literals in the `crate/src/kernel/topo/validate.rs`,
+`crate/src/kernel/tess.rs` and `crate/src/kernel/topo/topology.rs` test
+modules). F9d must hand-build the shell --
 top face (heightfield + pcurve ring), vertical walls, bottom face -- with the
 validator's pcurve contract satisfied: pcurves are mandatory on heightfield
-faces (`Defect::MissingPCurve`), and winding is checked exactly through the
-pcurve ring's shoelace sign (`validate.rs:1099-1160, 1534-1600, 1672-1690`).
+faces (`crate/src/kernel/topo/validate.rs#Defect::MissingPCurve`), and winding
+is checked exactly through the pcurve ring's shoelace sign (the winding and
+containment legs in `crate/src/kernel/topo/validate.rs` that read the recorded
+ring).
 F9d's row lists only `wasm_api/objects.rs` + `wasm_api/commands.rs`; a pure
 builder belongs in `crate/`, so without this row the builder gets squeezed
 into the wasm boundary -- an invariant-1 violation.
 
 **What done looks like.** A pure-crate function (suggested home:
 `crate/src/kernel/ops/`) that takes a `Heightfield`
-(`crate/src/kernel/topo/carrier.rs:146`) plus a closed planar boundary ring
+(`crate/src/kernel/topo/carrier.rs#pub struct Heightfield`) plus a closed planar boundary ring
 and a `&Tolerance`, and returns a validated `Solid` (or a typed refusal):
 top face with recorded pcurves, vertical perimeter walls, planar bottom face
 at a stated base elevation. `validate_solid` passes on the result; the

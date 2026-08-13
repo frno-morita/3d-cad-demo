@@ -4,9 +4,12 @@ Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
 
 **The evidence.** Free clicks resolve through the active CPlane (default
-world XY, z=0; `crate/src/command/session.rs:552-613`,
-`crate-wasm/src/wasm_api/pointer.rs:334,371`); osnap candidates come from
-topology vertices/edges and drawn curves (`crate/src/snap.rs:390-404`), and a
+world XY, z=0; the `Session` input-resolution machinery of
+`crate/src/command/session.rs` and its callers in
+`crate-wasm/src/wasm_api/pointer.rs` reading `self.session.cplane()`); osnap
+candidates come from
+topology vertices/edges and drawn curves
+(`crate/src/snap.rs#pub enum SnapSource`), and a
 heightfield face contributes its boundary edges, not its interior. A mesh hit
 IS refined onto the exact surface by the pick refinement (that is what
 TOOL-130 was for), so clicking terrain gives its z -- but a `Box` drawn by

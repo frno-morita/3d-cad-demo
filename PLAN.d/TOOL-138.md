@@ -4,19 +4,22 @@ Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
 
 **The evidence.** `SiteLocation`'s command flow
-(`crate-wasm/src/wasm_api/commands.rs:1547-1577`) builds
+(`crate-wasm/src/wasm_api/commands.rs#fn place_site_location`) builds
 `MapConversion::with_rotation` and never calls `.with_vertical_datum` -- the
-only door onto the field (`crate/src/model/georef.rs:354-359`). The schema-v2
-codec round-trips a datum (`persist/doc.rs:515-524`), so storage is ready;
+only door onto the field (`crate/src/model/georef.rs#pub fn with_vertical_datum`).
+The schema-v2 codec round-trips a datum (the `VerticalDatum` leg of
+`crate/src/persist/doc.rs`), so storage is ready;
 only the asking is missing. Consequence: every F9d import resolves against
 `None` and lands in `DatumResolution::Undeclared`
-(`georef.rs:490-567`) even for a user who knows their file is RH2000 -- the
+(`crate/src/model/georef.rs#pub fn resolve_vertical_datum`) even for a user
+who knows their file is RH2000 -- the
 three-branch rule F9c shipped is unreachable from the chrome.
 
 **What done looks like.** The `SiteLocation` command (or its dialog, if the
 chrome owns the questions) accepts a vertical-datum answer -- free text like
 the CRS question, parsed through `VerticalDatum`'s verbatim-name constructor
-(`georef.rs:99-139`) -- and the resulting `MapConversion` carries it.
+(`crate/src/model/georef.rs#pub struct VerticalDatum`) -- and the resulting
+`MapConversion` carries it.
 `resolve_vertical_datum` then reaches `SameDatum`/`Offset`/`Refused` from a
 document set up through the UI. A round-trip test: set datum via the command
 path, save, reload, datum intact.

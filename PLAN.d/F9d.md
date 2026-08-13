@@ -26,9 +26,14 @@ element.
   record machinery at `crate-wasm/src/wasm_api/objects.rs#IMPORT_SUMMARY_TS` that already reports "what one
   import brought in, and what it did not"): takes the DEM bytes the chrome
   read from a user-picked file, plus the document's georef, runs F9b's reader,
-  applies F9c's datum resolution, and mints the **Derived `Site` element**
+  applies F9c's datum resolution, and mints the **Authored `Site` element**
   whose solid is the F9a heightfield — windowed/decimated to the site bbox the
-  user chose.
+  user chose. **D88 settles the provenance question this brief originally got
+  wrong**: the Site is Authored, attached through the existing public solid
+  setter — no `Recipe` variant, no third provenance door, and `set_solid`'s
+  Derived refusal is never in play. The D25 provenance story lives in the
+  import record (the bullet below), not in the element's provenance flag; a
+  later `Recipe::heightfield` migration is not foreclosed (D88).
 - A command (`commands.rs`) driving the same flow for the command line,
   consistent with how F7b's SiteLocation asks its questions.
 - The import *record* the chrome shows — what came in, what datum was assumed,
@@ -47,8 +52,9 @@ first, per AGENTS.md), plus `pnpm test:core` / `pnpm lint:core`.
 
 **Must not.** Do not edit the kernel (F9a), the importer (F9b), the model
 (F9c), or `FileMenu.svelte`/`state.svelte.ts` (F8). No network fetch — file
-bytes cross the boundary, nothing else. The element minted is `Derived`:
-regeneration owns its geometry, not the user, per D25.
+bytes cross the boundary, nothing else. The element minted is `Authored` per
+D88: the user owns its geometry directly, and the accepted cost is that
+gumball/Move can edit the imported terrain like any authored solid.
 
 **Extension left room for (D12).** A live-service fetch (Lantmäteriet API)
 later as a *source* feeding the same wasm entry point — the API takes bytes +

@@ -4,10 +4,12 @@ Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
 
 **The evidence.** `DemGrid::into_heightfield(model_origin, NodataFill)`
-(`crate/src/persist/import/dem.rs:294-344`) takes the model origin as a
+(`crate/src/persist/import/dem.rs#pub fn into_heightfield`) takes the model
+origin as a
 parameter, but no caller-side policy says what it should be -- georef
 eastings/northings? the window's SW corner? the DEM origin? -- and the D8
-+/-1e4 m model-domain convention (`crate/src/model/georef.rs:8`) is not
++/-1e4 m model-domain convention (the model-space bullet in the module header
+of `crate/src/model/georef.rs`) is not
 enforced on solid coordinates. A far-away window silently degrades kernel
 tolerances; F9d's brief does not name the choice.
 

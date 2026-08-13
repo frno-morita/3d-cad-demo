@@ -3,12 +3,16 @@
 Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
 
-**The evidence.** `import_dem` (`crate/src/persist/import/dem.rs:503`) has a
-format-detecting door with GeoTIFF reserved, not built (`dem.rs:6-9`).
+**The evidence.** `import_dem`
+(`crate/src/persist/import/dem.rs#pub fn import_dem`) has a
+format-detecting door with GeoTIFF reserved, not built (the module header of
+`crate/src/persist/import/dem.rs`).
 Lantmäteriet's Markhöjdmodell downloads default to TIFF/grid formats; `.asc`
 is an export option, so the first user who downloads default-format data hits
 `UnknownFormat`. Additionally `.asc` carries no CRS and no vertical datum
-(`dem.rs:90-92`) -- `DemGrid.crs_hint` is always `None` (`dem.rs:157-213`) --
+(the "Not a datum authority" module-header bullet of
+`crate/src/persist/import/dem.rs`) -- `DemGrid.crs_hint` is always `None`
+(`crate/src/persist/import/dem.rs#pub struct DemHeader`) --
 so format-level datum detection cannot exist until GeoTIFF/`.prj` lands.
 
 **What done looks like.** Phase one is the D22 decision recorded in PLAN.md:

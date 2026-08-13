@@ -3,16 +3,19 @@
 Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
 
-**The evidence.** `PLAN.d/F9d.md:29-31` says F9d mints "the Derived Site
-element whose solid is the F9a heightfield". Today that is impossible:
-`Recipe` is extrusion-only (feature + profile + sweep,
-`crate/src/model/element.rs:366-406`), `regen::rebuild` destructures exactly
-that and calls `extrude` (`crate/src/model/regen.rs:286-305`),
-`Element::set_solid` refuses a Derived element (`element.rs:800-806`), and
+**The evidence.** `PLAN.d/F9d.md` (its "What to build" list) says F9d mints
+"the Derived Site element whose solid is the F9a heightfield". Today that is
+impossible: `Recipe` is extrusion-only (feature + profile + sweep,
+`crate/src/model/element.rs#pub const fn extrusion`), `regen::rebuild`
+destructures exactly that and calls `extrude`
+(`crate/src/model/regen.rs#pub fn rebuild`), `Element::set_solid` refuses a
+Derived element (`crate/src/model/element.rs#pub fn set_solid`), and
 `set_derived_solid` is `pub(super)` -- only `model::regen` may attach derived
-geometry (`element.rs:891-897`). Every `Surface::Heightfield` construction
-outside machinery is a test fixture (`validate.rs:4082`, `tess.rs:2547`,
-`topology.rs:1477`).
+geometry (`crate/src/model/element.rs#pub(super) fn set_derived_solid`). Every
+`Surface::Heightfield` construction outside machinery is a test fixture (the
+`Surface::Heightfield(grid)` literals in `crate/src/kernel/topo/validate.rs`,
+`crate/src/kernel/tess.rs` and `crate/src/kernel/topo/topology.rs` test
+modules).
 
 **What done looks like.** A PLAN.md decision entry naming which of the three
 shapes an imported Site takes, and F9d's brief amended to match. The options
@@ -23,8 +26,8 @@ as the evaluation laid them out:
   import), and the gumball/Move can edit it like any authored solid.
 - (b) a `Recipe::heightfield` variant + regen arm -- keeps provenance, but
   the DEM grid (or a content-addressed reference) rides the recipe, hence
-  every undo `Snapshot` (`command/history.rs:128-135` clones Document+Topology
-  whole) and the v2 codec.
+  every undo `Snapshot` (`crate/src/command/history.rs#pub struct Snapshot`
+  clones Document+Topology whole) and the v2 codec.
 - (c) a third provenance door beside `add_derived_element` -- the D25 one-way
   rule's open design space.
 
@@ -35,8 +38,9 @@ its memory cost.
 **What it must not do.** This row edits PLAN.md and PLAN.d/F9d.md only -- it
 is a decision, not an implementation. It must not pick (b) without also
 scoping the undo-snapshot memory cost (a 2048^2 grid is ~32 MB per snapshot
-record, `history.rs:128-135`) and the codec change; if (b) is wanted, the
-row that implements it is TOOL-137's follow-up, not this one.
+record, `crate/src/command/history.rs#pub struct Snapshot`) and the codec
+change; if (b) is wanted, the row that implements it is TOOL-137's follow-up,
+not this one.
 
 **The extension it leaves room for (D12).** If (a) is chosen, the decision
 should say explicitly that a later `Recipe::heightfield` migration is not
