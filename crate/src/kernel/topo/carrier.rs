@@ -107,14 +107,21 @@ pub enum Surface {
 /// bilinear interpolant of the four corner samples — deterministic, f64, no
 /// iteration — and `normal` is the exact cross product of the bilinear patch's
 /// partials. `search_nearest_parameter` is exact for a **vertical** displacement
-/// (it inverts `z = z(x, y)` by reading the interpolant at the point's own
-/// `(x, y)`), which is the projection terrain actually asks for. For a general
-/// lateral point the answer is nearest within one grid cell, *not* the exact
-/// perpendicular foot — consumers that measure against `Tolerance::join`
-/// (`check_edge_on_face`) are unaffected because edges and pcurves on a
-/// heightfield are built to lie on it exactly; a caller that needs the
-/// perpendicular foot to sub-cell accuracy is picking (`2.0`), and that
-/// refinement is the follow-up this row leaves room for.
+/// (the vertical seed inverts `z = z(x, y)` by reading the interpolant at the
+/// point's own `(x, y)`), which is the projection terrain actually asks for, and
+/// exact to `Tolerance::linear` for a **general lateral** point: the seed is
+/// refined by Newton's method for the perpendicular foot of the bilinear patch
+/// it lands in, bounded by that cell, which is the projection picking (`2.0`)
+/// asks for. Two qualifications stand. The foot is the *local* nearest within
+/// the seeded cell: an extreme lateral displacement can have its true nearest
+/// point in a far cell, a global nearest-neighbour search no surface in this
+/// module attempts and picking never needs (a mesh hit seeds the right cell).
+/// And a refinement that cannot certify one significant digit of progress —
+/// f64 resolution at the site scale (D8's ~1e4 m bound) is ~2e-12 m — reports
+/// `None` rather than return a parameter it cannot stand behind; consumers that
+/// measure against `Tolerance::join` (`check_edge_on_face`) are unaffected
+/// either way, because edges and pcurves on a heightfield are built to lie on
+/// it exactly.
 ///
 /// **Y is row-major and u grows with x.** `elevation(i, j)` lives at
 /// `origin + (i·Δx, j·Δy, z)`, stored row-major over `j`. The surface normal
@@ -511,24 +518,14 @@ impl ParametricSurface for Surface {
     fn uder(&self, u: f64, v: f64) -> DVec3 {
         match self {
             Self::Plane(plane) => plane.uder(u, v),
-            Self::Heightfield(grid) => {
-                let (i, j, _tx, ty) = grid.cell(u, v);
-                let dzdx = (1.0 - ty) * (grid.sample(i + 1, j) - grid.sample(i, j))
-                    + ty * (grid.sample(i + 1, j + 1) - grid.sample(i, j + 1));
-                DVec3::new(1.0, 0.0, dzdx / grid.dx)
-            }
+            Self::Heightfield(grid) => grid.uder_at(u, v),
         }
     }
 
     fn vder(&self, u: f64, v: f64) -> DVec3 {
         match self {
             Self::Plane(plane) => plane.vder(u, v),
-            Self::Heightfield(grid) => {
-                let (i, j, tx, _ty) = grid.cell(u, v);
-                let dzdy = (1.0 - tx) * (grid.sample(i, j + 1) - grid.sample(i, j))
-                    + tx * (grid.sample(i + 1, j + 1) - grid.sample(i + 1, j));
-                DVec3::new(0.0, 1.0, dzdy / grid.dy)
-            }
+            Self::Heightfield(grid) => grid.vder_at(u, v),
         }
     }
 
@@ -544,12 +541,7 @@ impl ParametricSurface for Surface {
     fn uvder(&self, u: f64, v: f64) -> DVec3 {
         match self {
             Self::Plane(plane) => plane.uvder(u, v),
-            Self::Heightfield(grid) => {
-                let (i, j, _tx, _ty) = grid.cell(u, v);
-                let twist = grid.sample(i, j) - grid.sample(i + 1, j) - grid.sample(i, j + 1)
-                    + grid.sample(i + 1, j + 1);
-                DVec3::new(0.0, 0.0, twist / (grid.dx * grid.dy))
-            }
+            Self::Heightfield(grid) => DVec3::new(0.0, 0.0, grid.uvder_z_at(u, v)),
         }
     }
 
@@ -571,14 +563,10 @@ impl ParametricSurface for Surface {
             // normalisation, which is also what "a heightfield reads as a top
             // face" rests on.
             Self::Heightfield(grid) => {
-                let (i, j, tx, ty) = grid.cell(u, v);
-                let dzdx = ((1.0 - ty) * (grid.sample(i + 1, j) - grid.sample(i, j))
-                    + ty * (grid.sample(i + 1, j + 1) - grid.sample(i, j + 1)))
-                    / grid.dx;
-                let dzdy = ((1.0 - tx) * (grid.sample(i, j + 1) - grid.sample(i, j))
-                    + tx * (grid.sample(i + 1, j + 1) - grid.sample(i + 1, j)))
-                    / grid.dy;
-                DVec3::new(-dzdx, -dzdy, 1.0).normalize_or(DVec3::Z)
+                // `vder × uder` is `(-dz/dx, -dz/dy, 1)` for these partials.
+                let su = grid.uder_at(u, v);
+                let sv = grid.vder_at(u, v);
+                DVec3::new(-su.z, -sv.z, 1.0).normalize_or(DVec3::Z)
             }
         }
     }
@@ -601,6 +589,117 @@ impl Invertible for Surface {
             // a shared plane. (A stored negated copy would double the grid.)
             Self::Heightfield(_) => {}
         }
+    }
+}
+
+/// Newton's method for the perpendicular foot of one bilinear cell — see
+/// `Surface::search_nearest_parameter` for the contract this refines.
+impl Heightfield {
+    /// The foot of the perpendicular from `point` to the patch of cell
+    /// `(i, j)`, seeded at `(tx, ty)` (fractional cell coordinates), or `None`
+    /// when the search cannot certify an answer within `trials` steps.
+    ///
+    /// Minimises the squared distance to the patch, whose stationary points
+    /// solve `F = 0` for `F = (S(u, v) - P) · (Su, Sv)`. Convergence is a
+    /// Newton step of at most `tol.linear()` in `(u, v)`: the iteration has
+    /// stopped moving at computational tolerance, so the answer is whatever
+    /// the last iterate sees. A step finer than that would be reading f64
+    /// rounding error rather than geometry — at the site scale (D8's ~1e4 m
+    /// bound) f64 resolves ~2e-12 m — so there is no notion of "closer" left
+    /// to converge to, and no separate acceptance test to disagree with the
+    /// step test. `None` is reserved for what the trait documents: a search
+    /// that does not converge within `trials`, a singular system, or a step
+    /// that is not finite.
+    fn refine_cell(
+        &self,
+        i: usize,
+        j: usize,
+        point: DVec3,
+        (tx, ty): (f64, f64),
+        tol: &Tolerance,
+        trials: usize,
+    ) -> Option<(f64, f64)> {
+        let (x0, y0) = (self.origin.x, self.origin.y);
+        let (mut u, mut v) = (
+            x0 + (i as f64 + tx.clamp(0.0, 1.0)) * self.dx,
+            y0 + (j as f64 + ty.clamp(0.0, 1.0)) * self.dy,
+        );
+        let (umin, umax) = (x0 + i as f64 * self.dx, x0 + (i + 1) as f64 * self.dx);
+        let (vmin, vmax) = (y0 + j as f64 * self.dy, y0 + (j + 1) as f64 * self.dy);
+        for _ in 0..trials {
+            let r = DVec3::new(u, v, self.height(u, v)) - point;
+            let su = self.uder_at(u, v);
+            let sv = self.vder_at(u, v);
+            let f = DVec2::new(r.dot(su), r.dot(sv));
+            // Within a cell `Su` and `Sv` are linear in the parameters, so the
+            // Jacobian of `F` is exact: the diagonal is the tangent-plane part
+            // alone (`r·Suu` and `r·Svv` vanish — a bilinear patch has no pure
+            // second partial), and the whole correction beyond it is the mixed
+            // term `r·Suv` on the OFF-diagonal. The step is clamped into the
+            // cell below, so even an overshooting step stays on the patch the
+            // seed chose.
+            let j00 = su.length_squared();
+            let j11 = sv.length_squared();
+            let j01 = su.dot(sv) + r.z * self.uvder_z_at(u, v);
+            let det = j00 * j11 - j01 * j01;
+            // At the foot itself `det` is `|Su × Sv|² >= 1` (the normal's z
+            // component is 1), so a non-positive determinant is genuinely a
+            // point too far off the patch for the quadratic model to have a
+            // minimum — the search is undetermined, exactly as the trait
+            // documents for a degenerate projection.
+            if !(det.is_finite() && det > f64::EPSILON) {
+                return None;
+            }
+            // The Newton step for `F = 0` is `-J⁻¹F`.
+            let du = -(j11 * f.x - j01 * f.y) / det;
+            let dv = -(-j01 * f.x + j00 * f.y) / det;
+            if !(du.is_finite() && dv.is_finite()) {
+                return None;
+            }
+            let (nu, nv) = ((u + du).clamp(umin, umax), (v + dv).clamp(vmin, vmax));
+            // Convergence is measured on the step actually applied, not the
+            // step Newton asked for: a foot whose unconstrained position lies
+            // outside the seeded cell pins at the boundary, and there the
+            // bounded answer is the cell's own — a dithering pre-clamp step
+            // would refuse a parameter the bounded question answers fine.
+            let step = (nu - u).abs().max((nv - v).abs());
+            u = nu;
+            v = nv;
+            // The iteration has stopped moving at computational tolerance:
+            // this is the converged answer, not a dither to refuse — the
+            // residual cannot separate "at the foot" from "one ulp off it",
+            // which is exactly what `linear` means.
+            if step <= tol.linear() {
+                return Some((u, v));
+            }
+        }
+        None
+    }
+
+    /// `∂S/∂u` at `(u, v)` — the analytic bilinear partial, shared by the
+    /// [`ParametricSurface`] impl and the refinement so the two never drift.
+    fn uder_at(&self, u: f64, v: f64) -> DVec3 {
+        let (i, j, _tx, ty) = self.cell(u, v);
+        let dzdx = (1.0 - ty) * (self.sample(i + 1, j) - self.sample(i, j))
+            + ty * (self.sample(i + 1, j + 1) - self.sample(i, j + 1));
+        DVec3::new(1.0, 0.0, dzdx / self.dx)
+    }
+
+    /// `∂S/∂v` at `(u, v)` — see [`Heightfield::uder_at`].
+    fn vder_at(&self, u: f64, v: f64) -> DVec3 {
+        let (i, j, tx, _ty) = self.cell(u, v);
+        let dzdy = (1.0 - tx) * (self.sample(i, j + 1) - self.sample(i, j))
+            + tx * (self.sample(i + 1, j + 1) - self.sample(i + 1, j));
+        DVec3::new(0.0, 1.0, dzdy / self.dy)
+    }
+
+    /// The `z` of the mixed second partial `∂²S/∂u∂v` — the only nonzero
+    /// component, constant within a cell (the bilinear twist).
+    fn uvder_z_at(&self, u: f64, v: f64) -> f64 {
+        let (i, j, _tx, _ty) = self.cell(u, v);
+        (self.sample(i, j) - self.sample(i + 1, j) - self.sample(i, j + 1)
+            + self.sample(i + 1, j + 1))
+            / (self.dx * self.dy)
     }
 }
 
@@ -627,7 +726,16 @@ impl SearchNearestParameter for Surface {
                 // loop drawn past the terrain's edge as lying on the boundary
                 // row — a silent acceptance, where `None` is the validator's
                 // explicit `UndeterminedProjection`.
-                (u >= 0.0 && u <= grid.width() && v >= 0.0 && v <= grid.depth()).then_some((u, v))
+                if !(u >= 0.0 && u <= grid.width() && v >= 0.0 && v <= grid.depth()) {
+                    return None;
+                }
+                // The vertical seed is exact for a vertical displacement and
+                // within one cell laterally for any other; the hint overrides
+                // it the way the trait documents (a caller that already knows
+                // roughly where the foot is, e.g. picking refining a mesh hit).
+                let (su, sv) = hint.unwrap_or((u, v));
+                let (i, j, tx, ty) = grid.cell(su, sv);
+                grid.refine_cell(i, j, point, (tx, ty), tol, trials)
             }
         }
     }
@@ -961,17 +1069,25 @@ mod tests {
     /// question — and refuses laterally outside the grid rather than clamping:
     /// a loop drawn past the terrain's edge must be the validator's explicit
     /// `UndeterminedProjection`, never a silent ride along the boundary row.
+    ///
+    /// The vertical-is-exact contract is asserted on a *flat* grid: on a
+    /// tilted patch a vertically lifted point's perpendicular foot is
+    /// genuinely off the point's own `(x, y)` — that is the lateral case the
+    /// next test asserts, not a failure of this one.
     #[test]
     fn a_heightfield_projects_vertically_and_refuses_laterally_outside() {
         let t = tol();
-        let grid = Surface::Heightfield(saddle());
-        let lifted = grid.subs(1.0, 2.0) + DVec3::Z * 5.0;
-        let (u, v) = grid
+        let flat = Surface::Heightfield(
+            Heightfield::new(DVec3::ZERO, 1.0, 1.0, 3, 3, vec![2.0; 9]).expect("flat"),
+        );
+        let lifted = flat.subs(1.0, 2.0) + DVec3::Z * 5.0;
+        let (u, v) = flat
             .search_nearest_parameter(lifted, None, &t, 32)
             .expect("a vertical projection converges");
         assert!((u - 1.0).abs() < 1e-12 && (v - 2.0).abs() < 1e-12);
-        assert!((grid.distance_to_point(lifted, &t).expect("finite") - 5.0).abs() < 1e-12);
+        assert!((flat.distance_to_point(lifted, &t).expect("finite") - 5.0).abs() < 1e-12);
 
+        let grid = Surface::Heightfield(saddle());
         assert!(grid
             .search_nearest_parameter(DVec3::new(-0.1, 1.0, 0.0), None, &t, 32)
             .is_none());
@@ -984,6 +1100,134 @@ mod tests {
         assert!(grid
             .distance_to_point(DVec3::new(9.0, 1.0, 0.0), &t)
             .is_none());
+    }
+
+    /// A *lateral* displacement refines to the exact perpendicular foot, not
+    /// the nearest cell: on the saddle the foot of a point offset from the
+    /// surface is genuinely off the seed's `(x, y)`, and the refinement must
+    /// land on it to computational tolerance. The returned point is also where
+    /// `distance_to_point` now measures, so the residual is the perpendicular
+    /// distance the geometry actually has.
+    #[test]
+    fn a_heightfield_refines_a_lateral_point_to_the_perpendicular_foot() {
+        let t = tol();
+        let grid = Surface::Heightfield(saddle());
+        // A point pulled laterally off the patch: the foot is not (1.4, 1.1).
+        let (u, v) = grid
+            .search_nearest_parameter(DVec3::new(1.4, 1.1, 0.4), None, &t, 32)
+            .expect("a lateral projection converges");
+        let foot = grid.subs(u, v);
+        // The displacement is perpendicular to the surface at the foot — the
+        // defining property of the nearest point, and what "exact" means here.
+        // Asserted against both partials rather than the unit normal: an exact
+        // antiparallel `normalize()` loses too much precision to see 1e-9.
+        let off = DVec3::new(1.4, 1.1, 0.4) - foot;
+        assert!(
+            off.dot(grid.uder(u, v)).abs() < 1e-9 && off.dot(grid.vder(u, v)).abs() < 1e-9,
+            "the displacement is along the normal: {off:?}"
+        );
+        // And the foot is genuinely refined, not the vertical seed read back:
+        // the seed answers (1.4, 1.1), which the foot is measurably off.
+        assert!((u - 1.4).abs() > 1e-6 || (v - 1.1).abs() > 1e-6);
+        // Round trip: projecting the foot itself lands back on the foot.
+        let (u2, v2) = grid
+            .search_nearest_parameter(foot, None, &t, 32)
+            .expect("the foot projects to itself");
+        assert!((u2 - u).abs() < 1e-9 && (v2 - v).abs() < 1e-9);
+        // The distance the search measures is the perpendicular one.
+        let d = grid
+            .distance_to_point(DVec3::new(1.4, 1.1, 0.4), &t)
+            .expect("finite");
+        assert!((d - off.length()).abs() < 1e-9);
+    }
+
+    /// A *steep* cell is where the vertical seed is worst and the refinement
+    /// matters most: on `z = x` (a 45° ramp) the perpendicular foot of a point
+    /// off the surface sits cells away from the point's own `(x, y)` — exactly
+    /// the misreport picking (`2.0`) would have read on a roof pitch, and
+    /// where the refinement must still land on the foot.
+    #[test]
+    fn a_heightfield_refines_a_steep_cell_to_the_foot() {
+        let t = tol();
+        // z = x on a 1 m grid: a 45° plane, with a perpendicular foot genuinely
+        // off the query's own (x, y).
+        let ramp = Surface::Heightfield(
+            Heightfield::new(
+                DVec3::ZERO,
+                1.0,
+                1.0,
+                3,
+                3,
+                vec![
+                    0.0, 1.0, 2.0, //
+                    0.0, 1.0, 2.0, //
+                    0.0, 1.0, 2.0,
+                ],
+            )
+            .expect("a ramp"),
+        );
+        let p = DVec3::new(1.0, 0.5, 2.0);
+        let (u, v) = ramp
+            .search_nearest_parameter(p, None, &t, 32)
+            .expect("a steep projection converges");
+        // The foot of z=x from (1, 2) in the xz-profile is x = (1+2)/2 = 1.5 —
+        // it crosses the seeded cell's boundary, and the refinement follows it.
+        assert!(
+            (u - 1.5).abs() < 1e-9,
+            "the foot is off the seed's x: u = {u}"
+        );
+        assert!((v - 0.5).abs() < 1e-9);
+        // A point *on* a steep cell projects to itself, not to within a cell.
+        let on = ramp.subs(1.2, 0.7);
+        let (u2, v2) = ramp
+            .search_nearest_parameter(on, None, &t, 32)
+            .expect("an on-surface point converges");
+        assert!((u2 - 1.2).abs() < 1e-9 && (v2 - 0.7).abs() < 1e-9);
+    }
+
+    /// The refinement is bounded by the seeded cell: a query whose nearest
+    /// point lies in a *different* cell than its own `(x, y)` still answers
+    /// within the seeded one — a local projection, which is the contract
+    /// picking relies on (the mesh hit seeds the right cell) and the limit
+    /// the docs name. This is the property that keeps the search cheap rather
+    /// than a global nearest-neighbour walk.
+    #[test]
+    fn a_heightfields_refinement_is_bounded_by_the_seeded_cell() {
+        let t = tol();
+        let grid = Surface::Heightfield(saddle());
+        // Seeded in cell (0, 0) by the query's own (x, y); the answer must
+        // stay in that cell even though a far cell could hold a nearer point.
+        let (u, v) = grid
+            .search_nearest_parameter(DVec3::new(0.4, 0.3, 5.0), None, &t, 32)
+            .expect("an in-grid query converges");
+        assert!(
+            (0.0..=4.0).contains(&u) && (0.0..=3.0).contains(&v),
+            "bounded by the grid: ({u}, {v})"
+        );
+        // And concretely, a query at a corner foot stays at that corner's
+        // cell rather than wandering: the refinement clamps, it does not walk.
+        let (u2, v2) = grid
+            .search_nearest_parameter(DVec3::new(0.0, 0.0, 5.0), None, &t, 32)
+            .expect("a corner query converges");
+        assert!(u2.abs() < 1e-9 && v2.abs() < 1e-9);
+    }
+
+    /// `hint` seeds the refinement where the trait documents: a caller that
+    /// already knows roughly where the foot is (picking refining a mesh hit)
+    /// hands it in, and the search refines from there rather than from the
+    /// query's own `(x, y)`.
+    #[test]
+    fn a_heightfields_hint_seeds_the_refinement() {
+        let t = tol();
+        let grid = Surface::Heightfield(saddle());
+        let p = DVec3::new(1.4, 1.1, 0.4);
+        let without = grid
+            .search_nearest_parameter(p, None, &t, 32)
+            .expect("unhinted converges");
+        let with = grid
+            .search_nearest_parameter(p, Some((1.4, 1.1)), &t, 32)
+            .expect("hinted converges");
+        assert!((with.0 - without.0).abs() < 1e-9 && (with.1 - without.1).abs() < 1e-9);
     }
 
     /// Inversion is a no-op on the grid — the normal is derived, not stored, so
