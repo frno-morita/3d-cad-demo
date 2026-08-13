@@ -28,9 +28,19 @@
 //! its size is the grid's) — a probe that measured a broken fixture would
 //! print a confident wrong number, which is worse than none.
 
+// Standalone (`--example perf-heightfield`) this file is the crate root, so
+// the `#[path]` module below IS `crate::bench`. Included into `perf-baseline`
+// (TOOL-133) the driver is the root, its own `mod bench` is `crate::bench`,
+// and this declaration sits unused at `crate::heightfield::bench`. Every
+// reference below goes through the absolute `crate::bench::` path, so both
+// compilations measure against the one `Row` type at the root — a
+// sibling-relative `bench::Row` would name a second, distinct type under the
+// driver that its `Vec<crate::bench::Row>` cannot hold. The
+// `#[allow(dead_code)]` covers the driver compile, where only `probes()` is
+// called and `main` here is unreachable.
 #[path = "bench.rs"]
+#[allow(dead_code)]
 mod bench;
-
 use aurora::kernel::geom::{Line2, Line3, Plane};
 use aurora::kernel::geotrait::{ParametricSurface, SearchNearestParameter};
 use aurora::kernel::tess::{tessellate_solid, RenderOrigin};
@@ -266,7 +276,10 @@ fn terrain_solid(grid: &Heightfield, tol: &Tolerance) -> (Topology, SolidId) {
     (topo, solid)
 }
 
-fn main() {
+/// Run all four probes at every scale and return the rows. This is the
+/// driver's entry point as much as `main`'s: `bench.rs`'s calibration runs
+/// inside it, so a driver that wants the fresh table calls exactly this.
+pub fn probes() -> Vec<crate::bench::Row> {
     let tol = Tolerance::default();
     let mut rows = Vec::new();
 
@@ -281,7 +294,7 @@ fn main() {
         // in a way the table cannot see; the walk's memory footprint is nil.
         let mut walk = Walk::new(width, depth);
         let mut acc = 0.0f64;
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "heightfield/subs",
             scale.clone(),
             Some(grid_mb(n)),
@@ -297,7 +310,7 @@ fn main() {
 
         let mut walk = Walk::new(width, depth);
         let mut acc = 0.0f64;
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "heightfield/normal",
             scale.clone(),
             Some(grid_mb(n)),
@@ -313,7 +326,7 @@ fn main() {
 
         let mut walk = Walk::new(width, depth);
         let mut acc = 0.0f64;
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "heightfield/project",
             scale.clone(),
             Some(grid_mb(n)),
@@ -348,7 +361,7 @@ fn main() {
         // ~32 bytes per vertex (position + normal + colour), plus the grid.
         let heap = grid_mb(n) + probe_mesh.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0);
         drop(probe_mesh);
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "heightfield/tess",
             format!("{scale}, {triangles} tri"),
             Some(heap),
@@ -363,5 +376,10 @@ fn main() {
         ));
     }
 
-    bench::report(&rows);
+    rows
+}
+
+#[allow(dead_code)] // only `probes()` runs under `perf-baseline`; this is the standalone entry
+fn main() {
+    crate::bench::report(&probes());
 }

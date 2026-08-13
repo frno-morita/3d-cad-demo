@@ -1,4 +1,4 @@
-### TOOL-133 -- Benchmark baseline + regression comparison (TOOL-131 v2): check in one JSON/TSV baseline per probe (scale, ns/op, throughput, MB) and add a --check mode diffing the current run against it -- advisory first, a noisy machine makes a hard gate a liar (promotes IDEA-227); brief in PLAN.d
+### TOOL-133 -- Benchmark baseline + regression comparison (TOOL-131 v2): check in one JSON/TSV baseline per probe (scale, ns/op, throughput, MB) and add a --check mode diffing the current run against it -- advisory first, a noisy machine makes a hard gate a liar (promotes IDEA-227); brief in PLAN.d ... done 2026-08-13
 
 Filed by brisingamen.20260813-135545-28b on 2026-08-13 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

@@ -2527,9 +2527,33 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       queries 23–84 ns/point flat with grid size, tessellation ~35 Mtri/s up
       to the 8192² grid's 134 M-triangle mesh, codec ~220 MB/s encode /
       ~135 MB/s decode at 64–1024 elements, extrude 2.3–46 µs and subtract
-      30–102 µs by operand complexity. `TOOL-133`'s baseline + `--check` mode
-      is the reserved additive v2 (D12), now unblocked; renderer/frame perf is
-      `TOOL-134`, deliberately out of scope here.
+      30–102 µs by operand complexity. Renderer/frame perf is `TOOL-134`,
+      deliberately out of scope here.
+
+- [x] `TOOL-133` — benchmark baseline + regression comparison (the reserved
+      additive v2). **Done 2026-08-13** (`revontulet.20260813-155823-a17`):
+      `crate/examples/perf/baseline.rs` (a `#[path]` module in `bench.rs`'s
+      exact pattern: TSV record render/parse/diff, no serde, no new dep — the
+      manifest stays glam+bytemuck+log per D22), the `perf-baseline` driver
+      example, and the checked-in `crate/examples/perf/baseline.tsv`. One
+      record per probe row, storing *measured* values (iters, span_ns,
+      rate_count, heap_mb) and deriving `ns/op`/throughput at comparison time
+      — a stored derived number would let two runs disagree about what was
+      measured. The `threshold` column (per-row `ns/op` ratio, default 1.30)
+      exists from day one so a later hard gate is additive, not a format
+      migration (D12, the brief's named extension). `--check` re-runs all 30
+      rows, prints base/fresh/ratio/limit per row, exits 1 past a row's
+      threshold; `--write-baseline` refreshes the file and stamps the hardware
+      in the header (the brief: the file is the reference every later run is
+      judged against). Wired as `pnpm perf:core:check` / `perf:core:baseline`;
+      `perf:core` keeps v1's three-table behaviour byte-for-byte. Advisory by
+      posture — nothing gates on it (a hard gate on a noisy machine is a liar;
+      measured run-to-run drift on identical code is ~5%, a genuine
+      algorithmic regression sits far outside the 30% band). The driver
+      `#[path]`-includes each probe's source so it measures byte-identical
+      work; the `crate::bench::` absolute path (never a sibling `bench::`) is
+      load-bearing — a relative path names a second, distinct `Row` type under
+      the driver that its `Vec<bench::Row>` cannot hold.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 

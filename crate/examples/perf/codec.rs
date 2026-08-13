@@ -28,7 +28,17 @@
 //! topology holds every solid. A codec probe over a fixture that does not
 //! round-trip would be timing an error path.
 
+// Standalone (`--example perf-codec`) this file is the crate root, so the
+// `#[path]` module below IS `crate::bench`. Included into `perf-baseline`
+// (TOOL-133) the driver is the root, its own `mod bench` is `crate::bench`,
+// and this declaration sits unused at `crate::codec::bench`. Every reference
+// below goes through the absolute `crate::bench::` path, so both compilations
+// measure against the one `Row` type at the root — a sibling-relative
+// `bench::Row` would name a second, distinct type under the driver that its
+// `Vec<crate::bench::Row>` cannot hold. The `#[allow(dead_code)]` covers the
+// driver compile, where only `probes()` is called and `main` is unreachable.
 #[path = "bench.rs"]
+#[allow(dead_code)]
 mod bench;
 
 use aurora::command::history::Snapshot;
@@ -122,7 +132,10 @@ fn document_scale(n: usize, tol: &Tolerance) -> Snapshot {
     Snapshot { document, topology }
 }
 
-fn main() {
+/// Run the encode/decode/roundtrip probes at every scale and return the
+/// rows — the driver's entry point as much as `main`'s (see
+/// `heightfield.rs`'s `probes`).
+pub fn probes() -> Vec<crate::bench::Row> {
     let tol = Tolerance::default();
     let mut rows = Vec::new();
 
@@ -139,7 +152,7 @@ fn main() {
         let scale = format!("{n} elements, {mb:.1} MB");
 
         let mut moved = 0u64;
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "codec/encode",
             scale.clone(),
             None,
@@ -153,7 +166,7 @@ fn main() {
         ));
         assert!(moved > 0);
 
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "codec/decode",
             scale.clone(),
             None,
@@ -165,7 +178,7 @@ fn main() {
             },
         ));
 
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "codec/roundtrip",
             scale.clone(),
             None,
@@ -179,5 +192,10 @@ fn main() {
         ));
     }
 
-    bench::report(&rows);
+    rows
+}
+
+#[allow(dead_code)] // only `probes()` runs under `perf-baseline`; this is the standalone entry
+fn main() {
+    crate::bench::report(&probes());
 }

@@ -30,7 +30,17 @@
 //! volumes): a probe measuring a broken fixture prints a confident wrong
 //! number, which is worse than none.
 
+// Standalone (`--example perf-solid`) this file is the crate root, so the
+// `#[path]` module below IS `crate::bench`. Included into `perf-baseline`
+// (TOOL-133) the driver is the root, its own `mod bench` is `crate::bench`,
+// and this declaration sits unused at `crate::solid::bench`. Every reference
+// below goes through the absolute `crate::bench::` path, so both compilations
+// measure against the one `Row` type at the root — a sibling-relative
+// `bench::Row` would name a second, distinct type under the driver that its
+// `Vec<crate::bench::Row>` cannot hold. The `#[allow(dead_code)]` covers the
+// driver compile, where only `probes()` is called and `main` is unreachable.
 #[path = "bench.rs"]
+#[allow(dead_code)]
 mod bench;
 
 use aurora::kernel::ops::extrude::{extrude, Profile};
@@ -84,17 +94,25 @@ fn ngon(corners: usize, cx: f64, cy: f64, radius: f64, z: f64) -> Vec<DVec3> {
 /// closure shape every `tess/*` row shares.
 macro_rules! tess_probe {
     ($rows:ident, $name:literal, $scale:expr, $topo:ident, $solid:ident, $tol:ident) => {
-        $rows.push(bench::run($name, $scale, None, Some("tri/s"), || {
-            let mesh =
-                tessellate_solid(&$topo, $solid, RenderOrigin::ZERO, &$tol).expect("tessellates");
-            let triangles = mesh.triangle_count() as u64;
-            std::hint::black_box(&mesh);
-            triangles
-        }));
+        $rows.push(crate::bench::run(
+            $name,
+            $scale,
+            None,
+            Some("tri/s"),
+            || {
+                let mesh = tessellate_solid(&$topo, $solid, RenderOrigin::ZERO, &$tol)
+                    .expect("tessellates");
+                let triangles = mesh.triangle_count() as u64;
+                std::hint::black_box(&mesh);
+                triangles
+            },
+        ));
     };
 }
 
-fn main() {
+/// Run every fixture and ops probe and return the rows — the driver's entry
+/// point as much as `main`'s (see `heightfield.rs`'s `probes`).
+pub fn probes() -> Vec<crate::bench::Row> {
     let tol = Tolerance::default();
     let mut rows = Vec::new();
     let mut feature = 0u32;
@@ -165,7 +183,7 @@ fn main() {
         let profile = ngon(corners, 0.0, 0.0, 2.0, 0.0);
         let mut feature = 0u32;
         let mut acc = 0.0f64;
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "ops/extrude",
             format!("{corners}-corner prism"),
             None,
@@ -198,7 +216,7 @@ fn main() {
         let tool_profile = ngon(corners, 4.0, 4.0, 1.5, 3.5);
         let mut feature = 0u32;
         let mut acc = 0.0f64;
-        rows.push(bench::run(
+        rows.push(crate::bench::run(
             "ops/subtract",
             format!("8x8x4 block - {corners}-corner pocket"),
             None,
@@ -236,5 +254,10 @@ fn main() {
         assert!(acc > 0.0 && acc.is_finite());
     }
 
-    bench::report(&rows);
+    rows
+}
+
+#[allow(dead_code)] // only `probes()` runs under `perf-baseline`; this is the standalone entry
+fn main() {
+    crate::bench::report(&probes());
 }

@@ -88,3 +88,10 @@ path = "examples/perf/solid.rs"
 [[example]]
 name = "perf-codec"
 path = "examples/perf/codec.rs"
+
+# `TOOL-133`'s baseline driver (`pnpm perf:core:check`). Same subdirectory
+# rule as the probes, and `baseline.rs`/`bench.rs` beside it stay stanza-less
+# `#[path]` modules exactly as `bench.rs` was for the probes.
+[[example]]
+name = "perf-baseline"
+path = "examples/perf/baseline_driver.rs"

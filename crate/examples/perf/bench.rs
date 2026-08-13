@@ -152,14 +152,19 @@ pub fn run(
 }
 
 impl Row {
-    /// Amortised cost of one call, in nanoseconds.
-    fn ns_per_op(&self) -> f64 {
+    /// Amortised cost of one call, in nanoseconds. `pub` so `TOOL-133`'s
+    /// baseline driver compares a fresh row against a record on exactly the
+    /// number the table prints.
+    pub fn ns_per_op(&self) -> f64 {
         self.span.as_nanos() as f64 / self.iters as f64
     }
 }
 
 /// Print the whole table in one go, so interleaved probe output cannot break
-/// a row. Header first, one line per row, aligned for a terminal.
+/// a row. Header first, one line per row, aligned for a terminal. The
+/// `#[allow(dead_code)]` covers `perf-baseline`'s compile (TOOL-133), which
+/// includes this module but prints its own comparison table, never this one.
+#[allow(dead_code)]
 pub fn report(rows: &[Row]) {
     println!(
         "{:<28} {:<18} {:>9} {:>12} {:>12} {:>10}",
