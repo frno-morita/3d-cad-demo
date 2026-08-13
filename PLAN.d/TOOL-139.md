@@ -1,4 +1,4 @@
-### TOOL-139 -- GeoTIFF DEM backend behind import_dem's reserved format door -- .asc carries no CRS and is not Lantmäteriet's default Markhöjdmodell delivery (TIFF+world file is); a codec/dependency decision in PLAN.md comes first per D22, so this row starts as a decision, not code
+### TOOL-139 -- GeoTIFF DEM backend behind import_dem's reserved format door -- .asc carries no CRS and is not Lantmäteriet's default Markhöjdmodell delivery (TIFF+world file is); a codec/dependency decision in PLAN.md comes first per D22, so this row starts as a decision, not code — done 2026-08-14
 
 Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
@@ -35,3 +35,17 @@ horizontal CRS is exactly what a future horizontal-datum guard (the
 evaluation's "silent misplacement" gap: an RT90 document importing a
 SWEREF99 grid with no signal) needs to exist. Do not build that guard here;
 leave the hint honest.
+
+---
+
+**Outcome (2026-08-14, `eval.20260813-232443-94f`).** Phase one recorded as
+**D89** in PLAN.md's decision log: **defer the codec**. The pure-Rust
+`geotiff-reader` 0.8.1 (MIT/Apache, `epsg()` + windowed band reads, the
+shape `DemGrid` fills from) is the right crate the day one is taken — but it
+was published 2026-08-13, inside D22's 3-day quarantine, and pulls
+`ndarray`/`thiserror`/`lru`/`parking_lot` for a format the `.asc` backend
+already covers. The CRS gap the row was filed against is closed cheaper by
+TOOL-143's `.prj` sidecar reader (no dependency, no quarantine). Phase two
+(the backend) therefore does NOT land under this row; it is re-opened by
+TOOL-150 when the quarantine has lapsed AND a second use for a TIFF reader
+exists. The `import_dem` door stays reserved and unblocked.
