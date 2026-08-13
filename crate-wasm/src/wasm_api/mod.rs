@@ -41,6 +41,7 @@
 //! | `objects` | object handles, the private `add_solid` minting path and the seed scene |
 //! | `document` | save, load, the dirty flag and the display unit |
 //! | `export` | glTF, OBJ, STL and DXF |
+//! | `cplane` | the construction-plane reads: the active frame and the named-frame list (`TOOL-121`) |
 //!
 //! **The split is code motion and nothing else.** No exported signature
 //! changed, so the chrome cannot tell; `mod wasm_api` is still one
@@ -49,7 +50,7 @@
 //! names — `crate/tests/purity.rs` reads every file under it rather than one
 //! file by name, so a module added here is scanned for `f32` in an exported
 //! signature and for a test that would never compile, in the same edit that
-//! exempts it from the purity scan.
+//! lists it in `purity.rs`'s `BOUNDARY_MODULES`.
 //!
 //! Two rules for adding to it, both of which the split exists to keep true:
 //!
@@ -62,6 +63,7 @@
 
 mod app;
 mod commands;
+mod cplane;
 mod document;
 mod draw;
 mod export;
@@ -72,6 +74,7 @@ mod pointer;
 mod view;
 
 pub use app::{create, Aurora};
+pub use cplane::{CPlaneKind, CPlaneSummary};
 pub use mirrors::{
     Adopt, GumballHandle, LayerPolicy, PlanCoordinates, Projection, PromptKey, PromptMode,
     PromptState, SnapKind, StandardView,

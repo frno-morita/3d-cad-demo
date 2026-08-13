@@ -23,9 +23,10 @@ the render offset is applied on both sides of the f32 boundary — vertices in
 `tess.rs`, camera and placements in `renderer.rs`.
 
 **That boundary is a directory, not a file, since `TOOL-64`:**
-`crate-wasm/src/wasm_api/` holds ten per-domain modules — `app` (the shared state,
+`crate-wasm/src/wasm_api/` holds eleven per-domain modules — `app` (the shared state,
 `Aurora`, the frame loop), `mirrors`, `view`, `draw`, `commands`, `pointer`,
-`gumball`, `objects`, `document`, `export` — behind the one unchanged
+`gumball`, `objects`, `document`, `export`, `cplane` (the construction-plane
+reads, `TOOL-121`) — behind the one unchanged
 `#[cfg(target_arch = "wasm32")] mod wasm_api` in `lib.rs`. A row owns the module
 it edits rather than the whole surface; `crate-wasm/src/wasm_api/mod.rs` carries the
 map and the two rules for adding to it. Everything invariant 1 says about the

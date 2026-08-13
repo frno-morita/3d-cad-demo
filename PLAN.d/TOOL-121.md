@@ -1,4 +1,4 @@
-### TOOL-121 — the CPlane reads want a domain module of their own
+### TOOL-121 — the CPlane reads want a domain module of their own … done 2026-08-13
 
 Filed 2026-08-12 by `nordkapp.20260812-192720-5f4`, the session that put them in
 the wrong file on purpose and said so in both places.
