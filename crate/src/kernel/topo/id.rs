@@ -90,10 +90,12 @@ pub enum CapEnd {
 /// entity is named by the faces that generate it, so only faces need a
 /// derivation of their own.
 ///
-/// Adding a variant here — boolean-derived faces in Phase 6, for instance — is
-/// additive and does not invalidate names already in a document, provided
-/// existing variants keep their meaning. Changing what `Sweep { profile_edge }`
-/// counts *is* a breaking change to every stored name.
+/// Adding a variant here is additive and does not invalidate names already in a
+/// document, provided existing variants keep their meaning. Changing what
+/// `Sweep { profile_edge }` counts *is* a breaking change to every stored name.
+/// [`FaceRole::Boolean`] is the variant that rule was written for — reserved
+/// here in prose from `0.3`, added by `TOOL-108` once Phase 6 had a producer
+/// (**D84**), and it changed the meaning of nothing already stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FaceRole {
     /// A planar cap closing one end of the sweep.
@@ -110,6 +112,40 @@ pub enum FaceRole {
     Sweep {
         /// Ordinal of the generating edge in the source profile.
         profile_edge: u32,
+    },
+    /// A face born on the cut of a boolean operation: a face of one operand,
+    /// trimmed by the other.
+    ///
+    /// Nothing swept it and it closes no sweep, so before this variant existed
+    /// `subtract` had to borrow `Sweep` ordinals for such faces and say "swept
+    /// from input curve 7" about a face nothing swept (**D84**). The variant
+    /// says what the face is instead — and, being a distinct variant, it also
+    /// cannot collide with the roles of the host faces it meets, which is the
+    /// property the borrowing had to arrange by hand.
+    ///
+    /// `operand_face` distinguishes the cut faces of **one** operation from
+    /// each other. The producing operation assigns it — from the canonical
+    /// role order of the operand the face comes from, offset clear of any
+    /// boolean ordinal its other operand already carries, so that no two faces
+    /// of the result share a role. Two properties are load-bearing and both
+    /// are `Sweep`'s:
+    ///
+    /// - it is derived from the **inputs** — their roles and their order — and
+    ///   never from an arena slot or a position in the result, which is what
+    ///   makes it survive a regeneration;
+    /// - it is scoped by the [`PersistentName`] that carries it, so the same
+    ///   ordinal minted by two different features is two different names.
+    ///
+    /// A struct variant deliberately (**D12**), for [`NameRole::Edge`]'s
+    /// reason: union and intersection produce cut faces from the same pair of
+    /// operands and want the same name, and if either ever needs to say
+    /// *which* operand a face came from, that arrives as a field beside this
+    /// one rather than as a change to the variant's shape. Nothing here
+    /// encodes "subtract".
+    Boolean {
+        /// Ordinal of the generating face among the operand faces the
+        /// operation derives its cut faces from.
+        operand_face: u32,
     },
 }
 
@@ -628,6 +664,53 @@ mod name_tests {
         assert!(set.insert(name(edge)));
         assert!(set.insert(name(vertex)));
         assert_eq!(set.len(), 2);
+    }
+
+    /// The variant `0.3` reserved in prose and `TOOL-108` added (**D84**): a
+    /// boolean-derived face is a *third* kind of derivation, not a swept face
+    /// with an unused ordinal.
+    ///
+    /// Distinctness is what earns the variant its keep. `validate.rs` compares
+    /// the roles of the two faces meeting along an edge with the feature id
+    /// **dropped**, so a cut face sharing a role with the host face it pierced
+    /// would make every edge between them unnameable — the collision
+    /// `subtract` used to avoid by borrowing `Sweep` ordinals above the host's.
+    /// A distinct variant makes that arrangement unnecessary at the roles the
+    /// two operands contribute.
+    #[test]
+    fn a_boolean_face_is_a_distinct_derivation_from_a_swept_one() {
+        let cut = |operand_face: u32| FaceRole::Boolean { operand_face };
+        assert_ne!(cut(0), wall(0), "same ordinal, different derivation");
+        assert_ne!(cut(0), FaceRole::Cap(CapEnd::Start));
+        assert_ne!(cut(0), cut(1), "the ordinal still discriminates");
+
+        // So the edge where a cut face meets the face it was trimmed against
+        // has a name at all — and every derivation around it stays distinct.
+        let pierced = NameRole::edge(cut(0), wall(0)).expect("distinct derivations");
+        let mut expected = [cut(0), wall(0)];
+        expected.sort_unstable();
+        assert_eq!(pierced.generators(), &expected);
+        let mut names = HashSet::new();
+        assert!(names.insert(name(NameRole::Face(cut(0)))));
+        assert!(names.insert(name(NameRole::Face(wall(0)))));
+        assert!(names.insert(name(pierced)));
+        assert!(names.insert(name(
+            NameRole::vertex(cut(0), cut(1), wall(0)).expect("distinct derivations")
+        )));
+        assert_eq!(names.len(), 4);
+    }
+
+    /// The ordinal is scoped by the name that carries it, exactly as a sweep's
+    /// is: the same cut ordinal minted by two boolean features is two names.
+    /// That is what lets a second opening in a wall reuse a small ordinal
+    /// without ever aliasing the first opening's faces.
+    #[test]
+    fn a_cut_ordinal_is_scoped_by_the_feature_that_minted_it() {
+        let role = NameRole::Face(FaceRole::Boolean { operand_face: 2 });
+        let first = PersistentName::new(FeatureId::new(4), role);
+        let second = PersistentName::new(FeatureId::new(5), role);
+        assert_ne!(first, second);
+        assert_eq!(first.role(), second.role());
     }
 
     /// The general forms keep the minimum arity the fixed forms enforced by

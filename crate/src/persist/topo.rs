@@ -40,6 +40,25 @@
 //! reachable — a curved profile edge, a Circle tool that mints topology — lands
 //! the exact rebuild in `crate/src/kernel/geom/arc.rs` and this codec arm
 //! together.
+//!
+//! ## The boolean face role is additive, at version 1 (`TOOL-108`)
+//!
+//! [`FaceRole::Boolean`] joined `Cap` and `Sweep` when `subtract` stopped
+//! borrowing sweep ordinals for the faces it mints on the cut (**D84**), and it
+//! takes face-role tag `2` beside them. It lands here rather than in a row of
+//! its own because the two are one change: the variant and this `match` are in
+//! one crate, so a tree that has the first without the second does not compile.
+//!
+//! **The version answer is `7.2`'s** (see [`doc`](super::doc), which spells the
+//! same reasoning out at length): [`SchemaVersion::CURRENT`](super::SchemaVersion)
+//! stays at **1** and `fixtures/v1.aurora` is untouched, because no file written
+//! before this row can contain the new tag — nothing outside `subtract`'s own
+//! tests has ever called it, so no boolean face has ever reached a `Document`,
+//! let alone a file. No byte position that exists in a v1 file changes meaning,
+//! and a document that has no boolean face still encodes to the bytes it did
+//! yesterday. A bump costs a frozen fixture, a widened window and a migration
+//! arm, and P6 says to spend those when a *released* file's bytes change
+//! meaning — which is not this.
 
 use super::bytes::{put_dvec2, put_dvec3, put_present, put_u32, put_u8, Reader};
 use super::error::{LoadError, Part, SaveError};
@@ -448,20 +467,26 @@ fn put_face_role(out: &mut Vec<u8>, role: FaceRole) {
             put_u8(out, 1);
             put_u32(out, profile_edge);
         }
+        FaceRole::Boolean { operand_face } => {
+            put_u8(out, 2);
+            put_u32(out, operand_face);
+        }
     }
 }
 
 fn take_face_role(reader: &mut Reader<'_>) -> Result<FaceRole, LoadError> {
-    Ok(if reader.tag(Part::FaceRole, 2)? == 0 {
-        FaceRole::Cap(if reader.tag(Part::CapEnd, 2)? == 0 {
+    Ok(match reader.tag(Part::FaceRole, 3)? {
+        0 => FaceRole::Cap(if reader.tag(Part::CapEnd, 2)? == 0 {
             CapEnd::Start
         } else {
             CapEnd::End
-        })
-    } else {
-        FaceRole::Sweep {
+        }),
+        1 => FaceRole::Sweep {
             profile_edge: reader.u32()?,
-        }
+        },
+        _ => FaceRole::Boolean {
+            operand_face: reader.u32()?,
+        },
     })
 }
 
@@ -483,4 +508,79 @@ fn take_face_set(reader: &mut Reader<'_>) -> Result<Vec<FaceRole>, LoadError> {
         faces.push(take_face_role(reader)?);
     }
     Ok(faces)
+}
+
+#[cfg(test)]
+mod face_role_tests {
+    use super::*;
+
+    fn round_trip(role: FaceRole) -> (Vec<u8>, FaceRole) {
+        let mut out = Vec::new();
+        put_face_role(&mut out, role);
+        let mut reader = Reader::new(&out);
+        let read = take_face_role(&mut reader).expect("a role this build wrote");
+        assert_eq!(
+            reader.remaining(),
+            0,
+            "the reader consumed exactly the role"
+        );
+        (out, read)
+    }
+
+    /// §4.3.4's `decode(encode(s)) == s`, at the one type `TOOL-108` widened.
+    /// The boolean role is the row's addition; the other two are here because a
+    /// codec change that quietly moved an existing tag would be the expensive
+    /// kind of mistake, and only asserting the new arm would not catch it.
+    #[test]
+    fn every_face_role_round_trips_under_its_own_tag() {
+        for (role, tag) in [
+            (FaceRole::Cap(CapEnd::Start), 0u8),
+            (FaceRole::Cap(CapEnd::End), 0),
+            (FaceRole::Sweep { profile_edge: 7 }, 1),
+            (
+                FaceRole::Sweep {
+                    profile_edge: u32::MAX,
+                },
+                1,
+            ),
+            (FaceRole::Boolean { operand_face: 0 }, 2),
+            (
+                FaceRole::Boolean {
+                    operand_face: u32::MAX,
+                },
+                2,
+            ),
+        ] {
+            let (bytes, read) = round_trip(role);
+            assert_eq!(read, role, "{role:?} came back changed");
+            assert_eq!(bytes[0], tag, "{role:?} moved off tag {tag}");
+        }
+    }
+
+    /// A cut face and a swept face with the same ordinal are different names,
+    /// and the file has to keep them apart — the whole point of the variant
+    /// (**D84**) would be lost if the codec flattened them back together.
+    #[test]
+    fn a_boolean_role_is_not_stored_as_the_sweep_with_its_ordinal() {
+        let (cut, _) = round_trip(FaceRole::Boolean { operand_face: 3 });
+        let (swept, _) = round_trip(FaceRole::Sweep { profile_edge: 3 });
+        assert_ne!(cut, swept);
+        assert_eq!(cut.len(), swept.len(), "same payload, different tag");
+    }
+
+    /// A tag past what this build knows is refused rather than taken for the
+    /// last variant — the property `Reader::tag` exists for, restated here
+    /// because this row is what moved the bound from 2 to 3.
+    #[test]
+    fn a_face_role_tag_from_a_newer_build_is_refused() {
+        let bytes = [3u8, 0, 0, 0, 0];
+        let error = take_face_role(&mut Reader::new(&bytes)).expect_err("tag 3 is unknown");
+        assert!(matches!(
+            error,
+            LoadError::UnknownVariant {
+                part: Part::FaceRole,
+                tag: 3
+            }
+        ));
+    }
 }

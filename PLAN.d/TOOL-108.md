@@ -1,4 +1,4 @@
-### TOOL-108 — `FaceRole::Boolean`, so a cut face is named as what it is
+### TOOL-108 — `FaceRole::Boolean`, so a cut face is named as what it is — done 2026-08-13
 
 Filed 2026-08-12 by `cinder.20260812-164427-5ac` while landing `6.1`, whose
 naming compromise this row retires. The decision it revises is **D84**.

@@ -72,24 +72,36 @@
 //!   *(this boolean, that tool face)* — and the pair is exactly what a
 //!   [`PersistentName`] carries, since the feature id is half of it.
 //!
-//! The derived role is the one compromise in this module, and it is worth
-//! stating plainly. [`FaceRole`] has two variants, `Cap` and `Sweep`, and
-//! `topo/id.rs` names "boolean-derived faces in Phase 6" as the variant it
-//! leaves room for — but `topo/id.rs` belongs to `0.3` and this row does not own
-//! it. Meanwhile [`validate_shell`](crate::kernel::topo::validate_shell) checks
-//! an edge's name against the **roles** of the two faces meeting along it, with
-//! the feature id dropped: two faces of one shell that share a role make every
-//! edge between them unnameable. A wall's `Sweep { profile_edge: 0 }` pierced by
-//! a window tool's `Sweep { profile_edge: 0 }` is precisely that collision, and
-//! it is the flagship case.
+//! That derived role is [`FaceRole::Boolean`], the variant `topo/id.rs`
+//! reserved in prose for "boolean-derived faces in Phase 6" and `TOOL-108`
+//! added once this module existed to produce them (**D84**). `6.1` shipped
+//! without it — it owned neither `topo/id.rs` nor `validate.rs` — and said
+//! `Sweep { profile_edge: 7 }` about a face nothing swept. It no longer does.
 //!
-//! So cut faces take `Sweep` ordinals from a block **above every ordinal the
-//! host uses**, assigned in the tool's own canonical role order. The name is
-//! therefore derived entirely from the inputs — this feature, the host's role
-//! set, the tool's role order — and never from an arena slot or a traversal
-//! order, which is the property `0.3` requires of a persistent name. When
-//! `FaceRole` grows its boolean variant, [`Cut::cut_roles`] is the one function
-//! that changes.
+//! The payload is an ordinal distinguishing the cut faces of one operation from
+//! each other, assigned in the **tool's own canonical role order**, so the name
+//! is derived entirely from the inputs — this feature, the tool's role order,
+//! and the offset below — and never from an arena slot or a traversal order,
+//! which is the property `0.3` requires of a persistent name. Two tool faces
+//! sharing a role would collide in that order; that is refused
+//! ([`SubtractError::UnnameableFace`]) rather than resolved by arena slot,
+//! because a name that depends on a slot is not a persistent name.
+//!
+//! **The offset that remains, and why it is not the old block.**
+//! [`validate_shell`](crate::kernel::topo::validate_shell) checks an edge's
+//! name against the **roles** of the two faces meeting along it, with the
+//! feature id dropped: two faces of one shell that share a role make every edge
+//! between them unnameable. The variant settles that for the flagship case by
+//! itself — a wall's `Sweep { profile_edge: 0 }` and the cut face piercing it
+//! are now different derivations, whatever their ordinals — but not for a host
+//! that already carries cut faces of its own, which is an ordinary wall with a
+//! second opening in it. So [`Cut::cut_roles`] starts its ordinals above every
+//! `Boolean` ordinal the host already uses: within the variant's own number
+//! space, never borrowed from `Sweep`'s. The price is that a cut face's name
+//! depends on the host's boolean roles as well as the tool's — the same
+//! dependence `6.1` had, deliberately kept, because dropping it would trade a
+//! guaranteed-distinct name for a refusal in exactly the nested case Phase 6
+//! exists to serve.
 
 use crate::kernel::geom::intersect::{edges_cross, segment_distance, Crossing, FlatEdge};
 use crate::kernel::geom::{Line2, Line3, Plane};
@@ -838,19 +850,24 @@ impl Cut {
         Ok(cut)
     }
 
-    /// The role each cut face takes, in a block above every ordinal the host
-    /// uses — see the module header for why the block exists and what replaces
-    /// it.
+    /// The [`FaceRole::Boolean`] each cut face takes, ordinalled in the tool's
+    /// own canonical role order — see the module header.
     ///
-    /// Assigned in the tool's own canonical role order, so the mapping depends
-    /// on the inputs alone. Two tool faces sharing a role would collide in that
-    /// order, which is refused rather than resolved by arena slot: a name that
-    /// depends on a slot is not a persistent name.
+    /// The ordinals start above every `Boolean` ordinal the host already
+    /// carries, so a wall that already has an opening can take a second one
+    /// without the two openings' faces sharing a role. Only `Boolean` is
+    /// scanned: a cut face and a swept face are different derivations now, so
+    /// no offset can bring them together or keep them apart.
+    ///
+    /// The mapping therefore depends on the inputs alone. Two tool faces
+    /// sharing a role would collide in that order, which is refused rather than
+    /// resolved by arena slot: a name that depends on a slot is not a
+    /// persistent name.
     fn cut_roles(host: &Body, tool: &Body) -> Result<BTreeMap<FaceId, FaceRole>, SubtractError> {
         let mut base = 0u32;
         for &face in &host.faces {
-            if let NameRole::Face(FaceRole::Sweep { profile_edge }) = host.role(face) {
-                base = base.max(profile_edge.saturating_add(1));
+            if let NameRole::Face(FaceRole::Boolean { operand_face }) = host.role(face) {
+                base = base.max(operand_face.saturating_add(1));
             }
         }
         let mut ordered: Vec<(FaceRole, FaceId)> = Vec::with_capacity(tool.faces.len());
@@ -872,11 +889,11 @@ impl Cut {
             .into_iter()
             .enumerate()
             .map(|(index, (_, face))| {
-                let profile_edge = u32::try_from(index)
+                let operand_face = u32::try_from(index)
                     .ok()
                     .and_then(|k| base.checked_add(k))
                     .ok_or(SubtractError::UnnameableFace { tool: face })?;
-                Ok((face, FaceRole::Sweep { profile_edge }))
+                Ok((face, FaceRole::Boolean { operand_face }))
             })
             .collect()
     }
@@ -2238,6 +2255,94 @@ mod tests {
         assert!(
             !names.iter().any(|name| name.from() == FeatureId::new(2)),
             "no face of the result is still named as the tool's own"
+        );
+    }
+
+    /// A face born on the cut is named as what it is — [`FaceRole::Boolean`],
+    /// the variant `TOOL-108` added (**D84**) — and no longer as a sweep from
+    /// an input curve that never existed.
+    ///
+    /// The ordinals are the tool's own: the host here uses `Sweep` ordinals
+    /// `0..=3`, and under the old compromise every cut face had to start above
+    /// them. A distinct variant cannot collide with a sweep whatever its
+    /// number, so it does not.
+    #[test]
+    fn cut_faces_are_named_as_boolean_derived() {
+        let mut topo = Topology::new();
+        let host = host_block(&mut topo);
+        let tool = block(
+            &mut topo,
+            DVec3::new(1.5, 1.5, 3.5),
+            DVec3::new(1.0, 1.0, 2.0),
+            2,
+        );
+        let result = subtract(&mut topo, host, tool, FeatureId::new(3), &tol()).expect("a pocket");
+
+        let ordinals: BTreeSet<u32> = faces_of(&topo, result)
+            .iter()
+            .map(|face| face.name())
+            .filter(|name| name.from() == FeatureId::new(3))
+            .map(|name| match name.role() {
+                NameRole::Face(FaceRole::Boolean { operand_face }) => operand_face,
+                other => panic!("a cut face named {other:?}, not as boolean-derived"),
+            })
+            .collect();
+        assert_eq!(ordinals.len(), 5, "four walls and a cap came from the tool");
+        assert!(
+            ordinals.iter().all(|&k| k < 6),
+            "the ordinals number the tool's six faces, not a block above the \
+             host's sweeps: {ordinals:?}"
+        );
+    }
+
+    /// The one collision the variant does **not** settle by itself, and the
+    /// reason [`Cut::cut_roles`] still starts above the host's boolean
+    /// ordinals: a wall that already has an opening is an ordinary host for the
+    /// second one, and both openings' faces live in one shell, where
+    /// `validate` compares roles with the feature id dropped.
+    #[test]
+    fn a_second_cut_does_not_reuse_the_first_cut_s_ordinals() {
+        let mut topo = Topology::new();
+        let host = host_block(&mut topo);
+        let first = block(
+            &mut topo,
+            DVec3::new(0.5, 1.5, -1.0),
+            DVec3::new(1.0, 1.0, 6.0),
+            2,
+        );
+        let second = block(
+            &mut topo,
+            DVec3::new(2.5, 1.5, -1.0),
+            DVec3::new(1.0, 1.0, 6.0),
+            3,
+        );
+        let once = subtract(&mut topo, host, first, FeatureId::new(4), &tol()).expect("through");
+        let twice = subtract(&mut topo, once, second, FeatureId::new(5), &tol()).expect("through");
+        assert_sound(&topo, twice);
+
+        let mut cut: BTreeMap<u32, FeatureId> = BTreeMap::new();
+        for name in faces_of(&topo, twice).iter().map(|face| face.name()) {
+            if let NameRole::Face(FaceRole::Boolean { operand_face }) = name.role() {
+                assert!(
+                    cut.insert(operand_face, name.from()).is_none(),
+                    "ordinal {operand_face} names two faces of one shell"
+                );
+            }
+        }
+        let earlier: BTreeSet<u32> = cut
+            .iter()
+            .filter(|&(_, &from)| from == FeatureId::new(4))
+            .map(|(&k, _)| k)
+            .collect();
+        let later: BTreeSet<u32> = cut
+            .iter()
+            .filter(|&(_, &from)| from == FeatureId::new(5))
+            .map(|(&k, _)| k)
+            .collect();
+        assert!(!earlier.is_empty() && !later.is_empty(), "both cuts show");
+        assert!(
+            later.iter().min() > earlier.iter().max(),
+            "the second cut's ordinals sit above the first's: {earlier:?} then {later:?}"
         );
     }
 
