@@ -1,4 +1,4 @@
-### TOOL-137 -- Terrain solid builder in the kernel: given a Heightfield and a boundary ring, build the validated watertight solid (top face + walls + bottom, pcurves recorded) -- today only test fixtures construct Surface::Heightfield shells; F9d's import path needs this in pure crate code, not in the wasm boundary
+### TOOL-137 -- Terrain solid builder in the kernel: given a Heightfield and a boundary ring, build the validated watertight solid (top face + walls + bottom, pcurves recorded) -- today only test fixtures construct Surface::Heightfield shells; F9d's import path needs this in pure crate code, not in the wasm boundary ... done 2026-08-13
 
 Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
