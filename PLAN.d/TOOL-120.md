@@ -1,4 +1,4 @@
-### TOOL-120 — `dump` reports no stored named frames
+### TOOL-120 — `dump` reports no stored named frames … done 2026-08-13
 
 Filed 2026-08-12 by `skyglow.20260812-192757-f1f`, finishing `TOOL-106`.
 

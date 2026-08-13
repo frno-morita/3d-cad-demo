@@ -61,10 +61,12 @@ use super::error::escaped;
 use super::file::{decode, highest_recipe_feature, DOC, TOPO, VIEW};
 use super::head::Head;
 use super::{doc, topo, view};
+use crate::cplane::CPlane;
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::id::EntityId;
 use crate::kernel::topo::{validate_solid, Topology};
 use crate::model::{Document, DrawnCurve};
+use glam::DVec3;
 
 /// Read an `.aurora` file out as human-readable text.
 ///
@@ -368,7 +370,10 @@ fn head_section(report: &mut Report, framing: &Framing<'_>) -> Option<Head> {
 // -- DOC -----------------------------------------------------------------------
 
 /// The semantic model: tolerance, unit, georeference, levels, elements, curves,
-/// relations.
+/// relations, and the stored named frames `TOOL-106` added to the chunk (**D85**)
+/// — which are reported even when the block carrying them is the reason the
+/// document refused, because a file whose stored frames are the problem is the
+/// file this command exists to read.
 fn document_section(report: &mut Report, framing: &Framing<'_>) -> Option<Document> {
     report.section("document");
     let Some(payload) = framing.payload(DOC) else {
@@ -380,9 +385,16 @@ fn document_section(report: &mut Report, framing: &Framing<'_>) -> Option<Docume
         Ok(document) => document,
         Err(error) => {
             report.field("DOC", &format!("refused — {error}"));
+            // The refusal may BE the stored-frame block — a repeated name or a
+            // skewed axis triple refuses the whole chunk, and a dump that said
+            // nothing about those frames would hide the fault it exists to
+            // show. Read what is readable, in place, in the tool's style.
+            report_wire_stored_frames(report, payload);
             return None;
         }
     };
+
+    let frames = stored_frames_of(&document);
 
     let tol = document.tolerance();
     report.field(
@@ -492,7 +504,297 @@ fn document_section(report: &mut Report, framing: &Framing<'_>) -> Option<Docume
         ));
     }
 
+    report_stored_frames(report, &frames, None);
+
     Some(document)
+}
+
+/// One stored frame as a line, in the per-level / per-element style: the name
+/// and enough of the frame to tell two planes apart — where it sits and which
+/// way it faces.
+fn stored_frame(name: &str, frame: &CPlane) -> String {
+    let origin = frame.origin();
+    let z = frame.z_axis();
+    format!(
+        "{name:?}  origin ({:?}, {:?}, {:?})  z ({:?}, {:?}, {:?})",
+        origin.x, origin.y, origin.z, z.x, z.y, z.z
+    )
+}
+
+/// The stored frames as the *document* iterates them: name-ascending, the
+/// pairs `TOOL-106` stores.
+fn stored_frames_of(document: &Document) -> Vec<(String, CPlane)> {
+    document
+        .stored_frames()
+        .map(|(name, frame)| (name.to_string(), frame))
+        .collect()
+}
+
+/// The `stored frames` field and one row per frame. `note` carries how the
+/// list was read when that was not the plain decoded document — "read off a
+/// chunk the document refused" or where a damaged block stopped being
+/// readable — so a reader comparing the dump against the file knows what the
+/// count means.
+fn report_stored_frames(report: &mut Report, frames: &[(String, CPlane)], note: Option<&str>) {
+    match note {
+        None => report.field("stored frames", &frames.len().to_string()),
+        Some(note) => report.field("stored frames", &format!("{}  ({note})", frames.len())),
+    }
+    for (name, frame) in frames {
+        report.item(&stored_frame(name, frame));
+    }
+}
+
+/// The document section's stored-frame rows when `DOC ` was refused: the
+/// block is read straight off the wire, in place, because the refusal the
+/// reader came to understand may live in exactly these entries.
+fn report_wire_stored_frames(report: &mut Report, payload: &[u8]) {
+    let walked = wire_stored_frames(payload);
+    let note = if walked.note.is_empty() {
+        None
+    } else {
+        Some(walked.note.join("; "))
+    };
+    report_stored_frames(report, &walked.frames, note.as_deref());
+}
+
+/// What the wire walk found: the frames it could read, and the ways what it
+/// read differs from a block the codec would accept — reported, never obeyed.
+struct WireFrames {
+    frames: Vec<(String, CPlane)>,
+    note: Vec<String>,
+}
+
+/// The stored frames read straight off the wire, for the chunk that did NOT
+/// decode whole: a name out of sort order or an axis triple no plane accepts
+/// refuses the whole document, so a refused `DOC ` has no `Document` to
+/// iterate — while those frames are exactly what the dump was opened to see.
+///
+/// Every rule is reported and none is obeyed: a name that repeats prints as a
+/// name that repeats; a triple that builds no plane prints its vectors in
+/// brackets where the name would stand. What the walk cannot do is
+/// resynchronise — an entry is a name and four vectors with no per-entry
+/// length, so one unreadable field ends the readable block, and where it
+/// ended is reported in the note. The entries are located by walking the
+/// chunk's own layout with the codec's own `take_*` primitives
+/// (`stored_frame_block`), so this reading drifts from the decoder's only
+/// where the layout itself changes.
+fn wire_stored_frames(payload: &[u8]) -> WireFrames {
+    let mut out = WireFrames {
+        frames: Vec::new(),
+        note: vec!["read off a refused chunk".to_string()],
+    };
+
+    let entries = match stored_frame_block(payload) {
+        Ok(entries) => entries,
+        Err(error) => {
+            out.note.push(format!("unreadable — {error}"));
+            return out;
+        }
+    };
+
+    let mut reader = Reader::new(entries);
+    let mut index = 0usize;
+    let mut previous: Option<String> = None;
+    while reader.remaining() > 0 {
+        index += 1;
+        let Ok(name) = reader.text() else {
+            out.note.push(format!("stopped inside entry {index}"));
+            return out;
+        };
+        let axes = reader
+            .dvec3()
+            .and_then(|origin| Ok((origin, reader.dvec3()?, reader.dvec3()?, reader.dvec3()?)));
+        let Ok((origin, x, y, z)) = axes else {
+            out.note.push(format!("stopped inside entry {index}"));
+            return out;
+        };
+        if previous.as_deref().is_some_and(|previous| previous >= name) {
+            out.note
+                .push("names out of order or repeated — the codec refuses this".to_string());
+        }
+        previous = Some(name.to_string());
+        match CPlane::from_parts(origin, x, y, z, &Tolerance::default()) {
+            Some(frame) => out.frames.push((name.to_string(), frame)),
+            None => {
+                out.note
+                    .push("an axis triple builds no plane — the codec refuses this".to_string());
+                out.frames.push((
+                    format!("{name}  [x {x:?}  y {y:?}  z {z:?}]"),
+                    CPlane::from_parts(origin, DVec3::X, DVec3::Y, DVec3::Z, &Tolerance::default())
+                        .expect("the world axes build a plane"),
+                ));
+            }
+        }
+    }
+
+    out
+}
+
+/// The stored-frame block of a `DOC ` payload, located by walking the chunk's
+/// layout: tolerance and unit are fixed-width, then georef, levels, elements,
+/// curves and the two relation halves are read with the codec's own `take_*`
+/// primitives, values discarded — the walk carries no model types, so it can
+/// read past content the model would refuse and stop where the decoder
+/// stopped. What is left is the block `take_stored_frames` reads, count and
+/// entries together, or the walk's own refusal where the layout itself ran
+/// out.
+fn stored_frame_block(payload: &[u8]) -> Result<&[u8], String> {
+    let mut reader = Reader::new(payload);
+    let walk = (|| -> Result<(), super::error::LoadError> {
+        use super::error::Part;
+        use super::wire::{take_entity, take_len, take_text};
+
+        reader.f64()?;
+        reader.f64()?;
+        reader.f64()?;
+        reader.tag(Part::DisplayUnit, 6)?;
+        if reader.present(Part::Optional)? {
+            take_text(&mut reader)?;
+            for _ in 0..6 {
+                reader.f64()?;
+            }
+        }
+
+        // An arena is a count of `generation | presence | value` slots, then a
+        // count of free-list indices; `take_arena` checks both counts against
+        // what remains before a byte is reserved. Levels and elements are
+        // skipped field by field — their values are the document's business,
+        // and a level name out of the file is exactly what the walk must see
+        // past.
+        const EMPTY_SLOT: usize = 4 + 1;
+        let skip_arena =
+            |reader: &mut Reader<'_>,
+             value: &mut dyn FnMut(&mut Reader<'_>) -> Result<(), super::error::LoadError>|
+             -> Result<(), super::error::LoadError> {
+                let count = take_len(reader, Part::Levels, EMPTY_SLOT)?;
+                for _ in 0..count {
+                    reader.u32()?;
+                    if reader.present(Part::Optional)? {
+                        value(reader)?;
+                    }
+                }
+                let free = take_len(reader, Part::Levels, 4)?;
+                for _ in 0..free {
+                    reader.u32()?;
+                }
+                Ok(())
+            };
+
+        skip_arena(&mut reader, &mut |reader| {
+            take_text(reader)?;
+            reader.f64()?;
+            Ok(())
+        })?;
+        skip_arena(&mut reader, &mut skip_element)?;
+        skip_arena(&mut reader, &mut |reader| {
+            reader.tag(Part::DrawnCurve, 2)?;
+            reader.present(Part::Boolean)?;
+            let points = take_len(reader, Part::DrawnCurve, 3 * 8)?;
+            for _ in 0..points {
+                reader.dvec3()?;
+            }
+            Ok(())
+        })?;
+
+        for _ in 0..2 {
+            let entries = take_len(&mut reader, Part::Relations, 1 + 8 + 4)?;
+            for _ in 0..entries {
+                reader.tag(Part::RelationKind, 1)?;
+                take_entity(&mut reader)?;
+                let counterparts = take_len(&mut reader, Part::Relations, 8)?;
+                for _ in 0..counterparts {
+                    take_entity(&mut reader)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    walk.map_err(|error| format!("the layout before the block — {error}"))?;
+
+    let rest = &payload[reader.position()..];
+    if rest.is_empty() {
+        // The v1 spelling of "none stored": the block is absent, not zero.
+        return Ok(rest);
+    }
+    // The count stands ahead of the entries and is the codec's own refusal
+    // when it declares nothing or more than the block can hold; the walk
+    // checks it the same way, because what follows is read as that many
+    // entries.
+    let mut head = Reader::new(rest);
+    let declared = head.u32().map_err(|error| format!("the count — {error}"))?;
+    super::wire::take_count(
+        &head,
+        super::error::Part::NamedFrame,
+        declared,
+        4 + 4 * (3 * 8),
+    )
+    .map_err(|error| format!("the count — {error}"))?;
+    if declared == 0 {
+        return Err(
+            "a count of 0 — the codec refuses this (absence is the empty map's spelling)"
+                .to_string(),
+        );
+    }
+    Ok(&rest[4..])
+}
+
+/// One element, skipped field by field on the walk to the stored-frame block.
+/// Every presence flag is honoured and every counted list is bounded by
+/// `take_len`, exactly as `take_element` reads them — but no class, frame or
+/// property value is checked, because the walk's only question is where the
+/// block starts.
+fn skip_element(reader: &mut Reader<'_>) -> Result<(), super::error::LoadError> {
+    use super::error::Part;
+    use super::wire::{take_entity, take_len, take_text};
+
+    reader.tag(Part::ElementClass, 8)?;
+    if reader.present(Part::Optional)? {
+        take_text(reader)?;
+    }
+    if reader.present(Part::Optional)? {
+        take_entity(reader)?;
+    }
+    if reader.present(Part::Optional)? {
+        take_entity(reader)?;
+    }
+    if reader.tag(Part::Provenance, 2)? == 1 && reader.present(Part::Optional)? {
+        reader.tag(Part::Recipe, 1)?;
+        reader.u32()?;
+        reader.tag(Part::ProfileSource, 1)?;
+        take_entity(reader)?;
+        reader.dvec3()?;
+    }
+    for _ in 0..4 {
+        reader.dvec3()?;
+    }
+    if reader.present(Part::Optional)? {
+        reader.array::<4>()?;
+    }
+    let sets = take_len(reader, Part::Elements, 4 + 4)?;
+    for _ in 0..sets {
+        take_text(reader)?;
+        let properties = take_len(reader, Part::PropertyValue, 4 + 1)?;
+        for _ in 0..properties {
+            take_text(reader)?;
+            match reader.tag(Part::PropertyValue, 7)? {
+                0..=3 => {
+                    reader.f64()?;
+                }
+                4 => {
+                    reader.i64()?;
+                }
+                5 => {
+                    reader.present(Part::Boolean)?;
+                }
+                _ => {
+                    take_text(reader)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // -- TOPO ----------------------------------------------------------------------
@@ -1040,6 +1342,95 @@ mod tests {
         assert!(report.contains("EPSG:25832"), "{report}");
         assert!(report.contains("Voids"), "{report}");
         assert_eq!(field_of(&report, "projection"), "Perspective");
+    }
+
+    /// The frames a document stores are counted and read out with the rest of
+    /// the document — the case `TOOL-106` created and this row reports. One
+    /// frame is enough to pin the field, and the oblique axes are enough to
+    /// tell the plane apart from the world frame beside it.
+    #[test]
+    fn stored_frames_are_counted_and_read_out() {
+        let mut snapshot = wall();
+        let tolerance = *snapshot.document.tolerance();
+        let (sin, cos) = (30.0f64).to_radians().sin_cos();
+        snapshot.document.store_frame(
+            "Section A",
+            crate::cplane::CPlane::from_parts(
+                DVec3::new(1.5, -2.0, 3.25),
+                DVec3::new(cos, sin, 0.0),
+                DVec3::new(-sin, cos, 0.0),
+                DVec3::Z,
+                &tolerance,
+            )
+            .expect("orthonormal within tolerance"),
+        );
+
+        let report = dump(&encode(&DocumentFile::new(head(), snapshot)).expect("a plain document"));
+
+        assert_eq!(field_of(&report, "stored frames"), "1");
+        assert!(report.contains("\"Section A\""), "{report}");
+        assert!(report.contains("origin"), "{report}");
+    }
+
+    /// **The case this row exists for.** A file whose stored-frame block is
+    /// what the loader refuses — a repeated name — still dumps the frames the
+    /// block carries, because those frames are the fault the dump was opened
+    /// to find.
+    #[test]
+    fn a_refused_stored_frame_block_still_dumps_what_it_carried() {
+        let mut snapshot = wall();
+        snapshot
+            .document
+            .store_frame("A plane", crate::cplane::CPlane::world());
+        let bytes = encode(&DocumentFile::new(head(), snapshot)).expect("a plain document");
+
+        // The DOC payload, lifted out of the container the same way the
+        // container section frames it.
+        let mut reader = Reader::new(&bytes);
+        reader.take(MAGIC.len()).expect("magic");
+        reader.u16().expect("version");
+        let payload = loop {
+            let frame = scan_frame(&mut reader).expect("a framed chunk");
+            if frame.chunk.id() == DOC {
+                break frame.chunk.payload().to_vec();
+            }
+        };
+
+        // Duplicate the block's one entry, located the same way the dump
+        // locates it. The codec refuses a repeated name — and the whole
+        // document with it — and the dump must still say what the block
+        // carried.
+        let block = stored_frame_block(&payload).expect("a locatable block");
+        let prefix_len = payload.len() - block.len() - 4; // entries, then their count
+        let mut duplicated = payload[..prefix_len].to_vec();
+        duplicated.extend_from_slice(&2u32.to_le_bytes());
+        duplicated.extend_from_slice(block);
+        duplicated.extend_from_slice(block);
+
+        // Re-frame so the chunk's own length and checksums are honest, the
+        // way `no_mutation_of_a_payload_can_panic_the_dump` rebuilds.
+        let topology = topo::encode(&wall().topology).expect("a topology");
+        let mut writer = Writer::new(&head());
+        writer.push(DOC, &duplicated).expect("a fresh id");
+        writer.push(TOPO, &topology).expect("a fresh id");
+        let damaged = writer.finish();
+
+        assert!(decode(&damaged).is_err(), "the fixture must be refused");
+
+        let report = dump(&damaged);
+        assert!(
+            field_of(&report, "stored frames").starts_with('2'),
+            "both entries are read out:\n{report}"
+        );
+        assert!(
+            field_of(&report, "stored frames").contains("out of order or repeated"),
+            "the fault is named:\n{report}"
+        );
+        assert!(report.contains("\"A plane\""), "{report}");
+        assert!(
+            field_of(&report, "decode").starts_with("refused —"),
+            "{report}"
+        );
     }
 
     /// Bytes that are not a document at all say so, rather than reporting
