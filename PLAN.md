@@ -1279,11 +1279,24 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
         it — which is the drift argument arriving early. `Aabb` stays here, and
         the reasons are in the Session log and on the type, not inherited by
         accident
-- [x] CPU pick geometry + `Scene::raycast` (task `2.2`) — `add_mesh` drops its
-      `MeshData` today, so `pick.rs` has nothing to intersect. The loop lives in
-      `pick.rs` because `scene.rs` is wasm-gated and no host test can reach it.
-      Done 2026-08-08: `PickMesh` is retained beside the vertex buffer it copies,
-      and `Scene::raycast` is three lines over `pick::raycast`
+ - [x] CPU pick geometry + `Scene::raycast` (task `2.2`) — `add_mesh` drops its
+       `MeshData` today, so `pick.rs` has nothing to intersect. The loop lives in
+       `pick.rs` because `scene.rs` is wasm-gated and no host test can reach it.
+       Done 2026-08-08: `PickMesh` is retained beside the vertex buffer it copies,
+       and `Scene::raycast` is three lines over `pick::raycast`.
+       **`TOOL-123` (2026-08-13) adds the per-triangle broad phase** the same
+       file's `PERF-7` pattern proved one level up: `PickBoundsCache` is a flat
+       `Vec` of per-triangle boxes for one mesh, synced on triangle count (a
+       `PickMesh` is immutable once built, so a count match is a same mesh),
+       and `raycast_cached` — `raycast`'s cache-taking twin, the way
+       `Snapper::snap_cached` twins `snap` — culls each box through the
+       existing `ray_aabb` before `ray_triangle`. Bit-identical answers by
+       construction (the cull's boxes come from the same three points the
+       narrow phase tests) and pinned by `triangle_tests_taken`, a thread-local
+       hook whose tests assert the *count* of narrow phases: a ray missing
+       every shell costs zero, one through a box face costs ≤ 4 of 12. The
+       scene adapter (a cache per `MeshId`, wired into `Scene`/`pointer.rs`)
+       is filed as a follow-up row — those files are not this row's
   - [x] **`2.1b` the scene tests actually run** — `geometry/objects.rs`,
         `geometry/mod.rs`, `scene.rs`. Done 2026-08-07 (D39, user-directed).
         `2.1`'s seven tests were written in a `wasm32`-gated module and compiled

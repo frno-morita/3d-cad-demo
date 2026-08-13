@@ -1,0 +1,1 @@
+TOOL-123	9	2.12	crate/src/pick.rs	PickMesh broad phase: pick walks every triangle of every mesh whose AABB the ray enters, so per-click cost is O(total scene triangles) and the gumball hover re-picks on every pointer move -- snap.rs's ShellBoundsCache pattern (revision-keyed box per shell, PERF-7 measured 177.4 -> 7.3 us) applies one level down

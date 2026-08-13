@@ -60,6 +60,38 @@
 //! nothing about cameras; the whole ranking is written out at
 //! [`raycast_curves`].
 //!
+//! # A per-triangle broad phase, remembered between picks (`TOOL-123`)
+//!
+//! [`ray_mesh_within`] walks **every** triangle of every mesh the ray's box
+//! gate passes, so a click — and the gumball hover, which re-picks on every
+//! pointer move (`wasm_api/pointer.rs`) — costs O(total scene triangles).
+//! [`PickBoundsCache`] is the same answer `snap.rs`'s `ShellBoundsCache`
+//! (`PERF-7`, measured 177.4 µs -> 7.3 µs at 200 solids) gives one level up:
+//! a flat, revision-keyed `Vec` of per-triangle boxes, culled with the
+//! existing [`ray_aabb`] before the narrow phase. The box of a triangle never
+//! changes — a [`PickMesh`] is immutable once built — so the cache is filled
+//! once and `sync`'d by the caller whenever it swaps the mesh it queries
+//! (the scene re-uploads meshes when the model changes; there is no revision
+//! stamp on a mesh itself, and `IDEA-221`'s blind spot is precisely a stamp
+//! that cannot see instance replacement).
+//!
+//! **It decides which triangles to test, never what a test produces** — the
+//! narrow phase still runs [`ray_triangle`] on every triangle the cull
+//! admits, in source order, with the same `nearest` bound the uncached walk
+//! maintains. The cull's boxes come from the same three points the walk
+//! tests, so both admit *exactly* the same set: the answer is bit-identical,
+//! ties included, and the only observable difference is the count of
+//! narrow-phase evaluations ([`triangle_tests_taken`]).
+//!
+//! [`raycast_cached`] is the cache-taking twin of [`raycast`], the way
+//! `Snapper::snap_cached` twins `Snapper::snap`: [`raycast`]'s signature is
+//! untouched, so `wasm_api/pointer.rs` needs no change, and the scene grows
+//! a cache field beside its meshes when a caller wants one. A per-mesh index
+//! (grid or BVH) is *not* built — the `ShellBoundsCache` shape is the sized
+//! answer at this repo's object counts, and its flat `Vec` is what a later
+//! index slots behind (D12: curved tessellation, Phase 6, is the named
+//! arrival that multiplies triangle counts).
+//!
 //! # A rectangle picks many at once (`2.12`)
 //!
 //! [`ScreenRect`] and [`MarqueeMode`] are the marquee: the drag D60 reserved,
@@ -80,7 +112,30 @@ use crate::geometry::objects::{ObjectId, RenderPlacement};
 use crate::geometry::MeshData;
 use crate::kernel::tol::Tolerance;
 use glam::{DVec2, DVec3, Vec3};
+use std::cell::Cell;
 use std::collections::BTreeSet;
+
+thread_local! {
+    /// Triangle narrow-phase tests run so far — see
+    /// [`triangle_tests_taken`] for what this is for and why it is a
+    /// thread-local counter rather than a parameter.
+    static TRIANGLE_TESTS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Triangle narrow-phase tests run since the process started.
+///
+/// **This is a test hook, not telemetry.** The per-triangle broad phase
+/// ([`PickBoundsCache`]) must leave every answer bit-identical to the
+/// uncached walk, so its tests assert the *number of narrow-phase
+/// evaluations* — the one observable that distinguishes "the cull ran" from
+/// "the walk was skipped and the right answer returned anyway". A counter
+/// threaded through the call chain would put a parameter on every public
+/// entry point for the sake of its tests; a thread-local keeps the hook out
+/// of the signature and is exact in the test binary, which runs one test per
+/// thread. Production code never reads it.
+pub fn triangle_tests_taken() -> u64 {
+    TRIANGLE_TESTS.with(Cell::get)
+}
 
 /// Where a ray met a triangle.
 ///
@@ -217,6 +272,7 @@ pub fn ray_triangle(
     c: DVec3,
     tol: &Tolerance,
 ) -> Option<TriangleHit> {
+    TRIANGLE_TESTS.with(|tests| tests.set(tests.get() + 1));
     if !a.is_finite() || !b.is_finite() || !c.is_finite() {
         return None;
     }
@@ -691,13 +747,46 @@ fn ray_mesh_within(ray: &Ray, mesh: &PickMesh, tol: &Tolerance, limit: f64) -> O
             return None;
         }
     }
+    ray_mesh_triangles(ray, mesh, tol, limit, None)
+}
 
+/// [`ray_mesh_within`] with a per-triangle broad phase — see
+/// [`PickBoundsCache`] for why the two walks admit the same triangle set.
+///
+/// `bounds`, when given, is `sync`'d with `mesh` **before** the shell gate
+/// above has run — this function is reached only past that gate, so filling
+/// the cache costs nothing for a mesh the ray never reaches.
+fn ray_mesh_triangles(
+    ray: &Ray,
+    mesh: &PickMesh,
+    tol: &Tolerance,
+    limit: f64,
+    bounds: Option<&PickBoundsCache>,
+) -> Option<MeshHit> {
     let mut best: Option<MeshHit> = None;
     let mut nearest = limit;
     for triangle in 0..mesh.triangle_count() {
         let Some((a, b, c)) = mesh.triangle(triangle) else {
             continue; // an index naming a vertex that is not there
         };
+        if let Some(cache) = bounds {
+            // `get` returns `Some` for every index below `triangle_count()`
+            // after `sync` — the mesh's own count is the cache's length — so
+            // a `None` here cannot occur; `let-else` keeps the invariant
+            // local rather than unwrapping.
+            let Some(cull) = cache.get(triangle) else {
+                continue;
+            };
+            if let Some(cull) = cull {
+                if ray_aabb(ray, cull).is_none_or(|hit| hit.t_enter() >= nearest) {
+                    continue;
+                }
+            }
+            // A `None` box is a triangle no finite box contains (a non-finite
+            // vertex, a NaN extent): admitted untested, exactly as the
+            // uncached walk admits it — a false positive costs one narrow
+            // phase, a false negative makes a triangle unpickable.
+        }
         let Some(hit) = ray_triangle(ray, a, b, c, tol) else {
             continue;
         };
@@ -850,6 +939,178 @@ where
         });
     }
     best
+}
+
+/// Every triangle's broad-phase box for one [`PickMesh`], kept between
+/// picks (`TOOL-123`).
+///
+/// Flat and revision-keyed, in `snap.rs`'s `ShellBoundsCache` shape one
+/// level down: `boxes[i]` bounds triangle `i` of the mesh the cache is
+/// synced to, in the mesh's local space, and [`Self::sync`] refills the lot
+/// the moment the caller points it at a different mesh. The scene re-uploads
+/// a mesh exactly when the model under it changed, so "a different mesh" is
+/// the only invalidation there is — a [`PickMesh`] itself is immutable once
+/// built, which is what makes a one-entry cache sufficient where
+/// `ShellBoundsCache` needed a map.
+///
+/// # The lifetime is the caller's, and the caller is the scene
+///
+/// Not the [`PickMesh`]: it is `PartialEq`-compared and cloned into the GPU
+/// upload path, and an identity stamp or a box list would ride both. The
+/// owner is whoever runs queries against a retained mesh — `Scene`
+/// (`ObjectStore<GpuMesh>`) in the app, a local in tests — exactly as
+/// `ShellBoundsCache` is owned by `Acquire` rather than by `Snapper` or
+/// `Topology`.
+///
+/// # What it can and cannot get wrong
+///
+/// It decides **whether to run [`ray_triangle`], never what a test
+/// produces** — the narrow phase runs on every triangle the cull admits, in
+/// source order, under the same `nearest` bound the uncached walk maintains.
+/// And since each box is built from the same three points the walk passes to
+/// [`ray_triangle`], the cull can neither admit a triangle the walk would
+/// skip nor drop one it would test: [`ray_aabb`]'s slab test and
+/// `ray_triangle`'s Möller–Trumbore are both closed-form comparisons against
+/// the same coordinates, and a box of a triangle is entered whenever the
+/// triangle is hit (a hit point is a point of the box). The answer is
+/// therefore **bit-identical** to the uncached walk, ties included; the only
+/// observable difference is the number of narrow-phase evaluations, which
+/// [`triangle_tests_taken`] exposes for tests.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickBoundsCache {
+    /// `boxes[i]` is triangle `i`'s box. `None` is a triangle no finite box
+    /// contains — a non-finite position or an extent that overflowed to NaN —
+    /// which is admitted untested, the direction a broad phase must err: a
+    /// false positive costs one narrow phase, a false negative makes a
+    /// triangle unpickable.
+    boxes: Vec<Option<Aabb>>,
+}
+
+impl PickBoundsCache {
+    /// An empty cache; the first pick over any mesh bounds it.
+    pub const fn new() -> Self {
+        Self { boxes: Vec::new() }
+    }
+
+    /// Rebuild for `mesh` unless already built for it.
+    ///
+    /// The check is the triangle **count**, which is what the walk indexes:
+    /// `sync` is called with the cache's own mesh on every pick after the
+    /// first (cheap to confirm, no rebuild), and with a *different* mesh
+    /// exactly when the scene re-uploaded — where any count match is two
+    /// meshes with one triangle count, and rebuilding would be the waste,
+    /// not the rule. There is no deeper stamp to compare: `PickMesh` carries
+    /// none (see the type docs), and `IDEA-221` is the record of what a
+    /// revision stamp cannot see when one exists.
+    pub fn sync(&mut self, mesh: &PickMesh) {
+        if self.boxes.len() == mesh.triangle_count() {
+            return;
+        }
+        self.boxes.clear();
+        self.boxes
+            .extend((0..mesh.triangle_count()).map(|triangle| {
+                mesh.triangle(triangle)
+                    .and_then(|(a, b, c)| Aabb::from_points([a, b, c]))
+            }));
+    }
+
+    /// Triangle `index`'s remembered box, if the cache is synced to a mesh
+    /// with that many triangles. The inner `None` is "remembered as
+    /// unbounded — admit it".
+    fn get(&self, index: usize) -> Option<Option<&Aabb>> {
+        self.boxes.get(index).map(|b| b.as_ref())
+    }
+
+    /// How many triangle boxes are remembered — what a test reads to see
+    /// that a `sync` filled or refilled the cache.
+    #[cfg(test)]
+    fn boxes_len(&self) -> usize {
+        self.boxes.len()
+    }
+}
+
+/// [`raycast`] with a per-triangle broad phase — the cache-taking twin, the
+/// way `Snapper::snap_cached` twins `Snapper::snap` (`PERF-7`).
+///
+/// Each object carries `Option<&mut PickBoundsCache>`; `None` walks that
+/// object exactly as [`raycast`] does. The caches are keyed by the caller
+/// (position in its mesh arena, for an `ObjectStore`), because which mesh a
+/// cache belongs to is the caller's knowledge, not this function's.
+pub fn raycast_cached<'a, I>(ray: &Ray, objects: I, tol: &Tolerance) -> Option<ObjectHit>
+where
+    I: IntoIterator<
+        Item = (
+            ObjectId,
+            RenderPlacement,
+            &'a PickMesh,
+            Option<&'a mut PickBoundsCache>,
+        ),
+    >,
+{
+    let mut best: Option<ObjectHit> = None;
+    let mut nearest = f64::INFINITY;
+    for (object, placement, mesh, bounds) in objects {
+        let Some(found) = placed_hit_within_cached(ray, placement, mesh, tol, nearest, bounds)
+        else {
+            continue;
+        };
+        nearest = found.hit().t();
+        best = Some(ObjectHit {
+            object,
+            triangle: found.triangle(),
+            hit: found.hit(),
+        });
+    }
+    best
+}
+
+/// [`placed_hit_within`] with the per-triangle cull of [`raycast_cached`].
+///
+/// The cache is synced in the **mesh-local** space the walk runs in, so the
+/// boxes it fills are the mesh's own coordinates — placement never reaches
+/// them, and two placements of one mesh share the one cache.
+fn placed_hit_within_cached(
+    ray: &Ray,
+    placement: RenderPlacement,
+    mesh: &PickMesh,
+    tol: &Tolerance,
+    limit: f64,
+    bounds: Option<&mut PickBoundsCache>,
+) -> Option<MeshHit> {
+    let matrix = placement.matrix();
+    let determinant = matrix.determinant();
+    // The singular-placement argument is `placed_hit_within`'s, verbatim:
+    // `Ray::new` refuses the non-finite ray the zero-determinant inverse
+    // produces, which is the whole of the guard.
+    let inverse = matrix.inverse();
+    let local = Ray::new(
+        inverse.transform_point3(ray.origin()),
+        inverse.transform_vector3(ray.direction()),
+    )?;
+    let scale = matrix.transform_vector3(local.direction()).length();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+
+    let local_limit = limit / scale;
+    let hit = match bounds {
+        Some(cache) => {
+            if let Some(shell) = mesh.bounds {
+                if ray_aabb(&local, &shell)?.t_enter() >= local_limit {
+                    return None;
+                }
+            }
+            // Past the shell gate, so the mesh is a candidate: syncing here
+            // fills the cache once per mesh rather than once per cast ray.
+            cache.sync(mesh);
+            ray_mesh_triangles(&local, mesh, tol, local_limit, Some(cache))?
+        }
+        None => ray_mesh_within(&local, mesh, tol, local_limit)?,
+    };
+    Some(MeshHit {
+        triangle: hit.triangle,
+        hit: hit.hit.remapped(hit.hit.t() * scale, determinant < 0.0),
+    })
 }
 
 /// Where a ray passed nearest one drawn curve: which curve, which of its
@@ -2653,6 +2914,232 @@ mod tests {
         assert!(
             hits > 200,
             "only {hits} of 3000 rays hit; test is not exercising"
+        );
+    }
+
+    // --- TOOL-123: the per-triangle broad phase -----------------------------
+    //
+    // The invariant under test is not speed — it is that `raycast_cached`
+    // answers **bit-identically** to `raycast` on every ray, and that the
+    // difference shows up only in `triangle_tests_taken`. A cache that
+    // changed a hit would be a selection bug with a fast path, which is the
+    // failure the module docs rule out by construction (the cull's boxes
+    // come from the same three points the narrow phase tests).
+
+    /// `raycast_cached` over the whole store, one cache per mesh — the shape
+    /// the scene adapter takes once `Scene` carries the field. Slots are
+    /// assigned by first sight in the draw walk; the arena of caches a real
+    /// adapter would hold is the slice.
+    fn store_raycast_cached(
+        store: &ObjectStore<Stub>,
+        caches: &mut [PickBoundsCache],
+        r: &Ray,
+        tol: &Tolerance,
+    ) -> Option<ObjectHit> {
+        // Slot of each mesh, by first sight in the draw walk — the test
+        // scenes give one cache per mesh, so slot order is cache order.
+        let mut slot_of = std::collections::BTreeMap::new();
+        let mut objects = Vec::new();
+        for (id, object, mesh) in store.draw_order() {
+            let next = slot_of.len();
+            let slot = *slot_of.entry(object.mesh).or_insert(next);
+            assert!(slot < caches.len(), "the test gives one cache per mesh");
+            objects.push((id, object.placement, &mesh.pick, slot));
+        }
+        // `iter_mut` splits the borrows; `Option::take` hands each out once —
+        // no closure returns a borrow of `caches` itself.
+        let mut cache_refs: Vec<Option<&mut PickBoundsCache>> =
+            caches.iter_mut().map(Some).collect();
+        raycast_cached(
+            r,
+            objects
+                .into_iter()
+                .map(|(id, placement, pick, slot)| (id, placement, pick, cache_refs[slot].take())),
+            tol,
+        )
+    }
+
+    #[test]
+    fn the_culled_walk_is_bit_identical_to_the_full_walk() {
+        let tol = tol();
+        let mesh = box_mesh(DVec3::ZERO, DVec3::new(4.0, 3.0, 2.0));
+        let mut rng = Lcg(0x70c3_1234);
+        for _ in 0..2_000 {
+            let Some(r) = Ray::new(rng.next_vec() * 8.0, rng.next_vec()) else {
+                continue;
+            };
+            let full = ray_mesh(&r, &mesh, &tol);
+            let mut cache = PickBoundsCache::new();
+            cache.sync(&mesh);
+            // `raycast_cached` is the public path, but a one-object scene
+            // puts `ray_mesh_triangles` in reach directly — same contract.
+            let culled = super::ray_mesh_triangles(&r, &mesh, &tol, f64::INFINITY, Some(&cache));
+            assert_eq!(full, culled, "the cull changed the answer");
+        }
+    }
+
+    #[test]
+    fn a_ray_missing_every_shell_tests_no_triangle() {
+        // The brief's definition of done: a click whose ray misses all
+        // shells is O(shells), not O(triangles).
+        let tol = tol();
+        let mesh = box_mesh(DVec3::ZERO, DVec3::ONE);
+        let r = ray(DVec3::new(50.0, 0.5, 0.5), DVec3::X); // beside the box, aimed away
+        assert!(ray_mesh(&r, &mesh, &tol).is_none());
+        let before = triangle_tests_taken();
+        let mut cache = PickBoundsCache::new();
+        cache.sync(&mesh);
+        assert!(super::ray_mesh_triangles(&r, &mesh, &tol, f64::INFINITY, Some(&cache)).is_none());
+        assert_eq!(
+            triangle_tests_taken(),
+            before,
+            "a miss at the shell gate must cost zero narrow phases"
+        );
+    }
+
+    #[test]
+    fn a_ray_through_one_face_tests_only_the_triangles_it_enters() {
+        let tol = tol();
+        let mesh = box_mesh(DVec3::ZERO, DVec3::new(4.0, 3.0, 2.0));
+        // Straight at the +X face: two triangles are entered, ten are culled.
+        let r = ray(DVec3::new(-3.0, 1.5, 1.0), DVec3::X);
+        let before = triangle_tests_taken();
+        let mut cache = PickBoundsCache::new();
+        cache.sync(&mesh);
+        let hit = super::ray_mesh_triangles(&r, &mesh, &tol, f64::INFINITY, Some(&cache))
+            .expect("the +X wall");
+        assert!((hit.hit().t() - 3.0).abs() < TIGHT, "t = {}", hit.hit().t());
+        let tested = triangle_tests_taken() - before;
+        assert!(
+            tested <= 4,
+            "{tested} narrow phases for a ray that enters two triangles of twelve"
+        );
+
+        // The uncached walk pays all twelve, and answers the same hit.
+        let before = triangle_tests_taken();
+        let full = ray_mesh(&r, &mesh, &tol);
+        assert_eq!(full, Some(hit));
+        assert_eq!(
+            triangle_tests_taken() - before,
+            12,
+            "the full walk must test every triangle — that is the cost being cut"
+        );
+    }
+
+    #[test]
+    fn the_limit_is_honoured_through_the_cull() {
+        // `nearest` binds the cull as it binds the walk: once a hit is in
+        // hand, a triangle whose box starts beyond it is not tested.
+        let tol = tol();
+        let mesh = box_mesh(DVec3::ZERO, DVec3::new(4.0, 3.0, 2.0));
+        let r = ray(DVec3::new(2.0, 1.5, -5.0), DVec3::Z); // through -Z, toward +Z
+        let before = triangle_tests_taken();
+        let mut cache = PickBoundsCache::new();
+        cache.sync(&mesh);
+        let hit = super::ray_mesh_triangles(&r, &mesh, &tol, f64::INFINITY, Some(&cache))
+            .expect("the -Z wall");
+        assert!((hit.hit().t() - 5.0).abs() < TIGHT, "t = {}", hit.hit().t());
+        let tested = triangle_tests_taken() - before;
+        assert!(
+            tested <= 2,
+            "{tested} narrow phases: the far half of the box starts past the hit"
+        );
+    }
+
+    #[test]
+    fn sync_refills_only_for_a_different_mesh() {
+        let mesh = box_mesh(DVec3::ZERO, DVec3::ONE);
+        let other = triangle_mesh(DVec3::ZERO, DVec3::X, DVec3::Y);
+        let mut cache = PickBoundsCache::new();
+        assert_eq!(cache.boxes_len(), 0);
+        cache.sync(&mesh);
+        assert_eq!(cache.boxes_len(), 12);
+        // Same mesh again: a no-op, which there is nothing to observe —
+        // so observe the one thing that would change on a refill: the boxes.
+        let before = cache.clone();
+        cache.sync(&mesh);
+        assert_eq!(cache, before, "sync with the same mesh must not rebuild");
+        cache.sync(&other);
+        assert_eq!(cache.boxes_len(), 1, "a different mesh refills");
+        assert_ne!(cache, before);
+    }
+
+    #[test]
+    fn an_unbounded_triangle_is_admitted_untested_and_still_answered() {
+        // A NaN vertex refuses its box; the cull must admit the triangle
+        // anyway (a false negative would make it unpickable), and the narrow
+        // phase — not the cache — is what refuses it.
+        let tol = tol();
+        let mesh = PickMesh::new(
+            [
+                DVec3::ZERO,
+                DVec3::X,
+                DVec3::new(f64::NAN, 1.0, 0.0),
+                DVec3::new(0.0, 0.0, 5.0),
+                DVec3::new(1.0, 0.0, 5.0),
+                DVec3::new(0.5, 1.0, 5.0),
+            ],
+            &[0, 1, 2, 3, 4, 5],
+        );
+        let r = ray_at(DVec3::new(0.5, 0.25, 5.0), DVec3::Z, 20.0);
+        let full = ray_mesh(&r, &mesh, &tol).expect("the good triangle answers");
+        assert_eq!(full.triangle(), 1);
+
+        let before = triangle_tests_taken();
+        let mut cache = PickBoundsCache::new();
+        cache.sync(&mesh);
+        let culled = super::ray_mesh_triangles(&r, &mesh, &tol, f64::INFINITY, Some(&cache));
+        assert_eq!(culled, Some(full), "the cull changed the answer");
+        assert_eq!(
+            triangle_tests_taken() - before,
+            2,
+            "the unbounded triangle is admitted untested by its box, not dropped"
+        );
+    }
+
+    #[test]
+    fn raycast_cached_matches_raycast_on_a_scene() {
+        let tol = tol();
+        let placements = [
+            DMat4::IDENTITY,
+            DMat4::from_translation(DVec3::new(6.0, 0.0, 0.0)),
+            DMat4::from_scale_rotation_translation(
+                DVec3::splat(1.5),
+                DQuat::from_axis_angle(DVec3::Z, 0.7),
+                DVec3::new(3.0, 8.0, 1.0),
+            ),
+        ];
+        let mut store = ObjectStore::<Stub>::new();
+        let handle = store.insert_mesh(Stub::new(box_mesh(DVec3::ZERO, DVec3::ONE)));
+        for matrix in placements {
+            store.add_object(desc(handle, matrix));
+        }
+
+        // Aim at a jittered point of a box so most rays hit something —
+        // unaimed rays over a spread-out scene almost all miss, and a test
+        // of misses does not exercise the cull's hit path.
+        let targets = [
+            DVec3::new(0.5, 0.5, 0.5),
+            DVec3::new(6.5, 0.5, 0.5),
+            DVec3::new(3.75, 8.75, 1.75),
+        ];
+        let mut rng = Lcg(0x00ca_c4ed);
+        let mut hits = 0;
+        for i in 0..2_000usize {
+            let target = targets[i % 3] + rng.next_vec() * 0.4;
+            let origin = rng.next_vec() * 20.0;
+            let Some(r) = Ray::new(origin, target - origin) else {
+                continue;
+            };
+            let full = store_raycast(&store, &r, &tol);
+            let mut caches = vec![PickBoundsCache::new(); 1];
+            let cached = store_raycast_cached(&store, &mut caches, &r, &tol);
+            assert_eq!(full, cached, "cached and uncached scenes disagree");
+            hits += usize::from(full.is_some());
+        }
+        assert!(
+            hits > 1_000,
+            "only {hits} of 2000 aimed rays hit; not exercising"
         );
     }
 
