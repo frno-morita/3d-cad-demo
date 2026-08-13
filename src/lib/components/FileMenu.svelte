@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { Popover } from "bits-ui";
   import FileDown from "@lucide/svelte/icons/file-down";
   import FileInput from "@lucide/svelte/icons/file-input";
   import FilePlus from "@lucide/svelte/icons/file-plus";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import History from "@lucide/svelte/icons/history";
   import Save from "@lucide/svelte/icons/save";
   import Share from "@lucide/svelte/icons/share";
 
@@ -68,6 +70,28 @@
   // is called, and editing it to say something else is how two things come to
   // claim to be the file name.
   const label = $derived(aurora.fileName);
+
+  // The lineage browser (`F8`): the saves and autosaves the store holds for
+  // this document, as a chain behind one History button.
+  //
+  // The button is disabled exactly when the answer could not exist — no core,
+  // a file operation in flight — and the popover re-reads the chain as it
+  // opens rather than trusting a mirror refreshed on writes alone, because
+  // another tab's retention can have emptied it since. Empty and unavailable
+  // are different sentences: "no history kept" is the truth of a document
+  // whose store is empty, "unavailable" the truth of one whose store this
+  // browser cannot provide.
+  //
+  // A revision opens **read-only** — the banner below the toolbar says which
+  // one, and the mutating doors in `state.svelte.ts` are shut while it is up
+  // — and restores as a **new** revision on top of the chain. Nothing here
+  // overwrites an old one, which is why there is no confirm on either action:
+  // both are themselves recoverable from the same list.
+  let lineageOpen = $state(false);
+
+  function when(ms: number): string {
+    return ms > 0 ? new Date(ms).toLocaleString() : "time unknown";
+  }
 </script>
 
 <div class="flex min-w-0 items-center gap-1">
@@ -127,6 +151,95 @@
   </Button>
 
   <!--
+    The lineage browser (`F8`). One button, one panel: the document's saves
+    and autosaves as the chain the store holds, with two actions per row —
+    look at it (read-only), or make it current as a new revision. The chain is
+    re-read as the panel opens; see `state.svelte.ts` for the read-only
+    contract the Open button enters into.
+  -->
+  <Popover.Root
+    bind:open={lineageOpen}
+    onOpenChange={(open) => {
+      if (open) aurora.refreshLineage();
+    }}
+  >
+    <Popover.Trigger
+      disabled={!aurora.ready || aurora.fileBusy}
+      title="Browse this document's saved revisions"
+      class="inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-sm font-medium hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+    >
+      <History class="size-4" aria-hidden="true" />
+      History
+    </Popover.Trigger>
+    <Popover.Portal>
+      <Popover.Content
+        side="bottom"
+        align="start"
+        sideOffset={4}
+        class="border-border bg-popover text-popover-foreground z-50 max-h-96 w-80 overflow-y-auto rounded-md border p-2 shadow-md"
+      >
+        {#if aurora.lineage === null}
+          <p class="text-muted-foreground px-2 py-3 text-xs">
+            Revision history is unavailable: this browser provides no document store.
+          </p>
+        {:else if aurora.lineage.length === 0}
+          <p class="text-muted-foreground px-2 py-3 text-xs">
+            No history kept yet. Autosaves appear here as the document is edited.
+          </p>
+        {:else}
+          <ol class="flex flex-col">
+            {#each aurora.lineage as node (node.info.revision)}
+              <li style:padding-left="{node.depth * 0.75}rem">
+                <div class="flex items-center gap-2 rounded px-2 py-1.5 text-xs">
+                  <span class="min-w-0 flex-1">
+                    <span class="font-medium">
+                      r{node.info.revision}{node.info.kind === "save" ? " · save" : ""}
+                    </span>
+                    <span class="text-muted-foreground"> — {when(node.info.savedAt)}</span>
+                    {#if node.brokenBelow}
+                      <span class="text-muted-foreground block" title="Older revisions were evicted">
+                        ⤫ older history evicted
+                      </span>
+                    {/if}
+                  </span>
+                  {#if aurora.viewingRevision === node.info.revision}
+                    <span class="text-primary font-medium">viewing</span>
+                  {:else}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      class="h-6 px-2 text-xs"
+                      title="Open this revision read-only"
+                      onclick={() => {
+                        lineageOpen = false;
+                        void aurora.openRevision(node.info.revision);
+                      }}
+                    >
+                      Open
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      class="h-6 px-2 text-xs"
+                      title="Make this revision current, as a new revision on top of the history"
+                      onclick={() => {
+                        lineageOpen = false;
+                        void aurora.restoreRevision(node.info.revision);
+                      }}
+                    >
+                      Restore
+                    </Button>
+                  {/if}
+                </div>
+              </li>
+            {/each}
+          </ol>
+        {/if}
+      </Popover.Content>
+    </Popover.Portal>
+  </Popover.Root>
+
+  <!--
     The export group, marked by one icon rather than by a repeated word: five
     buttons reading "Export IFC / Export glTF / …" spend the toolbar's width
     saying the same thing five times.
@@ -154,10 +267,33 @@
 
   <span
     class="text-muted-foreground ml-1 max-w-40 truncate font-mono text-xs"
-    title={aurora.modified ? `${label} — unsaved changes` : label}
+    title={aurora.modified && aurora.viewingRevision === null
+      ? `${label} — unsaved changes`
+      : label}
   >
-    {label}{aurora.modified ? " •" : ""}
+    {label}{aurora.modified && aurora.viewingRevision === null ? " •" : ""}
   </span>
+
+  {#if aurora.viewingRevision !== null}
+    <!--
+      The read-only banner (`F8`): which revision is on screen, that it
+      cannot be saved over anything, and the way back. The mutating doors are
+      shut in `state.svelte.ts`; this is what says so, so a greyed Save reads
+      as the copy's rule rather than as a broken button.
+    -->
+    <span
+      class="bg-muted text-muted-foreground ml-1 flex items-center gap-2 rounded px-2 py-1 text-xs"
+    >
+      Viewing r{aurora.viewingRevision} — read-only
+      <button
+        class="text-foreground font-medium underline underline-offset-2"
+        title="Return to the current revision"
+        onclick={() => void aurora.closeRevision()}
+      >
+        Back to current
+      </button>
+    </span>
+  {/if}
 
   {#if aurora.fileError}
     <!--

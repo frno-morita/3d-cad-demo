@@ -2758,13 +2758,19 @@ unread — briefs in `PLAN.d/`, not here:
   as E/N/H beside the model-space point. Typed map-space *input* was
   **reserved**, not accepted — the syntax belongs to the parser, which this
   row did not own — and is filed as `TOOL-127`. See `PLAN.d/F7b.md`.
-- **`F8`** — the lineage browser. Every `.aurora` records the document id, the
-  parent revision hash and a revision counter
-  (`crate/src/persist/head.rs#pub struct Head`) and nothing reads them; this
-  renders the save chain, opens any revision read-only, and restores as a new
-  revision. It must answer why `parent` is never written today
-  (`crate-wasm/src/wasm_api/document.rs#fn load_document` sits beside the
-  comment that says so) before anything else.
+- **`F8`** — the lineage browser. **Done 2026-08-13**: the File menu's
+  History popover lists the store's saves and autosaves as a lineage chain
+  (`lineageChain` in `persistence.ts` — parent = nearest surviving ancestor
+  by store number, eviction gaps marked `brokenBelow`, the walk fork-general
+  for the D12 design-options extension). Open enters a read-only viewing
+  copy (`viewingRevision`; Save/Import/autosave all shut) and Restore
+  promotes one **modified**, as a new revision on top — history is never
+  overwritten. The question the brief owed is answered for **route two**:
+  lineage is derived from the store's own sequence, `HEAD.parent` stays
+  `NONE` until §7.2's service work picks a hasher — recorded at the top of
+  `persistence.ts`'s lineage section. The boundary gained `documentHead()`
+  (`saveCount`/`parent`/`created`/`modified` as a plain object) so the chrome
+  never parses the file. See `PLAN.d/F8.md`.
 
 The remaining far work — IFC import, merge/insert, the cloud `DocumentStore`
 backend, the P10 translation service — is still deliberately NOT filed: each is

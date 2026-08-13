@@ -68,6 +68,7 @@
 //! where every other performed command lives.
 
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 
 use aurora::command::history::{History, Snapshot};
 use aurora::command::tools::FeatureSeq;
@@ -81,6 +82,46 @@ use super::app::{App, Aurora};
 use super::js_error;
 use super::mirrors::Adopt;
 use super::objects::ImportSummary;
+
+/// The TypeScript the chrome sees for the header readback (`F8`).
+///
+/// Written out for the same reason `OBJECT_SUMMARY_TS` is: the value below is
+/// a plain object the generator knows nothing about, so the declaration is
+/// here rather than derived — and pinned against the builder the same way,
+/// by `crate/tests/purity.rs`.
+#[wasm_bindgen(typescript_custom_section)]
+const DOCUMENT_HEAD_TS: &str = r#"
+/**
+ * The open document's header as the chrome reads it: a plain value, with no
+ * `free()` and nothing to keep alive.
+ *
+ * A subset of the `HEAD` chunk — what the lineage browser displays, and
+ * deliberately not the schema, writer version or feature counter, which are
+ * never branched on (`Head`'s own rule, one layer up). The store's own
+ * revision sequence is a different count and lives in `persistence.ts`.
+ */
+export interface DocumentHead {
+    /** How many times this document has been saved (the file's own counter). */
+    readonly saveCount: number;
+    /**
+     * The parent revision's hash as its 32 raw bytes, all zeros when this is
+     * the document's first save. Opaque — text is a rendering, and the chrome
+     * that needs the hex makes it itself.
+     */
+    readonly parent: Uint8Array;
+    /** When the document was created, ms since the epoch. */
+    readonly created: number;
+    /** When it was last saved, ms since the epoch. */
+    readonly modified: number;
+}
+"#;
+
+#[wasm_bindgen]
+extern "C" {
+    /// The header readback as JavaScript sees it: a plain object.
+    #[wasm_bindgen(typescript_type = "DocumentHead")]
+    pub type DocumentHead;
+}
 
 impl App {
     /// Encode the whole document, and remember that this is where it was saved.
@@ -612,6 +653,54 @@ impl Aurora {
     #[wasm_bindgen(js_name = isModified)]
     pub fn is_modified(&self) -> bool {
         self.inner.borrow().is_modified()
+    }
+
+    /// The open document's header as the chrome displays it, or `undefined`
+    /// before a document exists (`F8`).
+    ///
+    /// **`saveCount`, `parent`, `created` and `modified`, and nothing else.**
+    /// The lineage browser labels a revision it has opened from these; it
+    /// does not need the schema, the writer version or the feature counter,
+    /// and handing those over would invite the chrome to *branch* on them,
+    /// which is `Head`'s own "informative only, never branched on" rule one
+    /// layer up. `parent` crosses as its 32 raw bytes — the same rule
+    /// [`documentId`](Aurora::document_id) states: text is a rendering, and a
+    /// caller that needs the hex makes it itself.
+    ///
+    /// A plain object rather than a `wasm_bindgen` class for
+    /// [`ObjectSummary`](super::objects::ObjectSummary)'s reason: the chrome
+    /// parks the answer in reactive state, and a class would owe a `free()`
+    /// per refresh. Built with `set_value`, like every other plain object at
+    /// this boundary, so `crate/tests/purity.rs` pins it against
+    /// [`DOCUMENT_HEAD_TS`].
+    #[wasm_bindgen(js_name = documentHead)]
+    pub fn document_head(&self) -> Option<DocumentHead> {
+        let app = self.inner.borrow();
+        if app.head.document.is_nil() {
+            return None;
+        }
+        let out = js_sys::Object::new();
+        super::set_value(
+            &out,
+            "saveCount",
+            &JsValue::from_f64(app.head.revision as f64),
+        );
+        super::set_value(
+            &out,
+            "parent",
+            &js_sys::Uint8Array::from(app.head.parent.as_bytes().as_slice()),
+        );
+        super::set_value(
+            &out,
+            "created",
+            &JsValue::from_f64(app.head.created.millis() as f64),
+        );
+        super::set_value(
+            &out,
+            "modified",
+            &JsValue::from_f64(app.head.modified.millis() as f64),
+        );
+        Some(out.unchecked_into())
     }
 }
 

@@ -18,6 +18,7 @@ import {
 // not.
 import type {
   CPlaneSummary,
+  DocumentHead,
   ImportSummary,
   LevelSummary,
   ObjectHandle,
@@ -51,11 +52,13 @@ import {
   AutosaveScheduler,
   evictForQuota,
   findRecovery,
+  lineageChain,
   newestRevision,
   openDocumentStore,
   pruneRevisions,
   type DocumentLock,
   type DocumentStore,
+  type LineageNode,
   type RevisionInfo,
 } from "./persistence";
 
@@ -1075,6 +1078,54 @@ export class AuroraState {
    */
   recovery = $state<RecoveryOffer | null>(null);
 
+  // -------------------------------------------------------------------------
+  // The lineage browser (`F8`)
+  //
+  // What the File menu shows, and the one flag that makes an old revision
+  // safe to look at. The chain is a *mirror of the store*, re-read rather
+  // than tracked: a write, a restore and another tab's retention all change
+  // it, and none of them tells the menu, so the menu asks. `viewingRevision`
+  // is the one piece of state that is genuinely this layer's — which copy of
+  // the document is on screen is a fact about this tab, not about the store
+  // and not about the file.
+  // -------------------------------------------------------------------------
+
+  /**
+   * The open document's lineage as the File menu lists it, newest first —
+   * or `null` when the store cannot say (`F8`).
+   *
+   * A mirror of the store's answer, rebuilt by `refreshLineage` after every
+   * write and every identity change. `null` is the honest answer where there
+   * is no store or no document, and it renders as the menu saying so rather
+   * than as an empty history, because "no history kept" and "history
+   * unavailable" are different facts about the user's work.
+   */
+  lineage = $state<readonly LineageNode[] | null>(null);
+  /**
+   * The store revision number of the copy on screen, or `null` when the live
+   * document is open.
+   *
+   * **What makes opening an old revision safe.** While this is non-null the
+   * document is a *viewing copy*: every mutating door — Save, Import, the
+   * autosave clock — is closed, and the banner says which revision it is and
+   * how to leave. Storage is left exactly as it was: the copy sits outside
+   * the lineage it came from, so nothing it does can be mistaken for new
+   * work on it. The two exits are {@link AuroraState.closeRevision} (back to
+   * the live head) and {@link AuroraState.restoreRevision} (forward, as a
+   * new revision on top).
+   */
+  viewingRevision = $state<number | null>(null);
+  /**
+   * The open document's header, or `undefined` before there is one (`F8`).
+   *
+   * A mirror of the boundary's `documentHead()`, pulled after every document
+   * change like `objects` is: the header moves on every save (revision,
+   * modified stamp) and is replaced wholesale by a load, and neither of those
+   * tells the chrome. Kept so the banner and the menu read one answer rather
+   * than each crossing the boundary for it.
+   */
+  head = $state<DocumentHead | undefined>(undefined);
+
   #aurora: Aurora | null = null;
   #files = new DocumentFiles();
 
@@ -1710,6 +1761,10 @@ export class AuroraState {
    * user has unsaved work they do not want to discard.
    */
   newDocument(): void {
+    // While a revision is viewed: leave the copy and start fresh, rather
+    // than refuse with nowhere to go — `#discardUnsavedWork` would say yes
+    // anyway, and the copy is recoverable from the History list it came from.
+    if (this.viewingRevision !== null) this.viewingRevision = null;
     if (!this.#discardUnsavedWork("Start a new document")) return;
     this.#tryFileOperation("Could not start a new document", () => {
       const id = mintDocumentId();
@@ -1792,6 +1847,8 @@ export class AuroraState {
    */
   async importDocument(): Promise<void> {
     await this.#whileBusy("Could not import the drawing", async () => {
+      // An import is an edit, and a viewing copy edits nothing (`F8`).
+      if (this.viewingRevision !== null) return;
       const picked = await this.#files.openForImport(DXF_IMPORT_FORMAT);
       if (picked === null) return;
       this.#import(picked);
@@ -1808,6 +1865,7 @@ export class AuroraState {
    */
   async importBytes(name: string, bytes: Uint8Array): Promise<void> {
     await this.#whileBusy("Could not import the drawing", async () => {
+      if (this.viewingRevision !== null) return;
       this.#import({ name, bytes });
     });
   }
@@ -1822,6 +1880,10 @@ export class AuroraState {
    * had on screen.
    */
   #import(picked: PickedFile): void {
+    // An import is an edit, and a viewing copy edits nothing (`F8`). The
+    // callers check `viewingRevision` first; this is the same guard at the
+    // door itself, so a future byte source cannot forget it.
+    if (this.viewingRevision !== null) return;
     const summary = this.#aurora?.importDxf(picked.bytes);
     if (summary === undefined) return;
     this.#afterModelChange();
@@ -1848,6 +1910,11 @@ export class AuroraState {
    */
   async #write(fresh: boolean): Promise<void> {
     await this.#whileBusy("Could not save the document", async () => {
+      // A viewing copy has no file of its own and writes nothing (`F8`):
+      // saving it would overwrite the live head's slot in the store, which
+      // is the one outcome the read-only copy exists to rule out. Restore is
+      // the door forward.
+      if (this.viewingRevision !== null) return;
       const destination = await this.#files.destination(this.fileName, fresh);
       if (destination === null) return;
       const bytes = this.#aurora?.saveDocument(Date.now());
@@ -1924,6 +1991,10 @@ export class AuroraState {
     // Opened before any branch, because every path after this may write to
     // it — including the fresh document the last line starts.
     this.#store = await openDocumentStore();
+    // The chain's mirror starts from the store's own answer: `null` here is
+    // what makes the History menu say "unavailable" rather than "empty"
+    // (`F8`), which are different facts about the user's work.
+    this.refreshLineage();
     if (restore) {
       try {
         const restored = await restore();
@@ -2025,6 +2096,137 @@ export class AuroraState {
     this.#recoveryDecision?.(accept);
   }
 
+  // -------------------------------------------------------------------------
+  // The lineage browser (`F8`): list, view read-only, restore as a new
+  // revision. See the fields above for the two rules everything here keeps:
+  // the chain is a mirror of the store, and a viewing copy never writes.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Re-read the open document's lineage from the store.
+   *
+   * Called after every write (the chain gained a node), after every identity
+   * change (`#rekeyStorage`, where a missing read would leave the *previous*
+   * document's chain on screen), and from the File menu's own open. The store
+   * is the source for the same reason the object panel re-reads the document
+   * rather than tracking creation calls: retention and another tab can both
+   * change the answer, and nothing they do reaches this layer.
+   */
+  refreshLineage(): void {
+    const store = this.#store;
+    const documentId = this.#storageId;
+    if (store === null || documentId === null) {
+      this.lineage = null;
+      return;
+    }
+    // Awaited without blocking: the menu reads the last mirror while a new
+    // one is in flight, exactly as it did before the click that opened it.
+    void store.list().then(
+      (revisions) => {
+        // The identity may have moved on while the store was listing; a chain
+        // for a lineage this tab has left is dropped, not shown.
+        if (this.#storageId !== documentId) return;
+        this.lineage = lineageChain(revisions, documentId);
+      },
+      (error: unknown) => {
+        console.warn("Aurora: could not read the stored lineage", error);
+        this.lineage = null;
+      },
+    );
+  }
+
+  /**
+   * Open one stored revision to look at, read-only (`F8`).
+   *
+   * The bytes come through the same `#adopt` every byte source uses, adopted
+   * **clean** — they are a file that exists, in the store — and the whole of
+   * what makes the copy safe is `viewingRevision`: while it is set, every
+   * mutating door is closed, so there is nothing to make dirty and nothing
+   * to write. The viewing copy sits **outside** the store's lineage: the
+   * lineage key stays live (this is a look at the live document's own
+   * history, so `#viewingSaved` is left `null`), and writing is off because
+   * the mutating doors check `viewingRevision` before they check
+   * `#storeWritable`. A mid-view second pick replaces the first.
+   */
+  async openRevision(revision: number): Promise<void> {
+    await this.#whileBusy("Could not open the revision", async () => {
+      const store = this.#store;
+      const documentId = this.#storageId;
+      if (store === null || documentId === null) return;
+      const bytes = await store.read(documentId, revision);
+      // The lineage may have moved on under the await — another document
+      // opened on a second click, a restore accepted in another tab — and
+      // adopting these bytes now would label them with a lineage they are
+      // not from.
+      if (this.#storageId !== documentId) return;
+      // The dirty flag and the close prompt stand down for a viewing copy:
+      // there is nothing here the user can lose, so `Adopt.Saved` is the
+      // honest answer rather than the recovered-autosave one.
+      this.#adopt({ name: this.fileName, bytes }, Adopt.Saved);
+      this.viewingRevision = revision;
+      this.refreshLineage();
+    });
+  }
+
+  /** Leave the viewing copy and return to the live document head (`F8`). */
+  async closeRevision(): Promise<void> {
+    if (this.viewingRevision === null) return;
+    await this.#whileBusy("Could not return to the current document", async () => {
+      const store = this.#store;
+      const documentId = this.#storageId;
+      if (store === null || documentId === null) return;
+      // The head is the newest revision of the lineage — re-listed rather
+      // than remembered, because the live document may have been autosaved
+      // forward while the user was looking at its past. If it is gone the
+      // copy stays open and says why, rather than closing onto nothing.
+      const revisions = await store.list();
+      const head = newestRevision(revisions, documentId);
+      if (head === 0) {
+        this.#reportFileError(
+          "Could not return to the current document",
+          new Error("its lineage is no longer in browser storage"),
+        );
+        return;
+      }
+      const bytes = await store.read(documentId, head);
+      if (this.#storageId !== documentId) return;
+      this.viewingRevision = null;
+      this.#adopt({ name: this.fileName, bytes }, Adopt.Saved);
+      this.refreshLineage();
+    });
+  }
+
+  /**
+   * Make a viewed revision the live document, as a **new** revision on top
+   * of the lineage — never an overwrite (`F8`).
+   *
+   * The restore is the viewing copy promoted: storage is re-pointed at the
+   * lineage with its counter continuing where the live head left off, the
+   * document is adopted **modified** (it is not the last explicit save — it
+   * differs from it by exactly the work the user is restoring over), and the
+   * next autosave or explicit save writes it as the new head. History is
+   * appended, so a restore is itself recoverable from the chain — which is
+   * why there is no overwrite door to offer.
+   */
+  async restoreRevision(revision: number): Promise<void> {
+    await this.#whileBusy("Could not restore the revision", async () => {
+      const store = this.#store;
+      const documentId = this.#storageId;
+      if (store === null || documentId === null) return;
+      const bytes = await store.read(documentId, revision);
+      const revisions = await store.list();
+      const next = newestRevision(revisions, documentId) + 1;
+      if (this.#storageId !== documentId) return;
+      this.viewingRevision = null;
+      // Modified, for `#recoverFromStore`'s own reason (`F3b`): what is now
+      // on screen is not the user's last saved file, and the dirty dot is
+      // what says so. The next save gives it a baseline.
+      this.#adopt({ name: this.fileName, bytes }, Adopt.Modified);
+      this.#rekeyStorage(documentId, next);
+      this.refreshLineage();
+    });
+  }
+
   /** Drop a declined candidate's autosaves, keeping its last explicit save. */
   async #discardAutosaves(
     store: DocumentStore,
@@ -2074,6 +2276,12 @@ export class AuroraState {
    */
   async autosaveNow(): Promise<void> {
     if (!this.ready || this.fileBusy || this.recovery !== null) return;
+    // A viewing copy never autosaves (`F8`): its bytes are an old revision
+    // already in the store, and writing them under a new number would fork
+    // the chain with work nobody did. `#storageId` is `null` for the
+    // duration, so `#storeWritable` below says no too — this is the readable
+    // half of the same guard.
+    if (this.viewingRevision !== null) return;
     if (this.#autosaveBusy || !this.#storeWritable()) return;
     this.#autosaveBusy = true;
     try {
@@ -2137,6 +2345,9 @@ export class AuroraState {
     } catch (error) {
       console.warn("Aurora: could not prune old autosave revisions", error);
     }
+    // The chain gained a node (and retention may have dropped some): the
+    // menu's mirror follows the store, here as after every write (`F8`).
+    this.refreshLineage();
   }
 
   /** Retain an explicit save's bytes in the store (P8). Never user-visible. */
@@ -2160,6 +2371,7 @@ export class AuroraState {
     } catch (error) {
       console.warn("Aurora: could not keep a copy of the save in browser storage", error);
     }
+    this.refreshLineage();
   }
 
   /**
@@ -2252,10 +2464,17 @@ export class AuroraState {
     this.#storageId = documentId;
     this.#nextRevision = nextRevision;
     this.#pendingAutosave = null;
+    // A re-key is an identity change, so any viewing copy is over: the copy
+    // belonged to the lineage being left, and holding its flag into the new
+    // one would lock the new document's own Save button (`F8`).
+    this.viewingRevision = null;
     const previous = this.#lock;
     if (previous !== null && previous.state === "held") previous.release();
     this.#lock = lock ?? null;
     if (lock === undefined) void this.#acquireLock(documentId);
+    // The chain is the new lineage's, and a missed read would leave the old
+    // one's on screen beside it.
+    this.refreshLineage();
   }
 
   async #acquireLock(documentId: string): Promise<void> {
@@ -2283,6 +2502,10 @@ export class AuroraState {
    */
   #discardUnsavedWork(action: string): boolean {
     if (!this.modified) return true;
+    // A viewing copy has nothing to lose (`F8`): it is already in the store,
+    // so leaving it for another document asks no question. `modified` is
+    // false for one anyway; this is the readable half of the same answer.
+    if (this.viewingRevision !== null) return true;
     return globalThis.confirm(`${action} and discard unsaved changes?`);
   }
 
@@ -2394,6 +2617,10 @@ export class AuroraState {
     // the toolbar's toggle. Read back rather than assumed, like every other
     // core-owned setting here.
     this.projection = this.#aurora?.projection() ?? Projection.Perspective;
+    // The header rides every one of these paths too (`F8`): a save advances
+    // it, a load replaces it, and the lineage banner reads it — so it is a
+    // mirror re-read here, not a value each caller sets.
+    this.head = this.#aurora?.documentHead();
     this.refreshPrompt();
   }
 

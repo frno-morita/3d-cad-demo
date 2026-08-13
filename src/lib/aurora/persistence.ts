@@ -61,6 +61,155 @@ export interface RevisionInfo extends RevisionStamp {
   readonly size: number;
 }
 
+// ---------------------------------------------------------------------------
+// The lineage chain (`F8`)
+// ---------------------------------------------------------------------------
+//
+// The chain the File menu renders, derived from the same `list()` result
+// retention and recovery already read. **Lineage is a property of the store,
+// not of the file** — the deliberate route this row took, written down here
+// because the brief names it as the question to answer first.
+//
+// The `HEAD` chunk's `parent` field is designed as a hash of the parent
+// revision's bytes (PERSISTENCE.md §7.2's content addressing), which needs a
+// hasher. Computing one where the bytes are — SubtleCrypto here, or a hashing
+// dependency in the crate — was refused twice over: a new Cargo dep is a D22
+// decision, and a second hasher over the same bytes is a second identity rule
+// to keep in step. What the store already knows at write time is enough: each
+// revision lands under a `RevisionStamp` the caller minted, and the caller
+// knows which stamp it was looking at when it did. So the lineage link below
+// is derived from the store's own revision sequence, and `parent` in the file
+// stays `NONE` — honest about being unrecorded — until §7.2's service work
+// picks a hasher. What that costs against the file-carried design: a chain
+// cannot follow a revision *file* handed over out of band (a mailed `.aurora`
+// never lands in this store), and two lineages of one document in two stores
+// cannot be told apart by content. Neither is reachable from the File menu
+// this row ships; the day either is, the hasher lands in `Head::for_save`'s
+// one constructor and every file written from then on carries it — the field
+// has been there since F0 for exactly that (§4.3.6).
+
+/**
+ * The store revision `info` was written on top of: the newest revision the
+ * store **still holds** with a lower number, or `null` when it holds none.
+ *
+ * Derived from the sequence alone, and number-aware: the store's revisions
+ * are monotone per lineage, so "the newest held revision below *n*" is the
+ * newest state of the lineage anyone can still point at. When retention has
+ * evicted the revisions in between, this is *not* the revision the writer
+ * actually saw — it is the nearest surviving ancestor, and the numeric gap
+ * is what says so (`LineageNode.brokenBelow`). A derivation that pretended
+ * the evicted middle never existed would render a chain the store cannot
+ * back.
+ *
+ * Kind does not figure: a save written straight after a save descends from
+ * it exactly as an autosave does. (An earlier draft skipped saves as parents
+ * so links would outlive retention, and then had to invent a "restore"
+ * detection to explain the gaps that rule created — a false positive on
+ * every quick double-save. The eviction gap is the honest marker instead.)
+ */
+function parentOf(revisions: readonly RevisionInfo[], info: RevisionInfo): RevisionInfo | null {
+  let best: RevisionInfo | null = null;
+  for (const other of revisions) {
+    if (other.documentId !== info.documentId || other.revision >= info.revision) continue;
+    if (best === null || other.revision > best.revision) best = other;
+  }
+  return best;
+}
+
+/** One node of the lineage chain as the File menu renders it. */
+export interface LineageNode {
+  readonly info: RevisionInfo;
+  /** The store revision this one descends from, or `null` for the root. */
+  readonly parent: RevisionInfo | null;
+  /**
+   * Fork depth beside the chain's spine: `0` on the spine itself, deeper on
+   * each branch that left it. Rendered as indentation, so a fork reads as a
+   * fork rather than as two unrelated saves. **Always `0` today** — the
+   * store's derivation produces a linear chain — and the field exists
+   * because the render walk is fork-general for the row that makes one real
+   * (named branches as design options, this row's D12 extension).
+   */
+  readonly depth: number;
+  /**
+   * Whether history the chain cannot show sits below this node: its parent
+   * link skips evicted revisions, or it is the oldest revision the store
+   * holds and older ones existed. Rendered as a gap marker, because a
+   * missing ancestor is a normal case, not an error — retention evicts
+   * oldest-first by design (P8), and the quota takes them too.
+   */
+  readonly brokenBelow: boolean;
+}
+
+/**
+ * The document's stored revisions as a lineage chain, newest first.
+ *
+ * **Forks render; nothing produces one yet.** One writer per lineage (the
+ * Web Lock) and a monotone counter make the store's chain linear by
+ * construction, so today's walk is a list. It is still written fork-general
+ * — children grouped by parent, branches indented by `depth` — because the
+ * menu must not need reworking the day a second fork source exists, which is
+ * this row's named extension (design options: two children of one revision,
+ * compared and resolved by choosing).
+ *
+ * Broken chains render. Retention and quota eviction remove revisions from
+ * the middle and the bottom of a lineage, so a node whose parent link skips
+ * numbers — or the oldest held node, when earlier numbers existed — is
+ * marked `brokenBelow` and walked as the root of what survives. A restore
+ * (`state.svelte.ts`'s) is *not* specially marked: it writes an ordinary new
+ * revision on top of the chain, which is exactly what "restore as a new
+ * revision rather than overwriting history" means.
+ */
+export function lineageChain(
+  revisions: readonly RevisionInfo[],
+  documentId: string,
+): LineageNode[] {
+  const mine = revisions
+    .filter((info) => info.documentId === documentId)
+    .sort((a, b) => a.revision - b.revision);
+  if (mine.length === 0) return [];
+
+  // Children grouped by parent revision; the roots hang off `null`. Every
+  // revision lands in exactly one group, so the walk below visits each once.
+  const children = new Map<number | null, RevisionInfo[]>();
+  const parents = new Map<number, RevisionInfo | null>();
+  const broken = new Map<number, boolean>();
+  for (const info of mine) {
+    const parent = parentOf(mine, info);
+    parents.set(info.revision, parent);
+    // The gap test that makes eviction visible: numbers skipped between a
+    // revision and its nearest surviving ancestor, or a lineage whose first
+    // held number is not its first number.
+    broken.set(
+      info.revision,
+      parent === null ? info.revision > 1 : info.revision - parent.revision > 1,
+    );
+    const key = parent === null ? null : parent.revision;
+    const group = children.get(key);
+    if (group === undefined) children.set(key, [info]);
+    else group.push(info);
+  }
+
+  // Depth-first from the roots, then reversed so the list reads newest-
+  // first. The newest child continues the spine (same depth) and is visited
+  // last, so branches sit between a node and its spine child in the output —
+  // which is beside their parent once reversed.
+  const out: LineageNode[] = [];
+  const visit = (info: RevisionInfo, depth: number) => {
+    const kids = children.get(info.revision) ?? [];
+    out.push({
+      info,
+      parent: parents.get(info.revision) ?? null,
+      depth,
+      brokenBelow: broken.get(info.revision) ?? false,
+    });
+    for (const child of kids.slice(0, -1)) visit(child, depth + 1);
+    const spine = kids[kids.length - 1];
+    if (spine !== undefined) visit(spine, depth);
+  };
+  for (const root of children.get(null) ?? []) visit(root, 0);
+  return out.reverse();
+}
+
 export interface StorageEstimate {
   readonly usage: number;
   readonly quota: number;
