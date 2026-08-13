@@ -18,5 +18,13 @@ export default defineConfig({
   build: {
     // Top-level await in the generated wasm glue requires a modern target.
     target: "esnext",
+    rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, "index.html"),
+        // The /perf probe page (TOOL-134): a second entry so `vite build`
+        // emits it beside the app rather than the dev server alone serving it.
+        perf: path.resolve(__dirname, "perf.html"),
+      },
+    },
   },
 });

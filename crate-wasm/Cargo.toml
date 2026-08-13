@@ -61,6 +61,7 @@ features = [
     "Window",
     "Element",
     "HtmlCanvasElement",
+    "Performance",
 ]
 
 # Test-only. `tests/shaders.rs` (TOOL-6) parses and validates every

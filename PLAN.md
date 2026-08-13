@@ -2602,6 +2602,35 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       policy scales without re-anchoring. F9d's caller reads the policy from
       the dem.rs module header and `PLAN.d/F9d.md`.
 
+- [x] `TOOL-134` — renderer/frame perf harness: the browser-side probe
+      measuring what the kernel probes cannot see. **Done 2026-08-14**
+      (`alpenglow.20260813-230036-d55`): counters where the cost is spent —
+      `Renderer` carries per-frame `frame_draw_calls` / `frame_upload_bytes`
+      (every `draw_indexed`/`draw` and `write_buffer` in `render`, reset per
+      frame), the rAF loop records wall-clock frame spans into a 240-frame
+      ring, and `App::sync_scene`'s upload closure accumulates mesh-upload
+      bytes/ms since the last reset (`sync_objects`'s callback widened `Fn` →
+      `FnMut` for exactly this — additive, every caller still compiles). Read
+      on demand through the new `wasm_api/perf.rs` (`perfReset` /
+      `perfSnapshot`, plain object with its pinned `PerfSnapshot` TS
+      interface — `2.1a`'s gate), never per frame across the boundary
+      (invariant 6). The `/perf` page (`perf.html` + `src/perf.ts` +
+      `src/lib/components/PerfPage.svelte` + `src/lib/aurora/perf.ts`, all new
+      files — the row owned `package.json` only) builds its own renderer on
+      its own canvas, boots none of the app shell's autosave/recovery, and
+      prints rows in TOOL-133's shape (probe, scale, ms, rate, MB): a build
+      probe driving N×N `Box` grids (10/32/100) through `commandInput`, and an
+      orbit probe spinning the camera 600 frames at each scale. Wired as
+      `pnpm perf:web`; `vite.config.ts` gained a second rollup input so
+      `pnpm build` emits `dist/perf.html`. **Headless is deliberately not
+      shipped**: no browser binary exists on this machine, WebGPU under
+      headless Chromium wants `--enable-unsafe-webgpu` and is flaky
+      everywhere, and a driver (playwright/puppeteer) is a D22 dev-dependency
+      decision the brief defers to the user — the manual page is the
+      deliverable, and D46's deferred browser smoke test can ride these same
+      counters later (D12, the brief's named extension). Nothing gates on the
+      output: advisory, like TOOL-133.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

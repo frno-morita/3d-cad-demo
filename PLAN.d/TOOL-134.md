@@ -1,4 +1,4 @@
-### TOOL-134 -- Renderer/frame perf harness: a browser-side probe (headless if possible, else a manual /perf page) measuring frame time, draw calls and buffer upload at scene scale -- kernel probes cannot see the GPU half of the 252 MB Stockholm-tile question (promotes IDEA-229); brief in PLAN.d
+### TOOL-134 -- Renderer/frame perf harness: a browser-side probe (headless if possible, else a manual /perf page) measuring frame time, draw calls and buffer upload at scene scale -- kernel probes cannot see the GPU half of the 252 MB Stockholm-tile question (promotes IDEA-229); brief in PLAN.d ... done 2026-08-14
 
 Filed by brisingamen.20260813-135545-28b on 2026-08-13 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

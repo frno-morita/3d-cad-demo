@@ -427,7 +427,7 @@ pub fn sync_objects<M: DrawableMesh>(
     meshes: &mut TessCache,
     solids: &mut Vec<DocumentSolid>,
     objects: &mut ObjectStore<M>,
-    upload: impl Fn(&mut ObjectStore<M>, &str, &MeshData) -> MeshId,
+    mut upload: impl FnMut(&mut ObjectStore<M>, &str, &MeshData) -> MeshId,
 ) {
     if retarget_origin(topology, solids, meshes) {
         objects.clear_meshes();

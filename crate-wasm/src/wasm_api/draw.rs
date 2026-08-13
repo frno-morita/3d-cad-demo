@@ -174,9 +174,17 @@ impl App {
             meshes,
             tol,
             solids,
+            perf,
             ..
         } = self;
         let device = &renderer.device;
+        // The one line a host cannot run is also the line `TOOL-134` meters:
+        // a mesh upload is where a heavy document pays the GPU. Timed with the
+        // same clock the frame probe uses, byte-counted from the `MeshData`
+        // itself — both folded into the probe's cumulative totals, because a
+        // document load is many small syncs and the interesting number is the
+        // sum.
+        let performance = web_sys::window().and_then(|w| w.performance());
         model_draw::sync_objects(
             &state.topology,
             &state.document,
@@ -184,7 +192,19 @@ impl App {
             meshes,
             solids,
             scene,
-            |store, label, mesh| store.add_mesh(device, label, mesh),
+            |store, label, mesh| {
+                let bytes = std::mem::size_of_val(mesh.vertices.as_slice())
+                    + std::mem::size_of_val(mesh.indices.as_slice());
+                let start = performance.as_ref().map(web_sys::Performance::now);
+                let id = store.add_mesh(device, label, mesh);
+                if let Some(start) = start {
+                    if let Some(now) = performance.as_ref().map(web_sys::Performance::now) {
+                        perf.mesh_upload_ms += now - start;
+                    }
+                }
+                perf.mesh_upload_bytes += bytes as u64;
+                id
+            },
         );
     }
 

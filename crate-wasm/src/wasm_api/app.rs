@@ -300,6 +300,11 @@ pub(super) struct App {
     /// field is `commands.rs`'s own type — the only file that reads or writes
     /// it is the one that defines it.
     pub(super) site_scratch: super::commands::SiteScratch,
+    /// The browser-side perf probe's counters (`TOOL-134`). Written by the
+    /// render loop and by [`App::sync_scene`]'s upload instrumentation, read
+    /// on demand by `wasm_api/perf.rs`'s exports — never per frame across the
+    /// boundary (invariant 6).
+    pub(super) perf: super::perf::PerfProbe,
 }
 
 #[wasm_bindgen]
@@ -376,6 +381,7 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             hover: None,
             drag: None,
             site_scratch: super::commands::SiteScratch::default(),
+            perf: super::perf::PerfProbe::new(),
         })),
     })
 }
@@ -478,6 +484,13 @@ impl Aurora {
         let scheduler = callback.clone();
         let win = window.clone();
 
+        // The probe's frame clock (`TOOL-134`): `Performance.now`, read once
+        // per frame inside the loop. A `None` window cannot happen inside a
+        // rAF closure, but a clock that cannot be read is a probe that skips
+        // rather than panics.
+        let performance = window.performance();
+        let mut last_frame_ms = performance.as_ref().map(web_sys::Performance::now);
+
         *scheduler.borrow_mut() = Some(Closure::new(move || {
             {
                 let mut app = app.borrow_mut();
@@ -495,6 +508,22 @@ impl Aurora {
                 // meshes, so the camera and the vertices cannot disagree.
                 if let Err(err) = renderer.render(scene, camera, meshes.origin()) {
                     log::error!("aurora: render error: {err}");
+                }
+                // The frame's cost, recorded where it was spent (`TOOL-134`).
+                // The renderer's own counters describe the frame just drawn;
+                // the span is wall-clock between rAF ticks, which is the
+                // number a janky scene actually costs the user.
+                let (frame_draw_calls, frame_upload_bytes) =
+                    (renderer.frame_draw_calls, renderer.frame_upload_bytes);
+                let App { perf, .. } = &mut *app;
+                perf.frame_draw_calls = frame_draw_calls;
+                perf.frame_upload_bytes = frame_upload_bytes;
+                if let Some(performance) = &performance {
+                    let now = performance.now();
+                    if let Some(last) = last_frame_ms {
+                        perf.record_frame(now - last);
+                    }
+                    last_frame_ms = Some(now);
                 }
             }
             if let Some(cb) = callback.borrow().as_ref() {

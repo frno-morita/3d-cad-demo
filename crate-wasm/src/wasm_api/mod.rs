@@ -42,6 +42,7 @@
 //! | `document` | save, load, the dirty flag and the display unit |
 //! | `export` | glTF, OBJ, STL and DXF |
 //! | `cplane` | the construction-plane reads: the active frame and the named-frame list (`TOOL-121`) |
+//! | `perf` | the browser-side probe (`TOOL-134`): frame time, draw calls and upload counters, read on demand |
 //!
 //! **The split is code motion and nothing else.** No exported signature
 //! changed, so the chrome cannot tell; `mod wasm_api` is still one
@@ -70,6 +71,7 @@ mod export;
 mod gumball;
 mod mirrors;
 mod objects;
+mod perf;
 mod pointer;
 mod view;
 

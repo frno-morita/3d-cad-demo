@@ -255,6 +255,20 @@ pub struct Renderer {
 
     /// Ground quad carrying the procedural grid.
     ground: GpuMesh,
+
+    /// GPU-side counters for the frame being drawn: draw calls and
+    /// `queue.write_buffer` bytes issued by this renderer.
+    ///
+    /// **Per-frame, reset at the top of every `render` call and read by
+    /// `wasm_api` only once that call has returned.** A counter that
+    /// accumulates forever would force the caller to remember a read offset;
+    /// per-frame keeps the question "what did this frame cost" answerable from
+    /// the loop that drew it (`TOOL-134`).
+    pub frame_draw_calls: u64,
+    /// `queue.write_buffer` bytes this frame — uniform slots and overlay
+    /// halves. Mesh uploads happen on document change, not per frame, and are
+    /// counted by `wasm_api`'s own sync instrumentation instead (`TOOL-134`).
+    pub frame_upload_bytes: u64,
 }
 
 impl Renderer {
@@ -543,6 +557,8 @@ impl Renderer {
             // The world plane until something sets one; see `ground_frame`.
             ground_frame: DAffine3::IDENTITY,
             ground,
+            frame_draw_calls: 0,
+            frame_upload_bytes: 0,
         })
     }
 
@@ -630,6 +646,7 @@ impl Renderer {
         base: u64,
         built: &FrameCache<OverlayKey>,
         uploaded: &mut FrameCache<OverlaySpan>,
+        upload_bytes: &mut u64,
     ) {
         let span = built.current().map(|key| OverlaySpan { key, base });
         if let Some(span) = span {
@@ -641,18 +658,18 @@ impl Renderer {
         }
         let tested = lines.depth_tested();
         if !tested.is_empty() {
-            queue.write_buffer(
-                buffer,
-                base * LINE_VERTEX_SIZE,
-                bytemuck::cast_slice(tested),
-            );
+            let bytes = bytemuck::cast_slice(tested);
+            *upload_bytes += bytes.len() as u64;
+            queue.write_buffer(buffer, base * LINE_VERTEX_SIZE, bytes);
         }
         let on_top = lines.on_top();
         if !on_top.is_empty() {
+            let bytes = bytemuck::cast_slice(on_top);
+            *upload_bytes += bytes.len() as u64;
             queue.write_buffer(
                 buffer,
                 (base + tested.len() as u64) * LINE_VERTEX_SIZE,
-                bytemuck::cast_slice(on_top),
+                bytes,
             );
         }
         match span {
@@ -680,8 +697,9 @@ impl Renderer {
     /// All of it is f64 (invariant 2). The single narrowing is
     /// [`ObjectData::new`]'s, one line down, exactly as it was before a frame
     /// existed.
-    fn write_ground_slot(&self, origin: RenderOrigin, frame: DAffine3) {
+    fn write_ground_slot(&mut self, origin: RenderOrigin, frame: DAffine3) {
         let ground_placement = RenderPlacement::from_model(origin, DMat4::from(frame));
+        self.frame_upload_bytes += std::mem::size_of::<ObjectData>() as u64;
         self.queue.write_buffer(
             &self.object_buffer,
             GROUND_SLOT * self.object_stride,
@@ -729,6 +747,14 @@ impl Renderer {
                 (camera.distance * 14.0) as f32,
             ],
         );
+        // Fresh frame: the counters answer "what did THIS frame cost" from the
+        // loop that drew it (`TOOL-134`). An early return below (transient
+        // surface state) leaves them at zero, which is the honest answer for a
+        // frame that drew nothing.
+        self.frame_draw_calls = 0;
+        self.frame_upload_bytes = 0;
+
+        self.frame_upload_bytes += std::mem::size_of::<Globals>() as u64;
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
 
@@ -751,6 +777,7 @@ impl Renderer {
             self.write_ground_slot(origin, self.ground_frame);
             // The overlay slot stays the identity: overlay positions arrive in
             // render space (see `OVERLAY_SLOT`).
+            self.frame_upload_bytes += std::mem::size_of::<ObjectData>() as u64;
             self.queue.write_buffer(
                 &self.object_buffer,
                 OVERLAY_SLOT * self.object_stride,
@@ -762,6 +789,7 @@ impl Renderer {
             for (position, (_, object, _)) in scene.draw_order().enumerate() {
                 // Already a render-space placement; see the module header.
                 let slot = (position as u64 + FIRST_OBJECT_SLOT) * self.object_stride;
+                self.frame_upload_bytes += std::mem::size_of::<ObjectData>() as u64;
                 self.queue.write_buffer(
                     &self.object_buffer,
                     slot,
@@ -799,6 +827,9 @@ impl Renderer {
         // Before either upload: a growth throws the buffer away, and
         // `ensure_overlay_capacity` voids both records when it does.
         self.ensure_overlay_capacity(model_len + session_len);
+        // One borrow of the counters for both halves: the free function takes
+        // disjoint fields of `self`, and `frame_upload_bytes` is one of them.
+        let mut overlay_bytes = 0;
         Self::upload_overlay_half(
             &self.queue,
             &self.overlay_buffer,
@@ -806,6 +837,7 @@ impl Renderer {
             0,
             &self.overlay_model_built,
             &mut self.overlay_model_uploaded,
+            &mut overlay_bytes,
         );
         Self::upload_overlay_half(
             &self.queue,
@@ -814,7 +846,9 @@ impl Renderer {
             model_len,
             &self.overlay_session_built,
             &mut self.overlay_session_uploaded,
+            &mut overlay_bytes,
         );
+        self.frame_upload_bytes += overlay_bytes;
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
@@ -842,6 +876,10 @@ impl Renderer {
                 label: Some("aurora-encoder"),
             });
 
+        // Counted outside the pass block: `pass` borrows fields of `self`, so
+        // the tally lives here and lands on `self.frame_draw_calls` after the
+        // block ends.
+        let mut draw_calls = 0u64;
         {
             // With MSAA we render into the multisampled target and resolve into
             // the surface; without it we draw to the surface directly.
@@ -891,6 +929,7 @@ impl Renderer {
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                draw_calls += 1;
             }
 
             // Ground grid last: alpha-blended, no depth write.
@@ -906,6 +945,7 @@ impl Renderer {
                 wgpu::IndexFormat::Uint32,
             );
             pass.draw_indexed(0..self.ground.index_count, 0, 0..1);
+            draw_calls += 1;
 
             // Overlay lines last, over both the solids and the grid. One vertex
             // buffer, one draw per (half, depth class) — grouped by pipeline, so
@@ -934,17 +974,18 @@ impl Renderer {
                 let session_on_top_span = model_len + session_tested..model_len + session_len;
                 if model_tested + session_tested > 0 {
                     pass.set_pipeline(&self.overlay_pipeline);
-                    draw_span(&mut pass, model_tested_span);
-                    draw_span(&mut pass, session_tested_span);
+                    draw_calls += draw_span(&mut pass, model_tested_span);
+                    draw_calls += draw_span(&mut pass, session_tested_span);
                 }
                 if model_on_top + session_on_top > 0 {
                     pass.set_pipeline(&self.overlay_on_top_pipeline);
-                    draw_span(&mut pass, model_on_top_span);
-                    draw_span(&mut pass, session_on_top_span);
+                    draw_calls += draw_span(&mut pass, model_on_top_span);
+                    draw_calls += draw_span(&mut pass, session_on_top_span);
                 }
             }
         }
 
+        self.frame_draw_calls = draw_calls;
         self.queue.submit(std::iter::once(encoder.finish()));
         // `Queue::present` is required: dropping a `SurfaceTexture` discards it.
         self.queue.present(frame);
@@ -972,11 +1013,12 @@ impl core::fmt::Display for RenderError {
 /// An empty range is not a free draw call — it is a legal no-op the encoder
 /// still records — and `PERF-4` took the frame from two spans to four, so the
 /// emptiness test is written once here rather than at each of them.
-fn draw_span(pass: &mut wgpu::RenderPass<'_>, span: core::ops::Range<u64>) {
+fn draw_span(pass: &mut wgpu::RenderPass<'_>, span: core::ops::Range<u64>) -> u64 {
     if span.is_empty() {
-        return;
+        return 0;
     }
     pass.draw(span.start as u32..span.end as u32, 0..1);
+    1
 }
 
 struct PipelineOptions {
