@@ -1,0 +1,5 @@
+owner: keogram.20260813-140537-fca
+finished: 2026-08-13T16:55:20Z
+forced: yes
+forced_failure: task_selftest.sh -- the coordination suite is red
+reason: selftest red is the 5 IDEA-225 macOS failures, reproducing on the unmodified base tree; every other leg green, shellcheck cached

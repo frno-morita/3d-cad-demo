@@ -3834,6 +3834,117 @@ test_totals() { # test_totals <log>  -> one sentence, or nothing
   ' "$1"
 }
 
+# ---------------------------------------------------------------------------
+# The shell-leg green cache (TOOL-102).
+#
+# The evidence and the full contract are in PLAN.d/TOOL-102.md. Short form:
+# the selftest's result is a PURE FUNCTION of the four scripts it copies in
+# (TOOL-60/D41 cut its last read of the real board; the accounting comment at
+# scripts/task_selftest.sh#lint: waiver ACCOUNTING is why that is so), and the
+# linter's of its file list -- yet `done` re-paid both on every script-owning
+# row (109.6s + 6.86s of a 168s median gate) and `land`'s regate paid them
+# again after a rebase that touched neither. So a GREEN run records a content
+# key, and a later run with the same key skips the leg and says it skipped.
+#
+# The contract, enforced below rather than remembered:
+#
+#   * GREEN only. A failure always re-runs; only a green outcome is a fact
+#     about the inputs. A red leg never writes, so a cache can never make a
+#     red tree look green.
+#   * NEVER in CI. CI's `scripts` job is the gate that keeps the suite honest
+#     and the only place the concurrency soaks run often enough for a flake to
+#     surface; a cached pass there would hide exactly that class of defect.
+#   * CONTENT, never mtime: the key is a hash of the input files plus a
+#     fingerprint of the capabilities the suite branches on (shellcheck,
+#     rustup + the wasm32 target, sqlite3, git and bash versions) -- the suite
+#     skips or flips cases on those, so a toolchain change is an input change.
+#   * OUTSIDE the tree (default ~/.cache/aurora/gate-cache/), so a fresh D75
+#     workspace inherits the warm entry instead of paying a cold 109.6s on its
+#     first gate, and so nothing cacheable is ever committed. Overridable with
+#     AURORA_GATE_CACHE_HOME -- which is how the selftest points its sandbox
+#     task.sh at a disposable home without touching the real one, and how a
+#     user wipes it (delete the directory).
+#   * NEVER load-bearing. A missing, unreadable, corrupt or mismatched entry
+#     means "run the suite", never an error; a write that fails is silent.
+#
+# D12: the key derivation is ONE function so the future parallel runner (which
+# skips whole boxes on the same key) and a cached citations leg (if it ever
+# grows expensive) reuse it rather than re-deriving it.
+
+# gate_cache_available -> 0 when reading the cache is allowed here.
+gate_cache_available() {
+  # CI=true is the de-facto standard every CI system sets (GitHub Actions
+  # included); both are checked because `CI` alone is also exported by some
+  # local tooling.
+  [[ -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" ]] || return 1
+  # OPT-OUT, not opt-in: an empty/unset variable leaves the cache ON. An
+  # opt-in flag would leave every existing session uncached, which is the
+  # 129s this row exists to remove.
+  [[ "${AURORA_GATE_CACHE_DISABLE:-}" != "1" ]] || return 1
+  command -v shasum >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# gate_cache_dir -- one line, echoed; mkdir -p'd by the WRITER only.
+gate_cache_dir() {
+  printf '%s\n' "${AURORA_GATE_CACHE_HOME:-$HOME/.cache/aurora/gate-cache}"
+}
+
+# gate_cache_key <input-file>... -- echo one hex line: the content hash of the
+# given files PLUS the capability fingerprint. Absolute paths are passed but
+# only basenames are keyed, so the same tree under a different workspace path
+# (every D75 worktree) derives the SAME key. Prints nothing and returns 1 when
+# an input is unreadable -- the caller then simply runs the leg.
+gate_cache_key() {
+  local f base
+  {
+    for f in "$@"; do
+      [[ -r "$f" ]] || return 1
+      base="$(basename "$f")"
+      printf 'input %s ' "$base"
+      shasum -a 256 "$f" || return 1
+    done
+    printf 'cap shellcheck %s\n' \
+      "$(command -v shellcheck >/dev/null 2>&1 && shellcheck --version 2>/dev/null | shasum -a 256 | cut -d' ' -f1 || echo absent)"
+    if command -v rustup >/dev/null 2>&1; then
+      printf 'cap rustup %s\n' "$(rustup --version 2>/dev/null || echo unknown)"
+      printf 'cap wasm32-target %s\n' \
+        "$(rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown && echo installed || echo absent)"
+    else
+      printf 'cap rustup absent\n'
+    fi
+    printf 'cap sqlite3 %s\n' \
+      "$(command -v sqlite3 >/dev/null 2>&1 && sqlite3 --version 2>/dev/null | cut -d' ' -f1 || echo absent)"
+    printf 'cap git %s\n' "$(git --version 2>/dev/null || echo absent)"
+    printf 'cap bash %s\n' "$BASH_VERSION"
+  } | shasum -a 256 | cut -d' ' -f1
+}
+
+# gate_cache_read <leg> <key> -> 0 when a valid green entry exists.
+# Entries are per-leg files named <key> holding the fixed string GREEN; a leg
+# name is used only to pick a SUBDIRECTORY, so a corrupt or hostile key can
+# never resolve outside the cache home (the key is a locally-derived hex hash,
+# but the containment is by construction, not by trust in that).
+gate_cache_read() { # gate_cache_read <leg> <key>
+  local leg="$1" key="$2" dir entry
+  dir="$(gate_cache_dir)/$leg"
+  entry="$dir/$key"
+  [[ -n "$key" && -f "$entry" ]] || return 1
+  [[ "$(cat "$entry" 2>/dev/null)" == "GREEN" ]] || return 1
+  return 0
+}
+
+# gate_cache_write <leg> <key> -- record a green outcome. Silent on any
+# failure: the cache is an optimisation, never a prerequisite.
+gate_cache_write() { # gate_cache_write <leg> <key>
+  local leg="$1" key="$2" dir
+  [[ -n "$key" ]] || return 0
+  dir="$(gate_cache_dir)/$leg"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  printf 'GREEN\n' > "$dir/$key" 2>/dev/null || true
+  return 0
+}
+
 run_verification() { # run_verification <id> <log>
   # The WORKSPACE root manifest since SETUP-3, and `--workspace` beside it on
   # every cargo leg: the crate is two packages now (`aurora-kernel` in crate/,
@@ -4013,11 +4124,26 @@ whose declared ownership no longer matches the tree."
     elif [[ "${#sc_list[@]}" -eq 0 ]]; then
       V_FAILED="shellcheck -- '$id' owns no script that is on disk"
       V_ADVICE="Nothing to check, which for a row that declares a script is a defect."
-    elif shellcheck "${sc_list[@]}" >"$log" 2>&1; then
-      echo "  shellcheck OK  --$sc_shown"
-      V_LEG=""
     else
-      V_FAILED="shellcheck --$sc_shown"
+      # Cache consult happens AFTER every REFUSE path above: a missing input
+      # or a missing tool is a defect about TODAY, and a stale green key must
+      # never paper over it (TOOL-102; the capability fingerprint makes a
+      # removed tool a key change anyway, but the ordering is what guarantees
+      # it). A hit SKIPS; a miss or any cache problem runs the leg.
+      local sc_key=""
+      if gate_cache_available; then
+        sc_key="$(gate_cache_key "${sc_list[@]}")" || sc_key=""
+      fi
+      if [[ -n "$sc_key" ]] && gate_cache_read shellcheck "$sc_key"; then
+        echo "  shellcheck OK  --$sc_shown  (cached: inputs unchanged since the last green run)"
+        V_LEG=""
+      elif shellcheck "${sc_list[@]}" >"$log" 2>&1; then
+        echo "  shellcheck OK  --$sc_shown"
+        [[ -n "$sc_key" ]] && gate_cache_write shellcheck "$sc_key"
+        V_LEG=""
+      else
+        V_FAILED="shellcheck --$sc_shown"
+      fi
     fi
   fi
 
@@ -4028,11 +4154,29 @@ whose declared ownership no longer matches the tree."
       V_ADVICE="'$id' owns a shell script, so the suite that drives it end to end must run.
 It is the check TOOL-5's mktemp bug -- which refused EVERY task for a whole
 session -- would have failed on before any verification leg ran."
-    elif "$selftest" >"$log" 2>&1; then
-      echo "  selftest   OK"
     else
-      V_FAILED="task_selftest.sh -- the coordination suite is red"
-      V_LEG=selftest
+      # Same treatment, with the suite's full input set: the four scripts it
+      # copies in (itself, task.sh, agent_stats.sh, check_citations.sh). This
+      # leg and the shellcheck one derive from ONE function on purpose (D12):
+      # a future parallel runner skipping whole boxes and a cached citations
+      # leg are the same "green result of a pure function" shape.
+      local st_key=""
+      if gate_cache_available; then
+        st_key="$(gate_cache_key \
+          "$selftest" \
+          "$ROOT/scripts/task.sh" \
+          "$ROOT/scripts/agent_stats.sh" \
+          "$ROOT/scripts/check_citations.sh")" || st_key=""
+      fi
+      if [[ -n "$st_key" ]] && gate_cache_read selftest "$st_key"; then
+        echo "  selftest   OK  (cached: inputs unchanged since the last green run)"
+      elif "$selftest" >"$log" 2>&1; then
+        echo "  selftest   OK"
+        [[ -n "$st_key" ]] && gate_cache_write selftest "$st_key"
+      else
+        V_FAILED="task_selftest.sh -- the coordination suite is red"
+        V_LEG=selftest
+      fi
     fi
   fi
 

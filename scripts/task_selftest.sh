@@ -116,6 +116,41 @@ sed -e "s/^WAIT_POLL_SECS=15\$/WAIT_POLL_SECS=$SANDBOX_POLL_SECS/" \
     -e "s/^    sleep 0\.4\$/    sleep $SANDBOX_BACKOFF_SECS/" \
   "$SCRIPT_UNDER_TEST" > "$TASK"
 chmod +x "$TASK"
+
+# The shell-leg green cache (TOOL-102) lives OUTSIDE the tree by design, which
+# is exactly what makes a real run of it here dangerous: an entry written by
+# this suite would skip the real repo's next `done`, and one written by the
+# real repo would skip a leg this suite is trying to prove. So the sandbox
+# copy is pointed at a DISPOSABLE home inside the sandbox by rewriting its
+# `gate_cache_dir` -- one more rewrite beside the two above, applied to the
+# same stream so the --wait section's existing "4 lines and nothing else" diff
+# count keeps its meaning by simply becoming 6.
+#
+# The pattern is anchored on the PREFIX of the line, not its whole text: a
+# naive whole-line anchor would have to reproduce both the shell expansion and
+# the sed metacharacters literally, and getting either wrong fails SILENTLY
+# (no match, no rewrite, suite reads the real cache). A prefix match cannot
+# silently miss: if the line moves or is renamed the rewrite vanishes, and the
+# count assertion below turns red. The replacement reproduces the target
+# line's `\\n` (a literal backslash-n in the file): in sed's replacement `\\`
+# is one literal backslash, and this string sits inside shell double quotes
+# which consume one more layer -- hence four written backslashes for the one
+# the file holds.
+sed -e "s|^  printf '%s\\\\n' \"\${AURORA_GATE_CACHE_HOME:-.*\$|  printf '%s\\\\n' \"\${AURORA_GATE_CACHE_HOME:-$SANDBOX/gate-cache}\"|" \
+  "$TASK" > "$TASK.cache" && mv "$TASK.cache" "$TASK"
+chmod +x "$TASK"
+GATE_CACHE_REWRITE="$(diff "$SCRIPT_UNDER_TEST" "$TASK" | grep -c '^[<>]')"
+# 6 = TOOL-101's poll + backoff (4) and this one (2). Not wired into the
+# --wait section's own diff count on purpose: that assertion pins the
+# DELAY constants to each other, this one pins the cache isolation.
+expect_eq "$GATE_CACHE_REWRITE" "6" \
+  "the sandbox copy differs by the two delays AND the cache-home rewrite, nothing else"
+# Literal `$SANDBOX` in the rewritten line, matched fixed-string so neither
+# grep nor the shell expands it; the directive tells the linter that is the
+# point rather than a quoting slip.
+# shellcheck disable=SC2016
+expect_eq "$(grep -cF 'AURORA_GATE_CACHE_HOME:-$SANDBOX/gate-cache' "$TASK")" "1" \
+  "and its cache home is INSIDE the sandbox, so a suite entry can never skip a real gate"
 # `stats` (D76) execs its collector by ROOT-relative path, so the sandboxed
 # task.sh needs the sibling beside it -- taken from beside the script under
 # test, so testing an edited task.sh tests its edited collector too.
@@ -2362,8 +2397,10 @@ expect_eq "$(grep -c '^WAIT_POLL_SECS=15$' "$SCRIPT_UNDER_TEST")" "1" \
   "the script under test still declares the production poll, WAIT_POLL_SECS=15"
 expect_eq "$(grep -c "^WAIT_POLL_SECS=$SANDBOX_POLL_SECS\$" "$TASK")" "1" \
   "and the copy these cases drive polls at ${SANDBOX_POLL_SECS}s instead"
-expect_eq "$(diff "$SCRIPT_UNDER_TEST" "$TASK" | grep -c '^[<>]')" "4" \
-  "the two differing by that line, the backoff line, and nothing else"
+# 6, not 4: the two delay rewrites TOOL-101 pinned PLUS TOOL-102's cache-home
+# rewrite beside them (its own assertion, at the rewrite site, says why).
+expect_eq "$(diff "$SCRIPT_UNDER_TEST" "$TASK" | grep -c '^[<>]')" "6" \
+  "the two differing by the delay lines, the cache-home line, and nothing else"
 
 # On your own break it must refuse at once rather than sleep: this is what makes
 # the flag safe to pass by habit.
@@ -2652,6 +2689,116 @@ expect_out "release RECUR-X" "refusal points at release instead"
 run "done" RECUR-X --force "trying to sneak past"
 expect_status 2 "--force cannot override a RECUR- task"
 expect_no_file "$DONE_DIR/RECUR-X" "forced RECUR- attempt still writes no marker"
+
+if [[ "$SHELLCHECK_READY" -eq 1 ]]; then
+  section "the shell-leg green cache (TOOL-102): a second identical gate"
+  echo    "SKIPS the two shell legs, a changed input re-runs them, and a red"
+  echo    "run is never recorded. The cache home is the sandbox rewrite above."
+
+  CACHE_HOME="$SANDBOX/gate-cache"
+
+  # The home starts EMPTY, on purpose. Earlier sections ran green SH gates of
+  # their own and their entries share this home, which would make every
+  # "pays for real" vs "skipped" assertion below a coin flip on which fixture
+  # a previous section happened to leave last. A clean home costs nothing --
+  # entries are invalidatable, never load-bearing -- and buys assertions that
+  # can say "the FIRST run runs, the SECOND skips" outright instead of deltas.
+  rm -rf "$CACHE_HOME"
+
+  # First green gate: no entry can exist, so both legs pay full price...
+  write_fixture_script clean
+  write_sandbox_selftest green
+  unblock_sh
+  run "done" SH
+  expect_status 0 "first gate: green, both legs in full"
+  expect_out "shellcheck OK" "shellcheck ran"
+  expect_out "selftest   OK" "selftest ran"
+  expect_no_out "cached: inputs unchanged" "nothing could have been skipped"
+  expect_eq "$(find "$CACHE_HOME" -type f | wc -l | tr -d ' ')" "2" \
+    "and it recorded one entry per shell leg"
+
+  # The identical second gate is the case the row exists for: same scripts,
+  # same toolchain, so both legs answer from the cache and SAY they skipped.
+  # A skip that printed OK without the marker would be indistinguishable from
+  # a run -- the wording is what makes a skipped gate auditable after the
+  # fact, so it is asserted.
+  unblock_sh
+  run "done" SH
+  expect_status 0 "the repeat gate: green again"
+  expect_out "cached: inputs unchanged" "both legs skipped on a cached green"
+  expect_no_out_re '^  selftest   OK$' "the selftest leg did NOT re-run"
+  expect_no_out_re '^  shellcheck OK  -- scripts/fixture\.sh scripts/task_selftest\.sh$' \
+    "nor did shellcheck (a run's line ENDS with its script list; a skip's does not)"
+  expect_eq "$(find "$CACHE_HOME" -type f | wc -l | tr -d ' ')" "2" \
+    "and a hit writes nothing new"
+
+  # A changed input is a different key, so the leg pays full price again --
+  # the "unchanged input skips; changed input runs everything" contract. The
+  # selftest stub is the input flipped here; shellcheck's list holds it too,
+  # so both legs miss together and the home grows by two. The flip is a
+  # comment append, keeping the stub green: what is asserted is that CHANGED
+  # CONTENT re-runs, so the leg must still pass when it does.
+  printf '# re-written, content changed\n' >> "$SANDBOX/scripts/task_selftest.sh"
+  unblock_sh
+  run "done" SH
+  expect_status 0 "the gate after an input changed: still green"
+  expect_out "selftest   OK" "changed input re-runs the selftest leg"
+  expect_no_out "cached: inputs unchanged" "and nothing answered from the cache"
+  expect_eq "$(find "$CACHE_HOME" -type f | wc -l | tr -d ' ')" "4" \
+    "the changed input recorded under its OWN key, beside the old one"
+
+  # A RED leg never records, and its key never exists. The flip is on the
+  # SELFTEST stub this time, in the one direction that changes its content
+  # hash: `red` and `green` stubs differ, so the red gate's selftest key is
+  # one no green run ever wrote. What must not happen is an entry under it --
+  # a cached red would answer the next red gate "green". (The shellcheck leg
+  # of the same gate DID run green and does record: a green outcome is a fact
+  # about its inputs, whatever a later leg did.)
+  write_sandbox_selftest red
+  unblock_sh
+  run "done" SH
+  expect_status 1 "a red selftest refuses"
+  expect_out "task_selftest.sh" "naming the red leg"
+  expect_eq "$(find "$CACHE_HOME" -type f | wc -l | tr -d ' ')" "5" \
+    "the red gate's GREEN half (shellcheck) recorded; its red half did not"
+  write_sandbox_selftest red
+  unblock_sh
+  run "done" SH
+  expect_status 1 "and the SAME red, run again, refuses again"
+  expect_no_out_re '^  selftest   OK  \(cached' \
+    "its red key was never written, so the red selftest leg re-RAN"
+  expect_eq "$(find "$CACHE_HOME" -type f | wc -l | tr -d ' ')" "5" \
+    "and still nothing new: a red writes no entry, ever"
+
+  # Back to green for the remaining cases.
+  write_sandbox_selftest green
+
+  # CI never reads the cache: the `scripts` job is the gate that keeps the
+  # suite honest and the only place the concurrency soaks run. Simulated by
+  # the one variable every CI system exports; the entries on disk stay
+  # untouched and the legs run anyway.
+  unblock_sh
+  OUT="$(CI=true "$TASK" "done" SH 2>&1)"; STATUS=$?
+  expect_status 0 "green under CI=true"
+  expect_no_out "cached: inputs unchanged" "CI pays for both legs even with warm entries on disk"
+
+  # The kill switch, for a machine whose cache is suspect: same shape, and
+  # equally a re-run rather than a refusal -- the cache is never load-bearing.
+  unblock_sh
+  OUT="$(AURORA_GATE_CACHE_DISABLE=1 "$TASK" "done" SH 2>&1)"; STATUS=$?
+  expect_status 0 "green with the cache disabled"
+  expect_no_out "cached: inputs unchanged" "AURORA_GATE_CACHE_DISABLE=1 forces full legs"
+
+  # A corrupt entry is a miss, not an error: overwrite the recorded keys with
+  # junk and the legs simply run again.
+  find "$CACHE_HOME" -type f -exec sh -c 'echo JUNK > "$1"' _ {} \;
+  unblock_sh
+  run "done" SH
+  expect_status 0 "green over a corrupt cache"
+  expect_out "selftest   OK" "a corrupt entry means run the suite, never an error"
+else
+  skip "shellcheck not installed: cannot prove the green cache here"
+fi
 
 # @chunk
 
