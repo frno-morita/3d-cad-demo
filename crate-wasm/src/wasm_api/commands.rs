@@ -91,7 +91,9 @@ use aurora::command::tools::{
     Polyline, Rectangle, Selection, ToolContext, ToolRunner,
 };
 use aurora::kernel::topo::SolidId;
-use aurora::model::{Document, DrawnCurveId, ElementId, Level, MapConversion, ProjectedCrs, Unit};
+use aurora::model::{
+    Document, DrawnCurveId, ElementId, Level, MapConversion, ProjectedCrs, Unit, VerticalDatum,
+};
 
 use super::app::{App, Aurora};
 use super::mirrors::{PromptKey, PromptState};
@@ -285,6 +287,22 @@ const SITE_LOCATION: &str = "SiteLocation";
 /// holds or `"EPSG:25832"` when there is none.
 const CRS: &str = "Crs";
 
+/// `SiteLocation`'s vertical-datum option (`TOOL-138`): what the projected
+/// heights are measured from, e.g. `Datum=RH2000`.
+///
+/// An option for [`CRS`]'s reason: a datum name is free text, stored verbatim
+/// ([`VerticalDatum::named`]), and a prompt cannot ask for free text. Unset
+/// means *not declared* — never a guessed sea level — which is the value
+/// [`MapConversion::resolve_vertical_datum`] reads as
+/// [`DatumResolution::Undeclared`](aurora::model::DatumResolution); a bare
+/// `Datum=` re-declares nothing, lifting a datum the document already holds.
+/// The answer-taking is [`App::site_location_datum`]'s, an option read shaped
+/// exactly like [`App::site_location_crs`] so F9d's import flow — the `.asc`
+/// case, whose format carries no datum and must ask — reuses the same seam
+/// rather than inventing its own (**D12**; the import flow itself is F9d's,
+/// not this row's).
+const DATUM: &str = "Datum";
+
 /// The keyword that clears the georeference instead of setting one (`F7b`).
 ///
 /// The first prompt's only keyword, so Enter (which has no default to give)
@@ -401,9 +419,10 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // not taken.
         CommandSpec::new(LEVEL).option(NAME),
         // `F7b`. No alias: `Si` already resolves it by unique prefix, and an
-        // alias once accepted cannot be withdrawn (D12). One option: the CRS
-        // is free text (`Crs=EPSG:25832`), for `Name=`'s reason.
-        CommandSpec::new(SITE_LOCATION).option(CRS),
+        // alias once accepted cannot be withdrawn (D12). Two options, both
+        // free text for `Name=`'s reason: the CRS (`Crs=EPSG:25832`) and,
+        // since TOOL-138, the vertical datum (`Datum=RH2000`).
+        CommandSpec::new(SITE_LOCATION).option(CRS).option(DATUM),
     ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
@@ -1543,10 +1562,12 @@ impl App {
     /// prompt refuses a non-positive one (see `site_location_prompt`), so a
     /// `None` here is a programming error, not user input. The CRS rides in as
     /// a `Crs=` option, defaulting to the document's current one when the user
-    /// types nothing.
+    /// types nothing; the vertical datum rides in as a `Datum=` option
+    /// (`TOOL-138`), staying undeclared when the user types nothing.
     fn place_site_location(&mut self) -> Option<String> {
         let scratch = self.site_scratch;
         let crs = self.site_location_crs();
+        let datum = self.site_location_datum();
         // Rotation and scale default rather than unwrap: the two optional
         // answers, 0° and 1×, which the prompts state. The three lengths are
         // always present — the question sequence collects them in order — so
@@ -1566,6 +1587,15 @@ impl App {
             scratch.rotation.unwrap_or(0.0).to_radians(),
             scratch.scale.unwrap_or(1.0),
         );
+        // The datum is a declaration layered on the built conversion
+        // (`TOOL-138`), never a constructor argument — `with_vertical_datum`'s
+        // own note says why: an optional attribute the IFC4 base type does not
+        // have, so `None` only ever means *nobody said*, which is the value
+        // the resolution rule reads.
+        let conversion = conversion.map(|conversion| match datum {
+            Some(datum) => conversion.with_vertical_datum(datum),
+            None => conversion,
+        });
         let Some(conversion) = conversion else {
             log::error!("aurora: the SiteLocation answers could not build a georeference");
             self.session.finish();
@@ -1596,22 +1626,60 @@ impl App {
         }
     }
 
+    /// The vertical datum the conversion being built will declare (`TOOL-138`):
+    /// what `Datum=` set, or the document's current one, or none.
+    ///
+    /// Shaped exactly like [`App::site_location_crs`] so F9d's import flow
+    /// takes the same answer through the same seam (the option's own note says
+    /// why that reuse matters). Three honest states, and none of them invents
+    /// a value: a typed name is trimmed and declared verbatim
+    /// ([`VerticalDatum::named`]'s contract — the codec round-trips what it
+    /// was handed, and [`VerticalDatum::same_as`] owns the one comparison
+    /// that may fold case and space); an unset option carries the document's
+    /// existing declaration forward, the way `Crs=` carries its current
+    /// value; and a bare `Datum=` is a declaration of *nothing*, which lifts
+    /// a datum the document already holds — because `None` means *not
+    /// recorded*, never "sea level", and clearing must be reachable from the
+    /// chrome the same way [`CLEAR`] lifts the whole georeference.
+    fn site_location_datum(&self) -> Option<VerticalDatum> {
+        match self.session.option(DATUM) {
+            Some(Some(typed)) if !typed.trim().is_empty() => {
+                Some(VerticalDatum::named(typed.trim()))
+            }
+            Some(_) => None,
+            None => self
+                .state
+                .document
+                .georef()
+                .and_then(|map| map.vertical_datum().cloned()),
+        }
+    }
+
     /// The document's georeference as the `SiteLocation` prompt says it.
     ///
-    /// One line naming the CRS, the point it puts the model origin at, and the
-    /// rotation and scale it applies — the four numbers a user needs to confirm
-    /// before changing them, in metres and degrees as the readout states them.
+    /// One line naming the CRS, the point it puts the model origin at, the
+    /// rotation and scale it applies, and the vertical datum it declares — the
+    /// facts a user needs to confirm before changing them, in metres and
+    /// degrees as the readout states them. The datum is named like the others
+    /// (`TOOL-138`): an undeclared one reads `datum none`, which is a fact
+    /// about the document — *not recorded*, never "sea level" — and saying it
+    /// is what tells the user a `Datum=` answer is theirs to give.
     fn georef_listing(&self) -> String {
         let known = match self.state.document.georef() {
             Some(map) => {
+                let datum = match map.vertical_datum() {
+                    Some(datum) => datum.name().to_owned(),
+                    None => "none".to_owned(),
+                };
                 format!(
-                    "{}: easting {:.3}, northing {:.3}, height {:.3}, rotation {:.2}°, scale {}",
+                    "{}: easting {:.3}, northing {:.3}, height {:.3}, rotation {:.2}°, scale {}, datum {}",
                     map.target_crs().name(),
                     map.eastings(),
                     map.northings(),
                     map.orthogonal_height(),
                     map.rotation().to_degrees(),
                     map.scale(),
+                    datum,
                 )
             }
             None => "No georeference".to_owned(),

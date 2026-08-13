@@ -1,4 +1,4 @@
-### TOOL-138 -- SiteLocation asks the vertical datum: the command builds MapConversion::with_rotation and never calls with_vertical_datum, so no chrome path can declare RH2000 and every F9d import lands in DatumResolution::Undeclared -- add a datum question beside the CRS one (persist/doc.rs codec already round-trips it)
+### TOOL-138 -- SiteLocation asks the vertical datum: the command builds MapConversion::with_rotation and never calls with_vertical_datum, so no chrome path can declare RH2000 and every F9d import lands in DatumResolution::Undeclared -- add a datum question beside the CRS one (persist/doc.rs codec already round-trips it) ... done 2026-08-13
 
 Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
