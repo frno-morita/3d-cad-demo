@@ -19,6 +19,8 @@
 //! once. Every line of the intersection is in [`aurora::pick`], which is pure and
 //! host-tested; [`Scene::raycast`] is three lines of adapter.
 
+use std::cell::RefCell;
+
 use glam::Vec3;
 use wgpu::util::DeviceExt;
 
@@ -227,11 +229,23 @@ impl SceneExt for Scene {
     /// The whole of `2.2`'s definition-of-done is asserted against this shape in
     /// `pick.rs`'s tests, over a stub mesh and a real `ObjectStore`, because
     /// nothing in this file is compiled by `cargo test` (D40).
+    ///
+    /// `TOOL-124` swapped the walk to [`aurora::pick::raycast_cached`], which
+    /// culls per triangle through the [`PickBoundsCache`] each mesh owns. The
+    /// answers are bit-identical to `raycast`'s by construction — the cull's
+    /// boxes are built from the same three points the narrow phase tests — so
+    /// the only observable difference is `triangle_tests_taken`.
     fn raycast(&self, ray: &Ray, tol: &Tolerance) -> Option<ObjectHit> {
-        aurora::pick::raycast(
+        aurora::pick::raycast_cached(
             ray,
-            self.draw_order()
-                .map(|(id, object, mesh)| (id, object.placement, &mesh.pick)),
+            self.draw_order().map(|(id, object, mesh)| {
+                (
+                    id,
+                    object.placement,
+                    &mesh.pick,
+                    self.pick_bounds(object.mesh).map(RefCell::borrow_mut),
+                )
+            }),
             tol,
         )
     }

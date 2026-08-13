@@ -1,4 +1,4 @@
-### TOOL-124 — wire `raycast_cached` into `Scene::raycast`
+### TOOL-124 — wire `raycast_cached` into `Scene::raycast` ... done 2026-08-13
 
 **The evidence.** TOOL-123 (2026-08-13) shipped the per-triangle broad phase in
 `crate/src/pick.rs` — `PickBoundsCache`, one flat `Vec<Option<Aabb>>` of

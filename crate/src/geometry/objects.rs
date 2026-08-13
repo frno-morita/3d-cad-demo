@@ -43,12 +43,15 @@
 //!   dense; [`ObjectStore::draw_order`] is the single walk that assigns those
 //!   offsets, and its position — not the handle inside it — is the slot.
 
+use std::cell::RefCell;
+
 use glam::{DMat4, DVec3, Vec3};
 
 use crate::kernel::tess::RenderOrigin;
 use crate::kernel::topo::id::EntityId;
 use crate::model::element::{srgb_bytes_to_linear, DisplayState};
 use crate::model::Arena;
+use crate::pick::PickBoundsCache;
 
 /// What [`ObjectStore`] needs to know about a mesh in order to decide whether an
 /// object is drawable and where it sits.
@@ -347,6 +350,10 @@ pub struct ObjectDesc {
 /// method that needs a `wgpu::Device`.
 pub struct ObjectStore<M> {
     meshes: Arena<M>,
+    /// One [`PickBoundsCache`] per mesh, kept beside it in its own arena so
+    /// the mesh payload stays free of it (`TOOL-124`). See
+    /// [`ObjectStore::pick_bounds`].
+    pick_bounds: Arena<RefCell<PickBoundsCache>>,
     objects: Arena<Object>,
     /// Bumped whenever a mutation changes what a frame would draw (`PERF-1`).
     /// See [`ObjectStore::object_revision`].
@@ -361,6 +368,7 @@ impl<M> Default for ObjectStore<M> {
     fn default() -> Self {
         Self {
             meshes: Arena::new(),
+            pick_bounds: Arena::new(),
             objects: Arena::new(),
             object_revision: 0,
         }
@@ -406,13 +414,39 @@ impl<M> ObjectStore<M> {
     ///
     /// The pure half of `Scene::add_mesh`, split out so the upload — the only
     /// part that needs a `wgpu::Device` — stays in `scene.rs`.
+    ///
+    /// **The pick broad phase is reset here** (`TOOL-124`): a re-upload is the
+    /// only invalidation a [`PickBoundsCache`] has, because a mesh is immutable
+    /// once uploaded. The cache is refilled lazily by the next pick through
+    /// [`ObjectStore::pick_bounds`], so this costs one arena insert and no
+    /// triangle walk.
     pub fn insert_mesh(&mut self, mesh: M) -> MeshId {
         // Bumped although no object points at this mesh yet: the caller is
         // mid-upload and the `set_object_mesh` that follows bumps too, so the
         // cost is nothing and the rule stays "every mutator", which is the one
         // form of this that a later method cannot forget to follow.
         self.bump();
-        MeshId(self.meshes.insert(mesh))
+        let id = self.meshes.insert(mesh);
+        // Insert a fresh cache rather than reusing whatever was at this slot:
+        // a reused slot means a mesh was dropped and re-uploaded, which is
+        // exactly the invalidation the broad phase exists to survive.
+        self.pick_bounds
+            .insert(RefCell::new(PickBoundsCache::new()));
+        MeshId(id)
+    }
+
+    /// The [`PickBoundsCache`] for `mesh`, or `None` if the handle is dead.
+    ///
+    /// The cache lives in its own arena beside the meshes, keyed by the same
+    /// [`MeshId`] — not in the mesh payload, because `GpuMesh` is
+    /// `PartialEq`-compared and cloned into the GPU upload path, and an
+    /// identity stamp or a box list would ride both. Interior mutability
+    /// (`RefCell`, the `Acquire` precedent from `PERF-7`) is what lets
+    /// `Scene::raycast` keep its `&self` signature: the narrow phase mutates
+    /// nothing the cache does not already own, and a second raycast of the
+    /// same mesh re-syncs only if the mesh was re-uploaded.
+    pub fn pick_bounds(&self, mesh: MeshId) -> Option<&RefCell<PickBoundsCache>> {
+        self.pick_bounds.get(mesh.0)
     }
 
     /// Drop every mesh, leaving the objects — and therefore every [`ObjectId`]
@@ -427,6 +461,7 @@ impl<M> ObjectStore<M> {
     pub fn clear_meshes(&mut self) {
         self.bump();
         self.meshes = Arena::new();
+        self.pick_bounds = Arena::new();
     }
 
     /// Place a mesh in the store, returning a handle to the new object.
@@ -564,6 +599,7 @@ impl<M> ObjectStore<M> {
     pub fn clear(&mut self) {
         self.bump();
         self.meshes = Arena::new();
+        self.pick_bounds = Arena::new();
         self.objects = Arena::new();
     }
 

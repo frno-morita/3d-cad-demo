@@ -1036,16 +1036,10 @@ impl PickBoundsCache {
 /// object exactly as [`raycast`] does. The caches are keyed by the caller
 /// (position in its mesh arena, for an `ObjectStore`), because which mesh a
 /// cache belongs to is the caller's knowledge, not this function's.
-pub fn raycast_cached<'a, I>(ray: &Ray, objects: I, tol: &Tolerance) -> Option<ObjectHit>
+pub fn raycast_cached<'a, I, B>(ray: &Ray, objects: I, tol: &Tolerance) -> Option<ObjectHit>
 where
-    I: IntoIterator<
-        Item = (
-            ObjectId,
-            RenderPlacement,
-            &'a PickMesh,
-            Option<&'a mut PickBoundsCache>,
-        ),
-    >,
+    I: IntoIterator<Item = (ObjectId, RenderPlacement, &'a PickMesh, Option<B>)>,
+    B: std::ops::DerefMut<Target = PickBoundsCache>,
 {
     let mut best: Option<ObjectHit> = None;
     let mut nearest = f64::INFINITY;
@@ -1069,14 +1063,17 @@ where
 /// The cache is synced in the **mesh-local** space the walk runs in, so the
 /// boxes it fills are the mesh's own coordinates — placement never reaches
 /// them, and two placements of one mesh share the one cache.
-fn placed_hit_within_cached(
+fn placed_hit_within_cached<B>(
     ray: &Ray,
     placement: RenderPlacement,
     mesh: &PickMesh,
     tol: &Tolerance,
     limit: f64,
-    bounds: Option<&mut PickBoundsCache>,
-) -> Option<MeshHit> {
+    bounds: Option<B>,
+) -> Option<MeshHit>
+where
+    B: std::ops::DerefMut<Target = PickBoundsCache>,
+{
     let matrix = placement.matrix();
     let determinant = matrix.determinant();
     // The singular-placement argument is `placed_hit_within`'s, verbatim:
@@ -1094,7 +1091,7 @@ fn placed_hit_within_cached(
 
     let local_limit = limit / scale;
     let hit = match bounds {
-        Some(cache) => {
+        Some(mut cache) => {
             if let Some(shell) = mesh.bounds {
                 if ray_aabb(&local, &shell)?.t_enter() >= local_limit {
                     return None;
@@ -1103,7 +1100,7 @@ fn placed_hit_within_cached(
             // Past the shell gate, so the mesh is a candidate: syncing here
             // fills the cache once per mesh rather than once per cast ray.
             cache.sync(mesh);
-            ray_mesh_triangles(&local, mesh, tol, local_limit, Some(cache))?
+            ray_mesh_triangles(&local, mesh, tol, local_limit, Some(&cache))?
         }
         None => ray_mesh_within(&local, mesh, tol, local_limit)?,
     };
@@ -1734,6 +1731,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     /// f64 throughout, so these can be far tighter than a mesh-space test would
     /// allow; that tightness is the point of invariant 2.
@@ -2441,11 +2439,16 @@ mod tests {
     /// tests below stop covering the shipped path — which is the risk that comes
     /// with the wasm gate, and the reason the adapter is kept to one expression.
     fn store_raycast(store: &ObjectStore<Stub>, r: &Ray, tol: &Tolerance) -> Option<ObjectHit> {
-        raycast(
+        raycast_cached(
             r,
-            store
-                .draw_order()
-                .map(|(id, object, mesh)| (id, object.placement, &mesh.pick)),
+            store.draw_order().map(|(id, object, mesh)| {
+                (
+                    id,
+                    object.placement,
+                    &mesh.pick,
+                    store.pick_bounds(object.mesh).map(RefCell::borrow_mut),
+                )
+            }),
             tol,
         )
     }
@@ -2456,6 +2459,64 @@ mod tests {
             placement: placed(matrix),
             color: [1.0; 4],
         }
+    }
+
+    /// TOOL-124: a ray that misses every shell must cost zero narrow phases
+    /// through the scene path, because `Scene::raycast` now feeds the per-mesh
+    /// [`PickBoundsCache`] to `raycast_cached`.
+    #[test]
+    fn scene_raycast_culls_per_triangle() {
+        let tol = tol();
+        let mut store = ObjectStore::<Stub>::new();
+        let mesh = store.insert_mesh(Stub::new(box_mesh(DVec3::ZERO, DVec3::ONE)));
+        store.add_object(desc(mesh, DMat4::IDENTITY));
+        store.add_object(desc(
+            mesh,
+            DMat4::from_translation(DVec3::new(9.0, 0.0, 0.0)),
+        ));
+
+        // Beside both boxes and aimed away: every shell gate fails, so no
+        // triangle is ever tested.
+        let r = ray(DVec3::new(0.5, -4.0, 3.0), DVec3::Y);
+        let before = triangle_tests_taken();
+        assert!(store_raycast(&store, &r, &tol).is_none());
+        assert_eq!(
+            triangle_tests_taken(),
+            before,
+            "a miss at the shell gate must cost zero narrow phases"
+        );
+    }
+
+    /// TOOL-124: a re-upload resets the cache, so a second pick over the new
+    /// mesh pays the refill once and then culls again.
+    #[test]
+    fn scene_raycast_resets_the_cache_on_reupload() {
+        let tol = tol();
+        let mut store = ObjectStore::<Stub>::new();
+        let mesh = store.insert_mesh(Stub::new(box_mesh(DVec3::ZERO, DVec3::ONE)));
+        store.add_object(desc(mesh, DMat4::IDENTITY));
+
+        // First pick fills the cache; a straight-down ray at the unit box tests
+        // at most the four triangles of the top face it enters, not all twelve.
+        let r = ray(DVec3::new(0.5, 0.5, 3.0), -DVec3::Z);
+        let before = triangle_tests_taken();
+        assert!(store_raycast(&store, &r, &tol).is_some());
+        let first = triangle_tests_taken() - before;
+        assert!(
+            first <= 4,
+            "{first} narrow phases for a ray entering one face of twelve triangles"
+        );
+
+        // Re-upload under the same handle: the cache is reset, so the next pick
+        // refills — and culls again, to the same bounded count.
+        store.insert_mesh(Stub::new(box_mesh(DVec3::ZERO, DVec3::ONE)));
+        let before = triangle_tests_taken();
+        assert!(store_raycast(&store, &r, &tol).is_some());
+        let second = triangle_tests_taken() - before;
+        assert!(
+            second <= 4,
+            "{second} narrow phases after a re-upload: the cache must reset and refill"
+        );
     }
 
     #[test]
