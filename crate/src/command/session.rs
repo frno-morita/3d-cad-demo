@@ -91,6 +91,7 @@
 use super::parser::{self, Angle, Frame, Length, Origin, ParseError, ParsedInput};
 use super::registry::{CommandId, Match, Registry, Resolution};
 use crate::cplane::CPlane;
+use crate::model::georef::MapConversion;
 use crate::model::unit::Unit;
 use glam::DVec3;
 use std::fmt;
@@ -427,6 +428,12 @@ pub enum SessionError {
         /// The magnitude as typed, with the unit it was read in: `1e308km`.
         text: String,
     },
+    /// An `m`-prefixed point with no georeference to resolve it through
+    /// (`TOOL-127`). Refused rather than read against an identity — an absent
+    /// georeference is a fact, and silently treating the site as the world
+    /// would state coordinates no survey agreed to. The message names
+    /// `SiteLocation`, the command that supplies one.
+    MapWithoutGeoref,
 }
 
 impl fmt::Display for SessionError {
@@ -466,6 +473,9 @@ impl fmt::Display for SessionError {
             Self::LengthOutOfRange { text } => {
                 write!(f, "`{text}` is too large to be a length")
             }
+            Self::MapWithoutGeoref => f.write_str(
+                "no georeference: set one with SiteLocation before typing map coordinates",
+            ),
         }
     }
 }
@@ -552,6 +562,7 @@ pub struct Session {
     registry: Registry,
     cplane: CPlane,
     display_unit: Unit,
+    georef: Option<MapConversion>,
     active: Option<Active>,
     last_command: Option<CommandId>,
     last_point: Option<DVec3>,
@@ -578,6 +589,7 @@ impl Session {
             registry,
             cplane: CPlane::world(),
             display_unit: Unit::default(),
+            georef: None,
             active: None,
             last_command: None,
             last_point: None,
@@ -639,6 +651,31 @@ impl Session {
     /// that read it once would have to be told about each.
     pub fn set_display_unit(&mut self, unit: Unit) {
         self.display_unit = unit;
+    }
+
+    /// The georeference an `m`-prefixed point resolves through (`TOOL-127`).
+    ///
+    /// **Told, not looked up**, exactly as [`Session::set_display_unit`] is and
+    /// for the same reason: the conversion is a `Document` fact, and a module
+    /// holding the document could not be tested without one. The boundary that
+    /// holds the document (`wasm_api/commands.rs`) passes it in per event, on
+    /// the one path that hands text to the parser. `None` is the honest state —
+    /// a document with no georeference — and an `m`-point is then refused with
+    /// [`SessionError::MapWithoutGeoref`] rather than resolved against an
+    /// identity, which would state coordinates no survey agreed to.
+    ///
+    /// Cloned rather than referenced: the caller reads it off a document it
+    /// borrows elsewhere, and a `&MapConversion` would tie the session's
+    /// lifetime to that borrow for no benefit — the value is seven `f64`s and
+    /// a name.
+    pub fn set_georef(&mut self, georef: Option<MapConversion>) {
+        self.georef = georef;
+    }
+
+    /// The georeference this session resolves `m`-points through, if it was
+    /// told one.
+    pub const fn georef(&self) -> Option<&MapConversion> {
+        self.georef.as_ref()
     }
 
     /// The last point resolved, in world coordinates. What `r5,0` measures from.
@@ -1027,39 +1064,70 @@ impl Session {
     }
 
     /// Turn typed components into a world point: the display unit first, then
-    /// the frame and origin.
+    /// the frame and origin — except in the map frame, whose components are
+    /// already CRS metres and skip the display-unit scale entirely.
     ///
     /// The order matters and is not arbitrary. A CPlane rotation and a relative
     /// offset are both linear, so scaling after would give the same numbers
     /// today — but the scale belongs to the *input*, not to the geometry, and
     /// applying it before [`Session::place`] keeps every metre that reaches the
     /// frame math a real metre. Invariant 5 stays a property of one function.
+    ///
+    /// The map branch is why the scale is not unconditional: `m512400,6179900`
+    /// under a millimetre document is not 512 km away, it is the survey
+    /// coordinate it says — projected coordinates are measured in the CRS's
+    /// own length unit, and the display unit has no say over them. Only the
+    /// finiteness rule is shared, for `Session::metres`'s reason: a non-finite
+    /// coordinate must not reach the kernel however it was typed. The
+    /// conversion itself is [`Session::place`]'s, which also holds the
+    /// georeference's refusal and the relative case.
     fn resolve_point(
         &self,
         coords: [Length; 3],
         frame: Frame,
         origin: Origin,
     ) -> Result<DVec3, SessionError> {
-        let metres = DVec3::new(
-            self.metres(coords[0])?,
-            self.metres(coords[1])?,
-            self.metres(coords[2])?,
-        );
+        let metres = match frame {
+            Frame::Map => {
+                let projected = DVec3::new(
+                    coords[0].magnitude(),
+                    coords[1].magnitude(),
+                    coords[2].magnitude(),
+                );
+                if !projected.is_finite() {
+                    return Err(SessionError::LengthOutOfRange {
+                        text: coords
+                            .iter()
+                            .map(|c| format!("{:?}", c.magnitude()))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    });
+                }
+                projected
+            }
+            _ => DVec3::new(
+                self.metres(coords[0])?,
+                self.metres(coords[1])?,
+                self.metres(coords[2])?,
+            ),
+        };
         self.place(metres, frame, origin)
     }
 
     /// Place a point already in metres, in the frame and origin it was typed
     /// with.
     ///
-    /// Four cases, and the two relative ones are why this is not just a call to
+    /// Five cases, and the two relative ones are why this is not just a call to
     /// `CPlane::to_world`:
     ///
     /// | frame | origin | result |
     /// | --- | --- | --- |
     /// | world | absolute | the components, untouched |
     /// | cplane | absolute | `cplane.to_world(v)` |
+    /// | map | absolute | `model_from_map(v)` |
     /// | world | relative | `last + v` |
     /// | cplane | relative | `last +` v rotated into the plane's axes |
+    /// | map | relative | `last + (model_from_map(v) − model_from_map(0))` |
     ///
     /// `Frame::World` bypasses the plane rather than resolving against
     /// `CPlane::world()`, so `w1,2` and `1,2` stay distinguishable once a plane
@@ -1068,17 +1136,38 @@ impl Session {
     /// rotation without the translation — subtracting the origin back off
     /// `to_world` would give the same vector in exact arithmetic but lose
     /// precision at site scale, where the origin is large and the delta is not.
+    ///
+    /// `Frame::Map` converts through the georeference here rather than in
+    /// [`Session::resolve_point`], because the two origins convert differently:
+    /// an absolute survey coordinate goes through `model_from_map` whole,
+    /// while a relative one is a *delta* — its components carry the 1e6-scale
+    /// translation the delta does not have. The linear part of the conversion
+    /// (`model_from_map(v) − model_from_map(0)`, the rotation and scale with no
+    /// translation) is the exact map-frame counterpart of the CPlane delta
+    /// case, and it keeps a relative survey input's accuracy at the
+    /// georeference's own rather than at the projected frame's 1e-10 m.
     fn place(&self, coords: DVec3, frame: Frame, origin: Origin) -> Result<DVec3, SessionError> {
+        let map_delta = |georef: &MapConversion| {
+            georef.model_from_map(coords) - georef.model_from_map(DVec3::ZERO)
+        };
         match origin {
             Origin::Absolute => Ok(match frame {
                 Frame::World => coords,
                 Frame::Cplane => self.cplane.to_world(coords),
+                Frame::Map => self
+                    .georef
+                    .as_ref()
+                    .ok_or(SessionError::MapWithoutGeoref)?
+                    .model_from_map(coords),
             }),
             Origin::Relative => {
                 let last = self.last_point.ok_or(SessionError::NoLastPoint)?;
                 let delta = match frame {
                     Frame::World => coords,
                     Frame::Cplane => self.cplane.to_world_transform().transform_vector3(coords),
+                    Frame::Map => {
+                        map_delta(self.georef.as_ref().ok_or(SessionError::MapWithoutGeoref)?)
+                    }
                 };
                 Ok(last + delta)
             }
@@ -1409,6 +1498,152 @@ mod tests {
         );
         // Refusing must not have consumed the prompt.
         assert_eq!(session.mode(), Mode::AwaitingPoint);
+    }
+
+    // -- resolution: the map frame (`TOOL-127`) -----------------------------
+
+    use crate::model::georef::ProjectedCrs;
+
+    /// A realistic georeference, rotated and scaled so no component of the
+    /// conversion is trivial: UTM 32N-ish, 0.3 rad off grid north, a 0.9996
+    /// scale factor and a height offset.
+    fn georef() -> MapConversion {
+        MapConversion::with_rotation(
+            ProjectedCrs::from_epsg(25832),
+            512_345.678,
+            6_179_876.543,
+            42.5,
+            0.3,
+            0.999_6,
+        )
+        .expect("a realistic georeference must be constructible")
+    }
+
+    /// The row: a survey coordinate typed at a point prompt lands at the model
+    /// point the georeference states for it — within the conversion's own
+    /// round-trip tolerance, which `model_from_map` documents as ~1e-10 m at a
+    /// 1e6 m easting (four orders above the kernel's 1e-7 m linear tolerance,
+    /// and the accuracy accepted by typing in projected space at all).
+    #[test]
+    fn a_map_point_resolves_through_the_georeference() {
+        let mut session = session();
+        session.set_georef(Some(georef()));
+        // A CPlane set on purpose: the map frame bypasses it exactly as the
+        // world frame does.
+        session.set_cplane(rotated());
+        awaiting_point(&mut session);
+        let typed = DVec3::new(512_400.0, 6_179_900.0, 45.0);
+        let point = answered_point(&mut session, "m512400,6179900,45");
+        let expected = georef().model_from_map(typed);
+        assert!(
+            (point - expected).length() <= 1e-9,
+            "{point} is not model_from_map({typed}) = {expected}"
+        );
+        // And it is genuinely not the world reading of the same numbers.
+        assert!(!close(point, typed));
+    }
+
+    /// A 2-D map input lands on the survey's height datum — z is the
+    /// georeference's `orthogonal_height`, not model zero.
+    #[test]
+    fn a_two_component_map_point_lands_on_the_datum() {
+        let mut session = session();
+        session.set_georef(Some(georef()));
+        awaiting_point(&mut session);
+        let point = answered_point(&mut session, "m512400,6179900");
+        let expected = georef().model_from_map(DVec3::new(512_400.0, 6_179_900.0, 0.0));
+        assert!((point - expected).length() <= 1e-9, "{point}");
+    }
+
+    /// The display unit has no say over projected coordinates, whose length
+    /// unit the CRS declares: `m512400,6179900` under a millimetre document is
+    /// not 512 km away in model space.
+    #[test]
+    fn a_map_point_ignores_the_display_unit() {
+        let mut session = session();
+        session.set_georef(Some(georef()));
+        session.set_display_unit(Unit::Millimetre);
+        awaiting_point(&mut session);
+        let point = answered_point(&mut session, "m512400,6179900,45");
+        let expected = georef().model_from_map(DVec3::new(512_400.0, 6_179_900.0, 45.0));
+        assert!(
+            (point - expected).length() <= 1e-9,
+            "a millimetre document moved the survey point: {point}"
+        );
+    }
+
+    /// A relative map input is a *delta*: the typed survey coordinate
+    /// difference, carried through only the linear part of the conversion
+    /// (rotation and scale — never the 1e6-magnitude translation), measured
+    /// from the last point. That is what "one survey metre east of the last
+    /// point" means under a rotated site grid.
+    #[test]
+    fn a_relative_map_point_offsets_from_the_last_point() {
+        let mut session = session();
+        session.set_georef(Some(georef()));
+        awaiting_point(&mut session);
+        let first = answered_point(&mut session, "m512400,6179900,45");
+        session.ask(Prompt::point("End of line"));
+        let second = answered_point(&mut session, "rm1,1,1");
+        // One survey metre per axis from the first point, through the linear
+        // part only: the difference of the two model points the georeference
+        // states, one survey metre apart.
+        let expected = first + georef().model_from_map(DVec3::new(1.0, 1.0, 1.0))
+            - georef().model_from_map(DVec3::ZERO);
+        // 1e-9 rather than tighter: the *assertion* subtracts two
+        // 1e6-magnitude conversions, f64's own cancellation at the round-trip
+        // cost `model_from_map` documents. The resolution under test takes the
+        // small-magnitude path and is far tighter than the check can be.
+        assert!(
+            (second - expected).length() <= 1e-9,
+            "{second} is not one survey metre per axis from {first}"
+        );
+        // The distinguishing property: it moved from the first point by about
+        // a survey metre per axis (length ~sqrt(3) at scale ~1), not an
+        // absolute reading of `1,1,1`.
+        let step = (second - first).length();
+        assert!((step - 3.0_f64.sqrt()).abs() <= 1e-3, "step {step}");
+    }
+
+    /// An `m`-point with no georeference is refused, the refusal names the
+    /// command that supplies one, and the prompt survives for the next input.
+    #[test]
+    fn a_map_point_without_a_georeference_is_refused_naming_sitelocation() {
+        let mut session = session();
+        awaiting_point(&mut session);
+        let reply = input(&mut session, "m512400,6179900");
+        assert_eq!(reply, Reply::Rejected(SessionError::MapWithoutGeoref));
+        let message = SessionError::MapWithoutGeoref.to_string();
+        assert!(
+            message.contains("SiteLocation"),
+            "the refusal must name the command that sets a georeference: {message}"
+        );
+        // Refusing must not have consumed the prompt.
+        assert_eq!(session.mode(), Mode::AwaitingPoint);
+        // And a model-space point still works right after.
+        assert!(close(
+            answered_point(&mut session, "1,2,3"),
+            DVec3::new(1.0, 2.0, 3.0)
+        ));
+    }
+
+    /// The georef is told, never looked up: a session told nothing behaves
+    /// exactly as one whose document carries none, and clearing it refuses
+    /// again — the undo / new-document path the per-event push exists for.
+    #[test]
+    fn the_georef_is_told_and_can_be_withdrawn() {
+        let mut session = session();
+        assert_eq!(session.georef(), None);
+        awaiting_point(&mut session);
+        session.set_georef(Some(georef()));
+        assert!(session.georef().is_some());
+        answered_point(&mut session, "m512400,6179900,45");
+        session.ask(Prompt::point("End of line"));
+        session.set_georef(None);
+        assert_eq!(
+            input(&mut session, "m512400,6179900"),
+            Reply::Rejected(SessionError::MapWithoutGeoref)
+        );
     }
 
     #[test]

@@ -480,6 +480,15 @@ impl App {
         // read it in.
         self.session
             .set_display_unit(self.state.document.display_unit());
+        // The georeference an `m`-prefixed survey coordinate resolves through
+        // (`TOOL-127`), pushed the same way and for the same reason: it is a
+        // `Document` fact, changed by undo, a load, `newDocument` and
+        // `SiteLocation`, and the session is told it on the one path that hands
+        // text to the parser rather than remembering those four sites. `None`
+        // is the honest state and makes the session refuse the `m`-point
+        // naming `SiteLocation`, rather than resolve it against an identity.
+        self.session
+            .set_georef(self.state.document.georef().cloned());
 
         // Copied out before the destructure below borrows the app: handles,
         // not the things they name.

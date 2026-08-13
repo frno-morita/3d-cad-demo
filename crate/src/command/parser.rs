@@ -69,6 +69,12 @@ use std::fmt;
 ///
 /// Defaults to [`Frame::Cplane`]: with no construction plane set, the CPlane is
 /// world, so an unprefixed point means the same thing either way.
+///
+/// [`Frame::Map`] is the projected CRS the document's georeference names — a
+/// survey coordinate typed at a point prompt (`TOOL-127`). Its resolution is
+/// the session's, through `MapConversion::model_from_map`; this layer records
+/// it and never converts, for the module header's reason: the georeference is
+/// document state, and this layer sees no document.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Frame {
     /// The active construction plane. Prefix: none.
@@ -76,6 +82,14 @@ pub enum Frame {
     Cplane,
     /// World axes, overriding any active CPlane. Prefix: `w`.
     World,
+    /// The projected CRS the document georeference names. Prefix: `m`.
+    ///
+    /// Reserved by `F7b`, added by `TOOL-127`. A point only — polar input
+    /// carrying this frame is refused at the session: `m5<45` has no agreed
+    /// meaning (is the distance projected or model? the angle from grid east
+    /// or the rotated site X?), and refusing it now is the additive direction
+    /// (**D12**).
+    Map,
 }
 
 /// Whether the coordinates are measured from the frame origin or from the last
@@ -248,8 +262,10 @@ pub enum ParseError {
         /// What was typed.
         text: String,
     },
-    /// A leading character that is reserved for a future syntax. Currently only
-    /// `@`; see the module docs.
+    /// A leading character that is reserved for a future syntax. Currently
+    /// `@` (AutoCAD's relative spelling) and `m<...>` (polar in the projected
+    /// frame, which has no agreed meaning — see [`Frame::Map`]); see the
+    /// module docs.
     ReservedPrefix {
         /// The reserved character.
         prefix: char,
@@ -272,7 +288,7 @@ impl fmt::Display for ParseError {
             Self::MissingOptionKey => f.write_str("`=` needs an option name before it"),
             Self::NotAWord { text } => write!(f, "`{text}` is not a valid name"),
             Self::ReservedPrefix { prefix } => {
-                write!(f, "`{prefix}` is reserved; use `r` for a relative point")
+                write!(f, "`{prefix}` is reserved and has no agreed meaning yet")
             }
         }
     }
@@ -417,10 +433,14 @@ fn parse_option(key: &str, value: &str) -> Result<ParsedInput, ParseError> {
     })
 }
 
-/// Strip `r` and `w`, in either order, at most one of each. Case-insensitive.
+/// Strip `r`, `w` and `m`, in any order, at most one of each. Case-insensitive.
 ///
-/// Both may apply at once: `rw5,0` is "5 m along world X from the last point",
-/// which is a different point from `r5,0` whenever a CPlane is active.
+/// `r` composes with the frame prefixes: `rw5,0` is "5 m along world X from
+/// the last point", and `rm512400,6179900` is that survey point *from the last
+/// one* — a different point whenever a CPlane is active or the georeference
+/// rotates the site. The two frame prefixes are mutually exclusive: `wm` and
+/// `mw` consume one and leave the other for the numeric read to refuse,
+/// because "world map coordinates" names no frame at all.
 fn take_prefixes(text: &str) -> (&str, Frame, Origin) {
     let (mut frame, mut origin) = (Frame::default(), Origin::default());
     let mut body = text;
@@ -435,6 +455,10 @@ fn take_prefixes(text: &str) -> (&str, Frame, Origin) {
             }
             'w' | 'W' if frame == Frame::Cplane => {
                 frame = Frame::World;
+                body = rest;
+            }
+            'm' | 'M' if frame == Frame::Cplane => {
+                frame = Frame::Map;
                 body = rest;
             }
             _ => break,
@@ -454,6 +478,13 @@ fn looks_numeric(text: &str) -> bool {
 
 fn parse_numeric(body: &str, frame: Frame, origin: Origin) -> Result<ParsedInput, ParseError> {
     if let Some((distance, angle)) = body.split_once('<') {
+        // `m5<45` is refused rather than guessed at: a polar input in the
+        // projected frame has no agreed meaning — is the distance projected or
+        // model, the angle from grid east or the rotated site X? Refusing is
+        // the additive direction (D12); accepting locks one reading in.
+        if frame == Frame::Map {
+            return Err(ParseError::ReservedPrefix { prefix: 'm' });
+        }
         // A plain `number`, not a `length_number`: the angle is in degrees by
         // grammar, so a length suffix on it is a typo to refuse, not a
         // conversion to guess at.
@@ -722,6 +753,11 @@ mod tests {
             ("rw5,0", Frame::World, Origin::Relative),
             ("wr5,0", Frame::World, Origin::Relative),
             ("Wr5,0", Frame::World, Origin::Relative),
+            ("m5,0", Frame::Map, Origin::Absolute),
+            ("M5,0", Frame::Map, Origin::Absolute),
+            ("rm5,0", Frame::Map, Origin::Relative),
+            ("mr5,0", Frame::Map, Origin::Relative),
+            ("Rm5,0", Frame::Map, Origin::Relative),
         ];
         for (text, frame, origin) in cases {
             let (coords, got_frame, got_origin) = point(text);
@@ -733,7 +769,8 @@ mod tests {
     #[test]
     fn a_prefix_is_only_a_prefix_when_something_numeric_follows_it() {
         // The regression this guards: consuming `r` unconditionally turns every
-        // command starting with R or W into a malformed coordinate.
+        // command starting with R or W into a malformed coordinate. `m` joins
+        // them, and `Move` is the command name that must not be eaten.
         for text in [
             "Rotate3D",
             "r",
@@ -743,6 +780,11 @@ mod tests {
             "Rectangle",
             "Wireframe",
             "rw",
+            "Move",
+            "m",
+            "M",
+            "rm",
+            "mr",
         ] {
             assert_eq!(
                 parse(text),
@@ -760,6 +802,20 @@ mod tests {
             parse("rr5,0"),
             Err(ParseError::NotANumber { .. } | ParseError::NotAWord { .. })
         ));
+    }
+
+    #[test]
+    fn the_two_frame_prefixes_do_not_compose() {
+        // `wm` and `mw` consume one frame prefix and leave the other for the
+        // numeric read to choke on: "world map coordinates" names no frame,
+        // and refusing it keeps both prefixes unambiguous.
+        for text in ["wm5,0", "mw5,0"] {
+            assert!(
+                matches!(parse(text), Err(ParseError::NotANumber { .. })),
+                "`{text}` -> {:?}",
+                parse(text)
+            );
+        }
     }
 
     // -- polar -------------------------------------------------------------
@@ -803,6 +859,28 @@ mod tests {
             panic!("expected polar, got {parsed:?}");
         };
         assert_eq!(origin, Origin::Relative);
+    }
+
+    #[test]
+    fn polar_in_the_map_frame_is_refused_and_reserved() {
+        // `m5<45` has no agreed meaning — projected distance or model, angle
+        // from grid east or site X — so it is refused now, which is the
+        // direction that can be widened later without breaking an input (D12).
+        for text in ["m5<45", "rm5<45", "m<45"] {
+            assert_eq!(
+                parse(text),
+                Err(ParseError::ReservedPrefix { prefix: 'm' }),
+                "`{text}`"
+            );
+        }
+        // And the world frame's polar is untouched by the reservation.
+        assert!(matches!(
+            parse("w5<45"),
+            Ok(ParsedInput::Polar {
+                frame: Frame::World,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1090,9 +1168,22 @@ mod tests {
     }
 
     #[test]
+    fn the_map_frame_prefix_stays_lexical() {
+        // The prefix is recorded, never resolved here: `m512400,6179900` lexes
+        // as a point whose components carry the typed magnitudes untouched —
+        // the georeference that turns them into a model point is document
+        // state, and this layer must not see one (module header).
+        let (coords, frame, origin) = point_lengths("m512400,6179900,42.5");
+        assert_eq!(coords.map(Length::magnitude), [512400.0, 6179900.0, 42.5]);
+        assert_eq!((frame, origin), (Frame::Map, Origin::Absolute));
+    }
+
+    #[test]
     fn unit_abbreviations_alone_are_still_words() {
         // `mm` must stay available as a command name or keyword: only a number
-        // makes the letters after it a suffix.
+        // makes the letters after it a suffix. `m` is also the map prefix, and
+        // the same rule covers it: alone it is a word, only a number makes it
+        // a prefix.
         for text in ["m", "mm", "cm", "km", "in", "ft"] {
             assert_eq!(
                 parse(text),
@@ -1281,6 +1372,10 @@ mod tests {
             "l",
             "r",
             "w",
+            "m",
+            "Move",
+            "rm",
+            "mr",
             "Rotate3D",
             "_Line",
             "Trim2",
@@ -1288,6 +1383,7 @@ mod tests {
             " ",
             "5",
             "r5",
+            "m5",
             "1,2",
             "a b",
             "H=1",

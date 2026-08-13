@@ -1,4 +1,4 @@
-### TOOL-127 — typed map-space point input, reserved by F7b
+### TOOL-127 — typed map-space point input, reserved by F7b … done 2026-08-13
 
 Filed 2026-08-13 by `skyglow.20260813-093507-057` from `F7b`, whose brief made
 map-space *input* one of two design questions to settle deliberately. This row

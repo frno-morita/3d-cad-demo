@@ -70,6 +70,7 @@ use glam::{DVec2, DVec3};
 use crate::camera::{OrbitCamera, Ray};
 use crate::command::constraint::Constraints;
 use crate::command::history::Snapshot;
+use crate::command::parser::Frame;
 use crate::cplane::CPlane;
 use crate::kernel::geom::ray::ray_plane;
 use crate::kernel::tol::{unit, Tolerance};
@@ -603,6 +604,46 @@ impl Readout {
     /// angle being no kind of length.
     pub const fn angle(&self) -> Option<f64> {
         self.angle
+    }
+}
+
+/// The frame a point was typed in, so the status bar can confirm an input in
+/// the numbers the user is typing (`TOOL-127`).
+///
+/// A sibling of [`Readout`], not a field on it: the readout measures the
+/// *pointer's* point in flight, which lives in the CPlane frame by
+/// construction — the keyboard's frame only exists once the user types, and a
+/// `typed_frame: Frame::Cplane` default parked on every pointer move would
+/// state "construction plane" while the bar has no typed input to confirm.
+/// This is populated at the keystroke, from the [`Frame`] the parser records,
+/// and crosses at `wasm_api/pointer.rs` beside the readout.
+///
+/// The point is `1.9`'s own: a readout that disagrees with the keyboard
+/// confirms the wrong pick. Typing `m512400,6179900` while the bar reads the
+/// numbers out as CPlane millimetres would state a confidently wrong point —
+/// so the bar that shows the typed input shows its frame beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypedReadout {
+    /// The frame the typed coordinates resolve in.
+    frame: Frame,
+}
+
+impl TypedReadout {
+    /// State the frame a point was typed in.
+    pub const fn typed(frame: Frame) -> Self {
+        Self { frame }
+    }
+
+    /// The frame the keyboard is resolving against.
+    pub const fn frame(&self) -> Frame {
+        self.frame
+    }
+
+    /// Whether the typed point is a survey coordinate — the case the bar most
+    /// needs to flag, its numbers being a different magnitude band from every
+    /// other frame's.
+    pub const fn is_map(&self) -> bool {
+        matches!(self.frame, Frame::Map)
     }
 }
 
@@ -1449,6 +1490,21 @@ mod tests {
         assert_eq!(readout.position(), DVec3::new(1.0, 2.0, 3.0));
         assert_eq!(readout.distance(), None);
         assert_eq!(readout.angle(), None);
+    }
+
+    /// The typed readout states the frame the keyboard resolves against, and
+    /// flags a survey coordinate — the one frame whose numbers sit in a
+    /// different magnitude band from every other, and the case the status bar
+    /// most needs to confirm in the numbers being typed (`1.9`'s reason).
+    #[test]
+    fn the_typed_readout_states_the_typed_frame() {
+        assert_eq!(TypedReadout::typed(Frame::Cplane).frame(), Frame::Cplane);
+        assert_eq!(TypedReadout::typed(Frame::World).frame(), Frame::World);
+        assert!(!TypedReadout::typed(Frame::World).is_map());
+
+        let map = TypedReadout::typed(Frame::Map);
+        assert_eq!(map.frame(), Frame::Map);
+        assert!(map.is_map(), "a survey coordinate is the case to flag");
     }
 
     /// A ratio that is not finite and positive is refused and the previous one
