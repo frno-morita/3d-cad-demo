@@ -13,8 +13,8 @@ to `origin.z` — a grid with `origin.z != 0` (any DEM tile at altitude)
 validates 2*origin.z away from the surface that tessellates and measures."
 The three readers disagree in the tree today: `carrier.rs:270–288` documents
 samples as absolute ("`subs` returns `height` as the point's z and never adds
-`origin.z`"); `ops/terrain.rs:281` documents the disagreement and follows
-`subs`; `tess.rs:899–1034` (`grid_point`, the volume fan, `shell_origin`)
+`origin.z`"); `ops/terrain.rs` documents the disagreement and follows
+`subs`; `tess.rs` (`grid_point`, the volume fan, `shell_origin`)
 reads them relative. Latent today because `persist/import/dem.rs`'s
 `into_heightfield` builds with `origin.z = 0` — but the first consumer that
 bakes a vertical datum into the grid origin (TOOL-138's datum resolution may)

@@ -40,8 +40,8 @@ samples as absolute z; `tess::grid_point`, the volume fan and `shell_origin`
 treat them as relative to `origin.z`). `subs` defines the read contract
 unambiguously, so the drape is safe; a volume would not be. It must not build
 the pad or the grading boolean — pad/cut/fill is a phase-sized algorithmic
-commitment (the first non-planar-face boolean, `subtract.rs:570`'s recorded
-boundary) that the user has NOT ordered; the roadmap conversation for it is a
+commitment (the first non-planar-face boolean — `ops/subtract.rs`'s recorded
+`NonPlanarFace` boundary) that the user has NOT ordered; the roadmap conversation for it is a
 Phase 6b insertion, and this row leaves it entirely alone. And it must not
 reach past its deps: a Site must exist (F9d) and the projection seam must
 exist (TOOL-141), so this row claims neither.
