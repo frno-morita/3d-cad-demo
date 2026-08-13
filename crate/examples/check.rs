@@ -355,11 +355,8 @@ fn findings(file: &DocumentFile) -> Vec<String> {
     let snapshot = &file.snapshot;
     let mut out = Vec::new();
 
-    // `ModelIssue` has no `Display` — every variant is an element id and a
-    // sentence's worth of meaning in its name, so `Debug` is the whole of what
-    // can be printed from outside the crate today.
     for issue in snapshot.document.validate() {
-        out.push(format!("model: {issue:?}"));
+        out.push(format!("model: {issue}"));
     }
 
     let tolerance = *snapshot.document.tolerance();

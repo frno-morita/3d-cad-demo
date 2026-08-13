@@ -527,7 +527,7 @@ impl fmt::Display for LoadError {
                  loading it would mint a duplicate name"
             ),
             Self::InvalidDocument(issue) => {
-                write!(f, "the document is inconsistent: {issue:?}")
+                write!(f, "the document is inconsistent: {issue}")
             }
             Self::InvalidTopology { solid } => write!(
                 f,

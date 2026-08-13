@@ -32,6 +32,7 @@
 //!    the kind of invariant that survives review and then quietly breaks.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use glam::DVec3;
 
@@ -612,6 +613,70 @@ pub enum ModelIssue {
         /// The opening voiding more than one element.
         opening: ElementId,
     },
+}
+
+/// An element as it appears in a human-facing report: its arena handle, not a
+/// raw `EntityId { index, generation }` dump. Matches the kernel's
+/// [`EntityRef`](crate::kernel::topo::validate::EntityRef) — `3v0`, not
+/// `EntityId { index: 3, generation: 0 }`.
+fn element(id: ElementId) -> String {
+    let e = id.entity();
+    format!("element {}v{}", e.index(), e.generation())
+}
+
+/// The sentence each variant has been writing by hand at every caller.
+///
+/// House style ([`GeometryError`](super::element::GeometryError) documents it):
+/// lower case, no trailing stop, so a caller may embed the report in a longer
+/// sentence of its own — `persist`'s `"the document is inconsistent: …"` does
+/// exactly that. Every id prints through [`element`], so a report never shows a
+/// user the arena's internals. The element's *class* is not knowable here —
+/// every variant exists because that element is absent, dangling or illegal —
+/// so the class names below are the variant's own, which is the class the
+/// report's reader is looking for.
+impl fmt::Display for ModelIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DanglingLevel(id) => {
+                write!(
+                    f,
+                    "{} references a level that is not in the document",
+                    element(*id)
+                )
+            }
+            Self::DanglingHost(id) => write!(
+                f,
+                "opening {} has a host that is not in the document",
+                element(*id)
+            ),
+            Self::DanglingOpening(id) => write!(
+                f,
+                "a host lists opening {}, which is not in the document",
+                element(*id)
+            ),
+            Self::AsymmetricVoid { host, opening } => write!(
+                f,
+                "host {} and opening {} disagree: one names the other, but not both",
+                element(*host),
+                element(*opening)
+            ),
+            Self::IllegalVoid { host, opening } => write!(
+                f,
+                "{} cannot host a void, or {} is not an opening",
+                element(*host),
+                element(*opening)
+            ),
+            Self::DuplicateOpening(id) => {
+                write!(f, "a host lists opening {} more than once", element(*id))
+            }
+            Self::ExcessHost { host, opening } => write!(
+                f,
+                "opening {} voids more than one element; {} is a host beyond the first",
+                element(*opening),
+                element(*host)
+            ),
+        }
+    }
 }
 
 /// The semantic model of one building project.
@@ -3206,6 +3271,66 @@ mod tests {
             "the first is the one every reader sees; the rest are what it hides"
         );
         assert_eq!(Limit::Any.excess(&[a, b, c]), []);
+    }
+
+    // -- issue reporting (`TOOL-112`) -------------------------------------------
+
+    /// Every variant prints a sentence a user can act on: the class the reader
+    /// is looking for, the arena handle as `index`v`generation` (the kernel's
+    /// `EntityRef` shape), and never the raw `EntityId { .. }` dump `Debug`
+    /// produced — the failure this test names is the one
+    /// `persist::LoadError::InvalidDocument` shipped to a user.
+    #[test]
+    fn every_issue_names_an_element_in_words_not_an_arena_dump() {
+        let mut document = Document::new();
+        let host = document.add_element(ElementClass::Wall);
+        let opening = document.add_element(ElementClass::Opening);
+        let issues = [
+            ModelIssue::DanglingLevel(host),
+            ModelIssue::DanglingHost(opening),
+            ModelIssue::DanglingOpening(opening),
+            ModelIssue::AsymmetricVoid { host, opening },
+            ModelIssue::IllegalVoid { host, opening },
+            ModelIssue::DuplicateOpening(opening),
+            ModelIssue::ExcessHost { host, opening },
+        ];
+
+        for issue in issues {
+            let text = issue.to_string();
+            assert!(
+                !text.contains("EntityId") && !text.contains("index:"),
+                "{issue:?} prints the arena's internals: {text}"
+            );
+            assert!(
+                text.chars().next().is_some_and(char::is_lowercase),
+                "house style is lower case, so a caller can embed it: {text}"
+            );
+        }
+
+        // The handle is how the reader finds the element; the class words are
+        // what the variant knows. Both belong in the report.
+        assert_eq!(
+            ModelIssue::DanglingLevel(host).to_string(),
+            format!(
+                "{} references a level that is not in the document",
+                element(host)
+            )
+        );
+        assert_eq!(
+            ModelIssue::DanglingHost(opening).to_string(),
+            format!(
+                "opening {} has a host that is not in the document",
+                element(opening)
+            )
+        );
+        assert_eq!(
+            ModelIssue::ExcessHost { host, opening }.to_string(),
+            format!(
+                "opening {} voids more than one element; {} is a host beyond the first",
+                element(opening),
+                element(host)
+            )
+        );
     }
 
     // -- drawn curves (`3.5`) --------------------------------------------------

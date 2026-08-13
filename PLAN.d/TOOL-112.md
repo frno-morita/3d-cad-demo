@@ -1,4 +1,4 @@
-### TOOL-112 — ModelIssue implements Display for human-readable error reporting
+### TOOL-112 — ModelIssue implements Display for human-readable error reporting — done 2026-08-13
 
 **Evidence.**
 `crate/src/model/document.rs` `ModelIssue` derives `Debug` but not `Display`. Two callers print it at humans:
