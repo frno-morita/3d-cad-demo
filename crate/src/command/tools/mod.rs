@@ -497,6 +497,21 @@ pub enum ToolError {
         /// loud.
         candidates: Vec<String>,
     },
+    /// `CPlane Save Name=` asked for a name a **level** already holds. Task
+    /// `5.5`.
+    ///
+    /// Refused by name, and refused at the verb rather than at
+    /// [`Document::store_frame`](crate::model::Document::store_frame), which is
+    /// where D85 puts the split: [`Document::named_frames`](crate::model::Document::named_frames)
+    /// lists the levels first, so a stored frame under a level's name would be
+    /// *listed* while every lookup resolved to the level — a silent shadow at
+    /// the model, a sentence at the command. A name another *stored* frame
+    /// holds is not this error: storing over it is a replacement, which is how
+    /// "save over Section A" reads.
+    FrameNameIsALevel {
+        /// The name that is already a level's.
+        name: String,
+    },
     /// An elevation that moves the construction plane's origin off the end of
     /// f64. Task `5.1`.
     ///
@@ -625,6 +640,10 @@ impl fmt::Display for ToolError {
                     false => write!(f, "no CPlane called {typed}; {known}"),
                 }
             }
+            Self::FrameNameIsALevel { name } => write!(
+                f,
+                "{name} is a level, and a level always wins its own name; pick another"
+            ),
             Self::ElevationOutOfRange { height } => write!(
                 f,
                 "a CPlane {height} m from this one has no origin a coordinate can hold"

@@ -1761,8 +1761,9 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
 - [x] `5.3` Grid follows the CPlane: transform the ground quad, which already
       occupies object slot 0 (`crate-wasm/src/renderer.rs#fn new`) (2026-08-12)
 - [x] `5.4` Toolbar CPlane indicator + named-CPlane dropdown (2026-08-12)
-- [ ] `5.5` The verb that **stores** a named CPlane: `TOOL-106` built the map,
+- [x] `5.5` The verb that **stores** a named CPlane: `TOOL-106` built the map,
       the codec and the lookup, and nothing in the app can put a frame into it
+      (2026-08-13)
 
 > Sequencing note: `CPlane` is defined in Phase 0 (0.2/0.6) and threaded through
 > Phase 3 tools. Hardcoding `z = 0` means rewriting all six tools.

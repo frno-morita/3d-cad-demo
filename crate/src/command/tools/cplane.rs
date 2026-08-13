@@ -8,21 +8,38 @@
 //! had no caller outside its own tests. This tool is that caller, through the
 //! runner.
 //!
-//! # The five verbs
+//! # The six verbs
 //!
-//! | Keyword | What it sets | Built by |
+//! | Keyword | What it does | Built by |
 //! | --- | --- | --- |
-//! | `World` | the world XY frame | [`CPlane::world`] |
-//! | `ThreePoint` | origin, X direction, and the side Y falls on | [`CPlane::from_three_points`] |
-//! | `Object` | the frame the selected object is defined in | its [`Placement`](crate::model::Placement) |
-//! | `Elevation` | this plane, shifted along its own normal | [`CPlane::elevate`] |
-//! | `Named` | a frame the document knows by name | [`Document::frame_named`](crate::model::Document::frame_named) |
+//! | `World` | sets the world XY frame | [`CPlane::world`] |
+//! | `ThreePoint` | sets a frame from origin, X direction, and the side Y falls on | [`CPlane::from_three_points`] |
+//! | `Object` | sets the frame the selected object is defined in | its [`Placement`](crate::model::Placement) |
+//! | `Elevation` | sets this plane, shifted along its own normal | [`CPlane::elevate`] |
+//! | `Named` | sets a frame the document knows by name | [`Document::frame_named`](crate::model::Document::frame_named) |
+//! | `Save` | **stores** the frame this run built — or the active plane when none — under `Name=` | [`Document::store_frame`](crate::model::Document::store_frame) |
 //!
-//! Five and no more, which is `AGENTS.md` invariant 8 applied to syntax:
+//! Six and no more, which is `AGENTS.md` invariant 8 applied to syntax:
 //! accepting a form later is backwards-compatible and withdrawing one is not.
 //! `Previous`, `Surface`, `View` and Rhino's rotation verbs are each additive —
 //! a keyword here and an arm in `CPlaneTool::frame` — and none of them is what
 //! this row is for.
+//!
+//! **`Save` is `5.5`'s addition, the producer `TOOL-106`'s store was built
+//! for** — until this verb nothing in the app could put a frame into
+//! [`Document::store_frame`], so the only named frames a user could reach were
+//! the levels, which is the gap D83 named when it declined a store "nothing can
+//! create". It stores **the plane the tool just described** — `CPlane
+//! ThreePoint` … picks … `Save Name=Section A` keeps that section — and, when
+//! this run described none, the **active** plane instead, so `CPlane Save
+//! Name=…` alone keeps the plane the toolbar shows. Storing a frame is
+//! **document** state, inside the undo [`Snapshot`](crate::command::history::Snapshot)
+//! with everything else `Document::store_frame` holds, so this verb reports
+//! [`Effect::Model`] where the other five report [`Effect::Context`]; a name a
+//! **level** already holds is refused by name, because `named_frames` lists
+//! levels first and the stored frame would be shadowed on lookup — and a name
+//! another *stored* frame holds is a replacement, which is how "save over
+//! Section A" reads.
 //!
 //! **`ThreePoint`, not Rhino's `3Point`**, for the reason
 //! [`Circle`](super::Circle) gives: a bare word may not begin with a digit
@@ -39,10 +56,14 @@
 //!
 //! # What it deliberately does not do
 //!
-//! - **It is not undoable, and that is D38's decision, not an omission.** The
-//!   session's CPlane is outside the undo ring, so this tool reports
-//!   [`Effect::Context`] and the runner takes no record — a `Ctrl+Z` after
-//!   `CPlane World` undoes whatever was drawn *before* it, not the plane change.
+//! - **Setting a plane is not undoable, and that is D38's decision, not an
+//!   omission.** The session's CPlane is outside the undo ring, so the five
+//!   verbs that set it report [`Effect::Context`] and the runner takes no
+//!   record — a `Ctrl+Z` after `CPlane World` undoes whatever was drawn
+//!   *before* it, not the plane change. **`Save` is the exception that proves
+//!   the split:** a stored frame is *document* state, not session context, so
+//!   it reports [`Effect::Model`] and a `Ctrl+Z` withdraws the stored frame —
+//!   while the active plane stays exactly where it was, which is also D38.
 //! - **Nothing is drawn.** A CPlane you can set but cannot see is the correct
 //!   output of this row: `5.3` makes the grid follow it and `5.4` labels it in
 //!   the toolbar. Do not read the absence of a visible change as a broken
@@ -51,6 +72,10 @@
 //!   runs answers a point prompt, it does not select (`wasm_api/pointer.rs`), so
 //!   there is no "pick an object" mode to fall into and guessing a subject is
 //!   worse than refusing.
+//! - **`Save` does not remove.** [`Document::remove_stored_frame`](crate::model::Document::remove_stored_frame)
+//!   exists, but no verb here calls it: `5.5`'s brief leaves removing a stored
+//!   frame explicitly deferred, and a `Remove` keyword is additive when a row
+//!   wants it.
 
 use super::{Effect, Selection, Step, Tool, ToolError, Workspace};
 use crate::command::registry::CommandSpec;
@@ -78,6 +103,14 @@ const ELEVATION: &str = "Elevation";
 /// The keyword that restores a frame the document knows by name.
 const NAMED: &str = "Named";
 
+/// The keyword that stores a frame under `Name=` so `Named` can restore it.
+///
+/// `5.5`'s addition, and the verb the row's title settles. Rhino's own
+/// `NamedCPlane` panel calls the same act **Save**, so the word reads the way
+/// the rest of the command line does; what it stores is the frame this run
+/// built, or the active plane when the run built none.
+const SAVE: &str = "Save";
+
 /// This command's one option: which named frame `Named` restores.
 ///
 /// `pub(super)` because [`ToolError::UnknownFrame`]'s sentence names it — the
@@ -88,7 +121,7 @@ pub(super) const NAME: &str = "Name";
 /// How many picks `ThreePoint` needs.
 const FRAME_PICKS: usize = 3;
 
-/// Which of the five ways of naming a plane this run is taking.
+/// Which of the six things this command does this run is taking.
 ///
 /// `Unchosen` is the state the opening prompt is asked in, and it is a variant
 /// rather than an `Option<Verb>` because it is what the tool *asks about*: the
@@ -109,6 +142,8 @@ enum Verb {
     Elevation,
     /// `Named`.
     Named,
+    /// `Save` — store a frame under `Name=` rather than set one.
+    Save,
 }
 
 impl Verb {
@@ -125,6 +160,7 @@ impl Verb {
             OBJECT => Some(Self::Object),
             ELEVATION => Some(Self::Elevation),
             NAMED => Some(Self::Named),
+            SAVE => Some(Self::Save),
             _ => None,
         }
     }
@@ -151,8 +187,17 @@ pub struct CPlaneTool {
     picks: Vec<DVec3>,
     /// `Elevation`'s distance along the active plane's normal, in metres.
     height: Option<f64>,
-    /// `Named`'s name, as `Name=` gave it, trimmed.
+    /// `Named`'s name, and the name `Save` stores under, as `Name=` gave it,
+    /// trimmed.
     name: Option<String>,
+    /// The verb `Save` replaced, when it replaced one. `CPlane ThreePoint`
+    /// … picks … `Save Name=Section A` stores the frame the *picks* described,
+    /// and this is what remembers there were picks to describe one: `advance`
+    /// overwrites `verb` on every keyword, so without it the prior verb's
+    /// answer is unrecoverable at commit. `None` until a keyword overwrites a
+    /// frame-describing verb; never `Save` itself, which is what makes the
+    /// re-query in `described` total rather than recursive.
+    prior: Option<Verb>,
     /// `Object`'s subject: the anchor of the selection this run started with —
     /// the object most recently picked, which is where the gumball sits
     /// (`wasm_api/pointer.rs#selected_elements` yields anchor first). Naming the
@@ -182,7 +227,8 @@ impl CPlaneTool {
                     .keyword(THREE_POINT)
                     .keyword(OBJECT)
                     .keyword(ELEVATION)
-                    .keyword(NAMED),
+                    .keyword(NAMED)
+                    .keyword(SAVE),
             ),
             Verb::ThreePoint => match self.picks.len() {
                 0 => Step::Ask(Prompt::point("Origin of CPlane")),
@@ -199,20 +245,40 @@ impl CPlaneTool {
                 None => Step::Ask(Prompt::number("Elevation")),
                 Some(_) => Step::Commit,
             },
-            Verb::World | Verb::Object | Verb::Named => Step::Commit,
+            Verb::World | Verb::Object | Verb::Named | Verb::Save => Step::Commit,
         }
     }
 
     /// The frame this run describes, or `None` when the command ended before it
-    /// described one.
+    /// described one — or when it never meant to set one, which is `Save`.
     ///
     /// Split out of [`Tool::commit`] so that every verb's refusal is written
     /// beside its construction: each arm names the one thing that can go wrong
     /// with it, and the `None`s are all "Enter at a prompt", which is Rhino's
     /// way of ending a command and not an error.
-    fn frame(&self, workspace: &Workspace<'_>) -> Result<Option<CPlane>, ToolError> {
-        match self.verb {
-            Verb::Unchosen => Ok(None),
+    ///
+    /// `described` rather than `frame` since `5.5`: `Save`'s arm *writes* a
+    /// frame — into [`Document::store_frame`] — where the other five produce
+    /// one for the session, so the old name would have had "the frame this run
+    /// describes" answer a verb whose whole point is that the session's plane
+    /// stays where it was.
+    ///
+    /// `prior` is the verb this run described a frame for *before* `Save`
+    /// overwrote it, when there was one — see [`Tool::commit`], the only
+    /// caller that passes `Some`. A parameter rather than a re-entrant call on
+    /// `self.verb`, so the query stays a pure read of the tool's fields and
+    /// "the verb `Save` replaced" can never itself be `Save` — which is what
+    /// makes the match total rather than recursive.
+    fn described(
+        &self,
+        workspace: &Workspace<'_>,
+        prior: Option<Verb>,
+    ) -> Result<Option<CPlane>, ToolError> {
+        match prior.unwrap_or(self.verb) {
+            // `Save` here would mean a prior verb WAS `Save` — impossible by
+            // construction, since `advance` records a prior verb only when
+            // `Save` overwrites a frame-describing one.
+            Verb::Unchosen | Verb::Save => Ok(None),
             Verb::World => Ok(Some(CPlane::world())),
             Verb::ThreePoint => {
                 let &[origin, along_x, side, ..] = self.picks.as_slice() else {
@@ -329,6 +395,16 @@ impl Tool for CPlaneTool {
             // `Name=Level 2` followed by `World` mean `World`.
             Answer::Keyword(keyword) => {
                 if let Some(verb) = Verb::from_keyword(keyword) {
+                    // `Save` overwrites a verb that may already have described
+                    // a frame — `CPlane ThreePoint … picks … Save` — and the
+                    // store keeps THAT frame, so the verb it replaced is
+                    // recorded before it is gone. Once a prior verb exists it
+                    // is not overwritten again: `ThreePoint … Save … World`
+                    // still stores the three-point frame, the first
+                    // description being the one the picks went into.
+                    if verb == Verb::Save && self.prior.is_none() {
+                        self.prior = Some(self.verb);
+                    }
                     self.verb = verb;
                 }
             }
@@ -346,15 +422,22 @@ impl Tool for CPlaneTool {
         self.next_step()
     }
 
-    /// `Name=<name>` — the frame `Named` restores.
+    /// `Name=<name>` — what `Named` restores, and what `Save` stores under.
     ///
-    /// **Naming a frame also asks for it**, when no verb has been chosen yet, so
-    /// `CPlane` then `Name=Level 2` then Enter is the whole command. A bare
-    /// `Name=` (or one that is all blanks) is "you choose" rather than a name
-    /// nobody can type — the reading `ElementOptions` gives a bare `Level=` and
-    /// `App::new_level_name` gives a bare `Name=` — so it selects the verb and
-    /// leaves the name unset, and the refusal that follows lists what the
-    /// document does know.
+    /// **Naming a frame, with no verb chosen yet, asks to STORE under that
+    /// name**, so `CPlane` then `Name=Section A` then Enter keeps the active
+    /// plane. Until `5.5` this asked to *restore* instead, because restore was
+    /// the only thing a name could mean; that reading now goes through `Named`
+    /// (`CPlane Named Name=Level 2`), which the same option still serves. The
+    /// direction took the command's one option with it — there is no
+    /// `SaveName=` to grow beside it — and it is the direction Rhino's
+    /// `NamedCPlane` panel points, where the box a name is typed into is the
+    /// one its **Save** button reads. A bare `Name=` (or one that is all
+    /// blanks) is "you choose" rather than a name nobody can type — the
+    /// reading `ElementOptions` gives a bare `Level=` and `App::new_level_name`
+    /// gives a bare `Name=` — so it selects the verb and leaves the name
+    /// unset, and `Save` then stores nothing, the way every unfinished verb
+    /// sets nothing.
     fn set_option(&mut self, key: &str, value: Option<&str>) {
         if key != NAME {
             return;
@@ -364,7 +447,7 @@ impl Tool for CPlaneTool {
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
         if self.verb == Verb::Unchosen {
-            self.verb = Verb::Named;
+            self.verb = Verb::Save;
         }
     }
 
@@ -381,7 +464,49 @@ impl Tool for CPlaneTool {
     }
 
     fn commit(&mut self, workspace: &mut Workspace<'_>) -> Result<Effect, ToolError> {
-        let Some(frame) = self.frame(workspace)? else {
+        if self.verb == Verb::Save {
+            // No name at all is an unfinished command, not a store under an
+            // empty name: it ends as `Nothing`, the way Enter at any other
+            // verb's prompt does. Checked first, because an empty `typed`
+            // collides with nothing and would otherwise read as "store the
+            // active plane under nothing".
+            let Some(name) = self.name.clone() else {
+                return Ok(Effect::Nothing);
+            };
+            // A name a LEVEL holds is refused, by name: `named_frames` lists
+            // the levels first, so a stored frame under the same name would
+            // sit in the dropdown while every lookup resolved to the level —
+            // a shadow the user has no way to see, let alone fix (D85 puts the
+            // refusal here deliberately: at the model it would be a silent
+            // drop, at the verb it is a sentence). A name another *stored*
+            // frame holds is a replacement, not a collision: `store_frame`
+            // hands back what it displaced, which is how "save over Section A"
+            // reads.
+            if workspace
+                .state
+                .document
+                .levels()
+                .any(|(_, level)| level.name() == name.as_str())
+            {
+                return Err(ToolError::FrameNameIsALevel { name });
+            }
+            // The frame this run described before `Save` was chosen, when it
+            // described one (`CPlane ThreePoint … Save Name=Section A` keeps
+            // the section); the ACTIVE plane `set_context` handed over when it
+            // did not — the user is looking at it, and "save" keeps what is on
+            // screen.
+            let frame = self
+                .described(workspace, self.prior)?
+                .unwrap_or(self.active);
+            // Storing is a document edit: the named frames live inside the
+            // undo Snapshot (D83/D85), so this goes through the ordinary
+            // `&mut Document` the workspace hands every other tool — and
+            // reports `Model`, where the five verbs that move the session's
+            // plane report `Context` (D38's split, stated at `Effect`).
+            workspace.state.document.store_frame(name, frame);
+            return Ok(Effect::Model);
+        }
+        let Some(frame) = self.described(workspace, None)? else {
             // Enter before the plane is described ends the command with the
             // plane unchanged, which is Rhino's behaviour and not an error to
             // report.
@@ -468,9 +593,9 @@ mod tests {
     }
 
     /// The command, its option and every verb it offers — the list D12 makes
-    /// binding, so a sixth keyword is a deliberate act rather than a slip.
+    /// binding, so a seventh keyword is a deliberate act rather than a slip.
     #[test]
-    fn it_answers_to_the_rhino_name_and_offers_five_verbs() {
+    fn it_answers_to_the_rhino_name_and_offers_six_verbs() {
         let spec = CPlaneTool::spec();
         assert_eq!(spec.name(), "CPlane");
         assert_eq!(spec.options(), [NAME]);
@@ -482,7 +607,7 @@ mod tests {
         assert_eq!(prompt.expect(), Expect::Keyword);
         assert_eq!(
             prompt.keywords(),
-            [WORLD, THREE_POINT, OBJECT, ELEVATION, NAMED]
+            [WORLD, THREE_POINT, OBJECT, ELEVATION, NAMED, SAVE]
         );
         assert_eq!(
             prompt.default_keyword(),
@@ -756,29 +881,13 @@ mod tests {
     fn named_restores_a_frame_the_document_knows() {
         let mut bench = Bench::default().with_level("Level 2", 3.25);
         let mut tool = CPlaneTool::default();
+        tool.advance(&keyword(NAMED));
         tool.set_option(NAME, Some("Level 2"));
 
         assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Context));
         assert_eq!(
             tool.context().map(|frame| frame.origin()),
             Some(DVec3::new(0.0, 0.0, 3.25))
-        );
-    }
-
-    /// Naming a frame asks for it: `CPlane` `Name=…` Enter is the whole command,
-    /// and the keyword is still what wins when both are given.
-    #[test]
-    fn a_name_chooses_the_verb_and_a_keyword_overrides_it() {
-        let mut tool = CPlaneTool::default();
-        tool.set_option(NAME, Some("Level 2"));
-        assert_eq!(tool.verb, Verb::Named);
-        assert_eq!(tool.next_step(), Step::Commit);
-
-        tool.advance(&keyword(WORLD));
-        assert_eq!(
-            tool.verb,
-            Verb::World,
-            "the keyword is the later instruction"
         );
     }
 
@@ -829,6 +938,7 @@ mod tests {
     fn a_document_with_no_levels_says_it_has_no_named_frames() {
         let mut bench = Bench::default();
         let mut tool = CPlaneTool::default();
+        tool.advance(&keyword(NAMED));
         tool.set_option(NAME, Some("World"));
 
         let refused = tool.commit(&mut bench.workspace());
@@ -836,6 +946,167 @@ mod tests {
             panic!("expected an unknown-frame refusal, got {refused:?}");
         };
         assert!(error.to_string().contains("no named CPlanes"), "{error}");
+    }
+
+    /// `Save Name=` alone stores the **active** plane — the one the toolbar is
+    /// showing — and reports `Model`, because a stored frame is document state
+    /// inside the undo ring, not session context. The session's own plane does
+    /// not move: saving is not setting.
+    #[test]
+    fn save_stores_the_active_plane_under_the_typed_name() {
+        let mut bench = Bench::default();
+        let mut tool = CPlaneTool::default();
+        tool.set_context(tilted());
+        tool.advance(&keyword(SAVE));
+        tool.set_option(NAME, Some("Section A"));
+
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
+        assert_eq!(
+            bench.state.document.frame_named("Section A"),
+            Some(tilted()),
+            "the store now answers the name"
+        );
+        assert_eq!(tool.context(), None, "the active plane was not re-set");
+    }
+
+    /// The same store reached through `Name=` alone, the way `Named` already
+    /// reads: `CPlane` then `Name=Section A` then Enter must not *restore* the
+    /// name — which the one-option command would otherwise do, asking for a
+    /// frame and being handed the syntax for making one.
+    #[test]
+    fn a_bare_name_stores_the_active_plane_too() {
+        let mut bench = Bench::default();
+        let mut tool = CPlaneTool::default();
+        tool.set_context(tilted());
+        tool.set_option(NAME, Some("Section A"));
+
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
+        assert_eq!(
+            bench.state.document.frame_named("Section A"),
+            Some(tilted())
+        );
+    }
+
+    /// `Save` chosen after another verb keeps THAT verb's plane: `CPlane
+    /// ThreePoint` … picks … `Save Name=Section A` stores the section the
+    /// picks described, which is the verb's whole reason to exist — a section
+    /// plane is exactly a frame no level can hold.
+    #[test]
+    fn save_after_three_point_stores_the_frame_the_picks_described() {
+        let mut bench = Bench::default();
+        let mut tool = CPlaneTool::default();
+        tool.set_context(CPlane::world());
+        tool.advance(&keyword(THREE_POINT));
+        tool.advance(&point(1.0, 1.0, 0.0));
+        tool.advance(&point(1.0, 1.0, 5.0));
+        tool.advance(&point(1.0, 3.0, 0.0));
+        tool.advance(&keyword(SAVE));
+        tool.set_option(NAME, Some("Section A"));
+
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
+        let stored = bench
+            .state
+            .document
+            .frame_named("Section A")
+            .expect("the frame was stored");
+        assert_eq!(stored.origin(), DVec3::new(1.0, 1.0, 0.0));
+        assert_eq!(stored.x_axis(), DVec3::Z, "a vertical section, not a level");
+        assert_eq!(tool.context(), None, "the session's plane was not set");
+    }
+
+    /// A name a **level** holds is refused, by name, and nothing is stored:
+    /// `named_frames` lists levels first, so the stored frame would be
+    /// shadowed on every lookup — invisible in effect while visible in the
+    /// dropdown. The refusal is the sentence; a name another *stored* frame
+    /// holds is a replacement and is NOT this error.
+    #[test]
+    fn save_refuses_a_name_a_level_holds_and_stores_nothing() {
+        let mut bench = Bench::default().with_level("Level 2", 3.25);
+        let mut tool = CPlaneTool::default();
+        tool.set_context(tilted());
+        tool.advance(&keyword(SAVE));
+        tool.set_option(NAME, Some("Level 2"));
+
+        let refused = tool.commit(&mut bench.workspace());
+        assert_eq!(
+            refused,
+            Err(ToolError::FrameNameIsALevel {
+                name: "Level 2".to_string()
+            })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "Level 2 is a level, and a level always wins its own name; pick another"
+        );
+        assert_eq!(
+            bench.state.document.stored_frames().count(),
+            0,
+            "the refusal stored nothing"
+        );
+        assert_eq!(
+            bench.state.document.frame_named("Level 2"),
+            Some(Level::new("Level 2", 3.25).unwrap().frame()),
+            "the name still resolves to the level, unshadowed"
+        );
+    }
+
+    /// Storing over a name another *stored* frame holds is a replacement —
+    /// `store_frame` hands back what it displaced — so "save over Section A"
+    /// is how a stored plane is corrected, and the old frame is gone.
+    #[test]
+    fn save_over_a_stored_name_replaces_it() {
+        let mut bench = Bench::default();
+        bench
+            .state
+            .document
+            .store_frame("Section A", CPlane::world());
+
+        let mut tool = CPlaneTool::default();
+        tool.set_context(tilted());
+        tool.advance(&keyword(SAVE));
+        tool.set_option(NAME, Some("Section A"));
+
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
+        assert_eq!(
+            bench.state.document.frame_named("Section A"),
+            Some(tilted()),
+            "the replacement, not a duplicate and not the old frame"
+        );
+        assert_eq!(bench.state.document.stored_frames().count(), 1);
+    }
+
+    /// `Save` with no name stores nothing and ends with the plane unchanged —
+    /// the same `Effect::Nothing` every other unfinished verb reports. (A name
+    /// a level holds is still refused first: that is a mistake, not an
+    /// omission.)
+    #[test]
+    fn save_with_no_name_stores_nothing() {
+        let mut bench = Bench::default();
+        let mut tool = CPlaneTool::default();
+        tool.set_context(tilted());
+        tool.advance(&keyword(SAVE));
+
+        assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Nothing));
+        assert_eq!(bench.state.document.stored_frames().count(), 0);
+    }
+
+    /// The one thing `5.1`'s shape had to change for: `Name=` typed *first*
+    /// means "store under this name", never "restore this name" — the test
+    /// that pinned the old reading now asserts its replacement. A keyword
+    /// still overrides the option, later instruction winning.
+    #[test]
+    fn a_name_chooses_save_and_a_keyword_overrides_it() {
+        let mut tool = CPlaneTool::default();
+        tool.set_option(NAME, Some("Section A"));
+        assert_eq!(tool.verb, Verb::Save);
+        assert_eq!(tool.next_step(), Step::Commit);
+
+        tool.advance(&keyword(WORLD));
+        assert_eq!(
+            tool.verb,
+            Verb::World,
+            "the keyword is the later instruction"
+        );
     }
 
     /// An answer the tool did not ask for changes nothing and re-asks — the
