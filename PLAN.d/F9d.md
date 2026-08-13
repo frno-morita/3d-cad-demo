@@ -36,6 +36,13 @@ element.
   later `Recipe::heightfield` migration is not foreclosed (D88).
 - A command (`commands.rs`) driving the same flow for the command line,
   consistent with how F7b's SiteLocation asks its questions.
+- The model origin passed to `into_heightfield` comes from
+  `DemGrid::resolve_model_origin` (**TOOL-140**, done 2026-08-13): the
+  document's georef eastings/northings when one exists, re-anchor to the
+  window's SW corner when it does not — and a window placed outside the D8
+  ±1e4 m band refuses (`DemImportError::OutsideModelDomain`), which the
+  import record surfaces, never clamps. See the policy section of
+  `crate/src/persist/import/dem.rs`'s module header.
 - The import *record* the chrome shows — what came in, what datum was assumed,
   what was refused — via the existing import-record shape, never a silent
   partial.

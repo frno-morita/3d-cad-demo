@@ -2584,6 +2584,24 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       misreading — with the reasoning in `classify`'s doc so the absence of
       `Site` in its body reads as a decision, not a gap.
 
+- [x] `TOOL-140` — the model-origin policy for DEM import. **Done
+      2026-08-13** (`keogram.20260813-225945-e08`):
+      `DemGrid::resolve_model_origin` in
+      `crate/src/persist/import/dem.rs#pub fn resolve_model_origin` is the one
+      door every importer walks through before `into_heightfield`: a
+      georeferenced document passes its georef's eastings/northings (the
+      terrain lands where the survey says it is); an ungeoreferenced one
+      re-anchors to the window's own SW corner (the terrain lands at the
+      model origin); and either way the placed window is checked against the
+      D8 ±1e4 m band (`MODEL_DOMAIN_HALF_EXTENT`), refusing typed —
+      `DemImportError::OutsideModelDomain` with the placed extent and the
+      re-anchor fix named — rather than clamping or recentering, because a
+      moved terrain is a wrong terrain and the failure this policy exists
+      against is the silent one. Tiled/LOD terrain is the named D12
+      extension: per-window resolution against one document origin, so the
+      policy scales without re-anchoring. F9d's caller reads the policy from
+      the dem.rs module header and `PLAN.d/F9d.md`.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

@@ -56,6 +56,27 @@
 //!   down from its rim;
 //! - a grid with holes and no fill **refuses** rather than invent terrain.
 //!
+//! ## The model-origin policy: where the terrain lands (`TOOL-140`)
+//!
+//! A DEM arrives in map coordinates (a 658000/6582000 easting/northing); the
+//! model lives relative to a document origin bounded to ±1e4 m (D8).
+//! [`DemGrid::into_heightfield`] takes the origin as a parameter, and the
+//! policy for *choosing* it is the caller's — stated once here, enforced by
+//! [`DemGrid::resolve_model_origin`]:
+//!
+//! - **Georeferenced document**: the origin is the georef's eastings/
+//!   northings, so the terrain lands where the survey says it is.
+//! - **Ungeoreferenced document**: the origin re-anchors to the window's own
+//!   south-west corner, so the terrain lands at the model origin.
+//! - **Never clamped, never recentered**: a moved terrain is a wrong terrain,
+//!   and a window placed outside the ±1e4 m band *refuses*
+//!   ([`DemImportError::OutsideModelDomain`]) with the placed extent named —
+//!   the failure this policy exists against is the silent one.
+//!
+//! Tiled/LOD terrain is the named extension (D12): each window resolves
+//! against the same document origin and is checked independently, so the
+//! policy scales without re-anchoring.
+//!
 //! ## Windows and decimation: a county never crosses the boundary
 //!
 //! A 1–2 m national grid over Stockholm municipality is hundreds of millions
@@ -125,6 +146,15 @@ use std::fmt;
 use glam::{DVec2, DVec3};
 
 use crate::kernel::topo::Heightfield;
+
+/// Half the D8 model domain: model coordinates stay within ±1e4 m of the
+/// document origin (the model-space bullet in `model/georef.rs`'s module
+/// header). Stated here because the import boundary is where a DEM's map
+/// coordinates *become* model coordinates — a terrain window outside this
+/// band silently degrades every kernel tolerance it later meets, and the
+/// refusal for that lives at the boundary, not in the first algorithm to
+/// misbehave.
+pub const MODEL_DOMAIN_HALF_EXTENT: f64 = 1e4;
 
 /// How many lines a valid ESRI ASCII grid header can occupy before its first
 /// sample row: the six known keys in any order. A seventh key-shaped line is
@@ -342,6 +372,75 @@ impl DemGrid {
         Heightfield::new(origin, cell, cell, cols, rows, z)
             .ok_or(DemImportError::DegenerateGrid { cols, rows })
     }
+
+    /// **The model-origin policy** (task `TOOL-140`): the `model_origin` a
+    /// [`DemGrid::into_heightfield`] call must use, and the refusal when the
+    /// terrain cannot be anchored inside the D8 model domain.
+    ///
+    /// The policy, in one place because every importer faces it:
+    ///
+    /// 1. **A georeferenced document** passes its georef's eastings/northings
+    ///    (the model base point's map position — `MapConversion::eastings` /
+    ///    `northings`): the terrain lands where the survey says it is,
+    ///    beside whatever the model already holds.
+    /// 2. **An ungeoreferenced document** re-anchors to the grid itself: the
+    ///    window's own south-west corner becomes the model origin, so the
+    ///    terrain lands at the origin — the window's position is the only
+    ///    geography the document has, and this import is where it enters.
+    ///    What this arm must never do is *clamp or recenter a georeferenced
+    ///    import*: a moved terrain is a wrong terrain, and the failure this
+    ///    policy exists against is precisely the silent one.
+    /// 3. **Either way, the placed window is checked against the D8 ±1e4 m
+    ///    model domain** ([`MODEL_DOMAIN_HALF_EXTENT`]). A window that lands
+    ///    outside refuses, typed, with the offset named — f64 resolves
+    ///    ~2e-12 m at 1e4 m but the kernel's tolerances are stated for that
+    ///    band, and an import outside it degrades every algorithm the
+    ///    terrain later meets without a word.
+    ///
+    /// `document_origin` is `Some(eastings, northings)` in case 1 and `None`
+    /// in case 2. The returned origin is what
+    /// [`DemGrid::into_heightfield`] takes.
+    ///
+    /// # The extension this leaves room for (D12)
+    ///
+    /// Tiled/LOD terrain (multi-window imports) extends this per-window: each
+    /// window calls [`DemGrid::resolve_model_origin`] with the same document
+    /// origin and is checked independently, so a county of tiles refuses only
+    /// at the band's edge. A single-global-origin policy would not extend —
+    /// it would have to be revisited the day a second window arrives, which
+    /// is exactly the rewrite D12 says to leave room out of.
+    pub fn resolve_model_origin(
+        &self,
+        document_origin: Option<DVec2>,
+    ) -> Result<DVec2, DemImportError> {
+        let origin = document_origin.unwrap_or_else(|| self.header.origin());
+        self.check_domain(origin)?;
+        Ok(origin)
+    }
+
+    /// The domain check of [`DemGrid::resolve_model_origin`], separated so the
+    /// policy's two arms share one refusal: the placed window — SW corner to
+    /// NE corner in model coordinates — must sit inside ±1e4 m on both axes.
+    fn check_domain(&self, model_origin: DVec2) -> Result<(), DemImportError> {
+        let sw = self.header.origin() - model_origin;
+        let ne = self.header.extent_ne() - model_origin;
+        let lo = sw.min(ne);
+        let hi = sw.max(ne);
+        let (west, south, east, north) = (lo.x, lo.y, hi.x, hi.y);
+        let inside = west >= -MODEL_DOMAIN_HALF_EXTENT
+            && south >= -MODEL_DOMAIN_HALF_EXTENT
+            && east <= MODEL_DOMAIN_HALF_EXTENT
+            && north <= MODEL_DOMAIN_HALF_EXTENT;
+        if inside {
+            return Ok(());
+        }
+        Err(DemImportError::OutsideModelDomain {
+            west,
+            south,
+            east,
+            north,
+        })
+    }
 }
 
 /// Why a DEM could not be imported.
@@ -418,6 +517,21 @@ pub enum DemImportError {
         /// What was passed.
         value: f64,
     },
+    /// The window, placed at the resolved model origin, would land outside
+    /// the D8 ±1e4 m model domain ([`MODEL_DOMAIN_HALF_EXTENT`]) — kernel
+    /// tolerances are stated for that band, and importing past it degrades
+    /// them silently. Never a clamp or recenter: re-anchor the document (set
+    /// its georef so the site lands at the origin) and import again.
+    OutsideModelDomain {
+        /// The placed window's west edge, model metres from the origin.
+        west: f64,
+        /// South edge.
+        south: f64,
+        /// East edge.
+        east: f64,
+        /// North edge.
+        north: f64,
+    },
     /// The grid passed to [`DemGrid::into_heightfield`] has fewer than two
     /// samples in a direction — `Heightfield::new`'s refusal, surfaced with
     /// the dimensions that caused it.
@@ -482,6 +596,19 @@ impl fmt::Display for DemImportError {
             Self::NonFiniteFill { value } => {
                 write!(f, "a nodata fill of {value} names no elevation")
             }
+            Self::OutsideModelDomain {
+                west,
+                south,
+                east,
+                north,
+            } => write!(
+                f,
+                "the terrain window would span ({west:.1}, {south:.1}) to ({east:.1}, \
+                 {north:.1}) m from the model origin, outside the ±{:.0} m domain the kernel's \
+                 tolerances are stated for; re-anchor the document's georeference so the site \
+                 lands at the origin and import again",
+                MODEL_DOMAIN_HALF_EXTENT
+            ),
             Self::DegenerateGrid { cols, rows } => write!(
                 f,
                 "the queried grid is {cols} × {rows}; a heightfield needs at least 2 × 2 samples \
@@ -1002,6 +1129,91 @@ mod tests {
             grid.into_heightfield(DVec2::ZERO, NodataFill::Constant(0.0)),
             Err(DemImportError::DegenerateGrid { cols: 1, rows: 2 })
         );
+    }
+
+    // ── The model-origin policy (TOOL-140) ──────────────────────────────
+
+    #[test]
+    fn a_georeferenced_document_anchors_at_its_georef_and_the_site_lands() {
+        // The document's georef says the model origin IS the tile's corner:
+        // the terrain lands at the origin, exactly where the survey puts it.
+        let grid = parse(COASTAL);
+        let site = DVec2::new(658000.0, 6582000.0);
+        let origin = grid
+            .resolve_model_origin(Some(site))
+            .expect("the window sits at the origin");
+        assert_eq!(origin, site);
+        // The far corner (658012, 6582009) lands 12 m east, 9 m north —
+        // deep inside the band, so no refusal.
+    }
+
+    #[test]
+    fn an_ungeoreferenced_document_reanchors_to_the_windows_own_corner() {
+        let grid = parse(COASTAL);
+        let origin = grid
+            .resolve_model_origin(None)
+            .expect("re-anchoring always lands the window at the origin");
+        assert_eq!(origin, grid.header().origin());
+    }
+
+    #[test]
+    fn a_far_away_window_refuses_and_names_the_placed_extent() {
+        // The failure the policy exists for: a georeference that puts the
+        // tile a county away from the model origin. f64 tolerances degrade
+        // out there, and a clamp would move the terrain — so this refuses,
+        // loudly, with the numbers.
+        let grid = parse(COASTAL);
+        let misplaced = DVec2::new(600_000.0, 6_500_000.0);
+        let err = grid.resolve_model_origin(Some(misplaced)).unwrap_err();
+        let DemImportError::OutsideModelDomain {
+            west,
+            south,
+            east,
+            north,
+        } = err
+        else {
+            panic!("the refusal is typed: {err:?}");
+        };
+        assert_eq!(west, 58_000.0);
+        assert_eq!(east, 58_012.0);
+        assert_eq!(south, 82_000.0);
+        assert_eq!(north, 82_009.0);
+        let text = err.to_string();
+        assert!(text.contains("58000"), "the extent is named: {text}");
+        assert!(
+            text.contains("re-anchor"),
+            "and the fix is stated, not the clamp applied: {text}"
+        );
+    }
+
+    #[test]
+    fn the_refusal_reads_the_edges_not_the_centre() {
+        // A window that STRADDLES the band edge refuses even though its
+        // centre is inside: the whole terrain must meet the kernel inside
+        // the domain, not most of it.
+        let grid = parse(COASTAL);
+        // Tile is 12 × 9 m; put its NE corner just past +1e4 in x.
+        let origin = DVec2::new(658000.0 - 1e4 + 6.0, 6582000.0);
+        assert!(matches!(
+            grid.resolve_model_origin(Some(origin)),
+            Err(DemImportError::OutsideModelDomain { .. })
+        ));
+        // One metre further along, the whole window is inside (east = 9999).
+        let origin = DVec2::new(658000.0 - 1e4 + 13.0, 6582000.0);
+        assert!(grid.resolve_model_origin(Some(origin)).is_ok());
+    }
+
+    #[test]
+    fn a_window_on_an_axis_far_from_the_georef_refuses_on_that_axis() {
+        let grid = parse(COASTAL);
+        // Fine in x, 50 km off in y.
+        let origin = DVec2::new(658000.0, 6582000.0 - 50_000.0);
+        let DemImportError::OutsideModelDomain { north, .. } =
+            grid.resolve_model_origin(Some(origin)).unwrap_err()
+        else {
+            panic!("typed refusal");
+        };
+        assert_eq!(north, 50_009.0);
     }
 
     // ── Windows ─────────────────────────────────────────────────────────
