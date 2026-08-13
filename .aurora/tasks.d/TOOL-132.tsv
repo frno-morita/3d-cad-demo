@@ -1,0 +1,1 @@
+TOOL-132	12	TOOL-130	crate/src/kernel/topo/carrier.rs	Surface::try_transform gains a heightfield rigid-motion arm: refuse general affines as today, but accept translation, Z-rotation and vertical scale, which preserve the grid exactly -- terrain cannot be moved at all today (promotes IDEA-226); brief in PLAN.d
