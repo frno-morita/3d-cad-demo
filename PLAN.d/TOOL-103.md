@@ -1,4 +1,4 @@
-### TOOL-103 — `board_resync` reads the board's blobs in one batch, not one process each
+### TOOL-103 — `board_resync` reads the board's blobs in one batch, not one process each … done 2026-08-13
 
 Sized by the `task_selftest.sh` evaluation of 2026-08-12, which measured it while
 accounting for the suite's process count.

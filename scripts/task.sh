@@ -657,6 +657,59 @@ board_die() { # board_die <what failed> [git stderr file]
   exit 1
 }
 
+# Read one board namespace's blobs with a single `cat-file --batch`, emitting
+# <id>\t<field1>\t<field2>... per ref (TOOL-103). Field values keep only their
+# first line; the caller applies the character-class filters, which are
+# per-field and must not be weakened. Batch output records are separated by
+# blank lines, so blob bodies themselves must not contain one -- the writers
+# (claim, mint, burn) emit single-line fields only, and a blob that does
+# contain a blank line truncates at it, which the old per-ref loop would have
+# silently read the same way (sed -n/head -1 read the same first lines).
+board_read_namespace() { # <ns> <field...> : one \t row per ref, fields in order
+  local ns="$1"; shift
+  # Pair each batch header's object id with the ref id it came from. The
+  # for-each-ref list and the cat-file answer stream are in the same order,
+  # so awk reads the mapping first (map file), then the stream.
+  local map
+  map="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
+  git -C "$ROOT" for-each-ref "$BOARD_TRACK/$ns/*" \
+      --format='%(objectname) %(refname)' > "$map"
+  git -C "$ROOT" cat-file --batch 2>/dev/null <<< "$(cut -d' ' -f1 "$map")" \
+    | awk -v ns="$BOARD_TRACK/$ns/" -v fields="$*" -v mapfile="$map" '
+        BEGIN {
+          n = split(fields, want, " ")
+          while ((getline line < mapfile) > 0) {
+            split(line, a, " ")
+            sub(ns, "", a[2]); idof[a[1]] = a[2]
+          }
+        }
+        function flush(   i, v, line) {
+          if (out_id == "") return
+          line = out_id
+          for (i = 1; i <= n; i++) {
+            v = f[want[i]]
+            sub(/\n.*/, "", v)
+            line = line "\t" v
+          }
+          print line
+          delete f; out_id = ""
+        }
+        /^[0-9a-f]{40,} blob [0-9]+$/ {
+          flush()
+          split($0, h, " "); out_id = idof[h[1]]
+          next
+        }
+        /^[0-9a-f]{40,} missing$/ { flush(); next }
+        {
+          i = index($0, ": ")
+          if (i > 1) { f[substr($0, 1, i - 1)] = substr($0, i + 2); prev = substr($0, 1, i - 1) }
+          else f[prev] = f[prev] "\n" $0
+        }
+        END { flush() }
+      '
+  rm -f "$map"
+}
+
 # Fetch the whole refs/aurora/* namespace into the tracking buffer and build
 # the in-memory tables. --prune, so a claim released elsewhere disappears
 # here; without it a deleted ref would survive in the buffer forever and a
@@ -665,7 +718,7 @@ board_sync() {
   [[ "$BOARD_SYNCED" -eq 1 ]] && return 0
   command -v git >/dev/null 2>&1 || board_die "git is not installed"
   [[ -n "$(board_url)" ]] || board_die "no remote configured"
-  local err sha ref id blob owner started epoch by at why tries=0
+  local err sha ref id owner started epoch by at why tries=0
   err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
   # Retried, because CONCURRENT syncs contend: two task.sh invocations against
   # one .git update the same tracking refs, and git's per-ref locks make the
@@ -687,46 +740,40 @@ board_sync() {
   done
   rm -f "$err"
   CLAIM_TABLE=""; CLAIM_IDS=" "; MINT_TABLE=""; BURN_TABLE=""
-  while read -r sha ref; do
-    [[ -n "$sha" ]] || continue
-    id="${ref#"$BOARD_TRACK"/claims/}"
-    blob="$(git -C "$ROOT" cat-file blob "$sha" 2>/dev/null)" || blob=""
-    owner="$(sed -n 's/^owner: //p' <<< "$blob" | head -1)"
-    started="$(sed -n 's/^started: //p' <<< "$blob" | head -1)"
-    epoch="$(sed -n 's/^epoch: //p' <<< "$blob" | head -1)"
+  # One `cat-file --batch` per namespace, parsed by one awk each (TOOL-103):
+  # the fetch already brought every blob into the tracking buffer, so this is
+  # three git processes where the per-ref loops spawned ~95 on a live board.
+  # One function per namespace (D12): the reader is what a board with
+  # hundreds of live refs needs, so it stays reusable rather than inlined.
+  local claims mints burns
+  claims="$(board_read_namespace claims owner started epoch)"
+  while IFS=$'\t' read -r id owner started epoch; do
+    [[ -n "$id" ]] || continue
     case "$epoch" in *[!0-9]*|'') epoch=0 ;; esac
     CLAIM_TABLE="$CLAIM_TABLE$id	${owner:-unknown}	${started:-unknown}	$epoch
 "
     CLAIM_IDS="$CLAIM_IDS$id "
-  done < <(git -C "$ROOT" for-each-ref "$BOARD_TRACK/claims/*" \
-             --format='%(objectname) %(refname)')
-  while read -r sha ref; do
-    [[ -n "$sha" ]] || continue
-    id="${ref#"$BOARD_TRACK"/ids/}"
-    blob="$(git -C "$ROOT" cat-file blob "$sha" 2>/dev/null)" || blob=""
-    by="$(sed -n 's/^by: //p' <<< "$blob" | head -1 | tr -cd 'A-Za-z0-9._:-')"
-    at="$(sed -n 's/^at: //p' <<< "$blob" | head -1 | tr -cd 'A-Za-z0-9._:-')"
+  done <<< "$claims"
+  mints="$(board_read_namespace ids by at)"
+  while IFS=$'\t' read -r id by at; do
+    [[ -n "$id" ]] || continue
+    by="${by//[^A-Za-z0-9._:-]/}"; at="${at//[^A-Za-z0-9._:-]/}"
     MINT_TABLE="$MINT_TABLE$id	${by:-unknown}	${at:-unknown}
 "
-  done < <(git -C "$ROOT" for-each-ref "$BOARD_TRACK/ids/*" \
-             --format='%(objectname) %(refname)')
+  done <<< "$mints"
   # Burn records (TOOL-80), read exactly like the reservations beside them.
   # `by`/`at` are allowlisted as above; the REASON keeps its spaces and its
   # punctuation but loses the two characters lint packs its records with -- a
   # reason may not smuggle a separator into that list, which is the corruption
   # TOOL-99's `evil,name;here` fixture measures for `by`.
-  while read -r sha ref; do
-    [[ -n "$sha" ]] || continue
-    id="${ref#"$BOARD_TRACK"/burns/}"
-    blob="$(git -C "$ROOT" cat-file blob "$sha" 2>/dev/null)" || blob=""
-    by="$(sed -n 's/^burned-by: //p' <<< "$blob" | head -1 | tr -cd 'A-Za-z0-9._:-')"
-    at="$(sed -n 's/^burned-at: //p' <<< "$blob" | head -1 | tr -cd 'A-Za-z0-9._:-')"
-    why="$(sed -n 's/^reason: //p' <<< "$blob" | head -1 | tr ',;' '  ' \
-             | tr -cd 'A-Za-z0-9 ._:()#@/+-')"
+  burns="$(board_read_namespace burns burned-by burned-at reason)"
+  while IFS=$'\t' read -r id by at why; do
+    [[ -n "$id" ]] || continue
+    by="${by//[^A-Za-z0-9._:-]/}"; at="${at//[^A-Za-z0-9._:-]/}"
+    why="${why//[,;]/ }"; why="${why//[^A-Za-z0-9 ._:()#@\/+-]/}"
     BURN_TABLE="$BURN_TABLE$id	${by:-unknown}	${at:-unknown}	${why:--}
 "
-  done < <(git -C "$ROOT" for-each-ref "$BOARD_TRACK/burns/*" \
-             --format='%(objectname) %(refname)')
+  done <<< "$burns"
   BOARD_SYNCED=1
   load_board_done_ids
   return 0
