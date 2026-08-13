@@ -1371,6 +1371,18 @@ follows Phase 6, because junction cleanup is a boolean problem. Nothing in Phase
       half that mattered most: a selected curve had no on-screen mark at all,
       where a selected solid at least carried a gumball. `2.12`'s set widens
       the two tests; nothing here pre-builds `PERF-1`'s skip logic.
+      **`TOOL-125` (2026-08-13) adds the instance stamp the revision never
+      was**: `Topology::instance_stamp` is a process-unique `u64` issued at
+      construction — `new`, `from_arenas`, and a hand-written `Clone` that
+      draws a fresh one for the copy — so a restored undo snapshot is a *new
+      instance at an old revision*, and a key on `(stamp, revision)` is sound
+      where the revision alone was not (the draw/undo/draw-else blind spot
+      `snap.rs`'s `ShellBoundsCache` documents in
+      `a_topology_swapped_at_one_revision_is_what_a_stamp_cannot_see`).
+      Provenance, not content: `PartialEq` still ignores it, nothing persists
+      it, and `topology_revision`'s semantics are untouched. Rewiring the two
+      named consumers — `PERF-7`'s cache and `pick.rs`'s count key — is each
+      consumer's own row
       **The overlay is two halves since `PERF-4`** (2026-08-12): this producer,
       `draw_wireframe` and `draw_curves` read no camera field — overlay
       vertices are in render space — so they sit behind a key of their own and

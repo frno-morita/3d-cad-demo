@@ -22,6 +22,7 @@ use super::id::PersistentName;
 use super::store::Arena;
 use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One face's use of an edge, with the direction that face's loop actually
 /// walks it in space — the use's own sense composed with the face's.
@@ -55,8 +56,23 @@ impl FaceUse {
 /// diagnostics in a different order on every run.
 pub type EdgeAdjacency = BTreeMap<EdgeId, Vec<FaceUse>>;
 
+/// The source [`Topology::instance_stamp`]s are drawn from. Process-global and
+/// monotonic, so two stamps are equal only by wraparound — at one allocation
+/// per nanosecond a `u64` takes 584 years to wrap, and a wrap costs one
+/// needless rebuild rather than a wrong cache hit (a collision between a live
+/// value and the re-issued stamp *its own* clone held is what would be wrong;
+/// the odds of wrapping through exactly it back into service are the same
+/// 584-year number squared).
+static NEXT_INSTANCE_STAMP: AtomicU64 = AtomicU64::new(1);
+
 /// Every topological entity in a document, in six generational arenas.
-#[derive(Clone, Debug, Default)]
+///
+/// `Clone` is hand-written: a clone is a **new instance** holding the same
+/// content, so it draws a fresh [`Topology::instance_stamp`] rather than its
+/// source's — that is what lets a cache keyed on the stamp tell an
+/// undo-restored value apart from the one that occupied its slot before
+/// (`TOOL-125`). `Default` is hand-written for the same reason.
+#[derive(Debug)]
 pub struct Topology {
     vertices: Arena<VertexId, Vertex>,
     edges: Arena<EdgeId, Edge>,
@@ -67,6 +83,33 @@ pub struct Topology {
     /// Bumped by every mutation that lands (`PERF-1`). See
     /// [`Topology::topology_revision`].
     topology_revision: u64,
+    /// Issued once at construction; see [`Topology::instance_stamp`].
+    instance_stamp: u64,
+}
+
+impl Clone for Topology {
+    fn clone(&self) -> Self {
+        Self {
+            vertices: self.vertices.clone(),
+            edges: self.edges.clone(),
+            loops: self.loops.clone(),
+            faces: self.faces.clone(),
+            shells: self.shells.clone(),
+            solids: self.solids.clone(),
+            // The revision *is* cloned: it is this instance's own mutation
+            // count from here on, and PERF-1's frame key compares it against
+            // the stamp beside it. The stamp is not: a new instance gets a
+            // new one, or two live values would share a cache identity.
+            topology_revision: self.topology_revision,
+            instance_stamp: NEXT_INSTANCE_STAMP.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for Topology {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// **Content, not provenance**: two topologies holding the same six arenas are
@@ -92,7 +135,7 @@ impl PartialEq for Topology {
 
 impl Topology {
     /// An empty topology.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             vertices: Arena::new(),
             edges: Arena::new(),
@@ -101,6 +144,7 @@ impl Topology {
             shells: Arena::new(),
             solids: Arena::new(),
             topology_revision: 0,
+            instance_stamp: NEXT_INSTANCE_STAMP.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -119,7 +163,9 @@ impl Topology {
     /// - **Not a comparison between two topologies.** Numbers from different
     ///   instances mean nothing to each other: [`Topology::new`] starts every
     ///   one at 0, and a restored undo snapshot carries the number its clone was
-    ///   taken at. That is why [`PartialEq`] ignores it.
+    ///   taken at. That is why [`PartialEq`] ignores it — and why a cache key
+    ///   that must tell two instances apart pairs it with
+    ///   [`Topology::instance_stamp`] (`TOOL-125`).
     /// - **Not a per-solid signal.** It says *something* changed, never what, so
     ///   it cannot drive [`TessCache::invalidate`](crate::kernel::tess::TessCache::invalidate),
     ///   whose caller must still name the solid it edited.
@@ -135,6 +181,29 @@ impl Topology {
     /// and a wrap costs one needless rebuild rather than a panic.
     pub const fn topology_revision(&self) -> u64 {
         self.topology_revision
+    }
+
+    /// Which instance this value is, for cache keys (`TOOL-125`).
+    ///
+    /// **Two `Topology` values alive at different times — or at the same time —
+    /// never share one.** Issued once at construction from a process-global
+    /// monotonic source, so a restored undo snapshot, a decoded document and a
+    /// freshly drawn box each carry their own; [`Clone`] draws a new one for
+    /// the copy. A key on `(instance_stamp, topology_revision)` is therefore
+    /// sound where a key on `topology_revision` alone is not: the revision is
+    /// *this instance's* mutation count, and two instances legitimately carry
+    /// the same one while disagreeing about geometry — draw / undo /
+    /// draw-something-else is how a session reaches that state, which is
+    /// `snap.rs`'s `ShellBoundsCache` (`PERF-7`) known blind spot.
+    ///
+    /// **Provenance, not content**, exactly as the revision is: [`PartialEq`]
+    /// ignores it (a decoded document must still compare equal to the one it
+    /// was saved from, or `F3b` would report every loaded file dirty), and
+    /// nothing persists it. It is cache identity, not document content —
+    /// `PERF-1`'s frame key and `pick.rs`'s `PickBoundsCache` are the other
+    /// two consumers named at introduction.
+    pub fn instance_stamp(&self) -> u64 {
+        self.instance_stamp
     }
 
     /// Record that something changed. Called by every mutation that lands, and
@@ -328,7 +397,7 @@ impl Topology {
     ///
     /// `pub(crate)`: serialization is not a licence to publish representation,
     /// and a caller inside the crate that wants a *new* solid wants `add_solid`.
-    pub(crate) const fn from_arenas(
+    pub(crate) fn from_arenas(
         vertices: Arena<VertexId, Vertex>,
         edges: Arena<EdgeId, Edge>,
         loops: Arena<LoopId, Loop>,
@@ -346,6 +415,7 @@ impl Topology {
             // A fresh instance, so a fresh stamp: the number counts *this*
             // value's edits and is not part of what was stored (`PERF-1`).
             topology_revision: 0,
+            instance_stamp: NEXT_INSTANCE_STAMP.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -1671,5 +1741,50 @@ mod tests {
             built.topology_revision(),
             "a clone is the same value at the same point in its history"
         );
+    }
+
+    // ---- the instance stamp (`TOOL-125`) ------------------------------------
+
+    /// The stamp's one contract: **no two `Topology` instances ever share
+    /// one** — including the two a clone produces, which is the case a
+    /// revision-keyed cache cannot see (draw / undo / draw-else hands the slot
+    /// a new instance at an old revision). Asserted over the property, not the
+    /// issuing mechanism.
+    #[test]
+    fn every_instance_carries_a_stamp_no_other_instance_carries() {
+        let (built, _) = box_solid(1.0, 1.0, 1.0);
+        let clone = built.clone();
+        let decoded = Topology::from_arenas(
+            built.vertices().clone(),
+            built.edges().clone(),
+            built.loops().clone(),
+            built.faces().clone(),
+            built.shells().clone(),
+            built.solids().clone(),
+        );
+        let empty = Topology::new();
+
+        assert_ne!(built.instance_stamp(), clone.instance_stamp());
+        assert_ne!(built.instance_stamp(), decoded.instance_stamp());
+        assert_ne!(clone.instance_stamp(), decoded.instance_stamp());
+        assert_ne!(empty.instance_stamp(), built.instance_stamp());
+        assert_eq!(clone, built, "the stamps differ; the content does not");
+    }
+
+    /// A restored undo snapshot is exactly that clone: same arenas, same
+    /// revision, a **new instance** — so a consumer keyed on
+    /// `(instance_stamp, topology_revision)` sees the swap that a key on the
+    /// revision alone cannot.
+    #[test]
+    fn an_undo_restored_clone_is_a_new_instance_at_an_old_revision() {
+        let (mut session, _) = box_solid(1.0, 1.0, 1.0);
+        let checkpoint = session.clone();
+        let _ = two_vertices(&mut session); // draw something else
+        assert_ne!(session.topology_revision(), checkpoint.topology_revision());
+
+        let restored = checkpoint.clone(); // undo puts the checkpoint back
+        assert_eq!(restored.topology_revision(), checkpoint.topology_revision());
+        assert_ne!(restored.instance_stamp(), checkpoint.instance_stamp());
+        assert_ne!(restored.instance_stamp(), session.instance_stamp());
     }
 }

@@ -1,4 +1,4 @@
-### TOOL-125 — an instance-unique stamp on `Topology` (promoted from IDEA-221, ideas pass 2026-08-13)
+### TOOL-125 — an instance-unique stamp on `Topology` (promoted from IDEA-221, ideas pass 2026-08-13) ... done 2026-08-13
 
 **The defect, demonstrated and pinned.** `crate/src/snap.rs#ShellBoundsCache`
 (PERF-7) keys on [`Topology::topology_revision`], which is a *change detector
