@@ -314,6 +314,7 @@ EOF
 # to look right. Keep the counts, or move both assertions with them.
 write_crate() { # write_crate green|green_three|test_fail|clippy_fail|fmt_fail|wasm_fail
   local lib="$SANDBOX/crate/src/lib.rs"
+  STUB_MODE="$1"
   case "$1" in
     green)
       cat > "$lib" <<'EOF'
@@ -424,6 +425,191 @@ EOF
   esac
 }
 
+# ---------------------------------------------------------------- cargo stub
+#
+# TOOL-104. `run_verification` pays four REAL cargo startups per gate -- test,
+# clippy, fmt, wasm32 clippy -- and the suite drives ~66 `done`s plus the land
+# regates: 390 invocations at ~86 ms each, 33 s of a 110 s run, measured with
+# timing shims over a whole run (git ~38 s, the fixer sleeps 10 s, everything
+# else ~29 s). That per-call cost is cargo's own startup -- a bare
+# `cargo --version` is 9 ms and a no-change clippy is 35 ms -- so no cache or
+# target-dir trick removes it; the only lever is calling cargo FEWER times.
+#
+# Most of those gates are not testing the cargo legs at all: they test claim
+# ownership, marker contents, attribution verdicts, --force, --wait and land's
+# rebase-and-regate, and each pays four startups to exercise bash. Those cases
+# run against the STUB below; the cases where the leg ITSELF is the subject
+# keep the real toolchain, and both lists are written down at the install site
+# further below so a later editor extends them deliberately.
+#
+# The stub ASSERTS ITS ARGV, which is the half that makes this a coverage
+# improvement rather than a trade. Nothing checked HOW task.sh invokes cargo,
+# and the gap already shipped a defect: a virtual workspace manifest without
+# `--all` makes `cargo fmt` exit "Failed to find targets", reading at the gate
+# as a rustfmt failure on a clean tree (SETUP-3, scripts/task.sh#run_verification).
+# A leg handed argv its row does not declare -- a tests leg without
+# --workspace, an fmt without --all, a wasm leg without the target -- fails
+# here with the stub's name on it.
+#
+# The failure MODE comes from the same place the real cases choose a fixture:
+# the last write_crate mode. The modes carry across because a `done` case
+# writes its crate, claims, and runs the gate with no cargo call in between,
+# so what the stub answers is always what the case just arranged.
+#
+# The table is DATA, not one case arm per leg (D12): a future leg -- a
+# `cargo deny`, a second target -- gets its invocation form tested by adding a
+# row, not another real toolchain run.
+CARGO_STUB_DIR="$SANDBOX/cargo-stub"
+
+install_cargo_stub() {
+  mkdir -p "$CARGO_STUB_DIR"
+  cat > "$CARGO_STUB_DIR/cargo" <<'STUB'
+#!/usr/bin/env bash
+# cargo stub for scripts/task_selftest.sh (TOOL-104). Answers the four gate
+# legs from AURORA_STUB_MODE, asserting each leg's declared argv first. Any
+# deviation -- a missing --workspace, a missing --all, a missing wasm target --
+# is exit 99 with the stub's name on it, so a gate edit that drops a flag
+# fails HERE rather than slipping a silent skip past the suite.
+set -uo pipefail
+
+mode="${AURORA_STUB_MODE:-green}"
+argv=("$@")
+sub="${argv[0]:-}"
+
+has() { local want="$1"; shift
+  local w; for w in "$@"; do [[ "$w" == "$want" ]] && return 0; done; return 1; }
+
+die() { echo "cargo-stub: $*" >&2; exit 99; }
+
+# need <leg-name> <required-flags...>: every listed flag must appear in argv.
+need() { local leg="$1"; shift
+  local f
+  for f in "$@"; do
+    has "$f" "${argv[@]}" || die "$leg leg invoked WITHOUT $f: ${argv[*]}"
+  done
+}
+
+case "$sub" in
+  test)
+    need tests --manifest-path --workspace
+    case "$mode" in
+      test_fail)
+        cat <<'OUT'
+     Running unittests src/lib.rs (selftest-fixture)
+test result: FAILED. 0 passed; 1 failed; 0 ignored
+failures:
+    tests::two_is_three
+OUT
+        exit 1 ;;
+      green_three)
+        cat <<'OUT'
+     Running unittests src/lib.rs (selftest-fixture)
+test result: ok. 3 passed; 0 failed; 0 ignored
+   Doc-tests selftest-fixture
+test result: ok. 0 passed; 0 failed; 0 ignored
+OUT
+        ;;
+      *)
+        cat <<'OUT'
+     Running unittests src/lib.rs (selftest-fixture)
+test result: ok. 1 passed; 0 failed; 0 ignored
+   Doc-tests selftest-fixture
+test result: ok. 0 passed; 0 failed; 0 ignored
+OUT
+        ;;
+    esac
+    ;;
+  clippy)
+    need clippy --manifest-path --workspace
+    if has --target "${argv[@]}"; then
+      # The wasm32 leg: --target must NAME wasm32-unknown-unknown.
+      prev="" target_val=""
+      for w in "${argv[@]}"; do
+        [[ "$prev" == "--target" ]] && target_val="$w"
+        prev="$w"
+      done
+      [[ "$target_val" == "wasm32-unknown-unknown" ]] \
+        || die "wasm leg's --target is not wasm32-unknown-unknown: ${argv[*]}"
+      [[ "$mode" == "wasm_fail" ]] || exit 0
+      cat <<'OUT'
+error[E0308]: mismatched types
+  --> src/lib.rs:9:20
+OUT
+      exit 1
+    fi
+    need clippy --all-targets
+    case "$mode" in
+      clippy_fail)
+        cat <<'OUT'
+error: writing `&Vec` instead of `&[_]` involves a new object where a slice will do
+  --> src/lib.rs:3:17
+OUT
+        exit 1 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  fmt)
+    need fmt --manifest-path --all
+    case "$mode" in
+      fmt_fail)
+        printf 'Diff in %s/crate/src/lib.rs:2:\n' "$PWD"
+        exit 1 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  *) die "unexpected subcommand: ${argv[*]}" ;;
+esac
+exit 0
+STUB
+  chmod +x "$CARGO_STUB_DIR/cargo"
+  return 0
+}
+install_cargo_stub
+
+# The split, written down so extending it is a deliberate act (the brief's
+# item 3). A section opts OUT of the stub by calling `use_real_cargo`, and
+# back in
+# with `use_stub_cargo` when its real-cargo cases end. The sections that opt
+# out, in file order -- the list the brief's item 3 says to write down, so a
+# later editor does not quietly stub them too:
+#
+#   * "done, success path, end to end" through the green_three case
+#     (the green path whole, the leg-order assertions, the counted total);
+#   * "done, refusal paths -- one per verification leg" through the
+#     offending-files cases (one refusal per leg, and the `--> span`
+#     parsing `offending_files` attribution depends on);
+#   * the wasm32 host-green/wasm-red case;
+#   * the two `--wait` fixer cases (their transcript cue must come from a
+#     real red gate);
+#   * the shell-leg sections from "the shell legs are SCOPED" through the
+#     green-cache block (they assert which legs RAN, which a stub would
+#     answer for the wrong half of the gate).
+#
+# Everything else -- claim-ownership warnings, marker contents, the ideas
+# report, the NOT YOUR BREAK / RED OUTSIDE verdicts, --force markers, RECUR
+# refusals, the PLAN.d message, and every commit-box regate -- runs against
+# the stub. Default is STUB ACTIVE so a case added tomorrow starts cheap and
+# is opted out deliberately.
+CARGO_STUB_ACTIVE=1
+use_real_cargo() { CARGO_STUB_ACTIVE=0; }
+use_stub_cargo()  { CARGO_STUB_ACTIVE=1; }
+
+# The mode the stub answers with follows the fixture crate the case last
+# wrote -- set in write_crate itself, so the two never disagree.
+STUB_MODE=green
+
+# stub_env -- echo the env assignments a `done` invocation needs, for the
+# helpers below to hand to `env`. Stub mode and PATH scoping in one place, so
+# every entry point (run, run_as, run_split, run_waited, and the direct
+# `"$TASK" "done"` calls) sees the same cargo. Each word is %q-quoted, which
+# is what makes unquoted `$(stub_env)` safe inside an env call.
+stub_env() {
+  if [[ "$CARGO_STUB_ACTIVE" -eq 1 ]]; then
+    printf 'PATH=%q AURORA_STUB_MODE=%q' \
+      "$CARGO_STUB_DIR:$PATH" "$STUB_MODE"
+  fi
+}
+
 reset_state() {
   rm -rf "$DONE_DIR"
   mkdir -p "$DONE_DIR"
@@ -527,7 +713,8 @@ STATUS=0
 # Note the calls below spell it `run "done"`: unquoted, `done` reads as the
 # loop keyword and shellcheck flags it (SC1010). Quoting is the documented fix.
 run() { # run <args...>   -- captures merged output in OUT, exit code in STATUS
-  OUT="$("$TASK" "$@" 2>&1)"
+  # shellcheck disable=SC2046
+  OUT="$(env $(stub_env) "$TASK" "$@" 2>&1)"
   STATUS=$?
 }
 
@@ -545,7 +732,8 @@ run() { # run <args...>   -- captures merged output in OUT, exit code in STATUS
 run_waited() { # run_waited <args...>  -- as run, with a fixer that clears on cue
   local log="$SANDBOX/wait-fixer.log" pid fixer
   : > "$log"
-  "$TASK" "$@" > "$log" 2>&1 &
+  # shellcheck disable=SC2046
+  env $(stub_env) "$TASK" "$@" > "$log" 2>&1 &
   pid=$!
   (
     while kill -0 "$pid" 2>/dev/null; do
@@ -569,9 +757,11 @@ run_waited() { # run_waited <args...>  -- as run, with a fixer that clears on cu
 run_as() { # run_as <agent|-> <args...>
   local agent="$1"; shift
   if [[ "$agent" == "-" ]]; then
-    OUT="$(env -u AURORA_AGENT "$TASK" "$@" 2>&1)"
+    # shellcheck disable=SC2046
+    OUT="$(env -u AURORA_AGENT $(stub_env) "$TASK" "$@" 2>&1)"
   else
-    OUT="$(env AURORA_AGENT="$agent" "$TASK" "$@" 2>&1)"
+    # shellcheck disable=SC2046
+    OUT="$(env AURORA_AGENT="$agent" $(stub_env) "$TASK" "$@" 2>&1)"
   fi
   STATUS=$?
 }
@@ -745,10 +935,11 @@ WORKBASE="$SANDBOX/aurora-work"
 # choose a version of cargo to run" (measured). GIT_CONFIG_GLOBAL gives the
 # same git isolation without starving rustup.
 cenv() { # cenv <command...>
+  # shellcheck disable=SC2046
   env -u AURORA_AGENT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     GIT_AUTHOR_NAME=selftest GIT_AUTHOR_EMAIL=selftest@example.invalid \
     GIT_COMMITTER_NAME=selftest GIT_COMMITTER_EMAIL=selftest@example.invalid \
-    "$@"
+    $(stub_env) "$@"
 }
 
 # `git -C`, so no case depends on the shell's working directory.
@@ -1826,9 +2017,11 @@ OWNER_ERR="$SANDBOX/owner-stderr"
 run_split() { # run_split <agent|-> <args...>   -- stdout in OUT, stderr in OWNER_ERR
   local agent="$1"; shift
   if [[ "$agent" == "-" ]]; then
-    OUT="$(env -u AURORA_AGENT "$TASK" "$@" 2>"$OWNER_ERR")"
+    # shellcheck disable=SC2046
+    OUT="$(env -u AURORA_AGENT $(stub_env) "$TASK" "$@" 2>"$OWNER_ERR")"
   else
-    OUT="$(env AURORA_AGENT="$agent" "$TASK" "$@" 2>"$OWNER_ERR")"
+    # shellcheck disable=SC2046
+    OUT="$(env AURORA_AGENT="$agent" $(stub_env) "$TASK" "$@" 2>"$OWNER_ERR")"
   fi
   STATUS=$?
 }
@@ -2087,6 +2280,9 @@ reset_state
 section "done, success path, end to end -- the check TOOL-5's mktemp bug"
 echo    "would have failed on before any verification leg even ran"
 
+# REAL cargo (TOOL-104): the green path whole -- leg order, counted totals,
+# the SKIPPED-vs-OK wasm line -- is the subject here.
+use_real_cargo
 reset_state
 write_crate green
 "$TASK" claim A corona >/dev/null 2>&1
@@ -2183,6 +2379,7 @@ expect_status 0 "done on the three-test crate"
 expect_out_re '^  tests      OK  -- 3 tests pass \(3 lib' "the total moved with the crate, and pluralised"
 expect_no_out "1 test passes" "the one-test figure is gone -- nothing carried over"
 write_crate green
+use_stub_cargo   # TOOL-104: the ideas-report cases below test bash, not legs
 
 section "done reports the OPEN ideas rows it may have just falsified (TOOL-25,"
 echo    "D34). Every case above ran with NO ideas.d/ in the sandbox, which is"
@@ -2225,6 +2422,8 @@ rm -rf "$SANDBOX/.aurora/ideas.d"
 
 section "done, refusal paths -- one per verification leg"
 
+# REAL cargo (TOOL-104): one refusal per leg, and each leg's real output.
+use_real_cargo
 for mode in test_fail clippy_fail fmt_fail; do
   reset_state
   write_crate "$mode"
@@ -2261,11 +2460,14 @@ run "done" A
 expect_out "Other agents hold claims right now:" "refusal names concurrent claims"
 expect_out "substorm" "refusal names the other owner"
 expect_out "crate/src/c.rs" "refusal names the other owner's files"
+use_stub_cargo   # TOOL-104: refusal-per-leg and span coverage ends here
 
 section "wasm32 leg: host-green, wasm-red must still refuse (without this the"
 echo    "check could be silently inert, which is TOOL-4's non-vacuity proof)"
 
 if [[ "$WASM_READY" -eq 1 ]]; then
+  # REAL cargo (TOOL-104): host-green/wasm-red is the leg itself.
+  use_real_cargo
   reset_state
   write_crate wasm_fail
   if cargo test --manifest-path "$SANDBOX/crate/Cargo.toml" >/dev/null 2>&1; then
@@ -2281,6 +2483,7 @@ if [[ "$WASM_READY" -eq 1 ]]; then
 else
   skip "wasm32 target not installed: cannot test the wasm leg"
 fi
+use_stub_cargo   # TOOL-104: citations cases below refuse before any cargo leg
 
 section "the citations leg is NON-VACUOUS (TOOL-11, D23 item 6): the leg exists"
 echo    "because 0.6a's done printed four OKs while a mid-flight rename had"
@@ -2437,7 +2640,11 @@ reset_state
 write_crate clippy_fail
 "$TASK" claim C corona >/dev/null 2>&1
 "$TASK" claim D substorm >/dev/null 2>&1
+# REAL cargo (TOOL-104): the fixer's transcript cue must come from a real red
+# gate's own output, or "waited" could be satisfied against canned prose.
+use_real_cargo
 run_waited "done" C --wait 120
+use_stub_cargo
 expect_status 0 "--wait completes the task once the neighbour's tree goes green"
 expect_out_re '^  waiting ' "having actually waited rather than passed on the first attempt"
 expect_out "attempt 2" "and re-run the WHOLE gate, not just the leg that was red"
@@ -2457,7 +2664,9 @@ fi
 reset_state
 write_crate clippy_fail
 "$TASK" claim C corona >/dev/null 2>&1
+use_real_cargo   # TOOL-104: same transcript-cue reason as the case above
 run_waited "done" C --wait 120
+use_stub_cargo
 expect_status 0 "--wait polls an UNHELD break too, and completes when it clears"
 expect_out_re '^  waiting ' "having actually waited on a file no live claim holds"
 expect_file "$DONE_DIR/C" "with an ordinary marker"
@@ -2483,6 +2692,11 @@ write_sandbox_plan clean
 section "the shell legs are SCOPED to the finishing row's own files (TOOL-11,"
 echo    "D23). A owns only Rust and must not pay for them; SH owns a script and"
 echo    "must not be able to complete without them"
+
+# REAL cargo (TOOL-104) for this whole block, through the green-cache cases:
+# these assert WHICH legs ran, and a stub would answer for the cargo half of
+# the gate rather than prove it prints beside the shell legs.
+use_real_cargo
 
 # The sandbox gains the two scripts the SH row's legs read. The stub stands in
 # for the real suite deliberately: `done` on a row owning a script RUNS
@@ -2799,6 +3013,7 @@ if [[ "$SHELLCHECK_READY" -eq 1 ]]; then
 else
   skip "shellcheck not installed: cannot prove the green cache here"
 fi
+use_stub_cargo   # TOOL-104: the shell-leg block above was the last real-cargo one
 
 # @chunk
 

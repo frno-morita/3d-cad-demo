@@ -1,4 +1,4 @@
-### TOOL-104 — the selftest stops paying 390 real cargo startups to test bash
+### TOOL-104 — the selftest stops paying 390 real cargo startups to test bash … done 2026-08-13
 
 Found while answering a follow-up question during `TOOL-101`'s session
 (2026-08-12), after that row had already landed — so it is filed rather than
