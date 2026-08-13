@@ -1,4 +1,4 @@
-### TOOL-132 -- Surface::try_transform gains a heightfield rigid-motion arm: refuse general affines as today, but accept translation, Z-rotation and vertical scale, which preserve the grid exactly -- terrain cannot be moved at all today (promotes IDEA-226); brief in PLAN.d
+### TOOL-132 -- Surface::try_transform gains a heightfield rigid-motion arm: refuse general affines as today, but accept translation, Z-rotation and vertical scale, which preserve the grid exactly -- terrain cannot be moved at all today (promotes IDEA-226); brief in PLAN.d ... done 2026-08-13
 
 Filed by brisingamen.20260813-135545-28b on 2026-08-13 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

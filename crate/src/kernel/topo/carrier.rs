@@ -258,6 +258,134 @@ impl Heightfield {
         let north = z01 + (z11 - z01) * tx;
         south + (north - south) * ty
     }
+
+    /// The grid under a rigid motion, or `None` when `trans` is not one —
+    /// the `Surface::try_transform` arm above states which maps qualify and
+    /// why. The work is re-anchoring, not resampling. With `tx` the unit
+    /// image of the grid's X axis (`Mx` normalised, one of `±X, ±Y`):
+    ///
+    /// - the new origin is the image of the sample whose *indices* stay
+    ///   `(0, 0)` — the corner the senses select (`ci`/`ri` below), handed
+    ///   to `transform_point3` **at its elevation**, so the returned
+    ///   `origin.z` has the corner's elevation, the vertical scale and any
+    ///   Z translation already in it;
+    /// - the new spacing is `sxy·(dx, dy)` and the elevations
+    ///   `origin.z + sz·(z − z_corner)`, transposed when `M` swaps the grid's
+    ///   axes. Elevations are **absolute** z values here — `subs` returns
+    ///   `height` as the point's z and never adds `origin.z` — so the corner
+    ///   sample's own height must come out of every scaled sample and go back
+    ///   in through `origin.z`; scaling `z` raw would drop the base elevation
+    ///   and the translation with it.
+    ///
+    /// Every quantity is exact given `M`: `sxy` is a column length, the axis
+    /// choice and the corner selection are sign bits, and the re-anchored
+    /// grid reproduces `trans.transform_point3` of every sample to rounding —
+    /// the invariant the test below asserts. The column test itself is
+    /// tolerant and mirrors [`Arc::try_transform`]'s `similarity_scale`:
+    /// perpendicularity is angular (`|cos θ|` against `angular()`), the
+    /// two XY columns' *ratio* is dimensionless (`|sx/sy − 1|` against
+    /// `linear()` — comparing scale factors against metres would be a
+    /// category error), and the zeros the shape demands are absolute
+    /// (`near_zero` per component: a model-bounded quantity, like a
+    /// coordinate, is what `linear` is defined on).
+    fn try_transform_grid(&self, trans: DAffine3, tol: &Tolerance) -> Option<Self> {
+        let m = trans.matrix3;
+        let (x, y, zc) = (m.x_axis, m.y_axis, m.z_axis);
+        let (sx, sy, sz) = (x.length(), y.length(), zc.z);
+        if !(sx.is_finite() && sy.is_finite() && sz.is_finite() && sx > 0.0 && sy > 0.0 && sz > 0.0)
+        {
+            return None;
+        }
+        // Columns perpendicular, X and Y horizontal, Z untouched laterally,
+        // and the two horizontal scales equal — `M = sxy·Rz ⊕ sz`, nothing
+        // else.
+        if !tol.near_zero(x.z)
+            || !tol.near_zero(y.z)
+            || !tol.near_zero(zc.x)
+            || !tol.near_zero(zc.y)
+        {
+            return None;
+        }
+        if (x.dot(y) / (sx * sy)).abs() > tol.angular() {
+            return None;
+        }
+        if (sx / sy - 1.0).abs() > tol.linear() {
+            return None;
+        }
+        // Snap the axis choice: at `linear` the unit X column must already
+        // *be* an axis, so this refuses nothing the tests above passed — it
+        // keeps the signs below exact bits rather than residues like sin(π).
+        let tx = x / sx;
+        let swapped = if tol.near_zero(tx.x.abs() - 1.0) && tol.near_zero(tx.y) {
+            false
+        } else if tol.near_zero(tx.y.abs() - 1.0) && tol.near_zero(tx.x) {
+            true
+        } else {
+            return None;
+        };
+        // `ty` needs no snap of its own: perpendicularity plus `tx`'s snap
+        // already pins it to the other axis, so its signs below are exact.
+        let ty = y / sy;
+        let (cols, rows) = (self.cols, self.rows);
+        // The corner whose image is the new south-west corner, and the
+        // senses the image walks the source in. With `tx` the unit image of
+        // the grid's X axis: unswapped, the image walks the source's columns
+        // in `tx.x`'s sense and its rows in `ty.y`'s. Swapped, the roles
+        // cross: the image's rows walk the source's columns in `tx.y`'s own
+        // sense (so `ci` sits at the end `di` walks away from), and its
+        // columns walk the source's rows in the opposite one — a quarter
+        // turn is a transpose with one sense flipped, which is what keeps
+        // the image's normal up.
+        let (ci, ri, di, dj) = if swapped {
+            (
+                if tx.y > 0.0 { 0 } else { cols - 1 },
+                if tx.y > 0.0 { rows - 1 } else { 0 },
+                if tx.y > 0.0 { 1isize } else { -1isize },
+                if tx.y > 0.0 { -1isize } else { 1isize },
+            )
+        } else {
+            (
+                if tx.x < 0.0 { cols - 1 } else { 0 },
+                if ty.y < 0.0 { rows - 1 } else { 0 },
+                if tx.x < 0.0 { -1isize } else { 1isize },
+                if ty.y < 0.0 { -1isize } else { 1isize },
+            )
+        };
+        let anchor = DVec3::new(
+            self.origin.x + ci as f64 * self.dx,
+            self.origin.y + ri as f64 * self.dy,
+            self.sample(ci, ri),
+        );
+        let origin = trans.transform_point3(anchor);
+        let z0 = self.sample(ci, ri);
+        let mut z = Vec::with_capacity(self.z.len());
+        let (ocols, orows) = if swapped { (rows, cols) } else { (cols, rows) };
+        for j in 0..orows {
+            for i in 0..ocols {
+                // Swapped, the roles cross: the image's row index walks the
+                // source's columns in `di`'s sense and its column index
+                // walks the source's rows in `dj`'s.
+                let (si, sj) = if swapped {
+                    (
+                        (ci as isize + di * j as isize) as usize,
+                        (ri as isize + dj * i as isize) as usize,
+                    )
+                } else {
+                    (
+                        (ci as isize + di * i as isize) as usize,
+                        (ri as isize + dj * j as isize) as usize,
+                    )
+                };
+                z.push(origin.z + sz * (self.sample(si, sj) - z0));
+            }
+        }
+        let (ndx, ndy) = if swapped {
+            (sx * self.dy, sx * self.dx)
+        } else {
+            (sx * self.dx, sx * self.dy)
+        };
+        Self::new(origin, ndx, ndy, ocols, orows, z)
+    }
 }
 
 impl Curve {
@@ -463,20 +591,20 @@ impl Surface {
     /// The image of the surface under `trans`, or `None` when this kernel has no
     /// variant that can hold it.
     ///
-    /// **Fallible although its only arm today is total** — any invertible affine
+    /// **Fallible although the plane arm is total** — any invertible affine
     /// maps a plane to a plane, which is why [`Plane`] implements
     /// [`Transformed`] and [`Arc`] does
     /// not. The *enum*'s signature answers for the roadmap this module names,
-    /// not for today's variant list: a cylindrical surface under a non-uniform
-    /// scale is an elliptic cylinder, exactly as an arc under one is an ellipse.
-    /// Widening a total return to a fallible one later would break every caller,
-    /// so the failure channel is opened now and left unused (invariant 8).
+    /// not for one variant's luck: a heightfield survives only a rigid motion
+    /// of its grid (the arm below, TOOL-132), and a cylindrical surface under a
+    /// non-uniform scale is an elliptic cylinder, exactly as an arc under one
+    /// is an ellipse. Widening a total return to a fallible one later would
+    /// break every caller, so the failure channel was opened with the enum
+    /// (invariant 8).
     ///
-    /// `_tol` is taken for the same reason and is unused for the same one: the
-    /// arm that first refuses will decide it by a tolerant comparison — a
-    /// similarity test on the transform, as [`Arc::try_transform`] already does
-    /// — and a tolerance reaching that arm by parameter is what invariant 4
-    /// requires.
+    /// The heightfield arm decides by tolerant comparison on the transform's
+    /// columns — the column-shape test `try_transform_grid` documents — which
+    /// is what `tol` reaches it for, as invariant 4 requires.
     ///
     /// Degeneracy is not checked here; see [`Curve::try_transform`], and use
     /// [`Surface::is_degenerate`].
@@ -486,18 +614,36 @@ impl Surface {
     /// pcurves drawn in it, which wants a `PCurve::try_transform` beside these
     /// two rather than arithmetic here — a pcurve belongs to an edge use, not to
     /// the surface.
-    pub fn try_transform(&self, trans: DAffine3, _tol: &Tolerance) -> Option<Self> {
+    pub fn try_transform(&self, trans: DAffine3, tol: &Tolerance) -> Option<Self> {
         match self {
             Self::Plane(plane) => Some(Self::Plane(plane.transformed(trans))),
             // A general affine maps a heightfield to something no variant holds:
-            // any rotation, shear or non-uniform scale turns the regular grid
-            // into an irregular one or the elevations into a direction that is
-            // not the grid's own, and a translated/scaled-vertically one is the
-            // *only* survivor. Refusing everything today is the direction the
-            // enum's docs reserve (accepting later is additive); the day a move
-            // of terrain is wanted, that row lands the rigid-motion arm and the
-            // measurement that says the grid survived.
-            Self::Heightfield(_) => None,
+            // a shear, a non-uniform XY scale or a rotation about a non-Z axis
+            // turns the regular grid irregular or tips the elevations off the
+            // grid's own vertical. The survivors are exactly the maps whose
+            // matrix has the form
+            //
+            //     M = [ sz·Rz(θ)   0 ]   (sz > 0, Rz a rotation about Z),
+            //         [    0      wz ]                            (wz > 0)
+            //
+            // under which one regular grid is another: the X axis maps onto
+            // one grid axis direction, Y onto the other, so the grid
+            // re-anchors to the transformed south-west corner with
+            // `(dx, dy) = (sz·dx, sz·dy)` — possibly with the axes swapped,
+            // which the constructor's `(cols, rows, z)` transpose expresses
+            // exactly — and `z' = wz·z`. The X axis may map in *either* sense
+            // along its direction: the `θ = π` case is a mirror in both XY
+            // axes at once, and the elevations follow it by re-anchoring to
+            // the corner the origin lands on, so a mirror of the terrain (its
+            // one rigid move) is accepted exactly. `sz <= 0` (a collapse of
+            // the XY plane, or a Z scale of zero) cannot be re-anchored at
+            // all and refuses, as does any map whose columns fail this shape
+            // at tolerance. Accepting the class is additive over refusing it,
+            // the direction the enum's docs reserve (TOOL-132); the
+            // general-affine survivor — resampling onto a rotated grid — is a
+            // different row and slots in beside this arm without
+            // reinterpreting it.
+            Self::Heightfield(grid) => grid.try_transform_grid(trans, tol).map(Self::Heightfield),
         }
     }
 }
@@ -1238,5 +1384,205 @@ mod tests {
         let grid = Surface::Heightfield(saddle());
         assert_eq!(grid, grid.inverse());
         assert_ne!(grid, plane());
+    }
+
+    /// A grid with every sample distinct (so a mis-ordered remap cannot pass)
+    /// on a non-unit spacing and an off-origin base.
+    fn marked() -> Heightfield {
+        let z: Vec<f64> = (0..12).map(|k| 10.0 * k as f64).collect();
+        Heightfield::new(DVec3::new(1.0, 2.0, 0.5), 0.7, 0.9, 4, 3, z).expect("a marked grid")
+    }
+
+    /// The rigid-motion arm's defining invariant: the moved grid commutes
+    /// with the transform — `subs(0, 0)` is the image of the source corner
+    /// the motion sent south-west, at its elevation, and the stored spacing,
+    /// dimensions and elevations all follow. Only quarter turns appear: any
+    /// other Z rotation maps the grid's axes off themselves and is the
+    /// refusal list's business. Interior commuting for the axis-preserving
+    /// motions (same parameter box) and for the transposing ones
+    /// (re-parameterised) is asserted beside the motions that need it.
+    #[test]
+    fn a_heightfields_grid_survives_a_rigid_motion_exactly() {
+        let t = tol();
+        let grid = Surface::Heightfield(marked());
+        let corners = || {
+            [
+                grid.subs(0.0, 0.0),
+                grid.subs(2.1, 0.0),
+                grid.subs(0.0, 1.8),
+                grid.subs(2.1, 1.8),
+            ]
+        };
+        let motions = [
+            DAffine3::from_translation(DVec3::new(7.0, -3.0, 11.0)),
+            DAffine3::from_rotation_z(FRAC_PI_2),
+            DAffine3::from_rotation_z(-FRAC_PI_2),
+            DAffine3::from_rotation_z(std::f64::consts::PI),
+            DAffine3::from_scale(DVec3::new(1.0, 1.0, 2.5)),
+            DAffine3::from_scale(DVec3::splat(2.0)) * DAffine3::from_rotation_z(FRAC_PI_2),
+            // A mirror in both horizontal axes is a rotation about Z (θ = π):
+            // terrain's one rigid mirror, accepted exactly.
+            DAffine3::from_scale(DVec3::new(-1.0, -1.0, 1.0)),
+            // A composite of all four classes at once.
+            DAffine3::from_translation(DVec3::new(7.0, -3.0, 11.0))
+                * DAffine3::from_scale(DVec3::new(2.0, 2.0, 2.5))
+                * DAffine3::from_rotation_z(-FRAC_PI_2),
+        ];
+        for trans in motions {
+            let moved = grid
+                .try_transform(trans, &t)
+                .expect("a rigid motion of the grid");
+            let Surface::Heightfield(g) = &moved else {
+                unreachable!()
+            };
+            // `subs(0, 0)` is one of the four transformed corners, at that
+            // corner's elevation — the re-anchoring landed exactly.
+            let origin = moved.subs(0.0, 0.0);
+            let corner = corners()
+                .into_iter()
+                .map(|p| trans.transform_point3(p))
+                .find(|p| (p.x - origin.x).abs() < 1e-9 && (p.y - origin.y).abs() < 1e-9)
+                .expect("the moved origin is a transformed source corner");
+            assert!(
+                (origin.z - corner.z).abs() < 1e-9,
+                "at the corner's elevation: {origin:?} vs {corner:?}"
+            );
+            // The grid's extents moved with it: the parameter box is the
+            // image's own width and depth.
+            let ((_, w), (_, d)) = moved.parameter_range();
+            let (dx, dy) = g.spacing();
+            let (cols, rows) = g.dimensions();
+            assert!((w - (cols - 1) as f64 * dx).abs() < 1e-12);
+            assert!((d - (rows - 1) as f64 * dy).abs() < 1e-12);
+        }
+    }
+
+    /// Grid survival stated on the stored data, not only on evaluation: a
+    /// translation and a vertical scale move the origin and the elevations
+    /// exactly, and a quarter turn about the grid's centre transposes the
+    /// grid — spacing, dimensions and the row-major order all follow. Each
+    /// arm closes with the commuting identity over off-node parameters,
+    /// where a flipped or mis-walked remap disagrees measurably.
+    #[test]
+    fn a_heightfields_stored_grid_reanchors_under_a_rigid_motion() {
+        let t = tol();
+        let base = marked();
+        let grid = Surface::Heightfield(base.clone());
+
+        let moved = grid
+            .try_transform(DAffine3::from_translation(DVec3::new(7.0, -3.0, 11.0)), &t)
+            .expect("a translation");
+        let Surface::Heightfield(g) = &moved else {
+            unreachable!()
+        };
+        // Elevations are absolute, so the Z translation rides them, and the
+        // origin — the corner sample's image — carries the corner's own
+        // shifted elevation.
+        assert_eq!(g.origin(), DVec3::new(8.0, -1.0, 11.0));
+        assert_eq!(g.spacing(), base.spacing());
+        assert_eq!(g.dimensions(), base.dimensions());
+        for (a, b) in g.elevations().iter().zip(base.elevations()) {
+            assert_eq!(*a, b + 11.0);
+        }
+
+        let vscale = DAffine3::from_scale(DVec3::new(1.0, 1.0, 2.5));
+        let moved = grid.try_transform(vscale, &t).expect("a vertical scale");
+        let Surface::Heightfield(g) = &moved else {
+            unreachable!()
+        };
+        assert_eq!(g.origin(), DVec3::new(1.0, 2.0, 0.0));
+        assert_eq!(g.spacing(), base.spacing());
+        for (a, b) in g.elevations().iter().zip(base.elevations()) {
+            assert_eq!(*a, 2.5 * b);
+        }
+
+        // Motions that keep both grid senses commute at the *same*
+        // parameters, off-node included: translation and vertical scale.
+        for trans in [
+            DAffine3::from_translation(DVec3::new(7.0, -3.0, 11.0)),
+            DAffine3::from_scale(DVec3::new(1.0, 1.0, 2.5)),
+        ] {
+            let moved = grid.try_transform(trans, &t).expect("axis-preserving");
+            for (u, v) in [(0.0, 0.0), (2.1, 1.8), (0.63, 1.26), (1.4, 0.45)] {
+                let expected = trans.transform_point3(grid.subs(u, v));
+                assert!(
+                    (moved.subs(u, v) - expected).length() < 1e-9,
+                    "subs({u}, {v})"
+                );
+            }
+        }
+
+        // A half turn keeps the axes but flips both senses, so it commutes
+        // at the *mirrored* parameters `(W − u, D − v)`.
+        let half = DAffine3::from_rotation_z(std::f64::consts::PI);
+        let moved = grid.try_transform(half, &t).expect("a half turn");
+        let ((_, w), (_, d)) = moved.parameter_range();
+        for (u, v) in [(0.0, 0.0), (w, d), (0.63, 1.26), (1.4, 0.45)] {
+            let expected = half.transform_point3(grid.subs(w - u, d - v));
+            assert!(
+                (moved.subs(u, v) - expected).length() < 1e-9,
+                "mirrored subs({u}, {v})"
+            );
+        }
+
+        // A quarter turn about the grid's own centre maps the X axis onto
+        // +Y and Y onto −X: the grid transposes, the re-anchoring lands on
+        // the source's north-west corner, and the image's `(u, v)` reads the
+        // source at `(v, D − u)` — the re-parameterised commuting identity.
+        let centre = base.origin() + DVec3::new(1.05, 0.9, 0.0);
+        let quarter = DAffine3::from_translation(centre)
+            * DAffine3::from_rotation_z(FRAC_PI_2)
+            * DAffine3::from_translation(-centre);
+        let moved = grid.try_transform(quarter, &t).expect("a quarter turn");
+        let Surface::Heightfield(g) = &moved else {
+            unreachable!()
+        };
+        assert_eq!(g.dimensions(), (3, 4), "transposed");
+        assert_eq!(g.spacing(), (0.9, 0.7), "spacing follows the transpose");
+        for (u, v) in [(0.0, 0.0), (0.45, 1.4), (1.8, 2.1), (0.63, 0.35)] {
+            let expected = quarter.transform_point3(grid.subs(v, 1.8 - u));
+            assert!(
+                (moved.subs(u, v) - expected).length() < 1e-9,
+                "transposed subs({u}, {v})"
+            );
+        }
+    }
+
+    /// The refusal list is the arm's other half: every affine outside the
+    /// rigid class maps the grid to something no variant holds, and `None`
+    /// is what the caller propagates.
+    #[test]
+    fn a_heightfield_refuses_every_affine_that_breaks_its_grid() {
+        let t = tol();
+        let grid = Surface::Heightfield(marked());
+        let cases = [
+            // Shear: the columns are not perpendicular.
+            DAffine3::from_cols(DVec3::X, DVec3::new(0.9, 1.0, 0.0), DVec3::Z, DVec3::ZERO),
+            // Non-uniform XY scale: the cells' spacing stops being regular in
+            // the one direction a uniform image needs.
+            DAffine3::from_scale(DVec3::new(1.0, 2.0, 1.0)),
+            // A Z rotation off the quarter turns: the grid's axes map off
+            // themselves, and the regular grid does not survive.
+            DAffine3::from_rotation_z(1.1),
+            DAffine3::from_rotation_z(0.4),
+            // Rotation about X: the elevations tip off the grid's vertical.
+            DAffine3::from_rotation_x(0.4),
+            // Rotation about a diagonal axis.
+            DAffine3::from_axis_angle(DVec3::new(1.0, 1.0, 0.0).normalize(), 0.4),
+            // Negative vertical scale: a heightfield's normal points up by
+            // construction, so an upside-down grid is no heightfield.
+            DAffine3::from_scale(DVec3::new(1.0, 1.0, -1.0)),
+            // A collapse, of the XY plane or of Z.
+            DAffine3::from_scale(DVec3::new(0.0, 1.0, 1.0)),
+            DAffine3::from_scale(DVec3::new(1.0, 1.0, 0.0)),
+            // A non-finite entry.
+            DAffine3::from_cols(DVec3::X * f64::NAN, DVec3::Y, DVec3::Z, DVec3::ZERO),
+        ];
+        for trans in cases {
+            assert!(
+                grid.try_transform(trans, &t).is_none(),
+                "refused: {trans:?}"
+            );
+        }
     }
 }
