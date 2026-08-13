@@ -766,10 +766,11 @@ impl Document {
     /// does not, because nothing downstream of it changed. So a consumer that
     /// remembers the number it last saw learns "the document I derived from is
     /// still the document you hold" in O(1), where before it had to re-read the
-    /// data: `App::overlay_key` folded **every point of every drawn curve** into
-    /// the frame key on every idle frame, 10.7 µs at 50 curves against a 30 ns
+    /// data: the overlay's frame key folded **every point of every drawn
+    /// curve** on every idle frame, 10.7 µs at 50 curves against a 30 ns
     /// stamps-only floor (`PERF-1`'s measurement, `geometry::draw`'s
-    /// `what_an_idle_frame_costs`).
+    /// `what_an_idle_frame_costs`). Today `App::overlay_key_from` reads this
+    /// stamp instead (`PERF-2`).
     ///
     /// **A mutable borrow counts as a mutation.** [`Document::element_mut`],
     /// [`Document::level_mut`] and [`Document::curve_mut`] bump when they hand

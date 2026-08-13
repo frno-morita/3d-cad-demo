@@ -1,4 +1,4 @@
-### TOOL-113 — Retire two stale doc comments that describe the pre-PERF-4 overlay key shape
+### TOOL-113 — Retire two stale doc comments that describe the pre-PERF-4 overlay key shape … done 2026-08-13
 
 **Evidence.**
 `PERF-4` split the overlay key from one key over five producers into two keys (one for three producers, one for two). Two doc comments still describe the old shape:

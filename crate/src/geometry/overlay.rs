@@ -117,8 +117,8 @@ impl<K: Copy + PartialEq> FrameCache<K> {
     }
 }
 
-/// Everything the five overlay producers read, folded into one comparable
-/// value.
+/// What either half of the split overlay was built from, folded into one
+/// comparable value (`PERF-1`, halved by `PERF-4`).
 ///
 /// The three stamps are exact and O(1); `digest` carries what neither a stamp
 /// nor a scalar can (see the module header). Kept as separate fields rather than
