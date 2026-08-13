@@ -35,9 +35,16 @@
 //! * `camera_pos` is narrowed **in render space**, because `mesh.wgsl` and
 //!   `grid.wgsl` subtract it from an interpolated vertex position that is itself
 //!   render-space.
-//! * `render_origin` carries the offset itself, for the one consumer that has to
-//!   undo all of this: `grid.wgsl` draws lines and world axes at *model*
-//!   coordinates, and adds it back.
+//! * `render_origin` carries the offset itself, so a shader can recover a
+//!   *model* coordinate as `render_position + render_origin.xyz`. **No shader
+//!   reads it today** (`TOOL-117`): `grid.wgsl` did, adding it back to draw
+//!   lines and world axes at model coordinates, until `5.3` moved the grid
+//!   onto a plane-local varying — world XY of a point on a tilted CPlane is a
+//!   projection, so the old expression gave spacing that was not metres on
+//!   the plane. The field stays for the next consumer that wants model
+//!   coordinates (a world-axis overlay, a model-space texture); do not put
+//!   the add-back into `grid.wgsl` on finding it absent — that silently
+//!   breaks the grid on every non-world CPlane.
 //!
 //! # The layout table lives here too (`TOOL-24`)
 //!
@@ -90,6 +97,14 @@ pub struct Globals {
     /// `xyz` = [`RenderOrigin::offset`], so a shader recovers a **model**
     /// coordinate as `render_position + render_origin.xyz`; `w` padding.
     ///
+    /// **Read by no shader today** (`TOOL-117`): `grid.wgsl` derived model
+    /// coordinates from it until `5.3` moved the grid onto a plane-local
+    /// varying. The field stays — removing it moves every offset in this
+    /// block, which all three shaders declare and `crate/tests/shaders.rs`
+    /// compares against `offset_of!`, and it forecloses the next consumer
+    /// that wants model coordinates (a world-axis overlay, a model-space
+    /// texture).
+    ///
     /// Last field rather than beside `camera_pos` so the offsets of everything
     /// already in the block are unchanged — `crate/tests/shaders.rs` compares
     /// every WGSL declaration against `offset_of!`, and three shaders declare
@@ -129,8 +144,8 @@ impl Globals {
         // the narrowing exactly: `RenderOrigin::for_bounds` snaps to a 1024 m
         // grid, and an integer multiple of 1024 is exact in f32 up to 2^24 x
         // 1024 -- six orders of magnitude past the +-1e4 m model bound (D8).
-        // So `render + render_origin` in the shader reintroduces no error the
-        // f32 vertex did not already carry.
+        // So a shader computing `render + render_origin` reintroduces no error
+        // the f32 vertex did not already carry.
         let o = offset.as_vec3();
         Self {
             view_proj: view_proj.as_mat4().to_cols_array_2d(),
@@ -635,18 +650,18 @@ mod tests {
     }
 
     #[test]
-    fn the_uploaded_origin_is_the_offset_the_shader_must_add_back() {
-        // `grid.wgsl` computes `render_position + render_origin.xyz` and draws
-        // its lines and world axes there. A negated field is the classic form of
-        // that bug: the grid stays plausible and lands at -offset instead of 0.
+    fn the_uploaded_origin_recovers_the_model_point_exactly() {
+        // No shader reads this field today (`TOOL-117`), but the assertion is a
+        // fact about `Globals::new` regardless of consumer: the uploaded value
+        // is exactly `RenderOrigin::offset`, and `render + origin` recovers the
+        // model point. A negated field is the classic form of that bug, and
+        // only this test would catch the sign being flipped.
         let origin = site_origin();
         let globals = Globals::new(DMat4::IDENTITY, origin, DVec3::ZERO, DVec3::Z, [0.0; 4]);
         let uploaded = Vec3::from_slice(&globals.render_origin[..3]);
 
         // Exactly, not approximately: `for_bounds` snaps to 1024 m and an
         // integer multiple of 1024 is exact in f32 well past the model bound.
-        // If this ever fails the shader-side add-back has become lossy and the
-        // grid will shimmer, which no other test here would notice.
         assert_eq!(uploaded.as_dvec3(), origin.offset());
 
         let recovered = (origin.to_render(SITE).as_vec3() + uploaded).as_dvec3();

@@ -1,4 +1,4 @@
-### TOOL-117 — `Globals::render_origin` has no shader consumer any more
+### TOOL-117 — `Globals::render_origin` has no shader consumer any more — done 2026-08-13
 
 Filed 2026-08-12 by `moonbow.20260812-192903-fbd` while finishing `5.3`, from a
 file that row does not own.
