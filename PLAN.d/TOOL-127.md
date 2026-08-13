@@ -25,7 +25,7 @@ says that logic is pure and host-tested, and the wasm boundary is not.
    `m512400,6179900` lexes as a point in the projected frame. The prefix is
    free today (`m` resolves no command by prefix at the point grammar; the
    lexer only sees it before a number).
-2. `session.rs#fn place` resolves `Frame::Map` through the document's
+2. `crate/src/command/session.rs#fn place` resolves `Frame::Map` through the document's
    georeference (`MapConversion::model_from_map`), which means the session
    gains read access to the georef the same way `1.7` gave it the display
    unit — pushed in per event by `App::dispatch`, the one path that hands
