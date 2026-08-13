@@ -64,3 +64,27 @@ log = "0.4"
 [[example]]
 name = "check"
 test = true
+
+# The `TOOL-131` benchmark probes (`pnpm perf:core`). Each stanza exists
+# because cargo's example auto-discovery does not descend into a
+# SUBDIRECTORY: `examples/perf/heightfield.rs` would never be built without a
+# `path` here (measured: `error: no example target named perf-heightfield`
+# against the auto-discovered list). The names carry the `perf-` prefix so
+# `cargo build --examples` keeps building everything, and `bench.rs` beside
+# them has no stanza because it is a `#[path]` module the probes include, not
+# a target -- giving it one would compile a `main`-less file and fail.
+#
+# `test` stays at its default `false` on purpose: these carry no
+# `#[cfg(test)]` module (D40 says why one would never run), and the host test
+# leg has no business paying a release-mode benchmark build.
+[[example]]
+name = "perf-heightfield"
+path = "examples/perf/heightfield.rs"
+
+[[example]]
+name = "perf-solid"
+path = "examples/perf/solid.rs"
+
+[[example]]
+name = "perf-codec"
+path = "examples/perf/codec.rs"

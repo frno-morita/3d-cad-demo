@@ -2509,8 +2509,27 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       ~24 s beside ten neighbours, and ONE chunk because its telemetry section
       reads back events every case above it produced — a boundary inside it
       would have to seed those events instead of earning them, which is the
-      assertion, not the fixture. `chunk_prologue`'s rule is written down that
-      way now: fixture, never assertion.
+       assertion, not the fixture. `chunk_prologue`'s rule is written down that
+       way now: fixture, never assertion.
+
+- [x] `TOOL-131` — the benchmark harness: zero-dependency perf probes as
+      `crate/examples/perf/*.rs` behind one `pnpm perf:core` entry point.
+      **Done 2026-08-13** (`twilight.20260813-140805-b60`): four files —
+      `bench.rs` (a `#[path]` shared module, *not* a cargo target: example
+      auto-discovery does not descend into subdirectories, so each probe has an
+      explicit `[[example]]` stanza in `crate/Cargo.toml`, and the manifest
+      stays at glam+bytemuck+log with no criterion, per D22) and the
+      `perf-heightfield` / `perf-solid` / `perf-codec` probes. The timed loop
+      calibrates to a 500 ms span and clamps at 50 M iterations; probes assert
+      their fixtures in `main` before timing (no `#[cfg(test)]` module — D40's
+      failure mode through cargo's `test = false` example default, so one
+      would run on no runner). First numbers on this machine: heightfield
+      queries 23–84 ns/point flat with grid size, tessellation ~35 Mtri/s up
+      to the 8192² grid's 134 M-triangle mesh, codec ~220 MB/s encode /
+      ~135 MB/s decode at 64–1024 elements, extrude 2.3–46 µs and subtract
+      30–102 µs by operand complexity. `TOOL-133`'s baseline + `--check` mode
+      is the reserved additive v2 (D12), now unblocked; renderer/frame perf is
+      `TOOL-134`, deliberately out of scope here.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
