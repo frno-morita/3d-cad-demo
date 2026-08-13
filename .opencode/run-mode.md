@@ -40,8 +40,8 @@ Present with the question tool — these rows, this order, appending
    to end
 2. Recurring ideas pass — triage .aurora/ideas.d/ (D42/D55: user-ordered,
    Fable-family, moonshotai/Kimi-K2.6, or Kimi 3)
-3. Evaluation pass — read-only project review on the `evaluate` agent (Fable,
-   moonshotai/Kimi-K2.6, or Kimi 3):
+3. Evaluation pass — read-only project review on the `evaluate` agent, which
+   inherits the invoking session's model (TOOL-122):
    performance, future-proofing, architect usability, orchestration, innovation
 
 The question tool's own "type your own answer" row covers custom input; add no
@@ -58,8 +58,9 @@ On the answer:
   `.opencode/command/ideas-pass.md` and follow its template as your
   instructions. Otherwise decline per D55 and tell the user to run
   `/ideas-pass`, which pins the model.
-- **Evaluation pass** -> the area choice happens here, the analysis on a
-  Fable, moonshotai/Kimi-K2.6, or Kimi 3 agent:
+- **Evaluation pass** -> the area choice happens here, the analysis on the
+  `evaluate` subagent, which runs on the invoking session's own model
+  (TOOL-122 — no pin; inheritance per opencode's subagent model rule):
   1. quick scan — PLAN.md head, `./scripts/task.sh log 3` (the session log,
      newest first — D68), `./scripts/task.sh status` — just enough to pick a
      recommendation, no deep reading;

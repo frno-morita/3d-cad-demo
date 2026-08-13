@@ -1,15 +1,15 @@
 ---
 description: >-
-  Aurora evaluation pass (user-override, Fable-pinned). Read-only review of the
+  Aurora evaluation pass (user-override). Read-only review of the
   project's current state — performance, future-proofing, real-world usability
   for architects, the task orchestration pipeline, or innovation
   (ground-breaking product directions argued from the kernel out, sized for the
   board or the roadmap). Interactive sessions get an area menu with a
   recommendation; as a subagent it takes the area from the spawn prompt and
-  returns the full report. Never claims tasks, never edits files, never
-  commits.
+  returns the full report. No model is pinned: the subagent inherits the
+  invoking session's model (TOOL-122). Never claims tasks, never edits files,
+  never commits.
 mode: all
-model: anthropic/claude-fable-5
 permission:
   edit: deny
   bash:

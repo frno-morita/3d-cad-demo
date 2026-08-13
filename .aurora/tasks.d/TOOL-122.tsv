@@ -1,0 +1,1 @@
+TOOL-122	9	-	.opencode/agent/evaluate.md,.opencode/run-mode.md	Remove the hardcoded anthropic/claude-fable-5 model pin from the evaluate agent so the subagent inherits the invoking session's model (opencode: an unpinned subagent uses the invoking primary agent's model). The ideas-pass command keeps its D55-mandated Fable pin.
