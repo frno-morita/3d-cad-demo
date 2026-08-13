@@ -4258,9 +4258,27 @@ mod tests {
             Some(&recipe),
             "the snapshot holds the old parameters"
         );
-        // And the restored document still regenerates from them.
+        // And the restored document still regenerates from them. The regenerated
+        // element gets a feature id of its own: TOOL-114's naming gate refuses a
+        // rebuild that would leave a `PersistentName` on two entities, and the
+        // live topology still holds the edited wall's solid under `FEATURE` —
+        // replaying the restored element under that same id would be the exact
+        // aliasing the gate exists to catch. The test is about the recipe
+        // surviving the undo, not about two clones sharing a feature id, so the
+        // restored element is re-parameterised onto a fresh id before it sweeps.
+        let old_recipe = restored
+            .element(wall)
+            .expect("the handle resolves in the snapshot")
+            .recipe()
+            .expect("the snapshot holds a recipe")
+            .clone();
+        let reassigned = Recipe::extrusion(
+            FeatureId::new(8),
+            old_recipe.profile(),
+            old_recipe.sweep(),
+        );
         restored
-            .regenerate_element(wall, &mut topology)
+            .replace_recipe(wall, reassigned, &mut topology)
             .expect("live")
             .expect("the old recipe still sweeps");
         let volume = topology
