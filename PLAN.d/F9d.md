@@ -1,0 +1,56 @@
+### F9d — Terrain import commands and wasm API (the user-facing whole)
+
+**Evidence.** The user asked (2026-08-13) for ground elevation of a real area
+"in the model". Everything under this row — F9a kernel, F9b importer, F9c
+model — is invisible until a user can *do* it. This row is the chrome: the
+command and the wasm API that turn the three layers into an imported terrain
+element.
+
+**Depends on.**
+
+- `F9c` — supplies the element class and the datum-resolution rule this row
+  applies.
+- `F8` — owns `FileMenu.svelte` and `state.svelte.ts`, where the file-picker /
+  import-dialog seam lives. This row **consumes** that seam rather than
+  duplicating it: F8 is the lineage-browser work on the same files, and two
+  rows editing the dialog at once is exactly what lint forbids. If F8's
+  landed shape does not expose a file-pick hook, extend *its* brief, do not
+  fork the dialog here.
+- `6.0a` — owns `crate-wasm/src/wasm_api/commands.rs` (the command registry
+  every command row touches). Ordering past it keeps the registry edits
+  sequential.
+
+**What to build.**
+
+- A `wasm_api` import entry point (in `objects.rs`, beside the existing import
+  record machinery at `objects.rs:249-266` that already reports "what one
+  import brought in, and what it did not"): takes the DEM bytes the chrome
+  read from a user-picked file, plus the document's georef, runs F9b's reader,
+  applies F9c's datum resolution, and mints the **Derived `Site` element**
+  whose solid is the F9a heightfield — windowed/decimated to the site bbox the
+  user chose.
+- A command (`commands.rs`) driving the same flow for the command line,
+  consistent with how F7b's SiteLocation asks its questions.
+- The import *record* the chrome shows — what came in, what datum was assumed,
+  what was refused — via the existing import-record shape, never a silent
+  partial.
+- Chrome-side (only if F8's seam requires a touch this row cannot avoid):
+  minimal, and declared in the row if so.
+
+**Done looks like.** From the app: a user with a georeferenced document picks
+a Lantmäteriet `.asc` covering their Stockholm site, chooses a window, and a
+terrain element appears in the model at the right eastings/northings and the
+right *height*; the import record states the datum decision; undo removes it
+in one step; a datum mismatch refuses with words. `pnpm typecheck` green (this
+row owns chrome-adjacent files — run the offline install + `build:wasm:dev`
+first, per AGENTS.md), plus `pnpm test:core` / `pnpm lint:core`.
+
+**Must not.** Do not edit the kernel (F9a), the importer (F9b), the model
+(F9c), or `FileMenu.svelte`/`state.svelte.ts` (F8). No network fetch — file
+bytes cross the boundary, nothing else. The element minted is `Derived`:
+regeneration owns its geometry, not the user, per D25.
+
+**Extension left room for (D12).** A live-service fetch (Lantmäteriet API)
+later as a *source* feeding the same wasm entry point — the API takes bytes +
+georef, so a fetch layer is additive and needs no change here. Streaming /
+tiled import for very large sites likewise.

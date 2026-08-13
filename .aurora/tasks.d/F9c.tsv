@@ -1,0 +1,1 @@
+F9c	10	F9b	crate/src/model/element.rs,crate/src/model/georef.rs	Model carries terrain: a Site element class (IfcSite mapping, codec, ALL) and a CRS vertical-datum field so imported ground reprojects onto the document sea-level datum -- deliberate reprojection, never silent

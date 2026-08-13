@@ -1,0 +1,1 @@
+F9a	10	-	crate/src/kernel/topo/carrier.rs,crate/src/kernel/topo/entity.rs,crate/src/kernel/topo/validate.rs,crate/src/kernel/tess.rs,crate/src/persist/topo.rs	Heightfield Surface variant in the B-rep kernel: D17s reserved second carrier with tess refinement, pcurve fill, winding exactness and the topo codec -- the geometric foundation every other terrain row builds on

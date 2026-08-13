@@ -1,0 +1,1 @@
+F9b	10	F9a,F2	crate/src/persist/import/,crate/src/persist/import/mod.rs	DEM file importer: read a gridded elevation surface (ASCII grid first, GeoTIFF reserved) into kernel heightfield topology via the reserved second-importer hook -- file-based, host-testable, no network
