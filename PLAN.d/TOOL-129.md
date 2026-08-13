@@ -8,6 +8,19 @@ lints, it does not invent design notes.
 **The evidence.** What you hit, in which file, at which line. This is what
 stops the row being re-litigated as speculation later.
 
+**Interaction recorded by TOOL-128 (2026-08-13, zenith):** that row's refined
+topological fan (`Topology::heightfield_loop_fan_volume`,
+`crate/src/kernel/topo/topology.rs`) selects cells by the *same* conservative
+whole-cell rule tess uses today, so topological and mesh volume agree. The
+moment this row clips boundary cells in tess, the two diverge again at a
+non-grid-aligned boundary — the topological fan will still sum the whole
+cells. TOOL-128 does not own `tess.rs` and could not clip the fan to match;
+whoever lands this row must either clip `heightfield_loop_fan_volume`'s kept
+cells against the same pcurve rings, or accept and document the (smaller,
+boundary-only) disagreement. The signed-volume test
+`a_heightfield_topped_solid_measures_the_bilinear_volume_not_the_flat_top`
+uses a grid-aligned loop and stays green either way.
+
 **What done looks like.** The observable condition, not a vibe.
 
 **What it must not do.** Ownership boundaries, invariants in play, and any

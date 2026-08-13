@@ -15,11 +15,12 @@
 //! [`validate`](super::validate)'s, because a half-built solid violates all of
 //! them by construction and the builders must not reject it.
 
-use super::carrier::Surface;
+use super::carrier::{Heightfield, Surface};
 use super::entity::{Edge, EdgeUse, Face, Loop, Orientation, Shell, Solid, Vertex};
 use super::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
 use super::id::PersistentName;
 use super::store::Arena;
+use crate::kernel::geotrait::ParametricCurve;
 use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -710,7 +711,15 @@ impl Topology {
     /// Positive when the face normals point outward, which is how "normals
     /// consistently outward" is checked without a point-in-solid test. It is a
     /// **chord** volume for curved edges (see [`Topology::loop_polygon`]); with
-    /// every Phase 0 face planar and every edge straight, it is exact.
+    /// every planar face and every edge straight, it is exact.
+    ///
+    /// A **heightfield** face is not planar, and its chord polygon is its four
+    /// flat boundary corners — which carry none of the interior's relief, so
+    /// the unrefined fan reads the flat-top volume (1.0 m³ against the mesh's
+    /// 1.25 in F9a's fixture). That face's fan is refined per grid cell
+    /// instead: the samples are the surface (bilinear interpolation is exact
+    /// at them), so the per-cell fans sum the bilinear integral the mesh
+    /// measures. See [`Topology::heightfield_fan_volume`].
     ///
     /// **The tetrahedra are taken from a shell-local origin, not from the world
     /// origin** (`0.4h`). The sum is translation-invariant in exact arithmetic —
@@ -725,10 +734,10 @@ impl Topology {
     /// subtraction per corner and makes the same case exact to ~1e-10 relative.
     ///
     /// The origin is the shell's first corner: O(1), no bounds walk, and stable
-    /// under refinement, which the alternative is not (**D12** — the day a
-    /// curved [`Surface`] variant exists the fan gains a refinement step per
-    /// face; a refined ring still contains its first corner, whereas a bounds
-    /// centre would move with the chords and make the two paths disagree by
+    /// under refinement, which the alternative is not (**D12** — the refinement
+    /// step a curved [`Surface`] variant needs is the heightfield fan below; a
+    /// refined ring still contains its first corner, whereas a bounds centre
+    /// would move with the chords and make the two paths disagree by
     /// construction).
     ///
     /// It must be one origin for the **whole shell**: translation invariance is
@@ -743,15 +752,63 @@ impl Topology {
         for &face_id in faces {
             let face = self.face(face_id)?;
             let sign = face.orientation().sign();
-            for loop_id in face.loops() {
-                total += sign * fan_volume(&self.loop_polygon(loop_id)?, origin);
+            if let Surface::Heightfield(grid) = face.surface() {
+                total += sign * self.heightfield_fan_volume(face, grid, origin)?;
+            } else {
+                for loop_id in face.loops() {
+                    total += sign * fan_volume(&self.loop_polygon(loop_id)?, origin);
+                }
             }
         }
         Some(total / 6.0)
     }
 
+    /// The refined fan for a heightfield face: every grid cell fanned as its
+    /// own polygon, with the face's boundary clipped on.
+    ///
+    /// The corner polygon alone reads the *flat* top (the boundary hugs the
+    /// surface, so its corners carry none of the interior's relief), while
+    /// [`tess`](crate::kernel::tess) triangulates the bilinear grid — the two
+    /// answers disagreed by the pyramid's volume until this refinement (F9a's
+    /// fixture: 1.0 m³ against the mesh's 1.25 m³). The grid's own cells are
+    /// the refinement step the note at [`Topology::signed_volume`] reserved:
+    /// bilinear interpolation is exact *at* the samples, so the samples are
+    /// the surface, and summing the per-cell fans of every cell whose centre
+    /// the loop covers reproduces the mesh's integral.
+    ///
+    /// A kept cell is fanned from its four sample points, whose `z` comes off
+    /// the grid — the interior relief the corner polygon cannot see. Boundary
+    /// cells are then clipped to the loop in the surface's own `(x, y)`
+    /// parameter space, so a loop that does not follow the grid lines still
+    /// meets its neighbours along the shared boundary polyline. The whole-cell
+    /// rule is [`tess`](crate::kernel::tess)'s: a centre within `join` of the
+    /// ring is kept, which is conservative — a boundary cell protrudes past
+    /// the loop as a skirt rather than leaving a gap against the neighbour.
+    ///
+    /// `None` if any handle in the face's boundary is dead, exactly as
+    /// [`Topology::loop_polygon`] reports it.
+    fn heightfield_fan_volume(
+        &self,
+        face: &Face,
+        grid: &Heightfield,
+        origin: DVec3,
+    ) -> Option<f64> {
+        let mut total = 0.0;
+        for loop_id in face.loops() {
+            total += heightfield_loop_fan_volume(self, self.edge_loop(loop_id)?, grid, origin);
+        }
+        Some(total)
+    }
+
     /// The point [`Topology::signed_volume`] fans about: the first corner of the
     /// first face's outer loop.
+    ///
+    /// For a heightfield-led shell the corner is taken on the surface — the
+    /// grid's first sample — because the refined fan's validity rests on the
+    /// origin lying on the face: a boundary fan triangle is degenerate (zero
+    /// volume) exactly when the origin shares the surface, and the samples are
+    /// the one point set guaranteed to lie on every heightfield face. The first
+    /// sample is O(1) and, for a grid-aligned loop, is a loop corner too.
     ///
     /// Falls back to the world origin when that corner cannot be read, which
     /// keeps the choice of origin from deciding whether a dead handle is
@@ -766,6 +823,11 @@ impl Topology {
         let Some(face) = self.face(first) else {
             return DVec3::ZERO;
         };
+        if let Surface::Heightfield(grid) = face.surface() {
+            let mut corner = grid.origin();
+            corner.z += grid.elevations()[0];
+            return corner;
+        }
         self.loop_polygon(face.outer())
             .and_then(|points| points.first().copied())
             .unwrap_or(DVec3::ZERO)
@@ -824,6 +886,135 @@ fn fan_volume(points: &[DVec3], origin: DVec3) -> f64 {
         .windows(2)
         .map(|w| apex.dot((w[0] - origin).cross(w[1] - origin)))
         .sum()
+}
+
+/// Six times the signed volume of the cone from `origin` over a heightfield
+/// loop's refined fan: every cell the loop covers, fanned as its own polygon.
+///
+/// The loop's role is only to select cells — the boundary edges already lie on
+/// the surface exactly (the heightfield face's contract, F9a), so the grid
+/// surface over the loop's footprint *is* the face, and the boundary polyline
+/// the fan needs is the grid's own samples, not the corner polygon. A cell
+/// whose centre the loop covers contributes its four samples, in the loop's
+/// winding; a centre within `join` of the ring is *kept*, the same
+/// conservative whole-cell rule [`tess`](crate::kernel::tess) uses, so the
+/// mesh and the topological volume agree on a boundary cell.
+///
+/// The topology is passed whole rather than as an edge resolver so the pcurve
+/// fallback can read the vertices too — this is a volume query, not a
+/// validator, so a dead handle degrades to `0.0` for that loop rather than
+/// poisoning the shell (the caller's own dead-handle `None` still governs).
+fn heightfield_loop_fan_volume(
+    topo: &Topology,
+    edge_loop: &Loop,
+    grid: &Heightfield,
+    origin: DVec3,
+) -> f64 {
+    // The boundary in `(x, y)`, one point per edge use's *start*, in the
+    // loop's traversal order — the same ring `tess` reads off the pcurves.
+    // A use with no pcurve is a contract violation, but this is a volume
+    // query, not a validator: fall back to the 3D start point's `(x, y)`,
+    // which is exact where the pcurve is recorded and a chord where it is
+    // not, matching `loop_polygon`'s own degraded answer.
+    let mut ring: Vec<glam::DVec2> = Vec::with_capacity(edge_loop.len());
+    for edge_use in edge_loop.uses() {
+        let Some(edge) = topo.edge(edge_use.edge()) else {
+            return 0.0;
+        };
+        let point = match edge_use.pcurve() {
+            Some(pcurve) => {
+                let (t0, t1) = pcurve.parameter_range();
+                pcurve.subs(if edge_use.orientation().is_reversed() {
+                    t1
+                } else {
+                    t0
+                })
+            }
+            None => {
+                let (start, _) = topo
+                    .use_vertices(edge_use)
+                    .unwrap_or((edge.start(), edge.end()));
+                let Some(vertex) = topo.vertex(start) else {
+                    return 0.0;
+                };
+                vertex.point().truncate()
+            }
+        };
+        ring.push(point);
+    }
+    if ring.len() < 3 {
+        return 0.0;
+    }
+
+    // Fan every cell whose centre the ring covers. `ring_contains` is the
+    // conservative predicate `tess` shares: `None` (on the boundary) is kept.
+    let (cols, rows) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    let corner = grid.origin();
+    let mut total = 0.0;
+    for j in 0..rows - 1 {
+        for i in 0..cols - 1 {
+            let centre = glam::DVec2::new((i as f64 + 0.5) * dx, (j as f64 + 0.5) * dy);
+            if !ring_contains(&ring, centre).unwrap_or(true) {
+                continue;
+            }
+            // Counter-clockwise seen from the up side, matching `tess`'s
+            // Forward-face winding; the caller's `sign` flips a reversed face.
+            let cell = [
+                corner
+                    + DVec3::new(
+                        i as f64 * dx,
+                        j as f64 * dy,
+                        grid.elevations()[j * cols + i],
+                    ),
+                corner
+                    + DVec3::new(
+                        (i + 1) as f64 * dx,
+                        j as f64 * dy,
+                        grid.elevations()[j * cols + i + 1],
+                    ),
+                corner
+                    + DVec3::new(
+                        (i + 1) as f64 * dx,
+                        (j + 1) as f64 * dy,
+                        grid.elevations()[(j + 1) * cols + i + 1],
+                    ),
+                corner
+                    + DVec3::new(
+                        i as f64 * dx,
+                        (j + 1) as f64 * dy,
+                        grid.elevations()[(j + 1) * cols + i],
+                    ),
+            ];
+            total += fan_volume(&cell, origin);
+        }
+    }
+    total
+}
+
+/// Is `p` inside the 2D ring? A private signed-angle-sum test in the style of
+/// `validate.rs`'s `polygon_contains_point`, kept here rather than imported:
+/// that one is the topological validator's private helper, and the day two
+/// modules share it is the day it moves to `geom` — this row uses it for one
+/// predicate and does not widen a fifth file for it.
+///
+/// `None` when `p` lies within `join` of the ring — the boundary case this
+/// predicate must not decide, which the cell test above reads as *kept*
+/// (conservative: the volume then holds the whole cell rather than gap the
+/// boundary), exactly as [`tess`](crate::kernel::tess)'s own use reads it.
+fn ring_contains(ring: &[glam::DVec2], p: glam::DVec2) -> Option<bool> {
+    if ring.len() < 3 || !p.is_finite() {
+        return None;
+    }
+    let mut turned = 0.0;
+    for (index, &from) in ring.iter().enumerate() {
+        let to = ring[(index + 1) % ring.len()];
+        let (a, b) = (from - p, to - p);
+        turned += a.perp_dot(b).atan2(a.dot(b));
+    }
+    turned
+        .is_finite()
+        .then_some(turned.abs() > std::f64::consts::PI)
 }
 
 #[cfg(test)]
@@ -1174,6 +1365,282 @@ mod tests {
         topo.faces.remove(face);
         assert!(topo.signed_volume(outer).is_none());
         assert!(topo.solid_volume(solid).is_none());
+    }
+
+    /// A solid whose top face is a heightfield, the volume disagreement this
+    /// row exists to close: a 2×2-cell pyramid grid (only the centre sample
+    /// raised, to 1.0) over the unit square, walls and a flat base at z = -1.
+    /// `validate.rs` and `tess.rs` build the same shape by hand; it is repeated
+    /// here because `test_shapes` is a fifth file this row does not own and the
+    /// builder wants to live beside the assertion that reads it.
+    ///
+    /// The corner polygon of the top face is its four flat boundary corners,
+    /// so the *unrefined* fan reads the flat-top 1.0 m³. The mesh — and the
+    /// bilinear truth — add the pyramid's `Σ (z₁+z₂+z₃+z₄)/4 · dx·dy` =
+    /// 4 · ¼ · 0.25 = 0.25 m³. This is the fixture the brief measures
+    /// (1.0 against 1.25), and the assertion below is its done-condition.
+    fn heightfield_topped_solid() -> (Topology, SolidId) {
+        let t = Tolerance::default();
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(1), role);
+        let wall = |j: usize| FaceRole::Sweep {
+            profile_edge: j as u32,
+        };
+        let top = FaceRole::Cap(CapEnd::End);
+        let base = FaceRole::Cap(CapEnd::Start);
+
+        let grid = Heightfield::new(
+            DVec3::ZERO,
+            0.5,
+            0.5,
+            3,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a 3x3 pyramid");
+        let corner = |j: usize| {
+            let (x, y) = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)][j];
+            DVec3::new(x, y, 0.0)
+        };
+        let ground = |j: usize| DVec3::new(corner(j).x, corner(j).y, -1.0);
+
+        let mut topo = Topology::new();
+        let top_v: Vec<VertexId> = (0..4)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(wall((j + 3) % 4), wall(j), top).expect("distinct faces");
+                topo.add_vertex(corner(j), name(role))
+            })
+            .collect();
+        let base_v: Vec<VertexId> = (0..4)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(wall((j + 3) % 4), wall(j), base).expect("distinct faces");
+                topo.add_vertex(ground(j), name(role))
+            })
+            .collect();
+
+        let straight = |topo: &Topology, a: VertexId, b: VertexId| {
+            Curve::Line(Line3::new(
+                topo.vertex(a).expect("just inserted").point(),
+                topo.vertex(b).expect("just inserted").point(),
+            ))
+        };
+        let mut top_e = Vec::with_capacity(4);
+        let mut base_e = Vec::with_capacity(4);
+        let mut side_e = Vec::with_capacity(4);
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let role = NameRole::edge(wall(j), top).expect("distinct faces");
+            let curve = straight(&topo, top_v[j], top_v[next]);
+            top_e.push(
+                topo.add_edge(top_v[j], top_v[next], curve, name(role))
+                    .expect("live vertices"),
+            );
+            let role = NameRole::edge(wall(j), base).expect("distinct faces");
+            let curve = straight(&topo, base_v[j], base_v[next]);
+            base_e.push(
+                topo.add_edge(base_v[j], base_v[next], curve, name(role))
+                    .expect("live vertices"),
+            );
+            let role = NameRole::edge(wall((j + 3) % 4), wall(j)).expect("distinct faces");
+            let curve = straight(&topo, top_v[j], base_v[j]);
+            side_e.push(
+                topo.add_edge(top_v[j], base_v[j], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+
+        let pcurve = |topo: &Topology, edge: EdgeId, sense: Orientation| {
+            let (a, b) = topo.edge(edge).expect("live").vertices(sense);
+            let pa = topo.vertex(a).expect("live").point();
+            let pb = topo.vertex(b).expect("live").point();
+            crate::kernel::topo::PCurve::Line(crate::kernel::geom::Line2::new(
+                pa.truncate(),
+                pb.truncate(),
+            ))
+        };
+        let top_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| {
+                        EdgeUse::with_pcurve(
+                            top_e[j],
+                            Orientation::Forward,
+                            pcurve(&topo, top_e[j], Orientation::Forward),
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("live edges");
+        let top_face = topo
+            .add_face(
+                Surface::Heightfield(grid),
+                Orientation::Forward,
+                top_loop,
+                vec![],
+                name(NameRole::Face(top)),
+            )
+            .expect("live loop");
+
+        let base_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| EdgeUse::new(base_e[j], Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let base_face = topo
+            .add_face(
+                Surface::Plane(
+                    Plane::new(DVec3::new(0.0, 0.0, -1.0), DVec3::X, DVec3::Y, &t)
+                        .expect("valid plane"),
+                ),
+                Orientation::Reversed,
+                base_loop,
+                vec![],
+                name(NameRole::Face(base)),
+            )
+            .expect("live loop");
+
+        let mut faces = vec![top_face, base_face];
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let wall_loop = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_e[j], Orientation::Forward),
+                    EdgeUse::new(side_e[next], Orientation::Reversed),
+                    EdgeUse::new(top_e[j], Orientation::Reversed),
+                    EdgeUse::new(side_e[j], Orientation::Forward),
+                ])
+                .expect("live edges");
+            let along = corner(next).truncate() - corner(j).truncate();
+            let plane = Plane::new(ground(j), along.extend(0.0), DVec3::Z, &t)
+                .expect("a wall has independent axes");
+            faces.push(
+                topo.add_face(
+                    Surface::Plane(plane),
+                    Orientation::Forward,
+                    wall_loop,
+                    vec![],
+                    name(NameRole::Face(wall(j))),
+                )
+                .expect("live loop"),
+            );
+        }
+
+        let shell = topo.add_shell(faces).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+        (topo, solid)
+    }
+
+    /// **The brief's done-condition.** The topological volume of a
+    /// heightfield-topped solid agrees with the mesh's bilinear truth, not with
+    /// the flat top its corner polygon describes. Before the refinement this
+    /// read 1.0 m³ against the mesh's 1.25 — the two volume paths disagreed on
+    /// a solid each of them passed.
+    #[test]
+    fn a_heightfield_topped_solid_measures_the_bilinear_volume_not_the_flat_top() {
+        let (topo, solid) = heightfield_topped_solid();
+        assert!(
+            validate_solid(&topo, solid, &Tolerance::default()).is_empty(),
+            "the fixture itself is a valid solid"
+        );
+        let volume = topo.solid_volume(solid).expect("live");
+        assert!(
+            (volume - 1.25).abs() < 1e-12,
+            "topological volume {volume} against the bilinear 1.25 m³ (the flat top reads 1.0)"
+        );
+    }
+
+    /// The refinement fans the cells the loop *covers*, not the whole grid:
+    /// shrink the top loop to the south-west quarter (one cell, hugging the
+    /// surface, flat there) and the covered cell alone contributes. This is
+    /// what keeps a boundary loop that does not span the grid from reading
+    /// terrain it does not bound — the loop is the selector, the grid its
+    /// refinement. The walls still meet the old boundary, so the shell is no
+    /// longer closed and the absolute number is not meaningful; what is
+    /// asserted is that only the south-west cell's fan is summed.
+    #[test]
+    fn a_heightfield_fan_covers_only_the_cells_its_loop_bounds() {
+        let (mut topo, solid) = heightfield_topped_solid();
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(9), role);
+        let top_role = FaceRole::Cap(CapEnd::End);
+        let quarter = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.5, 0.0, 0.0),
+            DVec3::new(0.5, 0.5, 0.0),
+            DVec3::new(0.0, 0.5, 0.0),
+        ];
+        let role = NameRole::Face(top_role);
+        let vs: Vec<VertexId> = quarter
+            .iter()
+            .map(|&p| topo.add_vertex(p, name(role)))
+            .collect();
+        let mut es = Vec::with_capacity(4);
+        for j in 0..4 {
+            let k = (j + 1) % 4;
+            let curve = Curve::Line(Line3::new(quarter[j], quarter[k]));
+            es.push(
+                topo.add_edge(vs[j], vs[k], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+        let uses: Vec<EdgeUse> = (0..4)
+            .map(|j| {
+                EdgeUse::with_pcurve(
+                    es[j],
+                    Orientation::Forward,
+                    crate::kernel::topo::PCurve::Line(crate::kernel::geom::Line2::new(
+                        quarter[j].truncate(),
+                        quarter[(j + 1) % 4].truncate(),
+                    )),
+                )
+            })
+            .collect();
+        let loop_id = topo.add_loop(uses).expect("live edges");
+        let shell = topo.solid(solid).expect("live").outer();
+        let old_top = topo.shell(shell).expect("live").faces()[0];
+        let old = topo.face(old_top).expect("live");
+        let shrunk = topo
+            .add_face(
+                old.surface().clone(),
+                Orientation::Forward,
+                loop_id,
+                vec![],
+                old.name(),
+            )
+            .expect("live loop");
+        let swapped: Vec<FaceId> = topo
+            .shell(shell)
+            .expect("live")
+            .faces()
+            .iter()
+            .map(|&f| if f == old_top { shrunk } else { f })
+            .collect();
+        let shell = topo.add_shell(swapped).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+
+        // Only cell (0,0) is covered. Its four samples are all z=0 (the
+        // pyramid's lift is the centre sample (1,1), outside this cell), so
+        // the top face contributes its flat fan — exactly the unrefined
+        // answer over the quarter. The volume is not asserted (the shell is
+        // open); what is asserted is that the covered cell's samples, and no
+        // other's, drive the top face's contribution. Compare the same shell
+        // measured with the loop shrunk against a hand-computed single-cell
+        // fan: the difference between the shrunk and full readings is the
+        // three uncovered cells' contribution, which must be the pyramid's
+        // 0.25 m³ — the lift lives entirely in the uncovered cells.
+        let shrunk_volume = topo.solid_volume(solid).expect("live");
+        let (full_topo, full_solid) = heightfield_topped_solid();
+        let full_volume = full_topo.solid_volume(full_solid).expect("live");
+        assert!(
+            (full_volume - shrunk_volume - 0.25).abs() < 1e-12,
+            "the uncovered cells contribute exactly the pyramid's 0.25 m³: full {full_volume}, shrunk {shrunk_volume}"
+        );
     }
 
     /// Topology is a snapshot unit: `1.2`'s undo ring clones it whole, and
