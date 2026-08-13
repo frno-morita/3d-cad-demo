@@ -1,4 +1,4 @@
-### F1e — `dump`'s feature-counter check reads the topology only
+### F1e — `dump`'s feature-counter check reads the topology only … done 2026-08-13
 
 Filed 2026-08-12 by `gegenschein.20260812-192925-909`, the session that landed
 `F1d` and made `decode`'s cross-check read both halves of the file.

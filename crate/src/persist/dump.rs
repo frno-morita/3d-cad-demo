@@ -58,7 +58,7 @@ use super::chunk::{scan_frame, ChunkId};
 use super::container::{CONTAINER_VERSION, MAGIC};
 use super::crc::crc32;
 use super::error::escaped;
-use super::file::{decode, DOC, TOPO, VIEW};
+use super::file::{decode, highest_recipe_feature, DOC, TOPO, VIEW};
 use super::head::Head;
 use super::{doc, topo, view};
 use crate::kernel::tol::Tolerance;
@@ -134,8 +134,15 @@ impl Report {
         self.line(name);
     }
 
-    /// A `name  value` row inside a section.
+    /// A `name  value` row inside a section. The name is truncated to the
+    /// 16-column gutter — a name that does not fit would swallow the gutter
+    /// between the two and make the row unreadable, so a longer label is
+    /// shortened at the call site, not accommodated here.
     fn field(&mut self, name: &str, value: &str) {
+        assert!(
+            name.len() <= 16,
+            "a field name must fit the gutter: {name:?} does not"
+        );
         self.line(&format!("  {name:<16}{value}"));
     }
 
@@ -551,11 +558,15 @@ fn topology_section(
             solid.voids().len(),
         ));
     }
+    // The topology's half only — a document's recipe can name a feature no
+    // entity carries (the dump cannot run the recipe without its own
+    // regeneration), and the counter verdict in `checks` is the line that
+    // composes the two halves the way `decode` does.
     report.field(
-        "highest feature",
+        "topo feature",
         &match topo::highest_feature(&topology) {
             Some(feature) => feature.to_string(),
-            None => "none — the file names no features".to_string(),
+            None => "none — no entity names a feature".to_string(),
         },
     );
 
@@ -567,6 +578,15 @@ fn topology_section(
 /// The three checks [`decode`] runs after the structural decode, each reported
 /// rather than obeyed: the feature counter, the document's own validator, and
 /// the topology's.
+///
+/// The counter's verdict names the number `decode` refuses on — the largest
+/// feature anywhere in the file, composed exactly as the loader composes it
+/// ([`topo::highest_feature`] `.max` [`highest_recipe_feature`], `F1d`) — so a
+/// document whose only feature lives in an element's [`Recipe`] reads BEHIND
+/// here rather than "fine", which is the disagreement this row exists to close.
+/// A `DOC ` chunk that did not decode costs the verdict only the recipe half:
+/// the topology's number is still reported against the counter, since a damaged
+/// `DOC ` is precisely when the dump is the only reader the file gets.
 fn checks(
     report: &mut Report,
     head: Option<&Head>,
@@ -577,7 +597,8 @@ fn checks(
 
     match (head, topology) {
         (Some(head), Some(topology)) => {
-            let found = topo::highest_feature(topology);
+            let found =
+                topo::highest_feature(topology).max(document.and_then(highest_recipe_feature));
             report.field(
                 "feature counter",
                 &match found {
@@ -731,7 +752,7 @@ mod tests {
     use crate::command::history::Snapshot;
     use crate::kernel::ops::extrude::{extrude, Profile};
     use crate::kernel::topo::id::FeatureId;
-    use crate::model::{ElementClass, Level, Unit};
+    use crate::model::{Document, DrawnCurve, ElementClass, Level, ProfileSource, Recipe, Unit};
     use crate::persist::{encode, DocumentFile, DocumentId, Head, Timestamp, Writer};
     use glam::DVec3;
 
@@ -826,7 +847,7 @@ mod tests {
         assert_eq!(field_of(&report, "vertices"), "8");
         assert_eq!(field_of(&report, "faces"), "6");
         assert_eq!(field_of(&report, "solids"), "1");
-        assert_eq!(field_of(&report, "highest feature"), "1");
+        assert_eq!(field_of(&report, "topo feature"), "1");
         assert_eq!(field_of(&report, "topology"), "every solid valid");
         assert_eq!(field_of(&report, "decode"), "opens");
 
@@ -893,7 +914,7 @@ mod tests {
             "67e55044-10b1-426f-9a47-249bc5f95324"
         );
         assert!(report.contains("\"North wall\""), "{report}");
-        assert_eq!(field_of(&report, "highest feature"), "1");
+        assert_eq!(field_of(&report, "topo feature"), "1");
     }
 
     /// Damage inside a chunk, where the reader most wants to see past it: the
@@ -935,7 +956,69 @@ mod tests {
             field_of(&report, "decode").starts_with("refused —"),
             "{report}"
         );
-        assert_eq!(field_of(&report, "highest feature"), "1");
+        assert_eq!(field_of(&report, "topo feature"), "1");
+    }
+
+    /// **The dump and the loader read the same counter.** A document whose only
+    /// feature lives in a derived element's [`Recipe`] — no entity names one —
+    /// is a file `decode` refuses at `next_feature` 1 (F1d: the recipe's id is
+    /// adopted on load, so the first regeneration mints the duplicate), and the
+    /// dump's counter line must say BEHIND rather than "fine", or the reader is
+    /// sent looking in the wrong chunk. The two are asserted on one file so
+    /// they cannot drift again.
+    #[test]
+    fn a_recipe_only_feature_reads_behind_and_is_refused() {
+        let mut document = Document::new();
+        let tol = *document.tolerance();
+        let outer = document.add_curve(
+            DrawnCurve::closed_polyline(
+                vec![
+                    DVec3::ZERO,
+                    DVec3::new(4.0, 0.0, 0.0),
+                    DVec3::new(4.0, 0.3, 0.0),
+                    DVec3::new(0.0, 0.3, 0.0),
+                ],
+                &tol,
+            )
+            .expect("a ring of four"),
+        );
+        document.add_derived_element(
+            ElementClass::Wall,
+            Recipe::extrusion(
+                FeatureId::new(7),
+                ProfileSource::Curve { outer },
+                DVec3::Z * 2.7,
+            ),
+        );
+
+        let mut head = head();
+        head.next_feature = 1;
+        let bytes = encode(&DocumentFile::new(
+            head,
+            Snapshot {
+                document,
+                topology: Topology::new(),
+            },
+        ))
+        .expect("a parametric document");
+
+        // The loader's half of the pin: this file does not open.
+        assert!(decode(&bytes).is_err(), "decode must refuse the fixture");
+
+        let report = dump(&bytes);
+        assert!(
+            field_of(&report, "feature counter").starts_with("BEHIND"),
+            "the dump must name the counter the loader refuses on:\n{report}"
+        );
+        assert!(
+            field_of(&report, "decode").starts_with("refused —"),
+            "{report}"
+        );
+        assert_eq!(
+            field_of(&report, "topo feature"),
+            "none — no entity names a feature",
+            "the topology's own half stays visible, labelled as its half:\n{report}"
+        );
     }
 
     /// The oldest file this build can read dumps in **full**, not merely opens.
