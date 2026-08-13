@@ -76,7 +76,10 @@
 //!
 //! - **No dependency between features.** One recipe, one element, one solid.
 //!   Feature B consuming feature A's face is where topological naming actually
-//!   bleeds, and it wants `NameIndex::collisions` promoted to a gate first.
+//!   bleeds. Its precondition landed in `TOOL-114`: [`rebuild`] refuses a
+//!   regeneration whose result leaves a name carried by more than one entity —
+//!   see [`RegenError::Ambiguous`] — so the aliasing a cross-feature reference
+//!   would rely on resolving can never be committed to the topology.
 //! - **No walk of a whole document.** Every entry point — [`rebuild`] and
 //!   [`regenerate`] here, [`Document::regenerate_element`] there — rebuilds one
 //!   element, named by the caller. There is no "regenerate everything that
@@ -101,7 +104,7 @@ use std::fmt;
 
 use crate::kernel::ops::extrude::{extrude, ExtrudeError, Profile};
 use crate::kernel::tol::Tolerance;
-use crate::kernel::topo::{validate_solid, SolidId, Topology};
+use crate::kernel::topo::{validate_solid, Collision, NameIndex, SolidId, Topology};
 
 use super::{Document, DrawnCurve, DrawnCurveId, Element, ProfileSource};
 
@@ -116,7 +119,12 @@ use super::{Document, DrawnCurve, DrawnCurveId, Element, ProfileSource};
 /// [`ToolError`](crate::command::tools::ToolError)'s precedent: it measures the
 /// gap, names the ring and names the edge, and re-deriving any of that here would
 /// be a second opinion about the same profile.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Not `Copy`: [`RegenError::Ambiguous`] carries the [`Collision`] report whole
+/// rather than a count, so a surface can say *which* references have become
+/// unstable — the annotation consumer **D25** records — without this type
+/// changing.
+#[derive(Clone, Debug, PartialEq)]
 pub enum RegenError {
     /// The element is [`Provenance::Authored`](super::Provenance::Authored): its
     /// geometry is the user's, and regeneration does not own it (**D25**). The way
@@ -145,6 +153,40 @@ pub enum RegenError {
     /// the geometry it had. The count is
     /// [`validate_solid`](crate::kernel::topo::validate_solid)'s.
     Defective(usize),
+    /// The rebuild would leave a [`PersistentName`](crate::kernel::topo::id::PersistentName)
+    /// carried by more than one entity, so the aliasing solid was freed and not
+    /// committed. Naming is only an answer while it is injective
+    /// ([`NameIndex::resolve`] declines an aliased name rather than guess), so
+    /// committing a collision would strand every stored reference to the name —
+    /// the failure mode persistent naming exists to prevent, surfacing one
+    /// operation late. A user who edits a parameter into this gets a refusal
+    /// naming the collision, not an object whose names have started aliasing.
+    ///
+    /// The element is left with **no** solid, unlike [`RegenError::Defective`]
+    /// which keeps the geometry it had. The difference is forced, not chosen:
+    /// a collision is only visible after the swap has attached the replacement
+    /// and freed the previous solid (`remove_solid` is destructive — there is
+    /// no unremove), so the geometry the element had is already gone and cannot
+    /// be restored. What the refusal can and does guarantee is the other half
+    /// of the posture: the element is never left pointing at a freed handle,
+    /// and never left holding the aliasing solid. No geometry is the state a
+    /// derived element is born with, and the recipe still rebuilds it.
+    ///
+    /// The gate is checked on the final state, after the previous solid has
+    /// been freed, so the byte-identical names the outgoing solid carries for
+    /// the duration of the swap are never seen (the module header's window).
+    /// It fires on the two ways a rebuild can alias: the new solid colliding
+    /// with an unrelated solid that happens to share its feature id — the
+    /// `6.2`/**D84** class, a wall's `Sweep { profile_edge: 0 }` meeting a
+    /// window tool's — and the new solid colliding with the element's own
+    /// previous one because an edited recipe now reuses another live solid's
+    /// feature.
+    ///
+    /// The [`Collision`]s are reported whole, in the index's deterministic
+    /// order, rather than counted: **D25**'s annotation consumer needs to say
+    /// *which* references went unstable, and a boolean would make that surface
+    /// re-derive what the gate already knew.
+    Ambiguous(Vec<Collision>),
 }
 
 impl fmt::Display for RegenError {
@@ -167,6 +209,12 @@ impl fmt::Display for RegenError {
             Self::Defective(defects) => write!(
                 f,
                 "the rebuilt solid has {defects} defect(s), so the previous geometry was kept"
+            ),
+            Self::Ambiguous(collisions) => write!(
+                f,
+                "the rebuild would make {} name(s) ambiguous ({:?}), so the previous geometry was kept",
+                collisions.len(),
+                collisions[0].name,
             ),
         }
     }
@@ -216,7 +264,9 @@ pub fn profile_of(document: &Document, source: ProfileSource) -> Result<Profile,
 ///
 /// On success the element's [`solid`](super::Element::solid) is the new handle,
 /// the previous solid has been removed from `topology`, and nothing else about
-/// the element has moved. On failure both are exactly as they were.
+/// the element has moved. On failure the element is left with **no** geometry
+/// (see [`RegenError::Ambiguous`]'s refusal posture), never with the rejected
+/// solid and never pointing at a freed one.
 ///
 /// # Errors
 ///
@@ -224,7 +274,9 @@ pub fn profile_of(document: &Document, source: ProfileSource) -> Result<Profile,
 /// built; [`RegenError::Extrude`] if the profile cannot be swept;
 /// [`RegenError::Defective`] if the sweep produced a defective B-rep, which is
 /// thrown away — `0.4e`'s `remove_solid` takes its whole entity tree — leaving
-/// the element's existing geometry in place.
+/// the element's existing geometry in place; [`RegenError::Ambiguous`] if the
+/// committed result would leave a name carried by two entities, which frees the
+/// aliasing solid and declines to commit it.
 pub fn rebuild(
     element: &mut Element,
     profile: &Profile,
@@ -260,6 +312,39 @@ pub fn rebuild(
     );
     if let Some(previous) = previous {
         topology.remove_solid(previous);
+    }
+
+    // The naming gate, and it is deliberately LAST. Inside the swap above two
+    // solids built from one feature id carry byte-identical names — the window
+    // the module header names — so a check placed there fires on every
+    // regeneration, and one placed before the swap fires on the documented
+    // `6.2`/D84 state (an edited recipe reusing a live solid's feature id).
+    // Checked here, on the state a commit would leave, it sees exactly the
+    // names that would have to resolve. The cost is one index build per
+    // rebuild that actually changed geometry: every refusal above returns
+    // before it, this is the first production caller `NameIndex::build` has,
+    // and a rebuild is one extrusion plus a validation walk of the same
+    // arenas, so the gate does not change the operation's complexity class.
+    let collisions = NameIndex::build(topology).collisions();
+    if !collisions.is_empty() {
+        // Refuse the commit. The aliasing solid is freed, so the topology is
+        // left exactly as the caller handed it over — and the element is left
+        // with NO solid, which is the only honest outcome left at this point in
+        // the ordering. Restoring the *previous* solid is not available:
+        // `remove_solid` is destructive (it frees the whole entity tree and
+        // there is no unremove), and the collision is only visible after the
+        // swap has already freed it, so the handle is dead. Re-pointing the
+        // element at that freed handle is the one state the swap ordering
+        // exists to forbid, and keeping the aliasing new solid is the aliasing
+        // the gate exists to refuse. "No geometry" is the state a derived
+        // element is born with, it is reachable from the failure the caller is
+        // already holding, and the recipe still rebuilds it. The user gets a
+        // refusal naming the collision — not an object that silently vanishes
+        // from its references, which is the failure the gate is for.
+        topology.remove_solid(solid);
+        let cleared = element.clear_derived_solid();
+        debug_assert!(cleared, "the element was derived a moment ago");
+        return Err(RegenError::Ambiguous(collisions));
     }
     Ok(solid)
 }
@@ -628,6 +713,115 @@ mod tests {
         );
     }
 
+    /// **The gate is a gate.** Two elements whose recipes share one
+    /// [`FeatureId`] cannot both hold a solid: the second regeneration is
+    /// refused *by name* — not by defect count, the B-rep is flawless — and the
+    /// refusal commits nothing, so both elements keep the geometry they had and
+    /// the first solid still resolves by name.
+    #[test]
+    fn a_rebuild_that_would_alias_a_name_is_refused_by_name() {
+        let (document, recipe) = bench();
+        let mut topology = Topology::new();
+        let mut wall = Element::derived_from(ElementClass::Wall, recipe.clone());
+        let standing = regenerate(&mut wall, &document, &mut topology).expect("the first build");
+
+        // A second element, one feature id: every name its rebuild would mint
+        // is one the standing solid already carries.
+        let mut intruder = Element::derived_from(ElementClass::Wall, recipe);
+        let refused = regenerate(&mut intruder, &document, &mut topology)
+            .expect_err("a second solid from one feature id must not commit");
+
+        let RegenError::Ambiguous(collisions) = &refused else {
+            panic!("refused by name, not by defect: {refused:?}");
+        };
+        assert!(
+            collisions
+                .iter()
+                .any(|c| c.name == PersistentName::new(FEATURE, NameRole::Body)),
+            "the body name is reported: {collisions:?}"
+        );
+        assert!(
+            collisions.iter().all(|c| c.entities.len() == 2),
+            "each name is carried by exactly the two solids: {collisions:?}"
+        );
+
+        // Nothing committed: the intruder holds no solid, the wall's is
+        // untouched, and the topology still resolves every name uniquely.
+        assert_eq!(intruder.solid(), None);
+        assert_eq!(wall.solid(), Some(standing));
+        assert!(topology.solid(standing).is_some());
+        assert_eq!(topology.solids().len(), 1, "the refused solid was freed");
+        let index = NameIndex::build(&topology);
+        assert!(index.collisions().is_empty());
+        assert_eq!(
+            index.solid(PersistentName::new(FEATURE, NameRole::Body)),
+            Some(standing)
+        );
+    }
+
+    /// The same gate with a previous solid in play — the `6.2`/**D84** state:
+    /// the wall's recipe and the window tool's recipe independently name
+    /// `Sweep { profile_edge: 0 }`, and neither solid is the other's previous.
+    /// The rebuild sweeps and validates cleanly and only the commit would
+    /// alias, so it is refused; and because the collision is only visible after
+    /// the swap has freed the element's own previous solid, that geometry is
+    /// gone — the element is left with **no** solid rather than restored to a
+    /// freed handle, and the standing wall is untouched. The two honest halves
+    /// are what is asserted: never the aliasing solid, never a dangling handle.
+    ///
+    /// The lodger's own previous solid is planted with
+    /// [`Element::set_derived_solid`] (there is no `set_recipe`, deliberately),
+    /// minted from a *different* feature so that freeing it is correct and is
+    /// not itself the collision.
+    #[test]
+    fn a_refused_rebuild_leaves_no_geometry_and_the_standing_solid() {
+        let (document, recipe) = bench();
+        let mut topology = Topology::new();
+        let mut wall = Element::derived_from(ElementClass::Wall, recipe.clone());
+        let standing = regenerate(&mut wall, &document, &mut topology).expect("the first build");
+
+        // The lodger is born on the wall's feature id, but first plants its own
+        // solid from a *different* feature: the geometry a former recipe would
+        // have left, which the rebuild's swap will (correctly) free.
+        let own = extrude(
+            &mut topology,
+            &profile_of(&document, recipe.profile()).expect("a closed ring"),
+            DVec3::Z * HEIGHT,
+            FeatureId::new(8),
+            document.tolerance(),
+        )
+        .expect("its own feature sweeps");
+        let mut lodger = Element::derived_from(ElementClass::Wall, recipe);
+        assert!(lodger.set_derived_solid(own), "plant its own geometry");
+
+        // Rebuild it from its recipe (the shared feature). Only the commit
+        // would alias the wall's names.
+        let refused = regenerate(&mut lodger, &document, &mut topology)
+            .expect_err("the commit would alias the standing solid's names");
+        assert!(matches!(refused, RegenError::Ambiguous(_)), "{refused:?}");
+
+        // Not restored to `own` — it was freed in the swap and its handle is
+        // dead — but never left pointing at it, and never holding the aliasing
+        // solid. No geometry is the born state, and the recipe still rebuilds.
+        assert_eq!(
+            lodger.solid(),
+            None,
+            "no dangling handle, no aliasing solid"
+        );
+        assert!(
+            topology.solid(own).is_none(),
+            "the outgoing previous was freed by the swap"
+        );
+        assert_eq!(wall.solid(), Some(standing));
+        assert!(topology.solid(standing).is_some(), "the wall is untouched");
+        assert_eq!(
+            topology.solids().len(),
+            1,
+            "only the standing solid remains"
+        );
+        assert!(NameIndex::build(&topology).collisions().is_empty());
+    }
+
     /// The refusals say what happened, in the house style: a fragment a caller can
     /// embed, naming the cause rather than the type.
     #[test]
@@ -636,6 +830,10 @@ mod tests {
         let ProfileSource::Curve { outer } = recipe.profile();
         assert!(document.curve(outer).is_some());
 
+        let ambiguous = RegenError::Ambiguous(vec![crate::kernel::topo::Collision {
+            name: PersistentName::new(FEATURE, NameRole::Body),
+            entities: vec![],
+        }]);
         let cases = [
             (RegenError::NotDerived, "regenerate"),
             (RegenError::NoRecipe, "recipe"),
@@ -643,6 +841,7 @@ mod tests {
             (RegenError::OpenProfile(outer), "closed"),
             (RegenError::Extrude(ExtrudeError::DegenerateSweep), "swept"),
             (RegenError::Defective(3), "defect"),
+            (ambiguous, "ambiguous"),
         ];
         for (error, needle) in cases {
             let text = error.to_string();

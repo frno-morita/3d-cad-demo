@@ -690,11 +690,12 @@ element's solid from its recipe with the element's identity and every
 failure, avoided. A service that re-runs recipes server-side ("recompute this
 wall's openings against an updated site model") is a genuine differentiator.
 
-**The precondition is `TOOL-114`** — promoting `NameIndex::collisions` from a
-query to a gate in `regen::rebuild`. A hosted regeneration that silently
-produces colliding names is worse than none, and the gate is what makes the
-refusal typed rather than silent. This entry is also gated on Phase 7 being
-broad enough to be worth hosting. Real ceiling; wrong quarter.
+**The precondition was `TOOL-114`** — promoting `NameIndex::collisions` from a
+query to a gate in `regen::rebuild`, shipped 2026-08-13. A hosted regeneration
+that silently produces colliding names is worse than none, and the gate is
+what makes the refusal typed (`RegenError::Ambiguous`) rather than silent.
+This entry is still gated on Phase 7 being broad enough to be worth hosting.
+Real ceiling; wrong quarter.
 
 ## Phase 0 — Substrate
 

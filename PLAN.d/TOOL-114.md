@@ -1,4 +1,4 @@
-### TOOL-114 — `NameIndex::collisions` becomes a gate, not a query
+### TOOL-114 — `NameIndex::collisions` becomes a gate, not a query … done 2026-08-13
 
 Filed 2026-08-12 from the user-ordered innovation evaluation, on the row
 `crate/src/model/regen.rs` names itself.

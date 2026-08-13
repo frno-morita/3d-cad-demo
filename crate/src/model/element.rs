@@ -885,6 +885,33 @@ impl Element {
         true
     }
 
+    /// **Regeneration's rollback path**: detach the solid a replay produced, when
+    /// the rebuild that minted it is being refused after all (task `TOOL-114`'s
+    /// naming gate).
+    ///
+    /// [`regen::rebuild`](super::regen::rebuild) attaches the replacement before
+    /// it can know the commit is clean, and one of its refusals — a name the
+    /// commit would alias — is only visible afterwards. Rolling a *first* build
+    /// back means returning the element to the no-solid state it was born with,
+    /// which is the one thing [`Element::set_derived_solid`] cannot express.
+    /// Leaving the freed handle attached instead would put the element in the
+    /// state regeneration's own ordering exists to forbid: pointing at geometry
+    /// that is not there.
+    ///
+    /// Same guard, same `pub(super)`, same reason as its sibling: an authored
+    /// element's geometry is the user's, and no caller outside the model may
+    /// claim to be a rebuild. This is not a general "clear the geometry" —
+    /// nothing but a refused rebuild may null an element's solid, and it takes
+    /// no replacement because the rollback of a build that had a previous solid
+    /// re-attaches *that* instead.
+    pub(super) fn clear_derived_solid(&mut self) -> bool {
+        if !self.provenance.is_derived() {
+            return false;
+        }
+        self.solid = None;
+        true
+    }
+
     /// Take ownership of derived geometry: [`Provenance::Derived`] becomes
     /// [`Provenance::Authored`]. Returns whether anything changed.
     ///
