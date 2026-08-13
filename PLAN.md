@@ -1852,6 +1852,8 @@ become rows when wall tooling first wants them.
 
 - [x] `6.0` `kernel::ops::offset` — a planar polyline offset by a signed
       distance, over `crate/src/kernel/geom/intersect.rs`'s predicates
+- [x] `6.0a` the `Offset` command — a drawn curve, a signed distance, and the
+      `DrawnCurve`/`PlanarCurve` bridge in the command layer — done 2026-08-13
 - [x] `6.1` `kernel::ops::subtract` — one planar-faced solid removed from
       another, the phase's head
 - [x] `6.2` Phase 6's delivery — an `ElementClass::Opening` is hosted and its

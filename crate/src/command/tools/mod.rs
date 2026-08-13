@@ -68,6 +68,7 @@ pub mod cplane;
 pub mod extrude_crv;
 pub mod line;
 pub mod mint;
+pub mod offset;
 pub mod polyline;
 pub mod rectangle;
 pub mod runner;
@@ -79,6 +80,7 @@ pub use cplane::CPlaneTool;
 pub use extrude_crv::ExtrudeCrv;
 pub use line::Line;
 pub use mint::{ElementOptions, FeatureSeq};
+pub use offset::Offset;
 pub use polyline::Polyline;
 pub use rectangle::Rectangle;
 pub use runner::{Outcome, ToolContext, ToolRunner};
@@ -93,6 +95,7 @@ use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
 use crate::cplane::CPlane;
 use crate::kernel::ops::extrude::ExtrudeError;
+use crate::kernel::ops::offset::OffsetError;
 use crate::kernel::ops::subtract::SubtractError;
 use crate::kernel::ops::transform::TransformError;
 use crate::kernel::tol::Tolerance;
@@ -564,6 +567,15 @@ pub enum ToolError {
     /// and most commands never produce one — the same layout decision
     /// `Result<ToolError, _>`'s size makes everywhere else.
     Subtract(Box<SubtractError>),
+    /// The kernel refused to offset the curve. Task `6.0a`.
+    ///
+    /// Carried whole rather than flattened to a sentence, for the reason
+    /// [`Extrude`](ToolError::Extrude) is: [`OffsetError`]'s variants name
+    /// the segment ordinals and the measurements involved ("the offset eats
+    /// segment 1, leaving 0 m of it"), which is the diagnosis the user
+    /// re-draws from. The error text is the kernel's, deliberately, so a
+    /// refusal reads the same wherever it comes from.
+    Offset(OffsetError),
 }
 
 impl fmt::Display for ToolError {
@@ -666,6 +678,7 @@ impl fmt::Display for ToolError {
                 candidates.join(", ")
             ),
             Self::Subtract(error) => error.fmt(f),
+            Self::Offset(error) => error.fmt(f),
         }
     }
 }
@@ -704,6 +717,12 @@ impl From<CurveError> for ToolError {
 impl From<ExtrudeError> for ToolError {
     fn from(error: ExtrudeError) -> Self {
         Self::Extrude(error)
+    }
+}
+
+impl From<OffsetError> for ToolError {
+    fn from(error: OffsetError) -> Self {
+        Self::Offset(error)
     }
 }
 
