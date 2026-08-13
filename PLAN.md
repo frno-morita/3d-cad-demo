@@ -1826,6 +1826,8 @@ become rows when wall tooling first wants them.
       distance, over `crate/src/kernel/geom/intersect.rs`'s predicates
 - [x] `6.1` `kernel::ops::subtract` — one planar-faced solid removed from
       another, the phase's head
+- [x] `6.2` Phase 6's delivery — an `ElementClass::Opening` is hosted and its
+      host is cut, in the same `mint_extrusion` call — done 2026-08-13
 
 `6.1` landed 2026-08-12 and the phase now has a producer of voids:
 `crate/src/kernel/ops/subtract.rs#pub fn subtract` removes one planar-faced
@@ -1842,6 +1844,24 @@ a face born on the cut now carries `FaceRole::Boolean { operand_face }` and no
 longer claims to have been swept from a curve that never existed. The follow-on
 it still leaves is `6.2`, which turns a subtraction into a hosted
 `ElementClass::Opening`.
+
+`6.2` landed 2026-08-13 and **an opening is now hosted and its host is cut in
+the same command** (`crate/src/command/tools/mint.rs#pub fn mint_extrusion`,
+rule 4): `Box Class=Opening` finds the unique element its solid overlaps,
+subtracts the opening from it, re-seats the host element on the result and
+records the `Voids` relation — `Document::void`'s first non-test caller, and
+the first `FaceRole::Boolean` names a real document has ever held (the
+fixture question `TOOL-108` deferred to this row: tag 2 now reaches saved
+files, at schema version 1, additive under P6 exactly as its own wire
+spending was). The two decisions the brief owned: the host is **found** by a
+witness-point overlap probe (vertices poke, edge midpoints witness the
+through-window case — the exact gate stays `subtract`), refusing with
+`ToolError::NoHost` or `ToolError::ManyHosts` rather than guessing, and the
+host's old solid is **removed** (`0.4e`'s mark-and-sweep). Every refusal
+restores the document exactly — no half-hosted opening, no replaced solid.
+`ToolError` gained `NoHost`/`ManyHosts`/`Subtract(Box<SubtractError>)` in
+`tools/mod.rs` (row widened on the `TOOL-108` precedent; a `6.2 -> 6.0a`
+edge orders the shared file).
 
 The first two boxes became rows on 2026-08-12, filed from a user-ordered
 general evaluation which measured that `crate/src/kernel/ops/` holds exactly
@@ -1865,8 +1885,8 @@ is what turned two named follow-ons into two rows.
 voids have been in the topology since `0.4` because "Phase 6's boolean
 subtraction produces them directly", and the only thing that has ever built one
 is the test fixture `crate/src/kernel/topo/test_shapes.rs#pub fn box_with_void`.
-`crate/src/model/document.rs#pub fn void` likewise still has no non-test
-caller.
+`crate/src/model/document.rs#pub fn void` had no non-test caller until `6.2`,
+above.
 
 ### Phase 7 — parametric BIM elements: the first slice has shipped
 

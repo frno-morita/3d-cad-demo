@@ -75,13 +75,45 @@
 //! choice as the fallback the elevation rule is consulted *after*. The
 //! `Level=` option stays, because a typed override outranks a mode in every
 //! command line this repo is modelled on.
+//!
+//! # Rule 4 — an opening is hosted and its host is cut, in the same command
+//! (**6.2**)
+//!
+//! Since `6.2`, minting an [`ElementClass::Opening`] does three more things:
+//! finds the unique element its solid overlaps ([`choose_host`]), subtracts
+//! the opening from it ([`cut_host`], over
+//! [`subtract`](crate::kernel::ops::subtract::subtract)), and records the
+//! `Voids` relation. Before it, `Box Class=Opening` minted a hole hosted by
+//! nothing, in a wall with no hole in it — and exported it as an
+//! `IfcOpeningElement`, a semantic lie in a saved file. The two decisions the
+//! row owned, settled here:
+//!
+//! - **The host is found, not named.** Containment, the brief's third
+//!   candidate: no new syntax, no selection mode. The price is the two
+//!   refusals [`ToolError::NoHost`] and [`ToolError::ManyHosts`] carry —
+//!   zero overlapping hosts is a visible mistake, two is a question the
+//!   one-host cardinality says has no answer, and guessing either is worse.
+//! - **The host's old solid is removed.** The subtraction result shares no
+//!   entity with either operand, so once the host element names the result
+//!   the previous solid is referenced by nothing — `0.4e`'s mark-and-sweep
+//!   case exactly. An undo `Snapshot` clones the whole topology, so keeping
+//!   it would not even be cheaper.
+//!
+//! **D12 — the extension is `7.0`'s regeneration**, the brief's own: an
+//! opening is the canonical `Provenance::Derived` element, and the cut is
+//! written so its *inputs* — host element, opening element, the feature id
+//! the subtraction minted — are recoverable from the elements involved, so
+//! recording the recipe later is additive rather than a rewrite.
 
 use super::{ToolError, Workspace};
 use crate::command::registry::{match_prefix, CommandSpec, Match};
 use crate::kernel::ops::extrude::{extrude, Profile};
+use crate::kernel::ops::subtract::subtract;
 use crate::kernel::topo::id::FeatureId;
+use crate::kernel::topo::validate::shell_contains_point;
 use crate::kernel::topo::validate_solid;
-use crate::model::{Document, ElementClass, ElementId, LevelId, Placement};
+use crate::kernel::topo::{ShellId, SolidId, Topology};
+use crate::model::{Document, Element, ElementClass, ElementId, LevelId, Placement};
 use glam::DVec3;
 
 /// Issues the [`FeatureId`] each extrusion derives its
@@ -446,6 +478,13 @@ pub fn placement_on(document: &Document, level: Option<LevelId>) -> Placement {
 /// names nothing; [`ToolError::Extrude`] for a footprint that cannot be swept;
 /// [`ToolError::InvalidSolid`] if the sweep produced a defective B-rep. The
 /// topology and the document are left as they were in every one of those cases.
+///
+/// **`Class=Opening` hosts and cuts in the same call** (task `6.2`): the
+/// opening keeps its own solid — IFC wants the void body exported — the
+/// unique host its solid overlaps is subtracted and re-seated, and a
+/// [`RelationKind::Voids`](crate::model::RelationKind) edge links the two.
+/// Every refusal leaves the document and the topology as they were: no
+/// half-hosted opening, no replaced solid, no spent relation.
 pub fn mint_extrusion(
     workspace: &mut Workspace<'_>,
     footprint: &[DVec3],
@@ -489,7 +528,240 @@ pub fn mint_extrusion(
         wired,
         "add_element just issued this id and mints an Authored element"
     );
+    if class.is_void() {
+        let host = {
+            // Two shared borrows held together so the mutable halves of the
+            // workspace stay free for the cut below; the borrow of the
+            // document ends with this block, before anything is written.
+            let document = &workspace.state.document;
+            let topology = &workspace.state.topology;
+            let tol = workspace.tol;
+            choose_host(document, topology, tol, id, solid)
+        };
+        let result = host.and_then(|host| cut_host(workspace, host, id, solid));
+        if let Err(error) = result {
+            // Every path into this arm has built nothing but the opening
+            // itself: `subtract` touches neither operand when it refuses,
+            // so taking the mint back restores the document exactly.
+            undo_mint(workspace, id, solid);
+            return Err(error);
+        }
+    }
     Ok(id)
+}
+
+/// Choose the one element `opening` voids, out of every element whose solid
+/// the opening's overlaps.
+///
+/// The brief's third candidate — containment, needing no new syntax — with
+/// the refusal the brief attaches to it: **zero** overlapping hosts is a
+/// mistake the user can see ("the opening missed everything"), and **two or
+/// more** is a question `RelationKind::Voids`'s one-host cardinality says has
+/// no defined answer (`PLAN.d/6.1.md` records why: the boolean would have no
+/// defined answer about which solid to subtract from). Guessing either is
+/// worse than refusing.
+///
+/// The class rule is asked through
+/// [`ElementClass::can_host_openings`](crate::model::ElementClass), the same
+/// predicate [`Document::void`] re-asks at link time, so a candidate the
+/// relation would refuse is never measured — and neither is the opening
+/// element itself, which cannot host.
+fn choose_host(
+    document: &Document,
+    topology: &Topology,
+    tol: crate::kernel::tol::Tolerance,
+    opening: ElementId,
+    opening_solid: SolidId,
+) -> Result<ElementId, ToolError> {
+    let mut hosts: Vec<(ElementId, String)> = Vec::new();
+    let Some(opening_probe) = Probe::of(topology, opening_solid, tol) else {
+        // Unreachable: `mint_extrusion` built and validated this solid one
+        // call ago. Treated as "no host" rather than unwrapped because a
+        // panic in a drawing tool takes the canvas down with it.
+        return Err(ToolError::NoHost {
+            candidates: Vec::new(),
+        });
+    };
+    for (id, element) in document.elements() {
+        if id == opening || !element.class().can_host_openings() {
+            continue;
+        }
+        let Some(candidate) = element
+            .solid()
+            .and_then(|solid| Probe::of(topology, solid, tol))
+        else {
+            continue;
+        };
+        if opening_probe.overlaps(&candidate) {
+            hosts.push((id, element.name().unwrap_or("<unnamed>").to_string()));
+        }
+    }
+    match hosts.len() {
+        0 => Err(ToolError::NoHost {
+            candidates: Vec::new(),
+        }),
+        1 => Ok(hosts[0].0),
+        _ => Err(ToolError::ManyHosts {
+            candidates: hosts.into_iter().map(|(_, name)| name).collect(),
+        }),
+    }
+}
+
+/// One solid read for the host search: its outer shell, the points the
+/// overlap test asks about, and their axis-aligned bounds.
+struct Probe<'a> {
+    topology: &'a Topology,
+    shell: ShellId,
+    /// Every loop vertex, and every loop edge's midpoint. The vertices
+    /// witness a solid poking into the other; the midpoints witness an edge
+    /// passing *through* it — the through-window case, where the opening's
+    /// section edges enter one face of the wall and leave the other with
+    /// both endpoints outside, so no vertex ever lands inside.
+    witnesses: Vec<DVec3>,
+    bounds: (DVec3, DVec3),
+    tol: crate::kernel::tol::Tolerance,
+}
+
+impl<'a> Probe<'a> {
+    /// Read `solid`'s outer shell and its witness points. `None` for a dead
+    /// handle — an element naming one is a [`Document::validate`] finding,
+    /// not something a host search can act on.
+    fn of(
+        topology: &'a Topology,
+        solid: SolidId,
+        tol: crate::kernel::tol::Tolerance,
+    ) -> Option<Self> {
+        let shell = topology.solid(solid)?.outer();
+        let mut witnesses = Vec::new();
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        for face in topology.shell(shell)?.faces() {
+            for loop_id in topology.face(*face)?.loops() {
+                let polygon = topology.loop_polygon(loop_id)?;
+                for (i, &a) in polygon.iter().enumerate() {
+                    min = min.min(a);
+                    max = max.max(a);
+                    witnesses.push(a);
+                    let b = polygon[(i + 1) % polygon.len()];
+                    witnesses.push(a.midpoint(b));
+                }
+            }
+        }
+        Some(Self {
+            topology,
+            shell,
+            witnesses,
+            bounds: (min, max),
+            tol,
+        })
+    }
+
+    /// Whether this solid and `other` overlap, witnessed by a point of
+    /// either strictly inside the other's outer shell.
+    ///
+    /// A witness inside the host's shell is a point of the opening in the
+    /// host's material, which *is* overlap. The family this cannot see — a
+    /// crossing whose every vertex and edge midpoint of each solid lies
+    /// outside the other — is narrower than the family [`subtract`] itself
+    /// refuses, so an opening this test misses meets the exact gate a
+    /// moment later and is refused with the measured diagnosis
+    /// (`SubtractError::HostCut` and its kin): this search *finds* hosts,
+    /// it does not decide the boolean. The bounding boxes answer first — a
+    /// point outside the box is outside the shell — and a point *on* the
+    /// boundary reads as not inside, which is what a window driven flush
+    /// with a wall face needs: its corners lie on the host, and the wall's
+    /// own witnesses are what find the overlap from the other side.
+    ///
+    /// [`subtract`]: crate::kernel::ops::subtract::subtract
+    /// [`SubtractError::HostCut`]: crate::kernel::ops::subtract::SubtractError::HostCut
+    fn overlaps(&self, other: &Self) -> bool {
+        self.witness_inside(other) || other.witness_inside(self)
+    }
+
+    /// Whether a witness of `self` lies strictly inside `other`'s outer
+    /// shell, culling by `other`'s bounds first.
+    fn witness_inside(&self, other: &Self) -> bool {
+        let (min, max) = other.bounds;
+        self.witnesses
+            .iter()
+            .copied()
+            .filter(|p| p.cmpge(min).all() && p.cmple(max).all())
+            .any(|p| shell_contains_point(other.topology, other.shell, p, &other.tol) == Some(true))
+    }
+}
+
+/// Cut `host` with `opening_solid` and re-seat every handle the cut moves.
+///
+/// The transaction half of hosting an opening, in the only order that leaves
+/// nothing half-done:
+///
+/// 1. [`subtract`] builds the result solid — or refuses, in which case
+///    **nothing has happened**: it builds from fresh entities and touches
+///    neither operand, so the document and topology are exactly as
+///    [`mint_extrusion`] left them, and the caller's [`undo_mint`] restores
+///    the rest;
+/// 2. the host element's solid is replaced — [`Element::set_solid`] cannot
+///    fail here (`debug_assert!`ed: the element is live and `Authored`, the
+///    two things it checks) — and the host's previous solid is removed from
+///    the topology: no element references it any more, so this is `0.4e`'s
+///    mark-and-sweep case exactly, the same rule `mint_extrusion` applies to
+///    its own defect solid. An undo `Snapshot` clones the whole topology, so
+///    keeping it would not even be cheaper;
+/// 3. [`Document::void`] links opening to host — infallible here
+///    (`debug_assert!`ed): [`choose_host`] already asked the class rule
+///    `void` re-asks, and the opening was minted this call, so no relation
+///    can name it yet.
+///
+/// The subtraction takes its **own** [`FeatureId`]: its cut faces are named
+/// from it, and reusing the opening's feature would give two derivations one
+/// name — the collision [`FeatureSeq`]'s own docs forbid.
+fn cut_host(
+    workspace: &mut Workspace<'_>,
+    host: ElementId,
+    opening: ElementId,
+    opening_solid: SolidId,
+) -> Result<(), ToolError> {
+    let host_solid = workspace
+        .state
+        .document
+        .element(host)
+        .and_then(Element::solid)
+        .expect("choose_host measured a solid behind this element");
+    let feature = workspace.features.issue();
+    let result = subtract(
+        &mut workspace.state.topology,
+        host_solid,
+        opening_solid,
+        feature,
+        &workspace.tol,
+    )
+    .map_err(|error| ToolError::Subtract(Box::new(error)))?;
+    let swapped = workspace
+        .state
+        .document
+        .element_mut(host)
+        .is_some_and(|element| element.set_solid(Some(result)).is_ok());
+    debug_assert!(
+        swapped,
+        "the host is live and Authored: choose_host checked"
+    );
+    workspace.state.topology.remove_solid(host_solid);
+    let linked = workspace.state.document.void(host, opening).is_ok();
+    debug_assert!(
+        linked,
+        "choose_host asked the class rule, and the opening is new this call"
+    );
+    Ok(())
+}
+
+/// Take back the half-built opening of a refused host cut: remove the
+/// element, then its solid. The order is the one
+/// [`Document::remove_element`]'s docs and `2.5`'s delete command both
+/// state — no element may name the solid when it goes, and nothing else
+/// references it (the subtraction never ran, or never touched the inputs).
+fn undo_mint(workspace: &mut Workspace<'_>, opening: ElementId, opening_solid: SolidId) {
+    workspace.state.document.remove_element(opening);
+    workspace.state.topology.remove_solid(opening_solid);
 }
 
 /// The lowest point the swept solid will occupy: the footprint's lowest corner,
@@ -519,12 +791,19 @@ mod tests {
 
     impl Bench {
         fn workspace(&mut self) -> Workspace<'_> {
-            let tol = *self.state.document.tolerance();
+            let tol = self.tol();
             Workspace {
                 state: &mut self.state,
                 features: &mut self.features,
                 tol,
             }
+        }
+
+        /// The document's working tolerance, copied out — what
+        /// [`Bench::workspace`] hands the workspace, readable without
+        /// borrowing the state mutably.
+        fn tol(&self) -> Tolerance {
+            *self.state.document.tolerance()
         }
 
         fn level(&mut self, name: &str, elevation: f64) -> LevelId {
@@ -973,5 +1252,345 @@ mod tests {
         )
         .expect_err("a 1 cm square is one point at a 10 cm join");
         assert!(matches!(error, ToolError::Extrude(_)), "{error}");
+    }
+
+    // -- 6.2: hosting an opening cuts its host --------------------------------
+
+    /// An opening footprint: `side` × `through` in plan, at base height `z`,
+    /// its near edge at `y_near` — with `through` exceeding the wall's
+    /// 200 mm on both sides, so the prism crosses the wall through the
+    /// interiors of its two large faces and no host edge is entered: the
+    /// flagship family `subtract` accepts.
+    fn opening_prism(x: f64, y_near: f64, z: f64, side: f64, through: f64) -> Vec<DVec3> {
+        rectangle(side, through, z, 0.0)
+            .iter()
+            .map(|p| p + DVec3::new(x, y_near, 0.0))
+            .collect()
+    }
+
+    /// "The document is exactly as it was", said semantically rather than by
+    /// arena slot: a refused opening is *removed*, and a generational arena
+    /// records a removal — dead slot, bumped generation, revision counter —
+    /// so bit-equality with the prior `Snapshot` is false even when every
+    /// live thing in it agrees. What the refusal owes is: the same elements
+    /// with the same solids, the same relations, the same volumes, and a
+    /// `validate` report that is still empty.
+    fn assert_unchanged(bench: &Bench, before: &Snapshot) {
+        let after = &bench.state;
+        assert_eq!(
+            after.document.element_count(),
+            before.document.element_count(),
+            "no element minted"
+        );
+        assert_eq!(
+            after.topology.solids().len(),
+            before.topology.solids().len(),
+            "no solid left behind"
+        );
+        for (id, element) in before.document.elements() {
+            let now = after.document.element(id).expect("no element removed");
+            assert_eq!(now.solid(), element.solid(), "no solid re-seated");
+        }
+        for (id, _) in before.topology.solids().iter() {
+            let before_volume = before.topology.solid_volume(id).expect("a solid");
+            let after_volume = after.topology.solid_volume(id).expect("same solid");
+            assert!(
+                (after_volume - before_volume).abs() < 1.0e-9,
+                "no solid cut"
+            );
+        }
+        assert_eq!(
+            after.document.relations().collect::<Vec<_>>(),
+            before.document.relations().collect::<Vec<_>>(),
+            "no relation spent"
+        );
+        assert_eq!(after.document.validate(), Vec::new());
+    }
+
+    /// A 5 m long, 200 mm thick, 3 m wall at the origin — the shape
+    /// `classify` already reads as a [`ElementClass::Wall`], so the tests are
+    /// about the cut, not the heuristic.
+    fn wall(bench: &mut Bench) -> ElementId {
+        mint_extrusion(
+            &mut bench.workspace(),
+            &rectangle(5.0, 0.2, 0.0, 0.0),
+            3.0,
+            &ElementOptions::default(),
+        )
+        .expect("a wall sweeps")
+    }
+
+    /// A 1 m square window at z∈[1,2], driven through the wall's thickness
+    /// and poking 400 mm out of both faces — the flagship shape: every host
+    /// vertex outside the opening, the opening's section edges crossing the
+    /// host's two large face interiors, no host edge entered.
+    fn window(bench: &mut Bench) -> Result<ElementId, ToolError> {
+        let mut options = ElementOptions::default();
+        options.set("Class", Some("Opening"));
+        mint_extrusion(
+            &mut bench.workspace(),
+            &opening_prism(2.0, -0.4, 1.0, 1.0, 1.0),
+            1.0,
+            &options,
+        )
+    }
+
+    /// The whole delivery, measured rather than inspected: the wall loses the
+    /// window's volume, the opening knows its host, the host knows its
+    /// opening, and the document validates.
+    #[test]
+    fn an_opening_cuts_its_host_and_is_related_to_it() {
+        let mut bench = Bench::default();
+        let wall = wall(&mut bench);
+        let wall_volume_before = bench
+            .state
+            .topology
+            .solid_volume(bench.state.document.element(wall).unwrap().solid().unwrap())
+            .expect("a solid");
+
+        let opening = window(&mut bench).expect("the window overlaps the wall alone");
+
+        // The relation, in both directions — `Document::void`'s first
+        // non-test caller.
+        assert_eq!(bench.state.document.host_of(opening), Some(wall));
+        assert_eq!(bench.state.document.openings_of(wall), &[opening]);
+        // The host's solid is the subtraction result: same wall less the
+        // 0.2 m3 of the window inside it, and a different `SolidId`.
+        let host_solid = bench.state.document.element(wall).unwrap().solid().unwrap();
+        let volume = bench
+            .state
+            .topology
+            .solid_volume(host_solid)
+            .expect("a solid");
+        assert!(
+            (volume - (wall_volume_before - 0.2 * 1.0 * 1.0)).abs() < 1.0e-9,
+            "{volume} m3 != {wall_volume_before} - 0.2"
+        );
+        // The opening keeps its own solid — IFC wants the void body exported.
+        assert!(bench
+            .state
+            .document
+            .element(opening)
+            .unwrap()
+            .solid()
+            .is_some());
+        // The wall's old solid is gone from the topology: two solids, not three.
+        assert_eq!(bench.state.topology.solids().len(), 2);
+        assert!(
+            validate_solid(&bench.state.topology, host_solid, &bench.tol()).is_empty(),
+            "the cut host still validates"
+        );
+        assert_eq!(bench.state.document.validate(), Vec::new());
+    }
+
+    /// The cut faces are the first [`FaceRole::Boolean`] names a real document
+    /// holds — minted by the subtraction's own feature, not the opening's.
+    #[test]
+    fn the_cut_faces_carry_boolean_names_from_their_own_feature() {
+        use crate::kernel::topo::id::{FaceRole, NameRole};
+        let mut bench = Bench::default();
+        let wall = wall(&mut bench);
+        let opening_feature = bench.features.peek();
+        window(&mut bench).expect("hosted");
+
+        let host_solid = bench.state.document.element(wall).unwrap().solid().unwrap();
+        let booleans: Vec<_> = bench
+            .state
+            .topology
+            .faces()
+            .iter()
+            .filter(|(_, face)| {
+                matches!(face.name().role(), NameRole::Face(FaceRole::Boolean { .. }))
+            })
+            .map(|(id, face)| (id, face.name()))
+            .collect();
+        assert_eq!(booleans.len(), 4, "four cut faces around the window");
+        for (_, name) in &booleans {
+            assert_eq!(
+                name.from().get(),
+                opening_feature + 1,
+                "the subtraction issues its own feature id"
+            );
+        }
+        // And the host solid resolves through `Topology::faces`, i.e. the
+        // names above belong to the shell the host element now references.
+        assert!(bench.state.topology.solid(host_solid).is_some());
+    }
+
+    /// An opening drawn over empty air is refused, and the document is
+    /// exactly as it was: no half-hosted opening, no orphan solid, no spent
+    /// relation.
+    #[test]
+    fn an_opening_over_nothing_is_refused_and_changes_nothing() {
+        let mut bench = Bench::default();
+        wall(&mut bench);
+        let before = bench.state.clone();
+
+        // Ten metres to the right of the 5 m wall: overlaps nothing.
+        let mut options = ElementOptions::default();
+        options.set("Class", Some("Opening"));
+        let error = mint_extrusion(
+            &mut bench.workspace(),
+            &opening_prism(10.0, -0.4, 1.0, 1.0, 1.0),
+            1.0,
+            &options,
+        )
+        .expect_err("no host");
+        assert!(matches!(error, ToolError::NoHost { .. }), "{error}");
+        assert_unchanged(&bench, &before);
+    }
+
+    /// Two overlapping hosts is a question, not a race: the opening is
+    /// refused and names both.
+    #[test]
+    fn an_opening_over_two_hosts_is_refused_with_their_names() {
+        let mut bench = Bench::default();
+        wall(&mut bench);
+        // A second wall crossing the window's span at right angles — both
+        // overlap the window, and each may host.
+        mint_extrusion(
+            &mut bench.workspace(),
+            &rectangle(0.2, 5.0, 0.0, 0.0)
+                .iter()
+                .map(|p| p + DVec3::new(2.4, -2.0, 0.0))
+                .collect::<Vec<_>>(),
+            3.0,
+            &ElementOptions::default(),
+        )
+        .expect("a second wall sweeps");
+        let before = bench.state.clone();
+
+        let error = window(&mut bench).expect_err("ambiguous");
+        match error {
+            ToolError::ManyHosts { candidates } => assert_eq!(candidates.len(), 2),
+            other => panic!("expected ManyHosts, got {other}"),
+        }
+        assert_unchanged(&bench, &before);
+    }
+
+    /// A family refusal from the kernel reaches the user as the measured
+    /// diagnosis, not a count: the window that grazes the wall's edge is
+    /// `Subtract`, and the document is untouched.
+    #[test]
+    fn a_refused_cut_carries_the_kernels_diagnosis_and_changes_nothing() {
+        let mut bench = Bench::default();
+        wall(&mut bench);
+        let before = bench.state.clone();
+
+        // A window spanning the wall's whole height: its footprint crosses
+        // the wall's two large faces cleanly, so the host is found — and
+        // the wall's long top and bottom edges run straight through the
+        // opening, so the kernel refuses the cut (`HostCut`: those faces
+        // would have to be split, not holed — the family boundary this
+        // module's docs name).
+        let mut options = ElementOptions::default();
+        options.set("Class", Some("Opening"));
+        let error = mint_extrusion(
+            &mut bench.workspace(),
+            &opening_prism(2.0, -0.4, -0.5, 1.0, 1.0),
+            4.0,
+            &options,
+        )
+        .expect_err("a window crossing host edges is outside the family");
+        assert!(matches!(error, ToolError::Subtract(_)), "{error}");
+        assert_unchanged(&bench, &before);
+    }
+
+    /// The undo of a hosted opening restores the wall whole — the topology
+    /// half of "one undo record": the snapshot the runner pushed before the
+    /// command holds the uncut solid, and reverting to it leaves the document
+    /// and topology as the command found them.
+    #[test]
+    fn undoing_a_hosted_opening_restores_the_uncut_wall() {
+        let mut bench = Bench::default();
+        let wall = wall(&mut bench);
+        let before = bench.state.clone();
+        window(&mut bench).expect("hosted");
+
+        bench.state = before.clone();
+        assert_eq!(bench.state, before);
+        let solid = bench.state.document.element(wall).unwrap().solid().unwrap();
+        let volume = bench.state.topology.solid_volume(solid).expect("a solid");
+        assert!((volume - 3.0).abs() < 1.0e-9, "{volume} m3: the whole wall");
+        assert_eq!(bench.state.document.element_count(), 1);
+        assert_eq!(bench.state.topology.solids().len(), 1);
+    }
+
+    /// The level rule is the opening's too: an opening drawn at an elevation
+    /// lands on the storey below it, and its host relation is unaffected.
+    #[test]
+    fn an_opening_on_a_storey_keeps_its_level_and_its_host() {
+        let mut bench = Bench::default();
+        let first = bench.level("First", 3.0);
+        mint_extrusion(
+            &mut bench.workspace(),
+            &rectangle(5.0, 0.2, 3.0, 0.0),
+            3.0,
+            &ElementOptions::default(),
+        )
+        .expect("a wall on the storey");
+        let mut options = ElementOptions::default();
+        options.set("Class", Some("Opening"));
+        let opening = mint_extrusion(
+            &mut bench.workspace(),
+            &opening_prism(2.0, -0.4, 4.0, 1.0, 1.0),
+            1.0,
+            &options,
+        )
+        .expect("a window on the storey");
+
+        let element = bench.state.document.element(opening).expect("minted");
+        assert_eq!(element.level(), Some(first), "drawn at 4 m, on First");
+        assert!(bench.state.document.host_of(opening).is_some());
+    }
+
+    /// Two openings in one wall: the second cut clears the first's `Boolean`
+    /// ordinals, because `Cut::cut_roles` starts above them — the nested case
+    /// TOOL-108's own number space exists for.
+    #[test]
+    fn two_openings_in_one_wall_cut_in_sequence() {
+        use crate::kernel::topo::id::{FaceRole, NameRole};
+        let mut bench = Bench::default();
+        let wall = wall(&mut bench);
+        window(&mut bench).expect("the first window hosts");
+        let first_cut_ordinals: Vec<u32> = bench
+            .state
+            .topology
+            .faces()
+            .iter()
+            .filter_map(|(_, face)| match face.name().role() {
+                NameRole::Face(FaceRole::Boolean { operand_face }) => Some(operand_face),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(first_cut_ordinals.len(), 4);
+
+        // A second window, one and a half metres along the wall.
+        let mut options = ElementOptions::default();
+        options.set("Class", Some("Opening"));
+        let second = mint_extrusion(
+            &mut bench.workspace(),
+            &opening_prism(3.5, -0.4, 1.0, 1.0, 1.0),
+            1.0,
+            &options,
+        )
+        .expect("the second window hosts");
+
+        assert_eq!(bench.state.document.host_of(second), Some(wall));
+        assert_eq!(bench.state.document.openings_of(wall).len(), 2);
+        let host_solid = bench.state.document.element(wall).unwrap().solid().unwrap();
+        let volume = bench
+            .state
+            .topology
+            .solid_volume(host_solid)
+            .expect("a solid");
+        assert!(
+            (volume - (3.0 - 2.0 * 0.2)).abs() < 1.0e-9,
+            "{volume} m3: the wall less both windows"
+        );
+        assert!(
+            validate_solid(&bench.state.topology, host_solid, &bench.tol()).is_empty(),
+            "the twice-cut host still validates"
+        );
     }
 }

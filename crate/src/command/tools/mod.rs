@@ -93,6 +93,7 @@ use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
 use crate::cplane::CPlane;
 use crate::kernel::ops::extrude::ExtrudeError;
+use crate::kernel::ops::subtract::SubtractError;
 use crate::kernel::ops::transform::TransformError;
 use crate::kernel::tol::Tolerance;
 use crate::model::{CurveError, DrawnCurveId, ElementId};
@@ -509,6 +510,45 @@ pub enum ToolError {
         /// The distance asked for along the plane's normal, in metres.
         height: f64,
     },
+    /// An opening's solid overlaps no element that may host it, so there is
+    /// nothing to cut. Task `6.2`.
+    ///
+    /// [`UnknownLevel`](ToolError::UnknownLevel)'s shape, for the same reason:
+    /// "the opening missed everything" is a mistake the user can see and fix by
+    /// moving the opening — a silent unhosted opening is the lie this row
+    /// exists to stop exporting. `candidates` is reserved for the hosts that
+    /// *nearly* qualified (overlapping but class-refused); empty today, and
+    /// the message says so honestly rather than listing nothing.
+    NoHost {
+        /// The overlapping but unhostable elements' names. Empty when every
+        /// candidate was class-legal and none overlapped — the common case.
+        candidates: Vec<String>,
+    },
+    /// An opening's solid overlaps two or more elements that may each host
+    /// it, and `RelationKind::Voids` gives the opening one host. Task `6.2`.
+    ///
+    /// Refused rather than guessed, which is `PLAN.d/6.1.md`'s rule read at
+    /// the model layer: with two hosts the boolean has no defined answer
+    /// about which solid to subtract from, and picking the nearer or the
+    /// larger is a decision the user did not make. The names are what the
+    /// user needs to act — move the opening clear of all but one.
+    ManyHosts {
+        /// The overlapping hosts' names, in document order.
+        candidates: Vec<String>,
+    },
+    /// The kernel refused to cut the host with the opening's solid. Task
+    /// `6.2`.
+    ///
+    /// Carried whole rather than flattened to a sentence, for the reason
+    /// [`Extrude`](ToolError::Extrude) is: half of [`SubtractError`]'s
+    /// variants are *family boundaries* naming the entities and the measured
+    /// distance involved ("the opening grazes the wall's edge by 0.2 mm"),
+    /// which is the diagnosis the user re-draws from. Flattening it to
+    /// [`InvalidSolid`](ToolError::InvalidSolid) would lose exactly that.
+    /// Boxed because `SubtractError` is the largest refusal a tool carries
+    /// and most commands never produce one — the same layout decision
+    /// `Result<ToolError, _>`'s size makes everywhere else.
+    Subtract(Box<SubtractError>),
 }
 
 impl fmt::Display for ToolError {
@@ -589,6 +629,24 @@ impl fmt::Display for ToolError {
                 f,
                 "a CPlane {height} m from this one has no origin a coordinate can hold"
             ),
+            Self::NoHost { candidates } => match candidates.is_empty() {
+                true => write!(
+                    f,
+                    "the opening overlaps nothing that can host it; move it into a wall, slab or \
+                     other host element"
+                ),
+                false => write!(
+                    f,
+                    "the opening overlaps only elements that cannot host it: {}",
+                    candidates.join(", ")
+                ),
+            },
+            Self::ManyHosts { candidates } => write!(
+                f,
+                "the opening overlaps more than one host ({}); move it clear of all but one",
+                candidates.join(", ")
+            ),
+            Self::Subtract(error) => error.fmt(f),
         }
     }
 }
