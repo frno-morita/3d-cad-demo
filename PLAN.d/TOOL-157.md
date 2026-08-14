@@ -1,4 +1,4 @@
-### TOOL-157 -- Fix the six base-tree-red selftest checks on macOS (IDEA-225 + IDEA-230): 2 citations-anchor under BSD grep/sed, 2 workspace-path, 1 fmt_fail attribution, 1 derived-order check under sequential --jobs 1 -- every script-owning row's done gate is red on a Mac until this lands; TOOL-102 already needed --force
+### TOOL-157 -- Fix the six base-tree-red selftest checks on macOS (IDEA-225 + IDEA-230): 2 citations-anchor under BSD grep/sed, 2 workspace-path, 1 fmt_fail attribution, 1 derived-order check under sequential --jobs 1 -- every script-owning row's done gate is red on a Mac until this lands; TOOL-102 already needed --force ... done 2026-08-14 (3 of 6: workspace-path pair + IDEA-230 board-order; the 3 macOS-only reds carried to TOOL-172)
 
 Filed by kimik3.refine on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

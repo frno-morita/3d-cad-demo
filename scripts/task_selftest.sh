@@ -3129,6 +3129,17 @@ LINTBOX="$SANDBOX/lintbox"
 mkdir -p "$LINTBOX/scripts" "$LINTBOX/.aurora"
 cp "$SCRIPT_UNDER_TEST" "$LINTBOX/scripts/task.sh"
 chmod +x "$LINTBOX/scripts/task.sh"
+# The lintbox is a git repo with a board of its OWN (IDEA-230). Without one,
+# every `state_of` the fixtures below pay climbs the parent directories to the
+# MAIN sandbox's .git -- so a claim an earlier chapter made on id A (the main
+# fixture graph and the lint fixtures share the short ids) answers "claimed"
+# for the lintbox's row of the same name, and `next` drops it. That is red
+# only under `--jobs 1`, where all chapters share the one sandbox: a parallel
+# worker's chunk-4 sandbox never holds a claim on A. The D73 fetch is
+# memoized per process, so the cost is one `board init` per run.
+if [[ "$GIT_READY" -eq 1 ]]; then
+  make_box_board "$LINTBOX"
+fi
 
 # Fixtures are written with '|' where a TAB belongs. A literal tab in this source
 # is invisible, and a fixture whose field count is wrong by accident would pass
@@ -5650,7 +5661,14 @@ echo    "own, idempotent on re-run (D75)"
 wsp workspace N corona.20260809-000000-aaa
 expect_status 0 "workspace create"
 WS_N="$WS_PATH"
-expect_eq "$WS_N" "$WORKBASE/N" "the path is ../aurora-work/<id> beside the primary"
+# macOS divergence (IDEA-225): mktemp prints the UNresolved /var/folders/...
+# spelling of the sandbox while git may answer rev-parse --show-toplevel and
+# worktree list with the canonical /private/var/... path, and the reverse is
+# possible too depending on git version. The path CONTENT is the assertion,
+# not its spelling, so both sides are canonicalised with git before comparing.
+expect_eq "$(cenv git -C "$WS_N" rev-parse --show-toplevel)" \
+  "$(cenv git -C "$WORKBASE/N" rev-parse --show-toplevel)" \
+  "the path is ../aurora-work/<id> beside the primary"
 expect_file "$WS_N/scripts/task.sh" "and it is a real checkout"
 # Per-worktree build caches are the DECISION, not a default nobody set (D75):
 # a shared target dir served the primary a stale binary compiled from a
@@ -5664,7 +5682,9 @@ expect_eq "$(btip)" "$(cgit rev-parse HEAD)" \
 wsp workspace N corona.20260809-000000-aaa
 expect_status 0 "a second create is an attach, not an error"
 expect_out "already exists" "and says so"
-expect_eq "$WS_PATH" "$WORKBASE/N" "printing the same path"
+expect_eq "$(cenv git -C "$WS_PATH" rev-parse --show-toplevel)" \
+  "$(cenv git -C "$WORKBASE/N" rev-parse --show-toplevel)" \
+  "printing the same path"
 
 section "workspace: ISOLATION -- an edit there is invisible here, which is"
 echo    "the whole stage (D75): git status in one tree shows one session's work"
