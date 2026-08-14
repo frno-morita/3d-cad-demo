@@ -1,4 +1,4 @@
-### TOOL-234 -- Re-anchor the 21 frozen citation findings in PLAN.d/TOOL-205..211.md: each cites a file:line in a live section (D24 forbids it -- line numbers rot). Convert each to its file#anchor form (the enclosing fn/struct), so 'done' stops reporting 21 findings every agent is tempted to --force past. Mechanical, no code change.
+### TOOL-234 -- Re-anchor the 21 frozen citation findings in PLAN.d/TOOL-205..211.md: each cites a file:line in a live section (D24 forbids it -- line numbers rot). Convert each to its file#anchor form (the enclosing fn/struct), so 'done' stops reporting 21 findings every agent is tempted to --force past. Mechanical, no code change. ... done 2026-08-14
 
 Filed by keogram.20260814-212939-428 on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

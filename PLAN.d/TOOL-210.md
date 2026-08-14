@@ -1,4 +1,4 @@
-### TOOL-210 -- DXF export options dialog: per-class layer policy and site coordinates are core-reachable but chrome-unreachable (state.svelte.ts:832 hardcodes PerLevel+Local); the closure is built for the swap (state.svelte.ts:755-759) and bits-ui's dialog primitive is already a pinned dependency (eval panel 2026-08-14, usability T3)
+### TOOL-210 -- DXF export options dialog: per-class layer policy and site coordinates are core-reachable but chrome-unreachable (the export table in `src/lib/aurora/state.svelte.ts` hardcodes `exportDxf(LayerPolicy.PerLevel, PlanCoordinates.Local)`); the closure is built for the swap (same file, `interface ModelExport`'s doc) and bits-ui's dialog primitive is already a pinned dependency (eval panel 2026-08-14, usability T3)
 
 Filed by skyfire on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

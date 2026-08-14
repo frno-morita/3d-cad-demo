@@ -1,4 +1,4 @@
-### TOOL-206 -- Persist Document::sections in .aurora (F1b precedent, schema v4 always-present block): preserve Vec insertion order and permit duplicate names (document.rs:1142-1150 -- do NOT lift stored_frames' BTreeMap/duplicate-refusal rule, doc.rs:1044-1053); sections are an export input (export.rs:205-207) so today a deliverable regresses silently between sessions (eval panel 2026-08-14, P3 amended)
+### TOOL-206 -- Persist Document::sections in .aurora (F1b precedent, schema v4 always-present block): preserve Vec insertion order and permit duplicate names (`crate/src/model/document.rs#fn sections` -- do NOT lift stored_frames' BTreeMap/duplicate-refusal rule, `crate/src/persist/doc.rs#fn put_stored_frames`); sections are an export input (`crate-wasm/src/wasm_api/export.rs#fn export_dxf`) so today a deliverable regresses silently between sessions (eval panel 2026-08-14, P3 amended)
 
 Filed by skyfire on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

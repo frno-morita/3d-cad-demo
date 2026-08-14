@@ -1,4 +1,4 @@
-### TOOL-205 -- Export the registry's command names to the chrome and pass them to CommandLine's commandNames prop, making idle-prompt completion live for every registered command (Section, Offset, SiteLocation, Level, Units, Contour, ImportTerrain) -- one boundary getter over Registry plus one prop at AppShell.svelte:241; extend the TOOL-50/53 reachability gate so a performed command cannot ship dark to completion (eval panel 2026-08-14, usability T1)
+### TOOL-205 -- Export the registry's command names to the chrome and pass them to CommandLine's commandNames prop, making idle-prompt completion live for every registered command (Section, Offset, SiteLocation, Level, Units, Contour, ImportTerrain) -- one boundary getter over Registry plus one prop at the `<CommandLine>` mount in `src/lib/components/AppShell.svelte`; extend the TOOL-50/53 reachability gate so a performed command cannot ship dark to completion (eval panel 2026-08-14, usability T1)
 
 Filed by skyfire on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
