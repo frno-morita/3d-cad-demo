@@ -1,4 +1,4 @@
-### TOOL-145 -- Terrain display LOD: tessellate a Site heightfield face at a display stride (coarser than the grid, exact at shared samples) selectable at sync time, with the surface mesh unchanged -- tess.rs:930 declares 'the grid is the refinement', so today render fidelity = import fidelity and a 4 km/2 m window pays 8 M triangles for a 500-pixel silhouette
+### TOOL-145 -- Terrain display LOD: tessellate a Site heightfield face at a display stride (coarser than the grid, exact at shared samples) selectable at sync time, with the surface mesh unchanged -- tess.rs:930 declares 'the grid is the refinement', so today render fidelity = import fidelity and a 4 km/2 m window pays 8 M triangles for a 500-pixel silhouette ... done 2026-08-14
 
 Filed by eval on 2026-08-13 via `task.sh file` (TOOL-98), first row of the
 user-ordered "EXTREMELY performant terrain" chain. The chain:

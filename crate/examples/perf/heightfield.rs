@@ -14,6 +14,7 @@
 //! | `heightfield/normal` | the exact bilinear normal — what tessellation writes per sample |
 //! | `heightfield/project` | `search_nearest_parameter`, the vertical-exact projection validation and snapping rely on |
 //! | `heightfield/tess` | `tessellate_solid` over a heightfield-topped solid — the F9a mesh path, whose triangle count is the grid's own |
+//! | `heightfield/tess-stride` | the TOOL-145 display mesh at strides 1, 8, 64 — the coarsening gain printed against the measured error bound, not asserted from hope |
 //!
 //! Scales are 512², 2048² and 8192² samples (0.26M, 4.2M, 67M — a Stockholm
 //! tile is the far end, 0.5 GB of f64 elevations), so the table shows both the
@@ -43,7 +44,10 @@
 mod bench;
 use aurora::kernel::geom::{Line2, Line3, Plane};
 use aurora::kernel::geotrait::{ParametricSurface, SearchNearestParameter};
-use aurora::kernel::tess::{tessellate_solid, RenderOrigin};
+use aurora::kernel::tess::{
+    heightfield_stride_error_bound, tessellate_solid, tessellate_solid_with_stride, ChordBudget,
+    DisplayMesh, DisplayStride, RenderOrigin,
+};
 use aurora::kernel::tol::Tolerance;
 use aurora::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
 use aurora::kernel::topo::{
@@ -374,6 +378,54 @@ pub fn probes() -> Vec<crate::bench::Row> {
                 triangles
             },
         ));
+
+        // -- the display stride (TOOL-145) ---------------------------------
+        // The same solid at display strides 1, 8, 64: the gain is *printed*,
+        // not asserted from hope. The scale column carries the stride, the
+        // strided triangle count and the measured error bound in metres —
+        // the three numbers a camera rule (TOOL-146) trades against each
+        // other. Stride 1 through the strided entry point is asserted
+        // bit-identical to the exact mesh above, so the row also pins the
+        // display path's own baseline rather than a re-derivation of it.
+        for &k in &[1usize, 8, 64] {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            let bound = heightfield_stride_error_bound(&grid, stride);
+            let strided = tessellate_solid_with_stride(
+                &topo,
+                solid,
+                RenderOrigin::ZERO,
+                DisplayMesh::new(ChordBudget::DEFAULT, stride),
+                &tol,
+            )
+            .expect("the display mesh builds");
+            if k == 1 {
+                let exact =
+                    tessellate_solid(&topo, solid, RenderOrigin::ZERO, &tol).expect("tessellates");
+                assert_eq!(strided, exact, "stride 1 is the exact mesh, bit for bit");
+            }
+            let strided_tris = strided.triangle_count();
+            let heap = grid_mb(n) + strided.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0);
+            drop(strided);
+            rows.push(crate::bench::run(
+                "heightfield/tess-stride",
+                format!("{scale}, k={k}, {strided_tris} tri, err {bound:.3} m"),
+                Some(heap),
+                Some("tri/s"),
+                || {
+                    let mesh = tessellate_solid_with_stride(
+                        &topo,
+                        solid,
+                        RenderOrigin::ZERO,
+                        DisplayMesh::new(ChordBudget::DEFAULT, stride),
+                        &tol,
+                    )
+                    .expect("the display mesh builds");
+                    let triangles = mesh.triangle_count() as u64;
+                    std::hint::black_box(&mesh);
+                    triangles
+                },
+            ));
+        }
     }
 
     rows

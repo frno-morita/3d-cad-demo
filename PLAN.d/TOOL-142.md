@@ -15,7 +15,8 @@ struct Polyline`, `3.5`), already rendered by the overlay producer
 drawn today), so the substrate to HOLD the result needs no new render work.
 The heightfield is the friendliest possible marching-squares domain: each
 cell is a bilinear patch
-(`crate/src/kernel/tess.rs#fn cell_point`), so a level crossing reduces to
+(`crate/src/kernel/tess.rs#fn grid_point`, the sample the cell interpolates
+between), so a level crossing reduces to
 1D root-finds on cell edges and a saddle rule.
 
 **What done looks like.** A `Contour` command (chrome, beside the Draw row)

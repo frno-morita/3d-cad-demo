@@ -309,6 +309,188 @@ impl ChordBudget {
 /// **not** a guarantee for it — see the module header.
 const CURVATURE_PROBES: usize = 9;
 
+/// The display level of detail of a **heightfield face** (`TOOL-145`): every
+/// `k`-th sample in each grid direction, the far edge always included so the
+/// extent is exact. A newtype for [`ChordBudget`]'s reason (**D12**, invariant
+/// 8): the display entry points already take an origin and a budget, and "how
+/// coarse may the terrain draw" must not be confusable with a chord sagitta or
+/// a sample count of anything else.
+///
+/// **This is a display knob, and it reaches the display path only.** The exact
+/// mesh — [`tessellate_solid`], [`tessellate_solid_with`], and everything
+/// [`TessCache`] holds — tessellates at stride 1 as it always did: the grid is
+/// the refinement there, because volumes, exports and the validator read the
+/// document's solid, not its drawing. A strided mesh is a second, derived mesh
+/// for drawing only — [`tessellate_solid_with_stride`] builds it,
+/// [`TessCache::mesh_with_stride`] caches it under its own key so the two
+/// resolutions never share an entry, and no skipped sample is ever *averaged*
+/// into the drawing: skipped samples are **dropped**, so every displayed vertex
+/// is measured ground and nothing interpolates terrain nobody measured.
+///
+/// What a stride buys is the number the brief names: `2·cols·rows` triangles
+/// become `2·ceil((cols−1)/k)·ceil((rows−1)/k)`, which is the difference
+/// between a 4 km / 2 m window paying 8 M triangles for a 500-pixel silhouette
+/// and paying what the silhouette can show. What it costs is bounded and
+/// *measured from the grid*, never asserted from hope:
+/// [`heightfield_stride_error_bound`] returns the greatest vertical deviation
+/// of a skipped sample from the coarsened surface, which is the number
+/// `TOOL-146`'s camera rule reads to pick `k`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DisplayStride(usize);
+
+impl DisplayStride {
+    /// The exact mesh: every sample kept. What the exact path has always
+    /// tessellated, and what any caller that is not drawing should pass.
+    pub const EXACT: Self = Self(1);
+
+    /// A stride of exactly `k` samples.
+    ///
+    /// `None` for zero, which would keep nothing — not an error a mesh could
+    /// report, just a level of detail with no meaning. Every other `k` is
+    /// legal; a stride wider than the grid draws the corner samples alone.
+    pub const fn new(k: usize) -> Option<Self> {
+        if k == 0 {
+            None
+        } else {
+            Some(Self(k))
+        }
+    }
+
+    /// The stride itself: keep sample `i` when `i % k == 0`.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    /// The kept samples of a dimension of `count`: `0, k, 2k, …` and **always
+    /// the far edge** (`count − 1`, appended when the stride misses it), so the
+    /// coarsened mesh spans exactly the extent the exact one does. Cell
+    /// boundaries and sample positions are taken from this walk, which is what
+    /// keeps a strided cell's corner arithmetic at stride 1 bit-identical to
+    /// the exact path's.
+    ///
+    /// `count` is a sample count (`>= 2` on any grid that exists), never a
+    /// cell count.
+    fn kept(self, count: usize) -> Vec<usize> {
+        debug_assert!(
+            count >= 2,
+            "a heightfield dimension is at least two samples"
+        );
+        let mut kept: Vec<usize> = (0..count).step_by(self.0).collect();
+        if kept.last().copied() != Some(count - 1) {
+            kept.push(count - 1);
+        }
+        kept
+    }
+}
+
+/// The two knobs a display mesh is built from (`TOOL-145`): a [`ChordBudget`]
+/// for curved edges and a [`DisplayStride`] for heightfield faces. One struct
+/// because the tessellation walk takes them together down to the face, and
+/// because two display-quality scalars on one signature are precisely the
+/// confusion [`ChordBudget`] and [`DisplayStride`] each exist to prevent
+/// (**D12**). The exact path is [`DisplayMesh::EXACT`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayMesh {
+    /// Curved-edge chord budget — what [`tessellate_solid_with`] already took.
+    pub budget: ChordBudget,
+    /// Heightfield display stride — what `TOOL-145` adds.
+    pub stride: DisplayStride,
+}
+
+impl DisplayMesh {
+    /// The exact mesh: the default budget and every sample kept.
+    pub const EXACT: Self = Self {
+        budget: ChordBudget::DEFAULT,
+        stride: DisplayStride::EXACT,
+    };
+
+    /// A display mesh at `budget` and `stride`.
+    pub const fn new(budget: ChordBudget, stride: DisplayStride) -> Self {
+        Self { budget, stride }
+    }
+}
+
+/// The error a [`DisplayStride`] introduces on `grid`, in metres: the greatest
+/// vertical distance of a **skipped** sample from the coarsened surface.
+///
+/// This is the number `TOOL-146`'s camera rule reads — exposed at module
+/// scope, not hidden in the mesh builder, precisely so that rule can choose a
+/// stride from it before any mesh exists (**D12**, the extension the row
+/// leaves room for). The coarsened mesh keeps every `k`-th sample and triangulates
+/// the strided cells with the grid's own bilinear convention, and a bilinear
+/// patch is bound by its four corners, so the vertical error at a dropped
+/// sample is at most the sample's distance from the strided cell's bilinear
+/// interpolant — computed exactly here, per dropped sample, against the cell
+/// that drops it. Kept samples contribute zero: they are on both surfaces
+/// exactly.
+///
+/// The return is a bound on the *surface* deviation, which bounds the
+/// silhouette error a camera can see. `DisplayStride::EXACT` returns 0 by
+/// construction — it drops nothing.
+///
+/// ```
+/// # use aurora::kernel::tess::{heightfield_stride_error_bound, DisplayStride};
+/// # use aurora::kernel::topo::Heightfield;
+/// # use glam::DVec3;
+/// let flat = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 3, 3, vec![2.0; 9]).expect("flat");
+/// assert_eq!(heightfield_stride_error_bound(&flat, DisplayStride::EXACT), 0.0);
+/// // A 3x3 pyramid (centre at 1 m) coarsened to stride 2 keeps only its
+/// // corners: the bilinear interpolant there is flat at 0, so the dropped
+/// // centre sample misses by exactly its own height.
+/// let pyramid =
+///     Heightfield::new(DVec3::ZERO, 0.5, 0.5, 3, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+///         .expect("pyramid");
+/// let stride = DisplayStride::new(2).expect("non-zero");
+/// assert!((heightfield_stride_error_bound(&pyramid, stride) - 1.0).abs() < 1e-12);
+/// ```
+pub fn heightfield_stride_error_bound(
+    grid: &crate::kernel::topo::Heightfield,
+    stride: DisplayStride,
+) -> f64 {
+    let k = stride.get();
+    let (cols, rows) = grid.dimensions();
+    let kept_i = stride.kept(cols);
+    let kept_j = stride.kept(rows);
+    let z = grid.elevations();
+    let sample = |i: usize, j: usize| z[j * cols + i];
+    let mut worst = 0.0f64;
+    for jw in kept_j.windows(2) {
+        for iw in kept_i.windows(2) {
+            let (i0, i1) = (iw[0], iw[1]);
+            let (j0, j1) = (jw[0], jw[1]);
+            // The strided cell's corners, kept samples on both surfaces.
+            let (z00, z10) = (sample(i0, j0), sample(i1, j0));
+            let (z01, z11) = (sample(i0, j1), sample(i1, j1));
+            let span_i = (i1 - i0) as f64;
+            let span_j = (j1 - j0) as f64;
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    // Skipped samples only: a kept one is on the coarsened
+                    // surface exactly, and a sample on a kept cell boundary
+                    // that is not itself kept (the far-edge append can put a
+                    // boundary between strides) is covered to the same
+                    // deviation by the neighbouring cell — measuring it here
+                    // too changes nothing but double-counts it.
+                    if i % k == 0 && j % k == 0 {
+                        continue;
+                    }
+                    let tx = (i - i0) as f64 / span_i;
+                    let ty = (j - j0) as f64 / span_j;
+                    // Two-stage, matching the carrier's own evaluation: the
+                    // deviant is measured against the surface the type
+                    // publishes, so a flat grid bounds at exactly zero rather
+                    // than at the four-term interpolant's rounding.
+                    let south = z00 + (z10 - z00) * tx;
+                    let north = z01 + (z11 - z01) * tx;
+                    let interp = south + (north - south) * ty;
+                    worst = worst.max((sample(i, j) - interp).abs());
+                }
+            }
+        }
+    }
+    worst
+}
+
 /// Why a solid could not be tessellated.
 ///
 /// Every variant names the face it happened on, except [`TessError::DeadHandle`]
@@ -450,6 +632,68 @@ pub fn tessellate_solid_with(
     budget: ChordBudget,
     tol: &Tolerance,
 ) -> Result<MeshData, TessError> {
+    tessellate_solid_with_stride(
+        topo,
+        solid,
+        origin,
+        DisplayMesh::new(budget, DisplayStride::EXACT),
+        tol,
+    )
+}
+
+/// [`tessellate_solid_with`] at a [`DisplayMesh`]: the **display mesh**
+/// (`TOOL-145`), a second, derived mesh for drawing only.
+///
+/// Heightfield faces tessellate on the strided sample walk — every `k`-th
+/// sample, far edge kept, skipped samples dropped rather than averaged — and
+/// every other face tessellates exactly as the exact path does, so a strided
+/// call over a solid with no heightfield is the exact mesh with a longer
+/// name. [`heightfield_stride_error_bound`] is the measured cost of the
+/// coarsening, exposed for `TOOL-146`'s camera rule. The exact mesh —
+/// volumes, exports, the validator's agreement — never comes through here:
+/// it is [`tessellate_solid`]'s, at [`DisplayMesh::EXACT`], which this
+/// function's exact call reproduces bit-for-bit.
+///
+/// ```
+/// # use aurora::geometry::MeshData;
+/// # use aurora::kernel::ops::extrude::{extrude, Profile};
+/// # use aurora::kernel::tess::{tessellate_solid, tessellate_solid_with_stride, DisplayStride, RenderOrigin};
+/// # use aurora::kernel::tol::Tolerance;
+/// # use aurora::kernel::topo::id::FeatureId;
+/// # use aurora::kernel::topo::Topology;
+/// # use glam::DVec3;
+/// # let square = [
+/// #     DVec3::ZERO,
+/// #     DVec3::new(4.0, 0.0, 0.0),
+/// #     DVec3::new(4.0, 4.0, 0.0),
+/// #     DVec3::new(0.0, 4.0, 0.0),
+/// # ];
+/// # let tol = Tolerance::default();
+/// # let mut topo = Topology::new();
+/// # let solid = extrude(&mut topo, &Profile::polygon(&square, &[]), DVec3::Z * 3.0, FeatureId::new(1), &tol)
+/// #     .expect("a closed square sweeps");
+/// // A solid with no heightfield meshes identically at any stride.
+/// let exact = tessellate_solid(&topo, solid, RenderOrigin::ZERO, &tol).expect("a box tessellates");
+/// let strided = tessellate_solid_with_stride(
+///     &topo,
+///     solid,
+///     RenderOrigin::ZERO,
+///     aurora::kernel::tess::DisplayMesh::new(
+///         aurora::kernel::tess::ChordBudget::DEFAULT,
+///         DisplayStride::new(4).expect("non-zero"),
+///     ),
+///     &tol,
+/// )
+/// .expect("a stride reaches only heightfield faces");
+/// assert_eq!(exact, strided);
+/// ```
+pub fn tessellate_solid_with_stride(
+    topo: &Topology,
+    solid: SolidId,
+    origin: RenderOrigin,
+    display: DisplayMesh,
+    tol: &Tolerance,
+) -> Result<MeshData, TessError> {
     let shells: Vec<ShellId> = topo
         .solid(solid)
         .ok_or(TessError::DeadHandle)?
@@ -459,7 +703,7 @@ pub fn tessellate_solid_with(
     for shell in shells {
         let faces = topo.shell(shell).ok_or(TessError::DeadHandle)?.faces();
         for &face in faces {
-            append_face(&mut mesh, topo, face, origin, budget, tol)?;
+            append_face(&mut mesh, topo, face, origin, display, tol)?;
         }
     }
     Ok(mesh)
@@ -520,10 +764,21 @@ pub fn solid_bounds(topo: &Topology, solid: SolidId) -> Option<(DVec3, DVec3)> {
 /// frame is two levels of detail on one model — and adding that is additive the
 /// day a caller wants a second budget. Today none does, so the field would be a
 /// second dirty rule to keep in step for no reader.
+///
+/// **The display stride is part of the key** (`TOOL-145`). [`TessCache::mesh`]
+/// is the exact path — it builds at [`DisplayStride::EXACT`] and answers for
+/// volumes, exports and every consumer that is not a drawing.
+/// [`TessCache::mesh_with_stride`] is the display path, and its meshes are
+/// keyed `(SolidId, DisplayStride)` so the two resolutions never share an
+/// entry: an exact mesh must never be handed to a caller that asked for a
+/// coarser one, nor the reverse. The dirty rules are the exact cache's own —
+/// one origin drop, one per-solid invalidation — because the key ordering
+/// puts every stride of one solid together, and dropping the solid's entries
+/// is a key-prefix drop either way.
 #[derive(Clone, Debug)]
 pub struct TessCache {
     origin: RenderOrigin,
-    meshes: BTreeMap<SolidId, MeshData>,
+    meshes: BTreeMap<(SolidId, DisplayStride), MeshData>,
 }
 
 impl TessCache {
@@ -555,9 +810,11 @@ impl TessCache {
         had_meshes
     }
 
-    /// Forget `solid`'s mesh, because its topology changed.
+    /// Forget `solid`'s meshes — exact and every display stride's — because
+    /// its topology changed. The key is `(SolidId, DisplayStride)`, so the
+    /// solid's entries are one key range.
     pub fn invalidate(&mut self, solid: SolidId) {
-        self.meshes.remove(&solid);
+        self.meshes.retain(|&(key, _), _| key != solid);
     }
 
     /// Forget every mesh, keeping the origin.
@@ -575,24 +832,42 @@ impl TessCache {
         self.meshes.is_empty()
     }
 
-    /// Whether `solid` has a mesh that does not need rebuilding.
+    /// Whether `solid` has an **exact** mesh that does not need rebuilding.
     pub fn is_cached(&self, solid: SolidId) -> bool {
-        self.meshes.contains_key(&solid)
+        self.meshes.contains_key(&(solid, DisplayStride::EXACT))
     }
 
-    /// `solid`'s mesh, tessellating it against [`TessCache::origin`] if it is
-    /// not already held.
+    /// `solid`'s **exact** mesh — [`DisplayStride::EXACT`], the mesh volumes,
+    /// exports and the validator agree on — tessellating it against
+    /// [`TessCache::origin`] if it is not already held.
     pub fn mesh(
         &mut self,
         topo: &Topology,
         solid: SolidId,
         tol: &Tolerance,
     ) -> Result<&MeshData, TessError> {
-        if !self.meshes.contains_key(&solid) {
-            let mesh = tessellate_solid(topo, solid, self.origin, tol)?;
-            self.meshes.insert(solid, mesh);
+        self.mesh_with_stride(topo, solid, DisplayStride::EXACT, tol)
+    }
+
+    /// `solid`'s display mesh at `stride` (`TOOL-145`), tessellating it
+    /// against [`TessCache::origin`] if it is not already held under that
+    /// stride's own key. The exact mesh is this call at
+    /// [`DisplayStride::EXACT`]; a strided call never sees, and never
+    /// replaces, that entry.
+    pub fn mesh_with_stride(
+        &mut self,
+        topo: &Topology,
+        solid: SolidId,
+        stride: DisplayStride,
+        tol: &Tolerance,
+    ) -> Result<&MeshData, TessError> {
+        let key = (solid, stride);
+        if !self.meshes.contains_key(&key) {
+            let display = DisplayMesh::new(ChordBudget::DEFAULT, stride);
+            let mesh = tessellate_solid_with_stride(topo, solid, self.origin, display, tol)?;
+            self.meshes.insert(key, mesh);
         }
-        self.meshes.get(&solid).ok_or(TessError::DeadHandle)
+        self.meshes.get(&key).ok_or(TessError::DeadHandle)
     }
 }
 
@@ -661,7 +936,7 @@ fn append_face(
     topo: &Topology,
     face_id: FaceId,
     origin: RenderOrigin,
-    budget: ChordBudget,
+    display: DisplayMesh,
     tol: &Tolerance,
 ) -> Result<(), TessError> {
     let face = topo.face(face_id).ok_or(TessError::DeadHandle)?;
@@ -670,9 +945,10 @@ fn append_face(
     // own samples are the vertices, there is no plane to triangulate in, and
     // the loops only cut the cell set. Flat-shaded like every face, so the
     // interior vertices are emitted per face rather than welded — the note at
-    // the module header is why.
+    // the module header is why. The stride selects the display's sample walk —
+    // every other face ignores it (their LOD is the chord budget's).
     if let Surface::Heightfield(grid) = face.surface() {
-        return append_heightfield_face(mesh, topo, face_id, grid, origin, budget, tol);
+        return append_heightfield_face(mesh, topo, face_id, grid, origin, display, tol);
     }
 
     // The face's outward normal, which is the surface's times its sense -- not
@@ -682,7 +958,7 @@ fn append_face(
     let frame = Frame::new(normal, face.surface().uder(0.0, 0.0), tol)
         .ok_or(TessError::DegenerateSurface { face: face_id })?;
 
-    let outer = ring_points(topo, face.outer(), face_id, origin, budget)?;
+    let outer = ring_points(topo, face.outer(), face_id, origin, display.budget)?;
     let reference = *outer.first().ok_or(TessError::Untriangulable {
         face: face_id,
         source: TriangulationError::DegenerateOuter,
@@ -692,7 +968,7 @@ fn append_face(
     let mut holes: Vec<Vec<DVec3>> = Vec::with_capacity(face.inners().len());
     let mut holes_2d: Vec<Vec<Vec2>> = Vec::with_capacity(face.inners().len());
     for &inner in face.inners() {
-        let ring = ring_points(topo, inner, face_id, origin, budget)?;
+        let ring = ring_points(topo, inner, face_id, origin, display.budget)?;
         holes_2d.push(ring.iter().map(|&p| frame.project(p, reference)).collect());
         holes.push(ring);
     }
@@ -909,29 +1185,6 @@ fn grid_point(grid: &crate::kernel::topo::Heightfield, i: usize, j: usize) -> DV
     )
 }
 
-/// The surface point of the cell-local parameter `q` (metres from the cell's
-/// south-west corner) on cell `(i, j)`, in model space. The evaluation is
-/// local — `q` against the cell's own samples — so a clipped boundary corner
-/// lands on the bilinear patch at the clip's own precision, whatever the grid
-/// origin's magnitude: no site-scale world-coordinate passes through the
-/// interpolation.
-fn cell_point(grid: &crate::kernel::topo::Heightfield, i: usize, j: usize, q: DVec2) -> DVec3 {
-    let (cols, _) = grid.dimensions();
-    let (dx, dy) = grid.spacing();
-    let z = grid.elevations();
-    let (z00, z10) = (z[j * cols + i], z[j * cols + i + 1]);
-    let (z11, z01) = (z[(j + 1) * cols + i + 1], z[(j + 1) * cols + i]);
-    let (tx, ty) = (q.x / dx, q.y / dy);
-    // The bilinear interpolant of the four absolute samples is the point's z
-    // directly — `subs`'s exact answer, so a clipped corner lands on the same
-    // surface the validator checked.
-    let height = z00 * (1.0 - tx) * (1.0 - ty)
-        + z10 * tx * (1.0 - ty)
-        + z11 * tx * ty
-        + z01 * (1.0 - tx) * ty;
-    grid_point(grid, i, j) + DVec3::new(q.x, q.y, height - z00)
-}
-
 /// Tessellate a heightfield face: the grid's own samples, cut to the face's
 /// boundary.
 ///
@@ -945,6 +1198,19 @@ fn cell_point(grid: &crate::kernel::topo::Heightfield, i: usize, j: usize, q: DV
 /// face is built on *is* the level of detail — tiling, clipping and any
 /// adaptive LOD belong to the import and render rows (F9b and beyond), not to
 /// this function, whose contract is fidelity to the surface it is given.
+///
+/// **The display stride (`TOOL-145`).** A `stride` past `DisplayStride::EXACT`
+/// walks every `k`-th sample — the far edge always kept, so the extent is
+/// exact — and the cells of that walk are the cells clipped below. Skipped
+/// samples are **dropped**, never averaged, so every emitted vertex is a grid
+/// sample of the source heightfield (or a boundary clip point evaluated on the
+/// strided cell's own bilinear patch, the same local-frame rule as the exact
+/// path). The policy above is unchanged — the *exact* mesh is the grid, and it
+/// is what `tessellate_solid` still builds; the strided mesh is the display's
+/// second, derived view of it, and [`heightfield_stride_error_bound`] is the
+/// number that says how far the view sits from the surface. At stride 1 the
+/// sample walk is `0, 1, 2, …` and every stride arithmetic below degenerates
+/// to the exact path's — bit-identically, which a test asserts.
 ///
 /// The cells kept are those the face covers, in `(x, y)` — read off the
 /// pcurves, which the heightfield face's contract
@@ -992,10 +1258,11 @@ fn append_heightfield_face(
     origin: RenderOrigin,
     // The chord budget does not reach here: the grid is the refinement (see
     // above), and every edge on a heightfield face is a `Line3`, which takes
-    // exactly one chord by construction.
-    _budget: ChordBudget,
+    // exactly one chord by construction. Only the stride is read.
+    display: DisplayMesh,
     tol: &Tolerance,
 ) -> Result<(), TessError> {
+    let stride = display.stride;
     let face = topo.face(face_id).ok_or(TessError::DeadHandle)?;
 
     // The boundary in `(x, y)`: outer ring and holes, one point per edge use.
@@ -1074,13 +1341,28 @@ fn append_heightfield_face(
     let (dx, dy) = grid.spacing();
     let sign = face.orientation().sign();
 
-    // A flat vertex slot per kept grid sample. Samples are shared between
-    // cells of *this* face (never between faces) — the mesh stays flat-shaded
-    // per face, and the normal written is the surface's own at each sample,
-    // the analytic bilinear normal. Clipped corners are *not* slotted: each
-    // cell emits its own copy (clipping is per-cell, and two clipped polygons
-    // share at most a cut point, which the fan duplicates).
-    let mut slot: Vec<Option<u32>> = vec![None; cols * rows];
+    // The display's sample walk (`TOOL-145`): every `stride`-th index in each
+    // direction, the far edge always kept, so the coarsened mesh spans exactly
+    // the face's extent. The *cells* below are the runs of this walk — a
+    // strided cell spans several source cells and drops the samples between —
+    // and every walk arithmetic degenerates at stride 1: `kept` is
+    // `0, 1, 2, …`, `cells` is `(cols − 1) × (rows − 1)`, every span is 1,
+    // and `cell_dx` is `dx`, which is what makes a stride-1 mesh bit-identical
+    // to the exact path rather than merely close to it.
+    let kept_i = stride.kept(cols);
+    let kept_j = stride.kept(rows);
+    let cells_x = kept_i.len() - 1;
+    let cells_y = kept_j.len() - 1;
+
+    // A flat vertex slot per kept grid sample, indexed by *walk* position
+    // (the strided mesh never emits a dropped sample, so a full-grid slot
+    // table would be mostly `None` at any real stride). Samples are shared
+    // between cells of *this* face (never between faces) — the mesh stays
+    // flat-shaded per face, and the normal written is the surface's own at
+    // each sample, the analytic bilinear normal. Clipped corners are *not*
+    // slotted: each cell emits its own copy (clipping is per-cell, and two
+    // clipped polygons share at most a cut point, which the fan duplicates).
+    let mut slot: Vec<Option<u32>> = vec![None; kept_i.len() * kept_j.len()];
     let push = |mesh: &mut MeshData, point: DVec3, normal: DVec3| -> Result<u32, TessError> {
         let position = origin.to_render(point).as_vec3();
         if !position.is_finite() {
@@ -1088,23 +1370,54 @@ fn append_heightfield_face(
         }
         Ok(mesh.push_vertex(MeshVertex::new(position, normal.as_vec3(), VERTEX_COLOR)))
     };
-    let mut keep = |i: usize, j: usize, mesh: &mut MeshData| -> Result<u32, TessError> {
-        if let Some(index) = slot[j * cols + i] {
+    let mut keep = |iw: usize, jw: usize, mesh: &mut MeshData| -> Result<u32, TessError> {
+        if let Some(index) = slot[jw * kept_i.len() + iw] {
             return Ok(index);
         }
         let (dx, dy) = grid.spacing();
+        let (i, j) = (kept_i[iw], kept_j[jw]);
         let normal = face.normal(i as f64 * dx, j as f64 * dy);
         let index = push(mesh, grid_point(grid, i, j), normal)?;
-        slot[j * cols + i] = Some(index);
+        slot[jw * kept_i.len() + iw] = Some(index);
         Ok(index)
     };
 
-    // Which region triangles can meet each cell, pruned by bounding box
-    // (expanded by the band): a cell outside a triangle's box is either
-    // untouched by every one of its cuts or removed by all of them.
+    // The surface point of the strided cell-local parameter `q` (metres from
+    // the cell's south-west corner) on strided cell `(iw, jw)`, in model
+    // space. The evaluation is local — `q` against the strided cell's own
+    // four kept samples — so a clipped boundary corner lands on the strided
+    // bilinear patch at the clip's own precision, whatever the grid origin's
+    // magnitude: no site-scale world-coordinate passes through the
+    // interpolation, and nothing invents elevation from a sample the stride
+    // dropped. This is the exact path's `cell_point` rule at the walk's cell
+    // scale — at stride 1 the spans are 1 and the two are bit-for-bit the
+    // same evaluation.
+    let strided_cell_point = |iw: usize, jw: usize, q: DVec2| -> DVec3 {
+        let (i0, j0) = (kept_i[iw], kept_j[jw]);
+        let (span_i, span_j) = ((kept_i[iw + 1] - i0) as f64, (kept_j[jw + 1] - j0) as f64);
+        let z = grid.elevations();
+        let (z00, z10) = (z[j0 * cols + i0], z[j0 * cols + kept_i[iw + 1]]);
+        let (z11, z01) = (
+            z[kept_j[jw + 1] * cols + kept_i[iw + 1]],
+            z[kept_j[jw + 1] * cols + i0],
+        );
+        let (tx, ty) = (q.x / (span_i * dx), q.y / (span_j * dy));
+        let height = z00 * (1.0 - tx) * (1.0 - ty)
+            + z10 * tx * (1.0 - ty)
+            + z11 * tx * ty
+            + z01 * (1.0 - tx) * ty;
+        grid_point(grid, i0, j0) + DVec3::new(q.x, q.y, height - z00)
+    };
+
+    // Which region triangles can meet each strided cell, pruned by bounding
+    // box (expanded by the band): a cell outside a triangle's box is either
+    // untouched by every one of its cuts or removed by all of them. The prune
+    // arithmetic is the exact path's per source cell — a band-expanded box
+    // that reaches a source cell reaches the strided cell covering it, which
+    // is conservative only and at stride 1 identical.
     let corner = |i: usize, j: usize| DVec2::new(i as f64 * dx, j as f64 * dy);
     let band = tol.join();
-    let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); (cols - 1) * (rows - 1)];
+    let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); cells_x * cells_y];
     for (t, tri) in triangles_xy.iter().enumerate() {
         let (mut min, mut max) = (tri[0], tri[0]);
         for p in &tri[1..] {
@@ -1117,21 +1430,35 @@ fn append_heightfield_face(
         let j1 = (((max.y + band) / dy).ceil() as usize).min(rows - 1);
         for j in j0..j1 {
             for i in i0..i1 {
-                cell_tris[j * (cols - 1) + i].push(t);
+                // The strided cell covering source cell `(i, j)`: the last
+                // kept index at or before it, by the walk's monotonicity.
+                let iw = kept_i.partition_point(|&k| k <= i) - 1;
+                let jw = kept_j.partition_point(|&k| k <= j) - 1;
+                let t_index = jw * cells_x + iw;
+                if cell_tris[t_index].last() != Some(&t) {
+                    cell_tris[t_index].push(t);
+                }
             }
         }
     }
 
     let mut emitted = 0usize;
-    for j in 0..rows - 1 {
-        for i in 0..cols - 1 {
+    for jw in 0..cells_y {
+        for iw in 0..cells_x {
+            // The strided cell's own spans: its corner samples are the walk's
+            // and its extent is their distance in metres — `(cols − 1)` is
+            // always in the walk, so the last cell's span lands on the far
+            // edge exactly.
+            let (i0, j0) = (kept_i[iw], kept_j[jw]);
+            let (span_i, span_j) = ((kept_i[iw + 1] - i0) as f64, (kept_j[jw + 1] - j0) as f64);
+            let (cell_dx, cell_dy) = (span_i * dx, span_j * dy);
             // The cell in grid coordinates, counter-clockwise from above.
-            let sw = corner(i, j);
+            let sw = corner(i0, j0);
             let cell = [
                 sw,
-                sw + DVec2::new(dx, 0.0),
-                sw + DVec2::new(dx, dy),
-                sw + DVec2::new(0.0, dy),
+                sw + DVec2::new(cell_dx, 0.0),
+                sw + DVec2::new(cell_dx, cell_dy),
+                sw + DVec2::new(0.0, cell_dy),
             ];
 
             // The cell's pieces, one per region triangle that cuts it: the
@@ -1140,7 +1467,7 @@ fn append_heightfield_face(
             // bit-for-bit, so the mesh has neither gaps nor duplicated
             // surface.
             let mut pieces: Vec<Vec<DVec2>> = Vec::new();
-            for &t in &cell_tris[j * (cols - 1) + i] {
+            for &t in &cell_tris[jw * cells_x + iw] {
                 let polygon = match clip_with_ring(&cell, &triangles_xy[t], false, tol) {
                     Clip::Exact(poly) | Clip::Near(poly) => poly,
                 };
@@ -1172,13 +1499,14 @@ fn append_heightfield_face(
                         / 2.0
                 })
                 .sum();
-            if covered >= dx * dy - 2.0 * (dx + dy) * band {
-                // Whole: the four samples, the SW–NE diagonal, `sign` for
-                // the reversed face — exactly the mesh F9a emitted.
-                let a = keep(i, j, mesh)?;
-                let b = keep(i + 1, j, mesh)?;
-                let c = keep(i + 1, j + 1, mesh)?;
-                let d = keep(i, j + 1, mesh)?;
+            if covered >= cell_dx * cell_dy - 2.0 * (cell_dx + cell_dy) * band {
+                // Whole: the four kept samples, the SW–NE diagonal, `sign`
+                // for the reversed face — exactly the mesh F9a emitted at
+                // stride 1, and its strided analogue past it.
+                let a = keep(iw, jw, mesh)?;
+                let b = keep(iw + 1, jw, mesh)?;
+                let c = keep(iw + 1, jw + 1, mesh)?;
+                let d = keep(iw, jw + 1, mesh)?;
                 if sign > 0.0 {
                     mesh.push_indices(a, b, c);
                     mesh.push_indices(a, c, d);
@@ -1193,17 +1521,18 @@ fn append_heightfield_face(
             for piece in &pieces {
                 // The cell's own corners come from the slot (shared with the
                 // neighbouring cell); clipped corners are evaluated on the
-                // surface in the cell's own frame (`cell_point`) and emitted
-                // per piece.
+                // strided cell's bilinear patch (`strided_cell_point`) and
+                // emitted per piece.
                 let corners: [DVec2; 4] = cell;
                 let mut indices: Vec<u32> = Vec::with_capacity(piece.len());
                 for &q in piece {
                     // The corner's sample: `corners` is ordered SW, SE, NE,
-                    // NW — index s maps to (i + [0,1,1,0][s], j + [0,0,1,1][s]).
+                    // NW — index s maps to the cell's walk corners in the
+                    // same order.
                     let sample = corners
                         .iter()
                         .position(|&c| c.distance_squared(q) <= band * band)
-                        .map(|s| (i + [0, 1, 1, 0][s], j + [0, 0, 1, 1][s]));
+                        .map(|s| (iw + [0, 1, 1, 0][s], jw + [0, 0, 1, 1][s]));
                     let index = match sample {
                         Some((si, sj)) => keep(si, sj, mesh)?,
                         None => {
@@ -1211,7 +1540,11 @@ fn append_heightfield_face(
                             // (the heightfield's `(u, v)` is model `(x, y)`
                             // less the grid origin, which the frame already
                             // subtracted).
-                            push(mesh, cell_point(grid, i, j, q - sw), face.normal(q.x, q.y))?
+                            push(
+                                mesh,
+                                strided_cell_point(iw, jw, q - sw),
+                                face.normal(q.x, q.y),
+                            )?
                         }
                     };
                     indices.push(index);
@@ -2611,6 +2944,261 @@ mod tests {
             .add_solid(shell, vec![], name(NameRole::Body))
             .expect("live shell");
         (topo, solid)
+    }
+
+    // -- TOOL-145: the display stride --------------------------------------
+
+    /// A heightfield-topped solid tessellated at `stride` through the display
+    /// entry point — the one-liner every stride test wants.
+    fn strided_mesh(topo: &Topology, solid: SolidId, stride: DisplayStride) -> MeshData {
+        tessellate_solid_with_stride(
+            topo,
+            solid,
+            RenderOrigin::ZERO,
+            DisplayMesh::new(ChordBudget::DEFAULT, stride),
+            &tol(),
+        )
+        .expect("the fixture tessellates at any stride")
+    }
+
+    /// The sample walk itself: every `k`-th index, the far edge always kept —
+    /// the two rules the whole display mesh rests on, asserted directly
+    /// because every cell arithmetic below reads them off this vector.
+    #[test]
+    fn the_stride_walk_keeps_every_kth_sample_and_always_the_far_edge() {
+        let two = DisplayStride::new(2).expect("non-zero");
+        assert_eq!(
+            two.kept(7),
+            vec![0, 2, 4, 6],
+            "an exact multiple keeps the edge in stride"
+        );
+        assert_eq!(
+            two.kept(8),
+            vec![0, 2, 4, 6, 7],
+            "a missed edge is appended"
+        );
+        let three = DisplayStride::new(3).expect("non-zero");
+        assert_eq!(three.kept(8), vec![0, 3, 6, 7]);
+        // Stride 1 is the exact walk, which is what the bit-identity below
+        // reads off, and a stride wider than the grid keeps the two corners.
+        assert_eq!(DisplayStride::EXACT.kept(5), vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            DisplayStride::new(100).expect("non-zero").kept(4),
+            vec![0, 3]
+        );
+        // Zero keeps nothing, which is not a level of detail but a refusal.
+        assert!(DisplayStride::new(0).is_none());
+    }
+
+    /// **The brief's first done-condition.** The display path at stride 1 is
+    /// the exact mesh, *bit-identically*: the sample walk is `0, 1, 2, …`,
+    /// every span is 1 and every cell extent is `dx` × `dy`, so the strided
+    /// arithmetic is the exact path's own rather than an approximation of it.
+    /// This is the assertion that keeps the exact mesh — volumes, exports,
+    /// TOOL-128's `signed_volume` agreement — untouched by the display's
+    /// existence.
+    #[test]
+    fn stride_one_is_the_exact_mesh_bit_for_bit() {
+        let (topo, solid) = heightfield_topped_solid();
+        let exact = mesh_of(&topo, solid, RenderOrigin::ZERO);
+        let strided = strided_mesh(&topo, solid, DisplayStride::EXACT);
+        assert_eq!(exact, strided);
+        // And the exact cache entry is the same mesh — `TessCache::mesh` is
+        // `mesh_with_stride` at `EXACT`, never a second tessellation.
+        let mut cache = TessCache::new(RenderOrigin::ZERO);
+        let cached = cache
+            .mesh(&topo, solid, &tol())
+            .expect("tessellates")
+            .clone();
+        assert_eq!(cached, exact);
+        let display = cache
+            .mesh_with_stride(&topo, solid, DisplayStride::EXACT, &tol())
+            .expect("cached under the exact key")
+            .clone();
+        assert_eq!(display, exact);
+        assert_eq!(
+            cache.len(),
+            1,
+            "stride 1 shares the exact entry, not a twin"
+        );
+    }
+
+    /// **The brief's second done-condition.** A strided mesh's vertex count is
+    /// the walk's ceil math: the full-coverage top face of the fixture (a 3×3
+    /// grid whose loop covers every cell) emits the kept samples alone — four
+    /// corner samples at stride 2 — plus the backdrop's own vertices.
+    #[test]
+    fn a_strided_mesh_has_the_walks_vertex_and_triangle_counts() {
+        let (topo, solid) = heightfield_topped_solid();
+        // The exact mesh: 9 top samples (the full 3×3 grid, one cell
+        // diagonal per covered cell: 8 top triangles) plus the backdrop.
+        let exact = mesh_of(&topo, solid, RenderOrigin::ZERO);
+        assert_eq!(exact.triangle_count(), 18);
+        let backdrop_vertices = exact.vertices.len() - 9;
+
+        // Stride 2 on a 3×3 grid keeps the walk 0, 2 in each direction: one
+        // strided cell, two top triangles, four kept top vertices. The
+        // backdrop — walls and base — is not a heightfield and tessellates
+        // exactly as it did, vertex for vertex.
+        let coarse = strided_mesh(&topo, solid, DisplayStride::new(2).expect("non-zero"));
+        assert_eq!(coarse.triangle_count(), 18 - 8 + 2);
+        assert_eq!(coarse.vertices.len(), 4 + backdrop_vertices);
+        // The triangle arithmetic, stated as the walk's ceil math rather
+        // than read off the fixture: `2 · cells_x · cells_y` covered whole.
+        let two = DisplayStride::new(2).expect("non-zero");
+        let (cells_x, cells_y) = (two.kept(3).len() - 1, two.kept(3).len() - 1);
+        assert_eq!((cells_x, cells_y), (1, 1));
+        assert_eq!(2 * cells_x * cells_y, 2, "one strided cell, two triangles");
+    }
+
+    /// **The brief's third done-condition.** Every vertex a strided mesh emits
+    /// is a grid sample *the walk keeps* — measured ground, never an
+    /// interpolation invented between samples, and never a sample the stride
+    /// dropped. The one exception is the exact path's own: a boundary clip
+    /// corner, which is a point *on* the bilinear patch by construction. On
+    /// the fully-covering fixture there are no clip corners, so the rule is
+    /// absolute here.
+    #[test]
+    fn every_emitted_vertex_is_a_measured_sample() {
+        let (topo, solid) = heightfield_topped_solid();
+        for k in [2, 3, 50] {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            let mesh = strided_mesh(&topo, solid, stride);
+            // The top tessellates first; its kept-walk vertex count is the
+            // walk's outer product, and the top's vertices precede the
+            // backdrop's. Positions arrive narrowed to f32; the fixture's
+            // samples are exact binary fractions at 0.5 m spacing, so the
+            // comparison against the grid's f64 samples is exact.
+            let face = topo.face(topo_first_face(&topo, solid)).expect("live");
+            let Surface::Heightfield(grid) = face.surface() else {
+                panic!("the fixture's first face is the heightfield");
+            };
+            let kept_i = stride.kept(3);
+            let kept_j = stride.kept(3);
+            let (dx, dy) = grid.spacing();
+            let origin = grid.origin();
+            for v in mesh.vertices.iter().take(kept_i.len() * kept_j.len()) {
+                let (px, py, pz) = (v.position[0], v.position[1], v.position[2]);
+                let i = ((f64::from(px) - origin.x) / dx).round();
+                let j = ((f64::from(py) - origin.y) / dy).round();
+                assert!(
+                    i >= 0.0 && j >= 0.0 && i < 3.0 && j < 3.0,
+                    "stride {k}: ({px}, {py}) is off the grid"
+                );
+                let (i, j) = (i as usize, j as usize);
+                assert!(
+                    kept_i.contains(&i),
+                    "stride {k} emitted a dropped column {i}"
+                );
+                assert!(kept_j.contains(&j), "stride {k} emitted a dropped row {j}");
+                let sample = grid.elevations()[j * 3 + i] as f32;
+                assert_eq!(pz, sample, "stride {k}: vertex z is not the sample's");
+            }
+        }
+    }
+
+    /// **The brief's fourth done-condition.** The error bound is *computed
+    /// from the grid* and it is an upper bound on what the display draws:
+    /// measured per dropped sample against the strided cell's bilinear
+    /// interpolant, so a flat grid bounds at zero at every stride, a stride
+    /// that keeps everything bounds at zero, and the pyramid fixture's
+    /// dropped centre sample misses by exactly its own height at stride 2.
+    #[test]
+    fn the_error_bound_is_measured_from_the_grid() {
+        let flat =
+            crate::kernel::topo::Heightfield::new(DVec3::ZERO, 1.0, 1.0, 4, 4, vec![2.0; 16])
+                .expect("flat");
+        for k in [1, 2, 3, 50] {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            assert_eq!(
+                heightfield_stride_error_bound(&flat, stride),
+                0.0,
+                "a flat grid coarsens to itself at stride {k}"
+            );
+        }
+
+        // The fixture's 3×3 pyramid: at stride 2 the walk is the four
+        // corners, whose bilinear interpolant is the flat zero collar, so
+        // the centre sample at 1.0 misses by exactly 1.0 and the boundary
+        // samples (kept, or interpolated along the flat edges) by nothing.
+        let (topo, solid) = heightfield_topped_solid();
+        let face = topo.face(topo_first_face(&topo, solid)).expect("live");
+        let Surface::Heightfield(grid) = face.surface() else {
+            panic!("the fixture's first face is the heightfield");
+        };
+        let two = DisplayStride::new(2).expect("non-zero");
+        let bound = heightfield_stride_error_bound(grid, two);
+        assert!(
+            (bound - 1.0).abs() < 1e-12,
+            "the centre sample's own deviation: {bound}"
+        );
+        assert_eq!(
+            heightfield_stride_error_bound(grid, DisplayStride::EXACT),
+            0.0
+        );
+
+        // And the bound is honest at the mesh: no *emitted* vertex of the
+        // strided mesh sits further from the exact surface than it — the
+        // emitted vertices are kept samples (zero) here, which is the bound's
+        // own floor, so this asserts the machinery around the bound rather
+        // than re-deriving it.
+        let mesh = strided_mesh(&topo, solid, two);
+        let kept = 4;
+        let origin = grid.origin();
+        let (dx, dy) = grid.spacing();
+        for v in mesh.vertices.iter().take(kept) {
+            let (px, py) = (f64::from(v.position[0]), f64::from(v.position[1]));
+            let (i, j) = (
+                ((px - origin.x) / dx).round() as usize,
+                ((py - origin.y) / dy).round() as usize,
+            );
+            let deviation = (f64::from(v.position[2]) - grid.elevations()[j * 3 + i]).abs();
+            assert!(deviation <= bound, "{deviation} past the stated {bound}");
+        }
+    }
+
+    /// The display cache keys on the stride: two strides of one solid are two
+    /// entries, an exact read never sees a strided mesh, and `invalidate`
+    /// drops the solid's whole range — the dirty rules the display shares
+    /// with the exact cache because the key ordering puts one solid's entries
+    /// together.
+    #[test]
+    fn the_display_cache_keys_on_the_stride() {
+        let (topo, solid) = heightfield_topped_solid();
+        let mut cache = TessCache::new(RenderOrigin::ZERO);
+        let two = DisplayStride::new(2).expect("non-zero");
+
+        let exact = cache
+            .mesh(&topo, solid, &tol())
+            .expect("tessellates")
+            .clone();
+        let coarse = cache
+            .mesh_with_stride(&topo, solid, two, &tol())
+            .expect("the display mesh builds")
+            .clone();
+        assert_ne!(exact, coarse, "a strided mesh is not the exact one");
+        assert_eq!(cache.len(), 2, "two resolutions, two entries");
+        assert!(
+            cache.is_cached(solid),
+            "the exact entry answers for the solid"
+        );
+
+        // A second read of either resolution is the held mesh, not a rebuild.
+        assert_eq!(
+            cache
+                .mesh_with_stride(&topo, solid, two, &tol())
+                .expect("cached"),
+            &coarse
+        );
+        assert_eq!(cache.mesh(&topo, solid, &tol()).expect("cached"), &exact);
+
+        // Invalidating the solid drops both resolutions — one solid's entries
+        // are one key range.
+        cache.invalidate(solid);
+        assert!(
+            cache.is_empty(),
+            "invalidate drops every stride of the solid"
+        );
     }
 
     /// **The brief's done-condition:** a solid with a heightfield top face
