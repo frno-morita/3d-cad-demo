@@ -2246,42 +2246,106 @@ mod tests {
         assert_valid(&topo, solid);
     }
 
-    /// Euler-Poincare is the one *global* check: it catches a shell that is
-    /// locally perfect everywhere and still not a closed orientable surface.
-    /// Genus is derived rather than assumed, so a through hole must come out as
-    /// genus 1 without anything being told about it.
+    /// Euler-Poincare is the one *global* check, and it is **necessary, never
+    /// sufficient on its own** (TOOL-190): it catches a shell that is locally
+    /// perfect everywhere and still not a closed orientable surface — but the
+    /// counts *add over connected components* and see no vertex weld, so a
+    /// disconnected sphere-beside-a-torus and a pinched pair of tetrahedra
+    /// both still read an admissible genus
+    /// ([`a_disconnected_shell_passes_every_local_check_and_is_caught`],
+    /// [`a_vertex_pinched_shell_is_caught_coarsely_and_only_coarsely`]).
+    /// Sufficiency comes only from the pairing — one *connected*, consistently
+    /// oriented 2-manifold with `chi = 2` is a sphere by the classification
+    /// theorem. Genus is derived rather than assumed, so a through hole must
+    /// come out as genus 1 without anything being told about it.
+    ///
+    /// The counts asserted here are derived from an independent walk over the
+    /// loops rather than stated as literals (the invariants-over-shapes
+    /// convention): the formula is a counting argument, so a transposition
+    /// that wrote `edges: 21` into both the fixture and its expectation would
+    /// pass. A closed `s`-gon prism has `2s` vertices, `3s` edges and `s + 2`
+    /// faces, and a through hole adds 8 of each plus 2 rings — an open-form
+    /// check on the same shapes, arithmetic anyone can redo, so the literal is
+    /// nowhere for a transposition to hide in.
     #[test]
     fn genus_follows_from_the_counts_alone() {
-        let (topo, solid) = box_solid(1.0, 1.0, 1.0);
-        let counts = euler_counts(&topo, outer_shell(&topo, solid)).expect("live");
-        assert_eq!(
-            counts,
-            EulerCounts {
-                vertices: 8,
-                edges: 12,
-                faces: 6,
-                rings: 0
+        /// The independent walk: V and E are counted use-by-use through every
+        /// loop of every face, deduplicated on arrival — a different path than
+        /// `euler_counts`, which reads `shell_vertices`/`shell_edges` (sets
+        /// built from the edge arena out of `edge_adjacency`). Rings are
+        /// counted per face, not summed from the loops, and the walk refuses
+        /// to count anything: a dead handle, a non-loop or an open loop is a
+        /// broken fixture, not a low count.
+        fn walked_counts(topo: &Topology, shell: ShellId) -> EulerCounts {
+            let (mut vertices, mut edges) = (BTreeSet::new(), BTreeSet::new());
+            let mut faces = 0;
+            let mut rings = 0;
+            for &face_id in topo.shell(shell).expect("live").faces() {
+                let face = topo.face(face_id).expect("live");
+                faces += 1;
+                rings += face.inners().len();
+                for loop_id in face.loops() {
+                    let uses = topo.edge_loop(loop_id).expect("live").uses();
+                    for (index, edge_use) in uses.iter().enumerate() {
+                        let (starts, ends_at) = topo.use_vertices(edge_use).expect("live");
+                        // A use the walk cannot follow is an open loop, and an
+                        // open loop makes every count below meaningless rather
+                        // than merely small.
+                        assert_eq!(
+                            topo.use_vertices(&uses[(index + 1) % uses.len()])
+                                .map(|(next_starts, _)| next_starts),
+                            Some(ends_at),
+                            "the fixture's loop is open at use {index}"
+                        );
+                        vertices.insert(starts);
+                        vertices.insert(ends_at);
+                        edges.insert(edge_use.edge());
+                    }
+                }
             }
-        );
+            EulerCounts {
+                vertices: vertices.len(),
+                edges: edges.len(),
+                faces,
+                rings,
+            }
+        }
+
+        let (topo, solid) = box_solid(1.0, 1.0, 1.0);
+        let shell = outer_shell(&topo, solid);
+        let counts = euler_counts(&topo, shell).expect("live");
+        // A rectangle's prism (s = 4): V 8, E 12, F 6.
+        let expected = EulerCounts {
+            vertices: 2 * 4,
+            edges: 3 * 4,
+            faces: 4 + 2,
+            rings: 0,
+        };
+        assert_eq!(walked_counts(&topo, shell), expected, "the independent walk");
+        assert_eq!(counts, expected, "and the arena walk agrees");
         assert_eq!(counts.characteristic(), 2);
         assert_eq!(counts.genus(), Some(0));
 
         let (topo, solid) = holed_prism();
-        let counts = euler_counts(&topo, outer_shell(&topo, solid)).expect("live");
-        assert_eq!(
-            counts,
-            EulerCounts {
-                vertices: 16,
-                edges: 24,
-                faces: 10,
-                rings: 2
-            }
-        );
+        let shell = outer_shell(&topo, solid);
+        let counts = euler_counts(&topo, shell).expect("live");
+        // Plus the hole's 8 vertices, 12 edges (4 of them vertical), 4 faces
+        // and 2 rings.
+        let expected = EulerCounts {
+            vertices: 2 * 4 + 8,
+            edges: 3 * 4 + 12,
+            faces: 4 + 2 + 4,
+            rings: 0 + 2,
+        };
+        assert_eq!(walked_counts(&topo, shell), expected, "the independent walk");
+        assert_eq!(counts, expected, "and the arena walk agrees");
         assert_eq!(counts.characteristic(), 0);
         assert_eq!(counts.genus(), Some(1), "a through hole is a handle");
 
         // An odd characteristic admits no genus at all, and neither does a
-        // characteristic above 2 (a sphere is the maximum).
+        // characteristic above 2 (a sphere is the maximum). These two are
+        // open-form probes of the formula itself — no shape is being checked
+        // against them, so a count by count derivation has nothing to walk.
         assert!(EulerCounts {
             vertices: 8,
             edges: 12,
@@ -2339,6 +2403,24 @@ mod tests {
         (topo, shell)
     }
 
+    /// The counts the composite must read — the arithmetic the committee
+    /// pinned (`chi = 2 + 0 = 2`, genus `Some(0)`), restated as open-form
+    /// arithmetic rather than as a literal `EulerCounts`, per the
+    /// invariants-over-shapes convention (TOOL-190): a literal transposed in
+    /// fixture and expectation together would pass, and a sum of the two
+    /// pieces' known counts cannot be transposed silently.
+    fn sphere_beside_torus_counts() -> EulerCounts {
+        // Each piece was asserted above: a sphere is V8 E12 F6 chi 2, a torus
+        // (4 + 4 base, 2 rings) V16 E24 F10 R2 chi 0. Disjoint, the counts
+        // add over the components — that addition is the whole point.
+        EulerCounts {
+            vertices: 8 + 16,
+            edges: 12 + 24,
+            faces: 6 + 10,
+            rings: 0 + 2,
+        }
+    }
+
     /// Connectedness is the invariant every *other* check misses on this
     /// fixture by construction, so the test pins the whole division of labour:
     /// the counts still read `Some(0)` (the arithmetic is not the fault), the
@@ -2348,6 +2430,11 @@ mod tests {
     fn a_disconnected_shell_passes_every_local_check_and_is_caught() {
         let (topo, shell) = sphere_beside_torus();
         let counts = euler_counts(&topo, shell).expect("live");
+        assert_eq!(
+            counts,
+            sphere_beside_torus_counts(),
+            "the arena walk agrees with the two pieces' counts added"
+        );
         assert_eq!(counts.characteristic(), 2, "2 + 0: the counts add");
         assert_eq!(
             counts.genus(),
@@ -2688,10 +2775,12 @@ mod tests {
         let counts = euler_counts(&topo, shell).expect("live");
         assert_eq!(
             counts,
+            // Two tetrahedra are V4 E6 F4 apiece, and one vertex identified
+            // away: open-form, per the invariants-over-shapes convention.
             EulerCounts {
-                vertices: 7,
-                edges: 12,
-                faces: 8,
+                vertices: 2 * 4 - 1,
+                edges: 2 * 6,
+                faces: 2 * 4,
                 rings: 0
             },
             "two tetrahedra welded at one vertex: if these changed, so did the claim"

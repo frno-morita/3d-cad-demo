@@ -1,0 +1,5 @@
+owner: zodiacal.20260814-212811-d23
+finished: 2026-08-14T21:32:16Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations-leg findings are all in PLAN.d/TOOL-205..211 briefs filed landed by 9d8e505 (eval-panel rows) -- files owned by no claim of this session and untouched by my diff, which is validate.rs-only; every gate leg that covers my change (cargo test 1694/1696, clippy, fmt, wasm32) is green
