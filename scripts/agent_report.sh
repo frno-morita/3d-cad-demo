@@ -55,6 +55,13 @@ STATS_DIR="$ROOT/.aurora/stats.d"
 ERA_CUT="2026-08-11"            # D75/D76 instrumentation cutover: rows before
                                 # it mix pre-workspace, pre-live-stats shapes
 PARK_FLAG_S=1800                # 30 min claim-held question time in one session
+# TOOL-167's weekly claim-held-parking budget, in user-hours: the build
+# trigger for the suspended-claim state is this number STATED and then
+# exceeded by parking attributable to resumable work (2026-08-14 audit:
+# 101.0 h era-aligned week, ~54 h of it one mass menu-park, budget never
+# stated -- mechanism stays unbuilt). '-' = unstated; the trigger cannot
+# fire while it is, which is the point: the user names the budget.
+PARK_WEEK_BUDGET_H=-
 WALL_OUTLIER_S=7200             # 2 h wall in one session
 WALL_PARK_S=14400               # 4 h wall AND ratio > RATIO_PARK => parked shape
 RATIO_PARK=4                    # wall_s / llm_active_s
