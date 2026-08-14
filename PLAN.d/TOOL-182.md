@@ -62,3 +62,36 @@ accounting. The strided-hit → exact-surface refinement seam already exists
 (`Heightfield::refine_cell`, carrier.rs:769-833; `Surface::search_nearest_parameter`);
 TOOL-185's contract names when it must be consulted. GPU-side byte accounting
 is the named follow-up once TOOL-176's browser probes can see it.
+
+## Amendment from the 2026-08-14 general-evaluation panel (P2/N1)
+
+The panel found this row already owns the heightfield memory budget the
+diagnosis proposed as a new row — and that its title *understates* the gap.
+Record the amendment here so the claimer scopes it right:
+
+- **The ceiling must bind the TRANSIENT, not only the steady state.** TOOL-146's
+  LOD closes the steady state to ~0.5 GB at policy-cap stride 32, but cold
+  adoption goes through the exact TessCache key (draw.rs:445) and
+  `choose_stride` (draw.rs:605-617) starts at EXACT and walks coarse-ward —
+  an imported 8192² site genuinely requests the ~21.5 GiB retained set on a
+  4 GB tab BEFORE any LOD steady state exists. The remaining risk lives
+  between "document loaded" and "first hysteresis-settled frame", plus any
+  camera close enough to fail every stride. Aim the budget there.
+- **The pick layer is in scope**: `GpuMesh::upload` (scene.rs:153)
+  unconditionally builds the f64 PickMesh from the uploaded mesh; the ceiling
+  must cover mesh + PickMesh + (with TOOL-208) PickBoundsCache. Pinned
+  numbers at 8192² stride 1: 21.5 GiB total today, 11.0 GiB post-TOOL-147 —
+  still ~2.75× past the WASM heap.
+- **Fidelity, never coverage (kernel seat's rule, N1):** any cap degrades
+  tessellation fidelity and keeps the pick walk complete over whatever mesh
+  is retained — never thin the pick set independently of what render shows.
+  A dropped broad-phase box costs a narrow phase; an independently-thinned
+  pick triangle is an UNPICKABLE wrong answer. Pin it with a regression test:
+  under the cap, every triangle in the retained render mesh stays pickable,
+  and a capped scene raycasts bit-identically to the same scene tessellated
+  natively at the capped stride.
+- Related rows now on the board: TOOL-207 (memory-keyed scale gate so
+  perf:core:check runs on agent-class machines), TOOL-208 (PickBoundsCache
+  triangle budget). The P6 placement-integration pass was NOT filed: the
+  rejected IDEA-216's re-file trigger (a consumer that applies placement) is
+  unmet; if it ever is, placement must apply to all four consumers in one row.

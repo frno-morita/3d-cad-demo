@@ -42,3 +42,9 @@ multi-resolution display meshes of one solid the everyday case — this row is
 its stated precondition. The identity key must tolerate TOOL-146's re-strides
 WITHOUT assuming stride is the only axis of mesh variation (a future edit of
 the solid itself re-keys too); name the key "mesh identity", not "stride".
+
+## Note from the 2026-08-14 general-evaluation panel
+
+TOOL-208 (PickBoundsCache triangle-count budget with uncached fallback) is
+ordered AFTER this row: the identity stamp must land first so the budget's
+uncached fallback cannot serve the stale-box bug a second way.
