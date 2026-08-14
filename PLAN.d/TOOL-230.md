@@ -10,7 +10,7 @@ whose own diff touched only `crate/src/kernel/topo/validate.rs` FAILED the
 citations leg with 21 `frozen` findings, every one in a brief filed landed
 by `9d8e505` (the 2026-08-14 general-evaluation panel's rows TOOL-205..211):
 `PLAN.d/TOOL-205.md` lines 8/12/14, `PLAN.d/TOOL-206.md` lines
-8/10/19/23/25/28(twice), `PLAN.d/TOOL-207.md:13`, `PLAN.d/TOOL-208.md`
+8/10/19/23/25/28(twice), `PLAN.d/TOOL-207.md` line 13, `PLAN.d/TOOL-208.md`
 9/12/15/19, `PLAN.d/TOOL-209.md` 8/11, `PLAN.d/TOOL-210.md` 8/11,
 `PLAN.d/TOOL-211.md` 10/12. All cite `file.rs:NNN` or `file.rs:NNN-MMM`,
 which D24 forbids in a live section. The gate is repo-wide, so every
@@ -20,7 +20,7 @@ via `--force`, and so will every other task.
 **What done looks like.** `bash scripts/check_citations.sh` (the citations
 leg of `done`) reports `0 finding(s)` for these seven files: each of the 21
 line-number citations rewritten as `file#anchor` — cite the enclosing item
-(`crate/src/command/registry.rs#fn build_registry`-style), or the file alone
+(`crate/src/command/registry.rs#pub fn insert`-style), or the file alone
 when the target is a module header with nothing to name. Two locations want
 two citations, not one carrying a range.
 
