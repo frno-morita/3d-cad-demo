@@ -1,0 +1,1 @@
+TOOL-177	15	TOOL-146	crate/src/pick.rs	PERF: PickBoundsCache::sync keys on triangle count (pick.rs:1006); a re-stride of one solid can collide two display resolutions at one count and serve stale pick bounds -- stamp mesh identity, not count

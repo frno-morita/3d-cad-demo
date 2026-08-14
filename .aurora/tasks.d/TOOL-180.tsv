@@ -1,0 +1,1 @@
+TOOL-180	18	TOOL-179	crate/src/kernel/tess.rs,crate/src/geometry/mod.rs	Heightfield wireframe producer: emit a strided grid's outline from the kept-sample walk (O(kept) perimeter edges) instead of MeshData::edges()'s O(3T) HashMap over ~201M keys, whose transient is ~10 GB at 8192^2 exact -- the filter discards 99.93% of what it builds
