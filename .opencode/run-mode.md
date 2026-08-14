@@ -73,6 +73,7 @@ On the answer:
      4. Task orchestration pipeline
      5. Innovation
      6. Board refinement / product roadmap
+     7. Orchestration stats analysis
      (custom typing stays enabled — that is the "type your area to evaluate"
      row);
   3. spawn the `evaluate` subagent via the task tool, passing the chosen area
@@ -104,6 +105,21 @@ On the answer:
      claimed, edited, or filed in this pass; the "Do now" menu below is where
      accepted proposals become board rows (filed per `task-proposal`) or
      roadmap entries.
+
+     **Orchestration stats analysis area** — the same panel flow as Board
+     refinement, pointed at `.aurora/stats.d/`: the `evaluate` subagent
+     returns the quantitative brief (diagnosis computed from the rows,
+     proposed changes each classified tooling/ritual/habit, recommended
+     panel angles), the invoking session asks the `multiple: true` picker
+     over panel angles + proposals, convenes the chosen `general` members
+     in parallel, and synthesises. Before ANY panel runs, ask the user for
+     the seat's pricing premise (flat-rate vs metered) if it is not already
+     known — the 2026-08-14 pass re-ran its whole panel when the premise
+     changed, and asking first is one question instead of eight subagents.
+     If a premise change arrives mid-pass, re-convene the same seats with
+     their prior positions plus the new premise (that pass's pattern) — it
+     worked well. Proposals land as rows the same way: nothing claimed or
+     edited in the pass itself; the end-of-run menu's "Do now" files them.
   4. present the end-of-evaluation menu (see "End-of-run menus" below).
   Direct route, any time: `/evaluate [area]` — the end-of-evaluation menu
   applies there too.

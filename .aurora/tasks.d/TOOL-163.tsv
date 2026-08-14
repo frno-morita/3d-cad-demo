@@ -1,0 +1,1 @@
+TOOL-163	10	TOOL-160	scripts/task.sh	agent_report.sh: read-only attention/wall report over .aurora/stats.d/ (parking leg first; cost printed, never thresholded)

@@ -21,6 +21,13 @@ and promotion mechanics. Read them; in brief:
   full task-proposal rigor (ordering, `files:` overlap, `task.sh lint` clean).
 - `decide` rows belong to the user: re-report them verbatim, never answer
   them.
+- Report the pass's own cost against what it resolved (panel, 2026-08-14):
+  the closing block names the session's model and `cost_est` from
+  `./scripts/task.sh stats <ses_id> <your id>` beside the resolved count
+  (promoted/rejected/settled) and the queue depth left. A pass that resolves
+  ZERO rows is reported as a finding, not a routine close — on a flat-rate
+  seat the scarce resource is user attention and wall-clock, not dollars, so
+  there is no dollar threshold; the zero-resolution flag is the whole test.
 - A verdict edits ONE row's own file (`.aurora/ideas.d/IDEA-<n>.tsv`, D69);
   a promotion also creates the task's row file AND its brief
   (`PLAN.d/<id>.md`, D71). Touch no other row; `./scripts/task.sh lint` must

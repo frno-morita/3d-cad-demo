@@ -4,10 +4,13 @@ description: >-
   project's current state — performance, future-proofing, real-world usability
   for architects, the task orchestration pipeline, innovation
   (ground-breaking product directions argued from the kernel out, sized for the
-  board or the roadmap), or board refinement / product roadmap (a seasoned
+  board or the roadmap), board refinement / product roadmap (a seasoned
   CTO/PO pass over priorities, sequencing and upcoming features, returning a
   structured brief the invoking session then deliberates with a panel of
-  subagents). Interactive sessions get an area menu with a recommendation; as
+  subagents), or orchestration stats analysis (a quantitative pass over
+  .aurora/stats.d/ — how the agent fleet actually performs, returning a
+  panel-deliberated brief in the board-refinement shape). Interactive
+  sessions get an area menu with a recommendation; as
   a subagent it takes the area from the spawn prompt and returns the full
   report. No model is pinned: the subagent inherits the invoking session's
   model (TOOL-122). Never claims tasks, never edits files, never commits.
@@ -85,6 +88,7 @@ one; custom typing stays enabled and no catch-all row is added:
 4. Task orchestration pipeline
 5. Innovation
 6. Board refinement / product roadmap
+7. Orchestration stats analysis
 
 Picking the recommendation, from the scan: hot-path files (renderer, tess,
 pick) freshly churned or a perf complaint in the session log -> Performance;
@@ -194,6 +198,31 @@ Per-area depth:
   with the question it exists to challenge. You file nothing and convene
   nothing — the brief is your whole product, and the session that spawned you
   puts it to the user and the panel.
+- **Orchestration stats analysis** — the same panel shape as Board
+  refinement, pointed at the fleet itself: a quantitative brief over
+  `.aurora/stats.d/*.tsv` (schema 2, key-value rows; read the header of
+  `scripts/agent_stats.sh` FIRST — the timing model, the TOOL-84 shape
+  guard, and the cut-before-commit bias are all documented there, and a
+  brief that misreads a `-` sentinel as a parser bug repeats a mistake this
+  pass has already made once). Compute, do not quote: distributions over
+  wall_s / tool_question_s / peak_context / tool_calls / diffs, per-model
+  and per-task-family medians, attribution coverage (`task_source`),
+  era-split at 2026-08-11 (the D75/D76 instrumentation cutover — pre-era
+  rows have no diff data and that is history, not a defect). Under the
+  flat-rate seat (decision recorded 2026-08-14 via TOOL-168): dollars are
+  NOT the scarce resource — cost_est is provenance, never a threshold; the
+  scarce resources are user attention (tool_question_s is user time —
+  placement of questions is the only honest fix, never faster answering),
+  wall-clock, board throughput (claims blocking claims), context safety,
+  and gate-passed quality. The brief carries the same three parts as Board
+  refinement (diagnosis with recomputed numbers, proposed changes each
+  classified tooling/ritual/habit, a recommended panel of three to five
+  angles — e.g. attention & parking, model routing, telemetry fitness) and
+  is panel-deliberated by the invoking session exactly as that area's are.
+  TOOL-163's report tool, once landed, is this area's standing instrument —
+  check for `scripts/agent_report.sh` and use it before hand-rolling
+  aggregations. The three standing questions bind to the PIPELINE (is it
+  performant, future-proof, usable by its operator), not to the product.
 - **Custom area** — map onto the nearest playbook above; the three standing
   questions still get answered.
 
@@ -222,6 +251,11 @@ and a defect in freshly shipped work is still a defect.
   five discussion angles. There are no "Findings"/"Risks, ranked" of the
   standard shape — the proposals carry their own evidence and cost. Verdict,
   the Queue block and the no-sign-off rule are unchanged.
+- **Orchestration stats analysis area only** — the report IS the structured
+  brief named in that playbook (diagnosis with recomputed numbers, proposed
+  changes classified tooling/ritual/habit, recommended panel), panel-
+  deliberated like Board refinement. Same exclusions and unchanged parts as
+  the Board refinement bullet above.
 - **Innovation area only** — "Findings" becomes **Proposals**: numbered, each
   carrying (1) the idea in one paragraph; (2) the competitor behaviour it
   beats or the workflow it deletes, named from the Rhino/Revit/AutoCAD seat;
