@@ -157,7 +157,13 @@ Minted ids:  refs/aurora/ids/<id> on the board, allocated by `mint` as a
              is recorded burned at refs/aurora/burns/<id> by `mint burn`
              (TOOL-80) -- a record beside the reservation, never an edit of
              it: lint then says burned instead of finding, on the day it
-             happens, and the number is still never reused.
+             happens, and the number is still never reused. A DECISION
+             reservation (refs/aurora/ids/D<n>) is never reissued at all,
+             landed or not (TOOL-126): its filing is a PLAN.md row a later
+             session writes, so the ref is the only record between mint and
+             land -- `mint decision` walks past a landed-but-reserved
+             number, while a queue id whose row already landed may be
+             retaken (its row discharged the reservation with the filer).
 Session log: SESSIONS.d/<utc>-<session id>.md -- ONE file per session (D68),
              minted by `log path`, rendered newest-first by `log`.
              SESSIONS.md is frozen history and takes no new entries.
@@ -6892,6 +6898,21 @@ burn_record_of() { # burn_record_of <id>
 # (or in another worktree) raises this machine's floor exactly as a local
 # directory used to. The CAS create is still the allocation; this floor only
 # spares the walk from colliding upward through taken numbers.
+#
+# For the DECISION family (D72) the board floor is not an optimisation but the
+# reservation itself (TOOL-126): a `| D<n> |` filing is a PLAN.md row written
+# by a later session, so between mint and land the ONLY record the number
+# exists at all is refs/aurora/ids/D<n> -- a task row lands with its filer, a
+# decision row does not. That ref must therefore hold the number whether or
+# not its row ever lands: `mint decision` walks PAST a landed-but-reserved
+# number (cmd_mint's D<n> branch) where `mint task`/`mint idea` may take it --
+# a filed queue row discharges its reservation in the same commit, so the ref
+# is history and a later mint that lands on the number retires it by CAS. The
+# asymmetry is why the window IDEA-223 measured (D85 minted twice in one hour,
+# caught only by an adjacent-row conflict) is shut for D and stays shut: the
+# floor starts above every minted number, and the walk never descends into one
+# either. The landed-table half of the floor remains, and is what floors
+# numbers whose rows predate minting (D72) or whose refs predate this change.
 scan_id_sources() {
   local line
   scan_filed_sources
@@ -7110,17 +7131,37 @@ cmd_mint() {
   # advances the walk; a board failure refuses outright, because walking past
   # it would mint against a board nobody can see. The bound exists for the
   # pathological board where hundreds are taken unfiled.
-  local tries=0 rc
+  #
+  # A DECISION number (D72) is never reissued at all (TOOL-126), so before
+  # the CAS the walk advances past any number the board already reserves --
+  # landed or not, exactly what `lint`'s landed filter must NOT do (a landed
+  # D ref is silence there, history here). TOOL/IDEA keep the cheaper rule:
+  # their row lands with the filer, so a number whose ref still exists but
+  # whose ROW is already filed is history, and this mint taking it by CAS
+  # retires the stale ref with a fresh record. The landed scan is memoized
+  # outside the loop: one read per mint, not one per try.
+  local tries=0 rc dlanded=""
+  if [[ "$prefix" == "D" ]]; then
+    dlanded="$(scan_landed_ids)"
+  fi
   while :; do
-    rc=0
-    printf 'id: %s\nby: %s\nat: %s\nnonce: %s-%s\n' \
-        "$id" "${who:-unknown}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$$" "$RANDOM" \
-      | board_create_ref "refs/aurora/ids/$id" || rc=$?
-    [[ "$rc" -eq 0 ]] && break
-    [[ "$rc" -eq 1 ]] || board_die "mint push failed"
-    n=$((n + 1))
-    id="$prefix$sep$n"
-    tries=$(( tries + 1 ))
+    if [[ "$prefix" == "D" ]] \
+        && mint_record_of "$id" >/dev/null 2>&1 \
+        && grep -qxF -- "$id" <<< "$dlanded"; then
+      n=$((n + 1))
+      id="$prefix$sep$n"
+      tries=$((tries + 1))
+    else
+      rc=0
+      printf 'id: %s\nby: %s\nat: %s\nnonce: %s-%s\n' \
+          "$id" "${who:-unknown}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$$" "$RANDOM" \
+        | board_create_ref "refs/aurora/ids/$id" || rc=$?
+      [[ "$rc" -eq 0 ]] && break
+      [[ "$rc" -eq 1 ]] || board_die "mint push failed"
+      n=$((n + 1))
+      id="$prefix$sep$n"
+      tries=$(( tries + 1 ))
+    fi
     if [[ "$tries" -ge 200 ]]; then
       echo "error: 200 consecutive ids already reserved on the board -- not a" >&2
       echo "  race at any plausible agent count. Inspect: git ls-remote $BOARD_REMOTE 'refs/aurora/ids/*'" >&2

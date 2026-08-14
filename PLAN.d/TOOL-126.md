@@ -1,4 +1,4 @@
-### TOOL-126 — a decision mint must survive landing (promoted from IDEA-223, ideas pass 2026-08-13)
+### TOOL-126 — a decision mint must survive landing (promoted from IDEA-223, ideas pass 2026-08-13) … done 2026-08-14
 
 **The defect, and why it is live today.** D72 mandates that decision numbers be
 minted (`task.sh mint decision`), never read off the log, on the strength of
