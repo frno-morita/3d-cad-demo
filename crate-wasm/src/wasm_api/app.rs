@@ -305,6 +305,14 @@ pub(super) struct App {
     /// on demand by `wasm_api/perf.rs`'s exports — never per frame across the
     /// boundary (invariant 6).
     pub(super) perf: super::perf::PerfProbe,
+    /// The camera-driven terrain LOD policy (`TOOL-146`): the pixel
+    /// threshold, the hysteresis band, and the per-solid stride states the
+    /// band reads. Held here, not in the pure sync: policy is the boundary's
+    /// to set (a chrome quality knob lands as a different value, never a
+    /// signature change), and [`App::resync`] is the one other writer — a
+    /// wholesale topology replacement must forget states recorded against
+    /// solids that no longer mean them.
+    pub(super) stride_policy: aurora::geometry::draw::StridePolicy,
 }
 
 #[wasm_bindgen]
@@ -382,6 +390,7 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             drag: None,
             site_scratch: super::commands::SiteScratch::default(),
             perf: super::perf::PerfProbe::new(),
+            stride_policy: aurora::geometry::draw::StridePolicy::default(),
         })),
     })
 }
@@ -458,6 +467,11 @@ impl App {
         self.meshes.clear();
         self.scene.clear_meshes();
         self.preview = None;
+        // The stride states go with the meshes (`TOOL-146`): a restored
+        // `Snapshot` re-seats the arena's generations, so a `SolidId` a state
+        // was recorded against can name another solid's grid — the same
+        // correctness argument as the two clears above, one cache over.
+        self.stride_policy.reset_strides();
         // Idempotent, and recomputes the drawn set from whatever the restored
         // document references — which is exactly what a restore leaves behind.
         self.adopt_document_solids();

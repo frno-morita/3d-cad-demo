@@ -1,4 +1,4 @@
-### TOOL-146 -- Camera-driven terrain LOD: re-tessellate the Site display mesh when the camera's distance band or frustum changes enough (heightfield-only path skipping validation; PERF-1's stamp gates the trigger), so orbiting a Stockholm-scale ground holds frame time flat -- depends on TOOL-145's stride machinery; the hysteresis band comes from TOOL-134's frame probe
+### TOOL-146 -- Camera-driven terrain LOD: re-tessellate the Site display mesh when the camera's distance band or frustum changes enough (heightfield-only path skipping validation; PERF-1's stamp gates the trigger), so orbiting a Stockholm-scale ground holds frame time flat -- depends on TOOL-145's stride machinery; the hysteresis band comes from TOOL-134's frame probe ... done 2026-08-14
 
 Filed by eval on 2026-08-13 via `task.sh file` (TOOL-98), second row of the
 terrain-performance chain.

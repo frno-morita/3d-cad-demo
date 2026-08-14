@@ -167,6 +167,58 @@ impl App {
     /// origin, the rebuild's re-pointing, the display-mirror pass — is decided
     /// there and tested there.
     pub(super) fn sync_scene(&mut self) {
+        let performance = web_sys::window().and_then(|w| w.performance());
+
+        // `TOOL-146`'s frame hook, BEFORE the sync: the terrain LOD choice
+        // runs per frame and re-tessellates only when the camera's chosen
+        // stride actually changes — an unchanged frame costs one selection
+        // call per heightfield solid, and a document with none never enters
+        // the path. The re-mesh it pays is timed separately from the upload
+        // below: the number the hysteresis is tuned against is the
+        // tessellation, not the upload, and folding them would price the
+        // band against the wrong half of the cost.
+        let remesh_span = {
+            let App {
+                renderer,
+                scene,
+                state,
+                camera,
+                meshes,
+                tol,
+                solids,
+                stride_policy,
+                viewport_px,
+                ..
+            } = self;
+            let device = &renderer.device;
+            let tess_start = performance.as_ref().map(web_sys::Performance::now);
+            let mut remeshed = 0u64;
+            model_draw::sync_stride_meshes(
+                stride_policy,
+                &state.topology,
+                camera,
+                viewport_px.1,
+                tol,
+                meshes,
+                solids,
+                scene,
+                |store, label, mesh| {
+                    remeshed += 1;
+                    store.add_mesh(device, label, mesh)
+                },
+            );
+            (remeshed, tess_start)
+        };
+        if remesh_span.0 > 0 {
+            if let (Some(start), Some(now)) = (
+                remesh_span.1,
+                performance.as_ref().map(web_sys::Performance::now),
+            ) {
+                self.perf.stride_remesh_ms += now - start;
+            }
+            self.perf.stride_remesh_count += remesh_span.0;
+        }
+
         let App {
             renderer,
             scene,
@@ -184,7 +236,6 @@ impl App {
         // itself — both folded into the probe's cumulative totals, because a
         // document load is many small syncs and the interesting number is the
         // sum.
-        let performance = web_sys::window().and_then(|w| w.performance());
         model_draw::sync_objects(
             &state.topology,
             &state.document,

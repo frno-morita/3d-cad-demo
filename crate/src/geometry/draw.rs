@@ -50,9 +50,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{DAffine3, DMat4, DVec3};
 
-use crate::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
+use crate::camera::OrbitCamera;
+use crate::kernel::tess::{
+    heightfield_stride_error_bound, solid_bounds, DisplayStride, RenderOrigin, TessCache,
+};
 use crate::kernel::tol::Tolerance;
-use crate::kernel::topo::{SolidId, Topology};
+use crate::kernel::topo::{SolidId, Surface, Topology};
 use crate::model::{Document, DrawnCurve, DrawnCurveId, ElementId};
 
 use super::objects::{
@@ -140,6 +143,18 @@ const SELECTION_COLOR: [f32; 4] = [0.93, 0.26, 0.86, 1.0];
 #[derive(Clone, Debug)]
 pub struct DocumentSolid {
     pub solid: SolidId,
+    /// The display stride the object on screen was tessellated at — the state
+    /// [`sync_stride_meshes`]'s trigger compares the camera's fresh choice
+    /// against (`TOOL-146`).
+    ///
+    /// [`DisplayStride::EXACT`] at adoption: the entry has no object yet, and
+    /// its first upload is [`sync_objects`]'s exact mesh, which is what the
+    /// value records. Thereafter only `sync_stride_meshes` writes it, in the
+    /// same statement that re-points the object, so the entry can never
+    /// record a stride its object is not drawn at. It is deliberately **not**
+    /// the hysteresis state: that lives beside the policy the band belongs
+    /// to, in [`StridePolicy`] — see [`HeightfieldStrides`].
+    pub stride: DisplayStride,
     pub label: String,
     /// The seed colour the [`ObjectDesc`] is created with, and the fallback a
     /// defect is drawn in.
@@ -374,6 +389,9 @@ pub fn adopt_document_solids<M>(
         }
         solids.push(DocumentSolid {
             solid,
+            // No object yet, and the first upload is `sync_objects`'s exact
+            // mesh — the value the trigger's first comparison wants.
+            stride: DisplayStride::EXACT,
             // The IFC entity name, which is the one label for a class that is
             // pinned rather than chosen: this reaches a GPU debug label and a
             // tessellation error, and both want a name that means the same
@@ -391,6 +409,352 @@ pub fn adopt_document_solids<M>(
     }
 }
 
+// ---------------------------------------------------------------------------
+// TOOL-146: camera-driven terrain LOD
+//
+// TOOL-145 built the stride machinery and left the choice of stride to the
+// sync call site; what is here is the whole choice. A pure selection
+// function from (camera, grid, threshold) to stride, a hysteresis so an
+// orbit hovering at a boundary does not re-mesh every frame, and the
+// per-frame hook that pays a re-tessellation only when the choice actually
+// changes.
+// ---------------------------------------------------------------------------
+
+/// How coarse the terrain display may go, and the oscillation guard around
+/// the choice (`TOOL-146`).
+///
+/// **A value the boundary constructs and owns, passed in per frame.** The
+/// pure sync loop must not hold policy — a [`TessCache`] that knew the
+/// camera would re-mesh under its exact path's callers (volumes, exports),
+/// which is precisely the confusion the exact/display split exists to
+/// prevent. The per-solid hysteresis state lives inside for the same reason:
+/// it *is* policy, and no other value here survives between frames, so a
+/// `(&mut StridePolicy, &mut HeightfieldStrides)` pair would be two arguments
+/// one rule reads.
+#[derive(Clone, Debug)]
+pub struct StridePolicy {
+    /// Screen error the choice may not exceed, in **device** pixels.
+    threshold_px: f64,
+    /// The deadband's width — see [`StridePolicy::band`].
+    hysteresis: f64,
+    /// The widest stride the choice may take. The band is measured against
+    /// this stride's error, so both numbers a re-mesh can cost are pinned by
+    /// one worst case.
+    max_stride: DisplayStride,
+    /// Per-solid hysteresis state. See [`HeightfieldStrides`].
+    states: HeightfieldStrides,
+}
+
+impl StridePolicy {
+    /// The policy the Stockholm-scale ground is tuned for: **2 px** of
+    /// allowed silhouette error (the top of the brief's 1–2 px band — a
+    /// deviation the eye cannot price), a **×1.5 deadband**, and a cap of
+    /// **32** samples.
+    ///
+    /// The band's size is set against the **measured** cost of the re-mesh
+    /// it gates, from the stride probe data captured 2026-08-14
+    /// (`.aurora/perf.d/20260814-heightfield-tess-stride.txt`, IDEA-240): a
+    /// 2048² window re-read at stride 8 is 139 ms of kernel time, at stride
+    /// 64 (two caps down from a coarser policy) 71 ms — call it ~0.1 s per
+    /// band crossing at Stockholm scale, worst case ~2.6 s at 8192²/stride 8.
+    /// The browser-side counterpart reports as `strideRemeshMs` /
+    /// `strideRemeshCount` (`TOOL-134`'s counters, incremented in
+    /// `sync_scene`). A ×1.5 band caps that spend at one crossing per
+    /// ×1.5² of camera error growth — and 1.5 is the smallest band a zoom
+    /// cannot cross in one step, because zoom steps are multiplicative and
+    /// the error axis the band sits on is exponential. A real-DEM re-probe
+    /// before re-tuning is IDEA-240's, and it stays open for it.
+    pub const DEFAULT: Self = Self {
+        threshold_px: 2.0,
+        hysteresis: 1.5,
+        // `DisplayStride::new` is the checked constructor and not lossily
+        // const-usable here; 32 is nonzero by inspection.
+        max_stride: match DisplayStride::new(32) {
+            Some(stride) => stride,
+            None => DisplayStride::EXACT,
+        },
+        states: HeightfieldStrides::new(),
+    };
+
+    /// A policy with the parts named: the tests' constructor, and the shape
+    /// a chrome quality knob lands as one day (D12 — a preference arrives as
+    /// a different value here, never as a signature change at the sync).
+    pub fn new(threshold_px: f64, hysteresis: f64, max_stride: DisplayStride) -> Self {
+        Self {
+            threshold_px,
+            hysteresis,
+            max_stride,
+            states: HeightfieldStrides::new(),
+        }
+    }
+
+    /// Forget every per-solid state. The answer to the two events that make
+    /// a recorded ratio untrustworthy: a moved render origin rescales the
+    /// device-pixel axis every ratio was recorded on, and `resync`'s
+    /// wholesale topology replacement makes a recorded [`SolidId`] name
+    /// another solid's grid.
+    pub fn reset_strides(&mut self) {
+        self.states.clear();
+    }
+}
+
+impl Default for StridePolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The per-solid state [`sync_stride_meshes`]'s hysteresis reads (`TOOL-146`).
+///
+/// Keyed by [`SolidId`] rather than living on [`DocumentSolid`],
+/// deliberately: an adoption re-seats the entry's element handle but keeps
+/// the solid, so the state survives it exactly as the mesh does — and a solid
+/// the document drops takes its entry here with it, so the map cannot grow
+/// over an edit session's churn.
+///
+/// The map exists so that "the mesh on screen was accepted by this hook" is
+/// recorded per solid — the band itself re-prices the drawn mesh at the
+/// current camera each frame, so it needs no copy of the view the acceptance
+/// happened under (that would be a second camera key beside the overlay's,
+/// which `PERF-4` already derives for its own half). A frame where no band
+/// breaks costs one [`choose_stride`] per heightfield solid and no key at all.
+#[derive(Clone, Debug, Default)]
+pub struct HeightfieldStrides {
+    states: BTreeMap<SolidId, StrideState>,
+}
+
+/// One solid's recorded choice: the stride the mesh on screen was built at.
+/// The band itself is camera-relative — see [`sync_stride_meshes`] — so the
+/// state is a marker of *what was accepted*, not a copy of the view it was
+/// accepted under: that would be a second camera key beside the overlay's.
+#[derive(Clone, Copy, Debug)]
+struct StrideState {
+    #[allow(dead_code)] // the stride is the record; the entry carries the live one
+    stride: DisplayStride,
+}
+
+impl HeightfieldStrides {
+    /// An empty map — what the boundary's `App` starts with.
+    pub const fn new() -> Self {
+        Self {
+            states: BTreeMap::new(),
+        }
+    }
+
+    /// Drop every state but keep the map's allocation, for a caller about to
+    /// refill it on the same frame.
+    fn clear(&mut self) {
+        self.states.clear();
+    }
+}
+
+/// The point a stride choice prices `grid` at: the face's own bounds
+/// centroid — the grid's middle at the *mean* sample elevation. The samples
+/// are **absolute z values** (the `Heightfield` type's contract), so the mean
+/// is already the elevation. Lateral bounds are the grid extent by
+/// construction; the mean is the vertical centre of the bounds for any grid,
+/// and the one point a single-sample depth rule can defend — a heightfield's
+/// perspective depth varies least along the view axis through its middle.
+fn stride_probe_point(grid: &crate::kernel::topo::Heightfield) -> DVec3 {
+    let (cols, rows) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    let elevations = grid.elevations();
+    let mean_z = elevations.iter().sum::<f64>() / elevations.len() as f64;
+    DVec3::new(
+        grid.origin().x + dx * (cols - 1) as f64 * 0.5,
+        grid.origin().y + dy * (rows - 1) as f64 * 0.5,
+        mean_z,
+    )
+}
+
+/// The stride whose measured surface error fits `policy`'s pixel threshold at
+/// `camera`'s view of `grid` — the pure (camera, grid, threshold) → stride
+/// function the brief names (`TOOL-146`).
+///
+/// **The coarsest stride that still passes.** The walk tries strides in
+/// order and stops at the first whose [`heightfield_stride_error_bound`] —
+/// converted to pixels at the face's own bounds centroid — fits the
+/// threshold, so a flat grid takes `policy`'s cap at any camera and a sharp
+/// one holds stride 1 until the camera is far enough away to hide its
+/// silhouette. The cap is the band's anchor and the worst case the re-mesh
+/// cost is pinned at.
+///
+/// **The probe point is the heightfield's own bounds centre** — the face's
+/// own bounds centroid, in the brief's words. One point per face, not a
+/// frustum walk: per-tile selection is `TOOL-149`'s, and it is recorded as
+/// the *same* function with a spatial argument, so this takes the **face**
+/// rather than a singleton grid constant from the start (D12). A
+/// heightfield's perspective depth varies least along the view axis through
+/// its middle, which is the point a single-sample rule can defend.
+///
+/// `None` when the camera cannot price the grid — a degenerate viewport, or
+/// the centroid at or behind a perspective eye — which the caller treats as
+/// "keep what is on screen": a stride chosen against an unmeasurable view is
+/// a re-mesh paid for a guess.
+pub fn choose_stride(
+    policy: &StridePolicy,
+    camera: &OrbitCamera,
+    grid: &crate::kernel::topo::Heightfield,
+    viewport_height_px: f64,
+) -> Option<DisplayStride> {
+    // An O(n) pass over the samples inside the probe point is the one cost
+    // the choice pays per call; the alternative, a cached mean on
+    // `Heightfield`, is a carrier edit for a microsecond.
+    let centre = stride_probe_point(grid);
+    let per_metre = camera.pixels_per_metre_at(centre, viewport_height_px)?;
+    let mut chosen = DisplayStride::EXACT;
+    // Walk coarse-ward while the error still fits: the choice is the LAST
+    // stride that passes, not the first — stride 1 always passes (its error
+    // is zero), and a dome's error can dip non-monotonically between
+    // strides, so stopping at the first fit pins the choice to the floor.
+    for k in 2..=policy.max_stride.get() {
+        let stride = DisplayStride::new(k).expect("the range starts at 2");
+        if heightfield_stride_error_bound(grid, stride) * per_metre > policy.threshold_px {
+            continue;
+        }
+        chosen = stride;
+    }
+    Some(chosen)
+}
+
+/// Re-tessellate the display mesh of every drawn solid whose camera-chosen
+/// stride changed since the mesh on screen was built — the frame hook
+/// `TOOL-146` adds, called from the boundary's `sync_scene` before the sync.
+///
+/// **The trigger is the stride *changing*, and nothing else pays.**
+/// Document edits are gated by the stamps the boundary's overlay keys already
+/// read (`PERF-1`'s `topology_revision`; an invalidating edit drops the cache
+/// entry, which is the stronger signal); camera motion needs no key — a frame
+/// whose choices stand still costs one [`choose_stride`] per heightfield
+/// solid and no mesh work at all.
+///
+/// **The per-solid early-out is the brief's O(1).** A solid whose surface
+/// set holds no heightfield never pays the error walk: one scan of its
+/// shells' face carriers per frame, the drawn list's own data, never a
+/// per-triangle topology walk. A document with no heightfield pays that scan
+/// and nothing else.
+///
+/// **The re-tessellation is the heightfield-only path.**
+/// [`TessCache::mesh_with_stride`] is a grid re-read against a cache key, not
+/// a topology change — `validate_solid`'s callers are untouched, and the
+/// exact mesh volumes and exports read is neither seen nor replaced.
+///
+/// `upload` is [`sync_objects`]'s own contract — the one line a host cannot
+/// run — and fires at most once per solid whose stride changed.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_stride_meshes<M: DrawableMesh>(
+    policy: &mut StridePolicy,
+    topology: &Topology,
+    camera: &OrbitCamera,
+    viewport_height_px: f64,
+    tol: &Tolerance,
+    meshes: &mut TessCache,
+    solids: &mut [DocumentSolid],
+    objects: &mut ObjectStore<M>,
+    mut upload: impl FnMut(&mut ObjectStore<M>, &str, &MeshData) -> MeshId,
+) {
+    // A moved origin rescales the device-pixel axis every recorded ratio was
+    // measured against, so the states go with the meshes. The entries keep
+    // their recorded stride: the sync's rebuild draws exactly that.
+    if retarget_origin(topology, solids, meshes) {
+        policy.reset_strides();
+    }
+
+    let origin = meshes.origin();
+    for entry in solids.iter_mut() {
+        // The O(1) early-out: the first heightfield carrier in the solid's
+        // own face list, or none — asked of the drawn list's own data once
+        // per solid per frame. A heightfield-topped solid has exactly one
+        // (`validate.rs` caps the carrier at one face), so the first is the
+        // grid the display mesh coarsens.
+        let grid = topology
+            .solid(entry.solid)
+            .map(|solid| solid.outer())
+            .and_then(|shell| topology.shell(shell))
+            .and_then(|shell| {
+                shell.faces().iter().find_map(|&face| {
+                    match topology.face(face).map(|face| face.surface()) {
+                        Some(Surface::Heightfield(grid)) => Some(grid),
+                        _ => None,
+                    }
+                })
+            });
+        let Some(grid) = grid else {
+            continue;
+        };
+
+        let Some(chosen) = choose_stride(policy, camera, grid, viewport_height_px) else {
+            continue;
+        };
+        let drawn = entry.stride;
+        if chosen == drawn {
+            continue;
+        }
+
+        // The band. Both directions compare the *current* ratio — the drawn
+        // mesh's error re-priced at this frame's camera, at the same probe
+        // point the choice used — which is what makes the deadband
+        // camera-relative: a mesh accepted at one ratio is re-judged at the
+        // ratio the camera has moved to, not at the one it was accepted
+        // under, so the two transitions can never both be armed by the same
+        // frame.
+        let per_metre = camera.pixels_per_metre_at(stride_probe_point(grid), viewport_height_px);
+        let current_ratio = per_metre
+            .map(|ppm| heightfield_stride_error_bound(grid, drawn) * ppm)
+            .unwrap_or(0.0);
+        let fires = if chosen < drawn {
+            // Refining: pay when what is on screen is visibly wrong — its
+            // error breaks the band. The error axis is exponential, so this
+            // direction needs no further guard: re-reaching the choice below
+            // takes a camera move a full `hysteresis` wide in pixels, and a
+            // zoom's multiplicative steps are smaller than that.
+            current_ratio > policy.threshold_px * policy.hysteresis
+        } else {
+            // Coarsening: pay only once the drawn mesh's error has fallen a
+            // full `hysteresis` *below* the threshold — a refine fires the
+            // moment the error crosses `threshold × hysteresis` upward, and
+            // this fires only under `threshold / hysteresis`, so between the
+            // two sits a ×`hysteresis²` band of ratios where the mesh on
+            // screen simply stays: the deadband the ping-pong test pins.
+            current_ratio * policy.hysteresis < policy.threshold_px
+        };
+        if !fires {
+            continue;
+        }
+
+        // The trigger fired: re-tessellate at the new stride, re-point the
+        // object, and record the choice in the same statement — a mesh
+        // uploaded with the state not updated is a re-mesh every frame; a
+        // state updated with no mesh is a solid drawn at the wrong stride
+        // forever.
+        let Ok(mesh) = meshes.mesh_with_stride(topology, entry.solid, chosen, tol) else {
+            continue;
+        };
+        let mesh_id = upload(objects, &entry.label, mesh);
+        let Some(object) = entry.object else {
+            // The first upload is `sync_objects`'s, which runs after this
+            // hook and draws the exact mesh the entry records — so a stride
+            // change against an entry with no object is adoption ordering,
+            // and leaving both untouched keeps one writer per fact.
+            continue;
+        };
+        objects.set_object_mesh(object, mesh_id);
+        objects.set_object_placement(object, solid_placement(origin, entry.transform));
+        entry.stride = chosen;
+        policy
+            .states
+            .states
+            .insert(entry.solid, StrideState { stride: chosen });
+    }
+    // A solid the document dropped takes its state with it — otherwise an
+    // edit session's churn grows the map by one entry per deleted terrain.
+    let drawn: BTreeSet<SolidId> = solids.iter().map(|entry| entry.solid).collect();
+    policy
+        .states
+        .states
+        .retain(|solid, _| drawn.contains(solid));
+}
+
 /// Make the object store match `solids`, re-deriving the render origin first.
 ///
 /// **Meshes are rebuilt; objects are not.** Every uploaded vertex buffer was
@@ -399,6 +763,15 @@ pub fn adopt_document_solids<M>(
 /// every [`ObjectId`] already handed to JavaScript. So the origin move clears
 /// [`ObjectStore::clear_meshes`] only, each surviving object is re-pointed at
 /// its new mesh, and the ids outlive the rebuild by construction.
+///
+/// **The mesh it uploads is the display mesh at the stride the entry records
+/// (`TOOL-146`).** [`StridePolicy`] starts every entry at
+/// [`DisplayStride::EXACT`], so this is the exact path's own call until
+/// [`sync_stride_meshes`] has re-tessellated the solid at a chosen stride and
+/// recorded the choice — from then on a rebuild here (a moved origin, a fresh
+/// document load) draws the stride the camera chose rather than silently
+/// reverting the terrain to full resolution. The wireframe and the pick read
+/// the same key, so what is outlined and clickable is what is shaded.
 ///
 /// The loop is therefore over *solids missing a drawable object*, which covers
 /// both jobs at once: a freshly pushed solid has no object yet, and a rebuilt
@@ -442,7 +815,7 @@ pub fn sync_objects<M: DrawableMesh>(
             index += 1;
             continue;
         }
-        match meshes.mesh(topology, entry.solid, tol) {
+        match meshes.mesh_with_stride(topology, entry.solid, entry.stride, tol) {
             Ok(mesh) => {
                 let mesh_id = upload(objects, &entry.label, mesh);
                 match entry.object {
@@ -1036,6 +1409,7 @@ mod tests {
         let (_topology, document, solid, _) = one_wall();
         let orphan = DocumentSolid {
             solid,
+            stride: DisplayStride::EXACT,
             label: "IfcWall".to_owned(),
             color: DEFAULT_COLOR,
             object: None,
@@ -1183,6 +1557,540 @@ mod tests {
             .iter()
             .filter(|v| v.color == color)
             .count()
+    }
+
+    // -- TOOL-146: camera-driven terrain LOD --------------------------------
+
+    use crate::camera::OrbitCamera;
+    use crate::kernel::topo::{Heightfield, Surface};
+
+    /// The terrain the stride tests run against: a 312 m dome over 65 × 65
+    /// samples at 100 m cells — the amplitude whose
+    /// measured stride errors put every boundary the tests walk at a
+    /// reachable camera distance: stride 2 crosses the 2 px threshold near
+    /// 200 m, stride 32 near 50 km (measured on the function itself: the
+    /// bilinear deviation of a dome scales ~amplitude·(k/32)², so the
+    /// boundaries spread geometrically — which is exactly the LOD axis the
+    /// hysteresis test bisects on).
+    fn sharp_terrain_grid() -> Heightfield {
+        let (cols, rows) = (65, 65);
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    let x = (i as f64 - 32.0) * 100.0;
+                    let y = (j as f64 - 32.0) * 100.0;
+                    (312.0 * (1.0 - (x * x + y * y) / 10_240_000.0)).max(0.0)
+                })
+            })
+            .collect();
+        Heightfield::new(DVec3::ZERO, 100.0, 100.0, cols, rows, z).expect("a valid grid")
+    }
+
+    /// The stride-test fixture: a document holding one Site element over a
+    /// heightfield-topped solid built on `sharp_terrain_grid`, adopted and synced
+    /// so the entry's object is on screen at [`DisplayStride::EXACT`].
+    ///
+    /// The solid comes from the kernel's own `Topology` builder calls, with
+    /// the pcurve-carrying top face a heightfield — copied in miniature from
+    /// `tess.rs`'s fixture block, which is not importable (a `#[cfg(test)]`
+    /// item of another module) and not owned by this row (a fifth file).
+    /// What is asserted of it here is the *stride behaviour*, not the
+    /// topology: the kernel's tests pin the shape.
+    fn terrain_entry() -> (Topology, Document, Vec<DocumentSolid>, Store, TessCache) {
+        use crate::kernel::geom::{Line2, Line3, Plane};
+        use crate::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, PersistentName};
+        use crate::kernel::topo::{EdgeUse, Orientation, PCurve};
+
+        let t = tol();
+        let feature = FeatureId::new(7);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        let wall = |j: usize| FaceRole::Sweep {
+            profile_edge: j as u32,
+        };
+        let top_role = FaceRole::Cap(CapEnd::End);
+        let base_role = FaceRole::Cap(CapEnd::Start);
+
+        // The solid's top face is `sharp_terrain_grid` *laterally* scaled
+        // into the unit square (the fixture's vertex arithmetic is literal),
+        // with the elevations **unscaled**: the stride errors are the sharp
+        // dome's own numbers, so `test_policy` reads them unchanged and every
+        // boundary sits at the same camera distance as the pure tests. The
+        // mean-elevation probe rides ~120 m up with the eye kilometres past
+        // the pivot at the base — a view only a fixture would build, and
+        // exactly the one the trigger tests want: a stride already chosen.
+        let (cols, rows) = (65, 65);
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    let x = (i as f64 - 32.0) * 100.0;
+                    let y = (j as f64 - 32.0) * 100.0;
+                    (312.0 * (1.0 - (x * x + y * y) / 10_240_000.0)).max(0.0)
+                })
+            })
+            .collect();
+        let grid = Heightfield::new(DVec3::ZERO, 1.0 / 64.0, 1.0 / 64.0, cols, rows, z)
+            .expect("a valid grid");
+
+        let corner = |j: usize| {
+            let (x, y) = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)][j];
+            DVec3::new(x, y, 0.0)
+        };
+        let ground = |j: usize| DVec3::new(corner(j).x, corner(j).y, -1.0);
+
+        let mut topo = Topology::new();
+        let top_v: Vec<_> = (0..4)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(wall((j + 3) % 4), wall(j), top_role).expect("distinct faces");
+                topo.add_vertex(corner(j), name(role))
+            })
+            .collect();
+        let base_v: Vec<_> = (0..4)
+            .map(|j| {
+                let role = NameRole::vertex(wall((j + 3) % 4), wall(j), base_role)
+                    .expect("distinct faces");
+                topo.add_vertex(ground(j), name(role))
+            })
+            .collect();
+        let straight = |topo: &Topology, a, b| {
+            crate::kernel::topo::Curve::Line(Line3::new(
+                topo.vertex(a).expect("just inserted").point(),
+                topo.vertex(b).expect("just inserted").point(),
+            ))
+        };
+        let mut top_e = Vec::with_capacity(4);
+        let mut base_e = Vec::with_capacity(4);
+        let mut side_e = Vec::with_capacity(4);
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let curve = straight(&topo, top_v[j], top_v[next]);
+            top_e.push(
+                topo.add_edge(
+                    top_v[j],
+                    top_v[next],
+                    curve,
+                    name(NameRole::edge(wall(j), top_role).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+            let curve = straight(&topo, base_v[j], base_v[next]);
+            base_e.push(
+                topo.add_edge(
+                    base_v[j],
+                    base_v[next],
+                    curve,
+                    name(NameRole::edge(wall(j), base_role).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+            let curve = straight(&topo, top_v[j], base_v[j]);
+            side_e.push(
+                topo.add_edge(
+                    top_v[j],
+                    base_v[j],
+                    curve,
+                    name(NameRole::edge(wall((j + 3) % 4), wall(j)).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+        }
+        let pcurve = |topo: &Topology, edge: crate::kernel::topo::EdgeId, sense: Orientation| {
+            let (a, b) = topo.edge(edge).expect("live").vertices(sense);
+            let pa = topo.vertex(a).expect("live").point();
+            let pb = topo.vertex(b).expect("live").point();
+            PCurve::Line(Line2::new(pa.truncate(), pb.truncate()))
+        };
+        let top_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| {
+                        EdgeUse::with_pcurve(
+                            top_e[j],
+                            Orientation::Forward,
+                            pcurve(&topo, top_e[j], Orientation::Forward),
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("live edges");
+        let top_face = topo
+            .add_face(
+                Surface::Heightfield(grid),
+                Orientation::Forward,
+                top_loop,
+                vec![],
+                name(NameRole::Face(top_role)),
+            )
+            .expect("live loop");
+        let base_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| EdgeUse::new(base_e[j], Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let base_face = topo
+            .add_face(
+                Surface::Plane(
+                    Plane::new(DVec3::new(0.0, 0.0, -1.0), DVec3::X, DVec3::Y, &t)
+                        .expect("valid plane"),
+                ),
+                Orientation::Reversed,
+                base_loop,
+                vec![],
+                name(NameRole::Face(base_role)),
+            )
+            .expect("live loop");
+        let mut faces = vec![top_face, base_face];
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let wall_loop = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_e[j], Orientation::Forward),
+                    EdgeUse::new(side_e[next], Orientation::Reversed),
+                    EdgeUse::new(top_e[j], Orientation::Reversed),
+                    EdgeUse::new(side_e[j], Orientation::Forward),
+                ])
+                .expect("live edges");
+            let along = corner(next).truncate() - corner(j).truncate();
+            let plane = Plane::new(ground(j), along.extend(0.0), DVec3::Z, &t)
+                .expect("a wall has independent axes");
+            faces.push(
+                topo.add_face(
+                    Surface::Plane(plane),
+                    Orientation::Forward,
+                    wall_loop,
+                    vec![],
+                    name(NameRole::Face(wall(j))),
+                )
+                .expect("live loop"),
+            );
+        }
+        let shell = topo.add_shell(faces).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+
+        let mut document = Document::new();
+        let element = document.add_element(ElementClass::Site);
+        document
+            .element_mut(element)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("a site may carry a solid");
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_and_sync(&topo, &document, &mut solids, &mut objects, &mut meshes);
+        (topo, document, solids, objects, meshes)
+    }
+
+    /// A camera looking straight down at the terrain's centre from
+    /// `distance` metres, in a 1000 px viewport — the one view every stride
+    /// test prices against, parameterised so the ping-pong test can walk it.
+    /// The pivot is the grid's own centre, so the dome tests and the
+    /// unit-square entry fixture each frame their own terrain.
+    fn overhead_camera_at(centre: DVec3, distance: f64) -> OrbitCamera {
+        OrbitCamera {
+            target: centre,
+            yaw: -std::f64::consts::FRAC_PI_2,
+            pitch: std::f64::consts::FRAC_PI_2 * 0.99,
+            distance,
+            ..OrbitCamera::default()
+        }
+    }
+
+    /// `overhead_camera_at` pivoted on the **summit** of the sharp dome — so
+    /// the eye is above the mean-elevation probe point at every test
+    /// distance (pivoting on the grid's z=0 plane, an eye at 20 km sits
+    /// *below* a tall dome's mean probe, and `pixels_per_metre_at` rightly
+    /// refuses the view).
+    fn overhead_camera(distance: f64) -> OrbitCamera {
+        overhead_camera_at(DVec3::new(3200.0, 3200.0, 312.0), distance)
+    }
+
+    /// The policy the stride tests run: threshold and hysteresis named, so a
+    /// ratio the test computes is the band's own arithmetic and not
+    /// `DEFAULT`'s. The cap stays 32.
+    fn test_policy() -> StridePolicy {
+        StridePolicy::new(
+            2.0,
+            1.5,
+            crate::kernel::tess::DisplayStride::new(32).expect("non-zero"),
+        )
+    }
+
+    /// Run the frame hook over the fixture at `camera`, returning how many
+    /// meshes were uploaded — the observable a trigger assertion wants.
+    fn run_stride_hook(
+        policy: &mut StridePolicy,
+        topology: &Topology,
+        camera: &OrbitCamera,
+        solids: &mut [DocumentSolid],
+        objects: &mut Store,
+        meshes: &mut TessCache,
+    ) -> usize {
+        let mut uploads = 0;
+        sync_stride_meshes(
+            policy,
+            topology,
+            camera,
+            1000.0,
+            &tol(),
+            meshes,
+            solids,
+            objects,
+            |objects, label, mesh| {
+                uploads += 1;
+                upload(objects, label, mesh)
+            },
+        );
+        uploads
+    }
+
+    #[test]
+    fn the_chosen_stride_is_monotonically_non_decreasing_with_distance() {
+        let grid = sharp_terrain_grid();
+        let policy = test_policy();
+        let mut previous = crate::kernel::tess::DisplayStride::EXACT;
+        // Doubling distances across the whole LOD range: from metres away,
+        // where only stride 1 is honest, to kilometres, where the cap binds.
+        for distance in [
+            64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16_384.0, 65_536.0,
+        ] {
+            let chosen = choose_stride(&policy, &overhead_camera(distance), &grid, 1000.0)
+                .expect("an overhead view prices the grid");
+            assert!(
+                chosen >= previous,
+                "distance {distance}: {chosen:?} regressed below {previous:?}"
+            );
+            previous = chosen;
+        }
+    }
+
+    #[test]
+    fn the_chosen_stride_never_exceeds_the_cap() {
+        let grid = sharp_terrain_grid();
+        let policy = test_policy();
+        // 64 km — past the camera's own clamp, which is the *caller's* axis:
+        // the rule itself must cap, whatever distance it is handed.
+        let chosen = choose_stride(&policy, &overhead_camera(64_000.0), &grid, 1000.0)
+            .expect("an overhead view prices the grid");
+        assert_eq!(
+            chosen,
+            crate::kernel::tess::DisplayStride::new(32).expect("non-zero"),
+            "at any distance the choice is the cap, never past it"
+        );
+    }
+
+    #[test]
+    fn a_flat_grid_takes_the_cap_at_any_distance() {
+        let flat = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 65, 65, vec![2.0; 65 * 65])
+            .expect("a valid grid");
+        let policy = test_policy();
+        let chosen = choose_stride(
+            &policy,
+            &overhead_camera_at(DVec3::new(32.0, 32.0, 2.0), 64.0),
+            &flat,
+            1000.0,
+        )
+        .expect("an overhead view prices the grid");
+        assert_eq!(
+            chosen,
+            crate::kernel::tess::DisplayStride::new(32).expect("non-zero"),
+            "zero measured error fits the threshold at the widest stride"
+        );
+    }
+
+    #[test]
+    fn a_document_with_no_heightfield_never_enters_the_path() {
+        // The O(1) early-out, observed the only way a host can: the upload
+        // closure fires exactly when the hook re-tessellates, and two boxes
+        // must give it no reason to.
+        let (topology, _document, mut solids, mut objects, mut meshes) = two_boxes();
+        let mut policy = test_policy();
+        for distance in [2.0, 200.0, 20_000.0] {
+            let uploads = run_stride_hook(
+                &mut policy,
+                &topology,
+                &overhead_camera(distance),
+                &mut solids,
+                &mut objects,
+                &mut meshes,
+            );
+            assert_eq!(uploads, 0, "boxes at distance {distance} touched the hook");
+            assert!(
+                solids
+                    .iter()
+                    .all(|entry| entry.stride == crate::kernel::tess::DisplayStride::EXACT),
+                "a box's recorded stride never leaves EXACT"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hysteresis_suppresses_oscillation_on_a_camera_ping_pong() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = terrain_entry();
+        let mut policy = test_policy();
+
+        // Park the camera where a stride boundary sits, then ping-pong ±2%
+        // around it for twenty frames: with no band each crossing would
+        // re-mesh both ways; with the band the mesh changes at most once —
+        // the first frame that actually breaks it.
+        //
+        // The boundary distance is found by bisection on the *choice* over
+        // the entry's own grid — the sharp dome, whose boundaries spread
+        // geometrically, so a ±2% ping-pong sits well inside the band.
+        let grid = sharp_terrain_grid();
+        let cap = crate::kernel::tess::DisplayStride::new(32).expect("non-zero");
+        let camera_at = |distance: f64| overhead_camera_at(DVec3::new(0.5, 0.5, 0.0), distance);
+        let (mut lo, mut hi) = (2.0_f64, 64_000.0_f64);
+        for _ in 0..40 {
+            let mid = (lo * hi).sqrt();
+            let chosen = choose_stride(&policy, &camera_at(mid), &grid, 1000.0)
+                .expect("an overhead view prices the grid");
+            if chosen < cap {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let boundary = lo;
+
+        // Warm up just inside the boundary: the first accepted stride is
+        // recorded there.
+        let near = boundary * 0.98;
+        run_stride_hook(
+            &mut policy,
+            &topology,
+            &camera_at(near),
+            &mut solids,
+            &mut objects,
+            &mut meshes,
+        );
+        let settled = solids[0].stride;
+
+        let mut re_meshes = 0;
+        for frame in 0..20 {
+            let distance = if frame % 2 == 0 {
+                boundary * 0.98
+            } else {
+                boundary * 1.02
+            };
+            re_meshes += run_stride_hook(
+                &mut policy,
+                &topology,
+                &camera_at(distance),
+                &mut solids,
+                &mut objects,
+                &mut meshes,
+            );
+        }
+        assert!(
+            re_meshes <= 1,
+            "a ±2% ping-pong across the boundary re-meshed {re_meshes} times (settled at {settled:?})"
+        );
+    }
+
+    #[test]
+    fn the_trigger_is_the_stride_changing_and_a_still_camera_pays_nothing() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = terrain_entry();
+        let mut policy = test_policy();
+
+        // Far enough that the choice leaves EXACT: the first hook call pays
+        // one re-mesh, and every later call at the same camera pays none.
+        let camera = overhead_camera_at(DVec3::new(0.5, 0.5, 0.0), 8192.0);
+        let first = run_stride_hook(
+            &mut policy,
+            &topology,
+            &camera,
+            &mut solids,
+            &mut objects,
+            &mut meshes,
+        );
+        assert_eq!(first, 1, "the first crossing re-meshes the terrain");
+        let stride = solids[0].stride;
+        assert!(
+            stride > crate::kernel::tess::DisplayStride::EXACT,
+            "the recorded stride is the chosen one"
+        );
+
+        for _ in 0..10 {
+            let uploads = run_stride_hook(
+                &mut policy,
+                &topology,
+                &camera,
+                &mut solids,
+                &mut objects,
+                &mut meshes,
+            );
+            assert_eq!(uploads, 0, "an unchanged camera re-meshes nothing");
+            assert_eq!(solids[0].stride, stride, "and the record stands still");
+        }
+    }
+
+    #[test]
+    fn a_sync_rebuild_draws_the_recorded_stride_not_the_exact_mesh() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = terrain_entry();
+        let mut policy = test_policy();
+
+        // Choose a stride, then move the origin so the sync rebuilds: what
+        // lands on the object must be the strided mesh, measured by index
+        // count against the cache's own two keys.
+        run_stride_hook(
+            &mut policy,
+            &topology,
+            &overhead_camera_at(DVec3::new(0.5, 0.5, 0.0), 8192.0),
+            &mut solids,
+            &mut objects,
+            &mut meshes,
+        );
+        let stride = solids[0].stride;
+        assert!(
+            stride > crate::kernel::tess::DisplayStride::EXACT,
+            "the fixture chose a stride"
+        );
+        let strided_indices = meshes
+            .mesh_with_stride(&topology, solids[0].solid, stride, &tol())
+            .expect("the strided mesh is cached")
+            .indices
+            .len();
+        let exact_indices = meshes
+            .mesh(&topology, solids[0].solid, &tol())
+            .expect("the exact mesh is cached")
+            .indices
+            .len();
+        assert!(
+            strided_indices < exact_indices,
+            "the stride visibly coarsens the fixture"
+        );
+
+        // Grow the document past the origin's grid cell: the rebuild path
+        // uploads every mesh again, and the entry must come back at the
+        // recorded stride. The far box is topology-only — no element — so the
+        // adoption list is untouched and only the origin moves.
+        let mut topology = topology;
+        box_at(&mut topology, DVec3::new(50_000.0, 0.0, 0.0), 2.0, 99);
+        sync_objects(
+            &topology,
+            &_document,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            upload,
+        );
+        let object = solids[0].object.expect("still drawn");
+        let drawn = objects
+            .draw_order()
+            .find(|(id, _, _)| *id == object)
+            .map(|(_, _, mesh)| mesh.index_count())
+            .expect("the object's mesh is on the draw walk");
+        assert_eq!(
+            drawn as usize, strided_indices,
+            "the rebuild drew the recorded stride, not the exact mesh"
+        );
+        assert_eq!(solids[0].stride, stride, "and the record survived it");
     }
 
     #[test]
@@ -1396,6 +2304,7 @@ mod tests {
         let (topology, _document, solid, element) = one_wall();
         let mut entry = DocumentSolid {
             solid,
+            stride: DisplayStride::EXACT,
             label: "IfcWall".to_owned(),
             color: DEFAULT_COLOR,
             object: None,

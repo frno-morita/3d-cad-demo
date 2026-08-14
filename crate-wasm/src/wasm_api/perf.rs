@@ -67,6 +67,13 @@ pub(super) struct PerfProbe {
     /// upload closure, summed across calls.
     pub(super) mesh_upload_bytes: u64,
     pub(super) mesh_upload_ms: f64,
+    /// Terrain re-mesh cost since the last reset (`TOOL-146`): how many
+    /// display meshes the camera-driven stride trigger re-tessellated, and
+    /// the wall-clock span those re-reads took — the number the hysteresis
+    /// band is tuned against, kept separate from `mesh_upload_*` because the
+    /// band prices the tessellation, not the upload.
+    pub(super) stride_remesh_count: u64,
+    pub(super) stride_remesh_ms: f64,
 }
 
 impl PerfProbe {
@@ -84,6 +91,8 @@ impl PerfProbe {
             frame_upload_bytes: 0,
             mesh_upload_bytes: 0,
             mesh_upload_ms: 0.0,
+            stride_remesh_count: 0,
+            stride_remesh_ms: 0.0,
         }
     }
 
@@ -137,6 +146,10 @@ export interface PerfSnapshot {
     readonly meshUploadBytes: number;
     /** Wall-clock ms spent uploading meshes since the last `perfReset()`. */
     readonly meshUploadMs: number;
+    /** Terrain display meshes the stride trigger re-tessellated (`TOOL-146`). */
+    readonly strideRemeshCount: number;
+    /** Wall-clock ms those re-tessellations took since the last `perfReset()`. */
+    readonly strideRemeshMs: number;
 }
 "#;
 
@@ -192,6 +205,16 @@ impl Aurora {
             &obj,
             "meshUploadMs",
             &JsValue::from_f64(perf.mesh_upload_ms),
+        );
+        super::set_value(
+            &obj,
+            "strideRemeshCount",
+            &JsValue::from_f64(perf.stride_remesh_count as f64),
+        );
+        super::set_value(
+            &obj,
+            "strideRemeshMs",
+            &JsValue::from_f64(perf.stride_remesh_ms),
         );
         obj.into()
     }
