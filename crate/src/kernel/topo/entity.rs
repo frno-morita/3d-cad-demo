@@ -331,6 +331,13 @@ impl Face {
 
 /// A connected set of faces.
 ///
+/// "Connected" is a property `validate` checks
+/// ([`Defect::DisconnectedShell`](super::validate::Defect::DisconnectedShell)),
+/// not one the type enforces: adjacency lives in the arenas, so an arbitrary
+/// face set has to be representable here the same way a partially built loop
+/// is. Adjacency runs through shared **edges** — two components welded at a
+/// single vertex are a different fault, and a different check.
+///
 /// Phase 0 only builds **closed** shells, since only a solid's boundary is
 /// needed; `validate` requires closure of any shell reached through a
 /// [`Solid`]. Open shells (a wall's surface, an imported patch) are the

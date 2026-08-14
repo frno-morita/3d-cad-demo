@@ -46,6 +46,7 @@
 //! | ...and does not cross it, edge against edge | [`Defect::LoopsCross`] |
 //! | ...nor overlap another hole of the same face | [`Defect::LoopsCross`] |
 //! | No loop of a face crosses **itself** | [`Defect::LoopSelfCrosses`] |
+//! | A shell's faces form one component, face-to-face through shared edges | [`Defect::DisconnectedShell`] |
 //! | Names agree with the adjacency they claim | [`Defect::NameRoleMismatch`], [`Defect::NameAdjacencyMismatch`] |
 //! | No more faces meet at a vertex than a name can record | [`Defect::UnnameableVertex`] |
 //!
@@ -180,6 +181,15 @@ impl EulerCounts {
     /// closed orientable surface, whatever the local checks say. This is the one
     /// invariant here that is *global*: it catches a shell that is locally
     /// perfect everywhere and still not a surface.
+    ///
+    /// The counts alone are a **necessary** condition, never sufficient: they
+    /// add over a shell's connected components, so two disjoint surfaces in one
+    /// shell read as one — a sphere beside a torus gives `chi = 2 + 0 = 2`,
+    /// `Some(0)`. Sufficiency is what [`Defect::DisconnectedShell`] restores
+    /// beside [`Defect::NonManifoldEdge`] and
+    /// [`Defect::InconsistentOrientation`]: one 2-manifold, consistently
+    /// oriented, *connected* component with `chi = 2` is a sphere by the
+    /// classification theorem.
     pub const fn genus(&self) -> Option<u32> {
         let twice = 2 - self.characteristic();
         if twice < 0 || twice % 2 != 0 {
@@ -315,6 +325,38 @@ pub enum Defect {
         shell: ShellId,
         /// Its signed volume, in cubic metres.
         volume: f64,
+    },
+    /// A shell's faces form more than one connected component, adjacency
+    /// measured face-to-face through shared edges.
+    ///
+    /// [`Shell`](super::entity::Shell)'s own doc — "a connected set of faces" —
+    /// is a property `add_shell` cannot check (adjacency needs the arenas), so
+    /// this is where it is enforced, one BFS over
+    /// [`Topology::edge_adjacency`]. Every local check passes on the
+    /// counter-example this variant exists for: two disjoint closed components
+    /// in one shell give every edge exactly two consistently-walked uses, and
+    /// the Euler counts *add over the components*, so a sphere beside a torus
+    /// reads `chi = 2 + 0 = 2`, [`EulerCounts::genus`] `Some(0)` — one surface
+    /// too many, reported as a sound shell (measured by the 2026-08-14
+    /// evaluation: with 2-manifold consistent-orientation edges this check is
+    /// what turns `chi = 2` into a *certificate* of sphericity by the
+    /// classification theorem — necessary **and** sufficient — where without
+    /// it the genus answer is necessary only, which is what TOOL-190's doc
+    /// restatement pairs with). Phase 6's booleans mass-produce exactly this
+    /// input family.
+    ///
+    /// Carries `components`, not just the shell, because "how many pieces did
+    /// you put in one shell" is the evidence a fix needs — the same reason
+    /// [`Defect::NonManifoldEdge`] carries the use count. One component is
+    /// named, as [`Defect::LoopsCross`] names one loop of a pair: the other is
+    /// implied, and a second id would say nothing the count does not.
+    DisconnectedShell {
+        /// The shell.
+        shell: ShellId,
+        /// How many edge-connected components its faces form (two or more).
+        components: usize,
+        /// A face of one of them, in the shell's own face order.
+        face: FaceId,
     },
     /// The shell's counts admit no integer genus, so it is not a closed
     /// orientable surface.
@@ -563,6 +605,16 @@ impl fmt::Display for Defect {
                 f,
                 "shell {} encloses {volume} m3, so its normals point the wrong way",
                 shell.entity().index()
+            ),
+            Self::DisconnectedShell {
+                shell,
+                components,
+                face,
+            } => write!(
+                f,
+                "shell {}'s faces fall into {components} pieces: face {} is not edge-connected to the rest",
+                shell.entity().index(),
+                face.entity().index()
             ),
             Self::EulerInconsistent { shell, counts } => write!(
                 f,
@@ -965,6 +1017,7 @@ pub fn validate_shell(topo: &Topology, shell: ShellId, tol: &Tolerance) -> Vec<D
     let Some(adjacency) = topo.edge_adjacency(shell) else {
         return defects;
     };
+    check_shell_connectedness(shell, entity.faces(), &adjacency, &mut defects);
     let mut vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>> = BTreeMap::new();
 
     for (&edge_id, uses) in &adjacency {
@@ -1010,6 +1063,89 @@ pub fn validate_shell(topo: &Topology, shell: ShellId, tol: &Tolerance) -> Vec<D
         }
     }
     defects
+}
+
+/// A shell's faces must form **one** component, adjacency measured
+/// face-to-face through shared edges — the invariant
+/// [`Shell`](super::entity::Shell) states and `add_shell` cannot check, since
+/// resolving the handles needs the arenas. One BFS over the same
+/// [`Topology::edge_adjacency`] map the manifoldness checks read: two faces
+/// are neighbours when some edge is used by both.
+///
+/// The counter-example is a sphere beside a torus in one shell (`V24, E36,
+/// F16, R2`): every edge has two consistently-walked uses, and the Euler
+/// counts *add over the components* — `chi = 2 + 0 = 2`,
+/// [`EulerCounts::genus`] `Some(0)` — so nothing else in this module sees it,
+/// and the genus answer reads as a sphere certificate for a shell holding two
+/// surfaces. With this check beside [`Defect::NonManifoldEdge`] and
+/// [`Defect::InconsistentOrientation`], `chi = 2` certifies a sphere by the
+/// classification theorem (necessary **and** sufficient); without it the genus
+/// is necessary only. Phase 6's booleans mass-produce disjoint face sets in
+/// one shell, so the gap is not a corner case. See [`Defect::DisconnectedShell`].
+///
+/// Adjacency through edges, not vertices — and a weld at a single shared
+/// vertex therefore trips this check: two tetrahedra sharing one vertex and
+/// no edge form two edge-connected components, so [`Defect::DisconnectedShell`]
+/// fires where the *sharper* diagnosis is TOOL-200's link-condition walk (a
+/// weld is non-manifold at the vertex, not disconnected at the edges). That
+/// over-diagnosis is deliberate and recorded here: a validator must not fail
+/// open on a shape it cannot classify, the weld is genuinely not one
+/// 2-manifold surface, and a vertex weld is not legitimate geometry Phase 0
+/// builds — so firing costs a true-but-coarse message on an input nobody
+/// produces, where staying silent would cost the gap this check exists to
+/// close. TOOL-200 replaces the message, never the traversal.
+///
+/// The traversal runs over the adjacency map's keys, so an edge with any use
+/// count connects the faces that use it. A face that touches no other — one
+/// shell of two disjoint tetra faces, or every shared edge already reported
+/// `NonManifoldEdge` with one use — is its own component and is caught by the
+/// same BFS. Faces are visited in the shell's own slot order, so the named
+/// component is deterministic across runs.
+fn check_shell_connectedness(
+    shell: ShellId,
+    faces: &[FaceId],
+    adjacency: &super::topology::EdgeAdjacency,
+    defects: &mut Vec<Defect>,
+) {
+    let mut neighbours: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+    for uses in adjacency.values() {
+        for a in uses {
+            for b in uses {
+                if a.face() != b.face() {
+                    neighbours.entry(a.face()).or_default().insert(b.face());
+                }
+            }
+        }
+    }
+
+    let mut remaining: BTreeSet<FaceId> = faces.iter().copied().collect();
+    let mut components = 0usize;
+    let mut first_component_face = None;
+    while let Some(&seed) = remaining.iter().next() {
+        components += 1;
+        // `face` names the first component found, which is the one the shell's
+        // face order leads with — usually the "rest" the message speaks of.
+        if components == 1 {
+            first_component_face = Some(seed);
+        }
+        let mut frontier = vec![seed];
+        remaining.remove(&seed);
+        while let Some(face) = frontier.pop() {
+            for &next in neighbours.get(&face).into_iter().flatten() {
+                if remaining.remove(&next) {
+                    frontier.push(next);
+                }
+            }
+        }
+    }
+
+    if components > 1 {
+        defects.push(Defect::DisconnectedShell {
+            shell,
+            components,
+            face: first_component_face.expect("one BFS per component"),
+        });
+    }
 }
 
 /// Vertex, edge, face and ring counts for a shell — the inputs to the
@@ -2162,6 +2298,446 @@ mod tests {
         }
         .genus()
         .is_none());
+    }
+
+    /// The sphere-beside-a-torus counter-example TOOL-188 was filed for: one
+    /// shell holding a box's six faces and a holed prism's ten, disjoint. Every
+    /// local check passes on it — each edge has two consistently-walked uses —
+    /// and the counts add over the components to `chi = 2`, `genus Some(0)`,
+    /// which is exactly why this fixture needs both of its parts asserted
+    /// separately: a piece that secretly was not a sphere, or not a torus,
+    /// would make the composite's `Some(0)` no counter-example at all.
+    fn sphere_beside_torus() -> (Topology, ShellId) {
+        let mut topo = Topology::new();
+        let sphere = add_prism(
+            &mut topo,
+            &[&rectangle(DVec2::ZERO, DVec2::ONE)],
+            0.0,
+            1.0,
+            1,
+            false,
+        );
+        let torus = add_prism(
+            &mut topo,
+            &[
+                &rectangle(DVec2::ZERO, DVec2::splat(4.0)),
+                &hole(DVec2::splat(1.0), DVec2::splat(3.0)),
+            ],
+            0.0,
+            2.0,
+            2,
+            false,
+        );
+        let sphere_shell = topo.add_shell(sphere.faces.clone()).expect("live faces");
+        let torus_shell = topo.add_shell(torus.faces.clone()).expect("live faces");
+        let shell = topo
+            .add_shell([sphere.faces, torus.faces].concat())
+            .expect("live faces");
+        let genus = |s| euler_counts(&topo, s).and_then(|c| c.genus());
+        assert_eq!(genus(sphere_shell), Some(0), "the first piece is a sphere");
+        assert_eq!(genus(torus_shell), Some(1), "the second is a torus");
+        (topo, shell)
+    }
+
+    /// Connectedness is the invariant every *other* check misses on this
+    /// fixture by construction, so the test pins the whole division of labour:
+    /// the counts still read `Some(0)` (the arithmetic is not the fault), the
+    /// manifoldness and winding checks stay silent, and exactly one defect
+    /// names the split.
+    #[test]
+    fn a_disconnected_shell_passes_every_local_check_and_is_caught() {
+        let (topo, shell) = sphere_beside_torus();
+        let counts = euler_counts(&topo, shell).expect("live");
+        assert_eq!(counts.characteristic(), 2, "2 + 0: the counts add");
+        assert_eq!(
+            counts.genus(),
+            Some(0),
+            "which the Euler check must still report as genus 0 — the check under test is the one that sees the lie"
+        );
+
+        let defects = validate_shell(&topo, shell, &tol());
+        let split: Vec<&Defect> = defects
+            .iter()
+            .filter(|d| matches!(d, Defect::DisconnectedShell { .. }))
+            .collect();
+        assert_eq!(
+            split.len(),
+            1,
+            "one defect, not one per piece: {}",
+            report(&defects)
+        );
+        assert!(
+            matches!(
+                split[0],
+                Defect::DisconnectedShell {
+                    shell: s,
+                    components: 2,
+                    ..
+                } if *s == shell
+            ),
+            "{}",
+            report(&defects)
+        );
+        assert!(
+            !defects.iter().any(|d| matches!(
+                d,
+                Defect::EulerInconsistent { .. }
+                    | Defect::NonManifoldEdge { .. }
+                    | Defect::InconsistentOrientation { .. }
+            )),
+            "nothing else may fire: the local checks are perfect on this input: {}",
+            report(&defects)
+        );
+    }
+
+    /// The message carries the count: "2 pieces" is the evidence a fix needs,
+    /// the same reason `NonManifoldEdge` carries the use count.
+    #[test]
+    fn a_disconnected_shell_reports_how_many_pieces() {
+        let (topo, shell) = sphere_beside_torus();
+        let defects = validate_shell(&topo, shell, &tol());
+        let shown = defects
+            .iter()
+            .find(|d| matches!(d, Defect::DisconnectedShell { .. }))
+            .expect("the defect above")
+            .to_string();
+        assert!(shown.contains('2'), "{shown}");
+        assert!(shown.contains("shell"), "{shown}");
+    }
+
+    /// The negative control, twice over. A sound shell must report one
+    /// component: a check that counted faces with no edge neighbours as their
+    /// own pieces would call every open shell disconnected, and one that
+    /// ignored holes would split a holed prism's walls from its caps. Neither
+    /// may fire — this is the false-positive direction, and it is what would
+    /// make the check unusable.
+    #[test]
+    fn sound_shells_report_one_component() {
+        let (topo, solid) = box_solid(3.0, 5.0, 7.0);
+        assert_valid(&topo, solid);
+        let (topo, solid) = holed_prism();
+        assert_valid(&topo, solid);
+    }
+
+    /// One tetrahedron, built so a test can weld a second onto it at exactly
+    /// one shared vertex. Returns the pieces the caller assembles: the four
+    /// faces, and the six (base corner, tip-side) pairs in traversal order,
+    /// which is what a second tetrahedron's loops are built from.
+    ///
+    /// The base ring winds anticlockwise seen from `+Z`, the tip above the
+    /// centroid — the same conventions as [`pyramid`], at `sides = 3`.
+    fn one_tetrahedron(
+        topo: &mut Topology,
+        feature: u32,
+    ) -> (Vec<FaceId>, Vec<VertexId>, VertexId) {
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(feature), role);
+        let wall = |ordinal: u32| FaceRole::Sweep {
+            profile_edge: ordinal,
+        };
+        let base: Vec<VertexId> = (0..3)
+            .map(|j| {
+                let theta = 2.0 * PI * j as f64 / 3.0;
+                let role = NameRole::vertex(
+                    wall(j as u32),
+                    wall(((j + 2) % 3) as u32),
+                    FaceRole::Cap(CapEnd::Start),
+                )
+                .expect("three distinct generating faces");
+                topo.add_vertex(DVec3::new(theta.cos(), theta.sin(), 0.0), name(role))
+            })
+            .collect();
+        let tip = {
+            let role = NameRole::vertex(wall(0), wall(1), wall(2)).expect("distinct faces");
+            topo.add_vertex(DVec3::new(0.0, 0.0, 2.0), name(role))
+        };
+
+        let straight = |topo: &Topology, a: VertexId, b: VertexId| {
+            Curve::Line(Line3::new(
+                topo.vertex(a).expect("live").point(),
+                topo.vertex(b).expect("live").point(),
+            ))
+        };
+        let mut base_edges = Vec::new();
+        let mut lateral = Vec::new();
+        for j in 0..3 {
+            let k = (j + 1) % 3;
+            let role =
+                NameRole::edge(wall(j as u32), FaceRole::Cap(CapEnd::Start)).expect("distinct");
+            let curve = straight(topo, base[j], base[k]);
+            base_edges.push(
+                topo.add_edge(base[j], base[k], curve, name(role))
+                    .expect("live"),
+            );
+            let role =
+                NameRole::edge(wall(((j + 2) % 3) as u32), wall(j as u32)).expect("distinct");
+            let curve = straight(topo, base[j], tip);
+            lateral.push(
+                topo.add_edge(base[j], tip, curve, name(role))
+                    .expect("live"),
+            );
+        }
+
+        let mut faces: Vec<FaceId> = Vec::new();
+        for j in 0..3 {
+            let k = (j + 1) % 3;
+            let origin = topo.vertex(base[j]).expect("live").point();
+            let surface = Surface::Plane(
+                Plane::new(
+                    origin,
+                    topo.vertex(base[k]).expect("live").point() - origin,
+                    topo.vertex(tip).expect("live").point() - origin,
+                    &tol(),
+                )
+                .expect("a side has independent axes"),
+            );
+            let boundary = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_edges[j], Orientation::Forward),
+                    EdgeUse::new(lateral[k], Orientation::Forward),
+                    EdgeUse::new(lateral[j], Orientation::Reversed),
+                ])
+                .expect("live edges");
+            faces.push(
+                topo.add_face(
+                    surface,
+                    Orientation::Forward,
+                    boundary,
+                    vec![],
+                    name(NameRole::Face(wall(j as u32))),
+                )
+                .expect("live loop"),
+            );
+        }
+        let boundary = topo
+            .add_loop(
+                base_edges
+                    .iter()
+                    .map(|&e| EdgeUse::new(e, Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        faces.push(
+            topo.add_face(
+                Surface::Plane(Plane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &tol()).expect("valid")),
+                Orientation::Reversed,
+                boundary,
+                vec![],
+                name(NameRole::Face(FaceRole::Cap(CapEnd::Start))),
+            )
+            .expect("live loop"),
+        );
+        (faces, base, tip)
+    }
+
+    /// TOOL-200's vertex-pinched shell: two tetrahedra welded base-to-base at
+    /// exactly **one shared arena vertex** and no shared edge — the second
+    /// stands on the first's base plane, rotated 60° so their footprints cross
+    /// only at the weld. Every edge still has two consistently-walked uses,
+    /// and the weld vertex meets **six** faces — over [`FaceSet::MAX`] — so
+    /// its name is truncated the way [`pyramid`]'s apex names its own
+    /// overflow, and [`Defect::UnnameableVertex`] is expected.
+    ///
+    /// The fixture pins the *documented* behaviour of the connectedness check
+    /// at its boundary, not a false positive to prevent: the weld is two
+    /// edge-connected components, so [`Defect::DisconnectedShell`] fires — a
+    /// true but coarse verdict, which TOOL-200's link-condition walk replaces
+    /// with the sharper one (see [`check_shell_connectedness`]'s doc for why
+    /// coarse-and-firing beats silent). What the fixture proves is what the
+    /// *other* checks say: the Euler counts refuse on their own (χ = 3 admits
+    /// no genus — a symptom, where the row's χ = 2 would have shown nothing),
+    /// and no manifoldness or winding check fires at all.
+    ///
+    /// The counts are the committee's claim, measured and **corrected here**:
+    /// the row says `V7 E12 F8, chi = 2`, and V, E, F are exactly those — but
+    /// `7 - 12 + 8 = 3`, not 2, and the arithmetic is right where the claim is
+    /// not. χ drops by exactly 1 per identification: two disjoint tetrahedra
+    /// give χ = 4, so one shared vertex gives 3. `genus` returns `None`
+    /// either way, which is the sharper statement of the committee's point:
+    /// the Euler check is blind to a vertex pinch not because the
+    /// characteristic happens to land on an admissible value, but because it
+    /// *cannot* see one — the formula's whole premise is a connected
+    /// 2-manifold.
+    fn two_tetrahedra_welded_at_a_vertex() -> (Topology, ShellId) {
+        let mut topo = Topology::new();
+        let (first_faces, first_base, first_tip) = one_tetrahedron(&mut topo, 1);
+
+        // The second tetrahedron: same construction, rotated a half-step about
+        // the shared base corner and standing on the same base plane, so its
+        // only contact with the first is that one vertex.
+        let name = |role: NameRole| PersistentName::new(FeatureId::new(2), role);
+        let wall = |ordinal: u32| FaceRole::Sweep {
+            profile_edge: ordinal,
+        };
+        let pivot = topo.vertex(first_base[0]).expect("live").point();
+        let weld = first_base[0];
+        let base: Vec<VertexId> = (1..3)
+            .map(|j| {
+                let theta = 2.0 * PI * (j as f64 + 0.5) / 3.0;
+                let role = NameRole::vertex(
+                    wall(j as u32),
+                    wall(((j + 2) % 3) as u32),
+                    FaceRole::Cap(CapEnd::Start),
+                )
+                .expect("three distinct generating faces");
+                topo.add_vertex(
+                    pivot + DVec3::new(theta.cos(), theta.sin(), 0.0),
+                    name(role),
+                )
+            })
+            .collect();
+        let base: Vec<VertexId> = [vec![weld], base].concat();
+        let tip = {
+            let role = NameRole::vertex(wall(0), wall(1), wall(2)).expect("distinct faces");
+            topo.add_vertex(pivot + DVec3::new(0.0, 0.0, 2.0), name(role))
+        };
+        let _ = first_tip;
+
+        let straight = |topo: &Topology, a: VertexId, b: VertexId| {
+            Curve::Line(Line3::new(
+                topo.vertex(a).expect("live").point(),
+                topo.vertex(b).expect("live").point(),
+            ))
+        };
+        let mut base_edges = Vec::new();
+        let mut lateral = Vec::new();
+        for j in 0..3 {
+            let k = (j + 1) % 3;
+            let role =
+                NameRole::edge(wall(j as u32), FaceRole::Cap(CapEnd::Start)).expect("distinct");
+            let curve = straight(&topo, base[j], base[k]);
+            base_edges.push(
+                topo.add_edge(base[j], base[k], curve, name(role))
+                    .expect("live"),
+            );
+            let role =
+                NameRole::edge(wall(((j + 2) % 3) as u32), wall(j as u32)).expect("distinct");
+            let curve = straight(&topo, base[j], tip);
+            lateral.push(
+                topo.add_edge(base[j], tip, curve, name(role))
+                    .expect("live"),
+            );
+        }
+
+        let mut faces: Vec<FaceId> = first_faces;
+        for j in 0..3 {
+            let k = (j + 1) % 3;
+            let origin = topo.vertex(base[j]).expect("live").point();
+            let surface = Surface::Plane(
+                Plane::new(
+                    origin,
+                    topo.vertex(base[k]).expect("live").point() - origin,
+                    topo.vertex(tip).expect("live").point() - origin,
+                    &tol(),
+                )
+                .expect("a side has independent axes"),
+            );
+            let boundary = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_edges[j], Orientation::Forward),
+                    EdgeUse::new(lateral[k], Orientation::Forward),
+                    EdgeUse::new(lateral[j], Orientation::Reversed),
+                ])
+                .expect("live edges");
+            faces.push(
+                topo.add_face(
+                    surface,
+                    Orientation::Forward,
+                    boundary,
+                    vec![],
+                    name(NameRole::Face(wall(j as u32))),
+                )
+                .expect("live loop"),
+            );
+        }
+        let boundary = topo
+            .add_loop(
+                base_edges
+                    .iter()
+                    .map(|&e| EdgeUse::new(e, Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        faces.push(
+            topo.add_face(
+                Surface::Plane(Plane::new(pivot, DVec3::X, DVec3::Y, &tol()).expect("valid")),
+                Orientation::Reversed,
+                boundary,
+                vec![],
+                name(NameRole::Face(FaceRole::Cap(CapEnd::Start))),
+            )
+            .expect("live loop"),
+        );
+
+        let shell = topo.add_shell(faces).expect("live faces");
+        (topo, shell)
+    }
+
+    /// The connectedness check's boundary, pinned rather than assumed: a
+    /// vertex weld is two edge-connected components, so the defect FIRES —
+    /// coarse but true, where TOOL-200's link condition will say it sharply —
+    /// while the Euler counts and every manifoldness check stay blind. If
+    /// TOOL-200 lands and turns this red, the fix is to replace the
+    /// `DisconnectedShell` expectation with the sharper variant, exactly as
+    /// [`check_shell_connectedness`]'s doc records.
+    #[test]
+    fn a_vertex_pinched_shell_is_caught_coarsely_and_only_coarsely() {
+        let (topo, shell) = two_tetrahedra_welded_at_a_vertex();
+        // The fixture's own premise, asserted rather than assumed — and the
+        // committee's χ corrected against the measured one (see the fixture's
+        // doc): V7 E12 F8 is right, χ = 3, and `genus` refuses either way.
+        let counts = euler_counts(&topo, shell).expect("live");
+        assert_eq!(
+            counts,
+            EulerCounts {
+                vertices: 7,
+                edges: 12,
+                faces: 8,
+                rings: 0
+            },
+            "two tetrahedra welded at one vertex: if these changed, so did the claim"
+        );
+        assert_eq!(
+            counts.genus(),
+            None,
+            "χ = 4 - 1 per identification = 3: the Euler check is blind to a pinch not by \
+             landing on Some(0) but by its premise being a connected 2-manifold at all"
+        );
+
+        let defects = validate_shell(&topo, shell, &tol());
+        // Three defects, no more, no fewer: the coarse connectedness verdict;
+        // the weld vertex's arity ceiling (six faces meet there, over
+        // FaceSet::MAX — the pyramid's own convention for a vertex whose name
+        // cannot be recorded, and the pinch said in the validator's own
+        // vocabulary); and the Euler counts' own refusal (χ = 3 admits no
+        // genus — the check sees the *symptom* here, where the row's χ = 2
+        // would have shown it nothing at all, which is why the correction
+        // matters). Crucially, no manifoldness or winding defect fires.
+        let weld = topo
+            .shell_vertices(shell)
+            .expect("live")
+            .into_iter()
+            .find(|&v| {
+                let p = topo.vertex(v).expect("live").point();
+                (p.x - 1.0).abs() < 1e-12 && p.y.abs() < 1e-12 && p.z.abs() < 1e-12
+            })
+            .expect("the weld is the shared base corner at (1, 0, 0)");
+        assert_eq!(
+            defects,
+            vec![
+                Defect::DisconnectedShell {
+                    shell,
+                    components: 2,
+                    face: topo.shell(shell).expect("live").faces()[0],
+                },
+                Defect::UnnameableVertex {
+                    vertex: weld,
+                    faces: 6,
+                    ceiling: FaceSet::MAX,
+                },
+                Defect::EulerInconsistent { shell, counts },
+            ],
+            "coarse connectedness, the arity ceiling, the counts' refusal — and nothing else"
+        );
     }
 
     /// The manifoldness invariant, stated as "every edge in exactly two faces of
