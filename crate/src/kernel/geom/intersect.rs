@@ -41,6 +41,52 @@
 //! other two need segment/segment. The arms are deliberately **not** built here
 //! — the room is what D12 asks for, not the code.
 //!
+//! ## Preconditions for arming it (2026-08-14 math committee, comp-geom seat)
+//!
+//! The checklist a curved-profile traversal author must satisfy **at this
+//! seam**, so the preconditions are not rediscovered mid-implementation. Each
+//! is stated where the arc arm lands because each is a property of the leaf
+//! predicates and their one construction point, not of any caller's traversal.
+//!
+//! 1. **The crossing predicates stay three-valued with the `join`-margin
+//!    straddle.** Arc–segment and arc–arc arms answer the same
+//!    [`Crossing`] discipline: a crossing is only reported when it survives
+//!    being nudged by `join`, everything nearer is [`Crossing::Indeterminate`],
+//!    and non-finite input is never [`Crossing::Clear`]. The intersections
+//!    themselves are roots in **closed form** — circle–line for the
+//!    `(Segment, Arc)` arm, circle–circle for `(Arc, Arc)` — and each root is
+//!    then classified against **both bounded domains** (the segment's
+//!    parameter interval and the arc's sweep), exactly as the segment/segment
+//!    arm classifies the straddle against the segment rather than its carrier.
+//!
+//! 2. **Point-to-arc distance projects onto the circle and clamps to the
+//!    sweep**, keeping [`segment_distance`]'s NaN-fails-closed convention: a
+//!    non-finite or degenerate input yields a value that fails every `<=`, so
+//!    it can only ever be read as "not clear", never silently as far.
+//!
+//! 3. **The adjacency skip in `ring_self_crosses` (and `adjacent` in
+//!    `extrude.rs`'s `check_crossing_segments`) must be RE-DECIDED as
+//!    semantics when arcs land, not carried over by default.** Today the skip
+//!    is provably structural for `Segment`/`Segment`: two segments sharing an
+//!    endpoint cannot be reported `Crosses`, because the shared endpoint lies
+//!    on both carriers and the straddle test wants a `join` margin on each
+//!    side. An arc and a segment sharing an endpoint **can** straddle cleanly,
+//!    so that proof does not extend — the skip's comment must cite the
+//!    structural fact it rests on, not the 2026-08-08 measurement, and the
+//!    arc case is decided on its own geometry.
+//!
+//! 4. **Winding needs the arc's sweep plus chord correction.** The
+//!    signed-angle sum (`ring_contains_point` in `extrude.rs`) accumulates the
+//!    turn of the polygon's chords; an arc arm must add the arc's own sweep
+//!    and correct for its chord, and the band test that guards the
+//!    singularity at `p` on the ring must measure **point-to-arc** (item 2),
+//!    not point-to-chord.
+//!
+//! 5. **Flatness is asserted at [`flat_edges`] construction, the single choke
+//!    point** (`validate.rs`): the one place an in-plane edge is built from a
+//!    loop's flattened corners, so the arc variant's planarity is established
+//!    once there rather than re-derived in each arm and each traversal.
+//!
 //! # The convention every predicate here follows
 //!
 //! Answers are **three-valued and fail closed**. Two curves within `join` of one
@@ -85,6 +131,13 @@ pub enum Crossing {
 /// enumeration, its adjacency rule and its diagnoses are untouched by that
 /// change, which is the property this shape exists for; a bare [`Line2`] here
 /// would put the arc case in each traversal instead.
+///
+/// Arming it has preconditions — the three-valued `join`-margin discipline on
+/// closed-form roots, point-to-arc distance with the NaN-fails-closed
+/// convention, the re-decided adjacency skip, the sweep-plus-chord winding
+/// correction, and flatness asserted at the `flat_edges` choke point — recorded
+/// as the checklist in the module header's D12 section so they are satisfied
+/// once here rather than rediscovered per traversal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FlatEdge {
     /// A straight edge, as a bounded segment in the plane.
