@@ -833,8 +833,18 @@ expect_status() { # expect_status <want> <description>
   fi
 }
 
+# These four match a captured OUT that can run to many tens of KiB (a refusal
+# dump plus a long blame_context list under a busy parallel board). `grep -q`
+# exits at its first match and closes the pipe; with OUT past the ~64 KiB pipe
+# buffer the still-writing `printf` then dies of SIGPIPE, and this suite's own
+# `set -o pipefail` reads that as grep failing -- reddening a check whose needle
+# IS present. That is TOOL-54's exact shape, surfacing here as a
+# parallel-only flake (OUT is biggest when the most is going on). `grep -c`
+# consumes ALL of stdin before answering, so the pipe never closes early and the
+# exit status is the match, not a signal. Semantics are identical -- empty OUT,
+# needle absent, needle present, and fixed-string vs ERE all behave the same.
 expect_out() { # expect_out <fixed-string> <description>
-  if printf '%s\n' "$OUT" | grep -qF -- "$1"; then
+  if [[ "$(printf '%s\n' "$OUT" | grep -cF -- "$1")" -gt 0 ]]; then
     pass "$2"
   else
     fail "$2 (missing: $1)"
@@ -842,7 +852,7 @@ expect_out() { # expect_out <fixed-string> <description>
 }
 
 expect_out_re() { # expect_out_re <ERE> <description>
-  if printf '%s\n' "$OUT" | grep -qE -- "$1"; then
+  if [[ "$(printf '%s\n' "$OUT" | grep -cE -- "$1")" -gt 0 ]]; then
     pass "$2"
   else
     fail "$2 (no line matching: $1)"
@@ -850,7 +860,7 @@ expect_out_re() { # expect_out_re <ERE> <description>
 }
 
 expect_no_out() { # expect_no_out <fixed-string> <description>
-  if printf '%s\n' "$OUT" | grep -qF -- "$1"; then
+  if [[ "$(printf '%s\n' "$OUT" | grep -cF -- "$1")" -gt 0 ]]; then
     fail "$2 (unexpectedly present: $1)"
   else
     pass "$2"
@@ -858,7 +868,7 @@ expect_no_out() { # expect_no_out <fixed-string> <description>
 }
 
 expect_no_out_re() { # expect_no_out_re <ERE> <description>
-  if printf '%s\n' "$OUT" | grep -qE -- "$1"; then
+  if [[ "$(printf '%s\n' "$OUT" | grep -cE -- "$1")" -gt 0 ]]; then
     fail "$2 (a line matches: $1)"
   else
     pass "$2"
@@ -1453,6 +1463,26 @@ fi
 echo "task.sh selftest -- script under test: $SCRIPT_UNDER_TEST"
 echo "sandbox: $SANDBOX"
 # @body-start
+
+section "the OUT matchers survive a pipe-buffer-crossing OUT (the macOS"
+echo    "parallel flake): grep -c, never grep -q, so no SIGPIPE-under-pipefail"
+
+# The needle opens OUT, then ~165 KiB of filler pushes the pipe well past the
+# ~64 KiB buffer. Under the old `grep -qF` form the match-and-exit closed the
+# pipe while printf was still writing, SIGPIPE killed it, and `set -o pipefail`
+# read the check as failed -- the "red only in the full parallel run, green in
+# isolation" the macOS reds showed (a busy parallel board inflates refusal OUT
+# past the buffer). At this size the OLD form is reliably red (measured 50/50
+# runs: 50 SIGPIPE), so this is the non-vacuity proof that the `grep -c` form
+# matches on a huge OUT without the race -- and a revert to `grep -q` fails here
+# on every platform, not just the one whose scheduling happened to expose it.
+BIG_OUT_NEEDLE="pipe-buffer needle, fixed so the case is deterministic"
+OUT="$BIG_OUT_NEEDLE"$'\n'"$(seq 1 30000)"
+[[ "${#OUT}" -gt 65536 ]] || { fail "the big-OUT fixture actually crosses the pipe buffer (bytes: ${#OUT})"; }
+expect_out "$BIG_OUT_NEEDLE" "expect_out finds the needle across the pipe buffer"
+expect_no_out "a needle that is not there" "expect_no_out stays correct across the pipe buffer"
+expect_out_re "^pipe-buffer needle, fixed" "expect_out_re matches across the pipe buffer"
+unset BIG_OUT_NEEDLE
 
 section "usage and unknown input (TOOL-1 shipped a regression here precisely"
 echo    "because it asserted the exit code and never the OUTPUT)"
