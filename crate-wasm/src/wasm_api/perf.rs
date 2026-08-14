@@ -62,6 +62,9 @@ pub(super) struct PerfProbe {
     /// surface state) reports zero, which is the truth.
     pub(super) frame_draw_calls: u64,
     pub(super) frame_upload_bytes: u64,
+    /// Objects the frustum cull skipped in the most recent frame (`TOOL-148`)
+    /// — the gain, measured against `frame_draw_calls` rather than asserted.
+    pub(super) frame_objects_culled: u64,
     /// Mesh upload traffic since the last reset: bytes handed to
     /// `create_buffer_init` and the wall-clock span of [`App::sync_scene`]'s
     /// upload closure, summed across calls.
@@ -89,6 +92,7 @@ impl PerfProbe {
             frames: 0,
             frame_draw_calls: 0,
             frame_upload_bytes: 0,
+            frame_objects_culled: 0,
             mesh_upload_bytes: 0,
             mesh_upload_ms: 0.0,
             stride_remesh_count: 0,
@@ -142,6 +146,8 @@ export interface PerfSnapshot {
     readonly frameDrawCalls: number;
     /** `queue.write_buffer` bytes in the most recent frame (uniforms + overlay). */
     readonly frameUploadBytes: number;
+    /** Scene objects the frustum cull skipped in the most recent frame (`TOOL-148`). */
+    readonly frameObjectsCulled: number;
     /** Mesh bytes handed to the GPU since the last `perfReset()`. */
     readonly meshUploadBytes: number;
     /** Wall-clock ms spent uploading meshes since the last `perfReset()`. */
@@ -195,6 +201,11 @@ impl Aurora {
             &obj,
             "frameUploadBytes",
             &JsValue::from_f64(perf.frame_upload_bytes as f64),
+        );
+        super::set_value(
+            &obj,
+            "frameObjectsCulled",
+            &JsValue::from_f64(perf.frame_objects_culled as f64),
         );
         super::set_value(
             &obj,

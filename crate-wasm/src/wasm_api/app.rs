@@ -527,11 +527,15 @@ impl Aurora {
                 // The renderer's own counters describe the frame just drawn;
                 // the span is wall-clock between rAF ticks, which is the
                 // number a janky scene actually costs the user.
-                let (frame_draw_calls, frame_upload_bytes) =
-                    (renderer.frame_draw_calls, renderer.frame_upload_bytes);
+                let (frame_draw_calls, frame_upload_bytes, frame_objects_culled) = (
+                    renderer.frame_draw_calls,
+                    renderer.frame_upload_bytes,
+                    renderer.frame_objects_culled,
+                );
                 let App { perf, .. } = &mut *app;
                 perf.frame_draw_calls = frame_draw_calls;
                 perf.frame_upload_bytes = frame_upload_bytes;
+                perf.frame_objects_culled = frame_objects_culled;
                 if let Some(performance) = &performance {
                     let now = performance.now();
                     if let Some(last) = last_frame_ms {

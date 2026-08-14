@@ -14,7 +14,7 @@
 //! deciding vertex identity on numbers noisier than the identity test itself.
 //! The f32 conversion happens once, at `Globals` upload in `uniforms.rs`.
 
-use glam::{DMat4, DVec2, DVec3};
+use glam::{DMat4, DVec2, DVec3, DVec4};
 
 /// Projection mode. Architectural workflows need orthographic for plans and
 /// elevations, and perspective for eye-level views.
@@ -371,6 +371,27 @@ impl OrbitCamera {
         self.projection_matrix(aspect) * self.view()
     }
 
+    /// The matrix that clips **render** space: the model-space
+    /// [`OrbitCamera::view_projection`] with `origin`'s offset folded in —
+    /// `view_proj * translate(+offset)`, exactly as
+    /// [`Globals::new`](crate::uniforms::Globals::new) folds it for the shader.
+    ///
+    /// The renderer's two halves must test against the same frame the GPU
+    /// draws with: a CPU-side cull against the model-space matrix would test
+    /// the objects' render-space placements against a frustum one offset away
+    /// — which is *correct at a zero origin* and wrong at site scale, the
+    /// failure mode invariant 3 exists to make explicit. Composing here rather
+    /// than in `renderer.rs` keeps the arithmetic where `cargo test` can reach
+    /// it, the same argument the module header of `renderer.rs` makes for
+    /// `Globals::new`.
+    pub fn render_view_projection(
+        &self,
+        aspect: f64,
+        origin: crate::kernel::tess::RenderOrigin,
+    ) -> DMat4 {
+        self.view_projection(aspect) * DMat4::from_translation(origin.offset())
+    }
+
     /// Unproject a normalised device coordinate into a world-space ray.
     ///
     /// `ndc` is in WebGPU clip convention: `x` and `y` in `[-1, 1]` with **+y
@@ -595,6 +616,96 @@ impl OrbitCamera {
         let limiting = vertical.min(horizontal).max(1e-4);
         self.distance = (radius / limiting).clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Frustum culling (`TOOL-148`)
+//
+// A CPU-side axis-aligned-bounding-box test against the camera frustum, run by
+// the renderer before each per-object draw call. It is deliberately the
+// simplest thing that answers the question — one branch per object, no
+// occlusion, no GPU predication, no draw-call batching — because its consumer
+// is `TOOL-149`'s terrain tiles, where "skip the tiles behind the camera" is
+// the whole of what makes per-tile work sublinear in tile count.
+
+/// The six planes of a view frustum, inward-facing, as rows of the
+/// view-projection matrix combined by Gribb–Hartmann.
+///
+/// A private row of [`aabb_intersects_frustum`]: the renderer builds the
+/// matrix once per frame and the predicate consumes it per object, so the
+/// planes are extracted once per frame rather than once per object. A
+/// `[[f64; 4]; 6]` rather than a named struct because nothing else reads it —
+/// the value is an intermediate, and naming it would imply an API the seam
+/// does not have (D12's extension is a BVH over the same `bounds in, bool
+/// out` predicate, not a richer frustum type).
+///
+/// Plane order: left, right, bottom, top, near, far.
+fn frustum_planes(view_proj: DMat4) -> [[f64; 4]; 6] {
+    let r0 = view_proj.row(0);
+    let r1 = view_proj.row(1);
+    let r2 = view_proj.row(2);
+    let r3 = view_proj.row(3);
+    let combine = |a: DVec4, b: DVec4, sign: f64| {
+        let v = a + b * sign;
+        [v.x, v.y, v.z, v.w]
+    };
+    [
+        combine(r3, r0, 1.0),  // left:   row3 + row0
+        combine(r3, r0, -1.0), // right:  row3 - row0
+        combine(r3, r1, 1.0),  // bottom: row3 + row1
+        combine(r3, r1, -1.0), // top:    row3 - row1
+        // WebGPU depth is [0, 1] (`glam`'s `_rh` variants, see the module
+        // header), so the near plane is row2 alone — not row3 + row2, which is
+        // the [-1, 1] OpenGL form.
+        [r2.x, r2.y, r2.z, r2.w], // near: row2
+        combine(r3, r2, -1.0),    // far:  row3 - row2
+    ]
+}
+
+/// Whether the axis-aligned box `min`..`max` — in the space `view_proj` clips
+/// — intersects the frustum that matrix defines.
+///
+/// **The culling predicate, and the whole of `TOOL-148`'s CPU side.** One
+/// matrix, one box, one boolean: the renderer tests each object's
+/// render-space bounds (its local [`DrawableMesh::bounds`] pushed through its
+/// [`RenderPlacement`], both render-space by construction) against
+/// [`OrbitCamera::render_view_projection`], and skips the draw call when this
+/// returns `false`.
+///
+/// The test is the standard plane-by-plane early-out: for each frustum plane,
+/// the corner of the box *nearest* the plane's inward side (the "positive
+/// vertex", chosen per-axis by the plane normal's sign) is tested; if that
+/// corner is outside, the whole box is outside. Any box surviving all six
+/// planes is reported intersecting — including boxes merely straddling a
+/// plane, which is the conservative direction: a straddler is drawn, and a
+/// wrong *drawn* costs a draw call where a wrong *culled* costs geometry that
+/// never comes back until the camera moves.
+///
+/// All f64 (invariant 2), and no tolerance: this is a visibility test, not an
+/// identity test — a box a hair outside the frustum is culled, which is
+/// correct, and invariant 4's `Tolerance` answers "are these the same point",
+/// which is never asked here.
+///
+/// `min <= max` is the caller's contract, as it is for every bounds consumer
+/// in the renderer; a degenerate box (a point) is a legal input and reports
+/// whether that point is inside.
+pub fn aabb_intersects_frustum(view_proj: DMat4, min: DVec3, max: DVec3) -> bool {
+    if !(min.is_finite() && max.is_finite()) {
+        // A non-finite box is a defect upstream, but culling it would make it
+        // invisible; drawing it lets the depth test and the eye find it. The
+        // fail-open direction is deliberate, matching `Ray::new`'s refusal in
+        // the other direction: a NaN here must not silently blank the scene.
+        return true;
+    }
+    let planes = frustum_planes(view_proj);
+    planes.iter().all(|&[a, b, c, d]| {
+        // The positive vertex: per axis, the box corner furthest along the
+        // plane's inward normal. If it is outside, every other corner is too.
+        let px = if a >= 0.0 { max.x } else { min.x };
+        let py = if b >= 0.0 { max.y } else { min.y };
+        let pz = if c >= 0.0 { max.z } else { min.z };
+        a * px + b * py + c * pz + d >= 0.0
+    })
 }
 
 #[cfg(test)]
@@ -1398,5 +1509,259 @@ mod tests {
             DVec2::new(-1.0, 1.0),
             DVec2::new(0.37, -0.62),
         ]
+    }
+
+    // --- Frustum culling (`TOOL-148`) ----------------------------------------
+
+    /// The identity matrix's frustum is the NDC cube itself: x, y in [-1, 1]
+    /// and z in [0, 1] — WebGPU's depth range, which is the half of this test
+    /// a `[-1, 1]` near plane would fail.
+    #[test]
+    fn the_identity_view_culls_only_what_the_ndc_cube_excludes() {
+        let inside = (DVec3::new(-0.5, -0.5, 0.25), DVec3::new(0.5, 0.5, 0.75));
+        assert!(aabb_intersects_frustum(DMat4::IDENTITY, inside.0, inside.1));
+
+        // Wholly past each face, one at a time — including z < 0, which a
+        // GL-convention near plane would wrongly report as visible.
+        for (min, max) in [
+            (DVec3::new(2.0, 0.0, 0.5), DVec3::new(3.0, 0.5, 0.75)), // right
+            (DVec3::new(-3.0, 0.0, 0.5), DVec3::new(-2.0, 0.5, 0.75)), // left
+            (DVec3::new(0.0, 2.0, 0.5), DVec3::new(0.5, 3.0, 0.75)), // top
+            (DVec3::new(0.0, -3.0, 0.5), DVec3::new(0.5, -2.0, 0.75)), // bottom
+            (DVec3::new(0.0, 0.0, -2.0), DVec3::new(0.5, 0.5, -1.0)), // behind near
+            (DVec3::new(0.0, 0.0, 2.0), DVec3::new(0.5, 0.5, 3.0)),  // past far
+        ] {
+            assert!(
+                !aabb_intersects_frustum(DMat4::IDENTITY, min, max),
+                "{min}..{max} should be outside the identity frustum"
+            );
+        }
+    }
+
+    /// An object behind the eye is culled under both projections — and the
+    /// orthographic case needs its geometry stated, because the ortho view
+    /// volume is *symmetric about the pivot* (`projection_matrix` uses
+    /// `[-z_far, z_far]`), so "behind the eye" is still inside it in depth.
+    /// What clips under ortho is the back face (`z_far` behind the pivot) or
+    /// a lateral side — and both projections must agree on all three.
+    #[test]
+    fn an_object_outside_the_view_is_culled_in_both_projections() {
+        for projection in both_projections() {
+            let mut cam = OrbitCamera::default();
+            cam.set_projection(projection);
+            let vp = cam.view_projection(ASPECT);
+
+            // Behind the eye along the view axis. Under perspective this is
+            // past the near plane; under ortho it is only clipped once it is
+            // `z_far` behind the *pivot*, which 2 * z_far guarantees for both.
+            let far_behind = cam.eye() - cam.forward() * (2.0 * cam.z_far);
+            let box_far_behind = (far_behind - DVec3::ONE, far_behind + DVec3::ONE);
+            assert!(
+                !aabb_intersects_frustum(vp, box_far_behind.0, box_far_behind.1),
+                "{projection:?}: a box past the volume's back must be culled"
+            );
+
+            // Laterally outside: a kilometre off the view axis, at the pivot's
+            // depth. Both projections clip this on a side plane.
+            let sideways = cam.forward().cross(DVec3::Z).normalize() * 1_000.0;
+            let off_side = cam.target + sideways;
+            let box_off_side = (off_side - DVec3::ONE, off_side + DVec3::ONE);
+            assert!(
+                !aabb_intersects_frustum(vp, box_off_side.0, box_off_side.1),
+                "{projection:?}: a box a kilometre off-axis must be culled"
+            );
+
+            // And under perspective specifically, just behind the eye is
+            // enough — the near plane is at the eye, not at `-z_far`.
+            if projection == Projection::Perspective {
+                let just_behind = cam.eye() - cam.forward() * 50.0;
+                let box_behind = (just_behind - DVec3::ONE, just_behind + DVec3::ONE);
+                assert!(
+                    !aabb_intersects_frustum(vp, box_behind.0, box_behind.1),
+                    "perspective: a box 50 m behind the eye must be culled"
+                );
+            }
+
+            // Control: the pivot's box is squarely in view under both.
+            let at_pivot = (cam.target - DVec3::ONE, cam.target + DVec3::ONE);
+            assert!(
+                aabb_intersects_frustum(vp, at_pivot.0, at_pivot.1),
+                "{projection:?}: the pivot's box must be drawn"
+            );
+        }
+    }
+
+    /// A box straddling a frustum plane is intersecting, not outside — the
+    /// conservative direction. A culler that used the box *centre* against the
+    /// plane, or the furthest corner rather than the nearest, would drop these.
+    /// Perspective only: under ortho the depth range is symmetric about the
+    /// pivot (`projection_matrix`), so there is no near plane at the eye to
+    /// straddle.
+    #[test]
+    fn a_box_straddling_a_frustum_plane_is_drawn() {
+        let cam = OrbitCamera::default(); // perspective
+        let vp = cam.view_projection(ASPECT);
+
+        // A box from well in front of the near plane to well past it, centred
+        // on the view axis: half of it is unrenderable, half of it must draw.
+        let near_straddle = (
+            cam.eye() + cam.forward() * (cam.z_near * 0.5) - DVec3::ONE * 0.1,
+            cam.eye() + cam.forward() * (cam.z_near * 2.0) + DVec3::ONE * 0.1,
+        );
+        assert!(aabb_intersects_frustum(
+            vp,
+            near_straddle.0,
+            near_straddle.1
+        ));
+
+        // The same across the far plane — under both projections, whose far
+        // planes agree.
+        for projection in both_projections() {
+            let mut cam = OrbitCamera::default();
+            cam.set_projection(projection);
+            let vp = cam.view_projection(ASPECT);
+            let far_straddle = (
+                cam.eye() + cam.forward() * (cam.z_far * 0.5) - DVec3::ONE,
+                cam.eye() + cam.forward() * (cam.z_far * 2.0) + DVec3::ONE,
+            );
+            assert!(
+                aabb_intersects_frustum(vp, far_straddle.0, far_straddle.1),
+                "{projection:?}: a box straddling the far plane must be drawn"
+            );
+        }
+
+        // And one crossing the left silhouette edge: its centre is off screen,
+        // its near corner is on it. Measured through the predicate rather than
+        // computed in NDC, so the test reads as geometry.
+        let centre_ndc = DVec2::new(-1.5, 0.0); // off the left edge
+        let ray = cam.ray_from_ndc(centre_ndc, ASPECT).expect("invertible");
+        let centre = ray.at(cam.distance);
+        let straddle = (centre - DVec3::ONE * 8.0, centre + DVec3::ONE * 8.0);
+        assert!(
+            aabb_intersects_frustum(vp, straddle.0, straddle.1),
+            "a 16 m box centred 1.5 NDC off the left edge straddles it"
+        );
+    }
+
+    /// The starter scene's box, under the default camera, is drawn — the
+    /// "identity view culls nothing" clause of the brief, at scene scale: a
+    /// culler with a sign error in one plane reports a centred scene invisible.
+    #[test]
+    fn the_starter_scene_is_visible_from_the_default_camera() {
+        for projection in both_projections() {
+            let mut cam = OrbitCamera::default();
+            cam.set_projection(projection);
+            let vp = cam.view_projection(ASPECT);
+            // A 10 m box at the world origin, the shape `primitives` seeds.
+            assert!(
+                aabb_intersects_frustum(vp, DVec3::splat(-5.0), DVec3::splat(5.0)),
+                "{projection:?}: the starter box must be drawn"
+            );
+        }
+    }
+
+    /// `render_view_projection` agrees with what `Globals::new` uploads — the
+    /// one composition, in one place, tested from the side the renderer reads.
+    /// A cull against the *model*-space matrix is correct at a zero origin and
+    /// wrong at site scale, which is exactly when culling starts to matter.
+    #[test]
+    fn the_culling_matrix_is_the_render_space_one() {
+        let origin = crate::kernel::tess::RenderOrigin::for_bounds(
+            DVec3::new(9_000.0, 9_000.0, 0.0),
+            DVec3::new(9_100.0, 9_100.0, 3.0),
+        )
+        .expect("finite bounds");
+        let mut cam = OrbitCamera {
+            target: DVec3::new(9_050.0, 9_050.0, 1.5),
+            ..Default::default()
+        };
+        cam.set_projection(Projection::Perspective);
+
+        let render_vp = cam.render_view_projection(ASPECT, origin);
+        // A box at the target, expressed in render space (as the renderer's
+        // placements are): drawn through the render-space matrix...
+        let render_box = (
+            origin.to_render(cam.target) - DVec3::ONE,
+            origin.to_render(cam.target) + DVec3::ONE,
+        );
+        assert!(aabb_intersects_frustum(
+            render_vp,
+            render_box.0,
+            render_box.1
+        ));
+
+        // ...and one kilometre behind the eye, also in render space: culled.
+        let behind = origin.to_render(cam.eye() - cam.forward() * 1_000.0);
+        let behind_box = (behind - DVec3::ONE, behind + DVec3::ONE);
+        assert!(!aabb_intersects_frustum(
+            render_vp,
+            behind_box.0,
+            behind_box.1
+        ));
+
+        // The render-space box tested against the MODEL-space matrix is the
+        // mistake the composition exists to prevent: at a 9 km origin it sits
+        // ~9 km from where the model-space frustum looks, and must NOT be
+        // reported visible. (If it ever is, the two matrices stopped differing,
+        // which is the regression this arm pins.)
+        let model_vp = cam.view_projection(ASPECT);
+        assert!(
+            !aabb_intersects_frustum(model_vp, render_box.0, render_box.1),
+            "the render-space box must be nowhere the model-space frustum looks"
+        );
+    }
+
+    /// A rotated placement still tests as a box — the predicate's contract is
+    /// that the *caller* pushes the local bounds through the placement and
+    /// re-encloses (as `ObjectStore::bounds` does for framing), so what arrives
+    /// is always axis-aligned in render space. This pins the arithmetic the
+    /// renderer will rely on: a box enclosing a rotated mesh is larger than
+    /// the mesh and must still cull correctly when wholly outside.
+    #[test]
+    fn a_rotated_objects_enclosing_box_culls_conservatively() {
+        let cam = OrbitCamera::default();
+        let vp = cam.view_projection(ASPECT);
+
+        // A 10 x 1 x 1 bar at the pivot, rotated 45 degrees about Z: its
+        // render-space AABB grows to ~7.8 m on x and y. Both boxes are drawn,
+        // because they straddle the pivot; what this pins is that the
+        // *enlarged* box — the conservative one — is what the test reports on,
+        // and that it still culls when moved wholly behind the eye.
+        let half = 10.0_f64.hypot(1.0) * 0.5;
+        let enclosing = (
+            cam.target - DVec3::new(half, half, 0.5),
+            cam.target + DVec3::new(half, half, 0.5),
+        );
+        assert!(aabb_intersects_frustum(vp, enclosing.0, enclosing.1));
+
+        let behind = cam.eye() - cam.forward() * 30.0;
+        let enclosing_behind = (
+            behind - DVec3::new(half, half, 0.5),
+            behind + DVec3::new(half, half, 0.5),
+        );
+        assert!(!aabb_intersects_frustum(
+            vp,
+            enclosing_behind.0,
+            enclosing_behind.1
+        ));
+    }
+
+    /// A non-finite box fails open: it is drawn, so the defect upstream of it
+    /// stays visible rather than being silently culled — the culler's version
+    /// of `Ray::new`'s refusal, in the opposite direction.
+    #[test]
+    fn a_non_finite_box_is_drawn_not_culled() {
+        let cam = OrbitCamera::default();
+        let vp = cam.view_projection(ASPECT);
+        assert!(aabb_intersects_frustum(
+            vp,
+            DVec3::new(f64::NAN, 0.0, 0.0),
+            DVec3::ONE
+        ));
+        assert!(aabb_intersects_frustum(
+            vp,
+            DVec3::ZERO,
+            DVec3::new(1.0, f64::INFINITY, 1.0)
+        ));
     }
 }

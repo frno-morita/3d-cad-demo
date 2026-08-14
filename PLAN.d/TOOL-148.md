@@ -1,4 +1,4 @@
-### TOOL-148 -- Frustum culling of drawn objects: per-mesh bounds (GpuMesh::bounds already stores them) tested against the camera frustum before the draw loop, so a Stockholm ground's off-screen objects cost no draw call -- prerequisite for tiling (F9e) and free at scene scale; camera already owns the projection math
+### TOOL-148 -- Frustum culling of drawn objects: per-mesh bounds (GpuMesh::bounds already stores them) tested against the camera frustum before the draw loop, so a Stockholm ground's off-screen objects cost no draw call -- prerequisite for tiling (F9e) and free at scene scale; camera already owns the projection math ... done 2026-08-14
 
 Filed by eval on 2026-08-13 via `task.sh file` (TOOL-98), fourth row of the
 terrain-performance chain. (The title's "F9e" is the tiling row, filed as

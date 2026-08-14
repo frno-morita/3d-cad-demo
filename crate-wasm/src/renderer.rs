@@ -54,7 +54,8 @@ use glam::{DAffine3, DMat4, DVec3};
 use web_sys::HtmlCanvasElement;
 
 use crate::scene::{vertex_attributes, vertex_layout, GpuMesh, RenderPlacement, Scene};
-use aurora::camera::OrbitCamera;
+use aurora::camera::{aabb_intersects_frustum, OrbitCamera};
+use aurora::geometry::objects::DrawableMesh;
 use aurora::geometry::overlay::{FrameCache, OverlayKey, UniformKey};
 use aurora::geometry::{primitives, OverlayLines};
 use aurora::kernel::tess::RenderOrigin;
@@ -269,6 +270,11 @@ pub struct Renderer {
     /// halves. Mesh uploads happen on document change, not per frame, and are
     /// counted by `wasm_api`'s own sync instrumentation instead (`TOOL-134`).
     pub frame_upload_bytes: u64,
+    /// Scene objects this frame's cull skipped (`TOOL-148`): the measure of
+    /// what frustum culling saves, read through the same probe as the two
+    /// above. Per-frame for their reason — "what did this camera position
+    /// cost" is only answerable against this camera position.
+    pub frame_objects_culled: u64,
 }
 
 impl Renderer {
@@ -559,6 +565,7 @@ impl Renderer {
             ground,
             frame_draw_calls: 0,
             frame_upload_bytes: 0,
+            frame_objects_culled: 0,
         })
     }
 
@@ -753,6 +760,62 @@ impl Renderer {
         // frame that drew nothing.
         self.frame_draw_calls = 0;
         self.frame_upload_bytes = 0;
+        self.frame_objects_culled = 0;
+
+        // The culling matrix (`TOOL-148`): render space -> clip, the same
+        // composition `Globals::new` uploads, so the CPU test below and the
+        // GPU's own clipper agree by construction rather than by two foldings
+        // of the offset happening to match.
+        let cull_vp = camera.render_view_projection(aspect, origin);
+
+        // **One walk, one cull, one drawn set.** The uniform write and the
+        // draw call both consume `drawn` below, enumerated — so the slot is
+        // the position in *this* list, and a culled object takes no slot in
+        // either loop. The two loops agreeing by both enumerating the same
+        // list is the same construction `draw_order`'s doc demands, one filter
+        // later: two loops each re-running the filter would have to agree on
+        // it, which is precisely the divergence the single walk exists to
+        // prevent.
+        //
+        // The test is each object's **render-space** AABB: the mesh's local
+        // bounds pushed through its placement and re-enclosed, exactly as
+        // `ObjectStore::bounds` does for framing. The ground quad and the
+        // overlays are exempt by position, not by a special case — they are
+        // not in this walk at all: the grid must survive every camera (it is
+        // the reference the scene sits on, and its quad is 4 km wide, so a
+        // test would nearly always pass it anyway), and the overlay is
+        // screen-space by definition. A culled object keeps its buffers and
+        // still picks: `Scene::raycast` walks `draw_order` itself and never
+        // reads this list, which is the decoupling the brief requires —
+        // feeding the cull back into `draw_order` would unpick off-screen
+        // geometry, and that edit belongs to a reviewer, not to this row.
+        //
+        // One entry per drawn object: the mesh to draw, and the uniform slot's
+        // contents — placement and colour — so the write loop and the draw
+        // loop enumerate one list and cannot disagree about either.
+        let mut drawn: Vec<(&GpuMesh, RenderPlacement, [f32; 4])> = Vec::new();
+        for (_, object, mesh) in scene.draw_order() {
+            let (lo, hi) = mesh.bounds();
+            let mut bmin = DVec3::splat(f64::INFINITY);
+            let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+            for i in 0..8 {
+                let corner = glam::Vec3::new(
+                    if i & 1 == 0 { lo.x } else { hi.x },
+                    if i & 2 == 0 { lo.y } else { hi.y },
+                    if i & 4 == 0 { lo.z } else { hi.z },
+                );
+                let world = object
+                    .placement
+                    .matrix()
+                    .transform_point3(corner.as_dvec3());
+                bmin = bmin.min(world);
+                bmax = bmax.max(world);
+            }
+            if aabb_intersects_frustum(cull_vp, bmin, bmax) {
+                drawn.push((mesh, object.placement, object.display.color()));
+            }
+        }
+        self.frame_objects_culled = (scene.draw_order().count() - drawn.len()) as u64;
 
         self.frame_upload_bytes += std::mem::size_of::<Globals>() as u64;
         self.queue
@@ -783,22 +846,34 @@ impl Renderer {
                 OVERLAY_SLOT * self.object_stride,
                 bytemuck::bytes_of(&ObjectData::new(DMat4::IDENTITY, [1.0; 4])),
             );
-            // Slot = position in the walk; see `FIRST_OBJECT_SLOT`. The draw loop
-            // below enumerates the same iterator, so the two agree by construction
-            // rather than by both happening to skip the same objects.
-            for (position, (_, object, _)) in scene.draw_order().enumerate() {
-                // Already a render-space placement; see the module header.
+            // Slot = position in the *culled* walk (`TOOL-148`); see
+            // `FIRST_OBJECT_SLOT` and the `drawn` list above, whose enumeration
+            // the draw loop shares — the two agree because both read this one
+            // list, not because two filters happen to skip the same objects.
+            //
+            // The camera is not in `uniform_key`: a pure camera move changes
+            // which slots *exist* (a panned-out object frees its slot for the
+            // next drawn one) but not what any drawn slot holds — placements
+            // and colours are camera-independent — and the persistent buffer
+            // still holds last frame's writes. So an orbit rewrites nothing
+            // here, which is exactly what `PERF-1` bought; the slot each drawn
+            // object lands on may shift, and the value it reads there is the
+            // same one any earlier tenant with the same placement left.
+            for (position, (_, placement, color)) in drawn.iter().enumerate() {
+                // Already a render-space placement; see the module header. The
+                // colour rode along in `drawn` from the same object, so the
+                // two cannot come from different tenants of one slot.
                 let slot = (position as u64 + FIRST_OBJECT_SLOT) * self.object_stride;
                 self.frame_upload_bytes += std::mem::size_of::<ObjectData>() as u64;
                 self.queue.write_buffer(
                     &self.object_buffer,
                     slot,
                     bytemuck::bytes_of(&ObjectData::new(
-                        object.placement.matrix(),
+                        placement.matrix(),
                         // Already linear: `DisplayMirror` converted it from the
                         // element's sRGB bytes (`2.3`, D51), so nothing here decodes
                         // a colour space.
-                        object.display.color(),
+                        *color,
                     )),
                 );
             }
@@ -921,9 +996,12 @@ impl Renderer {
 
             // Opaque solids first so the blended grid can depth-test against them.
             pass.set_pipeline(&self.mesh_pipeline);
-            // The same walk that wrote the uniforms above, in the same order, so
-            // `position` names the same slot in both.
-            for (position, (_, _, mesh)) in scene.draw_order().enumerate() {
+            // The same culled walk that wrote the uniforms above, enumerated
+            // the same way, so `position` names the same slot in both loops —
+            // by construction (`drawn` is one list), which is the property
+            // `draw_order`'s doc has demanded of every pair of consumers since
+            // `2.1`.
+            for (position, (mesh, _, _)) in drawn.iter().enumerate() {
                 let slot = ((position as u64 + FIRST_OBJECT_SLOT) * self.object_stride) as u32;
                 pass.set_bind_group(OBJECT_BLOCK.slot.group, &self.object_bind_group, &[slot]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
