@@ -13,7 +13,9 @@ independently rejected that shape**: it pollutes every per-task-family
 aggregate the corpus exists to produce, re-teaches agents the field
 tolerates non-board ids, and (ritual seat) hands menu sessions a second
 claim-shaped thing to park. The row format is key-value append-only
-precisely so a new key breaks nothing (`scripts/agent_stats.sh:199-205`).
+precisely so a new key breaks nothing (`scripts/agent_stats.sh` — the
+schema-2 header chapter: "a metric later does not break every existing
+row").
 
 **What done looks like.** A new schema-2-compatible key `session_kind` with
 a **closed vocabulary** (`task|eval|ideas|menu|migration|user-order`),
@@ -40,5 +42,6 @@ and TOOL-163 (the report groups by this key).
 
 **The extension it leaves room for (D12).** TOOL-165 (gate-pass-first-try)
 is the next key added by this same discipline — "adding a metric later does
-not break every existing row" is the stated design (agent_stats.sh:199-205);
+not break every existing row" is the stated design (`scripts/agent_stats.sh`
+schema-2 header chapter);
 this row is the proof of that seam and the template for the next one.

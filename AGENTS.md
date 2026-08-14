@@ -103,6 +103,28 @@ Corollaries:
   covers it there.) Do not fill a wait by claiming something else.
 - **The user decides what comes next.** Report the board and stop, even if the
   next task is obvious.
+- **Questions live OFF the claim (D90).** The seat is flat-rate: the scarce
+  resource is user attention, and a claim held through an unanswered long
+  pause blocks the board while the user is away (measured: 46.3 h of
+  claim-held question time across 316 sessions, 86.5% of it in ten). So a
+  question that can be asked is asked BEFORE `task.sh start` or AFTER
+  `land`. A mid-claim pause you expect to outlast the work so far — the
+  user going away, a decision with no deadline pressure — ENDS the session
+  instead: the answer re-opens it (the menu protocol already treats a typed
+  answer as a session instruction). Do not add mandatory confirmations
+  "because dollars are free" — the user's message budget (~1/session
+  median) cannot be purchased, and flat-rate buys zero-question autonomous
+  completion, not more questions. If long claim-held pauses become routine,
+  the recorded upgrade path is a suspended-claim state (TOOL-167), built
+  when measured parking says so — not incident count.
+- **Model choice is a recommendation, never a pin (D90).** Route by task
+  shape on wall-clock, attention and gate-pass-first-try — not on dollars,
+  which the flat-rate seat makes uniform. The passive per-model comparison
+  lives in TOOL-163's report; no imposed alternation, and no fixed gate
+  (D55's ideas-pass gate is a special case, not a precedent). A claimless
+  session on a premium model names the user's order in its first report
+  block — a premium session is a claim on the user's next decision, and the
+  record is what distinguishes user-chosen from agent-drifted.
 
 ## Ending a session
 

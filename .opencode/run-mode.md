@@ -145,6 +145,15 @@ while a menu is open, after a question, or in any other circumstance.
 question afterward. Conversely, if presenting a question, the agent MUST NOT
 sign off. These are mutually exclusive end states.
 
+**The end-of-run menu is claim-aware (D90).** A session holding a LIVE claim
+presents the Exit/Do-fixes menu only AFTER `finish` has landed (the claim is
+released at `land`); before that point it finishes its work. The measured
+reason: end-of-run menus presented with a claim live produced 3 of the 4
+overnight menu parks in the stats corpus — the question waits, the claim
+blocks the board, and the user is asleep. If a user answer is genuinely
+needed mid-claim, the AGENTS.md question-placement rule applies: the pause
+ends the session, and the typed answer re-opens it.
+
 ### After an evaluation pass
 
 Relay the report first (in full, D18 queue block included), then ask — these

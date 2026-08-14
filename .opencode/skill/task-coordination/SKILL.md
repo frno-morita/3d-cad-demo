@@ -144,6 +144,22 @@ invitation to take a second.
    silently.
 9. **Report the board to the user and stop.** Do not claim anything else.
 
+## Questions live off the claim (D90)
+
+The seat is flat-rate — user attention, not dollars, is the scarce resource,
+and a claim held through an unanswered long pause blocks the board while the
+user is away (measured: 46.3 h of claim-held question time across 316
+sessions, 86.5% of it in ten sessions). So:
+
+- A question that can be asked is asked BEFORE `start` or AFTER `land`.
+- A mid-claim pause you expect to outlast the work so far ENDS the session;
+  the user's typed answer re-opens it. Never sit on a claim through an
+  overnight question.
+- Never add mandatory confirmations "because dollars are free" — the user's
+  message budget (~1/session median) cannot be purchased.
+- If long claim-held pauses become routine, the recorded upgrade path is a
+  suspended-claim state (TOOL-167), built when measured parking says so.
+
 ## If `next` prints `NOTHING AVAILABLE` (exit 3)
 
 Everything is done, claimed, or blocked. **Do not invent work, do not take a
