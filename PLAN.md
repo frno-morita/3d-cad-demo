@@ -2724,7 +2724,7 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       is not consumed — the override shapes the pick it still waits for) and
       the message reads `Start of line [end]`; the record clears on the
       answered point, a re-ask, or Escape/Enter. The boundary wire is in
-      `wasm_api/pointer.rs#fn acquire_at` (done-row-owned, no live claim):
+      `crate-wasm/src/wasm_api/pointer.rs#fn acquire_at` (done-row-owned, no live claim):
       the session's record is re-armed into `Acquire` on **every** pointer
       event, so the preview shows the override on every move and the click
       still finds it armed. Tests pin armed/consumed/restored at both layers;

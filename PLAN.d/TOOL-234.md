@@ -9,8 +9,8 @@ lints, it does not invent design notes.
 `task.sh done`) reports 21 `frozen` findings, every one in
 `PLAN.d/TOOL-205.md` (3), `TOOL-206.md` (6), `TOOL-207.md` (1),
 `TOOL-208.md` (3), `TOOL-209.md` (2), `TOOL-210.md` (2) and `TOOL-211.md`
-(2): citations of the form `src/lib/components/CommandLine.svelte:36-43` or
-`crate/src/model/document.rs:2119-2123` — a **line number in a live
+(2): citations of the *file-colon-line* form — a component file with a line
+number or a line range after the colon — a **line number in a live
 section**, which D24 forbids because lines move and the rot is invisible.
 None of the seven rows is claimed, so the findings sit there until their
 claimers (or this row) clear them — and every agent's `done` reports them
