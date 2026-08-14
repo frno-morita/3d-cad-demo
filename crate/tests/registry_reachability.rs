@@ -979,7 +979,7 @@ const CHROME_EXTENSIONS: [&str; 3] = ["js", "svelte", "ts"];
 /// chrome adds its export and a line here naming the row that will call it.
 /// The reason is not decoration — it is the whole value of the list, because a
 /// bare name here is indistinguishable from an oversight nobody dares delete.
-const KNOWN_DARK: [DarkExport; 8] = [
+const KNOWN_DARK: [DarkExport; 10] = [
     DarkExport {
         export: "clearSelection",
         reason: "`4.1`'s deselect. No panel click or button means \"start again\" yet; \
@@ -1002,6 +1002,17 @@ const KNOWN_DARK: [DarkExport; 8] = [
         export: "gumballHitTest",
         reason: "`4.2`, with `gumballDragBegin`: the press test that decides \
                  whether a drag moves the gumball or the camera.",
+    },
+    DarkExport {
+        export: "importDem",
+        reason: "`F9d`'s one-call door at defaults. TOOL-161 wires the File \
+                 menu's Import Terrain item and the AppShell `.asc` drop route.",
+    },
+    DarkExport {
+        export: "importTerrainBytes",
+        reason: "`F9d`'s byte delivery for the `ImportTerrain` command, which \
+                 TOOL-161's File menu item submits after handing over the \
+                 picked `.asc`.",
     },
     DarkExport {
         export: "objectCount",

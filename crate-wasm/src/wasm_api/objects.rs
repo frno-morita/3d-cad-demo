@@ -86,12 +86,20 @@ use wasm_bindgen::JsCast;
 
 use crate::scene::ObjectId;
 use aurora::command::history::Snapshot;
-use aurora::command::tools::mint::mint_extrusion;
-use aurora::command::tools::{ElementOptions, Workspace};
+use aurora::command::tools::mint::{mint_extrusion, placement_on};
+use aurora::command::tools::{ElementOptions, FeatureSeq, Workspace};
 use aurora::geometry::draw::DocumentSolid;
 use aurora::geometry::seed;
+use aurora::kernel::ops::terrain::build_terrain_solid;
 use aurora::kernel::tess::{solid_bounds, RenderOrigin, TessCache};
-use aurora::model::{Element, ElementId};
+use aurora::kernel::tol::Tolerance;
+use aurora::kernel::topo::validate_solid;
+use aurora::kernel::topo::{Heightfield, SolidId, Topology};
+use aurora::model::{
+    DatumResolution, Document, Element, ElementClass, ElementId, LevelId, MapConversion,
+    VerticalDatum,
+};
+use aurora::persist::{import_dem, DemImportError, DemQuery, NodataFill};
 
 use super::app::{App, Aurora};
 use super::set_value;
@@ -291,6 +299,75 @@ export interface ImportSkip {
 }
 "#;
 
+/// The TypeScript the chrome sees for [`TerrainSummary`] (`F9d`).
+///
+/// Written out for [`OBJECT_HANDLE_TS`]'s reason and pinned the same way, with
+/// [`IMPORT_SUMMARY_TS`]'s rule one level up: **numbers and words cross; the
+/// sentence is the chrome's.** A terrain import has more to answer for than a
+/// DXF's — the datum decision is the user's own, taken against a file that
+/// cannot state its height system — so every fact that decision was made from
+/// crosses, and nothing here pre-composes the report.
+#[wasm_bindgen(typescript_custom_section)]
+const TERRAIN_SUMMARY_TS: &str = r#"
+/**
+ * What one terrain import brought in, and under which decisions: the record
+ * the chrome reports so a terrain is never silently placed, filled or
+ * datum-shifted.
+ */
+export interface TerrainSummary {
+    /**
+     * The `Site` element minted, so the chrome can name it, select it or
+     * point a later call at it. Opaque — see `ObjectHandle`.
+     */
+    readonly id: ObjectHandle;
+    /** Kept sample columns of the grid that arrived. */
+    readonly cols: number;
+    /** Kept sample rows. */
+    readonly rows: number;
+    /**
+     * Kept cell size in metres — after decimation, so the record says what
+     * the terrain *is*, not what the file happened to hold.
+     */
+    readonly cellSize: number;
+    /**
+     * Nodata cells a declared fill replaced, or `null` when the grid had
+     * none — "no holes" and "holes filled at sea level" are different facts
+     * about one terrain, and a count of zero would erase the difference.
+     */
+    readonly filledCells: number | null;
+    /**
+     * The fill elevation used, or `null` when the grid had no holes.
+     * Measured in the source's own heights, exactly as asked.
+     */
+    readonly fillElevation: number | null;
+    /**
+     * The vertical datum the import proceeded under: the `Datum=` answer,
+     * or the document's declaration, or `null` when neither side said — in
+     * which case the heights passed through undeclared and the chrome says
+     * so out loud.
+     */
+    readonly datum: string | null;
+    /**
+     * Metres added to every source height by the datum decision. `0` for
+     * both "declared the same datum" and "passed through undeclared", which
+     * are the same number and two different facts — `datum` tells them
+     * apart.
+     */
+    readonly datumOffset: number;
+    /**
+     * The base elevation the solid was sealed at, in the document's heights.
+     */
+    readonly base: number;
+    /**
+     * The map window the terrain occupies: south-west and north-east
+     * corners in the grid's own easting/northing — the document's CRS when
+     * one is declared. Flat `[x0, y0, x1, y1]`, for `ObjectSummary.extent`'s
+     * reason: which unit to show, and to how many decimals, is the chrome's.
+     */
+    readonly window: Float64Array;
+}
+"#;
+
 #[wasm_bindgen]
 extern "C" {
     /// An [`ObjectId`] as JavaScript sees it: `{index, generation}`.
@@ -316,6 +393,58 @@ extern "C" {
     /// that lives for a single statement.
     #[wasm_bindgen(typescript_type = "ImportSummary")]
     pub type ImportSummary;
+
+    /// What one terrain import brought in (`F9d`): the element's handle, the
+    /// kept grid's shape, the fill and datum decisions, and the map window.
+    ///
+    /// A plain object for [`ImportSummary`]'s reason.
+    #[wasm_bindgen(typescript_type = "TerrainSummary")]
+    pub type TerrainSummary;
+}
+
+impl TerrainSummary {
+    /// Build the record from what the pipeline established. A helper rather
+    /// than a `From`, for `ObjectSummary::new`'s reason: the summary composes
+    /// values that have no reason to be a tuple anywhere else in the crate.
+    fn from_outcome(id: ObjectHandle, outcome: &TerrainOutcome) -> Self {
+        let summary = js_sys::Object::new();
+        set_value(&summary, "id", &id);
+        set_u32(&summary, "cols", saturating_u32(outcome.kept.0));
+        set_u32(&summary, "rows", saturating_u32(outcome.kept.1));
+        set_value(&summary, "cellSize", &JsValue::from_f64(outcome.kept.2));
+        match outcome.filled {
+            Some((cells, elevation)) => {
+                set_u32(&summary, "filledCells", saturating_u32(cells));
+                set_value(&summary, "fillElevation", &JsValue::from_f64(elevation));
+            }
+            // `null`s, for `ImportSummary::new`'s `unit` reason: "no holes"
+            // is an answer, and a missing key reads as one only until
+            // something iterates the object.
+            None => {
+                set_value(&summary, "filledCells", &JsValue::NULL);
+                set_value(&summary, "fillElevation", &JsValue::NULL);
+            }
+        }
+        match &outcome.datum {
+            Some(datum) => set_value(&summary, "datum", &JsValue::from_str(datum)),
+            // `null` for the same reason, one stronger: an undeclared datum
+            // is the case the record exists to say out loud, and `undefined`
+            // and `null` must not be two ways the chrome can miss it.
+            None => set_value(&summary, "datum", &JsValue::NULL),
+        }
+        set_value(
+            &summary,
+            "datumOffset",
+            &JsValue::from_f64(outcome.datum_offset),
+        );
+        set_value(&summary, "base", &JsValue::from_f64(outcome.base));
+        set_value(
+            &summary,
+            "window",
+            &js_sys::Float64Array::from(&outcome.window[..]),
+        );
+        summary.unchecked_into()
+    }
 }
 
 impl From<ObjectId> for ObjectHandle {
@@ -412,6 +541,20 @@ impl ImportSummary {
     }
 }
 
+impl TerrainSummary {
+    /// Build the record of one terrain import (`F9d`), from what the pipeline
+    /// established plus the object the adoption drew.
+    ///
+    /// The record crosses with every fact the import's decisions were made
+    /// from — the kept grid's shape, the fill, the datum, the offset, the
+    /// base, the window — because the chrome, not this side, composes the
+    /// sentence the user reads (see [`TERRAIN_SUMMARY_TS`]). Counts saturate
+    /// for [`ImportSummary::new`]'s reason.
+    pub(super) fn new(id: ObjectHandle, outcome: &TerrainOutcome) -> Self {
+        Self::from_outcome(id, outcome)
+    }
+}
+
 /// A count as the `u32` [`set_u32`] carries, saturating rather than wrapping.
 fn saturating_u32(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
@@ -449,6 +592,278 @@ fn get_u32(object: &JsValue, key: &str) -> Option<u32> {
 pub(super) fn handle_parts(handle: &ObjectHandle) -> Option<(u32, u32)> {
     let handle: &JsValue = handle.as_ref();
     Some((get_u32(handle, "index")?, get_u32(handle, "generation")?))
+}
+
+// ---------------------------------------------------------------------------
+// Terrain import (`F9d`)
+//
+// The user-facing whole of the terrain pipeline: F9b reads the bytes, F9c's
+// rule resolves the datum, TOOL-140 places the window, TOOL-137 builds the
+// solid, and this seam mints the `Site` element and its record. The pure core
+// — everything up to the adoption scan — is one free function over the four
+// fields involved, so the command-line flow and the `importDem` export share
+// it rather than each wiring the pipeline to a borrow of the whole `App`.
+// ---------------------------------------------------------------------------
+
+/// The decisions one terrain import is made under, already resolved against
+/// the document — the flow's scratch, which the command fills from its
+/// prompts and options and the `importDem` export fills with defaults.
+///
+/// A struct rather than six parameters, because the command collects these
+/// one prompt at a time and the export sets none of them: two call sites with
+/// six arguments is where a `0.0` and a `None` trade places silently.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TerrainImport {
+    /// The map window to import, `(min, max)` in the grid's own
+    /// easting/northing. `None` is the whole grid.
+    pub window: Option<(glam::DVec2, glam::DVec2)>,
+    /// The decimation stride. `None` is full resolution.
+    pub stride: Option<usize>,
+    /// The source's vertical datum, as declared by the user (`Datum=RH2000`)
+    /// — an `.asc` carries none, so the file never answers this itself.
+    /// `None` leaves the resolution to the document's own declaration.
+    pub datum: Option<VerticalDatum>,
+    /// The base elevation the solid seals at, in **source** heights (what a
+    /// surveyor reading the DEM's own numbers would type). `None` seals a
+    /// metre under the grid's lowest sample.
+    pub base: Option<f64>,
+    /// The fill for nodata holes. `None` is sea level over water — the
+    /// Stockholm coastal case, and the one fill that needs no asking.
+    pub fill: Option<NodataFill>,
+}
+
+/// What [`import_terrain_core`] established and the caller still needs: the
+/// minted solid, and every fact the import record is built from.
+pub(super) struct TerrainOutcome {
+    /// The solid the `Site` element carries — the caller finds the drawn
+    /// object from it after adoption.
+    pub solid: SolidId,
+    /// Kept grid shape, `(cols, rows)`, and cell size after decimation.
+    pub kept: (usize, usize, f64),
+    /// The fill applied: `(cells, elevation)`, or `None` when the grid had
+    /// no holes.
+    pub filled: Option<(usize, f64)>,
+    /// The datum the import proceeded under — the user's declaration, else
+    /// the document's — or `None` when neither side said, which the record
+    /// states out loud.
+    pub datum: Option<String>,
+    /// Metres added to each source height by the datum decision.
+    pub datum_offset: f64,
+    /// The base the solid sealed at, in model heights.
+    pub base: f64,
+    /// The map window the terrain occupies: `[x0, y0, x1, y1]` in the grid's
+    /// own easting/northing.
+    pub window: [f64; 4],
+}
+
+/// Why a terrain import could not complete. Strings, because every consumer
+/// is one call away from a JavaScript `Error` or a prompt sentence — the
+/// typed refusals live one layer down ([`DemImportError`],
+/// [`TerrainError`](aurora::kernel::ops::terrain::TerrainError),
+/// [`DatumResolution`]) and their `Display`s are written for exactly this.
+pub(super) type TerrainRefusal = String;
+
+/// Run the whole terrain pipeline up to the adoption scan, against the four
+/// fields of `App` it touches.
+///
+/// Free-standing so `App::import_terrain` and the `ImportTerrain` command's
+/// placement share it: the command collects its answers, then both routes
+/// take the same parse, the same datum rule, the same builder and the same
+/// gate. Refuses with the whole state untouched: the parse, the origin
+/// policy, the datum resolution and the solid's validation all complete
+/// before the document is written, and a solid that fails the gate is removed
+/// from the topology it never joined the document through.
+///
+/// The z placement follows the horizontal one TOOL-140 settled: map metres
+/// are model metres. A georeferenced document's terrain lands at
+/// `source + datum offset − orthogonal height`, so a site surveyed at 43 m
+/// over a document origin at 42.5 m lands at z 0.5; an ungeoreferenced one
+/// re-anchors to the window and keeps the source heights verbatim — they are
+/// the only heights the document has.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn import_terrain_core(
+    document: &mut Document,
+    topology: &mut Topology,
+    features: &mut FeatureSeq,
+    tol: Tolerance,
+    bytes: &[u8],
+    import: &TerrainImport,
+) -> Result<TerrainOutcome, TerrainRefusal> {
+    // 1. F9b's reader: the bytes become a grid, windowed and decimated
+    //    during the scan so the full county never exists in memory.
+    let query = DemQuery {
+        window: import.window,
+        stride: import.stride,
+    };
+    let grid = import_dem(bytes, &query).map_err(|error: DemImportError| error.to_string())?;
+
+    // 2. TOOL-140's origin policy: the georef's position when there is one,
+    //    the window's own corner when there is not, and a typed refusal when
+    //    the placed window leaves the D8 band.
+    let georef = document.georef();
+    let document_origin = georef.map(|map| glam::DVec2::new(map.eastings(), map.northings()));
+    let model_origin = grid
+        .resolve_model_origin(document_origin)
+        .map_err(|error: DemImportError| error.to_string())?;
+
+    // 3. F9c's datum rule, against the document's declaration and the one
+    //    the user gave for this file. No georef is no authority at all, so
+    //    the import proceeds undeclared — surfaced, never guessed.
+    let resolution = match georef {
+        Some(map) => map.resolve_vertical_datum(import.datum.as_ref()),
+        None => DatumResolution::Undeclared {
+            document: None,
+            source: import.datum.clone(),
+        },
+    };
+    if let DatumResolution::Refused { .. } = resolution {
+        return Err(format!(
+            "{resolution}; declare the source datum with Datum=<name> so the two can be resolved"
+        ));
+    }
+    let datum_offset = resolution.offset().unwrap_or(0.0);
+    let datum = import
+        .datum
+        .as_ref()
+        .map(VerticalDatum::name)
+        .or_else(|| {
+            georef
+                .and_then(MapConversion::vertical_datum)
+                .map(VerticalDatum::name)
+        })
+        .map(str::to_owned);
+
+    // The kept facts, read before the grid is moved into the heightfield:
+    // the record reports what the terrain *is*, and a window that clipped
+    // the grid reports the grid's own extent, never the requested bbox.
+    let header = *grid.header();
+    let kept = (
+        header.dimensions().0,
+        header.dimensions().1,
+        header.cell_size(),
+    );
+    let sw = header.origin();
+    let ne = header.extent_ne();
+    let window = [sw.x, sw.y, ne.x, ne.y];
+    let holes = grid.nodata_count();
+    let lowest = grid.elevations().iter().flatten().copied().reduce(f64::min);
+
+    // 4. The nodata fill, declared or defaulted — never silent either way:
+    //    the record carries the count and the elevation.
+    let fill = import.fill.unwrap_or(NodataFill::Constant(0.0));
+    let fill_elevation = match fill {
+        NodataFill::Constant(v) => Some(v),
+        NodataFill::LowestMeasured => lowest,
+    };
+    let surface = grid
+        .into_heightfield(model_origin, fill)
+        .map_err(|error: DemImportError| error.to_string())?;
+
+    // 5. TOOL-137's builder over F9a's surface. The boundary is the grid's
+    //    own parameter box, so every corner sits on a measured sample and
+    //    every chord runs along the interpolant's own rows.
+    let (cols, rows) = surface.dimensions();
+    let width = (cols - 1) as f64 * header.cell_size();
+    let depth = (rows - 1) as f64 * header.cell_size();
+    let boundary = [
+        glam::DVec2::new(0.0, 0.0),
+        glam::DVec2::new(width, 0.0),
+        glam::DVec2::new(width, depth),
+        glam::DVec2::new(0.0, depth),
+    ];
+    // Heights become model heights here: the datum offset is F9c's, and the
+    // orthogonal height is where the georef puts the model origin — an
+    // ungeoreferenced document has neither, so the source heights stand.
+    let z_shift = datum_offset - georef.map_or(0.0, MapConversion::orthogonal_height);
+    let base = match import.base {
+        Some(base) => base + z_shift,
+        None => lowest.unwrap_or(0.0) + z_shift - 1.0,
+    };
+    let feature = features.issue();
+    let solid = build_terrain_solid(
+        topology,
+        &shift_heightfield(surface, z_shift),
+        &boundary,
+        Some(base),
+        feature,
+        &tol,
+    )
+    .map_err(|error| error.to_string())?;
+
+    // The gate every solid passes, `add_solid`'s rule: a defective B-rep is
+    // removed again rather than drawn, and the refusal names the count.
+    let defects = validate_solid(topology, solid, &tol);
+    if !defects.is_empty() {
+        topology.remove_solid(solid);
+        return Err(format!(
+            "the terrain solid did not validate ({} defect(s)); nothing was imported",
+            defects.len()
+        ));
+    }
+
+    // 6. The element: `Site`, authored (D88), levelled like any minted
+    //    element, its placement the D49 rule applied to the terrain's base.
+    let element = document.add_element(ElementClass::Site);
+    let level = level_below(document, base);
+    document.assign_level(element, level);
+    let placement = placement_on(document, level);
+    let wired = document.element_mut(element).is_some_and(|element| {
+        element.set_placement(placement);
+        element.set_solid(Some(solid)).is_ok()
+    });
+    debug_assert!(
+        wired,
+        "add_element just issued this id and mints an Authored element"
+    );
+
+    Ok(TerrainOutcome {
+        solid,
+        kept,
+        filled: match (holes, fill_elevation) {
+            (0, _) => None,
+            (cells, Some(elevation)) => Some((cells, elevation)),
+            // Unreachable: holes with no fill would have refused inside
+            // `into_heightfield` as `NodataUnresolved`.
+            (cells, None) => {
+                debug_assert!(false, "{cells} hole(s) survived the fill");
+                None
+            }
+        },
+        datum,
+        datum_offset,
+        base,
+        window,
+    })
+}
+
+/// `surface` with every elevation moved by `z_shift` — the datum offset and
+/// the document origin's height, applied before the solid is built so the
+/// builder, the validator and the tessellator all see model heights.
+///
+/// Rebuilt through [`Heightfield::new`], which re-checks finiteness: a shift
+/// that could produce a non-finite sample (a datum offset of 1e308) is a
+/// refusal here rather than a poisoned mesh. The horizontal placement is the
+/// surface's own, untouched — map metres are model metres, per TOOL-140.
+fn shift_heightfield(surface: Heightfield, z_shift: f64) -> Heightfield {
+    let (dx, dy) = surface.spacing();
+    let (cols, rows) = surface.dimensions();
+    let origin = surface.origin();
+    let z: Vec<f64> = surface.elevations().iter().map(|z| z + z_shift).collect();
+    Heightfield::new(origin, dx, dy, cols, rows, z).unwrap_or(surface)
+}
+
+/// The level whose datum is at or below `elevation`, for `mint_extrusion`'s
+/// rule — a terrain seals under the ground, so it belongs to the level its
+/// *base* sits on, and ties go to the level itself.
+fn level_below(document: &Document, elevation: f64) -> Option<LevelId> {
+    if !elevation.is_finite() {
+        return None;
+    }
+    document
+        .levels()
+        .filter(|(_, level)| level.elevation() <= elevation)
+        .max_by(|(_, a), (_, b)| a.compare_by_elevation(b))
+        .map(|(id, _)| id)
 }
 
 impl App {
@@ -523,6 +938,49 @@ impl App {
                 })
             })
             .map(|entry| entry.element)
+    }
+
+    /// Run one terrain import to completion: the pipeline, one undo record,
+    /// the adoption scan, and the record the chrome shows.
+    ///
+    /// The wiring [`Aurora::add_solid`] documents for the boundary's other
+    /// mint: [`import_terrain_core`] does the work against the four fields
+    /// involved, then one [`History::push`] — taken after the change, which
+    /// is the primitive's contract — makes the whole import one undo step,
+    /// and the adoption scan draws the new element by the same rule as every
+    /// other. The command-line flow (`ImportTerrain`, `F9d`) calls this same
+    /// method after collecting its answers, so the two routes cannot drift.
+    ///
+    /// The object the record names is found by [`SolidId`] after the scan,
+    /// for `add_solid`'s reason: `sync_scene` drops a solid it cannot
+    /// tessellate, and a comparison of two lengths could not tell "this one
+    /// failed" from "an unrelated one did".
+    pub(super) fn import_terrain(
+        &mut self,
+        bytes: &[u8],
+        import: &TerrainImport,
+    ) -> Result<(TerrainSummary, TerrainOutcome), TerrainRefusal> {
+        let tol = self.tol;
+        let outcome = import_terrain_core(
+            &mut self.state.document,
+            &mut self.state.topology,
+            &mut self.features,
+            tol,
+            bytes,
+            import,
+        )?;
+        self.history.push(&self.state);
+        self.adopt_document_solids();
+        let object = self
+            .solids
+            .iter()
+            .find(|entry| entry.solid == outcome.solid)
+            .and_then(|entry| entry.object)
+            .ok_or_else(|| {
+                "the terrain validated but did not tessellate; nothing is drawn".to_owned()
+            })?;
+        let summary = TerrainSummary::new(object.into(), &outcome);
+        Ok((summary, outcome))
     }
 
     /// What the document calls one solid: its element's name, or that element's
@@ -921,10 +1379,56 @@ impl Aurora {
         changed
     }
 
+    /// Import `bytes` as a DEM, minting one `Site` element whose solid is the
+    /// terrain the grid carries (`F9d`).
+    ///
+    /// **The user-facing whole of the terrain pipeline.** F9b reads the bytes,
+    /// TOOL-140 places the window (the georef's position, or the window's own
+    /// corner), F9c's rule resolves the datum — a mismatch throws, both datums
+    /// named — F9a's surface takes the grid with its nodata filled (sea level
+    /// by default), and TOOL-137 builds the solid, which `validate_solid`
+    /// gates exactly as [`Aurora::add_solid`] gates an extrusion. The element
+    /// mints as [`ElementClass::Site`] with
+    /// [`Provenance::Authored`](aurora::model::Provenance::Authored) — D88
+    /// settled the provenance question: the user owns the geometry directly,
+    /// and the D25 story lives in the record below, not in a third door.
+    ///
+    /// **What comes back is the record** ([`TerrainSummary`]): the element's
+    /// handle, the kept grid's shape, the fill count and elevation, the datum
+    /// the import proceeded under (`null` when neither the caller nor the
+    /// document declared one — the chrome says so out loud), the offset
+    /// applied, the base the solid sealed at, and the map window in the
+    /// grid's own easting/northing.
+    ///
+    /// Every refusal throws a JavaScript `Error` carrying the refusal's own
+    /// text — an unreadable file, a datum mismatch, a window outside the D8
+    /// domain, a boundary the terrain builder cannot stand behind — and
+    /// leaves the document untouched: the parse, the placement and the
+    /// validation all resolve before the topology's change joins the
+    /// document. Refused while a command is running, for
+    /// [`App::refuse_while_running`]'s reason. One undo record for the whole
+    /// import, the rule PERSISTENCE.md §6.5 states for importers.
+    ///
+    /// The whole grid at full resolution, sea-level fill, one metre of pad:
+    /// the command-line flow (`ImportTerrain`) is the route that asks the
+    /// questions — a window, a stride, a datum, a base — and it arrives
+    /// through the same [`App::import_terrain`], so the two doors cannot
+    /// drift. An options argument is the room D12 leaves here (a caller that
+    /// already knows the window passes it rather than growing a second
+    /// import), and it is deliberately not built: no caller has it today.
+    #[wasm_bindgen(js_name = importDem)]
+    pub fn import_dem(&self, bytes: &[u8]) -> Result<TerrainSummary, JsValue> {
+        let mut app = self.inner.borrow_mut();
+        app.refuse_while_running().map_err(super::js_error)?;
+        app.import_terrain(bytes, &TerrainImport::default())
+            .map(|(summary, _)| summary)
+            .map_err(super::js_error)
+    }
+
     /// Sweep `footprint` vertically by `height`, put the result in the document
     /// as one typed element, and draw it.
     ///
-    /// **The same minting path the drawing tools take** — [`mint_extrusion`],
+    /// **The same minting path the drawing tools take** — [`mint_extrusion`]
     /// which is `F4c`'s whole content: extrude, validate (and remove the solid
     /// again on defects), classify by `D50`'s heuristic unless `options` says
     /// otherwise, resolve the level and its D49 placement, and add an

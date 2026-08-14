@@ -1,4 +1,4 @@
-### F9d — Terrain import commands and wasm API (the user-facing whole)
+### F9d — Terrain import commands and wasm API (the user-facing whole) … done 2026-08-14
 
 **Evidence.** The user asked (2026-08-13) for ground elevation of a real area
 "in the model". Everything under this row — F9a kernel, F9b importer, F9c

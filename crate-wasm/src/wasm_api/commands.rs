@@ -94,10 +94,14 @@ use aurora::kernel::topo::SolidId;
 use aurora::model::{
     Document, DrawnCurveId, ElementId, Level, MapConversion, ProjectedCrs, Unit, VerticalDatum,
 };
+use aurora::persist::NodataFill;
 
 use super::app::{App, Aurora};
 use super::mirrors::{PromptKey, PromptState};
+use super::objects::{TerrainImport, TerrainOutcome};
 use super::pointer::SelectOp;
+
+use glam::DVec3;
 
 /// Every solid the document's elements reference, as a set.
 ///
@@ -153,9 +157,45 @@ impl SiteScratch {
     }
 }
 
+/// The bytes and grid facts a running `ImportTerrain` is holding between its
+/// first answer and its placement (`F9d`).
+///
+/// **A thread-local rather than an `App` field, for [`Before`]'s precedent one
+/// struct down:** `App` lives in `wasm_api/app.rs`, which this row does not
+/// own, and `commands.rs` is exactly where `Before` — the other "state the
+/// command layer alone reads" — was put for the same reason. One command runs
+/// at a time (the session is modal), so a single cell is the whole of the
+/// contention story; an Escape drops the command and `ask_import_terrain`
+/// overwrites the cell on the next start, so no path carries one run's bytes
+/// into the next.
+///
+/// Not in the session, for [`SiteScratch`]'s reason: the session is the parser
+/// and the prompt, and bytes it was never asked to remember are not its
+/// business. Not a `Vec<u8>` field beside `site_scratch` on `App` either — a
+/// Stockholm window is megabytes, and the app's own struct is not where a
+/// command parks a file.
+struct TerrainScratch {
+    /// The DEM bytes the chrome read, consumed by the placement.
+    bytes: Vec<u8>,
+    /// The grid's declared south-west corner and far edge, shown so the user
+    /// places a `Window=` against the file's own numbers rather than a guess.
+    sw: (f64, f64),
+    /// See `sw`.
+    ne: (f64, f64),
+    /// The full-resolution sample counts, for the stride question's message.
+    dims: (usize, usize),
+    /// The window corners picked so far, model points — empty until the first
+    /// pick, one entry until the second, which places.
+    corners: Vec<DVec3>,
+}
+
+thread_local! {
+    /// The one running import's scratch — see [`TerrainScratch`].
+    static TERRAIN_SCRATCH: std::cell::RefCell<Option<TerrainScratch>> = const { std::cell::RefCell::new(None) };
+}
+
 /// What the app knew before an event reached the runner, and cannot work out
 /// again afterwards.
-///
 /// **Two facts, and `4.6` is what made both load-bearing.** Until a command
 /// could *replace* geometry, every completed command either added solids or
 /// removed them through [`App::delete_selection`], which takes this same
@@ -206,6 +246,37 @@ fn format_length(metres: f64, unit: Unit) -> String {
     let text = format!("{value:.3}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     format!("{text} {}", unit.abbreviation())
+}
+
+/// The sentence one completed `ImportTerrain` owes the user (`F9d`): what
+/// arrived, under which datum decision, and what was filled.
+///
+/// Composed here rather than in Rust's core for `format_length`'s reason one
+/// paragraph up: the chrome's file notice composes its own from the same
+/// facts, and a pre-composed string crossing the boundary would be a second
+/// copy of the sentence. The command's reader is someone who just typed
+/// answers, so the message answers those answers back — the kept grid, the
+/// datum it ran under (said out loud when undeclared), the fill, and where
+/// the terrain sits.
+fn terrain_report(outcome: &TerrainOutcome) -> String {
+    let datum = match &outcome.datum {
+        Some(datum) if outcome.datum_offset != 0.0 => {
+            format!(
+                "datum {datum}, heights shifted {:+.3} m",
+                outcome.datum_offset
+            )
+        }
+        Some(datum) => format!("datum {datum}"),
+        None => "no vertical datum declared — heights passed through as-is".to_owned(),
+    };
+    let filled = match outcome.filled {
+        Some((cells, elevation)) => format!(", {cells} nodata cell(s) filled at {elevation:.3} m"),
+        None => String::new(),
+    };
+    format!(
+        "terrain imported: {} × {} samples at {:.3} m, {datum}{filled}, base {:.3} m",
+        outcome.kept.0, outcome.kept.1, outcome.kept.2, outcome.base
+    )
 }
 
 /// The canonical name of the one command the **app itself** performs.
@@ -315,6 +386,47 @@ const CLEAR: &str = "Clear";
 /// scale question keeps the grid at 1×.
 const SKIP: &str = "Skip";
 
+/// The terrain-import command (`F9d`): the command-line door into
+/// [`App::import_terrain`], for a user whose DEM is already at hand.
+///
+/// A constant for [`DELETE`]'s reason, and a *prompting* one like
+/// [`SITE_LOCATION`]: the command asks for the file's bytes (the chrome reads
+/// them off disk; no path crosses), then routes the answers back here, so the
+/// name is matched in three places rather than one.
+const IMPORT_TERRAIN: &str = "ImportTerrain";
+
+/// `ImportTerrain`'s datum option (`F9d`): what the file's heights are
+/// measured from, e.g. `Datum=RH2000`. An `.asc` carries no datum, so the
+/// user is the only source — an option for [`CRS`]'s reason, with the same
+/// three states [`App::site_location_datum`] reads: a name, an unset option
+/// (carry the document's declaration), and a bare `Datum=` (declare nothing).
+const TERRAIN_DATUM: &str = "Datum";
+
+/// `ImportTerrain`'s base option (`F9d`): the elevation the terrain solid
+/// seals at, **in the file's own heights** — what a surveyor reading the
+/// DEM's numbers would type. Unset seals a metre under the lowest sample.
+const BASE: &str = "Base";
+
+/// `ImportTerrain`'s fill option (`F9d`): what a nodata hole becomes.
+/// `Fill=0` fills at that elevation; `Fill=Lowest` fills from the grid's own
+/// lowest measured sample. Unset is sea level — the Stockholm coastal case.
+const FILL: &str = "Fill";
+
+/// `ImportTerrain`'s stride option (`F9d`): the decimation factor,
+/// `Stride=5` keeping one averaged sample per 5 × 5 block. Unset is full
+/// resolution.
+const STRIDE: &str = "Stride";
+
+/// `ImportTerrain`'s window option (`F9d`): the map bbox to import,
+/// `Window=658000,6582000,658400,658400` as the file's own easting/northing —
+/// the numbers its header reports. Unset is the whole grid.
+const WINDOW: &str = "Window";
+
+/// The keyword that takes the whole grid at `ImportTerrain`'s first prompt
+/// (`F9d`). The alternative the same prompt offers is two picked corners, so
+/// the word names what neither a corner nor a number can.
+const ALL: &str = "All";
+
 /// The application's one [`Registry`], and the [`ToolRunner`] that drives the
 /// tools in it.
 ///
@@ -423,6 +535,17 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // free text for `Name=`'s reason: the CRS (`Crs=EPSG:25832`) and,
         // since TOOL-138, the vertical datum (`Datum=RH2000`).
         CommandSpec::new(SITE_LOCATION).option(CRS).option(DATUM),
+        // `F9d`. No alias: `Im` resolves it by unique prefix, and the D12
+        // argument is `SiteLocation`'s. Five options: the datum (`Datum=`),
+        // free text for `Crs=`'s reason, and four numbers — the base and the
+        // window come in the document's display unit like any typed length
+        // (`1.7`), the stride is a count.
+        CommandSpec::new(IMPORT_TERRAIN)
+            .option(TERRAIN_DATUM)
+            .option(BASE)
+            .option(FILL)
+            .option(STRIDE)
+            .option(WINDOW),
     ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
@@ -784,6 +907,15 @@ impl App {
                 let value = *value;
                 self.answer_site_location(value)
             }
+            // The whole grid, or the `Window=` bbox: one keyword on the first
+            // prompt, and no other keyword rides this command.
+            (Reply::Answered(Answer::Keyword(_)), Some(IMPORT_TERRAIN)) => {
+                self.place_import_terrain()
+            }
+            (Reply::Answered(Answer::Point(point)), Some(IMPORT_TERRAIN)) => {
+                let corner = *point;
+                self.answer_import_terrain_window(corner)
+            }
             _ => None,
         }
     }
@@ -966,6 +1098,7 @@ impl App {
             Some(UNITS) => return self.ask_display_unit(),
             Some(LEVEL) => return self.ask_level(),
             Some(SITE_LOCATION) => return self.ask_site_location(),
+            Some(IMPORT_TERRAIN) => return self.ask_import_terrain(),
             _ => {}
         }
         self.session.finish();
@@ -1705,6 +1838,249 @@ impl App {
         }
     }
 
+    /// `ImportTerrain`, the question half (`F9d`): hold the file's bytes and
+    /// ask how much of the grid to import.
+    ///
+    /// **The command-line door into [`App::import_terrain`]**, for a user whose
+    /// DEM is already at hand — the chrome's file dialog is the other, and both
+    /// land in the same method, so the two routes cannot drift. The bytes are
+    /// delivered by [`Aurora::import_terrain_bytes`] before this runs (the
+    /// chrome read them off disk; no path crosses the boundary), and the grid's
+    /// declared extent rides in the prompt's message for `ask_level`'s reason:
+    /// a `Window=` is placed against the file's own numbers, not a guess.
+    ///
+    /// The prompt expects a **point**, with `All` as its one keyword: `All`
+    /// imports the whole grid (windowed by `Window=` when that option is set),
+    /// and two corner picks trace the window in the viewport instead. The
+    /// corners are model coordinates — the user is pointing at the ground the
+    /// building stands on — so they cross into map coordinates through the
+    /// georef, which this command therefore requires: an ungeoreferenced
+    /// document imports its whole grid, re-anchored, and the prompt says so
+    /// rather than offering corners it cannot honour.
+    fn ask_import_terrain(&mut self) -> Option<String> {
+        let held = TERRAIN_SCRATCH.with(|scratch| {
+            scratch
+                .borrow()
+                .as_ref()
+                .map(|held| (held.sw, held.ne, held.dims))
+        });
+        let Some((sw, ne, dims)) = held else {
+            // The export that delivers the bytes runs first; reaching the
+            // command without them is a programming error, not user input.
+            log::error!("aurora: ImportTerrain started with no DEM bytes held");
+            self.session.finish();
+            return Some("no terrain file was read; pick a .asc first".to_owned());
+        };
+        let georeferenced = self.state.document.is_georeferenced();
+        let message = format!(
+            "the grid covers ({:.1}, {:.1}) to ({:.1}, {:.1}) at {} × {} samples — \
+             {ALL} imports it whole{}",
+            sw.0,
+            sw.1,
+            ne.0,
+            ne.1,
+            dims.0,
+            dims.1,
+            if georeferenced {
+                ", or pick the window's first corner"
+            } else {
+                " (the document is not georeferenced, so the window re-anchors \
+                 to the model origin; pick corners is unavailable)"
+            }
+        );
+        let prompt = Prompt::new(message, Expect::Point).keyword(ALL);
+        if !self.session.ask(prompt) {
+            // Unreachable for `ask_display_unit`'s reason: `perform` runs on
+            // `Started`, so the command is active.
+            log::error!("aurora: the ImportTerrain prompt could not be asked");
+            self.session.finish();
+        }
+        None
+    }
+
+    /// `ImportTerrain`, the corner picks (`F9d`): the first corner is held and
+    /// asks for the second; the second places. Both arrive as model points and
+    /// cross into the grid's easting/northing at the placement — one
+    /// conversion, at the one place both are known.
+    fn answer_import_terrain_window(&mut self, corner: DVec3) -> Option<String> {
+        if !self.state.document.is_georeferenced() {
+            // The prompt said corners are unavailable here; a scripted or
+            // stale answer is ordinary input, refused with the reason.
+            return Some(
+                "the document is not georeferenced; answer `All` and the window re-anchors"
+                    .to_owned(),
+            );
+        }
+        let picked = TERRAIN_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let held = scratch.as_mut()?;
+            held.corners.push(corner);
+            Some(held.corners.len())
+        });
+        match picked {
+            Some(1) => {
+                let prompt = Prompt::new("Second corner of the window".to_owned(), Expect::Point);
+                if !self.session.ask(prompt) {
+                    log::error!("aurora: the ImportTerrain window prompt could not be asked");
+                    self.session.finish();
+                }
+                None
+            }
+            // The second corner: place with both.
+            Some(_) => self.place_import_terrain(),
+            // No scratch held — the bytes never arrived, which
+            // `ask_import_terrain` already refuses; a bare corner is the same
+            // refusal one prompt later.
+            None => {
+                self.session.finish();
+                Some("no terrain file was read; pick a .asc first".to_owned())
+            }
+        }
+    }
+
+    /// `ImportTerrain`, the placement (`F9d`): resolve the options, run the
+    /// pipeline, end the command, and say what came of it.
+    ///
+    /// The options resolve first, so a typo in one refuses before any byte is
+    /// parsed — `mint_extrusion`'s rule about not leaving orphans behind a
+    /// failed option, applied where the orphan would be a read. The window is
+    /// the `Window=` bbox, or the two picked corners crossed into the grid's
+    /// coordinates through the georef (model metres are map metres, per
+    /// TOOL-140's horizontal rule); `Base=`, `Stride=` and `Fill=` arrive in
+    /// the units their questions state, and `Datum=` reads exactly like
+    /// [`App::site_location_datum`], the seam TOOL-138 shaped for this reuse.
+    fn place_import_terrain(&mut self) -> Option<String> {
+        let import = match self.terrain_import_options() {
+            Ok(import) => import,
+            Err(refusal) => {
+                self.session.finish();
+                TERRAIN_SCRATCH.with(|scratch| *scratch.borrow_mut() = None);
+                return Some(refusal);
+            }
+        };
+        let held = TERRAIN_SCRATCH.with(|scratch| scratch.borrow_mut().take());
+        let Some(held) = held else {
+            log::error!("aurora: ImportTerrain placed with no DEM bytes held");
+            self.session.finish();
+            return Some("no terrain file was read; pick a .asc first".to_owned());
+        };
+        let mut import = import;
+        // Two picked corners override nothing: `Window=` and a pick both
+        // answer "how much of the grid", and the option wins because it is
+        // the one the user typed last — the same last-write-wins rule `Name=`
+        // follows through a `Level` run.
+        if import.window.is_none() && held.corners.len() == 2 {
+            import.window = self.state.document.georef().map(|map| {
+                let a = map.map_from_model(held.corners[0]);
+                let b = map.map_from_model(held.corners[1]);
+                (
+                    glam::DVec2::new(a.x.min(b.x), a.y.min(b.y)),
+                    glam::DVec2::new(a.x.max(b.x), a.y.max(b.y)),
+                )
+            });
+        }
+        let result = self.import_terrain(&held.bytes, &import);
+        self.session.finish();
+        match result {
+            Ok((_, outcome)) => Some(terrain_report(&outcome)),
+            Err(refusal) => Some(refusal),
+        }
+    }
+
+    /// The options one `ImportTerrain` run resolves, each in the units its
+    /// option states. A refusal names the option and stops before any work —
+    /// `create_level`'s pattern of refusing at the prompt rather than after
+    /// the fact.
+    fn terrain_import_options(&self) -> Result<TerrainImport, String> {
+        let unit = self.state.document.display_unit();
+        let datum = match self.session.option(TERRAIN_DATUM) {
+            Some(Some(typed)) if !typed.trim().is_empty() => {
+                Some(VerticalDatum::named(typed.trim()))
+            }
+            // A bare `Datum=` declares nothing, lifting the document's own
+            // declaration for this import — `site_location_datum`'s rule,
+            // reused because the option was shaped for exactly this (TOOL-138).
+            Some(_) => None,
+            None => self
+                .state
+                .document
+                .georef()
+                .and_then(|map| map.vertical_datum().cloned()),
+        };
+        let base = match self.session.option(BASE) {
+            Some(Some(typed)) => {
+                let typed = typed.trim();
+                let magnitude: f64 = typed
+                    .parse()
+                    .map_err(|_| format!("{BASE}= expects a number, got `{typed}`"))?;
+                Some(unit.convert_to_metres(magnitude, 1))
+            }
+            Some(None) => None,
+            None => None,
+        };
+        let stride = match self.session.option(STRIDE) {
+            Some(Some(typed)) => {
+                let stride: usize = typed
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{STRIDE}= expects a positive count, got `{typed}`"))?;
+                if stride == 0 {
+                    return Err(format!("{STRIDE}=0 keeps no samples"));
+                }
+                (stride > 1).then_some(stride)
+            }
+            Some(None) => None,
+            None => None,
+        };
+        let fill = match self.session.option(FILL) {
+            Some(Some(typed)) => {
+                let typed = typed.trim();
+                if typed.eq_ignore_ascii_case("lowest") {
+                    Some(NodataFill::LowestMeasured)
+                } else {
+                    let magnitude: f64 = typed.parse().map_err(|_| {
+                        format!("{FILL}= expects an elevation or `Lowest`, got `{typed}`")
+                    })?;
+                    Some(NodataFill::Constant(unit.convert_to_metres(magnitude, 1)))
+                }
+            }
+            Some(None) => None,
+            None => None,
+        };
+        let window = match self.session.option(WINDOW) {
+            Some(Some(typed)) => {
+                let numbers: Vec<f64> = typed
+                    .split(',')
+                    .map(|part| {
+                        part.trim()
+                            .parse::<f64>()
+                            .map(|magnitude| unit.convert_to_metres(magnitude, 1))
+                            .map_err(|_| format!("{WINDOW}= expects four numbers, got `{typed}`"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                let [x0, y0, x1, y1] = numbers[..] else {
+                    return Err(format!(
+                        "{WINDOW}= expects four numbers (x0,y0,x1,y1), got {}",
+                        numbers.len()
+                    ));
+                };
+                Some((
+                    glam::DVec2::new(x0.min(x1), y0.min(y1)),
+                    glam::DVec2::new(x0.max(x1), y0.max(y1)),
+                ))
+            }
+            Some(None) => None,
+            None => None,
+        };
+        Ok(TerrainImport {
+            window,
+            stride,
+            datum,
+            base,
+            fill,
+        })
+    }
+
     /// `SelAll`: select everything the document draws — every object and every
     /// curve (`2.5`, and the refusal it shipped with is spent by `2.12`).
     ///
@@ -1853,6 +2229,49 @@ impl Aurora {
             .filter_map(|id| document.level(id))
             .map(|level| LevelSummary::new(level.name(), level.elevation()))
             .collect()
+    }
+
+    /// Deliver a DEM's bytes for an `ImportTerrain` command to consume
+    /// (`F9d`): the chrome read the file off disk, and no path crosses.
+    ///
+    /// **The bytes arrive before the command starts, not after it asks.** A
+    /// prompt cannot carry a file — [`Expect`] offers a point, a length or a
+    /// keyword — so the chrome hands the bytes over first (this call), then
+    /// submits `ImportTerrain` as an ordinary line, and the command's first
+    /// prompt finds them waiting in [`TERRAIN_SCRATCH`]. The grid's header is
+    /// read here, once, so the prompt can state the file's own extent — the
+    /// numbers a `Window=` is placed against — and a file that does not parse
+    /// is refused at this door, with the parser's own words, before any
+    /// command has run.
+    ///
+    /// Returns `false` with the reason logged when the bytes name no DEM this
+    /// build reads; the chrome shows that sentence and submits nothing.
+    /// `true` means the scratch is parked and the command may be submitted.
+    /// Bytes arriving while a command runs replace nothing — a mid-flight
+    /// import is cancelled first, which is the same door Escape takes.
+    #[wasm_bindgen(js_name = importTerrainBytes)]
+    pub fn import_terrain_bytes(&self, bytes: &[u8]) -> bool {
+        let parsed = aurora::persist::import_dem(bytes, &aurora::persist::DemQuery::default());
+        let grid = match parsed {
+            Ok(grid) => grid,
+            Err(error) => {
+                log::warn!("aurora: the terrain file could not be read: {error}");
+                return false;
+            }
+        };
+        let header = grid.header();
+        let sw = header.origin();
+        let ne = header.extent_ne();
+        TERRAIN_SCRATCH.with(|scratch| {
+            *scratch.borrow_mut() = Some(TerrainScratch {
+                bytes: bytes.to_vec(),
+                sw: (sw.x, sw.y),
+                ne: (ne.x, ne.y),
+                dims: header.dimensions(),
+                corners: Vec::new(),
+            });
+        });
+        true
     }
 
     /// Submit one line of command input, exactly as typed, and read back the
