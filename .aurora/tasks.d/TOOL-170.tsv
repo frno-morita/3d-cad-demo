@@ -1,0 +1,1 @@
+TOOL-170	11	TOOL-160	.aurora/tasks.d/TOOL-161.tsv,.aurora/tasks.d/TOOL-162.tsv,.aurora/tasks.d/TOOL-166.tsv	Drop the four redundant dep edges the TOOL-160 advisory listed at landing (TOOL-161: F9d, TOOL-155; TOOL-162: TOOL-110; TOOL-166: TOOL-163) -- each is implied through the row's other deps; verify post-edit that lint's advisory block prints nothing

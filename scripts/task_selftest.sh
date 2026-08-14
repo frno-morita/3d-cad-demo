@@ -3497,6 +3497,72 @@ lint_graph \
 expect_status 0 "a coherent graph"
 expect_out "0 finding(s)" "and it says so numerically"
 
+section "lint: the redundant-edge advisory (TOOL-160) -- LISTED, never a"
+echo    "finding, never waived, never red. The pin is a KEPT-but-implied edge"
+echo    "(the board's steady state), so a future tightening to a finding is a"
+echo    "deliberate, reviewed change"
+
+# B->C is recorded twice over: directly, and implied through B->A->C. That is
+# the shape the live board keeps ON PURPOSE where a brief makes the dependency
+# design intent (TOOL-143->TOOL-144, TOOL-144->TOOL-154, TOOL-155->TOOL-153;
+# TOOL-159's log names them) -- an advisory that reddened the build for it
+# would be a finding with worse wording.
+lint_graph \
+  '# fixture' \
+  'A|1|C|crate/src/a.rs|Alpha, the middle of the path' \
+  'B|2|A,C|crate/src/b.rs|Beta, whose direct C edge is already implied via A' \
+  'C|0|-|crate/src/c.rs|Gamma'
+expect_status 0 "a kept-but-implied edge is NOT a finding"
+expect_out "OK:" "and the graph lints clean around it"
+expect_out "redundant-edge advisory" "it is LISTED, as information"
+expect_out "B          -> C" "naming the row and the redundant edge"
+expect_out "implied via A" "with the other direct dep that reaches it"
+expect_out "0 finding(s)" "the advisory is not counted among findings"
+expect_no_out "FINDING  redundant" "and no FINDING line carries its name"
+expect_no_out "stale waiver" "it interacts with no waiver"
+
+# The heading promises a count; the count must be the listing's.
+RED_COUNT="$(printf '%s\n' "$OUT" | grep -c 'implied via ')"
+expect_eq "$RED_COUNT" "1" "exactly one edge listed, matching the heading's count"
+
+# Edges onto a DONE row are the row's record of what it waited on -- history,
+# which the pass does not re-advise on. A done row's own deps may well be
+# implied; listing them would read as an instruction to edit history.
+lint_graph \
+  '# fixture' \
+  'done: B' \
+  'A|1|C|crate/src/a.rs|Alpha' \
+  'B|2|A,C|crate/src/b.rs|Beta is done, and its implied C edge is the record' \
+  'C|0|-|crate/src/c.rs|Gamma'
+expect_status 0 "a done row's implied edge is not a finding"
+expect_no_out "redundant-edge advisory" "and it is not listed either -- done deps are history"
+
+# But an edge ONTO a done dep is not history of the row that holds it: F->D is
+# no prerequisite record once F->E->D already records it, so the listing names
+# it exactly as it would a live dep.
+lint_graph \
+  '# fixture' \
+  'done: D' \
+  'E|1|D|crate/src/e.rs|Echo, ordered after the done row' \
+  'F|2|E,D|crate/src/f.rs|Foxtrot, whose edge onto the done row is implied' \
+  'D|0|-|crate/src/d.rs|Delta, already done'
+expect_status 0 "an edge onto a done dep is still not a finding"
+expect_out "F          -> D" "but it IS listed -- the row holding the edge is live"
+expect_out "implied via E" "through the live path"
+
+# A diamond reaches the redundant dep by TWO paths; the listing shows the
+# first witness found, which is enough to act on, and lists the edge once.
+lint_graph \
+  '# fixture' \
+  'A|1|D|crate/src/a.rs|Alpha, left of the diamond' \
+  'B|1|D|crate/src/b.rs|Beta, right of the diamond' \
+  'C|2|A,B,D|crate/src/c.rs|Gamma, whose D edge both A and B imply' \
+  'D|0|-|crate/src/d.rs|Delta'
+expect_status 0 "a two-path redundancy is not a finding"
+expect_out "C          -> D" "the edge is listed"
+expect_eq "$(printf '%s\n' "$OUT" | grep -c 'implied via ')" "1" \
+  "and listed ONCE, with one witness, not once per path"
+
 # ------------------------------------------------------- board order (D70)
 #
 # The order is DERIVED, not maintained: pins first, then not-done rows by

@@ -2207,6 +2207,60 @@ END {
     if ((ids[i], ids[i]) in reach)
       add("cycle", ids[i], ids[i] " is in a dependency cycle (it transitively depends on itself), so nothing can ever be claimed on that path")
 
+  # -------------------------------------------------- redundant edges, END
+  #
+  # TOOL-160, the guard that keeps TOOL-159's one-off sweep from ever needing
+  # a re-run: the sweep measured 30 direct dep edges, across 14 rows, already
+  # implied TRANSITIVELY through the row's other direct deps (TOOL-155 alone
+  # carried 8, 11 declared where 3 were load-bearing). Each misstates what the
+  # row waits on -- `status`/`next` print it in `waiting on:` -- and the graph
+  # re-accumulates them with every bulk filing. A direct dep is redundant when
+  # it is reachable from the row's OTHER direct deps; the closure above is
+  # exactly the reachability the cycle and overlap checks already computed,
+  # so the cost is one loop over edges, not a second closure.
+  #
+  # Advisory, DELIBERATELY never a finding: an implied edge is still a true
+  # edge (the dependency is real -- it is merely recorded twice), three edges
+  # on the live board are KEPT this way on purpose because a brief makes the
+  # dependency design intent (TOOL-143->TOOL-144, TOOL-144->TOOL-154,
+  # TOOL-155->TOOL-153; TOOL-159's log names them), and an advisory that can
+  # fail the build is just a finding with worse wording. So: no add() call,
+  # no waiver interaction, no exit-code change -- a listing, printed after
+  # the findings in the shape of the burned-reservations block, whose steady
+  # state IS those three lines. The selftest pins one kept-but-implied edge
+  # so a future tightening to a finding is a deliberate, reviewed change.
+  #
+  # Done rows are never listed (their deps are the record of what the row
+  # waited on -- history, like the TOOL-96 overlap skip). Malformed rows
+  # (duplicate id, wrong field count) were `next`-ed before their deps were
+  # recorded, so no row here can name one. Edges onto a DONE dep are listed
+  # when implied -- an edge is no prerequisite record once another edge
+  # already records it -- and `unmet_deps`/`next` are untouched: this reports
+  # on the graph, it does not alter it.
+  nred = 0
+  for (i = 1; i <= nid; i++) {
+    id = ids[i]
+    if (id in donemap) continue
+    if (deps[id] == "-" || deps[id] == "") continue
+    n = split(deps[id], d, ",")
+    for (j = 1; j <= n; j++) {
+      dep = trim(d[j])
+      if (dep == "" || !(dep in wave)) continue
+      for (k = 1; k <= n; k++) {
+        if (k == j) continue
+        other = trim(d[k])
+        if (other == "" || !(other in wave)) continue
+        if ((other, dep) in reach) {
+          nred++
+          redrow[nred] = id
+          reddep[nred] = dep
+          redvia[nred] = other
+          break
+        }
+      }
+    }
+  }
+
   # Every pair of NOT-DONE rows, both directions of containment (TOOL-96).
   #
   # The rule exists so that two rows claimable at the SAME MOMENT cannot both
@@ -2390,6 +2444,23 @@ END {
     nrow, nwaive, gwaived, gshown
   if (gshown == 0)
     print "OK: fields, ids, deps and waves check out, and every overlapping file pair is ordered by a dependency path."
+
+  # The redundant-edge listing (its rationale sits with the pass above).
+  # Printed whether or not there were findings, counted, and nothing else:
+  # not a FINDING line, nothing .aurora/waivers could match, no exit-code
+  # change. `via` names the FIRST other direct dep that reaches it -- the
+  # one the inner loop happened to find -- so a several-path edge shows one
+  # witness, enough to act on, and the fix named is the row edit, never a
+  # waiver: there is nothing to waive, an implied edge is legal by design.
+  if (nred > 0) {
+    printf "\nredundant-edge advisory: %d direct dep edge(s) already implied through the row's\n", nred
+    printf  "other deps. Advisory ONLY -- an implied edge is legal by design (TOOL-159 kept\n"
+    printf  "three where a brief makes the intent), the fix is deleting it from the row, and\n"
+    printf  "there is nothing to waive:\n"
+    for (i = 1; i <= nred; i++)
+      printf "    %-10s -> %-10s implied via %s\n", redrow[i], reddep[i], redvia[i]
+  }
+
   print_waivers("graph", "graph")
 
   if (have_ideas) {

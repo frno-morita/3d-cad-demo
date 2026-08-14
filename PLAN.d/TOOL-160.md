@@ -1,4 +1,4 @@
-### TOOL-160 -- Lint 'redundant-edge' advisory report: print dep edges already implied transitively through the row's other deps (advisory listing, NEVER a finding and never waived) -- TOOL-159's sweep measured 30 across 14 rows; keeps the graph minimal as filings land, so the sweep need never rerun
+### TOOL-160 -- Lint 'redundant-edge' advisory report: print dep edges already implied transitively through the row's other deps (advisory listing, NEVER a finding and never waived) -- TOOL-159's sweep measured 30 across 14 rows; keeps the graph minimal as filings land, so the sweep need never rerun ... done 2026-08-14
 
 Filed by sundog.20260814-055815-c8f on 2026-08-14 via `task.sh file` (TOOL-98),
 as TOOL-159's deferred optional half (its brief's D12 section names this row
