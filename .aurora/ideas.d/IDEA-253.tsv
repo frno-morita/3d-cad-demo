@@ -1,0 +1,1 @@
+IDEA-253	open	aurora.20260814-211647-f69	Shift-hold temporary Ortho rejected (recorded): D61 settled Shift as pan/extend, F8 reserved; Viewport.svelte:31-35's press-once contract cannot host mid-gesture Ortho; consequence: future evaluations must not re-propose Shift-hold -- TOOL-221 ships the F8 toggle instead	-

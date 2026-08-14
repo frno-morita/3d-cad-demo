@@ -1,0 +1,1 @@
+IDEA-251	open	aurora.20260814-211647-f69	decide: cp alias ownership -- CPlane holds it by prefix today (commands.rs:565), but AutoCAD muscle memory types cp=Copy; consequence: whichever TOOL-212 registers, one seat's reflex summons the wrong tool forever (D12: irreversible once taught)	-

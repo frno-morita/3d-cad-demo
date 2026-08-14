@@ -1,0 +1,14 @@
+### TOOL-215 -- Opening command (Door/Window as OPENINGS, honestly scoped): prompt a host wall (click), an along-distance, then Width= then Height= (width along the wall first, how every BIM seat reads a door schedule); mint Class=Opening through mint_extrusion reusing 6.2's hosting path (choose_host/cut_host with ToolError::NoHost/ManyHosts intact) -- never a second minting side door (objects.rs:1131). Verified safe: IFC export already emits IfcOpeningElement + IFCRELVOIDSELEMENT, absent from containment (ifc.rs:642-665). IfcDoor/IfcWindow FILLING the opening via IfcRelFillsElement is the separate follow-on row (ElementClass has no Door/Window variant, RelationKind no Fills) -- this row delivers openings, not scheduled doors (eval panel 2026-08-14, usability P2)
+
+Filed by aurora.20260814-211647-f69 on 2026-08-14 via `task.sh file` (TOOL-98).
+The heading shape is D71's; the four sections are the task-proposal skill's,
+and filling them is still the session's work -- the command mints, writes and
+lints, it does not invent design notes.
+
+**The evidence.** 6.2 shipped the whole hosting path: mint an Opening and choose_host/cut_host fire with ToolError::NoHost/ManyHosts as the refusals (mint.rs:610-618), the IFC export emits IfcOpeningElement + IFCRELVOIDSELEMENT with the opening absent from containment (ifc.rs:642-665, pinned at ifc.rs:1843-1870). Today's only route is `Box Class=Opening` drawn inside a wall hoping the witness-point probe finds one host -- the user must know the class name, the hosting rule, and the probe. The panel's BIM seat verified P1-before-P2 keeps the storey spine intact (verified, not assumed: Wall never touches the void path). Door-schedule reading order is Width= along the wall first, then Height= (in practice, every BIM seat).
+
+**What done looks like.** `Door`/`Window` (one tool, two class defaults, or two registrations of one tool -- claimer's choice, say which) prompts: host wall (click), along-distance along that wall's axis, Width=, Height=; mints Class=Opening through mint_extrusion reusing 6.2's hosting path with its refusals intact; Toolbar gains the button(s). The brief/PLAN.md entry states plainly that the row mints OPENINGS -- IfcDoor/IfcWindow filling is TOOL-216's, not this row's.
+
+**What it must not do.** No new ElementClass variants (Door/Window classes are TOOL-216's, with RelationKind::Fills). No direct minting outside mint_extrusion. No symbolic 2D representation (swing arcs in DXF sections are a consequence of TOOL-216 + the section work -- fold there, not here).
+
+**The extension it leaves room for (D12).** The along-axis parameter and host reference the tool acquires are exactly the facts TOOL-216's IfcDoor/IfcWindow filling needs (an IfcDoor fills an opening via IfcRelFillsElement at a position along the host).
