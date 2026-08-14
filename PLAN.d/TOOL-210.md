@@ -10,6 +10,10 @@ options (`PerLevel` layer policy + `Local` coordinates, the export-table
 closure) though the core export takes both as parameters and the closure is
 built for the swap (its own comment: an options dialog "edits this closure
 and nothing across the boundary"). An architect exporting site-coordinated,
+**The evidence.** `src/lib/aurora/state.svelte.ts` hardcodes the DXF
+export options (`exportDxf(LayerPolicy.PerLevel, PlanCoordinates.Local)`) though the
+core export takes both as parameters and the closure is built for the swap
+(same file, the export closure). An architect exporting site-coordinated,
 per-class DXF for a consultant cannot reach either option from the chrome.
 bits-ui's dialog primitive is already a pinned dependency (FileMenu.svelte
 uses it).

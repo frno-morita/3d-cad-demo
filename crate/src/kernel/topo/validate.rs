@@ -2321,7 +2321,11 @@ mod tests {
             faces: 4 + 2,
             rings: 0,
         };
-        assert_eq!(walked_counts(&topo, shell), expected, "the independent walk");
+        assert_eq!(
+            walked_counts(&topo, shell),
+            expected,
+            "the independent walk"
+        );
         assert_eq!(counts, expected, "and the arena walk agrees");
         assert_eq!(counts.characteristic(), 2);
         assert_eq!(counts.genus(), Some(0));
@@ -2335,9 +2339,13 @@ mod tests {
             vertices: 2 * 4 + 8,
             edges: 3 * 4 + 12,
             faces: 4 + 2 + 4,
-            rings: 0 + 2,
+            rings: 2,
         };
-        assert_eq!(walked_counts(&topo, shell), expected, "the independent walk");
+        assert_eq!(
+            walked_counts(&topo, shell),
+            expected,
+            "the independent walk"
+        );
         assert_eq!(counts, expected, "and the arena walk agrees");
         assert_eq!(counts.characteristic(), 0);
         assert_eq!(counts.genus(), Some(1), "a through hole is a handle");
@@ -2417,7 +2425,7 @@ mod tests {
             vertices: 8 + 16,
             edges: 12 + 24,
             faces: 6 + 10,
-            rings: 0 + 2,
+            rings: 2,
         }
     }
 

@@ -1,4 +1,4 @@
-### TOOL-230 -- Rewrite the 21 line-number citations in the TOOL-205..211 briefs as file#anchor (D24): the citations leg of done is RED on the landed board for every claim whose own tree is clean, forcing a --force on every task until fixed (measured on TOOL-190, 2026-08-14)
+### TOOL-230 -- Rewrite the 21 line-number citations in the TOOL-205..211 briefs as file#anchor (D24): the citations leg of done is RED on the landed board for every claim whose own tree is clean, forcing a --force on every task until fixed (measured on TOOL-190, 2026-08-14) ... done 2026-08-14
 
 Filed by zodiacal.20260814-212811-d23 on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

@@ -13,6 +13,11 @@ duplicate names encoded verbatim
 A later "tidy the two codec arms into one helper" refactor could silently
 impose BTreeMap order on sections and break the export's layer order with no
 test noticing.
+duplicate names encoded verbatim (`crate/src/model/document.rs#fn sections`),
+where stored_frames is a `BTreeMap` refusing repeats
+(`crate/src/persist/doc.rs#fn put_stored_frames`). A later "tidy the two codec arms into
+one helper" refactor could silently impose BTreeMap order on sections and
+break the export's layer order with no test noticing.
 
 **What done looks like.** A `persist/tests.rs` representative-document case
 stores two same-named sections out of alphabetical order and asserts

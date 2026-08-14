@@ -6,6 +6,7 @@ and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
 **The evidence.** `src/lib/components/CommandLine.svelte` takes a
+**The evidence.** `src/lib/components/CommandLine.svelte#commandNames` takes a
 `commandNames` prop whose own comment says it is "empty today... completing a
 command name needs the registry's list to cross from Rust, which is one future
 export in wasm_api.rs" — the dropdown, keyboard navigation and scrolling have
@@ -16,6 +17,11 @@ typed-only command — Section, Offset, SiteLocation, Level, Units, Contour,
 ImportTerrain, CPlane — is invisible to a click-first user today; the
 usability seat of the 2026-08-14 eval panel measured this as the cheapest
 first-session fix available.
+passing nothing. The registry already enumerates
+(`crate/src/command/registry.rs#impl Registry`). Every typed-only command — Section,
+Offset, SiteLocation, Level, Units, Contour, ImportTerrain, CPlane — is
+invisible to a click-first user today; the usability seat of the 2026-08-14
+eval panel measured this as the cheapest first-session fix available.
 
 **What done looks like.** Typing a letter at the idle prompt offers the
 matching registered command names. `crate/tests/registry_reachability.rs`

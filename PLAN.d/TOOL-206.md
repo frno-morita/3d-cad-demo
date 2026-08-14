@@ -8,6 +8,9 @@ lints, it does not invent design notes.
 **The evidence.** `crate/src/model/document.rs#fn from_parts` hard-codes
 `sections: Vec::new()` ("Not persisted yet"). Sections are an export input:
 `crate-wasm/src/wasm_api/export.rs#fn export_dxf` reads
+**The evidence.** `crate/src/model/document.rs#fn from_parts`
+hard-codes `sections: Vec::new()` ("Not persisted yet"). Sections are an
+export input: `crate-wasm/src/wasm_api/export.rs` reads
 `snapshot.document.sections()`, so a user stores `Section A`, exports a DXF
 with the cut on its own layer, saves, reloads, exports again — and the second
 drawing silently lacks the layer. A deliverable regressing between sessions
@@ -27,6 +30,17 @@ precisely because two may share a name and the order is the export's
 is `(String, CPlane)`, no handles, so `put_arena`/`take_arena` are not in
 play. Undo is unaffected: sections already ride the `Snapshot` and
 `PartialEq` (both beside `crate/src/model/document.rs#fn sections`).
+an absent-when-empty
+tail), Vec insertion order preserved, duplicate names encoded verbatim.
+
+**What it must not do.** Do NOT lift stored_frames' BTreeMap/duplicate-refusal
+rule (`crate/src/persist/doc.rs#fn put_stored_frames`): sections are a Vec
+precisely because two
+may share a name and the order is the export's
+(`crate/src/model/document.rs#fn sections`). No arena machinery — a section is
+`(String, CPlane)`, no handles, so `put_arena`/`take_arena` are not in play.
+Undo is unaffected: sections already ride the `Snapshot` and the document's
+`PartialEq` (both in `crate/src/model/document.rs`).
 
 **The extension it leaves room for (D12).** TOOL-211 pins the round-trip
 semantics in a test; a live viewport clip and per-section export options are
