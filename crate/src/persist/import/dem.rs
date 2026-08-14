@@ -156,6 +156,33 @@ use crate::kernel::topo::Heightfield;
 /// misbehave.
 pub const MODEL_DOMAIN_HALF_EXTENT: f64 = 1e4;
 
+/// The grid-bytes estimate past which [`DemGrid::estimate_grid_bytes`] arms a
+/// warning: **64 MiB** of f64 elevations — an 8 M-sample grid, a 2896 × 2896
+/// window at full resolution (task `TOOL-144`).
+///
+/// Where the number comes from. This row's own probe
+/// (`crate/examples/perf/history.rs`, `pnpm perf:core:history`) measured a
+/// 2048 × 2048 import — 32 MiB of grid — riding the Authored route's undo
+/// ring on 2026-08-14: each `History::push` added **32.0 MB** of resident
+/// memory, exactly the grid's own `Vec<f64>` clone, so a six-record ring of
+/// one tile held ~256 MB. That is the number this constant cites: one record
+/// costs one grid, so the threshold is the grid size past which a few
+/// records of a few tiles decide the document's memory budget. At 64 MiB a
+/// grid is two such tiles, and a handful of undos over them is ~0.5 GB —
+/// the point where the WASM tab's wall is in sight. Below it the ring is
+/// affordable outright and a warning would be noise about an import that
+/// costs nothing anyone can measure; above it the user should see the number
+/// before choosing the window, because D88 priced the codec and not the
+/// per-undo snapshot cost the Authored route pays.
+///
+/// **A warning, never a refusal** (the brief, and D88 accepting the cost):
+/// the import succeeds either way; this constant only arms the sentence that
+/// says what it costs. Not per-tile yet: when tiled terrain lands
+/// (`TOOL-149`) the same threshold applies to the *summed* estimate
+/// [`DemEstimate::grid_bytes`] returns for a window list, so the number needs
+/// no revisiting — only its caller changes.
+pub const SIZE_WARNING_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How many lines a valid ESRI ASCII grid header can occupy before its first
 /// sample row: the six known keys in any order. A seventh key-shaped line is
 /// malformed; a non-key line opens the samples.
@@ -176,6 +203,49 @@ pub struct DemQuery {
     /// and `Some(1)` are full resolution; `Some(0)` is
     /// [`DemImportError::ZeroStride`].
     pub stride: Option<usize>,
+}
+
+/// What an import will cost in memory, estimated **before minting** from the
+/// file's declared header and the query — the arithmetic of
+/// [`plan_scan`], run without reading a sample (task `TOOL-144`).
+///
+/// The policy it feeds, in one place because the command prompt and the file
+/// route both compose from it:
+///
+/// - **An estimate, not a measurement.** `cols × rows × 8` is the elevation
+///   `Vec<f64>` and nothing else — the `Heightfield` moves the same storage
+///   across the kernel boundary (D88 measured 32 MB at 2048²), and the
+///   `Option<f64>` wrapper the scan pays is equal-sized, so the number is the
+///   honest first-order cost either way.
+/// - **Past [`SIZE_WARNING_THRESHOLD_BYTES`], the import record warns** —
+///   the estimate, the threshold, and the stride that lands under it — and
+///   the import **still succeeds**. This row warns, never refuses: D88
+///   accepted the cost; the gap was that the user could not see it coming.
+/// - **The suggested stride is the smallest integer n with**
+///   `ceil(cols/n) × ceil(rows/n) × 8 ≤ threshold` — the query the user can
+///   re-run to land under the warning, stated so the sentence the chrome
+///   composes needs no arithmetic of its own.
+///
+/// # The extension this leaves room for (D12)
+///
+/// Tiled terrain (`TOOL-149`) imports several windows; the estimator takes a
+/// **window list** and sums, so the threshold stays one number over the whole
+/// import rather than being re-litigated per tile. Today's callers pass one
+/// window (or none): a single-window import is the one-element list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DemEstimate {
+    /// Kept grid shape after window and stride, `(cols, rows)` — the same
+    /// numbers the import record reports.
+    pub cols: usize,
+    /// See `cols`.
+    pub rows: usize,
+    /// `cols × rows × 8`, saturating: the elevation `Vec<f64>` alone.
+    pub grid_bytes: u64,
+    /// The smallest decimation stride whose kept grid lands under
+    /// [`SIZE_WARNING_THRESHOLD_BYTES`], or `None` when the import as queried
+    /// is already under it — "no warning" and "warning with no advice" are
+    /// different answers, and only the first is `None`.
+    pub stride_to_fit: Option<usize>,
 }
 
 /// The grid's georeferencing, as the file declared it — normalised to a
@@ -303,6 +373,51 @@ impl DemGrid {
     /// a fill never passes silently.
     pub fn nodata_count(&self) -> usize {
         self.elevations.iter().filter(|e| e.is_none()).count()
+    }
+
+    /// What this grid costs in memory and whether the size policy warns —
+    /// the estimate of the import that produced it, computed from the
+    /// header it kept. A post-import read, for a caller (the wasm seam,
+    /// `F9d`) that parsed the grid for other reasons and owes the import
+    /// record the policy's facts. The window-list form
+    /// ([`DemGrid::estimate_windows_bytes`]) is the D12 seam `TOOL-149`'s
+    /// tiled import sums over.
+    pub fn estimate_grid_bytes(&self) -> DemEstimate {
+        let (cols, rows) = self.dimensions();
+        let grid_bytes = (cols as u64).saturating_mul(rows as u64).saturating_mul(8);
+        DemEstimate {
+            cols,
+            rows,
+            grid_bytes,
+            stride_to_fit: stride_under_threshold(cols, rows),
+        }
+    }
+
+    /// The estimate over a **window list** — the shape `TOOL-149`'s tiled
+    /// import needs (D12): one `DemEstimate` whose `cols`/`rows` are the
+    /// summed kept samples per axis across windows and whose `grid_bytes`
+    /// sums them. With one window it is exactly
+    /// [`DemGrid::estimate_grid_bytes`].
+    ///
+    /// Summed per axis rather than per window's bytes alone because the
+    /// record reports one grid shape; a tiled import's tiles abut, so the
+    /// user-facing sentence is about the terrain's total extent, not a list
+    /// of tile sizes. `windows` entries are `(cols, rows)` kept-sample
+    /// counts per tile, because a header-only caller (the pre-mint policy)
+    /// and a parsed-grid caller (this one) both have them.
+    pub fn estimate_windows_bytes(windows: &[(usize, usize)]) -> DemEstimate {
+        let (mut cols, mut rows, mut bytes) = (0usize, 0usize, 0u64);
+        for &(c, r) in windows {
+            cols = cols.saturating_add(c);
+            rows = rows.saturating_add(r);
+            bytes = bytes.saturating_add((c as u64).saturating_mul(r as u64).saturating_mul(8));
+        }
+        DemEstimate {
+            cols,
+            rows,
+            grid_bytes: bytes,
+            stride_to_fit: stride_under_threshold(cols, rows),
+        }
     }
 
     /// Hand the grid to `F9a`'s [`Heightfield`], nodata resolved by the
@@ -935,6 +1050,28 @@ fn plan_scan(declared: &DeclaredGrid, query: &DemQuery) -> Result<ScanPlan, DemI
 /// being small.
 const MAX_DIMENSION: i64 = 1 << 30;
 
+/// The smallest stride `n ≥ 2` whose kept grid
+/// `ceil(cols/n) × ceil(rows/n) × 8` lands under
+/// [`SIZE_WARNING_THRESHOLD_BYTES`], or `None` when `cols × rows` already
+/// fits — the one piece of arithmetic [`DemEstimate`] needs that is not a
+/// field read. Linear in the answer, and the answer is small (a 2³⁰-sample
+/// grid fits at stride ~4096), so no closed form is worth its own test.
+fn stride_under_threshold(cols: usize, rows: usize) -> Option<usize> {
+    let fits = |n: usize| {
+        let c = cols.div_ceil(n) as u64;
+        let r = rows.div_ceil(n) as u64;
+        c.saturating_mul(r).saturating_mul(8) <= SIZE_WARNING_THRESHOLD_BYTES
+    };
+    if fits(1) {
+        return None;
+    }
+    let mut n = 2usize;
+    while !fits(n) {
+        n += 1;
+    }
+    Some(n)
+}
+
 /// `ncols`/`nrows` must be a positive count within the planning cap.
 fn parse_count(word: &str, line: usize, key: &'static str) -> Result<usize, DemImportError> {
     let v = word
@@ -1129,6 +1266,110 @@ mod tests {
             grid.into_heightfield(DVec2::ZERO, NodataFill::Constant(0.0)),
             Err(DemImportError::DegenerateGrid { cols: 1, rows: 2 })
         );
+    }
+
+    // ── The size policy (TOOL-144) ──────────────────────────────────────
+
+    #[test]
+    fn a_small_grid_estimates_under_the_threshold_and_warns_never() {
+        let grid = parse(COASTAL); // 4 × 3
+        let estimate = grid.estimate_grid_bytes();
+        assert_eq!((estimate.cols, estimate.rows), (4, 3));
+        assert_eq!(estimate.grid_bytes, 4 * 3 * 8);
+        assert_eq!(
+            estimate.stride_to_fit, None,
+            "under the threshold: no warning, no suggested stride"
+        );
+    }
+
+    #[test]
+    fn the_estimate_is_the_scan_arithmetic_not_a_sample_read() {
+        // Window and stride compose exactly as `plan_scan` applies them:
+        // the estimate is the kept grid's own numbers, not the file's.
+        let text = "ncols 100\nnrows 100\nxllcorner 0\nyllcorner 0\ncellsize 1\n";
+        let mut body = String::from(text);
+        for _ in 0..100 {
+            for _ in 0..100 {
+                body.push_str("10 ");
+            }
+            body.push('\n');
+        }
+        let grid = import_dem(
+            body.as_bytes(),
+            &DemQuery {
+                window: Some((DVec2::new(0.0, 0.0), DVec2::new(50.0, 50.0))),
+                stride: Some(5),
+            },
+        )
+        .expect("a windowed, decimated read");
+        assert_eq!(grid.dimensions(), (10, 10));
+        let estimate = grid.estimate_grid_bytes();
+        assert_eq!((estimate.cols, estimate.rows), (10, 10));
+        assert_eq!(estimate.grid_bytes, 10 * 10 * 8);
+    }
+
+    #[test]
+    fn a_grid_past_the_threshold_warns_with_the_stride_that_lands_under() {
+        // The policy's arm: past 64 MiB, `stride_to_fit` names the smallest
+        // decimation landing back under, so the record's sentence is facts
+        // rather than arithmetic the chrome has to redo. A synthetic grid
+        // this size is a Vec allocation the test can afford — the warning
+        // threshold is 8 M samples, and a 3000 × 3000 grid (9 M, 72 MB)
+        // crosses it.
+        let (cols, rows) = (3000usize, 3000usize);
+        let grid = DemGrid {
+            header: DemHeader {
+                origin: DVec2::ZERO,
+                cell: 1.0,
+                nodata: None,
+                cols,
+                rows,
+                crs_hint: None,
+            },
+            elevations: vec![Some(0.0); cols * rows],
+        };
+        let estimate = grid.estimate_grid_bytes();
+        assert_eq!(estimate.grid_bytes, 3000 * 3000 * 8);
+        let n = estimate
+            .stride_to_fit
+            .expect("past the threshold, a stride is named");
+        // The named stride lands under; one less does not — the warning's
+        // advice is the *smallest* change that fits, so a user re-running
+        // at it is not decimating more than the threshold asks.
+        assert!(
+            (cols.div_ceil(n) * rows.div_ceil(n) * 8) as u64 <= SIZE_WARNING_THRESHOLD_BYTES,
+            "stride {n} must land under the threshold"
+        );
+        assert!(
+            (cols.div_ceil(n - 1) * rows.div_ceil(n - 1) * 8) as u64 > SIZE_WARNING_THRESHOLD_BYTES,
+            "stride {} must NOT land under (the answer is minimal)",
+            n - 1
+        );
+    }
+
+    #[test]
+    fn the_threshold_is_where_the_brief_puts_it_and_one_window_list_sums() {
+        // The D88 number this row's warning arms at: 64 MiB is an
+        // 8 M-sample grid, twice the 2048² import D88 priced at 32 MB.
+        assert_eq!(SIZE_WARNING_THRESHOLD_BYTES, 64 * 1024 * 1024);
+        // TOOL-149's seam today: a two-tile list sums its bytes, and the
+        // summed estimate is what the threshold judges — a tiled import
+        // warns on the whole, not per tile.
+        let one = DemGrid::estimate_windows_bytes(&[(2000, 2000)]);
+        assert_eq!(one.grid_bytes, 2000 * 2000 * 8);
+        assert_eq!(one.stride_to_fit, None, "32 MB is under 64 MiB");
+        let two = DemGrid::estimate_windows_bytes(&[(2000, 2000), (2000, 2000)]);
+        assert_eq!(two.grid_bytes, 2 * 2000 * 2000 * 8);
+        assert!(
+            two.stride_to_fit.is_some(),
+            "two 32 MB tiles sum past the threshold"
+        );
+        // An empty list is a zero estimate with nothing to warn about —
+        // the degenerate case, stated so it is never a panic or a nonsense
+        // stride.
+        let none = DemGrid::estimate_windows_bytes(&[]);
+        assert_eq!(none.grid_bytes, 0);
+        assert_eq!(none.stride_to_fit, None);
     }
 
     // ── The model-origin policy (TOOL-140) ──────────────────────────────

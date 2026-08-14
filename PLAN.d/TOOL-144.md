@@ -1,4 +1,4 @@
-### TOOL-144 -- Terrain size policy at import: estimate grid bytes (cols x rows x 8) before minting the Site, warn past a stated threshold in the import record with the stride that lands under it, and measure the undo-ring cost of a 2048x2048 import -- D88 priced the codec, not the history snapshots the Authored route pays per undo
+### TOOL-144 -- Terrain size policy at import: estimate grid bytes (cols x rows x 8) before minting the Site, warn past a stated threshold in the import record with the stride that lands under it, and measure the undo-ring cost of a 2048x2048 import -- D88 priced the codec, not the history snapshots the Authored route pays per undo ... done 2026-08-14
 
 Filed by eval on 2026-08-13 via `task.sh file` (TOOL-98), from the
 user-ordered Stockholm evaluation (its Gap E, risk #2).

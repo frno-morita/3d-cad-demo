@@ -2668,6 +2668,37 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       counters later (D12, the brief's named extension). Nothing gates on the
       output: advisory, like TOOL-133.
 
+- [x] `TOOL-144` — terrain size policy at import + the undo-ring measurement
+      D88 priced around. **Done 2026-08-14**
+      (`kimik3.20260814-085948-fb8`). Two halves. **Measure:** the new
+      `perf-history` probe (`crate/examples/perf/history.rs`,
+      `pnpm perf:core:history`) imports a 2048 × 2048 terrain, pushes it
+      through a `History`, and prints `/proc/self/status` `VmRSS`/`VmHWM`
+      (plus cgroup v2 `memory.current`/`memory.peak` when present) before and
+      after each record — a memory series, not a `bench::Row` throughput
+      table, so it is deliberately not in `perf-baseline`'s row set (absolute
+      RSS is machine-relative; only the per-record slope is portable, and it
+      is asserted in `main`, never gated — the repo's perf probes are
+      opt-in). Measured on this machine: **32.0 MB resident per record**,
+      exactly the grid's own `Vec<f64>` clone, a six-record ring of one tile
+      holding ~256 MB — the number `History::DEFAULT_CAPACITY`'s comment and
+      the threshold below now cite where both said "unmeasured" before.
+      **Policy:** `DemGrid::estimate_grid_bytes` in
+      `crate/src/persist/import/dem.rs` computes `cols × rows × 8` from the
+      grid just read, and past the named
+      `SIZE_WARNING_THRESHOLD_BYTES` (64 MiB — the grid size at which a few
+      undo records of a few tiles decide the WASM tab's memory budget) the
+      import record warns: `TerrainOutcome.size_warning` crosses as the
+      record's own `TerrainSummary.sizeWarning` sentence (estimate,
+      threshold, and the smallest `Stride=n` landing back under it — the
+      user-facing advice), appended to the `ImportTerrain` command's
+      `terrain_report` too. **The import succeeds either way** — the policy
+      informs, never refuses (D88 accepted the cost; the gap was that the
+      user could not see it coming). D12 room left: the estimator's window
+      form (`estimate_windows_bytes`) takes a *list* and sums, so TOOL-149's
+      tiled import applies the same threshold to the whole rather than
+      re-litigating it per tile.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

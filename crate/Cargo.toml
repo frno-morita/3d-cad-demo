@@ -89,6 +89,15 @@ path = "examples/perf/solid.rs"
 name = "perf-codec"
 path = "examples/perf/codec.rs"
 
+# `TOOL-144`'s undo-ring memory probe (`pnpm perf:core:history`). Same
+# subdirectory rule as the other probes. It prints a memory series, not a
+# throughput table, so it is NOT in `perf-baseline`'s row set — a machine's
+# absolute RSS is machine-relative, and only the per-record slope is
+# portable, which the probe prints for the threshold comment to cite.
+[[example]]
+name = "perf-history"
+path = "examples/perf/history.rs"
+
 # `TOOL-133`'s baseline driver (`pnpm perf:core:check`). Same subdirectory
 # rule as the probes, and `baseline.rs`/`bench.rs` beside it stay stanza-less
 # `#[path]` modules exactly as `bench.rs` was for the probes.

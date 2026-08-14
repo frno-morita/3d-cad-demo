@@ -273,8 +273,15 @@ fn terrain_report(outcome: &TerrainOutcome) -> String {
         Some((cells, elevation)) => format!(", {cells} nodata cell(s) filled at {elevation:.3} m"),
         None => String::new(),
     };
+    // TOOL-144's size warning rides the same sentence: the import succeeded,
+    // and the user who just chose the window is exactly the reader the
+    // policy's sentence is for. Null under the threshold says nothing.
+    let size = match &outcome.size_warning {
+        Some(warning) => format!(" — {warning}"),
+        None => String::new(),
+    };
     format!(
-        "terrain imported: {} × {} samples at {:.3} m, {datum}{filled}, base {:.3} m",
+        "terrain imported: {} × {} samples at {:.3} m, {datum}{filled}, base {:.3} m{size}",
         outcome.kept.0, outcome.kept.1, outcome.kept.2, outcome.base
     )
 }

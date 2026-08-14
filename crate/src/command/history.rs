@@ -192,15 +192,22 @@ pub struct History {
 impl History {
     /// Undos retained by [`History::new`].
     ///
-    /// **Unmeasured, and `1.2a` moved the ground out from under it.** `1.2`
-    /// justified 64 by a snapshot being "two arenas of ids and five settings,
-    /// not geometry"; a snapshot now carries the B-rep too, so the ring costs
-    /// 65 copies of the whole model rather than 65 copies of its index. A
-    /// [`Topology`] clone is still a per-arena copy rather than a graph walk —
-    /// that is what invariant 7 buys — but it is proportional to the model, and
-    /// nobody has measured the product against a real one (`IDEA-83`). Revisable
-    /// and deliberately easy to revise: nothing depends on the number, and
-    /// [`History::with_capacity`] exists for a caller that wants a different one.
+    /// **Measured now, and the number is the grid.** `1.2` justified 64 by a
+    /// snapshot being "two arenas of ids and five settings, not geometry";
+    /// `1.2a` put the B-rep in, and `TOOL-144`'s probe
+    /// (`crate/examples/perf/history.rs`) priced the worst case the roadmap
+    /// holds: a 2048 × 2048 terrain import is 32 MB of grid, and each
+    /// record carrying it costs **one full clone of that grid** — measured
+    /// 32.0 MB resident per `push`, so this capacity of 64 over one such
+    /// tile is ~2 GB. That is why the import size policy
+    /// ([`SIZE_WARNING_THRESHOLD_BYTES`](crate::persist::SIZE_WARNING_THRESHOLD_BYTES))
+    /// warns the user *at import* rather than this number shrinking: the
+    /// ring is honest, the terrain is the cost, and the user chose the
+    /// window. `IDEA-83`'s open question is answered for the terrain case
+    /// the measurement covers; the ordinary-model case (walls, slabs) stays
+    /// proportional and unmeasured. Revisable and deliberately easy to
+    /// revise: nothing depends on the number, and [`History::with_capacity`]
+    /// exists for a caller that wants a different one.
     pub const DEFAULT_CAPACITY: usize = 64;
 
     /// A history whose only state is `initial`, retaining

@@ -365,6 +365,15 @@ export interface TerrainSummary {
      * reason: which unit to show, and to how many decimals, is the chrome's.
      */
     readonly window: Float64Array;
+    /**
+     * The size policy's warning (`TOOL-144`), or `null` when the imported
+     * grid sits under the memory threshold. The sentence names the estimate,
+     * the threshold, and the stride that would land under it — composed in
+     * Rust because it is the import record's own words, and composed once
+     * rather than per consumer. The import **succeeded**: this is the
+     * record saying what it costs, never a refusal.
+     */
+    readonly sizeWarning: string | null;
 }
 "#;
 
@@ -443,6 +452,14 @@ impl TerrainSummary {
             "window",
             &js_sys::Float64Array::from(&outcome.window[..]),
         );
+        match &outcome.size_warning {
+            Some(warning) => set_value(&summary, "sizeWarning", &JsValue::from_str(warning)),
+            // `null` for `filledCells`' reason: "under the threshold" is an
+            // answer — the policy looked and had nothing to say — and a
+            // missing key and a key holding `null` read identically only
+            // until something iterates the object.
+            None => set_value(&summary, "sizeWarning", &JsValue::NULL),
+        }
         summary.unchecked_into()
     }
 }
@@ -654,6 +671,13 @@ pub(super) struct TerrainOutcome {
     /// The map window the terrain occupies: `[x0, y0, x1, y1]` in the grid's
     /// own easting/northing.
     pub window: [f64; 4],
+    /// The size policy's warning (`TOOL-144`): `Some(sentence)` when the
+    /// kept grid's estimated bytes pass
+    /// [`SIZE_WARNING_THRESHOLD_BYTES`](aurora::persist::SIZE_WARNING_THRESHOLD_BYTES),
+    /// naming the estimate, the threshold and the stride that lands under
+    /// it. `None` under the threshold. The import succeeded either way —
+    /// the record informs, never refuses.
+    pub size_warning: Option<String>,
 }
 
 /// Why a terrain import could not complete. Strings, because every consumer
@@ -748,6 +772,24 @@ pub(super) fn import_terrain_core(
     let holes = grid.nodata_count();
     let lowest = grid.elevations().iter().flatten().copied().reduce(f64::min);
 
+    // TOOL-144's size policy: the estimate comes off the grid just read,
+    // before it moves into the heightfield. The warning is composed here —
+    // the one place the estimate, the threshold and the suggested stride
+    // are all in hand — and crosses as the record's own sentence; the
+    // import proceeds regardless, which is the policy's whole point.
+    let size_warning = {
+        let estimate = grid.estimate_grid_bytes();
+        estimate.stride_to_fit.map(|n| {
+            format!(
+                "this terrain is ~{} of grid, past the {} size policy; \
+                 `Stride={n}` would land under it at ~{}.",
+                format_bytes(estimate.grid_bytes),
+                format_bytes(aurora::persist::SIZE_WARNING_THRESHOLD_BYTES),
+                format_bytes(kept_bytes_at_stride(estimate.cols, estimate.rows, n)),
+            )
+        })
+    };
+
     // 4. The nodata fill, declared or defaulted — never silent either way:
     //    the record carries the count and the elevation.
     let fill = import.fill.unwrap_or(NodataFill::Constant(0.0));
@@ -833,7 +875,26 @@ pub(super) fn import_terrain_core(
         datum_offset,
         base,
         window,
+        size_warning,
     })
+}
+
+/// `cols × rows` decimated by `n`, in `Vec<f64>` bytes — the number the size
+/// warning quotes as what a re-run at `Stride=n` would cost. The estimator's
+/// own arithmetic, repeated here because the sentence wants the *bytes at
+/// that stride*, a number the estimate deliberately does not carry (it names
+/// the stride, not its consequence — the consequence is the sentence's job).
+fn kept_bytes_at_stride(cols: usize, rows: usize, n: usize) -> u64 {
+    let c = cols.div_ceil(n) as u64;
+    let r = rows.div_ceil(n) as u64;
+    c.saturating_mul(r).saturating_mul(8)
+}
+
+/// A byte count as the policy's sentences say it: `64 MB`. Mebibytes, as the
+/// estimate's own `8` is a power of two — the threshold and the grid sizes
+/// are both binary, so the words match the arithmetic without a rounding.
+fn format_bytes(bytes: u64) -> String {
+    format!("{} MB", bytes / (1024 * 1024))
 }
 
 /// `surface` with every elevation moved by `z_shift` — the datum offset and
