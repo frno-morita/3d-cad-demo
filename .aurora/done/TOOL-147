@@ -1,0 +1,5 @@
+owner: vesta.20260814-212632-ea8
+finished: 2026-08-14T21:46:19Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations leg: my two anchor findings (PLAN.d/2.1.md, PLAN.d/2.2.md citing the removed fn add_mesh) are fixed; the 21 remaining frozen findings are pre-existing on the integration line (verified present with my changes stashed) and live in PLAN.d/TOOL-205..211 owned by other agents' rows

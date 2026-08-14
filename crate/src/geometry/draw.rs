@@ -314,6 +314,34 @@ pub fn retarget_origin(
     meshes.set_origin(origin)
 }
 
+/// The heightfield grid a solid's top face carries, or `None` for a solid
+/// with no heightfield.
+///
+/// A heightfield-topped solid has exactly one (`validate.rs` caps the carrier
+/// at one face), so the first `Surface::Heightfield` found in the outer
+/// shell's face list is the grid the display mesh coarsens — and the one
+/// `TOOL-147`'s smooth-shaded [`GridMesh`] is built from. Shared by
+/// [`sync_stride_meshes`] (which reads it to choose the stride) and
+/// [`sync_objects`] (which builds the display mesh from it), so the two
+/// cannot disagree about which face is the terrain.
+fn solid_heightfield_grid(
+    topology: &Topology,
+    solid: SolidId,
+) -> Option<&crate::kernel::topo::Heightfield> {
+    topology
+        .solid(solid)
+        .map(|solid| solid.outer())
+        .and_then(|shell| topology.shell(shell))
+        .and_then(|shell| {
+            shell.faces().iter().find_map(|&face| {
+                match topology.face(face).map(|face| face.surface()) {
+                    Some(Surface::Heightfield(grid)) => Some(grid),
+                    _ => None,
+                }
+            })
+        })
+}
+
 /// Make `solids` name exactly the solids the document's elements reference, and
 /// drop the objects of the ones they no longer do.
 ///
@@ -651,7 +679,12 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
     meshes: &mut TessCache,
     solids: &mut [DocumentSolid],
     objects: &mut ObjectStore<M>,
-    mut upload: impl FnMut(&mut ObjectStore<M>, &str, &MeshData) -> MeshId,
+    mut upload: impl FnMut(
+        &mut ObjectStore<M>,
+        &str,
+        &MeshData,
+        Option<&crate::geometry::GridMesh>,
+    ) -> MeshId,
 ) {
     // A moved origin rescales the device-pixel axis every recorded ratio was
     // measured against, so the states go with the meshes. The entries keep
@@ -667,19 +700,7 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         // per solid per frame. A heightfield-topped solid has exactly one
         // (`validate.rs` caps the carrier at one face), so the first is the
         // grid the display mesh coarsens.
-        let grid = topology
-            .solid(entry.solid)
-            .map(|solid| solid.outer())
-            .and_then(|shell| topology.shell(shell))
-            .and_then(|shell| {
-                shell.faces().iter().find_map(|&face| {
-                    match topology.face(face).map(|face| face.surface()) {
-                        Some(Surface::Heightfield(grid)) => Some(grid),
-                        _ => None,
-                    }
-                })
-            });
-        let Some(grid) = grid else {
+        let Some(grid) = solid_heightfield_grid(topology, entry.solid) else {
             continue;
         };
 
@@ -730,7 +751,15 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         let Ok(mesh) = meshes.mesh_with_stride(topology, entry.solid, chosen, tol) else {
             continue;
         };
-        let mesh_id = upload(objects, &entry.label, mesh);
+        // `TOOL-147`: the smooth-shaded display mesh the object re-points at.
+        // `grid` is the same carrier the stride was chosen from, and `chosen`
+        // is the walk it re-tessellated at — so the [`GridMesh`] is the same
+        // walk's samples, one vertex each. The flat `mesh` is built only to
+        // keep the [`TessCache`] key warm for the pick and the exact volume.
+        let grid_mesh = Some(crate::geometry::heightfield_grid_mesh(
+            grid, chosen, false, origin,
+        ));
+        let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref());
         let Some(object) = entry.object else {
             // The first upload is `sync_objects`'s, which runs after this
             // hook and draws the exact mesh the entry records — so a stride
@@ -779,7 +808,7 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
 ///
 /// **`upload` is the one line of this that a host cannot run**, and it is a
 /// parameter for exactly that reason (`TOOL-56`): the boundary passes
-/// `Scene::add_mesh` closed over the wgpu device, a test passes one that inserts
+/// `Scene::upload_mesh` closed over the wgpu device, a test passes one that inserts
 /// a stub. Its contract is exactly that method's — *insert one mesh and return
 /// its id* — and it is called at most once per solid per sync, never per frame.
 /// The store is an argument rather than something the closure captures because
@@ -800,7 +829,12 @@ pub fn sync_objects<M: DrawableMesh>(
     meshes: &mut TessCache,
     solids: &mut Vec<DocumentSolid>,
     objects: &mut ObjectStore<M>,
-    mut upload: impl FnMut(&mut ObjectStore<M>, &str, &MeshData) -> MeshId,
+    mut upload: impl FnMut(
+        &mut ObjectStore<M>,
+        &str,
+        &MeshData,
+        Option<&crate::geometry::GridMesh>,
+    ) -> MeshId,
 ) {
     if retarget_origin(topology, solids, meshes) {
         objects.clear_meshes();
@@ -815,9 +849,25 @@ pub fn sync_objects<M: DrawableMesh>(
             index += 1;
             continue;
         }
+        // The render origin, read before the cache borrow below: a `Copy`
+        // scalar pair the mesh build cannot change.
+        let origin = meshes.origin();
         match meshes.mesh_with_stride(topology, entry.solid, entry.stride, tol) {
             Ok(mesh) => {
-                let mesh_id = upload(objects, &entry.label, mesh);
+                // `TOOL-147`: a heightfield solid's display mesh is uploaded
+                // as a smooth-shaded [`GridMesh`] — one vertex per kept sample
+                // of the stride walk, the shared index buffer keyed by grid
+                // shape. The object draws *it* (~3x less upload than the flat
+                // `mesh`): the grid covers the whole strided surface, and the
+                // flat `mesh` is the pick's and the exact volume's — the two
+                // agree on the whole cells, and the boundary-clipped cells'
+                // cut corners stay exact per-cell (`TOOL-129`) in the flat
+                // mesh the pick reads. `None` for a solid with no heightfield,
+                // which is the box case.
+                let grid_mesh = solid_heightfield_grid(topology, entry.solid).map(|grid| {
+                    crate::geometry::heightfield_grid_mesh(grid, entry.stride, false, origin)
+                });
+                let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref());
                 match entry.object {
                     // Re-point, never re-create: this is the rebuild path and
                     // the handle is the thing being preserved.
@@ -1191,8 +1241,16 @@ mod tests {
 
     /// The upload closure [`sync_objects`] takes, with the GPU left out: it
     /// records exactly what the real one would have uploaded, and inserts it
-    /// where `Scene::add_mesh` inserts the real thing.
-    fn upload(objects: &mut Store, _label: &str, mesh: &MeshData) -> MeshId {
+    /// where `Scene::upload_mesh` inserts the real thing. The [`GridMesh`] half
+    /// (`TOOL-147`) rides the same insert on the real path; the stub answers
+    /// [`DrawableMesh`] from the flat mesh alone, which is the half every
+    /// predicate below reads.
+    fn upload(
+        objects: &mut Store,
+        _label: &str,
+        mesh: &MeshData,
+        _grid: Option<&crate::geometry::GridMesh>,
+    ) -> MeshId {
         let (min, max) = mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
         objects.insert_mesh(StubMesh {
             indices: u32::try_from(mesh.indices.len()).expect("a fixture mesh is small"),
@@ -1840,12 +1898,89 @@ mod tests {
             meshes,
             solids,
             objects,
-            |objects, label, mesh| {
+            |objects, label, mesh, grid| {
                 uploads += 1;
-                upload(objects, label, mesh)
+                upload(objects, label, mesh, grid)
             },
         );
         uploads
+    }
+
+    // -- TOOL-147: the smooth-shaded grid mesh the upload carries ------------
+
+    /// The upload a heightfield solid's sync performs carries a [`GridMesh`]
+    /// whose vertex count is exactly the stride walk's kept samples — the
+    /// brief's "vertex count == kept samples exactly", asserted at the seam
+    /// the GPU reads.
+    #[test]
+    fn a_heightfield_sync_uploads_a_grid_mesh_of_the_kept_samples() {
+        let (topology, document, mut solids, mut objects, mut meshes) = terrain_entry();
+        let mut captured: Option<(usize, usize, usize)> = None;
+        sync_objects(
+            &topology,
+            &document,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            |objects, label, mesh, grid| {
+                if let Some(grid) = grid {
+                    captured = Some((grid.vertices.len(), grid.cols, grid.rows));
+                }
+                upload(objects, label, mesh, grid)
+            },
+        );
+        // The terrain fixture's solid is already drawn at EXACT from
+        // `adopt_and_sync`, so a plain sync uploads nothing; force the
+        // rebuild by clearing the store's meshes, which is the origin-move
+        // path `sync_objects` rebuilds on.
+        if captured.is_none() {
+            objects.clear_meshes();
+            sync_objects(
+                &topology,
+                &document,
+                &tol(),
+                &mut meshes,
+                &mut solids,
+                &mut objects,
+                |objects, label, mesh, grid| {
+                    if let Some(grid) = grid {
+                        captured = Some((grid.vertices.len(), grid.cols, grid.rows));
+                    }
+                    upload(objects, label, mesh, grid)
+                },
+            );
+        }
+        let (vertices, cols, rows) =
+            captured.expect("a heightfield solid's upload carries a GridMesh");
+        assert_eq!(vertices, 65 * 65, "one vertex per kept sample at EXACT");
+        assert_eq!((cols, rows), (65, 65));
+    }
+
+    /// A solid with no heightfield — the box case — uploads no grid mesh at
+    /// all, which is what keeps the flat-shaded contract untouched for
+    /// everything that is not terrain.
+    #[test]
+    fn a_box_sync_uploads_no_grid_mesh() {
+        let (topology, document, _solid, _element) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_document_solids(&document, &mut solids, &mut objects);
+        let mut saw_grid = false;
+        sync_objects(
+            &topology,
+            &document,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            |objects, label, mesh, grid| {
+                saw_grid |= grid.is_some();
+                upload(objects, label, mesh, grid)
+            },
+        );
+        assert!(!saw_grid, "a box has no heightfield, so no GridMesh");
     }
 
     #[test]

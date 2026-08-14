@@ -125,9 +125,13 @@ impl MeshData {
     ///   solid should be caught, not here.
     ///
     /// The corollary is that a **welded** mesh — one sharing vertices across
-    /// faces, which nothing in this crate currently produces — returns nothing.
-    /// If smooth-shaded meshes ever arrive, this needs a normal-angle threshold
-    /// rather than a pure index count; it does not need a different signature.
+    /// faces — returns nothing. The one this crate produces is [`GridMesh`]
+    /// (`TOOL-147`), which is deliberately a separate type rather than a
+    /// [`MeshData`], so this function never sees one: the smooth terrain's
+    /// wireframe is its own perimeter producer (`TOOL-180`), not an
+    /// `edges()` call. Any future smooth representation that *is* a
+    /// `MeshData` needs a normal-angle threshold here rather than a pure
+    /// index count; it does not need a different signature.
     ///
     /// Degenerate edges (`a == b`) are skipped: they carry no direction and
     /// would render as nothing anyway.
@@ -215,6 +219,311 @@ impl MeshData {
         }
         total / 6.0
     }
+}
+
+/// A smooth-shaded heightfield display mesh (`TOOL-147`): one [`Vertex`] per
+/// kept grid sample, plus the shape key a shared index buffer is generated
+/// from.
+///
+/// **A sibling of [`MeshData`], not a variant of it.** [`MeshData`]'s flat
+/// contract — "vertices are not shared between faces with differing normals" —
+/// is what the solid meshes rely on (`signed_volume`'s orientation check, the
+/// `edges()` wireframe's corner duplication), and weakening it to admit one
+/// welded mesh would put every consumer of both under a conditional. This
+/// struct is the second representation the brief allows: it exists beside
+/// [`MeshData`], carries exactly what a strided heightfield walk emits, and
+/// nothing else in the crate produces or consumes one.
+///
+/// The two savings against the flat path are the brief's:
+///
+/// * **Vertices.** A kept sample appears once, with the surface normal at
+///   that sample (central differences on the grid — closed-form at interior
+///   samples, one-sided at the boundary so no elevation outside the grid is
+///   ever read), where the flat path emits the sample once per face meeting
+///   there with a face normal. Vertices are in **render space**, like
+///   everything [`kernel::tess`](crate::kernel::tess) hands the renderer.
+/// * **Indices.** The triangulation of a rectangular walk is a function of
+///   its shape alone — `cols` and `rows` (kept-sample counts) and `flipped`
+///   (the face's orientation: a reversed heightfield face gets the same
+///   triangles wound the other way) — so [`GridMesh::indices`] regenerates
+///   only when the key changes, and the GPU side can hold **one index buffer
+///   per shape across re-meshes** (and, later, across same-shape tiles; the
+///   key is named so a z-only upload layout can carry it — **D12**, the
+///   extension named in the brief and deliberately not built here).
+///
+/// The boundary clip's cut corners are **not** shared across cells — those
+/// stay exact per-cell, as `TOOL-129` built them. Sharing clipped corners
+/// across a strided cell boundary would require the two cells to agree on
+/// which dropped samples the corner interpolates between, which is precisely
+/// the coupling the strided walk exists to remove. So a clipped face's
+/// triangles ride the flat [`MeshData`], and this struct covers the kept
+/// interior samples only — the cells that arrive *whole* (see
+/// [`heightfield_grid_mesh`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridMesh {
+    /// One vertex per kept sample, row-major in walk order
+    /// (`jw * cols + iw`, matching the grid's own elevation order).
+    pub vertices: Vec<Vertex>,
+    /// Kept samples along u (grid columns), after the stride walk.
+    pub cols: usize,
+    /// Kept samples along v (grid rows), after the stride walk.
+    pub rows: usize,
+    /// `true` when the face is reversed: the triangles are wound clockwise
+    /// seen from above, so the index generator must flip the winding.
+    pub flipped: bool,
+    /// Triangles over the vertex grid, in the mesh's own winding. `None`
+    /// until [`GridMesh::indices`] has run — the mesh may be built and
+    /// uploaded through a shared buffer without ever owning a copy.
+    indices: Option<Vec<u32>>,
+}
+
+/// The identity of a [`GridMesh`]'s triangulation: everything
+/// [`GridMesh::indices`] is a function of, and nothing it is not. Two meshes
+/// with equal keys index identically, which is what the GPU's shared index
+/// buffer keys on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GridShape {
+    /// Kept samples along u.
+    pub cols: usize,
+    /// Kept samples along v.
+    pub rows: usize,
+    /// Whether the winding is flipped (a reversed face).
+    pub flipped: bool,
+}
+
+impl GridMesh {
+    /// The shape key of this mesh's triangulation — what a shared index
+    /// buffer is keyed by.
+    pub const fn shape(&self) -> GridShape {
+        GridShape {
+            cols: self.cols,
+            rows: self.rows,
+            flipped: self.flipped,
+        }
+    }
+
+    /// The triangulation of this grid shape, generating it only when the key
+    /// moved. A re-mesh at an unchanged shape — the common case when a
+    /// terrain re-tessellates at a stride it has drawn before — costs the
+    /// key comparison and nothing else.
+    pub fn indices(&mut self) -> &[u32] {
+        if self.indices.is_none() {
+            self.indices = Some(generate_grid_indices(self.shape()));
+        }
+        self.indices.as_deref().unwrap_or(&[])
+    }
+
+    /// Take the generated triangulation, generating it first if needed.
+    /// The upload path consumes it into a buffer; the mesh keeps none.
+    pub fn take_indices(&mut self) -> Vec<u32> {
+        if self.indices.is_none() {
+            self.indices = Some(generate_grid_indices(self.shape()));
+        }
+        self.indices.take().unwrap_or_default()
+    }
+
+    /// Pre-computed triangulation for a shape, for the side of the upload
+    /// seam that holds shared buffers: equal to what [`GridMesh::indices`]
+    /// would generate for a mesh of this shape, without a mesh existing.
+    pub fn shared_indices(shape: GridShape) -> Vec<u32> {
+        generate_grid_indices(shape)
+    }
+
+    /// Triangle count of the generated index buffer.
+    pub const fn triangle_count(&self) -> usize {
+        (self.cols.saturating_sub(1)) * (self.rows.saturating_sub(1)) * 2
+    }
+
+    /// Axis-aligned bounds as `(min, max)`, or `None` when empty.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let first = self.vertices.first()?;
+        let mut min = Vec3::from_array(first.position);
+        let mut max = min;
+        for v in &self.vertices[1..] {
+            let p = Vec3::from_array(v.position);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        Some((min, max))
+    }
+}
+
+/// The triangulation of a `cols × rows` vertex grid: two triangles per cell,
+/// the SW–NE diagonal the exact heightfield path holds, wound
+/// counter-clockwise seen from above — or flipped for a reversed face.
+///
+/// The diagonal is the grid's own convention, bit-for-bit the whole-cell
+/// emission of [`kernel::tess`](crate::kernel::tess)'s heightfield walk:
+/// `(a, b, c)` and `(a, c, d)` over corners ordered SW, SE, NE, NW. A
+/// flipped face emits `(a, c, b)` and `(a, d, c)` — the same two triangles,
+/// the other side up — matching the walk's `sign < 0` branch.
+fn generate_grid_indices(shape: GridShape) -> Vec<u32> {
+    let mut indices = Vec::with_capacity(shape.triangle_count_or_zero() * 3);
+    if shape.cols < 2 || shape.rows < 2 {
+        return indices;
+    }
+    let cols = shape.cols as u32;
+    for j in 0..(shape.rows as u32 - 1) {
+        for i in 0..(shape.cols as u32 - 1) {
+            let a = j * cols + i;
+            let b = a + 1;
+            let d = a + cols;
+            let c = d + 1;
+            if shape.flipped {
+                indices.extend_from_slice(&[a, c, b, a, d, c]);
+            } else {
+                indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+    }
+    indices
+}
+
+impl GridShape {
+    const fn triangle_count_or_zero(&self) -> usize {
+        if self.cols < 2 || self.rows < 2 {
+            0
+        } else {
+            (self.cols - 1) * (self.rows - 1) * 2
+        }
+    }
+}
+
+/// The display mesh of a heightfield grid **as a [`GridMesh`]** (`TOOL-147`):
+/// one vertex per kept sample of `grid`'s stride walk, each with the grid's
+/// smooth normal at that sample.
+///
+/// This is the whole-tile case of a heightfield face's display tessellation:
+/// the face is the full grid, so no cell is boundary-clipped and every kept
+/// sample is shared. A face whose boundary **does** cut cells keeps its
+/// clipped corners exact per-cell (`TOOL-129`) on the flat [`MeshData`] path
+/// — those corners are never shared across a strided cell boundary, because
+/// the two cells cannot agree on which dropped samples the corner
+/// interpolates between. `tess.rs` owns that split; this function is the
+/// grid representation the GPU draws when the walk kept the interior whole.
+///
+/// `stride` is the display walk — every `stride`-th sample in each
+/// direction, the far edge always kept — so a stride-1 call is the exact
+/// mesh's interior. The kept-walk arithmetic duplicates
+/// [`DisplayStride::kept`](crate::kernel::tess::DisplayStride) (private
+/// there) rather than reaching into `tess.rs`: the walk is four lines, and
+/// the purity split keeps `geometry/` free of `kernel` internals it does not
+/// need. Normals are central differences on the elevation grid: the
+/// closed-form average of the bilinear partials meeting at an interior
+/// sample, one-sided at the boundary (a boundary sample has no neighbour on
+/// one side, and reading one would invent elevation — the display mesh is
+/// measured-ground-only by the same rule `DisplayStride` documents for its
+/// samples). The face's sense flag is *not* applied here — the index
+/// buffer's winding carries it ([`GridMesh::flipped`]) — so a reversed
+/// face's vertices hold the up-side normal and its triangles wind the other
+/// way, which is what the lighting model reads as the same surface from
+/// below.
+///
+/// Positions are narrowed through `origin` exactly once (invariant 3), in
+/// f64 until the [`Vertex`] is built (invariant 2). The colour is the
+/// heightfield grey the flat path writes, stated beside the vertices rather
+/// than imported from `tess.rs` (whose constant is private) — two paths
+/// reading one literal is the drift the comment names.
+pub fn heightfield_grid_mesh(
+    grid: &crate::kernel::topo::Heightfield,
+    stride: crate::kernel::tess::DisplayStride,
+    reversed: bool,
+    origin: crate::kernel::tess::RenderOrigin,
+) -> GridMesh {
+    let (cols, rows) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    // `DisplayStride::kept`, restated: every `stride`-th index, the far edge
+    // always kept so the extent is exact. Kept here because the method is
+    // private to `tess.rs` and the walk is the four lines below.
+    let k = stride.get();
+    let kept_i = kept_walk(cols, k);
+    let kept_j = kept_walk(rows, k);
+    let z = grid.elevations();
+    let grid_origin = grid.origin();
+
+    let mut mesh = GridMesh {
+        vertices: Vec::with_capacity(kept_i.len() * kept_j.len()),
+        cols: kept_i.len(),
+        rows: kept_j.len(),
+        flipped: reversed,
+        indices: None,
+    };
+    for (jw, &j) in kept_j.iter().enumerate() {
+        for (iw, &i) in kept_i.iter().enumerate() {
+            let model = DVec3::new(
+                grid_origin.x + i as f64 * dx,
+                grid_origin.y + j as f64 * dy,
+                z[j * cols + i],
+            );
+            let normal = grid_smooth_normal(z, cols, rows, i, j, dx, dy);
+            let position = origin.to_render(model).as_vec3();
+            debug_assert_eq!(mesh.vertices.len(), jw * kept_i.len() + iw);
+            mesh.vertices
+                .push(Vertex::new(position, normal, TERRAIN_COLOR));
+        }
+    }
+    mesh
+}
+
+/// The grey `tess.rs` writes on every heightfield vertex (`VERTEX_COLOR`
+/// there, private). Restated rather than imported so `geometry/` stays free
+/// of `kernel` internals; the two paths must not drift into two greys.
+pub(crate) const TERRAIN_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// The kept-sample walk of a `count`-sample dimension at stride `k`: `0, k,
+/// 2k, …` and always `count − 1`, the far edge. `DisplayStride::kept`'s
+/// arithmetic, restated where `geometry/` can read it.
+fn kept_walk(count: usize, k: usize) -> Vec<usize> {
+    debug_assert!(
+        count >= 2,
+        "a heightfield dimension is at least two samples"
+    );
+    let mut kept: Vec<usize> = (0..count).step_by(k).collect();
+    if kept.last().copied() != Some(count - 1) {
+        kept.push(count - 1);
+    }
+    kept
+}
+
+/// The smooth normal at grid sample `(i, j)`: central differences on the
+/// elevation grid, one-sided at the boundary.
+///
+/// For a bilinear patch the exact surface normal at a corner is
+/// `(-dz/dx, -dz/dy, 1)` normalised, and central differences are the
+/// closed-form average of the two patches meeting there — the value the
+/// analytic `uder_at`/`vder_at` partials converge to at the sample, computed
+/// without a cell query. One-sided at the boundary because the grid's
+/// contract is that it *is* the surface: extrapolating past it would invent
+/// elevation, and the display mesh is measured-ground-only by the same rule
+/// `DisplayStride` documents for its samples.
+fn grid_smooth_normal(
+    z: &[f64],
+    cols: usize,
+    rows: usize,
+    i: usize,
+    j: usize,
+    dx: f64,
+    dy: f64,
+) -> Vec3 {
+    let at = |i: usize, j: usize| z[j * cols + i];
+    let dzdx = if i == 0 {
+        (at(1, j) - at(0, j)) / dx
+    } else if i == cols - 1 {
+        (at(i, j) - at(i - 1, j)) / dx
+    } else {
+        (at(i + 1, j) - at(i - 1, j)) / (2.0 * dx)
+    };
+    let dzdy = if j == 0 {
+        (at(i, 1) - at(i, 0)) / dy
+    } else if j == rows - 1 {
+        (at(i, j) - at(i, j - 1)) / dy
+    } else {
+        (at(i, j + 1) - at(i, j - 1)) / (2.0 * dy)
+    };
+    // `(-dz/dx, -dz/dy, 1)` normalised — the heightfield normal's closed form
+    // (carrier.rs: `vder × uder`). It never degenerates: z is 1 before
+    // normalisation.
+    Vec3::new(-dzdx as f32, -dzdy as f32, 1.0).normalize_or(Vec3::Z)
 }
 
 /// A vertex of the overlay line list: render-space position plus RGBA.
@@ -810,6 +1119,174 @@ mod tests {
                 "{widened} is not {model} widened back through the origin"
             );
         }
+    }
+
+    // -- TOOL-147: the smooth-shaded heightfield grid mesh -------------------
+
+    use crate::kernel::tess::DisplayStride;
+    use crate::kernel::topo::Heightfield;
+
+    /// A grid whose elevations are a plane `z = x + 2y`: every interior
+    /// sample's central-difference normal is the plane's normal exactly.
+    fn sloped_grid(cols: usize, rows: usize) -> Heightfield {
+        let (dx, dy) = (2.0, 3.0);
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    let (x, y) = (i as f64 * dx, j as f64 * dy);
+                    x + 2.0 * y
+                })
+            })
+            .collect();
+        Heightfield::new(DVec3::ZERO, dx, dy, cols, rows, z).expect("a sloped grid")
+    }
+
+    #[test]
+    fn a_grid_mesh_has_one_vertex_per_kept_sample() {
+        let grid = sloped_grid(5, 4);
+        // Stride 1 keeps everything: 5 x 4 samples, 3 x 2 x 4 x 3 cells.
+        let mesh = heightfield_grid_mesh(&grid, DisplayStride::EXACT, false, RenderOrigin::ZERO);
+        assert_eq!(mesh.vertices.len(), 20, "one vertex per kept sample");
+        assert_eq!(mesh.cols, 5);
+        assert_eq!(mesh.rows, 4);
+        assert_eq!(mesh.triangle_count(), (5 - 1) * (4 - 1) * 2);
+
+        // Stride 2 keeps indices 0, 2, 4 in x (3 kept) and 0, 2, 3 in y
+        // (the far edge appended), so 3 x 3 vertices over 2 x 2 cells.
+        let grid = sloped_grid(5, 4);
+        let mesh = heightfield_grid_mesh(
+            &grid,
+            DisplayStride::new(2).expect("non-zero"),
+            false,
+            RenderOrigin::ZERO,
+        );
+        assert_eq!(mesh.vertices.len(), 9, "3 kept cols x 3 kept rows");
+        assert_eq!(mesh.triangle_count(), 8);
+    }
+
+    #[test]
+    fn a_grid_mesh_vertex_is_the_grid_sample_narrowed_once() {
+        let grid = sloped_grid(3, 3);
+        let mesh = heightfield_grid_mesh(&grid, DisplayStride::EXACT, false, RenderOrigin::ZERO);
+        // Walk order is row-major: (i, j) = (1, 1) is vertex 1 * 3 + 1 = 4,
+        // at model (2, 3, 2 + 2*3) = (2, 3, 8).
+        let v = mesh.vertices[4];
+        assert_eq!(v.position, [2.0, 3.0, 8.0]);
+    }
+
+    #[test]
+    fn interior_normals_match_central_differences() {
+        // A plane: the central difference at any interior sample is the
+        // plane's gradient, so the normal is the closed-form plane normal.
+        let grid = sloped_grid(4, 4);
+        let mesh = heightfield_grid_mesh(&grid, DisplayStride::EXACT, false, RenderOrigin::ZERO);
+        // dz/dx = 1, dz/dy = 2 -> normal = (-1, -2, 1)/sqrt(6).
+        let expected = Vec3::new(-1.0, -2.0, 1.0).normalize();
+        // Interior samples (i in 1..3, j in 1..3) -> walk positions.
+        for j in 1..3usize {
+            for i in 1..3usize {
+                let n = Vec3::from_array(mesh.vertices[j * 4 + i].normal);
+                assert!(
+                    (n - expected).length() < 1e-6,
+                    "normal at ({i}, {j}) is {n}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_boundary_normal_is_one_sided_not_wrapped() {
+        // z = x^2: at the left boundary (i = 0) the one-sided difference is
+        // (z(1) - z(0)) / dx; a central difference would need z(-1).
+        let (dx, dy) = (1.0, 1.0);
+        let z: Vec<f64> = (0..3)
+            .flat_map(|_j| (0..3usize).map(move |i| (i as f64 * dx).powi(2)))
+            .collect();
+        let grid = Heightfield::new(DVec3::ZERO, dx, dy, 3, 3, z).expect("a parabolic grid");
+        let mesh = heightfield_grid_mesh(&grid, DisplayStride::EXACT, false, RenderOrigin::ZERO);
+        // Left-edge sample (0, 1): one-sided dz/dx = (1 - 0) / 1 = 1, dz/dy = 0.
+        let n = Vec3::from_array(mesh.vertices[3].normal);
+        let expected = Vec3::new(-1.0, 0.0, 1.0).normalize();
+        assert!(
+            (n - expected).length() < 1e-6,
+            "boundary normal {n} is not the one-sided {expected}"
+        );
+    }
+
+    #[test]
+    fn the_index_buffer_is_regenerated_only_when_the_shape_key_changes() {
+        let grid = sloped_grid(4, 3);
+        let mut mesh =
+            heightfield_grid_mesh(&grid, DisplayStride::EXACT, false, RenderOrigin::ZERO);
+        // First call generates.
+        let first: *const u32 = mesh.indices().as_ptr();
+        let len = mesh.indices().len();
+        assert_eq!(len, mesh.triangle_count() * 3);
+        // Same shape: no regeneration — the borrow is the same buffer.
+        let second: *const u32 = mesh.indices().as_ptr();
+        assert_eq!(first, second, "an unchanged shape must not regenerate");
+
+        // A different shape under the same mesh rebuilds. Mutate the key by
+        // re-walking at a wider stride.
+        let mut coarser = heightfield_grid_mesh(
+            &sloped_grid(4, 3),
+            DisplayStride::new(3).expect("non-zero"),
+            false,
+            RenderOrigin::ZERO,
+        );
+        let third = coarser.indices().as_ptr();
+        assert_ne!(first, third, "a new shape generates its own buffer");
+        assert_eq!(coarser.indices().len(), coarser.triangle_count() * 3);
+    }
+
+    #[test]
+    fn winding_flips_for_a_reversed_face() {
+        let grid = sloped_grid(3, 3);
+        let mut forward =
+            heightfield_grid_mesh(&grid, DisplayStride::EXACT, false, RenderOrigin::ZERO);
+        let mut reversed =
+            heightfield_grid_mesh(&grid, DisplayStride::EXACT, true, RenderOrigin::ZERO);
+        let f: Vec<u32> = forward.indices().to_vec();
+        let r: Vec<u32> = reversed.indices().to_vec();
+        assert_eq!(f.len(), r.len());
+        // Each forward triangle (a, b, c) is the reversed (a, c, b): same
+        // triangle, other side up.
+        for (ft, rt) in f.chunks_exact(3).zip(r.chunks_exact(3)) {
+            assert_eq!(ft[0], rt[0]);
+            assert_eq!(ft[1], rt[2]);
+            assert_eq!(ft[2], rt[1]);
+        }
+    }
+
+    #[test]
+    fn the_generated_indices_match_the_flat_paths_whole_cell_emission() {
+        // The contract with `tess.rs`: a whole cell emits (a, b, c) and
+        // (a, c, d) over corners SW, SE, NE, NW — the grid's own diagonal.
+        let mut mesh = GridMesh {
+            vertices: Vec::new(),
+            cols: 2,
+            rows: 2,
+            flipped: false,
+            indices: None,
+        };
+        assert_eq!(mesh.indices(), &[0, 1, 3, 0, 3, 2]);
+        let mut flipped = GridMesh {
+            vertices: Vec::new(),
+            cols: 2,
+            rows: 2,
+            flipped: true,
+            indices: None,
+        };
+        assert_eq!(flipped.indices(), &[0, 3, 1, 0, 2, 3]);
+    }
+
+    #[test]
+    fn a_grid_mesh_bounds_covers_its_vertices() {
+        let grid = sloped_grid(3, 3);
+        let mesh = heightfield_grid_mesh(&grid, DisplayStride::EXACT, false, RenderOrigin::ZERO);
+        let (lo, hi) = mesh.bounds().expect("a grid has bounds");
+        assert_eq!(lo, Vec3::ZERO);
+        assert_eq!(hi, Vec3::new(4.0, 6.0, 16.0));
     }
 
     #[test]

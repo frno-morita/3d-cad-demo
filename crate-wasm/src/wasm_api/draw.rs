@@ -44,7 +44,7 @@
 
 use glam::DVec3;
 
-use crate::scene::{ObjectId, SceneExt};
+use crate::scene::ObjectId;
 use aurora::camera::Projection;
 use aurora::command::acquire::{marker_ring, screen_axes};
 use aurora::geometry::draw::{self as model_draw, Frame};
@@ -193,6 +193,14 @@ impl App {
             let device = &renderer.device;
             let tess_start = performance.as_ref().map(web_sys::Performance::now);
             let mut remeshed = 0u64;
+            // Split the scene's two halves: the pure sync walks the store, the
+            // upload closure pairs the insert with the shared grid-index cache
+            // (`TOOL-147`). Two disjoint field borrows, rejoined by
+            // `Scene::upload_mesh`.
+            let crate::scene::Scene {
+                store,
+                grid_indices,
+            } = scene;
             model_draw::sync_stride_meshes(
                 stride_policy,
                 &state.topology,
@@ -201,10 +209,14 @@ impl App {
                 tol,
                 meshes,
                 solids,
-                scene,
-                |store, label, mesh| {
+                store,
+                |store, label, mesh, grid| {
                     remeshed += 1;
-                    store.add_mesh(device, label, mesh)
+                    // `TOOL-147`: a heightfield solid re-meshes as a smooth
+                    // grid mesh (one vertex per kept sample, a shared index
+                    // buffer per shape); a solid with no heightfield takes
+                    // the flat path, which is what `grid == None` means.
+                    crate::scene::Scene::upload_mesh(store, grid_indices, device, label, mesh, grid)
                 },
             );
             (remeshed, tess_start)
@@ -236,18 +248,40 @@ impl App {
         // itself — both folded into the probe's cumulative totals, because a
         // document load is many small syncs and the interesting number is the
         // sum.
+        let crate::scene::Scene {
+            store,
+            grid_indices,
+        } = scene;
         model_draw::sync_objects(
             &state.topology,
             &state.document,
             tol,
             meshes,
             solids,
-            scene,
-            |store, label, mesh| {
-                let bytes = std::mem::size_of_val(mesh.vertices.as_slice())
-                    + std::mem::size_of_val(mesh.indices.as_slice());
+            store,
+            |store, label, mesh, grid| {
+                // `TOOL-147`: a heightfield solid uploads as a smooth grid
+                // mesh — one vertex per kept sample (36 B) plus a shared
+                // index buffer per shape, where the flat path paid 4
+                // duplicated vertices per cell plus its own index buffer.
+                // The bytes metered are the vertex upload; the shared index
+                // buffer's one-time generation is `Scene::upload_mesh`'s.
+                let bytes = match grid {
+                    Some(grid) => std::mem::size_of_val(grid.vertices.as_slice()),
+                    None => {
+                        std::mem::size_of_val(mesh.vertices.as_slice())
+                            + std::mem::size_of_val(mesh.indices.as_slice())
+                    }
+                };
                 let start = performance.as_ref().map(web_sys::Performance::now);
-                let id = store.add_mesh(device, label, mesh);
+                let id = crate::scene::Scene::upload_mesh(
+                    store,
+                    grid_indices,
+                    device,
+                    label,
+                    mesh,
+                    grid,
+                );
                 if let Some(start) = start {
                     if let Some(now) = performance.as_ref().map(web_sys::Performance::now) {
                         perf.mesh_upload_ms += now - start;

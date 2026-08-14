@@ -1,4 +1,4 @@
-### TOOL-147 -- Indexed terrain mesh: emit a heightfield display mesh as a cols x rows vertex grid (normal per sample from central differences) with a shared index buffer per grid shape, cutting upload ~3x vs the flat-shaded duplication -- needs a smooth-shaded path beside MeshData's flat shading; wireframe overlay gets a lighter producer over the same grid
+### TOOL-147 -- Indexed terrain mesh: emit a heightfield display mesh as a cols x rows vertex grid (normal per sample from central differences) with a shared index buffer per grid shape, cutting upload ~3x vs the flat-shaded duplication -- needs a smooth-shaded path beside MeshData's flat shading; wireframe overlay gets a lighter producer over the same grid ... done 2026-08-14
 
 Filed by eval on 2026-08-13 via `task.sh file` (TOOL-98), third row of the
 terrain-performance chain.

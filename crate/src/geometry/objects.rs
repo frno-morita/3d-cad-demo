@@ -20,7 +20,7 @@
 //! # What stayed behind
 //!
 //! `scene.rs` keeps [`GpuMesh`](crate::scene::GpuMesh), `vertex_layout`,
-//! `add_mesh` and the `DrawableMesh` impl — the parts that genuinely name
+//! `upload_mesh` and the `DrawableMesh` impl — the parts that genuinely name
 //! `wgpu` — and re-exports every name here, so `renderer.rs` and the
 //! `wasm_api/` modules are untouched by the split.
 //!
@@ -412,7 +412,7 @@ impl<M> ObjectStore<M> {
 
     /// Take ownership of a mesh and return its handle.
     ///
-    /// The pure half of `Scene::add_mesh`, split out so the upload — the only
+    /// The pure half of `Scene::upload_mesh`, split out so the upload — the only
     /// part that needs a `wgpu::Device` — stays in `scene.rs`.
     ///
     /// **The pick broad phase is reset here** (`TOOL-124`): a re-upload is the

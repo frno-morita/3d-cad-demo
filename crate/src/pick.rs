@@ -570,7 +570,7 @@ pub fn ray_segment_nearest(ray: &Ray, a: DVec3, b: DVec3) -> (f64, DVec3) {
 /// `VERTEX` / `INDEX` usage only, so reading one back needs `COPY_SRC`, a
 /// staging buffer and an async map — per pick, across the JS boundary, against
 /// invariant 6. The `&MeshData` it was handed is dropped at the end of
-/// `Scene::add_mesh`. So the choice is to retain a copy or to re-tessellate the
+/// `Scene::upload_mesh`. So the choice is to retain a copy or to re-tessellate the
 /// solid on every click; retaining is what makes picking agree with what is on
 /// screen *by construction*, because both are built from one `&MeshData` in one
 /// statement and replaced together when the mesh is re-uploaded.
