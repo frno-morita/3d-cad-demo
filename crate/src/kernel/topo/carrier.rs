@@ -592,6 +592,15 @@ impl Surface {
     /// The surface is unbounded, so this is a genuine perpendicular distance and
     /// not a distance to the trimmed face. Face containment is a loop question,
     /// which is what makes it topology rather than geometry.
+    ///
+    /// On a heightfield the measured foot is **local to the seeded cell**
+    /// (the [`Heightfield`] type's contract): a point displaced laterally past
+    /// a ridge is answered with the seeded cell's own foot, silently `Some`,
+    /// and never with a far cell's globally nearest point — the bilinear
+    /// surface is C0, not C1, at cell boundaries, so a cross-ridge search has
+    /// no smooth path to follow. Callers seed the right cell (picking refines
+    /// its mesh hit); a global-nearest variant, if one is ever needed, is a
+    /// new method rather than a widening of this contract (**D12**).
     pub fn distance_to_point(&self, point: DVec3, tol: &Tolerance) -> Option<f64> {
         let (u, v) = self.search_nearest_parameter(point, None, tol, SEARCH_TRIALS)?;
         let d = (self.subs(u, v) - point).length();
@@ -1133,6 +1142,20 @@ mod tests {
             .expect("a 2x2 saddle is a grid")
     }
 
+    /// A column-alternating 0/h sawtooth: `z[i, j] = h·(i odd)` on a unit
+    /// grid, so every other column cell is flat and its neighbour is a ramp —
+    /// the surface is C0, not C1, at each odd grid line, which is exactly the
+    /// shape the local-foot contract has to survive (TOOL-191).
+    fn sawtooth() -> Heightfield {
+        let mut z = vec![0.0; 15];
+        for j in 0..3 {
+            for i in 0..5 {
+                z[j * 5 + i] = if i % 2 == 1 { 2.0 } else { 0.0 };
+            }
+        }
+        Heightfield::new(DVec3::ZERO, 1.0, 1.0, 5, 3, z).expect("a sawtooth grid")
+    }
+
     /// The constructor's refusal list is the whole "a heightfield always
     /// evaluates finitely" contract: a grid that exists spans two dimensions
     /// and holds only finite samples.
@@ -1339,6 +1362,85 @@ mod tests {
             .search_nearest_parameter(on, None, &t, 32)
             .expect("an on-surface point converges");
         assert!((u2 - 1.2).abs() < 1e-9 && (v2 - 0.7).abs() < 1e-9);
+    }
+
+    /// The local-foot contract, pinned on the sawtooth: when the seeded cell
+    /// **does** contain the global foot, the search converges within
+    /// `SEARCH_TRIALS` to the perpendicular foot within `Tolerance::linear` —
+    /// including a foot pinned on a cell boundary, which is the shape a
+    /// converged step produces. A column-alternating 0/h grid is C0 but not
+    /// C1 at its column boundaries (the x-partial jumps there), which is the
+    /// whole design value of the fixture: a boundary foot exercises the
+    /// clamp, not a smooth Newton step across the ridge.
+    #[test]
+    fn a_heightfield_converges_to_the_foot_the_seeded_cell_holds() {
+        let t = tol();
+        let saw = Surface::Heightfield(sawtooth());
+        // A point pulled vertically off a ramp has its perpendicular foot
+        // genuinely displaced up-slope of its own (x, y) — the refinement
+        // `2.0` needs on a roof pitch, already pinned on a planar ramp by
+        // `a_heightfield_refines_a_steep_cell_to_the_foot`. On the sawtooth's
+        // ramp cells the surface is planar too: cell (2, ·) is
+        // z = h·(3 − x), descending toward the x = 3 trough, and a vertical
+        // lift of w lands the foot at x* = qx + h·w/(1 + h²), interior to
+        // the cell for every query below — so the seeded cell holds the
+        // global foot and the local contract answers it.
+        for (qx, qy) in [(2.5, 0.3), (2.75, 1.7), (2.125, 1.0)] {
+            let w = 0.45;
+            let x_star = qx + 2.0 * w / 5.0;
+            let p = DVec3::new(qx, qy, saw.subs(qx, qy).z + w);
+            let (u, v) = saw
+                .search_nearest_parameter(p, None, &t, SEARCH_TRIALS)
+                .expect("a foot inside the seeded cell converges");
+            assert!(
+                (u - x_star).abs() < t.linear() && (v - qy).abs() < t.linear(),
+                "({qx}, {qy}): foot at the planar foot x* = {x_star}, got ({u}, {v})"
+            );
+            // The displacement is perpendicular to the surface at the
+            // returned foot — the defining property of the nearest point.
+            let off = p - saw.subs(u, v);
+            assert!(
+                off.dot(saw.uder(u, v)).abs() < 1e-9 && off.dot(saw.vder(u, v)).abs() < 1e-9,
+                "({qx}, {qy}): the displacement is along the normal"
+            );
+            // `distance_to_point` measures at the returned foot, so it is the
+            // perpendicular distance the geometry has — shorter than the
+            // vertical offset the unrefined seed would have misreported.
+            let d = saw.distance_to_point(p, &t).expect("finite");
+            assert!(
+                (d - off.length()).abs() < 1e-9 && d < w,
+                "({qx}, {qy}): the measured distance is the perpendicular one"
+            );
+        }
+        // A boundary-pinned foot: the ridge at x = 3 between cell (2, j) and
+        // (3, j) is locally flat — the sawtooth's bilateral symmetry about it
+        // (z(3 + a, y) = z(3 − a, y) = h·a) makes the surface reflection-
+        // symmetric there, so a point on the ridge has its perpendicular foot
+        // exactly at its own (x, y), pinned to the seeded cell's boundary.
+        // The interior Newton step from either flanking cell overshoots
+        // across the ridge, and it is the clamp that lands the foot — the
+        // documented C0-boundary behaviour, `Some` at the boundary rather
+        // than a dither to `None`. Asserted from both flanking cells:
+        // `cell()` feeds the ridge seed to the left one, a hint past the
+        // ridge feeds the right one, and both answers are the same ridge
+        // point.
+        for qy in [0.5, 1.4] {
+            let p = DVec3::new(3.0, qy, 2.9);
+            let (u, v) = saw
+                .search_nearest_parameter(p, None, &t, SEARCH_TRIALS)
+                .expect("a ridge foot converges");
+            assert!(
+                (u - 3.0).abs() < t.linear() && (v - qy).abs() < t.linear(),
+                "y = {qy}: the foot pins on the ridge, got ({u}, {v})"
+            );
+            let hinted = saw
+                .search_nearest_parameter(p, Some((3.4, qy)), &t, SEARCH_TRIALS)
+                .expect("the flanking cell answers the same ridge foot");
+            assert!(
+                (hinted.0 - 3.0).abs() < t.linear() && (hinted.1 - qy).abs() < t.linear(),
+                "y = {qy}: seeded in the cell across the ridge, got {hinted:?}"
+            );
+        }
     }
 
     /// The refinement is bounded by the seeded cell: a query whose nearest
