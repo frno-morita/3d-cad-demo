@@ -5,10 +5,11 @@ The heading shape is D71's; the four sections are the task-proposal skill's,
 and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
-**The evidence.** `src/lib/aurora/state.svelte.ts:832` hardcodes the DXF
-export options (`PerLevel` layer policy + `Local` coordinates) though the
-core export takes both as parameters and the closure is built for the swap
-(`state.svelte.ts:755-759`). An architect exporting site-coordinated,
+**The evidence.** `src/lib/aurora/state.svelte.ts` hardcodes the DXF export
+options (`PerLevel` layer policy + `Local` coordinates, the export-table
+closure) though the core export takes both as parameters and the closure is
+built for the swap (its own comment: an options dialog "edits this closure
+and nothing across the boundary"). An architect exporting site-coordinated,
 per-class DXF for a consultant cannot reach either option from the chrome.
 bits-ui's dialog primitive is already a pinned dependency (FileMenu.svelte
 uses it).

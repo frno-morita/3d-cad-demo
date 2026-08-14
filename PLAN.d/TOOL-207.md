@@ -10,7 +10,7 @@ peaking at 10.7 GB RSS and the full `--write-baseline`/`--check` run dying
 with exit 143 on this 16 GB machine — so `perf:core:check` is un-runnable on
 agent-class machines, and the host baseline is de facto advisory-off for
 exactly the agents who run gates. The driver's heap formula is already pinned
-arithmetic (`crate/examples/perf/heightfield.rs:617-632` computes k=8 heap
+arithmetic (`crate/examples/perf/heightfield.rs#fn probes` computes k=8 heap
 without building the mesh).
 
 **What done looks like.** Each perf row is gated by `predicted_heap vs

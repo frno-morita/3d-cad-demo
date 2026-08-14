@@ -17,8 +17,8 @@ default threshold, `baseline_driver.rs`). Bad in both currencies.
 **What done looks like.** A triangle-count budget constant: above it,
 `PickBoundsCache::sync` is not built and raycast falls back to the uncached
 walk — which is bit-identical by the cache's own contract
-(`pick.rs#struct PickBoundsCache`), only slower. A probe row or test
-demonstrates the fallback path at the budget boundary.
+(`crate/src/pick.rs#struct PickBoundsCache`), only slower. A probe row or
+test demonstrates the fallback path at the budget boundary.
 
 **What it must do first.** Land after TOOL-177's identity stamp (deps) so the
 fallback cannot serve the stale-box bug a second way. The budget binds the

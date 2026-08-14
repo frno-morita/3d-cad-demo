@@ -5,13 +5,13 @@ The heading shape is D71's; the four sections are the task-proposal skill's,
 and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
-**The evidence.** `crate-wasm/src/wasm_api/commands.rs:1685-1690` — the
-`Section` command's own success message says a stored section "is visible
-nowhere else until" DXF export. `Document::sections()` exists
-(`crate/src/model/document.rs:1146-1150`) but no boundary getter exposes it;
-ObjectPanel shows Levels but nothing else document-scoped. The feature is
-invisible twice: undiscoverable (TOOL-205 fixes that) and uninspectable after
-use (this row).
+**The evidence.** `crate-wasm/src/wasm_api/commands.rs` — the `Section`
+command's own success message says a stored section "is visible nowhere else
+until" DXF export. `Document::sections()` exists
+(`crate/src/model/document.rs#fn sections`) but no boundary getter exposes
+it; ObjectPanel shows Levels but nothing else document-scoped. The feature
+is invisible twice: undiscoverable (TOOL-205 fixes that) and uninspectable
+after use (this row).
 
 **What done looks like.** A stored section appears in the chrome without
 exporting: a boundary getter over `Document::sections()` and a listing in

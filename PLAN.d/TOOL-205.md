@@ -5,16 +5,17 @@ The heading shape is D71's; the four sections are the task-proposal skill's,
 and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
-**The evidence.** `src/lib/components/CommandLine.svelte:36-43` takes a
+**The evidence.** `src/lib/components/CommandLine.svelte` takes a
 `commandNames` prop whose own comment says it is "empty today... completing a
 command name needs the registry's list to cross from Rust, which is one future
 export in wasm_api.rs" — the dropdown, keyboard navigation and scrolling have
-existed since `1.11`. `src/lib/components/AppShell.svelte:241` mounts it
-passing nothing. The registry already enumerates
-(`crate/src/command/registry.rs:167`). Every typed-only command — Section,
-Offset, SiteLocation, Level, Units, Contour, ImportTerrain, CPlane — is
-invisible to a click-first user today; the usability seat of the 2026-08-14
-eval panel measured this as the cheapest first-session fix available.
+existed since `1.11`. `src/lib/components/AppShell.svelte` mounts it
+passing nothing (`<CommandLine bind:this={commandLine} />`). The registry
+already enumerates (`crate/src/command/registry.rs#fn iter`). Every
+typed-only command — Section, Offset, SiteLocation, Level, Units, Contour,
+ImportTerrain, CPlane — is invisible to a click-first user today; the
+usability seat of the 2026-08-14 eval panel measured this as the cheapest
+first-session fix available.
 
 **What done looks like.** Typing a letter at the idle prompt offers the
 matching registered command names. `crate/tests/registry_reachability.rs`
