@@ -42,7 +42,8 @@ Present with the question tool — these rows, this order, appending
    Fable-family, moonshotai/Kimi-K2.6, or Kimi 3)
 3. Evaluation pass — read-only project review on the `evaluate` agent, which
    inherits the invoking session's model (TOOL-122):
-   performance, future-proofing, architect usability, orchestration, innovation
+   performance, future-proofing, architect usability, orchestration,
+   innovation, board refinement / product roadmap
 
 The question tool's own "type your own answer" row covers custom input; add no
 catch-all option. Presenting this menu counts as the user ordering whichever
@@ -71,11 +72,38 @@ On the answer:
      3. Real world usability
      4. Task orchestration pipeline
      5. Innovation
+     6. Board refinement / product roadmap
      (custom typing stays enabled — that is the "type your area to evaluate"
      row);
   3. spawn the `evaluate` subagent via the task tool, passing the chosen area
-     and whether live claims exist, asking it to return the full report; relay
-     that report to the user in full, not summarized;
+     and whether live claims exist, asking it to return the full report;
+
+     **Board refinement / product roadmap area** — this area is a panel, not a
+     single report. The `evaluate` subagent acts as the seasoned CTO/PO and
+     returns a structured brief instead of a finished report: the board/roadmap
+     diagnosis, the list of proposed changes (re-orderings, re-scopes,
+     promotions, new-feature proposals), and a recommended panel of three to
+     five discussion angles (e.g. Kernel & invariants, Architect-seat
+     usability, Performance & scale, Delivery & orchestration, Product
+     strategy). Relay that brief to the user in full, then ask with the
+     question tool — a `multiple: true` picker over the proposed panel angles
+     plus every proposal, so the user steers both who sits at the table and
+     what is on the agenda before any subagent runs. Then convene the panel:
+     spawn one `general` subagent per chosen angle IN PARALLEL (a single
+     message with one task call per member — the `evaluate` agent stays
+     single-chair; panel members are `general` so several can deliberate at
+     once). Each member's prompt carries the chosen angle, the full diagnosis,
+     the agenda proposals, and the same read-only discipline the evaluate
+     agent holds (no claims, no edits, no filings — a member's whole product
+     is its position). Ask each member to return: challenges to the proposals,
+     the priorities it would set, and any NEW tasks the roadmap implies from
+     its angle (each as a ready-to-file row: title + files + deps). Synthesise
+     the positions into one refinement plan — consensus and genuine
+     disagreements both stated, never smoothed over — and relay it to the
+     user. Filing follows the existing rule for evaluation output: nothing is
+     claimed, edited, or filed in this pass; the "Do now" menu below is where
+     accepted proposals become board rows (filed per `task-proposal`) or
+     roadmap entries.
   4. present the end-of-evaluation menu (see "End-of-run menus" below).
   Direct route, any time: `/evaluate [area]` — the end-of-evaluation menu
   applies there too.
