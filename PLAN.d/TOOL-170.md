@@ -1,4 +1,4 @@
-### TOOL-170 -- Drop the four redundant dep edges the TOOL-160 advisory listed at landing (TOOL-161: F9d, TOOL-155; TOOL-162: TOOL-110; TOOL-166: TOOL-163) -- each is implied through the row's other deps; verify post-edit that lint's advisory block prints nothing
+### TOOL-170 -- Drop the four redundant dep edges the TOOL-160 advisory listed at landing (TOOL-161: F9d, TOOL-155; TOOL-162: TOOL-110; TOOL-166: TOOL-163) -- each is implied through the row's other deps; verify post-edit that lint's advisory block prints nothing ... done 2026-08-14
 
 Filed by moonbeam.20260814-071623-6d6 on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
