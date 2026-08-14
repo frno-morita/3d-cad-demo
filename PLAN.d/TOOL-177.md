@@ -1,4 +1,4 @@
-### TOOL-177 -- PERF: PickBoundsCache::sync keys on triangle count (pick.rs:1006); a re-stride of one solid can collide two display resolutions at one count and serve stale pick bounds -- stamp mesh identity, not count
+### TOOL-177 -- PERF: PickBoundsCache::sync keys on triangle count (pick.rs:1006); a re-stride of one solid can collide two display resolutions at one count and serve stale pick bounds -- stamp mesh identity, not count ... done 2026-08-14
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (Kernel seat; precondition for

@@ -1,0 +1,5 @@
+owner: moonbow.20260814-212734-19c
+finished: 2026-08-14T21:35:43Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citation findings are 21 pre-existing frozen line-number cites in PLAN.d/TOOL-205..211 briefs filed before this session; none in files this claim owns; code legs (cargo test, clippy -D warnings, fmt, wasm32 clippy) all green

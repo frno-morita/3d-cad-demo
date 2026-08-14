@@ -67,13 +67,16 @@
 //! pointer move (`wasm_api/pointer.rs`) — costs O(total scene triangles).
 //! [`PickBoundsCache`] is the same answer `snap.rs`'s `ShellBoundsCache`
 //! (`PERF-7`, measured 177.4 µs -> 7.3 µs at 200 solids) gives one level up:
-//! a flat, revision-keyed `Vec` of per-triangle boxes, culled with the
+//! a flat, instance-keyed `Vec` of per-triangle boxes, culled with the
 //! existing [`ray_aabb`] before the narrow phase. The box of a triangle never
 //! changes — a [`PickMesh`] is immutable once built — so the cache is filled
-//! once and `sync`'d by the caller whenever it swaps the mesh it queries
-//! (the scene re-uploads meshes when the model changes; there is no revision
-//! stamp on a mesh itself, and `IDEA-221`'s blind spot is precisely a stamp
-//! that cannot see instance replacement).
+//! once and `sync`'d by the caller whenever it swaps the mesh it queries (the
+//! scene re-uploads meshes when the model changes). What the swap is keyed on
+//! is the mesh's **instance stamp** (`TOOL-177`), not its triangle count: a
+//! re-upload at one count is two meshes the count cannot tell apart, and
+//! `IDEA-221`'s blind spot — a stamp that cannot see instance replacement —
+//! is closed here by issuing every `PickMesh` its own stamp at construction,
+//! exactly as `Topology::instance_stamp` does (`TOOL-125`).
 //!
 //! **It decides which triangles to test, never what a test produces** — the
 //! narrow phase still runs [`ray_triangle`] on every triangle the cull
@@ -114,6 +117,7 @@ use crate::kernel::tol::Tolerance;
 use glam::{DVec2, DVec3, Vec3};
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 thread_local! {
     /// Triangle narrow-phase tests run so far — see
@@ -596,7 +600,19 @@ pub fn ray_segment_nearest(ray: &Ray, a: DVec3, b: DVec3) -> (f64, DVec3) {
 /// same one as each other. That is why the offset cannot go stale here the way
 /// `PLAN.md` warned it could: nothing in this type is expressed relative to an
 /// origin it did not come packaged with.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// # Identity, for cache keys (`TOOL-177`)
+///
+/// A `PickMesh` is immutable once built, so one **instance stamp** per value
+/// is all the identity a cache needs: two meshes alive at different times — or
+/// at the same time — never share one, whatever their contents. It is drawn
+/// once at construction from a process-global monotonic source (the
+/// `Topology::instance_stamp` pattern, `TOOL-125`), and [`Clone`] draws a
+/// fresh one for the copy, so a cache can tell an instance swap at equal
+/// triangle count apart from the mesh it already holds. Provenance, not
+/// content — [`PartialEq`] ignores it (two meshes with the same triangles
+/// still compare equal), and nothing persists it.
+#[derive(Debug)]
 pub struct PickMesh {
     positions: Vec<DVec3>,
     /// Kept as whole triples so a triangle's index is its index in the source
@@ -607,6 +623,46 @@ pub struct PickMesh {
     /// [`ray_mesh`] tests every triangle rather than dropping the mesh, since
     /// one bad vertex does not make the other triangles unpickable.
     bounds: Option<Aabb>,
+    /// Issued once at construction; see the type docs. `Clone` and `PartialEq`
+    /// are hand-written: a clone is a new instance, and equality is content.
+    instance_stamp: u64,
+}
+
+impl Clone for PickMesh {
+    fn clone(&self) -> Self {
+        Self {
+            positions: self.positions.clone(),
+            triangles: self.triangles.clone(),
+            bounds: self.bounds,
+            // A new instance gets a new stamp — see `Topology`'s `Clone`.
+            instance_stamp: next_instance_stamp(),
+        }
+    }
+}
+
+impl Default for PickMesh {
+    fn default() -> Self {
+        Self::new([], &[])
+    }
+}
+
+impl PartialEq for PickMesh {
+    fn eq(&self, other: &Self) -> bool {
+        self.positions == other.positions
+            && self.triangles == other.triangles
+            && self.bounds == other.bounds
+    }
+}
+
+/// The source [`PickMesh`] instance stamps are drawn from. Process-global and
+/// monotonic, so two stamps are equal only by wraparound — at one allocation
+/// per nanosecond a `u64` takes 584 years to wrap, and a wrap costs one
+/// needless rebuild rather than a wrong cache hit (the same arithmetic
+/// `Topology::instance_stamp`'s source carries, `TOOL-125`).
+static NEXT_INSTANCE_STAMP: AtomicU64 = AtomicU64::new(1);
+
+fn next_instance_stamp() -> u64 {
+    NEXT_INSTANCE_STAMP.fetch_add(1, Ordering::Relaxed)
 }
 
 impl PickMesh {
@@ -626,6 +682,7 @@ impl PickMesh {
                 .map(|t| [t[0], t[1], t[2]])
                 .collect(),
             positions,
+            instance_stamp: next_instance_stamp(),
         }
     }
 
@@ -645,6 +702,19 @@ impl PickMesh {
     /// Triangles in the mesh, including any whose indices are out of range.
     pub fn triangle_count(&self) -> usize {
         self.triangles.len()
+    }
+
+    /// Which instance this value is, for cache keys (`TOOL-177`).
+    ///
+    /// Two `PickMesh` values alive at different times — or at the same time —
+    /// never share one, so a cache key on `(instance_stamp, triangle_count)`
+    /// is sound where a key on `triangle_count` alone was not: a re-upload of
+    /// one solid at a different display resolution can round to the same kept
+    /// triangle count (`TOOL-146`'s re-stride), and the count then matched a
+    /// mesh whose boxes the cache did not hold. See the type docs for why the
+    /// stamp is provenance rather than content.
+    pub fn instance_stamp(&self) -> u64 {
+        self.instance_stamp
     }
 
     pub fn is_empty(&self) -> bool {
@@ -944,23 +1014,24 @@ where
 /// Every triangle's broad-phase box for one [`PickMesh`], kept between
 /// picks (`TOOL-123`).
 ///
-/// Flat and revision-keyed, in `snap.rs`'s `ShellBoundsCache` shape one
+/// Flat and instance-keyed, in `snap.rs`'s `ShellBoundsCache` shape one
 /// level down: `boxes[i]` bounds triangle `i` of the mesh the cache is
 /// synced to, in the mesh's local space, and [`Self::sync`] refills the lot
-/// the moment the caller points it at a different mesh. The scene re-uploads
-/// a mesh exactly when the model under it changed, so "a different mesh" is
-/// the only invalidation there is — a [`PickMesh`] itself is immutable once
-/// built, which is what makes a one-entry cache sufficient where
-/// `ShellBoundsCache` needed a map.
+/// the moment the caller points it at a different mesh — recognised by its
+/// [`PickMesh::instance_stamp`], because the scene re-uploads a mesh exactly
+/// when the model under it changed and a re-upload at one triangle count is
+/// two meshes the count alone cannot tell apart (`TOOL-177`). "A different
+/// mesh" is the only invalidation there is — a [`PickMesh`] itself is
+/// immutable once built, which is what makes a one-entry cache sufficient
+/// where `ShellBoundsCache` needed a map.
 ///
 /// # The lifetime is the caller's, and the caller is the scene
 ///
 /// Not the [`PickMesh`]: it is `PartialEq`-compared and cloned into the GPU
-/// upload path, and an identity stamp or a box list would ride both. The
-/// owner is whoever runs queries against a retained mesh — `Scene`
-/// (`ObjectStore<GpuMesh>`) in the app, a local in tests — exactly as
-/// `ShellBoundsCache` is owned by `Acquire` rather than by `Snapper` or
-/// `Topology`.
+/// upload path, and a box list would ride both. The owner is whoever runs
+/// queries against a retained mesh — `Scene` (`ObjectStore<GpuMesh>`) in the
+/// app, a local in tests — exactly as `ShellBoundsCache` is owned by
+/// `Acquire` rather than by `Snapper` or `Topology`.
 ///
 /// # What it can and cannot get wrong
 ///
@@ -984,28 +1055,40 @@ pub struct PickBoundsCache {
     /// false positive costs one narrow phase, a false negative makes a
     /// triangle unpickable.
     boxes: Vec<Option<Aabb>>,
+    /// The mesh the boxes were built from, by instance stamp — see
+    /// [`PickMesh::instance_stamp`]. `None` is "no mesh yet", which the first
+    /// `sync` turns into `Some` alongside the first fill. Count alone keyed
+    /// this before `TOOL-177` and could not tell a re-strided re-upload from
+    /// the mesh it replaced (the brief's evidence); the stamp can, because
+    /// two instances never carry one.
+    mesh: Option<u64>,
 }
 
 impl PickBoundsCache {
     /// An empty cache; the first pick over any mesh bounds it.
     pub const fn new() -> Self {
-        Self { boxes: Vec::new() }
+        Self {
+            boxes: Vec::new(),
+            mesh: None,
+        }
     }
 
     /// Rebuild for `mesh` unless already built for it.
     ///
-    /// The check is the triangle **count**, which is what the walk indexes:
-    /// `sync` is called with the cache's own mesh on every pick after the
-    /// first (cheap to confirm, no rebuild), and with a *different* mesh
-    /// exactly when the scene re-uploaded — where any count match is two
-    /// meshes with one triangle count, and rebuilding would be the waste,
-    /// not the rule. There is no deeper stamp to compare: `PickMesh` carries
-    /// none (see the type docs), and `IDEA-221` is the record of what a
-    /// revision stamp cannot see when one exists.
+    /// The check is the mesh's **identity** — its instance stamp, with the
+    /// triangle count alongside as the cheap first leg: `sync` is called with
+    /// the cache's own mesh on every pick after the first (cheap to confirm,
+    /// no rebuild), and with a *different* mesh exactly when the scene
+    /// re-uploaded. Two uploads at one triangle count are the normal case
+    /// under `TOOL-146`'s LOD — a re-stride re-tessellates the same solid —
+    /// so the count cannot be the whole key; the stamp is what tells them
+    /// apart, and `IDEA-221` is the record of what a *revision* stamp cannot
+    /// see that an instance stamp can.
     pub fn sync(&mut self, mesh: &PickMesh) {
-        if self.boxes.len() == mesh.triangle_count() {
+        if self.mesh == Some(mesh.instance_stamp()) && self.boxes.len() == mesh.triangle_count() {
             return;
         }
+        self.mesh = Some(mesh.instance_stamp());
         self.boxes.clear();
         self.boxes
             .extend((0..mesh.triangle_count()).map(|triangle| {
@@ -3123,6 +3206,73 @@ mod tests {
         cache.sync(&other);
         assert_eq!(cache.boxes_len(), 1, "a different mesh refills");
         assert_ne!(cache, before);
+    }
+
+    #[test]
+    fn a_same_count_mesh_swap_refills() {
+        // `TOOL-177`'s regression: two meshes with equal triangle counts and
+        // different geometry sync'd in sequence must produce each mesh's own
+        // bounds — on the old count-only key the second `sync` was a no-op
+        // and the first mesh's boxes served the second's picks. One triangle
+        // apiece, so the counts collide by construction.
+        let first = triangle_mesh(DVec3::ZERO, DVec3::X, DVec3::Y);
+        let second = triangle_mesh(
+            DVec3::new(10.0, 10.0, 10.0),
+            DVec3::new(11.0, 10.0, 10.0),
+            DVec3::new(10.0, 11.0, 10.0),
+        );
+        assert_eq!(first.triangle_count(), second.triangle_count());
+        assert_ne!(first, second, "same count, different geometry");
+
+        let mut cache = PickBoundsCache::new();
+        cache.sync(&first);
+        let first_box = cache.get(0).flatten().copied();
+        cache.sync(&second);
+        let second_box = cache.get(0).flatten().copied();
+        assert_ne!(
+            first_box, second_box,
+            "a swap at equal count must refill the boxes"
+        );
+        assert_eq!(
+            second_box,
+            Aabb::from_points([
+                DVec3::new(10.0, 10.0, 10.0),
+                DVec3::new(11.0, 10.0, 10.0),
+                DVec3::new(10.0, 11.0, 10.0),
+            ]),
+            "the cache serves the second mesh's bounds, not the first's"
+        );
+
+        // And the cache serves the SECOND mesh's geometry through the cull:
+        // a ray that hits only the second mesh must answer through a cache
+        // that was filled for the first.
+        let tol = tol();
+        let hit = super::ray_mesh_triangles(
+            &ray_at(DVec3::new(10.25, 10.25, 10.0), DVec3::Z, 20.0),
+            &second,
+            &tol,
+            f64::INFINITY,
+            Some(&cache),
+        );
+        assert!(hit.is_some(), "stale boxes would cull the live mesh's hit");
+    }
+
+    #[test]
+    fn a_clone_is_a_new_instance() {
+        // The stamp is provenance: a clone is content-equal and
+        // instance-distinct, so a cache keyed on the stamp refills for it.
+        let mesh = box_mesh(DVec3::ZERO, DVec3::ONE);
+        let clone = mesh.clone();
+        assert_eq!(mesh, clone);
+        assert_ne!(mesh.instance_stamp(), clone.instance_stamp());
+        let mut cache = PickBoundsCache::new();
+        cache.sync(&mesh);
+        let before = cache.clone();
+        cache.sync(&clone);
+        assert_ne!(
+            cache, before,
+            "a clone at equal content must still refill: it is a new instance"
+        );
     }
 
     #[test]
