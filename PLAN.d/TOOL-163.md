@@ -1,4 +1,4 @@
-### TOOL-163 -- agent_report.sh: read-only attention/wall report over .aurora/stats.d/ (parking leg first; cost printed, never thresholded)
+### TOOL-163 -- agent_report.sh: read-only attention/wall report over .aurora/stats.d/ (parking leg first; cost printed, never thresholded) ... done 2026-08-14
 
 Filed by skyglow.20260814-065636-af9 on 2026-08-14 via `task.sh file` (TOOL-98).
 

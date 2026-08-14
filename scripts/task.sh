@@ -222,6 +222,7 @@ Usage:
   scripts/task.sh stats <ses_id> [who]      # cut THIS session's telemetry row (D76;
                                             # ses_id from the session_info tool)
   scripts/task.sh stats --backfill|--report # regenerate/summarize .aurora/stats.d/
+  scripts/task.sh report                    # attention/wall report over stats.d (TOOL-163)
   scripts/task.sh show <id>                 # deps, files, title, state
   scripts/task.sh mine [who]                # claims held + today's sessions (D74)
   scripts/task.sh claims                    # every live claim on the board
@@ -7816,6 +7817,11 @@ case "${1:-status}" in
   sync)    shift; cmd_sync "$@" ;;
   log)     shift; cmd_log "$@" ;;
   stats)   shift; cmd_stats "$@" ;;
+  # A thin passthrough by deliberate sequencing (TOOL-163): the report is a
+  # sibling script with no board state of its own, so `report` execs it the
+  # way `selftest` execs its suite -- which also keeps it clear of TOOL-110's
+  # live claim on the selftest chapter (it tests agent_stats.sh, not this).
+  report)  shift; exec "$ROOT/scripts/agent_report.sh" "$@" ;;
   show)    shift; cmd_show "$@" ;;
   mine)    shift; cmd_mine "$@" ;;
   claims)  shift; cmd_claims "$@" ;;
