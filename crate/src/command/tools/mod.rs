@@ -65,6 +65,7 @@
 pub mod boxes;
 pub mod circle;
 pub mod cplane;
+pub mod drape;
 pub mod extrude_crv;
 pub mod line;
 pub mod mint;
@@ -77,6 +78,7 @@ pub mod transform;
 pub use boxes::BoxTool;
 pub use circle::Circle;
 pub use cplane::CPlaneTool;
+pub use drape::Drape;
 pub use extrude_crv::ExtrudeCrv;
 pub use line::Line;
 pub use mint::{ElementOptions, FeatureSeq};
@@ -94,6 +96,7 @@ use crate::command::history::Snapshot;
 use crate::command::registry::CommandSpec;
 use crate::command::session::{Answer, Prompt};
 use crate::cplane::CPlane;
+use crate::kernel::ops::drape::DrapeError;
 use crate::kernel::ops::extrude::ExtrudeError;
 use crate::kernel::ops::offset::OffsetError;
 use crate::kernel::ops::subtract::SubtractError;
@@ -576,6 +579,21 @@ pub enum ToolError {
     /// re-draws from. The error text is the kernel's, deliberately, so a
     /// refusal reads the same wherever it comes from.
     Offset(OffsetError),
+    /// The kernel refused to drape the curve onto the terrain. Task
+    /// `TOOL-153`.
+    ///
+    /// Carried whole for [`Offset`](ToolError::Offset)'s reason:
+    /// [`DrapeError`]'s variants name the corner and the measurement
+    /// involved ("corner 2 lies outside the surveyed tile (40 m × 40 m)"),
+    /// which is the diagnosis the user re-draws from.
+    Drape(DrapeError),
+    /// The document holds no terrain to drape onto. Task `TOOL-153`.
+    ///
+    /// Distinct from [`Drape`](ToolError::Drape)'s kernel refusals: this one
+    /// is the command's own, answered before the op runs — the curve is
+    /// fine, there is simply no Site carrying a heightfield yet. The
+    /// sentence says what does it: import the terrain first.
+    NoTerrain,
 }
 
 impl fmt::Display for ToolError {
@@ -679,6 +697,11 @@ impl fmt::Display for ToolError {
             ),
             Self::Subtract(error) => error.fmt(f),
             Self::Offset(error) => error.fmt(f),
+            Self::Drape(error) => error.fmt(f),
+            Self::NoTerrain => write!(
+                f,
+                "there is no terrain to drape onto; import one with ImportTerrain first"
+            ),
         }
     }
 }
@@ -723,6 +746,12 @@ impl From<ExtrudeError> for ToolError {
 impl From<OffsetError> for ToolError {
     fn from(error: OffsetError) -> Self {
         Self::Offset(error)
+    }
+}
+
+impl From<DrapeError> for ToolError {
+    fn from(error: DrapeError) -> Self {
+        Self::Drape(error)
     }
 }
 

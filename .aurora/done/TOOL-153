@@ -1,0 +1,5 @@
+owner: twilight.20260814-212704-779
+finished: 2026-08-14T21:49:07Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations leg fails on 21 'frozen' findings all in PLAN.d/TOOL-205..211 (rows filed by the earlier evaluation pass); none in TOOL-153's files (crate/src/kernel/ops, model/curve.rs, model/document.rs, command/tools, crate-wasm wasm_api/commands.rs), which are untouched by those findings; cargo test, clippy -D warnings, fmt and the wasm32 clippy leg all pass

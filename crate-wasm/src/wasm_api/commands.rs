@@ -87,8 +87,8 @@ use aurora::command::history::{History, HistoryError};
 use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, CopyTool, Effect, ExtrudeCrv, Line, MoveTool, Offset, Outcome,
-    Polyline, Rectangle, Selection, ToolContext, ToolRunner,
+    BoxTool, CPlaneTool, Circle, CopyTool, Drape, Effect, ExtrudeCrv, Line, MoveTool, Offset,
+    Outcome, Polyline, Rectangle, Selection, ToolContext, ToolRunner,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -571,6 +571,11 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // by unique prefix for as long as nothing else starts with it, and D12
         // makes the reservation the right way round.
         runner.register::<Offset>(&mut registry),
+        // `TOOL-153`'s `Drape`: the recorded extension of `TOOL-141`'s
+        // projection seam — the op and the tool are this row's, which is
+        // exactly why it owns this file. No alias: `Dr` resolves it by unique
+        // prefix, and D12 makes the reservation the right way round.
+        runner.register::<Drape>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");

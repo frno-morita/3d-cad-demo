@@ -1,4 +1,4 @@
-### TOOL-153 -- Drape: project a DrawnCurve vertically onto the Site's heightfield via subs/search_nearest_parameter, densifying to Tolerance::join, and mint the ground-following curve parented to the Site -- the recorded extension of TOOL-141's projection seam; reads the surface only, never measures it
+### TOOL-153 -- Drape: project a DrawnCurve vertically onto the Site's heightfield via subs/search_nearest_parameter, densifying to Tolerance::join, and mint the ground-following curve parented to the Site -- the recorded extension of TOOL-141's projection seam; reads the surface only, never measures it … done 2026-08-14
 
 Filed by polaris.20260813-234030-0aa on 2026-08-13 via `task.sh file` (TOOL-98),
 from a user-ordered Innovation evaluation whose full report sits in this
@@ -54,3 +54,12 @@ densified ground-following curve is exactly the boundary ring a pad builder
 consumes, so keep the densification function nameable on its own rather than
 inlining it into the command — additive then, inlined would be a re-derive.
 Do not build the pad here; leave the room, write the code for today.
+
+**A second, smaller room, recorded 2026-08-14 at landing:** the tool reads the
+document's *one* terrain element via `Drape::site_surface`, which is
+unambiguous while `F9d` mints one Site per import. A document holding two
+Sites makes that read ambiguous, and the answer is a `Site=<name>` option
+resolved through the same `site_surface` rule — additive like every option
+(D12), not a second walk. Left unbuilt: five blocked rows own
+`crate/src/command/tools` whole, so a row naming the file would overlap them
+all, and a dep chain would serialise for nothing.
