@@ -111,10 +111,33 @@
 # `llm_active_s` are all written `-` -- absent evidence, the sentinel TOOL-78
 # gave `compactions` -- rather than a zero that reads as "no tool ran". The
 # five degrade together because they read ONE source: with call windows
-# unreadable, a gap no window covers is not evidence of waiting either. The
-# thresholds are set from the measurement above: today's median call window
-# is 1.0-2.0 s, some 20x over the 50 ms floor, and the collapsed `state.time`
-# shape this replaces would have tripped it on every day of the corpus.
+# unreadable, a gap no window covers is not evidence of waiting either.
+#
+# The floor is 10 ms, re-measured for TOOL-162 (2026-08-14, against the live
+# 15 GB database; TOOL-84's original 50 ms was set from a corpus whose only
+# shapes were Claude at 1.0-2.0 s and the collapsed 4 ms). Three shapes now
+# exist, and they separate cleanly:
+#
+#   collapsed `state.time`  median 4 ms -- the defect this guard exists for;
+#                           it held every day from 2026-08-02 to 2026-08-11,
+#                           and 4 ms sits 2.5x UNDER the floor.
+#   fast provider           median 14-47 ms -- Kimi-K3 warm-cache tool calls
+#                           genuinely complete in 10-27 ms (ls, grep, cat:
+#                           measured per-window distributions, not inferred);
+#                           20 of 27 measured Kimi sessions sit here, and
+#                           50 ms blinded every one of them.
+#   ordinary provider       median 256-4,582 ms over 270 Claude sessions --
+#                           25x over the floor, so the guard costs them
+#                           nothing either way.
+#
+# What the floor must do is keep the collapsed shape blind: a harness that
+# stops bumping `time_updated` produces windows that ARE zero (0-4 ms, the
+# `ses_statBlind` fixture's point windows), and 10 ms keeps that family out
+# with the same 2.5x margin the re-measured fast shape clears it by. The next
+# provider with a new window shape gets its tier the same way -- measure the
+# corpus, record the numbers here, move the constant once -- not by
+# special-casing a model name: the guard keys on the measured window shape
+# alone, and provider identity is at most a hint recorded in this chapter.
 #
 # PEAK CONTEXT is a PROXY, and saying so is the point of the name being long.
 # `peak_context` is MAX, over the session's assistant messages, of
@@ -260,14 +283,16 @@ SES_RE='^ses_[A-Za-z0-9]+$'
 # an extra candidate leaves `-` rather than guessing.
 ATTR_SLACK_S=900
 
-# The shape guard (TOOL-84, described in the header). A session with at least
-# this many tool calls whose MEDIAN call window is under this many
-# milliseconds is not measuring execution any more, and the whole part-window
-# family degrades to '-'. Measured floor: median call windows run 1.0-2.0 s
-# across this corpus, and the collapsed `state.time` shape that made this
-# guard necessary has a median of 4 ms every day of it.
+# The shape guard (TOOL-84, constants re-derived TOOL-162; both measurements
+# are in the header under THE SHAPE GUARD). A session with at least this many
+# tool calls whose MEDIAN call window is under this many milliseconds is not
+# measuring execution any more, and the whole part-window family degrades to
+# '-'. The 10 ms floor sits between the collapsed `state.time` shape it
+# exists to catch (median 4 ms, every day of the 2026-08-02..11 corpus) and
+# the measured fast-provider shape (Kimi-K3 medians 14-47 ms over 20 blind
+# sessions); ordinary providers run 256-4,582 ms.
 TOOL_SHAPE_MIN_CALLS=10
-TOOL_SHAPE_MIN_MS=50
+TOOL_SHAPE_MIN_MS=10
 
 # The quiet period after which a session is presumed to have finished
 # (TOOL-86, described in the header). 30 minutes: the five collisions that

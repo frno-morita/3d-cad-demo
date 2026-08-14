@@ -5001,14 +5001,17 @@ rm -rf "$FRAG_DIR"
 # reports as exit 3 there.
 #
 # `ses_statA`'s parts are hand-built spans and stay that way: they pin the
-# ARITHMETIC. Two further sessions pin the SHAPE (TOOL-84), which is a
-# different claim and the one that failed silently for a week --
-# `ses_statShape` carries tool parts as the harness really writes them today
-# (a `state.time` window collapsed to 3 ms at completion, the true window in
-# the part row's own columns, and two calls dispatched in parallel), and
-# `ses_statBlind` carries a source that has stopped measuring at all
-# (`time_updated == time_created`), which must degrade to `-` rather than sum
-# to zero.
+# ARITHMETIC. Three further sessions pin the SHAPE (TOOL-84, re-tiered
+# TOOL-162), which is a different claim and the one that failed silently for
+# a week -- `ses_statShape` carries tool parts as the harness really writes
+# them today (a `state.time` window collapsed to 3 ms at completion, the true
+# window in the part row's own columns, and two calls dispatched in
+# parallel), `ses_statBlind` carries a source that has stopped measuring at
+# all (`time_updated == time_created`), which must degrade to `-` rather than
+# sum to zero, and `ses_statFast` carries the measured fast-provider shape
+# (Kimi-K3's 14-47 ms medians, TOOL-162's re-measurement), which must READ --
+# it sits above the re-tiered 10 ms floor and below nothing the guard
+# protects.
 #
 # `prt_claim` carries the claim receipts TOOL-77's attribution reads, and it
 # hangs off the USER message on purpose: every derived figure above is
@@ -5054,8 +5057,10 @@ else
          NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400200000, 1786400230000),
        ('ses_statShape', 'p1', NULL, '$STATS_PRIMARY', 'Fixture shape',
          NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400400000, 1786400520000),
-       ('ses_statBlind', 'p1', NULL, '$STATS_PRIMARY', 'Fixture blind',
-         NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400600000, 1786400700000),
+        ('ses_statBlind', 'p1', NULL, '$STATS_PRIMARY', 'Fixture blind',
+          NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400600000, 1786400700000),
+        ('ses_statFast', 'p1', NULL, '$STATS_PRIMARY', 'Fixture fast',
+          NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400800000, 1786400900000),
        ('ses_statElse', 'p1', NULL, '/somewhere/else', 'Not ours',
          NULL, NULL, 0, 0, 0, 0, 0, 0, 1786400300000, 1786400330000);
      INSERT INTO message VALUES
@@ -5066,8 +5071,10 @@ else
           \"tokens\":{\"input\":5,\"output\":400,\"reasoning\":5,\"cache\":{\"read\":40000,\"write\":2000}}}'),
        ('msg_s1', 'ses_statShape', 1786400400000, 1786400500000,
         '{\"role\":\"assistant\",\"time\":{\"created\":1786400400000,\"completed\":1786400500000}}'),
-       ('msg_x1', 'ses_statBlind', 1786400601000, 1786400661000,
-        '{\"role\":\"assistant\",\"time\":{\"created\":1786400601000,\"completed\":1786400661000}}');
+        ('msg_x1', 'ses_statBlind', 1786400601000, 1786400661000,
+         '{\"role\":\"assistant\",\"time\":{\"created\":1786400601000,\"completed\":1786400661000}}'),
+        ('msg_f1', 'ses_statFast', 1786400801000, 1786400861000,
+         '{\"role\":\"assistant\",\"time\":{\"created\":1786400801000,\"completed\":1786400861000}}');
      INSERT INTO part VALUES
        ('prt_r', 'msg_a1', 'ses_statA', 1786400002100, 1786400002500,
         '{\"type\":\"reasoning\",\"time\":{\"start\":1786400002100,\"end\":1786400002500}}'),
@@ -5085,8 +5092,18 @@ else
          '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400440997,\"end\":1786400441000}}}'),
        ('prt_s2', 'msg_s1', 'ses_statShape', 1786400402000, 1786400431000,
          '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400430997,\"end\":1786400431000}}}'),
-       ('prt_s3', 'msg_s1', 'ses_statShape', 1786400451000, 1786400461000,
-         '{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400460997,\"end\":1786400461000}}}');
+        ('prt_s3', 'msg_s1', 'ses_statShape', 1786400451000, 1786400461000,
+         '{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400460997,\"end\":1786400461000}}}'),
+        ('prt_f0', 'msg_f1', 'ses_statFast', 1786400801000, 1786400815000,
+         '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400801000,\"end\":1786400815000}}}'),
+        ('prt_f1', 'msg_f1', 'ses_statFast', 1786400845000, 1786400848000,
+         '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400845000,\"end\":1786400848000}}}'),
+        ('prt_f2', 'msg_f1', 'ses_statFast', 1786400848300, 1786400851300,
+         '{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400848300,\"end\":1786400851300}}}'),
+        ('prt_f3', 'msg_f1', 'ses_statFast', 1786400851400, 1786400851500,
+         '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400851400,\"end\":1786400851500}}}'),
+        ('prt_f4', 'msg_f1', 'ses_statFast', 1786400851600, 1786400851800,
+         '{\"type\":\"tool\",\"tool\":\"question\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":1786400851600,\"end\":1786400851800}}}');
      INSERT INTO session_context_epoch VALUES ('ses_statA', 1);"
   # ses_statBlind: twelve calls whose window is a POINT -- the shape guard's
   # trigger, and the one future this file cannot rule out (a harness that
@@ -5098,6 +5115,20 @@ else
      SELECT 'prt_x' || k, 'msg_x1', 'ses_statBlind', 1786400601000 + k * 1000, 1786400601000 + k * 1000,
        '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":'
        || (1786400601000 + k * 1000) || ',\"end\":' || (1786400601000 + k * 1000) || '}}}'
+      FROM i;"
+  # ses_statFast: the measured fast-provider shape (TOOL-162). Seven more
+  # calls at 14-22 ms bring the session to 12 calls with a 20 ms median --
+  # the middle of the 14-47 ms band the re-measurement found across 20 blind
+  # Kimi-K3 sessions, a full 2x over the re-tiered 10 ms floor and a full
+  # 2.5x under the old 50 ms one that blinded them. Generated rather than
+  # typed for the same reason as the blind fixture: the count sits visibly
+  # above TOOL_SHAPE_MIN_CALLS.
+  sqlite3 "$STATSDB" \
+    "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+     WITH RECURSIVE i(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM i WHERE k < 7)
+     SELECT 'prt_fx' || k, 'msg_f1', 'ses_statFast', 1786400852000 + k * 500, 1786400852000 + k * 500 + 14 + (k % 5) * 2,
+       '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":'
+       || (1786400852000 + k * 500) || ',\"end\":' || (1786400852000 + k * 500 + 14 + (k % 5) * 2) || '}}}'
      FROM i;"
   export AURORA_OPENCODE_DB="$STATSDB"
   row_val() { awk -F'\t' -v k="$1" '$1==k{print $2; exit}' "$2"; }
@@ -5182,6 +5213,28 @@ else
   expect_out "median window" "the cut says why it degraded"
   expect_out "tool -" "and the pasted summary block shows the sentinel, not 0m00s"
 
+  # TOOL-162: the re-tiered floor's other half. The fast-provider shape this
+  # fixture pins was measured blind at 50 ms across 20 of 27 Kimi-K3 sessions
+  # (medians 14-47 ms of genuinely-fast warm-cache tool calls) while the
+  # collapsed shape the guard exists for sits at 4 ms. The floor moved to
+  # 10 ms -- between those two shapes, clearing neither margin's claim -- so
+  # a 12-call session with a 20 ms median must READ, not degrade: every
+  # figure the blind fixture refuses is real here. The arithmetic is exact,
+  # the same way ses_statA's is: windows union to 21.4 s, one 30 s gap no
+  # window covers, span 60 s.
+  FAST_ROW="$STATS_ROWS/ses_statFast.tsv"
+  run_as - stats ses_statFast
+  expect_status 0 "a fast-provider session (measured median 20 ms) cuts a row"
+  expect_eq "$(row_val tool_calls "$FAST_ROW")" "12" "twelve calls, five typed and seven generated"
+  expect_eq "$(row_val tool_s "$FAST_ROW")" "20" \
+    "tool_s reads the tiny-but-real windows (14000+3000+3000+100+200+124 ms), floored -- never '-' above the floor"
+  expect_eq "$(row_val tool_question_s "$FAST_ROW")" "0" "the 200 ms question window floors to 0 s, present and readable"
+  expect_eq "$(row_val stall_s "$FAST_ROW")" "30" "stall_s: the 30 s gap between the 14 s call and the rest"
+  expect_eq "$(row_val stall_n "$FAST_ROW")" "1" "counted once"
+  expect_eq "$(row_val llm_active_s "$FAST_ROW")" "9" "llm_active_s = span 60 - tool 20.4 - stall 30, floored"
+  expect_eq "$(row_val idle_s "$FAST_ROW")" "40" "idle_s = wall 100 - span 60"
+  expect_out "session stats: ses_statFast" "and the pasted summary block shows numbers, not the sentinel"
+
   # TOOL-78: the table is younger than some databases, and its ABSENCE used
   # to reach the row as 0 -- the same value a session that never compacted
   # writes. The two databases here differ in that table and nothing else, so
@@ -5237,7 +5290,7 @@ else
   rm -rf "$STATS_ROWS"
   run_as - stats --backfill
   expect_status 0 "backfill over the fixture database"
-  expect_out "4 row(s) written" "writes the four top-level sessions of THIS project"
+  expect_out "5 row(s) written" "writes the five top-level sessions of THIS project"
   expect_file "$STATS_ROWS/ses_statA.tsv" "the full session's row"
   expect_file "$STATS_ROWS/ses_statB.tsv" "the empty session's row"
   expect_no_file "$STATS_ROWS/ses_statChild.tsv" "no row for the subagent"
@@ -5258,14 +5311,14 @@ else
   expect_eq "$(row_val task "$STATS_ROWS/ses_statB.tsv")" "-" \
     "a session that claimed nothing stays unattributed, honestly"
   run_as - stats --backfill
-  expect_out "0 row(s) written, 4 existing kept" "a second backfill rewrites nothing"
+  expect_out "0 row(s) written, 5 existing kept" "a second backfill rewrites nothing"
   run_as - stats --backfill --update
-  expect_out "4 row(s) written" "--update rewrites them"
+  expect_out "5 row(s) written" "--update rewrites them"
   expect_eq "$(row_val task "$STATS_ROWS/ses_statA.tsv")" "A,D" \
     "and re-derives the same attribution: --update over an attributed corpus is idempotent"
   run_as - stats --report
   expect_status 0 "the report renders"
-  expect_out "4 session(s)" "and totals the rows (subagents folded in)"
+  expect_out "5 session(s)" "and totals the rows (subagents folded in)"
   # TOOL-84: a row whose windows were unreadable must not be averaged in as a
   # session that spent no time generating -- the report says how many it left
   # out, which is the same refusal the row file makes.

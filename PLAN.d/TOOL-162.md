@@ -1,4 +1,4 @@
-### TOOL-162 -- Re-measure the TOOL-84 shape guard against fast-provider tool windows and re-tier it
+### TOOL-162 -- Re-measure the TOOL-84 shape guard against fast-provider tool windows and re-tier it ... done 2026-08-14
 
 Filed by skyglow.20260814-065636-af9 on 2026-08-14 via `task.sh file` (TOOL-98).
 
