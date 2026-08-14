@@ -40,10 +40,10 @@ Present with the question tool — these rows, this order, appending
    to end
 2. Recurring ideas pass — triage .aurora/ideas.d/ (D42/D55: user-ordered,
    Fable-family, moonshotai/Kimi-K2.6, or Kimi 3)
-3. Evaluation pass — read-only project review on the `evaluate` agent, which
-   inherits the invoking session's model (TOOL-122):
-   performance, future-proofing, architect usability, orchestration,
-   innovation, board refinement / product roadmap
+3. Evaluation pass — read-only, panel-deliberated project review chaired by
+   the `evaluate` agent, which inherits the invoking session's model
+   (TOOL-122): general, performance, architect usability, orchestration,
+   innovation, board refinement / product roadmap, stats analysis
 
 The question tool's own "type your own answer" row covers custom input; add no
 catch-all option. Presenting this menu counts as the user ordering whichever
@@ -64,7 +64,8 @@ On the answer:
   (TOOL-122 — no pin; inheritance per opencode's subagent model rule):
   1. quick scan — PLAN.md head, `./scripts/task.sh log 3` (the session log,
      newest first — D68), `./scripts/task.sh status` — just enough to pick a
-     recommendation, no deep reading;
+     recommendation, no deep reading (the `evaluate` agent runs its own
+     context scan when spawned; this one only steers the menu);
   2. ask with the question tool, these rows, this order, appending
      "(Recommended — <one short reason>)" to exactly one:
      1. General evaluation
@@ -76,50 +77,44 @@ On the answer:
      7. Orchestration stats analysis
      (custom typing stays enabled — that is the "type your area to evaluate"
      row);
-  3. spawn the `evaluate` subagent via the task tool, passing the chosen area
-     and whether live claims exist, asking it to return the full report;
+  3. **Every area is a panel, chaired for that area** (TOOL-169). Spawn the
+     `evaluate` subagent via the task tool, passing the chosen area and
+     whether live claims exist. It chairs the area named in
+     `.opencode/agent/evaluate.md` and returns a **structured brief**, never
+     a finished report: the **diagnosis** (evidence `path:line`, row ids,
+     recomputed numbers), the **proposals** (numbered; the area's proposal
+     type per that playbook), and a **recommended panel of three to five
+     discussion angles appropriate to the area** — the chair's own concern
+     leads, and seats that cannot challenge THIS area's proposals stay
+     empty (a usability seat on the Performance panel is an empty chair;
+     `evaluate.md`'s per-area bullets fix each area's default roster).
 
-     **Board refinement / product roadmap area** — this area is a panel, not a
-     single report. The `evaluate` subagent acts as the seasoned CTO/PO and
-     returns a structured brief instead of a finished report: the board/roadmap
-     diagnosis, the list of proposed changes (re-orderings, re-scopes,
-     promotions, new-feature proposals), and a recommended panel of three to
-     five discussion angles (e.g. Kernel & invariants, Architect-seat
-     usability, Performance & scale, Delivery & orchestration, Product
-     strategy). Relay that brief to the user in full, then ask with the
-     question tool — a `multiple: true` picker over the proposed panel angles
-     plus every proposal, so the user steers both who sits at the table and
-     what is on the agenda before any subagent runs. Then convene the panel:
-     spawn one `general` subagent per chosen angle IN PARALLEL (a single
-     message with one task call per member — the `evaluate` agent stays
-     single-chair; panel members are `general` so several can deliberate at
-     once). Each member's prompt carries the chosen angle, the full diagnosis,
-     the agenda proposals, and the same read-only discipline the evaluate
-     agent holds (no claims, no edits, no filings — a member's whole product
-     is its position). Ask each member to return: challenges to the proposals,
-     the priorities it would set, and any NEW tasks the roadmap implies from
-     its angle (each as a ready-to-file row: title + files + deps). Synthesise
-     the positions into one refinement plan — consensus and genuine
-     disagreements both stated, never smoothed over — and relay it to the
-     user. Filing follows the existing rule for evaluation output: nothing is
-     claimed, edited, or filed in this pass; the "Do now" menu below is where
-     accepted proposals become board rows (filed per `task-proposal`) or
-     roadmap entries.
+     Relay that brief to the user in full, then ask with the question tool
+     — a `multiple: true` picker over the proposed panel angles plus every
+     proposal, so the user steers both who sits at the table and what is on
+     the agenda before any subagent runs. Then convene the panel: spawn one
+     `general` subagent per chosen angle IN PARALLEL (a single message with
+     one task call per member — the `evaluate` agent stays single-chair;
+     panel members are `general` so several can deliberate at once). Each
+     member's prompt carries the chosen angle, the full diagnosis, the
+     agenda proposals, and the same read-only discipline the evaluate agent
+     holds (no claims, no edits, no filings — a member's whole product is
+     its position). Ask each member to return: challenges to the proposals,
+     the priorities it would set, and any NEW tasks its angle implies (each
+     as a ready-to-file row: title + files + deps). Synthesise the positions
+     into one plan — consensus and genuine disagreements both stated, never
+     smoothed over — and relay it to the user. Filing follows the existing
+     rule for evaluation output: nothing is claimed, edited, or filed in
+     this pass; the "Do now" menu below is where accepted proposals become
+     board rows (filed per `task-proposal`) or roadmap entries.
 
-     **Orchestration stats analysis area** — the same panel flow as Board
-     refinement, pointed at `.aurora/stats.d/`: the `evaluate` subagent
-     returns the quantitative brief (diagnosis computed from the rows,
-     proposed changes each classified tooling/ritual/habit, recommended
-     panel angles), the invoking session asks the `multiple: true` picker
-     over panel angles + proposals, convenes the chosen `general` members
-     in parallel, and synthesises. Before ANY panel runs, ask the user for
-     the seat's pricing premise (flat-rate vs metered) if it is not already
-     known — the 2026-08-14 pass re-ran its whole panel when the premise
-     changed, and asking first is one question instead of eight subagents.
-     If a premise change arrives mid-pass, re-convene the same seats with
-     their prior positions plus the new premise (that pass's pattern) — it
-     worked well. Proposals land as rows the same way: nothing claimed or
-     edited in the pass itself; the end-of-run menu's "Do now" files them.
+     **Orchestration stats analysis area** — the same flow, with one extra
+     question: before ANY panel runs, ask the user for the seat's pricing
+     premise (flat-rate vs metered) if it is not already known — the
+     2026-08-14 pass re-ran its whole panel when the premise changed, and
+     asking first is one question instead of eight subagents. If a premise
+     change arrives mid-pass, re-convene the same seats with their prior
+     positions plus the new premise (that pass's pattern) — it worked well.
   4. present the end-of-evaluation menu (see "End-of-run menus" below).
   Direct route, any time: `/evaluate [area]` — the end-of-evaluation menu
   applies there too.
@@ -156,21 +151,22 @@ ends the session, and the typed answer re-opens it.
 
 ### After an evaluation pass
 
-Relay the report first (in full, D18 queue block included), then ask — these
-rows, this order, appending "(Recommended — <one short reason>)" to exactly
-one:
+Relay the synthesis first (in full, D18 queue block included), then ask —
+these rows, this order, appending "(Recommended — <one short reason>)" to
+exactly one:
 
 1. Do now — execute the report's recommendations in this session
 2. Run another evaluation pass — back to the area menu
 3. Exit
 
-Recommend "Do now" when the report names concrete, currently-actionable work
-(an available board row, a ready-to-file defect); otherwise recommend "Exit".
-Recommend "Run another evaluation pass" only when the report itself flags
-another area as urgent. After an **Innovation** pass, "Do now" means turning
-the proposals the user accepts into board rows or roadmap entries (ask which,
-then file per `task-proposal`) — building one is never this session's work —
-so recommend "Exit" unless the user has already named an acceptance.
+Recommend "Do now" when the synthesis names concrete, currently-actionable
+work (an available board row, a ready-to-file defect); otherwise recommend
+"Exit". Recommend "Run another evaluation pass" only when the synthesis
+itself flags another area as urgent. After an **Innovation** pass, "Do now"
+means turning the proposals the user accepts into board rows or roadmap
+entries (ask which, then file per `task-proposal`) — building one is never
+this session's work — so recommend "Exit" unless the user has already named
+an acceptance.
 
 On the answer:
 
