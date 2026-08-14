@@ -6,3 +6,9 @@
 # dependents desc -> wave asc -> id natural asc; done rows sink). Agents do
 # not add or remove pins unless the user orders it. A pin naming a done or
 # unknown row is a lint finding -- delete the line once the row lands.
+#
+# 2026-08-14 board refinement (user-directed CTO/PO pass):
+# critical path -> correctness -> gate integrity.
+F9d
+TOOL-154
+TOOL-126
