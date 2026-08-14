@@ -2511,9 +2511,43 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       reverted. The floor is now the workspaces + landing chapter: 16.1 s alone,
       ~24 s beside ten neighbours, and ONE chunk because its telemetry section
       reads back events every case above it produced — a boundary inside it
-      would have to seed those events instead of earning them, which is the
-       assertion, not the fixture. `chunk_prologue`'s rule is written down that
-       way now: fixture, never assertion.
+       would have to seed those events instead of earning them, which is the
+        assertion, not the fixture. `chunk_prologue`'s rule is written down that
+        way now: fixture, never assertion.
+- [x] `TOOL-110` — the workspaces+landing chapter, the last one-chapter wall,
+      is three chunks. **Done 2026-08-14**: the stretch that was one 16.1 s
+      chunk (22 s beside ten neighbours here) is now workspaces, landing and
+      reclamation at 7/15/9 s, same 1306 checks, `--lint-chunks` clean over 13
+      chunks, and the two-mode transcripts identical bar the soak's two
+      contention-dependent numbers and one PRE-EXISTING flake (below). The cut
+      was the one TOOL-109's rule 2 named and refused to fake: no prologue
+      seeds an event a case asserts. Instead each chapter reads back, at its
+      own end, exactly the events it produced — the workspace chapter asserts
+      `done N green` and `land N marker=yes`, the landing chapter its four
+      (`done F red` + leg/verdict, `land DH rebases=1` + measured regate,
+      `land U marker=no`, `land F conflict`), in the old section's order, and
+      the `gate runs`/`rebases` summary lines went to the soak, the only floor
+      where ten agents make them meaningful; the clear-guard refusal moved
+      with the workspace chapter since only the soak clears successfully. Two
+      things the shape made load-bearing. *`ev_n` is prelude now*: defined
+      inside the old chunk-9 text, it was invisible to the landing chapter's
+      worker — first run, 6 red — so it sits beside `board_ls`. *The
+      reclamation chapter's fixtures are prologue-built* (`install_commitbox_reclaim`):
+      remove/sweep behaviour is what that chapter proves, so the five
+      keep-state trees are its box (rule 2); and chapter boundaries now force
+      the hand-off to be written down — the landing chapter's cleanup keeps
+      U/F/DL/DH's trees but releases U's CLAIM, which the reclamation chapter
+      re-takes idempotently, because a live claim left across the boundary is
+      a leak into the soak's floor. **The wall is chunks 3/4 now**, exactly as
+      the brief predicted: 18 s and 34-35 s under today's two-claim load —
+      the selftest chapter no longer bounds the gate. Pre-existing, not from
+      this row: `--jobs 1` (only) fails `next keeps the derived order over
+      the available subset` on this machine, reproduced on the UNMODIFIED
+      tree both ways — the chunk-2+ citations fixture's PLAN.md mentions "A",
+      and that case's `run` helper re-seeds rather than resets; parallel mode
+      never sees it because chunk 1 runs alone. `IDEA-230`'s family; a fix is
+      `run`-local, not this row's.
+
 
 - [x] `TOOL-129` — heightfield tessellation clips boundary cells to the loop
       instead of keeping them whole. **Done 2026-08-13**

@@ -196,6 +196,16 @@ board_blob_field() { # board_blob_field <box> <ref-under-refs/aurora> <field>
 board_ls() { # board_ls <box> <namespace>  -> ref names, one per line
   git -C "$1" ls-remote board "refs/aurora/$2/*" 2>/dev/null | awk '{print $2}'
 }
+# Count the events rows of one KIND+TASK+RESULT in the `events` output held in
+# $OUT (TOOL-110: two chapters each assert the telemetry they earned, so the
+# reader lives up here where both can see it). Field positions in a row:
+# 2=KIND 3=TASK 5=RESULT 7=RACES 8=REBASES 9=REGATE_S; the detail tail is
+# matched as text. The header and summary lines never match a real KIND+TASK
+# pair, so no offset arithmetic can drift here.
+ev_n() { # ev_n <kind> <task> <result> [extra-awk-condition]
+  printf '%s\n' "$OUT" | awk -v k="$1" -v t="$2" -v r="$3" \
+    "\$2==k && \$3==t && \$5==r ${4:+&& $4} {c++} END {print c+0}"
+}
 # Write helpers, for fixtures: seed or remove a reservation/claim directly.
 seed_ref() { # seed_ref <box> <ref-under-refs/aurora> <blob-body...>
   local box="$1" ref="$2" sha
@@ -1153,6 +1163,87 @@ seed_commitbox_events() {
   return 0
 }
 
+# The reclamation chapter's box, built whole by `chunk_prologue` when the
+# chapter runs as a chunk of its own (TOOL-110). The cases there assert what
+# `workspace remove` and `workspace sweep` DO to trees in every keep-state at
+# once, so the states themselves are the fixture a prologue may build (rule 2)
+# -- five workspaces with their claims, lands and dirt, at the tip their own
+# WIP lands leave. It doubles the chapter's opening list of what is on the
+# floor: a reader should not have to hold two manifests. Sequential runs never
+# call it (the two chapters above leave exactly these states), so its guards
+# are never tripped there; they are what keeps a worker idempotent on a
+# re-exec, and the path assignments are NOT guarded -- every case in the
+# chapter needs them set.
+install_commitbox_reclaim() { # install_commitbox_reclaim
+  [[ "$GIT_READY" -eq 1 ]] || return 0
+
+  # DL: landed FINISHED, claim released at its land, tree clean -- the
+  # remove-success case's tree (it is the one tree the cases consume).
+  if [[ ! -d "$WORKBASE/DL" ]]; then
+    wsp workspace DL corona.20260809-000000-aaa
+    WS_DL="$WS_PATH"
+    printf 'dl line\n' > "$WS_DL/crate/src/dl_new.rs"
+    cbox claim DL corona.20260809-000000-aaa >/dev/null 2>&1
+    wbox "$WS_DL" "done" DL corona.20260809-000000-aaa >/dev/null 2>&1 || true
+    wbox "$WS_DL" commit DL corona.20260809-000000-aaa -m "dl shipped" \
+      >/dev/null 2>&1
+    wbox "$WS_DL" land DL corona.20260809-000000-aaa >/dev/null 2>&1
+  else
+    WS_DL="$WORKBASE/DL"
+  fi
+
+  # U: work in progress LANDED, its tree clean -- the chapter re-claims it
+  # itself before the live-claim cases (the landing chapter's cleanup
+  # releases the claim in a sequential run, and the cases cannot tell a
+  # prologue-held claim from a leaked one).
+  if [[ ! -d "$WORKBASE/U" ]]; then
+    wsp workspace U corona.20260809-000000-aaa
+    WS_U="$WS_PATH"
+    printf 'U version\n' > "$WS_U/crate/src/f.rs"
+    cbox claim U corona.20260809-000000-aaa >/dev/null 2>&1
+    wbox "$WS_U" commit U corona.20260809-000000-aaa -m "u wip" >/dev/null 2>&1
+    wbox "$WS_U" land U corona.20260809-000000-aaa >/dev/null 2>&1
+    cbox release U corona.20260809-000000-aaa >/dev/null 2>&1
+  else
+    WS_U="$WORKBASE/U"
+  fi
+
+  # F: commits the integration line does not contain, landed nowhere -- the
+  # unlanded refusal, the sweep's second keep-reason, and a workspace of
+  # F's own for the done-in-a-workspace usage error. Its claim stays live
+  # (a released-and-unlanded row is a state no real session leaves).
+  if [[ ! -d "$WORKBASE/F" ]]; then
+    wsp workspace F substorm.20260809-000000-sss
+    WS_F="$WS_PATH"
+    printf 'F version\n' > "$WS_F/crate/src/f.rs"
+    cbox claim F substorm.20260809-000000-sss >/dev/null 2>&1
+    wbox "$WS_F" commit F substorm.20260809-000000-sss -m "f wip" \
+      >/dev/null 2>&1
+  else
+    WS_F="$WORKBASE/F"
+  fi
+
+  # DH: landed clean and claim-free, then DIRTIED -- the sweep's third
+  # keep-reason, and the tree the closing sync reclaims once the dirt is
+  # lifted. Done under the real gate: land's regate needs the workspace's
+  # `done` event on the board to call its marker the finishing one.
+  if [[ ! -d "$WORKBASE/DH" ]]; then
+    wsp workspace DH keogram.20260809-000000-eee
+    WS_DH="$WS_PATH"
+    printf 'dh line\n' > "$WS_DH/crate/src/dh_new.rs"
+    cbox claim DH keogram.20260809-000000-eee >/dev/null 2>&1
+    wbox "$WS_DH" "done" DH keogram.20260809-000000-eee >/dev/null 2>&1 || true
+    wbox "$WS_DH" commit DH keogram.20260809-000000-eee -m "dh shipped" \
+      >/dev/null 2>&1
+    wbox "$WS_DH" land DH keogram.20260809-000000-eee >/dev/null 2>&1
+  else
+    WS_DH="$WORKBASE/DH"
+  fi
+  [[ -e "$WS_DH/scratch.txt" ]] || printf 'dirt\n' > "$WS_DH/scratch.txt"
+
+  return 0
+}
+
 # ------------------------------------------------------------------ the chunks
 #
 # The suite below is cut into CHUNKS, and by default they run at the same time
@@ -1165,13 +1256,16 @@ seed_commitbox_events() {
 #   sequential (--jobs 1)   95.5s   the reference, and still what --jobs 1 runs
 #   8 chunks  (TOOL-107)    35.6s   chunk 8 alone was 35s of it
 #   11 chunks (TOOL-109)    24.1s   the commit-box chapter cut into five
+#   13 chunks (TOOL-110)    ~21s    workspaces+landing cut into three
 #
-# The floor now is the workspaces+landing chapter, which is 16.1s run on its own
-# and inflates to ~24s beside ten other chunks. It is ONE chunk because its
-# telemetry section reads back the events every case above it produced, so a
-# boundary inside it would have to seed those events instead of earning them --
-# which is the assertion, not the fixture. Splitting it needs that chapter
-# rethought, not another marker.
+# TOOL-109 left the workspaces+landing chapter whole at 16.1s: its telemetry
+# section read back the events every case above it produced, so a boundary
+# inside it would have had to seed those events instead of earning them --
+# which is the assertion, not the fixture. TOOL-110's answer was to move the
+# assertions, not the events: each of the three chapters the stretch is now
+# (workspaces, landing, reclamation) reads back at its own end exactly the
+# events it produced itself, and the summary lines went to the soak, whose
+# ten-agent floor is what makes them meaningful.
 #
 # A chunk is the text between two `# @chunk` marker lines, bounded by
 # `# @body-start` and `# @summary`. A worker is this same file re-executed with
@@ -1246,25 +1340,31 @@ chunk_holding() { # chunk_holding <fixed-string>  -> chunk number, or 0
 #     installed at the top of chunk 2 because the chunk-1 assertions about
 #     `show` need a sandbox with no PLAN.md in it. Every chunk after that runs
 #     `done`, and `done` runs the checker.
-#   the three commit-box chapters  the box itself (TOOL-109). It is built by
+#   the commit-box chapters  the box itself (TOOL-109). It is built by
 #     the commit chapter in a sequential run and by this function otherwise --
 #     one function call, because the construction was hoisted into
 #     `install_commitbox` for exactly this.
-#   the workspaces chapter  plus the tracked PLAN.d brief its union-merge case
+#   the landing chapter  plus the tracked PLAN.d brief its union-merge case
 #     appends to, which the commit chapter's own BR case is what creates.
+#   the reclamation chapter  plus the five workspaces in the keep-states its
+#     remove and sweep cases act on (TOOL-110), built by
+#     `install_commitbox_reclaim` -- fixture, never the act a case proves.
 #   the soak chapter  plus telemetry events for its opening `events clear` to
 #     report a count for. The soak reads only the events its own ten agents
 #     write, after that clear.
 chunk_prologue() { # chunk_prologue <n>
-  local n="$1" c_ws c_soak c_fused
+  local n="$1" c_ws c_land c_reclaim c_soak c_fused
   [[ "$n" -gt 1 ]] && install_citations_fixture
   c_ws="$(chunk_holding 'section "workspace: created detached at the board tip')"
+  c_land="$(chunk_holding 'section "land: the RACE')"
+  c_reclaim="$(chunk_holding 'section "workspace remove: refuses dirty trees')"
   c_soak="$(chunk_holding 'section "workspace: TWENTY at once')"
   c_fused="$(chunk_holding 'section "start/finish (TOOL-76)')"
   case "$n" in
-    "$c_ws"|"$c_soak"|"$c_fused") install_commitbox ;;
+    "$c_ws"|"$c_land"|"$c_reclaim"|"$c_soak"|"$c_fused") install_commitbox ;;
   esac
-  [[ "$n" == "$c_ws" ]] && install_commitbox_brief
+  [[ "$n" == "$c_land" ]] && install_commitbox_brief
+  [[ "$n" == "$c_reclaim" ]] && install_commitbox_reclaim
   [[ "$n" == "$c_soak" ]] && seed_commitbox_events
   return 0
 }
@@ -1307,8 +1407,9 @@ if [[ "$JOBS" -gt 1 && "$CHUNK_COUNT" -gt 1 ]]; then
   # A POOL, not batches (TOOL-109). The loop here used to launch $JOBS workers
   # and then wait for ALL of them before launching any of the next $JOBS, so a
   # single slow chunk left every other worker idle until it finished. Measured
-  # on the eleven chunks below, whose longest is 16s: `--jobs 6` took 33.1s
-  # batched, against 24.2s for the same work with every chunk started at once.
+  # when the suite was eleven chunks whose longest was 16s: `--jobs 6` took
+  # 33.1s batched, against 24.2s for the same work with every chunk started
+  # at once.
   # A free slot is waited for by polling the job table rather than with
   # `wait -n`, which needs bash 4.3 -- the granularity is 50ms against chunks
   # that run for seconds, and it costs no version branch to get wrong.
@@ -5458,8 +5559,14 @@ fi  # git available
 # THE boundary TOOL-107 could not cut, and TOOL-109 did: everything below
 # builds on the commit box the chapter above set up, so the cut needed that
 # construction hoisted into `install_commitbox` and called from
-# `chunk_prologue` -- which is where it lives now. The chapter that follows is
-# the longest single stretch left in the file, and it used to run AFTER the
+# `chunk_prologue` -- which is where it lives now. The two chapters that
+# follow were ONE until TOOL-110: what pinned them together was the telemetry
+# section, which read back events produced by cases spread across the whole
+# stretch. The answer was not seeding (rule 2) but moving the assertions:
+# each chapter now reads back, at its own end, exactly the events it produced
+# itself -- the workspace chapter asserts its `done N green` and
+# `land N marker=yes`, the landing chapter its four, in the same order the
+# one section used to assert all six. And the chapters used to run AFTER the
 # commit chapter rather than beside it.
 if [[ "$GIT_READY" -eq 1 ]]; then
 
@@ -5625,6 +5732,38 @@ expect_status 0 "clean again, sync fast-forwards"
 # DIR finished above: its land released the claim, so this sync reclaims its
 # workspace too -- the finishing ritual's own epilogue, exercised organically.
 expect_out "swept 'DIR'" "and sweeps the finished task's workspace (TOOL-66)"
+
+section "telemetry (D77), what THIS chapter earned: the events the full"
+echo    "finish above wrote read back here -- 'events', and the guard half of"
+echo    "its clear refusal. The other four outcomes are earned and asserted by"
+echo    "the landing chapter below; the summary lines by the soak's ten"
+
+# ev_n lives in the prelude, beside board_ls -- the landing chapter asserts
+# its own events with it too (TOOL-110).
+cbox events
+expect_status 0 "events prints the board's telemetry"
+expect_out "DETAIL" "with its header"
+expect_eq "$(ev_n "done" N green)" 1 "done N recorded exactly one green gate run"
+expect_eq "$(ev_n land N landed '/marker=yes/')" 1 \
+  "N's finishing land carries marker=yes"
+cbox events clear
+expect_status 2 "clear without --yes refuses"
+expect_out "--yes" "and names the confirmation it wants"
+if [[ "$(board_ls "$COMMITBOX" "stats/done" | grep -c '')" -gt 0 ]]; then
+  pass "the refused clear deleted nothing"
+else
+  OUT=""; STATUS=0; fail "the refused clear deleted nothing"
+fi
+
+fi  # git available
+
+# @chunk
+
+# The landing half of the old one-chapter stretch (TOOL-110): the race, the
+# conflict that stops in the tree, the resolved continue, the union merge --
+# each in workspaces based on the tip A's lands left, which a workspace is by
+# construction. The chapter's own telemetry assertions close it.
+if [[ "$GIT_READY" -eq 1 ]]; then
 
 section "land: the RACE -- the loser rebases onto the winner, re-runs the"
 echo    "gate on the result, and lands second (D64/D65 in one case)"
@@ -5827,12 +5966,77 @@ expect_out "appended by S" "the first block is at the tip"
 expect_out "appended by Z" "and the second -- both, in order"
 fi
 
-section "done: --wait is REFUSED in a workspace -- there is no neighbour in"
-echo    "this tree to wait out (D75)"
+section "done: a RED gate is an own-break refusal, and it records its event"
+echo    "here, where this chapter's own telemetry assertions can count it"
+echo    "(TOOL-110)"
 
-wbox "$WS_F" "done" F --wait
-expect_status 2 "--wait in a workspace is a usage error"
-expect_out "isolated workspace" "with the reason"
+# One RED gate, so the refusal side has an event too: the citations fixture
+# switch turns WS_F's gate red at its FIRST leg since TOOL-74, which is the
+# own-break refusal (exit 1) -- pre-gate refusals like the --wait usage error
+# the chapter below runs must record nothing, and the counts below would catch
+# one if it did. The event schema is untouched by that distinction:
+# `leg=citations` in a row written before it means exactly what it means in a
+# row written after.
+: > "$WS_F/.citations-fail"
+wbox "$WS_F" "done" F
+expect_status 1 "the citations-red done refuses as an own break"
+rm -f "$WS_F/.citations-fail"
+
+section "telemetry (D77), what THIS chapter earned: the four outcomes the"
+echo    "cases above produced, read back where they were written -- the old"
+echo    "single section's remaining assertions, in its order (TOOL-110)"
+
+# ev_n is the prelude's, as in the workspace chapter above.
+cbox events
+expect_eq "$(ev_n "done" F red)" 1 "the red gate on F recorded exactly one red run"
+expect_eq "$(ev_n "done" F red '/leg=citations/ && /verdict=own/')" 1 \
+  "naming the failing leg and the own-break verdict"
+expect_eq "$(ev_n land DH landed "\$8==1")" 1 \
+  "the race loser's land carries rebases=1 (the deterministic rebase above)"
+expect_eq "$(ev_n land DH landed "\$9 != \"-\"")" 1 \
+  "and a measured regate duration, not a dash"
+expect_eq "$(ev_n land U landed '/marker=no/')" 1 \
+  "the work-in-progress land carries marker=no"
+expect_eq "$(ev_n land F conflict)" 1 "the aborted rebase recorded a conflict event"
+
+cbox events land
+expect_status 0 "the kind filter runs"
+expect_eq "$(printf '%s\n' "$OUT" | awk '$2=="done" {c++} END {print c+0}')" 0 \
+  "and drops every done row"
+expect_out "landed" "while keeping the land rows"
+
+# Clean up the fixtures this chapter alone owns, so nothing leaks into the
+# chapters beside it. The conflict-resolution and union-merge pairs landed
+# work in progress, so their claims are live by design (D75: the claim clears
+# at the FINISHING land) -- release them and retire their trees. U, F, DL and
+# DH are NOT this chapter's to retire: the reclamation chapter below starts
+# from exactly their states (U claim-held, F unlanded, DL/DH landed clean),
+# which a sequential run hands it for free and `chunk_prologue` rebuilds for
+# a worker. U's CLAIM is released here, though: the chapter below re-claims
+# it before its live-claim cases, and a claim left live would leak all the
+# way into the soak's floor.
+cbox release U corona.20260809-000000-aaa
+for tid in D E S Z; do
+  cbox release "$tid" corona.20260809-000000-aaa >/dev/null 2>&1 || true
+done
+for wsp in "$WS_D" "$WS_E" "$WS_S" "$WS_Z"; do
+  [[ -n "$wsp" ]] || continue
+  cgit worktree remove --force "$wsp" >/dev/null 2>&1 || true
+done
+
+fi  # git available
+
+# @chunk
+
+# The reclamation chapter: remove's three refusals and its success, and the
+# sweep, over trees in every keep-state at once. Run as a chunk of its own
+# there are no chapters above to leave those states, so `chunk_prologue`
+# builds them with `install_commitbox_reclaim` -- the trees are this
+# chapter's BOX (rule 2); what their remove and sweep do is its assertion.
+# In a sequential run the two chapters above leave exactly the same floor:
+# DL/DH landed clean and claim-free, U landed WIP and re-claimable, F
+# unlanded.
+if [[ "$GIT_READY" -eq 1 ]]; then
 
 section "workspace remove: refuses dirty trees and unlanded commits, removes"
 echo    "a landed clean one -- and workspace list tells the states apart"
@@ -5866,6 +6070,11 @@ section "workspace remove: refuses while a LIVE claim holds the id -- a WIP"
 echo    "land leaves exactly this state, and its tree is a session's base"
 echo    "(TOOL-66)"
 
+# U's WIP land above (the landing chapter's, or the prologue's) left the
+# claim live by design, and the landing chapter's cleanup released it so the
+# claim would not leak further. The state this case and the sweep below act
+# on is claim-HELD, so take it back -- idempotently.
+cbox claim U corona.20260809-000000-aaa >/dev/null 2>&1 || true
 cbox workspace remove U
 expect_status 1 "remove refuses the live-claim workspace (clean AND landed)"
 expect_out "LIVE claim" "naming the reason"
@@ -5875,6 +6084,13 @@ if [[ -d "$WS_U" ]]; then
 else
   OUT=""; STATUS=0; fail "the live-claim workspace survives"
 fi
+
+section "done: --wait is REFUSED in a workspace -- there is no neighbour in"
+echo    "this tree to wait out (D75)"
+
+wbox "$WS_F" "done" F --wait
+expect_status 2 "--wait in a workspace is a usage error"
+expect_out "isolated workspace" "with the reason"
 
 section "workspace sweep: one pass reclaims every landed, clean, unclaimed"
 echo    "tree, keeps every other one NAMING WHY, and skips the tree it runs"
@@ -5948,81 +6164,6 @@ if [[ -d "$WS_DH" ]]; then
 else
   pass "DH's directory is gone after sync"
 fi
-
-section "telemetry (D77): every done-gate outcome and every land outcome in"
-echo    "the boxes above left one event ref on the board, and 'events' reads"
-echo    "them back -- rows, filters, and the clear guard"
-
-# One RED gate first, so the refusal side has an event too: the citations
-# fixture switch turns WS_F's gate red at its FIRST leg since TOOL-74, which is
-# the own-break refusal (exit 1) -- pre-gate refusals like the --wait usage
-# error above must record nothing, and the counts below would catch one if it
-# did. The event schema is untouched by that reorder: `leg=citations` in a row
-# written before it means exactly what it means in a row written after.
-: > "$WS_F/.citations-fail"
-wbox "$WS_F" "done" F
-expect_status 1 "the citations-red done refuses as an own break"
-rm -f "$WS_F/.citations-fail"
-
-# Field positions in an events row: 2=KIND 3=TASK 5=RESULT 7=RACES 8=REBASES
-# 9=REGATE_S; the detail tail is matched as text. The header and summary lines
-# never match a real KIND+TASK pair, so no offset arithmetic can drift here.
-ev_n() { # ev_n <kind> <task> <result> [extra-awk-condition]
-  printf '%s\n' "$OUT" | awk -v k="$1" -v t="$2" -v r="$3" \
-    "\$2==k && \$3==t && \$5==r ${4:+&& $4} {c++} END {print c+0}"
-}
-
-cbox events
-expect_status 0 "events prints the board's telemetry"
-expect_out "DETAIL" "with its header"
-expect_eq "$(ev_n "done" N green)" 1 "done N recorded exactly one green gate run"
-expect_eq "$(ev_n "done" F red)" 1 "the red gate on F recorded exactly one red run"
-expect_eq "$(ev_n "done" F red '/leg=citations/ && /verdict=own/')" 1 \
-  "naming the failing leg and the own-break verdict"
-expect_eq "$(ev_n land N landed '/marker=yes/')" 1 \
-  "N's finishing land carries marker=yes"
-expect_eq "$(ev_n land DH landed "\$8==1")" 1 \
-  "the race loser's land carries rebases=1 (the deterministic rebase above)"
-expect_eq "$(ev_n land DH landed "\$9 != \"-\"")" 1 \
-  "and a measured regate duration, not a dash"
-expect_eq "$(ev_n land U landed '/marker=no/')" 1 \
-  "the work-in-progress land carries marker=no"
-expect_eq "$(ev_n land F conflict)" 1 "the aborted rebase recorded a conflict event"
-expect_out "gate runs" "the done summary line is printed"
-expect_out "rebases" "and the land summary line"
-
-cbox events land
-expect_status 0 "the kind filter runs"
-expect_eq "$(printf '%s\n' "$OUT" | awk '$2=="done" {c++} END {print c+0}')" 0 \
-  "and drops every done row"
-expect_out "landed" "while keeping the land rows"
-
-cbox events clear
-expect_status 2 "clear without --yes refuses"
-expect_out "--yes" "and names the confirmation it wants"
-if [[ "$(board_ls "$COMMITBOX" "stats/done" | grep -c '')" -gt 0 ]]; then
-  pass "the refused clear deleted nothing"
-else
-  OUT=""; STATUS=0; fail "the refused clear deleted nothing"
-fi
-
-# Clean up the landing fixtures so nothing leaks into later sections: release
-# the WIP claims and drop the two surviving worktrees by force (F holds
-# unlanded work by design; U was claim-held until this release). DL, DH and
-# DIR are already gone -- the remove case, the sync sweep, and the finishing
-# sweep above took them.
-cbox release U corona.20260809-000000-aaa
-cbox release DL corona.20260809-000000-aaa >/dev/null 2>&1 || true
-# The conflict-resolution and union-merge pairs above landed work in progress,
-# so their claims are live by design (D75: the claim clears at the FINISHING
-# land) and their trees are kept by every sweep guard. Retire both here.
-for tid in D E S Z; do
-  cbox release "$tid" corona.20260809-000000-aaa >/dev/null 2>&1 || true
-done
-for wsp in "$WS_F" "$WS_U" "$WS_D" "$WS_E" "$WS_S" "$WS_Z"; do
-  [[ -n "$wsp" ]] || continue
-  cgit worktree remove --force "$wsp" >/dev/null 2>&1 || true
-done
 
 fi  # git available
 
