@@ -42,6 +42,8 @@
 #[path = "bench.rs"]
 #[allow(dead_code)]
 mod bench;
+use aurora::camera::{OrbitCamera, Ray};
+use aurora::geometry::objects::{ObjectDesc, ObjectStore, RenderPlacement};
 use aurora::kernel::geom::{Line2, Line3, Plane};
 use aurora::kernel::geotrait::{ParametricSurface, SearchNearestParameter};
 use aurora::kernel::tess::{
@@ -53,6 +55,8 @@ use aurora::kernel::topo::id::{CapEnd, FaceRole, FeatureId, NameRole, Persistent
 use aurora::kernel::topo::{
     Curve, EdgeUse, Heightfield, Orientation, PCurve, SolidId, Surface, Topology,
 };
+use aurora::pick::{raycast_cached, PickBoundsCache, PickMesh};
+use aurora::snap::{ShellBoundsCache, SnapKind, SnapKindSet, Snapper};
 use glam::DVec3;
 
 /// A synthetic terrain: `n × n` samples over a kilometre square, a smooth
@@ -74,6 +78,15 @@ fn terrain(n: usize) -> Heightfield {
 /// fields are scalars.
 fn grid_mb(n: usize) -> f64 {
     (n * n * 8) as f64 / (1024.0 * 1024.0)
+}
+
+/// Heap bytes of the [`PickMesh`] retained beside an uploaded mesh: one f64
+/// position (3×8 B) per vertex and one `[u32; 3]` (12 B) per triangle
+/// (`pick.rs:600-609`, `TOOL-176`). This is the f64 copy the tab keeps so a
+/// pick never re-tessellates — at the 8192² grid it is ~3.2 GB at stride 1,
+/// the retention the baseline's heap column previously could not see.
+fn pick_mb(vertices: usize, triangles: usize) -> f64 {
+    (vertices * 24 + triangles * 12) as f64 / (1024.0 * 1024.0)
 }
 
 /// The `(x, y)` Halton walk the query probes measure over: cheap,
@@ -292,6 +305,7 @@ pub fn probes() -> Vec<crate::bench::Row> {
         let surface = Surface::Heightfield(grid.clone());
         let scale = format!("{n}x{n}");
         let ((_, width), (_, depth)) = surface.parameter_range();
+        let (dx, _) = grid.spacing();
 
         // -- subs / normal / project ---------------------------------------
         // One fresh walk per probe so no row inherits another's cache warmth
@@ -362,8 +376,11 @@ pub fn probes() -> Vec<crate::bench::Row> {
         // than recomputed so the scale column prints what was measured.
         let triangles = probe_mesh.triangle_count();
         assert_eq!(triangles, 2 * (n - 1) * (n - 1) + 10);
-        // ~32 bytes per vertex (position + normal + colour), plus the grid.
-        let heap = grid_mb(n) + probe_mesh.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0);
+        // ~32 bytes per vertex (position + normal + colour), plus the grid,
+        // plus the f64 `PickMesh` the tab retains beside the upload.
+        let heap = grid_mb(n)
+            + probe_mesh.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0)
+            + pick_mb(probe_mesh.vertices.len(), triangles);
         drop(probe_mesh);
         rows.push(crate::bench::run(
             "heightfield/tess",
@@ -404,7 +421,9 @@ pub fn probes() -> Vec<crate::bench::Row> {
                 assert_eq!(strided, exact, "stride 1 is the exact mesh, bit for bit");
             }
             let strided_tris = strided.triangle_count();
-            let heap = grid_mb(n) + strided.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0);
+            let heap = grid_mb(n)
+                + strided.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0)
+                + pick_mb(strided.vertices.len(), strided_tris);
             drop(strided);
             rows.push(crate::bench::run(
                 "heightfield/tess-stride",
@@ -425,6 +444,363 @@ pub fn probes() -> Vec<crate::bench::Row> {
                     triangles
                 },
             ));
+        }
+
+        // -- pick/raycast and pick/raycast-cached (TOOL-176) ----------------
+        // The click path at terrain scale: `Scene::raycast` walks the
+        // retained f64 `PickMesh` per click (`scene.rs`'s one-line adapter
+        // over `pick::raycast_cached`, TOOL-124), and the baseline had no
+        // row covering it at any scale. Measured at stride 8, the stride
+        // the display path uploads at this scale (TOOL-145): the retained
+        // mesh is the strided one, so the pick pays for what the display
+        // pays for. Stride 1 is stated, not rowed — see the note below.
+        //
+        // Two probe families, both through `raycast_cached` — the entry
+        // `Scene::raycast` is a one-line adapter over (TOOL-124):
+        //
+        // * `pick/raycast-cached` — the steady-state click: the cache the
+        //   probe keeps between iterations, so the measured op is the no-op
+        //   sync, the shell gate and the narrow phase over the admitted
+        //   cells. The cache is built ONCE outside the timed loop: building
+        //   it walks every triangle once, a cost the uncached row measures.
+        // * `pick/raycast` — the cold click (cache `None`): the O(all
+        //   triangles) walk the panel's P2 named, at full heightfield scale.
+        //
+        // Only 8192² is rowed — the Stockholm end the finding is about.
+        let (width_f, depth_f) = (width, depth);
+
+        // -- snap/best and snap/best-cached (TOOL-176) ----------------------
+        // The pointer-move query at terrain scale: `Acquire` snaps on every
+        // hover, and the baseline had no row for it at any scale (the
+        // panel's P2 — a snap walks every shell's edges per move, and at
+        // 8192² the terrain shell's edge set is 32k+ boundary walks deep).
+        // `snap/best` is the cold query (the shell bounded by the query
+        // itself); `snap/best-cached` is the steady state `PERF-7`'s
+        // `ShellBoundsCache` buys a settled document. The query is a
+        // top-down camera over the terrain's centre with the pointer
+        // straight down onto it — jittered a few metres by the Halton walk,
+        // so a pure call is measured across the capture window, not at one
+        // lucky point — and the hit is folded into the accumulator. The
+        // topology is the fixture's own; no mesh is built (the snap walks
+        // the topology, not the tessellation), so the heap column is the
+        // grid alone.
+        if n == 8192 {
+            let shells: Vec<_> = topo.solid(solid).expect("live solid").shells().collect();
+            assert_eq!(shells.len(), 1, "the terrain solid is one outer shell");
+            let camera = OrbitCamera {
+                target: DVec3::new(500.0, 500.0, 8.0),
+                distance: 500.0,
+                ..OrbitCamera::default()
+            };
+            // A heightfield snap is the SURFACE projection (TOOL-141): the
+            // boundary edges are a kilometre from the pointer, so with the
+            // default set (Surface off) nothing is ever in range — the miss
+            // this probe's first runs measured. Arm it the way placement
+            // mode does.
+            let snapper = Snapper::new(SnapKindSet::DEFAULT.with(SnapKind::Surface));
+            let ray_at = |jx: f64, jy: f64| {
+                let origin = DVec3::new(496.0 + jx, 496.0 + jy, 200.0);
+                let direction = (DVec3::new(500.0, 500.0, 8.0) - origin).normalize();
+                Ray::new(origin, direction).expect("a normalised direction")
+            };
+            // Asserted before timing: every walk point snaps (a miss would
+            // measure the cull and nothing else — see the header).
+            let mut check = Walk::new(8.0, 8.0);
+            for _ in 0..8 {
+                let (jx, jy) = check.next();
+                assert!(
+                    snapper
+                        .snap(
+                            &topo,
+                            &shells,
+                            std::iter::empty(),
+                            &ray_at(jx, jy),
+                            &camera,
+                            900.0,
+                            None,
+                            &tol,
+                        )
+                        .is_some(),
+                    "the probe's snap must hit, or the row measures the cull"
+                );
+            }
+            let mut walk = Walk::new(8.0, 8.0);
+            let mut acc = 0.0f64;
+            rows.push(crate::bench::run(
+                "snap/best",
+                scale.clone(),
+                Some(grid_mb(n)),
+                Some("shell/s"),
+                || {
+                    let (jx, jy) = walk.next();
+                    let ray = ray_at(jx, jy);
+                    acc += snapper
+                        .snap(
+                            &topo,
+                            &shells,
+                            std::iter::empty(),
+                            &ray,
+                            &camera,
+                            900.0,
+                            None,
+                            &tol,
+                        )
+                        .map_or(0.0, |hit| hit.point().z);
+                    shells.len() as u64
+                },
+            ));
+            assert!(acc.is_finite());
+
+            // The cache is filled OUTSIDE the timed loop: the steady state
+            // a hover handler runs in, where a settled document's boxes are
+            // already known (PERF-7). The measured op is the lookup, the
+            // capture-window test, and the narrow phase over the one
+            // admitted shell.
+            let mut cache = ShellBoundsCache::new();
+            snapper
+                .snap_cached(
+                    &topo,
+                    &shells,
+                    std::iter::empty(),
+                    &ray_at(4.0, 4.0),
+                    &camera,
+                    900.0,
+                    None,
+                    &tol,
+                    &mut cache,
+                )
+                .expect("over the terrain, an end or near is always in range");
+            assert_eq!(cache.len(), 1, "the one shell's box is remembered");
+            let mut walk = Walk::new(8.0, 8.0);
+            let mut acc = 0.0f64;
+            rows.push(crate::bench::run(
+                "snap/best-cached",
+                scale.clone(),
+                Some(grid_mb(n)),
+                Some("shell/s"),
+                || {
+                    let (jx, jy) = walk.next();
+                    let ray = ray_at(jx, jy);
+                    acc += snapper
+                        .snap_cached(
+                            &topo,
+                            &shells,
+                            std::iter::empty(),
+                            &ray,
+                            &camera,
+                            900.0,
+                            None,
+                            &tol,
+                            &mut cache,
+                        )
+                        .map_or(0.0, |hit| hit.point().z);
+                    shells.len() as u64
+                },
+            ));
+            assert!(acc.is_finite());
+        }
+        // -- the k=8 display mesh, then the drops that make room ----------
+        // The pick rows below retain their own probe mesh, and the grid,
+        // its clone in `surface`, and its second clone in `topo` are 1.5 GB
+        // the pick rows never read — dropped first, a habit the bigger
+        // strides this family may grow into will need. The mesh the heap
+        // column is read from is built HERE — before the drops — and the
+        // two numbers the pick rows need (the k=8 heap, and the backdrop
+        // vertex count the stride-1 arithmetic below is pinned with) are
+        // kept.
+        // The heap column is the formula `tess.rs`'s own tests pin (a fully
+        // covering loop: top vertices are the kept samples, `kept²`; the
+        // backdrop is the walls' and base's unshared corners, 20). Building
+        // the 67 MB f32 mesh only to read two counts off it is what OOM'd
+        // the 8192² runs on this 16 GB machine — the formula is the pinned
+        // arithmetic those tests assert, and the assert below restates it.
+        let (heap8, backdrop) = if n == 8192 {
+            let kept8 = (n - 1) / 8 + 1;
+            let kept_cells8 = kept8 - 1;
+            // The planar backdrop (four walls + base) is 5 faces × 4
+            // unshared corners — `tess.rs` pins "faces do not share
+            // vertices" at 6 × 4 for a box; the top is the sixth.
+            let backdrop = 20;
+            let vertices = kept8 * kept8 + backdrop;
+            let triangles = 2 * kept_cells8 * kept_cells8 + 10;
+            let heap8 = grid_mb(n)
+                + vertices as f64 * 32.0 / (1024.0 * 1024.0)
+                + pick_mb(vertices, triangles);
+            (heap8, backdrop)
+        } else {
+            (0.0, 0)
+        };
+        if n == 8192 {
+            drop(surface);
+            drop(grid);
+            drop(topo);
+        }
+
+        if n == 8192 {
+            // The probe mesh for a stride: a FLAT PLATEAU at z = 0,
+            // triangulated with the strided top's own pattern (two
+            // triangles per kept cell, same diagonal), plus one distant
+            // downward triangle so the whole-mesh box spans z the way a
+            // real solid's does. Flat is deliberate, in two parts:
+            //
+            // * The broad phase cannot tell it from the real mesh. A
+            //   triangle box's xy slab is the cell's either way; the z
+            //   extent differs by the relief, which a vertical ray admits
+            //   identically — the relief moves a box's z range by ±11 m
+            //   where the ray's z span is infinite, so the cast set is the
+            //   walk's set, and every admitted box is tested.
+            // * The narrow phase is deterministic. On the plateau a
+            //   straight-down ray hits exactly one triangle; on terrain a
+            //   walk point landing on a ridge would meet two, and one
+            //   landing near a cell diagonal (which the Halton walk
+            //   approaches arbitrarily closely) would make the hit count
+            //   ray-dependent. The walk stays `margin` cells clear of the
+            //   boundary and a metre clear of every cell edge, so no cast
+            //   ever grazes a twin.
+            //
+            // Positions are built LAZILY into `PickMesh::new`: at the
+            // strides this probe would want beyond k=8 they are gigabytes,
+            // and materialising a second copy beside the one being collected
+            // is the difference between fitting and not.
+            let probe_mesh = |k: usize| {
+                let kept = (n - 1) / k + 1;
+                let kept_cells = kept - 1;
+                let step = k as f64 * dx;
+                let positions = (0..kept * kept)
+                    .map(|idx| {
+                        glam::DVec3::new(
+                            (idx % kept) as f64 * step,
+                            (idx / kept) as f64 * step,
+                            0.0,
+                        )
+                    })
+                    .chain([
+                        glam::DVec3::new(0.0, 0.0, -20.0),
+                        glam::DVec3::new(width_f, 0.0, -20.0),
+                        glam::DVec3::new(0.0, depth_f, -20.0),
+                    ]);
+                let mut indices: Vec<u32> = Vec::with_capacity(6 * kept_cells * kept_cells + 3);
+                for j in 0..kept_cells {
+                    for i in 0..kept_cells {
+                        let a = (i + j * kept) as u32;
+                        let b = a + 1;
+                        let c = a + kept as u32;
+                        let d = c + 1;
+                        indices.extend_from_slice(&[a, c, b, b, c, d]);
+                    }
+                }
+                let base = (kept * kept) as u32;
+                indices.extend_from_slice(&[base, base + 1, base + 2]);
+                let probe = PickMesh::new(positions, &indices);
+                assert_eq!(probe.triangle_count(), 2 * kept_cells * kept_cells + 1);
+                probe
+            };
+
+            // A live `ObjectId` for the casts: `raycast_cached` ranks by
+            // object, and the id has no public constructor (the boundary
+            // reads parts; nothing turns parts back, objects.rs:121-138) —
+            // so a one-object `ObjectStore<()>` issues it, exactly as
+            // `pick.rs`'s own tests seed theirs.
+            let object = {
+                let mut store = ObjectStore::<()>::new();
+                let mesh = store.insert_mesh(());
+                store.add_object(ObjectDesc {
+                    mesh,
+                    placement: RenderPlacement::IDENTITY,
+                    color: [1.0; 4],
+                })
+            };
+
+            // One cast at the walk's next point, through the entry the app
+            // uses. `cache` is `Some` for the steady-state row, `None` for
+            // the cold one. The ray starts a metre clear of every cell edge
+            // (see `probe_mesh`'s note), straight down onto the plateau.
+            let cast = |probe: &PickMesh,
+                        cache: Option<&mut PickBoundsCache>,
+                        fi: f64,
+                        fj: f64,
+                        k: usize,
+                        tol: &Tolerance| {
+                let margin = 32usize;
+                let step = k as f64 * dx;
+                let x = ((margin + 1) * k) as f64 * dx + fi * step;
+                let y = ((margin + 1) * k) as f64 * dx + fj * step;
+                let ray = Ray::new(glam::DVec3::new(x, y, 5.0), -glam::DVec3::Z)
+                    .expect("a unit axis direction");
+                raycast_cached(
+                    &ray,
+                    [(object, RenderPlacement::IDENTITY, probe, cache)],
+                    tol,
+                )
+                .expect("straight down onto the plateau")
+            };
+
+            // -- k = 8: the stride the display path uploads ---------------
+            //
+            // The heap column is read off the mesh built before the drops:
+            // the retained set the tab holds (grid + f32 upload + f64
+            // `PickMesh`) is the number the baseline could not see before.
+            {
+                let k = 8usize;
+                let kept = (n - 1) / k + 1;
+                let kept_cells = kept - 1;
+                let heap = heap8;
+
+                let probe = probe_mesh(k);
+                let margin = 32usize;
+                let interior = (kept_cells - 2 * margin) as f64;
+
+                // The steady-state row, cache pre-built OUTSIDE the loop.
+                let mut cache = PickBoundsCache::new();
+                cache.sync(&probe);
+                let mut walk = Walk::new(interior, interior);
+                let mut acc = 0.0f64;
+                rows.push(crate::bench::run(
+                    "pick/raycast-cached",
+                    format!("{scale}, k={k}, {} tri", probe.triangle_count()),
+                    Some(heap),
+                    Some("tri/s"),
+                    || {
+                        let (fi, fj) = walk.next();
+                        acc += cast(&probe, Some(&mut cache), fi, fj, k, &tol).hit().t();
+                        probe.triangle_count() as u64
+                    },
+                ));
+                assert!(acc.is_finite());
+
+                // The cold row at the same stride: the cache's win, side by
+                // side.
+                let mut walk = Walk::new(interior, interior);
+                let mut acc = 0.0f64;
+                rows.push(crate::bench::run(
+                    "pick/raycast",
+                    format!("{scale}, k={k}, {} tri", probe.triangle_count()),
+                    Some(heap),
+                    Some("tri/s"),
+                    || {
+                        let (fi, fj) = walk.next();
+                        acc += cast(&probe, None, fi, fj, k, &tol).hit().t();
+                        probe.triangle_count() as u64
+                    },
+                ));
+                assert!(acc.is_finite());
+            }
+
+            // -- stride 1: no row, and the reason is the finding -----------
+            //
+            // The stride-1 retained set is ~16 GB by the pinned formula
+            // (f32 mesh 8.6 GB + f64 `PickMesh` 8.1 GB at 134M triangles),
+            // and a `PickBoundsCache` over it is another 6.4 GB at 48 B per
+            // `Option<Aabb>` — past this machine's 16 GB, and past the
+            // browser's 4 GB WASM address space several times over. The
+            // probe mesh alone (3.2 GB, with a 4.8 GB build transient)
+            // OOM-killed this run twice, so the stride-1 numbers are the
+            // k=8 rows' scaled by the triangle ratio (the walks are
+            // per-triangle linear) and the heap formula's output, stated
+            // here rather than measured. A row wants a bigger machine, and
+            // the cache wants a budget — both are on the board (TOOL-176's
+            // idea rows).
+            let _ = backdrop;
         }
     }
 

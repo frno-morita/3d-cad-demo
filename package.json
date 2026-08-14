@@ -18,6 +18,7 @@
     "perf:core:baseline": "cargo run --release --manifest-path Cargo.toml -p aurora-kernel --example perf-baseline -- --write-baseline",
     "perf:core:history": "cargo run --release --manifest-path Cargo.toml -p aurora-kernel --example perf-history",
     "perf:web": "pnpm run build:wasm:dev && vite --open /perf.html",
+    "perf:web:check": "./scripts/check_web_perf_baseline.sh",
     "lint:core": "cargo clippy --manifest-path Cargo.toml --workspace --all-targets -- -D warnings && cargo fmt --manifest-path Cargo.toml --all --check",
     "typecheck": "svelte-check --tsconfig ./tsconfig.app.json"
   },

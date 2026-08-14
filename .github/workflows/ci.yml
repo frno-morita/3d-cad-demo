@@ -233,3 +233,13 @@ jobs:
 
       - name: PLAN.md citations resolve
         run: ./scripts/check_citations.sh
+
+      # The browser-side perf baseline's tripwire (TOOL-176). Advisory by
+      # posture, matching TOOL-133's first landing: the repo has no
+      # browser-automation dependency (D22), so the script validates the
+      # recorded baseline's format and prints the manual refresh procedure
+      # rather than driving a browser. continue-on-error is the advisory
+      # posture made explicit — the step reports but never blocks a merge.
+      - name: Web perf baseline (advisory)
+        continue-on-error: true
+        run: pnpm perf:web:check

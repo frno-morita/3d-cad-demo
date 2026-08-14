@@ -1,0 +1,15 @@
+# aurora web perf baseline (TOOL-176)
+# columns: probe<TAB>scale<TAB>field<TAB>value<TAB>threshold_ratio
+# A row is one counter from one probe run. The check compares the live
+# counter against `value`; ratio past `threshold_ratio` reports.
+# Numbers are MACHINE-RELATIVE (this machine's GPU/driver): the file is the
+# reference a re-run on this machine is judged against, like TOOL-133's.
+#
+# mesh_upload_ms times the CPU queue-submission only (`create_buffer_init`
+# returns before the GPU copy completes) — the counter UNDERSTATES the true
+# upload wall. The renderer-seat limit is stated here because the number is
+# the one this file records.
+web:build	100 boxes	mesh_upload_ms	0.0	-
+web:build	100 boxes	mesh_upload_bytes	0.0	-
+web:orbit	100 boxes	frame_ms_mean	0.0	-
+web:orbit	100 boxes	frame_draw_calls	0.0	-

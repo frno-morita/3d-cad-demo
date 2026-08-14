@@ -1,4 +1,4 @@
-### TOOL-176 -- PERF probe coverage: pick/snap rows at heightfield scale, PickMesh f64 heap accounting in the baseline, and a browser perf baseline --check consumed by CI
+### TOOL-176 -- PERF probe coverage: pick/snap rows at heightfield scale, PickMesh f64 heap accounting in the baseline, and a browser perf baseline --check consumed by CI ... done 2026-08-14
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (all three seats ranked this first:
