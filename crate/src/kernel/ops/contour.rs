@@ -231,8 +231,18 @@ enum Dir {
 /// single-crossing cases, two for the two saddles.
 ///
 /// The saddle rule is the patch's own **centre sign** (the brief's rule):
-/// the two chords join the corners whose side of the level the centre is on.
-/// Stated here once, and tested on the `saddle()` fixture below.
+/// the two chords hug the two diagonal corners on the OPPOSITE side of the
+/// level from the centre. Derivation, stated once so the table below is never
+/// re-inverted by hand: the bilinear patch's unique interior critical point
+/// is its centre (no pure second partials; the centre's value is the corner
+/// mean), so the separatrix of the saddle is the level through the centre.
+/// A level *above* the centre separates the centre from the below corners,
+/// and its two branches therefore wrap the two **above** corners — hug, not
+/// join: straight chords across one cell cannot separate diagonal corner
+/// pairs (both diagonal separations are the same X), they can only hug one
+/// pair of corners or the other. Centre below is the mirror. Tested on the
+/// `saddle()` fixture below, with edge-identity assertions that fail under
+/// the inverted table.
 fn cell_chords(case: usize, centre_above: bool) -> &'static [(u8, u8)] {
     // Cell edges, numbered: 0 = south (SW–SE), 1 = east (SE–NE), 2 = north
     // (NE–NW), 3 = west (NW–SW). A chord joins two.
@@ -249,21 +259,23 @@ fn cell_chords(case: usize, centre_above: bool) -> &'static [(u8, u8)] {
         6 | 9 => &[(S, N)],
         7 | 8 => &[(W, N)],
         // The saddles: corners alternate. Case 5 = SW and NE above, 10 = SE
-        // and NW above. The centre's sign picks which diagonal the level
-        // follows: join the edges so the chord pair separates the
-        // centre-above corners from the centre-below ones.
+        // and NW above. The centre's sign picks which diagonal corner pair
+        // the chords hug — the pair on the OPPOSITE side of the level from
+        // the centre (derivation at the module comment above). Case 5: the
+        // (W,S) chord hugs SW and (E,N) hugs NE — the SW/NE pair — so those
+        // two belong to the centre-BELOW arm, and vice versa.
         5 => {
             if centre_above {
-                &[(W, S), (E, N)]
-            } else {
                 &[(S, E), (N, W)]
+            } else {
+                &[(W, S), (E, N)]
             }
         }
         10 => {
             if centre_above {
-                &[(S, E), (N, W)]
-            } else {
                 &[(W, S), (E, N)]
+            } else {
+                &[(S, E), (N, W)]
             }
         }
         _ => unreachable!("a 4-bit case is 0..=15"),
@@ -581,6 +593,10 @@ mod tests {
             assert!(chain.points.len() >= 3, "a ring has at least three corners");
         }
         assert_on_surface(&grid, &chains);
+        // A ring whose cells were stitched on a wrong diagonal is not planar
+        // — the guard that sees connectivity at scale, where per-cell edge
+        // bookkeeping does not reach.
+        assert_coplanar(&chains);
     }
 
     /// The count invariant the brief names: at interval *h* over a z-range
@@ -608,41 +624,138 @@ mod tests {
         );
     }
 
-    /// The saddle rule, on `carrier.rs`'s own fixture: `z = (x/4)(y/3)` over
-    /// one 4 m × 3 m cell — the case where the four corners alternate
-    /// above/below and only the centre's sign decides the diagonal. The test
-    /// asserts the *connectivity* the centre sign implies, which is the rule
-    /// the brief says to state in code.
+    /// Which of the cell's four edges (S/E/N/W as the module's constants)
+    /// a chain endpoint sits on, classified against the grid geometry up to
+    /// `linear()`. This is the assertion the on-surface helper cannot give:
+    /// both saddle diagonals are on the surface at the level, so only edge
+    /// identity distinguishes the correct connectivity from the inverted X.
+    fn endpoint_edge(grid: &Heightfield, p: DVec3) -> char {
+        let (dx, dy) = grid.spacing();
+        let (cols, rows) = grid.dimensions();
+        let o = grid.origin();
+        let checks = [
+            ('S', (p.y - o.y).abs()),
+            ('N', (p.y - (o.y + (rows - 1) as f64 * dy)).abs()),
+            ('W', (p.x - o.x).abs()),
+            ('E', (p.x - (o.x + (cols - 1) as f64 * dx)).abs()),
+        ];
+        checks
+            .iter()
+            .filter(|(_, d)| *d <= 1.0e-9)
+            .map(|&(e, _)| e)
+            .next()
+            .unwrap_or_else(|| panic!("endpoint {p:?} sits on no grid boundary edge"))
+    }
+
+    /// The sorted pair of edges one two-corner chain joins.
+    fn chain_edge_pair(grid: &Heightfield, chain: &ContourChain) -> (char, char) {
+        assert_eq!(chain.points.len(), 2, "one chord per chain");
+        let mut edges = [
+            endpoint_edge(grid, chain.points[0]),
+            endpoint_edge(grid, chain.points[1]),
+        ];
+        edges.sort();
+        (edges[0], edges[1])
+    }
+
+    /// Every corner of every chain is coplanar with its chain within
+    /// `linear()`. The inverted saddle diagonal crosses the cell centre,
+    /// whose height is O(slope·cell) off each branch's plane — a million
+    /// times above this band, so the guard sees ANY wrong connectivity, not
+    /// just one known swap. Chains of fewer than four corners are trivially
+    /// coplanar and skipped.
+    fn assert_coplanar(chains: &[ContourChain]) {
+        let t = tol();
+        for chain in chains {
+            let n = chain.points.len();
+            if n < 4 {
+                continue;
+            }
+            let normal =
+                (chain.points[1] - chain.points[0]).cross(chain.points[2] - chain.points[0]);
+            let len = normal.length();
+            if len <= t.linear() {
+                continue; // a degenerate (collinear) start has no plane to assert
+            }
+            let normal = normal / len;
+            for &p in &chain.points[3..] {
+                assert!(
+                    normal.dot(p - chain.points[0]).abs() <= t.linear(),
+                    "corner {p:?} lies off its chain's plane — a connectivity
+                     defect the on-surface assertion cannot see"
+                );
+            }
+        }
+    }
+
+    /// The saddle rule on one alternating cell: `cell_chords`'s cases 5 and
+    /// 10, pinned by *edge identity* for both case parities and both centre
+    /// signs — the four configurations the inverted table gets wrong
+    /// independently. The rule (derivation at `cell_chords`): the chords hug
+    /// the two diagonal corners on the OPPOSITE side of the level from the
+    /// centre. On-surface and chain-count assertions are kept as auxiliaries
+    /// only — both diagonals satisfy them, which is exactly how the inverted
+    /// table shipped green under TOOL-142.
     #[test]
     fn a_saddle_resolves_by_the_centre_sign() {
         let t = tol();
-        // corners (0,0)=0, (4,0)=0, (4,3)=1, (0,3)=0 — SW, SE, NW at 0, NE
-        // at 1. A level at 0.5: only NE is above, so the case is a single
-        // corner, not the alternating saddle. To hit the true saddle (case 5
-        // or 10) we need alternating corners: use z = (0, 1, 1, 0) instead —
-        // SW=0, SE=1, NE=0, NW=1 over one cell.
-        let grid = Heightfield::new(DVec3::ZERO, 4.0, 3.0, 2, 2, vec![0.0, 1.0, 1.0, 0.0])
-            .expect("an alternating saddle");
-        // Bilinear centre: mean of corners = 0.5. A level at 0.5 + nudge:
-        // centre (0.5) is *below* the level. Corners SE and NW (1.0) above,
-        // SW and NE (0.0) below — case 10, centre below.
-        let chains = contour_heightfield(&grid, 1.0, Some(0.5), &t).expect("legal");
-        // One cell, one saddle, two chords — two open chains, each joining
-        // adjacent edges. The centre-below rule joins the edges around the
-        // *above* corners SE and NW: chords (S,E) and (N,W).
-        assert_eq!(chains.len(), 2, "two chords across the saddle");
-        for chain in &chains {
-            assert_eq!(chain.points.len(), 2, "one chord each");
-            assert!(!chain.closed);
+        // The level family is `base + k·interval + linear()`: with interval
+        // 0.5 the nudged level sits at base + 1e-7, so base a hair under 0.5
+        // puts the level just ABOVE the centre (0.5), and base a hair over
+        // puts it just BELOW. The 4·linear margins are 4e-7 m — forty times
+        // the f64 ulp at 0.5 (1.1e-16), so the level's side of the centre is
+        // exact, not a rounding accident. One cell, one saddle, two chords.
+        for &(z, above_pair, below_pair, case_name) in &[
+            // Row-major layout z[i + cols·j]: SW=z[0], SE=z[1], NW=z[2],
+            // NE=z[3]. Case 10 = SE,NW above. Centre below ⇒ the chords hug
+            // the above corners SE, NW: chains (S,E) and (N,W).
+            (
+                [0.0, 1.0, 1.0, 0.0],
+                [('E', 'S'), ('N', 'W')],
+                [('S', 'W'), ('E', 'N')],
+                "case 10",
+            ),
+            // Case 5 = SW,NE above. Centre below ⇒ hug SW, NE.
+            (
+                [1.0, 0.0, 0.0, 1.0],
+                [('S', 'W'), ('E', 'N')],
+                [('E', 'S'), ('N', 'W')],
+                "case 5",
+            ),
+        ] {
+            for &(base, centre, expected) in &[
+                // interval 1.0, so k=0 is the family's only level:
+                // base 0.5 ⇒ level 0.5+linear() (centre BELOW it);
+                // base 0.5−1e-6 ⇒ level 0.4999991 (centre ABOVE it). Both
+                // margins (1e-7 and 9e-7) clear the f64 ulp at 0.5 by
+                // orders of magnitude.
+                (0.5, "below", above_pair),
+                (0.5 - 1.0e-6, "above", below_pair),
+            ] {
+                let grid = Heightfield::new(DVec3::ZERO, 4.0, 3.0, 2, 2, z.to_vec())
+                    .expect("an alternating saddle");
+                let chains = contour_heightfield(&grid, 1.0, Some(base), &t).expect("legal");
+                assert_eq!(
+                    chains.len(),
+                    2,
+                    "{case_name}, centre {centre}: two chords across the saddle"
+                );
+                let mut pairs: Vec<(char, char)> =
+                    chains.iter().map(|c| chain_edge_pair(&grid, c)).collect();
+                pairs.sort();
+                let mut expected = expected.to_vec();
+                expected.sort();
+                assert_eq!(
+                    pairs, expected,
+                    "{case_name}, centre {centre}: chords hug the corners on the \
+                     opposite side of the level from the centre"
+                );
+                for chain in &chains {
+                    assert!(!chain.closed);
+                }
+                assert_on_surface(&grid, &chains);
+            }
         }
-        // Both chords lie at the level, on the surface — and crucially they
-        // do NOT join E-W or S-N through the centre, which the wrong sign
-        // would produce. Assert the chords are on the south-east and
-        // north-west sides: the (S,E) chord's corners both have x+y... more
-        // robustly: no chord endpoint sits on the west edge of the cell at
-        // x=0 with y<1.5 paired to the north edge. Simply assert on-surface
-        // and level, and that the two chains are disjoint.
-        assert_on_surface(&grid, &chains);
     }
 
     /// The refusals: an interval at or below the nudge band, and a
