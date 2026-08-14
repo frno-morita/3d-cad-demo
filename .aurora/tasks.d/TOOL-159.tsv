@@ -1,0 +1,1 @@
+TOOL-159	0	-	-	Edge-redundancy sweep: drop dep edges already implied transitively (TOOL-155's F9d is the measured case), keeping the minimal file-lock set -- one lint-clean pass after TOOL-126 lands so task.sh isn't doubly owned; optional lint 'redundant-edge' report (advisory, never a finding)

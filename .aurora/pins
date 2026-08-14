@@ -9,6 +9,14 @@
 #
 # 2026-08-14 board refinement (user-directed CTO/PO pass):
 # critical path -> correctness -> gate integrity.
+# Wave-13 unlock order pinned 2026-08-14 after panel deliberation:
+# 154 first (convention fix), 126 gate integrity, 143 CRS guard, 144 measurement,
+# 145 display LOD, 141 snap-to-terrain, 142 contours.
 F9d
 TOOL-154
 TOOL-126
+TOOL-143
+TOOL-144
+TOOL-145
+TOOL-141
+TOOL-142
