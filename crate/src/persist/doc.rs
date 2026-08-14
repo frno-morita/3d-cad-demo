@@ -170,6 +170,8 @@
 //! refused if they do not. Deriving one from the other would make a corrupt file
 //! quietly loadable, and would have to be revisited by whoever adds that kind.
 
+use std::collections::BTreeMap;
+
 use super::bytes::{put_dvec3, put_f64, put_i64, put_present, put_raw, put_u32, put_u8, Reader};
 use super::error::{LoadError, Part, SaveError};
 use super::head::SchemaVersion;
@@ -267,6 +269,16 @@ pub(super) fn encode(document: &Document, schema: SchemaVersion) -> Result<Vec<u
         }
     }
 
+    // The curve owners ride at v3 only (`head.rs`'s CURRENT note): at an
+    // older schema the block does not exist, which is the migration-writer's
+    // case `encode`'s own doc states — writing v3 bytes under a v2 head would
+    // make the file misread its own frame tail as owners. A parented contour
+    // saved as v2 is **detached** — the v2 format has nowhere to put the
+    // parentage — the honest lossiness of "save as the old format", matching
+    // the datum note above.
+    if schema.get() >= 3 {
+        put_curve_owners(&mut out, document)?;
+    }
     put_stored_frames(&mut out, document)?;
 
     Ok(out)
@@ -356,6 +368,17 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
         }
     }
 
+    // The curve owners (`TOOL-142`) sit between the relation halves and the
+    // stored frames at v3 — the order `encode` writes them, which is the only
+    // order this walk may take. The version is the disambiguation
+    // `head.rs`'s CURRENT note states: a v3 file always carries the block (a
+    // `0` count is "no contours"), and a v1/v2 file predates it, so the
+    // honest reading of both is *no owners*.
+    let curve_owners = match schema.get() >= 3 {
+        true => take_curve_owners(&mut reader)?,
+        false => Vec::new(),
+    };
+
     let stored = take_stored_frames(&mut reader, &tolerance)?;
 
     // What a decoder did not read, it did not check. The container refuses bytes
@@ -376,16 +399,29 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
     // a mutation that lands, so the map goes BACK through the model's door one
     // entry at a time — to keep "the edges a decoder then writes bump it like
     // any other landed mutation" true of every byte of the tail.
-    let stored: std::collections::BTreeMap<String, CPlane> = stored.into_iter().collect();
+    let stored: BTreeMap<String, CPlane> = stored.into_iter().collect();
     let mut document = Document::from_parts(
         elements,
         levels,
         curves,
         stored,
+        BTreeMap::new(),
         tolerance,
         display_unit,
         georef,
     );
+    // ... and the owners go BACK through the model's checked door, one entry
+    // at a time, for the relation halves' own reason: a dangling handle —
+    // a file naming a curve or a Site that is not there — is refused by the
+    // model's rule rather than by a second copy of it here, and the bump
+    // lands like any other mutation.
+    for (curve, site) in curve_owners {
+        let curve = DrawnCurveId::from_entity(curve);
+        let site = ElementId::from_entity(site);
+        if !document.set_curve_site(curve, Some(site)) {
+            return Err(LoadError::Refused { part: Part::Curves });
+        }
+    }
     let handed_over: Vec<(String, CPlane)> = document
         .stored_frames()
         .map(|(name, frame)| (name.to_owned(), frame))
@@ -1028,6 +1064,62 @@ fn take_stored_frames(
     Ok(frames)
 }
 
+// -- curve owners (`TOOL-142`) ------------------------------------------------
+
+/// Write the curve → Site parentage map. Called only at v3 (`encode` gates
+/// on the schema), where the block is **always present** — a `0` count is
+/// the ordinary "no contours" spelling, legal here because the schema
+/// version itself tells the reader the block exists, which is what the bump
+/// bought. The two-optional-tail ambiguity `head.rs`'s CURRENT note states
+/// is exactly why this does not share the stored frames' absent-when-empty
+/// rule.
+///
+/// Each entry is the two handles whole (§4.3.5, no remapping), in ascending
+/// curve-handle order — the order the `BTreeMap` iterates in — which is what
+/// makes equal documents encode to identical bytes, the determinism argument
+/// the map's own field doc makes. Read back by [`take_curve_owners`] and
+/// handed to [`Document::set_curve_site`] one entry at a time, so a dangling
+/// handle is the model's refusal, not a second copy of its rule.
+fn put_curve_owners(out: &mut Vec<u8>, document: &Document) -> Result<(), SaveError> {
+    let owners: Vec<(DrawnCurveId, ElementId)> = document
+        .curves()
+        .filter_map(|(id, _)| document.curve_site(id).map(|site| (id, site)))
+        .collect();
+    put_count(out, Part::Curves, owners.len())?;
+    for (curve, site) in owners {
+        put_entity(out, curve.entity());
+        put_entity(out, site.entity());
+    }
+    Ok(())
+}
+
+/// Read the curve → Site parentage map. Called only at v3, where the block
+/// is always present — see [`put_curve_owners`] for why a `0` count is
+/// legal here and would not be under an absent-when-empty rule.
+///
+/// Refused: a curve handle that does not sort strictly after the one before
+/// it (a repeat has no defined reading — the `BTreeMap` would silently keep
+/// one — and unsorted entries are a second encoding of the same map,
+/// §4.3.1). The handles themselves are not resolved here: that is
+/// [`Document::set_curve_site`]'s refusal, applied at the handover.
+fn take_curve_owners(reader: &mut Reader<'_>) -> Result<Vec<(EntityId, EntityId)>, LoadError> {
+    let refused = LoadError::Refused { part: Part::Curves };
+    let count = take_len(reader, Part::Curves, 2 * ENTITY_BYTES)?;
+    let mut owners: Vec<(EntityId, EntityId)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let curve = take_entity(reader)?;
+        let site = take_entity(reader)?;
+        if owners
+            .last()
+            .is_some_and(|(previous, _)| *previous >= curve)
+        {
+            return Err(refused);
+        }
+        owners.push((curve, site));
+    }
+    Ok(owners)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1099,9 +1191,12 @@ mod tests {
         assert_eq!(frame.z_axis(), z, "axes must not be re-derived");
     }
 
-    /// **An empty map costs nothing**, which is the whole of the version answer
-    /// (§4.3.2): the block is appended, so no byte position that exists in a v1
-    /// file changed meaning, and a payload that stops where a v1 payload stops
+    /// **An empty map costs only the frame block's own bytes**, which is the
+    /// whole of the version answer (§4.3.2): at v3 the curve-owner count is
+    /// always present (`head.rs`'s CURRENT note), so a no-frame document's
+    /// payload ends with that count and a document with frames appends the
+    /// frame block after it — no byte position that exists in a v1 file
+    /// changed meaning, and a payload that stops where a v1 payload stops
     /// still decodes — as a document with no stored frames.
     #[test]
     fn a_document_with_no_stored_frames_writes_no_block_at_all() {
@@ -1110,9 +1205,12 @@ mod tests {
         let with =
             encode(&with_stored_frames(), SchemaVersion::CURRENT).expect("two stored frames");
 
-        assert!(
-            with.starts_with(&without),
-            "the block is appended: every earlier byte is where it was"
+        // At v3 the shared prefix ends at the owner count (always written);
+        // the frame block — count and entries — is what `with` adds.
+        assert_eq!(
+            &with[..without.len()],
+            &without[..],
+            "everything before the frame block is shared"
         );
         assert!(
             without.len() < with.len(),

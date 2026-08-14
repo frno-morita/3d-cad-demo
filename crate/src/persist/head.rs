@@ -59,7 +59,19 @@ impl SchemaVersion {
     /// misread the datum as arena data and a v2 reader would misread the arena
     /// as a datum. The encoder cannot have it both ways on one version number,
     /// so the number moves.
-    pub const CURRENT: Self = Self(2);
+    ///
+    /// `3` since task `TOOL-142`: the `DOC ` chunk carries the curve → Site
+    /// parentage map after the relation halves. This is `F9c`'s shape exactly,
+    /// not `7.2`'s: the block sits at a position a v2 file *can* reach — the
+    /// stored-frames tail is itself an optional count-prefixed block, so a v2
+    /// reader handed v3 bytes would misread the owner count as a frame count,
+    /// and a v3 reader handed v2 bytes would misread the frame count as an
+    /// owner count. Two optional tail blocks cannot coexist on one version
+    /// number, so the number moves again. At v3 the owner block is **always
+    /// written** (a `0` count is the ordinary "no contours" spelling, legal
+    /// there) — the version itself disambiguates, which is what the bump
+    /// buys, and the stored-frames tail keeps its absent-when-empty rule.
+    pub const CURRENT: Self = Self(3);
 
     /// The oldest this build reads.
     ///

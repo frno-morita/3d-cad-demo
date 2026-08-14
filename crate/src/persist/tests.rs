@@ -381,6 +381,7 @@ fn parametric() -> Snapshot {
         document.level_arena().clone(),
         document.curve_arena().clone(),
         stored_frames,
+        std::collections::BTreeMap::new(),
         *document.tolerance(),
         document.display_unit(),
         document.georef().cloned(),
@@ -1065,7 +1066,8 @@ fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
         doc::encode(&Document::new(), SchemaVersion::CURRENT).expect("an empty document");
     // tolerance (3 f64) | unit tag | georef flag | 6 counts, all zero
     // (slots and free list for each of the three arenas) | 2 relation halves
-    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4);
+    // | the v3 curve-owner count (`TOOL-142`)
+    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4 + 4);
 
     let level_slots = 3 * 8 + 1 + 1;
     payload[level_slots..level_slots + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1310,12 +1312,13 @@ fn a_document_whose_relation_halves_disagree_is_refused() {
     let snapshot = wall_with_opening();
     let payload = doc::encode(&snapshot.document, SchemaVersion::CURRENT).expect("a document");
 
-    // The backward half is the last thing in the payload, and its last four
-    // bytes are its one counterpart's generation. Moving that on leaves the
-    // forward half naming an edge the backward half no longer agrees about.
+    // The backward half ends just before the v3 curve-owner count
+    // (`TOOL-142`, four bytes), and its last four bytes are its one
+    // counterpart's generation. Moving that on leaves the forward half
+    // naming an edge the backward half no longer agrees about.
     let mut damaged = payload;
-    let at = damaged.len() - 4;
-    damaged[at..].copy_from_slice(&9u32.to_le_bytes());
+    let at = damaged.len() - 4 - 4;
+    damaged[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     let asymmetric = doc::decode(&damaged, SchemaVersion::CURRENT).expect("structurally sound");
     assert!(
         !asymmetric.validate().is_empty(),
@@ -1505,6 +1508,7 @@ fn the_recipe_costs_an_authored_element_no_bytes() {
                 blank.level_arena().clone(),
                 blank.curve_arena().clone(),
                 std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
                 *blank.tolerance(),
                 blank.display_unit(),
                 None,
@@ -1679,11 +1683,41 @@ fn the_frozen_v2_fixture_still_decodes() {
     assert!(!file.head.document.is_nil());
 }
 
-/// This build writes exactly the v2 bytes for the fixture document — the pair
-/// of [`the_frozen_v2_fixture_still_decodes`], and the assertion that the
-/// encoder change rode the bump rather than slipping past it.
+/// The bytes of the **third** schema version, committed with `TOOL-142`: the
+/// `DOC ` chunk carries the curve → Site parentage map after the relation
+/// halves — here a `0` count, the fixture document holding no contours, so
+/// the whole of the format change in this file is four zero bytes.
+///
+/// The bump is documented at [`SchemaVersion::CURRENT`]: two optional
+/// count-prefixed tail blocks cannot share one version number, and the
+/// owner block joins the stored-frames tail. The v1 and v2 fixtures stand
+/// beside it and decode forever.
+const FIXTURE_V3: &[u8] = include_bytes!("fixtures/v3.aurora");
+
+/// v3 decodes, and decodes as the same document v1 and v2 did: no contours
+/// are parented, which the `0` count reads as *absent* — never invented.
 #[test]
-fn this_build_writes_the_v2_fixture() {
+fn the_frozen_v3_fixture_still_decodes() {
+    let file = decode(FIXTURE_V3).expect("v3 must keep opening forever");
+
+    assert_eq!(file.head.schema, SchemaVersion::new(3));
+    assert_eq!(file.snapshot, wall_with_opening());
+    assert_eq!(file.view.as_ref().map(|camera| camera.distance), Some(42.0));
+    assert!(!file.head.document.is_nil());
+}
+
+/// This build writes exactly the v3 bytes for the fixture document — the pair
+/// of [`the_frozen_v3_fixture_still_decodes`], and the assertion that the
+/// encoder change rode the bump rather than slipping past it.
+///
+/// **Minting the fixture** (done once, at the bump):
+/// `cargo test -p aurora-kernel --lib persist::tests::mint_the_v3_fixture --
+/// --ignored` writes `fixtures/v3.aurora` from the same document, and this
+/// test then pins it. The bytes are deterministic — the document's handles
+/// and names are fixed — so a mismatch here means the encoder changed without
+/// a schema bump.
+#[test]
+fn this_build_writes_the_v3_fixture() {
     let mut source = saved(wall_with_opening());
     source.view = Some(OrbitCamera {
         distance: 42.0,
@@ -1692,7 +1726,26 @@ fn this_build_writes_the_v2_fixture() {
 
     assert_eq!(
         encode(&source).expect("the fixture document"),
-        FIXTURE_V2,
+        FIXTURE_V3,
         "the encoder changed without a schema bump and a new fixture"
     );
+}
+
+/// The generator [`this_build_writes_the_v3_fixture`] names: write the v3
+/// fixture from the document the assertion builds. `#[ignore]`d so the suite
+/// never rewrites a frozen file; run it explicitly, once, at the bump.
+#[test]
+#[ignore = "rewrites the frozen v3 fixture; run only at a schema bump"]
+fn mint_the_v3_fixture() {
+    let mut source = saved(wall_with_opening());
+    source.view = Some(OrbitCamera {
+        distance: 42.0,
+        ..OrbitCamera::default()
+    });
+    let bytes = encode(&source).expect("the fixture document");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/persist/fixtures/v3.aurora"
+    );
+    std::fs::write(path, bytes).expect("the fixture is writable");
 }

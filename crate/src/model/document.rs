@@ -701,6 +701,25 @@ pub struct Document {
     /// not a question this half can ask. Levels are the half where a name
     /// repeats — see [`Document::named_frames`].
     stored_frames: BTreeMap<String, CPlane>,
+    /// Which Site element each **parented** curve belongs to (`TOOL-142`).
+    ///
+    /// A contour minted over a Site is parented to that Site's
+    /// [`ElementId`]: deleting the Site deletes the contours
+    /// ([`Document::remove_element`] cascades here), and hiding the Site
+    /// detaches them into free-standing curves
+    /// ([`Document::set_element_visible`]). A curve the user drew has no
+    /// entry. A map keyed by the curve id, and **not** a field on
+    /// [`DrawnCurve`], for the relation store's own reason: parentage is a
+    /// fact about the document's objects, not about the curve's shape, and a
+    /// `DrawnCurve` has no semantics to hang it on (`model/curve.rs` argues
+    /// that split). It is also not a [`RelationKind`] — a contour has no
+    /// reciprocal walk, no class rule and no cardinality the relation
+    /// store's two halves exist to maintain, so a `BTreeMap` with the same
+    /// determinism argument is the honest store. The map rides the snapshot
+    /// (undo restores parentage with geometry), is compared by
+    /// [`Document::eq`], and is written by the codec like the relation
+    /// halves.
+    curve_owners: BTreeMap<DrawnCurveId, ElementId>,
     relations: Relations,
     tolerance: Tolerance,
     display_unit: Unit,
@@ -732,6 +751,7 @@ impl PartialEq for Document {
             && self.levels == other.levels
             && self.curves == other.curves
             && self.stored_frames == other.stored_frames
+            && self.curve_owners == other.curve_owners
             && self.relations == other.relations
             && self.tolerance == other.tolerance
             && self.display_unit == other.display_unit
@@ -747,6 +767,7 @@ impl Document {
             levels: Arena::new(),
             curves: Arena::new(),
             stored_frames: BTreeMap::new(),
+            curve_owners: BTreeMap::new(),
             relations: Relations::default(),
             tolerance: Tolerance::default(),
             display_unit: Unit::default(),
@@ -1230,7 +1251,50 @@ impl Document {
         for opening in openings {
             self.remove_element(opening);
         }
+        // A contour parented to this element goes with it (`TOOL-142`): an
+        // ownership relation, like the openings above — a contour of a Site
+        // that no longer exists is linework nothing can name. Removed, not
+        // detached, matching "hide/show/delete of the Site takes the contours
+        // with it"; a contour the user wanted to keep is one they would
+        // have detached first, which a hide does (see
+        // [`Document::set_element_visible`]).
+        let owned: Vec<DrawnCurveId> = self
+            .curve_owners
+            .iter()
+            .filter(|&(_, site)| *site == id)
+            .map(|(curve, _)| *curve)
+            .collect();
+        for curve in owned {
+            self.remove_curve(curve);
+        }
         self.elements.remove(id.entity()).is_some()
+    }
+
+    /// Hide or show an element.
+    ///
+    /// The whole of the element half is [`Element::set_visible`]; this verb
+    /// exists only to name the curve consequence (`TOOL-142`), which is that
+    /// there is **none to make here**: a contour parented to the element
+    /// stays attached, and [`Document::curve_is_drawn`] follows the element's
+    /// visibility, so `Hide` takes the contours off screen and `Show` brings
+    /// them back — the behaviour "hide/show of the Site takes the contours
+    /// with it" names — with nothing swept, nothing detached and nothing
+    /// resurrected. A hide that *detached* would do the opposite: turn the
+    /// contours free-standing, which `curve_is_drawn` answers `true` for,
+    /// leaving them *more* visible for having been hidden.
+    ///
+    /// Returns whether the element's visibility changed, exactly
+    /// [`Element::set_visible`]'s answer, so the app's "no change, no record"
+    /// gate (`2.5`) keeps working unchanged.
+    pub fn set_element_visible(&mut self, id: ElementId, visible: bool) -> bool {
+        let changed = self
+            .elements
+            .get_mut(id.entity())
+            .is_some_and(|element| element.set_visible(visible));
+        if changed {
+            self.bump();
+        }
+        changed
     }
 
     // -- regeneration ---------------------------------------------------------
@@ -1508,8 +1572,69 @@ impl Document {
         if self.curves.remove(id.entity()).is_none() {
             return false;
         }
+        // A parentage entry naming the removed curve dangles otherwise; a
+        // contour's owner goes with the contour.
+        self.curve_owners.remove(&id);
         self.bump();
         true
+    }
+
+    /// Parent `curve` to the Site element `site`, or lift its parentage with
+    /// `None` (`TOOL-142`).
+    ///
+    /// Returns `false` and changes nothing if either handle is dead — that is
+    /// the point of routing this through the document, the same argument
+    /// [`Document::assign_level`] makes: a setter on the curve could store
+    /// whatever it was given, and a parented contour whose Site is not in the
+    /// document is a contour nothing will ever hide or delete with it.
+    /// `Some(site)` requires the element to resolve; it is **not** required
+    /// to be [`ElementClass::Site`] here for the same reason `void` checks
+    /// its classes and a level assignment does not: the class rule is the
+    /// caller's (the `Contour` command only ever parents to a Site), and
+    /// baking it in would make the map the one place that knows what a
+    /// contour may hang off.
+    pub fn set_curve_site(&mut self, curve: DrawnCurveId, site: Option<ElementId>) -> bool {
+        if !self.curves.contains(curve.entity()) {
+            return false;
+        }
+        if site.is_some_and(|site| !self.elements.contains(site.entity())) {
+            return false;
+        }
+        match site {
+            Some(site) => {
+                self.curve_owners.insert(curve, site);
+            }
+            None => {
+                self.curve_owners.remove(&curve);
+            }
+        }
+        self.bump();
+        true
+    }
+
+    /// The Site element `curve` is parented to, if any.
+    pub fn curve_site(&self, curve: DrawnCurveId) -> Option<ElementId> {
+        self.curve_owners.get(&curve).copied()
+    }
+
+    /// Whether `curve` is **drawn**: free-standing, or parented to a Site
+    /// that is itself visible (`TOOL-142`).
+    ///
+    /// This is the one predicate the draw, pick, marquee and frame walks all
+    /// apply, so a hidden Site's contours are unreachable exactly where its
+    /// own solid is. A curve parented to a *dead* Site is drawn — the
+    /// cascade in [`Document::remove_element`] removes such curves, so a
+    /// dangling entry means a defect elsewhere, and hiding the linework
+    /// would make it invisible evidence.
+    pub fn curve_is_drawn(&self, curve: DrawnCurveId) -> bool {
+        match self.curve_site(curve) {
+            None => true,
+            Some(site) => self
+                .elements
+                .get(site.entity())
+                .map(|element| element.visible())
+                .unwrap_or(true),
+        }
     }
 
     /// Every drawn curve, in arena order.
@@ -1547,9 +1672,17 @@ impl Document {
     /// **D12 room:** curves have no hide/show yet. When curve visibility lands
     /// (`2.3`'s shape), this helper grows the same visibility filter the
     /// scene's `draw_order` walk got, so framing keeps agreeing with drawing.
+    ///
+    /// **`TOOL-142` landed the first half of that filter**: a contour parented
+    /// to a hidden Site is skipped, for the scene's `bounds` own reason —
+    /// zoom-extents frames what can be *seen*, and a hidden Site's contours
+    /// cannot be.
     pub fn curve_bounds(&self) -> Option<(DVec3, DVec3)> {
         let mut bounds: Option<(DVec3, DVec3)> = None;
-        for (_, curve) in self.curves() {
+        for (id, curve) in self.curves() {
+            if !self.curve_is_drawn(id) {
+                continue;
+            }
             let (lo, hi) = curve.bounds();
             bounds = Some(match bounds {
                 Some((min, max)) => (min.min(lo), max.max(hi)),
@@ -1898,11 +2031,17 @@ impl Document {
     /// therefore the round trip, not the signature:
     /// `every_representative_document_round_trips` in
     /// `crate/src/persist/tests.rs` covers the halves.
+    // Eight parameters and every one a field: the compile-guard this
+    // constructor exists to be *is* the exhaustive list, so bucketing them
+    // into a struct would defeat it (`F1`'s note above). `snap.rs` and
+    // `objects.rs` carry the same allow for the same reason.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) const fn from_parts(
         elements: Arena<Element>,
         levels: Arena<Level>,
         curves: Arena<DrawnCurve>,
         stored_frames: BTreeMap<String, CPlane>,
+        curve_owners: BTreeMap<DrawnCurveId, ElementId>,
         tolerance: Tolerance,
         display_unit: Unit,
         georef: Option<MapConversion>,
@@ -1912,6 +2051,7 @@ impl Document {
             levels,
             curves,
             stored_frames,
+            curve_owners,
             relations: Relations {
                 forward: BTreeMap::new(),
                 backward: BTreeMap::new(),
@@ -3526,6 +3666,127 @@ mod tests {
         assert!(document.curve(reused).is_some());
     }
 
+    // -- curve parentage (`TOOL-142`) ------------------------------------------
+
+    /// Mint a site and parent a contour to it — the fixture every parentage
+    /// test below starts from.
+    fn site_with_a_contour() -> (Document, ElementId, DrawnCurveId) {
+        let mut document = Document::new();
+        let site = document.add_element(ElementClass::Site);
+        let contour = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        assert!(document.set_curve_site(contour, Some(site)));
+        (document, site, contour)
+    }
+
+    /// The contour goes with its Site: `remove_element`'s ownership cascade,
+    /// the behaviour "delete of the Site takes the contours with it" names.
+    #[test]
+    fn deleting_a_site_deletes_its_contours_and_leaves_free_curves() {
+        let (mut document, site, contour) = site_with_a_contour();
+        let free = document.add_curve(line(&document, DVec3::Y, DVec3::Y * 2.0));
+
+        assert!(document.remove_element(site));
+        assert_eq!(
+            document.curve(contour),
+            None,
+            "a contour of a deleted Site is gone"
+        );
+        assert!(
+            document.curve(free).is_some(),
+            "a free-standing curve is not the Site's"
+        );
+        assert_eq!(document.curve_site(contour), None);
+        assert!(document.validate().is_empty(), "no owner entry dangles");
+    }
+
+    /// Hiding a Site hides its contours with it, and showing brings them
+    /// back — they stay *attached*, and `curve_is_drawn` follows the owner.
+    /// This is "hide/show of the Site takes the contours with it": nothing is
+    /// deleted on hide and nothing needs resurrecting on show, which is
+    /// exactly why the contour is not detached.
+    #[test]
+    fn hiding_a_site_hides_its_contours_and_showing_brings_them_back() {
+        let (mut document, site, contour) = site_with_a_contour();
+
+        assert!(document.set_element_visible(site, false));
+        assert!(
+            !document.curve_is_drawn(contour),
+            "an attached contour hides with its Site"
+        );
+        assert_eq!(
+            document.curve_site(contour),
+            Some(site),
+            "and stays the Site's — a hide detaches nothing"
+        );
+        assert!(document.curve(contour).is_some(), "nor deletes anything");
+
+        assert!(document.set_element_visible(site, true));
+        assert!(
+            document.curve_is_drawn(contour),
+            "show brings the still-attached contour back"
+        );
+        assert_eq!(document.curve_site(contour), Some(site));
+    }
+
+    /// While a contour *is* attached, `curve_is_drawn` follows the Site's
+    /// visibility — the predicate the draw, pick, marquee and frame walks
+    /// share. A free-standing curve answers `true` regardless.
+    #[test]
+    fn curve_is_drawn_follows_the_owning_sites_visibility() {
+        let (mut document, site, contour) = site_with_a_contour();
+        let free = document.add_curve(line(&document, DVec3::Y, DVec3::Y * 2.0));
+
+        assert!(document.curve_is_drawn(contour));
+        assert!(document.curve_is_drawn(free));
+
+        // Hide *without* the verb — reach the element directly — to pin that
+        // the predicate itself answers hidden, not anything the verb sweeps.
+        document.element_mut(site).expect("live").set_visible(false);
+        assert!(
+            !document.curve_is_drawn(contour),
+            "an attached contour hides with its Site"
+        );
+        assert!(document.curve_is_drawn(free));
+    }
+
+    /// `set_curve_site` refuses what the document cannot stand behind: a dead
+    /// curve, a dead Site, and it changes nothing on the refusal — the same
+    /// contract `assign_level` keeps.
+    #[test]
+    fn set_curve_site_refuses_a_dead_handle_and_changes_nothing() {
+        let (mut document, site, contour) = site_with_a_contour();
+        let dead_site = document.add_element(ElementClass::Site);
+        let dead_curve = document.add_curve(line(&document, DVec3::Y, DVec3::Y * 2.0));
+        assert!(document.remove_element(dead_site));
+        assert!(document.remove_curve(dead_curve));
+
+        let before = document.document_revision();
+        assert!(!document.set_curve_site(dead_curve, Some(site)));
+        assert!(!document.set_curve_site(contour, Some(dead_site)));
+        assert_eq!(document.curve_site(contour), Some(site), "untouched");
+        assert_eq!(
+            document.document_revision(),
+            before,
+            "a refusal moves no stamp"
+        );
+
+        // Lifting the parentage with `None` is the ordinary detach.
+        assert!(document.set_curve_site(contour, None));
+        assert_eq!(document.curve_site(contour), None);
+        assert!(document.curve_is_drawn(contour));
+    }
+
+    /// Removing the contour itself clears its owner entry — a contour is the
+    /// owned half, so its own removal takes the entry with it rather than
+    /// leaving a handle nothing resolves.
+    #[test]
+    fn removing_a_contour_clears_its_owner_entry() {
+        let (mut document, _site, contour) = site_with_a_contour();
+        assert!(document.remove_curve(contour));
+        assert_eq!(document.curve_site(contour), None);
+        assert!(document.validate().is_empty());
+    }
+
     /// `2.4`: the box Zoom Extents unions with the scene's, in model space.
     /// Empty is `None`, not a degenerate box at the origin — the caller's 25 m
     /// default is for a document with nothing to frame, and a curves-only
@@ -3554,6 +3815,34 @@ mod tests {
             Some((DVec3::new(-50.0, -1.0, 0.0), DVec3::new(1.0, 2.0, 4.0))),
             "two curves: the union, not the last one"
         );
+    }
+
+    /// `TOOL-142`: a contour of a hidden Site does not widen the frame —
+    /// zoom-extents frames what can be seen, and a hidden Site's contours
+    /// cannot be. The free-standing curve in the same document still counts.
+    #[test]
+    fn curve_bounds_skip_a_contour_whose_site_is_hidden() {
+        let (mut document, site, contour) = site_with_a_contour();
+        // Move the contour out to where it would decide the box if it counted.
+        let tol = *document.tolerance();
+        document
+            .curve_mut(contour)
+            .expect("live")
+            .transform(
+                glam::DAffine3::from_translation(DVec3::new(100.0, 0.0, 0.0)),
+                &tol,
+            )
+            .expect("a translation");
+        let visible = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        let before = document.curve_bounds();
+
+        document.element_mut(site).expect("live").set_visible(false);
+        assert_eq!(
+            document.curve_bounds(),
+            document.curve(visible).map(|curve| curve.bounds()),
+            "with the Site hidden, only the free-standing curve frames"
+        );
+        assert_ne!(before, document.curve_bounds());
     }
 
     // -- the revision stamp (`PERF-2`) ---------------------------------------
@@ -3732,6 +4021,7 @@ mod tests {
             built.level_arena().clone(),
             built.curve_arena().clone(),
             built.stored_frames.clone(),
+            built.curve_owners.clone(),
             *built.tolerance(),
             built.display_unit(),
             built.georef().cloned(),
@@ -3994,6 +4284,7 @@ mod tests {
             elements,
             Arena::new(),
             Arena::new(),
+            BTreeMap::new(),
             BTreeMap::new(),
             Tolerance::default(),
             Unit::default(),
@@ -4309,6 +4600,7 @@ mod tests {
             elements,
             Arena::new(),
             Arena::new(),
+            BTreeMap::new(),
             BTreeMap::new(),
             Tolerance::default(),
             Unit::default(),

@@ -90,7 +90,7 @@ use aurora::command::tools::{
     BoxTool, CPlaneTool, Circle, CopyTool, Effect, ExtrudeCrv, Line, MoveTool, Offset, Outcome,
     Polyline, Rectangle, Selection, ToolContext, ToolRunner,
 };
-use aurora::kernel::topo::SolidId;
+use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
     Document, DrawnCurveId, ElementId, Level, MapConversion, ProjectedCrs, Unit, VerticalDatum,
 };
@@ -301,6 +301,25 @@ fn terrain_report(outcome: &TerrainOutcome) -> String {
     )
 }
 
+/// The sentence one completed `Contour` owes the user (`TOOL-142`): how many
+/// contours the run minted at the interval they typed, and — when the kernel
+/// refused a chain — that some were degenerate. Composed here for
+/// `terrain_report`'s reason: the chrome shows the string, and the command's
+/// reader just typed the interval, so the message answers it back in the
+/// display unit.
+fn contour_report(minted: usize, degenerate: usize, interval: f64, unit: Unit) -> String {
+    let interval = format_length(interval, unit);
+    let mut report = match minted {
+        0 => format!("no contours at a {interval} interval — the terrain crosses no level"),
+        1 => format!("1 contour at a {interval} interval"),
+        n => format!("{n} contours at a {interval} interval"),
+    };
+    if degenerate > 0 {
+        report.push_str(&format!(" ({degenerate} degenerate chain(s) skipped)"));
+    }
+    report
+}
+
 /// The canonical name of the one command the **app itself** performs.
 ///
 /// A constant because [`command_registry`] registers it and [`App::perform`]
@@ -449,6 +468,22 @@ const WINDOW: &str = "Window";
 /// the word names what neither a corner nor a number can.
 const ALL: &str = "All";
 
+/// The contour command (`TOOL-142`): marching squares over the selected
+/// Site's heightfield, minting document curves parented to that Site.
+///
+/// A constant for [`DELETE`]'s reason, and a *prompting* one like [`UNITS`] —
+/// [`App::ask_contour_interval`] asks for the z-interval, and [`App::settle`]
+/// routes the number back here — so the name is matched in three places
+/// rather than one. `Co` resolves it by unique prefix; `c` is `Circle`'s
+/// exact alias and stays one (D12).
+const CONTOUR: &str = "Contour";
+
+/// `Contour`'s base option (`TOOL-142`): the elevation the level family is
+/// anchored to, in the display unit like any typed length (`1.7`). Unset
+/// anchors on zero — `Contour 5` levels at …, 0, 5, 10, …; `Base=12` shifts
+/// the whole family to …, 2, 7, 12, …
+const CONTOUR_BASE: &str = "Base";
+
 /// The application's one [`Registry`], and the [`ToolRunner`] that drives the
 /// tools in it.
 ///
@@ -568,6 +603,11 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
             .option(FILL)
             .option(STRIDE)
             .option(WINDOW),
+        // `TOOL-142`. No alias: `Co` resolves it by unique prefix, and `c` is
+        // `Circle`'s exact alias and stays one (D12). One option: the base
+        // elevation the levels anchor to (`Base=`), in the display unit like
+        // any typed length.
+        CommandSpec::new(CONTOUR).option(CONTOUR_BASE),
     ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
@@ -929,6 +969,11 @@ impl App {
                 let value = *value;
                 self.answer_site_location(value)
             }
+            // The z-interval is the only number this command asks for.
+            (Reply::Answered(Answer::Number(interval)), Some(CONTOUR)) => {
+                let interval = *interval;
+                self.place_contour(interval)
+            }
             // The whole grid, or the `Window=` bbox: one keyword on the first
             // prompt, and no other keyword rides this command.
             (Reply::Answered(Answer::Keyword(_)), Some(IMPORT_TERRAIN)) => {
@@ -1121,6 +1166,7 @@ impl App {
             Some(LEVEL) => return self.ask_level(),
             Some(SITE_LOCATION) => return self.ask_site_location(),
             Some(IMPORT_TERRAIN) => return self.ask_import_terrain(),
+            Some(CONTOUR) => return self.ask_contour_interval(),
             _ => {}
         }
         self.session.finish();
@@ -1280,12 +1326,11 @@ impl App {
         }
         let mut hidden = 0_usize;
         for element in elements {
-            hidden += usize::from(
-                self.state
-                    .document
-                    .element_mut(element)
-                    .is_some_and(|element| element.set_visible(false)),
-            );
+            // Through the document's verb, not `element_mut().set_visible`:
+            // `set_element_visible` is where the curve consequence of a hide
+            // is named (`TOOL-142`) — a contour parented to the element hides
+            // with it, and this is the one path that documents the rule.
+            hidden += usize::from(self.state.document.set_element_visible(element, false));
         }
         if hidden == 0 {
             return Some("the selected objects are already hidden".to_owned());
@@ -1318,9 +1363,9 @@ impl App {
             return Some("nothing is hidden".to_owned());
         }
         for id in hidden {
-            if let Some(element) = self.state.document.element_mut(id) {
-                element.set_visible(true);
-            }
+            // `hide_selection`'s verb, for its reason: `Show` is the other
+            // half of one rule, and both halves go through the same door.
+            self.state.document.set_element_visible(id, true);
         }
         self.history.push(&self.state);
         self.adopt_document_solids();
@@ -2117,6 +2162,188 @@ impl App {
             // scratch — the one place both are in hand.
             prj: None,
         })
+    }
+
+    /// `Contour`, the question half (`TOOL-142`): hold the selected Site and
+    /// ask for the z-interval.
+    ///
+    /// **The command that makes the contour op reachable at all.** The kernel
+    /// has marched squares over a heightfield since this row's kernel half
+    /// landed, and nothing outside its own tests ever called it — the same
+    /// gap `Level` filled for `Document::add_level`. The Site is the current
+    /// selection rather than a pick, for `Delete`'s reason: the user has
+    /// already pointed at the ground once, and a command that asks them to
+    /// point again answers a question the click already settled. Refused now,
+    /// before the prompt, when there is no Site to contour — a prompt the
+    /// command cannot honour is a mode the user has to Escape out of.
+    fn ask_contour_interval(&mut self) -> Option<String> {
+        match self.contour_site() {
+            Ok(_site) => {
+                let unit = self.state.document.display_unit();
+                let prompt = Prompt::number(format!(
+                    "Contour interval ({}) — {CONTOUR_BASE}= shifts the levels",
+                    unit.abbreviation()
+                ));
+                if !self.session.ask(prompt) {
+                    // Unreachable for `ask_display_unit`'s reason.
+                    log::error!("aurora: the Contour interval prompt could not be asked");
+                    self.session.finish();
+                }
+                None
+            }
+            Err(refusal) => {
+                self.session.finish();
+                Some(refusal)
+            }
+        }
+    }
+
+    /// The Site the contour runs over: the selected element, checked to be a
+    /// Site with a heightfield solid.
+    ///
+    /// Read before the prompt and again at the placement — the selection can
+    /// change under a running command (an undo, a click), so the answer the
+    /// prompt collected is honoured against what is selected *now*, and the
+    /// two reads agreeing is the ordinary case. The refusal names what the
+    /// user must do, in the words `Delete` and `Hide` use for a bad
+    /// selection.
+    fn contour_site(&self) -> Result<aurora::model::ElementId, String> {
+        let elements = self.selected_elements();
+        let site = match elements.as_slice() {
+            [site] => *site,
+            [] => {
+                return Err(
+                    "nothing is selected: click the Site to contour, then Contour".to_owned(),
+                )
+            }
+            _ => return Err("contour one Site at a time: select only it, then Contour".to_owned()),
+        };
+        let element = self.state.document.element(site).ok_or_else(|| {
+            "the selection names an element the document does not hold".to_owned()
+        })?;
+        if element.class() != aurora::model::ElementClass::Site {
+            return Err(format!(
+                "the selected {} is not a Site: click the terrain, then Contour",
+                element.class().ifc_type()
+            ));
+        }
+        Ok(site)
+    }
+
+    /// `Contour`, the placement (`TOOL-142`): resolve the interval and base,
+    /// march the Site's heightfield, mint the curves parented to the Site,
+    /// end the command, and say how many arrived.
+    ///
+    /// The interval arrives in metres through the display unit (`1.7`), as
+    /// every length prompt's answer does; the base rides in as `Base=`, read
+    /// exactly like [`App::terrain_import_options`]'s `Base=`. Apply, then
+    /// finish, then push — `apply_display_unit`'s order and `F4c`'s
+    /// primitive, because a minted curve is a [`Document`] change that never
+    /// goes through a tool. One record for the whole run: a `Contour 5` that
+    /// mints twelve curves is one act, and one Ctrl+Z removes all twelve.
+    fn place_contour(&mut self, interval: f64) -> Option<String> {
+        let unit = self.state.document.display_unit();
+        // The option value out of the borrow first: `finish` takes the
+        // session mutably, and a refusal below returns through it.
+        let base_option = self
+            .session
+            .option(CONTOUR_BASE)
+            .and_then(|typed| typed.map(str::to_owned));
+        let base = match base_option {
+            Some(typed) => {
+                let typed = typed.trim();
+                let magnitude: f64 = match typed.parse() {
+                    Ok(magnitude) => magnitude,
+                    Err(_) => {
+                        self.session.finish();
+                        return Some(format!("{CONTOUR_BASE}= expects a number, got `{typed}`"));
+                    }
+                };
+                Some(unit.convert_to_metres(magnitude, 1))
+            }
+            _ => None,
+        };
+        let site = match self.contour_site() {
+            Ok(site) => site,
+            Err(refusal) => {
+                self.session.finish();
+                return Some(refusal);
+            }
+        };
+
+        // The Site's heightfield: its solid's heightfield face's surface.
+        // An imported terrain carries exactly one; a Site built another way —
+        // there is none today — has nothing to contour, and the refusal says
+        // so rather than marching nothing.
+        let Some(grid) = self.site_heightfield(site) else {
+            self.session.finish();
+            return Some("the selected Site carries no terrain surface to contour".to_owned());
+        };
+
+        let tol = *self.state.document.tolerance();
+        let chains =
+            match aurora::kernel::ops::contour::contour_heightfield(&grid, interval, base, &tol) {
+                Ok(chains) => chains,
+                Err(error) => {
+                    self.session.finish();
+                    return Some(error.to_string());
+                }
+            };
+
+        // Mint, then finish, then push. Each chain is one `DrawnCurve`,
+        // parented to the Site so hide/show/delete of the Site takes the
+        // contours with it (`TOOL-142`). A chain the constructor refuses —
+        // the marching-squares output is already the level set, so a refusal
+        // is a degenerate case the kernel missed — is logged and counted,
+        // not unwrapped: eleven good contours and one degenerate are eleven
+        // the user can see, not a refused command with nothing drawn.
+        let mut minted = 0_usize;
+        let mut degenerate = 0_usize;
+        for chain in &chains {
+            let curve = if chain.closed {
+                aurora::model::DrawnCurve::closed_polyline(chain.points.clone(), &tol)
+            } else {
+                aurora::model::DrawnCurve::polyline(chain.points.clone(), &tol)
+            };
+            match curve {
+                Ok(curve) => {
+                    let id = self.state.document.add_curve(curve);
+                    self.state.document.set_curve_site(id, Some(site));
+                    minted += 1;
+                }
+                Err(error) => {
+                    log::warn!("aurora: a contour chain was refused: {error}");
+                    degenerate += 1;
+                }
+            }
+        }
+        self.session.finish();
+        if minted > 0 {
+            self.history.push(&self.state);
+        }
+        Some(contour_report(minted, degenerate, interval, unit))
+    }
+
+    /// The heightfield one Site element's solid carries, if it carries one:
+    /// the surface of its first heightfield face, cloned (the op walks it by
+    /// value's borrow, and the grid is the friendly case — a few hundred
+    /// bytes of header plus the sample slice the clone shares the cost of).
+    fn site_heightfield(
+        &self,
+        site: aurora::model::ElementId,
+    ) -> Option<aurora::kernel::topo::Heightfield> {
+        let solid = self.state.document.element(site)?.solid()?;
+        let solid = self.state.topology.solid(solid)?;
+        for shell in solid.shells() {
+            let shell = self.state.topology.shell(shell)?;
+            for &face in shell.faces() {
+                let face = self.state.topology.face(face)?;
+                if let Surface::Heightfield(grid) = face.surface() {
+                    return Some(grid.clone());
+                }
+            }
+        }
+        None
     }
 
     /// `SelAll`: select everything the document draws — every object and every

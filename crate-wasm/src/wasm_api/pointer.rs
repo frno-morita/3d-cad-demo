@@ -487,15 +487,23 @@ impl App {
         let radius_px = DEFAULT_CURVE_RADIUS_PX * self.acquire.device_pixel_ratio();
         raycast_curves(
             &ray,
-            self.state.document.curves().map(|(id, curve)| {
-                // Irrefutable today, and written so that the day
-                // `DrawnCurve::Arc` is minted this stops compiling — the same
-                // guard `draw_curves` keeps, and for the same reason: picking an
-                // arc by its defining polygon would answer clicks the curve on
-                // screen is nowhere near.
-                let DrawnCurve::Polyline(polyline) = curve;
-                (id, polyline.segments())
-            }),
+            self.state
+                .document
+                .curves()
+                // A contour of a hidden Site is not pickable (`TOOL-142`):
+                // the pick walk applies the same `curve_is_drawn` the frame
+                // does, for `object_at`'s own reason — a curve the user cannot
+                // see is not a curve a click can mean.
+                .filter(|(id, _)| self.state.document.curve_is_drawn(*id))
+                .map(|(id, curve)| {
+                    // Irrefutable today, and written so that the day
+                    // `DrawnCurve::Arc` is minted this stops compiling — the same
+                    // guard `draw_curves` keeps, and for the same reason: picking an
+                    // arc by its defining polygon would answer clicks the curve on
+                    // screen is nowhere near.
+                    let DrawnCurve::Polyline(polyline) = curve;
+                    (id, polyline.segments())
+                }),
             radius_px,
             |point| self.camera.pixels_per_metre_at(point, height_px),
         )
@@ -872,15 +880,23 @@ impl App {
         let curves = marquee_segments(
             rect,
             mode,
-            self.state.document.curves().map(|(id, curve)| {
-                // Irrefutable today, and written so that the day
-                // `DrawnCurve::Arc` is minted this stops compiling — the guard
-                // `draw_curves` and [`App::curve_at`] both keep, for the same
-                // reason: a marquee run over an arc's defining polygon would
-                // catch curves the rectangle is nowhere near.
-                let DrawnCurve::Polyline(polyline) = curve;
-                (id, polyline.segments())
-            }),
+            self.state
+                .document
+                .curves()
+                // The same drawn filter the objects half applies upstream
+                // (`TOOL-142`): a hidden Site's contours are not caught, for
+                // the same reason a hidden object is not — what a marquee can
+                // catch is what the frame shows.
+                .filter(|(id, _)| self.state.document.curve_is_drawn(*id))
+                .map(|(id, curve)| {
+                    // Irrefutable today, and written so that the day
+                    // `DrawnCurve::Arc` is minted this stops compiling — the guard
+                    // `draw_curves` and [`App::curve_at`] both keep, for the same
+                    // reason: a marquee run over an arc's defining polygon would
+                    // catch curves the rectangle is nowhere near.
+                    let DrawnCurve::Polyline(polyline) = curve;
+                    (id, polyline.segments())
+                }),
             project,
         );
         (objects, curves)

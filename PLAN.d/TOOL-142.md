@@ -1,4 +1,4 @@
-### TOOL-142 -- Terrain contours: marching-squares over a Site heightfield at user-chosen z-intervals, minted as document curves parented to the Site (Rhino _Contour parity) -- the 'and curves' half of the Stockholm ground ask has no algorithm and no row; DrawnCurve substrate and rendering already exist
+### TOOL-142 -- Terrain contours: marching-squares over a Site heightfield at user-chosen z-intervals, minted as document curves parented to the Site (Rhino _Contour parity) -- the 'and curves' half of the Stockholm ground ask has no algorithm and no row; DrawnCurve substrate and rendering already exist ... done 2026-08-14
 
 Filed by eval on 2026-08-13 via `task.sh file` (TOOL-98), from a user-ordered
 evaluation pass ("what is needed to render Stockholm ground topology, plane

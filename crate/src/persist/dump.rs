@@ -497,11 +497,19 @@ fn document_section(report: &mut Report, framing: &Framing<'_>) -> Option<Docume
     report.field("curves", &document.curve_count().to_string());
     for (id, curve) in document.curves() {
         let DrawnCurve::Polyline(line) = curve;
+        // An owned contour names its Site (`TOOL-142`) — the one fact about a
+        // contour that is not in its own geometry, and the thing a reader
+        // checking "hide/show/delete takes the contours with it" needs.
+        let owned = match document.curve_site(id) {
+            Some(site) => format!("  site E{}", address(site.entity())),
+            None => String::new(),
+        };
         report.item(&format!(
-            "C{}  polyline  {} point(s)  {}",
+            "C{}  polyline  {} point(s)  {}{}",
             address(id.entity()),
             line.points().len(),
-            if line.is_closed() { "closed" } else { "open" }
+            if line.is_closed() { "closed" } else { "open" },
+            owned,
         ));
     }
 
@@ -725,6 +733,19 @@ fn stored_frame_block(payload: &[u8], schema: SchemaVersion) -> Result<&[u8], St
                 for _ in 0..counterparts {
                     take_entity(&mut reader)?;
                 }
+            }
+        }
+
+        // The v3 curve-owner block (`TOOL-142`): a count and that many
+        // curve|site handle pairs, present only where the file's own schema
+        // reaches it — a v1/v2 file ends the relation halves into the stored
+        // frames (or nothing), and reading those bytes as owners is the
+        // misread the bump exists to prevent.
+        if schema.get() >= 3 {
+            let owners = take_len(&mut reader, Part::Curves, 2 * 8)?;
+            for _ in 0..owners {
+                take_entity(&mut reader)?;
+                take_entity(&mut reader)?;
             }
         }
         Ok(())

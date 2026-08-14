@@ -1,5 +1,6 @@
 //! Modelling operations that produce B-rep solids.
 
+pub mod contour;
 pub mod extrude;
 pub mod offset;
 pub mod subtract;

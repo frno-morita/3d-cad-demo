@@ -683,6 +683,14 @@ pub fn draw_curves(
     selected: &[DrawnCurveId],
 ) {
     for (id, curve) in document.curves() {
+        // A contour parented to a hidden Site is not drawn (`TOOL-142`):
+        // `curve_is_drawn` is the one predicate the draw, pick, marquee and
+        // frame walks share, so a hidden Site's contours vanish exactly where
+        // the Site's own solid does. Skipping here rather than deleting is
+        // what lets `Show` bring them back.
+        if !document.curve_is_drawn(id) {
+            continue;
+        }
         // Irrefutable today, and deliberately written so that the day
         // `DrawnCurve::Arc` is minted this stops compiling: an arc drawn as
         // its defining polygon is the silent wrongness the enum exists to
