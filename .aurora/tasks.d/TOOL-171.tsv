@@ -1,0 +1,1 @@
+TOOL-171	19	TOOL-141,TOOL-156,TOOL-161	src/lib/aurora/state.svelte.ts	Add the Surface (place-on-terrain) toggle to the snap bar: one row in SNAP_KINDS beside the existing seven, wired through the existing setSnapKind/isSnapKind crossing TOOL-141 landed -- the mode is unreachable from the UI until this row lands

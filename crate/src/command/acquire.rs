@@ -76,7 +76,7 @@ use crate::kernel::geom::ray::ray_plane;
 use crate::kernel::tol::{unit, Tolerance};
 use crate::kernel::topo::SolidId;
 use crate::model::unit::Unit;
-use crate::snap::{ShellBoundsCache, SnapHit, SnapKindSet, Snapper};
+use crate::snap::{ShellBoundsCache, SnapHit, SnapKind, SnapKindSet, Snapper};
 
 /// What the view contributes to one acquisition: the ray under the pointer, the
 /// camera it was cast from, and the viewport height the pixel radius is measured
@@ -355,17 +355,36 @@ impl Acquire {
         reference: Option<DVec3>,
         tol: &Tolerance,
     ) -> Option<Acquired> {
-        // Object snaps first, and a hit ends it: see the module docs for why a
-        // snapped point is never then constrained.
-        if let Some(hit) = self.snap(state, solids, view, reference, tol) {
-            return Some(Acquired {
-                point: hit.point(),
-                snap: Some(hit),
-            });
+        let hit = self.snap(state, solids, view, reference, tol);
+        // Object snaps first, and a hit ends it — see the module docs for why
+        // a snapped point is never then constrained. **One exception**
+        // (`TOOL-141`): a `Surface` hit is a *placement* snap, and placement
+        // composes with the constraints the way Rhino's Project-osnap does —
+        // the footprint is the constrained pick's, the height is the
+        // surface's. So the hit does not return early here; it re-seats after
+        // the free pick has been shaped below.
+        match hit {
+            Some(hit) if hit.kind() != SnapKind::Surface => {
+                return Some(Acquired {
+                    point: hit.point(),
+                    snap: Some(hit),
+                });
+            }
+            _ => {}
         }
         let raw = ray_cplane(view.ray, cplane, tol)?;
         let point = self.constraints.apply(raw, reference, cplane, tol)?;
-        Some(Acquired { point, snap: None })
+        // The surface re-seat (`TOOL-141`): the contribution the hit carries
+        // is re-evaluated at the *constrained* footprint — an Ortho'd pick
+        // keeps the axis the user aimed at, and the terrain answers its height
+        // there. Written as one helper so the seam `snap::surface_display_point`
+        // opened is used, never re-derived: a drape (Rhino `InterpCrvOnSrf`,
+        // the extension the brief names) walks this same rule along a curve.
+        let (point, hit) = match hit {
+            Some(hit) => (project_onto_hit(state, point, hit, cplane), Some(hit)),
+            None => (point, None),
+        };
+        Some(Acquired { point, snap: hit })
     }
 
     /// The snap half alone, gathered over every shell of every solid **and
@@ -450,8 +469,52 @@ impl Acquire {
     }
 }
 
-/// Where the pointer ray meets the construction plane.
+/// The point a `Surface` snap resolves to once the free pick has been shaped
+/// (`TOOL-141`): the **constrained footprint**, at the surface's own height.
 ///
+/// The composition is the whole of "Project" as a placement mode, stated in
+/// the construction plane's frame so a rotated CPlane is honoured exactly:
+/// the constrained point's in-plane part is kept — that is the footprint the
+/// user asked for after Ortho or Planar — and the height part is taken from
+/// the surface's vertical there. A world-frame subtraction would be the same
+/// two numbers under the world CPlane and wrong under any other.
+///
+/// The re-evaluation asks the **live surface** through the face the hit
+/// names, via [`snap::surface_display_point`] — the same vertical-projection
+/// seam the candidate's own display point came from, so the marker and the
+/// taken point can never disagree, and an edit between the snap query and
+/// this call is honoured rather than read back from a stale candidate. The
+/// stored parameter is not re-used as the answer: it identifies the face,
+/// and the constrained footprint identifies the place.
+///
+/// **Fail-closed to the constrained footprint at the hit's height.** A face
+/// undone between the query and the click, a dead handle, a footprint the
+/// grid no longer covers: each keeps the plan position the user just
+/// confirmed, with the height the marker last showed — never the
+/// unconstrained CPlane point silently wearing a surface snap's label.
+pub fn project_onto_hit(
+    state: &Snapshot,
+    constrained: DVec3,
+    hit: SnapHit,
+    cplane: &CPlane,
+) -> DVec3 {
+    let Some(surface_hit) = hit.candidate().surface() else {
+        return hit.point();
+    };
+    let display = cplane.from_world(hit.point());
+    let local = cplane.from_world(constrained);
+    let fallback = cplane.to_world(DVec3::new(local.x, local.y, display.z));
+    let Some(surface) = state
+        .topology
+        .face(surface_hit.face)
+        .map(|face| face.surface().clone())
+    else {
+        return fallback;
+    };
+    crate::snap::surface_display_point(&surface, fallback, fallback)
+}
+
+/// Where the pointer ray meets the construction plane.
 /// The arithmetic is
 /// [`kernel::geom::ray::ray_plane`](crate::kernel::geom::ray::ray_plane) and no
 /// longer lives here: `0.2c` gave it one home once `gumball.rs` was found to
@@ -1563,5 +1626,235 @@ mod tests {
             .expect("the pointer is over the model");
         assert!(snapped.is_snapped(), "the same aim on a 2x display snaps");
         assert_eq!(snapped.point(), corner, "and to the corner exactly");
+    }
+
+    // -- place on terrain (`TOOL-141`): Project as a placement mode ---------
+
+    /// A snapshot holding one terrain solid: the 3x3 pyramid grid over the
+    /// unit square, resampled boundary on the grid lines — the shape F9d
+    /// mints, small enough to aim a ray through by hand.
+    fn terrain_snapshot() -> (Snapshot, Vec<SolidId>) {
+        let mut topology = Topology::new();
+        let grid = crate::kernel::topo::Heightfield::new(
+            DVec3::ZERO,
+            0.5,
+            0.5,
+            3,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a 3x3 pyramid");
+        let boundary = [
+            DVec2::ZERO,
+            DVec2::new(0.5, 0.0),
+            DVec2::new(1.0, 0.0),
+            DVec2::new(1.0, 0.5),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(0.5, 1.0),
+            DVec2::new(0.0, 1.0),
+            DVec2::new(0.0, 0.5),
+        ];
+        let solid = crate::kernel::ops::terrain::build_terrain_solid(
+            &mut topology,
+            &grid,
+            &boundary,
+            Some(-1.0),
+            FeatureId::new(9),
+            &tol(),
+        )
+        .expect("a valid terrain solid");
+        (
+            Snapshot {
+                topology,
+                ..Default::default()
+            },
+            vec![solid],
+        )
+    }
+
+    /// A plan-view camera close above the terrain, and the vertical ray at
+    /// `(x, y)` a pointer there casts. Close, so the pixel scale is large and
+    /// a hand-computed "out of snap range" distance stays small.
+    fn plan_ray(x: f64, y: f64) -> (OrbitCamera, Ray) {
+        let mut camera = camera_on(DVec3::new(x, y, 0.5));
+        camera.distance = 10.0;
+        let ray = Ray::new(DVec3::new(x, y, 10.0), -DVec3::Z).expect("unit direction");
+        (camera, ray)
+    }
+
+    fn project_on(acquire: &mut Acquire) {
+        acquire.set_snap_kinds(SnapKindSet::EMPTY.with(SnapKind::Surface));
+    }
+
+    /// **The brief's done-condition, executable.** With the mode armed, a
+    /// free click over sloped ground resolves to the terrain — a Box drawn by
+    /// two such clicks starts on the ground, not inside the hill.
+    #[test]
+    fn with_the_mode_on_a_free_click_lands_on_the_ground() {
+        let (state, solids) = terrain_snapshot();
+        let mut acquire = Acquire::new();
+        project_on(&mut acquire);
+        let (camera, ray) = plan_ray(0.5, 0.5);
+        let acquired = acquire
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the pointer is over the terrain");
+
+        assert!(
+            (acquired.point().z - 1.0).abs() < 1e-9,
+            "the hilltop, not the CPlane's z = 0: {:?}",
+            acquired.point()
+        );
+        assert_eq!(
+            acquired.snap().map(|hit| hit.kind()),
+            Some(SnapKind::Surface)
+        );
+    }
+
+    /// **Bit-identical with it off** — the brief's other half. The same aim
+    /// resolves to the CPlane point exactly as before this row existed.
+    #[test]
+    fn with_the_mode_off_the_cplane_answers_as_before() {
+        let (state, solids) = terrain_snapshot();
+        let (camera, ray) = plan_ray(0.5, 0.5);
+        let acquired = Acquire::new()
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the pointer still meets the CPlane");
+        assert!(
+            !acquired.is_snapped(),
+            "snapped to {:?}",
+            acquired.snap().map(|hit| (hit.kind(), hit.point()))
+        );
+        assert_eq!(acquired.point(), DVec3::new(0.5, 0.5, 0.0));
+    }
+
+    /// **Project composes with the constraints** — the semantic that makes it
+    /// a placement mode and not a drape. Ortho holds the footprint on the
+    /// reference's axis, and the terrain answers its height *there*: the
+    /// constrained footprint is kept, the surface's height is taken.
+    #[test]
+    fn the_footprint_is_the_constrained_picks_the_height_is_the_surfaces() {
+        let (state, solids) = terrain_snapshot();
+        let mut acquire = Acquire::new();
+        project_on(&mut acquire);
+        acquire.constraints_mut().set_ortho(true);
+        let (camera, ray) = plan_ray(0.4, 0.5);
+        let reference = DVec3::new(0.4, 0.2, 0.0);
+        let acquired = acquire
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                Some(reference),
+                &tol(),
+            )
+            .expect("the pointer is over the terrain");
+
+        // Ortho pulls the pick onto the reference's Y axis: x stays 0.4.
+        assert!(
+            (acquired.point().x - 0.4).abs() < 1e-9,
+            "the axis held: {:?}",
+            acquired.point()
+        );
+        // And the height is the terrain's at (0.4, 0.5): bilinear 0.8.
+        assert!(
+            (acquired.point().z - 0.8).abs() < 1e-9,
+            "the terrain height at the constrained footprint: {:?}",
+            acquired.point()
+        );
+    }
+
+    /// Planar is the constraint that *moves* the footprint's height: the
+    /// constrained point keeps the reference's height and the surface answers
+    /// at that (x, y) — the composition is the same rule, not a second one.
+    #[test]
+    fn planar_still_lets_the_surface_answer_at_the_constrained_footprint() {
+        let (state, solids) = terrain_snapshot();
+        let mut acquire = Acquire::new();
+        project_on(&mut acquire);
+        acquire.constraints_mut().set_planar(true);
+        let (camera, ray) = plan_ray(0.5, 0.25);
+        let reference = DVec3::new(0.1, 0.1, 3.0);
+        let acquired = acquire
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                Some(reference),
+                &tol(),
+            )
+            .expect("the pointer is over the terrain");
+
+        // The terrain at (0.5, 0.25): bilinear 0.5 — not the reference's 3.0
+        // and not the CPlane's 0. The surface answers where Planar put the
+        // footprint.
+        assert!(
+            (acquired.point() - DVec3::new(0.5, 0.25, 0.5)).length() < 1e-9,
+            "the surface's height at the Planar footprint: {:?}",
+            acquired.point()
+        );
+    }
+
+    /// Beside the surveyed tile the mode has nothing to project onto, and the
+    /// CPlane answers — fail-closed, never a clamp to the boundary row.
+    #[test]
+    fn beside_the_tile_the_cplane_answers() {
+        let (state, solids) = terrain_snapshot();
+        let mut acquire = Acquire::new();
+        project_on(&mut acquire);
+        let (camera, ray) = plan_ray(3.0, 0.5);
+        let acquired = acquire
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the pointer still meets the CPlane");
+        assert!(!acquired.is_snapped());
+        assert_eq!(acquired.point(), DVec3::new(3.0, 0.5, 0.0));
+    }
+
+    /// A geometry snap in range still outranks the surface: the mode changes
+    /// where a *free* click lands, never what a corner means.
+    #[test]
+    fn a_corner_in_range_still_wins_over_the_terrain() {
+        let (state, solids) = terrain_snapshot();
+        let mut acquire = Acquire::new();
+        acquire.set_snap_kinds(SnapKindSet::ALL);
+        let (camera, ray) = plan_ray(0.0, 0.0);
+        let acquired = acquire
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the pointer is over the corner");
+        assert_eq!(
+            acquired.snap().map(|hit| hit.kind()),
+            Some(SnapKind::End),
+            "the vertex snap outranks the surface"
+        );
+        assert_eq!(acquired.point(), DVec3::ZERO);
     }
 }

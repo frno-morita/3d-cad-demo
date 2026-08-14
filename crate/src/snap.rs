@@ -189,9 +189,9 @@ use glam::DVec3;
 
 use crate::camera::{OrbitCamera, Ray, ViewBasis};
 use crate::kernel::geom::{Arc, Line3};
-use crate::kernel::geotrait::ParametricCurve;
+use crate::kernel::geotrait::{ParametricCurve, ParametricSurface};
 use crate::kernel::tol::Tolerance;
-use crate::kernel::topo::{Curve, EdgeId, ShellId, Topology, VertexId};
+use crate::kernel::topo::{Curve, EdgeId, FaceId, ShellId, Surface, Topology, VertexId};
 use crate::model::{DrawnCurve, DrawnCurveId};
 use crate::pick::{ray_aabb, ray_point_distance, ray_segment_nearest, Aabb};
 
@@ -244,17 +244,37 @@ pub enum SnapKind {
     /// The closest point of the edge to the pointer. Always available, always
     /// last — see the module docs.
     Near,
+    /// A face's interior, entered along the pointer ray rather than ranked by
+    /// pointer distance (`TOOL-141`).
+    ///
+    /// The one kind that does not measure how close the pointer passed: a face
+    /// is a region, so the question is whether the ray meets it at all, and a
+    /// hit is admitted at any pointer distance, exactly like the CPlane point
+    /// it supersedes. It exists to carry a *projectable* surface across the
+    /// acquisition boundary — the candidate stores the face's own parameter of
+    /// the hit and re-evaluates after the constraints have shaped the free
+    /// point, which is what turns "draw a Box under a +20 m hill" into a Box
+    /// whose base sits on the terrain.
+    ///
+    /// Today only a [`Heightfield`](crate::kernel::topo::Heightfield) face
+    /// generates one: its projection is cheap, and the vertical seed is the
+    /// answer placement wants. A planar face is left to the CPlane path it
+    /// coincides with; a curved variant can join later without touching the
+    /// ranking, because the admission rule is already "the ray meets the
+    /// face", not "the surface is near".
+    Surface,
 }
 
 impl SnapKind {
     /// Every kind, in priority order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::End,
         Self::Mid,
         Self::Center,
         Self::Quadrant,
         Self::Perpendicular,
         Self::Tangent,
+        Self::Surface,
         Self::Near,
     ];
 
@@ -286,6 +306,7 @@ impl SnapKind {
             Self::Perpendicular => 50,
             Self::Tangent => 60,
             Self::Near => 90,
+            Self::Surface => 70,
         }
     }
 
@@ -303,6 +324,7 @@ impl SnapKind {
             Self::Perpendicular => 4,
             Self::Tangent => 5,
             Self::Near => 6,
+            Self::Surface => 7,
         }
     }
 }
@@ -330,16 +352,26 @@ impl SnapKindSet {
             | SnapKind::Quadrant.bit()
             | SnapKind::Perpendicular.bit()
             | SnapKind::Tangent.bit()
-            | SnapKind::Near.bit(),
+            | SnapKind::Near.bit()
+            | SnapKind::Surface.bit(),
     );
 
-    /// Everything except [`SnapKind::Near`].
+    /// Everything except [`SnapKind::Near`] and [`SnapKind::Surface`].
     ///
     /// `Near` matches *everywhere* along every edge, so leaving it on means the
     /// pointer is captured whenever it is over any geometry at all — which is
     /// why Rhino also ships it off. Priority already stops it outranking the
     /// others; this stops it firing where nothing else would have.
-    pub const DEFAULT: Self = Self(Self::ALL.0 & !SnapKind::Near.bit());
+    ///
+    /// `Surface` is off for the mirror reason (`TOOL-141`): it captures
+    /// *whenever the pointer is over a projectable face* — which a site-sized
+    /// terrain is from every plan view — so shipping it on would make every
+    /// free click near a Site element land on the terrain instead of the
+    /// CPlane, changing what every Phase 3 drawing command does by default.
+    /// It is the placement mode the user arms to draw on the ground, not a
+    /// property of every pick. The two are removed with one mask rather than
+    /// two `without` calls so the arming a *test* wants is one bit set away.
+    pub const DEFAULT: Self = Self(Self::ALL.0 & !(SnapKind::Near.bit() | SnapKind::Surface.bit()));
 
     /// Is `kind` switched on?
     pub const fn contains(self, kind: SnapKind) -> bool {
@@ -401,18 +433,42 @@ pub enum SnapSource {
     /// its own caller; naming one here would make every `End` at an interior
     /// corner pick arbitrarily between the two segments that meet there.
     Curve(DrawnCurveId),
+    /// A `Surface` candidate (`TOOL-141`): the face whose interior the pointer
+    /// ray entered.
+    Face(FaceId),
+}
+
+/// What a [`SnapKind::Surface`] candidate carries besides its point: the face
+/// the pointer ray met, and the face's own parameter of the meeting point
+/// (`TOOL-141`).
+///
+/// The parameter — not only the point — is what the acquisition loop needs:
+/// the surface contribution is the height at the *constrained* footprint, so
+/// after Ortho or Planar has shaped the free pick the face is re-evaluated at
+/// the footprint the constraint chose (see [`surface_display_point`], the
+/// seam). A bare `DVec3` could not do that — it would be the height at the
+/// unconstrained cursor, re-anchored at a footprint the surface never saw.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SurfaceHit {
+    /// The face whose surface the ray met.
+    pub face: FaceId,
+    /// The surface parameter of the ray's meeting point.
+    pub uv: (f64, f64),
 }
 
 /// One place the pointer could snap to.
 ///
-/// Fields are private and there is exactly **one** construction site, in this
-/// module — which is what makes "candidates come from topology, not from a
-/// mesh" a checkable claim rather than a comment.
+/// Fields are private and there are exactly **two** construction sites, both
+/// in this module — [`push`] for the geometry-derived kinds and
+/// [`Snapper::push_surface`] for `Surface` — which is what makes "candidates
+/// come from topology, not from a mesh" a checkable claim rather than a
+/// comment.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SnapCandidate {
     kind: SnapKind,
     point: DVec3,
     source: SnapSource,
+    surface: Option<SurfaceHit>,
 }
 
 impl SnapCandidate {
@@ -423,6 +479,11 @@ impl SnapCandidate {
 
     /// The snapped point, in world space (f64, model coordinates — the
     /// origin offset of invariant 3 is applied at the GPU boundary, not here).
+    ///
+    /// For a [`SnapKind::Surface`] candidate this is the *display* point — the
+    /// marker's position, evaluated by [`surface_display_point`] at the ray's
+    /// own footprint. The point a tool receives is derived from it later, with
+    /// the constraints in, by [`Acquired`](crate::command::acquire::Acquired).
     pub const fn point(&self) -> DVec3 {
         self.point
     }
@@ -430,6 +491,60 @@ impl SnapCandidate {
     /// The entity it came from.
     pub const fn source(&self) -> SnapSource {
         self.source
+    }
+
+    /// The surface identity, when this candidate is a [`SnapKind::Surface`]
+    /// hit. `None` for every other kind — the payload exists only where the
+    /// acquisition loop must re-evaluate against the live surface.
+    pub const fn surface(&self) -> Option<SurfaceHit> {
+        self.surface
+    }
+}
+
+/// Where a [`SnapKind::Surface`] hit is shown and, at the constrained
+/// footprint, placed (`TOOL-141`).
+///
+/// One pure seam over `surface`, deliberately free-standing and nameable on
+/// its own: the acquisition loop calls it after the constraints have shaped
+/// the free pick, and a future "drape a curve onto the terrain" (Rhino's
+/// `InterpCrvOnSrf`, the extension this row leaves room for — D12) walks the
+/// same function along the curve rather than re-deriving the rule.
+///
+/// **Vertical today, and stated in the surface's own parameters.** A
+/// heightfield's parameters *are* `(x, y)` metres (its contract, F9a), so the
+/// vertical through `footprint` is evaluated by substitution — `u`, `v` are
+/// the footprint's `x`, `y` relative to the grid origin — with no search and
+/// no iteration. `fallback` is what the hit was seeded at, returned whenever
+/// the surface cannot answer at this footprint: a Newton step that does not
+/// converge, and a parameter outside the grid, which `subs` would silently
+/// clamp to the boundary row. Fail-closed in both directions, exactly as
+/// `Heightfield::search_nearest_parameter` is outside the grid: the point the
+/// user clicked is better than one invented past the surveyed tile.
+///
+/// The acquisition loop's re-evaluation at a constrained footprint
+/// re-parametrises rather than calling this directly, because its `fallback`
+/// is the hit's own display point, not the raw ray point.
+pub fn surface_display_point(surface: &Surface, footprint: DVec3, fallback: DVec3) -> DVec3 {
+    match surface {
+        Surface::Heightfield(grid) => {
+            let (u, v) = (footprint.x - grid.origin().x, footprint.y - grid.origin().y);
+            let ((umin, umax), (vmin, vmax)) = surface.parameter_range();
+            if !(u >= umin && u <= umax && v >= vmin && v <= vmax) {
+                return fallback;
+            }
+            let point = surface.subs(u, v);
+            if point.is_finite() {
+                point
+            } else {
+                fallback
+            }
+        }
+        // A plane's placement point *is* the CPlane's, so a planar face
+        // generates no candidate and arrives here only through a payload none
+        // of today's arms could have produced — defence, not a reachable arm.
+        // Written out rather than `_` so a third `Surface` variant stops the
+        // build here, with the projection rule its to state.
+        Surface::Plane(_) => fallback,
     }
 }
 
@@ -635,13 +750,20 @@ impl Snapper {
     /// The only camera-aware half of the module. For each candidate the world
     /// distance to the pointer ray is converted to pixels **at that candidate's
     /// own depth** (module docs), then compared by
-    /// [`SnapKind::priority`] first and pixel distance second.
+    /// [`SnapKind::priority`] first and pixel distance second — with one
+    /// exception: a [`SnapKind::Surface`] candidate is **entered along the
+    /// ray** and admitted at `0 px` whatever the pointer distance, because a
+    /// face is a region and "how near did the ray pass it" is not a question
+    /// its interior answers. Priority then does the whole ranking: a vertex or
+    /// edge near the cursor still beats the terrain, and the terrain beats the
+    /// CPlane point it supersedes.
     ///
-    /// Dropped silently: anything further than the radius, anything whose pixel
-    /// scale is undefined (a degenerate viewport, or a point at or behind the
-    /// perspective eye — where a bare `f64` scale would mirror the candidate to
-    /// the far side of the screen), and anything non-finite. Ties go to the
-    /// earlier candidate, which the deterministic generation order fixes.
+    /// Dropped silently: anything (other than a surface hit) further than the
+    /// radius, anything whose pixel scale is undefined (a degenerate viewport,
+    /// or a point at or behind the perspective eye — where a bare `f64` scale
+    /// would mirror the candidate to the far side of the screen), and anything
+    /// non-finite. Ties go to the earlier candidate, which the deterministic
+    /// generation order fixes.
     ///
     /// `candidates` is **not** re-filtered against [`Snapper::kinds`]: it is the
     /// caller's list, possibly gathered from several shells, and re-filtering
@@ -681,7 +803,13 @@ impl Snapper {
             else {
                 continue;
             };
-            let distance_px = ray_point_distance(ray, candidate.point) * per_metre;
+            // A surface candidate is admitted wherever the ray met the face:
+            // it is the placement point at that footprint, not something the
+            // pointer passed near (see the doc comment).
+            let distance_px = match candidate.kind {
+                SnapKind::Surface => 0.0,
+                _ => ray_point_distance(ray, candidate.point) * per_metre,
+            };
             if !distance_px.is_finite() || distance_px > self.radius_px {
                 continue;
             }
@@ -979,7 +1107,7 @@ impl Snapper {
             (None, _) => Capture::Everything,
             (Some(_), Some(capture)) => capture,
             (Some(window), None) => {
-                let bounded = Self::shell_bounds(topo, vertices.as_ref(), &edges)?;
+                let bounded = Self::shell_bounds(topo, shell, vertices.as_ref(), &edges)?;
                 // Recorded before it is used, and only once it is known to be
                 // derivable: a dead handle propagates through the `?` above and
                 // caches nothing, so the next query fails in the same place.
@@ -1015,7 +1143,113 @@ impl Snapper {
             }
             self.push_edge(out, topo, edge, per_edge, ray, reference, tol)?;
         }
+        if window.is_some() {
+            self.push_surface(out, topo, shell, ray);
+        }
         Some(())
+    }
+
+    /// The [`SnapKind::Surface`] candidate one shell offers: the pointer ray's
+    /// entry into each projectable face, earliest first (`TOOL-141`).
+    ///
+    /// **The face's own parameter of the footprint is the payload**, not just
+    /// the point — see [`SurfaceHit`]. Generation is the brief's vertical
+    /// projection, with no Newton search: a heightfield's parameters are its
+    /// `(x, y)` in metres, so the vertical through the ray's footprint is the
+    /// surface's own `subs` there — exact, iteration-free, and the same rule
+    /// the acquisition loop re-applies at the constrained footprint.
+    ///
+    /// Which faces offer one is stated per carrier, here and nowhere else —
+    /// the brief's "did the pick hit a surface we can project onto", with no
+    /// element class named:
+    ///
+    /// - **`Heightfield`**: yes. Terrain is the surface placement asks for, and
+    ///   its projection is a grid read.
+    /// - **`Plane`**: no. A planar face's placement point is the CPlane point
+    ///   the acquisition loop already computes; generating a candidate from it
+    ///   would only re-rank the same point under a second name, and a box
+    ///   sitting on the CPlane would capture the pick from its own top face.
+    ///
+    /// Trim is honoured exactly as far as today's carriers can state it: a
+    /// heightfield's parameter range *is* its grid, so the boundedness check
+    /// below is the whole trim. The first bounded planar face that wants this
+    /// owes the pcurve containment walk this module does not run yet, which is
+    /// why [`surface_bounds`] is a named function rather than an inline box.
+    fn push_surface(
+        &self,
+        out: &mut Vec<SnapCandidate>,
+        topo: &Topology,
+        shell: ShellId,
+        ray: &Ray,
+    ) {
+        if !self.kinds.contains(SnapKind::Surface) {
+            return;
+        }
+        let Some(faces) = topo.shell_faces(shell) else {
+            return;
+        };
+        // One hit per projectable face the ray meets: (distance along the ray,
+        // face, parameter). The distance is measured against the *hit*, not
+        // the seed, so a slanted ray ranks by where it lands.
+        // One candidate per projectable face the ray meets, ranked by the
+        // entry's distance along the ray: the terrain top beats the pad's
+        // bottom face along the same vertical. The point is the **vertical
+        // projection of the ray's footprint** — the brief's rule ("project
+        // CPlane points vertically onto the heightfield pick") — computed by
+        // [`surface_display_point`]'s substitution, with no Newton search at
+        // all: a heightfield's parameters are `(x, y)` metres relative to its
+        // origin, so the vertical through the footprint *is* the surface
+        // there, exact and iteration-free. The payload's `uv` is that
+        // parameter, which is what the acquisition loop's re-evaluation at
+        // the constrained footprint re-reads.
+        let mut hits: Vec<(f64, FaceId, (f64, f64))> = Vec::new();
+        for face in faces {
+            let Some(record) = topo.face(face) else {
+                // A dead face handle is a broken shell, which `push_shell`'s
+                // caller already discards as a whole — contributing only the
+                // faces that resolve would be half a shell, the failure the
+                // candidate-truncation above exists to prevent.
+                return;
+            };
+            let surface = record.surface();
+            let Surface::Heightfield(grid) = surface else {
+                continue;
+            };
+            let Some((min, max)) = surface_bounds(surface) else {
+                continue;
+            };
+            let Some(box3) = Aabb::new(min, max) else {
+                continue;
+            };
+            let Some(span) = ray_aabb(ray, &box3) else {
+                continue;
+            };
+            let entry = ray.origin() + ray.direction() * span.t_enter();
+            let uv = (entry.x - grid.origin().x, entry.y - grid.origin().y);
+            let ((umin, umax), (vmin, vmax)) = surface.parameter_range();
+            if !(uv.0 >= umin && uv.0 <= umax && uv.1 >= vmin && uv.1 <= vmax) {
+                // Outside the grid there is no terrain to project onto:
+                // boundedness, never a clamp to the boundary row.
+                continue;
+            }
+            hits.push((span.t_enter(), face, uv));
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, face, uv) in hits {
+            let Some(surface) = topo.face(face).map(|f| f.surface()) else {
+                return;
+            };
+            let display = surface.subs(uv.0, uv.1);
+            if !display.is_finite() {
+                continue;
+            }
+            push_surface_hit(
+                out,
+                display,
+                SnapSource::Face(face),
+                SurfaceHit { face, uv },
+            );
+        }
     }
 
     /// One box containing every candidate [`Snapper::push_shell`] can emit from
@@ -1039,8 +1273,21 @@ impl Snapper {
     /// The vertices are unioned in **separately from the edges, not implied by
     /// them**: a vertex is not necessarily inside its edge's carrier box, which
     /// [`curve_bounds`] states as an obligation on exactly this caller.
+    ///
+    /// The faces are walked too, and for the same reason made sharper
+    /// (`TOOL-141`): a heightfield's interior can rise **above every boundary
+    /// edge** — the terrain pad's ring corners sit at z = 0 while the hill
+    /// between them reaches z = 1 — so a box over edges alone culls a ray the
+    /// surface would have met. [`surface_bounds`] answers `None` for a plane,
+    /// so the union costs nothing on a planar shell and is exact on the one
+    /// carrier whose interior escapes its boundary. Unconditional rather than
+    /// keyed on [`SnapKind::Surface`] being armed: the cache entry records the
+    /// arming it was taken under, and one box that is right for every arming
+    /// is cheaper than two keys — a heightfield face is one box, and a planar
+    /// shell pays one `match` per face.
     fn shell_bounds(
         topo: &Topology,
+        shell: ShellId,
         vertices: Option<&BTreeSet<VertexId>>,
         edges: &BTreeSet<EdgeId>,
     ) -> Option<Option<(DVec3, DVec3)>> {
@@ -1051,6 +1298,11 @@ impl Snapper {
         }
         for &edge in edges {
             bounds = Some(union(bounds, curve_bounds(topo.edge(edge)?.curve())));
+        }
+        for face in topo.shell_faces(shell)? {
+            if let Some(face_box) = surface_bounds(topo.face(face)?.surface()) {
+                bounds = Some(union(bounds, face_box));
+            }
         }
         Some(bounds)
     }
@@ -1528,7 +1780,59 @@ fn push(out: &mut Vec<SnapCandidate>, kind: SnapKind, point: DVec3, source: Snap
             kind,
             point,
             source,
+            surface: None,
         });
+    }
+}
+
+/// The second and only other construction site: a [`SnapKind::Surface`]
+/// candidate, carrying the face and the parameter the acquisition loop will
+/// re-evaluate at the constrained footprint. Same finiteness gate as [`push`].
+fn push_surface_hit(
+    out: &mut Vec<SnapCandidate>,
+    point: DVec3,
+    source: SnapSource,
+    hit: SurfaceHit,
+) {
+    if point.is_finite() {
+        out.push(SnapCandidate {
+            kind: SnapKind::Surface,
+            point,
+            source,
+            surface: Some(hit),
+        });
+    }
+}
+
+/// One box containing everything [`Snapper::push_surface`] can emit from this
+/// carrier — the broad phase its ray/projection search culls against, and the
+/// surface counterpart of [`curve_bounds`] (`TOOL-141`).
+///
+/// - `Heightfield`: the grid's own box — `(origin, origin + (width, depth))`
+///   in plan, the elevation extremes in z. The grid is the whole surface, so
+///   the box is exact rather than loose.
+/// - `Plane`: `None`. A plane is unbounded, which is the other half of why
+///   the kind does not generate from one (see `push_surface`): there is no
+///   box to test a ray against.
+fn surface_bounds(surface: &Surface) -> Option<(DVec3, DVec3)> {
+    match surface {
+        Surface::Heightfield(grid) => {
+            let ((_, width), (_, depth)) = surface.parameter_range();
+            let origin = grid.origin();
+            // Elevations are absolute z values (F9a's contract), so the box's
+            // vertical span is the samples' own min/max and no origin offset
+            // is added back.
+            let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &z in grid.elevations() {
+                z_min = z_min.min(z);
+                z_max = z_max.max(z);
+            }
+            Some((
+                DVec3::new(origin.x, origin.y, z_min),
+                DVec3::new(origin.x + width, origin.y + depth, z_max),
+            ))
+        }
+        Surface::Plane(_) => None,
     }
 }
 
@@ -1738,7 +2042,7 @@ mod tests {
     use crate::camera::Projection;
     use crate::kernel::topo::id::{EntityId, FaceRole, FeatureId, NameRole, PersistentName};
     use crate::kernel::topo::validate::EntityRef;
-    use crate::kernel::topo::{test_shapes, TopoHandle};
+    use crate::kernel::topo::{test_shapes, SolidId, TopoHandle};
     use crate::model::Document;
 
     /// Distance assertions use a margin rather than the tolerance boundary; see
@@ -1868,6 +2172,7 @@ mod tests {
             kind,
             point,
             source: SnapSource::Edge(EdgeId::from_entity(EntityId::new(0, 0))),
+            surface: None,
         }
     }
 
@@ -2006,7 +2311,10 @@ mod tests {
                     .best(&pair, &ray, &camera, 900.0)
                     .expect("both inside the radius");
                 assert_eq!(hit.kind(), high, "{high:?} lost to {low:?}");
-                assert!(hit.distance_px() > 0.0);
+                assert!(
+                    high == SnapKind::Surface || hit.distance_px() > 0.0,
+                    "a distance-ranked winner is off the ray"
+                );
             }
         }
     }
@@ -3841,10 +4149,11 @@ mod tests {
     /// outranking anything, the default stops it firing where nothing else
     /// would have.
     #[test]
-    fn near_is_off_by_default_and_nothing_else_is() {
+    fn near_and_surface_are_off_by_default_and_nothing_else_is() {
         assert!(!SnapKindSet::DEFAULT.contains(SnapKind::Near));
+        assert!(!SnapKindSet::DEFAULT.contains(SnapKind::Surface));
         for kind in SnapKind::ALL {
-            if kind != SnapKind::Near {
+            if kind != SnapKind::Near && kind != SnapKind::Surface {
                 assert!(SnapKindSet::DEFAULT.contains(kind), "{kind:?}");
             }
         }
@@ -3940,6 +4249,282 @@ mod tests {
         assert!(
             off_chord >= 4,
             "a full circle offers a centre and three further quadrants no chord has"
+        );
+    }
+
+    // -- place on terrain (`TOOL-141`, SnapKind::Surface) -------------------
+
+    /// A terrain solid over the unit square: a 3x3 pyramid grid (centre sample
+    /// raised to 1.0) for the top face, walls, and a flat base — the shape F9d
+    /// mints, small enough to aim a ray through by hand. The boundary is
+    /// resampled onto the grid lines, which is F9b's import rule and what the
+    /// builder's chord-on-surface check stands behind.
+    fn terrain() -> (Topology, SolidId) {
+        let mut topo = Topology::new();
+        let grid = crate::kernel::topo::Heightfield::new(
+            DVec3::ZERO,
+            0.5,
+            0.5,
+            3,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a 3x3 pyramid");
+        let boundary = [
+            glam::DVec2::new(0.0, 0.0),
+            glam::DVec2::new(0.5, 0.0),
+            glam::DVec2::new(1.0, 0.0),
+            glam::DVec2::new(1.0, 0.5),
+            glam::DVec2::new(1.0, 1.0),
+            glam::DVec2::new(0.5, 1.0),
+            glam::DVec2::new(0.0, 1.0),
+            glam::DVec2::new(0.0, 0.5),
+        ];
+        let solid = crate::kernel::ops::terrain::build_terrain_solid(
+            &mut topo,
+            &grid,
+            &boundary,
+            Some(-1.0),
+            FeatureId::new(9),
+            &tol(),
+        )
+        .expect("a valid terrain solid");
+        (topo, solid)
+    }
+
+    /// A straight-down ray at `(x, y)` from well above the terrain — the
+    /// plan-view pointer.
+    fn vertical_ray(x: f64, y: f64) -> Ray {
+        Ray::new(DVec3::new(x, y, 10.0), -DVec3::Z).expect("unit direction")
+    }
+
+    fn surface_only() -> Snapper {
+        Snapper::new(SnapKindSet::EMPTY.with(SnapKind::Surface))
+    }
+
+    /// **The done-condition, end to end.** A vertical ray over sloped ground,
+    /// far past any edge capture, resolves to the terrain height at that
+    /// footprint — not the CPlane's z = 0 — and names the face it landed on.
+    #[test]
+    fn a_vertical_ray_over_the_hill_lands_on_the_terrain() {
+        let (topo, solid) = terrain();
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let camera = camera(20.0, Projection::Orthographic);
+        // Above the flank at (0.3, 0.5): the vertical projection, the brief's
+        // rule — the bilinear height at the footprint, 0.6, not the CPlane's
+        // z = 0.
+        let ray = vertical_ray(0.3, 0.5);
+        let hit = surface_only()
+            .snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                800.0,
+                None,
+                &tol(),
+            )
+            .expect("the ray meets the terrain");
+
+        assert_eq!(hit.kind(), SnapKind::Surface);
+        assert!(
+            (hit.point() - DVec3::new(0.3, 0.5, 0.6)).length() < EPS,
+            "the terrain height at the footprint, got {:?}",
+            hit.point()
+        );
+        let payload = hit.candidate().surface().expect("a surface payload");
+        assert_eq!(payload.face, {
+            let SnapSource::Face(face) = hit.source() else {
+                panic!("a surface hit names its face");
+            };
+            face
+        });
+    }
+
+    /// The ranking rule that makes the mode usable: a terrain corner inside
+    /// the capture radius still wins — the surface is entered along the ray
+    /// and ranks below the geometry kinds, not above them.
+    #[test]
+    fn an_edge_end_in_range_still_beats_the_terrain() {
+        let (topo, solid) = terrain();
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let camera = camera(20.0, Projection::Orthographic);
+        // A corner of the boundary ring, at terrain height there.
+        let corner = DVec3::ZERO;
+        let ray = vertical_ray(0.0, 0.0);
+        let hit = all_kinds()
+            .snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                800.0,
+                None,
+                &tol(),
+            )
+            .expect("the pointer is over the corner");
+
+        assert_eq!(
+            hit.kind(),
+            SnapKind::End,
+            "the vertex snap outranks the surface"
+        );
+        assert_eq!(hit.point(), corner);
+    }
+
+    /// And far from every edge — the case the mode exists for — the surface
+    /// wins against the CPlane point the acquisition loop would otherwise
+    /// take, by construction of the ranking (the CPlane point is not a
+    /// candidate at all).
+    #[test]
+    fn the_surface_is_entered_along_the_ray_at_any_pointer_distance() {
+        let (topo, solid) = terrain();
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let camera = camera(20.0, Projection::Orthographic);
+        // The hilltop is a full metre from every boundary edge: no
+        // distance-ranked candidate is within any sane radius of the ray.
+        let ray = vertical_ray(0.5, 0.5);
+        let hit = surface_only()
+            .snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                800.0,
+                None,
+                &tol(),
+            )
+            .expect("the ray meets the terrain");
+
+        assert_eq!(hit.kind(), SnapKind::Surface);
+        assert!(
+            (hit.point().z - 1.0).abs() < EPS,
+            "the hilltop, got {:?}",
+            hit.point()
+        );
+        assert_eq!(
+            hit.distance_px(),
+            0.0,
+            "entered along the ray, not measured from it"
+        );
+    }
+
+    /// Off the surveyed tile there is no terrain to project onto, and the
+    /// grid's boundedness — not a clamp — is what says so.
+    #[test]
+    fn a_ray_beside_the_tile_generates_no_surface_candidate() {
+        let (topo, solid) = terrain();
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let camera = camera(20.0, Projection::Orthographic);
+        let ray = vertical_ray(2.0, 0.5);
+        assert_eq!(
+            surface_only().snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                800.0,
+                None,
+                &tol()
+            ),
+            None,
+            "no surface past the grid, so the CPlane answers instead"
+        );
+    }
+
+    /// A planar-faced shell offers nothing to this kind: its placement point
+    /// is the CPlane's own, and generating a candidate from it would capture
+    /// the pick from the box's top face under a second name.
+    #[test]
+    fn a_planar_box_generates_no_surface_candidate() {
+        let (topo, solid) = test_shapes::box_solid(2.0, 2.0, 2.0);
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let camera = camera(20.0, Projection::Orthographic);
+        let ray = vertical_ray(1.0, 1.0);
+        assert_eq!(
+            surface_only().snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                800.0,
+                None,
+                &tol()
+            ),
+            None,
+            "planes are the CPlane path's, not this kind's"
+        );
+    }
+
+    /// A slanted ray is read at its **footprint**, not at the point its ray
+    /// level crosses: the projection is vertical whatever the view, which is
+    /// what makes the marker agree with the point the tool receives.
+    #[test]
+    fn a_slanted_ray_projects_the_footprint_vertically() {
+        let (topo, solid) = terrain();
+        let shell = test_shapes::outer_shell(&topo, solid);
+        let camera = camera(20.0, Projection::Orthographic);
+        // North at the flank's mid-height: the ray enters the terrain box at
+        // (0.45, 0, 0.45), and the candidate is the vertical projection of
+        // that footprint — the south edge's own height — not the flank point
+        // the ray's level would read back, and not the CPlane.
+        let ray = Ray::new(DVec3::new(0.45, -5.0, 0.45), DVec3::Y).expect("unit direction");
+        let hit = surface_only()
+            .snap(
+                &topo,
+                &[shell],
+                no_curves(),
+                &ray,
+                &camera,
+                800.0,
+                None,
+                &tol(),
+            )
+            .expect("the ray enters the terrain box");
+        assert_eq!(hit.kind(), SnapKind::Surface);
+        assert!(
+            (hit.point() - DVec3::new(0.45, 0.0, 0.0)).length() < EPS,
+            "the vertical at the footprint: {:?}",
+            hit.point()
+        );
+    }
+
+    /// The display seam: at an unconstrained footprint the display point is
+    /// the surface point — what the marker draws — and outside the grid the
+    /// fallback stands, never a clamped boundary row.
+    #[test]
+    fn the_display_point_is_the_surface_at_the_footprint_or_the_fallback() {
+        let grid = crate::kernel::topo::Heightfield::new(
+            DVec3::ZERO,
+            0.5,
+            0.5,
+            3,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a 3x3 pyramid");
+        let surface = Surface::Heightfield(grid);
+        let fallback = DVec3::new(0.3, 0.5, 99.0);
+
+        let on = surface_display_point(&surface, DVec3::new(0.3, 0.5, 0.0), fallback);
+        assert!(
+            (on - DVec3::new(0.3, 0.5, 0.6)).length() < EPS,
+            "the bilinear height at the footprint: {on:?}"
+        );
+        assert_eq!(
+            surface_display_point(&surface, DVec3::new(5.0, 0.5, 0.0), fallback),
+            fallback,
+            "outside the grid the fallback stands"
+        );
+        assert_eq!(
+            surface_display_point(&surface, DVec3::new(f64::NAN, 0.5, 0.0), fallback),
+            fallback,
+            "a non-finite footprint cannot name a cell"
         );
     }
 }

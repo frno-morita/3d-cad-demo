@@ -18,6 +18,14 @@
 //! (`D38`, and `3.1` says so): the session carries the active CPlane and the
 //! last point, while Ortho, Planar and the armed snap kinds are the status
 //! bar's, so they are fields of `Acquire` and the toggles for them are here.
+//! One of those snap kinds is the placement mode (`TOOL-141`): `Surface` is
+//! armed through the same [`Aurora::setSnapKind`] the other kinds use — no
+//! separate flag — and a pointer move over a projectable face (today: a
+//! terrain heightfield) then resolves to the ground under the cursor instead
+//! of the CPlane. What the mode *means* — a vertical projection at the
+//! constrained footprint, composed with Ortho and Planar — is decided in
+//! `command/acquire.rs`, where a test of it compiles (D40); what is here is
+//! the toggle's crossing and the acquisition call it feeds.
 //!
 //! **Selection is a set** (`2.12`): many solids and many drawn curves, held in
 //! [`App::selection`] (the anchor), [`App::selection_rest`] and
@@ -1309,6 +1317,12 @@ impl Aurora {
     /// is: `End` on and `Near` off is the state Rhino ships, and it is not
     /// expressible with a boolean. Turning every kind off *is* snapping off —
     /// there is no separate flag ([`SnapKindSet::EMPTY`](aurora::snap::SnapKindSet::EMPTY)).
+    ///
+    /// `Surface` is the placement mode (`TOOL-141`): armed, a free click over
+    /// a terrain face resolves to the ground; disarmed — the shipped state —
+    /// the CPlane answers as before. Same toggle, same preview invalidation:
+    /// arming or disarming changes what a stationary pointer would resolve
+    /// to, so the preview is dropped and the next move re-acquires.
     #[wasm_bindgen(js_name = setSnapKind)]
     pub fn set_snap_kind(&self, kind: SnapKind, on: bool) {
         let mut app = self.inner.borrow_mut();

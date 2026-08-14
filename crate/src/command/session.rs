@@ -19,6 +19,15 @@
 //!   this module rather than read from a `Document` it deliberately does not
 //!   hold — see "The session does not run commands" below.
 //!
+//! The *pointer* leg of point resolution is deliberately not here: a click
+//! resolves through the acquisition loop (`command/acquire.rs`), which the
+//! placement mode (`TOOL-141`) extends — with the `Surface` snap kind armed,
+//! a free click over a terrain face resolves to the surface point at the
+//! constrained footprint rather than to the CPlane. The session sees only
+//! the resolved point either way, which is exactly the seam that lets the
+//! mode live in the snapper and the acquisition loop instead of in this
+//! module's state.
+//!
 //! ## The session does not run commands
 //!
 //! `CommandSpec` is data only — no execution closure — so a command's *behaviour*

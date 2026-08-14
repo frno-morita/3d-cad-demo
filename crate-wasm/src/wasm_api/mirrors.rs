@@ -296,6 +296,7 @@ pub enum SnapKind {
     Perpendicular,
     Tangent,
     Near,
+    Surface,
 }
 
 impl From<snap::SnapKind> for SnapKind {
@@ -308,6 +309,7 @@ impl From<snap::SnapKind> for SnapKind {
             snap::SnapKind::Perpendicular => Self::Perpendicular,
             snap::SnapKind::Tangent => Self::Tangent,
             snap::SnapKind::Near => Self::Near,
+            snap::SnapKind::Surface => Self::Surface,
         }
     }
 }
@@ -322,6 +324,7 @@ impl From<SnapKind> for snap::SnapKind {
             SnapKind::Perpendicular => Self::Perpendicular,
             SnapKind::Tangent => Self::Tangent,
             SnapKind::Near => Self::Near,
+            SnapKind::Surface => Self::Surface,
         }
     }
 }

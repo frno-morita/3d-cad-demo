@@ -1,4 +1,4 @@
-### TOOL-141 -- Place on terrain: an osnap/placement mode resolving drawing points onto the Site surface (project CPlane points vertically onto the heightfield pick), so a Box can be drawn on the ground -- today free clicks land on the CPlane at z=0 and a building under a +20m hill starts inside it
+### TOOL-141 -- Place on terrain: an osnap/placement mode resolving drawing points onto the Site surface (project CPlane points vertically onto the heightfield pick), so a Box can be drawn on the ground -- today free clicks land on the CPlane at z=0 and a building under a +20m hill starts inside it … done 2026-08-14
 
 Filed by kimik3 on 2026-08-13 via `task.sh file` (TOOL-98), from a
 user-ordered evaluation pass whose full findings are the session's report.
