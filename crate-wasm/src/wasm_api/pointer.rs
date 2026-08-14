@@ -322,7 +322,17 @@ impl App {
     /// `None` when the pointer resolves to nothing — the pointer is above the
     /// horizon with no snap in range — which is a state the preview renders as
     /// "no rubber band" rather than as a point somewhere arbitrary.
-    pub(super) fn acquire_at(&self, x_px: f64, y_px: f64) -> Option<Acquired> {
+    ///
+    /// **The one-shot override is re-armed from the session on every call**
+    /// (`TOOL-223`): the session's record is the override's home from the
+    /// keystroke to the pick, and the [`Acquire`]'s copy is spent by every
+    /// snap query, this preview included — so the wire is a re-arm, not a
+    /// transfer. A preview move therefore shows the override on every frame,
+    /// and the click that follows finds it armed exactly as the first move
+    /// did. When the session holds no override the `Acquire` is told so too,
+    /// which is what retires the armed state after the pick spends the
+    /// session's record.
+    pub(super) fn acquire_at(&mut self, x_px: f64, y_px: f64) -> Option<Acquired> {
         let (width_px, height_px) = self.viewport_px;
         let ndc = ndc_from_pixels(x_px, y_px, width_px, height_px)?;
         let ray = self.camera.ray_from_ndc(ndc, self.renderer.aspect())?;
@@ -331,6 +341,10 @@ impl App {
         // for failing to tessellate is not on screen, and snapping to a shape
         // nobody can see is indistinguishable from a snap misfiring.
         let solids: Vec<SolidId> = self.solids.iter().map(|entry| entry.solid).collect();
+        match self.session.oneshot() {
+            Some(kinds) => self.acquire.arm_oneshot(kinds),
+            None => self.acquire.clear_oneshot(),
+        }
         self.acquire.point(
             &self.state,
             &solids,

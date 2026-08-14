@@ -327,6 +327,35 @@ impl SnapKind {
             Self::Surface => 7,
         }
     }
+
+    /// The words that arm this kind as a **one-shot override** at a point
+    /// prompt (`TOOL-223`): Rhino's typed osnap vocabulary, in his spelling.
+    ///
+    /// This is the one direction of the pair that is read: `session.rs`
+    /// resolves a typed word through this table, in the order the entries are
+    /// declared here, so a word that is a prefix of another kind's word
+    /// resolves the way Rhino reads it — `quad` means [`SnapKind::Quadrant`],
+    /// and `cen` cannot mean anything else. A future kind joins the table by
+    /// adding its arm, never by editing another kind's: an accepted word is a
+    /// public spelling and is never withdrawn (**D12** — accepting a form is
+    /// backwards-compatible, withdrawing one is not).
+    ///
+    /// `Surface` has no arm on purpose: it is the placement mode the user
+    /// toggles on the snap bar (`TOOL-141`), not a snap the pointer ranks, and
+    /// a one-shot of it would have to survive *past* the pick it armed to be
+    /// useful — the exact sticky semantics this row refuses.
+    pub const fn oneshot_words(self) -> &'static [&'static str] {
+        match self {
+            Self::End => &["end"],
+            Self::Mid => &["mid"],
+            Self::Center => &["cen"],
+            Self::Quadrant => &["quad"],
+            Self::Perpendicular => &["perp"],
+            Self::Tangent => &["tan"],
+            Self::Near => &["near"],
+            Self::Surface => &[],
+        }
+    }
 }
 
 /// Which snap kinds are switched on.
@@ -396,6 +425,23 @@ impl SnapKindSet {
     /// The kinds in this set, in [`SnapKind::ALL`] order.
     pub fn iter(self) -> impl Iterator<Item = SnapKind> {
         SnapKind::ALL.into_iter().filter(move |k| self.contains(*k))
+    }
+
+    /// The kind a typed one-shot word arms, resolved through
+    /// [`SnapKind::oneshot_words`] — `end` arms [`SnapKind::End`], and so on.
+    ///
+    /// Exact and case-insensitive, **never prefix-matched**: `e` means nothing,
+    /// because the prompt's own keywords are prefix-matched and a one-shot
+    /// token that abbreviated both a snap word and a keyword would be
+    /// unresolvable without knowing which the user meant. Requiring the whole
+    /// word is what keeps `end` unambiguous even beside a keyword starting
+    /// with `E`. `None` for a word that arms nothing.
+    pub fn oneshot_kind(word: &str) -> Option<SnapKind> {
+        SnapKind::ALL.into_iter().find(|kind| {
+            kind.oneshot_words()
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(word))
+        })
     }
 }
 
@@ -644,6 +690,17 @@ impl Snapper {
     /// already has a spelling ([`SnapKindSet::EMPTY`]).
     pub fn with_radius_px(self, radius_px: f64) -> Option<Self> {
         (radius_px.is_finite() && radius_px >= 0.0).then_some(Self { radius_px, ..self })
+    }
+
+    /// This snapper capturing `kinds` instead, at the same radius.
+    ///
+    /// The per-query form, for a caller whose *effective* kinds can differ from
+    /// its persistent ones for exactly one query: the typed one-shot override
+    /// (`TOOL-223`) arms `End` for the next pick only, and the pick's snapper
+    /// is the persistent one re-kind'ed through here — the persistent value
+    /// itself is never rebuilt, so the override cannot leak into it.
+    pub const fn with_kinds(self, kinds: SnapKindSet) -> Self {
+        Self { kinds, ..self }
     }
 
     /// The kinds this snapper generates.
@@ -4141,6 +4198,92 @@ mod tests {
         assert_eq!(
             SnapKind::ALL.into_iter().collect::<SnapKindSet>(),
             SnapKindSet::ALL
+        );
+    }
+
+    /// The one-shot vocabulary (`TOOL-223`): every documented word arms exactly
+    /// its kind, case-insensitively, and every kind that has words resolves
+    /// back through them.
+    #[test]
+    fn the_oneshot_words_resolve_to_their_kind() {
+        for (word, kind) in [
+            ("end", SnapKind::End),
+            ("mid", SnapKind::Mid),
+            ("cen", SnapKind::Center),
+            ("quad", SnapKind::Quadrant),
+            ("perp", SnapKind::Perpendicular),
+            ("tan", SnapKind::Tangent),
+            ("near", SnapKind::Near),
+        ] {
+            assert_eq!(SnapKindSet::oneshot_kind(word), Some(kind), "`{word}`");
+            assert_eq!(
+                SnapKindSet::oneshot_kind(&word.to_uppercase()),
+                Some(kind),
+                "case-insensitive: `{}`",
+                word.to_uppercase()
+            );
+            // Round trip: the word the kind advertises is the word that arms it.
+            assert!(kind.oneshot_words().contains(&word), "{kind:?}");
+        }
+    }
+
+    /// `Surface` has no one-shot word: it is the placement mode the snap bar
+    /// toggles (`TOOL-141`), not a snap the pointer ranks, and a one-shot of
+    /// it would have to outlive its pick to be useful — the sticky semantics
+    /// the row refuses.
+    #[test]
+    fn the_surface_kind_has_no_oneshot_word() {
+        assert!(SnapKind::Surface.oneshot_words().is_empty());
+    }
+
+    /// A word that arms nothing — an abbreviation, a near miss, an empty
+    /// string — resolves to `None`. Exact matching is the rule: `e` must not
+    /// arm `End`, because the abbreviation space belongs to the prompt's own
+    /// keywords.
+    #[test]
+    fn a_word_that_arms_nothing_resolves_to_none() {
+        for word in [
+            "", "e", "en", "ends", "m", "mi", "c", "ce", "n", "nea", "quadm",
+        ] {
+            assert_eq!(SnapKindSet::oneshot_kind(word), None, "`{word}`");
+        }
+    }
+
+    /// No two kinds share a word: a typed word arms one kind or none, never a
+    /// choice the session would have to disambiguate.
+    #[test]
+    fn no_two_kinds_share_a_oneshot_word() {
+        let mut seen = Vec::new();
+        for kind in SnapKind::ALL {
+            for word in kind.oneshot_words() {
+                assert!(
+                    !seen.contains(word),
+                    "`{word}` arms two kinds — a typed word must arm one or none"
+                );
+                seen.push(word);
+            }
+        }
+    }
+
+    /// `with_kinds` re-kinds the copy and leaves the original: the per-query
+    /// form the one-shot override rides (`TOOL-223`), so the persistent
+    /// snapper is never rebuilt to arm a pick.
+    #[test]
+    fn with_kinds_rekinds_the_copy_not_the_original() {
+        let persistent = Snapper::new(SnapKindSet::DEFAULT)
+            .with_radius_px(20.0)
+            .expect("finite");
+        let shot = persistent.with_kinds(SnapKindSet::EMPTY.with(SnapKind::End));
+        assert_eq!(shot.kinds(), SnapKindSet::EMPTY.with(SnapKind::End));
+        assert_eq!(
+            shot.radius_px(),
+            persistent.radius_px(),
+            "the radius carries — the override captures at the persistent snapper's own"
+        );
+        assert_eq!(
+            persistent.kinds(),
+            SnapKindSet::DEFAULT,
+            "the persistent value is untouched"
         );
     }
 

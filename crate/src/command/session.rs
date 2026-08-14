@@ -102,6 +102,7 @@ use super::registry::{CommandId, Match, Registry, Resolution};
 use crate::cplane::CPlane;
 use crate::model::georef::MapConversion;
 use crate::model::unit::Unit;
+use crate::snap::SnapKindSet;
 use glam::DVec3;
 use std::fmt;
 
@@ -520,6 +521,14 @@ pub struct PromptState {
     pub command: Option<String>,
     /// The prompt text. Empty when idle — the widget renders its own
     /// `Command:` label rather than having one baked in here.
+    ///
+    /// **An armed one-shot snap override is acknowledged in this string**
+    /// (`TOOL-223`): `end` at a point prompt leaves the message reading
+    /// `End of line [End]`, the way Rhino's own prompt line shows the armed
+    /// osnap. It rides the message rather than a field of its own because the
+    /// `wasm_bindgen` mirror in `wasm_api/mirrors.rs` is an exhaustive struct
+    /// literal owned by another row — a new field here would break that crate,
+    /// and the acknowledgement is a *label*, which the message already is.
     pub message: String,
     /// Keywords the prompt accepts, in declaration order. The clickable chips.
     pub keywords: Vec<String>,
@@ -576,6 +585,20 @@ pub struct Session {
     last_command: Option<CommandId>,
     last_point: Option<DVec3>,
     aim: Option<Aim>,
+    /// The one-shot snap override last armed by a typed word (`TOOL-223`), if
+    /// any. **State, not resolution**: this module *parses* `end` and records
+    /// that `End` is armed; the pointer's `Acquire` owns actually capturing
+    /// with it, and the boundary synchronises the two per pointer event.
+    ///
+    /// Held here, and cleared by exactly the events that end the pick it armed:
+    /// an answered point ([`Session::answer_point`]), a new question
+    /// ([`Session::ask`]), or the command ending ([`Session::finish`] /
+    /// [`Session::cancel`]). Cleared nowhere else — not by a pointer move, a
+    /// refusal, or a second typed word — so the override lives precisely from
+    /// the keystroke to the pick, which is the whole of "next pick only": a
+    /// one-shot that outlived the pick would be a sticky toggle, and this row
+    /// refuses to build one.
+    oneshot: Option<SnapKindSet>,
     message: String,
     candidates: Vec<String>,
     error: Option<String>,
@@ -603,6 +626,7 @@ impl Session {
             last_command: None,
             last_point: None,
             aim: None,
+            oneshot: None,
             message: String::new(),
             candidates: Vec::new(),
             error: None,
@@ -738,6 +762,20 @@ impl Session {
         self.live_aim().map(|aim| aim.direction)
     }
 
+    /// The one-shot snap override armed by a typed word (`TOOL-223`), if any:
+    /// `end` at a point prompt leaves `Some(End)` here until the pick it armed.
+    ///
+    /// **Read, never consumed, by the boundary** (`wasm_api/pointer.rs`): the
+    /// pointer path re-arms its `Acquire` from this on every event, because the
+    /// override's lifetime is *this record's* — from the keystroke to the pick
+    /// — while the `Acquire`'s copy is spent by every single snap query,
+    /// preview included. Re-arming per event is what lets the preview show the
+    /// override on every move and still have it armed for the click; consuming
+    /// here would spend it on the first preview and unarm the pick itself.
+    pub const fn oneshot(&self) -> Option<SnapKindSet> {
+        self.oneshot
+    }
+
     /// The command that ran most recently, whether it completed or was cancelled.
     /// Enter on an empty prompt repeats it.
     pub const fn last_command(&self) -> Option<CommandId> {
@@ -785,10 +823,16 @@ impl Session {
     ///
     /// `false`, and nothing happens, when no command is running: a prompt with
     /// no command behind it would be a mode the user cannot leave.
+    ///
+    /// **A new question retires a pending one-shot override** (`TOOL-223`):
+    /// the pick the override armed is the one this question replaces, so the
+    /// persistent set answers the next one. Rhino's rule — a one-shot covers
+    /// exactly one pick.
     pub fn ask(&mut self, prompt: Prompt) -> bool {
         let Some(active) = self.active.as_mut() else {
             return false;
         };
+        self.oneshot = None;
         self.message = prompt.message().to_string();
         active.prompt = Some(prompt);
         self.error = None;
@@ -814,6 +858,7 @@ impl Session {
     /// "one record per completed command" in one place and keeps the `Document`
     /// out of `Session`, which is what makes this module testable without a model.
     pub fn finish(&mut self) -> Reply {
+        self.oneshot = None;
         match self.active.take() {
             Some(active) => {
                 self.reset_prompt();
@@ -827,7 +872,13 @@ impl Session {
     ///
     /// The command stays [`Session::last_command`], so Enter re-runs it: a
     /// cancelled command is still the one you just tried to use.
+    ///
+    /// Escape also retires a pending one-shot override (`TOOL-223`): the pick
+    /// it armed is being abandoned, so nothing stays armed waiting to fire on
+    /// the next command's first pick — a shot that survived a cancel would be
+    /// exactly the sticky state this row exists to prevent.
     pub fn cancel(&mut self) -> Reply {
+        self.oneshot = None;
         match self.active.take() {
             Some(active) => {
                 self.reset_prompt();
@@ -848,6 +899,14 @@ impl Session {
     }
 
     /// Everything the widget needs, snapshotted.
+    ///
+    /// **An armed one-shot override is acknowledged in the message**
+    /// (`TOOL-223`): `end` at a point prompt leaves it reading
+    /// `End of line [End]`, the way Rhino's own prompt line shows the armed
+    /// osnap — an armed override the user cannot see would read as a snap
+    /// misfiring when the pick captures nothing else. The suffix is composed
+    /// here rather than stored, so it can never drift from the record it
+    /// acknowledges: cleared record, plain message, automatically.
     pub fn prompt_state(&self) -> PromptState {
         let prompt = self
             .active
@@ -859,12 +918,22 @@ impl Session {
                 .active_command()
                 .and_then(|id| self.registry.get(id))
                 .map(|spec| spec.name().to_string()),
-            message: self.message.clone(),
+            message: self.acknowledged_message(),
             keywords: prompt.map(|p| p.keywords().to_vec()).unwrap_or_default(),
             default_keyword: prompt.and_then(Prompt::default_keyword).map(str::to_string),
             candidates: self.candidates.clone(),
             error: self.error.clone(),
         }
+    }
+
+    /// The message as the widget shows it: the prompt text, with the armed
+    /// one-shot override's kinds in brackets when one is armed (`TOOL-223`).
+    fn acknowledged_message(&self) -> String {
+        let Some(kinds) = self.oneshot else {
+            return self.message.clone();
+        };
+        let names: Vec<&str> = kinds.iter().map(|kind| kind.oneshot_words()[0]).collect();
+        format!("{} [{}]", self.message, names.join("+"))
     }
 
     fn input(&mut self, text: &str) -> Reply {
@@ -976,13 +1045,19 @@ impl Session {
     }
 
     /// Resolve a typed word against the pending prompt's keywords.
+    ///
+    /// **At a point prompt, a word the keywords do not claim is tried as a
+    /// one-shot snap override first** (`TOOL-223`): `end` arms `End` for the
+    /// next pick and is answered with [`Reply::Noop`] — the prompt is *not*
+    /// consumed, because the override answers nothing; it shapes the pick the
+    /// prompt is still waiting for. The keywords win ties by checking first:
+    /// a prompt whose own keyword is `end` answers the keyword, exactly as
+    /// Rhino's one-shots lose to a prompt's explicit options. A word that is
+    /// neither still errors as before.
     fn answer_keyword(&mut self, token: &str, expect: Expect) -> Reply {
         let keywords = self.pending_keywords();
         if keywords.is_empty() {
-            return self.reject(SessionError::Unexpected {
-                expected: expect,
-                text: token.to_string(),
-            });
+            return self.answer_word(token, expect);
         }
         match super::registry::match_prefix(token, &keywords) {
             Match::Unique(index) => self.answer(Answer::Keyword(keywords[index].clone())),
@@ -992,9 +1067,41 @@ impl Session {
                 self.candidates = candidates.clone();
                 self.reject(SessionError::AmbiguousKeyword { candidates })
             }
-            Match::Unknown => self.reject(SessionError::UnknownKeyword {
+            // Not a keyword: still maybe a one-shot override.
+            Match::Unknown => self.answer_word(token, expect),
+        }
+    }
+
+    /// A word that is none of the prompt's keywords: a one-shot snap override
+    /// at a point prompt (`TOOL-223`), an error anywhere else.
+    ///
+    /// **The override can only be armed at a point prompt, and that is the
+    /// semantics, not a limitation.** A one-shot shapes a *pick*; typed input
+    /// is a resolution the snapper never sees, so arming at a number or
+    /// keyword prompt would record a shot no pick could ever spend — a shot
+    /// that then fired on the *next* point prompt's first pick, commands
+    /// later, is exactly the sticky behaviour this row refuses. Refused there
+    /// with [`SessionError::Unexpected`], like any other wrong-shaped word.
+    fn answer_word(&mut self, token: &str, expect: Expect) -> Reply {
+        if expect == Expect::Point {
+            if let Some(kind) = SnapKindSet::oneshot_kind(token) {
+                self.oneshot = Some(SnapKindSet::EMPTY.with(kind));
+                // Acknowledged, not answered: the prompt still waits for the
+                // point the override shapes. `Noop` leaves the mode untouched
+                // and the error clear, and `prompt_state` shows the armed
+                // kinds in the message until the pick.
+                return Reply::Noop;
+            }
+        }
+        if self.pending_keywords().is_empty() {
+            self.reject(SessionError::Unexpected {
+                expected: expect,
+                text: token.to_string(),
+            })
+        } else {
+            self.reject(SessionError::UnknownKeyword {
                 token: token.to_string(),
-            }),
+            })
         }
     }
 
@@ -1280,6 +1387,12 @@ impl Session {
 
     fn answer_point(&mut self, point: DVec3) -> Reply {
         self.last_point = Some(point);
+        // The pick the override armed just happened (`TOOL-223`): the shot is
+        // spent and the persistent set answers whatever comes next. Cleared
+        // here rather than at the pointer, so a pick that *refused* to resolve
+        // (a kernel refusal reaching the tool) still spends it — the user
+        // aimed and clicked, and the miss is not a second shot.
+        self.oneshot = None;
         self.answer(Answer::Point(point))
     }
 
@@ -2530,6 +2643,226 @@ mod tests {
         let state = session.prompt_state();
         assert_eq!(state, PromptState::default());
         assert!(state.message.is_empty());
+    }
+
+    // -- one-shot snap overrides at point prompts (`TOOL-223`) ---------------
+
+    /// **The row, at the session layer.** `end` at a point prompt arms `End`
+    /// for the next pick and answers `Noop` — the prompt is not consumed,
+    /// because the override shapes the pick it is still waiting for. The
+    /// message acknowledges the armed override, and answering the point
+    /// restores the un-annotated message.
+    #[test]
+    fn a_typed_oneshot_arms_the_kind_for_the_next_pick_only() {
+        let mut session = session();
+        awaiting_point(&mut session);
+
+        assert_eq!(
+            input(&mut session, "end"),
+            Reply::Noop,
+            "armed, not answered"
+        );
+        assert_eq!(
+            session.mode(),
+            Mode::AwaitingPoint,
+            "still waiting for the point"
+        );
+        assert_eq!(
+            session.oneshot(),
+            Some(crate::snap::SnapKindSet::EMPTY.with(crate::snap::SnapKind::End)),
+        );
+        assert_eq!(
+            session.prompt_state().message,
+            "Start of line [end]",
+            "the prompt acknowledges the armed override"
+        );
+
+        session.ask(Prompt::point("End of line"));
+        answered_point(&mut session, "1,2,3");
+        assert_eq!(session.oneshot(), None, "the pick spent it");
+        assert_eq!(
+            session.prompt_state().message,
+            "End of line",
+            "and the annotation is gone — the plain prompt text is what remains"
+        );
+    }
+
+    /// Every documented word arms its kind, case-insensitively.
+    #[test]
+    fn the_documented_set_arms_its_kind() {
+        use crate::snap::SnapKind;
+        for (word, kind) in [
+            ("end", SnapKind::End),
+            ("mid", SnapKind::Mid),
+            ("cen", SnapKind::Center),
+            ("quad", SnapKind::Quadrant),
+            ("perp", SnapKind::Perpendicular),
+            ("tan", SnapKind::Tangent),
+            ("near", SnapKind::Near),
+            ("END", SnapKind::End),
+            ("Mid", SnapKind::Mid),
+        ] {
+            let mut session = session();
+            awaiting_point(&mut session);
+            assert_eq!(input(&mut session, word), Reply::Noop, "`{word}`");
+            assert_eq!(
+                session.oneshot(),
+                Some(crate::snap::SnapKindSet::EMPTY.with(kind)),
+                "`{word}`"
+            );
+        }
+    }
+
+    /// A keyword of the prompt beats a one-shot word: with `End` a keyword of
+    /// the running prompt, typing `end` answers the keyword — Rhino's rule
+    /// that a prompt's own options outrank the one-shots.
+    #[test]
+    fn a_prompt_keyword_outranks_the_oneshot_word() {
+        let mut session = session();
+        assert!(matches!(input(&mut session, "Line"), Reply::Started(_)));
+        session.ask(Prompt::point("Next point").keyword("End"));
+        assert_eq!(
+            input(&mut session, "end"),
+            Reply::Answered(Answer::Keyword("End".to_string())),
+        );
+        assert_eq!(session.oneshot(), None, "nothing armed");
+    }
+
+    /// A prefix of a one-shot word is not one: `e` arms nothing, because the
+    /// word vocabulary is exact — the abbreviation space belongs to the
+    /// prompt's keywords, and a token that abbreviated both would be
+    /// unresolvable.
+    #[test]
+    fn a_prefix_of_a_oneshot_word_arms_nothing() {
+        let mut session = session();
+        awaiting_point(&mut session);
+        assert_eq!(
+            input(&mut session, "e"),
+            Reply::Rejected(SessionError::Unexpected {
+                expected: Expect::Point,
+                text: "e".to_string()
+            }),
+        );
+        assert_eq!(session.oneshot(), None);
+    }
+
+    /// **The override can only be armed at a point prompt** — a number or
+    /// keyword prompt resolves through no snapper, so a shot armed there
+    /// would wait to fire on a later command's first pick: the sticky state
+    /// this row refuses. Refused with the same error any wrong-shaped word
+    /// gets, and the prompt survives.
+    #[test]
+    fn a_oneshot_word_off_a_point_prompt_is_refused() {
+        let mut session = session();
+        assert!(matches!(input(&mut session, "Line"), Reply::Started(_)));
+        session.ask(Prompt::number("Height"));
+        assert_eq!(
+            input(&mut session, "end"),
+            Reply::Rejected(SessionError::Unexpected {
+                expected: Expect::Number,
+                text: "end".to_string()
+            }),
+        );
+        assert_eq!(session.oneshot(), None);
+        assert_eq!(session.mode(), Mode::AwaitingNumber, "the prompt survives");
+
+        session.ask(Prompt::new("Continue", Expect::Keyword).keyword("Yes"));
+        assert_eq!(
+            input(&mut session, "near"),
+            Reply::Rejected(SessionError::UnknownKeyword {
+                token: "near".to_string()
+            }),
+        );
+        assert_eq!(session.oneshot(), None);
+    }
+
+    /// A second word re-arms: `end` then `mid` arms `Mid`, not both — one
+    /// shot, one kind, the latest word being the one the user means now.
+    #[test]
+    fn a_second_oneshot_word_replaces_the_first() {
+        use crate::snap::{SnapKind, SnapKindSet};
+        let mut session = session();
+        awaiting_point(&mut session);
+        input(&mut session, "end");
+        input(&mut session, "mid");
+        assert_eq!(
+            session.oneshot(),
+            Some(SnapKindSet::EMPTY.with(SnapKind::Mid)),
+            "the latest word is the armed one",
+        );
+        assert_eq!(session.prompt_state().message, "Start of line [mid]");
+    }
+
+    /// A refused input does not touch the armed override: `end` then garbage
+    /// leaves `End` armed, the prompt still asking.
+    #[test]
+    fn a_rejection_leaves_the_armed_oneshot_alone() {
+        use crate::snap::{SnapKind, SnapKindSet};
+        let mut session = session();
+        awaiting_point(&mut session);
+        input(&mut session, "end");
+        input(&mut session, "1,,2");
+        assert_eq!(
+            session.oneshot(),
+            Some(SnapKindSet::EMPTY.with(SnapKind::End)),
+            "a bad coordinate is not the pick the shot armed"
+        );
+    }
+
+    /// Escape retires the override with the command: a shot that survived a
+    /// cancel would fire on the *next* command's first pick, commands later —
+    /// the sticky behaviour the row refuses.
+    #[test]
+    fn escape_cancels_the_override_with_the_command() {
+        let mut session = session();
+        awaiting_point(&mut session);
+        input(&mut session, "end");
+        session.handle(CommandEvent::Key(Key::Escape));
+        assert_eq!(session.oneshot(), None);
+    }
+
+    /// Finishing the command without picking retires it too: Enter at a
+    /// default-less prompt completes the command, and nothing may stay armed
+    /// past it.
+    #[test]
+    fn finishing_the_command_retires_the_override() {
+        let mut session = session();
+        awaiting_point(&mut session);
+        input(&mut session, "end");
+        assert!(matches!(input(&mut session, ""), Reply::Completed(_)));
+        assert_eq!(session.oneshot(), None);
+    }
+
+    /// Re-asking retires it: the pick the override armed is the one the new
+    /// question replaces.
+    #[test]
+    fn a_new_question_retires_the_override() {
+        let mut session = session();
+        awaiting_point(&mut session);
+        input(&mut session, "end");
+        session.ask(Prompt::point("A different question"));
+        assert_eq!(session.oneshot(), None);
+        assert_eq!(session.prompt_state().message, "A different question");
+    }
+
+    /// The whole flow the boundary wires: `end` arms, the pointer's Acquire
+    /// is re-armed from `Session::oneshot` on every event (so the preview
+    /// shows the override on every move), and the pick's `Answer::Point`
+    /// spends the session's record.
+    #[test]
+    fn the_session_record_lives_from_the_keystroke_to_the_pick() {
+        use crate::snap::{SnapKind, SnapKindSet};
+        let armed_set = SnapKindSet::EMPTY.with(SnapKind::End);
+        let mut session = session();
+        awaiting_point(&mut session);
+        input(&mut session, "end");
+        // Any number of reads — the preview's re-arms — spend nothing.
+        for _ in 0..3 {
+            assert_eq!(session.oneshot(), Some(armed_set));
+        }
+        // A click answers the prompt, and the record goes with the pick.
+        answered_point(&mut session, "2,2,0");
+        assert_eq!(session.oneshot(), None);
     }
 
     // -- a whole command, end to end ---------------------------------------

@@ -63,7 +63,7 @@
 //! bare `DVec3`. SmartTrack (the Phase 3 stretch) arrives as a second source of
 //! `reference`, which is already a parameter here and not a field.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use glam::{DVec2, DVec3};
 
@@ -182,6 +182,10 @@ impl Acquired {
 ///   `PartialEq` makes the same call about its revision, for the same reason.
 #[derive(Debug)]
 pub struct Acquire {
+    /// The persistent snapper — what the snap bar toggles. **Never carries a
+    /// one-shot override**: [`Acquire::snap`] applies the override to a
+    /// per-query copy, so an armed one-shot cannot leak into the persistent
+    /// value however the query ends.
     snapper: Snapper,
     constraints: Constraints,
     /// The capture radius, in screen (CSS) pixels. The one stored value the
@@ -190,6 +194,22 @@ pub struct Acquire {
     /// Device pixels per screen pixel, as last told to
     /// [`Acquire::set_device_pixel_ratio`]. 1.0 until the boundary reports one.
     device_pixel_ratio: f64,
+    /// The one-shot override (`TOOL-223`): the kinds armed for the **next snap
+    /// query only**, in place of the persistent set. Empty in the steady state.
+    ///
+    /// Held here rather than on the `Snapper` for the same reason the persistent
+    /// kinds are a rebuild input: the `Snapper` is copied out per query and
+    /// answers "what is armed right now", while the override is *pending* state
+    /// that must survive between the keystroke that arms it and the pointer
+    /// move that spends it. It rides the same rebuild as the persistent kinds
+    /// so the scaled radius survives an arm exactly as it survives a toggle.
+    ///
+    /// Behind a [`Cell`] so [`Acquire::point`] and [`Acquire::snap`] keep taking
+    /// `&self`: spending the override is a one-bit mutation, exactly the shape
+    /// `Cell` exists for, and making the whole query `&mut` to clear it would
+    /// spread this row into the boundary's `acquire_at` signature and every
+    /// test's `let acquire` — files this row does not own.
+    oneshot: Cell<SnapKindSet>,
     /// The memo, not a setting — see the type docs above. Dropped and refilled
     /// by the topology's own revision stamp, so nothing here has to remember to
     /// invalidate it.
@@ -203,28 +223,37 @@ impl Default for Acquire {
             constraints: Constraints::default(),
             radius_screen_px: Snapper::DEFAULT_RADIUS_PX,
             device_pixel_ratio: 1.0,
+            oneshot: Cell::new(SnapKindSet::EMPTY),
             bounds: RefCell::new(ShellBoundsCache::new()),
         }
     }
 }
 
 /// The settings, and only the settings: see the type docs on why the memo is not
-/// part of the value.
+/// part of the value. The one-shot override **is** a setting — two `Acquire`s
+/// armed for a different next pick are not armed the same way.
 impl PartialEq for Acquire {
     fn eq(&self, other: &Self) -> bool {
         self.snapper == other.snapper
             && self.constraints == other.constraints
             && self.radius_screen_px == other.radius_screen_px
             && self.device_pixel_ratio == other.device_pixel_ratio
+            && self.oneshot == other.oneshot
     }
 }
 
-/// A clone is the same settings with an **empty** memo.
+/// A clone is the same settings with an **empty** memo and **no pending
+/// one-shot**.
 ///
 /// Hand-written for that: a copied `Acquire` is about to be used against some
 /// other caller's topology, and carrying boxes derived from this one's would be
 /// betting that a revision number means the same thing in both (it does not —
-/// `Topology::topology_revision` says so). Refilling costs one query.
+/// `Topology::topology_revision` says so). Refilling costs one query. The
+/// one-shot override is dropped for the same family of reason: it is the
+/// *pointer interaction's* pending state, not a setting — a clone taken while
+/// `end` is armed is a copy of how the user has snapping configured, and the
+/// pick the override was armed for belongs to this one's pointer, not the
+/// copy's.
 impl Clone for Acquire {
     fn clone(&self) -> Self {
         Self {
@@ -232,6 +261,7 @@ impl Clone for Acquire {
             constraints: self.constraints,
             radius_screen_px: self.radius_screen_px,
             device_pixel_ratio: self.device_pixel_ratio,
+            oneshot: Cell::new(SnapKindSet::EMPTY),
             bounds: RefCell::new(ShellBoundsCache::new()),
         }
     }
@@ -245,7 +275,14 @@ impl Acquire {
         Self::default()
     }
 
-    /// Which snap kinds are armed.
+    /// Which snap kinds are armed **persistently** — the snap bar's set.
+    ///
+    /// Deliberately *not* the effective set while a one-shot override is
+    /// pending: the chrome reads this to draw the snap bar's toggles, and a
+    /// one-shot must not light up a persistent toggle the user never clicked
+    /// (`TOOL-223`'s "does not change the persistent SnapBar set or its
+    /// chrome"). What a query captures with is decided inside
+    /// [`Acquire::snap`], per query, and is never exposed.
     pub const fn snap_kinds(&self) -> SnapKindSet {
         self.snapper.kinds()
     }
@@ -258,8 +295,47 @@ impl Acquire {
     /// to be a bare `Snapper::new(kinds)`, which would have silently reset a
     /// HiDPI radius to its unscaled default the first time the user clicked the
     /// snap bar.
+    ///
+    /// The persistent set, and only it: a pending one-shot override
+    /// ([`Acquire::arm_oneshot`]) is untouched, because the two are independent
+    /// settings — arming `End` for the next pick and then clicking the snap
+    /// bar must not silently cancel the pick the user just asked for.
     pub fn set_snap_kinds(&mut self, kinds: SnapKindSet) {
         self.snapper = Self::scaled_snapper(kinds, self.radius_screen_px, self.device_pixel_ratio);
+    }
+
+    /// The pending one-shot override, if one is armed: what
+    /// [`Acquire::arm_oneshot`] last recorded, before any query has spent it.
+    /// The prompt acknowledges the armed override from this.
+    pub fn oneshot(&self) -> SnapKindSet {
+        self.oneshot.get()
+    }
+
+    /// Arm `kinds` for the **next snap query only** (`TOOL-223`): the typed
+    /// one-shot override.
+    ///
+    /// Nothing is rebuilt: the persistent [`Snapper`] keeps the persistent
+    /// kinds, and [`Acquire::snap`] applies the override to a per-query *copy*
+    /// of it ([`Snapper::with_kinds`]), so the scaled radius carries and the
+    /// persistent value cannot be leaked into. `SnapKindSet::EMPTY` arms
+    /// nothing and is refused — "no snap for one pick" is not an input this
+    /// row accepts, exactly the spelling [`SnapKindSet::EMPTY`] already gives
+    /// snapping-off as a persistent state.
+    pub fn arm_oneshot(&mut self, kinds: SnapKindSet) {
+        if kinds.is_empty() {
+            return;
+        }
+        self.oneshot.set(kinds);
+    }
+
+    /// Cancel a pending one-shot without spending it: the user typed `end`,
+    /// then thought better of it. The persistent set resumes at once.
+    ///
+    /// Distinct from letting the next query spend it: a cancelled override
+    /// never captures anything, so an Escape or a re-ask leaves no armed kind
+    /// waiting to fire on a pick it was not meant for.
+    pub fn clear_oneshot(&mut self) {
+        self.oneshot.set(SnapKindSet::EMPTY);
     }
 
     /// The capture radius setting, in screen (CSS) pixels.
@@ -346,6 +422,12 @@ impl Acquire {
     /// the plane behind the camera). That is a real state — the pointer is above
     /// the horizon — and it is reported rather than substituted, because any
     /// substitute would be a point the user did not indicate.
+    ///
+    /// **A pending one-shot override is spent by this call** (`TOOL-223`),
+    /// through [`Acquire::snap`] below: the override captures for exactly one
+    /// query, and whether that query hits or misses the persistent set resumes
+    /// — `end` arms `End` for the pick being aimed at, never for the one after
+    /// it.
     pub fn point(
         &self,
         state: &Snapshot,
@@ -419,6 +501,19 @@ impl Acquire {
     /// rebuilt for every move. The hit is the one [`Snapper::snap`] returns; the
     /// cache changes only what is walked to reject a shell the pointer is
     /// nowhere near.
+    ///
+    /// **A pending one-shot override is spent here, hit or miss** (`TOOL-223`).
+    /// Spent at the *top* of the query rather than after a hit, for Rhino's
+    /// reason: the override answers "what does the next pick capture", and a
+    /// miss is still that pick — the user aimed at an endpoint that was not
+    /// there, and the persistent set must be what the *following* move sees,
+    /// not a stale `End` waiting to fire on a pick it was not meant for. The
+    /// miss itself (a CPlane point, or nothing) is reported exactly as before.
+    ///
+    /// The override rides a per-query **copy** of the persistent snapper
+    /// ([`Snapper::with_kinds`]): the persistent value is never rebuilt, so the
+    /// capture radius scaling carries into the override unchanged and the
+    /// armed set cannot leak into the snap bar's, however the query ends.
     pub fn snap(
         &self,
         state: &Snapshot,
@@ -427,7 +522,17 @@ impl Acquire {
         reference: Option<DVec3>,
         tol: &Tolerance,
     ) -> Option<SnapHit> {
-        if self.snapper.kinds().is_empty() {
+        // Take, not read: the override is spent by this query. **Not
+        // `Cell::take`** — `SnapKindSet`'s `Default` is `DEFAULT`, and `take`
+        // would leave the *default set* armed where the steady state wants
+        // `EMPTY`: the query after a one-shot would capture everything the
+        // default does, forever.
+        let oneshot = self.oneshot.replace(SnapKindSet::EMPTY);
+        let snapper = match oneshot.is_empty() {
+            true => self.snapper,
+            false => self.snapper.with_kinds(oneshot),
+        };
+        if snapper.kinds().is_empty() {
             return None;
         }
         let shells: Vec<_> = solids
@@ -435,7 +540,7 @@ impl Acquire {
             .filter_map(|&solid| state.topology.solid(solid))
             .flat_map(|solid| solid.shells().collect::<Vec<_>>())
             .collect();
-        self.snapper.snap_cached(
+        snapper.snap_cached(
             &state.topology,
             &shells,
             state.document.curves(),
@@ -1215,6 +1320,164 @@ mod tests {
 
         assert!(!acquired.is_snapped());
         assert_ne!(acquired.point(), corner);
+    }
+
+    // -- the one-shot override (`TOOL-223`): armed, consumed, restored --------
+
+    /// **The row.** With `End` disarmed persistently, a pointer over the box
+    /// corner falls through to the CPlane; arming the one-shot makes exactly
+    /// the next query capture that corner — and the query after it falls
+    /// through again, because the persistent set resumed. The three states
+    /// the brief names: armed, consumed, restored.
+    #[test]
+    fn a_one_shot_captures_once_and_the_persistent_set_resumes() {
+        let (state, solids) = box_topology();
+        let corner = DVec3::new(4.0, 4.0, 3.0);
+        let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
+        let ray = ray_at(&camera, corner, DVec2::ZERO);
+
+        // Persistent set: Mid only. The corner offers nothing it captures.
+        let mut acquire = Acquire::new();
+        acquire.set_snap_kinds(SnapKindSet::EMPTY.with(SnapKind::Mid));
+        let aim = |acquire: &Acquire| {
+            acquire.point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+        };
+        assert!(
+            !aim(&acquire)
+                .expect("the ray meets the CPlane")
+                .is_snapped(),
+            "with End disarmed, a corner is not a snap"
+        );
+
+        acquire.arm_oneshot(SnapKindSet::EMPTY.with(SnapKind::End));
+        assert_eq!(acquire.oneshot(), SnapKindSet::EMPTY.with(SnapKind::End));
+
+        let shot = aim(&acquire).expect("the pointer is over the model");
+        assert_eq!(shot.point(), corner, "the one pick the shot armed");
+        assert_eq!(
+            shot.snap().map(|hit| hit.kind()),
+            Some(SnapKind::End),
+            "captured as an End, exactly"
+        );
+        // Consumed by that query: the next one sees the persistent set again.
+        assert_eq!(acquire.oneshot(), SnapKindSet::EMPTY);
+        assert!(
+            !aim(&acquire)
+                .expect("the ray meets the CPlane")
+                .is_snapped(),
+            "the persistent set resumed — the second pick is no End"
+        );
+        // And the snap bar's own set was never touched.
+        assert_eq!(
+            acquire.snap_kinds(),
+            SnapKindSet::EMPTY.with(SnapKind::Mid),
+            "the persistent set is what it was"
+        );
+    }
+
+    /// A miss spends the shot too. Rhino's rule: the override is the next
+    /// *pick*, and aiming at an endpoint that is not there is still that pick
+    /// — a shot that waited for a hit would fire on a later, unintended one.
+    #[test]
+    fn a_one_shot_is_spent_on_a_miss() {
+        let (state, solids) = box_topology();
+        let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
+        // Aimed at open sky near the model: nothing in snap range of anything.
+        let ray = ray_at(&camera, DVec3::new(-30.0, -8.0, 0.0), DVec2::ZERO);
+
+        let mut acquire = Acquire::new();
+        acquire.arm_oneshot(SnapKindSet::EMPTY.with(SnapKind::End));
+
+        let missed = acquire
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the ray still meets the CPlane");
+        assert!(!missed.is_snapped(), "nothing was there to snap to");
+        assert_eq!(
+            acquire.oneshot(),
+            SnapKindSet::EMPTY,
+            "and the shot is spent — not waiting to fire later"
+        );
+    }
+
+    /// The override captures at the persistent snapper's own radius, HiDPI
+    /// scaling included: it rides a per-query copy of that snapper, so the
+    /// device-px radius `3.9` measured is the radius it captures with.
+    #[test]
+    fn a_one_shot_captures_at_the_scaled_radius() {
+        let (state, solids) = box_topology();
+        let corner = DVec3::new(4.0, 4.0, 3.0);
+        let camera = camera_on(DVec3::new(2.0, 2.0, 1.5));
+        // 15 device px off the corner: outside the 10 px default at ratio 1,
+        // inside it at ratio 2 (`3.9`'s measured case).
+        let ray = ray_at(&camera, corner, DVec2::new(15.0, 0.0));
+
+        let mut acquire = Acquire::new();
+        acquire.set_snap_kinds(SnapKindSet::EMPTY.with(SnapKind::Mid));
+        acquire.set_device_pixel_ratio(2.0);
+        acquire.arm_oneshot(SnapKindSet::EMPTY.with(SnapKind::End));
+
+        let shot = acquire
+            .point(
+                &state,
+                &solids,
+                &view(&ray, &camera),
+                &CPlane::world(),
+                None,
+                &tol(),
+            )
+            .expect("the pointer is over the model");
+        assert_eq!(shot.point(), corner, "the 2x radius captured it");
+        assert_eq!(acquire.device_pixel_ratio(), 2.0, "the ratio survives");
+    }
+
+    /// A one-shot override **is** part of what makes two `Acquire`s equal:
+    /// armed for a different next pick is armed differently. A clone, though,
+    /// is the *settings* and not the pending pick — the same rule the memo
+    /// follows, and for the same reason: the pick belongs to this one's
+    /// pointer, not the copy's.
+    #[test]
+    fn the_oneshot_is_a_setting_and_a_clone_leaves_it_behind() {
+        let mut armed = Acquire::new();
+        armed.arm_oneshot(SnapKindSet::EMPTY.with(SnapKind::End));
+        assert_ne!(armed, Acquire::new(), "armed for a different next pick");
+
+        let copy = armed.clone();
+        assert_eq!(
+            copy.oneshot(),
+            SnapKindSet::EMPTY,
+            "a clone is the settings, not the pending pick"
+        );
+        assert_eq!(copy, Acquire::new());
+    }
+
+    /// `EMPTY` arms nothing: "no snap for one pick" is not an input this row
+    /// accepts, exactly as [`SnapKindSet::EMPTY`] spells snapping-off only as
+    /// a persistent state. Refusing it leaves a previous override armed rather
+    /// than silently replacing it with nothing.
+    #[test]
+    fn an_empty_oneshot_arms_nothing() {
+        let mut acquire = Acquire::new();
+        acquire.arm_oneshot(SnapKindSet::EMPTY.with(SnapKind::End));
+        acquire.arm_oneshot(SnapKindSet::EMPTY);
+        assert_eq!(
+            acquire.oneshot(),
+            SnapKindSet::EMPTY.with(SnapKind::End),
+            "the empty arm was refused, the End arm stands"
+        );
     }
 
     /// A ray that runs along the construction plane meets it everywhere or

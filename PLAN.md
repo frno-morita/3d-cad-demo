@@ -2699,6 +2699,41 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       tiled import applies the same threshold to the whole rather than
       re-litigating it per tile.
 
+- [x] `TOOL-223` — typed one-shot osnap overrides at point prompts:
+      `end`/`mid`/`cen`/`quad`/`perp`/`tan`/`near` arm that `SnapKind` for the
+      **next pick only**. **Done 2026-08-14**
+      (`keogram.20260814-212939-428`). Three parts, one per owned file.
+      **Vocabulary** (`crate/src/snap.rs#fn oneshot_kind`): each `SnapKind`
+      advertises its Rhino-spelled words via
+      `crate/src/snap.rs#fn oneshot_words`, resolved exact-and-case-insensitive
+      (never prefix-matched — the abbreviation space belongs to the prompt's
+      own keywords); `Surface` has none (it is `TOOL-141`'s placement toggle,
+      and a one-shot of it would have to outlive its pick — the sticky
+      semantics refused). `Snapper::with_kinds` is the per-query re-kind the
+      override rides. **Capture** (`crate/src/command/acquire.rs`): the
+      override is a `Cell<SnapKindSet>` on `Acquire`, armed by
+      `arm_oneshot`, spent by `Acquire::snap` on **every** query — hit or
+      miss, because a miss is still the pick the user aimed. It rides a
+      per-query *copy* of the persistent snapper (`with_kinds`), so the
+      persistent set and its `3.9`-scaled radius are never rebuilt and cannot
+      be leaked into. **Resolution** (`crate/src/command/session.rs`):
+      `answer_keyword` tries a word the prompt's keywords reject as a
+      one-shot, at a **point prompt only** — a number or keyword prompt
+      resolves through no snapper, so a shot armed there would wait to fire
+      on a later command's first pick. Armed words answer `Noop` (the prompt
+      is not consumed — the override shapes the pick it still waits for) and
+      the message reads `Start of line [end]`; the record clears on the
+      answered point, a re-ask, or Escape/Enter. The boundary wire is in
+      `wasm_api/pointer.rs#fn acquire_at` (done-row-owned, no live claim):
+      the session's record is re-armed into `Acquire` on **every** pointer
+      event, so the preview shows the override on every move and the click
+      still finds it armed. Tests pin armed/consumed/restored at both layers;
+      `pnpm test:core` 1868 passed. `done` was `--force`d past 21 citation
+      findings that are all in `PLAN.d/TOOL-205..211.md` (other sessions'
+      briefs carrying line-number citations); this row's files cite nothing
+      stale. D12 room: the per-pick arming is the seam for typed point
+      filters (Rhino's `.x`/`.xy` family).
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

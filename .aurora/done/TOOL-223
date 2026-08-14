@@ -1,0 +1,5 @@
+owner: keogram.20260814-212939-428
+finished: 2026-08-14T21:52:29Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: the 21 citation findings are all in PLAN.d/TOOL-205.md through PLAN.d/TOOL-211.md -- briefs filed by other sessions today carrying line-number citations; my row's files and brief are clean (check_citations names nothing of TOOL-223)
