@@ -28,18 +28,27 @@ import type { Plugin } from "@opencode-ai/plugin"
 //
 // 4. A session RESUME (`opencode -s <id>` / `--continue`) is silent on the
 //    event bus: the TUI loads the continued session's history with plain
-//    HTTP fetches and publishes nothing when it navigates to it (measured
-//    2026-08-14, and IDEA-248's verification). So no bus-activity guard can
-//    ever see a resume in time — and an append+submit fired during the blind
-//    window before the TUI confirms its state lands in the RESUMED
-//    conversation as an LLM turn (measured: injected ~2.2 s, processed as a
-//    turn ~3.4 s into the resume). The distinguisher that IS sound: resuming
-//    a session bumps its `time.updated` to the moment of the resume
-//    (measured 2026-08-14: a session resumed at 23:56 listed as updated
-//    23:56), so a session that is BOTH populated AND updated within the last
-//    few seconds is a live resume — whereas a fresh `opencode .` in a project
-//    with history has a newest session whose `time.updated` is minutes-to-
-//    days old. The gate below stands down exactly on that signal.
+//    HTTP fetches and publishes nothing when it navigates to it (verified
+//    2026-08-14: no bus event, no `time.updated` bump from navigation, no
+//    displayed-session getter — the CLI `-s` path calls the TUI's local
+//    navigate() directly). So the plugin fundamentally cannot distinguish "TUI
+//    showing a resumed populated session" from "TUI showing a fresh home
+//    screen in a project that has history". An append+submit fired during
+//    the blind window lands in the RESUMED conversation as an LLM turn
+//    (measured: injected ~2.2 s, processed as a turn ~3.4 s into the resume).
+//    The soundest gate available without that signal is a startup history
+//    query over the session list, combining the two facts that DO
+//    separate the common cases: a resume displays a populated session, and —
+//    in the dominant resume-after-crash / resume-of-recent-work case — that
+//    session's `time.updated` is recent. So the trigger stands down when the
+//    newest session here is BOTH populated AND updated within
+//    RESUME_FRESH_MS. A fresh `opencode .` the next morning has a newest
+//    session whose `time.updated` is hours-to-days old, so the menu still
+//    fires. The residue the API gap cannot cover: resuming a session last
+//    touched long ago, and a fresh start immediately after heavy activity in
+//    the same project — both are documented, the typed path (run-mode.md)
+//    covers them, and if opencode later exposes a session-resume/selected
+//    event or a displayed-session getter this gate should be replaced by it.
 //
 // Degradation: headless modes (`opencode run`, `opencode serve`) have no TUI;
 // the cycle drains and logs a warning. `opencode run <prompt>` submits
@@ -63,7 +72,7 @@ const EFFECT_POLL_MS = 250
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-export const RunModeMenu: Plugin = async ({ client, directory }) => {
+export const RunModeMenu: Plugin = async ({ client }) => {
   const log = (level: "info" | "warn", message: string) =>
     client.app.log({ body: { service: "run-mode-menu", level, message } }).catch(() => {})
 
@@ -86,22 +95,20 @@ export const RunModeMenu: Plugin = async ({ client, directory }) => {
   const toast = (message: string, variant: "info" | "warning") =>
     client.tui.showToast({ body: { message, variant } }).catch(() => {})
 
-  // Positive confirmation that delivering the trigger is safe. It is UNSAFE
-  // only when a session is being resumed right now: that session is both
-  // populated and was `time.updated`-bumped by the resume (fact 4), so it is
-  // the newest session here and its update is seconds old. A fresh start's
-  // newest session is old (or empty), so this returns true and the menu
-  // fires exactly as before.
+  // Positive confirmation that delivering the trigger is safe (fact 4): the
+  // newest session is NOT a live resume. Unsafe = newest session is BOTH
+  // populated (has messages) AND updated within RESUME_FRESH_MS (the resume
+  // of recent work). Everything else — no sessions, an empty newest, or a
+  // newest last touched long ago — is a fresh start and the menu fires.
   async function safeToDeliver(): Promise<boolean> {
     try {
-      // Scope to THIS project directory: a resume displays a session from
-      // here, and other projects' sessions must not fool the newest lookup.
-      const sessions = (await client.session.list({ query: { directory } })).data ?? []
+      const sessions = (await client.session.list()).data ?? []
       if (sessions.length === 0) return true // nothing exists yet: fresh start
       const newest = sessions.reduce((a, b) => (b.time.updated > a.time.updated ? b : a))
       const fresh = Date.now() - newest.time.updated < RESUME_FRESH_MS
       if (!fresh) return true // newest is old: no live resume — safe
-      const messages = (await client.session.messages({ sessionID: newest.id })).data ?? []
+      const messages =
+        (await client.session.messages({ path: { id: newest.id } })).data ?? []
       return messages.length === 0 // a just-updated EMPTY session is a fresh start, safe
     } catch {
       // Cannot prove it is safe: treat as not safe. The typed path
