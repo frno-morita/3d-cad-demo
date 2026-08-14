@@ -1,0 +1,23 @@
+probe                        scale                  iters        ns/op   throughput         MB
+---------------------------------------------------------------------------------------------
+heightfield/subs             512x512               818330          113 8.862 Mpoint/s        2.0
+heightfield/normal           512x512              1607717          120 8.306 Mpoint/s        2.0
+heightfield/project          512x512               941619          198 5.056 Mpoint/s        2.0
+heightfield/tess             512x512, 522252 tri         4    127703874 4.090 Mtri/s       10.0
+heightfield/tess-stride      512x512, k=1, 522252 tri, err 0.000 m         3    128649685 4.059 Mtri/s       10.0
+heightfield/tess-stride      512x512, k=8, 8202 tri, err 0.268 m        76      6777316 1.210 Mtri/s        2.1
+heightfield/tess-stride      512x512, k=64, 138 tri, err 9.310 m       109      3255542 42.389 ktri/s        2.0
+heightfield/subs             2048x2048             600961          178 5.613 Mpoint/s       32.0
+heightfield/normal           2048x2048             875656          204 4.894 Mpoint/s       32.0
+heightfield/project          2048x2048             924214          263 3.796 Mpoint/s       32.0
+heightfield/tess             2048x2048, 8380428 tri         1   2148524534 3.901 Mtri/s      160.0
+heightfield/tess-stride      2048x2048, k=1, 8380428 tri, err 0.000 m         1   2164149875 3.872 Mtri/s      160.0
+heightfield/tess-stride      2048x2048, k=8, 131082 tri, err 0.017 m         3    139022823 942.881 ktri/s       34.0
+heightfield/tess-stride      2048x2048, k=64, 2058 tri, err 1.050 m         7     71063508 28.960 ktri/s       32.0
+heightfield/subs             8192x8192             712250          214 4.668 Mpoint/s      512.0
+heightfield/normal           8192x8192            1136363          228 4.391 Mpoint/s      512.0
+heightfield/project          8192x8192             998003          305 3.277 Mpoint/s      512.0
+heightfield/tess             8192x8192, 134184972 tri         1  33427069506 4.014 Mtri/s     2560.0
+heightfield/tess-stride      8192x8192, k=1, 134184972 tri, err 0.000 m         1  32470019580 4.133 Mtri/s     2560.0
+heightfield/tess-stride      8192x8192, k=8, 2097162 tri, err 0.001 m         1   2576058439 814.097 ktri/s      544.1
+heightfield/tess-stride      8192x8192, k=64, 32778 tri, err 0.068 m         1   1458886874 22.468 ktri/s      512.5
