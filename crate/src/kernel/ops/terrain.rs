@@ -510,13 +510,17 @@ fn segments_cross(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
 }
 
 /// The largest distance from the chord `a`→`b` (at terrain heights
-/// `za`, `zb`) to the bilinear terrain surface, sampled where it matters:
+/// `za`, `zb`) to the bilinear terrain surface, evaluated where it matters:
 /// at the chord's intersections with the grid's cell boundaries, where the
 /// piecewise-bilinear interpolant changes patch.
 ///
 /// Between two consecutive sample parameters the chord is linear and the
-/// surface is bilinear, so the deviation on the span is bounded by what the
-/// span's own midpoint sees; the endpoints sit on the surface exactly.
+/// surface is bilinear, so the deviation on the span is exactly quadratic in
+/// the chord parameter — and three samples determine a quadratic exactly.
+/// The span's endpoints and midpoint are already computed, so the vertex is
+/// recovered in closed form and evaluated too: sampling the midpoint alone
+/// reads the true maximum low by up to 4/3 on an asymmetric span, which is a
+/// chord whose real deviation exceeds `join` passing the on-surface gate.
 fn chord_deviation(grid: &Heightfield, a: DVec2, b: DVec2, za: f64, zb: f64) -> f64 {
     let surface = Surface::Heightfield(grid.clone());
     let height = |p: DVec2| surface.subs(p.x, p.y).z;
@@ -555,11 +559,26 @@ fn chord_deviation(grid: &Heightfield, a: DVec2, b: DVec2, za: f64, zb: f64) -> 
 
     let point = |t: f64| a + (b - a) * t;
     let chord_z = |t: f64| za + (zb - za) * t;
+    let deviation = |t: f64| (chord_z(t) - height(point(t))).abs();
     let mut worst = 0.0_f64;
     for span in ts.windows(2) {
-        for t in [span[0], (span[0] + span[1]) * 0.5, span[1]] {
-            let d = (chord_z(t) - height(point(t))).abs();
-            worst = worst.max(d);
+        let (t0, t1) = (span[0], span[1]);
+        let tm = (t0 + t1) * 0.5;
+        let (d0, dm, d1) = (deviation(t0), deviation(tm), deviation(t1));
+        worst = worst.max(d0).max(dm).max(d1);
+        // The span's deviation is exactly quadratic, so d0, dm and d1 fix
+        // its vertex. Fitting p through (t0, d0), (tm, dm), (t1, d1) gives
+        // p' = 0 at t* = tm + (t1 − t0)·(d0 − d1) / (4·(d0 − 2·dm + d1)).
+        // A denominator of zero is a straight or flat span, whose endpoints
+        // and midpoint already hold the maximum. Only an interior vertex
+        // adds a sample — clamping an exterior one would re-read an
+        // endpoint, and the grid-line dedup keeps the span non-degenerate.
+        let curvature = d0 - 2.0 * dm + d1;
+        if curvature != 0.0 {
+            let t_vertex = tm + (t1 - t0) * (d0 - d1) / (4.0 * curvature);
+            if t_vertex > t0 && t_vertex < t1 {
+                worst = worst.max(deviation(t_vertex));
+            }
         }
     }
     worst
@@ -841,6 +860,79 @@ mod tests {
             build_terrain_solid(&mut topo, &grid, &rectangle(), None, FeatureId::new(1), &t),
             Err(TerrainError::BaseAboveTerrain { .. })
         ));
+    }
+
+    /// **TOOL-189's regression net: the vertex, not the midpoint.** On one
+    /// span the deviation is exactly quadratic, so an asymmetric span's true
+    /// maximum sits at the quadratic's vertex — which the midpoint sample
+    /// under-reads. The false-pass band is narrow through the builder
+    /// (every chord endpoint sits on the surface, so a one-cell span is the
+    /// symmetric parabola whose vertex *is* the midpoint), so pin the unit
+    /// the brief names: `chord_deviation` on a chord diagonal across one
+    /// saddle cell, called with the tilted endpoint heights an interior
+    /// grid-line crossing's float accumulation produces. Cell 1×1 m,
+    /// samples 0,0,0,2e-5; chord (0,0)→(1,1) with za = 0, zb = 3e-5, so the
+    /// signed deviation is q(s) = 3e-5·s − 2e-5·s² — all-positive on the
+    /// span, d(0) = 0, d(½) = d(1) = 1e-5 = `join` exactly, true vertex
+    /// 1.125e-5 at s = 0.75. The pre-TOOL-189 sampler returned the midpoint
+    /// reading 1e-5 and false-passed the gate; the vertex evaluation must
+    /// return 1.125e-5 and refuse.
+    #[test]
+    fn the_chord_deviation_reads_the_quadratic_vertex_not_the_midpoint() {
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 2, 2, vec![0.0, 0.0, 0.0, 2e-5])
+            .expect("a saddle cell");
+        let d = chord_deviation(&grid, DVec2::ZERO, DVec2::new(1.0, 1.0), 0.0, 3e-5);
+        assert!(
+            (d - 1.125e-5).abs() < 1e-12,
+            "the vertex is 1.125e-5 at s = 0.75; the midpoint alone reads 1e-5, got {d}"
+        );
+    }
+
+    /// The production-path corollary: a ring whose chord's true deviation
+    /// exceeds `join` is refused even when the span's midpoint sample would
+    /// pass. Through the builder the chord's endpoints sit on the surface,
+    /// so the one-cell diagonal is the symmetric parabola and the false-pass
+    /// band needs the tilt only an interior grid-line crossing supplies —
+    /// constructible directly (above) but not from a ring. What a ring pins
+    /// is the gate still refusing in the band after the change: a saddle
+    /// scaled so its symmetric vertex — which the midpoint also reads —
+    /// sits at 1.3e-5 > `join`. This passed before the change too; the pair
+    /// with the unit test is what pins the behaviour change.
+    #[test]
+    fn a_chord_in_the_vertex_band_is_refused_through_the_builder() {
+        let t = tol();
+        // Corners 0, 0, 0, 5.2e-5 on a 1×1 m cell: the diagonal's deviation
+        // is 5.2e-5·t(1−t), vertex 1.3e-5 > join — refused. The ring is
+        // metres-scale so the shoelace degeneracy gate (area against
+        // `linear`) passes; the saddle amplitude sets the deviation, not
+        // the cell size.
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 2, 2, vec![0.0, 0.0, 0.0, 5.2e-5])
+            .expect("a saddle cell");
+        let triangle = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(1.0, 0.0),
+            DVec2::new(1.0, 1.0),
+        ];
+        let mut topo = Topology::new();
+        let err = build_terrain_solid(
+            &mut topo,
+            &grid,
+            &triangle,
+            Some(-1.0),
+            FeatureId::new(1),
+            &t,
+        )
+        .expect_err("a vertex of 1.3e-5 exceeds join = 1e-5");
+        match err {
+            TerrainError::ChordOffSurface { corner, deviation } => {
+                assert_eq!(corner, 2, "the segment leaving corner 2 is the diagonal");
+                assert!(
+                    (deviation - 1.3e-5).abs() < 1e-12,
+                    "the vertex is 1.3e-5, got {deviation}"
+                );
+            }
+            other => panic!("expected ChordOffSurface, got {other:?}"),
+        }
     }
 
     /// The crossing predicate itself: strict interior crossings answer true,
