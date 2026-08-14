@@ -24,7 +24,10 @@ and promotion mechanics. Read them; in brief:
 - Report the pass's own cost against what it resolved (panel, 2026-08-14):
   the closing block names the session's model and `cost_est` from
   `./scripts/task.sh stats <ses_id> <your id>` beside the resolved count
-  (promoted/rejected/settled) and the queue depth left. A pass that resolves
+  (promoted/rejected/settled) and the queue depth left. The pass is claimless,
+  so the row's `task` is `-` and its `session_kind` derives to `ideas` from the
+  template's own text in the session's parts (TOOL-164) — that derived kind,
+  never a claimed id, is what names the pass in the corpus. A pass that resolves
   ZERO rows is reported as a finding, not a routine close — on a flat-rate
   seat the scarce resource is user attention and wall-clock, not dollars, so
   there is no dollar threshold; the zero-resolution flag is the whole test.

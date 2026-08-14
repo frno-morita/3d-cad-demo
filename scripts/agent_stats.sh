@@ -263,6 +263,61 @@
 # its session's closing turns records an `ended` that is early by exactly
 # those turns. Nothing may GATE on the result (D77): the field is analysis
 # input, and `-` is a legitimate value for it.
+#
+# SESSION_KIND (TOOL-164): WHAT a session was, as a closed vocabulary --
+# `task|eval|ideas|menu|migration|user-order` -- recorded beside `task`, which
+# keeps holding real board ids or an honest `-`. The corpus's blind spot was
+# the claimless quarter: 58 of the first 316 rows carried `task='-'`, and
+# `task` could not say why (evaluation pass? ideas pass? menu? migration?
+# user-ordered work?) without polluting per-task aggregates with pseudo-ids --
+# the shape the 2026-08-14 panel rejected. A schema-2 key is exactly the seam
+# the format was built for (the header above: "a metric later does not break
+# every existing row"), so the kind rides as one more key, derived, NEVER
+# claimed: no kind is minted, gated on, or accepted as an argument.
+#
+# The derivation, strongest evidence first, degrade-never-guess throughout:
+#
+#   task        the row carries a task attribution -- live at cut time (the
+#               caller's claim), or derived by the attribution pass
+#               (claim-log / marker-window). A session that claimed a board
+#               task IS a task session whatever else it also did.
+#   eval        the harness's own `agent` field names `evaluate` -- the
+#               evaluate agent runs under its own registered agent name, and
+#               the field is the harness's record, not a text match.
+#   ideas       the session's OWN parts carry the ideas-pass template's
+#               command path (`.opencode/command/ideas-pass.md`) -- direct
+#               evidence the template drove the session, read through the
+#               same receipt channel claim_receipts already uses.
+#   migration   the session's own parts name the migration marker
+#               (`MIGRATION.md` beside a migration step) -- the S5-era
+#               sessions that predate the board's current shape.
+#   menu        the session's own parts show the run-mode menu's own text
+#               (the `[auto: session start]` trigger or run-mode.md) AND
+#               nothing narrower attaches -- a menu session that presented a
+#               choice and ended there. A menu that led to a claim is `task`;
+#               one that ran an ideas pass is `ideas`: the narrower kinds win
+#               because they name the work, and `menu` is the kind of a
+#               session whose whole product WAS the choice.
+#   user-order  none of the above: a claimless session on the user's direct
+#               instruction -- a typed custom answer, a question, a doc fix.
+#               This is the HONEST default, not a failure: a typed "fix X"
+#               and a menu pick that ran no template are indistinguishable in
+#               the database, and the rule that governs everything here is
+#               the file's own -- degrade, never guess. A kind that cannot
+#               be told from a typed answer is not assigned.
+#
+# The live cut derives from what collect_one already has (task arg, agent
+# field, receipts); `--backfill --update` re-derives it over the corpus the
+# same way, so old rows GAIN the key without a schema bump -- `row_val`
+# already reads an absent key as `-`, and a row predating the key simply
+# reads `-` until a rewrite classifies it. TOOL-165 (gate-pass-first-try) is
+# the next key added by this same discipline.
+#
+# What this must never do (the panel's rejections): mint pseudo-task ids into
+# `.aurora/tasks.d/` or the `task` field (an evaluation pass has no `done`
+# gate, and forcing one re-teaches the field to tolerate non-board ids); make
+# kinds claimable; or break schema-2 readers -- the key is additive, and `-`
+# stays the sentinel for "not known".
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -601,6 +656,19 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
   # written one before this schema existed.
   [[ "$task" != "-" && "$source" == "-" ]] && source="live"
 
+  # -- session_kind (TOOL-164) ----------------------------------------------
+  #
+  # Derived, never claimed, degrade-never-guess (the vocabulary and the rules
+  # are the header's SESSION_KIND chapter). The one derivation is derive_kind;
+  # at collect time the task in hand is the live claim or a preserved one --
+  # the attribution pass re-derives the kind after it fills a task this cut
+  # did not yet know, so a backfilled row's kind reflects its recovered
+  # attribution. Nothing is preserved here: the kind re-derives from the same
+  # evidence every run, which keeps the pass idempotent and a kind from
+  # outliving the evidence for it.
+  local kind
+  kind="$(derive_kind "$ses" "$task" "$agent")"
+
   # -- write the row --------------------------------------------------------
   mkdir -p "$OUT_DIR"
   local out="$OUT_DIR/$ses.tsv"
@@ -610,6 +678,7 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
     printf 'aurora_session\t%s\n' "$aurora"
     printf 'task\t%s\n' "$task"
     printf 'task_source\t%s\n' "$source"
+    printf 'session_kind\t%s\n' "$kind"
     printf 'claimed_at\t%s\n' "$claimed"
     printf 'title\t%s\n' "${title:--}"
     printf 'model\t%s\n' "$model"
@@ -700,6 +769,50 @@ claim_receipts() { # claim_receipts <ses> -> lines: <task> <TAB> <owner>
     | grep -oE 'CLAIMED [A-Za-z0-9][A-Za-z0-9._-]* by [a-z][a-z0-9]*(\.[0-9]{8}-[0-9]{6}-[A-Za-z0-9]+)?' \
     | awk '{ print $2 "\t" $4 }' \
     | sort -u || true
+  return 0
+}
+
+# The session-kind evidence channel (TOOL-164): does the session's OWN part
+# text name a marker? The mechanism is claim_receipts' -- a LIKE prefilter in
+# SQL, then a fixed-string grep on what comes back, so the privacy rule holds
+# (a marker PATH or trigger phrase, never surrounding content, leaves the
+# database). Prints nothing; the exit status is the answer (0 = the marker is
+# present, 1 = absent -- the ordinary case, never an error).
+kind_evidence() { # kind_evidence <ses> <like-fragment> <fixed-string>
+  local hit
+  hit="$(q "SELECT count(*) FROM part WHERE session_id='$1'
+      AND data LIKE '%' || '$2' || '%' AND instr(data, '$3') > 0;" 2>/dev/null || printf '0')"
+  [[ "$(n0 "$hit")" != "0" ]]
+}
+
+# The kind of ONE session (TOOL-164), derived from the strongest evidence
+# available -- a task attribution already worked out, the harness's agent
+# field, then the receipt-channel markers, narrowest last. Prints the kind.
+# This is the ONE derivation, called at collect time (where the task is the
+# live claim or a preserved one) and again by the attribution pass after it
+# fills a task the collect did not yet know -- so a backfilled row's kind
+# reflects its recovered attribution, not the '-' it was collected with.
+# Arguments are the evidence, not the row, so neither caller needs the row
+# file open to ask.
+derive_kind() { # derive_kind <ses> <task|-> <agent|->
+  local ses="$1" task="${2:--}" agent="${3:--}"
+  if [[ "$task" != "-" ]]; then
+    printf 'task\n'
+  elif [[ "$agent" == "evaluate" ]]; then
+    printf 'eval\n'
+  elif kind_evidence "$ses" "ideas-pass" ".opencode/command/ideas-pass.md"; then
+    printf 'ideas\n'
+  elif kind_evidence "$ses" "MIGRATION" "MIGRATION.md"; then
+    printf 'migration\n'
+  elif kind_evidence "$ses" "session start" "[auto: session start]" \
+    || kind_evidence "$ses" "run-mode" "run-mode"; then
+    printf 'menu\n'
+  else
+    # The honest default (see the header): a claimless session on the user's
+    # direct instruction. A kind that cannot be told from a typed answer is
+    # not assigned -- degrade, never guess.
+    printf 'user-order\n'
+  fi
   return 0
 }
 
@@ -884,6 +997,29 @@ AWK
     row_set "$OUT_DIR/$sesid.tsv" aurora_session "$aurora_id"
     if [[ "$source" == "claim-log" ]]; then by_log=$((by_log + 1)); else by_win=$((by_win + 1)); fi
   done < "$tmp/out"
+
+  # TOOL-164: re-derive every target row's session_kind now that the task
+  # fields are final. collect_one derived a kind at write time, but a row the
+  # attribution just filled was collected with task '-', so its kind predates
+  # the recovery -- re-deriving here is what makes a backfilled row's kind
+  # reflect its recovered attribution. Rows the pass did not touch keep the
+  # kind collect_one wrote (their task was already known). Needs the
+  # database for the agent field and the receipt-channel markers; without
+  # one the kinds simply stay as collected, which is the same degrade the
+  # claim-log source accepts above.
+  if command -v sqlite3 >/dev/null 2>&1 && [[ -f "$DB" ]]; then
+    local kses ktask kagent
+    while IFS=$'\t' read -r kses _st _en _au _kt _src; do
+      grep -qxF "$kses" "$tmp/targets" || continue
+      # Read the task back from the ROW the loop above just wrote, not from
+      # \$tmp/rows -- that table is the pre-attribution snapshot, so a task
+      # the pass recovered is still '-' there, and the kind would derive from
+      # the very absence this re-derivation exists to correct.
+      ktask="$(row_val "$OUT_DIR/$kses.tsv" task)"
+      kagent="$(q "SELECT COALESCE(agent,'-') FROM session WHERE id='$kses';" 2>/dev/null || printf '%s\n' "-")"
+      row_set "$OUT_DIR/$kses.tsv" session_kind "$(derive_kind "$kses" "$ktask" "$kagent")"
+    done < "$tmp/rows"
+  fi
 
   local total unattributed
   total="$(grep -c '' "$tmp/targets")"

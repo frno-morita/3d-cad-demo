@@ -5169,6 +5169,12 @@ else
   expect_eq "$(row_val model "$STATS_ROW")" "claude-test" "model unwraps the JSON id"
   expect_eq "$(row_val variant "$STATS_ROW")" "max" "variant rides along"
   expect_eq "$(row_val task "$STATS_ROW")" "-" "no claim, no task attribution"
+  # TOOL-164: the kind is derived, never claimed. ses_statA claimed nothing
+  # and its parts carry no kind marker, so it is the honest default. The
+  # vocabulary is closed (task|eval|ideas|menu|migration|user-order); a kind
+  # that cannot be told from a typed answer is not assigned.
+  expect_eq "$(row_val session_kind "$STATS_ROW")" "user-order" \
+    "session_kind: claimless with no marker is user-order (the honest default, never a guess)"
 
   # TOOL-84: the shape, which is a different assertion from the arithmetic
   # above. `ses_statShape` is written the way the harness writes tool parts
@@ -5261,6 +5267,38 @@ else
   expect_eq "$(row_val task "$STATS_ROW")" "A" "the caller's stem finds its live claim (D33: stem, not tag)"
   expect_eq "$(row_val claimed_at "$STATS_ROW")" "2026-08-11T00:00:00Z" "with the claim's start time"
   expect_eq "$(row_val task_source "$STATS_ROW")" "live" "and records that the live cut is where it came from"
+  # TOOL-164: a live claim makes the kind `task` whatever else the session
+  # also did -- the task names the work, and no narrower kind outranks it.
+  expect_eq "$(row_val session_kind "$STATS_ROW")" "task" \
+    "session_kind: a live claim is task, the strongest evidence"
+
+  # TOOL-164, the derived kinds. Two fixture sessions whose ONLY difference
+  # from ses_statB (user-order, above) is one marker part each, so the kind
+  # cannot attach by accident: `ses_statMenu` carries the run-mode trigger
+  # text in its own parts, `ses_statEval` runs under the harness's `evaluate`
+  # agent. The kind rides no claim -- these are claimless by construction.
+  sqlite3 "$STATSDB" \
+    "INSERT INTO session VALUES
+       ('ses_statMenu', 'p1', NULL, '$STATS_PRIMARY', 'Fixture menu',
+        NULL, 'build', 0, 0, 0, 0, 0, 0, 1786401000000, 1786401100000),
+       ('ses_statEval', 'p1', NULL, '$STATS_PRIMARY', 'Fixture eval',
+        NULL, 'evaluate', 0, 0, 0, 0, 0, 0, 1786401200000, 1786401300000);
+     INSERT INTO message VALUES
+       ('msg_m1', 'ses_statMenu', 1786401001000, 1786401001000,
+        '{\"role\":\"user\",\"time\":{\"created\":1786401001000}}'),
+       ('msg_v1', 'ses_statEval', 1786401201000, 1786401201000,
+        '{\"role\":\"user\",\"time\":{\"created\":1786401201000}}');
+     INSERT INTO part VALUES
+       ('prt_menu', 'msg_m1', 'ses_statMenu', 1786401001500, 1786401001500,
+        '{\"type\":\"text\",\"text\":\"[auto: session start] Present the Aurora run-mode menu now\"}'),
+       ('prt_eval', 'msg_v1', 'ses_statEval', 1786401201500, 1786401201500,
+        '{\"type\":\"text\",\"text\":\"an evaluation area\"}');"
+  run_as - stats ses_statMenu
+  expect_eq "$(row_val session_kind "$STATS_ROWS/ses_statMenu.tsv")" "menu" \
+    "session_kind: the run-mode trigger in the session's own parts is menu"
+  run_as - stats ses_statEval
+  expect_eq "$(row_val session_kind "$STATS_ROWS/ses_statEval.tsv")" "eval" \
+    "session_kind: the harness's evaluate agent field is eval, read from the record not a text match"
 
   # TOOL-77: the claim and the working-tree diff are the two things a
   # re-derivation cannot recover -- the board has moved on and the tree is
@@ -5290,7 +5328,7 @@ else
   rm -rf "$STATS_ROWS"
   run_as - stats --backfill
   expect_status 0 "backfill over the fixture database"
-  expect_out "5 row(s) written" "writes the five top-level sessions of THIS project"
+  expect_out "7 row(s) written" "writes the seven top-level sessions of THIS project"
   expect_file "$STATS_ROWS/ses_statA.tsv" "the full session's row"
   expect_file "$STATS_ROWS/ses_statB.tsv" "the empty session's row"
   expect_no_file "$STATS_ROWS/ses_statChild.tsv" "no row for the subagent"
@@ -5311,14 +5349,23 @@ else
   expect_eq "$(row_val task "$STATS_ROWS/ses_statB.tsv")" "-" \
     "a session that claimed nothing stays unattributed, honestly"
   run_as - stats --backfill
-  expect_out "0 row(s) written, 5 existing kept" "a second backfill rewrites nothing"
+  expect_out "0 row(s) written, 7 existing kept" "a second backfill rewrites nothing"
   run_as - stats --backfill --update
-  expect_out "5 row(s) written" "--update rewrites them"
+  expect_out "7 row(s) written" "--update rewrites them"
   expect_eq "$(row_val task "$STATS_ROWS/ses_statA.tsv")" "A,D" \
     "and re-derives the same attribution: --update over an attributed corpus is idempotent"
+  # TOOL-164: --update re-derives the kind from the RECOVERED attribution, not
+  # the '-' the row was collected with -- ses_statA's backfill task is claim-log,
+  # so its kind is task; ses_statMenu's stays menu; ses_statEval's stays eval.
+  expect_eq "$(row_val session_kind "$STATS_ROWS/ses_statA.tsv")" "task" \
+    "session_kind re-derives to task once the attribution recovers a claim"
+  expect_eq "$(row_val session_kind "$STATS_ROWS/ses_statMenu.tsv")" "menu" \
+    "and a kind that attached at collect time survives the rewrite"
+  expect_eq "$(row_val session_kind "$STATS_ROWS/ses_statEval.tsv")" "eval" \
+    "as does the agent-field kind"
   run_as - stats --report
   expect_status 0 "the report renders"
-  expect_out "5 session(s)" "and totals the rows (subagents folded in)"
+  expect_out "7 session(s)" "and totals the rows (subagents folded in)"
   # TOOL-84: a row whose windows were unreadable must not be averaged in as a
   # session that spent no time generating -- the report says how many it left
   # out, which is the same refusal the row file makes.

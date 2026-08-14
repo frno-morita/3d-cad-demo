@@ -1,4 +1,4 @@
-### TOOL-164 -- session_kind schema-2 key for stats rows, retro-filled by backfill; claimless sessions gain the stats step
+### TOOL-164 -- session_kind schema-2 key for stats rows, retro-filled by backfill; claimless sessions gain the stats step ... done 2026-08-14
 
 Filed by skyglow.20260814-065636-af9 on 2026-08-14 via `task.sh file` (TOOL-98).
 

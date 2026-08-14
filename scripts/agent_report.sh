@@ -17,6 +17,14 @@
 # adding a LEG, and adding a leg touches no existing one. TOOL-167's
 # parking-budget trigger reads leg 1's output.
 #
+# SESSION_KIND (TOOL-164): the corpus is grouped by the row's `session_kind`
+# key, a CLOSED vocabulary -- task|eval|ideas|menu|migration|user-order --
+# derived at cut time by agent_stats.sh, never claimed. A kind outside that
+# set is pseudo-kind sprawl and reads as a finding, not a new category: the
+# vocabulary is fixed here so a reader who meets a seventh value knows the
+# derivation, not the report, drifted. Rows predating the key read `-` (the
+# schema-2 sentinel) until a `--backfill --update` re-classifies them.
+#
 # READING THE SENTINELS. A `-` is evidence absent, not zero: the
 # part-window family (llm/tool/question/stall) degrades to it when
 # agent_stats.sh's shape guard fires, and 40 rows of the corpus carry no
@@ -144,6 +152,7 @@ AWKEOF
 #   6 wall_s    7 llm_active_s  8 tool_s  9 tool_question_s  10 stall_s
 #  11 idle_s   12 msgs_user   13 msgs_assistant 14 tool_errors
 #  15 tool_top 16 peak_context 17 cost_est 18 sub_cost_est  19 task_source
+#  20 session_kind
 # --------------------------------------------------------------------------
 cat > "$TMPD/flatten.awk" <<'AWKEOF'
 BEGIN { OFS = "\t" }
@@ -156,7 +165,8 @@ function emit() {
     o(v["model"]), v["wall_s"], v["llm_active_s"], v["tool_s"], \
     v["tool_question_s"], v["stall_s"], v["idle_s"], v["msgs_user"], \
     v["msgs_assistant"], v["tool_errors"], v["tool_top"], \
-    v["peak_context"], v["cost_est"], v["sub_cost_est"], o(v["task_source"])
+    v["peak_context"], v["cost_est"], v["sub_cost_est"], o(v["task_source"]), \
+    o(v["session_kind"])
 }
 function o(x) { return x == "" ? "-" : x }
 AWKEOF
@@ -373,6 +383,46 @@ END {
 }
 AWKEOF
 awk -F'\t' -f "$TMPD/leg6b.awk" "$TMPD/week"
+
+# ==========================================================================
+# 6b. SESSION_KIND (TOOL-164) -- the corpus grouped by the derived kind, the
+#     closed vocabulary named in the header. This is the read the key exists
+#     for: the claimless quarter of the corpus stops being one unattributed
+#     '-' and separates into menu / ideas / migration / eval / user-order.
+#     A value outside the vocabulary is pseudo-kind sprawl and is counted as
+#     a finding. Rows predating the key read `-` until re-classified.
+# ==========================================================================
+cat "$TMPD/lib.awk" > "$TMPD/leg6b2.awk"
+cat >> "$TMPD/leg6b2.awk" <<'AWKEOF'
+{
+  k = $20
+  if (k == "" ) k = "-"
+  # The closed vocabulary (the header): anything else is sprawl, flagged.
+  if (k != "-" && k != "task" && k != "eval" && k != "ideas" && k != "menu" && k != "migration" && k != "user-order") {
+    sprawl++; printf "S\t     SPRAWL kind '%s' in %s -- outside the closed vocabulary\n", k, $2
+  }
+  n[k]++
+  w = ar_num($6); if (w > 0) wall[k] += w
+  l = ar_num($7); if (l > 0) llm[k] += l
+}
+END {
+  printf "H\t\n"
+  printf "H\t6b. SESSION_KIND (derived, closed vocabulary; %d row(s) predate the key and read '-')\n", n["-"]
+  printf "H\t   %-12s %6s %10s %10s\n", "kind", "rows", "wall", "llm"
+  # Fixed print order: the vocabulary's own, then '-' (unclassified) last.
+  m = split("task eval ideas menu migration user-order", order, " ")
+  for (i = 1; i <= m; i++) {
+    kk = order[i]
+    if (kk in n) printf "R\t   %-12s %6d %10s %10s\n", kk, n[kk], ar_hrs(wall[kk]), ar_hrs(llm[kk])
+  }
+  if ("-" in n) printf "R\t   %-12s %6d %10s %10s\n", "(- pre-key)", n["-"], ar_hrs(wall["-"]), ar_hrs(llm["-"])
+  if (sprawl) printf "H\t   %d pseudo-kind value(s) flagged above -- the derivation drifted, not the vocabulary\n", sprawl
+}
+AWKEOF
+awk -F'\t' -f "$TMPD/leg6b2.awk" "$CORPUS" > "$TMPD/kind"
+grep '^H' "$TMPD/kind" | cut -f2-
+grep '^R' "$TMPD/kind" | cut -f2-
+grep '^S' "$TMPD/kind" | cut -f2-
 
 # ==========================================================================
 # 7. COST PROVENANCE -- printed, NEVER thresholded. The flat-rate seat makes

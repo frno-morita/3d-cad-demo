@@ -123,6 +123,16 @@ On the answer:
 The menu itself claims no task, edits no file, and never counts as the
 session's one task.
 
+**A claimless session still cuts a stats row (TOOL-164).** Menu, evaluation
+and ideas sessions hold no claim, so `task.sh stats` records `task '-'` — and
+that is correct: the row's `session_kind` key (`task|eval|ideas|menu|migration|user-order`,
+derived, never claimed) is what names the session, not the `task` field. Cut
+it the same way everyone does, between the work and the final report:
+`./scripts/task.sh stats <ses_id> <your id>` (the `ses_id` comes from the
+`session_info` tool; no such tool — headless runs, subagents — means skip,
+and `stats --backfill --update` writes the row later). A menu session that
+only presented a choice and ended still cuts one before it exits.
+
 ## End-of-run menus
 
 The evaluation pass and the normal run both END with a question, not a bare
