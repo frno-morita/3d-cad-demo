@@ -201,7 +201,8 @@ pub use export::{
 pub use file::{decode, encode, DocumentFile, DOC, TOPO, VIEW};
 pub use head::{DocumentId, Head, RevisionHash, SchemaVersion, Timestamp, WriterVersion};
 pub use import::{
-    import_dem, import_dxf, ChainVertex, DemEstimate, DemGrid, DemHeader, DemImportError, DemQuery,
-    DxfDrawing, DxfEntity, DxfGeometry, DxfImportError, DxfUnit, Footprint, FootprintError,
-    ImportedPolyline, NodataFill, SkippedEntities, SIZE_WARNING_THRESHOLD_BYTES,
+    import_dem, import_dem_with_prj, import_dxf, ChainVertex, DemEstimate, DemGrid, DemHeader,
+    DemImportError, DemQuery, DxfDrawing, DxfEntity, DxfGeometry, DxfImportError, DxfUnit,
+    Footprint, FootprintError, ImportedPolyline, NodataFill, SkippedEntities,
+    SIZE_WARNING_THRESHOLD_BYTES,
 };

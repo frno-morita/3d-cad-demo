@@ -96,10 +96,10 @@ use aurora::kernel::tol::Tolerance;
 use aurora::kernel::topo::validate_solid;
 use aurora::kernel::topo::{Heightfield, SolidId, Topology};
 use aurora::model::{
-    DatumResolution, Document, Element, ElementClass, ElementId, LevelId, MapConversion,
-    VerticalDatum,
+    CrsResolution, DatumResolution, Document, Element, ElementClass, ElementId, LevelId,
+    MapConversion, ProjectedCrs, VerticalDatum,
 };
-use aurora::persist::{import_dem, DemImportError, DemQuery, NodataFill};
+use aurora::persist::{import_dem_with_prj, DemImportError, DemQuery, NodataFill};
 
 use super::app::{App, Aurora};
 use super::set_value;
@@ -374,6 +374,15 @@ export interface TerrainSummary {
      * record saying what it costs, never a refusal.
      */
     readonly sizeWarning: string | null;
+    /**
+     * The horizontal CRS the file's `.prj` sidecar declared, as the file
+     * wrote it, when one was read and matched the document's CRS
+     * (`TOOL-143`); `null` when the file declared nothing and its grid was
+     * taken as the document's CRS as-is — in which case the chrome says so
+     * out loud. A **different** declared CRS never produces a summary: the
+     * import is refused, both CRSs named, before the document is touched.
+     */
+    readonly crs: string | null;
 }
 "#;
 
@@ -459,6 +468,13 @@ impl TerrainSummary {
             // missing key and a key holding `null` read identically only
             // until something iterates the object.
             None => set_value(&summary, "sizeWarning", &JsValue::NULL),
+        }
+        match &outcome.crs {
+            Some(crs) => set_value(&summary, "crs", &JsValue::from_str(crs)),
+            // `null` for `datum`'s reason, and the same strength: an
+            // undeclared source CRS is the case the CRS guard exists to say
+            // out loud, so it is a key holding `null`, never a missing one.
+            None => set_value(&summary, "crs", &JsValue::NULL),
         }
         summary.unchecked_into()
     }
@@ -647,6 +663,11 @@ pub(super) struct TerrainImport {
     /// The fill for nodata holes. `None` is sea level over water — the
     /// Stockholm coastal case, and the one fill that needs no asking.
     pub fill: Option<NodataFill>,
+    /// The `.prj` sidecar's bytes, when the caller has one beside the grid
+    /// (task `TOOL-143`): the horizontal-CRS declaration the file family
+    /// never carries in the grid itself. `None` is no sidecar — the CRS
+    /// rule's `Undeclared` arm, surfaced in the record.
+    pub prj: Option<Vec<u8>>,
 }
 
 /// What [`import_terrain_core`] established and the caller still needs: the
@@ -678,6 +699,13 @@ pub(super) struct TerrainOutcome {
     /// it. `None` under the threshold. The import succeeded either way —
     /// the record informs, never refuses.
     pub size_warning: Option<String>,
+    /// The horizontal-CRS fact the record states (task `TOOL-143`):
+    /// `Some(name)` when the file's sidecar declared a CRS the document
+    /// matched (the name as the file wrote it), `None` when the file
+    /// declared nothing and the grid was taken as-is — the record says so
+    /// out loud. A mismatch never reaches here: it refuses before the
+    /// document is touched.
+    pub crs: Option<String>,
 }
 
 /// Why a terrain import could not complete. Strings, because every consumer
@@ -714,12 +742,15 @@ pub(super) fn import_terrain_core(
     import: &TerrainImport,
 ) -> Result<TerrainOutcome, TerrainRefusal> {
     // 1. F9b's reader: the bytes become a grid, windowed and decimated
-    //    during the scan so the full county never exists in memory.
+    //    during the scan so the full county never exists in memory. The
+    //    `.prj` sidecar rides in when the caller has one — the CRS hint the
+    //    grid format itself never carries (TOOL-143).
     let query = DemQuery {
         window: import.window,
         stride: import.stride,
     };
-    let grid = import_dem(bytes, &query).map_err(|error: DemImportError| error.to_string())?;
+    let grid = import_dem_with_prj(bytes, import.prj.as_deref(), &query)
+        .map_err(|error: DemImportError| error.to_string())?;
 
     // 2. TOOL-140's origin policy: the georef's position when there is one,
     //    the window's own corner when there is not, and a typed refusal when
@@ -730,7 +761,30 @@ pub(super) fn import_terrain_core(
         .resolve_model_origin(document_origin)
         .map_err(|error: DemImportError| error.to_string())?;
 
-    // 3. F9c's datum rule, against the document's declaration and the one
+    // 3. TOOL-143's CRS rule, F9c's twin in the horizontal: the file's
+    //    sidecar declaration against the document's target CRS. A mismatch
+    //    refuses with both named — an RT90 document against a SWEREF grid
+    //    lands kilometres off, silently, which is exactly the failure this
+    //    guard exists to forbid. No georef is no authority at all, as for
+    //    the datum rule: the import proceeds with nothing to compare, and
+    //    the record states the file's declaration as a fact, not a match.
+    let crs_hint = grid.header().crs_hint().map(str::to_owned);
+    let source_crs = crs_hint.as_deref().map(ProjectedCrs::named);
+    let crs = match georef {
+        Some(map) => {
+            let resolution = map.resolve_horizontal_crs(source_crs.as_ref());
+            if let CrsResolution::Refused { .. } = &resolution {
+                return Err(resolution.to_string());
+            }
+            // The file's own spelling rides the record: a matched alias
+            // says what the *file* declared, and `None` is the Undeclared
+            // arm the record says out loud.
+            crs_hint.clone()
+        }
+        None => crs_hint.clone(),
+    };
+
+    // 4. F9c's datum rule, against the document's declaration and the one
     //    the user gave for this file. No georef is no authority at all, so
     //    the import proceeds undeclared — surfaced, never guessed.
     let resolution = match georef {
@@ -760,14 +814,16 @@ pub(super) fn import_terrain_core(
     // The kept facts, read before the grid is moved into the heightfield:
     // the record reports what the terrain *is*, and a window that clipped
     // the grid reports the grid's own extent, never the requested bbox.
-    let header = *grid.header();
-    let kept = (
-        header.dimensions().0,
-        header.dimensions().1,
-        header.cell_size(),
-    );
-    let sw = header.origin();
-    let ne = header.extent_ne();
+    let kept = {
+        let header = grid.header();
+        (
+            header.dimensions().0,
+            header.dimensions().1,
+            header.cell_size(),
+        )
+    };
+    let sw = grid.header().origin();
+    let ne = grid.header().extent_ne();
     let window = [sw.x, sw.y, ne.x, ne.y];
     let holes = grid.nodata_count();
     let lowest = grid.elevations().iter().flatten().copied().reduce(f64::min);
@@ -790,7 +846,7 @@ pub(super) fn import_terrain_core(
         })
     };
 
-    // 4. The nodata fill, declared or defaulted — never silent either way:
+    // 5. The nodata fill, declared or defaulted — never silent either way:
     //    the record carries the count and the elevation.
     let fill = import.fill.unwrap_or(NodataFill::Constant(0.0));
     let fill_elevation = match fill {
@@ -801,12 +857,13 @@ pub(super) fn import_terrain_core(
         .into_heightfield(model_origin, fill)
         .map_err(|error: DemImportError| error.to_string())?;
 
-    // 5. TOOL-137's builder over F9a's surface. The boundary is the grid's
+    // 6. TOOL-137's builder over F9a's surface. The boundary is the grid's
     //    own parameter box, so every corner sits on a measured sample and
-    //    every chord runs along the interpolant's own rows.
+    //    every chord runs along the interpolant's own rows. The cell size is
+    //    `kept`'s, read above from the same header.
     let (cols, rows) = surface.dimensions();
-    let width = (cols - 1) as f64 * header.cell_size();
-    let depth = (rows - 1) as f64 * header.cell_size();
+    let width = (cols - 1) as f64 * kept.2;
+    let depth = (rows - 1) as f64 * kept.2;
     let boundary = [
         glam::DVec2::new(0.0, 0.0),
         glam::DVec2::new(width, 0.0),
@@ -843,7 +900,7 @@ pub(super) fn import_terrain_core(
         ));
     }
 
-    // 6. The element: `Site`, authored (D88), levelled like any minted
+    // 7. The element: `Site`, authored (D88), levelled like any minted
     //    element, its placement the D49 rule applied to the terrain's base.
     let element = document.add_element(ElementClass::Site);
     let level = level_below(document, base);
@@ -876,6 +933,7 @@ pub(super) fn import_terrain_core(
         base,
         window,
         size_warning,
+        crs,
     })
 }
 

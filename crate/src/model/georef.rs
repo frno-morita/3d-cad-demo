@@ -65,6 +65,40 @@ impl ProjectedCrs {
     pub const fn epsg(&self) -> Option<u32> {
         self.epsg
     }
+
+    /// Whether two names name the same CRS, for the horizontal guard's
+    /// "declared equal" branch (task `TOOL-143`).
+    ///
+    /// Three honest ways two spellings can agree, and nothing more:
+    ///
+    /// - **byte-equal after trim**, case-insensitive ASCII —
+    ///   [`VerticalDatum::same_as`]'s latitude, for its reason: `"EPSG:3011"`
+    ///   vs `"epsg:3011"` is one CRS spelled twice, and a byte-exact rule
+    ///   would refuse to recognise it;
+    /// - **the same EPSG code**, however spelled — `ProjectedCrs::named`'s
+    ///   own parse (`"EPSG:3011"` ↔ `from_epsg(3011)`) makes the code and
+    ///   the name unable to disagree, so two names that carry one code are
+    ///   one CRS by construction;
+    /// - **a recorded alias** in [`KNOWN_CRS_ALIASES`] — the tiny, declared
+    ///   table of human spellings a file's `.prj` sidecar writes for a CRS
+    ///   the document names by code (`"SWEREF99 18 00"` = `EPSG:3011`).
+    ///
+    /// What this deliberately is **not**: a CRS database, or a guess. Two
+    /// names that differ past case, space, a shared code and the recorded
+    /// aliases are two CRSs, and the guard's refusal names both — a guessed
+    /// equality is the silent-kilometres shift the guard exists to forbid.
+    pub fn same_crs_as(&self, other: &Self) -> bool {
+        let a = self.name.trim();
+        let b = other.name.trim();
+        if a.eq_ignore_ascii_case(b) {
+            return true;
+        }
+        match (self.epsg, other.epsg) {
+            (Some(x), Some(y)) if x == y => return true,
+            _ => {}
+        }
+        crs_alias(a, b).is_some()
+    }
 }
 
 /// The vertical reference system the *z* of a projected coordinate lives in
@@ -198,6 +232,69 @@ fn parse_epsg(name: &str) -> Option<u32> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// The human spellings Aurora records as one CRS with an EPSG code, for the
+/// horizontal guard's "declared equal" branch (task `TOOL-143`):
+/// `(wkt_name, epsg_code)` — a `.prj` sidecar's root name that names the same
+/// system as the code a document's `Crs=` option types.
+///
+/// **The bar for an entry is that a registry states it.** EPSG's own registry
+/// names each code a human spelling (`"SWEREF99 18 00"` is EPSG:3011's
+/// official name), and Lantmäteriet writes exactly that spelling in the
+/// `.prj` sidecars it ships. This is not a CRS database and not a guess: the
+/// Swedish national grids the terrain pipeline actually meets are here, a
+/// pair not listed is the guard's *Refused* arm — never a guessed equality —
+/// and an entry is added when a real file demands it, not ahead of one.
+/// [`VerticalDatum::same_as`]'s note owns the reason: an alias the registry
+/// did not state is a guessed equality, and a guessed equality is the
+/// silent-kilometres failure the guard exists to forbid.
+///
+/// Comparison is [`ProjectedCrs::same_crs_as`]'s: case-insensitive, trimmed.
+const KNOWN_CRS_ALIASES: &[(&str, u32)] = &[
+    // SWEREF 99's national projected zones, the CRSs Lantmäteriet's
+    // elevation downloads ship. EPSG names each zone for its central
+    // meridian; the table is one row per zone the pipeline is known to
+    // meet — Sweden's east coast (Stockholm) sits in 18 00, and the other
+    // zones are the same system west of it.
+    ("SWEREF99 12 00", 3008),
+    ("SWEREF99 13 30", 3009),
+    ("SWEREF99 15 00", 3010),
+    ("SWEREF99 18 00", 3011),
+    ("SWEREF99 14 15", 3012),
+    ("SWEREF99 15 45", 3013),
+    ("SWEREF99 17 15", 3014),
+    ("SWEREF99 18 45", 3015),
+    ("SWEREF99 20 15", 3016),
+    ("SWEREF99 21 45", 3017),
+    ("SWEREF99 23 15", 3018),
+    // The Swedish TM and the six RT90 zones the evaluation named: an RT90
+    // document against a SWEREF grid is the kilometres-off case the guard
+    // exists to REFUSE, so both spellings of each side must be recognised
+    // as *different* — which first means recognised as *themselves*.
+    ("SWEREF99 TM", 3006),
+    ("RT90 7.5 gon V", 3019),
+    ("RT90 5 gon V", 3020),
+    ("RT90 2.5 gon V", 3021),
+    ("RT90 0 gon", 3022),
+    ("RT90 2.5 gon O", 3023),
+    ("RT90 5 gon O", 3024),
+];
+
+/// The EPSG code a WKT name is a recorded alias for, or the WKT name behind
+/// a code — the [`KNOWN_CRS_ALIASES`] lookup [`ProjectedCrs::same_crs_as`]
+/// applies. Returns the alias pair when `a` and `b` name one system in the
+/// table's two spellings (either direction), `None` otherwise.
+fn crs_alias(a: &str, b: &str) -> Option<()> {
+    KNOWN_CRS_ALIASES.iter().find_map(|&(wkt, code)| {
+        let wkt_side = |s: &str| s.eq_ignore_ascii_case(wkt);
+        let code_side = |s: &str| parse_epsg(s) == Some(code);
+        if (wkt_side(a) && code_side(b)) || (code_side(a) && wkt_side(b)) {
+            Some(())
+        } else {
+            None
+        }
+    })
 }
 
 /// Model space to projected space, field-for-field equivalent to IFC4's
@@ -505,6 +602,62 @@ impl MapConversion {
             },
         }
     }
+
+    /// **The horizontal-CRS rule** (task `TOOL-143`),
+    /// [`MapConversion::resolve_vertical_datum`]'s twin in the horizontal:
+    /// what may an import do with a grid whose file names its CRS as
+    /// `source`, given that this document's map lives in `self.target_crs`?
+    ///
+    /// Three branches — the vertical rule's four minus the offset arm,
+    /// because a horizontal disagreement is kilometres and a projection
+    /// engine is out of scope and out of invariants (`PLAN.d/TOOL-143.md`):
+    ///
+    /// - **Both sides name a CRS and the names match**
+    ///   ([`ProjectedCrs::same_crs_as`] — trim/case latitude, a shared EPSG
+    ///   code, or a recorded alias): the file and the document live in one
+    ///   system, and the grid lands where the survey says —
+    ///   [`CrsResolution::SameCrs`]. `"SWEREF99 18 00"` in a sidecar against
+    ///   `Crs=EPSG:3011` on the document is *this* branch, not a refusal:
+    ///   the alias is recorded, and the refusal would send the user to fix a
+    ///   match that was there.
+    /// - **Both sides name a CRS and the names differ**:
+    ///   [`CrsResolution::Refused`], both named. An RT90 document against a
+    ///   SWEREF 99 grid is kilometres of silent shift if it imports — the
+    ///   exact failure this rule exists to forbid — and no constant offset
+    ///   arm exists to save it: the difference between two projected systems
+    ///   is a Transverse Mercator, not a number a table invents.
+    /// - **Either side silent** (`source` is `None` — a bare `.asc` — or the
+    ///   document names no CRS, which a `MapConversion` always does but an
+    ///   absent georef means the caller has no rule to apply):
+    ///   [`CrsResolution::Undeclared`], surfaced — the import proceeds and
+    ///   the record states that the file's CRS was taken as-is. An `.asc`
+    ///   without a sidecar is the common case today, and refusing it would
+    ///   refuse the format; surfacing it is what keeps the fact in the
+    ///   record rather than baked silently into geometry.
+    ///
+    /// `source` is the file's own declaration, read at the import seam from
+    /// [`crate::persist::DemHeader::crs_hint`] — the `.prj` sidecar's name
+    /// (or its `EPSG:nnnn` authority), never an interpretation of the grid.
+    ///
+    /// # The extension this leaves room for (D12)
+    ///
+    /// The day a projection engine IS wanted — mixed-CRS documents, lat/long
+    /// ingestion — this call site is where it plugs in: a fifth
+    /// `Reproject(from, to)` arm beside `Refused` is additive on this enum,
+    /// and the enum's name already says a decision rather than a refusal.
+    /// It is not built: the invariants own no projection math.
+    pub fn resolve_horizontal_crs(&self, source: Option<&ProjectedCrs>) -> CrsResolution {
+        match source {
+            Some(source) if self.target_crs.same_crs_as(source) => CrsResolution::SameCrs,
+            Some(source) => CrsResolution::Refused {
+                document: self.target_crs.clone(),
+                source: source.clone(),
+            },
+            None => CrsResolution::Undeclared {
+                document: self.target_crs.clone(),
+            },
+        }
+    }
 }
 
 /// What [`MapConversion::resolve_vertical_datum`] decided about one import's
@@ -586,6 +739,82 @@ impl fmt::Display for DatumResolution {
                 f,
                 "the source heights are on {} and the document is on {}, and no datum offset is known between them",
                 source.name(),
+                document.name()
+            ),
+        }
+    }
+}
+
+/// What [`MapConversion::resolve_horizontal_crs`] decided about one import's
+/// placement on the map (task `TOOL-143`) — the horizontal twin of
+/// [`DatumResolution`], three arms to its four.
+///
+/// An enum for [`DatumResolution`]'s reason: a caller that cannot tell the
+/// branches apart cannot write the import record, and the record is the
+/// point — "the file's CRS matched, declared" and "the file said nothing,
+/// taken as-is" are the same *placement* (the grid lands verbatim) and two
+/// different facts, and the refusal's whole value is that it names both
+/// systems rather than leaving the user to guess which side to fix.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CrsResolution {
+    /// The file and the document declare one CRS (by
+    /// [`ProjectedCrs::same_crs_as`]'s latitude): the grid lands where the
+    /// survey says, nothing to record but the match itself.
+    SameCrs,
+    /// The file declares a **different** CRS than the document: the import
+    /// is refused rather than allowed to shift the site kilometres
+    /// silently. Carries both names so the refusal can say *what* disagreed
+    /// — a refusal that names neither CRS sends the user to fix the wrong
+    /// side.
+    Refused {
+        /// The document's target CRS.
+        document: ProjectedCrs,
+        /// The file's declared, different CRS.
+        source: ProjectedCrs,
+    },
+    /// The file declared no CRS (a bare `.asc` — the sidecar's absence,
+    /// read at the import seam): the import proceeds with the grid taken
+    /// as-is, **surfaced** — the record states that the file's CRS was
+    /// undeclared rather than letting the match pass silently. Carries the
+    /// document's CRS so the record can say what the grid was taken to be
+    /// in.
+    Undeclared {
+        /// The document's target CRS, which the import proceeded under.
+        document: ProjectedCrs,
+    },
+}
+
+impl CrsResolution {
+    /// Whether the import may proceed with its placement (everything but
+    /// [`CrsResolution::Refused`]). The refusal carries the names instead,
+    /// so the "no" is inseparable from its explanation.
+    pub fn permits_import(&self) -> bool {
+        !matches!(self, Self::Refused { .. })
+    }
+}
+
+/// The refusal and the pass-through in the words a user should read, so the
+/// importer prints one sentence rather than each route inventing its own —
+/// [`DatumResolution`]'s `Display` precedent: lower case, no trailing stop,
+/// and both CRSs named in a mismatch.
+impl fmt::Display for CrsResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SameCrs => {
+                f.write_str("the file and the document declare the same horizontal CRS")
+            }
+            Self::Refused { document, source } => write!(
+                f,
+                "the terrain file's horizontal CRS is {} and the document's is {}, so the \
+                 terrain would land kilometres off; reproject the grid to {} (in QGIS, say) \
+                 or clear the document's georeference and import again",
+                source.name(),
+                document.name(),
+                document.name()
+            ),
+            Self::Undeclared { document } => write!(
+                f,
+                "the terrain file declares no horizontal CRS, so its grid was taken as {} as-is",
                 document.name()
             ),
         }
@@ -1124,6 +1353,144 @@ mod tests {
             resolution,
             DatumResolution::SameDatum,
             "unknown is not 'the same'"
+        );
+    }
+
+    // -- the horizontal CRS: the rule that reads a file's sidecar (`TOOL-143`) ---
+
+    /// Two spellings of one CRS agree — trim/case latitude, a shared EPSG
+    /// code, or a recorded alias — and two names that differ past those are
+    /// two CRSs. The vertical rule's `same_as` note owns the reason an
+    /// alias the registry did not state is not an equality.
+    #[test]
+    fn the_same_crs_is_recognised_across_spellings() {
+        // Case/space latitude.
+        assert!(ProjectedCrs::named("EPSG:3011").same_crs_as(&ProjectedCrs::named("epsg:3011")));
+        assert!(ProjectedCrs::named(" SWEREF99 18 00 ")
+            .same_crs_as(&ProjectedCrs::named("sweref99 18 00")));
+        // A shared code: `from_epsg` and its canonical name are one CRS by
+        // construction (`an_epsg_name_and_its_code_cannot_disagree`).
+        assert!(ProjectedCrs::from_epsg(3011).same_crs_as(&ProjectedCrs::named("EPSG:3011")));
+        // The recorded alias: a `.prj` sidecar's root name against the code
+        // a document's `Crs=` types — the match the guard exists to
+        // *recognise*, because a refusal here sends the user to fix a match
+        // that was there.
+        assert!(
+            ProjectedCrs::named("SWEREF99 18 00").same_crs_as(&ProjectedCrs::named("EPSG:3011"))
+        );
+        assert!(
+            ProjectedCrs::named("EPSG:3011").same_crs_as(&ProjectedCrs::named("SWEREF99 18 00"))
+        );
+        assert!(ProjectedCrs::named("sweref99 18 00").same_crs_as(&ProjectedCrs::from_epsg(3011)));
+        // And two names that differ past those are two CRSs: a guessed
+        // equality is the silent-kilometres failure the guard forbids.
+        assert!(
+            !ProjectedCrs::named("SWEREF99 18 00").same_crs_as(&ProjectedCrs::named("RT90 0 gon"))
+        );
+        assert!(
+            !ProjectedCrs::named("SWEREF99 18 00").same_crs_as(&ProjectedCrs::named("EPSG:3022"))
+        );
+        assert!(!ProjectedCrs::named("Site Grid").same_crs_as(&ProjectedCrs::named("EPSG:3011")));
+        assert!(
+            !ProjectedCrs::named("SWEREF99 18 00").same_crs_as(&ProjectedCrs::named("SWEREF99 TM"))
+        );
+        // Two unparseable names that merely differ agree on nothing.
+        assert!(!ProjectedCrs::named("Grid A").same_crs_as(&ProjectedCrs::named("Grid B")));
+    }
+
+    /// Branch (a): the file and the document declare **one** CRS and the
+    /// grid lands verbatim — with the alias latitude, because a sidecar's
+    /// `"SWEREF99 18 00"` against the document's `EPSG:3011` is this
+    /// branch, not a refusal.
+    #[test]
+    fn the_same_declared_crs_lands_the_grid_verbatim() {
+        let document = MapConversion::with_rotation(
+            ProjectedCrs::named("EPSG:3011"),
+            658_000.0,
+            6_582_000.0,
+            42.5,
+            0.0,
+            1.0,
+        )
+        .expect("a realistic Stockholm georeference");
+        for source in ["EPSG:3011", "epsg:3011", "SWEREF99 18 00", "sweref99 18 00"] {
+            let resolution = document.resolve_horizontal_crs(Some(&ProjectedCrs::named(source)));
+            assert_eq!(resolution, CrsResolution::SameCrs, "{source:?}");
+            assert!(resolution.permits_import());
+        }
+    }
+
+    /// Branch (b): two declared, **different** CRSs — the refusal, with
+    /// both named and the fix stated. This is the branch the whole rule
+    /// exists for: an RT90 document importing a SWEREF grid is kilometres
+    /// of silent shift if it lands.
+    #[test]
+    fn a_different_declared_crs_refuses_and_names_both_sides() {
+        let rt90_document = MapConversion::with_rotation(
+            ProjectedCrs::named("RT90 0 gon"),
+            658_000.0,
+            6_582_000.0,
+            42.5,
+            0.0,
+            1.0,
+        )
+        .expect("a realistic georeference");
+        let source = ProjectedCrs::named("EPSG:3011"); // SWEREF99 18 00
+        let resolution = rt90_document.resolve_horizontal_crs(Some(&source));
+        let CrsResolution::Refused { document, source } = &resolution else {
+            panic!("a different declared CRS must refuse: {resolution:?}");
+        };
+        assert_eq!(document.name(), "RT90 0 gon");
+        assert_eq!(source.name(), "EPSG:3011");
+        assert!(!resolution.permits_import());
+
+        let text = resolution.to_string();
+        assert!(
+            text.contains("RT90 0 gon"),
+            "the document's CRS is named: {text}"
+        );
+        assert!(
+            text.contains("EPSG:3011"),
+            "the file's CRS is named: {text}"
+        );
+        assert!(
+            text.contains("reproject"),
+            "the fix is stated, not the shift applied: {text}"
+        );
+        assert!(!text.ends_with('.'), "a fragment, not a sentence: {text}");
+    }
+
+    /// The third combination: the file declares nothing (a bare `.asc`).
+    /// The import proceeds — refusing it would refuse the format — but
+    /// **surfaced**, as a distinct variant: "the same, declared" and
+    /// "unknown, taken as-is" are one placement and two facts, and the
+    /// import record states which it was.
+    #[test]
+    fn an_undeclared_source_lands_verbatim_and_says_so() {
+        let document = MapConversion::with_rotation(
+            ProjectedCrs::named("EPSG:3011"),
+            658_000.0,
+            6_582_000.0,
+            42.5,
+            0.0,
+            1.0,
+        )
+        .expect("a realistic Stockholm georeference");
+        let resolution = document.resolve_horizontal_crs(None);
+        let CrsResolution::Undeclared { document: named } = &resolution else {
+            panic!("a silent source surfaces Undeclared: {resolution:?}");
+        };
+        assert_eq!(named.name(), "EPSG:3011");
+        assert!(resolution.permits_import(), "proceeds, surfaced");
+        assert_ne!(
+            resolution,
+            CrsResolution::SameCrs,
+            "unknown is not 'the same'"
+        );
+        let text = resolution.to_string();
+        assert!(
+            text.contains("no horizontal CRS") && text.contains("EPSG:3011"),
+            "the record says what the grid was taken to be in: {text}"
         );
     }
 }

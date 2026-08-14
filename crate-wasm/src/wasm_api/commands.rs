@@ -177,6 +177,11 @@ impl SiteScratch {
 struct TerrainScratch {
     /// The DEM bytes the chrome read, consumed by the placement.
     bytes: Vec<u8>,
+    /// The `.prj` sidecar's bytes beside them, when the chrome read one
+    /// (task `TOOL-143`) — the grid family's horizontal-CRS declaration,
+    /// delivered through its own export because a prompt cannot carry a
+    /// file either.
+    prj: Option<Vec<u8>>,
     /// The grid's declared south-west corner and far edge, shown so the user
     /// places a `Window=` against the file's own numbers rather than a guess.
     sw: (f64, f64),
@@ -184,6 +189,9 @@ struct TerrainScratch {
     ne: (f64, f64),
     /// The full-resolution sample counts, for the stride question's message.
     dims: (usize, usize),
+    /// The CRS name the sidecar declared, when it declared one — read at the
+    /// door so the prompt can say what the file claims to be.
+    crs: Option<String>,
     /// The window corners picked so far, model points — empty until the first
     /// pick, one entry until the second, which places.
     corners: Vec<DVec3>,
@@ -269,6 +277,13 @@ fn terrain_report(outcome: &TerrainOutcome) -> String {
         Some(datum) => format!("datum {datum}"),
         None => "no vertical datum declared — heights passed through as-is".to_owned(),
     };
+    // TOOL-143's CRS fact rides the same sentence: the file's declaration
+    // when one matched, said out loud when the file made none — "the same,
+    // declared" and "taken as-is" are one placement and two facts.
+    let crs = match &outcome.crs {
+        Some(crs) => format!(", CRS {crs}"),
+        None => ", no horizontal CRS declared — grid taken as-is".to_owned(),
+    };
     let filled = match outcome.filled {
         Some((cells, elevation)) => format!(", {cells} nodata cell(s) filled at {elevation:.3} m"),
         None => String::new(),
@@ -281,7 +296,7 @@ fn terrain_report(outcome: &TerrainOutcome) -> String {
         None => String::new(),
     };
     format!(
-        "terrain imported: {} × {} samples at {:.3} m, {datum}{filled}, base {:.3} m{size}",
+        "terrain imported: {} × {} samples at {:.3} m, {datum}{crs}{filled}, base {:.3} m{size}",
         outcome.kept.0, outcome.kept.1, outcome.kept.2, outcome.base
     )
 }
@@ -1869,9 +1884,9 @@ impl App {
             scratch
                 .borrow()
                 .as_ref()
-                .map(|held| (held.sw, held.ne, held.dims))
+                .map(|held| (held.sw, held.ne, held.dims, held.crs.clone()))
         });
-        let Some((sw, ne, dims)) = held else {
+        let Some((sw, ne, dims, crs)) = held else {
             // The export that delivers the bytes runs first; reaching the
             // command without them is a programming error, not user input.
             log::error!("aurora: ImportTerrain started with no DEM bytes held");
@@ -1879,8 +1894,16 @@ impl App {
             return Some("no terrain file was read; pick a .asc first".to_owned());
         };
         let georeferenced = self.state.document.is_georeferenced();
+        // TOOL-143's fact, said before the user places anything: the file's
+        // own CRS declaration, or that it made none. A mismatch refuses at
+        // the placement with both named; the prompt's job is that the user
+        // is never *surprised* by what the file claimed.
+        let crs_said = match &crs {
+            Some(crs) => format!(", CRS {crs}"),
+            None => ", no CRS declared".to_owned(),
+        };
         let message = format!(
-            "the grid covers ({:.1}, {:.1}) to ({:.1}, {:.1}) at {} × {} samples — \
+            "the grid covers ({:.1}, {:.1}) to ({:.1}, {:.1}) at {} × {} samples{crs_said} — \
              {ALL} imports it whole{}",
             sw.0,
             sw.1,
@@ -1972,6 +1995,10 @@ impl App {
             return Some("no terrain file was read; pick a .asc first".to_owned());
         };
         let mut import = import;
+        // The sidecar rides with the bytes it was delivered beside: the CRS
+        // guard reads it at the seam, and the two doors cannot drift because
+        // both land in `import_terrain`.
+        import.prj = held.prj.clone();
         // Two picked corners override nothing: `Window=` and a pick both
         // answer "how much of the grid", and the option wins because it is
         // the one the user typed last — the same last-write-wins rule `Name=`
@@ -2085,6 +2112,10 @@ impl App {
             datum,
             base,
             fill,
+            // The sidecar is not an option answer: it arrives with the
+            // bytes, and `place_import_terrain` attaches it from the
+            // scratch — the one place both are in hand.
+            prj: None,
         })
     }
 
@@ -2272,13 +2303,64 @@ impl Aurora {
         TERRAIN_SCRATCH.with(|scratch| {
             *scratch.borrow_mut() = Some(TerrainScratch {
                 bytes: bytes.to_vec(),
+                prj: None,
                 sw: (sw.x, sw.y),
                 ne: (ne.x, ne.y),
                 dims: header.dimensions(),
+                crs: None,
                 corners: Vec::new(),
             });
         });
         true
+    }
+
+    /// Deliver a DEM's `.prj` sidecar for an `ImportTerrain` command to
+    /// consume (task `TOOL-143`): the one WKT line beside the `.asc` that
+    /// declares the grid's horizontal CRS — the declaration the grid format
+    /// itself never carries.
+    ///
+    /// **The same door as [`Aurora::import_terrain_bytes`], for its reason:**
+    /// a prompt cannot carry a file, so the chrome hands the sidecar over
+    /// before submitting `ImportTerrain`, and the command's placement finds
+    /// it parked in [`TERRAIN_SCRATCH`]. Order matters: the sidecar attaches
+    /// to the bytes already delivered, so it lands after them — a sidecar
+    /// arriving with no grid waiting is logged and dropped, because a CRS
+    /// with no terrain is nothing to import. The hint is read here, at the
+    /// door, so the prompt can say what the file claims to be; the guard
+    /// itself runs at the placement, against the document's georef, with
+    /// both names in its refusal.
+    ///
+    /// An empty or whitespace-only sidecar is *no sidecar* — the CRS rule's
+    /// `Undeclared` arm, surfaced in the record — not an error: the chrome
+    /// can hand over what it found without pre-judging whether it parses,
+    /// which is the reader's job. Returns `false` only when no import is
+    /// waiting, which tells the chrome it submitted things out of order.
+    #[wasm_bindgen(js_name = importTerrainPrj)]
+    pub fn import_terrain_prj(&self, prj: &[u8]) -> bool {
+        let attached = TERRAIN_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let held = scratch.as_mut()?;
+            held.prj = Some(prj.to_vec());
+            // The hint read at the door, for the prompt: the same reader the
+            // placement's guard uses, so the prompt cannot promise a name the
+            // guard will not read.
+            let parsed = aurora::persist::import_dem_with_prj(
+                &held.bytes,
+                Some(prj),
+                &aurora::persist::DemQuery::default(),
+            );
+            held.crs = parsed
+                .ok()
+                .and_then(|grid| grid.header().crs_hint().map(str::to_owned));
+            Some(())
+        });
+        match attached {
+            Some(()) => true,
+            None => {
+                log::warn!("aurora: a .prj arrived with no terrain file waiting; ignored");
+                false
+            }
+        }
     }
 
     /// Submit one line of command input, exactly as typed, and read back the

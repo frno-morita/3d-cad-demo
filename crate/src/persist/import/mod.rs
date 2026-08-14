@@ -29,8 +29,8 @@ mod dem;
 mod dxf;
 
 pub use dem::{
-    import_dem, DemEstimate, DemGrid, DemHeader, DemImportError, DemQuery, NodataFill,
-    SIZE_WARNING_THRESHOLD_BYTES,
+    import_dem, import_dem_with_prj, DemEstimate, DemGrid, DemHeader, DemImportError, DemQuery,
+    NodataFill, SIZE_WARNING_THRESHOLD_BYTES,
 };
 pub use dxf::{
     import_dxf, ChainVertex, DxfDrawing, DxfEntity, DxfGeometry, DxfImportError, DxfUnit,

@@ -87,7 +87,7 @@ pub use document::{
 pub use element::{
     Element, ElementClass, GeometryError, Placement, ProfileSource, Provenance, Recipe,
 };
-pub use georef::{DatumResolution, MapConversion, ProjectedCrs, VerticalDatum};
+pub use georef::{CrsResolution, DatumResolution, MapConversion, ProjectedCrs, VerticalDatum};
 pub use level::Level;
 pub use property::{PropertySet, PropertyValue};
 pub use regen::{regenerate, RegenError};

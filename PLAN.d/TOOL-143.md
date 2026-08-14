@@ -1,4 +1,4 @@
-### TOOL-143 -- Horizontal-CRS guard at DEM import: read .prj sidecar/GeoTIFF tag into crs_hint, compare document CRS vs source -- same declared name passes, different names refuse with both named, silent source surfaces Undeclared (the F9c vertical-datum rule's twin). Without it an RT90 document + SWEREF DEM lands kilometres off, silently
+### TOOL-143 -- Horizontal-CRS guard at DEM import: read .prj sidecar/GeoTIFF tag into crs_hint, compare document CRS vs source -- same declared name passes, different names refuse with both named, silent source surfaces Undeclared (the F9c vertical-datum rule's twin). Without it an RT90 document + SWEREF DEM lands kilometres off, silently ... done 2026-08-14
 
 Filed by eval on 2026-08-13 via `task.sh file` (TOOL-98), from the
 user-ordered Stockholm evaluation. This is the evaluation's Gap D, ranked

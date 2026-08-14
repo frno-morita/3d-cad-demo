@@ -253,8 +253,8 @@ pub struct DemEstimate {
 ///
 /// This is what a caller reads to place a window and to build the import
 /// record: extent, cell size, declared nodata sentinel, and whatever CRS hint
-/// the format carried (none for `.asc`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// the format carried (none for `.asc` alone; a `.prj` sidecar supplies one).
+#[derive(Clone, Debug, PartialEq)]
 pub struct DemHeader {
     /// Easting/northing of the south-west **corner of the south-west cell** —
     /// the xllcorner/yllcorner convention, which the scan has already
@@ -270,8 +270,11 @@ pub struct DemHeader {
     cols: usize,
     rows: usize,
     /// What the format said about its coordinate reference system. `.asc`
-    /// says nothing; a `.prj` sidecar or a GeoTIFF tag fills this later (D12).
-    crs_hint: Option<&'static str>,
+    /// says nothing on its own; a `.prj` sidecar
+    /// ([`import_dem_with_prj`], task `TOOL-143`) or a GeoTIFF tag (D12)
+    /// fills it. Owned rather than `&'static`: a sidecar's WKT line is
+    /// parsed at runtime, so the hint is a `String`.
+    crs_hint: Option<String>,
 }
 
 impl DemHeader {
@@ -304,11 +307,14 @@ impl DemHeader {
         self.origin + DVec2::new(self.cols as f64 * self.cell, self.rows as f64 * self.cell)
     }
 
-    /// Whatever CRS identification the format carried — always `None` for
-    /// `.asc`, which defines none. Surfaced, never interpreted: the datum
-    /// decision is `F9c`'s.
-    pub fn crs_hint(&self) -> Option<&'static str> {
-        self.crs_hint
+    /// Whatever CRS identification the format carried — `None` for a bare
+    /// `.asc`, which defines none; the `.prj` sidecar's CRS name when one
+    /// was read ([`import_dem_with_prj`]). Surfaced, never interpreted:
+    /// the comparison against the document's CRS is
+    /// `MapConversion::resolve_horizontal_crs`'s (task `TOOL-143`), run at
+    /// the import seam.
+    pub fn crs_hint(&self) -> Option<&str> {
+        self.crs_hint.as_deref()
     }
 }
 
@@ -746,6 +752,101 @@ pub fn import_dem(bytes: &[u8], query: &DemQuery) -> Result<DemGrid, DemImportEr
     read_esri_ascii(bytes, query)
 }
 
+/// Import the DEM in `bytes` with its `.prj` sidecar in `prj` — the same read
+/// as [`import_dem`], plus the horizontal-CRS hint the grid format itself
+/// never carries (task `TOOL-143`).
+///
+/// A sidecar is one WKT line, and this function is deliberately **not** a WKT
+/// parser: it lifts the one fact the CRS guard needs — the name — and leaves
+/// the rest of the line uninterpreted, because a projection engine is the
+/// named extension (`PLAN.d/TOOL-143.md`), not this row. A line with no
+/// readable name yields `None`, exactly like no sidecar — the guard's
+/// `Undeclared` arm — rather than an error: a `.prj` this reader cannot lift
+/// a name from is data it cannot stand behind, and surfacing *unknown* is
+/// the honest answer the guard exists to record. An `EPSG:nnnn` authority
+/// code in the line yields the canonical `EPSG:nnnn` name, which
+/// [`crate::model::ProjectedCrs`]'s own parse already recognises — so the
+/// two spellings Lantmäteriet and QGIS write for one CRS meet in the
+/// guard's alias table, not here.
+///
+/// Whitespace-only is no sidecar at all: `Some(b"  \n")` reads as `None`.
+pub fn import_dem_with_prj(
+    bytes: &[u8],
+    prj: Option<&[u8]>,
+    query: &DemQuery,
+) -> Result<DemGrid, DemImportError> {
+    let mut grid = import_dem(bytes, query)?;
+    grid.header.crs_hint = prj.and_then(prj_crs_name);
+    Ok(grid)
+}
+
+/// Every quoted string of a WKT line, in file order: `PROJCS["a",GEOGCS["b"]]`
+/// yields `["a", "b"]`. The `.prj` reader's one primitive — WKT structure is
+/// bracket nesting, but the two facts this row lifts (the root node's name,
+/// an authority's two strings) are both "strings at known positions", so a
+/// scanner is the whole parser and no bracket matching is owed.
+fn wkt_strings(text: &str) -> Vec<&str> {
+    let mut strings = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('"') {
+        let after = &rest[open + 1..];
+        // An unclosed quote ends the line's readable strings: a truncated
+        // name is not a name to match against.
+        let Some(close) = after.find('"') else { break };
+        strings.push(&after[..close]);
+        rest = &after[close + 1..];
+    }
+    strings
+}
+
+/// The CRS name a `.prj` line declares, as the caller-facing string the guard
+/// compares: the `EPSG:nnnn` authority code when the line tags one, else the
+/// root node's name (the line's first quoted string). `None` when the line
+/// carries neither — the guard's `Undeclared` arm, rather than a guess.
+///
+/// The root-name rule rather than a last-string one: WKT nests inner names
+/// (`GEOGCS` inside `PROJCS`, a `UNIT` inside that), and the root's name is
+/// the one a user names their CRS by; an inner name would silently report a
+/// geographic base as the projected system. The authority is read only when
+/// it names `EPSG` (a `LOCAL_CS` authority is nobody's registry), and a code
+/// that is not the digits `ProjectedCrs` itself accepts is dropped, not
+/// guessed.
+fn prj_crs_name(prj: &[u8]) -> Option<String> {
+    // UTF-8 with replacement, as the grid reader itself: a damaged byte fails
+    // the quotes it lands in rather than corrupting a name silently.
+    let text = String::from_utf8_lossy(prj);
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let strings = wkt_strings(text);
+    // `AUTHORITY["EPSG","3011"]` — the registry's own spelling, which a user
+    // types into `Crs=` as `EPSG:3011` and `ProjectedCrs::from_epsg` writes.
+    // The pair is the two strings immediately following an `AUTHORITY[`
+    // keyword, not any adjacent window: a nested node can sit between two
+    // strings without being an authority.
+    let authority = text.match_indices("AUTHORITY").find_map(|(at, _)| {
+        let rest = &text[at + "AUTHORITY".len()..];
+        let open = rest.find('[')?;
+        let pair = wkt_strings(&rest[open..]);
+        let [name, code] = pair.as_slice() else {
+            return None;
+        };
+        if !name.eq_ignore_ascii_case("EPSG") {
+            return None;
+        }
+        if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(format!("EPSG:{code}"))
+    });
+    // Prefer the authority code when both exist: it is the spelling the
+    // document's own `Crs=` option produces, so the guard's exact-name branch
+    // meets the file where the document already is. The root name stays the
+    // fallback for the common no-authority line.
+    authority.or_else(|| strings.first().map(|s| (*s).to_owned()))
+}
+
 /// The declared geometry of a file, resolved from its header before the scan:
 /// every bound below is derived from these, never from a count read
 /// mid-stream.
@@ -1119,6 +1220,64 @@ mod tests {
         assert_eq!(header.nodata_value(), Some(-9999.0));
         assert_eq!(header.extent_ne(), DVec2::new(658012.0, 6582009.0));
         assert_eq!(header.crs_hint(), None);
+    }
+
+    // ── The `.prj` sidecar (TOOL-143) ──────────────────────────────────
+
+    #[test]
+    fn a_bare_asc_still_yields_no_hint_and_a_sidecar_yields_its_name() {
+        // The guard's data path, end to end at the reader: no sidecar is
+        // `None` exactly as before; a Lantmäteriet PROJCS line yields the
+        // root name a user would type.
+        let bare = import_dem_with_prj(COASTAL.as_bytes(), None, &DemQuery::default())
+            .expect("a well-formed grid");
+        assert_eq!(bare.header().crs_hint(), None);
+
+        let prj = br#"PROJCS["SWEREF99 18 00",GEOGCS["GCS_SWEREF99",DATUM["D_SWEREF99",SPHEROID["GRS_1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",18],PARAMETER["scale_factor",1],PARAMETER["false_easting",150000],PARAMETER["false_northing",0],UNIT["Meter",1]]"#;
+        let with = import_dem_with_prj(COASTAL.as_bytes(), Some(prj), &DemQuery::default())
+            .expect("a well-formed grid");
+        assert_eq!(with.header().crs_hint(), Some("SWEREF99 18 00"));
+    }
+
+    #[test]
+    fn an_epsg_authority_tag_yields_the_canonical_name() {
+        // The spelling the document's `Crs=` option produces: the
+        // `AUTHORITY["EPSG","3011"]` pair reads as `EPSG:3011`, which
+        // `ProjectedCrs::named` itself parses — so the guard's exact-name
+        // branch meets the file where the document already is.
+        let prj = br#"PROJCS["SWEREF99 18 00",GEOGCS["GCS_SWEREF99",DATUM["D_SWEREF99",SPHEROID["GRS_1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",18],PARAMETER["scale_factor",1],PARAMETER["false_easting",150000],PARAMETER["false_northing",0],UNIT["Meter",1],AUTHORITY["EPSG","3011"]]"#;
+        assert_eq!(prj_crs_name(prj).as_deref(), Some("EPSG:3011"));
+    }
+
+    #[test]
+    fn a_sidecar_without_a_readable_name_is_undeclared_not_an_error() {
+        // The guard's honest answer for a `.prj` this reader cannot stand
+        // behind: `None` — exactly like no sidecar — because surfacing
+        // *unknown* is what the guard exists to record. No invented name,
+        // and no refusal of an otherwise readable grid.
+        for prj in [&b""[..], b"  \n", b"not wkt at all", b"PROJCS[]"] {
+            let grid = import_dem_with_prj(COASTAL.as_bytes(), Some(prj), &DemQuery::default())
+                .expect("the grid still parses");
+            assert_eq!(grid.header().crs_hint(), None, "{prj:?}");
+        }
+        // A root name is read verbatim — `LOCAL_CS` carries one like any
+        // other node, and the guard's comparison owns what it means.
+        let grid = import_dem_with_prj(
+            COASTAL.as_bytes(),
+            Some(br#"LOCAL_CS["arbitrary"]"#),
+            &DemQuery::default(),
+        )
+        .expect("the grid still parses");
+        assert_eq!(grid.header().crs_hint(), Some("arbitrary"));
+    }
+
+    #[test]
+    fn the_crs_name_is_the_root_nodes_not_a_nested_one() {
+        // WKT nests inner names (`GEOGCS` inside `PROJCS`); the root's name
+        // is the projected system a user names, and an inner name would
+        // silently report a geographic base instead.
+        let prj = br#"GEOGCS["ETRS89",DATUM["D_ETRS89",SPHEROID["GRS_1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]]"#;
+        assert_eq!(prj_crs_name(prj).as_deref(), Some("ETRS89"));
     }
 
     #[test]
