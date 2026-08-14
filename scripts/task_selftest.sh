@@ -5175,6 +5175,10 @@ else
   # that cannot be told from a typed answer is not assigned.
   expect_eq "$(row_val session_kind "$STATS_ROW")" "user-order" \
     "session_kind: claimless with no marker is user-order (the honest default, never a guess)"
+  # TOOL-165: no claim, so no gate ran and the refusal count is the sentinel,
+  # never a zero that reads as "green first try" -- the field's whole rule.
+  expect_eq "$(row_val done_refusals "$STATS_ROW")" "-" \
+    "done_refusals: claimless is '-' (no gate ran), never a guessed 0"
 
   # TOOL-84: the shape, which is a different assertion from the arithmetic
   # above. `ses_statShape` is written the way the harness writes tool parts
@@ -5272,6 +5276,44 @@ else
   expect_eq "$(row_val session_kind "$STATS_ROW")" "task" \
     "session_kind: a live claim is task, the strongest evidence"
 
+  # TOOL-165: gate-pass-first-try, from the D77 done events the board holds
+  # -- never from message text (the privacy rule), and never a guessed 0.
+  # Two fixture events on task A, both recorded by this session's stem and
+  # inside its window: one red, one green. refusals = events of the session
+  # on its claimed tasks, less the finishing green = 1. ses_statA's own
+  # parts carry no refusal text, so the count cannot have come from the
+  # database; the events are the only source that produces it.
+  # The fixture window for ses_statA is 1786400000000..1786400100000 ms, so
+  # every in-window `at:` below sits inside 22:13:20Z..22:15:00Z on 08-10 --
+  # the count is decided by the rule, not by an accident of an `at:` that
+  # fell outside the window and produced the same '-'.
+  seed_ref "$SANDBOX" stats/done/A-1786400500-1111-aa \
+    "kind: done" "task: A" "by: corona.20260809-121212-abc" "result: red" \
+    "leg: test" "at: 2026-08-10T22:14:00Z" "epoch: 1786400040"
+  seed_ref "$SANDBOX" stats/done/A-1786400600-1111-bb \
+    "kind: done" "task: A" "by: corona.20260809-121212-abc" "result: green" \
+    "leg: -" "at: 2026-08-10T22:14:30Z" "epoch: 1786400070"
+  # One event that must NOT count: another stem's refusal on the same task,
+  # in-window. It is what a neighbour agent's gate run looks like, and the
+  # stem match (D33) is the only thing keeping it out of THIS session's count.
+  seed_ref "$SANDBOX" stats/done/A-1786400700-2222-cc \
+    "kind: done" "task: A" "by: keogram.20260810-000000-zzz" "result: red" \
+    "leg: lint" "at: 2026-08-10T22:14:10Z" "epoch: 1786400050"
+  run_as - stats ses_statA corona.20260809-121212-abc
+  expect_status 0 "stats re-cut with the done events aboard"
+  expect_eq "$(row_val done_refusals "$STATS_ROW")" "1" \
+    "done_refusals: red+green by this stem in-window is 1 -- the green is the finish, the neighbour stem is out"
+  # Green-first-try: only the green aboard, so the count is the measured 0 --
+  # asserted only because an outcome IS recorded (the n==0 -> '-' rule).
+  drop_ref "$SANDBOX" stats/done/A-1786400500-1111-aa
+  run_as - stats ses_statA corona.20260809-121212-abc
+  expect_eq "$(row_val done_refusals "$STATS_ROW")" "0" \
+    "done_refusals: the green alone is 0 -- gate-pass-first-try, measured not guessed"
+  # Restore the red for the rewrite-preservation case below.
+  seed_ref "$SANDBOX" stats/done/A-1786400500-1111-aa \
+    "kind: done" "task: A" "by: corona.20260809-121212-abc" "result: red" \
+    "leg: test" "at: 2026-08-10T22:14:00Z" "epoch: 1786400040"
+
   # TOOL-164, the derived kinds. Two fixture sessions whose ONLY difference
   # from ses_statB (user-order, above) is one marker part each, so the kind
   # cannot attach by accident: `ses_statMenu` carries the run-mode trigger
@@ -5312,11 +5354,28 @@ else
   expect_eq "$(row_val aurora_session "$STATS_ROW")" "corona.20260809-121212-abc" "and the agent that ran it"
   expect_eq "$(row_val diff_files "$STATS_ROW")" "0" "and the working-tree diff only a live cut can see"
 
+  # TOOL-165: a rewrite RE-DERIVES the refusal count from the events, which
+  # are board refs -- the database the backfill reads holds none of them.
+  # The two fixture events (one red, one green, this stem, in-window) still
+  # yield 1. And a rewrite whose fetch finds an UNREACHABLE board must not
+  # blank a count the live cut measured: the derivation degrades to '-' and
+  # the preserve keeps the measured value, the same rule as the claim above.
+  expect_eq "$(row_val done_refusals "$STATS_ROW")" "1" \
+    "done_refusals: --update re-derives the same count from the events (idempotent)"
+  git -C "$SANDBOX" remote set-url board "$SANDBOX/no-such-board.git"
+  run_as - stats --backfill --update
+  expect_status 0 "--update with an unreachable board"
+  expect_eq "$(row_val done_refusals "$STATS_ROW")" "1" \
+    "done_refusals: a rewrite that cannot reach the events preserves the live cut's count, never blanks it to '-' or 0"
+  git -C "$SANDBOX" remote set-url board "$SANDBOX/board.git"
+
   git -C "$SANDBOX" remote set-url board "$SANDBOX/no-such-board.git"
   run_as - stats ses_statA corona.20260809-121212-abc
   expect_status 0 "an unreachable board still cuts the row (garnish, not gate)"
   expect_out "board unreachable" "but says the claim metadata is missing"
   expect_eq "$(row_val task "$STATS_ROW")" "-" "and the row omits rather than guesses (D73)"
+  expect_eq "$(row_val done_refusals "$STATS_ROW")" "-" \
+    "done_refusals: no claim metadata AND no events is the sentinel, honestly"
   git -C "$SANDBOX" remote set-url board "$SANDBOX/board.git"
   run release A
   expect_status 0 "cleanup: release the garnish claim"
@@ -5363,6 +5422,14 @@ else
     "and a kind that attached at collect time survives the rewrite"
   expect_eq "$(row_val session_kind "$STATS_ROWS/ses_statEval.tsv")" "eval" \
     "as does the agent-field kind"
+  # TOOL-165: the attribution's claim-log recovery gives ses_statA the task
+  # AND the agent id the derivation needs, so the refusal count re-derives
+  # from the events over a backfilled corpus too -- the count is not a
+  # live-cut-only luxury. ses_statB claimed nothing and stays the sentinel.
+  expect_eq "$(row_val done_refusals "$STATS_ROWS/ses_statA.tsv")" "1" \
+    "done_refusals re-derives over a backfilled corpus once the attribution recovers the claim"
+  expect_eq "$(row_val done_refusals "$STATS_ROWS/ses_statB.tsv")" "-" \
+    "and a session that claimed nothing keeps the sentinel, honestly"
   run_as - stats --report
   expect_status 0 "the report renders"
   expect_out "7 session(s)" "and totals the rows (subagents folded in)"

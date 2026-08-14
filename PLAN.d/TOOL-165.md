@@ -1,4 +1,4 @@
-### TOOL-165 -- Record gate-pass-first-try in stats rows (the quality discriminant flat-rate model routing needs)
+### TOOL-165 -- Record gate-pass-first-try in stats rows (the quality discriminant flat-rate model routing needs) ... done 2026-08-14
 
 Filed by skyglow.20260814-065636-af9 on 2026-08-14 via `task.sh file` (TOOL-98).
 

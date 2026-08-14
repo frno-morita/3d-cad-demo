@@ -214,6 +214,10 @@
 # BODY reads it and every caller here is unchanged -- which is why the test is
 # a named function and not a timestamp comparison inlined in the SELECT.
 #
+# The same is true of the done-events fetch below (TOOL-165): the ONE place
+# the ref namespace is read, so a board schema change touches this body and
+# nothing that calls it.
+#
 # DEGRADE, never guess: no sqlite3 or no database file is exit 3 with a
 # legible line (CI has neither; the selftest skips there). An unknown session
 # id is exit 1. The database is only ever opened read-only, with a timeout,
@@ -318,6 +322,57 @@
 # gate, and forcing one re-teaches the field to tolerate non-board ids); make
 # kinds claimable; or break schema-2 readers -- the key is additive, and `-`
 # stays the sentinel for "not known".
+#
+# DONE_REFUSALS (TOOL-165): gate-pass-first-try, the quality discriminant
+# flat-rate model routing needs (the corpus shows the cheaper model at wall
+# parity with the premium one, so what separates routings is whether the
+# first `task.sh done` PASSED or refused and re-ran). A refusal is a
+# gate-failed attempt that still consumed a claim-slot: the cleanest
+# per-session quality signal under any pricing model.
+#
+# THE SOURCE, and why. The brief offered two: the events refs
+# (refs/aurora/stats/done/*, D77) or an explicit counter the stats cut
+# records. The events refs win on every axis that matters here:
+#   - HONEST SOURCE, EXISTING PIPELINE. Every terminal outcome of cmd_done's
+#     verification phase already records one blob -- result (green/red/
+#     forced), verdict, attempts, at -- so a refusal is a FACT the gate
+#     itself recorded, not a counter a second writer must keep in step.
+#     Counting bash tool_errors instead is NOT a refusal counter: it
+#     aggregates every failed bash call in the session, and this script's
+#     privacy rule (lines 14-16) forbids grepping refusal TEXT to narrow it.
+#     Exit codes are exactly what the events carry; message content never
+#     leaves the database, and nothing here reads it.
+#   - DEGRADES TO '-', NEVER GUESSES. The refs are board state: a session
+#     whose events another machine recorded is still counted (the fetch is
+#     over the shared board), and a session cut with no board reachable
+#     writes '-' -- the schema-2 sentinel -- rather than a zero that reads
+#     as "green first try". Zero refusals is a MEASURED answer (the events
+#     exist and none is a red this session recorded) or it is absent; it is
+#     never invented. The counter alternative dies here: an explicit counter
+#     at stats time can only count what IT saw, so a session whose refusals
+#     happened before the counter existed (the whole corpus today) reads 0
+#     forever -- the guard IDEA-26 names. The events are the corpus's own
+#     memory, readable back to D77's first gate.
+#   - NEVER A GATE. The count is routing-quality INPUT, not a performance
+#     review and nothing anywhere sums it into a threshold: a session with
+#     done_refusals 3 and a green finish is a SUCCESS the fix-and-re-run
+#     loop is built for ("its value is the fix-and-re-run loop"), and a
+#     first-try-pass rate is a per-model, per-task-family aggregate in
+#     agent_report.sh, never a per-session verdict.
+#
+# THE DERIVATION. Count `done` events (result green|red|forced) whose `by:`
+# stem matches the session's aurora_session stem and whose `at:` falls inside
+# [claimed_at, ended + ATTR_SLACK_S]; refusals = all such events - 1 (the
+# final green). A session with no claim writes '-' (no gate ran), as does
+# any cut where the board is unreachable. The attr.awk window arithmetic
+# (iso2ep/mint2ep/stem_of) is the precedent this reuses: same slack, same
+# stem-keyed ownership, same never-guess asymmetry.
+#
+# The D12 extension is named in the brief: a future `done` recording refusal
+# REASONS by class (test red, lint red, anchor broken) rides the SAME key --
+# the count is the floor, the classification is a comma-suffixed value the
+# same key can hold without touching the row format, exactly as `task` grew
+# comma-separated ids under TOOL-77.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -464,6 +519,114 @@ require_db() {
     echo "error: no opencode database at $DB (override with --db or AURORA_OPENCODE_DB)" >&2
     exit 3
   }
+}
+
+# ------------------------------------------------------------ done refusals
+#
+# TOOL-165: the gate-pass-first-try discriminant, from the events refs
+# (refs/aurora/stats/done/*, D77) -- never from message content (the privacy
+# rule at the top of this file), and never a gate. The derivation, the source
+# choice and its invariants are the header's DONE_REFUSALS chapter; what
+# follows is the plumbing. One fetch function, so a board schema change
+# touches this body alone (the D12 seam the still-running predicate names
+# above is this one's twin).
+
+# The done-event ref namespace, as one awk-parseable table: task, by, at,
+# result, one event per line. for-each-ref over the tracking buffer (freshened
+# by one fetch here, best-effort) keeps this to a constant number of git
+# processes no matter how many events the board holds (TOOL-103's lesson: the
+# per-ref loops it replaced spawned ~95 on a live board). A board that is not
+# there prints nothing -- the caller reads empty as '-', never as zero, and
+# telemetry is never load-bearing (D77), so a failed fetch is silent.
+done_events_table() { # done_events_table -> lines: <task> <TAB> by <TAB> at <TAB> result
+  command -v git >/dev/null 2>&1 || return 0
+  git -C "$ROOT" remote get-url board >/dev/null 2>&1 || return 0
+  git -C "$ROOT" fetch --quiet --prune board \
+    '+refs/aurora/stats/done/*:refs/aurora-board/stats/done/*' 2>/dev/null || true
+  git -C "$ROOT" for-each-ref 'refs/aurora-board/stats/done' \
+    --format='%(objectname)' 2>/dev/null \
+    | git -C "$ROOT" cat-file --batch 2>/dev/null \
+    | awk '
+      /^[0-9a-f]{40,} blob [0-9]+$/ { flush(); next }
+      /^[0-9a-f]{40,} missing$/     { flush(); next }
+      {
+        i = index($0, ": ")
+        if (i > 1) f[substr($0, 1, i - 1)] = substr($0, i + 2)
+      }
+      END { flush() }
+      function flush() {
+        if (f["task"] != "" && f["by"] != "" && f["at"] != "" && f["result"] != "")
+          printf "%s\t%s\t%s\t%s\n", f["task"], f["by"], f["at"], f["result"]
+        delete f
+      }'
+  return 0
+}
+
+# The count of red done-gate outcomes the session recorded across the tasks
+# it claimed, inside [started, ended + ATTR_SLACK_S]. Prints the count, or
+# '-' when the evidence is absent: no claim (no gate ran), no board, or no
+# event matching (the gate may never have run -- a claim the session
+# released -- or its events predate D77). Zero refusals is asserted only
+# when at least one outcome is recorded, which is the green the count
+# subtracts; an empty table can never print 0. The window end carries the
+# same slack the attribution allows past a row's `ended`: a live cut runs
+# before the session's closing turns, and the refusal it recorded moments
+# ago sits inside the slack.
+refusals_for() { # refusals_for <aurora-id> <task-csv> <started-iso> <ended-iso>
+  local aurora="$1" tasks="$2" started="$3" ended="$4"
+  [[ "$aurora" != "-" && "$tasks" != "-" ]] || { printf '%s\n' "-"; return 0; }
+  local table
+  table="$(done_events_table)"
+  [[ -n "$table" ]] || { printf '%s\n' "-"; return 0; }
+  printf '%s\n' "$table" | awk -F'\t' \
+    -v aurora="$aurora" -v tasks="$tasks" -v started="$started" -v ended="$ended" \
+    -v SLACK="$ATTR_SLACK_S" '
+    # Days-from-civil, then seconds: the attr.awk precedent, copied here so
+    # this derivation stays free of date(1) and of the database, the same
+    # way the attribution pass does.
+    function ep(y, mo, d, h, mi, s,   a, yy, mm, days) {
+      a = int((14 - mo) / 12); yy = y + 4800 - a; mm = mo + 12 * a - 3
+      days = d + int((153 * mm + 2) / 5) + 365 * yy + int(yy / 4) - int(yy / 100) + int(yy / 400) - 32045
+      return (days - 2440588) * 86400 + h * 3600 + mi * 60 + s
+    }
+    function iso2ep(t) {
+      if (t !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) return -1
+      return ep(substr(t,1,4)+0, substr(t,6,2)+0, substr(t,9,2)+0,
+                substr(t,12,2)+0, substr(t,15,2)+0, substr(t,18,2)+0)
+    }
+    function stem_of(id,   dot) { dot = index(id, "."); return dot ? substr(id, 1, dot - 1) : id }
+    BEGIN {
+      st = iso2ep(started); en = iso2ep(ended)
+      if (st < 0 || en < 0) { print "-"; exit }
+      stem = stem_of(aurora)
+      nt = split(tasks, tt, ",")
+      for (i = 1; i <= nt; i++) want[tt[i]] = 1
+    }
+    {
+      # An event belongs to THIS session when the gate ran under its stem,
+      # on a task it claimed, inside its window. `by` is the session id the
+      # gate recorded; matching on the stem (D33) is what lets a live cut
+      # see a refusal recorded seconds ago under the same id, and lets a
+      # backfill see one the session recorded before the row existed.
+      if (!($1 in want)) next
+      if (stem_of($2) != stem) next
+      at = iso2ep($3)
+      if (at < 0 || at < st || at > en + SLACK) next
+      n++
+      if ($4 == "red") red++
+      else if ($4 == "green" || $4 == "forced") green++
+    }
+    END {
+      # n == 0 is NOT "green first try" -- see the function comment. A
+      # session whose only matching events are red counts every one; the
+      # finishing green may be a later session\"s event, or never have run.
+      # n == 0 is NOT "green first try" -- see the function comment. A
+      # session whose only matching events are red counts every one; the
+      # finishing green may belong to a later session, or never have run.
+      if (n == 0) print "-"
+      else print red + 0
+    }'
+  return 0
 }
 
 # ------------------------------------------------------------ one session
@@ -656,6 +819,30 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
   # written one before this schema existed.
   [[ "$task" != "-" && "$source" == "-" ]] && source="live"
 
+  # -- done_refusals (TOOL-165) ---------------------------------------------
+  #
+  # Derived AFTER the preserve block, from the FINAL aurora/task/window: a
+  # live cut's own claim, a preserved one, or one the attribution pass will
+  # recover (which re-derives this below, the same way it re-derives
+  # session_kind). The derivation reads the D77 done events, never message
+  # content -- the header's DONE_REFUSALS chapter. A live cut that recorded
+  # refusals writes its count; one that recorded none yet but holds a claim
+  # writes the measured 0 only when its own green is already aboard, which
+  # at stats time (between done and land) it is -- exactly the number the
+  # routing pass wants. A claimless session writes '-' honestly.
+  local refusals
+  refusals="$(refusals_for "$aurora" "$task" "$(iso "$t_created")" "$(iso "$t_updated")")"
+  # A rewrite preserves what it cannot re-derive: the live cut saw the board
+  # at cut time, and a later --update whose fetch finds no events (a board
+  # cleared by `events clear --yes`, a claimless session's) must not blank a
+  # count the live cut measured. Preserve only a MEASURED value (an
+  # integer); a preserved '-' is re-derived above like everything else.
+  if [[ "$refusals" == "-" && "$prev" != "-" && -f "$prev" ]]; then
+    local prev_refusals
+    prev_refusals="$(row_val "$prev" done_refusals)"
+    printf '%s\n' "$prev_refusals" | grep -Eq '^[0-9]+$' && refusals="$prev_refusals"
+  fi
+
   # -- session_kind (TOOL-164) ----------------------------------------------
   #
   # Derived, never claimed, degrade-never-guess (the vocabulary and the rules
@@ -679,6 +866,7 @@ collect_one() { # collect_one <ses_id> <aurora_id> <task_id> <claimed_at> <quiet
     printf 'task\t%s\n' "$task"
     printf 'task_source\t%s\n' "$source"
     printf 'session_kind\t%s\n' "$kind"
+    printf 'done_refusals\t%s\n' "$refusals"
     printf 'claimed_at\t%s\n' "$claimed"
     printf 'title\t%s\n' "${title:--}"
     printf 'model\t%s\n' "$model"
@@ -1020,6 +1208,29 @@ AWK
       row_set "$OUT_DIR/$kses.tsv" session_kind "$(derive_kind "$kses" "$ktask" "$kagent")"
     done < "$tmp/rows"
   fi
+
+  # TOOL-165: re-derive done_refusals over the same targets, from each row's
+  # final aurora/task/window. This is OUTSIDE the database guard above: the
+  # events are board refs, not database tables, so CI (no sqlite3) re-derives
+  # them exactly as a live board does -- the attribution box's whole premise.
+  # A row collected with task '-' wrote '-'; the attribution's recovery is
+  # what gave the derivation its task, so it re-runs here. refusals_for is
+  # idempotent from the events, so a live-cut count is not clobbered by a
+  # later --update: the events the live cut counted are the same refs this
+  # reads, and only an UNREACHABLE board or a cleared namespace yields '-',
+  # which is left alone (a preserved live count survives by this guard).
+  {
+    local rses rtask rau rstarted rended rnew
+    while IFS=$'\t' read -r rses _st _en _au _rt _src; do
+      grep -qxF "$rses" "$tmp/targets" || continue
+      rtask="$(row_val "$OUT_DIR/$rses.tsv" task)"
+      rau="$(row_val "$OUT_DIR/$rses.tsv" aurora_session)"
+      rstarted="$(row_val "$OUT_DIR/$rses.tsv" started)"
+      rended="$(row_val "$OUT_DIR/$rses.tsv" ended)"
+      rnew="$(refusals_for "$rau" "$rtask" "$rstarted" "$rended")"
+      [[ "$rnew" != "-" ]] && row_set "$OUT_DIR/$rses.tsv" done_refusals "$rnew"
+    done < "$tmp/rows"
+  }
 
   local total unattributed
   total="$(grep -c '' "$tmp/targets")"
