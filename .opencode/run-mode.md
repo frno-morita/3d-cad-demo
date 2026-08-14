@@ -43,7 +43,8 @@ Present with the question tool — these rows, this order, appending
 3. Evaluation pass — read-only, panel-deliberated project review chaired by
    the `evaluate` agent, which inherits the invoking session's model
    (TOOL-122): general, performance, architect usability, orchestration,
-   innovation, board refinement / product roadmap, stats analysis
+   innovation, board refinement / product roadmap, stats analysis,
+   mathematical/algorithmic soundness
 
 The question tool's own "type your own answer" row covers custom input; add no
 catch-all option. Presenting this menu counts as the user ordering whichever
@@ -75,6 +76,7 @@ On the answer:
      5. Innovation
      6. Board refinement / product roadmap
      7. Orchestration stats analysis
+     8. Mathematical/algorithmic soundness
      (custom typing stays enabled — that is the "type your area to evaluate"
      row);
   3. **Every area is a panel, chaired for that area** (TOOL-169). Spawn the
@@ -111,10 +113,19 @@ On the answer:
      **Orchestration stats analysis area** — the same flow, with one extra
      question: before ANY panel runs, ask the user for the seat's pricing
      premise (flat-rate vs metered) if it is not already known — the
-     2026-08-14 pass re-ran its whole panel when the premise changed, and
-     asking first is one question instead of eight subagents. If a premise
-     change arrives mid-pass, re-convene the same seats with their prior
-     positions plus the new premise (that pass's pattern) — it worked well.
+      2026-08-14 pass re-ran its whole panel when the premise changed, and
+      asking first is one question instead of eight subagents. If a premise
+      change arrives mid-pass, re-convene the same seats with their prior
+      positions plus the new premise (that pass's pattern) — it worked well.
+
+      **Mathematical/algorithmic soundness area** — the same flow, with the
+      panel framed as the user's committee: PhDs in mathematics
+      specialising in algorithms and geometry theory, referees for the
+      kernel and the algorithms around it. Spawn the panel members with the
+      same read-only discipline and ask each for verdicts in the four
+      shapes `evaluate.md` fixes (proved / refuted / missing precondition /
+      test strengthening) rather than generic challenges; a refuted claim
+      must carry the concrete counterexample input.
   4. present the end-of-evaluation menu (see "End-of-run menus" below).
   Direct route, any time: `/evaluate [area]` — the end-of-evaluation menu
   applies there too.
@@ -176,7 +187,10 @@ itself flags another area as urgent. After an **Innovation** pass, "Do now"
 means turning the proposals the user accepts into board rows or roadmap
 entries (ask which, then file per `task-proposal`) — building one is never
 this session's work — so recommend "Exit" unless the user has already named
-an acceptance.
+an acceptance. A **Mathematical/algorithmic soundness** synthesis that
+refutes a live algorithm (a concrete counterexample to something the
+kernel claims today) is exactly the concrete, actionable work "Do now"
+exists for — recommend it there.
 
 On the answer:
 
