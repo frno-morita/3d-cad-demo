@@ -1,4 +1,4 @@
-### TOOL-154 -- Reconcile the heightfield z convention to ABSOLUTE samples (IDEA-234): tess::grid_point, the volume fan and shell_origin treat samples as relative to origin.z while Surface::subs, the validator and TOOL-137 treat them as absolute -- a grid with origin.z != 0 validates and tessellates 2*origin.z apart. Gates every terrain-volume consumer
+### TOOL-154 -- Reconcile the heightfield z convention to ABSOLUTE samples (IDEA-234): tess::grid_point, the volume fan and shell_origin treat samples as relative to origin.z while Surface::subs, the validator and TOOL-137 treat them as absolute -- a grid with origin.z != 0 validates and tessellates 2*origin.z apart. Gates every terrain-volume consumer ... done 2026-08-14
 
 Filed by polaris.20260813-234030-0aa on 2026-08-13 via `task.sh file` (TOOL-98),
 promoting IDEA-234 to a task row on the user's explicit order, with the

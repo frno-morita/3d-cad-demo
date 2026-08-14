@@ -892,16 +892,21 @@ fn clip_with_ring(cell: &[DVec2], ring: &[DVec2], outside: bool, tol: &Tolerance
     }
 }
 
-/// The surface point of a heightfield grid sample, in model space.
+/// The surface point of a heightfield grid sample, in model space. The sample
+/// is its own z: samples are absolute (the [`Heightfield`] type's contract), so
+/// only the lateral anchor comes from `origin` — adding `origin.z` here would
+/// lift the mesh off the surface `subs` and the validator agree on.
+///
+/// [`Heightfield`]: crate::kernel::topo::Heightfield
 fn grid_point(grid: &crate::kernel::topo::Heightfield, i: usize, j: usize) -> DVec3 {
     let (cols, _) = grid.dimensions();
     let (dx, dy) = grid.spacing();
-    grid.origin()
-        + DVec3::new(
-            i as f64 * dx,
-            j as f64 * dy,
-            grid.elevations()[j * cols + i],
-        )
+    let origin = grid.origin();
+    DVec3::new(
+        origin.x + i as f64 * dx,
+        origin.y + j as f64 * dy,
+        grid.elevations()[j * cols + i],
+    )
 }
 
 /// The surface point of the cell-local parameter `q` (metres from the cell's
@@ -917,6 +922,9 @@ fn cell_point(grid: &crate::kernel::topo::Heightfield, i: usize, j: usize, q: DV
     let (z00, z10) = (z[j * cols + i], z[j * cols + i + 1]);
     let (z11, z01) = (z[(j + 1) * cols + i + 1], z[(j + 1) * cols + i]);
     let (tx, ty) = (q.x / dx, q.y / dy);
+    // The bilinear interpolant of the four absolute samples is the point's z
+    // directly — `subs`'s exact answer, so a clipped corner lands on the same
+    // surface the validator checked.
     let height = z00 * (1.0 - tx) * (1.0 - ty)
         + z10 * tx * (1.0 - ty)
         + z11 * tx * ty

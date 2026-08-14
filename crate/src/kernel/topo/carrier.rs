@@ -129,6 +129,17 @@ pub enum Surface {
 /// component wherever `Δx·Δy > 0`, which `new` requires) — terrain reads
 /// naturally as a top face with `Orientation::Forward`.
 ///
+/// **Samples are absolute z (TOOL-154).** `elevation(i, j)` *is* the model-space
+/// z of its sample — never an offset to add `origin.z` to. `subs` returns a
+/// sample's stored value as the point's z, the validator's on-surface checks
+/// measure against that, and every consumer (tessellation, the volume fan,
+/// `shell_origin`, the terrain op) reads the grid the same way. `origin`'s z
+/// is then nothing but the anchor `try_transform_grid` re-anchors under a
+/// rigid motion — `subs(0, 0)`'s z stays `elevation(0, 0)`, and a correct
+/// `origin.z` *follows* from that rather than contributing to it. The
+/// convention is stated here once, at the type; consumers point at this
+/// paragraph rather than restate it, so there is exactly one meaning to keep.
+///
 /// **Only `Line3` edges lie on it.** A bilinear patch contains no circular arc
 /// and no general curve; `Curve::Line` chords between two points *on* the
 /// surface stay on it only along grid lines and diagonals of planar quads — but
@@ -271,11 +282,10 @@ impl Heightfield {
     ///   Z translation already in it;
     /// - the new spacing is `sxy·(dx, dy)` and the elevations
     ///   `origin.z + sz·(z − z_corner)`, transposed when `M` swaps the grid's
-    ///   axes. Elevations are **absolute** z values here — `subs` returns
-    ///   `height` as the point's z and never adds `origin.z` — so the corner
-    ///   sample's own height must come out of every scaled sample and go back
-    ///   in through `origin.z`; scaling `z` raw would drop the base elevation
-    ///   and the translation with it.
+    ///   axes. The samples are absolute z values (the [`Heightfield`] type's
+    ///   contract), so the corner sample's own height must come out of every
+    ///   scaled sample and go back in through `origin.z`; scaling `z` raw
+    ///   would drop the base elevation and the translation with it.
     ///
     /// Every quantity is exact given `M`: `sxy` is a column length, the axis
     /// choice and the corner selection are sign bits, and the re-anchored

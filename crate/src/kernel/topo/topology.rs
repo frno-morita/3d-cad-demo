@@ -824,8 +824,11 @@ impl Topology {
             return DVec3::ZERO;
         };
         if let Surface::Heightfield(grid) = face.surface() {
+            // The first sample, on the surface: samples are absolute z (the
+            // `Heightfield` type's contract), so only the lateral anchor is
+            // the origin's.
             let mut corner = grid.origin();
-            corner.z += grid.elevations()[0];
+            corner.z = grid.elevations()[0];
             return corner;
         }
         self.loop_polygon(face.outer())
@@ -950,7 +953,17 @@ fn heightfield_loop_fan_volume(
     // conservative predicate `tess` shares: `None` (on the boundary) is kept.
     let (cols, rows) = grid.dimensions();
     let (dx, dy) = grid.spacing();
+    // A cell corner is `tess::grid_point`'s point: the origin anchors `(x, y)`
+    // only — the sample is its own z (the `Heightfield` type's absolute
+    // contract), so the fan measures the same surface the mesh triangulates.
     let corner = grid.origin();
+    let sample = |i: usize, j: usize| {
+        DVec3::new(
+            corner.x + i as f64 * dx,
+            corner.y + j as f64 * dy,
+            grid.elevations()[j * cols + i],
+        )
+    };
     let mut total = 0.0;
     for j in 0..rows - 1 {
         for i in 0..cols - 1 {
@@ -961,30 +974,10 @@ fn heightfield_loop_fan_volume(
             // Counter-clockwise seen from the up side, matching `tess`'s
             // Forward-face winding; the caller's `sign` flips a reversed face.
             let cell = [
-                corner
-                    + DVec3::new(
-                        i as f64 * dx,
-                        j as f64 * dy,
-                        grid.elevations()[j * cols + i],
-                    ),
-                corner
-                    + DVec3::new(
-                        (i + 1) as f64 * dx,
-                        j as f64 * dy,
-                        grid.elevations()[j * cols + i + 1],
-                    ),
-                corner
-                    + DVec3::new(
-                        (i + 1) as f64 * dx,
-                        (j + 1) as f64 * dy,
-                        grid.elevations()[(j + 1) * cols + i + 1],
-                    ),
-                corner
-                    + DVec3::new(
-                        i as f64 * dx,
-                        (j + 1) as f64 * dy,
-                        grid.elevations()[(j + 1) * cols + i],
-                    ),
+                sample(i, j),
+                sample(i + 1, j),
+                sample(i + 1, j + 1),
+                sample(i, j + 1),
             ];
             total += fan_volume(&cell, origin);
         }

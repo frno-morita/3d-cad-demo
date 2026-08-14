@@ -289,13 +289,10 @@ impl<'a> Plan<'a> {
             }
         }
 
-        // Corner heights off the grid — `Surface::subs`'s documented
-        // contract is that the samples ARE absolute z values ("subs returns
-        // height as the point's z and never adds origin.z"), which is the
-        // semantic the validator's on-surface checks measure, so it is the
-        // one this builder constructs against. (tess's `grid_point` reads
-        // them relative to the origin instead; the disagreement is a defect
-        // on the board, not a contract to build two of.)
+        // Corner heights off the grid. The samples are absolute z values —
+        // the `Heightfield` type's contract, the one semantic the validator's
+        // on-surface checks, tess and the volume fan all read — so `subs` is
+        // the projection this builder constructs against.
         let surface = Surface::Heightfield(grid.clone());
         let top_z: Vec<f64> = ring.iter().map(|p| surface.subs(p.x, p.y).z).collect();
 
@@ -664,6 +661,68 @@ mod tests {
             (volume - 4.0).abs() < 1e-9,
             "ramp mean 1 m over 2 m² plus 1 m of base over 2 m² is 4 m³, got {volume}"
         );
+    }
+
+    /// **TOOL-154's regression net: `origin.z != 0`.** A DEM tile whose grid
+    /// origin carries a vertical datum — `origin.z = 100` with flat samples at
+    /// z = 250 — builds the same solid as the flat tile, shifted to altitude:
+    /// it validates clean, its volume is the prism the ring and base span
+    /// (top at the samples' own 250 m, not 350), and every top-face vertex
+    /// lies on the surface `subs` evaluates. The pre-TOOL-154 readers added
+    /// `origin.z` to the samples on top of this builder's absolute reading,
+    /// so this exact case tessellated and measured 2·origin.z away from the
+    /// surface that validated.
+    #[test]
+    fn an_elevated_grid_origin_changes_nothing_the_validator_and_tess_agree_on() {
+        let t = tol();
+        let grid = Heightfield::new(DVec3::new(0.0, 0.0, 100.0), 1.0, 1.0, 5, 4, vec![250.0; 20])
+            .expect("a flat grid on an elevated origin");
+        let (topo, solid) = build(&grid, &rectangle(), 240.0);
+        assert!(
+            validate_solid(&topo, solid, &t).is_empty(),
+            "{:?}",
+            validate_solid(&topo, solid, &t)
+        );
+        // Top at the samples' absolute 250 m, base at 240 m: a 2 m prism
+        // over the 2 m² ring is 20 m³ — the terrain integral the volume fan
+        // must reproduce, not the 100 m-lifted reading.
+        let volume = topo.solid_volume(solid).expect("live");
+        assert!((volume - 20.0).abs() < 1e-9, "2 m² × 10 m, got {volume}");
+        // And the built top face lies on the absolute surface: every vertex
+        // of its loop sits at the samples' own elevation. (The walls and
+        // base are *meant* off the terrain — only the heightfield face is
+        // checked.)
+        let surface = Surface::Heightfield(grid.clone());
+        let shell = topo
+            .solid(solid)
+            .expect("live")
+            .shells()
+            .next()
+            .expect("a shell");
+        for &face_id in topo.shell(shell).expect("live").faces() {
+            let face = topo.face(face_id).expect("live");
+            if !matches!(face.surface(), Surface::Heightfield(_)) {
+                continue;
+            }
+            for vertex in topo
+                .edge_loop(face.outer())
+                .expect("live")
+                .uses()
+                .iter()
+                .map(|u| {
+                    let (a, _) = topo.use_vertices(u).expect("live");
+                    topo.vertex(a).expect("live").point()
+                })
+            {
+                let on = surface.subs(vertex.x - grid.origin().x, vertex.y - grid.origin().y);
+                assert!(
+                    (vertex.z - on.z).abs() < t.join(),
+                    "vertex at {} m lies on the {} m surface",
+                    vertex.z,
+                    on.z
+                );
+            }
+        }
     }
 
     /// Input winding does not matter: the clockwise form of the same ring
