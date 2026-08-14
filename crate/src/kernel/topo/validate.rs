@@ -47,6 +47,7 @@
 //! | ...nor overlap another hole of the same face | [`Defect::LoopsCross`] |
 //! | No loop of a face crosses **itself** | [`Defect::LoopSelfCrosses`] |
 //! | A shell's faces form one component, face-to-face through shared edges | [`Defect::DisconnectedShell`] |
+//! | A shell's faces form one cycle about every vertex (the link condition) | [`Defect::VertexPinchedShell`] |
 //! | Names agree with the adjacency they claim | [`Defect::NameRoleMismatch`], [`Defect::NameAdjacencyMismatch`] |
 //! | No more faces meet at a vertex than a name can record | [`Defect::UnnameableVertex`] |
 //!
@@ -99,6 +100,18 @@
 //! make geometry the modeller can legitimately build unrepresentable.
 //! `extrude` refuses the same profile because refusing *input* costs a redraw,
 //! where refusing *stored* geometry costs the model.
+//!
+//! Manifoldness is checked exactly where it can be: **at edges**
+//! ([`Defect::NonManifoldEdge`], exactly two uses) and **at vertices**
+//! ([`Defect::VertexPinchedShell`], the link condition — the faces meeting at a
+//! vertex must form *one* cycle through the edges incident there, so two
+//! tetrahedra welded at a vertex are caught even though every edge still has
+//! two uses). The third place a complex can be non-manifold — **at a face**,
+//! as two solids sharing one face with material on both sides — needs the
+//! inside/outside sidedness test of [`shell_contains_point`], which is
+//! vertex-sampled and refusal-limited (above), so a same-position adjacency
+//! would be reported clean in exactly the band the sampler refuses. That
+//! check is Phase 6's, when sidedness is exact.
 //!
 //! A validator that is honest about its blind spots is worth more than one that
 //! implies it has none: a caller may read "no defects" as "these invariants
@@ -186,10 +199,10 @@ impl EulerCounts {
     /// add over a shell's connected components, so two disjoint surfaces in one
     /// shell read as one — a sphere beside a torus gives `chi = 2 + 0 = 2`,
     /// `Some(0)`. Sufficiency is what [`Defect::DisconnectedShell`] restores
-    /// beside [`Defect::NonManifoldEdge`] and
-    /// [`Defect::InconsistentOrientation`]: one 2-manifold, consistently
-    /// oriented, *connected* component with `chi = 2` is a sphere by the
-    /// classification theorem.
+    /// beside [`Defect::NonManifoldEdge`], [`Defect::InconsistentOrientation`]
+    /// and [`Defect::VertexPinchedShell`]: one consistently oriented component,
+    /// 2-manifold at every edge *and* every vertex, with `chi = 2` is a sphere
+    /// by the classification theorem.
     pub const fn genus(&self) -> Option<u32> {
         let twice = 2 - self.characteristic();
         if twice < 0 || twice % 2 != 0 {
@@ -357,6 +370,39 @@ pub enum Defect {
         components: usize,
         /// A face of one of them, in the shell's own face order.
         face: FaceId,
+    },
+    /// The faces meeting at a vertex form more than one cycle through the
+    /// edges incident there — the link condition fails, so the neighbourhood
+    /// of the vertex is not a disk and the shell is not a 2-manifold *at the
+    /// vertex*, however sound it is at every edge.
+    ///
+    /// The canonical shape is two tetrahedra welded base-to-base at exactly
+    /// one shared vertex: every edge still has exactly two consistently-walked
+    /// uses (each tetrahedron is sound on its own), so
+    /// [`Defect::NonManifoldEdge`] and [`Defect::InconsistentOrientation`] are
+    /// blind, and the Euler counts see only the symptom — one identification
+    /// drops `chi` by 1 to 3, which admits no genus, where an even count
+    /// would have shown nothing at all. The walk that *does* see it is local:
+    /// at the weld, the six incident edges pair the six faces into **two**
+    /// cycles — one per tetrahedron — where a manifold vertex pairs its faces
+    /// into exactly one.
+    ///
+    /// `check_shell_connectedness` also fires on this input — the weld's two
+    /// halves share no edge, so they are two edge-connected components — and
+    /// deliberately keeps firing (TOOL-200 replaces the *message*, never the
+    /// traversal): both verdicts are true, a validator must not fail open on
+    /// a shape it cannot classify, and this variant says the sharper thing —
+    /// the weld is non-manifold *at the vertex*, not disconnected at the
+    /// edges. `pieces` carries the cycle count, not the vertex alone, for the
+    /// same reason [`Defect::DisconnectedShell`] carries `components`: "how
+    /// many pieces meet here" is the evidence a fix needs.
+    VertexPinchedShell {
+        /// The shell.
+        shell: ShellId,
+        /// The vertex whose link is not one cycle.
+        vertex: VertexId,
+        /// How many cycles the faces meeting there form (two or more).
+        pieces: usize,
     },
     /// The shell's counts admit no integer genus, so it is not a closed
     /// orientable surface.
@@ -615,6 +661,16 @@ impl fmt::Display for Defect {
                 "shell {}'s faces fall into {components} pieces: face {} is not edge-connected to the rest",
                 shell.entity().index(),
                 face.entity().index()
+            ),
+            Self::VertexPinchedShell {
+                shell,
+                vertex,
+                pieces,
+            } => write!(
+                f,
+                "shell {} is pinched at {}: the faces meeting there form {pieces} cycles, not one",
+                shell.entity().index(),
+                EntityRef::Vertex(*vertex)
             ),
             Self::EulerInconsistent { shell, counts } => write!(
                 f,
@@ -1018,6 +1074,7 @@ pub fn validate_shell(topo: &Topology, shell: ShellId, tol: &Tolerance) -> Vec<D
         return defects;
     };
     check_shell_connectedness(shell, entity.faces(), &adjacency, &mut defects);
+    check_vertex_links(topo, shell, &adjacency, &mut defects);
     let mut vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>> = BTreeMap::new();
 
     for (&edge_id, uses) in &adjacency {
@@ -1145,6 +1202,101 @@ fn check_shell_connectedness(
             components,
             face: first_component_face.expect("one BFS per component"),
         });
+    }
+}
+
+/// The **link condition** at every vertex of a closed shell: the faces meeting
+/// at a vertex must form exactly **one** cycle, consecutive faces paired by an
+/// edge incident at that vertex. On a 2-manifold the link of a vertex is a
+/// single loop — the neighbourhood of the vertex is a disk — so a shell whose
+/// faces form two cycles about one vertex is two surfaces welded at a point:
+/// non-manifold *at the vertex*, which [`Defect::VertexPinchedShell`] reports.
+///
+/// The traversal is a local echo of [`check_shell_connectedness`], one level
+/// down: where that check asks whether the *shell's* faces form one
+/// edge-connected piece, this one asks whether the faces **at each vertex**
+/// do. Two faces are neighbours here when some edge ends at the vertex and is
+/// used by both — the same [`Topology::edge_adjacency`] map, read per vertex
+/// rather than per shell. The weld of two tetrahedra is what the edge checks
+/// cannot say: every edge has two consistently-walked uses, and only this
+/// walk sees the faces pair into two cycles, one per tetrahedron.
+///
+/// Sound shells fire nothing: a manifold vertex pairs its faces into exactly
+/// one cycle, whatever their number — three at a box corner, four where a
+/// D25 grid wall meets a slab, five at a pyramid apex — so the ceiling
+/// [`Defect::UnnameableVertex`] guards and this invariant are different
+/// questions, and only the ceiling is genericity. A vertex whose incident
+/// edges are already reported [`Defect::NonManifoldEdge`] is *skipped* here
+/// rather than diagnosed twice: the link condition's premise is two uses per
+/// edge, and a verdict stacked on a broken premise would read as a second
+/// fault where there is one. One defect per vertex, in the adjacency map's
+/// deterministic key order, and a shell with no edges has no vertices to walk.
+fn check_vertex_links(
+    topo: &Topology,
+    shell: ShellId,
+    adjacency: &super::topology::EdgeAdjacency,
+    defects: &mut Vec<Defect>,
+) {
+    // Faces meeting at each vertex, and the partner each incident edge pairs
+    // them through: for an edge used by exactly two faces, each is the other's
+    // neighbour across that edge. An edge with any other use count pairs
+    // nothing — its defect is already recorded — so `partners` stays a true
+    // pairing and the BFS below reads cycles, never a multiply-used edge's
+    // clique.
+    let mut vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>> = BTreeMap::new();
+    let mut partners: BTreeMap<(VertexId, FaceId), BTreeSet<FaceId>> = BTreeMap::new();
+    // Vertices an already-broken edge touches: an edge with any use count but
+    // two is reported as `NonManifoldEdge`, and the link condition's premise
+    // (a true pairing) fails there — so the vertex is skipped below rather
+    // than diagnosed twice.
+    let mut broken: BTreeSet<VertexId> = BTreeSet::new();
+    for (&edge_id, uses) in adjacency {
+        let Some(edge) = topo.edge(edge_id) else {
+            continue;
+        };
+        for &vertex in &[edge.start(), edge.end()] {
+            vertex_faces
+                .entry(vertex)
+                .or_default()
+                .extend(uses.iter().map(|u| u.face()));
+            if uses.len() == 2 {
+                let (a, b) = (uses[0].face(), uses[1].face());
+                partners.entry((vertex, a)).or_default().insert(b);
+                partners.entry((vertex, b)).or_default().insert(a);
+            } else {
+                broken.insert(vertex);
+            }
+        }
+    }
+
+    for (vertex, faces) in vertex_faces {
+        if broken.contains(&vertex) {
+            continue;
+        }
+        // One BFS over the partner relation per cycle of the link. A face left
+        // unvisited after the first BFS belongs to a second surface welded at
+        // this vertex.
+        let mut remaining: BTreeSet<FaceId> = faces;
+        let mut pieces = 0usize;
+        while let Some(&seed) = remaining.iter().next() {
+            pieces += 1;
+            let mut frontier = vec![seed];
+            remaining.remove(&seed);
+            while let Some(face) = frontier.pop() {
+                for &next in partners.get(&(vertex, face)).into_iter().flatten() {
+                    if remaining.remove(&next) {
+                        frontier.push(next);
+                    }
+                }
+            }
+        }
+        if pieces > 1 {
+            defects.push(Defect::VertexPinchedShell {
+                shell,
+                vertex,
+                pieces,
+            });
+        }
     }
 }
 
@@ -2632,12 +2784,14 @@ mod tests {
     /// its name is truncated the way [`pyramid`]'s apex names its own
     /// overflow, and [`Defect::UnnameableVertex`] is expected.
     ///
-    /// The fixture pins the *documented* behaviour of the connectedness check
-    /// at its boundary, not a false positive to prevent: the weld is two
-    /// edge-connected components, so [`Defect::DisconnectedShell`] fires — a
-    /// true but coarse verdict, which TOOL-200's link-condition walk replaces
-    /// with the sharper one (see [`check_shell_connectedness`]'s doc for why
-    /// coarse-and-firing beats silent). What the fixture proves is what the
+    /// The weld is what TOOL-200's link-condition walk exists for: at the
+    /// shared vertex the six incident edges pair the six faces into **two**
+    /// cycles — one per tetrahedron — so [`Defect::VertexPinchedShell`] fires
+    /// with `pieces: 2`, the sharp verdict next to
+    /// [`Defect::DisconnectedShell`]'s coarse-but-true one (the halves share
+    /// no edge, so they are two edge-connected components as well; both
+    /// defects fire, exactly as [`check_shell_connectedness`]'s doc records —
+    /// the traversal is never replaced). What the fixture proves is what the
     /// *other* checks say: the Euler counts refuse on their own (χ = 3 admits
     /// no genus — a symptom, where the row's χ = 2 would have shown nothing),
     /// and no manifoldness or winding check fires at all.
@@ -2767,15 +2921,16 @@ mod tests {
         (topo, shell)
     }
 
-    /// The connectedness check's boundary, pinned rather than assumed: a
-    /// vertex weld is two edge-connected components, so the defect FIRES —
-    /// coarse but true, where TOOL-200's link condition will say it sharply —
-    /// while the Euler counts and every manifoldness check stay blind. If
-    /// TOOL-200 lands and turns this red, the fix is to replace the
-    /// `DisconnectedShell` expectation with the sharper variant, exactly as
-    /// [`check_shell_connectedness`]'s doc records.
+    /// The link condition at a vertex weld, sharp beside the connectedness
+    /// check's coarse verdict — both fire, exactly as
+    /// [`check_shell_connectedness`]'s doc records (the traversal is never
+    /// replaced, the message is): the weld's two halves share no edge, so
+    /// [`Defect::DisconnectedShell`] is true of them, and at the shared vertex
+    /// the faces pair into two cycles, so [`Defect::VertexPinchedShell`] says
+    /// what is actually wrong. The Euler counts and every edge-manifoldness
+    /// check stay blind in their own ways, asserted rather than assumed.
     #[test]
-    fn a_vertex_pinched_shell_is_caught_coarsely_and_only_coarsely() {
+    fn a_vertex_pinched_shell_is_caught_at_the_vertex() {
         let (topo, shell) = two_tetrahedra_welded_at_a_vertex();
         // The fixture's own premise, asserted rather than assumed — and the
         // committee's χ corrected against the measured one (see the fixture's
@@ -2801,11 +2956,12 @@ mod tests {
         );
 
         let defects = validate_shell(&topo, shell, &tol());
-        // Three defects, no more, no fewer: the coarse connectedness verdict;
-        // the weld vertex's arity ceiling (six faces meet there, over
-        // FaceSet::MAX — the pyramid's own convention for a vertex whose name
-        // cannot be recorded, and the pinch said in the validator's own
-        // vocabulary); and the Euler counts' own refusal (χ = 3 admits no
+        // Four defects, no more, no fewer: the coarse connectedness verdict;
+        // the sharp link-condition verdict (TOOL-200 — two cycles of faces
+        // about the weld, where a manifold vertex forms one); the weld
+        // vertex's arity ceiling (six faces meet there, over FaceSet::MAX —
+        // the pyramid's own convention for a vertex whose name cannot be
+        // recorded); and the Euler counts' own refusal (χ = 3 admits no
         // genus — the check sees the *symptom* here, where the row's χ = 2
         // would have shown it nothing at all, which is why the correction
         // matters). Crucially, no manifoldness or winding defect fires.
@@ -2826,6 +2982,11 @@ mod tests {
                     components: 2,
                     face: topo.shell(shell).expect("live").faces()[0],
                 },
+                Defect::VertexPinchedShell {
+                    shell,
+                    vertex: weld,
+                    pieces: 2,
+                },
                 Defect::UnnameableVertex {
                     vertex: weld,
                     faces: 6,
@@ -2833,7 +2994,32 @@ mod tests {
                 },
                 Defect::EulerInconsistent { shell, counts },
             ],
-            "coarse connectedness, the arity ceiling, the counts' refusal — and nothing else"
+            "coarse connectedness, the sharp link verdict, the arity ceiling, \
+             the counts' refusal — and nothing else"
+        );
+    }
+
+    /// The link condition holds at a sound shell's vertices, whatever their
+    /// valence: three faces at a box corner and five at a pyramid apex pair
+    /// into exactly one cycle, so nothing fires. The pinch is two cycles, not
+    /// "more than three faces" — that conflation is the old `NonGenericVertex`
+    /// mistake [`Defect::UnnameableVertex`]'s doc records, and this test pins
+    /// the distinction. (The five-sided pyramid's apex is over the naming
+    /// ceiling, so its `UnnameableVertex` arity report stands beside the
+    /// empty link-condition result.)
+    #[test]
+    fn a_sound_shell_satisfies_the_link_condition_at_every_valence() {
+        let (topo, solid) = box_solid(1.0, 1.0, 1.0);
+        assert_valid(&topo, solid);
+
+        let (topo, solid) = pyramid(5, None);
+        let defects = validate_solid(&topo, solid, &tol());
+        assert!(
+            !defects
+                .iter()
+                .any(|d| matches!(d, Defect::VertexPinchedShell { .. })),
+            "five faces about the apex are ONE cycle: {}",
+            report(&defects)
         );
     }
 
