@@ -1793,7 +1793,7 @@ mod tests {
             .set_solid(Some(solid))
             .expect("authored");
 
-        let text = export_dxf(&snapshot, &DxfOptions::default()).expect("a plan");
+        let text = export_dxf(&snapshot, &[], &DxfOptions::default()).expect("a plan");
         let drawing = parse_ok(&text);
         assert_eq!(drawing.declared_unit(), Some(DxfUnit::Metres));
         assert!(drawing.skipped().is_empty(), "{:?}", drawing.skipped());

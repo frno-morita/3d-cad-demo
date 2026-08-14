@@ -400,7 +400,7 @@ fn summary(path: &Path, file: &DocumentFile) -> String {
 fn export(file: &DocumentFile, format: Format) -> Result<Vec<u8>, ExportError> {
     let snapshot = &file.snapshot;
     Ok(match format {
-        Format::Dxf => export_dxf(snapshot, &DxfOptions::default())?.into_bytes(),
+        Format::Dxf => export_dxf(snapshot, &[], &DxfOptions::default())?.into_bytes(),
         Format::Glb => export_glb(snapshot)?,
         Format::Ifc => export_ifc(snapshot, file.head.document)?.into_bytes(),
         Format::Obj => export_obj(snapshot)?.into_bytes(),

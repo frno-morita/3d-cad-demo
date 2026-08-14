@@ -100,9 +100,13 @@ fn write(file: &DocumentFile, to: OutputFormat) -> Result<Vec<u8>, Refusal> {
     let snapshot = &file.snapshot;
     Ok(match to {
         OutputFormat::Aurora => encode(file).map_err(Refusal::Save)?,
-        OutputFormat::Dxf => export_dxf(snapshot, &DxfOptions::default())
-            .map_err(Refusal::Export)?
-            .into_bytes(),
+        OutputFormat::Dxf => export_dxf(
+            snapshot,
+            &snapshot.document.sections().collect::<Vec<_>>(),
+            &DxfOptions::default(),
+        )
+        .map_err(Refusal::Export)?
+        .into_bytes(),
         OutputFormat::Glb => export_glb(snapshot).map_err(Refusal::Export)?,
         OutputFormat::Ifc => export_ifc(snapshot, file.head.document)
             .map_err(Refusal::Export)?

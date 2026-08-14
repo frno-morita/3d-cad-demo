@@ -484,6 +484,17 @@ const CONTOUR: &str = "Contour";
 /// the whole family to …, 2, 7, 12, …
 const CONTOUR_BASE: &str = "Base";
 
+/// The section command (`TOOL-152`): store a section cut against the
+/// document, on a named frame the document already holds.
+///
+/// A constant for [`DELETE`]'s reason, and a *one-shot* performed command
+/// like [`DELETE`] itself rather than a prompting one: the frame's name rides
+/// in as `Name=` (a prompt cannot ask for free text, which is `Name=`'s own
+/// reason at [`NAME`]), so the command asks nothing — `Section Name=A` either
+/// stores the cut or refuses, and `Section` bare lists what is stored, the
+/// way `Level` bare lists the levels.
+const SECTION: &str = "Section";
+
 /// The application's one [`Registry`], and the [`ToolRunner`] that drives the
 /// tools in it.
 ///
@@ -608,6 +619,11 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // elevation the levels anchor to (`Base=`), in the display unit like
         // any typed length.
         CommandSpec::new(CONTOUR).option(CONTOUR_BASE),
+        // `TOOL-152`. No alias: `Sec` resolves it by unique prefix, and the
+        // D12 argument is `SiteLocation`'s. One option: the stored frame's
+        // name (`Name=Section A`), free text for `Name=`'s reason — a frame
+        // name is the user's, and a prompt cannot ask for it.
+        CommandSpec::new(SECTION).option(NAME),
     ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
@@ -1188,6 +1204,7 @@ impl App {
             }
             Some(UNDO) => self.rewind(Rewind::Undo).err(),
             Some(REDO) => self.rewind(Rewind::Redo).err(),
+            Some(SECTION) => self.perform_section(),
             Some(other) => {
                 log::error!("aurora: `{other}` is registered but nothing performs it");
                 None
@@ -1609,6 +1626,92 @@ impl App {
             false => format!("Levels: {}", levels.join(", ")),
         };
         format!("{known} — {NEW} adds one, {NAME}=<name> names it")
+    }
+
+    /// `Section`, the performed command (`TOOL-152`): store a section cut
+    /// against the document, on a stored frame `Name=` gives.
+    ///
+    /// **The command that makes `Document::add_section` reachable at all** —
+    /// the same gap `Level` filled for `add_level`, and the same shape of
+    /// answer: this is the producer the drawing tier's third source had been
+    /// missing, because a section the user cannot *name* is a cut nothing
+    /// can draw. One shot, not a prompting command: the frame's name arrives
+    /// as `Name=`, so `Section Name=A` either stores the cut or refuses, and
+    /// a bare `Section` lists the stored sections the way a bare `Level`
+    /// lists the levels.
+    ///
+    /// **The frame is resolved, then *copied*.** [`Document::frame_named`]
+    /// answers "what is called that" today — a level's frame or a stored
+    /// one — and the section stores the answer, not the reference: re-saving
+    /// the frame under a new position afterwards does not move a drawing the
+    /// user already made, which is what "the section stays where it was
+    /// cut" means. The ambiguity and absence the `CPlane` command reports
+    /// are this command's refusals too, in its words — a name nothing
+    /// answers to, with the candidates named, is `ToolError::UnknownFrame`'s
+    /// sentence at the performed-command layer.
+    ///
+    /// Apply, then push — [`App::create_level`]'s order and `F4c`'s
+    /// primitive, because this change never goes through a tool: one record
+    /// for the run, and one Ctrl+Z withdraws the section. The export reads
+    /// the same list ([`Aurora::export_dxf`]), so the cut the user named is
+    /// the cut the next DXF draws.
+    fn perform_section(&mut self) -> Option<String> {
+        let typed = match self.session.option(NAME) {
+            Some(Some(typed)) if !typed.trim().is_empty() => typed.trim().to_owned(),
+            _ => {
+                // Bare `Section`: a question, and asking it costs nothing —
+                // `ask_level`'s rule. The listing is the report.
+                return Some(self.section_listing());
+            }
+        };
+        let Some(frame) = self.state.document.frame_named(&typed) else {
+            let candidates: Vec<String> = self
+                .state
+                .document
+                .named_frames()
+                .map(|(name, _)| name.to_owned())
+                .collect();
+            let known = match candidates.is_empty() {
+                true => "nothing has a name yet".to_owned(),
+                false => format!("the names are: {}", candidates.join(", ")),
+            };
+            return Some(format!(
+                "no frame is called `{typed}` — {known}; store one with `CPlane Save Name=<name>` first"
+            ));
+        };
+        self.state.document.add_section(&typed, frame);
+        self.history.push(&self.state);
+        // The report says what the next DXF will draw: the cut, and where it
+        // sits — a section that landed is visible nowhere else until then.
+        let origin = frame.origin();
+        Some(format!(
+            "section `{typed}` stored — cut at ({:.3}, {:.3}, {:.3}), drawn on its own layer by the next DXF export",
+            origin.x, origin.y, origin.z
+        ))
+    }
+
+    /// The document's stored sections as a bare `Section` says them: a name
+    /// and where its cut sits, in insertion order — the order the export
+    /// draws them.
+    fn section_listing(&self) -> String {
+        let sections: Vec<String> = self
+            .state
+            .document
+            .sections()
+            .map(|(name, frame)| {
+                let origin = frame.origin();
+                format!(
+                    "{name} at ({:.3}, {:.3}, {:.3})",
+                    origin.x, origin.y, origin.z
+                )
+            })
+            .collect();
+        match sections.is_empty() {
+            true => format!(
+                "No sections yet — {NAME}=<a stored frame> cuts one; `CPlane Save` stores a frame"
+            ),
+            false => format!("Sections: {}", sections.join(", ")),
+        }
     }
 
     /// `SiteLocation`, the question half (`F7b`): say where the document sits,

@@ -201,7 +201,11 @@ impl Aurora {
             .with_coordinates(coordinates.into());
         self.inner
             .borrow()
-            .export(|snapshot| persist::export_dxf(snapshot, &options).map(String::into_bytes))
+            .export(|snapshot| {
+                let sections: Vec<(&str, aurora::cplane::CPlane)> =
+                    snapshot.document.sections().collect();
+                persist::export_dxf(snapshot, &sections, &options).map(String::into_bytes)
+            })
             .map_err(js_error)
     }
 

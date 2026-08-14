@@ -82,7 +82,7 @@
 //!     .expect("authored");
 //!
 //! let options = DxfOptions::default().with_layers(LayerPolicy::PerClass);
-//! let text = export_dxf(&snapshot, &options).expect("a box has a plan");
+//! let text = export_dxf(&snapshot, &[], &options).expect("a box has a plan");
 //! assert!(text.starts_with("999\n"), "the provenance comment leads");
 //! assert!(text.ends_with("0\nEOF\n"), "and the file ends where DXF says");
 //! // One closed boundary, on the layer its class named.
@@ -182,14 +182,19 @@ impl DxfOptions {
 ///
 /// The plan is the projection onto XY of every downward-facing face of every
 /// visible element, plus every drawn curve — see `plan.rs` for what that means
-/// and why it needs no boolean. Sections are **not** here: a cut is
-/// solid ∩ plane, which is Phase 6's machinery, and §6.2 is explicit that this
-/// writer meets it when it exists rather than growing a second slicer.
+/// and why it needs no boolean. `sections` is the third source `TOOL-152`
+/// landed: each stored section's cut loops arrive on a per-section layer, in
+/// the section's own frame coordinates — see `plan.rs`'s [`section`] for why
+/// they are not projected and not georeferenced.
 ///
 /// Refuses — naming the element or the curve — rather than dropping geometry it
 /// could not draw, the same rule the mesh tier follows.
-pub fn export_dxf(snapshot: &Snapshot, options: &DxfOptions) -> Result<String, ExportError> {
-    let shapes = plan(snapshot, options)?;
+pub fn export_dxf(
+    snapshot: &Snapshot,
+    sections: &[(&str, crate::cplane::CPlane)],
+    options: &DxfOptions,
+) -> Result<String, ExportError> {
+    let shapes = plan(snapshot, sections, options)?;
 
     // Layer records and entities are written first because both draw handles,
     // and the header has to state the next free one.
@@ -202,7 +207,7 @@ pub fn export_dxf(snapshot: &Snapshot, options: &DxfOptions) -> Result<String, E
     let entities = entities(&shapes, &mut handles);
 
     let mut out = String::new();
-    provenance(&mut out, options, shapes.len(), layers.len());
+    provenance(&mut out, options, shapes.len(), layers.len(), sections);
     header(&mut out, handles.seed());
     out.push_str(TABLES_BEFORE_LAYERS);
     out.push_str(&table);
@@ -257,7 +262,18 @@ impl Handles {
 /// DXF's one comment group, and the only place this writer can say the things
 /// the format has no field for. It leads the file because that is where readers
 /// tolerate comments; nothing further down carries one.
-fn provenance(out: &mut String, options: &DxfOptions, shapes: usize, layers: usize) {
+///
+/// A stored section's loops are written in the section's *own* frame, so the
+/// comment is where the file says where the cut was made: origin and axes, in
+/// model coordinates. Without it a vertical section's linework would be a
+/// drawing with no datum.
+fn provenance(
+    out: &mut String,
+    options: &DxfOptions,
+    shapes: usize,
+    layers: usize,
+    sections: &[(&str, crate::cplane::CPlane)],
+) {
     let coordinates = match options.coordinates() {
         PlanCoordinates::Local => "local model coordinates, metres from the document origin",
         PlanCoordinates::Site => "projected site coordinates through the document georeference",
@@ -274,6 +290,25 @@ fn provenance(out: &mut String, options: &DxfOptions, shapes: usize, layers: usi
         format!("{shapes} shape(s) on {layers} layer(s)"),
     ] {
         let _ = writeln!(out, "999\n{line}");
+    }
+    for (name, frame) in sections {
+        let origin = frame.origin();
+        let x = frame.x_axis();
+        let y = frame.y_axis();
+        let _ = writeln!(
+            out,
+            "999\nSection `{name}`: cut loops on its layer are in the section frame - \
+             origin ({}, {}, {}), x ({}, {}, {}), y ({}, {}, {}), model metres",
+            Real(origin.x),
+            Real(origin.y),
+            Real(origin.z),
+            Real(x.x),
+            Real(x.y),
+            Real(x.z),
+            Real(y.x),
+            Real(y.y),
+            Real(y.z),
+        );
     }
 }
 
@@ -878,7 +913,7 @@ mod tests {
     }
 
     fn export(snapshot: &Snapshot) -> String {
-        export_dxf(snapshot, &DxfOptions::default()).expect("a plan")
+        export_dxf(snapshot, &[], &DxfOptions::default()).expect("a plan")
     }
 
     /// The structural invariants of the container, all at once: it is a stream
@@ -1047,11 +1082,12 @@ mod tests {
         let (id, _) = snapshot.document.elements().next().expect("one element");
         assert!(snapshot.document.assign_level(id, Some(level)));
 
-        let by_level = export_dxf(&snapshot, &DxfOptions::default()).expect("a plan");
+        let by_level = export_dxf(&snapshot, &[], &DxfOptions::default()).expect("a plan");
         assert_eq!(parse(&by_level).layers(), ["0", "Ground Floor"]);
 
         let by_class = export_dxf(
             &snapshot,
+            &[],
             &DxfOptions::default().with_layers(LayerPolicy::PerClass),
         )
         .expect("a plan");
@@ -1320,7 +1356,7 @@ mod tests {
         let mut snapshot = box_snapshot();
         let site = DxfOptions::default().with_coordinates(PlanCoordinates::Site);
         assert_eq!(
-            export_dxf(&snapshot, &site).err(),
+            export_dxf(&snapshot, &[], &site).err(),
             Some(ExportError::NotGeoreferenced)
         );
 
@@ -1336,7 +1372,7 @@ mod tests {
             )
             .expect("a usable conversion"),
         ));
-        let text = export_dxf(&snapshot, &site).expect("a placed plan");
+        let text = export_dxf(&snapshot, &[], &site).expect("a placed plan");
         assert!(text.contains("999\nCoordinates: projected site coordinates"));
         let dxf = parse(&text);
         let corners = corners(&dxf.entities()[0]);
@@ -1354,8 +1390,40 @@ mod tests {
         let (id, _) = snapshot.document.elements().next().expect("one element");
         snapshot.topology = Topology::new();
         assert_eq!(
-            export_dxf(&snapshot, &DxfOptions::default()).err(),
+            export_dxf(&snapshot, &[], &DxfOptions::default()).err(),
             Some(ExportError::NoGeometry { element: id })
         );
+    }
+
+    /// A section lands on its own layer with its frame in the provenance: the
+    /// linework is a polyline in the section's coordinates, and the `999`
+    /// block is where the file says where the cut was made — without it a
+    /// vertical section would be a drawing with no datum.
+    #[test]
+    fn a_section_writes_a_layer_a_polyline_and_its_frame() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let frame = crate::cplane::CPlane::new(
+            glam::DVec3::new(0.0, 2.0, 0.0),
+            glam::DVec3::X,
+            glam::DVec3::Z,
+            &tol,
+        )
+        .expect("a frame");
+        let text = export_dxf(&snapshot, &[("Section A", frame)], &DxfOptions::default())
+            .expect("a plan with a section");
+        // The cut is the second LWPOLYLINE (the footprint is the first), on
+        // the section's layer.
+        assert_eq!(text.matches("\nLWPOLYLINE\n").count(), 2);
+        assert!(text.contains("\n8\nSection A\n"), "the cut's layer");
+        assert!(
+            text.contains(
+                "999\nSection `Section A`: cut loops on its layer are in the section frame"
+            ),
+            "the frame rides in the provenance"
+        );
+        // The layer table names it too: an entity on a layer the table does
+        // not hold is a file some readers refuse.
+        assert!(text.contains("2\nSection A\n"), "the layer record");
     }
 }

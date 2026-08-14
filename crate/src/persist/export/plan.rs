@@ -1,5 +1,5 @@
 //! What the drafting tier draws, with no format in it. Task `F5`,
-//! PERSISTENCE.md §6.2.
+//! PERSISTENCE.md §6.2; the third source landed with `TOOL-152`.
 //!
 //! [`plan`] turns a [`Snapshot`] into a list of [`PlanShape`]s: closed and open
 //! chains, straight segments and circles, in the coordinates the file will be
@@ -8,7 +8,10 @@
 //! topology; this module knows nothing about group codes. The split is the
 //! `F5` brief's own requirement, and the extension it leaves room for is
 //! Phase 6's **sections**: a section cut is a third source that appends to the
-//! same list, not a second writer (**D12**).
+//! same list, not a second writer (**D12**). That source is
+//! [`Document::sections`](crate::model::Document::sections), landed as
+//! `TOOL-152`: the caller passes the stored list in, and each section's cut
+//! loops arrive as shapes on a per-section layer — see [`sections`] below.
 //!
 //! ## The plan is flat, and that is the whole design
 //!
@@ -66,8 +69,10 @@ use glam::{DVec2, DVec3};
 use super::dxf::{DxfOptions, LayerPolicy, PlanCoordinates};
 use super::ExportError;
 use crate::command::history::Snapshot;
-use crate::kernel::geom::Arc;
+use crate::cplane::CPlane;
+use crate::kernel::geom::{Arc, Plane};
 use crate::kernel::geotrait::ParametricCurve;
+use crate::kernel::ops::section::section_plane;
 use crate::kernel::tess::{ChordBudget, TessError};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{Curve, EdgeId, FaceId, LoopId, Orientation, SolidId, Topology};
@@ -92,6 +97,9 @@ const CURVE_LAYER: &str = "Curves";
 
 /// What a level with no usable name is called, before de-duplication.
 const UNNAMED_LEVEL: &str = "Level";
+
+/// What a section with no usable name is called, before de-duplication.
+const UNNAMED_SECTION: &str = "Section";
 
 /// One piece of plan linework, in the coordinates it will be written in.
 pub(super) struct PlanShape {
@@ -152,15 +160,21 @@ pub(super) struct PlanVertex {
 ///
 /// Elements in arena order first — the order §4.3.5 preserves across a save, so
 /// two exports of one document are byte-identical — then drawn curves, also in
-/// arena order.
+/// arena order, then the section cuts, in the stored list's order (`TOOL-152`).
 ///
 /// What is exported is what the mesh tier exports: **every visible element whose
 /// solid resolves**, with no filter by class. An `Opening` and a `Space` are
 /// geometry the user can see on screen, and the fourth consumer of that
 /// predicate should not be the first to disagree with it; the layer is where a
 /// consultant freezes what they do not want.
+///
+/// `sections` is the document's stored list, passed rather than read so that
+/// the caller decides which cuts a drawing carries — a sheet of one section
+/// is the same call with a one-entry list, which is the additive direction
+/// D12 leaves open. The empty list is the ordinary case and costs nothing.
 pub(super) fn plan(
     snapshot: &Snapshot,
+    sections: &[(&str, CPlane)],
     options: &DxfOptions,
 ) -> Result<Vec<PlanShape>, ExportError> {
     let document = &snapshot.document;
@@ -191,6 +205,12 @@ pub(super) fn plan(
     let layer = layers.curves();
     for (id, curve) in document.curves() {
         drawn_curve(id, curve, &frame, tol, &layer, &mut shapes)?;
+    }
+
+    for (index, (name, section_frame)) in sections.iter().enumerate() {
+        let index = u32::try_from(index).expect("fewer sections than u32");
+        let layer = layers.section(index, name);
+        section(snapshot, *section_frame, &frame, tol, &layer, &mut shapes)?;
     }
 
     Ok(shapes)
@@ -274,6 +294,11 @@ enum LayerKey {
     Class(ElementClass),
     /// Every drawn curve.
     Curves,
+    /// One stored section, by its index in the document's list — stable across
+    /// a save the way the list is. Index, not name: two sections may share a
+    /// name (`Document::sections`), and their layers must not merge — the
+    /// de-duplication in [`Layers::resolve`] suffixes the second one's.
+    Section(u32),
 }
 
 impl Layers {
@@ -304,6 +329,17 @@ impl Layers {
         self.resolve(LayerKey::Curves, CURVE_LAYER)
     }
 
+    /// The layer one section's cut loops belong on: the section's own name,
+    /// suffixed when another source took it first.
+    ///
+    /// The name arrives with an index because the caller walks the stored
+    /// list; see [`LayerKey::Section`]. A section with no usable name is a
+    /// `Section`, not a `Level` — the fallback is the caller's, so an
+    /// empty-named level and an empty-named section do not share one.
+    fn section(&mut self, index: u32, name: &str) -> String {
+        self.resolve_with(LayerKey::Section(index), name, UNNAMED_SECTION)
+    }
+
     fn level(&mut self, document: &Document, level: LevelId) -> String {
         let name = document.level(level).map_or("", crate::model::Level::name);
         self.resolve(LayerKey::Level(level.entity().index()), name)
@@ -314,15 +350,22 @@ impl Layers {
     /// The suffix loop terminates because [`Layers::taken`] is finite and each
     /// pass proposes a name it has not proposed before.
     fn resolve(&mut self, key: LayerKey, base: &str) -> String {
+        self.resolve_with(key, base, UNNAMED_LEVEL)
+    }
+
+    /// [`Layers::resolve`] with the caller's own empty-name fallback: a level
+    /// falls back to `Level`, a section to `Section` — see
+    /// [`Layers::section`].
+    fn resolve_with(&mut self, key: LayerKey, base: &str, fallback: &str) -> String {
         if let Some(name) = self.minted.get(&key) {
             return name.clone();
         }
-        let base = symbol_name(base, UNNAMED_LEVEL);
+        let base = symbol_name(base, fallback);
         let mut candidate = base.clone();
         let mut suffix = 0u32;
         while self.taken.contains(&candidate) {
             suffix += 1;
-            candidate = symbol_name(&format!("{base}-{suffix}"), UNNAMED_LEVEL);
+            candidate = symbol_name(&format!("{base}-{suffix}"), fallback);
         }
         self.taken.insert(candidate.clone());
         self.minted.insert(key, candidate.clone());
@@ -592,6 +635,79 @@ fn bulge_of(sweep: f64, anticlockwise: bool) -> f64 {
     (signed / 4.0).tan()
 }
 
+/// Draw one stored section's cut loops (`TOOL-152`): every visible element's
+/// solid ∩ the section's plane, emitted as closed chains on the section's own
+/// layer.
+///
+/// The loops arrive in the section frame's own `(u, v)` coordinates — the
+/// plane the cut was made in, so a vertical section draws as the elevation it
+/// is rather than as the line its XY projection would collapse to — and they
+/// are *written there*: a section drawing is drawn in its own coordinates,
+/// which is what every incumbent's `Section` command bakes and what a
+/// paper-space layout (`D12`'s named extension) consumes directly. The
+/// georeference is **not** applied to them: `Frame::point` answers "where in
+/// the survey does this model point sit", and a cut loop is not a model point
+/// — it lives in a plane the survey says nothing about. The section's origin
+/// and axes ride in the DXF as the layer's provenance comment, so the file
+/// still says where the cut was made.
+///
+/// A refusal is the kernel's own [`SectionError`] mapped onto
+/// [`ExportError::Section`], naming the element — never a dropped loop, for
+/// the tier's own rule: a drawing that looks complete and is missing a wall
+/// is worse than no drawing.
+#[allow(clippy::too_many_arguments)]
+fn section(
+    snapshot: &Snapshot,
+    frame: CPlane,
+    _plan_frame: &Frame<'_>,
+    tol: &Tolerance,
+    layer: &str,
+    out: &mut Vec<PlanShape>,
+) -> Result<(), ExportError> {
+    // The section plane, from the stored frame: origin on the plane, u and v
+    // along its axes. A `CPlane` is orthonormal by construction — its one
+    // door checks it — so `Plane::new` cannot refuse this, and the expect
+    // says why rather than inventing an error variant nothing can reach.
+    let plane = Plane::new(frame.origin(), frame.x_axis(), frame.y_axis(), tol)
+        .expect("a CPlane is orthonormal by construction");
+
+    for (id, element) in snapshot.document.elements() {
+        if !element.visible() {
+            continue;
+        }
+        let Some(solid) = element.solid() else {
+            continue;
+        };
+        let loops = section_plane(&snapshot.topology, solid, &plane, tol).map_err(|source| {
+            ExportError::Section {
+                element: id,
+                source,
+            }
+        })?;
+        for section_loop in loops {
+            let vertices: Vec<PlanVertex> = section_loop
+                .polygon
+                .iter()
+                .map(|point| PlanVertex {
+                    point: *point,
+                    bulge: 0.0,
+                })
+                .collect();
+            if vertices.len() < 2 {
+                continue;
+            }
+            out.push(PlanShape {
+                layer: layer.to_string(),
+                geometry: PlanGeometry::Chain {
+                    vertices,
+                    closed: true,
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Draw one curve the user drew.
 ///
 /// A curve is projected like everything else, so a run that stands vertical
@@ -689,7 +805,7 @@ mod tests {
     #[test]
     fn a_box_draws_its_own_footprint_once_and_anticlockwise() {
         let snapshot = box_snapshot();
-        let shapes = plan(&snapshot, &options()).expect("a box has a plan");
+        let shapes = plan(&snapshot, &[], &options()).expect("a box has a plan");
 
         assert_eq!(shapes.len(), 1, "one downward cap, one outline");
         let (vertices, closed) = chain(&shapes[0]);
@@ -738,7 +854,7 @@ mod tests {
             .set_solid(Some(solid))
             .expect("authored");
 
-        let shapes = plan(&snapshot, &options()).expect("a slab has a plan");
+        let shapes = plan(&snapshot, &[], &options()).expect("a slab has a plan");
         assert_eq!(shapes.len(), 2, "a boundary and a hole");
         let areas: Vec<f64> = shapes.iter().map(|s| shoelace(chain(s).0)).collect();
         let total: f64 = areas.iter().sum();
@@ -759,7 +875,7 @@ mod tests {
     #[test]
     fn only_the_downward_cap_of_a_prism_is_drawn() {
         let snapshot = snapshot_with(DVec3::new(1.0, 2.0, 5.0), 3.0, 2.5);
-        let shapes = plan(&snapshot, &options()).expect("a plan");
+        let shapes = plan(&snapshot, &[], &options()).expect("a plan");
         assert_eq!(shapes.len(), 1);
         let (vertices, _) = chain(&shapes[0]);
         assert!(
@@ -780,7 +896,7 @@ mod tests {
             .element_mut(id)
             .expect("live")
             .set_visible(false));
-        assert!(plan(&snapshot, &options())
+        assert!(plan(&snapshot, &[], &options())
             .expect("nothing to draw")
             .is_empty());
     }
@@ -793,7 +909,7 @@ mod tests {
         let (id, _) = snapshot.document.elements().next().expect("one element");
         snapshot.topology = Topology::new();
         assert_eq!(
-            plan(&snapshot, &options()).err(),
+            plan(&snapshot, &[], &options()).err(),
             Some(ExportError::NoGeometry { element: id })
         );
     }
@@ -827,13 +943,21 @@ mod tests {
         place(ElementClass::Beam, Some(structural), DVec3::X * 4.0);
         place(ElementClass::Wall, None, DVec3::X * 8.0);
 
-        let by_level = plan(&snapshot, &options().with_layers(LayerPolicy::PerLevel))
-            .expect("three boxes draw");
+        let by_level = plan(
+            &snapshot,
+            &[],
+            &options().with_layers(LayerPolicy::PerLevel),
+        )
+        .expect("three boxes draw");
         let names: Vec<&str> = by_level.iter().map(|s| s.layer.as_str()).collect();
         assert_eq!(names, ["Level 2", "Level 2-1", UNASSIGNED_LAYER]);
 
-        let by_class = plan(&snapshot, &options().with_layers(LayerPolicy::PerClass))
-            .expect("three boxes draw");
+        let by_class = plan(
+            &snapshot,
+            &[],
+            &options().with_layers(LayerPolicy::PerClass),
+        )
+        .expect("three boxes draw");
         let names: Vec<&str> = by_class.iter().map(|s| s.layer.as_str()).collect();
         assert_eq!(names, ["Wall", "Beam", "Wall"]);
     }
@@ -862,7 +986,7 @@ mod tests {
         let mut snapshot = box_snapshot();
         let site = options().with_coordinates(PlanCoordinates::Site);
         assert_eq!(
-            plan(&snapshot, &site).err(),
+            plan(&snapshot, &[], &site).err(),
             Some(ExportError::NotGeoreferenced)
         );
 
@@ -878,7 +1002,7 @@ mod tests {
             .expect("a usable conversion"),
         ));
 
-        let shapes = plan(&snapshot, &site).expect("a georeferenced plan");
+        let shapes = plan(&snapshot, &[], &site).expect("a georeferenced plan");
         let (vertices, _) = chain(&shapes[0]);
         assert!(
             (shoelace(vertices) - 16.0).abs() < 1.0e-6,
@@ -918,7 +1042,7 @@ mod tests {
             DrawnCurve::polyline(vec![DVec3::ZERO, DVec3::Z * 4.0], &tol).expect("straight up"),
         );
 
-        let shapes = plan(&snapshot, &options()).expect("curves draw");
+        let shapes = plan(&snapshot, &[], &options()).expect("curves draw");
         assert_eq!(shapes.len(), 2, "the vertical one has no plan");
         assert!(shapes.iter().all(|s| s.layer == CURVE_LAYER));
         assert!(matches!(shapes[0].geometry, PlanGeometry::Segment { .. },));
@@ -933,8 +1057,8 @@ mod tests {
     #[test]
     fn the_walk_is_deterministic() {
         let snapshot = box_snapshot();
-        let once = plan(&snapshot, &options()).expect("a plan");
-        let twice = plan(&snapshot, &options()).expect("a plan");
+        let once = plan(&snapshot, &[], &options()).expect("a plan");
+        let twice = plan(&snapshot, &[], &options()).expect("a plan");
         let corners = |shapes: &[PlanShape]| -> Vec<(String, Vec<(f64, f64)>)> {
             shapes
                 .iter()
@@ -972,5 +1096,142 @@ mod tests {
         assert_eq!(quadrant_spans(std::f64::consts::PI), 2);
         assert_eq!(quadrant_spans(TAU), 4);
         assert_eq!(quadrant_spans(0.1), 1);
+    }
+
+    // -- the third source: sections (`TOOL-152`) ------------------------------
+
+    /// A section through a prism yields its profile polygon, on the section's
+    /// own layer, drawn in the section's own frame — so the vertical cut of a
+    /// 4 m box 3 m tall is a 4x3 rectangle, not the line XY would collapse it
+    /// to.
+    #[test]
+    fn a_section_draws_the_cut_on_its_own_layer_in_its_own_frame() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let frame =
+            CPlane::new(DVec3::new(0.0, 2.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
+        let shapes = plan(&snapshot, &[("Section A", frame)], &options()).expect("a plan");
+        // The footprint (one shape) plus the cut (one shape).
+        assert_eq!(shapes.len(), 2, "the plan and the section");
+        let cut = &shapes[1];
+        assert_eq!(cut.layer, "Section A");
+        let (vertices, closed) = chain(cut);
+        assert!(closed);
+        assert_eq!(vertices.len(), 4, "a rectangle");
+        assert!(
+            (shoelace(vertices) - 12.0).abs() < 1.0e-9,
+            "4 m wide x 3 m tall is 12 m2 of cut; got {}",
+            shoelace(vertices)
+        );
+    }
+
+    /// Two sections draw on two layers, and two sections sharing a name draw
+    /// on two layers still — the de-duplication that keeps two levels apart
+    /// keeps two cuts apart, or their linework would merge into one layer and
+    /// the distinction the user made would be gone from the file.
+    #[test]
+    fn two_sections_never_merge_layers_even_when_the_names_match() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let first =
+            CPlane::new(DVec3::new(0.0, 1.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
+        let second =
+            CPlane::new(DVec3::new(0.0, 3.0, 0.0), DVec3::X, DVec3::Z, &tol).expect("a frame");
+        let shapes = plan(
+            &snapshot,
+            &[("Section A", first), ("Section A", second)],
+            &options(),
+        )
+        .expect("a plan");
+        let layers: Vec<&str> = shapes[1..].iter().map(|s| s.layer.as_str()).collect();
+        assert_eq!(layers, ["Section A", "Section A-1"]);
+    }
+
+    /// A cut a solid refuses — here a heightfield-carrying Site, the
+    /// `NonPlanarFace` case — refuses the export, naming the element, rather
+    /// than dropping the loop from a drawing that would then look complete.
+    #[test]
+    fn a_section_refusal_names_the_element_and_writes_nothing() {
+        use crate::kernel::topo::id::{NameRole, PersistentName};
+        use crate::kernel::topo::{EdgeUse, Orientation, Surface};
+
+        let mut snapshot = Snapshot::default();
+        let tol = *snapshot.document.tolerance();
+        // A minimal solid whose face is a heightfield: enough to reach the
+        // carrier check, which runs before anything geometric — subtract's
+        // own fixture pattern.
+        let name = PersistentName::new(FeatureId::new(1), NameRole::Body);
+        let grid = crate::kernel::topo::Heightfield::new(DVec3::ZERO, 1.0, 1.0, 2, 2, vec![0.0; 4])
+            .expect("a grid");
+        let a = snapshot.topology.add_vertex(DVec3::ZERO, name);
+        let b = snapshot.topology.add_vertex(DVec3::X, name);
+        let edge = snapshot
+            .topology
+            .add_edge(
+                a,
+                b,
+                Curve::Line(crate::kernel::geom::Line3::new(DVec3::ZERO, DVec3::X)),
+                name,
+            )
+            .expect("live vertices");
+        let boundary = snapshot
+            .topology
+            .add_loop(vec![EdgeUse::new(edge, Orientation::Forward)])
+            .expect("a live edge");
+        let face = snapshot
+            .topology
+            .add_face(
+                Surface::Heightfield(grid),
+                Orientation::Forward,
+                boundary,
+                vec![],
+                name,
+            )
+            .expect("a live loop");
+        let shell = snapshot
+            .topology
+            .add_shell(vec![face])
+            .expect("a live face");
+        let solid = snapshot
+            .topology
+            .add_solid(shell, vec![], name)
+            .expect("a live shell");
+        let site = snapshot.document.add_element(ElementClass::Site);
+        snapshot
+            .document
+            .element_mut(site)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("authored");
+
+        let frame = CPlane::new(DVec3::ZERO, DVec3::X, DVec3::Y, &tol).expect("a frame");
+        let result = plan(&snapshot, &[("Section A", frame)], &options());
+        let error = match result {
+            Ok(_) => panic!("a heightfield is not sectioned"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                ExportError::Section {
+                    element,
+                    source: crate::kernel::ops::section::SectionError::NonPlanarFace { .. },
+                } if element == site
+            ),
+            "expected the Site's NonPlanarFace, got {error:?}"
+        );
+    }
+
+    /// A section that misses every solid draws nothing and is not an error:
+    /// the user asked for a drawing of nothing, and the empty layer is the
+    /// honest answer.
+    #[test]
+    fn a_section_that_misses_is_empty_and_not_an_error() {
+        let snapshot = box_snapshot();
+        let tol = *snapshot.document.tolerance();
+        let frame =
+            CPlane::new(DVec3::new(0.0, 0.0, 30.0), DVec3::X, DVec3::Y, &tol).expect("a frame");
+        let shapes = plan(&snapshot, &[("Section A", frame)], &options()).expect("a plan");
+        assert_eq!(shapes.len(), 1, "only the footprint; the cut is empty");
     }
 }

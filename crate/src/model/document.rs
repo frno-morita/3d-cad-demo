@@ -701,6 +701,10 @@ pub struct Document {
     /// not a question this half can ask. Levels are the half where a name
     /// repeats — see [`Document::named_frames`].
     stored_frames: BTreeMap<String, CPlane>,
+    /// The section cuts stored against the document (`TOOL-152`): a name and
+    /// the frame whose XY plane is the cut. See [`Document::sections`] for
+    /// why this is a `Vec` and not a map, and why the frame is a copy.
+    sections: Vec<(String, CPlane)>,
     /// Which Site element each **parented** curve belongs to (`TOOL-142`).
     ///
     /// A contour minted over a Site is parented to that Site's
@@ -751,6 +755,7 @@ impl PartialEq for Document {
             && self.levels == other.levels
             && self.curves == other.curves
             && self.stored_frames == other.stored_frames
+            && self.sections == other.sections
             && self.curve_owners == other.curve_owners
             && self.relations == other.relations
             && self.tolerance == other.tolerance
@@ -767,6 +772,7 @@ impl Document {
             levels: Arena::new(),
             curves: Arena::new(),
             stored_frames: BTreeMap::new(),
+            sections: Vec::new(),
             curve_owners: BTreeMap::new(),
             relations: Relations::default(),
             tolerance: Tolerance::default(),
@@ -1107,6 +1113,65 @@ impl Document {
         self.named_frames()
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, frame)| frame)
+    }
+
+    // -- sections (`TOOL-152`) -------------------------------------------------
+
+    /// Every section cut stored against the document, as `(name, frame)`
+    /// pairs, in insertion order.
+    ///
+    /// A section is a **name plus a frame**, deliberately the same shape as
+    /// [`Document::stored_frames`] — the frame it names is ordinarily one
+    /// the user stored with `CPlane Save`, and the two stay in step by
+    /// *copying*, not by reference: re-storing the frame under a new
+    /// position does not move the section, which is what "the drawing stays
+    /// where the drawing was made" means. The frame here is the section
+    /// plane itself — its XY plane is the cut, its origin and axes are the
+    /// frame the cut loops are drawn in.
+    ///
+    /// The extension this leaves room for (**D12**) is the derivation the
+    /// `Section` command's brief records: the live viewport clip and this
+    /// drawing output are one derivation, and the *view* half reads this
+    /// same list when its row lands — a renderer clip uniform per section,
+    /// added where this is read, with no change to what is stored.
+    ///
+    /// # Undo
+    ///
+    /// Document state, inside the [`Snapshot`] with the levels and the
+    /// stored frames: undoing `Section Name=A` withdraws `A`, one record per
+    /// run. A `Vec`, not a map: sections are few (one per drawing a user
+    /// makes), two may legitimately share a name the way two levels do
+    /// (`named_frames` states why a name is not identity), and the order is
+    /// the export's — deterministic by construction.
+    pub fn sections(&self) -> impl Iterator<Item = (&str, CPlane)> + '_ {
+        self.sections
+            .iter()
+            .map(|(name, frame)| (name.as_str(), *frame))
+    }
+
+    /// Store a section cut under `name` at `frame`.
+    ///
+    /// Appends rather than replaces — [`Document::sections`] states why two
+    /// sections may share a name — and bumps the revision with every other
+    /// mutation, so the DXF export sees a changed document.
+    pub fn add_section(&mut self, name: impl Into<String>, frame: CPlane) {
+        self.bump();
+        self.sections.push((name.into(), frame));
+    }
+
+    /// Forget every section called `name`, returning how many there were.
+    ///
+    /// All of them rather than the first: a name is not identity here, and
+    /// removing one of two same-named sections would leave the user unable
+    /// to say which survived.
+    pub fn remove_sections_named(&mut self, name: &str) -> usize {
+        let before = self.sections.len();
+        self.sections.retain(|(candidate, _)| candidate != name);
+        let removed = before - self.sections.len();
+        if removed > 0 {
+            self.bump();
+        }
+        removed
     }
 
     // -- elements -------------------------------------------------------------
@@ -2051,6 +2116,11 @@ impl Document {
             levels,
             curves,
             stored_frames,
+            // Not persisted yet: a section made before the save is kept in
+            // memory only, exactly as one made before `sections` existed is.
+            // The persist half of `TOOL-152` is its own follow-up row; see
+            // [`Document::sections`].
+            sections: Vec::new(),
             curve_owners,
             relations: Relations {
                 forward: BTreeMap::new(),

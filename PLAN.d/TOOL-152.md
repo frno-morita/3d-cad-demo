@@ -1,4 +1,4 @@
-### TOOL-152 -- Section command: intersect planar-faced solids with a stored named frame (TOOL-106), emit the cut loops as PlanShapes through plan.rs' documented third source, and land them on a per-section DXF layer -- the first spend of D25's drawing-output reservation
+### TOOL-152 -- Section command: intersect planar-faced solids with a stored named frame (TOOL-106), emit the cut loops as PlanShapes through plan.rs' documented third source, and land them on a per-section DXF layer -- the first spend of D25's drawing-output reservation … done 2026-08-14
 
 Filed by polaris.20260813-234030-0aa on 2026-08-13 via `task.sh file` (TOOL-98),
 from a user-ordered Innovation evaluation whose full report sits in this

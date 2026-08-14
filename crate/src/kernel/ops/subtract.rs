@@ -504,40 +504,58 @@ pub fn subtract(
 /// quadratic in faces and the traversals are not: reading a face's rings out of
 /// the arenas is O(edges), and doing it inside three nested loops is how a
 /// validation pass becomes the slow part of a modelling operation.
-struct Body {
-    solid: SolidId,
+///
+/// `pub(crate)` for `section`: the read half — planes, rings, edges, the
+/// crossing predicates below — is exactly the walk a section cut makes, and a
+/// section shares it through the same type rather than through a copy of it.
+/// What stays private to this module is the *write* half's scaffolding
+/// (`Cut`, `Pierce`, `Chord`, `Span`, `Shape`), which a section never touches.
+pub(crate) struct Body {
+    pub(crate) solid: SolidId,
     /// Shell handles, outer first.
-    shells: Vec<ShellId>,
+    pub(crate) shells: Vec<ShellId>,
     /// Each shell's faces, in shell order, index-aligned with `shells`.
-    shell_faces: Vec<Vec<FaceId>>,
+    pub(crate) shell_faces: Vec<Vec<FaceId>>,
     /// Every face of every shell.
-    faces: Vec<FaceId>,
+    pub(crate) faces: Vec<FaceId>,
     /// Which shell each face belongs to, as an index into `shells`.
-    shell_of: BTreeMap<FaceId, usize>,
-    planes: BTreeMap<FaceId, Plane>,
+    pub(crate) shell_of: BTreeMap<FaceId, usize>,
+    pub(crate) planes: BTreeMap<FaceId, Plane>,
     /// How each face is named — the half of a [`PersistentName`] that a result
     /// face's neighbours are checked against.
     roles: BTreeMap<FaceId, NameRole>,
     /// Each face's loops as chord polygons, outer first.
-    rings: BTreeMap<FaceId, Vec<Vec<DVec3>>>,
+    pub(crate) rings: BTreeMap<FaceId, Vec<Vec<DVec3>>>,
     /// Axis-aligned bounds of each face's rings.
     bounds: BTreeMap<FaceId, (DVec3, DVec3)>,
     /// The edges each face's loops walk, outer loop first.
     face_edges: BTreeMap<FaceId, Vec<EdgeId>>,
     /// The two faces meeting along each edge.
-    edge_faces: BTreeMap<EdgeId, [FaceId; 2]>,
+    pub(crate) edge_faces: BTreeMap<EdgeId, [FaceId; 2]>,
     /// The faces meeting at each vertex.
-    vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>>,
+    ///
+    /// `pub(crate)` for `section`, whose corner-in-the-band test asks which
+    /// faces meet at a corner without belonging to the edge being walked.
+    pub(crate) vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>>,
     /// Where each vertex is.
-    points: BTreeMap<VertexId, DVec3>,
-    edges: Vec<EdgeId>,
+    pub(crate) points: BTreeMap<VertexId, DVec3>,
+    pub(crate) edges: Vec<EdgeId>,
     vertices: Vec<VertexId>,
 }
 
 impl Body {
     /// Read `solid`, checking that every carrier is one this operation can
     /// intersect exactly and that every shell is manifold.
-    fn read(topo: &Topology, solid: SolidId, tol: &Tolerance) -> Result<Self, SubtractError> {
+    ///
+    /// `pub(crate)` for `section`: a section cut reads a solid in exactly
+    /// this form — planes, rings, edge adjacency — and maps the refusals onto
+    /// its own vocabulary, so the two ops never disagree about what a solid
+    /// is made of.
+    pub(crate) fn read(
+        topo: &Topology,
+        solid: SolidId,
+        tol: &Tolerance,
+    ) -> Result<Self, SubtractError> {
         let entity = topo
             .solid(solid)
             .ok_or(SubtractError::UnknownSolid(solid))?;
@@ -626,7 +644,9 @@ impl Body {
     }
 
     /// The plane of `face`, which [`Body::read`] has already resolved.
-    fn plane(&self, face: FaceId) -> Plane {
+    ///
+    /// `pub(crate)` for `section`, beside [`Body::covers`].
+    pub(crate) fn plane(&self, face: FaceId) -> Plane {
         self.planes[&face]
     }
 
@@ -654,7 +674,9 @@ impl Body {
     /// `p` is assumed to lie on the face's plane; a point off it answers for its
     /// projection, which is what every caller here wants — they have just
     /// intersected a segment with that plane.
-    fn covers(&self, face: FaceId, p: DVec3, tol: &Tolerance) -> Containment {
+    ///
+    /// `pub(crate)` for `section`, whose whole band test is this question.
+    pub(crate) fn covers(&self, face: FaceId, p: DVec3, tol: &Tolerance) -> Containment {
         let plane = self.plane(face);
         let Some((right, up)) = frame(plane.normal(0.0, 0.0)) else {
             return Containment::Indeterminate { distance: f64::NAN };
@@ -685,8 +707,10 @@ impl Body {
 /// this module's fail-closed posture: a point within `join` of a boundary has no
 /// answer, and a two-valued predicate would have to invent one — in the
 /// permissive direction.
+///
+/// `pub(crate)` with `ring_contains`, which returns it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Containment {
+pub(crate) enum Containment {
     Inside,
     Outside,
     /// Within `join` of the boundary, so neither.
@@ -1305,7 +1329,10 @@ fn boxes_meet((min_a, max_a): (DVec3, DVec3), (min_b, max_b): (DVec3, DVec3), ma
 
 /// An orthonormal pair spanning the plane with unit `normal`, ordered so that
 /// `right.cross(up) == normal`.
-fn frame(normal: DVec3) -> Option<(DVec3, DVec3)> {
+///
+/// `pub(crate)` for `section`, which flattens a face's rings into the frame the
+/// way [`Body::covers`] does.
+pub(crate) fn frame(normal: DVec3) -> Option<(DVec3, DVec3)> {
     let normal = unit(normal)?;
     let axis = if normal.x.abs() < 0.9 {
         DVec3::X
@@ -1318,14 +1345,18 @@ fn frame(normal: DVec3) -> Option<(DVec3, DVec3)> {
 }
 
 /// Project a ring into a 2D frame.
-fn flatten(ring: &[DVec3], flat: impl Fn(DVec3) -> DVec2) -> Vec<DVec2> {
+///
+/// `pub(crate)` for `section`, beside [`frame`].
+pub(crate) fn flatten(ring: &[DVec3], flat: impl Fn(DVec3) -> DVec2) -> Vec<DVec2> {
     ring.iter().map(|&p| flat(p)).collect()
 }
 
 /// Where `p` sits relative to the 2D ring, by the signed angle sum — the same
 /// predicate `extrude` uses, with the same band check first so that no `atan2`
 /// term is evaluated near its singularity.
-fn ring_contains(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Containment {
+///
+/// `pub(crate)` for `section`, whose grazing check is exactly the band check.
+pub(crate) fn ring_contains(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Containment {
     if ring.len() < 3 || !p.is_finite() {
         return Containment::Indeterminate { distance: f64::NAN };
     }
@@ -1408,7 +1439,11 @@ fn classify(
 ///
 /// `Ok(None)` is "cleanly clear of it"; the two error arms are the two ways the
 /// question has no answer, and both are refusals rather than guesses.
-fn crossing(
+///
+/// `pub(crate)` for `section`: a section cut is an edge/plane crossing against
+/// the same trimmed faces, and the two ops must agree on the grazing band to
+/// the last bit — this is the shared predicate, not a copy of it.
+pub(crate) fn crossing(
     body: &Body,
     face: FaceId,
     edge: EdgeId,

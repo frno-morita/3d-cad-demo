@@ -147,6 +147,7 @@ pub use stl::{export_stl, export_stl_element};
 
 use crate::command::history::Snapshot;
 use crate::geometry::MeshData;
+use crate::kernel::ops::section::SectionError;
 use crate::kernel::tess::{solid_bounds, tessellate_solid, RenderOrigin, TessError};
 use crate::model::{DrawnCurveId, Element, ElementClass, ElementId};
 use glam::DVec3;
@@ -258,6 +259,22 @@ pub enum ExportError {
     /// nowhere — two *different* documents would export identical ids, and
     /// consumers diff successive drops by GlobalId (§6.3).
     NoDocumentIdentity,
+    /// A section cut could not be computed against one element's solid
+    /// (`TOOL-152`; [`SectionError`] is re-exported from
+    /// `crate::kernel::ops::section`, and the variant lives here because the
+    /// export's caller matches on this type alone).
+    ///
+    /// Carries the kernel's own [`SectionError`] rather than re-wording it,
+    /// for [`ExportError::Tessellation`]'s reason: the refusal is the
+    /// modelling answer ("face 12 is not planar"), and the drafting tier
+    /// inherits it verbatim rather than dropping the section from a drawing
+    /// that would then look complete.
+    Section {
+        /// The element whose solid refused the cut.
+        element: ElementId,
+        /// What the section op refused.
+        source: SectionError,
+    },
 }
 
 impl fmt::Display for ExportError {
@@ -312,6 +329,11 @@ impl fmt::Display for ExportError {
             Self::NoDocumentIdentity => f.write_str(
                 "this document has no identity yet, so stable IFC GlobalIds cannot be derived; \
                  save it to mint one",
+            ),
+            Self::Section { element, source } => write!(
+                f,
+                "element {} cannot be sectioned for export: {source}",
+                Located(*element)
             ),
         }
     }
@@ -647,6 +669,10 @@ mod tests {
             ExportError::TooLarge { bytes: 9 },
             ExportError::CurvedEdge { element },
             ExportError::NoDocumentIdentity,
+            ExportError::Section {
+                element,
+                source: SectionError::TangledSection,
+            },
         ];
         for refusal in refusals {
             let text = refusal.to_string();
