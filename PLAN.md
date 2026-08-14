@@ -2734,6 +2734,31 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       stale. D12 room: the per-pick arming is the seam for typed point
       filters (Rhino's `.x`/`.xy` family).
 
+- [x] `TOOL-173` — suppress the run-mode auto-trigger when opencode resumes
+      an existing session (`-s`/`--continue`). **Done 2026-08-14**
+      (`parhelion.20260814-212849-89c`; finishing landed by
+      `vesta.20260814-212632-ea8` after the holding session dropped
+      mid-finish). The plugin's only stand-down was bus `activity`, and a
+      resume is silent on the bus — the TUI loads stored history over plain
+      HTTP — so the trigger landed in the resumed conversation (measured:
+      injected ~2.2 s, processed as a turn ~3.4 s into the resume). The fix
+      is the brief's preferred route, a positive-confirmation gate
+      (`safeToDeliver` in `.opencode/plugins/run-mode-menu.ts`) before any
+      TUI write: the newest session *in this project directory* must be
+      either stale or empty. A resume bumps its session's `time.updated`,
+      so a just-updated populated session is a live resume and the trigger
+      stands down; a just-updated EMPTY session is a genuinely fresh start
+      (the TUI creates its session lazily on first submit) and the menu
+      fires exactly as before. Scoping `session.list` by `directory` keeps
+      another project's resume from suppressing this one's menu — the hole
+      IDEA-248's heuristic warning named. Failure of the query fails closed
+      (no auto-trigger; the typed path in run-mode.md is untouched), and
+      the effect-verified delivery phases for the fresh case are unchanged.
+      `done` was `--force`d past the 21 citation findings in
+      `PLAN.d/TOOL-205..211.md` (pre-existing on this tree's base, fixed on
+      `main` by `TOOL-230`); the row's one file is TypeScript, which the
+      citations leg does not read, and the rest of the gate passed.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

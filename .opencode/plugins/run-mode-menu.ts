@@ -7,31 +7,45 @@ import type { Plugin } from "@opencode-ai/plugin"
 // should never have to type "go" first. The menu itself is specified in
 // .opencode/run-mode.md; this plugin only makes the first message exist.
 //
-// Three measured facts shaped this implementation (2026-08-09):
+// Four measured facts shaped this implementation:
 //
 // 1. `session.created` never fires at TUI startup — the TUI creates its
 //    session lazily, on the first submitted message, i.e. only after the
-//    typing this plugin exists to remove.
+//    typing this plugin exists to remove. (2026-08-09)
 //
 // 2. `tui.appendPrompt` / `tui.submitPrompt` return true with NO TUI
 //    attached: they broadcast to whatever is subscribed, and at plugin-init
 //    time that is nobody. The return value is evidence of dispatch, not of
 //    delivery — so delivery is verified by EFFECT: a message actually
-//    observed on the event bus.
+//    observed on the event bus. (2026-08-09)
 //
 // 3. A fixed init-delay kick makes the user stare at an idle TUI for the
 //    whole delay. So the wait is connect-preempted instead: poll until
 //    `server.connected` flips (the TUI subscribing), settle briefly, then
 //    submit — about a second after attach — and cover that second with a
 //    toast, which is the closest thing to a loading screen the TUI API
-//    offers a plugin.
+//    offers a plugin. (2026-08-09)
+//
+// 4. A session RESUME (`opencode -s <id>` / `--continue`) is silent on the
+//    event bus: the TUI loads the continued session's history with plain
+//    HTTP fetches and publishes nothing when it navigates to it (measured
+//    2026-08-14, and IDEA-248's verification). So no bus-activity guard can
+//    ever see a resume in time — and an append+submit fired during the blind
+//    window before the TUI confirms its state lands in the RESUMED
+//    conversation as an LLM turn (measured: injected ~2.2 s, processed as a
+//    turn ~3.4 s into the resume). The distinguisher that IS sound: resuming
+//    a session bumps its `time.updated` to the moment of the resume
+//    (measured 2026-08-14: a session resumed at 23:56 listed as updated
+//    23:56), so a session that is BOTH populated AND updated within the last
+//    few seconds is a live resume — whereas a fresh `opencode .` in a project
+//    with history has a newest session whose `time.updated` is minutes-to-
+//    days old. The gate below stands down exactly on that signal.
 //
 // Degradation: headless modes (`opencode run`, `opencode serve`) have no TUI;
-// the cycle drains and logs a warning. If a conversation is already active
-// (opencode run's immediate prompt, `--continue` into live history), bus
-// activity is seen and the plugin stands down. Any session this plugin fails
-// to reach still shows the same menu when the user types anything, via
-// run-mode.md.
+// the cycle drains and logs a warning. `opencode run <prompt>` submits
+// immediately, so bus activity is seen and the plugin stands down. Any
+// session this plugin fails to reach still shows the same menu when the user
+// types anything, via run-mode.md.
 
 const TRIGGER =
   "[auto: session start] Present the Aurora run-mode menu now, exactly as " +
@@ -39,26 +53,62 @@ const TRIGGER =
   "else first. If this session already carries a real user instruction, skip " +
   "the menu and follow that instruction instead."
 
-const WAIT_FOR_CONNECT_MS = 2500 // max wait for server.connected before trying blind
+const WAIT_FOR_CONNECT_MS = 2500 // max wait for server.connected before deciding blind
 const CONNECT_POLL_MS = 100
 const SETTLE_AFTER_CONNECT_MS = 350 // TUI subscribed -> prompt box usable
+const RESUME_FRESH_MS = 30000 // a session updated this recently was just resumed
 const ATTEMPTS = 10
 const EFFECT_POLLS = 6 // per attempt: 6 × 250 ms to see the submit land
 const EFFECT_POLL_MS = 250
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-export const RunModeMenu: Plugin = async ({ client }) => {
-  let done = false // one delivered trigger (or one drained cycle) per process
-  let running = false
-  let connected = false // a client subscribed to the event bus
-  let activity = false // ANY message/session traffic on the bus
-
+export const RunModeMenu: Plugin = async ({ client, directory }) => {
   const log = (level: "info" | "warn", message: string) =>
     client.app.log({ body: { service: "run-mode-menu", level, message } }).catch(() => {})
 
+  let done = false // one delivered trigger (or one drained cycle) per process
+  let running = false
+  let connected = false // a TUI subscribed to the event bus
+  let activity = false // ANY message/session traffic on the bus
+
+  const noteActivity = (type: string) => {
+    switch (type) {
+      case "session.created":
+      case "session.status":
+      case "message.updated":
+      case "message.part.updated":
+        activity = true
+        break
+    }
+  }
+
   const toast = (message: string, variant: "info" | "warning") =>
     client.tui.showToast({ body: { message, variant } }).catch(() => {})
+
+  // Positive confirmation that delivering the trigger is safe. It is UNSAFE
+  // only when a session is being resumed right now: that session is both
+  // populated and was `time.updated`-bumped by the resume (fact 4), so it is
+  // the newest session here and its update is seconds old. A fresh start's
+  // newest session is old (or empty), so this returns true and the menu
+  // fires exactly as before.
+  async function safeToDeliver(): Promise<boolean> {
+    try {
+      // Scope to THIS project directory: a resume displays a session from
+      // here, and other projects' sessions must not fool the newest lookup.
+      const sessions = (await client.session.list({ query: { directory } })).data ?? []
+      if (sessions.length === 0) return true // nothing exists yet: fresh start
+      const newest = sessions.reduce((a, b) => (b.time.updated > a.time.updated ? b : a))
+      const fresh = Date.now() - newest.time.updated < RESUME_FRESH_MS
+      if (!fresh) return true // newest is old: no live resume — safe
+      const messages = (await client.session.messages({ sessionID: newest.id })).data ?? []
+      return messages.length === 0 // a just-updated EMPTY session is a fresh start, safe
+    } catch {
+      // Cannot prove it is safe: treat as not safe. The typed path
+      // (run-mode.md) still gives the menu when the user asks for it.
+      return false
+    }
+  }
 
   // One append+submit, believed only when the bus shows a message landing.
   async function attemptOnce(): Promise<boolean> {
@@ -76,7 +126,9 @@ export const RunModeMenu: Plugin = async ({ client }) => {
     running = true
     try {
       // Phase 1: wait for the TUI — but no longer than the old fixed kick,
-      // in case server.connected fired before this hook existed.
+      // in case server.connected fired before this hook existed. A resume's
+      // TUI also connects (it subscribes to the event stream), so this wait
+      // covers both; what distinguishes them is the gate below, not timing.
       const start = Date.now()
       while (!connected && !activity && Date.now() - start < WAIT_FOR_CONNECT_MS) {
         await sleep(CONNECT_POLL_MS)
@@ -86,6 +138,17 @@ export const RunModeMenu: Plugin = async ({ client }) => {
         done = true
         return
       }
+
+      // The gate (fact 4): before any TUI write, prove no session is being
+      // resumed right now. This check runs whether or not a TUI connected —
+      // firing blind is exactly what lands a trigger in a resumed
+      // conversation.
+      if (!(await safeToDeliver())) {
+        void log("info", "a populated session is displayed (resumed); run-mode trigger suppressed")
+        done = true
+        return
+      }
+
       if (connected) {
         // The loading signal: announce the sub-second between the TUI
         // appearing and the menu arriving.
@@ -129,11 +192,8 @@ export const RunModeMenu: Plugin = async ({ client }) => {
           // bounces off the running/done guards otherwise.
           void cycle()
           break
-        case "session.created":
-        case "session.status":
-        case "message.updated":
-        case "message.part.updated":
-          activity = true
+        default:
+          noteActivity(event.type)
           break
       }
     },

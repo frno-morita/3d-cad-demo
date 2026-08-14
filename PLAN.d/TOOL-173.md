@@ -1,4 +1,4 @@
-### TOOL-173 -- Suppress the run-mode auto-trigger when opencode continues an existing session (-s/--continue): an already-populated session is not a fresh session start
+### TOOL-173 -- Suppress the run-mode auto-trigger when opencode continues an existing session (-s/--continue): an already-populated session is not a fresh session start ... done 2026-08-14
 
 Filed by mirage.menu on 2026-08-14 via `task.sh file` (TOOL-98), on a direct
 user order: the user hit this defect and asked for it to be put on the board.

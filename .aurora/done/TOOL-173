@@ -1,0 +1,5 @@
+owner: parhelion.20260814-212849-89c
+finished: 2026-08-14T21:57:20Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: the 21 citation findings are all in PLAN.d/TOOL-205..211.md, pre-existing on this tree's base 636aaea and already fixed on main by TOOL-230 (86b3a70); TOOL-173 owns only .opencode/plugins/run-mode-menu.ts, a TS file the citations leg does not read; the rest of the gate passed
