@@ -30,7 +30,9 @@ In scope, in rough delivery order:
 5. **BIM export** — **IFC4, the flagship**: the semantic model was IFC-aligned
    from Phase 0 (D6, D8) precisely so this export is a mapping, not a
    reinterpretation.
-6. **Imports** — later, hardest, room deliberately left (§6.5).
+6. **Imports** — later, hardest, room deliberately left (§6.5). The terrain
+   DEM importer is the one that ships ahead of that phasing; its formats are
+   §6.6.
 7. **Cloud readiness** — no server APIs and no infrastructure now, but every
    local decision made so that a sync/storage service later is additive
    (§7). End state: Aurora as a local-first web app whose documents can live
@@ -498,6 +500,43 @@ model that validates. Deliberately later, deliberately roomy:
   forecloses it, scheduled nowhere.
 - `History::push` already anticipates imports as non-command undo records;
   importers use it and get undo for free.
+
+### 6.6 Terrain DEM import — the formats `ImportTerrain` reads
+
+The terrain importer (`crate/src/persist/import/dem.rs`, behind the `ImportTerrain` command,
+task `F9d`) is the one importer that ships ahead of this track's phasing; its
+format facts live here so the chrome's refusal and prompt sentences have a doc
+to point at.
+
+**Reads today: ESRI ASCII grid (`.asc`), optionally with a `.prj` sidecar.**
+The format-detecting door (`import_dem`) has exactly one backend: the
+whitespace-header text grid every GIS tool and Lantmäteriet's elevation
+service export (corner registration, square cells, `NODATA_value` honoured).
+`.asc` declares no CRS and no vertical datum — a one-line WKT `.prj` sidecar
+(task `TOOL-143`) supplies the horizontal CRS as a *hint*, surfaced verbatim,
+never interpreted; the datum is the user's declaration at import, guarded by
+`F9c`. Anything else handed to the chrome's terrain door
+(`importTerrainBytes`) is refused before any command runs, with the parser's
+own sentence naming `.asc` as the format it reads.
+
+**Where to get a readable file.** Lantmäteriet's Markhöjdmodell (the Swedish
+national DEM, plus its successors) exports as ASCII grid — choose the ASCII
+variant at order or export time. **Caveat:** the default download from
+Lantmäteriet's current services is a GeoTIFF (often LERC-compressed), which
+this build cannot read; a TIFF in hand needs a re-export to `.asc` in a GIS
+tool (QGIS: Raster → Conversion → Translate, output format "Arc/Info ASCII
+Grid" — keep the `.prj` it writes). Other sources delivering ESRI ASCII
+directly (national portals, survey deliveries, most GIS export dialogs) work
+unchanged.
+
+**GeoTIFF status: deferred by decision (D89), not forgotten.** A pure-Rust
+codec (`geotiff-reader`) exists and fits the reader's windowed scan, but it
+was published inside D22's 3-day `minimumReleaseAge` quarantine and pulls a
+real transitive-dependency cost for a gap the `.asc` + `.prj` path already
+closes. `import_dem` keeps a reserved format door for the TIFF backend
+(callers never name a format), and task `TOOL-151` re-opens the question once
+the quarantine has lapsed and a second real use weighs the dependency. When
+it lands, this section gains the TIFF paragraph in place.
 
 ## 7. Cloud-readiness: what we do now so a service is additive later
 

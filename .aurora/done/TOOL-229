@@ -1,0 +1,5 @@
+owner: sundog.20260814-213036-030
+finished: 2026-08-14T21:33:19Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: docs-only change to PERSISTENCE.md; the 21 citation findings are pre-existing line-number citations in PLAN.d/TOOL-205..211.md, all owned by other live claims and untouched by this session
