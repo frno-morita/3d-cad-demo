@@ -12,10 +12,10 @@
 #
 # Every threshold is a VARIABLE AT THE TOP, applied at REPORT time over all
 # historical rows -- re-tune one and the whole corpus re-evaluates, which a
-# cut-time flag never can. That table is the named D12 seam: TOOL-166
-# (done-marker join) and TOOL-165 (gate-pass-first-try) extend this tool by
-# adding a LEG, and adding a leg touches no existing one. TOOL-167's
-# parking-budget trigger reads leg 1's output.
+# cut-time flag never can. That table is the named D12 seam: a new leg adds
+# its own thresholds here and touches no existing one (TOOL-165's leg 1b and
+# TOOL-166's leg 8 both took it). TOOL-167's parking-budget trigger reads
+# leg 1's output; its build premise is leg 8's concentration table.
 #
 # SESSION_KIND (TOOL-164): the corpus is grouped by the row's `session_kind`
 # key, a CLOSED vocabulary -- task|eval|ideas|menu|migration|user-order --
@@ -24,6 +24,16 @@
 # vocabulary is fixed here so a reader who meets a seventh value knows the
 # derivation, not the report, drifted. Rows predating the key read `-` (the
 # schema-2 sentinel) until a `--backfill --update` re-classifies them.
+#
+# LEG 8 (TOOL-166) READS THE BOARD, not just the rows: it joins each row's
+# claimed_at against its task's done-marker timestamp, and the dep graph
+# against the live claims, to answer the question session telemetry cannot --
+# how long the BOARD sat waiting on a claim. The board side is READ-ONLY
+# (one fetch into the tracking buffer, one read pass over it), nothing it
+# derives is ever written back (the D73 caution: derivation, not record),
+# and an unreachable or empty board degrades the leg to a coverage line,
+# never to zeros. Per task family, advisory outliers only -- never a gate.
+# TOOL-167's build trigger reads this leg's concentration table.
 #
 # READING THE SENTINELS. A `-` is evidence absent, not zero: the
 # part-window family (llm/tool/question/stall) degrades to it when
@@ -51,6 +61,9 @@ RATIO_PARK=4                    # wall_s / llm_active_s
 CTX_PRESSURE=400000             # peak_context proxy at/above this
 ATTENTION_COVERAGE_WARN=50      # percent; below it the attention legs say so
 TOP_N=8                         # rows printed in the "top sinks" style legs
+FIRSTTRY_MIN_N=3                # min gated sessions to print a model x family cell
+HOLD_OUTLIER_S=21600            # 6 h claim -> land wall in one task's hold
+BLOCK_OUTLIER_S=21600           # 6 h one dependent sat waiting on one claim
 
 usage() {
   cat <<'EOF'
@@ -152,7 +165,7 @@ AWKEOF
 #   6 wall_s    7 llm_active_s  8 tool_s  9 tool_question_s  10 stall_s
 #  11 idle_s   12 msgs_user   13 msgs_assistant 14 tool_errors
 #  15 tool_top 16 peak_context 17 cost_est 18 sub_cost_est  19 task_source
-#  20 session_kind
+#  20 session_kind  21 claimed_at  22 done_refusals  23 ended
 # --------------------------------------------------------------------------
 cat > "$TMPD/flatten.awk" <<'AWKEOF'
 BEGIN { OFS = "\t" }
@@ -166,7 +179,8 @@ function emit() {
     v["tool_question_s"], v["stall_s"], v["idle_s"], v["msgs_user"], \
     v["msgs_assistant"], v["tool_errors"], v["tool_top"], \
     v["peak_context"], v["cost_est"], v["sub_cost_est"], o(v["task_source"]), \
-    o(v["session_kind"])
+    o(v["session_kind"]), o(v["claimed_at"]), o(v["done_refusals"]), \
+    v["ended"]
 }
 function o(x) { return x == "" ? "-" : x }
 AWKEOF
@@ -206,6 +220,13 @@ cat >> "$TMPD/leg1.awk" <<'AWKEOF'
       flagged++
       printf "F\t%s\t%s\t%s\t%d\t%s\n", substr($1,1,10), $3, $4, q, $19
     }
+    # Leg 8 cross-ref: the parking leg keys on the row, the hold leg on the
+    # board -- a claim both see is the compound finding (attention burned
+    # AND the board blocked).
+    if (q > 0) {
+      split($4, pt, ",")
+      for (i in pt) if (pt[i] != "-") pclaims[pt[i]] += q
+    }
   }
 }
 END {
@@ -216,17 +237,69 @@ END {
   if (!flagged) printf "H\t     none at the flag -- the question-placement rule (D90/TOOL-168) is holding\n"
   printf "B\t   by distinct claim (the concentration TOOL-167 reads):\n"
   for (c in claims) printf "C\t%d\t%s\n", claims[c], c
+  # Export leg 1's concentration table: leg 8 cross-references it against
+  # the board-side hold table (a claim on both is the compound finding).
+  for (c in pclaims) printf "%d\t%s\n", pclaims[c], c > qclaims_file
+  close(qclaims_file)
 }
 AWKEOF
-awk -F'\t' -v flag_s="$PARK_FLAG_S" -f "$TMPD/leg1.awk" "$CORPUS" > "$TMPD/park"
+awk -F'\t' -v flag_s="$PARK_FLAG_S" -v qclaims_file="$TMPD/qclaims" -f "$TMPD/leg1.awk" "$CORPUS" > "$TMPD/park"
+touch "$TMPD/qclaims"
 # Header, flags, then the by-claim aggregate UNDER its own heading: the
 # tagged lines are grouped here, not in the awk, because ordering BY CLAIM
 # is a sort, and a pipe sorted before the header could ever print.
 grep '^H' "$TMPD/park" | cut -f2-
 grep '^F' "$TMPD/park" | awk -F'\t' '{ printf "     FLAG %-10s %-30s %-26s %4dh%02dm   (source %s)\n", $2, $3, $4, $5/3600, ($5%3600)/60, $6 }'
 grep '^B' "$TMPD/park" | cut -f2-
-grep '^C' "$TMPD/park" | sort -t$'\t' -k2 -rn | head -15 | \
+grep '^C' "$TMPD/park" | sort -t$'\t' -k2 -rn | awk 'NR <= 15' | \
 awk -F'\t' '{ printf "       %-26s %dh%02dm\n", $3, $2/3600, ($2%3600)/60 }'
+
+# ==========================================================================
+# 1b. GATE-PASS-FIRST-TRY (TOOL-165) -- done_refusals by model, the routing
+#     discriminant the flat-rate seat needs: under wall parity, what
+#     separates routings is whether the first `task.sh done` passed. The
+#     count is read from the ROWS (agent_stats.sh derived it from the D77
+#     done events; this leg never re-reads the refs itself), and it is a
+#     per-model, per-family AGGREGATE -- never a per-session verdict, and a
+#     session with refusals and a green finish is a success the
+#     fix-and-re-run loop is built for. Coverage is printed: rows cut
+#     before TOOL-165 landed, claimless rows, and rows cut with no board
+#     reachable all read `-` and are OUT of the denominators, not zero in
+#     them.
+# ==========================================================================
+cat "$TMPD/lib.awk" > "$TMPD/leg1b.awk"
+cat >> "$TMPD/leg1b.awk" <<'AWKEOF'
+{
+  r = $22
+  if (r ~ /^[0-9]+$/) {
+    cov++
+    m = $5; sub(/.*\//, "", m); if (m == "" || m == "-") m = "(unknown)"
+    fam[m, ar_fam($4)]++
+    tot[m, ar_fam($4)] += r
+    mtot[m] += r; mrow[m]++
+  }
+}
+END {
+  printf "\n1b. GATE-PASS-FIRST-TRY (done_refusals, mean per session by model x family)\n"
+  printf "    coverage %d/%d rows carry a measured count (pre-TOOL-165, claimless and board-blind rows read '-')\n", cov, NR
+  m = asorti(mrow, models)
+  for (i = 1; i <= m; i++) {
+    printf "    %-28s mean %.2f over %3d gated session(s)\n", models[i], mtot[models[i]]/mrow[models[i]], mrow[models[i]]
+  }
+  printf "    by model x family (the routing table; >= %d gated sessions to print):\n", minn
+  for (i = 1; i <= m; i++)
+    for (key in fam)
+      if (split(key, p, SUBSEP) == 2 && p[1] == models[i] && fam[key] >= minn)
+        printf "F\t%s\t%s\t%.2f\t%d\n", p[1], p[2], tot[key]/fam[key], fam[key]
+  # The downstream grep '^F' runs under pipefail: an empty table must still
+  # print one (filtered) placeholder row, or the report dies here.
+  printf "F\t-\tnone\t0\t0\n"
+}
+AWKEOF
+awk -F'\t' -v minn="$FIRSTTRY_MIN_N" -f "$TMPD/leg1b.awk" "$CORPUS" > "$TMPD/firsttry"
+grep -v '^F' "$TMPD/firsttry"
+awk -F'\t' '$1 == "F" && $2 != "-"' "$TMPD/firsttry" | sort -t$'\t' -k3 -rn | \
+awk -F'\t' 'NR <= 20 { printf "      %-26s %-12s mean %.2f (%d session(s))\n", $2, $3, $4, $5 }'
 
 # ==========================================================================
 # 2. WALL OUTLIERS -- > WALL_OUTLIER_S, with the wall/llm ratio: a parked
@@ -290,7 +363,7 @@ cat >> "$TMPD/leg3b.awk" <<'AWKEOF'
     printf "%d\t%s\t%s\t%s\tmsgs_user %s\n", q+i, substr($1,1,10), $3, $4, $12
 }
 AWKEOF
-awk -F'\t' -f "$TMPD/leg3b.awk" "$CORPUS" | sort -rn | head -"$TOP_N" | \
+awk -F'\t' -f "$TMPD/leg3b.awk" "$CORPUS" | sort -rn | awk -v n="$TOP_N" 'NR <= n' | \
 awk -F'\t' '{ printf "     %-10s %-30s %-24s %-14s attention %dh%02dm\n", $2, $3, $4, $5, $1/3600, ($1%3600)/60 }'
 
 # ==========================================================================
@@ -417,12 +490,15 @@ END {
   }
   if ("-" in n) printf "R\t   %-12s %6d %10s %10s\n", "(- pre-key)", n["-"], ar_hrs(wall["-"]), ar_hrs(llm["-"])
   if (sprawl) printf "H\t   %d pseudo-kind value(s) flagged above -- the derivation drifted, not the vocabulary\n", sprawl
+  # The downstream grep '^S' runs under pipefail: no sprawl must still print
+  # one (filtered) placeholder row, or the report dies here.
+  printf "S\t-\n"
 }
 AWKEOF
 awk -F'\t' -f "$TMPD/leg6b2.awk" "$CORPUS" > "$TMPD/kind"
 grep '^H' "$TMPD/kind" | cut -f2-
 grep '^R' "$TMPD/kind" | cut -f2-
-grep '^S' "$TMPD/kind" | cut -f2-
+grep '^S' "$TMPD/kind" | cut -f2- | awk '$0 != "-"'
 
 # ==========================================================================
 # 7. COST PROVENANCE -- printed, NEVER thresholded. The flat-rate seat makes
@@ -446,4 +522,278 @@ printf '   not a flag: dollars misprice coordination work by construction (the\n
 printf '   $7.77/line session filed TOOL-73..78). Highest-provenance rows:\n'
 awk -F'\t' 'NR <= 5 { printf "     %8s  %s  %-30s %s\n", $1, $2, $3, $4 }' "$TMPD/cost"
 
-printf '\n-- end of report. Thresholds: top of scripts/agent_report.sh. Advisory only: no flag gates anything.\n'
+# ==========================================================================
+# 8. CLAIM HOLD (TOOL-166) -- the board-side number session telemetry cannot
+#    see: how long the BOARD sat waiting on a claim. Two measures, one join:
+#    (a) per task, the wall from its CLAIM's `started` to its done marker's
+#        `finished` (the D75 proxy for claim->land: done keeps the claim, so
+#        the marker is the end of the hold and land follows it by seconds);
+#    (b) per dependent, the blocking time: dep D of task T sat waiting on
+#        T's claim from max(T.claimed, D.available) to T.landed, where
+#        D.available is the land of D's LAST OTHER unfinished dep (a dep
+#        already done, or itself claimed, when T was claimed contributes
+#        nothing -- it was never waiting on T).
+#    The board side is READ-ONLY: one fetch into the tracking buffer, one
+#    cat-file batch, nothing written back (derivation, not record -- the
+#    D73 caution), and an unreachable board degrades the leg to a coverage
+#    line, never to zeros. This is the build premise TOOL-167 reads:
+#    claim-hold time is NOT agent waste by default (a claim held through a
+#    long test run is honest work -- the parked SHAPE is leg 1's flag), so
+#    the outliers below are advisory and nothing here gates.
+# ==========================================================================
+HOLDS="$TMPD/holds"; CLAIMS_LIVE="$TMPD/claims.live"
+board_ok=0
+if git -C "$ROOT" remote get-url board >/dev/null 2>&1; then
+  # One fetch, best-effort and quiet: the coordination refs (for LIVE
+  # claims) and the board's heads (the integration line markers land on).
+  # Five attempts spans the fetch-lock pile-up task.sh's board_sync
+  # measures on a live board; a report must never die on a lost race, so a
+  # failed fetch degrades the leg rather than exiting.
+  tries=0
+  while ! git -C "$ROOT" fetch --quiet --prune board \
+      '+refs/aurora/*:refs/aurora-board/*' \
+      '+refs/heads/*:refs/aurora-board/heads/*' 2>/dev/null; do
+    tries=$(( tries + 1 ))
+    (( tries >= 5 )) && break
+    sleep 0.4
+  done
+  # The done-marker join reads the markers AT THE BOARD'S INTEGRATION TIP,
+  # not this tree's: a checkout behind the line would undercount landed
+  # tasks (the same union is_done makes; the report takes the board half of
+  # it, this tree's own landed work being a subset of the board's).
+  branch="main"
+  for cand in main trunk master; do
+    if git -C "$ROOT" rev-parse --quiet --verify "refs/aurora-board/heads/$cand" >/dev/null 2>&1; then
+      branch="$cand"; break
+    fi
+  done
+  # The markers at the board tip: one `git archive` of the .aurora/done tree
+  # (ONE git process, read-only, never a checkout -- the report's board side
+  # writes nothing into any tree), unpacked into the scratch dir. A fetch
+  # that lost every race leaves the tip stale, which reads as a coverage
+  # bound, not an error -- the leg never invents what it cannot see.
+  if git -C "$ROOT" archive "refs/aurora-board/heads/$branch" .aurora/done 2>/dev/null \
+      | tar -x -C "$TMPD" 2>/dev/null \
+      && [[ -d "$TMPD/.aurora/done" ]]; then
+    board_ok=1
+    # (task, finished, owner), one line per marker. finished-by is NOT read:
+    # the hold times the CLAIM, whose owner is `owner`; the credit field
+    # names the finisher.
+    for f in "$TMPD"/.aurora/done/*; do
+      [[ -f "$f" ]] || continue
+      awk -v id="${f##*/}" -F': ' '
+        /^owner: /    { if (o == "") o = $2 }
+        /^finished: / { fin = $2 }
+        END { if (fin != "") printf "%s\t%s\t%s\n", id, fin, (o == "" ? "-" : o) }' "$f"
+    done > "$HOLDS"
+    [[ -s "$HOLDS" ]] || board_ok=0
+  fi
+  # Live claims (for the live holds panel): one batch over the tracking
+  # buffer's claims namespace, as task.sh's board_read_namespace does.
+  git -C "$ROOT" for-each-ref 'refs/aurora-board/claims' \
+      --format='%(objectname)' 2>/dev/null \
+    | git -C "$ROOT" cat-file --batch 2>/dev/null \
+    | awk '
+      /^[0-9a-f]{40,} blob [0-9]+$/ { flush(); next }
+      /^[0-9a-f]{40,} missing$/ { flush(); next }
+      {
+        i = index($0, ": ")
+        if (i > 1) f[substr($0, 1, i - 1)] = substr($0, i + 2)
+      }
+      END { flush() }
+      function flush() {
+        if (f["task"] != "" && f["started"] != "")
+          printf "%s\t%s\t%s\t%s\n", f["task"], f["started"], (f["owner"] == "" ? "-" : f["owner"]), (f["epoch"] == "" ? "-" : f["epoch"])
+        delete f
+      }' > "$CLAIMS_LIVE"
+fi
+touch "$HOLDS" "$CLAIMS_LIVE"
+
+# The dep graph, from this tree's rows: id, wave, deps. `next`-order is the
+# report's own concern; only the dependency edges matter here.
+DEPS_T="$TMPD/deps"
+shopt -s nullglob; : > "$DEPS_T"
+for f in "$ROOT"/.aurora/tasks.d/*.tsv; do
+  awk -F'\t' '{ printf "%s\t%s\n", $1, $3 }' "$f" >> "$DEPS_T"
+done
+
+# The done-marker join: per row-task, the claim window (the row's claimed_at,
+# or the claiming session's mint as the bounded floor the header names), the
+# marker's finished as the hold end, and per-dep availability for the
+# blocking sum. One awk over five files; each header says which it reads.
+cat "$TMPD/lib.awk" > "$TMPD/leg8.awk"
+cat >> "$TMPD/leg8.awk" <<'AWKEOF'
+# Date arithmetic in awk (the report never shells out to date(1)): same
+# days-from-civil agent_stats.sh's attr.awk carries.
+function ar_ep(y, mo, d, h, mi, s,   a, yy, mm, days) {
+  a = int((14 - mo) / 12); yy = y + 4800 - a; mm = mo + 12 * a - 3
+  days = d + int((153 * mm + 2) / 5) + 365 * yy + int(yy / 4) - int(yy / 100) + int(yy / 400) - 32045
+  return (days - 2440588) * 86400 + h * 3600 + mi * 60 + s
+}
+function ar_iso2ep(t) {
+  if (t !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) return -1
+  return ar_ep(substr(t,1,4)+0, substr(t,6,2)+0, substr(t,9,2)+0,
+               substr(t,12,2)+0, substr(t,15,2)+0, substr(t,18,2)+0)
+}
+# A session id's tag IS its mint time: <stem>.<YYYYMMDD-HHMMSS-rand>, UTC.
+function ar_mint2ep(id,   dot, tag) {
+  dot = index(id, ".")
+  if (dot == 0) return -1
+  tag = substr(id, dot + 1)
+  if (tag !~ /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/) return -1
+  return ar_ep(substr(tag,1,4)+0, substr(tag,5,2)+0, substr(tag,7,2)+0,
+               substr(tag,10,2)+0, substr(tag,12,2)+0, substr(tag,14,2)+0)
+}
+function ar_stem(id,   dot) { dot = index(id, "."); return dot ? substr(id, 1, dot - 1) : id }
+
+FILENAME == holds_f {
+  hold_land[$1] = ar_iso2ep($2); hold_owner[$1] = $3; next
+}
+FILENAME == claims_f {
+  live_start[$1] = ar_iso2ep($2); live_owner[$1] = $3
+  live_epoch[$1] = ($4 ~ /^[0-9]+$/) ? $4 + 0 : -1
+  next
+}
+FILENAME == deps_f {
+  deps_of[$1] = $2
+  nd = split($2, dd, ",")
+  for (i = 1; i <= nd; i++) if (dd[i] != "-") revdeps[dd[i]] = revdeps[dd[i]] " " dd[i]
+  next
+}
+FILENAME == qclaims_f { qclaim[$2] = $1; next }
+FILENAME == corpus_f {
+  nrow++
+  split($4, rr, ",")
+  for (i in rr) if (rr[i] != "-") {
+    # The claim the row saw: a live cut's claimed_at wins (it is the board's
+    # own stamp, kept through --update); a derived attribution falls back to
+    # the claiming session's MINT as the floor -- a session's mint precedes
+    # its first claim by seconds, so the floor is tight, and it is what the
+    # 168-row backfilled half of the corpus has at all. Measured stamps keep
+    # the LATEST (a takeover claims under the second mint); floor mints keep
+    # the earliest. The two sources are counted apart in the header so a
+    # reader knows how much of the join is measured and how much is floored.
+    cl = ar_iso2ep($21)
+    if (cl >= 0) {
+      # A takeover claims under the SECOND mint: the LATEST measured stamp
+      # is the hold's start, not the earliest (the floor side keeps the
+      # earliest mint it saw -- bounded, and all the pre-D33 rows have).
+      if (!(rr[i] in claim) || claim_src[rr[i]] != "measured" || cl > claim[rr[i]]) {
+        claim[rr[i]] = cl; claim_src[rr[i]] = "measured"
+      }
+    } else if ($3 != "-") {
+      mt = ar_mint2ep($3)
+      if (mt >= 0 && (!(rr[i] in claim) || (claim_src[rr[i]] == "floor" && mt < claim[rr[i]]))) {
+        claim[rr[i]] = mt; claim_src[rr[i]] = "floor"
+      }
+    }
+  }
+  next
+}
+END {
+  printf "H\t\n"
+  printf "H\t8. CLAIM HOLD (TOOL-166) -- board-side time: claim -> land per task, blocking per dependent\n"
+  if (board_ok != 1) {
+    printf "H\t   board unreachable (no 'board' remote, a lost fetch, or no done markers at its tip) --\n"
+    printf "H\t   the join degrades to this line. Nothing is invented; the other legs are unaffected.\n"
+    printf "H\t   The leg reads the board READ-ONLY (one fetch, no writes); run where a board remote resolves.\n"
+    exit
+  }
+  now = (now_epoch ~ /^[0-9]+$/) ? now_epoch + 0 : systime()
+  # Per task: the hold. A task whose marker is at the tip and whose claim a
+  # row saw gets its wall; a task STILL claimed gets a live hold.
+  for (t in hold_land) nland++
+  for (t in claim) {
+    if (claim_src[t] == "measured") nmeas++; else nfloor++
+    if (t in hold_land) {
+      w = hold_land[t] - claim[t]
+      if (w >= 0) { joined++
+        fam = ar_fam(t); famwall[fam] += w; famn[fam]++
+        tot += w
+        printf "J\t%d\t%s\t%s\n", w, t, claim_src[t]
+      }
+    }
+  }
+  # Per dependent: blocking = overlap of the task's hold with the dep's
+  # waiting. The dep starts waiting at the LATER of the task's claim and
+  # the dep's availability (its last other unfinished dep's land).
+  for (t in claim) {
+    if (!(t in revdeps)) continue
+    c0 = claim[t]; c1 = (t in hold_land) ? hold_land[t] : now
+    nd = split(revdeps[t], dd, " ")
+    for (i = 1; i <= nd; i++) {
+      d = dd[i]; if (d == "") continue
+      if (d in hold_land && hold_land[d] < c1) continue   # already done: never waited
+      # When was d available apart from t? Its other deps' land times.
+      avail = 0
+      m = split(deps_of[d], ee, ",")
+      for (j = 1; j <= m; j++) {
+        e = ee[j]; if (e == "-" || e == t) continue
+        if (e in hold_land && hold_land[e] > avail) avail = hold_land[e]
+        else if (!(e in hold_land)) avail = -1            # another dep still open: d waits on it, not on t
+      }
+      if (avail < 0) continue
+      lo = (c0 > avail ? c0 : avail)
+      if (c1 > lo) {
+        b = c1 - lo; btot += b; bn++
+        bt[t] += b
+        printf "K\t%d\t%s\t%s\n", b, t, d
+      }
+    }
+  }
+  printf "H\t   join coverage: %d landed task(s) on the board, %d row-seen claim(s) (%d measured claimed_at, %d mint-floor), %d joined\n", nland, nmeas + nfloor, nmeas, nfloor, joined
+  printf "H\t   per family (claim -> land wall, board-side time the session rows cannot see):\n"
+  for (f in famwall) printf "G\t%s\t%d\t%d\n", f, famwall[f], famn[f]
+  printf "H\t   blocking total %s across %d dependent-edge(s); by holding claim (the concentration TOOL-167's premise reads):\n", ar_hrs(btot), bn
+  for (t in bt) printf "L\t%d\t%s\n", bt[t], t
+  # Live holds: a claim the board still holds, timed to the blob's own epoch
+  # (the claim ref carries it, so this never shells out to date(1)); the
+  # ISO field is the fallback. The outlier flags are the same shape as the
+  # landed ones -- advisory, never a gate.
+  for (t in live_start) {
+    if (live_start[t] < 0) continue
+    w = (live_epoch[t] > 0 ? now - live_epoch[t] : now - live_start[t])
+    if (w < 0) w = 0
+    printf "V\t%d\t%s\t%s\t%d\n", w, t, live_owner[t], (t in qclaim ? qclaim[t] : 0)
+  }
+  # Every grep below runs under pipefail: an empty panel must still print
+  # one (filtered) placeholder row per tag, or the report dies there.
+  printf "G\t-\t0\t0\n"; printf "J\t0\t-\t-\n"; printf "L\t0\t-\n"; printf "V\t0\t-\t-\t0\n"
+}
+AWKEOF
+awk -F'\t' \
+  -v holds_f="$HOLDS" -v claims_f="$CLAIMS_LIVE" -v deps_f="$DEPS_T" \
+  -v qclaims_f="$TMPD/qclaims" -v corpus_f="$CORPUS" \
+  -v board_ok="$board_ok" -v now_epoch="$(date -u +%s)" \
+  -f "$TMPD/leg8.awk" "$HOLDS" "$CLAIMS_LIVE" "$DEPS_T" "$TMPD/qclaims" "$CORPUS" \
+  > "$TMPD/holdleg" || true
+
+grep '^H' "$TMPD/holdleg" | cut -f2-
+awk -F'\t' '$1 == "G" && $2 != "-" && $4 > 0' "$TMPD/holdleg" | sort -t$'\t' -k3 -rn | \
+  awk -F'\t' '{ printf "       %-12s %7.1fh over %3d task(s)\n", $2, $3/3600, $4 }'
+# The two landed panels print only when the join produced rows (the board-ok
+# path guarantees the coverage line above; a board-blind run stops there).
+nj="$(awk -F'\t' '$1 == "J" && $3 != "-" { n++ } END { print n + 0 }' "$TMPD/holdleg")"
+if (( nj > 0 )); then
+  printf '     longest holds (claim -> land; flag >= %dh):\n' "$(( HOLD_OUTLIER_S / 3600 ))"
+  awk -F'\t' '$1 == "J" && $3 != "-"' "$TMPD/holdleg" | sort -t$'\t' -k2 -rn | awk 'NR <= 5' | \
+    awk -F'\t' -v out="$HOLD_OUTLIER_S" \
+      '{ flag = ($2 >= out ? "  <-- HOLD OUTLIER" : "")
+         printf "       %-26s %4dh%02dm   (%s)%s\n", $3, $2/3600, ($2%3600)/60, $4, flag }'
+  printf '     most blocked (sum over dependents; flag >= %dh):\n' "$(( BLOCK_OUTLIER_S / 3600 ))"
+  awk -F'\t' '$1 == "L" && $3 != "-"' "$TMPD/holdleg" | sort -t$'\t' -k2 -rn | awk 'NR <= 8' | \
+    awk -F'\t' -v out="$BLOCK_OUTLIER_S" \
+      '{ flag = ($2 >= out ? "  <-- BLOCKING OUTLIER" : "")
+         printf "       %-26s %4dh%02dm blocked%s\n", $3, $2/3600, ($2%3600)/60, flag }'
+fi
+# Live claims, with the leg-1 cross-ref: a live hold leg 1 also saw parked
+# is the compound finding (attention burned AND the board blocked).
+lc="$(awk -F'\t' '$1 == "V" && $3 != "-" { n++ } END { print n + 0 }' "$TMPD/holdleg")"
+if (( lc > 0 )); then
+  printf '   live claims (held to NOW, %d):\n' "$lc"
+  awk -F'\t' '$1 == "V" && $3 != "-"' "$TMPD/holdleg" | sort -t$'\t' -k2 -rn | \
+    awk -F'\t' -v out="$HOLD_OUTLIER_S" \
+      '{ cross = ($5 > 0 ? sprintf(", of which leg 1 saw %dh%02dm parked", $5/3600, ($5%3600)/60) : "")
+         flag = ($2 >= out ? "  <-- HELD OVER " int(out/3600) "h" : "")
+         printf "     %-26s %-30s held %dh%02dm%s%s\n", $3, $4, $2/3600, ($2%3600)/60, cross, flag }'
+fi
