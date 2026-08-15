@@ -699,6 +699,91 @@ impl PickMesh {
         )
     }
 
+    /// Retain the pickable half of a strided heightfield **grid walk**
+    /// (`TOOL-182`): one position per kept sample, triangulated by the
+    /// regular interior pattern — the same vertices and the same interior
+    /// triangulation the flat strided [`MeshData`] carries, read straight
+    /// off the grid without the flat mesh's f32 round-trip or its boundary
+    /// clip.
+    ///
+    /// **This is the pick half of the *uploaded* display mesh.** The
+    /// strided display uploads its vertex buffer from the [`GridMesh`]
+    /// (`TOOL-147`) whose kept walk this mirrors, so the retained pick copy
+    /// is the strided mesh the heap's budget (`TessCache`'s charge, priced
+    /// per entry as `60·V + 24·T`) assumes — not the flat `MeshData` the
+    /// exact volume still reads from the cache. The kernel-seat rule is
+    /// kept by construction: the pick set is the retained render set,
+    /// triangle for triangle, never an independently thinned one.
+    ///
+    /// Positions are narrowed through `origin` exactly once (invariant 3),
+    /// in f64 until the [`DVec3`] lands (invariant 2) — the producer's
+    /// f64 scalar is what the refine-to-exact-surface seam (`subs()`)
+    /// requires, which is why narrowing the *scalar* to f32 here was
+    /// refused: memory is saved by striding the retained mesh, not by
+    /// narrowing its coordinates.
+    ///
+    /// The walk keeps the far edge exactly as the tessellator's own
+    /// `DisplayStride::kept` does (restated here the way
+    /// `heightfield_grid_mesh` restates it — the method is private to
+    /// `tess.rs`, and the rule is the four lines below), and the winding
+    /// matches the flat strided mesh's interior cells: the SW–NE diagonal,
+    /// `(a, b, c)` then `(a, c, d)` for a forward face, mirrored under
+    /// `flipped` (a reversed one) — the same pattern `generate_grid_indices`
+    /// emits for the uploaded [`GridMesh`].
+    pub fn from_grid(
+        grid: &crate::kernel::topo::Heightfield,
+        stride: crate::kernel::tess::DisplayStride,
+        flipped: bool,
+        origin: crate::kernel::tess::RenderOrigin,
+    ) -> Self {
+        let (cols, rows) = grid.dimensions();
+        let (dx, dy) = grid.spacing();
+        let elevations = grid.elevations();
+        // `DisplayStride::kept`, restated: every `stride`-th index, the far
+        // edge always kept so the extent is exact.
+        let k = stride.get();
+        let mut kept_i: Vec<usize> = (0..cols).step_by(k).collect();
+        if kept_i.last().copied() != Some(cols - 1) {
+            kept_i.push(cols - 1);
+        }
+        let mut kept_j: Vec<usize> = (0..rows).step_by(k).collect();
+        if kept_j.last().copied() != Some(rows - 1) {
+            kept_j.push(rows - 1);
+        }
+        let positions = kept_j.iter().flat_map(|&j| {
+            kept_i.iter().map(move |&i| {
+                origin.to_render(DVec3::new(
+                    grid.origin().x + i as f64 * dx,
+                    grid.origin().y + j as f64 * dy,
+                    elevations[j * cols + i],
+                ))
+            })
+        });
+        let mut mesh = Self::new(positions, &[]);
+        let w = kept_i.len() as u32;
+        if w < 2 || kept_j.len() < 2 {
+            return mesh;
+        }
+        let mut triangles = Vec::with_capacity(((w - 1) as usize) * (kept_j.len() - 1) * 2);
+        for jw in 0..(kept_j.len() as u32 - 1) {
+            for iw in 0..(w - 1) {
+                let a = jw * w + iw;
+                let b = a + 1;
+                let d = a + w;
+                let c = d + 1;
+                if flipped {
+                    triangles.push([a, c, b]);
+                    triangles.push([a, d, c]);
+                } else {
+                    triangles.push([a, b, c]);
+                    triangles.push([a, c, d]);
+                }
+            }
+        }
+        mesh.triangles = triangles;
+        mesh
+    }
+
     /// Triangles in the mesh, including any whose indices are out of range.
     pub fn triangle_count(&self) -> usize {
         self.triangles.len()
@@ -2969,6 +3054,104 @@ mod tests {
         let (a, b, c) = mesh.triangle(hit.triangle()).expect("the index resolves");
         let direct = ray_triangle(&r, a, b, c, &tol).expect("the same triangle");
         assert!((direct.t() - hit.hit().t()).abs() < TIGHT);
+    }
+
+    // -- TOOL-182: the strided pick copy is the uploaded mesh's own geometry --
+
+    /// **Every triangle in the retained render mesh stays pickable** (the
+    /// panel's kernel-seat rule, pinned): a ray down at the centre of every
+    /// kept cell of a strided [`PickMesh::from_grid`] answers *some*
+    /// triangle — never a hole where a coarsened sample stood — and the
+    /// answer lands on the strided bilinear surface, not the dropped
+    /// samples'. At stride 1 the surface is the exact grid and the two
+    /// agree to the tolerance the f64 producer holds.
+    #[test]
+    fn a_strided_grid_pick_mesh_covers_every_kept_cell() {
+        use crate::kernel::tess::DisplayStride;
+        use crate::kernel::topo::Heightfield;
+
+        let tol = tol();
+        // A dome with a summit the strides drop: sharp enough that the
+        // strided surface measurably differs from the exact one, so the
+        // elevation assertion below cannot pass by standing still.
+        let (cols, rows) = (33, 33);
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    let x = i as f64 - 16.0;
+                    let y = j as f64 - 16.0;
+                    (10.0 * (1.0 - (x * x + y * y) / 512.0)).max(0.0)
+                })
+            })
+            .collect();
+        let grid =
+            Heightfield::new(DVec3::ZERO, 4.0, 4.0, cols, rows, z.clone()).expect("a valid grid");
+
+        for k in [1usize, 2, 8] {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            let mesh = PickMesh::from_grid(&grid, stride, false, RenderOrigin::ZERO);
+            let kept: Vec<usize> = (0..cols).step_by(k).collect();
+            // One ray per kept cell, at its centre: the cell is on screen
+            // (it is what the shared index buffer draws), so it must answer.
+            for wj in kept.windows(2) {
+                for wi in kept.windows(2) {
+                    let (cx, cy) = ((wi[0] + wi[1]) as f64 * 2.0, (wj[0] + wj[1]) as f64 * 2.0);
+                    let r = ray(DVec3::new(cx, cy, 100.0), -DVec3::Z);
+                    let hit = ray_mesh(&r, &mesh, &tol).unwrap_or_else(|| {
+                        panic!("stride {k}, cell ({wi:?}, {wj:?}): a rendered cell unpickable")
+                    });
+                    let z_hit = r.at(hit.hit().t()).z;
+                    // On the strided bilinear patch: interpolate the cell's
+                    // four kept samples at the centre.
+                    let (z00, z10) = (z[wj[0] * cols + wi[0]], z[wj[0] * cols + wi[1]]);
+                    let (z01, z11) = (z[wj[1] * cols + wi[0]], z[wj[1] * cols + wi[1]]);
+                    let z_patch = (z00 + z10 + z01 + z11) / 4.0;
+                    assert!(
+                        (z_hit - z_patch).abs() < 1e-9,
+                        "stride {k}, cell ({wi:?}, {wj:?}): hit z {z_hit} off the strided patch {z_patch}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// **The f64 producer is kept, deliberately** (the panel's recorded
+    /// consensus): `from_grid` narrows through the origin in f64, so a grid
+    /// far from the world origin still picks to the sample's own precision —
+    /// the seam `subs()`'s refine-to-exact-surface reads. Memory is saved by
+    /// striding the retained mesh, never by narrowing the scalar.
+    #[test]
+    fn a_strided_grid_pick_mesh_keeps_the_f64_producer() {
+        use crate::kernel::tess::DisplayStride;
+        use crate::kernel::topo::Heightfield;
+
+        let tol = tol();
+        let grid = Heightfield::new(
+            DVec3::ZERO,
+            1.0,
+            1.0,
+            3,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a valid grid");
+        // The render origin sits where a site would: far enough out that an
+        // f32 copy would quantise to ~1e-3 m, where the f64 producer is exact.
+        let origin = RenderOrigin::new(DVec3::new(9_000.0, 9_000.0, 0.0)).expect("finite");
+        let mesh = PickMesh::from_grid(&grid, DisplayStride::EXACT, false, origin);
+        // Just off the summit, clear of the triangulation diagonal a sample
+        // sits on: the bilinear patch at (0.75, 0.75) is z = 3.0, and the f64
+        // producer answers it exactly — no f32 quantisation anywhere. The mesh
+        // is in *render* space: the model point (0.75, 0.75) sits at
+        // (−8999.25, −8999.25) against the origin.
+        let r = ray(DVec3::new(-8999.25, -8999.25, 100.0), -DVec3::Z);
+        let hit = ray_mesh(&r, &mesh, &tol).expect("inside the summit's cell");
+        let z_render = r.at(hit.hit().t()).z; // origin.z is 0
+        assert!(
+            (z_render - 3.0).abs() < TIGHT,
+            "off by {}, the f32 quantisation the f64 producer refuses",
+            (z_render - 3.0).abs()
+        );
     }
 
     #[test]

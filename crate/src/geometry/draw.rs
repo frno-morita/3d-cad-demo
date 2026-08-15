@@ -328,14 +328,27 @@ fn solid_heightfield_grid(
     topology: &Topology,
     solid: SolidId,
 ) -> Option<&crate::kernel::topo::Heightfield> {
+    solid_heightfield_face(topology, solid).map(|(grid, _)| grid)
+}
+
+/// The heightfield carrier **and its face's orientation** (`TOOL-182`): the
+/// upload's pick copy needs the face's `flipped` flag so its winding agrees
+/// with the mesh the upload draws — [`solid_heightfield_grid`] keeps its
+/// grid-only answer for the callers (the outline producers, the stride
+/// walk) that never wind a triangle.
+fn solid_heightfield_face(
+    topology: &Topology,
+    solid: SolidId,
+) -> Option<(&crate::kernel::topo::Heightfield, bool)> {
     topology
         .solid(solid)
         .map(|solid| solid.outer())
         .and_then(|shell| topology.shell(shell))
         .and_then(|shell| {
             shell.faces().iter().find_map(|&face| {
-                match topology.face(face).map(|face| face.surface()) {
-                    Some(Surface::Heightfield(grid)) => Some(grid),
+                let face = topology.face(face)?;
+                match face.surface() {
+                    Surface::Heightfield(grid) => Some((grid, face.orientation().is_reversed())),
                     _ => None,
                 }
             })
@@ -497,6 +510,15 @@ impl StridePolicy {
         hysteresis: 1.5,
         // `DisplayStride::new` is the checked constructor and not lossily
         // const-usable here; 32 is nonzero by inspection.
+        //
+        // The cap is a **named ceiling** (`TOOL-182`), not a tuning detail:
+        // [`TessCache::DISPLAY_BYTE_BUDGET`] is sized against the stride-8
+        // live set (the probe-pinned 544 MB), and strides 16/32 of the 8192²
+        // Stockholm fixture sit under it — so a policy cap of 32 keeps every
+        // per-entry charge the admission guard can be asked to hold a
+        // ~2.7× factor inside the budget. The *floor* below the LOD choice
+        // is the admission guard itself ([`StridePolicy::fit_stride`]),
+        // reached when even the coarsest display does not fit the heap.
         max_stride: match DisplayStride::new(32) {
             Some(stride) => stride,
             None => DisplayStride::EXACT,
@@ -619,6 +641,15 @@ fn stride_probe_point(grid: &crate::kernel::topo::Heightfield) -> DVec3 {
 /// the centroid at or behind a perspective eye — which the caller treats as
 /// "keep what is on screen": a stride chosen against an unmeasurable view is
 /// a re-mesh paid for a guess.
+///
+/// **The byte ceiling gates the choice** (`TOOL-182`): the answer is
+/// clamped to the coarsest stride [`fit_stride`] admits — the LOD never
+/// selects a mesh the heap cannot hold, so the cold-adoption transient the
+/// amendment priced (an imported 8192² site requesting ~21.5 GiB before any
+/// LOD steady state exists) cannot be *chosen into*. When even the cap
+/// does not fit, `None` is the refusal the caller logs with the
+/// remediation named ([`fit_stride`]'s own contract): the solid keeps its
+/// current mesh rather than degrade silently.
 pub fn choose_stride(
     policy: &StridePolicy,
     camera: &OrbitCamera,
@@ -642,7 +673,110 @@ pub fn choose_stride(
         }
         chosen = stride;
     }
-    Some(chosen)
+    // `TOOL-182`'s ceiling: the LOD never chooses what the heap cannot
+    // hold. `fit_stride` is the *finest* admissible stride (the charge
+    // falls with the stride, so everything coarser admits too), so the
+    // answer is the coarser of the two — the error rule's choice, lifted
+    // to the floor when even that choice is too fine to fit.
+    match fit_stride(policy, grid) {
+        Some(floor) => Some(chosen.max(floor)),
+        // The refusal, said out loud: nothing up to the policy cap fits the
+        // budget beside this grid's elevations. The caller keeps the mesh
+        // on screen (a `None` here is "keep what is on screen", the camera
+        // rule's own contract), and this is the line that names the route
+        // out — a silent hold would be the degradation the brief refuses.
+        None => {
+            log::error!(
+                "aurora: a heightfield's display mesh cannot fit the {} MiB heap budget at any \
+                 stride up to the policy cap — pre-stride the data, or import it tiled (TOOL-149)",
+                TessCache::DISPLAY_BYTE_BUDGET / (1024 * 1024),
+            );
+            None
+        }
+    }
+}
+
+/// The **admission guard** (`TOOL-182`): the **finest** stride whose
+/// strided display live set — the flat [`MeshData`] plus the retained
+/// [`PickMesh`] the upload keeps, the per-entry figure
+/// [`TessCache::DISPLAY_BYTE_BUDGET`] cites — fits that budget, with the
+/// grid's own elevation buffer already charged against it.
+///
+/// **A floor, because the charge is monotone in the stride**: a coarser
+/// mesh is never larger, so the admissible set is *every stride at or
+/// above* the answer. [`choose_stride`] never selects below it — the LOD
+/// cannot choose a mesh the heap cannot hold — and a policy whose own
+/// error rule already picks coarser is untouched.
+///
+/// **A REFUSAL with a named route, never a silent degradation** (the
+/// brief's own words, and the amendment's "aim the budget there"): this is
+/// the floor the LOD choice sits on. [`choose_stride`] selects by screen
+/// error and its policy cap keeps every per-entry charge ~2.7× inside the
+/// budget, so this guard can bind only when the grid alone is already a
+/// substantial share of the heap — where a coarsened display would still
+/// serve, but the *document* cannot be carried. `None` — nothing up to
+/// the cap fits — names the remediation: pre-stride the data, or
+/// `TOOL-149`'s tiled import.
+///
+/// Priced from the kept walk's vertex and index counts: `V` is
+/// `kept_i · kept_j` (the slot table's vertex sharing), `T` the interior
+/// cell pairs — the boundary clip's fan adds cells the charge prices at
+/// the interior pair, a few-percent over-estimate that keeps the guard
+/// honest (fail-closed) without walking the clip.
+pub fn fit_stride(
+    policy: &StridePolicy,
+    grid: &crate::kernel::topo::Heightfield,
+) -> Option<DisplayStride> {
+    let (cols, rows) = grid.dimensions();
+    let budget = TessCache::DISPLAY_BYTE_BUDGET.saturating_sub(grid.elevation_bytes() as u64);
+    // The first (finest) stride that fits: the charge falls monotonically
+    // with the stride, so every coarser stride fits too.
+    for k in 1..=policy.max_stride.get() {
+        let stride = DisplayStride::new(k)?;
+        // The charge [`TessCache::entry_charge`] would make of this entry,
+        // stated from the walk rather than from a built mesh: the guard's
+        // whole point is to answer *before* the bytes exist.
+        let kept_i = cols.div_ceil(k) + usize::from((cols - 1) % k != 0);
+        let kept_j = rows.div_ceil(k) + usize::from((rows - 1) % k != 0);
+        let vertices = kept_i * kept_j;
+        // Interior cells each emit two triangles; the boundary clip's fan
+        // is priced at the same pair per perimeter cell.
+        let triangles = 2 * (kept_i.saturating_sub(1)) * (kept_j.saturating_sub(1));
+        let charge = (vertices as u64) * 60 + (triangles as u64) * 24;
+        if charge <= budget {
+            return Some(stride);
+        }
+    }
+    None
+}
+
+/// The [`PickMesh`] the upload of `grid` at `stride` retains (`TOOL-182`):
+/// the **uploaded** mesh's pickable half, which for a strided heightfield
+/// display is the strided grid walk itself — built here, in the same
+/// statement the [`GridMesh`] upload happens in, so the retained pick copy
+/// and the uploaded vertex buffer are one walk's two halves.
+///
+/// The flat [`MeshData`] half the upload also carries stays in the
+/// [`TessCache`] for the exact volume's consumers — the two agree on the
+/// whole cells, and the boundary-clipped cells' cut corners stay exact
+/// per-cell (`TOOL-129`) in the flat mesh — but the *retained* copy the
+/// WASM heap holds is this one: `24·V + 12·T` over the kept walk, not the
+/// flat mesh's, which is where the stride's memory saving becomes real
+/// (the brief's second bullet: `GpuMesh` retains from the **uploaded**
+/// mesh, and this function is the pure half that upload passes it through).
+/// The kernel-seat rule is honoured exactly: the pick set IS the retained
+/// render set — every triangle this mesh holds is a triangle on screen,
+/// never an independently thinned one.
+///
+/// `flipped` mirrors the face's orientation the way the flat path's `sign`
+/// does, so the pick copy's winding agrees with the uploaded mesh's.
+pub fn stride_pick_mesh(
+    grid: &crate::kernel::topo::Heightfield,
+    stride: DisplayStride,
+    flipped: bool,
+    origin: RenderOrigin,
+) -> crate::pick::PickMesh {
+    crate::pick::PickMesh::from_grid(grid, stride, flipped, origin)
 }
 
 /// Re-tessellate the display mesh of every drawn solid whose camera-chosen
@@ -684,6 +818,7 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         &str,
         &MeshData,
         Option<&crate::geometry::GridMesh>,
+        crate::pick::PickMesh,
     ) -> MeshId,
 ) {
     // A moved origin rescales the device-pixel axis every recorded ratio was
@@ -700,7 +835,7 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         // per solid per frame. A heightfield-topped solid has exactly one
         // (`validate.rs` caps the carrier at one face), so the first is the
         // grid the display mesh coarsens.
-        let Some(grid) = solid_heightfield_grid(topology, entry.solid) else {
+        let Some((grid, flipped)) = solid_heightfield_face(topology, entry.solid) else {
             continue;
         };
 
@@ -755,11 +890,15 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         // `grid` is the same carrier the stride was chosen from, and `chosen`
         // is the walk it re-tessellated at — so the [`GridMesh`] is the same
         // walk's samples, one vertex each. The flat `mesh` is built only to
-        // keep the [`TessCache`] key warm for the pick and the exact volume.
+        // keep the [`TessCache`] key warm for the exact volume.
         let grid_mesh = Some(crate::geometry::heightfield_grid_mesh(
             grid, chosen, false, origin,
         ));
-        let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref());
+        // `TOOL-182`: and the retained pick copy is the same walk's — the
+        // re-stride replaces both halves of what the object draws and what
+        // the pick reads, in the same statement.
+        let pick_mesh = stride_pick_mesh(grid, chosen, flipped, origin);
+        let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref(), pick_mesh);
         let Some(object) = entry.object else {
             // The first upload is `sync_objects`'s, which runs after this
             // hook and draws the exact mesh the entry records — so a stride
@@ -834,6 +973,7 @@ pub fn sync_objects<M: DrawableMesh>(
         &str,
         &MeshData,
         Option<&crate::geometry::GridMesh>,
+        crate::pick::PickMesh,
     ) -> MeshId,
 ) {
     if retarget_origin(topology, solids, meshes) {
@@ -864,10 +1004,29 @@ pub fn sync_objects<M: DrawableMesh>(
                 // cut corners stay exact per-cell (`TOOL-129`) in the flat
                 // mesh the pick reads. `None` for a solid with no heightfield,
                 // which is the box case.
-                let grid_mesh = solid_heightfield_grid(topology, entry.solid).map(|grid| {
-                    crate::geometry::heightfield_grid_mesh(grid, entry.stride, false, origin)
-                });
-                let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref());
+                let (grid_mesh, pick_mesh) = match solid_heightfield_face(topology, entry.solid) {
+                    Some((grid, flipped)) => {
+                        // `TOOL-182`: the pick copy the upload retains is the
+                        // **strided walk**, not the flat mesh — the uploaded
+                        // mesh's own geometry, at `24·V + 12·T` over the kept
+                        // samples rather than the flat mesh's, which is where
+                        // the stride's memory saving becomes real. Built here,
+                        // in the same statement as the [`GridMesh`], so the
+                        // retained pick and the uploaded buffer are one walk.
+                        let grid_mesh = crate::geometry::heightfield_grid_mesh(
+                            grid,
+                            entry.stride,
+                            false,
+                            origin,
+                        );
+                        let pick = stride_pick_mesh(grid, entry.stride, flipped, origin);
+                        (Some(grid_mesh), pick)
+                    }
+                    // The flat path: the pick copy is the flat mesh itself,
+                    // exactly as `GpuMesh::upload` always built it.
+                    None => (None, crate::pick::PickMesh::from_mesh(mesh)),
+                };
+                let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref(), pick_mesh);
                 match entry.object {
                     // Re-point, never re-create: this is the rebuild path and
                     // the handle is the thing being preserved.
@@ -1531,19 +1690,34 @@ mod tests {
     /// where `Scene::upload_mesh` inserts the real thing. The [`GridMesh`] half
     /// (`TOOL-147`) rides the same insert on the real path; the stub answers
     /// [`DrawableMesh`] from the flat mesh alone, which is the half every
-    /// predicate below reads.
+    /// predicate below reads — and it records the [`PickMesh`] it was handed,
+    /// which is the half `TOOL-182`'s assertions read.
     fn upload(
         objects: &mut Store,
         _label: &str,
         mesh: &MeshData,
         _grid: Option<&crate::geometry::GridMesh>,
+        pick: crate::pick::PickMesh,
     ) -> MeshId {
         let (min, max) = mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        LAST_PICK.with(|slot| slot.replace(Some(pick)));
         objects.insert_mesh(StubMesh {
             indices: u32::try_from(mesh.indices.len()).expect("a fixture mesh is small"),
             min,
             max,
         })
+    }
+
+    thread_local! {
+        /// The pick copy the last [`upload`] was handed — the stub's record
+        /// of what would have been retained (`TOOL-182`'s assertions).
+        static LAST_PICK: std::cell::RefCell<Option<crate::pick::PickMesh>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The pick copy the last stub upload retained, taken (leaving `None`).
+    fn take_pick() -> Option<crate::pick::PickMesh> {
+        LAST_PICK.with(|slot| slot.take())
     }
 
     type Store = ObjectStore<StubMesh>;
@@ -2185,9 +2359,9 @@ mod tests {
             meshes,
             solids,
             objects,
-            |objects, label, mesh, grid| {
+            |objects, label, mesh, grid, pick| {
                 uploads += 1;
-                upload(objects, label, mesh, grid)
+                upload(objects, label, mesh, grid, pick)
             },
         );
         uploads
@@ -2210,11 +2384,11 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
-            |objects, label, mesh, grid| {
+            |objects, label, mesh, grid, pick| {
                 if let Some(grid) = grid {
                     captured = Some((grid.vertices.len(), grid.cols, grid.rows));
                 }
-                upload(objects, label, mesh, grid)
+                upload(objects, label, mesh, grid, pick)
             },
         );
         // The terrain fixture's solid is already drawn at EXACT from
@@ -2230,11 +2404,11 @@ mod tests {
                 &mut meshes,
                 &mut solids,
                 &mut objects,
-                |objects, label, mesh, grid| {
+                |objects, label, mesh, grid, pick| {
                     if let Some(grid) = grid {
                         captured = Some((grid.vertices.len(), grid.cols, grid.rows));
                     }
-                    upload(objects, label, mesh, grid)
+                    upload(objects, label, mesh, grid, pick)
                 },
             );
         }
@@ -2262,9 +2436,9 @@ mod tests {
             &mut meshes,
             &mut solids,
             &mut objects,
-            |objects, label, mesh, grid| {
+            |objects, label, mesh, grid, pick| {
                 saw_grid |= grid.is_some();
-                upload(objects, label, mesh, grid)
+                upload(objects, label, mesh, grid, pick)
             },
         );
         assert!(!saw_grid, "a box has no heightfield, so no GridMesh");
@@ -2710,6 +2884,130 @@ mod tests {
         assert!(
             meshes.is_cached(solids[0].solid),
             "an exact-displayed solid's outline fetched the exact key"
+        );
+    }
+
+    // -- TOOL-182: the pick copy is the uploaded mesh's own geometry ---------
+
+    /// **The flat-path regression guard** (the brief's first test): a box's
+    /// upload retains the flat mesh as its pick copy — stride 1 of the flat
+    /// path is *not* a stride story, and the pick set there is the rendered
+    /// set it always was, bit-identical.
+    #[test]
+    fn a_box_upload_retains_the_flat_mesh_as_its_pick_copy() {
+        let (topology, document, _solid, _element) = one_wall();
+        let mut solids = Vec::new();
+        let mut objects = Store::new();
+        let mut meshes = cache();
+        adopt_document_solids(&document, &mut solids, &mut objects);
+        take_pick(); // the adoption's own record; the sync below is the act
+        sync_objects(
+            &topology,
+            &document,
+            &tol(),
+            &mut meshes,
+            &mut solids,
+            &mut objects,
+            upload,
+        );
+        let pick = take_pick().expect("the box's sync uploaded a pick copy");
+
+        let flat = meshes
+            .mesh(&topology, solids[0].solid, &tol())
+            .expect("the exact mesh is cached");
+        assert_eq!(
+            pick.triangle_count() * 3,
+            flat.indices.len(),
+            "the pick copy holds the flat mesh's triangles"
+        );
+    }
+
+    /// **The brief's second test**: a terrain solid coarsened by the camera
+    /// uploads a pick copy of the **strided** walk — the uploaded mesh's own
+    /// geometry, not the flat mesh the exact volume still reads from the
+    /// cache. The retained set IS the rendered set, triangle for triangle
+    /// (the panel's kernel-seat rule: never an independently thinned pick).
+    #[test]
+    fn a_strided_display_upload_retains_a_strided_pick_copy() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = terrain_entry();
+        let mut policy = test_policy();
+        let uploads = run_stride_hook(
+            &mut policy,
+            &topology,
+            &overhead_camera_at(DVec3::new(0.5, 0.5, 0.0), 8192.0),
+            &mut solids,
+            &mut objects,
+            &mut meshes,
+        );
+        assert_eq!(uploads, 1, "the fixture's camera chose a stride");
+        let stride = solids[0].stride;
+        assert!(stride > DisplayStride::EXACT);
+        let pick = take_pick().expect("the stride re-mesh uploaded a pick copy");
+
+        // The kept walk's own counts: V = kept_i × kept_j, T = 2·(kept_i−1)·(kept_j−1).
+        let (cols, rows) = (65, 65);
+        let k = stride.get();
+        let kept_i = (0..cols).step_by(k).count() + usize::from((cols - 1) % k != 0);
+        let kept_j = (0..rows).step_by(k).count() + usize::from((rows - 1) % k != 0);
+        assert_eq!(
+            pick.triangle_count(),
+            2 * (kept_i - 1) * (kept_j - 1),
+            "the retained pick copy is the strided walk, not the flat mesh"
+        );
+    }
+
+    /// **The admission guard's refusal names its route** (the brief's third
+    /// test): [`fit_stride`] answers `None` — pre-stride, or `TOOL-149`'s
+    /// tiled import — only when nothing up to the cap fits; at any realistic
+    /// grid the floor sits at or below the policy's own choice, and the LOD
+    /// is lifted to the floor only when its error rule picks finer.
+    #[test]
+    fn the_admission_guard_refuses_only_a_grid_that_is_the_heap() {
+        let policy = test_policy();
+        let terrain = sharp_terrain_grid();
+        // The fixture is small: stride 1 fits, so the floor is the floor.
+        assert_eq!(
+            fit_stride(&policy, &terrain),
+            Some(DisplayStride::EXACT),
+            "a small grid admits stride 1 — the floor is EXACT"
+        );
+
+        // The guard can bind only where a fine stride's charge overflows
+        // the budget beside the grid's own elevations. A 6000² grid is
+        // 288 MB of f64 — under the 384 MiB budget — but an exact mesh of
+        // it would not fit beside them; the floor sits coarser, and every
+        // stride above it is admitted.
+        let big = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 6000, 6000, vec![0.0; 6000 * 6000])
+            .expect("a valid grid");
+        let floor = fit_stride(&policy, &big).expect("a grid under the budget admits some stride");
+        assert!(
+            floor > DisplayStride::EXACT,
+            "an exact mesh of the 6000² grid does not fit beside its elevations"
+        );
+        // And `choose_stride` honours it: lifted to at least the floor.
+        let chosen = choose_stride(
+            &policy,
+            &overhead_camera_at(DVec3::new(3000.0, 3000.0, 0.0), 8192.0),
+            &big,
+            1000.0,
+        )
+        .expect("an overhead view prices the grid");
+        assert!(chosen >= floor, "the LOD never chooses below the floor");
+
+        // Past the budget in elevations alone: the refusal. This is the only
+        // shape the guard's `None` takes — the budget's own citation says
+        // the per-entry charge stays ~2.7× inside it at the policy cap, so
+        // nothing smaller can exhaust it.
+        let huge = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 9000, 9000, vec![0.0; 9000 * 9000])
+            .expect("a valid grid");
+        assert!(
+            (huge.elevation_bytes() as u64) > TessCache::DISPLAY_BYTE_BUDGET,
+            "the fixture's premise: the grid alone exceeds the budget"
+        );
+        assert_eq!(
+            fit_stride(&policy, &huge),
+            None,
+            "the refusal: pre-stride, or TOOL-149's tiled import"
         );
     }
 

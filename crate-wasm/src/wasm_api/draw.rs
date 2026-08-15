@@ -210,13 +210,24 @@ impl App {
                 meshes,
                 solids,
                 store,
-                |store, label, mesh, grid| {
+                |store, label, mesh, grid, pick| {
                     remeshed += 1;
                     // `TOOL-147`: a heightfield solid re-meshes as a smooth
                     // grid mesh (one vertex per kept sample, a shared index
                     // buffer per shape); a solid with no heightfield takes
                     // the flat path, which is what `grid == None` means.
-                    crate::scene::Scene::upload_mesh(store, grid_indices, device, label, mesh, grid)
+                    // `TOOL-182`: the pick copy is the upload's own geometry
+                    // — the strided walk for a grid mesh, the flat mesh
+                    // otherwise — never a second retention beside it.
+                    crate::scene::Scene::upload_mesh(
+                        store,
+                        grid_indices,
+                        device,
+                        label,
+                        mesh,
+                        grid,
+                        pick,
+                    )
                 },
             );
             (remeshed, tess_start)
@@ -259,7 +270,7 @@ impl App {
             meshes,
             solids,
             store,
-            |store, label, mesh, grid| {
+            |store, label, mesh, grid, pick| {
                 // `TOOL-147`: a heightfield solid uploads as a smooth grid
                 // mesh — one vertex per kept sample (36 B) plus a shared
                 // index buffer per shape, where the flat path paid 4
@@ -281,6 +292,7 @@ impl App {
                     label,
                     mesh,
                     grid,
+                    pick,
                 );
                 if let Some(start) = start {
                     if let Some(now) = performance.as_ref().map(web_sys::Performance::now) {

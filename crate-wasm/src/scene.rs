@@ -127,12 +127,17 @@ impl Scene {
         label: &str,
         mesh: &MeshData,
         grid: Option<&GridMesh>,
+        pick: PickMesh,
     ) -> MeshId {
         match grid {
-            Some(grid) => {
-                store.insert_mesh(GpuMesh::upload_grid(device, label, grid, grid_indices))
-            }
-            None => store.insert_mesh(GpuMesh::upload(device, label, mesh)),
+            Some(grid) => store.insert_mesh(GpuMesh::upload_grid(
+                device,
+                label,
+                grid,
+                grid_indices,
+                pick,
+            )),
+            None => store.insert_mesh(GpuMesh::upload_with_pick(device, label, mesh, pick)),
         }
     }
 }
@@ -241,6 +246,19 @@ pub struct GpuMesh {
 
 impl GpuMesh {
     pub fn upload(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Self {
+        Self::upload_with_pick(device, label, mesh, PickMesh::from_mesh(mesh))
+    }
+
+    /// [`GpuMesh::upload`] with the pick copy named (`TOOL-182`): the sync's
+    /// upload path hands the retained half in — for a strided display the
+    /// strided walk's, for a flat mesh the flat mesh itself, which is what
+    /// [`GpuMesh::upload`] builds.
+    pub fn upload_with_pick(
+        device: &wgpu::Device,
+        label: &str,
+        mesh: &MeshData,
+        pick: PickMesh,
+    ) -> Self {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{label}-vertices")),
             contents: bytemuck::cast_slice(&mesh.vertices),
@@ -256,7 +274,7 @@ impl GpuMesh {
             index_buffer,
             index_count: mesh.indices.len() as u32,
             bounds: mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO)),
-            pick: PickMesh::from_mesh(mesh),
+            pick,
         }
     }
 
@@ -277,15 +295,21 @@ impl GpuMesh {
     /// cache for the *test* side, and the GPU side's cache is this map. A
     /// mesh that built its own copy and uploaded it would hold two.
     ///
-    /// There is no [`PickMesh`]: picking reads the flat [`MeshData`] half
-    /// (the boundary-clipped cells and the exact surface), which is uploaded
-    /// beside this — see [`SceneExt::add_grid_mesh`]. The bounds are the
-    /// vertex buffer's own.
+    /// The pick copy is the **strided walk** (`TOOL-182`) — the uploaded
+    /// mesh's own geometry, one position per kept sample over the same
+    /// triangulation the shared index buffer draws, handed in by the pure
+    /// sync (`draw.rs::stride_pick_mesh`). Before this row the grid upload
+    /// retained [`PickMesh::default`], so the ground answered no ray; the
+    /// pick set is now the retained render set, triangle for triangle (the
+    /// panel's kernel-seat rule), at `24·V + 12·T` over the kept walk
+    /// rather than the flat mesh's — which is where the stride's memory
+    /// saving becomes real. The bounds are the vertex buffer's own.
     pub fn upload_grid(
         device: &wgpu::Device,
         label: &str,
         mesh: &GridMesh,
         shared: &mut std::collections::HashMap<GridShape, wgpu::Buffer>,
+        pick: PickMesh,
     ) -> Self {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{label}-grid-vertices")),
@@ -309,7 +333,7 @@ impl GpuMesh {
             index_buffer: index_buffer.clone(),
             index_count: (mesh.triangle_count() * 3) as u32,
             bounds: mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO)),
-            pick: PickMesh::default(),
+            pick,
         }
     }
 }

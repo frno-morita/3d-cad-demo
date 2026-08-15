@@ -1,4 +1,4 @@
-### TOOL-182 -- Display path uses the strided mesh: sync_objects selects per-solid stride (draw.rs:445 calls the exact key today), GpuMesh retains the pick copy from the uploaded mesh, exact mesh reserved for volumes/exports; per-layer byte ceilings named and enforced
+### TOOL-182 -- Display path uses the strided mesh: sync_objects selects per-solid stride (draw.rs:445 calls the exact key today), GpuMesh retains the pick copy from the uploaded mesh, exact mesh reserved for volumes/exports; per-layer byte ceilings named and enforced ... done 2026-08-15
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (the chair's Proposal 1,
@@ -95,3 +95,57 @@ Record the amendment here so the claimer scopes it right:
   triangle budget). The P6 placement-integration pass was NOT filed: the
   rejected IDEA-216's re-file trigger (a consumer that applies placement) is
   unmet; if it ever is, placement must apply to all four consumers in one row.
+
+## Done 2026-08-15 (sundog.20260815-120633-41c)
+
+Shipped exactly the three bullets, against one correction the title's
+draw.rs:445 citation was already stale on: TOOL-146 had landed the per-solid
+stride *selector* (`sync_stride_meshes`, `entry.stride`), and `sync_objects`
+already fetched by the recorded stride — so the first bullet was a no-op
+verification, not a change. What was genuinely open, and is now closed:
+
+- **The pick copy is the uploaded mesh's own geometry.** `GpuMesh::upload_grid`
+  retained `PickMesh::default()` — an empirical host test on the pre-change
+  code showed the terrain object drawn (24 606 indices) with an **empty**
+  pick, so the ground answered no ray at all. `PickMesh::from_grid` (pick.rs)
+  now builds the strided walk — one position per kept sample, the flat
+  strided mesh's interior triangulation (SW–NE diagonal, `flipped` for a
+  reversed face), f64 through the render origin, no f32 round-trip — and the
+  pure sync (`stride_pick_mesh`, draw.rs) hands it through the upload closure
+  in the same statement as the `GridMesh`, so the retained pick and the
+  uploaded buffer are one walk's two halves. The pick set IS the retained
+  render set, triangle for triangle (the panel's kernel-seat rule), at
+  24·V + 12·T over the kept walk rather than the flat mesh's — where the
+  stride's memory saving becomes real. The f64 producer is kept deliberately
+  (the refine-to-exact-surface seam, `subs()`); memory is saved by striding,
+  never by narrowing the scalar.
+- **The ceilings are named and enforced.** `TessCache::DISPLAY_BYTE_BUDGET`
+  (384 MiB, TOOL-178's citation) is the heap ceiling; `StridePolicy`'s
+  `max_stride` cap of 32 is the named display ceiling that keeps every
+  per-entry charge ~2.7× inside it. `fit_stride` is the admission guard
+  below the LOD: the *finest* stride whose charged live set (priced from the
+  kept walk, before the bytes exist) fits the budget beside the grid's own
+  elevations — a floor, because the charge is monotone in the stride.
+  `choose_stride` never selects below it (`chosen.max(floor)`), so the
+  cold-adoption transient the amendment priced cannot be *chosen into*; the
+  `None` refusal (nothing up to the cap fits) logs the named remediation —
+  pre-stride, or TOOL-149's tiled import — and keeps the mesh on screen
+  rather than degrade silently. TOOL-179's index-width guard was already
+  landed; the two refusals are distinct and both stand (a byte ceiling would
+  mask an index wrap, which is why the index refusal stays at the width
+  limit).
+- **Tests (host).** `a_box_upload_retains_the_flat_mesh_as_its_pick_copy`
+  (stride-1 flat path bit-identical, the first bullet's no-behaviour-change
+  case); `a_strided_display_upload_retains_a_strided_pick_copy` (the
+  retained pick is the strided walk, not the flat mesh);
+  `the_admission_guard_refuses_only_a_grid_that_is_the_heap` (the refusal
+  names its route; `choose_stride` honours the floor);
+  `a_strided_grid_pick_mesh_covers_every_kept_cell` (every rendered cell
+  pickable, the kernel-seat rule pinned);
+  `a_strided_grid_pick_mesh_keeps_the_f64_producer` (no f32 quantisation
+  under a site-scale render origin). 1800 kernel tests pass; clippy host +
+  wasm32 and fmt clean.
+
+Follow-ups this makes load-bearing, already on the board: TOOL-185 states
+the pick-accuracy *contract* for the strided mesh this row now retains;
+TOOL-186 probes the pick after mesh replacement at heightfield scale.
