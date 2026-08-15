@@ -1,6 +1,6 @@
 <script lang="ts">
   import Pencil from "@lucide/svelte/icons/pencil";
-  import { aurora, objectKey, type ObjectEntry } from "$lib/aurora/state.svelte";
+  import { aurora, lengthText, objectKey, type ObjectEntry } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Input } from "$lib/components/ui/input";
   import { Separator } from "$lib/components/ui/separator";
@@ -324,6 +324,50 @@
           <li class="bg-muted/40 flex items-baseline justify-between rounded-md px-2 py-1.5 text-xs">
             <span class="font-medium">{level.name}</span>
             <span class="text-muted-foreground font-mono text-[11px]">{level.detail}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+
+  <Separator />
+
+  <!--
+    Sections (TOOL-209). Read-only, and deliberately so, for the Levels
+    list's reason: the producer is the typed `Section` command, and a rename
+    or a delete would each need an answer about the drawing already
+    exported. Until this list, a stored section was visible nowhere short of
+    a DXF export — the command's own success message said so.
+
+    The list is the core's, in the core's insertion order — the order the
+    export draws them — so the empty state names the command, as the Levels
+    one does. The detail is where the cut sits, formatted at render against
+    the display unit, the one conversion the level rows already make.
+  -->
+  <div class="space-y-1">
+    <div class="flex items-baseline justify-between">
+      <h2 class="text-sm font-medium">Sections</h2>
+      <span class="text-muted-foreground font-mono text-xs">{aurora.sections.length}</span>
+    </div>
+    {#if aurora.sections.length === 0}
+      <p class="text-muted-foreground text-xs">
+        No sections yet. Type <code class="font-mono">Section Name=&lt;a stored frame&gt;</code> in
+        the command line to cut one.
+      </p>
+    {:else}
+      <ul class="space-y-1">
+        <!--
+          Keyed on the index rather than the name: two sections may share a
+          name, exactly as two levels may (`Document::sections` states why a
+          name is not identity), and a keyed `{#each}` needs a key nothing
+          else in the list carries.
+        -->
+        {#each aurora.sections as section, index (index)}
+          <li class="bg-muted/40 flex items-baseline justify-between rounded-md px-2 py-1.5 text-xs">
+            <span class="font-medium">{section.name}</span>
+            <span class="text-muted-foreground font-mono text-[11px]">
+              at {section.origin.map((metres) => lengthText(metres, aurora.displayUnit, aurora.displayUnitScale)).join(", ")}
+            </span>
           </li>
         {/each}
       </ul>

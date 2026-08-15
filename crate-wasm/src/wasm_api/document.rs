@@ -116,11 +116,95 @@ export interface DocumentHead {
 }
 "#;
 
+/// The TypeScript the chrome sees for [`SectionSummary`].
+///
+/// Written out for the same reason `OBJECT_SUMMARY_TS` is: the value below is
+/// a plain object the generator knows nothing about, so the declaration is
+/// here rather than derived — and pinned against the builder the same way,
+/// by `crate/tests/purity.rs`.
+#[wasm_bindgen(typescript_custom_section)]
+const SECTION_SUMMARY_TS: &str = r#"
+/**
+ * One stored section cut, as the object panel lists it: a plain value, with
+ * no `free()` and nothing to keep alive.
+ *
+ * The document is what produces this, so a section stored by the typed
+ * `Section` command, one restored by an undo and one that arrived in a
+ * loaded file are all here on the same terms.
+ */
+export interface SectionSummary {
+    /**
+     * What the section is called: the name `Section Name=` stored it under.
+     *
+     * `label` rather than `name`, for the boundary's own vocabulary
+     * (`LevelSummary.label` states it): one word for "what the model calls
+     * this thing" across the whole boundary, and the panel reads this into a
+     * `name` of its own.
+     */
+    readonly label: string;
+    /**
+     * The cut frame's origin in model space, metres, as `[x, y, z]`.
+     *
+     * Numbers rather than a formatted string, for `LevelSummary.elevation`'s
+     * reason: which unit to show and to how many decimals changes with the
+     * document's display unit and is the chrome's business.
+     */
+    readonly origin: Float64Array;
+    /**
+     * The cut frame's axes as `[x, y, z]` triples in the order
+     * `[xAxis, yAxis, zAxis]`: the frame the cut loops are drawn in — its
+     * XY plane is the cut (`Document::sections` states it).
+     *
+     * Crosses with the origin rather than arriving on a later call because
+     * the frame is what the section *is* — a name plus a frame, and no
+     * identity of its own (`crate/src/cplane.rs` records why a frame carries
+     * none) — so a listing that showed only the name would state the one
+     * fact the user already typed. The seam a future "zoom to section" or
+     * live-clip toggle hangs off (TOOL-209's brief) needs these numbers, and
+     * a row that returns them today leaves room for both.
+     */
+    readonly frame: Float64Array;
+}
+"#;
+
 #[wasm_bindgen]
 extern "C" {
     /// The header readback as JavaScript sees it: a plain object.
     #[wasm_bindgen(typescript_type = "DocumentHead")]
     pub type DocumentHead;
+
+    /// One row of the panel's section list: `{label, origin, frame}`.
+    #[wasm_bindgen(typescript_type = "SectionSummary")]
+    pub type SectionSummary;
+}
+
+impl SectionSummary {
+    /// Build one row. Not a `From`, for `LevelSummary::new`'s reason
+    /// (`wasm_api/commands.rs`): it composes values that are not a tuple
+    /// anywhere else in the crate. The origin and the frame's three axes
+    /// cross as flat `Float64Array`s — the ABI has no fixed-size array type,
+    /// and a triple read out by index needs no `free()` per row.
+    fn new(name: &str, frame: &aurora::cplane::CPlane) -> Self {
+        let summary = js_sys::Object::new();
+        super::set_value(&summary, "label", &JsValue::from_str(name));
+        let origin = frame.origin();
+        super::set_value(
+            &summary,
+            "origin",
+            &js_sys::Float64Array::from([origin.x, origin.y, origin.z].as_slice()),
+        );
+        let axes = [frame.x_axis(), frame.y_axis(), frame.z_axis()];
+        let mut flat = [0.0f64; 9];
+        for (axis, triple) in axes.iter().zip(flat.chunks_exact_mut(3)) {
+            triple.copy_from_slice(&[axis.x, axis.y, axis.z]);
+        }
+        super::set_value(
+            &summary,
+            "frame",
+            &js_sys::Float64Array::from(flat.as_slice()),
+        );
+        summary.unchecked_into()
+    }
 }
 
 impl App {
@@ -673,6 +757,39 @@ impl Aurora {
     /// per refresh. Built with `set_value`, like every other plain object at
     /// this boundary, so `crate/tests/purity.rs` pins it against
     /// [`DOCUMENT_HEAD_TS`].
+    /// Every section cut stored against the document, in insertion order —
+    /// the order the DXF export draws them (`TOOL-209`).
+    ///
+    /// **The panel's half of the `Section` command** (`TOOL-152`), for
+    /// `listLevels`'s reason (`wasm_api/commands.rs`): the command answers
+    /// whoever typed it, and this answers whoever is looking at the sidebar
+    /// — until this read existed, a stored section was visible nowhere short
+    /// of a DXF export, which the command's own success message admitted.
+    /// Derived from the document on every call, so it covers every way a
+    /// section can arrive or leave — the command, an undo, a loaded file —
+    /// rather than only the one that stored it.
+    ///
+    /// A pull, like every other read here (**D1**): the chrome asks after
+    /// doing something that could have changed the model — one crossing per
+    /// document change, never per frame (invariant 6). Read-only: a rename
+    /// or a delete would each need an answer about the drawing already
+    /// exported, so neither is a button yet, exactly as the panel's level
+    /// list records for itself.
+    ///
+    /// Name plus frame, not a display string: the frame is the cut itself,
+    /// and returning it is what leaves room for the "zoom to section" /
+    /// live-clip seam the brief records (**D12**) — a string would have to
+    /// be parsed back into numbers by the row that needs them.
+    #[wasm_bindgen(js_name = listSections)]
+    pub fn list_sections(&self) -> Vec<SectionSummary> {
+        let app = self.inner.borrow();
+        app.state
+            .document
+            .sections()
+            .map(|(name, frame)| SectionSummary::new(name, &frame))
+            .collect()
+    }
+
     #[wasm_bindgen(js_name = documentHead)]
     pub fn document_head(&self) -> Option<DocumentHead> {
         let app = self.inner.borrow();

@@ -1,4 +1,4 @@
-### TOOL-209 -- Surface Document::sections() in the chrome: a boundary getter and a listing (ObjectPanel section beside Levels, or the CPlane dropdown's stored-frame row annotated) -- a stored section is visible nowhere until DXF export (the command's own success message says so, `crate-wasm/src/wasm_api/commands.rs#Document::add_section`) (eval panel 2026-08-14, usability T2)
+### TOOL-209 -- Surface Document::sections() in the chrome: a boundary getter and a listing (ObjectPanel section beside Levels, or the CPlane dropdown's stored-frame row annotated) -- a stored section is visible nowhere until DXF export (the command's own success message says so, `crate-wasm/src/wasm_api/commands.rs#Document::add_section`) (eval panel 2026-08-14, usability T2) ... done 2026-08-15
 
 Filed by skyfire on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

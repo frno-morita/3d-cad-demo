@@ -27,6 +27,7 @@ import type {
   PromptState,
   QuantityRow,
   RecipeSummary,
+  SectionSummary,
 } from "../../../pkg/aurora.js";
 // `PromptKey` and `PromptMode` are `wasm-bindgen` enums, so unlike the two
 // above they are needed as *values*: `PromptKey.Escape` is what `commandKey`
@@ -133,6 +134,25 @@ export interface LevelEntry {
   elevation: number;
   /** The elevation as the panel shows it: converted, trimmed, unit suffixed. */
   detail: string;
+}
+
+/**
+ * A stored section cut as the UI lists it (TOOL-209).
+ *
+ * The cut's origin and axes stay **numbers in metres**, the core's own
+ * storage unit, for `LevelEntry`'s reason: the panel formats at render
+ * against the display unit, so nothing here bakes a unit in. The frame is
+ * kept whole — name plus frame is what a section *is* (`Document::sections`
+ * states it) — because the row this list leaves room for ("zoom to section",
+ * a live-clip toggle) reads these numbers, not the string.
+ */
+export interface SectionEntry {
+  /** The section's name — what `Section Name=` stored it under. */
+  name: string;
+  /** The cut frame's origin in model space, metres, as `[x, y, z]`. */
+  origin: [number, number, number];
+  /** The frame's axes as `[x, y, z]` triples, in `[xAxis, yAxis, zAxis]` order. */
+  frame: [number, number, number][];
 }
 
 /**
@@ -937,6 +957,19 @@ export class AuroraState {
    * core's (`levels_by_elevation`), so nothing here sorts.
    */
   levels = $state<LevelEntry[]>([]);
+  /**
+   * The document's stored section cuts, in insertion order — the order the
+   * DXF export draws them (TOOL-209).
+   *
+   * A mirror of `listSections()`, re-read on every model change like
+   * `levels` and for its reason: the typed `Section` command, an undo and a
+   * loaded file each change what is stored, and none of them tells the
+   * panel. Straight copies of the boundary's rows — `label` read into the
+   * panel's `name`, the frame numbers kept raw — so which unit to show, and
+   * to how many decimals, is decided at render against `displayUnit`, the
+   * one conversion `levels` already makes.
+   */
+  sections = $state<SectionEntry[]>([]);
   /**
    * The construction plane geometry is being drawn on, or `undefined` before
    * the core is attached (`5.4`).
@@ -2763,6 +2796,11 @@ export class AuroraState {
     this.refreshDisplayUnit();
     this.refreshObjects();
     this.refreshLevels();
+    // The section list rides the same paths (TOOL-209): `Section Name=`
+    // stores one, an undo withdraws it, a load replaces the whole list, and
+    // none of them tells the panel — until this read the cut was visible
+    // nowhere short of a DXF export.
+    this.refreshSections();
     // The schedule rides the same paths (TOOL-156): a draw, a stretch, an
     // opening cut, a parameter edit, an undo and a load each change what the
     // solids measure, and measured-on-read means the only refresh is a full
@@ -2868,6 +2906,31 @@ export class AuroraState {
   }
 
   /**
+   * Re-read the section list from the core (TOOL-209).
+   *
+   * The document is the source, for `refreshObjects`'s reason: a section
+   * arrives by the typed `Section` command, by an undo that brought one
+   * back, or in a loaded file, and a list appended to at creation time would
+   * be blind to two of the three. The order is the core's (insertion order,
+   * the order the DXF export draws them), so nothing here sorts.
+   */
+  refreshSections(): void {
+    const summaries: SectionSummary[] = this.#aurora?.listSections() ?? [];
+    this.sections = summaries.map((summary) => ({
+      // `label` is the boundary's word for "what the model calls this"; the
+      // panel's word for a section is its name — the same one-place meeting
+      // of two spellings `refreshLevels` makes.
+      name: summary.label,
+      origin: [summary.origin[0], summary.origin[1], summary.origin[2]],
+      frame: [0, 1, 2].map((axis) => [
+        summary.frame[axis * 3],
+        summary.frame[axis * 3 + 1],
+        summary.frame[axis * 3 + 2],
+      ]),
+    }));
+  }
+
+  /**
    * Re-read the schedule from the core (TOOL-156).
    *
    * The solid is the source, measured on read — the one pull that cannot go
@@ -2959,7 +3022,7 @@ function extentText(extent: Float64Array, unit: string, scale: number): string {
  * (a basement sits below the origin) and `-0` prints as `0`, which is what
  * `String(-0)` already gives.
  */
-function lengthText(metres: number, unit: string, scale: number): string {
+export function lengthText(metres: number, unit: string, scale: number): string {
   return `${fmt(metres / scale)} ${unit}`;
 }
 
