@@ -8,6 +8,8 @@
 //! elements           arena of Element
 //! curves             arena of { kind tag | closed | corners }
 //! relations          forward half | backward half
+//! curve owners       count | { curve | site } ...        (v3+, always present)
+//! contour settings   index cadence | interval            (v4+, always present)
 //! stored frames      [ count | { name | origin | x | y | z } ... ]   (may be absent)
 //! ```
 //!
@@ -159,6 +161,36 @@
 //! are refusals, and an older build can no more carry a stored frame than it can
 //! name one, so what differs is the sentence, not the outcome.
 //!
+//! ## The contour view settings ride at v4, always written (`TOOL-263`)
+//!
+//! A document carries the two numbers the draw producer weighs contour
+//! curves against — the index cadence and the interval the most recent
+//! `Contour` run minted at
+//! ([`Document::contour_index`](crate::model::Document::contour_index),
+//! `TOOL-175`). They are **view settings, not geometry**, and for two schema
+//! versions they deliberately rode only the undo ring: the `TOOL-175` seam
+//! [`Document::from_parts`](crate::model::Document::from_parts) recorded was
+//! a save-and-reload resetting them to `(5, 1.0)`, which recomputes every
+//! index weight against an interval the contours were not minted at. Twelve
+//! bytes — `index_every: u32 | interval: f64` — between the curve-owner
+//! block and the stored-frames tail, **always present at v4**: the version
+//! itself disambiguates, so a `(5, 1.0)` default is the ordinary spelling of
+//! "contours were never run", and the two-optional-tail ambiguity
+//! [`SchemaVersion::CURRENT`](super::SchemaVersion)'s note states is why
+//! this could not share the stored frames' absent-when-empty rule. A file
+//! below v4 decodes the settings as the default — the honest "the format had
+//! nowhere to put it" reading, the same shape as the v1 georef datum arm —
+//! and a contour never re-run keeps the weight its own z derives.
+//!
+//! Both numbers go back through [`Document::set_contour_index`] like every
+//! other handover here, and the **interval is refused when not finite and
+//! positive**: the setter documents positivity as the kernel's own floor
+//! (the `Contour` run's own check, `1e3 · linear()`, stays the run's — a
+//! value below it is stored fine and refused by the next run, exactly as a
+//! stored tolerance is stored as given). A `NaN` in the pair would make the
+//! document's own `PartialEq` answer `false` to itself, which is the refusal
+//! a *value* owes §4.3.3, not a re-stated kernel rule.
+//!
 //! ## Both halves of the relation store are written
 //!
 //! [`Document::relations`] reads the forward half, which is the *definition* of
@@ -279,6 +311,17 @@ pub(super) fn encode(document: &Document, schema: SchemaVersion) -> Result<Vec<u
     if schema.get() >= 3 {
         put_curve_owners(&mut out, document)?;
     }
+    // The contour settings ride at v4 only (`head.rs`'s CURRENT note): at an
+    // older schema the block does not exist — writing v4 bytes under a v3
+    // head would make the file misread its own frame tail as the settings,
+    // the misread the bump exists to prevent (see the module header). A
+    // document whose contours were never run writes the `(5, 1.0)` default,
+    // which is the ordinary spelling, and a setting saved as v3 is **dropped**
+    // — the v3 format has nowhere to put it — the honest lossiness of "save
+    // as the old format", matching the datum note above.
+    if schema.get() >= 4 {
+        put_contour_settings(&mut out, document);
+    }
     put_stored_frames(&mut out, document)?;
 
     Ok(out)
@@ -379,6 +422,17 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
         false => Vec::new(),
     };
 
+    // The contour settings (`TOOL-263`) sit between the curve owners and the
+    // stored frames at v4 — the order `encode` writes them, which is the only
+    // order this walk may take. The version is the disambiguation
+    // `head.rs`'s CURRENT note states: a v4 file always carries the block,
+    // and a v1/v2/v3 file predates it, so the honest reading of all three is
+    // the `(5, 1.0)` default — the migration arm the module header states.
+    let contour_index = match schema.get() >= 4 {
+        true => take_contour_settings(&mut reader)?,
+        false => (5, 1.0),
+    };
+
     let stored = take_stored_frames(&mut reader, &tolerance)?;
 
     // What a decoder did not read, it did not check. The container refuses bytes
@@ -406,6 +460,7 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
         curves,
         stored,
         BTreeMap::new(),
+        contour_index,
         tolerance,
         display_unit,
         georef,
@@ -1118,6 +1173,52 @@ fn take_curve_owners(reader: &mut Reader<'_>) -> Result<Vec<(EntityId, EntityId)
         owners.push((curve, site));
     }
     Ok(owners)
+}
+
+// -- contour view settings (`TOOL-263`) ---------------------------------------
+
+/// Write the contour view settings: the index cadence and the interval the
+/// draw producer weighs the contours against. Called only at v4 (`encode`
+/// gates on the schema), where the block is **always present** — the `(5,
+/// 1.0)` default is the ordinary "contours were never run" spelling, legal
+/// here because the schema version itself tells the reader the block exists,
+/// which is what the bump bought (the same answer the curve-owner count took
+/// at v3, for the same two-optional-tail reason).
+///
+/// Twelve fixed bytes in a fixed position, so the determinism invariant
+/// (§4.3.1: equal documents encode to identical bytes) is kept by
+/// construction — there is no count, no flag and no order to get wrong. The
+/// weight is **never** stored per curve: it is derived from each contour's
+/// own z at draw time (`TOOL-175`'s design), and what this block persists is
+/// only the two numbers the derivation needs.
+fn put_contour_settings(out: &mut Vec<u8>, document: &Document) {
+    let (index_every, interval) = document.contour_index();
+    put_u32(out, index_every);
+    put_f64(out, interval);
+}
+
+/// Read the contour view settings. Called only at v4, where the block is
+/// always present — see [`put_contour_settings`] for why the default is a
+/// legal value here and not an absence to detect.
+///
+/// Refused: an interval that is not finite and positive
+/// ([`LoadError::Refused`] naming [`Part::ContourIndex`]). A `NaN` would
+/// make the document's own `PartialEq` answer `false` to itself — the
+/// refusal a value owes §4.3.3 — and a zero or negative interval is outside
+/// the kernel's floor [`Document::set_contour_index`] documents, which the
+/// loader enforces at the value rather than re-stating the run's own `1e3 ·
+/// linear()` band (a tighter interval than that is stored fine and refused
+/// by the next `Contour` run, exactly as a stored tolerance is stored as
+/// given).
+fn take_contour_settings(reader: &mut Reader<'_>) -> Result<(u32, f64), LoadError> {
+    let index_every = reader.u32()?;
+    let interval = reader.f64()?;
+    if !(interval.is_finite() && interval > 0.0) {
+        return Err(LoadError::Refused {
+            part: Part::ContourIndex,
+        });
+    }
+    Ok((index_every, interval))
 }
 
 #[cfg(test)]

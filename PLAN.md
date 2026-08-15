@@ -2929,6 +2929,25 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       against the SDK's `SessionStatus` type; the effect-verified delivery
       loop and the typed-trigger path are untouched.
 
+- [x] `TOOL-263` — the contour view settings (`index_every`, `interval`)
+      persist to DOC under schema v4; a saved document reloads its contour
+      weight. **Done 2026-08-15** (`nightsky.20260815-120234-4be`).
+      `SchemaVersion::CURRENT` 3 → 4: twelve bytes
+      (`u32` cadence | `f64` interval) always written after the curve-owner
+      block, before the stored-frames tail — the always-written answer
+      v3's owner count took, for the same two-optional-tail reason.
+      `from_parts` stops resetting the field (nine parameters now, the
+      compile-guard kept); a file below v4 decodes as the `(5, 1.0)`
+      default, the same honest arm as the v1 georef datum. The interval is
+      refused when not finite and positive (`LoadError::Refused` naming a
+      new `Part::ContourIndex`); the kernel's run-time floor (`1e3 ·
+      linear()`) stays the `Contour` run's own check, mirroring how a
+      stored tolerance is stored as given. The dump's wire walk skips the
+      twelve bytes at v4 (the in-place shape a schema bump legitimately
+      needs there). `fixtures/v4.aurora` frozen beside v1..v3; the v3
+      writer test retired as v1's was by v2. Suite: 1950 tests pass, 2
+      ignored.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

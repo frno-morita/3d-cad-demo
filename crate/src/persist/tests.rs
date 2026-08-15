@@ -382,6 +382,7 @@ fn parametric() -> Snapshot {
         document.curve_arena().clone(),
         stored_frames,
         std::collections::BTreeMap::new(),
+        document.contour_index(),
         *document.tolerance(),
         document.display_unit(),
         document.georef().cloned(),
@@ -1066,8 +1067,9 @@ fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
         doc::encode(&Document::new(), SchemaVersion::CURRENT).expect("an empty document");
     // tolerance (3 f64) | unit tag | georef flag | 6 counts, all zero
     // (slots and free list for each of the three arenas) | 2 relation halves
-    // | the v3 curve-owner count (`TOOL-142`)
-    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4 + 4);
+    // | the v3 curve-owner count (`TOOL-142`) | the v4 contour settings
+    // (`TOOL-263`: a u32 cadence and an f64 interval, the (5, 1.0) default)
+    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4 + 4 + 4 + 8);
 
     let level_slots = 3 * 8 + 1 + 1;
     payload[level_slots..level_slots + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1313,11 +1315,12 @@ fn a_document_whose_relation_halves_disagree_is_refused() {
     let payload = doc::encode(&snapshot.document, SchemaVersion::CURRENT).expect("a document");
 
     // The backward half ends just before the v3 curve-owner count
-    // (`TOOL-142`, four bytes), and its last four bytes are its one
-    // counterpart's generation. Moving that on leaves the forward half
-    // naming an edge the backward half no longer agrees about.
+    // (`TOOL-142`, four bytes) and the v4 contour settings (`TOOL-263`,
+    // twelve), and its last four bytes are its one counterpart's
+    // generation. Moving that on leaves the forward half naming an edge the
+    // backward half no longer agrees about.
     let mut damaged = payload;
-    let at = damaged.len() - 4 - 4;
+    let at = damaged.len() - 4 - 4 - 12;
     damaged[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     let asymmetric = doc::decode(&damaged, SchemaVersion::CURRENT).expect("structurally sound");
     assert!(
@@ -1509,6 +1512,7 @@ fn the_recipe_costs_an_authored_element_no_bytes() {
                 blank.curve_arena().clone(),
                 std::collections::BTreeMap::new(),
                 std::collections::BTreeMap::new(),
+                blank.contour_index(),
                 *blank.tolerance(),
                 blank.display_unit(),
                 None,
@@ -1696,28 +1700,62 @@ const FIXTURE_V3: &[u8] = include_bytes!("fixtures/v3.aurora");
 
 /// v3 decodes, and decodes as the same document v1 and v2 did: no contours
 /// are parented, which the `0` count reads as *absent* — never invented.
+/// The writer half of the pair, `this_build_writes_the_v3_fixture`, is
+/// **retired by the v4 bump (`TOOL-263`)** exactly as v1's was by v2: this
+/// build writes v4, and this test is the standing promise about v3. The v4
+/// pair lives beside the fixture below.
 #[test]
 fn the_frozen_v3_fixture_still_decodes() {
     let file = decode(FIXTURE_V3).expect("v3 must keep opening forever");
 
     assert_eq!(file.head.schema, SchemaVersion::new(3));
     assert_eq!(file.snapshot, wall_with_opening());
+    assert_eq!(
+        file.snapshot.document.contour_index(),
+        (5, 1.0),
+        "a file that records no contour settings has the default"
+    );
     assert_eq!(file.view.as_ref().map(|camera| camera.distance), Some(42.0));
     assert!(!file.head.document.is_nil());
 }
 
-/// This build writes exactly the v3 bytes for the fixture document — the pair
-/// of [`the_frozen_v3_fixture_still_decodes`], and the assertion that the
-/// encoder change rode the bump rather than slipping past it.
+/// The bytes of the **fourth** schema version, committed with `TOOL-263`:
+/// the `DOC ` chunk carries the contour view settings after the curve-owner
+/// block — here the `(5, 1.0)` default, the fixture document never having
+/// run a `Contour`, so the whole of the format change in this file is four
+/// bytes of `5` and eight of `1.0`.
+///
+/// The bump is documented at [`SchemaVersion::CURRENT`]: the stored-frames
+/// tail is optional and may be absent entirely, so the settings' twelve
+/// bytes and the frame count cannot share one version number. The v1, v2
+/// and v3 fixtures stand beside it and decode forever.
+const FIXTURE_V4: &[u8] = include_bytes!("fixtures/v4.aurora");
+
+/// v4 decodes, and decodes as the same document v1, v2 and v3 did — the
+/// settings riding the file are the default, which is what every earlier
+/// fixture's migration arm answers too.
+#[test]
+fn the_frozen_v4_fixture_still_decodes() {
+    let file = decode(FIXTURE_V4).expect("v4 must keep opening forever");
+
+    assert_eq!(file.head.schema, SchemaVersion::new(4));
+    assert_eq!(file.snapshot, wall_with_opening());
+    assert_eq!(file.view.as_ref().map(|camera| camera.distance), Some(42.0));
+    assert!(!file.head.document.is_nil());
+}
+
+/// This build writes exactly the v4 bytes for the fixture document — the
+/// pair of [`the_frozen_v4_fixture_still_decodes`], and the assertion that
+/// the encoder change rode the bump rather than slipping past it.
 ///
 /// **Minting the fixture** (done once, at the bump):
-/// `cargo test -p aurora-kernel --lib persist::tests::mint_the_v3_fixture --
-/// --ignored` writes `fixtures/v3.aurora` from the same document, and this
+/// `cargo test -p aurora-kernel --lib persist::tests::mint_the_v4_fixture --
+/// --ignored` writes `fixtures/v4.aurora` from the same document, and this
 /// test then pins it. The bytes are deterministic — the document's handles
 /// and names are fixed — so a mismatch here means the encoder changed without
 /// a schema bump.
 #[test]
-fn this_build_writes_the_v3_fixture() {
+fn this_build_writes_the_v4_fixture() {
     let mut source = saved(wall_with_opening());
     source.view = Some(OrbitCamera {
         distance: 42.0,
@@ -1726,17 +1764,17 @@ fn this_build_writes_the_v3_fixture() {
 
     assert_eq!(
         encode(&source).expect("the fixture document"),
-        FIXTURE_V3,
+        FIXTURE_V4,
         "the encoder changed without a schema bump and a new fixture"
     );
 }
 
-/// The generator [`this_build_writes_the_v3_fixture`] names: write the v3
+/// The generator [`this_build_writes_the_v4_fixture`] names: write the v4
 /// fixture from the document the assertion builds. `#[ignore]`d so the suite
 /// never rewrites a frozen file; run it explicitly, once, at the bump.
 #[test]
-#[ignore = "rewrites the frozen v3 fixture; run only at a schema bump"]
-fn mint_the_v3_fixture() {
+#[ignore = "rewrites the frozen v4 fixture; run only at a schema bump"]
+fn mint_the_v4_fixture() {
     let mut source = saved(wall_with_opening());
     source.view = Some(OrbitCamera {
         distance: 42.0,
@@ -1745,7 +1783,95 @@ fn mint_the_v3_fixture() {
     let bytes = encode(&source).expect("the fixture document");
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/persist/fixtures/v3.aurora"
+        "/src/persist/fixtures/v4.aurora"
     );
     std::fs::write(path, bytes).expect("the fixture is writable");
+}
+
+// -- the contour view settings (`TOOL-263`) -------------------------------------
+
+/// A **non-default** contour setting survives the round trip — the whole of
+/// what the row exists for: a document whose contours were minted at a 2 m
+/// interval with every fourth level an index comes back from its own bytes
+/// reading them at that weight, not at the `(5, 1.0)` default the v3 seam
+/// reset them to.
+#[test]
+fn the_contour_settings_survive_the_round_trip() {
+    let mut document = wall_with_opening().document;
+    document.set_contour_index(4, 2.0);
+    let back = doc::decode(
+        &doc::encode(&document, SchemaVersion::CURRENT).expect("a document"),
+        SchemaVersion::CURRENT,
+    )
+    .expect("its own bytes");
+
+    assert_eq!(back.contour_index(), (4, 2.0));
+    assert_eq!(back, document);
+}
+
+/// Every way the twelve bytes can be a thing this build would never write is
+/// a refusal, not a repair (§4.3.3): the interval is finite and positive by
+/// the setter's own words, and a file saying otherwise is damage. The
+/// **kernel's own floor is not re-stated here** — an interval below `1e3 ·
+/// linear()` is stored fine and refused by the next `Contour` run, exactly
+/// as a stored tolerance is stored as given — so the legal small values sit
+/// beside the illegal ones to say so.
+#[test]
+fn a_contour_interval_this_build_would_not_write_is_refused() {
+    let mut document = wall_with_opening().document;
+    document.set_contour_index(4, 2.0);
+    let clean = doc::encode(&document, SchemaVersion::CURRENT).expect("a document");
+    // The settings are the v4 block: twelve bytes at the chunk's end (no
+    // stored frames follow them in this document), the interval the last
+    // eight.
+    let interval_at = clean.len() - 8;
+
+    for value in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+        let mut damaged = clean.clone();
+        damaged[interval_at..].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(
+            doc::decode(&damaged, SchemaVersion::CURRENT),
+            Err(LoadError::Refused {
+                part: Part::ContourIndex
+            }),
+            "interval {value} was not refused"
+        );
+    }
+
+    // And the small-but-legal: below the kernel's run-time floor, stored
+    // exactly as `Tolerance` stores what it is given.
+    let mut small = clean.clone();
+    small[interval_at..].copy_from_slice(&1e-5f64.to_le_bytes());
+    let back = doc::decode(&small, SchemaVersion::CURRENT).expect("a legal small interval");
+    assert_eq!(back.contour_index(), (4, 1e-5));
+}
+
+/// The migration arm: a document encoded **at v3** — the writer's own "save
+/// as the old format" case, where the block is dropped because the format
+/// has nowhere to put it — decodes as the `(5, 1.0)` default, and its tail
+/// is byte-identical to the v2 walk's: no settings bytes are invented, and
+/// none are read that are not there.
+#[test]
+fn a_v3_file_decodes_the_contour_settings_as_the_default() {
+    let mut document = wall_with_opening().document;
+    document.set_contour_index(4, 2.0);
+    let v3 = doc::encode(&document, SchemaVersion::new(3)).expect("the old format");
+    let back = doc::decode(&v3, SchemaVersion::new(3)).expect("a v3 file");
+
+    assert_eq!(
+        back.contour_index(),
+        (5, 1.0),
+        "the v3 format has nowhere to put it, so the default is the honest reading"
+    );
+    // The rest of the document survived the "save as v3" write untouched —
+    // which is also what pins the settings as the only loss.
+    assert_eq!(
+        back,
+        doc::decode(
+            &doc::encode(&wall_with_opening().document, SchemaVersion::new(3))
+                .expect("the default document at v3"),
+            SchemaVersion::new(3),
+        )
+        .expect("a v3 file")
+    );
 }

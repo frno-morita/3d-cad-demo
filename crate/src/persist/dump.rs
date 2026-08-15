@@ -748,6 +748,17 @@ fn stored_frame_block(payload: &[u8], schema: SchemaVersion) -> Result<&[u8], St
                 take_entity(&mut reader)?;
             }
         }
+
+        // The v4 contour settings (`TOOL-263`): a u32 cadence and an f64
+        // interval, always present where the file's own schema reaches them
+        // — a file below v4 ends the owner count (or the relation halves)
+        // into the stored frames, and reading those bytes as the settings is
+        // the misread the bump exists to prevent. The values are the
+        // document's business, exactly as a level name is.
+        if schema.get() >= 4 {
+            reader.u32()?;
+            reader.f64()?;
+        }
         Ok(())
     })();
 

@@ -84,6 +84,15 @@ pub enum Part {
     Relations,
     /// The drawn-curve arena.
     Curves,
+    /// The contour view settings (`TOOL-263`): the index cadence and the
+    /// interval the heaviest contours are weighed against.
+    ///
+    /// Distinct from [`Part::Curves`], which is the arena the contours live
+    /// in: a refusal here is about the two document-wide numbers the draw
+    /// producer reads — a non-finite or non-positive interval — never about
+    /// one curve, and a reader sent to the arena would look for a damaged
+    /// contour the file does not contain.
+    ContourIndex,
     /// A [`DrawnCurve`](crate::model::DrawnCurve) kind tag.
     ///
     /// Distinct from [`Part::Curve`], which is an *edge's* carrier: the two are
@@ -159,6 +168,7 @@ impl Part {
             Self::RelationKind => "a relation kind",
             Self::Relations => "the relation store",
             Self::Curves => "the drawn-curve arena",
+            Self::ContourIndex => "the contour view settings",
             Self::DrawnCurve => "a drawn curve",
             Self::NamedFrame => "a stored named construction plane",
             Self::Vertices => "the vertex arena",
@@ -778,6 +788,7 @@ mod tests {
             Part::RelationKind,
             Part::Relations,
             Part::Curves,
+            Part::ContourIndex,
             Part::DrawnCurve,
             Part::NamedFrame,
             Part::Vertices,

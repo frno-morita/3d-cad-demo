@@ -71,7 +71,21 @@ impl SchemaVersion {
     /// written** (a `0` count is the ordinary "no contours" spelling, legal
     /// there) — the version itself disambiguates, which is what the bump
     /// buys, and the stored-frames tail keeps its absent-when-empty rule.
-    pub const CURRENT: Self = Self(3);
+    ///
+    /// `4` since task `TOOL-263`: the `DOC ` chunk carries the contour view
+    /// settings (`index_every: u32`, `interval: f64`) after the curve-owner
+    /// block and before the stored-frames tail. The position is one a v3 file
+    /// *can* reach — the stored-frames tail is optional and may be absent
+    /// entirely, so a v3 reader handed v4 bytes would either misread the
+    /// twelve settings bytes as a frame count or refuse them as trailing
+    /// bytes, and a v4 reader handed v3 bytes would read the frame count (or
+    /// the chunk's end) as the settings. Same shape as v3, same answer: at
+    /// v4 the block is **always written** — a contour never run is the
+    /// `(5, 1.0)` default — the version itself disambiguates, and the
+    /// stored-frames tail keeps its absent-when-empty rule. A file below v4
+    /// decodes the settings as that default: the honest "the format had
+    /// nowhere to put it" reading, the same shape as the v1 georef datum arm.
+    pub const CURRENT: Self = Self(4);
 
     /// The oldest this build reads.
     ///

@@ -708,8 +708,8 @@ pub struct Document {
     /// The contour view settings the draw producer reads (`TOOL-175`): how
     /// often a contour level is an *index* level drawn heavier, and the
     /// interval the most recent `Contour` run minted at. See
-    /// [`Document::set_contour_index`] for why this is a view setting that
-    /// rides the undo ring but not the DOC schema.
+    /// [`Document::set_contour_index`] for why this is a view setting, and
+    /// `TOOL-263` for the DOC schema v4 block it now rides.
     contour_index: (u32, f64),
     /// Which Site element each **parented** curve belongs to (`TOOL-142`).
     ///
@@ -1203,14 +1203,17 @@ impl Document {
 
     /// Record the contour view settings a `Contour` run minted at.
     ///
-    /// **A view setting, not geometry, and not persisted to DOC** — the same
-    /// shape as [`Document::sections`], which is in the [`Snapshot`] (undo
-    /// restores it with the curves it describes) but which
-    /// [`Document::from_parts`] resets on load rather than carrying in a DOC
-    /// block. The interval is measured in metres and must be finite and
-    /// positive (the kernel's own floor); a `0` for `every` switches the
-    /// marking off. Bumps the revision like any other landed mutation, so the
-    /// frame's overlay key moves and the heavier contours redraw.
+    /// **A view setting, not geometry** — and since `TOOL-263` a *persisted*
+    /// one, at DOC schema v4: a saved-and-reloaded document comes back
+    /// reading its contours at the weight they were minted with, rather than
+    /// recomputed against the `(5, 1.0)` default. The setting is in the
+    /// [`Snapshot`] regardless (undo restores it with the curves it
+    /// describes); a file below v4 had nowhere to put it, and the decoder's
+    /// migration arm reads one as the default. The interval is measured in
+    /// metres and must be finite and positive (the kernel's own floor); a
+    /// `0` for `every` switches the marking off. Bumps the revision like any
+    /// other landed mutation, so the frame's overlay key moves and the
+    /// heavier contours redraw.
     pub fn set_contour_index(&mut self, every: u32, interval: f64) {
         self.contour_index = (every, interval);
         self.bump();
@@ -2138,7 +2141,7 @@ impl Document {
     /// therefore the round trip, not the signature:
     /// `every_representative_document_round_trips` in
     /// `crate/src/persist/tests.rs` covers the halves.
-    // Eight parameters and every one a field: the compile-guard this
+    // Nine parameters and every one a field: the compile-guard this
     // constructor exists to be *is* the exhaustive list, so bucketing them
     // into a struct would defeat it (`F1`'s note above). `snap.rs` and
     // `objects.rs` carry the same allow for the same reason.
@@ -2149,6 +2152,7 @@ impl Document {
         curves: Arena<DrawnCurve>,
         stored_frames: BTreeMap<String, CPlane>,
         curve_owners: BTreeMap<DrawnCurveId, ElementId>,
+        contour_index: (u32, f64),
         tolerance: Tolerance,
         display_unit: Unit,
         georef: Option<MapConversion>,
@@ -2163,9 +2167,11 @@ impl Document {
             // The persist half of `TOOL-152` is its own follow-up row; see
             // [`Document::sections`].
             sections: Vec::new(),
-            // Not persisted: a view setting, kept in memory only, for
-            // `sections`'s reason. See [`Document::set_contour_index`].
-            contour_index: (5, 1.0),
+            // Persisted since `TOOL-263` (schema v4): it arrives here because
+            // the decoder reads it out of the `DOC ` chunk, and a file below
+            // v4 decodes it as the `(5, 1.0)` default — the migration arm
+            // `head.rs`'s CURRENT note states.
+            contour_index,
             curve_owners,
             relations: Relations {
                 forward: BTreeMap::new(),
@@ -4156,6 +4162,7 @@ mod tests {
             built.curve_arena().clone(),
             built.stored_frames.clone(),
             built.curve_owners.clone(),
+            built.contour_index(),
             *built.tolerance(),
             built.display_unit(),
             built.georef().cloned(),
@@ -4420,6 +4427,7 @@ mod tests {
             Arena::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            Document::new().contour_index(),
             Tolerance::default(),
             Unit::default(),
             None,
@@ -4736,6 +4744,7 @@ mod tests {
             Arena::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            Document::new().contour_index(),
             Tolerance::default(),
             Unit::default(),
             None,
