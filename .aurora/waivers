@@ -31,15 +31,6 @@
 # lint-waive: idea-gap IDEA-224  -- burned 2026-08-13 by veidis.20260813-093246-e95: over-long first filing attempt (text past 500 chars), re-filed as IDEA-225 per that session's log; the board holds no reservation, so there is nothing to burn. Waived 2026-08-13 by polaris
 # lint-waive: idea-gap IDEA-228  -- never minted, never filed: no board reservation, no commit ever held the row (git log --all empty), no prose in .aurora/, PLAN.md or SESSIONS.d names it; same burn class as IDEA-215. Waived 2026-08-13 by polaris
 # lint-waive: idea-gap IDEA-231  -- never minted, never filed: no board reservation, no commit ever held the row (git log --all empty), no prose in .aurora/, PLAN.md or SESSIONS.d names it; same burn class as IDEA-215. Waived 2026-08-13 by polaris
-# lint-waive: overlap TOOL-199 TOOL-262  -- independent commands sharing the tool-registry and command-registry files; neither is a prerequisite of the other, so no dependency path is honest (the same registration seam TOOL-153/TOOL-214 landed through)
-# lint-waive: overlap TOOL-205 TOOL-262  -- as above: shared crate-wasm/src/wasm_api/commands.rs registration block, independent commands
-# lint-waive: overlap TOOL-212 TOOL-262  -- as above
-# lint-waive: overlap TOOL-213 TOOL-262  -- as above
-# lint-waive: overlap TOOL-214 TOOL-262  -- as above: shared crate/src/command/tools and commands.rs
-# lint-waive: overlap TOOL-215 TOOL-262  -- as above
-# lint-waive: overlap TOOL-217 TOOL-262  -- as above
-# lint-waive: overlap TOOL-218 TOOL-262  -- as above
-# lint-waive: overlap TOOL-222 TOOL-262  -- as above: shared crate-wasm/src/wasm_api/commands.rs registration block
 # lint-waive: overlap TOOL-156 TOOL-263  -- the DOC schema is a global singleton (one CURRENT version), so two persist rows cannot be dependency-ordered against each other honestly; a schema v4 bump must be sequenced by the user against whichever persist row lands first, not implied by an edge
 # lint-waive: overlap TOOL-158 TOOL-263  -- the DOC schema is a global singleton (one CURRENT version), so two persist rows cannot be dependency-ordered against each other honestly; a schema v4 bump must be sequenced by the user against whichever persist row lands first, not implied by an edge
 # lint-waive: overlap TOOL-195 TOOL-263  -- the DOC schema is a global singleton (one CURRENT version), so two persist rows cannot be dependency-ordered against each other honestly; a schema v4 bump must be sequenced by the user against whichever persist row lands first, not implied by an edge

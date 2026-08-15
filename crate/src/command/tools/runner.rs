@@ -12,6 +12,7 @@ use crate::command::history::History;
 use crate::command::history::Snapshot;
 use crate::command::registry::{CommandId, Registry, RegistryError};
 use crate::command::session::{Answer, CommandEvent, Reply, Session};
+use crate::model::DrawnCurveId;
 
 /// The pieces a running command reads and writes, borrowed for one event.
 ///
@@ -81,6 +82,13 @@ pub struct Outcome {
     /// refused. `None` when no tool committed — including for a command this
     /// runner has no tool for.
     pub commit: Option<Result<Effect, ToolError>>,
+    /// The contour label a `ContourLabel` run minted, if this event committed
+    /// one (`TOOL-262`). Carried out of the tool before it is dropped — the
+    /// same hand-off [`Tool::context`](super::Tool::context) makes for
+    /// `Effect::Context` — because a label is annotation the *app* draws, not
+    /// state the runner records, and a dropped tool takes it with it. `None`
+    /// from every other run and from a `ContourLabel` that refused.
+    pub contour_label: Option<crate::geometry::draw::ContourLabel>,
 }
 
 /// One registered tool: the command it answers to, and how to build a fresh
@@ -146,6 +154,11 @@ fn factory<T: Tool + Default + 'static>() -> Box<dyn Tool> {
 pub struct ToolRunner {
     tools: Vec<Registered>,
     active: Option<Box<dyn Tool>>,
+    /// The label the last `ContourLabel` commit minted, held for the one turn
+    /// between the commit that reads it out of the tool and the `Outcome` that
+    /// hands it to the app (`TOOL-262`). `take`n by every `Outcome` built, so
+    /// it can never outlive the run that minted it.
+    pending_label: Option<crate::geometry::draw::ContourLabel>,
 }
 
 impl ToolRunner {
@@ -154,6 +167,7 @@ impl ToolRunner {
         Self {
             tools: Vec::new(),
             active: None,
+            pending_label: None,
         }
     }
 
@@ -222,7 +236,11 @@ impl ToolRunner {
             }
             Reply::Noop | Reply::Rejected(_) => None,
         };
-        Outcome { reply, commit }
+        Outcome {
+            reply,
+            commit,
+            contour_label: self.pending_label.take(),
+        }
     }
 
     /// Answer the pending prompt with a point (or number, or keyword) that did
@@ -255,11 +273,33 @@ impl ToolRunner {
     /// question to answer, and starting one from a click is the acquisition
     /// loop's decision, not this one's.
     pub fn answer(&mut self, answer: &Answer, ctx: &mut ToolContext<'_>) -> Outcome {
+        self.answer_with_pick(answer, None, ctx)
+    }
+
+    /// [`ToolRunner::answer`], with the curve the click picked told to the
+    /// tool first (`TOOL-262`).
+    ///
+    /// The pick is `pointer.rs`'s read of the curve under the click and the
+    /// point on it, handed over exactly as the selection is at
+    /// [`ToolRunner::start`]: one pick, told to the tool before the answer it
+    /// belongs to resolves. `None` — the ordinary case, a typed point or a
+    /// tool with no pick — takes [`Tool::set_pick`]'s default no-op, so a
+    /// tool that has none to be told cannot tell the call happened.
+    pub fn answer_with_pick(
+        &mut self,
+        answer: &Answer,
+        pick: Option<(DrawnCurveId, glam::DVec3)>,
+        ctx: &mut ToolContext<'_>,
+    ) -> Outcome {
         if !self.is_running() {
             return Outcome {
                 reply: Reply::Noop,
                 commit: None,
+                contour_label: None,
             };
+        }
+        if let (Some(tool), Some((curve, at))) = (self.active.as_mut(), pick) {
+            tool.set_pick(curve, at);
         }
         if let Answer::Point(point) = answer {
             ctx.session.set_last_point(*point);
@@ -268,6 +308,7 @@ impl ToolRunner {
         Outcome {
             reply: Reply::Answered(answer.clone()),
             commit,
+            contour_label: self.pending_label.take(),
         }
     }
 
@@ -362,6 +403,21 @@ impl ToolRunner {
         if matches!(result, Ok(Effect::Context)) {
             if let Some(cplane) = tool.context() {
                 ctx.session.set_cplane(cplane);
+            }
+        }
+        // The label hand-off (`TOOL-262`): read the minted label out of a
+        // `ContourLabelTool` before the tool drops, the way `Tool::context` is
+        // read above. A downcast rather than a trait method, for the trait's
+        // own seam: a `label()` on `Tool` would be one more method every
+        // implementation ignores, and the contour label is the one kind of
+        // annotation a tool hands over today — the same argument
+        // [`Selection`]'s doc makes for one struct over a method per kind.
+        if matches!(result, Ok(Effect::Nothing)) {
+            if let Some(tool) = tool
+                .as_any()
+                .downcast_ref::<super::contour_label::ContourLabelTool>()
+            {
+                self.pending_label = tool.label().cloned();
             }
         }
         let reply = ended.cloned().unwrap_or_else(|| ctx.session.finish());

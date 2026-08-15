@@ -87,8 +87,8 @@ use aurora::command::history::{History, HistoryError};
 use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, CopyTool, Drape, Effect, ExtrudeCrv, Line, MoveTool, Offset,
-    Outcome, Polyline, Rectangle, Selection, ToolContext, ToolRunner,
+    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Drape, Effect, ExtrudeCrv, Line,
+    MoveTool, Offset, Outcome, Polyline, Rectangle, Selection, ToolContext, ToolRunner,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -200,6 +200,35 @@ struct TerrainScratch {
 thread_local! {
     /// The one running import's scratch — see [`TerrainScratch`].
     static TERRAIN_SCRATCH: std::cell::RefCell<Option<TerrainScratch>> = const { std::cell::RefCell::new(None) };
+
+    /// The contour a `ContourLabel` click picked, told to the tool on the way
+    /// to its answer (`TOOL-262`): the curve under the click and the point on
+    /// it. Written by `pointer.rs`'s click, read by [`App::answer`] as it
+    /// hands the answer over — the one turn the pick lives, so a pick from an
+    /// earlier command can never reach a later one.
+    ///
+    /// **A thread-local rather than an `App` field, for [`TerrainScratch`]'s
+    /// precedent one struct up:** `App` lives in `wasm_api/app.rs`, which this
+    /// row does not own, and the pick is state the command layer hands to its
+    /// tool — the same "state the command layer alone owns" shape
+    /// `TerrainScratch` is. Not in the session, for [`SiteScratch`]'s reason:
+    /// the session is the parser and the prompt, and a pick it was never
+    /// asked to remember is not its business.
+    static CONTOUR_PICK: std::cell::RefCell<Option<(DrawnCurveId, glam::DVec3)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Record the contour a click picked (`TOOL-262`). `pointer.rs` calls this as
+/// it answers a `ContourLabel` prompt; the pick lives the one turn to
+/// [`App::answer`], which hands it to the tool.
+pub(super) fn set_contour_pick(curve: DrawnCurveId, at: glam::DVec3) {
+    CONTOUR_PICK.with(|pick| *pick.borrow_mut() = Some((curve, at)));
+}
+
+/// Take the recorded contour pick, leaving none (`TOOL-262`). Read once, by
+/// [`App::answer`], so a pick cannot outlive the answer it was recorded for.
+fn take_contour_pick() -> Option<(DrawnCurveId, glam::DVec3)> {
+    CONTOUR_PICK.with(|pick| pick.borrow_mut().take())
 }
 
 /// What the app knew before an event reached the runner, and cannot work out
@@ -462,6 +491,11 @@ const FILL: &str = "Fill";
 /// resolution.
 const STRIDE: &str = "Stride";
 
+/// The contour label's colour (`TOOL-262`): the curve linework's own dark,
+/// so a label reads as part of the contour it names rather than as a
+/// selection or a preview. Opaque, for the same reason the curve colour is.
+const LABEL_COLOR: [f32; 4] = [0.10, 0.11, 0.13, 1.0];
+
 /// `ImportTerrain`'s tile option (`TOOL-149`): the tile size in metres,
 /// `Tile=2000` splitting the window into per-tile `Site` elements that
 /// share the document's one georef — LOD and culling act per tile, and an
@@ -593,6 +627,11 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // exactly why it owns this file. No alias: `Dr` resolves it by unique
         // prefix, and D12 makes the reservation the right way round.
         runner.register::<Drape>(&mut registry),
+        // `TOOL-262`'s `ContourLabel`: the pick that drives `TOOL-175`'s
+        // label producer — the tool is this row's, which is exactly why it
+        // owns this file. No alias: `ContourL` resolves it by unique prefix,
+        // and D12 makes the reservation the right way round.
+        runner.register::<ContourLabelTool>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");
@@ -786,6 +825,11 @@ impl App {
     pub(super) fn answer(&mut self, answer: &Answer) -> Option<String> {
         let before = self.before_command();
         let curves = self.selected_curve_ids();
+        // The contour a `ContourLabel` pick named (`TOOL-262`), recorded by
+        // `pointer.rs` on the way here and handed to the tool now — the same
+        // seam `set_selection` uses, one pick rather than a set, told before
+        // the answer so the run resolves the pick it is about to commit.
+        let contour_pick = take_contour_pick();
         let App {
             session,
             state,
@@ -794,8 +838,9 @@ impl App {
             features,
             ..
         } = self;
-        let outcome = runner.answer(
+        let outcome = runner.answer_with_pick(
             answer,
+            contour_pick,
             &mut ToolContext {
                 session,
                 state,
@@ -949,6 +994,24 @@ impl App {
         // runner takes its undo record on, and for the same reason.
         if matches!(outcome.commit, Some(Ok(Effect::Model))) {
             self.follow_the_model(before);
+        }
+
+        // The contour label hand-off (`TOOL-262`): a `ContourLabel` run reports
+        // `Effect::Nothing` — the model did not change — so no undo record is
+        // taken and `follow_the_model` does not run, but the label the run
+        // minted is still owed to the overlay. It is drawn into the model
+        // overlay now, so the text lands beside the contour the moment the
+        // pick commits.
+        if let Some(label) = outcome.contour_label {
+            let origin = self.meshes.origin();
+            aurora::geometry::draw::draw_contour_label(
+                &mut self.renderer.overlay_model,
+                origin,
+                label.at,
+                label.height,
+                &label.text,
+                LABEL_COLOR,
+            );
         }
 
         // Three states are distinguishable here and only one of them is ours: a

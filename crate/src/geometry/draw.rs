@@ -1400,6 +1400,48 @@ pub fn draw_contour_label(
     }
 }
 
+/// The label one `ContourLabel` run minted (`TOOL-262`): where it is drawn and
+/// what it says, carried from the tool that resolved the pick to the app's
+/// overlay and its report.
+///
+/// **A struct the tool hands over and nothing more** — it carries no document
+/// handle, because it is *drawn annotation*, minted fresh per run and never a
+/// saved entity (the brief: not a `DrawnCurve::Text` variant, not a document
+/// object). The document's undo ring therefore never sees it, which is `D48`'s
+/// rule read at the label: a label is not in the ring for the same reason the
+/// contour index settings are not in the ring as geometry — it is a view
+/// artefact of a pick, not model state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContourLabel {
+    /// Where the text's baseline starts, in model space — the picked point on
+    /// the contour. Kept in f64 model space (invariant 2); the render-origin
+    /// conversion happens at the draw, once.
+    pub at: DVec3,
+    /// The glyph-box height in metres.
+    pub height: f64,
+    /// The elevation, formatted in the document's display unit (digits, signs,
+    /// a point — exactly what the stroke face carries).
+    pub text: String,
+}
+
+/// The text one label prints: the level in the display unit, formatted the way
+/// `format_length` already formats a typed elevation (`commands.rs#fn
+/// format_length`), minus the unit suffix the stroke face cannot draw.
+///
+/// **Composed here rather than by the tool**, for the seam's own reason: the
+/// tool knows the level and the unit, and the *string* is the producer's
+/// contract — the face carries digits and signs and nothing else, so a label
+/// composed anywhere else could smuggle a character the face skips into the
+/// middle of a number. Three decimals, trailing zeros trimmed, is
+/// `format_length`'s rule and reads the same beside a typed `Level` answer.
+pub fn contour_label_format(level: f64, unit: crate::model::Unit) -> String {
+    let value = unit.convert_from_metres(level, 1);
+    // Negative zero reads as the datum, not a sign (`format_length`'s rule).
+    let value = if value == 0.0 { 0.0 } else { value };
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 /// The entry an [`ObjectId`] names, or `None` when the handle no longer names a
 /// drawn solid.
 ///
@@ -2835,6 +2877,27 @@ mod tests {
         for v in overlay.depth_tested() {
             assert!((f64::from(v.position[2]) - 5.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn a_label_text_is_the_level_in_the_display_unit() {
+        // The face carries digits and signs; the unit suffix is not drawable,
+        // so the text is the number alone, `format_length`'s decimals rule.
+        assert_eq!(
+            contour_label_format(125.0, crate::model::Unit::Metre),
+            "125"
+        );
+        assert_eq!(
+            contour_label_format(12.5, crate::model::Unit::Metre),
+            "12.5"
+        );
+        // A millimetre document reads the same elevation a typed length would.
+        assert_eq!(
+            contour_label_format(1.0, crate::model::Unit::Millimetre),
+            "1000"
+        );
+        // Negative zero is the datum, not a sign (`format_length`'s rule).
+        assert_eq!(contour_label_format(0.0, crate::model::Unit::Metre), "0");
     }
 
     #[test]

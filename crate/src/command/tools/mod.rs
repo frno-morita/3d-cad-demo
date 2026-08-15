@@ -64,6 +64,7 @@
 
 pub mod boxes;
 pub mod circle;
+pub mod contour_label;
 pub mod cplane;
 pub mod drape;
 pub mod extrude_crv;
@@ -77,6 +78,7 @@ pub mod transform;
 
 pub use boxes::BoxTool;
 pub use circle::Circle;
+pub use contour_label::ContourLabelTool;
 pub use cplane::CPlaneTool;
 pub use drape::Drape;
 pub use extrude_crv::ExtrudeCrv;
@@ -166,7 +168,7 @@ impl Selection<'_> {
 /// `Box<dyn Tool>` stays printable; every other state machine in this crate
 /// derives it, and a test that cannot print the machine it is driving is a test
 /// that reports "assertion failed" and nothing else.
-pub trait Tool: fmt::Debug {
+pub trait Tool: fmt::Debug + AsAny {
     /// The command this tool answers to: its name, aliases and option names.
     ///
     /// Taken without an instance so that
@@ -239,6 +241,26 @@ pub trait Tool: fmt::Debug {
         let _ = selection;
     }
 
+    /// Take the curve a click picked, told rather than asked. Task `TOOL-262`.
+    ///
+    /// [`Selection`] carries what was selected when the run *started*; this
+    /// carries what the user pointed at to *answer* the run — the curve under
+    /// the click and the point on it. The runner calls it on the way to
+    /// [`Tool::advance`], for the same reason it calls `set_selection` before
+    /// `begin`: the pick is an input the tool resolves, not an answer it
+    /// asked for. The id is a handle — generational (invariant 7) — so a tool
+    /// that keeps it until commit resolves it against the document then, and
+    /// refuses if the curve died in between.
+    ///
+    /// Defaults to doing nothing: every tool but `ContourLabelTool` answers
+    /// from points and has no pick to be told about. The default is the
+    /// hazard `set_selection` names — a runner path that forgot this call
+    /// would read as "no contour picked" and refuse silently — so it is a
+    /// separate hook rather than a second read of [`Selection`].
+    fn set_pick(&mut self, curve: DrawnCurveId, at: glam::DVec3) {
+        let _ = (curve, at);
+    }
+
     /// Take the drawing context this run starts in: the session's active
     /// construction plane. Task `5.1`.
     ///
@@ -289,6 +311,28 @@ pub trait Tool: fmt::Debug {
     ///
     /// The return value drives undo: see [`Effect`].
     fn commit(&mut self, workspace: &mut Workspace<'_>) -> Result<Effect, ToolError>;
+}
+
+/// The downcast the runner's one hand-off needs (`TOOL-262`).
+///
+/// `Box<dyn Tool>` is not `Box<dyn Any>`, and `Tool` is not `'static`-bound —
+/// but the runner registers a tool only as `Tool + Default + 'static`, so
+/// every tool it drives can be viewed as [`std::any::Any`]. This is the seam
+/// that view goes through: a blanket impl for every `'static` `Tool`, so no
+/// implementor writes a line, and the runner's `commit` reads one run's own
+/// label out before the tool drops — the same hand-off [`Tool::context`]
+/// makes for `Effect::Context`. A `label()` method on the trait would be one
+/// more hook every implementation ignores, which is exactly the shape
+/// [`Selection`]'s one-struct argument exists to refuse.
+pub trait AsAny {
+    /// The tool as [`std::any::Any`].
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+impl<T: Tool + 'static> AsAny for T {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 /// What a tool wants next.
@@ -594,6 +638,23 @@ pub enum ToolError {
     /// fine, there is simply no Site carrying a heightfield yet. The
     /// sentence says what does it: import the terrain first.
     NoTerrain,
+    /// A typed point answered the contour-label pick, naming no contour.
+    /// Task `TOOL-262`.
+    ///
+    /// A label is placed *on* the contour it reads, which a click names and a
+    /// typed `5,5` cannot — so the refusal asks for the click rather than
+    /// anchoring to nothing. Distinct from
+    /// [`SelectedCurveGone`](ToolError::SelectedCurveGone): nothing was ever
+    /// picked, where that one names a pick that died.
+    NoContourPicked,
+    /// The picked curve is not a contour. Task `TOOL-262`.
+    ///
+    /// A contour is a level-constant chain parented to a Site — `TOOL-142`
+    /// mints it. A free-standing polyline, even a level one, is a drawn line,
+    /// and labelling it an elevation is the silent wrongness this refusal
+    /// stops being; a chain that is not level-constant is not one contour
+    /// whatever it hangs off.
+    NotAContour,
 }
 
 impl fmt::Display for ToolError {
@@ -701,6 +762,15 @@ impl fmt::Display for ToolError {
             Self::NoTerrain => write!(
                 f,
                 "there is no terrain to drape onto; import one with ImportTerrain first"
+            ),
+            Self::NoContourPicked => write!(
+                f,
+                "a contour label is placed on the contour it reads: click one — a typed point \
+                 names no contour"
+            ),
+            Self::NotAContour => write!(
+                f,
+                "the picked curve is not a contour — a contour is one level, parented to a Site"
             ),
         }
     }

@@ -1,4 +1,4 @@
-### TOOL-262 -- ContourLabel command: pick a contour polyline, mint its elevation as a stroke-text label beside it in plan — wires TOOL-175's draw_contour_label producer to a tool; reads the level off the chain via ContourChain::level, places at the picked point
+### TOOL-262 -- ContourLabel command: pick a contour polyline, mint its elevation as a stroke-text label beside it in plan — wires TOOL-175's draw_contour_label producer to a tool; reads the level off the chain via ContourChain::level, places at the picked point ... done 2026-08-15
 
 Filed by bowshock.20260815-110537-0d2 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

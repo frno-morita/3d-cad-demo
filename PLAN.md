@@ -2948,6 +2948,34 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       writer test retired as v1's was by v2. Suite: 1950 tests pass, 2
       ignored.
 
+- [x] `TOOL-262` — the `ContourLabel` command: pick a contour polyline, mint
+      its elevation as stroke text beside it in plan. **Done 2026-08-15**
+      (`kimik3.20260815-120159-2c1`). `TOOL-175` shipped the label producer
+      (`draw_contour_label`) but nothing called it; this wires the pick. The
+      new `ContourLabelTool` (`crate/src/command/tools/contour_label.rs`)
+      asks one point, and the pick hands it the contour: `pointer.rs`'s click
+      records the curve under the click and the on-curve point into a
+      thread-local, which `App::answer` hands the tool through a new
+      `Tool::set_pick` hook + `ToolRunner::answer_with_pick` — the same
+      told-not-asked seam as `set_selection`. The level is read off the
+      chain's corners (`contour.rs`'s one-chain-one-level seam), never
+      re-marched; a contour is gated as level-constant AND Site-parented
+      (`draw_curves`'s own parentage read), so a free-standing level line or
+      a ramp refuses with a sentence, as does a typed point (which names no
+      curve). The label is a `ContourLabel` struct (draw.rs), formatted by
+      `contour_label_format` in the display unit minus the unit suffix the
+      stroke face cannot draw, carried out of the committing tool via an
+      `AsAny` downcast into `Outcome::contour_label` — the same hand-off
+      `Tool::context` makes for `Effect::Context`. It reports
+      `Effect::Nothing` (annotation, not model state, D48), and `settle`
+      draws it into the model overlay. Tests: a picked contour labels at the
+      anchor with the level off the chain; the level is read off the seam,
+      not recomputed; non-contour and typed-point refusals name their cause;
+      a contour gone by commit reads as `SelectedCurveGone`. Named seam left:
+      the label persists until the next model-half overlay rebuild (a
+      selection change), because the persistent producer belongs in
+      `wasm_api/draw.rs`, which this row does not own.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

@@ -273,6 +273,22 @@ impl App {
             // running tool is about to operate on — so it does nothing at all.
             _ => return None,
         }
+        // The contour a `ContourLabel` pick names (`TOOL-262`): the curve
+        // under the click and the point on it, recorded for `App::answer` to
+        // hand the tool. Read at the one moment the curve is under the
+        // pointer — a click that names no curve records none, and the tool's
+        // own refusal says what that means. Only while that command is asking:
+        // every other point prompt has no pick to record.
+        let is_contour_label = self
+            .session
+            .active_command()
+            .and_then(|id| self.session.registry().get(id))
+            .is_some_and(|spec| spec.name() == "ContourLabel");
+        if is_contour_label {
+            if let Some(hit) = self.curve_at(x_px, y_px) {
+                super::commands::set_contour_pick(hit.curve(), hit.point());
+            }
+        }
         // Re-acquired here rather than read out of `self.preview`: a click may
         // arrive with no pointer move before it — a stylus tap, or a pointer
         // that entered the canvas already down — and answering with a stale
