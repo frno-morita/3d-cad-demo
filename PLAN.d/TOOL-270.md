@@ -1,4 +1,4 @@
-### TOOL-270 -- A ContourLabel option that fails to parse (Height=tall) is a console log::warn, not a user-facing sentence: ToolError lives in command/tools/mod.rs, which no tool row owns, so a tool cannot compose a refusal in its own terms. Add a generic BadOption{key,typed} ToolError variant so any tool's set_option can refuse audibly
+### TOOL-270 -- A ContourLabel option that fails to parse (Height=tall) is a console log::warn, not a user-facing sentence: ToolError lives in command/tools/mod.rs, which no tool row owns, so a tool cannot compose a refusal in its own terms. Add a generic BadOption{key,typed} ToolError variant so any tool's set_option can refuse audibly … done 2026-08-15
 
 Filed by parhelion.20260815-123526-7f1 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

@@ -655,6 +655,25 @@ pub enum ToolError {
     /// stops being; a chain that is not level-constant is not one contour
     /// whatever it hangs off.
     NotAContour,
+    /// An option's value failed to parse. Task `TOOL-270`.
+    ///
+    /// Generic rather than per-option — one shape any tool's `set_option`
+    /// refuses with, so the enum does not grow a variant per option
+    /// (`Offset`'s `Distance=`, a Phase 3 keyword argument). The refusal is
+    /// composed at the capture and carried to `commit`, which returns it
+    /// instead of minting, so the sentence reaches the user the way every
+    /// other refusal does — rather than the value being silently dropped
+    /// with a console `log::warn`, which is the surface `TOOL-264` had to
+    /// accept while this enum was no tool row's to extend.
+    BadOption {
+        /// The option's canonical name, quoted as `key=` reads.
+        key: &'static str,
+        /// What the value was supposed to be ("a length", "a whole-number
+        /// count").
+        expects: &'static str,
+        /// The value that failed to parse, quoted back.
+        typed: String,
+    },
 }
 
 impl fmt::Display for ToolError {
@@ -772,6 +791,13 @@ impl fmt::Display for ToolError {
                 f,
                 "the picked curve is not a contour — a contour is one level, parented to a Site"
             ),
+            Self::BadOption {
+                key,
+                expects,
+                typed,
+            } => {
+                write!(f, "{key}= expects {expects}, got `{typed}`")
+            }
         }
     }
 }

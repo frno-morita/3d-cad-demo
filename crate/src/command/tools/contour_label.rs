@@ -74,17 +74,54 @@ pub struct ContourLabelTool {
     anchor: Option<glam::DVec3>,
     /// The label, once `commit` resolves it. `None` until it does.
     label: Option<ContourLabel>,
-    /// The `Height=` magnitude as typed, in the display unit (`TOOL-264`).
-    /// Parsed at `set_option`, where a value that is not a number is dropped
-    /// with a log line — leaving the document's style untouched — rather
-    /// than carried to a refusal the run cannot report in its own terms (see
-    /// `set_option`). Converted to metres at commit, which is where the
-    /// document declaring the unit is readable.
-    height: Option<f64>,
-    /// The `Decimals=` count as typed (`TOOL-264`), the same shape: a count
-    /// that does not parse is dropped with a log line, and a bare `Decimals=`
-    /// sets nothing.
-    decimals: Option<u8>,
+    /// The `Height=` magnitude as captured, in the display unit (`TOOL-264`).
+    /// Parsed at `set_option`, where a value that is not a number composes
+    /// the refusal the run returns at commit (`TOOL-270` — a `log::warn` was
+    /// the loudest surface this row could write before the variant existed).
+    /// Converted to metres at commit, which is where the document declaring
+    /// the unit is readable. A bare `Height=` sets nothing.
+    height: Option<OptionCapture<f64>>,
+    /// The `Decimals=` count as captured (`TOOL-264`), the same shape: a
+    /// count that does not parse composes the refusal, and a bare
+    /// `Decimals=` sets nothing.
+    decimals: Option<OptionCapture<u8>>,
+}
+
+/// What one `set_option` call recorded (`TOOL-270`): the parsed value, or
+/// the refusal the run composes for a value that would not parse.
+///
+/// Carried rather than dropped so the sentence travels with the run to
+/// `commit` — `set_option`'s signature does not return an error (a capture
+/// is a recording, not a refusal: the run that mistypes an option may still
+/// have its pick to answer, and the answer to the run is the refusal at the
+/// point the run would act). The value half keeps the parse *as typed* (the
+/// height is a display-unit magnitude, converted at commit where the unit is
+/// readable), so a good option costs exactly what the drop did.
+#[derive(Clone, Debug, PartialEq)]
+enum OptionCapture<T> {
+    /// The value parsed.
+    Value(T),
+    /// The value did not parse; the refusal the run returns at commit.
+    Refusal(ToolError),
+}
+
+impl<T> OptionCapture<T> {
+    /// The capture of one option's parse: `Value` on success, `Refusal` with
+    /// the [`ToolError::BadOption`] sentence on failure. `None` (a bare
+    /// `Key=`) composes no capture at all — the caller's `Option` layer.
+    fn parse(key: &'static str, expects: &'static str, typed: &str) -> Self
+    where
+        T: std::str::FromStr,
+    {
+        match typed.parse::<T>() {
+            Ok(value) => Self::Value(value),
+            Err(_) => Self::Refusal(ToolError::BadOption {
+                key,
+                expects,
+                typed: typed.to_string(),
+            }),
+        }
+    }
 }
 
 impl ContourLabelTool {
@@ -141,14 +178,12 @@ impl Tool for ContourLabelTool {
     /// at, written to the document at commit.
     ///
     /// A value that is not a number (the height) or not a whole-number count
-    /// (the decimals) is **dropped with a log line**, leaving the document's
-    /// style untouched, rather than carried to commit: this run's error
-    /// surface is [`ToolError`], which lives in a file this row does not own,
-    /// so the refusal it would compose there cannot be written in this
-    /// command's own terms. Dropping is the honest no-op the recording is —
-    /// the label that mints mints at the style the document already held,
-    /// which is the style it would have drawn at had the option never been
-    /// typed.
+    /// (the decimals) composes a [`ToolError::BadOption`] the capture carries
+    /// to commit (`TOOL-270`), where the run refuses with the typed text
+    /// quoted — leaving the document's style untouched. `TOOL-264`'s surface
+    /// was a console `log::warn`, the loudest sentence this row could write
+    /// while the error enum was no tool row's to extend; the variant makes
+    /// the refusal one the user reads.
     ///
     /// The height is kept **as the typed magnitude**, converted against the
     /// display unit at commit: `set_option` holds no document, and the unit
@@ -157,35 +192,13 @@ impl Tool for ContourLabelTool {
     /// level read in `commit` rather than in `advance`.
     fn set_option(&mut self, key: &str, value: Option<&str>) {
         if key.eq_ignore_ascii_case(Self::HEIGHT) {
-            self.height = value.and_then(|typed| {
-                let typed = typed.trim();
-                match typed.parse::<f64>() {
-                    Ok(magnitude) => Some(magnitude),
-                    Err(_) => {
-                        log::warn!(
-                            "aurora: {}= expects a length, got `{typed}` — the option set nothing",
-                            Self::HEIGHT
-                        );
-                        None
-                    }
-                }
-            });
+            self.height =
+                value.map(|typed| OptionCapture::parse(Self::HEIGHT, "a length", typed.trim()));
             return;
         }
         if key.eq_ignore_ascii_case(Self::DECIMALS) {
-            self.decimals = value.and_then(|typed| {
-                let typed = typed.trim();
-                match typed.parse::<u8>() {
-                    Ok(count) => Some(count),
-                    Err(_) => {
-                        log::warn!(
-                            "aurora: {}= expects a whole-number count, got `{typed}` — \
-                             the option set nothing",
-                            Self::DECIMALS
-                        );
-                        None
-                    }
-                }
+            self.decimals = value.map(|typed| {
+                OptionCapture::parse(Self::DECIMALS, "a whole-number count", typed.trim())
             });
         }
     }
@@ -194,6 +207,19 @@ impl Tool for ContourLabelTool {
     /// readable from `advance`, and the level read is a document read, so the
     /// refusal names the live state rather than the pick's memory of it.
     fn commit(&mut self, workspace: &mut Workspace<'_>) -> Result<Effect, ToolError> {
+        // An option whose value would not parse refuses the run with the
+        // typed text quoted, and no label mints (`TOOL-270`): the sentence is
+        // composed at the capture and carried here, the way every refusal
+        // reaches the user — rather than the value being silently ignored,
+        // which is `TOOL-264`'s `log::warn` half. A bad option is not the
+        // run's data the way the pick is, so the gate reads the capture, not
+        // the document.
+        if let Some(OptionCapture::Refusal(error)) = &self.height {
+            return Err(error.clone());
+        }
+        if let Some(OptionCapture::Refusal(error)) = &self.decimals {
+            return Err(error.clone());
+        }
         // A typed point names no curve, and a label cannot be placed on a
         // contour nobody pointed at — refused with the sentence that says so,
         // not silently anchored to nothing.
@@ -228,20 +254,19 @@ impl Tool for ContourLabelTool {
         // undo restores the style with the pick that wrote it.
         let unit = document.display_unit();
         let (mut height, mut decimals) = document.contour_label_style();
-        if let Some(magnitude) = self.height {
+        if let Some(OptionCapture::Value(magnitude)) = self.height {
             height = unit.convert_to_metres(magnitude, 1);
         }
-        if let Some(count) = self.decimals {
+        if let Some(OptionCapture::Value(count)) = self.decimals {
             decimals = count;
         }
         let styled = if self.height.is_some() || self.decimals.is_some() {
-            // `set_option` dropped a non-number, so what is left to refuse is
-            // a magnitude whose conversion overflows — metres are finite at
-            // any scale anyone models at (D8 bounds ~1e4 m), but a display
-            // unit of millimetres against a typed 1e300 mm is not. The door
-            // refusing leaves the document's style untouched and the label
-            // minting at the style that was there — the same no-op the
-            // `set_option` drop composes, one seam down.
+            // The refusal gate above took the non-number, so what is left to
+            // refuse here is a magnitude whose conversion overflows — metres
+            // are finite at any scale anyone models at (D8 bounds ~1e4 m),
+            // but a display unit of millimetres against a typed 1e300 mm is
+            // not. The door refusing leaves the document's style untouched
+            // and the label minting at the style that was there.
             workspace
                 .state
                 .document
@@ -451,12 +476,11 @@ mod tests {
         );
     }
 
-    /// An option that is not a number sets nothing: the document's style is
-    /// untouched and the label mints at it — the no-op `set_option`'s drop
-    /// composes, with the refusal a log line rather than a sentence the
-    /// command cannot write in its own terms (`ToolError` is not this row's).
+    /// An option that is not a number refuses the run with the typed text
+    /// quoted, mints no label, and leaves the document's style untouched
+    /// (`TOOL-270`'s done) — the sentence `TOOL-264` could only log.
     #[test]
-    fn an_option_that_is_not_a_number_sets_nothing() {
+    fn an_option_that_is_not_a_number_refuses_the_run() {
         let mut bench = Bench::default();
         let contour = bench.contour_at(5.0);
         let anchor = DVec3::new(2.0, 0.0, 5.0);
@@ -464,17 +488,40 @@ mod tests {
         tool.set_pick(contour, anchor);
         let _ = tool.begin();
         tool.set_option("Height", Some("tall"));
+        let _ = tool.advance(&Answer::Point(anchor));
+        let error = tool
+            .commit(&mut bench.workspace())
+            .expect_err("a non-number height refuses");
+        assert_eq!(
+            error.to_string(),
+            "Height= expects a length, got `tall`",
+            "the refusal quotes what was typed"
+        );
+        assert!(tool.label().is_none(), "no label mints off a refused run");
+        assert_eq!(
+            bench.state.document.contour_label_style(),
+            Document::DEFAULT_CONTOUR_LABEL_STYLE,
+            "the document's style is untouched"
+        );
+
+        // The decimals half, the same shape.
+        let mut tool = ContourLabelTool::default();
+        tool.set_pick(contour, anchor);
+        let _ = tool.begin();
         tool.set_option("Decimals", Some("few"));
         let _ = tool.advance(&Answer::Point(anchor));
-        let effect = tool.commit(&mut bench.workspace()).expect("labels");
-        assert_eq!(effect, Effect::Nothing, "nothing set, nothing recorded");
+        let error = tool
+            .commit(&mut bench.workspace())
+            .expect_err("a non-number count refuses");
+        assert_eq!(
+            error.to_string(),
+            "Decimals= expects a whole-number count, got `few`"
+        );
+        assert!(tool.label().is_none());
         assert_eq!(
             bench.state.document.contour_label_style(),
             Document::DEFAULT_CONTOUR_LABEL_STYLE
         );
-        let label = tool.label().expect("a label still mints");
-        assert_eq!(label.height, 0.5);
-        assert_eq!(label.text, "5");
     }
 
     /// A run that sets no option keeps the document's style as it found it —
