@@ -1,0 +1,1 @@
+TOOL-282	35	TOOL-281,TOOL-228	crate/tests/registry_reachability.rs	Derive the alias gate's tool_specs() from implemented_tools instead of a hand-maintained vec (it silently went stale by 5 tools behind the boundary; the gate's registry was a subset and a pin failed red on the subset, not the promise) -- or assert the copy against implemented_tools so drift fails loud

@@ -376,6 +376,9 @@ impl Registry {
             ("uni", "Units", Prefix),
             ("dr", "Drape", Prefix),
             ("contourl", "ContourLabel", Prefix),
+            // TOOL-218 shipped `Distance` prefix-only; `di` is its Rhino
+            // form, pinned here so a future `Di...` command steals it red.
+            ("di", "Distance", Prefix),
             // `ex` withdrawn: `extr` is the taught ExtrudeCrv form.
             ("extr", "ExtrudeCrv", Prefix),
         ]

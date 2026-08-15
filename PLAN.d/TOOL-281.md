@@ -1,4 +1,4 @@
-### TOOL-281 -- Pin the di -> Distance unique prefix in Registry::alias_plan (TOOL-218 left it: registry.rs was not its file). One Prefix row + the gate asserts it; today di resolves Distance by unique prefix and a future D-word command steals it silently (D12).
+### TOOL-281 -- Pin the di -> Distance unique prefix in Registry::alias_plan (TOOL-218 left it: registry.rs was not its file). One Prefix row + the gate asserts it; today di resolves Distance by unique prefix and a future D-word command steals it silently (D12). ... done 2026-08-15
 
 Filed by equinox.20260815-203140-10f on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

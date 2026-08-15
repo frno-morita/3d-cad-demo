@@ -96,8 +96,8 @@ use std::path::{Path, PathBuf};
 
 use aurora::command::registry::{AliasPromise, CommandSpec, Registry, Resolution};
 use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Drape, ExtrudeCrv, Line, MoveTool,
-    Offset, Polyline, Rectangle, Tool,
+    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Distance, Door, Drape, ExtrudeCrv,
+    LevelTool, Line, MoveTool, Offset, Polyline, Rectangle, Tool, WallTool, Window,
 };
 
 /// Resolved at RUNTIME, never baked at compile time (D75). The workspaces
@@ -2001,6 +2001,14 @@ fn the_wasm_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
 /// `command_registry` inserts for the drawing commands. Order matches the
 /// boundary's, but only so a duplicate-report reads the same; the assertions
 /// below do not depend on it.
+///
+/// **A hand-maintained copy, and the alias gate resolves against exactly
+/// this**: a tool registered in the boundary but absent here silently shrinks
+/// the registry every alias/prefix promise is checked against (measured
+/// 2026-08-15: `WallTool`..`Distance` landed after TOOL-212 wrote this vec,
+/// and a `di` → `Distance` pin failed red on *their* absence, not on its own
+/// resolution). A new tool's row appends its `spec()` here — one line, in the
+/// boundary's order — the same edit it makes in `command_registry`.
 fn tool_specs() -> Vec<CommandSpec> {
     vec![
         Line::spec(),
@@ -2015,6 +2023,11 @@ fn tool_specs() -> Vec<CommandSpec> {
         Offset::spec(),
         Drape::spec(),
         ContourLabelTool::spec(),
+        WallTool::spec(),
+        Door::spec(),
+        Window::spec(),
+        LevelTool::spec(),
+        Distance::spec(),
     ]
 }
 
