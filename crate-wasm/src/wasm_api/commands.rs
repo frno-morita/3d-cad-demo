@@ -1774,11 +1774,12 @@ impl App {
         };
         self.state.document.add_section(&typed, frame);
         self.history.push(&self.state);
-        // The report says what the next DXF will draw: the cut, and where it
-        // sits — a section that landed is visible nowhere else until then.
+        // The report says where the cut landed and where it is seen: the
+        // panel lists it from the next model change (`TOOL-209`), and the
+        // next DXF export draws it on its own layer.
         let origin = frame.origin();
         Some(format!(
-            "section `{typed}` stored — cut at ({:.3}, {:.3}, {:.3}), drawn on its own layer by the next DXF export",
+            "section `{typed}` stored — cut at ({:.3}, {:.3}, {:.3}), listed in the Sections panel and drawn on its own layer by the next DXF export",
             origin.x, origin.y, origin.z
         ))
     }

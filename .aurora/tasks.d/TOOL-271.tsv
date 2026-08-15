@@ -1,0 +1,1 @@
+TOOL-271	21	TOOL-209	crate-wasm/src/wasm_api/commands.rs	Section command's success message still says a stored cut "is visible nowhere else until" DXF export -- stale since TOOL-209's ObjectPanel listing; reword it to point at the panel (one sentence, commands.rs perform_section)
