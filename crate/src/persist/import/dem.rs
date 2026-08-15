@@ -2037,6 +2037,67 @@ mod tests {
         assert_eq!(north, 50_009.0);
     }
 
+    #[test]
+    fn a_16km_window_at_the_band_edge_refuses_its_far_corner_at_2_6e4() {
+        // TOOL-198, the 2026-08-14 math committee's numerics seat: the tile a
+        // Stockholm-site import actually wants — 8192 × 8192 at 2 m postings,
+        // 16384 m on a side — with its SW corner placed exactly on the
+        // model-domain edge. The far corner then sits at 10000 + 16384 =
+        // 26384 m ≈ 2.6e4 m, past D8's band where f64's resolution climbs
+        // toward 4e-12 m and the documented five-order margin under
+        // `linear()` (kernel/tol.rs) narrows. The refusal must read the
+        // window's EDGES — the straddle test above pins the rule on a 12 m
+        // tile; this pins it at the size where acceptance would matter.
+        let text = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 8192\n\
+                    1 2\n3 4\n";
+        let grid = parse(text);
+        assert_eq!(grid.dimensions(), (2, 2));
+        assert_eq!(grid.header().extent_ne(), DVec2::new(16384.0, 16384.0));
+
+        // SW corner exactly ON the west/south band edge: the near corner is
+        // inside, but the far corner sits at ~2.6e4 m, and the refusal names
+        // the whole span — the window, not its corner, is what must fit.
+        let err = grid
+            .resolve_model_origin(Some(DVec2::new(-1e4, -1e4)))
+            .unwrap_err();
+        let DemImportError::OutsideModelDomain {
+            west,
+            south,
+            east,
+            north,
+        } = err
+        else {
+            panic!("the far corner is past the band: {err:?}");
+        };
+        assert_eq!((west, south), (10000.0, 10000.0));
+        assert_eq!((east, north), (26384.0, 26384.0));
+
+        // A SMALL window at the same placement passes — so the pin is the
+        // window's span, not a refusal of the edge itself. (This one is the
+        // ungeoreferenced arm: the origin re-anchors to the window's own SW
+        // corner, and the whole window sits at the model origin.)
+        let small = parse("ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 6\n1 2\n3 4\n");
+        let origin = small
+            .resolve_model_origin(None)
+            .expect("a 12 m window re-anchored to its own corner lands at the origin");
+        assert_eq!(origin, DVec2::ZERO);
+
+        // NE corner exactly ON +1e4 is inside — the SW corner then sits at
+        // −6384 m, within the band. (16384 − 6384 = 10000, so the whole
+        // span is [−6384, +10000].)
+        grid.resolve_model_origin(Some(DVec2::new(6384.0, 6384.0)))
+            .expect("the NE corner sits exactly on the band edge, which is inside");
+        // One metre further, the NE corner is at 10001 m — past the band,
+        // and the refusal names it. (16384 − 6383 = 10001.)
+        let err = grid
+            .resolve_model_origin(Some(DVec2::new(6383.0, 6383.0)))
+            .unwrap_err();
+        let DemImportError::OutsideModelDomain { east, north, .. } = err else {
+            panic!("one metre past the band edge is past it: {err:?}");
+        };
+        assert_eq!((east, north), (10001.0, 10001.0));
+    }
+
     // ── Windows ─────────────────────────────────────────────────────────
 
     #[test]
