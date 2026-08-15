@@ -249,6 +249,27 @@ impl TriangleHit {
             front_facing: self.front_facing != flip_facing,
         }
     }
+
+    /// The same hit at a different `t`, facing unchanged — the rescale the
+    /// grid pick walk (`TOOL-226`, `ray_heightfield_grid`) needs when its
+    /// local ray advances one grid metre per unit `t` but the caller ranks
+    /// in model metres. The facing does not flip: a heightfield's object
+    /// placement is never a mirror (the kernel's own
+    /// `Heightfield::try_transform_grid` refuses one), so there is no
+    /// orientation to re-derive — unlike [`remapped`], which serves the
+    /// general affine placement of a flat mesh.
+    ///
+    /// Pub for the scene adapter, which is the walk's only caller; the
+    /// barycentric coordinates are affine invariants, exactly as
+    /// [`remapped`] states, so they carry through untouched.
+    pub const fn remapped_for_grid(self, t: f64) -> Self {
+        Self {
+            t,
+            u: self.u,
+            v: self.v,
+            front_facing: self.front_facing,
+        }
+    }
 }
 
 /// Möller–Trumbore ray/triangle intersection.
@@ -888,6 +909,28 @@ impl PickMesh {
     }
 }
 
+/// The grid half of a heightfield mesh's pick geometry (`TOOL-226`): the
+/// [`Heightfield`] itself (cloned — its elevation buffer is `Arc`-shared
+/// with the topology's, so this is a pointer and two counters, never a
+/// grid copy), the display stride the uploaded mesh was built at, and the
+/// face's winding flag.
+///
+/// A `GpuMesh` over a heightfield shell carries **this instead of** a
+/// [`PickMesh`]: the DDA walk ([`ray_heightfield_grid`]) reads the kept
+/// samples straight off the grid, so the f64 triangle soup (24·V + 12·T
+/// over the kept walk — ~8 GB at 8192² stride 1) and its
+/// [`PickBoundsCache`] are never built. The patch set the walk tests is
+/// the one on screen by construction: the stride is the upload's own.
+#[derive(Clone, Debug)]
+pub struct GridPick {
+    /// The grid, sharing its elevation buffer with the topology's.
+    pub grid: crate::kernel::topo::Heightfield,
+    /// The display stride the upload walked (`DisplayStride::get`).
+    pub stride: usize,
+    /// The face's reversed flag — the winding the uploaded mesh draws.
+    pub flipped: bool,
+}
+
 /// Where a ray met a mesh: the [`TriangleHit`], plus which triangle it was.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MeshHit {
@@ -919,6 +962,21 @@ pub struct ObjectHit {
 }
 
 impl ObjectHit {
+    /// A hit on `object` at `triangle` with intersection `hit` — the
+    /// constructor the scene's grid-pick walk (`TOOL-226`) needs: it ranks
+    /// a [`MeshHit`] it derived itself (off the grid, in model space)
+    /// against the flat walk's answer, so it builds the `ObjectHit` rather
+    /// than receiving one from [`raycast`]. The fields stay private for
+    /// every other caller, which is what keeps the type free to grow a
+    /// field without a break at construction sites.
+    pub const fn new(object: ObjectId, triangle: usize, hit: TriangleHit) -> Self {
+        Self {
+            object,
+            triangle,
+            hit,
+        }
+    }
+
     /// The object that was hit, by generational handle (invariant 7). It names
     /// the same object after any *other* object is removed, which a position in
     /// a draw walk would not.
@@ -1427,6 +1485,367 @@ where
         triangle: hit.triangle,
         hit: hit.hit.remapped(hit.hit.t() * scale, determinant < 0.0),
     })
+}
+
+/// Nearest patch of a strided heightfield **grid** along `ray`, in model
+/// space (`TOOL-226`) — the grid-indexed pick that retires the retained
+/// triangle soup for `Surface::Heightfield` shells.
+///
+/// The display's strided mesh is a regular walk over kept samples; a grid
+/// already knows the cell under an `(x, y)`, so a pick ray is walked
+/// **cell by cell in plan** (a 2D DDA over the kept walk's cells) and each
+/// crossed cell's two triangles are tested with [`ray_triangle`] — the same
+/// triangles, built from the same four corner positions, in the same order,
+/// under the same running `nearest` bound the [`ray_mesh`] walk maintains.
+/// The answer is therefore **bit-identical to the triangle walk over
+/// [`PickMesh::from_grid`]**, ties included, and the cost is O(cells the ray
+/// crosses) instead of O(cells in the grid): at terrain scale the f64
+/// `PickMesh` copy (~8 GB at 8192² stride 1) and its 48 B/triangle
+/// [`PickBoundsCache`] are never built at all.
+///
+/// # Model space, and why
+///
+/// The ray arrives in **model space** (the camera's own space), and the
+/// corners are [`Heightfield::world_sample`]s — model-space f64, never
+/// narrowed through the render origin. A retained `PickMesh` cannot offer
+/// that: it lives in render space beside the vertex buffer it copies, so
+/// the scene's raycast must convert the ray in. The grid walk tests the
+/// same bilinear patches either way — the render mapping is a translation,
+/// which leaves [`ray_triangle`]'s barycentric answer invariant to f64
+/// rounding — so the hit the caller refines through
+/// `Heightfield::search_nearest_parameter` (the TOOL-185 contract) is the
+/// same point the strided walk would have reported, at full f64 accuracy.
+///
+/// # The walk
+///
+/// Amanatides–Woo over the kept cells, in grid space: the ray's plan
+/// position advances one cell per step, and each entered cell's two
+/// triangles are tested before the next cell is admitted. Entry order is
+/// front to back, so the walk can stop at the first cell whose **entry
+/// distance** is already past the best hit — the pruning [`ray_aabb`]
+/// documents, one level down, with the cell's own plan rectangle as the
+/// slab. A cell crossed earlier than a found hit cannot hold a nearer one
+/// (a hit in it would have been found when it was entered), so the stop is
+/// exact, never a heuristic.
+///
+/// Within a cell the two triangles are emitted in [`PickMesh::from_grid`]'s
+/// own order and winding — `(a, b, c)` then `(a, c, d)` forward, mirrored
+/// under `flipped` — over the four kept corners the walk slot names, so the
+/// per-cell sequence the DDA tests is the sequence the flat walk's source
+/// order produces, and a seam tie resolves to the same triangle both ways.
+///
+/// `None` for a ray whose plan track misses the grid entirely, a grid whose
+/// kept walk is degenerate (one kept sample on a side), or no hit — the
+/// same `None` [`ray_mesh`] would return, so the caller's fallback (the
+/// triangle walk for a non-heightfield mesh) needs no distinguishing.
+///
+/// `stride` is the display stride the uploaded mesh was built at
+/// ([`crate::kernel::tess::DisplayStride`]'s `get`), **not** a
+/// re-derivation: the walk must test the patches on screen, and the caller
+/// — the scene, which chose the stride — is the only place that knows it.
+pub fn ray_heightfield_grid(
+    ray: &Ray,
+    grid: &crate::kernel::topo::Heightfield,
+    stride: usize,
+    flipped: bool,
+    tol: &Tolerance,
+) -> Option<MeshHit> {
+    let stride = stride.max(1);
+    let (kept_i, kept_j) = grid.sample_indices(stride);
+    let (kw, kh) = (kept_i.len(), kept_j.len());
+    if kw < 2 || kh < 2 {
+        return None;
+    }
+    let (dx, dy) = grid.spacing();
+    let origin = grid.origin();
+
+    // The walk runs in grid space: `gx` counts kept-cell columns across,
+    // `gy` kept-cell rows up — so kept cell `(ci, cj)` spans
+    // `gx ∈ [ci, ci+1]` exactly. Positions on the ray map by
+    // `(x − origin.x) / (dx·stride)` (and y): affine, so a ray stays a ray
+    // and its grid-space direction needs no normalising — only ratios of
+    // its components decide which cell wall is crossed first, and distances
+    // back into model metres come out of the hit triangle's own `t`, never
+    // out of the walk. The far edge sits slightly inside the last
+    // `stride`-wide slab when the stride misses it (`kept_i` always keeps
+    // `cols − 1`), which the walk never sees: it walks *cells*, and the
+    // last cell's far wall is the box wall.
+    let ro = ray.origin();
+    let rd = ray.direction();
+    let gx0 = (ro.x - origin.x) / (dx * stride as f64);
+    let gy0 = (ro.y - origin.y) / (dy * stride as f64);
+    let gdx = rd.x / (dx * stride as f64);
+    let gdy = rd.y / (dy * stride as f64);
+
+    // Kept-cell counts; the walk's cells span these, and a cell index is
+    // valid only inside them.
+    let (cw, ch) = (kw - 1, kh - 1);
+
+    // Amanatides–Woo over kept cells, in the model-space ray's own `t`
+    // units (the plan projection is affine, so cell walls sit at
+    // `t = (wall − g0) / gd` along the same ray). The plan box of the kept
+    // cells is `[0, cw] × [0, ch]` in kept-cell units.
+    let (box_lo_x, box_hi_x) = (0.0, cw as f64);
+    let (box_lo_y, box_hi_y) = (0.0, ch as f64);
+    let mut t_enter = 0.0_f64;
+    let mut t_exit = f64::INFINITY;
+    // Per axis: the slab span, the step's sense, and the parameter span of
+    // one cell. The walls' `t` values are measured from the *entry point*
+    // below, so there is no division near a zero direction.
+    let (mut step_x, mut step_y) = (0isize, 0isize);
+    let (mut delta_x, mut delta_y) = (f64::INFINITY, f64::INFINITY);
+
+    if gdx == 0.0 {
+        // Parallel to the x slabs: inside for all t, or outside for all.
+        if gx0 < box_lo_x || gx0 > box_hi_x {
+            return None;
+        }
+    } else {
+        let (near, far) = if gdx > 0.0 {
+            ((box_lo_x - gx0) / gdx, (box_hi_x - gx0) / gdx)
+        } else {
+            ((box_hi_x - gx0) / gdx, (box_lo_x - gx0) / gdx)
+        };
+        t_enter = t_enter.max(near);
+        t_exit = t_exit.min(far);
+        step_x = if gdx > 0.0 { 1 } else { -1 };
+        delta_x = (1.0 / gdx).abs();
+    }
+    if gdy == 0.0 {
+        if gy0 < box_lo_y || gy0 > box_hi_y {
+            return None;
+        }
+    } else {
+        let (near, far) = if gdy > 0.0 {
+            ((box_lo_y - gy0) / gdy, (box_hi_y - gy0) / gdy)
+        } else {
+            ((box_hi_y - gy0) / gdy, (box_lo_y - gy0) / gdy)
+        };
+        t_enter = t_enter.max(near);
+        t_exit = t_exit.min(far);
+        step_y = if gdy > 0.0 { 1 } else { -1 };
+        delta_y = (1.0 / gdy).abs();
+    }
+    if t_enter > t_exit {
+        return None; // the plan track misses the grid's rectangle
+    }
+    // A ray whose whole crossing of the plan box lies behind its origin
+    // hits nothing — `ray_triangle`'s own `t >= 0` would refuse every cell.
+    if t_exit < 0.0 {
+        return None;
+    }
+
+    // One cell's two triangles, in `PickMesh::from_grid`'s own order and
+    // winding — and its *flat* index, so a reported `MeshHit::triangle`
+    // names the triangle the flat walk's would (sub-object selection keys
+    // on it, `2.2`). The walk context is a struct so the two helpers share
+    // it without an argument list per step.
+    struct Walk<'a> {
+        ray: &'a Ray,
+        grid: &'a crate::kernel::topo::Heightfield,
+        kept_i: &'a [usize],
+        kept_j: &'a [usize],
+        flipped: bool,
+        /// Kept-cell counts, `(columns, rows)`.
+        cells: (usize, usize),
+        tol: &'a Tolerance,
+        best: Option<MeshHit>,
+        nearest: f64,
+    }
+
+    impl Walk<'_> {
+        fn test_cell(&mut self, cx: usize, cy: usize) {
+            // The four kept corners of this cell, as grid sample indices —
+            // the same four `PickMesh::from_grid` walks into its vertex
+            // buffer, read here straight off the grid in model space.
+            let (i0, i1) = (self.kept_i[cx], self.kept_i[cx + 1]);
+            let (j0, j1) = (self.kept_j[cy], self.kept_j[cy + 1]);
+            let a = self.grid.world_sample(i0, j0);
+            let b = self.grid.world_sample(i1, j0);
+            let d = self.grid.world_sample(i0, j1);
+            let c = self.grid.world_sample(i1, j1);
+            let flat = 2 * (cy * self.cells.0 + cx);
+            let corners = if self.flipped {
+                [(a, c, b), (a, d, c)]
+            } else {
+                [(a, b, c), (a, c, d)]
+            };
+            for (which, (ta, tb, tc)) in corners.into_iter().enumerate() {
+                let Some(hit) = ray_triangle(self.ray, ta, tb, tc, self.tol) else {
+                    continue;
+                };
+                // **The tie rule is the flat walk's, restated so order stops
+                // mattering.** `ray_mesh_triangles` keeps the *first*
+                // triangle of a tie, which over its row-major source order
+                // is the tying triangle with the smallest flat index; this
+                // walk tests cells in ray order instead, so it keeps the
+                // smaller-index triangle *explicitly*. With the rule in the
+                // update, any superset of the flat walk's seam-touching
+                // cells yields the identical answer in any order — which is
+                // what lets the DDA add the seam-sharing cells its stepping
+                // would otherwise skip without a second rule.
+                let triangle = flat + which;
+                let better = match self.best.as_ref() {
+                    None => true,
+                    Some(current) => {
+                        hit.t() < self.nearest
+                            || (hit.t() == self.nearest && triangle < current.triangle())
+                    }
+                };
+                if better {
+                    self.nearest = hit.t();
+                    self.best = Some(MeshHit { triangle, hit });
+                }
+            }
+        }
+
+        // Every cell whose closed plan square touches the ray's track at
+        // parameter `t` must be tested before the answer at `t` is final —
+        // the tie rule's premise. These are exactly the cells the DDA
+        // visits plus the seam-sharing ones it steps over, bounded in-range.
+        fn test_touching(&mut self, cell_x: isize, cell_y: isize, span_x: isize, span_y: isize) {
+            let (x0, x1) = (cell_x.min(cell_x + span_x), cell_x.max(cell_x + span_x));
+            let (y0, y1) = (cell_y.min(cell_y + span_y), cell_y.max(cell_y + span_y));
+            for cy in y0..=y1 {
+                for cx in x0..=x1 {
+                    if (0..self.cells.0 as isize).contains(&cx)
+                        && (0..self.cells.1 as isize).contains(&cy)
+                    {
+                        self.test_cell(cx as usize, cy as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut walk = Walk {
+        ray,
+        grid,
+        kept_i: &kept_i,
+        kept_j: &kept_j,
+        flipped,
+        cells: (cw, ch),
+        tol,
+        best: None,
+        nearest: f64::INFINITY,
+    };
+
+    // The cell the walk starts in: the entry point's plan position, clamped
+    // into the cells (a ray starting inside starts in its own cell; one
+    // starting outside starts at the boundary it enters through — clamped
+    // off the far wall itself, which belongs to no cell). An entry point
+    // exactly on a wall resolves to the side the ray **walks toward**:
+    // `floor` of an exact integer names the cell above the wall, which is
+    // wrong for a ray walking down through it — it would walk a row the
+    // track never enters and miss the one it does.
+    let mut enter = t_enter.max(0.0);
+    let plan_x = gx0 + gdx * enter;
+    let plan_y = gy0 + gdy * enter;
+    let start_cell = |plan: f64, step: isize, hi: f64| -> isize {
+        let cell = if step < 0 && plan.fract() == 0.0 && plan >= 1.0 {
+            plan as isize - 1
+        } else {
+            plan.floor() as isize
+        };
+        cell.clamp(0, (hi - 1.0) as isize)
+    };
+    let mut cell_x = start_cell(plan_x, step_x, box_hi_x);
+    let mut cell_y = start_cell(plan_y, step_y, box_hi_y);
+    // The seam-sharing cells are tested with the start cell: an entry
+    // point lying exactly on a wall is on the seam of the cells sharing
+    // that wall, and the DDA visits only the side it walks toward.
+    let on_x_wall = plan_x >= 1.0 && plan_x <= box_hi_x - 1.0 && plan_x.fract() == 0.0;
+    let on_y_wall = plan_y >= 1.0 && plan_y <= box_hi_y - 1.0 && plan_y.fract() == 0.0;
+    // A ray whose *whole track* lies on a wall — plan-parallel to it and
+    // exactly on it — is on the seam of two rows (or columns) of cells for
+    // its entire length, and the flat walk tests both everywhere. The span
+    // the walk tests on that axis is therefore two cells wide from the
+    // start, not just at the entry cell: `wall_x`/`wall_y` is how far below
+    // the tracked cell the seam's other side sits (0 when the track is not
+    // on a wall, so the span is one cell).
+    let track_x_wall = gdx == 0.0 && on_x_wall;
+    let track_y_wall = gdy == 0.0 && on_y_wall;
+    let wall_x = isize::from(track_x_wall);
+    let wall_y = isize::from(track_y_wall);
+    walk.test_touching(
+        cell_x - isize::from(on_x_wall),
+        cell_y - isize::from(on_y_wall),
+        isize::from(on_x_wall),
+        isize::from(on_y_wall),
+    );
+    // The parameter at which the walk crosses out of the starting cell on
+    // each axis: the entry parameter plus the span from the entry plan
+    // position to the wall on the step's side. Measured from the *entry*,
+    // not the origin — a ray starting outside the box has its own-cell
+    // arithmetic apply to the entry point's cell, not the origin's.
+    let mut t_max_x = if gdx == 0.0 {
+        f64::INFINITY
+    } else {
+        let wall = if step_x > 0 { cell_x + 1 } else { cell_x };
+        enter + (wall as f64 - plan_x) / gdx
+    };
+    let mut t_max_y = if gdy == 0.0 {
+        f64::INFINITY
+    } else {
+        let wall = if step_y > 0 { cell_y + 1 } else { cell_y };
+        enter + (wall as f64 - plan_y) / gdy
+    };
+
+    loop {
+        // Past the hit, the walk stops only once every cell that could
+        // *tie* it has been visited — the tie rule's premise again. A cell
+        // sharing the seam a hit lies on is entered no later than the hit's
+        // own `t`, so `enter > nearest` (not `>=`) is the exact stop: every
+        // tying cell is in, and nothing behind one is tested.
+        if enter > walk.nearest || enter > t_exit {
+            break;
+        }
+        // Step into the next cell: the axis whose wall is crossed first.
+        // The entry parameter tracks the *exit* from the cell just tested,
+        // which is the entry into the next. The cells tested are the ones
+        // the step *reaches* — for a wall crossing the one new cell (plus
+        // the seam's other side when the whole track lies on a wall,
+        // `wall_x`/`wall_y` above); for a corner crossing the whole block
+        // whose cells touch the crossing point (the tie rule makes the
+        // repeat of the from-cell immaterial). The corner case is not
+        // exotic: a vertical ray at a kept sample's plan position crosses
+        // one corner per cell.
+        let (test_x, test_y, sx, sy);
+        if t_max_x < t_max_y {
+            enter = t_max_x;
+            t_max_x += delta_x;
+            cell_x += step_x;
+            (test_x, test_y, sx, sy) = (cell_x, cell_y - wall_y, 0, wall_y);
+        } else if t_max_y < t_max_x {
+            enter = t_max_y;
+            t_max_y += delta_y;
+            cell_y += step_y;
+            (test_x, test_y, sx, sy) = (cell_x - wall_x, cell_y, wall_x, 0);
+        } else {
+            if t_max_x.is_infinite() {
+                // Both axes exhausted at once: the walk never crosses
+                // another wall (a track with no plan component, or one
+                // that left the box), and the cells its whole track
+                // touches were tested with the entry cell. Nothing remains.
+                break;
+            }
+            enter = t_max_x;
+            t_max_x += delta_x;
+            t_max_y += delta_y;
+            let from_x = cell_x;
+            let from_y = cell_y;
+            cell_x += step_x;
+            cell_y += step_y;
+            (test_x, test_y, sx, sy) = (
+                from_x - wall_x,
+                from_y - wall_y,
+                step_x + wall_x,
+                step_y + wall_y,
+            );
+        }
+        walk.test_touching(test_x, test_y, sx, sy);
+    }
+    walk.best
 }
 
 /// Where a ray passed nearest one drawn curve: which curve, which of its
@@ -3467,6 +3886,216 @@ mod tests {
             (z_render - 3.0).abs() < TIGHT,
             "off by {}, the f32 quantisation the f64 producer refuses",
             (z_render - 3.0).abs()
+        );
+    }
+
+    // -- TOOL-226: the grid-indexed pick, bit-identical to the soup walk ---
+
+    /// **The DDA's answer is the triangle walk's answer, exactly** — the
+    /// brief's definition of done. Over a pinned grid at several strides,
+    /// and over rays that hit, miss, graze a boundary, cross cells at a
+    /// shallow angle, and arrive from below, [`ray_heightfield_grid`]
+    /// reports the same `t`, the same barycentrics, the same facing and the
+    /// same *triangle index* as the flat [`ray_mesh`] walk over
+    /// [`PickMesh::from_grid`]. Same triangles, same order, same running
+    /// nearest bound: there is nothing left to differ.
+    #[test]
+    fn the_grid_walk_is_bit_identical_to_the_soup_walk() {
+        use crate::kernel::tess::DisplayStride;
+        use crate::kernel::topo::Heightfield;
+
+        let tol = tol();
+        // A grid with real relief — a dome crossed by a ridge — so rays at
+        // an angle cross cells whose patches differ and the walk's order is
+        // what decides the answer, not a flat plane's symmetry. 17×13 so
+        // the far-edge keep and the stride remainder both show up.
+        let (cols, rows) = (17, 13);
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    let x = i as f64 - 8.0;
+                    let y = j as f64 - 6.0;
+                    let dome = (8.0 * (1.0 - (x * x + y * y) / 128.0)).max(0.0);
+                    let ridge = (1.5 - (x - y).abs() * 0.5).max(0.0);
+                    dome + ridge
+                })
+            })
+            .collect();
+        let grid = Heightfield::new(DVec3::ZERO, 2.5, 3.0, cols, rows, z).expect("a valid grid");
+
+        // Rays that exercise the walk, not just the perpendicular case:
+        // verticals inside and outside, a shallow diagonal crossing many
+        // cells, a grazing path along the boundary, one from below, one
+        // whose plan track leaves the grid before the terrain stops it.
+        let rays = [
+            ray(DVec3::new(9.0, 7.0, 60.0), -DVec3::Z),
+            ray(DVec3::new(0.4, 0.4, 60.0), -DVec3::Z),
+            ray(DVec3::new(39.0, 35.0, 60.0), -DVec3::Z),
+            ray(DVec3::new(-5.0, -5.0, 60.0), -DVec3::Z), // a plan miss
+            ray(DVec3::new(-30.0, 4.0, 25.0), DVec3::new(2.0, 0.35, -0.25)),
+            ray(DVec3::new(4.0, -20.0, 40.0), DVec3::new(0.15, 1.0, -0.6)),
+            ray(DVec3::new(10.0, 9.0, -20.0), DVec3::Z), // from below
+            ray(DVec3::new(-50.0, 18.0, 5.0), DVec3::X), // along the boundary height
+            ray(DVec3::new(41.0, 5.0, 80.0), DVec3::new(-0.2, 0.1, -1.0)),
+        ];
+
+        for k in [1usize, 2, 3, 8, 64] {
+            for flipped in [false, true] {
+                let stride = DisplayStride::new(k).expect("non-zero");
+                let mesh = PickMesh::from_grid(&grid, stride, flipped, RenderOrigin::ZERO);
+                for r in &rays {
+                    let flat = ray_mesh(r, &mesh, &tol);
+                    let walked = ray_heightfield_grid(r, &grid, k, flipped, &tol);
+                    match (flat, walked) {
+                        (None, None) => {}
+                        (Some(f), Some(w)) => {
+                            assert_eq!(
+                                f.triangle(),
+                                w.triangle(),
+                                "stride {k}, flipped {flipped}, ray {r:?}: different triangle"
+                            );
+                            assert_eq!(f.hit(), w.hit(), "stride {k}, flipped {flipped}, ray {r:?}: different hit");
+                        }
+                        (f, w) => panic!(
+                            "stride {k}, flipped {flipped}, ray {r:?}: soup answered {:?}, grid walk {:?}",
+                            f.map(|h| (h.triangle(), h.hit().t())),
+                            w.map(|h| (h.triangle(), h.hit().t())),
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// **The walk's cost is the cells crossed, not the cells in the grid**
+    /// (the structural half of the brief): a perpendicular ray tests the
+    /// one cell under it — two triangles — however wide the grid, which is
+    /// what `triangle_tests_taken` exists to measure. The soup walk pays
+    /// the whole grid.
+    #[test]
+    fn the_grid_walk_tests_only_the_cells_the_ray_crosses() {
+        use crate::kernel::topo::Heightfield;
+
+        let tol = tol();
+        let (cols, rows) = (33, 33);
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, cols, rows, vec![1.0; cols * rows])
+            .expect("a valid grid");
+
+        // A vertical ray crosses exactly one kept cell: two narrow phases,
+        // not 2·32·32. The count is the whole assertion, so the counter is
+        // read around the walk rather than threaded through it (the
+        // thread-local's own contract).
+        let before = triangle_tests_taken();
+        let r = ray(DVec3::new(5.4, 7.6, 10.0), -DVec3::Z);
+        let hit = ray_heightfield_grid(&r, &grid, 1, false, &tol).expect("on the plane");
+        assert!((hit.hit().t() - 9.0).abs() < TIGHT);
+        assert_eq!(
+            triangle_tests_taken() - before,
+            2,
+            "a vertical ray costs its one cell's two triangles"
+        );
+
+        // A plan miss costs nothing at all — the DDA's entry test refuses
+        // before a triangle is built, which is the broad phase the soup
+        // pays a bounds cache for.
+        let before = triangle_tests_taken();
+        let miss = ray(DVec3::new(-5.0, -5.0, 10.0), -DVec3::Z);
+        assert!(ray_heightfield_grid(&miss, &grid, 1, false, &tol).is_none());
+        assert_eq!(
+            triangle_tests_taken() - before,
+            0,
+            "a plan miss never reaches a narrow phase"
+        );
+
+        // A shallow diagonal crosses O(cols + rows) cells, not cols·rows:
+        // the count is bounded by the walk, not the grid. (The ray meets
+        // the plane z = 1 at x ≈ 20 — inside the grid — so it does hit.)
+        let before = triangle_tests_taken();
+        let diagonal = ray(DVec3::new(-10.0, 0.5, 8.0), DVec3::new(1.0, 0.3, -0.233));
+        assert!(ray_heightfield_grid(&diagonal, &grid, 1, false, &tol).is_some());
+        let tested = triangle_tests_taken() - before;
+        assert!(
+            tested <= 2 * (cols + rows) as u64,
+            "a diagonal tested {tested} triangles, more than the cells it can cross"
+        );
+    }
+
+    /// **Boundary and degenerate cases answer what the soup answers**:
+    /// a grid whose stride keeps only its corners, a ray exactly along a
+    /// kept cell's wall, and a grid at a far-off model origin (the site
+    /// case, where the model-space walk's f64 accuracy is the point).
+    #[test]
+    fn the_grid_walk_holds_at_the_edges() {
+        use crate::kernel::tess::DisplayStride;
+        use crate::kernel::topo::Heightfield;
+
+        let tol = tol();
+        let (cols, rows) = (9, 9);
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| (0..cols).map(move |i| (i * j) as f64))
+            .collect();
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, cols, rows, z).expect("a grid");
+
+        // A stride wider than the grid keeps the four corners alone: one
+        // cell, two triangles, and both walks agree on it.
+        let mesh = PickMesh::from_grid(
+            &grid,
+            DisplayStride::new(64).unwrap(),
+            false,
+            RenderOrigin::ZERO,
+        );
+        let r = ray(DVec3::new(3.0, 3.0, 50.0), -DVec3::Z);
+        let flat = ray_mesh(&r, &mesh, &tol);
+        let walked = ray_heightfield_grid(&r, &grid, 64, false, &tol);
+        assert_eq!(
+            flat.map(|h| (h.triangle(), h.hit())),
+            walked.map(|h| (h.triangle(), h.hit())),
+            "a corner-only walk is still the soup's answer"
+        );
+
+        // A ray exactly on a kept cell's wall: the seam is both triangles'
+        // edge, both walks test the touching cells, and the tie resolves
+        // identically — the case the strict `<` in both walks exists for.
+        for x in [1.0, 2.0, 4.0, 8.0] {
+            let r = ray(DVec3::new(x, 3.5, 50.0), -DVec3::Z);
+            for k in [1usize, 2] {
+                let mesh = PickMesh::from_grid(
+                    &grid,
+                    DisplayStride::new(k).unwrap(),
+                    false,
+                    RenderOrigin::ZERO,
+                );
+                assert_eq!(
+                    ray_mesh(&r, &mesh, &tol).map(|h| (h.triangle(), h.hit())),
+                    ray_heightfield_grid(&r, &grid, k, false, &tol)
+                        .map(|h| (h.triangle(), h.hit())),
+                    "stride {k} on the wall x = {x}"
+                );
+            }
+        }
+
+        // Site scale: the model-space walk reads the grid's f64 positions
+        // directly, so a grid a site's distance from the world origin
+        // answers to the sample's own precision — the number a render-space
+        // soup, quantised through f32 at upload, resolves only to ~1e-3 m.
+        let far = DVec3::new(9_000.0, -9_000.0, 0.0);
+        let site = Heightfield::new(
+            far,
+            1.0,
+            1.0,
+            3,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("a valid grid");
+        // The bilinear patch at (0.75, 0.75) over the summit's cell is
+        // z = 3.0 — the same fixture `from_grid`'s f64-producer test uses.
+        let r = ray(far + DVec3::new(0.75, 0.75, 100.0), -DVec3::Z);
+        let hit = ray_heightfield_grid(&r, &site, 1, false, &tol).expect("the summit's cell");
+        assert!(
+            (r.at(hit.hit().t()).z - 3.0).abs() < TIGHT,
+            "off by {}, the f32 quantisation a model-space walk never takes",
+            (r.at(hit.hit().t()).z - 3.0).abs()
         );
     }
 

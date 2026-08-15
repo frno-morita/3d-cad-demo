@@ -51,7 +51,7 @@ use crate::kernel::tess::RenderOrigin;
 use crate::kernel::topo::id::EntityId;
 use crate::model::element::{srgb_bytes_to_linear, DisplayState};
 use crate::model::Arena;
-use crate::pick::PickBoundsCache;
+use crate::pick::{GridPick, PickBoundsCache};
 
 /// What [`ObjectStore`] needs to know about a mesh in order to decide whether an
 /// object is drawable and where it sits.
@@ -354,6 +354,14 @@ pub struct ObjectStore<M> {
     /// the mesh payload stays free of it (`TOOL-124`). See
     /// [`ObjectStore::pick_bounds`].
     pick_bounds: Arena<RefCell<PickBoundsCache>>,
+    /// The grid-pick geometry of a heightfield mesh, keyed by the same
+    /// [`MeshId`] (`TOOL-226`). A mesh over a `Surface::Heightfield` shell
+    /// holds **no** retained [`PickMesh`](crate::pick::PickMesh) at all —
+    /// the DDA walk reads its kept samples straight off this grid — so the
+    /// f64 triangle soup and its bounds cache are never built for terrain.
+    /// `None` at a slot names a flat (non-heightfield) mesh, whose pick
+    /// geometry lives in the payload as it always has.
+    pick_grids: Arena<Option<GridPick>>,
     objects: Arena<Object>,
     /// Bumped whenever a mutation changes what a frame would draw (`PERF-1`).
     /// See [`ObjectStore::object_revision`].
@@ -369,6 +377,7 @@ impl<M> Default for ObjectStore<M> {
         Self {
             meshes: Arena::new(),
             pick_bounds: Arena::new(),
+            pick_grids: Arena::new(),
             objects: Arena::new(),
             object_revision: 0,
         }
@@ -432,7 +441,29 @@ impl<M> ObjectStore<M> {
         // exactly the invalidation the broad phase exists to survive.
         self.pick_bounds
             .insert(RefCell::new(PickBoundsCache::new()));
+        self.pick_grids.insert(None);
         MeshId(id)
+    }
+
+    /// Record that the mesh at `id` picks through its heightfield grid
+    /// (`TOOL-226`) rather than through a retained [`PickMesh`](crate::pick::PickMesh).
+    ///
+    /// Called beside `insert_mesh` by the upload path, which is the one
+    /// place that knows the mesh is a heightfield display. The payload is
+    /// the [`GridPick`] — the shared grid, the upload's stride, the face's
+    /// winding — and the arena slot is keyed by the [`MeshId`] itself, so a
+    /// re-upload at the same slot (a re-stride) replaces it exactly as the
+    /// mesh and its bounds cache are replaced.
+    pub fn set_mesh_grid_pick(&mut self, id: MeshId, grid: GridPick) {
+        if let Some(slot) = self.pick_grids.get_mut(id.0) {
+            *slot = Some(grid);
+        }
+    }
+
+    /// The grid-pick geometry of the mesh at `id`, when it is a heightfield
+    /// display — `None` for a flat mesh or a dead handle.
+    pub fn grid_pick(&self, id: MeshId) -> Option<&GridPick> {
+        self.pick_grids.get(id.0).and_then(Option::as_ref)
     }
 
     /// The [`PickBoundsCache`] for `mesh`, or `None` if the handle is dead.
@@ -474,6 +505,7 @@ impl<M> ObjectStore<M> {
         self.bump();
         self.meshes = Arena::new();
         self.pick_bounds = Arena::new();
+        self.pick_grids = Arena::new();
     }
 
     /// Place a mesh in the store, returning a handle to the new object.
@@ -588,6 +620,14 @@ impl<M> ObjectStore<M> {
         self.objects.get(id.0).map(|object| object.placement)
     }
 
+    /// Which mesh `id` instances, or `None` if the handle is dead — the
+    /// half of the object the grid-pick pairing (`TOOL-226`) needs: the
+    /// store records a [`GridPick`] against the [`MeshId`], and an
+    /// [`ObjectId`] resolves to it through this.
+    pub fn object_mesh(&self, id: ObjectId) -> Option<MeshId> {
+        self.objects.get(id.0).map(|object| object.mesh)
+    }
+
     /// Remove one object. Every other handle survives; `id` never resolves
     /// again, not even after its slot is reused.
     ///
@@ -612,6 +652,7 @@ impl<M> ObjectStore<M> {
         self.bump();
         self.meshes = Arena::new();
         self.pick_bounds = Arena::new();
+        self.pick_grids = Arena::new();
         self.objects = Arena::new();
     }
 

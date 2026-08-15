@@ -28,7 +28,7 @@ use aurora::camera::Ray;
 use aurora::geometry::objects::{DrawableMesh, ObjectStore};
 use aurora::geometry::{GridMesh, GridShape, MeshData};
 use aurora::kernel::tol::Tolerance;
-use aurora::pick::{ObjectHit, PickMesh};
+use aurora::pick::{GridPick, ObjectHit, PickMesh};
 use aurora::uniforms::{self, MESH_VERTEX_LAYOUT};
 
 /// The names `renderer.rs` and the `wasm_api/` modules import from here, kept
@@ -120,6 +120,7 @@ impl Scene {
     /// re-tessellates under the same key and uploads again; nothing here
     /// holds a borrow across a cache mutation because Rust's borrow rules
     /// make that unrepresentable.
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_mesh(
         store: &mut ObjectStore<GpuMesh>,
         grid_indices: &mut std::collections::HashMap<GridShape, wgpu::Buffer>,
@@ -127,16 +128,23 @@ impl Scene {
         label: &str,
         mesh: &MeshData,
         grid: Option<&GridMesh>,
-        pick: PickMesh,
+        pick: Option<PickMesh>,
+        grid_pick: Option<GridPick>,
     ) -> MeshId {
         match grid {
-            Some(grid) => store.insert_mesh(GpuMesh::upload_grid(
-                device,
-                label,
-                grid,
-                grid_indices,
-                pick,
-            )),
+            Some(grid) => {
+                let id = store.insert_mesh(GpuMesh::upload_grid(
+                    device,
+                    label,
+                    grid,
+                    grid_indices,
+                    pick,
+                ));
+                if let Some(grid_pick) = grid_pick {
+                    store.set_mesh_grid_pick(id, grid_pick);
+                }
+                id
+            }
             None => store.insert_mesh(GpuMesh::upload_with_pick(device, label, mesh, pick)),
         }
     }
@@ -145,6 +153,18 @@ impl Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Scene {
+    /// The grid-pick geometry of the mesh `object` instances, when it is a
+    /// heightfield display (`TOOL-226`) — the boundary's half of the
+    /// grid-pick pairing: the store records the [`GridPick`] against the
+    /// [`MeshId`], and this resolves the [`ObjectId`] to it. `None` for a
+    /// flat mesh, a hidden object's live handle to one, or a dead handle.
+    pub fn grid_pick_of(&self, object: ObjectId) -> Option<&GridPick> {
+        let mesh = self.store.object_mesh(object)?;
+        self.store.grid_pick(mesh)
     }
 }
 
@@ -228,7 +248,8 @@ pub struct GpuMesh {
     /// Local-space bounds, used for framing the camera.
     pub bounds: (Vec3, Vec3),
     /// The same triangles, kept on the CPU so that picking has something to
-    /// intersect (`2.2`).
+    /// intersect (`2.2`) — **`None` for a heightfield display** (`TOOL-226`),
+    /// which picks through its grid instead and retains no soup at all.
     ///
     /// **Retained rather than read back.** Both buffers above are created
     /// `VERTEX` / `INDEX` only, so a readback needs `COPY_SRC`, a staging buffer
@@ -241,23 +262,34 @@ pub struct GpuMesh {
     /// same `&MeshData` in the same statement as the upload, and `clear_meshes`
     /// plus re-upload replaces both together when the render origin moves. It
     /// costs ~24 bytes per vertex and 12 per triangle.
-    pub pick: PickMesh,
+    ///
+    /// **`None` is the TOOL-226 case.** A `Surface::Heightfield` shell's pick
+    /// geometry is the grid itself — shared with the topology, walked by
+    /// [`aurora::pick::ray_heightfield_grid`] — recorded beside the mesh in
+    /// the store's grid-pick arena ([`ObjectStore::grid_pick`]). At terrain
+    /// scale the soup this field would have held is the 8.1 GB f64 copy
+    /// IDEA-249 priced, and the 6.4 GB [`PickBoundsCache`] over it; neither
+    /// is built. Every reader of this field is a flat-mesh path and skips a
+    /// `None` — which is exactly the heightfield's own broad phase never
+    /// being needed, not a dropped mesh.
+    pub pick: Option<PickMesh>,
 }
 
 impl GpuMesh {
     pub fn upload(device: &wgpu::Device, label: &str, mesh: &MeshData) -> Self {
-        Self::upload_with_pick(device, label, mesh, PickMesh::from_mesh(mesh))
+        Self::upload_with_pick(device, label, mesh, Some(PickMesh::from_mesh(mesh)))
     }
 
     /// [`GpuMesh::upload`] with the pick copy named (`TOOL-182`): the sync's
     /// upload path hands the retained half in — for a strided display the
     /// strided walk's, for a flat mesh the flat mesh itself, which is what
-    /// [`GpuMesh::upload`] builds.
+    /// [`GpuMesh::upload`] builds. `None` is a heightfield (`TOOL-226`),
+    /// whose pick geometry is the grid recorded in the store, not a soup.
     pub fn upload_with_pick(
         device: &wgpu::Device,
         label: &str,
         mesh: &MeshData,
-        pick: PickMesh,
+        pick: Option<PickMesh>,
     ) -> Self {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{label}-vertices")),
@@ -309,7 +341,7 @@ impl GpuMesh {
         label: &str,
         mesh: &GridMesh,
         shared: &mut std::collections::HashMap<GridShape, wgpu::Buffer>,
-        pick: PickMesh,
+        pick: Option<PickMesh>,
     ) -> Self {
         // `TOOL-231`'s appendix rides the same buffer: the boundary's cut
         // corners are appended after the kept samples, so one vertex buffer
@@ -398,70 +430,140 @@ impl DrawableMesh for GpuMesh {
 pub trait SceneExt {
     /// Nearest object along `ray`, or `None` if it hits nothing. See the impl
     /// below for what space `ray` is in — it is not the camera's.
-    fn raycast(&self, ray: &Ray, tol: &Tolerance) -> Option<ObjectHit>;
+    ///
+    /// `grids` carries, per object in the walk that is a heightfield display,
+    /// its [`GridPick`] and model-space placement matrix — the pair the
+    /// grid-indexed pick (`TOOL-226`) walks. The pure store cannot name the
+    /// document-side solids that pair comes from, so the boundary supplies
+    /// it; the impl below states the exact shape. `origin` is the render
+    /// origin the flat meshes' retained soups were built against, which the
+    /// flat half of the walk converts the ray through. `ray` is in **model**
+    /// space (the camera's own) so the grid walk never narrows it.
+    fn raycast(
+        &self,
+        ray: &Ray,
+        origin: aurora::kernel::tess::RenderOrigin,
+        grids: &dyn Fn(ObjectId) -> Option<(GridPick, glam::DMat4)>,
+        tol: &Tolerance,
+    ) -> Option<ObjectHit>;
 }
 
 impl SceneExt for Scene {
     /// Nearest object along `ray`, or `None` if it hits nothing.
     ///
-    /// `ray` is in **render** space — the space every [`RenderPlacement`] is
-    /// expressed in, and the space this store's meshes were uploaded in — and
-    /// the returned `t` is in render-space metres, which are model metres: the
-    /// two spaces differ by a translation.
+    /// `ray` is in **model space** — the camera's own space, which
+    /// `TOOL-226`'s grid walk needs: a heightfield is picked off its grid,
+    /// and the grid lives in model coordinates, so converting the ray into
+    /// render space would only have to convert it straight back. The
+    /// returned `t` is in model metres — a translation-invariant quantity,
+    /// so the flat half's render-space walk below reports the same number
+    /// it always has.
     ///
-    /// **A camera ray is not already in it, and this line used to say it was**
-    /// (corrected by `4.1`, the method's first caller). `OrbitCamera` is a
-    /// *model*-space camera: `renderer.rs` hands `Globals::new` a model-space
-    /// view-projection and the origin, and `uniforms.rs` folds
-    /// `translate(+offset)` in there — so `OrbitCamera::ray_from_ndc` inverts a
-    /// model-space matrix and yields a model-space ray. A caller passes it
-    /// through
-    /// [`RenderOrigin::to_render`](aurora::kernel::tess::RenderOrigin::to_render)
-    /// first, exactly as the overlay producers do with their points. Skipping
-    /// that picks nothing at all once a document sits far enough from the world
-    /// origin for `RenderOrigin::for_bounds` to move it, and picks perfectly
-    /// until then — which is why the claim survived from `2.2` until something
-    /// called it.
+    /// **Two passes, in one walk.** The first pass asks `grids` for each
+    /// object's grid-pick geometry: an object that answers is a heightfield
+    /// display, and it is walked in model space by
+    /// [`aurora::pick::ray_heightfield_grid`] — O(cells the ray crosses),
+    /// no retained soup, no [`PickBoundsCache`], the TOOL-226 structural
+    /// answer. An object that answers `None` is a flat mesh and falls to
+    /// the second pass, which is [`aurora::pick::raycast_cached`] exactly
+    /// as `TOOL-124` left it — over the ray converted to render space,
+    /// where the flat meshes' retained soups live. The two ranks merge on
+    /// `t`: a heightfield hit nearer than a flat hit wins, whichever walk
+    /// found it, because both are metres along the same model-space ray
+    /// (the render mapping is a translation; `t` is invariant under it).
     ///
-    /// The walk is [`ObjectStore::draw_order`], so *pickable* and *drawn* are the
-    /// same set by construction rather than by two filters agreeing. Since `2.3`
-    /// that includes visibility: a hidden object is not returned here, because
-    /// the walk skips it — picking geometry the user cannot see is the classic
-    /// form of the divergence this composition prevents. All of the work is
-    /// [`aurora::pick::raycast`]'s; the only thing this method knows that the pure
-    /// module cannot is where a `GpuMesh` keeps its CPU copy.
+    /// The walk is [`ObjectStore::draw_order`] for both halves, so
+    /// *pickable* and *drawn* are the same set by construction — `2.3`'s
+    /// visibility rule included — and a heightfield object that is hidden
+    /// is skipped by the same filter that skips a flat one.
     ///
-    /// The whole of `2.2`'s definition-of-done is asserted against this shape in
-    /// `pick.rs`'s tests, over a stub mesh and a real `ObjectStore`, because
-    /// nothing in this file is compiled by `cargo test` (D40).
-    ///
-    /// `TOOL-124` swapped the walk to [`aurora::pick::raycast_cached`], which
-    /// culls per triangle through the [`PickBoundsCache`] each mesh owns. The
-    /// answers are bit-identical to `raycast`'s by construction — the cull's
-    /// boxes are built from the same three points the narrow phase tests — so
-    /// the only observable difference is `triangle_tests_taken`.
-    ///
-    /// **A mesh past
-    /// [`PICK_BOUNDS_TRIANGLE_BUDGET`](aurora::pick::PICK_BOUNDS_TRIANGLE_BUDGET)
-    /// takes the uncached walk** (`TOOL-208`): its boxes would be a memory
-    /// the tab cannot hold (IDEA-249 — 6.4 GB over the stride-1 terrain),
-    /// and the measured win at that scale is inside the baseline driver's
-    /// own noise band. The walk here is unchanged — the budget is one
-    /// constant and one `if` inside `placed_hit_within_cached`, and the
-    /// cache each mesh still owns simply builds nothing for it. The pick
-    /// set is never thinned: coverage is correctness, the cache is cost.
-    fn raycast(&self, ray: &Ray, tol: &Tolerance) -> Option<ObjectHit> {
-        aurora::pick::raycast_cached(
-            ray,
-            self.draw_order().map(|(id, object, mesh)| {
-                (
+    /// The grid walk's answers are **bit-identical** to the triangle walk
+    /// over the soup it replaces: each crossed cell's two triangles are
+    /// tested by the same [`aurora::pick::ray_triangle`], in
+    /// [`PickMesh::from_grid`]'s own order, under the same running nearest
+    /// bound — asserted in `pick.rs`'s tests at several strides over a
+    /// pinned grid, because nothing in this file is compiled by
+    /// `cargo test` (D40).
+    fn raycast(
+        &self,
+        ray: &Ray,
+        origin: aurora::kernel::tess::RenderOrigin,
+        grids: &dyn Fn(ObjectId) -> Option<(GridPick, glam::DMat4)>,
+        tol: &Tolerance,
+    ) -> Option<ObjectHit> {
+        let mut best: Option<ObjectHit> = None;
+        let mut nearest = f64::INFINITY;
+
+        // Pass one: the heightfield objects, walked in model space off
+        // their grids. `t` is model metres, directly comparable with the
+        // flat pass's render-space `t` below.
+        for (id, _object, _mesh) in self.draw_order() {
+            let Some((grid_pick, model_matrix)) = grids(id) else {
+                continue;
+            };
+            // The grid is model-space, so the *object*'s model-space
+            // placement is what moves it — the render origin never enters.
+            // A singular placement drops the object, as it does the flat
+            // walk (`placed_hit_within`'s own rule).
+            let inverse = model_matrix.inverse();
+            let Some(local) = Ray::new(
+                inverse.transform_point3(ray.origin()),
+                inverse.transform_vector3(ray.direction()),
+            ) else {
+                continue;
+            };
+            // Model metres per grid-local metre along this ray — 1.0 for
+            // the unscaled placements every terrain carries, exact for any.
+            let scale = model_matrix.transform_vector3(local.direction()).length();
+            if !scale.is_finite() || scale <= 0.0 {
+                continue;
+            }
+            let Some(hit) = aurora::pick::ray_heightfield_grid(
+                &local,
+                &grid_pick.grid,
+                grid_pick.stride,
+                grid_pick.flipped,
+                tol,
+            ) else {
+                continue;
+            };
+            let t = hit.hit().t() * scale;
+            if t < nearest {
+                nearest = t;
+                best = Some(ObjectHit::new(
+                    id,
+                    hit.triangle(),
+                    hit.hit().remapped_for_grid(t),
+                ));
+            }
+        }
+
+        // Pass two: the flat meshes, exactly as `TOOL-124`/`TOOL-208` left
+        // them — over the render-space ray, bounded by the best the grids
+        // already found.
+        let render_ray = Ray::new(origin.to_render(ray.origin()), ray.direction())?;
+        if let Some(flat) = aurora::pick::raycast_cached(
+            &render_ray,
+            self.draw_order().filter_map(|(id, object, mesh)| {
+                // A heightfield mesh holds no soup (its pick is the grid,
+                // walked above): it answers `None` here and is skipped, as
+                // is any object whose mesh carries no pick copy.
+                if grids(id).is_some() {
+                    return None;
+                }
+                Some((
                     id,
                     object.placement,
-                    &mesh.pick,
+                    mesh.pick.as_ref()?,
                     self.pick_bounds(object.mesh).map(RefCell::borrow_mut),
-                )
+                ))
             }),
             tol,
-        )
+        ) {
+            if flat.hit().t() < nearest {
+                best = Some(flat);
+            }
+        }
+        best
     }
 }

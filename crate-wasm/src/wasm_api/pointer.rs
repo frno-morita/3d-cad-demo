@@ -466,17 +466,24 @@ impl App {
 
     /// The object under the pointer, or `None` for a click on nothing.
     ///
-    /// **One of the two places the pointer ray crosses into render space** — the
-    /// other is `crate/src/wasm_api/view.rs#pub(super) fn zoom_anchor`, which
-    /// needs the hit *distance* this discards and so cannot call through here
-    /// (`0.7d` left that counter-reference and could not correct this sentence,
-    /// which claimed to be the only one). The conversion is the whole of the
-    /// care needed either way: `Scene::raycast` intersects
-    /// the CPU copies of the *uploaded* vertices through each object's
-    /// [`RenderPlacement`], and those carry the render origin — while the camera
-    /// this ray came from is model-space. Skipping the conversion picks nothing
-    /// at all once a document sits far enough from the world origin to move the
-    /// render origin, and picks perfectly until then.
+    /// **One of the two places the pointer ray crosses into render space** —
+    /// it *was*, until `TOOL-226` removed the crossing here: `Scene::raycast`
+    /// walks a heightfield object off its grid — which is model-space — and
+    /// the flat meshes in render space, converting there; so the camera's
+    /// own ray is what it takes now, and the render-origin conversion this
+    /// method used to do happens inside, only for the half that needs it.
+    /// (The bold sentence above is `1.9`'s 2026-08-11 correction, kept
+    /// verbatim: its `PLAN.d` brief anchors on it, and the claim it records
+    /// was true of the code it described — both crossings are
+    /// `Scene::raycast`'s own now.)
+    ///
+    /// The grid half is fed by the closure: an object whose store slot
+    /// records a [`GridPick`] answers with it plus the object's model-space
+    /// placement (derived from the document solid's own transform, the same
+    /// one [`solid_placement`] folds through the render origin for the
+    /// draw), and every other object answers `None` and falls to the flat
+    /// walk. The store cannot name the document's solids, which is why the
+    /// pairing happens here at the boundary.
     ///
     /// This is `2.2`'s first caller. The walk is `draw_order`, so what can be
     /// selected is exactly what is drawn — a hidden object is not pickable
@@ -485,8 +492,18 @@ impl App {
     pub(super) fn object_at(&self, x_px: f64, y_px: f64) -> Option<ObjectId> {
         let ray = self.pointer_ray(x_px, y_px)?;
         let origin = self.meshes.origin();
-        let ray = Ray::new(origin.to_render(ray.origin()), ray.direction())?;
-        self.scene.raycast(&ray, &self.tol).map(|hit| hit.object())
+        let grids = |id: ObjectId| {
+            let grid_pick = self.scene.grid_pick_of(id)?.clone();
+            let transform = self
+                .solids
+                .iter()
+                .find(|entry| entry.object == Some(id))?
+                .transform;
+            Some((grid_pick, glam::DMat4::from(transform)))
+        };
+        self.scene
+            .raycast(&ray, origin, &grids, &self.tol)
+            .map(|hit| hit.object())
     }
 
     /// The drawn curve under the pointer, or `None` when none is near enough

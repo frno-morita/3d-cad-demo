@@ -1051,7 +1051,8 @@ impl MeshQueue {
             &str,
             &MeshData,
             Option<&crate::geometry::GridMesh>,
-            crate::pick::PickMesh,
+            Option<crate::pick::PickMesh>,
+            Option<crate::pick::GridPick>,
         ) -> MeshId,
         mut bounds_sync: impl FnMut(&mut ObjectStore<M>, MeshId),
     ) -> DrainReport {
@@ -1108,22 +1109,38 @@ impl MeshQueue {
                 entry.pending = None;
                 continue;
             };
-            let (grid_mesh, pick_mesh) = match solid_heightfield_face(topology, entry.solid) {
-                Some((grid, face, flipped)) => {
-                    let grid_mesh = crate::geometry::heightfield_grid_mesh(
-                        topology,
-                        face,
-                        pending.stride,
-                        false,
-                        origin,
-                        tol,
-                    );
-                    let pick = stride_pick_mesh(grid, pending.stride, flipped, origin);
-                    (Some(grid_mesh), pick)
-                }
-                None => (None, crate::pick::PickMesh::from_mesh(mesh)),
-            };
-            let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref(), pick_mesh);
+            let (grid_mesh, pick_mesh, grid_pick) =
+                match solid_heightfield_face(topology, entry.solid) {
+                    Some((grid, face, flipped)) => {
+                        let grid_mesh = crate::geometry::heightfield_grid_mesh(
+                            topology,
+                            face,
+                            pending.stride,
+                            false,
+                            origin,
+                            tol,
+                        );
+                        // TOOL-226: the pick geometry is the grid itself (shared
+                        // with the topology behind its Arc), walked by the DDA —
+                        // the strided soup `stride_pick_mesh` built is never
+                        // built for a heightfield at all.
+                        let pick = crate::pick::GridPick {
+                            grid: grid.clone(),
+                            stride: pending.stride.get(),
+                            flipped,
+                        };
+                        (Some(grid_mesh), None, Some(pick))
+                    }
+                    None => (None, Some(crate::pick::PickMesh::from_mesh(mesh)), None),
+                };
+            let mesh_id = upload(
+                objects,
+                &entry.label,
+                mesh,
+                grid_mesh.as_ref(),
+                pick_mesh,
+                grid_pick,
+            );
             spent = spent.saturating_add(charge);
             report.uploaded += 1;
             // Charge the pick-bounds rebuild against the same spend — the
@@ -1285,7 +1302,8 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         &str,
         &MeshData,
         Option<&crate::geometry::GridMesh>,
-        crate::pick::PickMesh,
+        Option<crate::pick::PickMesh>,
+        Option<crate::pick::GridPick>,
     ) -> MeshId,
 ) {
     // A moved origin rescales the device-pixel axis every recorded ratio was
@@ -1393,11 +1411,23 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         let grid_mesh = Some(crate::geometry::heightfield_grid_mesh(
             topology, face, chosen, false, origin, tol,
         ));
-        // `TOOL-182`: and the retained pick copy is the same walk's — the
-        // re-stride replaces both halves of what the object draws and what
-        // the pick reads, in the same statement.
-        let pick_mesh = stride_pick_mesh(grid, chosen, flipped, origin);
-        let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref(), pick_mesh);
+        // `TOOL-226`: the pick geometry is the grid itself — the re-stride
+        // replaces both halves of what the object draws and what the pick
+        // walks, in the same statement, and the strided soup `TOOL-182`
+        // built is never built at all.
+        let grid_pick = Some(crate::pick::GridPick {
+            grid: grid.clone(),
+            stride: chosen.get(),
+            flipped,
+        });
+        let mesh_id = upload(
+            objects,
+            &entry.label,
+            mesh,
+            grid_mesh.as_ref(),
+            None,
+            grid_pick,
+        );
         let Some(object) = entry.object else {
             // The first upload is `sync_objects`'s, which runs after this
             // hook and draws the exact mesh the entry records — so a stride
@@ -1483,7 +1513,8 @@ pub fn sync_objects<M: DrawableMesh>(
         &str,
         &MeshData,
         Option<&crate::geometry::GridMesh>,
-        crate::pick::PickMesh,
+        Option<crate::pick::PickMesh>,
+        Option<crate::pick::GridPick>,
     ) -> MeshId,
 ) {
     if retarget_origin(topology, solids, meshes) {
@@ -1542,31 +1573,42 @@ pub fn sync_objects<M: DrawableMesh>(
                 // cut corners stay exact per-cell (`TOOL-129`) in the flat
                 // mesh the pick reads. `None` for a solid with no heightfield,
                 // which is the box case.
-                let (grid_mesh, pick_mesh) = match solid_heightfield_face(topology, entry.solid) {
-                    Some((grid, face, flipped)) => {
-                        // `TOOL-182`: the pick copy the upload retains is the
-                        // **strided walk**, not the flat mesh — the uploaded
-                        // mesh's own geometry, at `24·V + 12·T` over the kept
-                        // samples rather than the flat mesh's, which is where
-                        // the stride's memory saving becomes real. Built here,
-                        // in the same statement as the [`GridMesh`], so the
-                        // retained pick and the uploaded buffer are one walk.
-                        let grid_mesh = crate::geometry::heightfield_grid_mesh(
-                            topology,
-                            face,
-                            entry.stride,
-                            false,
-                            origin,
-                            tol,
-                        );
-                        let pick = stride_pick_mesh(grid, entry.stride, flipped, origin);
-                        (Some(grid_mesh), pick)
-                    }
-                    // The flat path: the pick copy is the flat mesh itself,
-                    // exactly as `GpuMesh::upload` always built it.
-                    None => (None, crate::pick::PickMesh::from_mesh(mesh)),
-                };
-                let mesh_id = upload(objects, &entry.label, mesh, grid_mesh.as_ref(), pick_mesh);
+                let (grid_mesh, pick_mesh, grid_pick) =
+                    match solid_heightfield_face(topology, entry.solid) {
+                        Some((grid, face, flipped)) => {
+                            // `TOOL-226`: the pick geometry is the grid itself,
+                            // shared with the topology behind its Arc and walked
+                            // by the DDA — the strided soup `TOOL-182` retained
+                            // (`24·V + 12·T` over the kept samples, 8.1 GB at
+                            // terrain scale) is never built at all, and neither
+                            // is the 6.4 GB bounds cache over it.
+                            let grid_mesh = crate::geometry::heightfield_grid_mesh(
+                                topology,
+                                face,
+                                entry.stride,
+                                false,
+                                origin,
+                                tol,
+                            );
+                            let pick = crate::pick::GridPick {
+                                grid: grid.clone(),
+                                stride: entry.stride.get(),
+                                flipped,
+                            };
+                            (Some(grid_mesh), None, Some(pick))
+                        }
+                        // The flat path: the pick copy is the flat mesh itself,
+                        // exactly as `GpuMesh::upload` always built it.
+                        None => (None, Some(crate::pick::PickMesh::from_mesh(mesh)), None),
+                    };
+                let mesh_id = upload(
+                    objects,
+                    &entry.label,
+                    mesh,
+                    grid_mesh.as_ref(),
+                    pick_mesh,
+                    grid_pick,
+                );
                 match entry.object {
                     // Re-point, never re-create: this is the rebuild path and
                     // the handle is the thing being preserved.
@@ -2316,10 +2358,11 @@ mod tests {
         _label: &str,
         mesh: &MeshData,
         _grid: Option<&crate::geometry::GridMesh>,
-        pick: crate::pick::PickMesh,
+        pick: Option<crate::pick::PickMesh>,
+        grid_pick: Option<crate::pick::GridPick>,
     ) -> MeshId {
         let (min, max) = mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO));
-        LAST_PICK.with(|slot| slot.replace(Some(pick)));
+        LAST_PICK.with(|slot| slot.replace(Some((pick, grid_pick))));
         objects.insert_mesh(StubMesh {
             indices: u32::try_from(mesh.indices.len()).expect("a fixture mesh is small"),
             min,
@@ -2328,14 +2371,16 @@ mod tests {
     }
 
     thread_local! {
-        /// The pick copy the last [`upload`] was handed — the stub's record
-        /// of what would have been retained (`TOOL-182`'s assertions).
-        static LAST_PICK: std::cell::RefCell<Option<crate::pick::PickMesh>> =
-            const { std::cell::RefCell::new(None) };
+        /// The pick geometry the last [`upload`] was handed — the stub's
+        /// record of what would have been retained: the soup, the grid pick,
+        /// or (`TOOL-226`, for a heightfield) **no soup and the grid**.
+        static LAST_PICK: std::cell::RefCell<
+            Option<(Option<crate::pick::PickMesh>, Option<crate::pick::GridPick>)>,
+        > = const { std::cell::RefCell::new(None) };
     }
 
-    /// The pick copy the last stub upload retained, taken (leaving `None`).
-    fn take_pick() -> Option<crate::pick::PickMesh> {
+    /// The pick geometry the last stub upload retained, taken (leaving `None`).
+    fn take_pick() -> Option<(Option<crate::pick::PickMesh>, Option<crate::pick::GridPick>)> {
         LAST_PICK.with(|slot| slot.take())
     }
 
@@ -2991,9 +3036,9 @@ mod tests {
             solids,
             objects,
             &mut None,
-            |objects, label, mesh, grid, pick| {
+            |objects, label, mesh, grid, pick, grid_pick| {
                 uploads += 1;
-                upload(objects, label, mesh, grid, pick)
+                upload(objects, label, mesh, grid, pick, grid_pick)
             },
         );
         uploads
@@ -3017,11 +3062,11 @@ mod tests {
             &mut solids,
             &mut objects,
             &mut None,
-            |objects, label, mesh, grid, pick| {
+            |objects, label, mesh, grid, pick, grid_pick| {
                 if let Some(grid) = grid {
                     captured = Some((grid.vertices.len(), grid.cols, grid.rows));
                 }
-                upload(objects, label, mesh, grid, pick)
+                upload(objects, label, mesh, grid, pick, grid_pick)
             },
         );
         // The terrain fixture's solid is already drawn at EXACT from
@@ -3038,11 +3083,11 @@ mod tests {
                 &mut solids,
                 &mut objects,
                 &mut None,
-                |objects, label, mesh, grid, pick| {
+                |objects, label, mesh, grid, pick, grid_pick| {
                     if let Some(grid) = grid {
                         captured = Some((grid.vertices.len(), grid.cols, grid.rows));
                     }
-                    upload(objects, label, mesh, grid, pick)
+                    upload(objects, label, mesh, grid, pick, grid_pick)
                 },
             );
         }
@@ -3071,9 +3116,9 @@ mod tests {
             &mut solids,
             &mut objects,
             &mut None,
-            |objects, label, mesh, grid, pick| {
+            |objects, label, mesh, grid, pick, grid_pick| {
                 saw_grid |= grid.is_some();
-                upload(objects, label, mesh, grid, pick)
+                upload(objects, label, mesh, grid, pick, grid_pick)
             },
         );
         assert!(!saw_grid, "a box has no heightfield, so no GridMesh");
@@ -3605,7 +3650,9 @@ mod tests {
             &mut None,
             upload,
         );
-        let pick = take_pick().expect("the box's sync uploaded a pick copy");
+        let (pick, grid_pick) = take_pick().expect("the box's sync uploaded a pick copy");
+        assert!(grid_pick.is_none(), "a box is not a heightfield");
+        let pick = pick.expect("a flat mesh retains its soup");
 
         let flat = meshes
             .mesh(&topology, solids[0].solid, &tol())
@@ -3617,11 +3664,13 @@ mod tests {
         );
     }
 
-    /// **The brief's second test**: a terrain solid coarsened by the camera
-    /// uploads a pick copy of the **strided** walk — the uploaded mesh's own
-    /// geometry, not the flat mesh the exact volume still reads from the
-    /// cache. The retained set IS the rendered set, triangle for triangle
-    /// (the panel's kernel-seat rule: never an independently thinned pick).
+    /// **The brief's second test, re-read by TOOL-226**: a terrain solid
+    /// coarsened by the camera retains **no soup at all** — its pick
+    /// geometry is the grid itself (the [`GridPick`] the upload records),
+    /// walked by the DDA at the chosen stride. The retained set IS the
+    /// rendered set by construction: the grid the upload walked is the one
+    /// the pick reads, and the 24·V + 12·T copy `TOOL-182` kept is never
+    /// built.
     #[test]
     fn a_strided_display_upload_retains_a_strided_pick_copy() {
         let (topology, _document, mut solids, mut objects, mut meshes) = terrain_entry();
@@ -3637,17 +3686,24 @@ mod tests {
         assert_eq!(uploads, 1, "the fixture's camera chose a stride");
         let stride = solids[0].stride;
         assert!(stride > DisplayStride::EXACT);
-        let pick = take_pick().expect("the stride re-mesh uploaded a pick copy");
+        let (pick, grid_pick) = take_pick().expect("the stride re-mesh uploaded a pick geometry");
 
-        // The kept walk's own counts: V = kept_i × kept_j, T = 2·(kept_i−1)·(kept_j−1).
-        let (cols, rows) = (65, 65);
-        let k = stride.get();
-        let kept_i = (0..cols).step_by(k).count() + usize::from((cols - 1) % k != 0);
-        let kept_j = (0..rows).step_by(k).count() + usize::from((rows - 1) % k != 0);
+        // TOOL-226: no soup — and the grid pick carries the upload's own
+        // stride and winding, which is what the DDA walks.
+        assert!(
+            pick.is_none(),
+            "a heightfield retains no triangle soup at all (TOOL-226)"
+        );
+        let grid_pick = grid_pick.expect("a heightfield's pick is its grid");
         assert_eq!(
-            pick.triangle_count(),
-            2 * (kept_i - 1) * (kept_j - 1),
-            "the retained pick copy is the strided walk, not the flat mesh"
+            grid_pick.stride,
+            stride.get(),
+            "the pick walks the upload's stride"
+        );
+        assert_eq!(
+            grid_pick.grid.dimensions(),
+            (65, 65),
+            "the pick grid is the terrain's own"
         );
     }
 

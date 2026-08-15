@@ -3306,6 +3306,42 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       Suite: 2036 tests pass, 2 ignored; all four `check:core` legs green;
       `svelte-check` 0 errors.
 
+- [x] `TOOL-226` — the grid-indexed heightfield pick: a DDA cell walk over
+      the kept-sample grid with a bilinear patch test per crossed cell, in
+      place of the retained triangle soup. **Done 2026-08-15**
+      (`zephyr.20260815-160225-ae1`). At terrain scale the soup was the
+      heap: the f64 `PickMesh` copy (~8.1 GB at 8192² stride 1) and its
+      48 B/triangle `PickBoundsCache` (~6.4 GB) are **never built for a
+      heightfield now** — `GpuMesh::pick` is `None` for one, and its pick
+      geometry is a `GridPick` (the `Heightfield` itself, Arc-shared with
+      the topology, plus the upload's stride and winding) recorded in the
+      store beside the mesh. The walk
+      (`crate/src/pick.rs#pub fn ray_heightfield_grid`) resolves the ray's
+      plan position and walks crossed cells in model space — Amanatides–
+      Woo over the kept walk, `ray_triangle` on each crossed cell's two
+      triangles, built from the same four corners in `from_grid`'s own
+      order — so its answer is **bit-identical to the soup walk**, triangle
+      index included (asserted over a pinned grid at strides 1/2/3/8/64 ×
+      both windings, seam and corner cases included: the tie rule is the
+      flat walk's "first in source order", restated as "smallest flat
+      index" so the DDA's ray-order testing resolves the same ties). Cost
+      is O(cells crossed): a perpendicular ray tests its one cell (two
+      narrow phases, pinned by `triangle_tests_taken`) whatever the grid's
+      size. `Scene::raycast` gained the model-space fast path beside
+      `TOOL-124`'s flat walk; the boundary (`object_at`, `zoom_anchor`)
+      feeds it each heightfield object's `GridPick` + model placement, and
+      the two ranks merge on `t` (a translation-invariant quantity).
+      TOOL-185's contract is honoured: the walk tests the same strided
+      patches the display draws, and model-space acquisition still refines
+      through `search_nearest_parameter`. The TOOL-213 guard's stride-1
+      price line now *overstates* the retained set by the soup it includes
+      (fail-closed, the safe direction; a re-price is follow-up). Files
+      beyond the row's original three were load-bearing and are recorded
+      here: `geometry/objects.rs` (the grid-pick arena), `geometry/draw.rs`
+      (the upload hands `GridPick`, no soup), `wasm_api/pointer.rs` +
+      `wasm_api/view.rs` (the boundary pairing). Suite: 2039 tests pass, 2
+      ignored; all four `check:core` legs green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

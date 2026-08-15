@@ -19,11 +19,10 @@
 use glam::DVec3;
 use wasm_bindgen::prelude::*;
 
-use crate::scene::SceneExt;
+use crate::scene::{ObjectId, SceneExt};
 
 use super::app::{App, Aurora};
 use super::mirrors::{Projection, StandardView};
-use aurora::camera::Ray;
 
 impl App {
     /// Frame everything the document can show — meshes and drawn curves — or
@@ -111,8 +110,22 @@ impl App {
         let ray = self.pointer_ray(x_px, y_px)?;
 
         let origin = self.meshes.origin();
-        let surface = Ray::new(origin.to_render(ray.origin()), ray.direction())
-            .and_then(|render_ray| self.scene.raycast(&render_ray, &self.tol))
+        // `TOOL-226`: the ray stays in model space — the scene walks a
+        // heightfield off its grid (model-space) and the flat meshes in
+        // render space, converting there. The grid-pick pairing is the
+        // same closure `object_at` builds.
+        let grids = |id: ObjectId| {
+            let grid_pick = self.scene.grid_pick_of(id)?.clone();
+            let transform = self
+                .solids
+                .iter()
+                .find(|entry| entry.object == Some(id))?
+                .transform;
+            Some((grid_pick, glam::DMat4::from(transform)))
+        };
+        let surface = self
+            .scene
+            .raycast(&ray, origin, &grids, &self.tol)
             .map(|hit| hit.hit().t());
         if let Some(t) = surface {
             return Some(ray.at(t));

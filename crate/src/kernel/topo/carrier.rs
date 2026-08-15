@@ -278,6 +278,45 @@ impl Heightfield {
         self.z[j * self.cols + i]
     }
 
+    /// The sample at grid index `(i, j)` as a model-space point: its grid
+    /// position at its elevation, **without** the render-origin narrowing
+    /// the display walk applies (`TOOL-226`).
+    ///
+    /// The grid pick walk ([`crate::pick::ray_heightfield_grid`]) runs in
+    /// model space — testing the *same* strided bilinear patches the uploaded
+    /// mesh draws, but read straight off this grid so the retained pick copy
+    /// (`PickMesh`'s `24·V + 12·T` over the kept walk) is never built for a
+    /// heightfield at all. Reading samples in model space is also what keeps
+    /// the walk exact at site scale: the f64 grid positions never take the
+    /// f32 quantisation the vertex buffer carries.
+    pub fn world_sample(&self, i: usize, j: usize) -> DVec3 {
+        DVec3::new(
+            self.origin.x + i as f64 * self.dx,
+            self.origin.y + j as f64 * self.dy,
+            self.sample(i, j),
+        )
+    }
+
+    /// The kept-sample index lists of a display stride walk
+    /// (`TOOL-182`'s rule, restated where the grid pick walk can read it
+    /// without a tessellator): every `stride`-th index, the far edge always
+    /// kept so the walked extent is the grid's own.
+    ///
+    /// The lists are returned rather than the walk itself so the caller —
+    /// the DDA pick walk, which needs the *grid* indices a crossed kept cell
+    /// spans — never re-derives a position from a walk slot.
+    pub fn sample_indices(&self, stride: usize) -> (Vec<usize>, Vec<usize>) {
+        let mut kept_i: Vec<usize> = (0..self.cols).step_by(stride.max(1)).collect();
+        if kept_i.last().copied() != Some(self.cols - 1) {
+            kept_i.push(self.cols - 1);
+        }
+        let mut kept_j: Vec<usize> = (0..self.rows).step_by(stride.max(1)).collect();
+        if kept_j.last().copied() != Some(self.rows - 1) {
+            kept_j.push(self.rows - 1);
+        }
+        (kept_i, kept_j)
+    }
+
     /// The bilinear cell under `(u, v)`, as fractional grid coordinates
     /// `(tx, ty) ∈ [0, 1]²` and the index `(i, j)` of its south-west sample.
     ///

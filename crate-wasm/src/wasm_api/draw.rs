@@ -223,7 +223,8 @@ fn metered_upload(
     label: &str,
     mesh: &aurora::geometry::MeshData,
     grid: Option<&aurora::geometry::GridMesh>,
-    pick: aurora::pick::PickMesh,
+    pick: Option<aurora::pick::PickMesh>,
+    grid_pick: Option<aurora::pick::GridPick>,
 ) -> aurora::geometry::objects::MeshId {
     // `TOOL-147`: a heightfield solid uploads as a smooth grid mesh — one
     // vertex per kept sample (36 B) plus a shared index buffer per shape,
@@ -240,7 +241,16 @@ fn metered_upload(
     let start = web_sys::window()
         .and_then(|w| w.performance())
         .map(|p| p.now());
-    let id = crate::scene::Scene::upload_mesh(store, grid_indices, device, label, mesh, grid, pick);
+    let id = crate::scene::Scene::upload_mesh(
+        store,
+        grid_indices,
+        device,
+        label,
+        mesh,
+        grid,
+        pick,
+        grid_pick,
+    );
     if let Some(start) = start {
         if let Some(now) = web_sys::window()
             .and_then(|w| w.performance())
@@ -316,7 +326,7 @@ impl App {
                 solids,
                 store,
                 &mut outcome,
-                |store, label, mesh, grid, pick| {
+                |store, label, mesh, grid, pick, grid_pick| {
                     remeshed += 1;
                     // `TOOL-147`: a heightfield solid re-meshes as a smooth
                     // grid mesh (one vertex per kept sample, a shared index
@@ -325,7 +335,17 @@ impl App {
                     // `TOOL-182`: the pick copy is the upload's own geometry
                     // — the strided walk for a grid mesh, the flat mesh
                     // otherwise — never a second retention beside it.
-                    metered_upload(store, grid_indices, device, perf, label, mesh, grid, pick)
+                    metered_upload(
+                        store,
+                        grid_indices,
+                        device,
+                        perf,
+                        label,
+                        mesh,
+                        grid,
+                        pick,
+                        grid_pick,
+                    )
                 },
             );
             (remeshed, tess_start)
@@ -378,8 +398,18 @@ impl App {
                 solids,
                 store,
                 &mut outcome,
-                |store, label, mesh, grid, pick| {
-                    metered_upload(store, grid_indices, device, perf, label, mesh, grid, pick)
+                |store, label, mesh, grid, pick, grid_pick| {
+                    metered_upload(
+                        store,
+                        grid_indices,
+                        device,
+                        perf,
+                        label,
+                        mesh,
+                        grid,
+                        pick,
+                        grid_pick,
+                    )
                 },
             );
         }
@@ -423,8 +453,18 @@ impl App {
                 meshes,
                 solids,
                 store,
-                |store, label, mesh, grid, pick| {
-                    metered_upload(store, grid_indices, device, perf, label, mesh, grid, pick)
+                |store, label, mesh, grid, pick, grid_pick| {
+                    metered_upload(
+                        store,
+                        grid_indices,
+                        device,
+                        perf,
+                        label,
+                        mesh,
+                        grid,
+                        pick,
+                        grid_pick,
+                    )
                 },
                 |store, mesh_id| {
                     // The pick-bounds rebuild, charged against the quantum
@@ -440,7 +480,13 @@ impl App {
                             .pick_bounds(mesh_id)
                             .map(std::cell::RefCell::borrow_mut),
                     ) {
-                        cache.sync(&mesh.pick);
+                        // A heightfield mesh holds no soup (`TOOL-226`) and
+                        // needs no bounds cache either — its pick walks the
+                        // grid's cells directly. Only a flat mesh's cache is
+                        // ever synced.
+                        if let Some(pick) = mesh.pick.as_ref() {
+                            cache.sync(pick);
+                        }
                     }
                 },
             );
