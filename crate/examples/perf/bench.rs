@@ -160,6 +160,48 @@ impl Row {
     }
 }
 
+/// Time a single pass of `op` and return it as a row with `iters` pinned
+/// to 1.
+///
+/// The latency twin of [`run`]: where `run` amortises an op over a
+/// calibrated loop (the right shape for a throughput question — and one
+/// that hides exactly the one-off spike a latency question exists to
+/// catch), `once` measures ONE occurrence of a cost that happens once per
+/// real event — the `PickBoundsCache::sync` rebuild the first hover after
+/// a mesh replacement pays on the pointer path (`TOOL-186`). There is
+/// nothing to calibrate: the pass IS the measurement, so `iters` is 1 and
+/// `ns_per_op` is the pass's own span, which is also what a baseline
+/// record stores of it. A probe that wants the DISTRIBUTION of a repeated
+/// event times its passes itself and folds each into a row the same way —
+/// the harness deliberately does not pick a quantile for it.
+///
+/// The call site drives the event per pass and keeps every setup's cost
+/// outside the measured statement: `TOOL-186`'s probe builds its mesh once
+/// up front, then loops — clone the mesh (the re-upload), `once` the sync
+/// against the fresh instance, raycast through the warm cache to prove the
+/// lazy fill landed inside the timed call, and time the raycast's
+/// steady-state twin through the same harness. `op`'s return is the pass's
+/// throughput count, `run`'s own contract over one iteration.
+pub fn once(
+    probe: &'static str,
+    scale: impl Into<String>,
+    heap_mb: Option<f64>,
+    unit: Option<&'static str>,
+    mut op: impl FnMut() -> u64,
+) -> Row {
+    let start = Instant::now();
+    let count = black_box(op());
+    let span = start.elapsed();
+    Row {
+        probe,
+        scale: scale.into(),
+        iters: 1,
+        span,
+        rate: unit.map(|unit| Rate { count, unit }),
+        heap_mb,
+    }
+}
+
 /// Print the whole table in one go, so interleaved probe output cannot break
 /// a row. Header first, one line per row, aligned for a terminal. The
 /// `#[allow(dead_code)]` covers `perf-baseline`'s compile (TOOL-133), which

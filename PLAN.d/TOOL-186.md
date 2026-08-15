@@ -1,4 +1,4 @@
-### TOOL-186 -- PERF probe: pick after mesh replacement at heightfield scale -- the first-hover PickBoundsCache::sync is O(triangles) and lands lazily on the pointer path outside any frame the amortised sync budgets; measure it before claiming worst-frame <16 ms
+### TOOL-186 -- PERF probe: pick after mesh replacement at heightfield scale -- the first-hover PickBoundsCache::sync is O(triangles) and lands lazily on the pointer path outside any frame the amortised sync budgets; measure it before claiming worst-frame <16 ms ... done 2026-08-15
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (Kernel + Renderer seats).

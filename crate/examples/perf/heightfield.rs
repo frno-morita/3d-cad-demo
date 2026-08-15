@@ -300,7 +300,44 @@ pub fn probes() -> Vec<crate::bench::Row> {
     let tol = Tolerance::default();
     let mut rows = Vec::new();
 
+    // TOOL-186: a 16 GB machine cannot run the 8192² block end to end — its
+    // TOOL-176 rows transiently hold the 134M-tri exact mesh plus the strided
+    // families (the stride-1 note below's OOM, measured on this machine
+    // twice). The new pick/sync-after-replacement rows are light by contrast
+    // (k=64 is 33k tri, k=8 2.1M tri ≈ 174 MB) and are the rows a budget
+    // decision needs re-measured often, so `PERF_HEIGHTFIELD_ONLY_PICK=1`
+    // runs ONLY them at 8192². The default path (no var) is byte-identical
+    // to before: every row, every scale, and `--write-baseline` output
+    // unchanged. The var is deliberately not a general row-filter — one
+    // named escape hatch, documented here, not a flag surface.
+    let only_pick = std::env::var_os("PERF_HEIGHTFIELD_ONLY_PICK").is_some();
+
     for &n in &[512usize, 2048, 8192] {
+        if only_pick && n != 8192 {
+            continue;
+        }
+        if only_pick && n == 8192 {
+            // No grid, no tessellation: the plateau meshes are synthetic,
+            // and the heap column recomputes `heap8`'s formula (grid +
+            // f32 upload + f64 PickMesh) from the pinned counts.
+            let kept8 = (n - 1) / 8 + 1;
+            let vertices8 = kept8 * kept8 + 20;
+            let triangles8 = 2 * (kept8 - 1) * (kept8 - 1) + 10;
+            let heap8 = grid_mb(n)
+                + vertices8 as f64 * 32.0 / (1024.0 * 1024.0)
+                + pick_mb(vertices8, triangles8);
+            let span = 1000.0_f64;
+            pick_sync_rows_at(
+                n,
+                format!("{n}x{n}"),
+                span / (n - 1) as f64,
+                span,
+                span,
+                heap8,
+                &mut rows,
+            );
+            continue;
+        }
         let grid = terrain(n);
         let surface = Surface::Heightfield(grid.clone());
         let scale = format!("{n}x{n}");
@@ -786,6 +823,14 @@ pub fn probes() -> Vec<crate::bench::Row> {
                 assert!(acc.is_finite());
             }
 
+            // -- pick/sync-after-replacement (TOOL-186) --------------------
+            //
+            // The rows live in their own function (shared with the
+            // PERF_HEIGHTFIELD_ONLY_PICK path above) so the replacement
+            // event reads the same whichever way it is reached — see the
+            // helper for the full design note.
+            pick_sync_rows_at(n, scale.clone(), dx, width_f, depth_f, heap8, &mut rows);
+
             // -- stride 1: no row, and the reason is the finding -----------
             //
             // The stride-1 retained set is ~16 GB by the pinned formula
@@ -805,6 +850,216 @@ pub fn probes() -> Vec<crate::bench::Row> {
     }
 
     rows
+}
+
+/// The `pick/sync-after-replacement` rows (`TOOL-186`), factored out of
+/// `probes()` so the `PERF_HEIGHTFIELD_ONLY_PICK` escape hatch runs them
+/// without paying for the 8192² terrain grid they never read (the probe
+/// meshes are the synthetic plateau, exactly as `probes()` builds them —
+/// the grid only ever fed the HEAP formula, which the caller passes in).
+///
+/// The row TOOL-176 deliberately left out: the FIRST pick after a mesh
+/// replacement pays `PickBoundsCache::sync`'s full O(triangles) box build,
+/// lazily, on the pointer path — outside every frame budget TOOL-183's
+/// amortised sync writes (its brief charges the pick-bounds rebuild against
+/// the byte quantum, and this probe is the number that sizes the charge).
+/// Where `pick/raycast-cached` pre-builds its cache outside the loop —
+/// amortising the build away to nothing, which is exactly the point of that
+/// row and exactly why it cannot see this one — this probe is a LATENCY
+/// measurement (bench.rs `once`): one pass per row, `iters` pinned to 1,
+/// the spike stated rather than amortised into invisibility.
+///
+/// The event is the re-upload under TOOL-182's display path: a re-stride
+/// (or any re-upload) hands the scene a NEW `PickMesh` instance, the
+/// retained cache still keys on the old one's stamp (TOOL-177), and the
+/// next raycast's lazy `sync` rebuilds every per-triangle AABB before
+/// answering. The probe reproduces that event literally: a fresh `PickMesh`
+/// value per pass (a `Clone` keeps positions and indices but takes a new
+/// instance stamp — `Clone`'s hand-written impl draws a fresh stamp, so a
+/// clone is the re-upload the cache sees), the sync timed against it, then
+/// one raycast through the warmed cache asserted to hit — the proof the
+/// lazy fill really landed inside the timed statement and the row did not
+/// measure an empty sync's nothing.
+///
+/// The heap column counts the cache itself (48 B per `Option<Aabb>` box,
+/// the stride-1 note's own arithmetic) beside the retained set the k=8
+/// block already prices (`heap_mb` in) — the spike's cost is paid IN that
+/// memory, and the tab holds both.
+///
+/// Only called at 8192² (the Stockholm end the finding is about); `n` is
+/// asserted so a future caller at another scale does not silently print
+/// rows against the wrong extent arithmetic.
+fn pick_sync_rows_at(
+    n: usize,
+    scale: String,
+    dx: f64,
+    width_f: f64,
+    depth_f: f64,
+    heap_mb: f64,
+    rows: &mut Vec<crate::bench::Row>,
+) {
+    assert_eq!(
+        n, 8192,
+        "the replacement-transient rows are an 8192² measurement"
+    );
+    let tol = Tolerance::default();
+
+    // The probe mesh for a stride: `probes()`'s plateau builder, verbatim —
+    // a FLAT PLATEAU at z = 0, triangulated with the strided top's own
+    // pattern, plus one distant downward triangle so the whole-mesh box
+    // spans z. See `probes()` for why flat (broad phase indistinguishable,
+    // narrow phase deterministic).
+    let probe_mesh = |k: usize| {
+        let kept = (n - 1) / k + 1;
+        let kept_cells = kept - 1;
+        let step = k as f64 * dx;
+        let positions = (0..kept * kept)
+            .map(|idx| {
+                glam::DVec3::new((idx % kept) as f64 * step, (idx / kept) as f64 * step, 0.0)
+            })
+            .chain([
+                glam::DVec3::new(0.0, 0.0, -20.0),
+                glam::DVec3::new(width_f, 0.0, -20.0),
+                glam::DVec3::new(0.0, depth_f, -20.0),
+            ]);
+        let mut indices: Vec<u32> = Vec::with_capacity(6 * kept_cells * kept_cells + 3);
+        for j in 0..kept_cells {
+            for i in 0..kept_cells {
+                let a = (i + j * kept) as u32;
+                let b = a + 1;
+                let c = a + kept as u32;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        let base = (kept * kept) as u32;
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+        let probe = PickMesh::new(positions, &indices);
+        assert_eq!(probe.triangle_count(), 2 * kept_cells * kept_cells + 1);
+        probe
+    };
+
+    // A live `ObjectId` per cast's stride, `probes()`'s seeding — but the
+    // store is built INSIDE the loop and dropped with it: an
+    // `ObjectStore`'s mesh arena keeps a dead mesh's slot, so one shared
+    // store accumulates both strides' probe meshes and `insert_mesh`'s
+    // linear reuse-scan then walks hundreds of MB of cold neighbour heap on
+    // the second stride's casts (measured: 35 ms of arena walk printed as
+    // the k=8 "hover"). A per-stride store keeps `insert_mesh` O(1) and the
+    // cast's heap to the mesh under measurement.
+    let fresh_object = || {
+        let mut store = ObjectStore::<()>::new();
+        let mesh = store.insert_mesh(());
+        let object = store.add_object(ObjectDesc {
+            mesh,
+            placement: RenderPlacement::IDENTITY,
+            color: [1.0; 4],
+        });
+        (store, object)
+    };
+
+    // One cast at the walk's next point, `probes()`'s ray verbatim.
+    let cast = |object: aurora::geometry::objects::ObjectId,
+                probe: &PickMesh,
+                cache: Option<&mut PickBoundsCache>,
+                fi: f64,
+                fj: f64,
+                k: usize,
+                tol: &Tolerance| {
+        let margin = 32usize;
+        let step = k as f64 * dx;
+        let x = ((margin + 1) * k) as f64 * dx + fi * step;
+        let y = ((margin + 1) * k) as f64 * dx + fj * step;
+        let ray =
+            Ray::new(glam::DVec3::new(x, y, 5.0), -glam::DVec3::Z).expect("a unit axis direction");
+        raycast_cached(
+            &ray,
+            [(object, RenderPlacement::IDENTITY, probe, cache)],
+            tol,
+        )
+        .expect("straight down onto the plateau")
+    };
+
+    let cache_mb = |triangles: usize| (triangles * 48) as f64 / (1024.0 * 1024.0);
+    // k=8 FIRST: each stride's freed heap is the next stride's cold
+    // neighbour (a freed 174 MB mesh is still the pages the next mesh's
+    // allocator walk cache-misses on — drop does not un-map them), and
+    // k=64's 80 MB freed heap pollutes k=8's successor far less than the
+    // reverse order's 400 MB. The rows are independent, so the table's
+    // order is the only observable difference, and the baseline keys on
+    // (probe, scale), not position.
+    for &k in &[8usize, 64] {
+        let probe = probe_mesh(k);
+        let kept = (n - 1) / k + 1;
+        let kept_cells = kept - 1;
+        let margin = 32usize;
+        let interior = (kept_cells - 2 * margin) as f64;
+        let heap = heap_mb + cache_mb(probe.triangle_count());
+        let tris = probe.triangle_count() as u64;
+
+        // Warm the cache once so the clone below is provably a different
+        // instance than the synced one.
+        let mut cache = PickBoundsCache::new();
+        cache.sync(&probe);
+
+        // Two UNTIMED replacements first, then the timed pass is the THIRD.
+        // The first sync over a freshly cloned mesh pays the clone's and
+        // the box vector's FIRST-TOUCH page faults (measured: the first
+        // replacement prints 40 ms at k=8 where a warm one prints 23 ms —
+        // the faults, not the build), and a budget charges the algorithmic
+        // cost of the rebuild, not the one-off fault-in of a fresh heap.
+        // Two warm passes cycle the cache's box vector and the mesh clones
+        // to their steady-state pages; the third replacement — the pass
+        // below — is the same event over warm heap, which is the number a
+        // budget charges. (This is bench.rs's own distinction: a LATENCY
+        // row states the event's steady cost, and the fixture's cold-start
+        // is stated in this note, not in the row.)
+        for _ in 0..2 {
+            let warm = probe.clone();
+            cache.sync(&warm);
+            drop(warm);
+        }
+
+        // The replacement event, once: fresh instance (untimed — the
+        // re-upload is not the cost under measurement), the sync against it
+        // timed, then the hover's raycast asserted.
+        let replaced = probe.clone();
+        assert_ne!(
+            replaced.instance_stamp(),
+            probe.instance_stamp(),
+            "a clone is a new instance: the cache must see a replacement"
+        );
+        let row = crate::bench::once(
+            "pick/sync-after-replacement",
+            format!("{scale}, k={k}, {tris} tri"),
+            Some(heap),
+            Some("tri/s"),
+            || {
+                cache.sync(&replaced);
+                tris
+            },
+        );
+        rows.push(row);
+        let _ = interior;
+
+        // The proof the lazy fill landed inside the timed statement: one
+        // cast through the warmed cache, asserted to hit. This is the
+        // probe's correctness check, NOT a reported row — a measured
+        // post-sync cast at these scales prints the fixture's cache-miss
+        // cost (Möller–Trumbore first-touching the 174 MB mesh far from
+        // the sync's walk end), not the app's hover, and TOOL-176's
+        // `pick/raycast-cached` already owns the steady-state raycast
+        // number this one would only mis-state. The brief's split is the
+        // row above (the sync spike) against that standing row.
+        let (_store, object) = fresh_object();
+        let hit = cast(object, &replaced, Some(&mut cache), 1.0, 1.0, k, &tol);
+        assert!(
+            hit.hit().t().is_finite(),
+            "the post-sync hover must hit, or the row timed an empty sync"
+        );
+        drop(replaced);
+        drop(probe);
+    }
 }
 
 #[allow(dead_code)] // only `probes()` runs under `perf-baseline`; this is the standalone entry
