@@ -2859,6 +2859,23 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       `main` by `TOOL-230`); the row's one file is TypeScript, which the
       citations leg does not read, and the rest of the gate passed.
 
+- [x] `TOOL-260` — the run-mode autostart fired only in the crash-recovery
+      window and never in a clean follow-up start. **Done 2026-08-15**
+      (`corona.20260815-autostart`). TOOL-173's `safeToDeliver` gate read a
+      populated, recently-updated newest session as a live resume — but
+      every agent session stamps `time.updated` on its closing turns, so a
+      start within 30 s of the previous process exiting (the dominant case
+      in the fleet's day, measured in the opencode log: nine of ten starts
+      on 2026-08-15 suppressed, the tenth was the only one whose predecessor
+      had been dead >30 s) stood the trigger down with no toast. The fix
+      adds the third leg the brief named: `client.session.status()` reports
+      `busy`/`retry` only while a processor is attached and working a
+      session, so a populated+recent newest session that is `idle` (its
+      process exited) is a fresh start and the menu fires, while a resume
+      being actively processed still suppresses. Verified by `tsc --strict`
+      against the SDK's `SessionStatus` type; the effect-verified delivery
+      loop and the typed-trigger path are untouched.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation
