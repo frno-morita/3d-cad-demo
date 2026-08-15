@@ -1585,19 +1585,22 @@ pub struct ContourLabel {
 
 /// The text one label prints: the level in the display unit, formatted the way
 /// `format_length` already formats a typed elevation (`commands.rs#fn
-/// format_length`), minus the unit suffix the stroke face cannot draw.
+/// format_length`), minus the unit suffix the stroke face cannot draw — and to
+/// `decimals` decimal places, the document's label style (`TOOL-264`).
 ///
 /// **Composed here rather than by the tool**, for the seam's own reason: the
 /// tool knows the level and the unit, and the *string* is the producer's
 /// contract — the face carries digits and signs and nothing else, so a label
 /// composed anywhere else could smuggle a character the face skips into the
-/// middle of a number. Three decimals, trailing zeros trimmed, is
-/// `format_length`'s rule and reads the same beside a typed `Level` answer.
-pub fn contour_label_format(level: f64, unit: crate::model::Unit) -> String {
+/// middle of a number. Trailing zeros trimmed is `format_length`'s rule and
+/// reads the same beside a typed `Level` answer; `decimals` 3 is what it used
+/// before the setting existed, and 0 is a whole-number elevation.
+pub fn contour_label_format(level: f64, unit: crate::model::Unit, decimals: u8) -> String {
     let value = unit.convert_from_metres(level, 1);
     // Negative zero reads as the datum, not a sign (`format_length`'s rule).
     let value = if value == 0.0 { 0.0 } else { value };
-    let text = format!("{value:.3}");
+    let decimals = usize::from(decimals);
+    let text = format!("{value:.decimals$}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
@@ -3177,25 +3180,81 @@ mod tests {
         }
     }
 
+    /// `TOOL-264`'s done: the height is the document's setting read through
+    /// the label record, not a call-site constant — a changed height changes
+    /// the strokes' extent in plan.
+    #[test]
+    fn a_changed_height_changes_the_label_stroke_extent() {
+        let extent = |height: f64| {
+            let mut overlay = OverlayLines::new();
+            draw_contour_label(
+                &mut overlay,
+                RenderOrigin::ZERO,
+                DVec3::ZERO,
+                height,
+                "125",
+                CURVE_COLOR,
+            );
+            overlay.depth_tested().iter().fold(0.0_f64, |widest, v| {
+                widest
+                    .max(f64::from(v.position[0]).abs())
+                    .max(f64::from(v.position[1]).abs())
+            })
+        };
+        let small = extent(0.5);
+        let large = extent(2.0);
+        assert!(
+            (large / small - 4.0).abs() < 1e-9,
+            "the extent scales with the height: {small} vs {large}"
+        );
+    }
+
     #[test]
     fn a_label_text_is_the_level_in_the_display_unit() {
         // The face carries digits and signs; the unit suffix is not drawable,
-        // so the text is the number alone, `format_length`'s decimals rule.
+        // so the text is the number alone, `format_length`'s decimals rule at
+        // the document's 3-decimal default.
         assert_eq!(
-            contour_label_format(125.0, crate::model::Unit::Metre),
+            contour_label_format(125.0, crate::model::Unit::Metre, 3),
             "125"
         );
         assert_eq!(
-            contour_label_format(12.5, crate::model::Unit::Metre),
+            contour_label_format(12.5, crate::model::Unit::Metre, 3),
             "12.5"
         );
         // A millimetre document reads the same elevation a typed length would.
         assert_eq!(
-            contour_label_format(1.0, crate::model::Unit::Millimetre),
+            contour_label_format(1.0, crate::model::Unit::Millimetre, 3),
             "1000"
         );
         // Negative zero is the datum, not a sign (`format_length`'s rule).
-        assert_eq!(contour_label_format(0.0, crate::model::Unit::Metre), "0");
+        assert_eq!(contour_label_format(0.0, crate::model::Unit::Metre, 3), "0");
+    }
+
+    #[test]
+    fn a_label_text_follows_the_decimals_setting() {
+        // The decimals half of the style (`TOOL-264`): a changed count changes
+        // the formatted text, and trailing zeros still trim — 0 decimals is a
+        // whole-number elevation (`format!`'s rounding, the same rule
+        // `format_length` prints at), and more decimals keep what the level has.
+        assert_eq!(
+            contour_label_format(12.5, crate::model::Unit::Metre, 0),
+            "12",
+            "a whole-number elevation, format!'s half-to-even rounding"
+        );
+        assert_eq!(
+            contour_label_format(12.5, crate::model::Unit::Metre, 1),
+            "12.5"
+        );
+        assert_eq!(
+            contour_label_format(12.5, crate::model::Unit::Metre, 6),
+            "12.5",
+            "trailing zeros trim at any count"
+        );
+        assert_eq!(
+            contour_label_format(12.345678, crate::model::Unit::Metre, 2),
+            "12.35"
+        );
     }
 
     #[test]

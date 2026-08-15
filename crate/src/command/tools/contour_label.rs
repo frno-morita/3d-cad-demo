@@ -74,14 +74,24 @@ pub struct ContourLabelTool {
     anchor: Option<glam::DVec3>,
     /// The label, once `commit` resolves it. `None` until it does.
     label: Option<ContourLabel>,
+    /// The `Height=` magnitude as typed, in the display unit (`TOOL-264`).
+    /// Parsed at `set_option`, where a value that is not a number is dropped
+    /// with a log line — leaving the document's style untouched — rather
+    /// than carried to a refusal the run cannot report in its own terms (see
+    /// `set_option`). Converted to metres at commit, which is where the
+    /// document declaring the unit is readable.
+    height: Option<f64>,
+    /// The `Decimals=` count as typed (`TOOL-264`), the same shape: a count
+    /// that does not parse is dropped with a log line, and a bare `Decimals=`
+    /// sets nothing.
+    decimals: Option<u8>,
 }
 
 impl ContourLabelTool {
-    /// The glyph-box height the label draws at, in metres — readable beside a
-    /// contour at architectural zoom. A constant until the label *style*
-    /// setting the brief reserves arrives; `TOOL-264` names where that record
-    /// would live.
-    const HEIGHT: f64 = 0.5;
+    /// The `Height=` option's canonical name, registered in [`Tool::spec`].
+    const HEIGHT: &'static str = "Height";
+    /// The `Decimals=` option's canonical name, registered in [`Tool::spec`].
+    const DECIMALS: &'static str = "Decimals";
 
     /// The label the run minted, read by the runner when the run commits —
     /// the way `Tool::context` is read for `Effect::Context`. `None` from a
@@ -93,7 +103,13 @@ impl ContourLabelTool {
 
 impl Tool for ContourLabelTool {
     fn spec() -> CommandSpec {
+        // `TOOL-264`: `Height=` and `Decimals=` write the document's label
+        // style, the additive settings beside `contour_index`. No alias on
+        // the command itself: `ContourL` resolves it by unique prefix, and
+        // D12 makes the reservation the right way round.
         CommandSpec::new("ContourLabel")
+            .option(Self::HEIGHT)
+            .option(Self::DECIMALS)
     }
 
     /// The pick the run was given, told rather than asked — the same seam
@@ -118,6 +134,59 @@ impl Tool for ContourLabelTool {
         match answer {
             Answer::Point(_) => Step::Commit,
             _ => Step::Ask(Prompt::point("Point on the contour to label — click one")),
+        }
+    }
+
+    /// `Height=` and `Decimals=` (`TOOL-264`): the label style the run draws
+    /// at, written to the document at commit.
+    ///
+    /// A value that is not a number (the height) or not a whole-number count
+    /// (the decimals) is **dropped with a log line**, leaving the document's
+    /// style untouched, rather than carried to commit: this run's error
+    /// surface is [`ToolError`], which lives in a file this row does not own,
+    /// so the refusal it would compose there cannot be written in this
+    /// command's own terms. Dropping is the honest no-op the recording is —
+    /// the label that mints mints at the style the document already held,
+    /// which is the style it would have drawn at had the option never been
+    /// typed.
+    ///
+    /// The height is kept **as the typed magnitude**, converted against the
+    /// display unit at commit: `set_option` holds no document, and the unit
+    /// is a document property, so the conversion's factor is readable only
+    /// where the level read already is. That is the same seam that keeps the
+    /// level read in `commit` rather than in `advance`.
+    fn set_option(&mut self, key: &str, value: Option<&str>) {
+        if key.eq_ignore_ascii_case(Self::HEIGHT) {
+            self.height = value.and_then(|typed| {
+                let typed = typed.trim();
+                match typed.parse::<f64>() {
+                    Ok(magnitude) => Some(magnitude),
+                    Err(_) => {
+                        log::warn!(
+                            "aurora: {}= expects a length, got `{typed}` — the option set nothing",
+                            Self::HEIGHT
+                        );
+                        None
+                    }
+                }
+            });
+            return;
+        }
+        if key.eq_ignore_ascii_case(Self::DECIMALS) {
+            self.decimals = value.and_then(|typed| {
+                let typed = typed.trim();
+                match typed.parse::<u8>() {
+                    Ok(count) => Some(count),
+                    Err(_) => {
+                        log::warn!(
+                            "aurora: {}= expects a whole-number count, got `{typed}` — \
+                             the option set nothing",
+                            Self::DECIMALS
+                        );
+                        None
+                    }
+                }
+            });
         }
     }
 
@@ -149,15 +218,58 @@ impl Tool for ContourLabelTool {
         let level =
             contour_level(polyline, workspace.tol.linear()).ok_or(ToolError::NotAContour)?;
 
+        // The style this label mints at (`TOOL-264`): the document's record,
+        // with the run's typed options applied over it. A `Height=` typed in
+        // the display unit converts to metres here — the document that
+        // declares the unit is readable only now — and both halves write back
+        // through the checked door, so the next label mints at the style this
+        // one set. A set option makes the run report `Effect::Model`, so the
+        // write takes the run's one undo record (`contour_index`'s own ride):
+        // undo restores the style with the pick that wrote it.
         let unit = document.display_unit();
+        let (mut height, mut decimals) = document.contour_label_style();
+        if let Some(magnitude) = self.height {
+            height = unit.convert_to_metres(magnitude, 1);
+        }
+        if let Some(count) = self.decimals {
+            decimals = count;
+        }
+        let styled = if self.height.is_some() || self.decimals.is_some() {
+            // `set_option` dropped a non-number, so what is left to refuse is
+            // a magnitude whose conversion overflows — metres are finite at
+            // any scale anyone models at (D8 bounds ~1e4 m), but a display
+            // unit of millimetres against a typed 1e300 mm is not. The door
+            // refusing leaves the document's style untouched and the label
+            // minting at the style that was there — the same no-op the
+            // `set_option` drop composes, one seam down.
+            workspace
+                .state
+                .document
+                .set_contour_label_style(height, decimals)
+        } else {
+            false
+        };
+        // The document's record is what the label draws at: the style just
+        // written when the write landed, the one that was there otherwise.
+        let (height, decimals) = workspace.state.document.contour_label_style();
         self.label = Some(ContourLabel {
             at: anchor,
-            height: Self::HEIGHT,
-            text: contour_label_format(level, unit),
+            height,
+            text: contour_label_format(level, unit, decimals),
         });
-        // The model did not change: the label is annotation, minted fresh and
-        // carried to the overlay, and the undo ring holds only what changed.
-        Ok(Effect::Nothing)
+        // A label with no style write is annotation and nothing more
+        // (`TOOL-262`): the undo ring holds only what changed, and nothing
+        // did. A style write IS a document change — a view setting rather
+        // than geometry, exactly `contour_index`'s kind — so it reports
+        // `Model` and takes the run's one record. The label still lands in
+        // the overlay either way: `settle`'s hand-off is not gated on the
+        // effect, and `follow_the_model` on a settings-only change re-adopts
+        // the solids the document still references, which is the same
+        // re-seat a section store already pays (`5.2`).
+        Ok(match styled {
+            true => Effect::Model,
+            false => Effect::Nothing,
+        })
     }
 }
 
@@ -184,7 +296,7 @@ mod tests {
     use crate::command::history::Snapshot;
     use crate::command::tools::mint::FeatureSeq;
     use crate::command::tools::Workspace;
-    use crate::model::{DrawnCurve, DrawnCurveId, ElementClass};
+    use crate::model::{Document, DrawnCurve, DrawnCurveId, ElementClass};
     use glam::DVec3;
 
     #[derive(Debug, Default)]
@@ -270,6 +382,123 @@ mod tests {
         let label = tool.label().expect("a label was minted");
         assert_eq!(label.at, anchor, "the label sits at the picked anchor");
         assert_eq!(label.text, "12.5", "the level read off the chain");
+        // With no style option typed, the label mints at the document's
+        // default style (`TOOL-264`): the half-metre box the constant drew at
+        // before the setting existed.
+        assert_eq!(
+            label.height,
+            Document::DEFAULT_CONTOUR_LABEL_STYLE.0,
+            "the default height is the one labels already drew at"
+        );
+    }
+
+    /// `TOOL-264`'s done: a changed height changes the label's box, a changed
+    /// decimals changes the formatted text, and the settings land on the
+    /// document as a `Snapshot` ride — the run reports `Model` so undo
+    /// restores them with the pick that wrote them.
+    #[test]
+    fn the_style_options_write_the_document_and_style_the_label() {
+        let mut bench = Bench::default();
+        let contour = bench.contour_at(12.345);
+        let anchor = DVec3::new(2.0, 0.0, 12.345);
+        let mut tool = ContourLabelTool::default();
+        tool.set_pick(contour, anchor);
+        let _ = tool.begin();
+        // Typed the way the session hands them over: `Height=2` in the
+        // document's display unit (metres here), `Decimals=1` a bare count.
+        tool.set_option("Height", Some("2"));
+        tool.set_option("Decimals", Some("1"));
+        let _ = tool.advance(&Answer::Point(anchor));
+        let effect = tool.commit(&mut bench.workspace()).expect("labels");
+        assert_eq!(
+            effect,
+            Effect::Model,
+            "a style write takes the run's one record, like `contour_index`"
+        );
+        let label = tool.label().expect("a label was minted");
+        assert_eq!(label.height, 2.0, "the typed height, in metres");
+        assert_eq!(label.text, "12.3", "the typed decimals, zeros trimmed");
+        // And the document holds what the next label mints at.
+        assert_eq!(
+            bench.state.document.contour_label_style(),
+            (2.0, 1),
+            "the style rode the Snapshot like `contour_index` does"
+        );
+    }
+
+    /// A `Height=` typed under a millimetre document converts like every
+    /// typed length: `Height=500` under mm is the half-metre box, not 500 m.
+    #[test]
+    fn the_height_option_reads_in_the_display_unit() {
+        let mut bench = Bench::default();
+        bench
+            .state
+            .document
+            .set_display_unit(crate::model::Unit::Millimetre);
+        let contour = bench.contour_at(5.0);
+        let anchor = DVec3::new(2.0, 0.0, 5.0);
+        let mut tool = ContourLabelTool::default();
+        tool.set_pick(contour, anchor);
+        let _ = tool.begin();
+        tool.set_option("Height", Some("500"));
+        let _ = tool.advance(&Answer::Point(anchor));
+        tool.commit(&mut bench.workspace()).expect("labels");
+        assert_eq!(tool.label().expect("minted").height, 0.5);
+        assert_eq!(
+            bench.state.document.contour_label_style().0,
+            0.5,
+            "stored in metres, the storage unit (D8)"
+        );
+    }
+
+    /// An option that is not a number sets nothing: the document's style is
+    /// untouched and the label mints at it — the no-op `set_option`'s drop
+    /// composes, with the refusal a log line rather than a sentence the
+    /// command cannot write in its own terms (`ToolError` is not this row's).
+    #[test]
+    fn an_option_that_is_not_a_number_sets_nothing() {
+        let mut bench = Bench::default();
+        let contour = bench.contour_at(5.0);
+        let anchor = DVec3::new(2.0, 0.0, 5.0);
+        let mut tool = ContourLabelTool::default();
+        tool.set_pick(contour, anchor);
+        let _ = tool.begin();
+        tool.set_option("Height", Some("tall"));
+        tool.set_option("Decimals", Some("few"));
+        let _ = tool.advance(&Answer::Point(anchor));
+        let effect = tool.commit(&mut bench.workspace()).expect("labels");
+        assert_eq!(effect, Effect::Nothing, "nothing set, nothing recorded");
+        assert_eq!(
+            bench.state.document.contour_label_style(),
+            Document::DEFAULT_CONTOUR_LABEL_STYLE
+        );
+        let label = tool.label().expect("a label still mints");
+        assert_eq!(label.height, 0.5);
+        assert_eq!(label.text, "5");
+    }
+
+    /// A run that sets no option keeps the document's style as it found it —
+    /// and a document whose style was set earlier mints the label at that
+    /// style, which is the record outliving the run that wrote it.
+    #[test]
+    fn the_document_style_styles_the_label_no_option_typed() {
+        let mut bench = Bench::default();
+        assert!(bench.state.document.set_contour_label_style(1.25, 2));
+        let contour = bench.contour_at(7.654);
+        let anchor = DVec3::new(2.0, 0.0, 7.654);
+        let mut tool = ContourLabelTool::default();
+        tool.set_pick(contour, anchor);
+        let _ = tool.begin();
+        let _ = tool.advance(&Answer::Point(anchor));
+        let effect = tool.commit(&mut bench.workspace()).expect("labels");
+        assert_eq!(
+            effect,
+            Effect::Nothing,
+            "no option typed, nothing to record"
+        );
+        let label = tool.label().expect("minted");
+        assert_eq!(label.height, 1.25, "the document's height, not a constant");
+        assert_eq!(label.text, "7.65", "the document's decimals");
     }
 
     /// The level comes off the chain's corners, not a re-walk of any grid:

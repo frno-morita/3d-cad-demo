@@ -711,6 +711,13 @@ pub struct Document {
     /// [`Document::set_contour_index`] for why this is a view setting, and
     /// `TOOL-263` for the DOC schema v4 block it now rides.
     contour_index: (u32, f64),
+    /// The contour *label* style (`TOOL-264`): the glyph-box height in metres
+    /// a minted label draws at, and the decimal places the elevation text is
+    /// formatted to. The additive sibling of `contour_index` — the same kind
+    /// of view setting, one producer (`draw_contour_label` via the
+    /// `ContourLabel` record), read nowhere else. See
+    /// [`Document::set_contour_label_style`].
+    contour_label_style: (f64, u8),
     /// Which Site element each **parented** curve belongs to (`TOOL-142`).
     ///
     /// A contour minted over a Site is parented to that Site's
@@ -763,6 +770,7 @@ impl PartialEq for Document {
             && self.stored_frames == other.stored_frames
             && self.sections == other.sections
             && self.contour_index == other.contour_index
+            && self.contour_label_style == other.contour_label_style
             && self.curve_owners == other.curve_owners
             && self.relations == other.relations
             && self.tolerance == other.tolerance
@@ -781,6 +789,7 @@ impl Document {
             stored_frames: BTreeMap::new(),
             sections: Vec::new(),
             contour_index: (5, 1.0),
+            contour_label_style: Document::DEFAULT_CONTOUR_LABEL_STYLE,
             curve_owners: BTreeMap::new(),
             relations: Relations::default(),
             tolerance: Tolerance::default(),
@@ -1217,6 +1226,47 @@ impl Document {
     pub fn set_contour_index(&mut self, every: u32, interval: f64) {
         self.contour_index = (every, interval);
         self.bump();
+    }
+
+    // -- contour label style (`TOOL-264`) ---------------------------------------
+
+    /// The default label style: a half-metre glyph box (what `TOOL-262`'s
+    /// call-site constant drew at — a fresh document changes no label), and
+    /// the three decimals `contour_label_format` already formats to.
+    pub const DEFAULT_CONTOUR_LABEL_STYLE: (f64, u8) = (0.5, 3);
+
+    /// The contour label style: `(height, decimals)` — the glyph-box height
+    /// in metres a minted [`ContourLabel`](crate::geometry::draw::ContourLabel)
+    /// draws at, and the decimal places its elevation text is formatted to.
+    ///
+    /// Read by the one producer that mints a label — the `ContourLabel`
+    /// tool's commit — so the height is no longer a call-site constant and
+    /// the text follows the setting. Nothing else draws labels.
+    pub const fn contour_label_style(&self) -> (f64, u8) {
+        self.contour_label_style
+    }
+
+    /// Record the contour label style.
+    ///
+    /// **The same kind of view setting as [`Document::set_contour_index`]**,
+    /// in the [`Snapshot`] for the same reason (undo restores it with the
+    /// annotations it styles) and **not yet persisted**: the DOC schema arm
+    /// is `TOOL-263`'s to widen, exactly as the sections list above rides the
+    /// ring without a file block. The height is in metres and must be finite
+    /// and positive (a label with no box draws nothing — refused, like the
+    /// interval floor above); the decimals count is taken as given. Bumps
+    /// the revision like any other landed mutation, so the frame's overlay
+    /// key moves and the next label mints at the new style.
+    ///
+    /// Refuses — returning `false` and changing nothing — a height that is
+    /// not finite and positive, the model's refusal shape.
+    pub fn set_contour_label_style(&mut self, height: f64, decimals: u8) -> bool {
+        if !height.is_finite() || height <= 0.0 {
+            return false;
+        }
+        self.contour_label_style = (height, decimals);
+        self.bump();
+        true
     }
 
     // -- elements -------------------------------------------------------------
@@ -2183,6 +2233,12 @@ impl Document {
             // v4 decodes it as the `(5, 1.0)` default — the migration arm
             // `head.rs`'s CURRENT note states.
             contour_index,
+            // Not persisted yet (`TOOL-264`): the schema arm that writes it is
+            // `TOOL-263`'s to widen, exactly as `sections` above rides the
+            // `Snapshot` without a file block. The default is what every
+            // label minted before the setting existed drew at, so a decoded
+            // document labels the way it did.
+            contour_label_style: Document::DEFAULT_CONTOUR_LABEL_STYLE,
             curve_owners,
             relations: Relations {
                 forward: BTreeMap::new(),
@@ -2904,6 +2960,34 @@ mod tests {
         }
         document.set_display_unit(Unit::Metre);
         assert_eq!(document, before);
+    }
+
+    /// The contour label style (`TOOL-264`) is document state beside
+    /// `contour_index`: it reads back as set, it is compared by `eq` (so undo
+    /// and the round trip see it), it bumps the revision, and a refused height
+    /// changes nothing and costs no bump.
+    #[test]
+    fn the_contour_label_style_is_a_document_setting() {
+        let mut document = Document::new();
+        assert_eq!(
+            document.contour_label_style(),
+            Document::DEFAULT_CONTOUR_LABEL_STYLE,
+            "the default is what labels already draw at"
+        );
+        let before = document.clone();
+
+        assert!(document.set_contour_label_style(1.5, 1));
+        assert_eq!(document.contour_label_style(), (1.5, 1));
+        assert_ne!(document, before, "a landed setting is a mutation");
+
+        // A zero or negative box draws nothing, and a NaN is not a height:
+        // refused, with nothing changed and no bump paid.
+        let revision = document.document_revision();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(!document.set_contour_label_style(bad, 2), "{bad}");
+        }
+        assert_eq!(document.contour_label_style(), (1.5, 1));
+        assert_eq!(document.document_revision(), revision);
     }
 
     /// The contour index setting (`TOOL-175`) is document state: it reads back

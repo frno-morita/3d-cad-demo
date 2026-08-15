@@ -2984,6 +2984,37 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       selection change), because the persistent producer belongs in
       `wasm_api/draw.rs`, which this row does not own.
 
+- [x] `TOOL-264` — contour label style settings: `Height=` (glyph-box
+      height) and `Decimals=` (elevation decimal places) as additive
+      `Document` settings beside `contour_index`. **Done 2026-08-15**
+      (`parhelion.20260815-123526-7f1`). The `D12` extension `TOOL-175`'s
+      brief named: `Document::contour_label_style: (f64, u8)` +
+      `set_contour_label_style`, the setter refusing a non-finite or
+      non-positive height (`false`, no bump) — the model's refusal shape, and
+      the floor `set_contour_index` documents. Not persisted: it defaults in
+      `from_parts` exactly as `sections` does, the schema arm being
+      `TOOL-263`'s to widen, and rides the `Snapshot` like `contour_index`.
+      `contour_label_format` takes the decimals count (3 is what it printed
+      before the setting existed, `format_length`'s trailing-zero trim at any
+      count). The `ContourLabel` tool declares `Height=`/`Decimals=` on its
+      own `spec`, captures them in `set_option` — a non-number dropped with a
+      `log::warn`, since `ToolError` lives in `command/tools/mod.rs` which
+      this row does not own — and applies them at `commit`: `Height=` converts
+      against the display unit there (the document that declares it readable
+      only now), both halves write through the checked door, and the label
+      mints at the new style. A run that sets an option reports
+      `Effect::Model` so the settings write takes the run's one undo record
+      (`contour_index`'s own ride; `CPlane Save`'s `store_frame` reports
+      `Model` for a settings-only write too); a no-option run stays
+      `Effect::Nothing`, the annotation `TOOL-262` shipped. The `settle`
+      hand-off is gated on the label, not the effect, so the label lands
+      either way. Tests: a changed height changes the stroke extent in plan
+      (extent scales 4× for a 4× height), a changed decimals changes the
+      formatted text, the style reads back off the document and is compared
+      by `eq`, a refused height changes nothing, `Height=500` under a
+      millimetre document is the half-metre box, and a no-option run mints at
+      the document's standing style. Suite: 1824 lib tests pass.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

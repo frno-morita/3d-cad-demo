@@ -630,7 +630,9 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // `TOOL-262`'s `ContourLabel`: the pick that drives `TOOL-175`'s
         // label producer — the tool is this row's, which is exactly why it
         // owns this file. No alias: `ContourL` resolves it by unique prefix,
-        // and D12 makes the reservation the right way round.
+        // and D12 makes the reservation the right way round. Its `Height=` and
+        // `Decimals=` options (`TOOL-264`) are declared on the tool's own
+        // `spec`, so the registry takes them with the registration.
         runner.register::<ContourLabelTool>(&mut registry),
     ] {
         if let Err(error) = registration {
@@ -996,12 +998,15 @@ impl App {
             self.follow_the_model(before);
         }
 
-        // The contour label hand-off (`TOOL-262`): a `ContourLabel` run reports
-        // `Effect::Nothing` — the model did not change — so no undo record is
-        // taken and `follow_the_model` does not run, but the label the run
-        // minted is still owed to the overlay. It is drawn into the model
-        // overlay now, so the text lands beside the contour the moment the
-        // pick commits.
+        // The contour label hand-off (`TOOL-262`): a `ContourLabel` run with no
+        // style option typed reports `Effect::Nothing` — the model did not
+        // change — so no undo record is taken, but the label the run minted is
+        // still owed to the overlay. Since `TOOL-264` a run that set `Height=`
+        // or `Decimals=` reports `Model` instead, so the settings write rides
+        // the run's one record — and the label lands either way, because this
+        // hand-off is gated on the label and not on the effect. It is drawn
+        // into the model overlay now, so the text lands beside the contour the
+        // moment the pick commits.
         if let Some(label) = outcome.contour_label {
             let origin = self.meshes.origin();
             aurora::geometry::draw::draw_contour_label(
