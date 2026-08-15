@@ -352,7 +352,7 @@ fn boundary_manifest() -> String {
 /// nothing and scan nothing in the other nine — the silent hole the test below
 /// exists to make loud, which is why that test expands a gated directory to its
 /// files and compares the whole set against this constant.
-const BOUNDARY_MODULES: [&str; 15] = [
+const BOUNDARY_MODULES: [&str; 16] = [
     "renderer.rs",
     "scene.rs",
     "wasm_api/app.rs",
@@ -367,6 +367,7 @@ const BOUNDARY_MODULES: [&str; 15] = [
     "wasm_api/objects.rs",
     "wasm_api/perf.rs",
     "wasm_api/pointer.rs",
+    "wasm_api/section_view.rs",
     "wasm_api/view.rs",
 ];
 

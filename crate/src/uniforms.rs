@@ -81,6 +81,14 @@ use core::mem::{offset_of, size_of};
 use crate::geometry::{LineVertex, Vertex};
 use crate::kernel::tess::RenderOrigin;
 
+/// No active section: the `clip_plane` value that keeps everything. The w
+/// component is the whole point — `dot(p, normal) - w` is then positive for
+/// every finite `p`, including the render-space origin, and `f32::MAX` (not
+/// `INF`) keeps the subtraction finite so the comparison never consults a
+/// NaN. Written as a constant so `Globals::new`'s `Option` arm and the host
+/// tests share one definition.
+pub const NO_CLIP_PLANE: [f32; 4] = [0.0, 0.0, 0.0, -f32::MAX];
+
 /// Per-frame data shared by every draw call. Bound at [`GLOBALS_BLOCK`].
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -110,6 +118,20 @@ pub struct Globals {
     /// every WGSL declaration against `offset_of!`, and three shaders declare
     /// this struct.
     pub render_origin: [f32; 4],
+    /// The live section cut (`TOOL-204`): `xyz` = unit plane normal pointing
+    /// toward the **kept** side, `w` = signed distance from the render-space
+    /// origin — a fragment at `p` is discarded when
+    /// `dot(p, xyz) - w < 0`. All in **render** space, the space every
+    /// interpolated fragment position already lives in, so the test needs no
+    /// matrix. `[0, 0, 0, -f32::MAX]` when no section is active: every point
+    /// clears it by the whole float range, so the same field serves both
+    /// states and the shader has no branch on a mode flag.
+    ///
+    /// Last field for `render_origin`'s reason: the offsets of everything
+    /// before it are unchanged, which is what lets the three WGSL
+    /// declarations and `crate/tests/shaders.rs`'s size check move in one
+    /// edit.
+    pub clip_plane: [f32; 4],
 }
 
 impl Globals {
@@ -124,12 +146,22 @@ impl Globals {
     /// `grid` is already `f32` because its entries are screen-space shader
     /// parameters (spacings and fade radii), not model coordinates — nothing
     /// downstream compares them against kernel geometry.
+    ///
+    /// `clip` is the live section cut, when one is: `(origin, normal)` in
+    /// **model** space, with `normal` unit and pointing toward the side of
+    /// the plane that stays visible. It is folded into render space here,
+    /// for the module header's reason — the plane is the same derivation the
+    /// DXF drawing consumes ([`Document::sections`], `TOOL-152`), so doing
+    /// the transform at the f64 -> f32 boundary keeps the cut the view and
+    /// the cut the drawing literally one value. The **caller** decides which
+    /// stored section is live; this constructor only narrows.
     pub fn new(
         view_proj: DMat4,
         origin: RenderOrigin,
         camera_pos: DVec3,
         light_dir: DVec3,
         grid: [f32; 4],
+        clip: Option<(DVec3, DVec3)>,
     ) -> Self {
         let offset = origin.offset();
         // `translate(+offset)` is render -> model, the inverse of
@@ -140,6 +172,33 @@ impl Globals {
         // f32 rounding of each component.
         let l = light_dir.normalize_or_zero().as_vec3();
         let camera_pos = origin.to_render(camera_pos).as_vec3();
+        let clip_plane = match clip {
+            Some((point, normal)) => {
+                // Normalise in f64, for the light's reason: the shader's sign
+                // test is only as stable as the direction it is taken against.
+                // A zero or non-finite normal cannot normalise and collapses
+                // to NO_CLIP_PLANE — a section that cannot say which side it
+                // keeps keeps everything, rather than discarding the model
+                // behind a silent NaN.
+                let n = normal.normalize_or_zero();
+                if n.length_squared() == 0.0 || !point.is_finite() {
+                    NO_CLIP_PLANE
+                } else {
+                    // Translate the plane into render space along the normal:
+                    // d_render = n . (point - offset), exactly — the offset
+                    // snaps to 1024 m, so its dot with a unit vector is an
+                    // integer multiple of 1024 and the narrowing loses nothing
+                    // the vertex never had. The alternative, transforming the
+                    // plane as four coefficients, is the general form for a
+                    // matrix with a non-uniform inverse-transpose; a pure
+                    // translation needs only this.
+                    let d = n.dot(origin.to_render(point));
+                    let n = n.as_vec3();
+                    [n.x, n.y, n.z, d as f32]
+                }
+            }
+            None => NO_CLIP_PLANE,
+        };
         // The offset is the one *large* number in this block, and it survives
         // the narrowing exactly: `RenderOrigin::for_bounds` snaps to a 1024 m
         // grid, and an integer multiple of 1024 is exact in f32 up to 2^24 x
@@ -153,6 +212,7 @@ impl Globals {
             light_dir: [l.x, l.y, l.z, 0.0],
             grid,
             render_origin: [o.x, o.y, o.z, 0.0],
+            clip_plane,
         }
     }
 }
@@ -542,8 +602,8 @@ mod tests {
 
     #[test]
     fn uniform_sizes_are_as_expected() {
-        // 4x4 matrix + 4 vec4 = 64 + 64 = 128 bytes.
-        assert_eq!(std::mem::size_of::<Globals>(), 128);
+        // 4x4 matrix + 5 vec4 = 64 + 80 = 144 bytes.
+        assert_eq!(std::mem::size_of::<Globals>(), 144);
         // 4x4 matrix + vec4 = 80 bytes.
         assert_eq!(std::mem::size_of::<ObjectData>(), 80);
     }
@@ -563,6 +623,7 @@ mod tests {
             camera.eye(),
             DVec3::new(0.35, -0.55, 0.75),
             [1.0, 10.0, 100.0, 350.0],
+            None,
         );
         assert!(globals.view_proj.iter().flatten().all(|v| v.is_finite()));
         assert!(globals.camera_pos.iter().all(|v| v.is_finite()));
@@ -581,6 +642,7 @@ mod tests {
             DVec3::ZERO,
             DVec3::new(3.0, 4.0, 0.0),
             [0.0; 4],
+            None,
         );
         let length = (globals.light_dir[0].powi(2) + globals.light_dir[1].powi(2)).sqrt();
         assert!((length - 1.0).abs() < 1e-6, "light length was {length}");
@@ -598,6 +660,7 @@ mod tests {
             DVec3::ZERO,
             DVec3::ZERO,
             [0.0; 4],
+            None,
         );
         assert!(globals.light_dir.iter().all(|v| v.is_finite()));
     }
@@ -616,7 +679,7 @@ mod tests {
         };
         let aspect = 16.0 / 9.0;
         let view_proj = camera.view_projection(aspect);
-        let globals = Globals::new(view_proj, origin, camera.eye(), DVec3::Z, [0.0; 4]);
+        let globals = Globals::new(view_proj, origin, camera.eye(), DVec3::Z, [0.0; 4], None);
 
         let corner = SITE + DVec3::new(4.0, 4.0, 3.0);
         let truth = {
@@ -657,7 +720,14 @@ mod tests {
         // model point. A negated field is the classic form of that bug, and
         // only this test would catch the sign being flipped.
         let origin = site_origin();
-        let globals = Globals::new(DMat4::IDENTITY, origin, DVec3::ZERO, DVec3::Z, [0.0; 4]);
+        let globals = Globals::new(
+            DMat4::IDENTITY,
+            origin,
+            DVec3::ZERO,
+            DVec3::Z,
+            [0.0; 4],
+            None,
+        );
         let uploaded = Vec3::from_slice(&globals.render_origin[..3]);
 
         // Exactly, not approximately: `for_bounds` snaps to 1024 m and an
@@ -688,6 +758,7 @@ mod tests {
             camera.eye(),
             DVec3::Z,
             [0.0; 4],
+            None,
         );
         let uploaded = DVec3::new(
             f64::from(globals.camera_pos[0]),
@@ -704,6 +775,96 @@ mod tests {
              at this fixture, so the test proves nothing"
         );
         assert_eq!(globals.camera_pos[3], 1.0, "w marks a position");
+    }
+
+    #[test]
+    fn no_section_uploads_the_keep_everything_plane() {
+        // The `None` arm is a value, not a mode: the shader tests every
+        // fragment against the same field, so the empty case must be a plane
+        // nothing fails. `-MAX` rather than `-INF` keeps the subtraction
+        // finite, and the exact constant is shared so this asserts a fact
+        // about `Globals::new` rather than a copy of it.
+        let globals = Globals::new(
+            DMat4::IDENTITY,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            DVec3::Z,
+            [0.0; 4],
+            None,
+        );
+        assert_eq!(globals.clip_plane, NO_CLIP_PLANE);
+        // The invariant the shader relies on, stated as the shader states it:
+        // `dot(p, n) - w > 0` for any finite render-space point, including the
+        // origin itself.
+        let origin_side = -f64::from(globals.clip_plane[3]);
+        assert!(
+            origin_side > 1.0e30,
+            "the origin must be kept: {origin_side}"
+        );
+        assert!(globals.clip_plane[..3].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn a_section_plane_survives_the_fold_into_render_space() {
+        // The cut the view draws and the cut the DXF exports are one model-space
+        // plane; this is the assertion that the narrowing moves it without
+        // changing it. Cut a horizontal section at `SITE.z + 2`, keeping
+        // everything below (+normal points down).
+        let origin = site_origin();
+        let cut = SITE + DVec3::new(1.0, 1.0, 2.0);
+        let globals = Globals::new(
+            DMat4::IDENTITY,
+            origin,
+            DVec3::ZERO,
+            DVec3::Z,
+            [0.0; 4],
+            Some((cut, -DVec3::Z)),
+        );
+        let n = DVec3::new(
+            f64::from(globals.clip_plane[0]),
+            f64::from(globals.clip_plane[1]),
+            f64::from(globals.clip_plane[2]),
+        );
+        assert!((n - -DVec3::Z).length() < 1.0e-6, "the normal moved: {n}");
+        let d = f64::from(globals.clip_plane[3]);
+        // Signed distance of the cut plane's own point from the render origin,
+        // along the kept-side normal: the plane equation the shader tests.
+        let truth = (-DVec3::Z).dot(origin.to_render(cut));
+        assert!(
+            (d - truth).abs() < 1.0e-2,
+            "the plane constant is {d}, expected {truth}"
+        );
+        // A point just above the cut (in model space) must fail the shader's
+        // test; one just below must pass. Both checks run the *uploaded* f32
+        // values, as the fragment stage would.
+        for (model_point, kept) in [
+            (cut + DVec3::new(0.0, 0.0, 0.01), false),
+            (cut - DVec3::new(0.0, 0.0, 0.01), true),
+        ] {
+            let p = origin.to_render(model_point);
+            let side = n.dot(p) - d;
+            assert_eq!(
+                side > 0.0,
+                kept,
+                "{model_point:?} is on the wrong side of the uploaded plane"
+            );
+        }
+    }
+
+    #[test]
+    fn a_degenerate_section_normal_keeps_everything() {
+        // A section plane whose normal cannot normalise has no kept side; the
+        // only honest upload is the keep-everything plane, for
+        // `a_degenerate_light_direction_does_not_become_nan`'s reason.
+        let globals = Globals::new(
+            DMat4::IDENTITY,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            DVec3::Z,
+            [0.0; 4],
+            Some((DVec3::ZERO, DVec3::ZERO)),
+        );
+        assert_eq!(globals.clip_plane, NO_CLIP_PLANE);
     }
 
     #[test]

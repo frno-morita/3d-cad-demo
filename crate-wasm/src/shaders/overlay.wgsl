@@ -22,6 +22,13 @@ struct Globals {
     // crate/tests/shaders.rs compares every declaration of this struct against
     // the Rust `Globals` it is memcpy'd from, size included (0.7a).
     render_origin: vec4<f32>,
+    // The live section cut (TOOL-204), declared unused: one buffer serves
+    // every pipeline, and crate/tests/shaders.rs compares each declaration
+    // against the Rust `Globals`, size included. Overlay lines are UI --
+    // wireframes, handles, markers -- and UI is not sectioned: a gumball
+    // handle behind the cut must still drag, for the reason the overlay is
+    // unlit (see the header).
+    clip_plane: vec4<f32>,
 };
 
 struct ObjectData {

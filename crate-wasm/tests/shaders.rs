@@ -648,6 +648,7 @@ fn wgsl_uniform_blocks_match_the_rust_upload_structs() {
                 ("light_dir", offset_of!(Globals, light_dir)),
                 ("grid", offset_of!(Globals, grid)),
                 ("render_origin", offset_of!(Globals, render_origin)),
+                ("clip_plane", offset_of!(Globals, clip_plane)),
             ],
         },
         UniformLayout {

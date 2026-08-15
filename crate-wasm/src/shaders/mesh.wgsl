@@ -17,6 +17,11 @@ struct Globals {
     // crate/tests/shaders.rs compares every declaration of this struct against
     // the Rust `Globals` it is memcpy'd from, size included (0.7a).
     render_origin: vec4<f32>,
+    // The live section cut (TOOL-204): xyz = unit normal toward the kept side,
+    // w = signed distance from the render-space origin. A fragment on the
+    // wrong side is discarded. [0,0,0,-MAX] when no section is active, which
+    // keeps everything -- a value, not a mode, so there is no branch on one.
+    clip_plane: vec4<f32>,
 };
 
 struct ObjectData {
@@ -55,6 +60,14 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    // The live section (TOOL-204): fragments behind the cut are not drawn.
+    // The test runs in render space, which is where `world_position` already
+    // lives despite its name (renderer.rs's module header: everything this
+    // renderer submits is render space). When no section is active the
+    // uploaded constant is [0,0,0,-MAX] and this never discards.
+    if (dot(in.world_position, globals.clip_plane.xyz) - globals.clip_plane.w < 0.0) {
+        discard;
+    }
     let n = normalize(in.world_normal);
     let l = normalize(globals.light_dir.xyz);
     let v = normalize(globals.camera_pos.xyz - in.world_position);

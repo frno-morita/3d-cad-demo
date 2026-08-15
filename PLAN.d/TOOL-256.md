@@ -5,7 +5,7 @@ The heading shape is D71's; the four sections are the task-proposal skill's,
 and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
-**The evidence.** `cmd_done` calls `blame_context` (`scripts/task.sh:4566`)
+**The evidence.** `cmd_done` calls `blame_context` (`scripts/task.sh#blame_context`)
 on a red attributable leg in the primary checkout, and `blame_context`
 prints every live claim and its files with no filter against the leg's actual
 findings. Measured 2026-08-14 on TOOL-229 (a docs-only row): the citations

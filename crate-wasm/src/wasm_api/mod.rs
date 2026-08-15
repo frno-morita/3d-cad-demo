@@ -42,6 +42,7 @@
 //! | `document` | save, load, the dirty flag and the display unit |
 //! | `export` | glTF, OBJ, STL and DXF |
 //! | `cplane` | the construction-plane reads: the active frame and the named-frame list (`TOOL-121`) |
+//! | `section_view` | which stored section the viewport is cut by, resolved into the renderer's clip plane (`TOOL-204`) |
 //! | `perf` | the browser-side probe (`TOOL-134`): frame time, draw calls and upload counters, read on demand |
 //!
 //! **The split is code motion and nothing else.** No exported signature
@@ -73,6 +74,7 @@ mod mirrors;
 mod objects;
 mod perf;
 mod pointer;
+mod section_view;
 mod view;
 
 pub use app::{create, Aurora};

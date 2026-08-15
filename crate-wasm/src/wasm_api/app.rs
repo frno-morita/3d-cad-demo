@@ -315,6 +315,13 @@ pub(super) struct App {
     /// wholesale topology replacement must forget states recorded against
     /// solids that no longer mean them.
     pub(super) stride_policy: aurora::geometry::draw::StridePolicy,
+    /// Which stored section the viewport is cut by, and the document revision
+    /// it was resolved at (`TOOL-204`). The render loop's
+    /// [`App::sync_clip_view`] refreshes it; [`Renderer::active_clip`] carries
+    /// the resolved plane to the GPU. Session state, not document state: the
+    /// derivation lives in the document's list, and this is only the view's
+    /// current read of it.
+    pub(super) clip_view: super::section_view::ClipView,
 }
 
 #[wasm_bindgen]
@@ -393,6 +400,7 @@ pub async fn create(canvas: HtmlCanvasElement) -> Result<Aurora, JsValue> {
             site_scratch: super::commands::SiteScratch::default(),
             perf: super::perf::PerfProbe::new(),
             stride_policy: aurora::geometry::draw::StridePolicy::default(),
+            clip_view: super::section_view::ClipView::new(),
         })),
     })
 }
@@ -513,6 +521,11 @@ impl Aurora {
                 // Before the draw, and every frame: the overlay is a per-frame
                 // rebuild, not retained state (see `rebuild_overlay`).
                 app.rebuild_overlay();
+                // Same position, same reason (`TOOL-204`): the section the
+                // viewport is cut by is the document's business, and the
+                // renderer draws what it is handed. A no-op whenever the
+                // document has not moved.
+                app.sync_clip_view();
                 let App {
                     renderer,
                     scene,

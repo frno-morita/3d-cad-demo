@@ -5,8 +5,8 @@ The heading shape is D71's; the four sections are the task-proposal skill's,
 and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
-**The evidence.** `package.json:14-15` — `test:core` and `test:core:quiet`
-run `cargo test` only; clippy and fmt live behind `lint:core` (line 22).
+**The evidence.** `package.json` — `test:core` and `test:core:quiet`
+run `cargo test` only; clippy and fmt live behind `lint:core`.
 AGENTS.md's mid-session advice names `test:core:quiet` as the run-mid-session
 command, so a green mid-session run proves nothing about `done`'s clippy/fmt
 legs. Measured 2026-08-14: TOOL-190 landed an `identity_op` clippy break in

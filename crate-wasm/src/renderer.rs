@@ -254,6 +254,23 @@ pub struct Renderer {
     /// constructor.
     pub ground_frame: DAffine3,
 
+    /// The live section cut (`TOOL-204`): a model-space point on the plane and
+    /// the unit normal pointing toward the **kept** side, or `None` when no
+    /// section is active.
+    ///
+    /// Public and written from outside for `ground_frame`'s reason, one domain
+    /// over: which stored section is live is `wasm_api/section_view.rs`'s
+    /// reading of the document, and this file must not reach into a
+    /// [`Document`](aurora::model::Document) to find one. The folding into
+    /// render space happens in [`Globals::new`], so invariant 3 stays the
+    /// business of one constructor — exactly the render-origin rule this
+    /// file's header states for the camera.
+    ///
+    /// Read every frame by [`Renderer::render`], which is why it is a plain
+    /// value rather than a key: the `Globals` block is rewritten every frame
+    /// regardless, so a change here costs nothing extra and needs no cache.
+    pub active_clip: Option<(DVec3, DVec3)>,
+
     /// Ground quad carrying the procedural grid.
     ground: GpuMesh,
 
@@ -562,6 +579,8 @@ impl Renderer {
             object_uniforms: FrameCache::new(),
             // The world plane until something sets one; see `ground_frame`.
             ground_frame: DAffine3::IDENTITY,
+            // No cut until the document says otherwise; see `active_clip`.
+            active_clip: None,
             ground,
             frame_draw_calls: 0,
             frame_upload_bytes: 0,
@@ -753,6 +772,11 @@ impl Renderer {
                 (camera.distance * 4.0) as f32,
                 (camera.distance * 14.0) as f32,
             ],
+            // The live section cut, folded into the block by the same
+            // constructor that folds the offset — so the viewport's plane and
+            // the DXF drawing's plane are the one model-space derivation
+            // (`TOOL-204`), narrowed in the one place invariant 2 allows.
+            self.active_clip,
         );
         // Fresh frame: the counters answer "what did THIS frame cost" from the
         // loop that drew it (`TOOL-134`). An early return below (transient

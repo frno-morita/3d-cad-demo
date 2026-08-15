@@ -343,6 +343,10 @@ fn frame(camera: &OrbitCamera, aspect: f64, origin: RenderOrigin) -> Globals {
         camera.eye(),
         DVec3::Z,
         [0.0; 4],
+        // The gate exercises the offset folding and the cull composition; no
+        // fixture here cuts a section, so the block carries `None` — the same
+        // value a frame with no live section uploads.
+        None,
     )
 }
 

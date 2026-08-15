@@ -61,6 +61,13 @@ struct Globals {
     grid: vec4<f32>,
     // xyz = the render origin's offset: model = render + render_origin.xyz.
     render_origin: vec4<f32>,
+    // The live section cut (TOOL-204), declared unused for overlay.wgsl's
+    // reason: one buffer serves every pipeline, and crate/tests/shaders.rs
+    // compares each declaration against the Rust `Globals`, size included.
+    // The grid is deliberately NOT clipped by it -- the grid is the reference
+    // plane the section is read against, and a cut that erases its own
+    // reference reads as a broken view, not a section.
+    clip_plane: vec4<f32>,
 };
 
 struct ObjectData {
