@@ -38,6 +38,7 @@ use crate::kernel::geotrait::{
 };
 use crate::kernel::tol::Tolerance;
 use glam::{DAffine3, DVec2, DVec3};
+use std::sync::Arc as SharedArc;
 
 /// Iteration budget handed to [`SearchNearestParameter`] by the queries in this
 /// module.
@@ -167,7 +168,19 @@ pub struct Heightfield {
     /// Number of sample rows; `rows >= 2`.
     rows: usize,
     /// Elevations, row-major: `z[j * cols + i]` is the height at `(i, j)`.
-    z: Vec<f64>,
+    ///
+    /// **Shared, not owned** (`TOOL-242`). Behind an [`Arc`](SharedArc) so a
+    /// `Clone` shares the buffer instead of copying it: the undo ring clones
+    /// the whole [`Topology`](super::topology::Topology) per record, and a
+    /// terrain-scale grid is the one payload whose deep copy dwarfs the rest
+    /// of the snapshot. Sharing is **copy-on-write** — this type exposes the
+    /// grid only by reference (`elevations`, `sample`), and the one producer
+    /// of a changed grid, `try_transform_grid`, builds a fresh `Vec`. So an
+    /// unchanged grid costs one allocation no matter how many snapshots hold
+    /// it, and a changed one is a new buffer that shares nothing. `PartialEq`
+    /// still compares the samples (an `Arc`'s equality dereferences), so two
+    /// equal grids compare equal whether or not they share storage.
+    z: SharedArc<Vec<f64>>,
 }
 
 impl Heightfield {
@@ -202,7 +215,7 @@ impl Heightfield {
             dy,
             cols,
             rows,
-            z,
+            z: SharedArc::new(z),
         })
     }
 
@@ -225,6 +238,27 @@ impl Heightfield {
     /// megabytes and tessellation reads it twice.
     pub fn elevations(&self) -> &[f64] {
         &self.z
+    }
+
+    /// Bytes the elevation grid occupies: `cols · rows · 8`.
+    ///
+    /// The unit the undo ring's terrain budget (`TOOL-242`) is stated in.
+    /// Because the grid is shared behind an [`Arc`](SharedArc), this is the
+    /// cost of a grid counted **once** — the number a `History` of clones
+    /// holds only if every record's grid is distinct. The ring's accounting
+    /// (`crate::command::history`) uses it per distinct grid, not per record.
+    pub fn elevation_bytes(&self) -> usize {
+        self.z.len() * std::mem::size_of::<f64>()
+    }
+
+    /// A stable identity for the shared elevation buffer, for the ring's
+    /// "how many *distinct* grids does this set of snapshots hold" count.
+    /// Two clones of one grid answer the same pointer; two grids built
+    /// separately answer differently. Not an address to dereference — a
+    /// dedup key, meaningful only for equality against another
+    /// `grid_identity`.
+    pub(crate) fn grid_identity(&self) -> usize {
+        SharedArc::as_ptr(&self.z) as usize
     }
 
     /// `x` extent in metres: `(cols - 1) · dx`, so the u range is `[0, width]`.

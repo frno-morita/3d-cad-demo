@@ -1,19 +1,24 @@
-//! `perf-history` — the measurement `TOOL-144`'s size policy is justified
-//! by: what a **2048 × 2048 terrain import costs the Authored route's undo
-//! ring**, in resident memory per snapshot (task `TOOL-144`).
+//! `perf-history` — the measurement `TOOL-144`'s size policy was justified
+//! by, **and** the one `TOOL-242`'s copy-on-write grid is justified by: what
+//! a **2048 × 2048 terrain import costs the Authored route's undo ring**, in
+//! resident memory per snapshot.
 //!
 //! ```text
 //! cargo run --release --example perf-history
 //! ```
 //!
 //! D88 priced the codec — the bytes a 2048² grid costs to *save*. It did not
-//! price the history ring, and that gap is what this probe closes: a
-//! `Snapshot` is the whole `Document` + `Topology`, `History::push` clones it
-//! per record, and the `Heightfield` inside the terrain solid is cloned with
-//! its `Vec<f64>` every time. So one 2048² import is 32 MB of grid *per undo
-//! record*, and a few records of a few sizeable tiles is the number the
-//! `SIZE_WARNING_THRESHOLD_BYTES` policy warns against. This probe measures
-//! that number rather than asserting it.
+//! price the history ring, and `TOOL-144` closed that gap by measuring the
+//! old cost: a `Snapshot` is the whole `Document` + `Topology`,
+//! `History::push` clones it per record, and the `Heightfield` inside the
+//! terrain solid was cloned with its `Vec<f64>` every time — 32 MB of grid
+//! *per undo record*. **`TOOL-242` changed what that clone costs**: the grid
+//! is now behind an `Arc` (`crate::kernel::topo::Heightfield`), so a clone of
+//! the ring *shares* an unchanged grid instead of copying it. This probe now
+//! prints **both** numbers — the ring's own `heightfield_bytes` (distinct
+//! grids, the bound TOOL-242 states) beside resident memory — so the gain is
+//! read off the same run the old cost was, not asserted from hope
+//! (TOOL-145's rule: the gain is printed, not assumed).
 //!
 //! # What it is, and what it is not
 //!
@@ -201,20 +206,25 @@ fn main() {
     }
     let after = process_memory().0;
 
-    // The slope is the policy's number: MB of resident memory per undo
-    // record, against the 32 MB the grid alone accounts for. The ring's
-    // per-record cost is the grid plus the rest of the topology and the
-    // document — printed so the threshold comment can cite what one record
-    // *actually* costs rather than the grid's floor. Divided by the records
-    // pushed (the `History::new` clone is the live state, not an undo).
+    // The two numbers TOOL-242's choice rests on, side by side. The ring's
+    // own `heightfield_bytes` counts *distinct* grids (the bound it states);
+    // resident memory is what the process actually holds. The shared grid
+    // makes the first stay at one grid while the second's per-record slope
+    // collapses from "one grid per record" to the arenas minus the grid.
+    println!();
+    println!(
+        "heightfield_bytes over the retained ring: {:.1} MB ({:.1} grid(s) of \
+         {:.1} MB) -- distinct grids, the bound TOOL-242 states",
+        mb(history.heightfield_bytes() as u64),
+        history.heightfield_bytes() as f64 / (N * N * 8) as f64,
+        mb((N * N * 8) as u64),
+    );
     if let (Some(b), Some(a)) = (before, after) {
         let held = a.saturating_sub(b);
-        println!();
         println!(
-            "the ring of {} undo record(s) holds {:.1} MB over the pre-import \
-             baseline: {:.1} MB per record, against {:.1} MB for the grid \
-             alone",
-            RECORDS,
+            "resident growth over the same ring: {:.1} MB, {:.1} MB per record \
+             -- against {:.1} MB for the grid alone, which the OLD deep-clone \
+             ring paid per record",
             mb(held),
             mb(held) / RECORDS as f64,
             mb((N * N * 8) as u64),
@@ -222,10 +232,10 @@ fn main() {
     }
     println!();
     println!(
-        "The number TOOL-144's SIZE_WARNING_THRESHOLD_BYTES cites is the \
-         per-record figure above: a 2048^2 import costs the undo ring its \
-         32 MB grid once per record, so the policy warns at the grid size \
-         where a few records of a few tiles decide the document's memory \
-         budget."
+        "Read: the first number is the ring's terrain bound (one distinct grid \
+         for an unchanged terrain, however deep the records run). The second \
+         is the resident memory the process actually grew by -- small beside \
+         the grid, because the clone shares it. That gap IS TOOL-242's gain, \
+         printed rather than asserted."
     );
 }

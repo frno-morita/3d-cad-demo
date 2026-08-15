@@ -107,7 +107,7 @@
 use super::session::Reply;
 use crate::kernel::topo::Topology;
 use crate::model::Document;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 
 /// Everything an undo restores: the semantic [`Document`] and the [`Topology`]
@@ -192,22 +192,30 @@ pub struct History {
 impl History {
     /// Undos retained by [`History::new`].
     ///
-    /// **Measured now, and the number is the grid.** `1.2` justified 64 by a
-    /// snapshot being "two arenas of ids and five settings, not geometry";
-    /// `1.2a` put the B-rep in, and `TOOL-144`'s probe
-    /// (`crate/examples/perf/history.rs`) priced the worst case the roadmap
-    /// holds: a 2048 × 2048 terrain import is 32 MB of grid, and each
-    /// record carrying it costs **one full clone of that grid** — measured
-    /// 32.0 MB resident per `push`, so this capacity of 64 over one such
-    /// tile is ~2 GB. That is why the import size policy
+    /// **The terrain payload is shared, so the depth is not the cost.**
+    /// `1.2` justified 64 by a snapshot being "two arenas of ids and five
+    /// settings, not geometry"; `1.2a` put the B-rep in, and `TOOL-144`'s
+    /// probe priced what that did to a 2048² terrain import: one full clone
+    /// of the 32 MB grid per record, ~2 GB at this capacity. `TOOL-242`
+    /// removed that multiplier rather than shrinking this number: the
+    /// `Heightfield` grid is now behind an `Arc`
+    /// ([`crate::kernel::topo::Heightfield`]), so a clone of the ring shares
+    /// an unchanged grid instead of copying it, and the per-record cost of
+    /// an unchanged terrain collapses to the arenas minus the elevations.
+    /// What the ring *actually* holds is bounded by the **distinct** grids
+    /// across its records, measured by [`History::heightfield_bytes`]: a
+    /// record whose terrain is unchanged adds nothing, and only an edit
+    /// that rebuilds a grid (a rigid `try_transform`, a re-import) adds a
+    /// new one. So the honest bound is no longer "depth × grid" but
+    /// "**distinct** grids × grid", which a wasm tab survives at any depth
+    /// this number is ever set to. The import size policy
     /// ([`SIZE_WARNING_THRESHOLD_BYTES`](crate::persist::SIZE_WARNING_THRESHOLD_BYTES))
-    /// warns the user *at import* rather than this number shrinking: the
-    /// ring is honest, the terrain is the cost, and the user chose the
-    /// window. `IDEA-83`'s open question is answered for the terrain case
-    /// the measurement covers; the ordinary-model case (walls, slabs) stays
-    /// proportional and unmeasured. Revisable and deliberately easy to
-    /// revise: nothing depends on the number, and [`History::with_capacity`]
-    /// exists for a caller that wants a different one.
+    /// still warns at import, and a *sequence of distinct* terrain edits is
+    /// bounded by that same per-grid number times how many distinct edits
+    /// the ring retains — measured, not assumed, in the test beside
+    /// [`History::heightfield_bytes`]. Revisable as ever:
+    /// [`History::with_capacity`] exists for a caller that wants a different
+    /// depth.
     pub const DEFAULT_CAPACITY: usize = 64;
 
     /// A history whose only state is `initial`, retaining
@@ -302,6 +310,42 @@ impl History {
     /// The snapshot the cursor is on: what the caller's state should equal.
     pub fn current(&self) -> &Snapshot {
         &self.states[self.cursor]
+    }
+
+    /// Bytes of **distinct** heightfield elevation grids the retained ring
+    /// holds — the bound `TOOL-242` states the ring's terrain cost in.
+    ///
+    /// A `Heightfield` grid is shared behind an `Arc`
+    /// ([`crate::kernel::topo::Heightfield`]), so the ring holds one
+    /// allocation per *distinct* grid no matter how many records reference
+    /// it. This walks every retained snapshot, dedups grids by their shared
+    /// buffer's identity, and sums `elevation_bytes` once per distinct grid.
+    /// It is the number that replaces the old "depth × grid" worst case:
+    ///
+    /// - **An unchanged terrain across N records costs one grid**, because
+    ///   every clone shares the same buffer. Pushing the same terrain
+    ///   snapshot ten times measures one grid, not ten.
+    /// - **An edit that rebuilds a grid adds one.** A `try_transform` of the
+    ///   terrain produces a new buffer, so a ring holding the pre- and
+    ///   post-edit states holds two grids — two, not depth-many.
+    ///
+    /// The caller compares this against a budget it owns; the ring does not
+    /// itself refuse a record, because the honest place to stop an oversized
+    /// import is the import-time warn
+    /// ([`SIZE_WARNING_THRESHOLD_BYTES`](crate::persist::SIZE_WARNING_THRESHOLD_BYTES)),
+    /// and a *sequence* of distinct terrain edits is bounded by this number
+    /// staying observable. The measure, not a gate.
+    pub fn heightfield_bytes(&self) -> usize {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut total = 0usize;
+        for snapshot in &self.states {
+            for grid in snapshot.topology.heightfield_grids() {
+                if seen.insert(grid.grid_identity()) {
+                    total += grid.elevation_bytes();
+                }
+            }
+        }
+        total
     }
 
     /// How many undos this history retains. Records past it drop the oldest.
@@ -865,5 +909,137 @@ mod tests {
     fn command() -> crate::command::registry::CommandId {
         let mut registry = Registry::new();
         registry.insert(CommandSpec::new("Line")).expect("Line")
+    }
+
+    // -- the terrain budget (TOOL-242) --------------------------------------
+
+    /// A snapshot holding one terrain solid: a flat `n × n` heightfield under
+    /// a square boundary, the shape `build_terrain_solid` produces and the
+    /// payload the ring's budget is stated on. `elevation` distinguishes two
+    /// grids built into one topology.
+    fn terrain_state(n: usize, elevation: f64) -> Snapshot {
+        use crate::kernel::ops::terrain::build_terrain_solid;
+        use crate::kernel::topo::Heightfield;
+        use glam::DVec3;
+        let span = (n - 1) as f64;
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, n, n, vec![elevation; n * n])
+            .expect("a finite grid of n>=2");
+        let boundary = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(span, 0.0),
+            DVec2::new(span, span),
+            DVec2::new(0.0, span),
+        ];
+        let mut topology = Topology::new();
+        let solid = build_terrain_solid(
+            &mut topology,
+            &grid,
+            &boundary,
+            Some(elevation - 1.0),
+            FeatureId::new(1),
+            &Tolerance::default(),
+        )
+        .expect("the terrain solid builds");
+        let mut document = Document::new();
+        let element = document.add_element(ElementClass::Site);
+        document
+            .element_mut(element)
+            .expect("just added")
+            .set_solid(Some(solid))
+            .expect("an authored element accepts a solid");
+        Snapshot { document, topology }
+    }
+
+    /// The whole point of sharing the grid: a ring of records over one
+    /// unchanged terrain holds **one** grid's bytes, not depth-many. This is
+    /// the assertion the old deep-clone ring failed by a factor of the ring
+    /// depth, and the number `heightfield_bytes` exists to make observable.
+    #[test]
+    fn an_unchanged_terrain_across_many_records_costs_one_grid() {
+        let n = 64; // 64x64 x 8 B = 32 KB, big enough to see the multiplier
+        let grid_bytes = n * n * 8;
+        let terrain = terrain_state(n, 2.0);
+        let mut history = History::new(&terrain);
+        // One grid so far: `History::new` cloned the live state, which shares
+        // the same Arc.
+        assert_eq!(history.heightfield_bytes(), grid_bytes);
+
+        // Ten records over the *same* terrain: the old ring held 11 grids
+        // here; the shared ring holds one.
+        for _ in 0..10 {
+            history.push(&terrain);
+        }
+        assert_eq!(
+            history.heightfield_bytes(),
+            grid_bytes,
+            "ten records over an unchanged terrain must cost one grid, \
+             not eleven: the clone shares the Arc"
+        );
+    }
+
+    /// The other half of the bound: a terrain *edit* that rebuilds the grid
+    /// adds exactly one grid to the set the ring holds — two grids for the
+    /// pre- and post-edit states, never depth-many. This is what makes the
+    /// honest bound "distinct grids × grid", and it is the number a wasm tab
+    /// survives.
+    #[test]
+    fn a_distinct_terrain_edit_adds_one_grid_not_depth_many() {
+        let n = 64;
+        let grid_bytes = n * n * 8;
+        let before = terrain_state(n, 2.0);
+        let mut history = History::new(&before);
+        // A second, distinct terrain (a different elevation -> a different
+        // grid buffer) pushed on top: the ring now holds two grids.
+        let after = terrain_state(n, 5.0);
+        history.push(&after);
+        assert_eq!(
+            history.heightfield_bytes(),
+            2 * grid_bytes,
+            "the pre- and post-edit terrains are two distinct grids"
+        );
+
+        // Recording the edited terrain repeatedly adds no further grid: the
+        // count stays at two no matter how deep the records run.
+        for _ in 0..8 {
+            history.push(&after);
+        }
+        assert_eq!(
+            history.heightfield_bytes(),
+            2 * grid_bytes,
+            "re-recording the edited terrain adds nothing: still two grids"
+        );
+    }
+
+    /// The bound is over the **retained** ring, so a grid the cap drops stops
+    /// counting. This is what keeps a long editing session's peak honest: the
+    /// ring's terrain bytes track what it actually retains, which the cap
+    /// bounds, not what it has ever seen.
+    #[test]
+    fn a_grid_the_cap_drops_stops_counting() {
+        let n = 32;
+        let grid_bytes = n * n * 8;
+        let capacity = 2;
+        let first = terrain_state(n, 1.0);
+        let mut history = History::with_capacity(&first, capacity);
+        // Three distinct terrains over a cap-2 ring: the ring keeps the live
+        // state plus `capacity` records, so the oldest distinct grid drops.
+        history.push(&terrain_state(n, 2.0));
+        history.push(&terrain_state(n, 3.0));
+        history.push(&terrain_state(n, 4.0));
+        assert_eq!(
+            history.heightfield_bytes(),
+            (capacity + 1) * grid_bytes,
+            "only the retained snapshots count: the dropped grid is gone"
+        );
+    }
+
+    /// A snapshot with no heightfield (the ordinary walls-and-slabs model)
+    /// costs the budget nothing: the bound is a terrain number, and a model
+    /// with no terrain answers zero.
+    #[test]
+    fn a_model_without_terrain_has_no_heightfield_bytes() {
+        let mut history = History::new(&state(1));
+        history.push(&state(2));
+        assert_eq!(history.heightfield_bytes(), 0);
     }
 }

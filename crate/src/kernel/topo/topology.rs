@@ -380,6 +380,30 @@ impl Topology {
         &self.solids
     }
 
+    /// Every [`Heightfield`](super::carrier::Heightfield) a face in this
+    /// topology carries, one yield per face.
+    ///
+    /// The read the undo ring's terrain budget (`TOOL-242`) is built on: a
+    /// `History` of `Snapshot` clones holds one *allocation* per distinct
+    /// grid, not one per record, because the grid is shared behind an `Arc`
+    /// (see `Heightfield::elevation_bytes`). The ring walks this per snapshot
+    /// and dedups on `Heightfield::grid_identity`, so the bound it states is
+    /// over *distinct* grids — a record whose terrain is unchanged adds no
+    /// new grid to the set.
+    ///
+    /// Yields duplicates when two faces share one grid (the iterator is per
+    /// face, not per distinct buffer); the caller dedups. Read-only, and the
+    /// borrow ends with the iterator, so the caller can hold the count it
+    /// needs without holding the topology.
+    pub fn heightfield_grids(&self) -> impl Iterator<Item = &super::carrier::Heightfield> {
+        self.faces
+            .iter()
+            .filter_map(|(_, face)| match face.surface() {
+                super::carrier::Surface::Heightfield(grid) => Some(grid),
+                _ => None,
+            })
+    }
+
     /// Assemble a topology from six decoded arenas. `persist` only (task `F1`).
     ///
     /// The counterpart of the six accessors above, and the reason it can be this

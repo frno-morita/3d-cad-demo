@@ -1,0 +1,5 @@
+owner: nightsky.20260815-102919-679
+finished: 2026-08-15T10:37:51Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: the 4 D24 citation findings are in PLAN.d/TOOL-254.md, TOOL-256.md and TOOL-257.md -- pre-existing at base c51e96a (filed by another session's ideas pass), in files I do not own and did not touch; my diff (carrier/history/topology/app + the perf probe) adds no PLAN.d citation. cargo test, clippy, fmt and wasm32 clippy all green.

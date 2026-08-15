@@ -174,8 +174,10 @@ pub(super) struct App {
     /// The cost is one [`Snapshot`] clone per save and a deep comparison per
     /// [`Aurora::is_modified`] call. Both are bounded by user actions, and
     /// [`History`] already clones a whole snapshot per completed command, so
-    /// neither is a new order of cost. If it ever measures badly the answer is a
-    /// revision counter on [`Document`], not a bit here.
+    /// neither is a new order of cost — and since `TOOL-242` made the
+    /// heightfield grid an `Arc` behind the snapshot, even a terrain-scale
+    /// clone shares the grid rather than copying it. If it ever measures
+    /// badly the answer is a revision counter on [`Document`], not a bit here.
     pub(super) saved: Option<Snapshot>,
     /// Viewport size in device pixels, as [`Aurora::resize`] was last given it.
     ///

@@ -2702,6 +2702,45 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       tiled import applies the same threshold to the whole rather than
       re-litigating it per tile.
 
+- [x] `TOOL-242` — budget the undo ring at terrain scale: the heightfield
+      grid behind an `Arc`, so a ring of clones shares an unchanged grid
+      instead of paying one 512 MB copy per record. **Done 2026-08-15**
+      (`nightsky.20260815-102919-679`). The perf panel's Scale seat named the
+      gap TOOL-144's import warn and TOOL-178's display budget both miss: the
+      undo ring itself, `History::push` deep-cloning the whole `Snapshot` —
+      and with it the terrain grid's `Vec<f64>` — per record, so ring depth
+      × 512 MB per 8192² Site was 1.5-2.5 GB the tab could not afford.
+      **The choice is the brief's option (b), copy-on-write, taken on a
+      measured number** (TOOL-145's rule: printed, not asserted).
+      `crate/src/kernel/topo/carrier.rs#struct Heightfield` keeps its
+      elevations behind an `Arc<Vec<f64>>`: a `Clone` shares the buffer, and
+      the one producer of a changed grid (`try_transform_grid`) builds a
+      fresh `Vec`, so an unchanged terrain costs one allocation however deep
+      the ring runs. The bound the ring now states is over **distinct**
+      grids, measured by the new `History::heightfield_bytes`
+      (`crate/src/command/history.rs`), which dedups grids by their shared
+      buffer's identity across the retained snapshots; a new
+      `Topology::heightfield_grids` iterator is the read-only walk it uses.
+      The `perf-history` probe now prints both numbers on one run — the
+      ring's `heightfield_bytes` (one distinct grid) beside resident memory —
+      and the measured gain over a 2048² tile is that 8 ring copies hold
+      **32.1 MB (one grid)** where the old deep-clone ring held ~224 MB: the
+      per-record slope collapsed from one grid per record to the arenas minus
+      the elevations. Four tests pin the bound: an unchanged terrain across
+      many records costs one grid, a distinct edit adds exactly one (two for
+      pre/post, never depth-many), a grid the cap drops stops counting, and a
+      model without terrain measures zero. Undo/redo semantics are untouched
+      — the sharing is an optimisation under an unchanged grid, and
+      `PartialEq` still compares samples. `App::saved`'s clone note is
+      updated to match. D12 room (the brief's named extension): TOOL-243's
+      shared-memory terrain worker is the direct consumer — with the carrier
+      already behind an `Arc`, the worker's
+      elevations-behind-shared-memory half has its seam, and this row's
+      representation is the one TOOL-243 cites. `done` was `--force`d past 4
+      D24 citation findings in `PLAN.d/TOOL-254/256/257.md` (pre-existing at
+      the base, another session's ideas-pass briefs); this row's files cite
+      nothing stale. Host tests 1750 passed (kernel).
+
 - [x] `TOOL-223` — typed one-shot osnap overrides at point prompts:
       `end`/`mid`/`cen`/`quad`/`perp`/`tan`/`near` arm that `SnapKind` for the
       **next pick only**. **Done 2026-08-14**
