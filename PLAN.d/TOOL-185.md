@@ -1,4 +1,4 @@
-### TOOL-185 -- State the pick-accuracy contract for a strided pick mesh: a click lands on the bilinear patch between kept samples (error bounded by the stride error bound); consumers that snap/anchor need that bound declared -- TOOL-141 already refines exactly via subs() and never trusts the display mesh
+### TOOL-185 -- State the pick-accuracy contract for a strided pick mesh: a click lands on the bilinear patch between kept samples (error bounded by the stride error bound); consumers that snap/anchor need that bound declared -- TOOL-141 already refines exactly via subs() and never trusts the display mesh ... done 2026-08-15
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (Kernel seat's challenge

@@ -4,6 +4,40 @@
 //! Picking raycasts the tessellation first, then refines to the exact surface
 //! via `ParametricSurface`.
 //!
+//! # The pick-accuracy contract (`TOOL-185`)
+//!
+//! **The mesh a pick ray meets can be a STRIDED display mesh** (`TOOL-182`):
+//! [`PickMesh::from_grid`] retains the same kept-sample walk the upload draws,
+//! so a hit point lies on the *strided* bilinear patch between kept samples —
+//! a point the exact surface does not contain, off it vertically by at most
+//! [`heightfield_stride_error_bound`] for that grid and stride (metres at
+//! stride 64 on real terrain). The contract that number arms is:
+//!
+//! 1. A strided hit is accurate **to the surface on screen** — the strided
+//!    mesh is the displayed mesh, so what is picked is exactly what is seen —
+//!    and to the exact heightfield surface within the stride error bound.
+//! 2. **Identity and camera consumers may use the raw hit.** `object_at`
+//!    (`wasm_api/pointer.rs`) keeps only which object answered; `zoom_anchor`
+//!    (`wasm_api/view.rs`) spends the point on camera feel — a metres-off
+//!    anchor degrades a zoom, it lies about no model geometry.
+//! 3. **Model-space acquisition MUST refine.** Anything that turns the click
+//!    into model geometry — a snap, an anchor a command reads, command input —
+//!    may not take a raw strided hit: it goes through the exact surface path,
+//!    `Heightfield::search_nearest_parameter` / `Heightfield::refine_cell`, or
+//!    the `TOOL-141` pattern that never reads the pick hit at all and
+//!    raycasts the face AABB into `surface.subs(uv)` (`snap.rs`'s
+//!    `SnapKind::Surface`). The machinery exists, is tolerance-explicit and
+//!    pure f64; the rule is that no acquisition path bypasses it.
+//! 4. **The bound is exposed, not assumed.** A consumer that must decide
+//!    whether refinement is worth it reads
+//!    [`heightfield_stride_error_bound`](crate::kernel::tess::heightfield_stride_error_bound)
+//!    for the grid and stride in hand rather than re-deriving one.
+//!
+//! This is also the seam the type docs below name: a producer that fills a
+//! [`PickMesh`] from the kernel rather than from `MeshData` — exact pick
+//! without an exact display — reads this contract for the accuracy it must
+//! deliver.
+//!
 //! **Everything here is f64** (`AGENTS.md` invariant 2). The mesh this
 //! eventually runs against is f32 vertex data resident on the GPU, so the
 //! caller widens each triangle to f64 (and adds back the model-origin offset,
@@ -591,6 +625,17 @@ pub fn ray_segment_nearest(ray: &Ray, a: DVec3, b: DVec3) -> (f64, DVec3) {
 /// throughout, so a producer that fills a `PickMesh` from the kernel rather than
 /// from `MeshData` needs no change to this type (D12).
 ///
+/// # Accuracy (`TOOL-185`)
+///
+/// A hit on this mesh is accurate to **this** surface exactly — and when the
+/// mesh is a strided display walk (`TOOL-182`), that surface is the strided
+/// bilinear patch, not the exact heightfield, with the gap bounded by
+/// [`heightfield_stride_error_bound`](crate::kernel::tess::heightfield_stride_error_bound).
+/// Who may spend the raw hit and who must refine through
+/// `Heightfield::search_nearest_parameter` / `refine_cell` or the `TOOL-141`
+/// `subs()` pattern is the module-header contract; the bound itself is pub
+/// and exposed there so a consumer can price the decision instead of guessing.
+///
 /// # Space
 ///
 /// Mesh-local, i.e. whatever space its vertex buffer is in — **render** space
@@ -721,6 +766,18 @@ impl PickMesh {
     /// requires, which is why narrowing the *scalar* to f32 here was
     /// refused: memory is saved by striding the retained mesh, not by
     /// narrowing its coordinates.
+    ///
+    /// **Accuracy: a hit here lies on the strided bilinear patch between
+    /// kept samples, not on the exact grid** — vertically off it by at most
+    /// [`heightfield_stride_error_bound`](crate::kernel::tess::heightfield_stride_error_bound)
+    /// for this grid and `stride` (that function is the bound, pub and
+    /// readable, so a consumer prices the gap rather than assuming one).
+    /// The module header's pick-accuracy contract (`TOOL-185`) is the rule
+    /// this producer answers to: identity and camera consumers take the raw
+    /// hit; model-space acquisition refines through
+    /// `Heightfield::search_nearest_parameter` / `refine_cell` or the
+    /// `TOOL-141` `subs()` pattern. At `DisplayStride::EXACT` the walk keeps
+    /// every sample, the bound is zero, and the two surfaces are one.
     ///
     /// The walk keeps the far edge exactly as the tessellator's own
     /// `DisplayStride::kept` does (restated here the way
@@ -3125,6 +3182,80 @@ mod tests {
                         (z_hit - z_patch).abs() < 1e-9,
                         "stride {k}, cell ({wi:?}, {wj:?}): hit z {z_hit} off the strided patch {z_patch}"
                     );
+                }
+            }
+        }
+    }
+
+    /// **The exposed bound bounds the pick hit** (the `TOOL-185` contract,
+    /// clause 4): for every kept cell of a strided grid, a pick hit's vertical
+    /// distance from the exact grid surface is within
+    /// [`heightfield_stride_error_bound`](crate::kernel::tess::heightfield_stride_error_bound)
+    /// — the same computation, read straight off the public API, never a
+    /// re-derived copy. The bound is vertical while the hit can sit off the
+    /// patch's interior in (x, y) too, so the assertion is on elevation: the
+    /// exact surface's elevation at the hit's plan position stays inside the
+    /// bound (a hair of slack covers the bilinear walk's own rounding; the
+    /// dome below bounds at ~1.25 m where the slack is 1e-9).
+    #[test]
+    fn a_strided_pick_hit_is_within_the_exposed_bound() {
+        use crate::kernel::tess::{heightfield_stride_error_bound, DisplayStride};
+        use crate::kernel::topo::Heightfield;
+
+        let tol = tol();
+        // A dome with a summit the strides drop, as in the coverage test:
+        // the strided surface measurably differs from the exact one, so the
+        // bound is exercised rather than trivially zero.
+        let (cols, rows) = (33, 33);
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| {
+                (0..cols).map(move |i| {
+                    let x = i as f64 - 16.0;
+                    let y = j as f64 - 16.0;
+                    (10.0 * (1.0 - (x * x + y * y) / 512.0)).max(0.0)
+                })
+            })
+            .collect();
+        let grid =
+            Heightfield::new(DVec3::ZERO, 4.0, 4.0, cols, rows, z.clone()).expect("a valid grid");
+
+        for k in [1usize, 2, 8] {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            let bound = heightfield_stride_error_bound(&grid, stride);
+            let mesh = PickMesh::from_grid(&grid, stride, false, RenderOrigin::ZERO);
+            let kept: Vec<usize> = (0..cols).step_by(k).collect();
+            for wj in kept.windows(2) {
+                for wi in kept.windows(2) {
+                    // Cell centre, as in the coverage test — plus an
+                    // off-centre point, so the assertion is not the one plan
+                    // position the patch and the grid could agree on by
+                    // symmetry.
+                    for (fx, fy) in [(0.5, 0.5), (0.3, 0.7)] {
+                        let cx = (wi[0] as f64 + (wi[1] - wi[0]) as f64 * fx) * 4.0;
+                        let cy = (wj[0] as f64 + (wj[1] - wj[0]) as f64 * fy) * 4.0;
+                        let r = ray(DVec3::new(cx, cy, 100.0), -DVec3::Z);
+                        let hit = ray_mesh(&r, &mesh, &tol).unwrap_or_else(|| {
+                            panic!("stride {k}, cell ({wi:?}, {wj:?}): a rendered cell unpickable")
+                        });
+                        let p = r.at(hit.hit().t());
+                        // The exact grid's elevation at the hit's plan
+                        // position: the same two-stage bilinear walk the
+                        // carrier's `Heightfield::height` publishes (it is
+                        // private to topo), over the exact (stride-1) cell.
+                        let (gi, gj) = ((cx / 4.0) as usize, (cy / 4.0) as usize);
+                        let (tx, ty) = (cx / 4.0 - gi as f64, cy / 4.0 - gj as f64);
+                        let (z00, z10) = (z[gj * cols + gi], z[gj * cols + gi + 1]);
+                        let (z01, z11) = (z[(gj + 1) * cols + gi], z[(gj + 1) * cols + gi + 1]);
+                        let south = z00 + (z10 - z00) * tx;
+                        let north = z01 + (z11 - z01) * tx;
+                        let z_exact = south + (north - south) * ty;
+                        assert!(
+                            (p.z - z_exact).abs() <= bound + 1e-9,
+                            "stride {k}, cell ({wi:?}, {wj:?}) at ({fx}, {fy}): hit z {} off the exact surface's {z_exact} by {}, past the exposed bound {bound}",
+                            p.z,
+                            (p.z - z_exact).abs(),
+                        );
+                    }
                 }
             }
         }

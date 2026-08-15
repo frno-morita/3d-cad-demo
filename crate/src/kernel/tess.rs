@@ -353,6 +353,13 @@ fn vertex_headroom(mesh: &MeshData, face: FaceId, needed: usize) -> Result<usize
 /// into the drawing: skipped samples are **dropped**, so every displayed vertex
 /// is measured ground and nothing interpolates terrain nobody measured.
 ///
+/// The pick half of the display mesh follows the same walk (`TOOL-182` keeps
+/// the retained pick copy triangle-for-triangle the uploaded one), so the same
+/// bound is the **pick-accuracy bound**: a pick hit on a strided heightfield
+/// lies on the strided bilinear patch, off the exact surface by at most this
+/// number — which is why `TOOL-185`'s contract names it as the value a
+/// consumer reads when deciding whether a raw hit needs refinement.
+///
 /// What a stride buys is the number the brief names: `2·cols·rows` triangles
 /// become `2·ceil((cols−1)/k)·ceil((rows−1)/k)`, which is the difference
 /// between a 4 km / 2 m window paying 8 M triangles for a 500-pixel silhouette
@@ -453,6 +460,14 @@ impl DisplayMesh {
 /// The return is a bound on the *surface* deviation, which bounds the
 /// silhouette error a camera can see. `DisplayStride::EXACT` returns 0 by
 /// construction — it drops nothing.
+///
+/// **It is also the pick-accuracy bound** (`TOOL-185`): `TOOL-182` retains the
+/// strided display walk as the pick mesh, so a pick hit on a strided
+/// heightfield sits on the coarsened bilinear surface and is off the exact
+/// grid by at most this number vertically. A consumer deciding whether a raw
+/// pick hit needs exact refinement (the module-header contract in
+/// `crate::pick`) reads this value for the grid and stride in hand — that is
+/// the second half of the exposure the paragraph above records.
 ///
 /// ```
 /// # use aurora::kernel::tess::{heightfield_stride_error_bound, DisplayStride};
