@@ -2780,6 +2780,18 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       the base, another session's ideas-pass briefs); this row's files cite
       nothing stale. Host tests 1750 passed (kernel).
 
+- [x] `TOOL-254` — georef: the evidence bar for a
+      `KNOWN_DATUM_OFFSETS` pair, stated once in the table's doc comment —
+      a declared identity (recorded `0.0`, asserted by the owning
+      registry/agency) or a measured constant (number, accuracy class and
+      source recorded beside the entry); a pair failing the bar is absent,
+      never approximate-and-unmarked. A kernel test pins the two
+      construction-enforceable invariants: one row per pair (a duplicate
+      would be silently unread under `find_map`), and symmetric
+      `known_offset` reads in both directions. No conversion machinery; the
+      second pair itself is not added — the bar is what its reviewer
+      applies. **Done 2026-08-15**
+
 - [x] `TOOL-223` — typed one-shot osnap overrides at point prompts:
       `end`/`mid`/`cen`/`quad`/`perp`/`tan`/`near` arm that `SnapKind` for the
       **next pick only**. **Done 2026-08-14**

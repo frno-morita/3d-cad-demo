@@ -176,23 +176,50 @@ impl VerticalDatum {
 /// the offset: `(name_a, name_b, b_minus_a)` — a z measured in `a` plus
 /// `b_minus_a` is the same height in `b`.
 ///
-/// **The bar for an entry is that the offset is a constant everywhere Aurora
-/// reads.** The one pair here is deliberately approximate, and a constant per
-/// pair is the right architecture only because the approximation is
-/// decimetre-class: nationally RH2000 (Sweden, EPSG:5613) and RHB70 (the
-/// older national system) differ by a *spatially varying* amount — RHB70 sits
-/// about +0.2 m below RH2000 around Stockholm, and the figure moves across
-/// the country — so the seeded 0.0 m is not an identity Lantmäteriet declared;
-/// it is "no measurable shift at drawing scale" recorded as a number. The
-/// *regional* differences inside RHB70's local height zones are why this table
-/// stays short: a place-dependent difference is not a constant, and a
-/// constant stated for one is the silent-shift failure under a registry's
-/// blessing. An entry whose true difference grows past drawing tolerance is
-/// out — it belongs to a geoid model, not to this table.
+/// # The evidence bar for adding a pair (TOOL-254, from IDEA-232)
+///
+/// A proposed entry is exactly one of two kinds, and its evidence is stated
+/// in the row's comment:
+///
+/// - **A declared identity**, recorded as `0.0`: the two names name one height
+///   system, and the authority that owns the datums says so — a national
+///   mapping agency's publication or the EPSG registry. "The two names
+///   collate equal in some software" is not a declaration.
+/// - **A measured constant**, recorded with its accuracy class and source:
+///   an authoritative measurement states the pair's difference as one number
+///   valid everywhere Aurora reads (site scale, nationally at most), with an
+///   accuracy figure at or finer than decimetre class. The number, its
+///   class, and its source are all written beside the entry.
+///
+/// Who may assert each: an identity is asserted by the registry or agency
+/// that owns the datums; a measured constant is asserted by an authoritative
+/// published measurement, with its class stated. Anything else — a rule of
+/// thumb, a conversion one tool happens to apply, a number measured on one
+/// site — is not evidence, and **a pair failing the bar is absent, never
+/// approximate-and-unmarked**: an unrecorded guess reads as
+/// [`DatumResolution::Refused`] at import, and a recorded guess is the
+/// silent tens-of-metres shift under the table's blessing.
+///
+/// Why one constant per pair is the right architecture — and why the bar is
+/// what it is — is visible in the seeded pair. Nationally RH2000 (Sweden,
+/// EPSG:5613) and RHB70 (the older national system) differ by a *spatially
+/// varying* amount — RHB70 sits about +0.2 m below RH2000 around Stockholm,
+/// and the figure moves across the country — so the seeded `0.0` is not an
+/// identity Lantmäteriet declared; it is "no measurable shift at drawing
+/// scale" recorded as a number, decimetre-class at worst. The *regional*
+/// differences inside RHB70's local height zones are the negative example:
+/// a place-dependent difference is not a constant, and a constant stated for
+/// one is the silent-shift failure under a registry's blessing. An entry
+/// whose true difference grows past drawing tolerance is out — it belongs
+/// to a geoid model, not to this table. A table that outgrows a const slice
+/// (per-region varying shifts) is out of scope by construction: it is that
+/// geoid model, not a longer table.
 ///
 /// Comparison is [`VerticalDatum::same_as`]'s: case-insensitive, trimmed.
 /// A pair not in this table is [`DatumResolution::Refused`] — never a
-/// guessed offset.
+/// guessed offset. The table holds each pair **once**: `known_offset` reads
+/// both directions off a single row, so a duplicated row is a defect the
+/// tests pin against, not a convenience.
 const KNOWN_DATUM_OFFSETS: &[(&str, &str, f64)] = &[
     // RH2000 and the RHB70 realisation Lantmäteriet delivers legacy data in
     // are treated as one height for import purposes: the offset a file gets
@@ -1279,6 +1306,41 @@ mod tests {
             .with_vertical_datum(VerticalDatum::named("rh2000"))
             .resolve_vertical_datum(Some(&VerticalDatum::named(" rhb70")));
         assert_eq!(loose, DatumResolution::Offset(0.0));
+    }
+
+    /// The table-level invariants the evidence bar is enforced by, where
+    /// construction can enforce them (TOOL-254): each pair is stored **once**
+    /// and `known_offset` is symmetric, so a proposal that duplicated a row
+    /// or recorded one direction only fails here rather than at an import.
+    #[test]
+    fn the_offset_table_stores_each_pair_once_and_reads_symmetrically() {
+        // One row per pair: no two rows name the same pair in either order,
+        // under the same comparison the lookup uses (`VerticalDatum::same_as`).
+        // A duplicated row is not redundant — `find_map` returns the first
+        // match, so the second row's offset would be silently unread.
+        for (i, &(a1, b1, _)) in KNOWN_DATUM_OFFSETS.iter().enumerate() {
+            for &(a2, b2, _) in &KNOWN_DATUM_OFFSETS[i + 1..] {
+                let same_pair = (VerticalDatum::named(a1).same_as(&VerticalDatum::named(a2))
+                    && VerticalDatum::named(b1).same_as(&VerticalDatum::named(b2)))
+                    || (VerticalDatum::named(a1).same_as(&VerticalDatum::named(b2))
+                        && VerticalDatum::named(b1).same_as(&VerticalDatum::named(a2)));
+                assert!(
+                    !same_pair,
+                    "the pair ({a1}, {b1}) is stored more than once, as ({a2}, {b2})"
+                );
+            }
+        }
+
+        // Symmetry: with `a + δ = b` recorded once, the reverse read is -δ,
+        // for every row — a table that returned `None` one way would make an
+        // import's answer depend on which side happened to be the document.
+        for &(a, b, delta) in KNOWN_DATUM_OFFSETS {
+            let a = VerticalDatum::named(a);
+            let b = VerticalDatum::named(b);
+            assert_eq!(known_offset(&a, &b), Some(delta), "({a:?} -> {b:?})");
+            assert_eq!(known_offset(&b, &a), Some(-delta), "({b:?} -> {a:?})");
+            assert!(delta.is_finite(), "a recorded offset is a literal");
+        }
     }
 
     /// Branch (c): two declared, different datums the registry does **not**

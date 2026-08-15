@@ -1,4 +1,4 @@
-### TOOL-254 -- georef: state the evidence bar for a KNOWN_DATUM_OFFSETS pair once, deliberately -- declared-identity vs measured-constant lives only in the table's doc comment (georef.rs:191-198), so the second pair (NN2000/EVRS, NAVD88) is judged per-PR otherwise; a comment-and-test row, NOT conversion machinery (IDEA-232, triaged 2026-08-15)
+### TOOL-254 -- georef: state the evidence bar for a KNOWN_DATUM_OFFSETS pair once, deliberately -- declared-identity vs measured-constant lives only in the table's doc comment (crate/src/model/georef.rs#KNOWN_DATUM_OFFSETS), so the second pair (NN2000/EVRS, NAVD88) is judged per-PR otherwise; a comment-and-test row, NOT conversion machinery (IDEA-232, triaged 2026-08-15) … done 2026-08-15
 
 Filed by solstice.20260815-081515-fec on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
