@@ -636,6 +636,36 @@ impl Placement {
         self.frame
     }
 
+    /// This placement shifted by `offset` in model space, axes untouched.
+    ///
+    /// **Composed, never re-derived** — the same guarantee
+    /// [`CPlane::elevate`] gives for its own direction: a re-built frame would
+    /// be resolved by the arbitrary-axis rule at the new origin and could come
+    /// back rotated, and an element's placement is a *declared* frame whose
+    /// axes are the element's own (`TOOL-217` reads this to re-seat a level's
+    /// elements: the level's delta is a world-space shift, so the placement
+    /// takes the same shift and every axis stays exactly what it was).
+    ///
+    /// `None` if `offset` is not finite or the shifted origin would not be —
+    /// a `NaN` here would poison every coordinate resolved through the frame,
+    /// and returning the unshifted placement would silently discard the
+    /// caller's input, which is [`CPlane::elevate`]'s reason stated again.
+    pub fn translated(&self, offset: DVec3) -> Option<Self> {
+        if !offset.is_finite() {
+            return None;
+        }
+        let origin = self.frame.origin() + offset;
+        if !origin.is_finite() {
+            return None;
+        }
+        Some(Self::from_frame(CPlane::from_frame_axes(
+            origin,
+            self.frame.x_axis(),
+            self.frame.y_axis(),
+            self.frame.z_axis(),
+        )))
+    }
+
     /// Where the element's local origin sits in model space.
     pub const fn origin(&self) -> DVec3 {
         self.frame.origin()

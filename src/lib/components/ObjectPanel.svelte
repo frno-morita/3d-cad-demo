@@ -294,11 +294,17 @@
 
 <aside class="bg-card flex w-72 shrink-0 flex-col gap-3 overflow-y-auto border-l p-3">
   <!--
-    Levels (`1.8`). Read-only, and deliberately so: the producer is the typed
-    `Level` command, which is where the naming (`Name=`) and the elevation
-    (in the display unit) are answered. A rename, a re-elevation or a delete
-    each need an answer about the elements hosted on the level, so none of them
-    is a button here yet.
+    Levels (`1.8`, edits wired by `TOOL-217`). The producer is the typed
+    `Level` command (creation, `Name=`) and the typed `Levels` command
+    (edits): `Levels Rename From= To=`, `Levels Elevate Level= To=`,
+    `Levels Delete Level=`. The occupancy answer the deferral below was
+    waiting for is the core's now: a re-elevation re-seats every assigned
+    element's placement so its world pose is unchanged (never a bare
+    `set_elevation`, which would export the elements floating off their
+    storey), and a delete refuses an occupied level, naming the count. Those
+    are answers about the *model's* semantics, so the verbs live in the
+    command line where every model edit does — this list is the read side,
+    not a second producer.
 
     The list is the core's, in the core's order (lowest first), so the empty
     state names the command rather than offering a control the model has no

@@ -3381,8 +3381,36 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       inside its 3-day D22 floor and buys nothing the task needs; the
       `crate/Cargo.toml` comment records the re-weigh, and notes the lock
       file's transitive `tiff-reader` 0.8.1 is 0.8.0's own resolved
-      backend, not an adoption of the refused bump. Suite: 2038 tests pass,
+      backend, not an adoption of the refused bump.       Suite: 2038 tests pass,
       2 ignored.
+
+- [x] `TOOL-217` — Level rename/re-elevation/delete with occupancy
+      re-seating, never a bare `set_elevation`. **Done 2026-08-15**
+      (`nightfall.20260815-174356-8fe`). The 2026-08-14 usability panel's
+      deferral (ObjectPanel.svelte:211-214) answered: identity is `LevelId`,
+      names are labels, IFC `GlobalId`s derive from arena identity — so
+      **rename warns on a duplicate, never refuses** (`Level=` resolution
+      already errors on ambiguity at use time); **re-elevation re-seats** —
+      `Document::reseat_level` rewrites each assigned element's placement
+      `-e → -e'`, keeping every world pose exactly unchanged (a bare
+      `set_elevation` exports elements floating off their storey: IFC-valid,
+      semantically wrong); **delete refuses only an occupied level, naming
+      the count**. The placement carries the elevation *inverted* (mint.rs
+      rule 2: `(0, 0, -e)`), so the re-seat's shift is `-Δe`, composed onto
+      the existing frame via a new `Placement::translated` (axes never
+      re-derived — a placed instance's frame is shifted, not flattened) over
+      a new `pub(crate)` `CPlane::from_frame_axes`. The verbs ship as
+      **`Levels`** (plural — `Level` is `1.8`'s performed command and the
+      registry refuses duplicates), a tool in `command/tools/level.rs`, not
+      a performed command: one-shot, options-driven (`Levels Rename From=
+      To=`, `Levels Elevate Level= To=`, `Levels Delete Level=`) because a
+      prompt cannot ask for free text — `1.8`'s own `Name=` reason. Level
+      names resolve by the same prefix match `Level=` uses; the elevation is
+      a display-unit length through the parser's own `Length::metres_in`
+      (no second unit table). `Document::level_occupancy` is the delete's
+      count. ObjectPanel's deferral comment replaced by the wired verbs.
+      Suite: 1940 lib tests pass (7 new tool tests, 3 new document tests);
+      all four `check:core` legs green; `svelte-check` 0 errors.
 
 - [x] `TOOL-221` — F8 toggles persistent Ortho, on the binding D61 reserved.
       **Done 2026-08-15** (`pulsar2.20260815-161252-109`). One branch in

@@ -143,6 +143,34 @@ impl CPlane {
         })
     }
 
+    /// Frame at `origin` with these exact axes, no derivation.
+    ///
+    /// **`pub(crate)`, because the caller must already hold a valid frame** —
+    /// this is how a frame's own operations ([`CPlane::elevate`],
+    /// [`crate::model::Placement::translated`]) rebuild `Self { .. }` after a
+    /// shift without routing back through the arbitrary-axis rule, which could
+    /// resolve a different basis at the new origin. The axes are stored
+    /// verbatim: the type's invariant (unit, mutually perpendicular,
+    /// right-handed) is the caller's to have established, which every
+    /// constructor here does and no setter can break afterwards.
+    ///
+    /// Not public for [`CPlane::new`]'s reason stated the other way: outside
+    /// this crate a caller with three vectors it has not validated wants the
+    /// checked constructor, and one that *has* a frame wants the shift methods.
+    pub(crate) const fn from_frame_axes(
+        origin: DVec3,
+        x_axis: DVec3,
+        y_axis: DVec3,
+        z_axis: DVec3,
+    ) -> Self {
+        Self {
+            origin,
+            x_axis,
+            y_axis,
+            z_axis,
+        }
+    }
+
     /// Frame through three points: `a` is the origin, X runs towards `b`, and
     /// `c` chooses the side Y falls on. This is `CPlane 3Point`.
     ///

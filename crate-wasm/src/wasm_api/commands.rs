@@ -87,9 +87,9 @@ use aurora::command::history::{History, HistoryError};
 use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Door, Drape, Effect, ExtrudeCrv, Line,
-    MoveTool, Offset, Outcome, Polyline, Rectangle, Selection, ToolContext, ToolRunner, WallTool,
-    Window,
+    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Door, Drape, Effect, ExtrudeCrv,
+    LevelTool, Line, MoveTool, Offset, Outcome, Polyline, Rectangle, Selection, ToolContext,
+    ToolRunner, WallTool, Window,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -716,6 +716,12 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // resolve by unique prefix (D12).
         runner.register::<Door>(&mut registry),
         runner.register::<Window>(&mut registry),
+        // `TOOL-217`'s `Levels`: the storey datum's *edit* verbs — rename,
+        // re-elevate (re-seating), delete — beside `1.8`'s performed `Level`,
+        // which lists and creates. The plural name is the registry's own
+        // rule: two commands cannot share one, and `Lev` resolves this by
+        // unique prefix. No alias, for `Level`'s own D12 argument.
+        runner.register::<LevelTool>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");

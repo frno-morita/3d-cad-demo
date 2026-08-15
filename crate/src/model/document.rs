@@ -1268,6 +1268,80 @@ impl Document {
         true
     }
 
+    /// Re-elevate `id` and **re-seat its elements**, keeping every world pose
+    /// exactly where it was. Task `TOOL-217`.
+    ///
+    /// Returns `None` when the handle is dead or `elevation` is not finite —
+    /// [`Level::set_elevation`]'s own refusal, which is the only refusal this
+    /// verb has: re-elevation is always allowed, and an occupied level is the
+    /// ordinary case, not a problem. On success the answer is how many
+    /// elements were re-seated, which is what the command reports as "moves N
+    /// elements" (the count the brief fixes as the prompt's honest answer —
+    /// the user typed a storey move, and N is what the storey carried).
+    ///
+    /// # Why re-seat rather than set the number
+    ///
+    /// Under **D43**/**D49** an element's solid is model-space and its
+    /// placement is `(0, 0, -e)`, so the IFC chain — storey frame at `e`
+    /// composed with the element placement (`persist/export/ifc.rs`) — composes
+    /// to the identity and the solid's own coordinates are its world pose. A
+    /// *bare* [`Level::set_elevation`] moves the storey frame while the solids
+    /// stay: every element's composed world pose shifts by `e' - e` and its
+    /// IFC-relative placement still claims it sits on its storey — IFC-valid,
+    /// semantically wrong, catchable only in a section view. Rewriting each
+    /// assigned placement to `(0, 0, -e')` restores the composition: the level
+    /// and the datum reading move, the geometry does not.
+    ///
+    /// The re-seat composes the *existing* frame with the z delta rather than
+    /// rebuilding a world-aligned frame, so an element whose placement is not
+    /// the mint's `(0, 0, -e)` — a placed instance, once Phase 7 mints one —
+    /// is shifted by the same delta rather than flattened back onto the axes.
+    ///
+    /// Curves need nothing: a [`DrawnCurve`] holds no level reference (only
+    /// parentage, `TOOL-142`), so there is no curve half of the re-seat. And
+    /// the undo record is the caller's, taken the way every model edit takes
+    /// one — the topology is untouched, so a mesh cache has nothing to
+    /// invalidate and the scene re-reads the document as it does after any
+    /// command.
+    pub fn reseat_level(&mut self, id: LevelId, elevation: f64) -> Option<usize> {
+        let old = self.level(id)?.elevation();
+        if !self.level_mut(id)?.set_elevation(elevation) {
+            return None;
+        }
+        // The placement carries the elevation **inverted** (`mint.rs` rule 2:
+        // a level at `e` seats its elements at `(0, 0, -e)`), so the shift the
+        // re-seat applies is `-delta`: `e -> e'` takes the placement from
+        // `-e` to `-e'`, and the composition `e' ∘ (-e')` is the identity
+        // again — the world pose never moved.
+        let delta = old - elevation;
+        let mut moved = 0usize;
+        for element_id in self.elements_on_level(id).collect::<Vec<_>>() {
+            if let Some(element) = self.elements.get_mut(element_id.entity()) {
+                // `Placement::translated` composes the shift onto the existing
+                // frame rather than re-deriving one, so a placement that is
+                // not the mint's world-aligned `(0, 0, -e)` — a placed
+                // instance's — keeps its axes exactly. The `None` arm is
+                // unreachable for a finite elevation and a finite prior
+                // origin, and falls back rather than unwrapping for the reason
+                // `Level::frame` gives: the model does not panic on a path a
+                // command reaches.
+                let shifted = element
+                    .placement()
+                    .translated(DVec3::new(0.0, 0.0, delta))
+                    .unwrap_or_else(|| element.placement());
+                element.set_placement(shifted);
+                moved += 1;
+            }
+        }
+        Some(moved)
+    }
+
+    /// How many elements are assigned to `id` — the occupancy a level delete
+    /// reports and refuses on. Zero is the only case a delete may proceed.
+    pub fn level_occupancy(&self, id: LevelId) -> usize {
+        self.elements_on_level(id).count()
+    }
+
     // -- named frames (Phase 5, tasks `5.2` and `TOOL-106`) -------------------
 
     /// Every named construction plane in the document, as `(name, frame)` pairs:
@@ -3531,6 +3605,131 @@ mod tests {
             "the snapshot still holds the frame the live document dropped"
         );
         assert_eq!(before.named_frames().count(), 0);
+    }
+
+    /// `TOOL-217`: re-elevating a level re-seats its elements so that every
+    /// world pose is exactly unchanged — the reading of the D43 chain that a
+    /// bare `set_elevation` breaks. The placement takes the whole delta, the
+    /// elevation takes the whole delta, and the two cancel.
+    #[test]
+    fn re_elevating_a_level_reseats_its_elements_world_pose_unchanged() {
+        let mut document = Document::new();
+        let ground = document.add_level(level("Ground", 0.0));
+        let upper = document.add_level(level("Upper", 3.0));
+        let on_ground = document.add_element(ElementClass::Wall);
+        let on_upper = document.add_element(ElementClass::Wall);
+        let unassigned = document.add_element(ElementClass::Slab);
+        assert!(document.assign_level(on_ground, Some(ground)));
+        assert!(document.assign_level(on_upper, Some(upper)));
+        // Seat the placements the way the mint does (`placement_on`): a level
+        // at `e` gives `(0, 0, -e)`; no level gives the identity.
+        let seat = |document: &mut Document, element, level| {
+            let placement = Placement::at(DVec3::new(
+                0.0,
+                0.0,
+                -document.level(level).expect("live").elevation(),
+            ))
+            .expect("finite");
+            document
+                .element_mut(element)
+                .expect("live")
+                .set_placement(placement);
+        };
+        seat(&mut document, on_ground, ground);
+        seat(&mut document, on_upper, upper);
+
+        assert_eq!(document.level_occupancy(ground), 1);
+        assert_eq!(document.level_occupancy(upper), 1);
+        assert_eq!(document.reseat_level(ground, 1.5), Some(1));
+        assert_eq!(
+            document.level(ground).expect("live").elevation(),
+            1.5,
+            "the level took the new elevation"
+        );
+        // The composition is the world pose (`mint.rs` rule 2): the level's
+        // frame at `e'` composed with the placement `(0, 0, -e')` is the
+        // identity, exactly as before the move.
+        let pose = |document: &Document, element| {
+            let element = document.element(element).expect("live");
+            let elevation = element
+                .level()
+                .and_then(|level| document.level(level))
+                .map_or(0.0, |level| level.elevation());
+            element.placement().origin().z + elevation
+        };
+        assert_eq!(pose(&document, on_ground), 0.0, "world pose unchanged");
+        assert_eq!(pose(&document, on_upper), 0.0, "another level untouched");
+        assert_eq!(
+            document
+                .element(on_upper)
+                .expect("live")
+                .placement()
+                .origin()
+                .z,
+            -3.0,
+            "the placement of a level not moved is not rewritten"
+        );
+        assert_eq!(
+            document.element(unassigned).expect("live").placement(),
+            Placement::identity(),
+            "an unassigned element is never touched"
+        );
+    }
+
+    /// `TOOL-217`: the re-seat composes the existing frame with the delta
+    /// rather than rebuilding a world-aligned one, so a placement that is not
+    /// the mint's `(0, 0, -e)` — a placed instance's — is shifted, not
+    /// flattened back onto the axes.
+    #[test]
+    fn the_reseat_composes_the_existing_frame() {
+        let mut document = Document::new();
+        let tol = *document.tolerance();
+        let datum = document.add_level(level("Datum", 2.0));
+        let placed = document.add_element(ElementClass::Column);
+        assert!(document.assign_level(placed, Some(datum)));
+        // A rotated, translated frame: not world-aligned, not at (0, 0, -e).
+        let frame = crate::cplane::CPlane::new(
+            DVec3::new(4.0, 5.0, -2.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::Z,
+            &tol,
+        )
+        .expect("independent directions");
+        document
+            .element_mut(placed)
+            .expect("live")
+            .set_placement(Placement::from_frame(frame));
+
+        assert_eq!(document.reseat_level(datum, 5.0), Some(1));
+        let after = document.element(placed).expect("live").placement().frame();
+        assert_eq!(
+            after.origin(),
+            DVec3::new(4.0, 5.0, -5.0),
+            "shifted by -(e' - e): the placement carries the elevation inverted"
+        );
+        assert_eq!(
+            after.x_axis(),
+            frame.x_axis(),
+            "the axes are composed, not rebuilt"
+        );
+        assert_eq!(after.z_axis(), frame.z_axis());
+    }
+
+    /// `TOOL-217`: a dead handle and a non-finite elevation are the only two
+    /// refusals, both changing nothing — re-elevation is otherwise always
+    /// allowed, an occupied level being the ordinary case.
+    #[test]
+    fn a_reseat_refuses_only_a_dead_handle_or_a_non_finite_elevation() {
+        let mut document = Document::new();
+        let ground = document.add_level(level("Ground", 0.0));
+        let element = document.add_element(ElementClass::Wall);
+        assert!(document.assign_level(element, Some(ground)));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(document.reseat_level(ground, bad), None, "{bad}");
+            assert_eq!(document.level(ground).expect("live").elevation(), 0.0);
+        }
+        assert!(document.remove_level(ground));
+        assert_eq!(document.reseat_level(ground, 3.0), None, "a dead handle");
     }
 
     /// A frame that is not a level and is not derivable from one — a section
