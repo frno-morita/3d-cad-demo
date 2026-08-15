@@ -150,6 +150,8 @@ pub fn render(records: &[Record], hardware: &str) -> String {
 
 /// Parse a baseline file. A malformed line is an error naming the line — a
 /// hand-edited file with a bad row failing loudly is worth more than a guess.
+/// The hardware stamp is not part of the return: it is a comment header, and
+/// [`hardware_stamp`] reads it.
 pub fn parse(text: &str) -> Result<Vec<Record>, String> {
     let mut records = Vec::new();
     for (lineno, line) in text.lines().enumerate() {
@@ -203,6 +205,17 @@ pub fn parse(text: &str) -> Result<Vec<Record>, String> {
         });
     }
     Ok(records)
+}
+
+/// The `# hardware:` stamp a baseline header carries, exactly as [`render`]
+/// wrote it — `None` when no such comment line appears. The comparison that
+/// decides what a mismatch MEANS lives in the driver: only the driver knows
+/// the running machine's own stamp, and a baseline without the line warns
+/// exactly like a mismatching one (TOOL-238).
+pub fn hardware_stamp(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("# hardware: "))
+        .map(str::to_string)
 }
 
 /// One compared row: the ratio the judgement hangs on, with both ns/op

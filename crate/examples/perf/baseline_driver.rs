@@ -65,12 +65,16 @@ use std::process::ExitCode;
 /// kernel crate's root at build time.
 const BASELINE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/perf/baseline.tsv");
 
-/// The hardware line `--write-baseline` stamps into the header. `perf:core`'s
-/// numbers are machine-relative; the file is the reference every later run is
-/// judged against, so the machine that measured it is recorded, per the task
-/// brief. There is no portable pure-Rust way to read the CPU model, and D22
-/// forbids the crate that would — a std::process call to `sysctl` is
-/// zero-dependency and covers exactly the machines this repo is developed on.
+/// The hardware line `--write-baseline` stamps into the header — and the line
+/// `--check` compares the stamp against (TOOL-238). `perf:core`'s numbers are
+/// machine-relative; the file is the reference every later run is judged
+/// against, so the machine that measured it is recorded, per the task brief.
+/// There is no portable pure-Rust way to read the CPU model, and D22 forbids
+/// the crate that would — a std::process call to `sysctl` (macOS) and a read
+/// of `/proc/cpuinfo` (Linux, the same style `available_ram_mb` below reads
+/// `/proc/meminfo`) are zero-dependency and cover exactly the machines this
+/// repo is developed on. A host neither route reads stamps `unknown CPU`,
+/// which the mismatch check below treats as unverifiable, never as drift.
 fn hardware() -> String {
     let chip = std::process::Command::new("sysctl")
         .args(["-n", "machdep.cpu.brand_string"])
@@ -79,6 +83,16 @@ fn hardware() -> String {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/cpuinfo")
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim() == "model name"))
+                        .map(|(_, v)| v.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "unknown CPU".into());
     let os = std::process::Command::new("uname")
         .args(["-sm"])
@@ -89,6 +103,24 @@ fn hardware() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown OS".into());
     format!("{chip} ({os})")
+}
+
+/// Whether the baseline's stamped hardware and this machine's stamp fail the
+/// TOOL-238 comparison. `None` — no stamp in the file at all — is a mismatch:
+/// the 30% band exists to absorb INTRA-machine load noise, and an unstamped
+/// file makes no machine claim, so nothing absorbs the drift either.
+/// `unknown CPU` on EITHER side is never a mismatch — a host whose CPU
+/// `hardware()` cannot read (neither macOS nor Linux above) cannot be told
+/// apart from another, and crying wolf on an unreadable machine is exactly
+/// what the check exists to stop. The stamp is a string so this seam can be
+/// exercised from the test module without a second machine.
+fn stamp_mismatch(stamped: Option<&str>, running: &str) -> bool {
+    match stamped {
+        Some(s) if s == running => false,
+        Some(s) if s.starts_with("unknown CPU (") => false,
+        _ if running.starts_with("unknown CPU (") => false,
+        _ => true,
+    }
 }
 
 /// RAM this machine can actually give a new fixture, in MiB — `None` when no
@@ -292,6 +324,25 @@ fn main() -> ExitCode {
                 eprintln!("perf-baseline: {BASELINE_PATH}: {e}");
                 std::process::exit(2);
             });
+            // TOOL-238: the stamp is COMPARED, not just written. The 30%
+            // band absorbs intra-machine load noise, not inter-machine drift
+            // — measured 2026-08-15, an unattributed ~4 Mtri/s sidecar from
+            // a different 16 GB machine against 5.1 fresh gives ratio 0.78,
+            // a wolf-cry about the CODE when the cause is the MACHINE.
+            // Advisory like the thresholds it protects (a warn, not a
+            // refusal): this binary is wired into nothing that gates, so the
+            // line below is what a CI red cites to say "code, not runner"
+            // (TOOL-239's consumer).
+            let running = hardware();
+            if stamp_mismatch(baseline::hardware_stamp(&text).as_deref(), &running) {
+                eprintln!(
+                    "perf-baseline: WARNING — {} was measured on a different machine ({}) than this one ({running}); \
+                     the 30% band absorbs load noise on ONE machine, not inter-machine drift — \
+                     refresh with --write-baseline or read any regression as hardware, not code",
+                    BASELINE_PATH,
+                    baseline::hardware_stamp(&text).as_deref().unwrap_or("<no hardware stamp>"),
+                );
+            }
             eprintln!(
                 "perf-baseline: measuring {} baseline rows...",
                 records.len()
@@ -333,5 +384,100 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => unreachable!("usage() exits"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The TOOL-238 stamp comparison's arms, exercised by INJECTED stamps —
+    //! the brief's own design: a string needs no second machine. `render` and
+    //! `hardware_stamp` are round-tripped for real so the reader the check
+    //! runs is the one under test, never a hand-built lookalike. The Cargo.toml
+    //! stanza flips `test = true` on this example — without it this module
+    //! compiles under nothing (measured 2026-08-12, `check`'s stanza comment).
+
+    use super::*;
+
+    const MACHINE: &str = "Apple M4 Pro (Darwin arm64)";
+
+    /// The minimum well-formed table `render` round-trips, as one string the
+    /// tests share. It needs no content rows: `hardware_stamp` reads comments
+    /// and the comparison never parses records.
+    fn stamped_table(hardware_line: Option<&str>) -> String {
+        match hardware_line {
+            Some(hw) => baseline::render(&[], hw),
+            None => "# aurora perf baseline (TOOL-133)\n# columns: (omitted)\n".to_string(),
+        }
+    }
+
+    #[test]
+    fn stamp_round_trip() {
+        let text = stamped_table(Some(MACHINE));
+        assert_eq!(baseline::hardware_stamp(&text).as_deref(), Some(MACHINE));
+        let unstamped = stamped_table(None);
+        assert_eq!(baseline::hardware_stamp(&unstamped), None);
+    }
+
+    #[test]
+    fn same_machine_is_silent() {
+        let text = stamped_table(Some(MACHINE));
+        assert!(!stamp_mismatch(
+            baseline::hardware_stamp(&text).as_deref(),
+            MACHINE
+        ));
+    }
+
+    #[test]
+    fn different_machine_warns() {
+        // The brief's own wolf-cry: the 16 GB sidecar's numbers judged
+        // against the M4 Pro's file. CPU different, OS different.
+        let text = stamped_table(Some(MACHINE));
+        let sidecar = "AMD Custom CPU 1772 (Linux x86_64)";
+        assert!(stamp_mismatch(
+            baseline::hardware_stamp(&text).as_deref(),
+            sidecar
+        ));
+        // Same CPU family, different OS generation — the OS half is part of
+        // the stamp on purpose, so a mismatch there warns too.
+        let newer_os = "Apple M4 Pro (Darwin25 arm64)";
+        assert!(stamp_mismatch(
+            baseline::hardware_stamp(&text).as_deref(),
+            newer_os
+        ));
+    }
+
+    #[test]
+    fn unstamped_baseline_warns() {
+        // A file without the line makes no machine claim; the band protects
+        // nothing it cannot attribute.
+        let text = stamped_table(None);
+        assert!(stamp_mismatch(
+            baseline::hardware_stamp(&text).as_deref(),
+            MACHINE
+        ));
+    }
+
+    #[test]
+    fn unreadable_cpu_never_cries_wolf() {
+        // A host `hardware()` cannot read (neither macOS nor Linux above)
+        // cannot be told apart from another — warning there would be the
+        // false positive the check exists to stop, on exactly the machines
+        // that can least investigate it.
+        let text = stamped_table(Some(MACHINE));
+        let unknown = "unknown CPU (SunOS sparc)";
+        assert!(!stamp_mismatch(
+            baseline::hardware_stamp(&text).as_deref(),
+            unknown
+        ));
+        let unstamped_side = stamped_table(Some("unknown CPU (SunOS sparc)"));
+        assert!(!stamp_mismatch(
+            baseline::hardware_stamp(&unstamped_side).as_deref(),
+            MACHINE
+        ));
+        let both_unknown = stamped_table(Some("unknown CPU (SunOS sparc)"));
+        assert!(!stamp_mismatch(
+            baseline::hardware_stamp(&both_unknown).as_deref(),
+            "unknown CPU (Plan9 mips)"
+        ));
     }
 }

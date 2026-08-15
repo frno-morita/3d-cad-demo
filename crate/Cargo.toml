@@ -118,7 +118,11 @@ path = "examples/perf/history.rs"
 
 # `TOOL-133`'s baseline driver (`pnpm perf:core:check`). Same subdirectory
 # rule as the probes, and `baseline.rs`/`bench.rs` beside it stay stanza-less
-# `#[path]` modules exactly as `bench.rs` was for the probes.
+# `#[path]` modules exactly as `bench.rs` was for the probes. `test = true`
+# for `check`'s own reason above: TOOL-238's stamp-mismatch arms live in a
+# `#[cfg(test)]` module there, and the flag's default false would compile
+# them under nothing (D40 through cargo's defaults — measured 2026-08-12).
 [[example]]
 name = "perf-baseline"
 path = "examples/perf/baseline_driver.rs"
+test = true
