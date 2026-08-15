@@ -1,4 +1,4 @@
-### TOOL-261 -- BigTIFF (43-magic) support in read_geotiff: is_tiff already routes it to the GeoTIFF arm, but tiff-reader 0.8 refuses the 8-byte-offset variant; adopt it when the codec does, so county-scale Lantmäteriet exports >4GB read
+### TOOL-261 -- BigTIFF (43-magic) support in read_geotiff: is_tiff already routes it to the GeoTIFF arm, but tiff-reader 0.8 refuses the 8-byte-offset variant; adopt it when the codec does, so county-scale Lantmäteriet exports >4GB read ... done 2026-08-15
 
 Filed by magnetic.20260815-110941-e81 on 2026-08-15 via `task.sh file` (TOOL-98).
 

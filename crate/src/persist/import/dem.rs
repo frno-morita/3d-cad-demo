@@ -3354,4 +3354,178 @@ mod tests {
             Err(DemImportError::GeoTiffRead { .. })
         ));
     }
+
+    /// Extend the classic-TIFF fixture builder to the BigTIFF (43-magic)
+    /// form, per TOOL-261: the same raster at wider offsets, so county-scale
+    /// Lantmäteriet exports past 4 GB read. The layout is the BigTIFF one:
+    /// 16-byte header (byte order, magic 43, offset-size 8, reserved 0,
+    /// 8-byte first-IFD offset), then the sample strip and out-of-line tag
+    /// values (shifted by 8 vs the classic layout), then the IFD with
+    /// 8-byte count and 20-byte entries whose value/offset slots are 8 bytes.
+    /// Everything stays little-endian (`II+\0`).
+    /// Whether the CLASSIC fixture wrote this entry's value out-of-line — its
+    /// 4-byte slot could not hold it, so the slot names an offset. Used by the
+    /// BigTIFF builder to decide whether to dereference-and-inline (a value
+    /// that fits the wider slot) or to shift the offset (one that does not).
+    fn is_offset_classic(tag: u16, typ: u16, count: u64) -> bool {
+        let type_size = match typ {
+            1 | 2 | 6 | 7 => 1u64,
+            3 | 8 => 2,
+            4 | 9 | 11 => 4,
+            _ => 8,
+        };
+        // StripOffsets is a real offset even at count 1; every other tag is
+        // out-of-line in the classic fixture exactly when its bytes exceed
+        // the classic 4-byte slot.
+        tag == 273 || count * type_size > 4
+    }
+
+    fn geotiff_fixture_bigtiff(spec: &TiffSpec) -> Vec<u8> {
+        // Build the classic fixture first and translate it — the tags, the
+        // strip, and the out-of-line values are identical; only the header,
+        // the offsets, and the IFD record widths change. This keeps the two
+        // builders asserting the SAME ground.
+        let classic = geotiff_fixture(spec);
+        let ifd_off = u32::from_le_bytes(classic[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes(classic[ifd_off..ifd_off + 2].try_into().unwrap()) as usize;
+        let mut entries: Vec<(u16, u16, u64, [u8; 8])> = Vec::new();
+        for k in 0..n {
+            let base = ifd_off + 2 + 12 * k;
+            let tag = u16::from_le_bytes(classic[base..base + 2].try_into().unwrap());
+            let typ = u16::from_le_bytes(classic[base + 2..base + 4].try_into().unwrap());
+            let count = u32::from_le_bytes(classic[base + 4..base + 8].try_into().unwrap()) as u64;
+            let mut slot = [0u8; 8];
+            slot[..4].copy_from_slice(&classic[base + 8..base + 12]);
+            entries.push((tag, typ, count, slot));
+        }
+        // Body: everything between the 8-byte classic header and the IFD is
+        // strip + out-of-line values, which stay at the SAME offsets in the
+        // BigTIFF (its header is 16 bytes, so shift the body by 8).
+        let body = &classic[8..ifd_off];
+        let shift = 8u64; // BigTIFF header is 16 B vs the classic 8 B.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&43u16.to_le_bytes());
+        buf.extend_from_slice(&8u16.to_le_bytes()); // offset size
+        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        let ifd_pos = (16 + body.len()) as u64;
+        buf.extend_from_slice(&ifd_pos.to_le_bytes()); // first IFD offset
+        buf.extend_from_slice(body);
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (tag, typ, count, slot) in &mut entries {
+            // An entry's 8-byte slot holds its VALUE inline when the value
+            // fits, otherwise the OFFSET to the out-of-line values. Whether
+            // it fits is `count × type_size ≤ 8`: a SHORT (2 B) count 1–4 is
+            // inline, a LONG (4 B) count 1–2, a DOUBLE (8 B) count 1, and the
+            // ASCII nodata string when its bytes fit the slot. The one
+            // exception is 273 StripOffsets: a LONG count 1 that is a real
+            // offset by the format's own semantics, never an inline value.
+            // LONG 279 StripByteCounts is the inline value it reads as.
+            let type_size = match *typ {
+                1 | 2 | 6 | 7 => 1u64, // BYTE, ASCII, SBYTE, UNDEFINED
+                3 | 8 => 2,            // SHORT, SSHORT
+                4 | 9 | 11 => 4,       // LONG, SLONG, FLOAT
+                _ => 8,                // RATIONAL..DOUBLE, LONG8/IFD8
+            };
+            let fits_inline = *count * type_size <= 8;
+            let is_offset = *tag == 273 || !fits_inline;
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            if *tag == 273 {
+                // StripOffsets: the one real offset among the LONG count-1s.
+                let off = u32::from_le_bytes(slot[..4].try_into().unwrap()) as u64;
+                buf.extend_from_slice(&(off + shift).to_le_bytes());
+            } else if fits_inline && is_offset_classic(*tag, *typ, *count) {
+                // A value the classic fixture wrote OUT-of-line (its 4-byte
+                // slot could not hold it) that the wider BigTIFF slot CAN
+                // hold: dereference the classic offset and inline the bytes.
+                // The nodata string is the case — 6 B, out-of-line in
+                // classic, inline here.
+                let off = u32::from_le_bytes(slot[..4].try_into().unwrap()) as usize;
+                let n = (*count * type_size) as usize;
+                let mut inline = [0u8; 8];
+                inline[..n].copy_from_slice(&classic[off..off + n]);
+                buf.extend_from_slice(&inline);
+            } else if is_offset {
+                let off = u32::from_le_bytes(slot[..4].try_into().unwrap()) as u64;
+                buf.extend_from_slice(&(off + shift).to_le_bytes());
+            } else {
+                buf.extend_from_slice(slot);
+            }
+        }
+        buf.extend_from_slice(&0u64.to_le_bytes()); // next IFD: none
+        buf
+    }
+
+    #[test]
+    fn bigtiff_reads_through_the_door_like_the_classic_fixture() {
+        // TOOL-261: the door routes the 43-magic form to `read_geotiff`, and
+        // the pinned codec decodes the 8-byte-offset layout. The grid is the
+        // SAME ground as the classic fixture — the formats differ only in
+        // offset width.
+        let big = geotiff_fixture_bigtiff(&TiffSpec {
+            cols: 4,
+            rows: 3,
+            origin: DVec2::new(658000.0, 6582000.0),
+            cell: 3.0,
+            cell_y: None,
+            nodata: Some(-9999.0),
+            epsg: Some(3011),
+            z: vec![
+                -9999.0, -9999.0, 12.4, 12.9, -9999.0, 12.2, 12.8, 13.2, 12.0, 12.5, 13.0, 13.5,
+            ],
+        });
+        let grid = import_dem(&big, &DemQuery::default()).expect("a readable BigTIFF");
+        assert_eq!(grid.dimensions(), (4, 3));
+        assert_eq!(grid.header().origin(), DVec2::new(658000.0, 6582000.0));
+        assert_eq!(grid.header().cell_size(), 3.0);
+        assert_eq!(grid.header().crs_hint(), Some("EPSG:3011"));
+        assert_eq!(grid.nodata_count(), 3);
+    }
+
+    #[test]
+    fn bigtiff_window_and_stride_keep_the_streamed_discipline() {
+        // The window+stride read runs through `plan_scan` exactly as the
+        // classic form does: the same decimation arithmetic, the same
+        // partial-block far edge, the same holes skipped.
+        let big = geotiff_fixture_bigtiff(&TiffSpec {
+            cols: 4,
+            rows: 3,
+            origin: DVec2::new(658000.0, 6582000.0),
+            cell: 3.0,
+            cell_y: None,
+            nodata: Some(-9999.0),
+            epsg: Some(3011),
+            z: vec![
+                -9999.0, -9999.0, 12.4, 12.9, -9999.0, 12.2, 12.8, 13.2, 12.0, 12.5, 13.0, 13.5,
+            ],
+        });
+        let site = DVec2::new(658000.0, 6582000.0);
+        let window = Some((site, site + DVec2::splat(6.0)));
+        let full = import_dem(
+            &big,
+            &DemQuery {
+                window,
+                stride: None,
+            },
+        )
+        .expect("windowed");
+        assert_eq!(full.dimensions(), (2, 2));
+        assert_eq!(full.header().origin(), site);
+        let dec = import_dem(
+            &big,
+            &DemQuery {
+                window: None,
+                stride: Some(2),
+            },
+        )
+        .expect("decimated");
+        assert_eq!(dec.dimensions(), (2, 2));
+        assert_eq!(dec.header().cell_size(), 6.0);
+        assert_eq!(dec.elevation(0, 0), Some(12.2));
+        assert_eq!(dec.elevation(1, 0), Some(12.825));
+        assert_eq!(dec.elevation(0, 1), Some(12.25));
+        assert_eq!(dec.elevation(1, 1), Some(13.25));
+    }
 }

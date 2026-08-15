@@ -53,6 +53,15 @@ log = "0.4"
 # adopting a still-quarantined release — re-weigh it only when a newer
 # version's own 3-day floor has lapsed, and record that as a decision.
 #
+# TOOL-261 (2026-08-15) weighed the bump and KEPT the 0.8.0 pin: the task's
+# premise — that the codec refuses BigTIFF — did not survive testing. The
+# 0.8.x line (0.8.0 already) decodes the 43-magic 8-byte-offset layout, so
+# BigTIFF reads through `read_geotiff` with NO version change, and a
+# still-quarantined 0.8.1 buys nothing the task needs. The transitive
+# `tiff-reader` 0.8.1 the lock file holds is 0.8.0's own resolved backend
+# (its API floor), not an adoption of the refused bump. Re-weigh only when
+# a `geotiff-reader` release past 0.8.1 lapses its own 3-day floor.
+#
 # `default-features = false` deliberately: the default set pulls `rayon`
 # (parallel decode the DEM scan does not use — the window+stride reduction is
 # the kernel's own and already bounds what is read) and `local` (the

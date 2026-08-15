@@ -3238,6 +3238,25 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       unchanged under the ceiling. Suite: 2036 tests pass, 2 ignored; all
       four `check:core` legs green.
 
+- [x] `TOOL-261` — BigTIFF (43-magic) support in `read_geotiff`, so
+      county-scale Lantmäteriet exports past 4 GB read. **Done 2026-08-15**
+      (`solstice2.20260815-160326-de7`). The row's premise — that the pinned
+      codec refuses the 8-byte-offset variant — did not survive testing: the
+      `geotiff-reader` 0.8.x line (0.8.0 already) decodes the BigTIFF
+      IFD/offset layout, so `read_geotiff` reads a BigTIFF DEM through the
+      same `plan_scan` window+stride path with **no version change** and no
+      change to `DemGrid`/`DemQuery`. Added a `geotiff_fixture_bigtiff`
+      builder (the classic fixture extended to the 43-magic header and
+      8-byte offsets, dereferencing-and-inlining the values the wider slot
+      holds — the nodata string is the case) and two tests: a full read
+      asserting the same ground as the classic fixture, and the
+      window+stride discipline. The `=0.8.0` pin is KEPT — 0.8.1 stays
+      inside its 3-day D22 floor and buys nothing the task needs; the
+      `crate/Cargo.toml` comment records the re-weigh, and notes the lock
+      file's transitive `tiff-reader` 0.8.1 is 0.8.0's own resolved
+      backend, not an adoption of the refused bump. Suite: 2038 tests pass,
+      2 ignored.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation
