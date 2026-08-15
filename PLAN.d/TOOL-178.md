@@ -44,3 +44,21 @@ tiles — per-tile budgets are what make a 1000-tile document a sum of bounded
 pieces instead of one 11 GB object; the byte-accounting seam this row adds is
 where a per-document or per-tile budget later hangs. GPU-side accounting is
 the named follow-up once TOOL-176's browser probes can see it.
+
+**2026-08-15 panel addendum (Scale & memory + Kernel seats).** Three
+corrections to the accounting and policy, both challenging "as-scoped":
+
+1. **Per-entry bytes are higher than the formula above.** The 36·V + 12·T
+   MeshData figure is pre-TOOL-147 accounting: the strided display path
+   today *also* mints a GridMesh (36 B/vert, uncached, GC'd per re-mesh — a
+   churn cost) and retains a PickMesh (24·V + 12·T) the WASM heap holds.
+   Against the probe-pinned 544 MB stride-8 live set, the honest per-entry
+   figure is ≈ 36V+12T + 24V+12T ≈ **168 MB**, not 63 MB — the accumulation
+   wall arrives ~2.7× sooner than the brief prices it. The introspection
+   this row adds must count all three, not MeshData alone.
+2. **The budget is scene-wide, not per-solid.** Hysteresis × TOOL-149's N
+   tiles is the multiplicative case; per-solid budgets do not sum. State a
+   document-level byte budget.
+3. **Never evict `DisplayStride::EXACT` under memory pressure mid-edit** —
+   volumes and exports read the exact mesh (Kernel seat). LRU over the
+   display strides; the exact entry is pinned per solid.

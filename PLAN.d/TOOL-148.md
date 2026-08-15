@@ -44,3 +44,27 @@ say so in a test so a future "optimisation" does not couple them.
 consumer; a BVH over objects is the same predicate at tree nodes if a
 scene ever has thousands of objects -- the predicate's signature
 (bounds in, bool out) is the seam. Do not build the tree.
+
+**2026-08-15 panel addendum (Renderer & boundary seat, folded in).** Two
+load-bearing details the claimer needs:
+
+1. **The origin fold.** The frustum predicate must run on
+   `view_projection * translate(+origin.offset())` composed with the f32
+   widened bounds+placement (8 corners, as `ObjectStore::bounds` already
+   does at `crate-wasm/src/wasm_api/objects.rs:711-727`). The raw
+   model-space `view_projection` against render-space placements would
+   cull every object at site scale. The brief's "the same space
+   `ObjectData` placements live in" is right; this names the fold the
+   first test will hit.
+2. **Predicate placement.** `crate/src/camera.rs`, taking the
+   `pick::Aabb` (pick.rs:355, the f64 box) as a *parameter*, not importing
+   render types — a frustum is a property of the projection, camera.rs
+   already owns `view_projection` (camera.rs:370), the WebGPU `[0,1]`
+   clip convention and the ortho negative-near-plane quirk
+   (camera.rs:363-365). Signature `(Frustum, &Aabb) -> bool`, both f64,
+   host-tested (perspective + ortho, behind-the-eye, straddling a plane).
+   The planes form (not a bare view_projection bool) is what TOOL-204's
+   section clip reuses as a seventh plane — that is the named D12
+   consumer, so extract `Frustum::from_view_projection(DMat4)` here.
+   Purity is unaffected: camera.rs is in `crate/`, host-tested, no GPU
+   names.
