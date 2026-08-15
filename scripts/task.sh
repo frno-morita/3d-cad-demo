@@ -7311,9 +7311,14 @@ file_usage() {
   echo "  the artifacts this filing created (the new row + a task's brief)" >&2
   echo "  and land them on the integration line, so a filing by a run with no" >&2
   echo "  claim (an evaluation or ideas pass) never strands uncommitted." >&2
-  echo "  Refused while you hold a live claim or the tree is dirty: a claimed" >&2
-  echo "  filing still rides its session's finishing commit, and a dirty tree" >&2
-  echo "  means work in flight no coordination land may sweep up." >&2
+  echo "  --land asserts the QUIET-TREE precondition (TOOL-247) and refuses" >&2
+  echo "  unless: no live claims exist on the board under ANY stem, and the" >&2
+  echo "  tree is clean. A claimed filing instead rides its own finishing" >&2
+  echo "  commit, and a dirty tree means work in flight no land may sweep up." >&2
+  echo "  --land only ever lands the NEW row+brief (path-disjoint, D69)." >&2
+  echo "  AMENDING an existing coordination file (another task's brief, a dep" >&2
+  echo "  edge, PLAN.md) is a shared-file edit and is NOT covered: it needs a" >&2
+  echo "  claim, because two agents amending one file genuinely can collide." >&2
   return 0
 }
 
@@ -7668,17 +7673,52 @@ file_land_artifacts() { # <id> <kind> <who> <abspath...>
     fi
   done
 
-  # A dirty tree means work in flight. One rebase in the shared git dir is
-  # also visible work -- refuse it the same way.
+  # The quiet-tree assertion (TOOL-247), leg 1: NO live claims on the board at
+  # all, under any stem. The claimless filing model is that evaluations and
+  # ideas passes run only on a QUIET board -- today that is a convention, and
+  # this is what makes it an enforced invariant: a filing that lands while
+  # another agent holds a claim re-bases that agent's workspace across a commit
+  # it never saw, and a conclusion drawn about a file half-rewritten is stale
+  # on arrival. Refuse and say so, naming the holders so the filer knows to
+  # wait. The single-claim check above is subsumed by this one (a claim under
+  # the filer's own stem is a live claim), but kept for its clearer message.
+  local other=0
+  for cid in $CLAIM_IDS; do
+    [[ -n "$cid" ]] || continue
+    other=1
+    break
+  done
+  if [[ "$other" -eq 1 ]]; then
+    echo "error: --land requires a QUIET board (TOOL-247), but live claims" >&2
+    echo "  exist. A claimless filing lands on the integration line at once," >&2
+    echo "  which re-bases every claimed workspace across a commit it never" >&2
+    echo "  saw. Wait for the holders to land, or claim the work yourself." >&2
+    echo "  Live claims:" >&2
+    for cid in $CLAIM_IDS; do
+      [[ -n "$cid" ]] || continue
+      echo "    $cid  ($(owner_of "$cid"))" >&2
+    done
+    echo "  The row is written: ${id} is on disk and its id stays minted." >&2
+    return 1
+  fi
+
+  # The quiet-tree assertion (TOOL-247), leg 2: the tree the land commits from
+  # must be CLEAN. A dirty tree means work in flight no coordination land may
+  # sweep up or publish past -- and for a claimless run (an evaluation in the
+  # primary), a dirty primary is exactly the not-quiet condition the model
+  # assumes away. The land commits exactly the new row+brief, so anything else
+  # uncommitted is foreign to the filing and refuses it. One rebase in the
+  # shared git dir is also visible work -- refuse it the same way.
   if rebase_in_progress; then
     echo "error: a rebase is in progress in this checkout. Finish or abort it" >&2
     echo "  before landing a coordination filing; the row stays on disk." >&2
     return 1
   fi
   if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
-    echo "error: --land refuses a dirty tree -- the land is exactly the new" >&2
-    echo "  coordination row and brief, and uncommitted work in the tree is" >&2
-    echo "  something in flight it must not sweep up or publish past:" >&2
+    echo "error: --land refuses a dirty tree (TOOL-247's quiet-primary leg) --" >&2
+    echo "  the land is exactly the new coordination row and brief, and" >&2
+    echo "  uncommitted work in the tree is something in flight it must not" >&2
+    echo "  sweep up or publish past:" >&2
     git -C "$ROOT" status --short 2>/dev/null | sed 's/^/    /' >&2
     echo "  Commit or stash it, or file without --land and let the session's" >&2
     echo "  own finish carry the row. ${id} is on disk and its id stays minted." >&2

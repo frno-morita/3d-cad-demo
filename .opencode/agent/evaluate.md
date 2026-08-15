@@ -395,3 +395,25 @@ Area-specific proposal shapes:
 - Interactive: offer the remaining areas as a follow-up choice. Do NOT write
   the "Done for now" sign-off line — that marks a completed board task, and
   this pass completes none.
+
+## 5. Filing what the brief proposes (the invoking session's duty, TOOL-247)
+
+The brief's ready-to-file rows become board rows in the *invoking* session,
+not here. That filing is split by write class, and the split is enforced by
+`task.sh file`:
+
+- **Brand-new rows** (a fresh task or idea, path-disjoint by D69) are filed
+  with `task.sh file … --land`, which asserts the quiet-tree precondition —
+  no live claims on the board under any stem, and a clean primary — and lands
+  the new row+brief in the same call. This pass runs on a quiet board by
+  design, so the assertion holds; if it refuses, the board is no longer quiet
+  (a claim landed mid-pass) and the filing waits.
+- **Amendments to existing coordination files** (another task's brief, a dep
+  edge on an existing row, PLAN.md) are shared-file edits and are NOT covered
+  by `--land`. Two agents amending one file genuinely can collide, so an
+  amendment the panel accepts becomes a claimed task's work, never a claimless
+  edit — file it as a new row naming the file, and let its claimer make the
+  edit under claim discipline.
+
+The chair files nothing itself either way; this section exists so the session
+that convenes the panel knows which route each accepted proposal takes.
