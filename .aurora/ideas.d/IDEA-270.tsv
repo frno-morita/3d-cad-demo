@@ -1,1 +1,1 @@
-IDEA-270	open	nightglow.20260815-150058-d0c	PLACEHOLDER	-
+IDEA-270	rejected	nightglow.20260815-150058-d0c	PLACEHOLDER	mis-filed placeholder: minted while probing the `file idea --land` route after TOOL-231 had already landed (the real observation is IDEA-268); the burn route refused because the row had already landed, so it is retired here as rejected with the reason
