@@ -309,6 +309,32 @@ impl ChordBudget {
 /// **not** a guarantee for it — see the module header.
 const CURVATURE_PROBES: usize = 9;
 
+/// The shared **vertex-index-width guard** (`TOOL-179`). [`MeshData`] indices
+/// are `u32`, and the narrowing is `as u32` — which past 2³² vertices **wraps
+/// silently**: a mesh with aliased indices, no error anywhere, and wrong
+/// geometry served to the GPU. A producer that can foresee its own vertex
+/// count asks here **before emitting**, and gets the remaining headroom
+/// (`u32::MAX − len`, saturating at zero) or a named refusal —
+/// `TessError::VertexBudget` for a face, whose variants all name theirs. The
+/// heightfield path is the one that can reach the limit on data that exists
+/// today — an exact 65 536 × 65 536 grid is 2³² samples and wraps — but every
+/// producer funnels through the same `as u32`, so the guard lives beside it
+/// for the two call sites that can foresee a count.
+///
+/// The refusal is at the **index-width** limit, not the byte limit — a byte
+/// ceiling (`TOOL-182`'s) would let this wrap pass under a large-enough
+/// budget, which is the masking the brief names. The format stays `u32`: a
+/// widened index is a GPU-format change no roadmap item needs (`TOOL-149`'s
+/// tiled import is the named route past one mesh's index space), and the
+/// error's text is where that remediation is said.
+fn vertex_headroom(mesh: &MeshData, face: FaceId, needed: usize) -> Result<usize, TessError> {
+    let headroom = (u32::MAX as usize).saturating_sub(mesh.vertices.len());
+    if needed > headroom {
+        return Err(TessError::VertexBudget { face, needed });
+    }
+    Ok(headroom)
+}
+
 /// The display level of detail of a **heightfield face** (`TOOL-145`): every
 /// `k`-th sample in each grid direction, the far edge always included so the
 /// extent is exact. A newtype for [`ChordBudget`]'s reason (**D12**, invariant
@@ -542,6 +568,26 @@ pub enum TessError {
         /// The offending face.
         face: FaceId,
     },
+    /// The mesh's `u32` index width cannot hold this face's vertices: [`MeshData`]
+    /// indices are `u32` and [`MeshData::push_vertex`] narrows the count with
+    /// `as u32`, which past 2³² wraps **silently** — aliased indices, no error,
+    /// wrong geometry served to the GPU (`TOOL-179`). A heightfield face's exact
+    /// mesh shares its samples (one vertex per kept grid point), so the first
+    /// grid to reach it is 65 536 × 65 536 — the refusal fires *before* one
+    /// index is emitted.
+    ///
+    /// The remediation is not a wider index — a `u64` buffer is a GPU-format
+    /// change no roadmap item needs — but one of the two routes that already
+    /// exist: a strided display ([`DisplayStride`], which drops samples), or
+    /// `TOOL-149`'s tiled import, which is the named route past a single mesh's
+    /// index space for terrain this size.
+    VertexBudget {
+        /// The offending face.
+        face: FaceId,
+        /// The vertices the face asked for on top of what the mesh already
+        /// held — the number that did not fit.
+        needed: usize,
+    },
 }
 
 impl fmt::Display for TessError {
@@ -561,6 +607,12 @@ impl fmt::Display for TessError {
             Self::Overflow { face } => {
                 write!(f, "face {face:?} has a vertex too far out to narrow to f32")
             }
+            Self::VertexBudget { face, needed } => write!(
+                f,
+                "face {face:?} needs {needed} vertices, past the mesh's u32 index width: \
+                 stride the display (DisplayStride) or import the terrain tiled (TOOL-149) \
+                 rather than widening the index"
+            ),
         }
     }
 }
@@ -1116,10 +1168,16 @@ fn append_face(
     })?;
 
     // Indices returned by `0.5a` address the concatenation of outer and holes in
-    // order, so the 3D vertices are pushed in exactly that order.
+    // order, so the 3D vertices are pushed in exactly that order. The count is
+    // known exactly here — a ring vertex becomes a mesh vertex, nothing else
+    // emits on this face — so the same index-width guard the heightfield path
+    // asks covers the one other producer that can foresee its count (`TOOL-179`
+    // / D12: the `as u32` below is the wrap the guard exists to refuse).
+    let ring_count = outer.len() + holes.iter().map(Vec::len).sum::<usize>();
+    vertex_headroom(mesh, face_id, ring_count)?;
     let normal_f32 = (normal / normal.length()).as_vec3();
     let base = mesh.vertices.len() as u32;
-    let mut vertices = Vec::with_capacity(outer.len() + holes.iter().map(Vec::len).sum::<usize>());
+    let mut vertices = Vec::with_capacity(ring_count);
     for point in outer.iter().chain(holes.iter().flatten()) {
         let position = point.as_vec3();
         if !position.is_finite() {
@@ -1489,6 +1547,21 @@ fn append_heightfield_face(
     let cells_x = kept_i.len() - 1;
     let cells_y = kept_j.len() - 1;
 
+    // The index-width guard (`TOOL-179`): the exact mesh shares its samples —
+    // `kept_i.len() × kept_j.len()` vertices through the slot table below, one
+    // per kept grid point — so the first grid to reach the wrap is 65 536² at
+    // stride 1. The slotted samples are a bound the function can state
+    // exactly, so they are asked up front; the un-slotted rest — boundary
+    // clip corners, duplicated per cell piece and gained by cuts — has no
+    // closed form, so its `push` below checks the headroom per emission,
+    // which is the same refusal at the corner that crosses rather than an
+    // `as u32` that wraps. `saturating_mul`, not `*`: grid dimensions come
+    // off a document, and an overflow here is exactly the refusal this guard
+    // exists to make — saturating to `usize::MAX` is the refusal, where a
+    // wrap would be a plausible small count that slips under it.
+    let needed = kept_i.len().saturating_mul(kept_j.len());
+    vertex_headroom(mesh, face_id, needed)?;
+
     // A flat vertex slot per kept grid sample, indexed by *walk* position
     // (the strided mesh never emits a dropped sample, so a full-grid slot
     // table would be mostly `None` at any real stride). Samples are shared
@@ -1498,10 +1571,22 @@ fn append_heightfield_face(
     // slotted: each cell emits its own copy (clipping is per-cell, and two
     // clipped polygons share at most a cut point, which the fan duplicates).
     let mut slot: Vec<Option<u32>> = vec![None; kept_i.len() * kept_j.len()];
+    // The clip-corner half of the guard above: a boundary `push` (not the
+    // slotted `keep`, which is already counted) is the emission that can carry
+    // the mesh past 2³² unannounced. It counts against the *current* vertex
+    // count — no headroom arithmetic — so it is the exact same refusal at the
+    // corner that crosses, from the closure the count-first call sites cannot
+    // state up front.
     let push = |mesh: &mut MeshData, point: DVec3, normal: DVec3| -> Result<u32, TessError> {
         let position = origin.to_render(point).as_vec3();
         if !position.is_finite() {
             return Err(TessError::Overflow { face: face_id });
+        }
+        if mesh.vertices.len() >= u32::MAX as usize {
+            return Err(TessError::VertexBudget {
+                face: face_id,
+                needed: 1,
+            });
         }
         Ok(mesh.push_vertex(MeshVertex::new(position, normal.as_vec3(), VERTEX_COLOR)))
     };
@@ -3123,6 +3208,82 @@ mod tests {
         );
         // Zero keeps nothing, which is not a level of detail but a refusal.
         assert!(DisplayStride::new(0).is_none());
+    }
+
+    /// **The index-width guard's done-condition (TOOL-179), at the arithmetic
+    /// the function itself runs.** A 65 536² grid keeps 2³² samples, which the
+    /// u32 index cannot hold — and the guard's `needed` is exactly the kept
+    /// count, so the refusal is asserted where the function computes it,
+    /// without paying the 34 GB of elevations a real grid of that size costs.
+    /// (A full end-to-end fixture at the boundary grid is not a test: Rust's
+    /// zero-init `vec!` commits the buffer, and the abort is the OS's answer,
+    /// not the guard's. What is pinned here is the *arithmetic* the guard
+    /// fires on — the walk's `kept × kept` — which is the number the real grid
+    /// reaches at 65 536².)
+    #[test]
+    fn a_heightfield_past_the_index_width_is_refused_before_emitting() {
+        // The exact walk on a 65 536 × 65 536 grid keeps every sample:
+        // 2³² kept samples, and the one pcurve ring point of the fixture's
+        // boundary is the clip-corner reserve on top of it.
+        let kept = DisplayStride::EXACT.kept(65_536).len();
+        let needed = kept
+            .checked_mul(kept)
+            .and_then(|k| k.checked_add(1))
+            .expect("the boundary count itself does not overflow usize");
+        assert_eq!(
+            needed,
+            (1usize << 32) + 1,
+            "65 536² samples + one ring point"
+        );
+
+        let mesh = MeshData::new();
+        let face = topo_first_face(&box_prism().0, box_prism().1);
+        assert_eq!(
+            vertex_headroom(&mesh, face, needed),
+            Err(TessError::VertexBudget { face, needed }),
+            "2³² + 1 vertices does not fit the u32 index"
+        );
+        // The remediation is in the message, not a dead number: stride the
+        // display, or tile the import — never a silent wrap.
+        let text = format!("{}", TessError::VertexBudget { face, needed });
+        assert!(text.contains("stride") || text.contains("tiled"), "{text}");
+    }
+
+    /// The other half of the boundary, at the same arithmetic: the largest
+    /// kept count that *fits* is not refused, so the guard is pinned at the
+    /// boundary and not a hair below it. 65 535 × 65 536 = 2³² − 65 536 kept
+    /// samples fits with room to spare; 2³² itself is the first refusal.
+    #[test]
+    fn the_largest_fitting_heightfield_is_not_index_refused() {
+        let mesh = MeshData::new();
+        let face = topo_first_face(&box_prism().0, box_prism().1);
+        // 2³² − 1 vertices fits (headroom saturates at the space); 2³² is the
+        // first refusal, which is what the boundary test above asserts.
+        assert!(vertex_headroom(&mesh, face, (1usize << 32) - 1).is_ok());
+        assert!(vertex_headroom(&mesh, face, 1usize << 32).is_err());
+    }
+
+    /// The planar path's arm of the same guard, exercised at the exact
+    /// boundary through `vertex_headroom` directly: headroom to `u32::MAX`
+    /// exactly fits, and one more does not — the refusal the two `as u32`
+    /// call sites share.
+    #[test]
+    fn the_index_headroom_refuses_one_past_the_space() {
+        let mesh = MeshData::new();
+        let face = topo_first_face(&box_prism().0, box_prism().1);
+        // An empty mesh has the whole 2³² headroom; asking for it exactly
+        // fits, and one past it is the named refusal.
+        assert_eq!(
+            vertex_headroom(&mesh, face, u32::MAX as usize),
+            Ok(u32::MAX as usize)
+        );
+        assert_eq!(
+            vertex_headroom(&mesh, face, u32::MAX as usize + 1),
+            Err(TessError::VertexBudget {
+                face,
+                needed: u32::MAX as usize + 1,
+            })
+        );
     }
 
     /// **The brief's first done-condition.** The display path at stride 1 is

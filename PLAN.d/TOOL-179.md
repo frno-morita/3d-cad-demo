@@ -1,4 +1,4 @@
-### TOOL-179 -- Index-width guard in append_heightfield_face: refuse (or pre-stride) a grid whose exact mesh would exceed u32 vertex indices -- push_vertex's "as u32" wraps silently past ~13.3k x 13.3k, a correctness bug a perf ceiling would mask
+### TOOL-179 -- Index-width guard in append_heightfield_face: refuse (or pre-stride) a grid whose exact mesh would exceed u32 vertex indices -- push_vertex's "as u32" wraps silently past ~13.3k x 13.3k, a correctness bug a perf ceiling would mask ... done 2026-08-15
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (Scale seat).
