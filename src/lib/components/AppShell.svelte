@@ -175,8 +175,9 @@
   // is to navigate away from the app. Preventing that is a window-level job.
   //
   // What arrives is bytes, and since `F7a` the extension picks which door they
-  // go through: a `.dxf` is *imported* into the open document, anything else is
-  // *opened* as a document. That is a routing decision and not a claim about
+  // go through: a `.dxf` is *imported* into the open document, a `.asc`
+  // (`TOOL-161`) is *imported* as its terrain, anything else is *opened* as a
+  // document. That is a routing decision and not a claim about
   // the contents — "is this an Aurora document" and "is this a DXF" each have
   // one authoritative answer and both are in Rust (PERSISTENCE.md §3, layer C),
   // which is why neither branch below sniffs a magic number or checks a byte.
@@ -194,6 +195,19 @@
    */
   function isDrawingImport(name: string): boolean {
     return name.toLowerCase().endsWith(".dxf");
+  }
+
+  /**
+   * Whether a dropped file is a DEM to import as terrain (`TOOL-161`).
+   *
+   * Routed exactly as a `.dxf` is — the extension decides the door, and the
+   * parser's refusal, not a sniffed byte, says when the file is not what its
+   * name claims. GeoTIFF is deliberately not an arm: D89 deferred that
+   * backend, and a `.tif` dropped here would only reach a parser that
+   * refuses it.
+   */
+  function isTerrainImport(name: string): boolean {
+    return name.toLowerCase().endsWith(".asc");
   }
 
   function ondragover(event: DragEvent) {
@@ -225,6 +239,10 @@
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (isDrawingImport(file.name)) {
       await aurora.importBytes(file.name, bytes);
+      return;
+    }
+    if (isTerrainImport(file.name)) {
+      await aurora.importTerrainBytes(file.name, bytes);
       return;
     }
     await aurora.openBytes(file.name, bytes);
@@ -274,7 +292,7 @@
     <div
       class="border-primary bg-primary/5 text-primary pointer-events-none absolute inset-0 z-50 flex items-center justify-center border-2 border-dashed text-sm font-medium"
     >
-      Drop an .aurora document to open it, or a .dxf to import its linework
+      Drop an .aurora document to open it, a .dxf to import its linework, or a .asc to import its terrain
     </div>
   {/if}
 

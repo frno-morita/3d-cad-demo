@@ -5,6 +5,7 @@
   import FilePlus from "@lucide/svelte/icons/file-plus";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import History from "@lucide/svelte/icons/history";
+  import Mountain from "@lucide/svelte/icons/mountain";
   import Save from "@lucide/svelte/icons/save";
   import Share from "@lucide/svelte/icons/share";
 
@@ -148,6 +149,26 @@
   >
     <FileInput />
     Import DXF
+  </Button>
+
+  <!--
+    Terrain import (`TOOL-161`): not another export, and not linework — a DEM
+    off the user's disk becomes a Site solid through the core's `ImportTerrain`
+    command, whose window and datum questions the user answers in the ordinary
+    command line. It sits beside Import DXF because that is what it is: an
+    authoring action on the open document. What it brings in is the *ground*,
+    and the button says so — a user who expects a mesh import has been told
+    before they press it that this reads an elevation grid.
+  -->
+  <Button
+    variant="ghost"
+    size="sm"
+    title="Import an Esri ASCII grid DEM (.asc) as the site's terrain"
+    disabled={!aurora.ready || aurora.fileBusy}
+    onclick={() => aurora.importTerrain()}
+  >
+    <Mountain />
+    Import Terrain
   </Button>
 
   <!--

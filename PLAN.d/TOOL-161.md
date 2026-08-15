@@ -1,4 +1,4 @@
-### TOOL-161 -- Wire the terrain import into the chrome: a File menu Import Terrain item that openForImport's a .asc, hands the bytes to importTerrainBytes and submits the ImportTerrain command; route dropped .asc files in AppShell to the same door, and surface the TerrainSummary in the file notice -- F9d landed the exports dark
+### TOOL-161 -- Wire the terrain import into the chrome: a File menu Import Terrain item that openForImport's a .asc, hands the bytes to importTerrainBytes and submits the ImportTerrain command; route dropped .asc files in AppShell to the same door, and surface the TerrainSummary in the file notice -- F9d landed the exports dark ... done 2026-08-15
 
 Filed by zodiacal.20260814-055626-f22 on 2026-08-14 via `task.sh file` (TOOL-98).
 

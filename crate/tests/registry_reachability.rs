@@ -979,7 +979,7 @@ const CHROME_EXTENSIONS: [&str; 3] = ["js", "svelte", "ts"];
 /// chrome adds its export and a line here naming the row that will call it.
 /// The reason is not decoration — it is the whole value of the list, because a
 /// bare name here is indistinguishable from an oversight nobody dares delete.
-const KNOWN_DARK: [DarkExport; 11] = [
+const KNOWN_DARK: [DarkExport; 10] = [
     DarkExport {
         export: "clearSelection",
         reason: "`4.1`'s deselect. No panel click or button means \"start again\" yet; \
@@ -1005,14 +1005,11 @@ const KNOWN_DARK: [DarkExport; 11] = [
     },
     DarkExport {
         export: "importDem",
-        reason: "`F9d`'s one-call door at defaults. TOOL-161 wires the File \
-                 menu's Import Terrain item and the AppShell `.asc` drop route.",
-    },
-    DarkExport {
-        export: "importTerrainBytes",
-        reason: "`F9d`'s byte delivery for the `ImportTerrain` command, which \
-                 TOOL-161's File menu item submits after handing over the \
-                 picked `.asc`.",
+        reason: "`F9d`'s one-call door at defaults, kept for the caller that \
+                 wants the `TerrainSummary` record without the command's \
+                 prompts (D94): the menu route TOOL-161 wires submits \
+                 `ImportTerrain` instead, so the window/datum questions are \
+                 answered, and nothing in the chrome calls this door today.",
     },
     DarkExport {
         export: "importTerrainPrj",

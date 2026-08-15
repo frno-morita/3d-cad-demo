@@ -367,6 +367,22 @@ const DXF_IMPORT_FORMAT: FileFormat = {
 };
 
 /**
+ * What Import Terrain filters for (`F9d`, wired by `TOOL-161`).
+ *
+ * The Esri ASCII grid is the format Lantmäteriet's elevation service hands
+ * out, and the one `persist::import_dem` reads today. There is no registered
+ * MIME type for it — `application/octet-stream` is the honest entry, and the
+ * picker filters on the extension either way. GeoTIFF is deliberately *not*
+ * filtered in: D89 deferred that backend (its codec sat inside the
+ * quarantine), and filtering it in would route a file the parser refuses.
+ */
+const TERRAIN_IMPORT_FORMAT: FileFormat = {
+  extension: ".asc",
+  description: "Esri ASCII grid DEM",
+  mime: "application/octet-stream",
+};
+
+/**
  * `name` with `extension` in place of the one it has.
  *
  * A suggestion, not a rule: the user renames it in the picker, and every one of
@@ -1144,6 +1160,14 @@ export class AuroraState {
 
   #aurora: Aurora | null = null;
   #files = new DocumentFiles();
+  /**
+   * The file name of a terrain import whose command is running, armed by
+   * `#terrain` and spent by `#settleTerrainNotice` when the command ends
+   * (`TOOL-161`, D94). `null` outside that window — a typed `ImportTerrain`
+   * arms nothing and reports only in the command line, which is the difference
+   * between the chrome's route and the user's.
+   */
+  #pendingTerrainNotice: string | null = null;
 
   // -------------------------------------------------------------------------
   // Autosave and recovery (`F3`, corrected by `F3a`): the storage seam under
@@ -1343,7 +1367,7 @@ export class AuroraState {
    * the pending prompt's default keyword when one is running.
    */
   commandInput(text: string): void {
-    this.prompt = readPrompt(this.#aurora?.commandInput(text));
+    this.#settleTerrainNotice(readPrompt(this.#aurora?.commandInput(text)));
     this.#afterModelChange();
   }
 
@@ -1917,6 +1941,112 @@ export class AuroraState {
       if (this.viewingRevision !== null) return;
       this.#import({ name, bytes });
     });
+  }
+
+  /**
+   * Import a DEM the user picks: hand its bytes to the core, then submit
+   * `ImportTerrain` so its window/datum prompts run exactly as if typed
+   * (`TOOL-161`).
+   *
+   * **Not an open**, for `importDocument`'s reason: nothing is replaced, and
+   * the document keeps its name and its file. But where a DXF import finishes
+   * inside one call, a terrain import is a *command* — the bytes cross first
+   * (`importTerrainBytes`, which reads the header at the door and refuses an
+   * unreadable file before any command runs), and the submitted line then
+   * finds them parked and asks how much of the grid to import. The user
+   * answers the window prompt exactly as if they had typed `ImportTerrain`.
+   */
+  async importTerrain(): Promise<void> {
+    await this.#whileBusy("Could not import the terrain", async () => {
+      if (this.viewingRevision !== null) return;
+      const picked = await this.#files.openForImport(TERRAIN_IMPORT_FORMAT);
+      if (picked === null) return;
+      this.#terrain(picked);
+    });
+  }
+
+  /**
+   * Terrain bytes that arrived without a picker: a `.asc` dropped on the
+   * window. Routed here by the extension, exactly as `importBytes` is — and
+   * with the same rule that the extension decided nothing about the contents,
+   * which the parser's refusal states in its own words.
+   */
+  async importTerrainBytes(name: string, bytes: Uint8Array): Promise<void> {
+    await this.#whileBusy("Could not import the terrain", async () => {
+      if (this.viewingRevision !== null) return;
+      this.#terrain({ name, bytes });
+    });
+  }
+
+  /**
+   * The shared door behind both terrain routes (`TOOL-161`): deliver the
+   * bytes, then submit the command.
+   *
+   * A `false` return from `importTerrainBytes` is the parser's refusal, which
+   * the door logs as a warning rather than throwing — so the notice here is
+   * the one sentence the user gets, and it names the file rather than
+   * repeating words the console already has. `true` means the scratch is
+   * parked and the command may be submitted; the report of what arrived rides
+   * the prompt's message on completion (`#noteTerrainImport`, D94).
+   */
+  #terrain(picked: PickedFile): void {
+    // An import is an edit, and a viewing copy edits nothing (`F8`). The
+    // callers check `viewingRevision` first; this is the same guard at the
+    // door itself, so a future byte source cannot forget it.
+    if (this.viewingRevision !== null) return;
+    // Bytes while a command runs would strand them behind that command's
+    // prompts, so the running command is cancelled first — the same door
+    // Escape takes, which is the seam's own rule for a mid-flight import.
+    if (this.prompt.mode !== PromptMode.Idle) this.cancelCommand();
+    const held = this.#aurora?.importTerrainBytes(picked.bytes) ?? false;
+    if (!held) {
+      this.fileNotice = `No terrain imported from ${picked.name}: the file could not be read.`;
+      return;
+    }
+    this.#noteTerrainImport(picked.name);
+    this.commandInput("ImportTerrain");
+  }
+
+  /**
+   * Arrange for one completed `ImportTerrain` to report itself in the file
+   * notice, beside the DXF import's record (`D94`).
+   *
+   * **The report crosses as the prompt's message, not as a record.** The
+   * command path reports by sentence (`terrain_report` in `commands.rs`,
+   * which `PromptState` carries to the widget) and the chrome composes no
+   * sentence of its own here — `TerrainSummary` stays `importDem`'s record
+   * for a caller that never asks a question, and routing it through the
+   * command flow would be a second copy of the same words. A terrain import
+   * ends `Idle` with a message where every other command ends `Idle` with
+   * none (`Command::perform`'s contract: `Some(sentence)` lands in the
+   * prompt), so "the command that just ended was the one this armed" is a
+   * fact the prompt itself states.
+   */
+  #noteTerrainImport(name: string): void {
+    this.#pendingTerrainNotice = name;
+  }
+
+  /**
+   * Called with every submitted line's resulting prompt: when the armed
+   * `ImportTerrain` has ended, its report becomes the file notice.
+   *
+   * Only the completion of *that* command qualifies — an Escape leaves no
+   * message and nothing to show, which is the truth of the import not
+   * happening. The arm is spent either way: it names the file whose bytes
+   * started this run, and a stale one would otherwise outlive it. Takes the
+   * prompt rather than reading the field so the corner picks that leave the
+   * command running cannot be mistaken for its end.
+   */
+  #settleTerrainNotice(prompt: Prompt): void {
+    this.prompt = prompt;
+    const armed = this.#pendingTerrainNotice;
+    if (armed === null) return;
+    if (prompt.mode === PromptMode.Idle) {
+      this.#pendingTerrainNotice = null;
+      if (prompt.command === "ImportTerrain" && prompt.message !== "") {
+        this.fileNotice = `${armed}: ${prompt.message}`;
+      }
+    }
   }
 
   /**
