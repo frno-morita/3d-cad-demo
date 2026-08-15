@@ -1281,9 +1281,10 @@ export class AuroraState {
   /**
    * The file name of a terrain import whose command is running, armed by
    * `#terrain` and spent by `#settleTerrainNotice` when the command ends
-   * (`TOOL-161`, D94). `null` outside that window — a typed `ImportTerrain`
-   * arms nothing and reports only in the command line, which is the difference
-   * between the chrome's route and the user's.
+   * (`TOOL-161`, D94; the refusal arm is `TOOL-220`). `null` outside that
+   * window — a typed `ImportTerrain` arms nothing and reports only in the
+   * command line, which is the difference between the chrome's route and the
+   * user's.
    */
   #pendingTerrainNotice: string | null = null;
 
@@ -2143,7 +2144,9 @@ export class AuroraState {
    * ends `Idle` with a message where every other command ends `Idle` with
    * none (`Command::perform`'s contract: `Some(sentence)` lands in the
    * prompt), so "the command that just ended was the one this armed" is a
-   * fact the prompt itself states.
+   * fact the prompt itself states. The refusal crosses the same prompt's
+   * `error` field instead (`TOOL-220`, in `#settleTerrainNotice`) — the
+   * performed-command refusal channel `commandInput` already documents.
    */
   #noteTerrainImport(name: string): void {
     this.#pendingTerrainNotice = name;
@@ -2151,14 +2154,15 @@ export class AuroraState {
 
   /**
    * Called with every submitted line's resulting prompt: when the armed
-   * `ImportTerrain` has ended, its report becomes the file notice.
+   * `ImportTerrain` has ended, its report becomes the file notice — or its
+   * refusal the file error (`TOOL-220`).
    *
    * Only the completion of *that* command qualifies — an Escape leaves no
-   * message and nothing to show, which is the truth of the import not
-   * happening. The arm is spent either way: it names the file whose bytes
-   * started this run, and a stale one would otherwise outlive it. Takes the
-   * prompt rather than reading the field so the corner picks that leave the
-   * command running cannot be mistaken for its end.
+   * message, no error, and nothing to show, which is the truth of the import
+   * not happening. The arm is spent either way: it names the file whose
+   * bytes started this run, and a stale one would otherwise outlive it.
+   * Takes the prompt rather than reading the field so the corner picks that
+   * leave the command running cannot be mistaken for its end.
    */
   #settleTerrainNotice(prompt: Prompt): void {
     this.prompt = prompt;
@@ -2166,7 +2170,21 @@ export class AuroraState {
     if (armed === null) return;
     if (prompt.mode === PromptMode.Idle) {
       this.#pendingTerrainNotice = null;
-      if (prompt.command === "ImportTerrain" && prompt.message !== "") {
+      if (prompt.command !== "ImportTerrain") return;
+      if (prompt.error !== undefined) {
+        // TOOL-213's typed-path guard refuses through `prompt.error`, the
+        // performed-command refusal channel (`command_input`'s contract) — an
+        // over-ceiling `All` or `Stride=` ends the command with the measured
+        // numbers and the `Stride=` that fits in that field, not in
+        // `message`. Mirroring it here is what the row exists for: the
+        // refusal names the file beside the import's other records rather
+        // than dying in a command line the user may have left hours ago.
+        // `fileError`, not `fileNotice`: a refusal is not a record, and the
+        // destructive styling is what keeps it from reading as one.
+        this.fileError = `${armed}: ${prompt.error}`;
+        return;
+      }
+      if (prompt.message !== "") {
         this.fileNotice = `${armed}: ${prompt.message}`;
       }
     }
