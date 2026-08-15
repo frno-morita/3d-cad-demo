@@ -76,7 +76,7 @@ use crate::scene::{ObjectId, SceneExt};
 use aurora::camera::Ray;
 use aurora::command::acquire::{aim_direction, ndc_from_pixels, Acquired, PointerView, Readout};
 use aurora::command::session::{self, Answer};
-use aurora::geometry::draw::{entry_corners, entry_for, holds_object, DocumentSolid};
+use aurora::geometry::draw::{entry_corners, entry_for, holds_object, scene_curves, DocumentSolid};
 use aurora::kernel::topo::SolidId;
 use aurora::model::{DrawnCurve, DrawnCurveId, ElementId};
 use aurora::pick::{
@@ -517,9 +517,12 @@ impl App {
         let radius_px = DEFAULT_CURVE_RADIUS_PX * self.acquire.device_pixel_ratio();
         raycast_curves(
             &ray,
-            self.state
-                .document
-                .curves()
+            // `scene_curves` (`TOOL-266`), not `Document::curves`: a curve a
+            // recipe holds as its profile is already on screen as the solid
+            // the recipe sweeps, so a click that reached it would name
+            // linework the user never drew — and offer a `Delete` that
+            // strands the recipe against `RegenError::MissingCurve`.
+            scene_curves(&self.state.document)
                 // A contour of a hidden Site is not pickable (`TOOL-142`):
                 // the pick walk applies the same `curve_is_drawn` the frame
                 // does, for `object_at`'s own reason — a curve the user cannot
@@ -910,9 +913,11 @@ impl App {
         let curves = marquee_segments(
             rect,
             mode,
-            self.state
-                .document
-                .curves()
+            // `scene_curves` (`TOOL-266`) upstream of the drawn filter, the
+            // same list the pick walk and the frame read: a recipe-held curve
+            // is not caught, for its own `curve_at` reason — what a marquee
+            // can catch is what the frame shows.
+            scene_curves(&self.state.document)
                 // The same drawn filter the objects half applies upstream
                 // (`TOOL-142`): a hidden Site's contours are not caught, for
                 // the same reason a hidden object is not — what a marquee can

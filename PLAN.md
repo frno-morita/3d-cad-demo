@@ -3027,6 +3027,29 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       millimetre document is the half-metre box, and a no-option run mints at
       the document's standing style. Suite: 1824 lib tests pass.
 
+- [x] `TOOL-266` — a parametric box's recipe-held footprint curve no longer
+      draws a ghost outline under its own solid, and no pick, marquee or
+      `Delete` can reach it. **Done 2026-08-15**
+      (`noctilucent.20260815-142152-8dc`). The rule landed as
+      `geometry::draw::scene_curves(document)` — the one filtered list the
+      draw, pick and marquee walks now share, exactly as `curve_is_drawn` is
+      the one predicate they share: the recipe-held set is collected from
+      `element.recipe().profile()` once per call, and each walk applies its
+      own `curve_is_drawn` on top, so Site-hidden (`TOOL-142`) and
+      recipe-held stay independently true. The curve stays in the document
+      by design — `regen`'s profile resolves it, `7.2`'s codec round-trips
+      it, and `Element::explode` remains the designed way to make it user
+      linework again — so `Delete` needs no new guard: the selection can no
+      longer name a held curve, which is agreement by construction.
+      `curve_bounds` deliberately keeps reading every curve, so Zoom Extents
+      still frames the footprint the solid stands on. The row's files column
+      was widened to `crate-wasm/src/wasm_api/pointer.rs` at implementation:
+      the pick and marquee walks live at the boundary, and all-four-agree
+      cannot land from the kernel alone. Tests: the filtered list skips a
+      recipe-held curve and keeps the rest, and a hand-selected held curve
+      (a state no pick can now produce) still draws nothing and highlights
+      nothing. Suite: 2000 tests pass.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

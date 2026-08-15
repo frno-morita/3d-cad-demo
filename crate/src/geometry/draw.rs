@@ -1786,7 +1786,54 @@ impl<M: DrawableMesh> Frame<'_, M> {
     }
 }
 
-/// Draw every curve the document holds, as its segments (`3.8`), the selected
+/// The curves the scene walks may show: every drawn curve **minus the ones a
+/// recipe holds as its profile** (`TOOL-266`).
+///
+/// `7.0`'s only [`ProfileSource`](crate::model::ProfileSource) names a drawn
+/// curve, and `boxes.rs` spends one deliberately — the footprint stays in the
+/// document, which is where `7.2`'s codec finds it and where the recipe's
+/// profile resolves. But the recipe's solid is already the shape the curve
+/// traces, so drawing the curve alongside it is a ghost outline under its own
+/// solid — linework the user never drew — and a pick or marquee that reaches
+/// it offers a `Delete` that strands the recipe against
+/// [`RegenError::MissingCurve`](crate::model::RegenError::MissingCurve).
+///
+/// **This is the second half of the one predicate `curve_is_drawn` is.** The
+/// draw, pick, marquee and Delete walks do not read it directly: the pick and
+/// marquee live in `wasm_api`, which this crate cannot filter from (invariant
+/// 1), so the agreement is kept the way `curve_is_drawn` keeps it — every
+/// walk filters `document.curves()` through the same predicate, and this
+/// helper is the one thing added to that predicate's `&&`. The recipe side
+/// stays in the model by design, exactly like the Site-parentage half:
+/// skipping here rather than deleting is what lets `replace_recipe` re-sweep
+/// and `7.2` round-trip.
+///
+/// An id-set rather than a `curve_is_scene_drawn(id)` predicate on
+/// `Document` because the walks want the filtered **list**: collecting the
+/// held ids once turns each walk into one pass over the curves minus a set
+/// lookup, where a per-id predicate would re-walk the element arena per
+/// curve. One scan per frame, not per curve per walk — the recipe set of a
+/// whole document is a handful of ids, and `BTreeSet::contains` prices it.
+///
+/// **D12 — the extension is a *shown* recipe-held curve.** A "show the
+/// recipe's footprint" toggle (the day the ObjectPanel edits the profile
+/// itself) lands as a second walk over this same set with a style of its
+/// own, not as a change to this filter: the set is the fact "a recipe holds
+/// this curve", and which walks hide behind it is the caller's choice.
+pub fn scene_curves(document: &Document) -> impl Iterator<Item = (DrawnCurveId, &DrawnCurve)> {
+    let held: BTreeSet<DrawnCurveId> = document
+        .elements()
+        .filter_map(|(_, element)| {
+            element
+                .recipe()
+                .map(|recipe| recipe.profile())
+                .map(|crate::model::ProfileSource::Curve { outer }| outer)
+        })
+        .collect();
+    document.curves().filter(move |(id, _)| !held.contains(id))
+}
+
+/// Draw every curve the scene shows, as its segments (`3.8`), the selected
 /// ones in [`SELECTION_COLOR`] (`2.10`).
 ///
 /// **Read from the document every frame, which is what makes undo work here.**
@@ -1811,6 +1858,11 @@ impl<M: DrawableMesh> Frame<'_, M> {
 /// urgent half of the row: a selected solid at least shows a gumball, while
 /// before this a selected curve looked exactly like an unselected one — the
 /// click landed, `Delete` removed it, and nothing on screen had said which.
+///
+/// The walk is [`scene_curves`], not `Document::curves` (`TOOL-266`): a curve
+/// a recipe holds as its profile is already drawn, as the solid the recipe
+/// sweeps — a second copy of it here is a ghost outline under its own solid,
+/// and the pick and marquee walks read the same list so no click can reach it.
 pub fn draw_curves(
     overlay: &mut OverlayLines,
     document: &Document,
@@ -1824,7 +1876,7 @@ pub fn draw_curves(
     // (`contour.rs`'s seam), so the level is read off any corner.
     let (index_every, index_interval) = document.contour_index();
     let index_band = index_every as f64 * index_interval;
-    for (id, curve) in document.curves() {
+    for (id, curve) in scene_curves(document) {
         // A contour parented to a hidden Site is not drawn (`TOOL-142`):
         // `curve_is_drawn` is the one predicate the draw, pick, marquee and
         // frame walks share, so a hidden Site's contours vanish exactly where
@@ -3679,6 +3731,67 @@ mod tests {
             (f64::from(x) + 1000.0).abs() < 1e-3,
             "the origin is subtracted exactly once, by the producer: x was {x}"
         );
+    }
+
+    // --- `TOOL-266`: a recipe-held curve is not scene linework ---------------
+
+    /// Mint the derived pair `boxes.rs`'s parametric path mints: the footprint
+    /// as a closed drawn curve, and a derived element whose recipe's profile
+    /// names it. Returns the curve and the free-standing witness beside it.
+    fn document_with_a_recipe_held_curve() -> (Document, DrawnCurveId, DrawnCurveId) {
+        let mut document = Document::new();
+        let held = document.add_curve(closed_square());
+        let free = document.add_curve(closed_square());
+        document.add_derived_element(
+            ElementClass::Slab,
+            crate::model::Recipe::extrusion(
+                FeatureId::new(41),
+                crate::model::ProfileSource::Curve { outer: held },
+                DVec3::Z * 3.0,
+            ),
+        );
+        (document, held, free)
+    }
+
+    #[test]
+    fn scene_curves_skips_a_recipe_held_curve_and_keeps_the_rest() {
+        let (document, held, free) = document_with_a_recipe_held_curve();
+
+        let shown: Vec<DrawnCurveId> = scene_curves(&document).map(|(id, _)| id).collect();
+
+        assert_eq!(
+            shown,
+            vec![free],
+            "the recipe's profile is not scene linework"
+        );
+        // The model still holds it, which is the whole point of skipping
+        // rather than deleting: `regen`'s profile resolves, and `7.2`'s codec
+        // finds the curve to round-trip.
+        assert!(document.curve(held).is_some());
+    }
+
+    #[test]
+    fn a_recipe_held_curve_draws_no_ghost_outline_and_offers_no_selection() {
+        let (document, held, free) = document_with_a_recipe_held_curve();
+        let mut overlay = OverlayLines::new();
+
+        // The selection carries the held curve — the state a click could never
+        // produce, asserted here so the filter is what keeps it off screen,
+        // not the pick walk being the only door.
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[held]);
+
+        assert_eq!(
+            overlay.depth_tested().len(),
+            8,
+            "only the free curve draws: four segments, two vertices each"
+        );
+        assert_eq!(
+            vertices_in(&overlay, SELECTION_COLOR),
+            0,
+            "a recipe-held curve cannot be highlighted — no walk can select it"
+        );
+        assert_eq!(vertices_in(&overlay, CURVE_COLOR), 8);
+        assert!(document.curve(free).is_some());
     }
 
     // --- `TOOL-175`: index contours and labels -------------------------------
