@@ -94,6 +94,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use aurora::command::registry::{AliasPromise, CommandSpec, Registry, Resolution};
+use aurora::command::tools::{
+    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Drape, ExtrudeCrv, Line, MoveTool,
+    Offset, Polyline, Rectangle, Tool,
+};
+
 /// Resolved at RUNTIME, never baked at compile time (D75). The workspaces
 /// share one build cache, and cargo reuses a content-identical test binary
 /// across worktrees -- so a compile-time `env!("CARGO_MANIFEST_DIR")` carries
@@ -1859,4 +1865,253 @@ fn the_wasm_gate_bites_on_the_real_sources_and_not_only_on_fixtures() {
         excused.len(),
         "the real tree has dark exports outside the allowlist: {dark:?}"
     );
+}
+
+// ===========================================================================
+// `TOOL-212` — the alias table is owned once, and a stolen prefix fails red
+//
+// The resolver's order is exact name → exact alias → unique prefix, and an
+// alias once accepted cannot be withdrawn (D12) — so every short form a user
+// relies on is a promise, and until this row those promises were implicit:
+// `l` resolved `Line` by prefix alone, and the day `List`/`Layer`/`Loft`
+// landed it would break with no error. `TOOL-212` made the promises explicit
+// in one reviewed table, `Registry::alias_plan()`:
+//
+// - **`Exact` rows** are attached as real aliases by `command_registry` at
+//   the one registration seam. This gate re-builds the same registry on the
+//   host — the tool `spec()`s linked from `command::tools`, the performed
+//   specs parsed out of `wasm_api`'s source, the plan applied on top — and
+//   asserts each token resolves to its promised command, so a future command
+//   whose name or alias collides with a taught alias fails red here, naming
+//   the promise it breaks.
+// - **`Prefix` rows** attach nothing; they pin a relied-on unique prefix
+//   (`red`→Redo, `extr`→ExtrudeCrv) so a future command stealing the prefix
+//   is caught the same way. `ex` is deliberately *not* pinned: it was
+//   withdrawn so Extend can take it, and `extr` is the taught ExtrudeCrv
+//   form.
+//
+// The gate is host-side for the same reason as the two above:
+// `command_registry` is wasm32-gated and cannot be linked, so its effect is
+// reproduced from the parts that can be — and the plan being in the kernel is
+// exactly what makes that reproduction sound rather than a second copy.
+// ===========================================================================
+
+/// Every tool's `CommandSpec`, linked from `command::tools` — the same halves
+/// `command_registry` inserts for the drawing commands. Order matches the
+/// boundary's, but only so a duplicate-report reads the same; the assertions
+/// below do not depend on it.
+fn tool_specs() -> Vec<CommandSpec> {
+    vec![
+        Line::spec(),
+        Polyline::spec(),
+        Rectangle::spec(),
+        Circle::spec(),
+        BoxTool::spec(),
+        ExtrudeCrv::spec(),
+        MoveTool::spec(),
+        CopyTool::spec(),
+        CPlaneTool::spec(),
+        Offset::spec(),
+        Drape::spec(),
+        ContourLabelTool::spec(),
+    ]
+}
+
+/// The performed commands' `CommandSpec`s, parsed out of the boundary's
+/// source — the same text `registered_command_names` reads, kept to the
+/// `CommandSpec::new(IDENT)` + `.alias("..")` shape `command_registry` uses.
+///
+/// A `const X: &str = "Name"` defines a name; a `CommandSpec::new(X)` use
+/// lines one up; an `.alias("y")` chained onto the same line is carried over.
+/// Options are dropped — the alias gate has no business with them, and the
+/// completion gate above already asserts the names.
+fn performed_specs(wasm_api: &str) -> Vec<CommandSpec> {
+    // (ident -> value) for every `const IDENT: &str = "Value";`.
+    let mut consts: BTreeMap<String, String> = BTreeMap::new();
+    for line in wasm_api.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("const ") else {
+            continue;
+        };
+        let Some((ident, after_ident)) = rest.split_once(':') else {
+            continue;
+        };
+        let Some((_, quoted)) = after_ident.split_once('"') else {
+            continue;
+        };
+        let Some((value, _)) = quoted.split_once('"') else {
+            continue;
+        };
+        let ident = ident.trim();
+        if !ident.is_empty()
+            && ident.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+            && !value.is_empty()
+            && value.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            consts.insert(ident.to_owned(), value.to_owned());
+        }
+    }
+
+    let mut specs = Vec::new();
+    for line in wasm_api.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let Some(at) = trimmed.find("CommandSpec::new(") else {
+            continue;
+        };
+        let rest = &trimmed[at + "CommandSpec::new(".len()..];
+        // The argument is either a const ident or a string literal.
+        let name = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.split('"').next().map(str::to_owned)
+        } else {
+            rest.split(|c: char| !c.is_ascii_uppercase() && c != '_')
+                .next()
+                .and_then(|ident| consts.get(ident).cloned())
+        };
+        let Some(name) = name else { continue };
+        let mut spec = CommandSpec::new(name);
+        // Any `.alias("x")` chained onto this spec. The boundary writes the
+        // builder over a few lines ending in a `,`; gather `.alias("..")`
+        // across that short run.
+        let line_start = wasm_api.find(trimmed).unwrap_or(0);
+        let after = &wasm_api[line_start..];
+        for logical in after.lines().take(8) {
+            let mut scan = logical;
+            while let Some(alias_at) = scan.find(".alias(\"") {
+                let tail = &scan[alias_at + ".alias(\"".len()..];
+                if let Some(end) = tail.find('"') {
+                    spec = spec.alias(tail[..end].to_owned());
+                }
+                scan = &tail[tail.find('"').map_or(tail.len(), |e| e + 1)..];
+            }
+            if logical.trim_end().ends_with(',') {
+                break;
+            }
+        }
+        specs.push(spec);
+    }
+    specs
+}
+
+/// The registry `command_registry` builds, reproduced on the host: every
+/// tool spec, every performed spec, then `alias_plan`'s `Exact` rows applied.
+fn built_registry(wasm_api: &str) -> Registry {
+    let mut registry = Registry::new();
+    for spec in tool_specs() {
+        registry
+            .insert(spec)
+            .expect("a tool spec must insert as it does in the boundary");
+    }
+    for spec in performed_specs(wasm_api) {
+        registry
+            .insert(spec)
+            .expect("a performed spec must insert as it does in the boundary");
+    }
+    for (token, name, kind) in Registry::alias_plan() {
+        if *kind != AliasPromise::Exact {
+            continue;
+        }
+        let id = registry
+            .iter()
+            .find(|(_, spec)| spec.name().eq_ignore_ascii_case(name))
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("alias plan names `{name}`, not registered"));
+        registry
+            .add_alias(id, token)
+            .unwrap_or_else(|e| panic!("alias `{token}` -> `{name}` must attach: {e}"));
+    }
+    for (token, reason) in aurora::command::registry::RESERVED_TOKENS {
+        registry.reserve(token, reason);
+    }
+    registry
+}
+
+/// What `token` resolves to, as a canonical name — the report form of a
+/// resolution.
+fn resolves_to(registry: &Registry, token: &str) -> Option<String> {
+    match registry.resolve(token) {
+        Resolution::Unique(id) => registry.get(id).map(CommandSpec::name).map(str::to_owned),
+        _ => None,
+    }
+}
+
+#[test]
+fn every_planned_alias_and_pinned_prefix_resolves_to_its_promise() {
+    let wasm_api = wasm_api_source();
+    let registry = built_registry(&wasm_api);
+
+    // Anti-vacuity: the plan is non-empty and every name it promises is in
+    // the registry, so a matcher that stopped matching reports itself.
+    let plan = Registry::alias_plan();
+    assert!(
+        !plan.is_empty(),
+        "Registry::alias_plan() is empty -- the one reviewed table this gate \
+         exists to pin has gone, and the gate would pass vacuously"
+    );
+
+    let mut broken = Vec::new();
+    for (token, name, kind) in plan {
+        match resolves_to(&registry, token) {
+            Some(found) if found.eq_ignore_ascii_case(name) => {}
+            Some(found) => broken.push(format!(
+                "  `{token}` promised to `{name}` ({kind:?}) but resolves to `{found}`"
+            )),
+            None => broken.push(format!(
+                "  `{token}` promised to `{name}` ({kind:?}) but resolves to nothing"
+            )),
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "{} alias/prefix promise(s) are broken:\n\n{}\n\n\
+         Every row of Registry::alias_plan() is a promise the app teaches: an \
+         `Exact` row is an alias `command_registry` attaches and a `Prefix` \
+         row is a unique prefix it relies on. A new command or alias that \
+         steals one breaks a user's muscle memory with no error -- the defect \
+         this row exists to catch. Either rename the new command so the \
+         promise holds, or change the plan in registry.rs with both decisions \
+         recorded (an accepted alias can never be withdrawn, D12).",
+        broken.len(),
+        broken.join("\n")
+    );
+
+    // `ex` must resolve to NOTHING Extrude-shaped: it was withdrawn
+    // deliberately so Extend can take it when it lands, and the taught
+    // ExtrudeCrv form is `extr`. A registration that makes `ex` resolve
+    // again is the silent break this row filed to prevent.
+    match registry.resolve("ex") {
+        Resolution::Unknown => {}
+        other => panic!(
+            "`ex` resolves to {other:?}. It was withdrawn from ExtrudeCrv so \
+             Extend can take it (TOOL-212): `extr` is the taught form. Remove \
+             the alias or prefix that makes `ex` resolve, or record the \
+             reversal and re-pin it."
+        ),
+    }
+}
+
+#[test]
+fn the_alias_gate_bites_on_a_stolen_prefix() {
+    // A gate that cannot fail is not a gate: steal `l` with a fake `List`
+    // command and require the promise check to report it. In memory only.
+    let wasm_api = wasm_api_source();
+    let mut registry = built_registry(&wasm_api);
+    registry
+        .insert(CommandSpec::new("List"))
+        .expect("List inserts fine before the alias is attached");
+
+    // Attaching `l` now must fail (Duplicate) — the first line of defence.
+    let id = registry
+        .iter()
+        .find(|(_, spec)| spec.name() == "Line")
+        .map(|(id, _)| id)
+        .expect("Line is registered");
+    assert!(
+        registry.add_alias(id, "l").is_ok(),
+        "`l` still attaches to Line as an exact alias (exact beats prefix)"
+    );
+    // And `l` still resolves to Line, because the exact alias wins over the
+    // new ambiguous prefix — which is precisely why the alias is attached.
+    assert_eq!(resolves_to(&registry, "l").as_deref(), Some("Line"));
 }

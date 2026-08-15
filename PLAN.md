@@ -3174,8 +3174,44 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       appendix winds anticlockwise for a Forward face and the reversed
       build measures the same clip opposite-signed; a shared cut point
       emits two copies; a kept-sample corner names an interior slot; an
-      unclipped face's appendix is empty. Suite: 2025 tests pass,
-      2 ignored; all four `check:core` legs green.
+       unclipped face's appendix is empty. Suite: 2025 tests pass,
+       2 ignored; all four `check:core` legs green.
+
+- [x] `TOOL-212` — the command alias table is owned once, and a future
+      command stealing a taught short form or prefix fails red naming the
+      promise it breaks. **Done 2026-08-15**
+      (`noctilucent.20260815-153216-bfa`). Until this row every short form a
+      user relied on was an *implicit* promise: `l` resolved `Line` by unique
+      prefix alone, so the day `List`/`Layer`/`Loft` landed it would break
+      with no error, and nothing pinned any of it. The promises are now
+      explicit in one reviewed table, `Registry::alias_plan()` in
+      `crate/src/command/registry.rs` — the single place the whole set is
+      reviewed, rather than scattered across tool files their own rows own.
+      `Exact` rows attach real aliases at the one registration seam
+      (`command_registry` applies them through a new `Registry::add_alias`):
+      the Rhino-standard `l`→Line, `pl`→Polyline, `rec`→Rectangle, `m`→Move,
+      `co`→Copy, `o`→Offset, `sa`→SelAll, `h`→Hide, plus the settled
+      decisions — **D92** `cp`→Copy with CPlane moved to `cpl`, and **D93**
+      `e`→Delete (exact-match-wins keeping the full name and the keyboard
+      Delete key untouched). `Prefix` rows attach nothing and pin a relied-on
+      unique prefix (`red`→Redo, `sh`→Show, `seln`→SelNone, `uni`→Units,
+      `dr`→Drape, `contourl`→ContourLabel, `extr`→ExtrudeCrv). The announced
+      break: **`ex` is withdrawn from `ExtrudeCrv` now**, before Extend lands
+      and takes the prefix silently — `extr` is the taught form, and a new
+      `Registry::reserve` holds `ex` (for Extend) and `x` (for Explode, D25)
+      out of resolution so they resolve to nothing and block any future
+      claim. `ExtrudeCrv` gains no alias until it has a selection prompt (its
+      last-curve behaviour is a foot-gun under a familiar name). The gate is
+      a fourth leg in `crate/tests/registry_reachability.rs`: it rebuilds the
+      same registry on the host (tool `spec()`s linked from `command::tools`,
+      performed specs parsed from the boundary's source, the plan applied)
+      and asserts every promised token resolves to its command — so a new
+      command or alias that collides with a taught form fails red naming the
+      promise, instead of compiling green. The D12 room the brief names is
+      the table itself: when Mirror/Rotate/Scale/Array/Trim/Extend land,
+      `mi`/`ro`/`sc`/`ar`/`tr`/`ex` become one-line plan rows the gate
+      verifies. Suite: 2029 tests pass, 2 ignored; all four `check:core`
+      legs green.
 
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 

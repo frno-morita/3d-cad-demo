@@ -104,6 +104,33 @@ impl CommandSpec {
     }
 }
 
+/// One row of [`Registry::alias_plan`]: an exact alias to attach, or a
+/// relied-on unique prefix to pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasPromise {
+    /// Attach `token` as an exact alias of `name` (D12: once accepted,
+    /// never withdrawn).
+    Exact,
+    /// No alias; assert `token` keeps resolving to `name` by unique
+    /// prefix, so a future command stealing it fails red.
+    Prefix,
+}
+
+/// A token deliberately held out of resolution (`TOOL-212`). Held by
+/// [`Registry::reserve`]: the token resolves to *nothing*, any future command
+/// or alias reaching for it hits the registry's duplicate guard — the loud
+/// direction — and the reason rides along so a refusal can say why.
+///
+/// The two live reservations:
+///
+/// - `ex` — withdrawn from `ExtrudeCrv` **now**, before Extend lands and
+///   takes the prefix silently. `extr` is the taught ExtrudeCrv form.
+/// - `x` — held for the future Explode (D25).
+pub const RESERVED_TOKENS: &[(&str, &str)] = &[
+    ("ex", "reserved for Extend (`extr` is ExtrudeCrv)"),
+    ("x", "reserved for Explode (D25)"),
+];
+
 /// Why a command could not be registered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegistryError {
@@ -168,12 +195,37 @@ pub enum Resolution {
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
     commands: Vec<CommandSpec>,
+    /// Reserved tokens, `(token, reason)`, held out of resolution by
+    /// [`Registry::reserve`]. Consulted by [`Registry::owner_of`], so a
+    /// reserved token blocks a future claim the same way a taken one does.
+    reserved: Vec<(String, String)>,
 }
 
 impl Registry {
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Hold `token` out of resolution, with the reason a refusal should give.
+    ///
+    /// A reserved token resolves to [`Resolution::Unknown`] — it is not a
+    /// command — but [`Registry::owner_of`] reports it as taken, so a future
+    /// command or alias that reaches for it is refused rather than silently
+    /// claiming a token the app has earmarked. Reserving is the D12-safe way
+    /// to *withdraw* a token users may have relied on (`ex`): it stops
+    /// resolving to the old command at once, and the token is held for its
+    /// named successor instead of being free for the next command to grab.
+    pub fn reserve(&mut self, token: &str, reason: &str) {
+        self.reserved.push((token.to_string(), reason.to_string()));
+    }
+
+    /// Whether `token` is reserved, and the reason why.
+    pub fn reserved_reason(&self, token: &str) -> Option<&str> {
+        self.reserved
+            .iter()
+            .find(|(held, _)| held.eq_ignore_ascii_case(token))
+            .map(|(_, reason)| reason.as_str())
     }
 
     /// Register a command.
@@ -222,6 +274,113 @@ impl Registry {
         self.commands.get(id.0)
     }
 
+    /// Attach one more exact-match alias to a command already registered.
+    ///
+    /// The command's own `CommandSpec` carries the aliases its owner decided
+    /// on; this exists for the aliases **owned once, centrally** — the
+    /// Rhino-standard short forms [`alias_plan`] declares, which the
+    /// registration seam (`command_registry`, in the boundary crate) applies
+    /// after inserting the tool's spec. The tool's file keeps the alias it was
+    /// written with (`Circle`'s `c`); every shared short form is applied here
+    /// so the whole table is one reviewed list rather than scattered across a
+    /// dozen tool files their own rows own.
+    ///
+    /// Validation is [`Registry::insert`]'s: the alias must be typable and must
+    /// not already resolve to another command (case-insensitive), so applying
+    /// the plan twice, or planning a token a command already answers to, is a
+    /// `Duplicate` error rather than a silent shadow.
+    pub fn add_alias(&mut self, id: CommandId, alias: &str) -> Result<(), RegistryError> {
+        let Some(spec) = self.commands.get(id.0) else {
+            // An id from another registry names nothing here.
+            return Err(RegistryError::NotTypable {
+                token: alias.to_string(),
+            });
+        };
+        if spec
+            .tokens()
+            .any(|existing| existing.eq_ignore_ascii_case(alias))
+        {
+            // Already answers to it — a no-op the caller meant, not a clash.
+            return Ok(());
+        }
+        if !is_typable(alias) {
+            return Err(RegistryError::NotTypable {
+                token: alias.to_string(),
+            });
+        }
+        if let Some(existing) = self.owner_of(alias) {
+            return Err(RegistryError::Duplicate {
+                token: alias.to_string(),
+                existing: existing.to_string(),
+            });
+        }
+        self.commands[id.0].aliases.push(alias.to_string());
+        Ok(())
+    }
+
+    /// The one reviewed table of exact aliases and deliberate prefix promises
+    /// (`TOOL-212`). Each row is `(token, canonical name, kind)`:
+    ///
+    /// - **An exact alias to attach** — `l` → `Line`. These are the
+    ///   Rhino-standard short forms the app teaches; they are applied by
+    ///   [`Registry::add_alias`] at the one registration seam
+    ///   (`command_registry`, in the boundary crate), so the whole set is
+    ///   reviewed here rather than scattered across tool files. An alias once
+    ///   accepted cannot be withdrawn (**D12**), so a token is added only when
+    ///   it names what an architect's muscle memory already expects.
+    /// - **A relied-on unique prefix to pin** — `red` → `Redo`. No alias is
+    ///   attached; the token resolves by unique prefix today, and the gate
+    ///   (`crate/tests/registry_reachability.rs`) asserts it still resolves to
+    ///   the same command, so a future command that steals the prefix fails
+    ///   red naming the promise it breaks.
+    ///
+    /// **Tokens deliberately absent, and why:**
+    ///
+    /// - `ex` — was `ExtrudeCrv`'s prefix; withdrawn **now**, before Extend
+    ///   lands (PLAN.md's roadmap names it) and takes it silently. `ExtrudeCrv`
+    ///   gains no alias until it has a selection prompt (its last-curve
+    ///   behaviour is a foot-gun under a familiar name); the taught form is the
+    ///   unique prefix `extr`.
+    /// - `x` — reserved for the future Explode (D25).
+    /// - `tr` — reserved for Trim, beside Extend's `ex`.
+    ///
+    /// `c`, `ze` and `u` are not here: they are already exact aliases on their
+    /// own specs (`Circle`, `ZoomExtents`, `Undo`), and the gate reads them out
+    /// of those specs directly. The settled decisions are **D92** (`cp` →
+    /// `Copy`, with `CPlane` moving to `cpl` — the AutoCAD/Rhino reflex) and
+    /// **D93** (`e` → `Delete`, exact-match-wins keeping the full name and the
+    /// keyboard Delete key untouched).
+    pub fn alias_plan() -> &'static [(&'static str, &'static str, AliasPromise)] {
+        use crate::command::registry::AliasPromise::{Exact, Prefix};
+        &[
+            // The Rhino-standard short forms, attached as exact aliases.
+            ("l", "Line", Exact),
+            ("pl", "Polyline", Exact),
+            ("rec", "Rectangle", Exact),
+            ("m", "Move", Exact),
+            ("co", "Copy", Exact),
+            ("o", "Offset", Exact),
+            ("sa", "SelAll", Exact),
+            ("h", "Hide", Exact),
+            // D92: cp is Copy; CPlane moves to cpl.
+            ("cp", "Copy", Exact),
+            ("cpl", "CPlane", Exact),
+            // D93: e is Delete. Exact-match-wins keeps `Delete` itself and the
+            // keyboard Delete key untouched.
+            ("e", "Delete", Exact),
+            // Relied-on unique prefixes, pinned so a future command stealing
+            // one fails red naming the promise.
+            ("red", "Redo", Prefix),
+            ("seln", "SelNone", Prefix),
+            ("sh", "Show", Prefix),
+            ("uni", "Units", Prefix),
+            ("dr", "Drape", Prefix),
+            ("contourl", "ContourLabel", Prefix),
+            // `ex` withdrawn: `extr` is the taught ExtrudeCrv form.
+            ("extr", "ExtrudeCrv", Prefix),
+        ]
+    }
+
     /// How many commands are registered.
     pub fn len(&self) -> usize {
         self.commands.len()
@@ -249,6 +408,12 @@ impl Registry {
     /// not leak into the UI.
     pub fn resolve(&self, token: &str) -> Resolution {
         if token.is_empty() {
+            return Resolution::Unknown;
+        }
+        // A reserved token is not a command: it resolves to nothing, whatever
+        // prefix of a real command it happens to be. This is what withdraws
+        // `ex` from `ExtrudeCrv` *now* rather than the day Extend lands.
+        if self.reserved_reason(token).is_some() {
             return Resolution::Unknown;
         }
         if let Some(index) = self
@@ -291,8 +456,12 @@ impl Registry {
         }
     }
 
-    /// Which command already answers to `token`, if any.
+    /// Which command already answers to `token`, if any — naming a reserved
+    /// token as its own reason, so a future claim on it is refused.
     fn owner_of(&self, token: &str) -> Option<&str> {
+        if let Some(reason) = self.reserved_reason(token) {
+            return Some(reason);
+        }
         self.commands
             .iter()
             .find(|spec| {

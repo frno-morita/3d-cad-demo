@@ -649,45 +649,45 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // exact alias `c`: until this line existed, `c` resolved `Circle` by
         // unique prefix, and D12 forbids withdrawing an input the user has
         // already been taught. Same shape as `1.6`'s `u`, which `Units` took
-        // from `Undo`.
+        // from `Undo`. The verbs' own short forms (`m`, `co` — and D92's `cp`
+        // for Copy) are attached from `Registry::alias_plan` below, not here.
         runner.register::<MoveTool>(&mut registry),
         runner.register::<CopyTool>(&mut registry),
         // `5.1`'s `CPlane`, the first tool that writes drawing context rather
         // than the model: it reports `Effect::Context` and the runner sets the
-        // session's plane from it, so nothing here changes. No alias — `cp`
-        // reaches it by unique prefix, and D12 makes the reservation the right
-        // way round.
+        // session's plane from it, so nothing here changes. Its alias (`cpl`,
+        // since `cp` became Copy's — D92) comes from `alias_plan` below.
         runner.register::<CPlaneTool>(&mut registry),
         // `6.0a`'s `Offset`: `6.0` built the kernel operation and stopped, as
         // `0.4b` did before `3.3` — the tool and its registration are this
-        // row's, which is exactly why it owns this file. No alias: `o` is free
-        // by unique prefix for as long as nothing else starts with it, and D12
-        // makes the reservation the right way round.
+        // row's, which is exactly why it owns this file. Its alias (`o`) comes
+        // from `alias_plan` below.
         runner.register::<Offset>(&mut registry),
         // `TOOL-153`'s `Drape`: the recorded extension of `TOOL-141`'s
         // projection seam — the op and the tool are this row's, which is
-        // exactly why it owns this file. No alias: `Dr` resolves it by unique
-        // prefix, and D12 makes the reservation the right way round.
+        // exactly why it owns this file. `dr` is a pinned prefix in
+        // `alias_plan`, not an attached alias.
         runner.register::<Drape>(&mut registry),
         // `TOOL-262`'s `ContourLabel`: the pick that drives `TOOL-175`'s
         // label producer — the tool is this row's, which is exactly why it
-        // owns this file. No alias: `ContourL` resolves it by unique prefix,
-        // and D12 makes the reservation the right way round. Its `Height=` and
-        // `Decimals=` options (`TOOL-264`) are declared on the tool's own
-        // `spec`, so the registry takes them with the registration.
+        // owns this file. `contourl` is a pinned prefix in `alias_plan`, not
+        // an attached alias. Its `Height=` and `Decimals=` options
+        // (`TOOL-264`) are declared on the tool's own `spec`, so the registry
+        // takes them with the registration.
         runner.register::<ContourLabelTool>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");
         }
     }
-    // Performed commands (`App::perform`), not tools: prefix matching resolves
-    // `d`, `h`, `sh`, `sela`, `seln` and `red` with no alias, and an alias
-    // once accepted cannot be withdrawn (D12). The two aliases here are Rhino's
-    // `ze` — and `u`, which `1.6` *owes*: `u` resolved `Undo` by unique prefix
-    // until `Units` was registered, and D12 forbids withdrawing an accepted
-    // input, so the exact alias keeps yesterday's keystroke meaning what it
-    // meant (`un` is honestly ambiguous now, and says so).
+    // Performed commands (`App::perform`), not tools. The two aliases here are
+    // Rhino's `ze` — and `u`, which `1.6` *owes*: `u` resolved `Undo` by
+    // unique prefix until `Units` was registered, and D12 forbids withdrawing
+    // an accepted input, so the exact alias keeps yesterday's keystroke
+    // meaning what it meant (`un` is honestly ambiguous now, and says so).
+    // The short forms the plan teaches (`h`→Hide, `sa`→SelAll, `e`→Delete) are
+    // attached from `alias_plan` below; the prefixes it pins (`red`, `sh`,
+    // `seln`, `uni`) are asserted by the gate, not attached.
     for spec in [
         CommandSpec::new(ZOOM_EXTENTS).alias("ze"),
         CommandSpec::new(DELETE),
@@ -736,6 +736,40 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
         }
+    }
+
+    // `TOOL-212`'s one reviewed alias table, applied at the one registration
+    // seam. The exact short forms (`l`, `pl`, `rec`, `m`, `co`, `o`, `sa`,
+    // `h`, plus D92's `cp`→Copy/`cpl`→CPlane and D93's `e`→Delete) are
+    // attached here rather than in the tool files, so the whole set is owned
+    // once instead of scattered across files their own rows own. Prefix
+    // promises are pinned by the gate in `crate/tests/registry_reachability.rs`,
+    // not attached. `ex` resolves to nothing Extrude-shaped now — `extr` is
+    // the taught form, and Extend takes `ex` when it lands. A plan row that
+    // clashes with a name already registered is a programming error in this
+    // function, logged and skipped like any refused registration.
+    for (token, name, kind) in Registry::alias_plan() {
+        if *kind != aurora::command::registry::AliasPromise::Exact {
+            continue;
+        }
+        let Some(id) = registry
+            .iter()
+            .find(|(_, spec)| spec.name().eq_ignore_ascii_case(name))
+            .map(|(id, _)| id)
+        else {
+            log::error!("aurora: alias plan names `{name}`, which is not registered");
+            continue;
+        };
+        if let Err(error) = registry.add_alias(id, token) {
+            log::error!("aurora: alias `{token}` not attached to `{name}`: {error}");
+        }
+    }
+
+    // The reserved tokens: `ex` held for Extend (withdrawn from ExtrudeCrv,
+    // whose taught form is `extr`) and `x` for Explode. A reserved token
+    // resolves to nothing and blocks any future claim on it.
+    for (token, reason) in aurora::command::registry::RESERVED_TOKENS {
+        registry.reserve(token, reason);
     }
 
     (registry, runner)
