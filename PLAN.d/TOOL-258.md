@@ -1,4 +1,4 @@
-### TOOL-258 -- task_selftest: a lint-chunks-style guard rejecting expect_* calls in the prelude above the assertion definitions (helpers defined at lines 796-914, prelude runs ~650 lines before them) -- two such checks ran inert since TOOL-107 shipped chunks, one unpassable by construction (TOOL-174); 'command not found' with NO counter increment is invisible unless somebody reads transcript noise (IDEA-260, triaged 2026-08-15)
+### TOOL-258 -- task_selftest: a lint-chunks-style guard rejecting expect_* calls in the prelude above the assertion definitions (helpers defined at lines 796-914, prelude runs ~650 lines before them) -- two such checks ran inert since TOOL-107 shipped chunks, one unpassable by construction (TOOL-174); 'command not found' with NO counter increment is invisible unless somebody reads transcript noise (IDEA-260, triaged 2026-08-15) ... done 2026-08-15
 
 Filed by solstice.20260815-081515-fec on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

@@ -950,6 +950,45 @@ elif [[ "$GATE_CACHE_REWRITE" != "6" || "$GATE_CACHE_HOME_COUNT" != "1" ]]; then
   exit 1
 fi
 
+# ---- the prelude-expect_ guard (TOOL-258) ---------------------------------
+#
+# The expect_* assertion helpers are shell functions, defined at lines ~796-1049
+# of this file. The prelude above them is straight-line code, so an expect_*
+# call placed there is 'command not found' -- an exit no pass/fail counter
+# sees, which makes the check silently inert (TOOL-174 found two such, the
+# sandbox-rewrite assertions now deferred above; one was unpassable by
+# construction). This guard greps the file for exactly that shape and refuses
+# it, in the same style as --lint-chunks' parse check: one grep over $SELF,
+# any hit naming its line.
+#
+# The prelude boundary is the first expect_* DEFINITION, discovered at runtime
+# rather than hardcoded -- a helper added above the current first one moves
+# the boundary with it, and renumbering the file cannot silently re-point the
+# guard at the wrong line. BASH_SOURCE, not the SELF the chunks section
+# defines further down: this guard runs above that definition.
+#
+# What counts as a call: a line whose first non-whitespace token is an
+# expect_* word, excluding the definitions themselves (`name() {`). Comment
+# lines are stripped first, so prose like this comment never matches; a call
+# commented out is not a call.
+_prelude_boundary="$(grep -nE '^[[:space:]]*expect_[a-z_]+\(\)' "${BASH_SOURCE[0]}" | head -1 | cut -d: -f1)"
+_prelude_bad="$(
+  sed 's/#.*$//' "${BASH_SOURCE[0]}" \
+    | grep -nE '^[[:space:]]*expect_[a-z_]+[[:space:]]' \
+    | grep -vE '^[0-9]+:[[:space:]]*expect_[a-z_]+\(\)' \
+    | awk -F: -v bound="$_prelude_boundary" '$1 < bound'
+)"
+if [[ -n "$_prelude_bad" ]]; then
+  printf 'FAIL  prelude expect_* call(s) above the helper definitions (line %s):\n' \
+    "$_prelude_boundary" >&2
+  printf '%s\n' "$_prelude_bad" | sed 's/^/        /' >&2
+  printf '%s\n' \
+    "        an expect_* there is 'command not found' with NO counter increment" \
+    "        (TOOL-174) -- defer the assertion below the definitions instead" >&2
+  exit 1
+fi
+unset _prelude_boundary _prelude_bad
+
 # ----------------------------------------------------------------- commit box
 #
 # TOOL-55 (promotes IDEA-163, absorbs IDEA-157, mechanizes D59): the finishing
@@ -1495,6 +1534,34 @@ fi
 echo "task.sh selftest -- script under test: $SCRIPT_UNDER_TEST"
 echo "sandbox: $SANDBOX"
 # @body-start
+
+section "the prelude-expect_ guard fails RED on a planted call (TOOL-258)"
+
+# The guard above greps this file for expect_* calls above the first helper
+# definition. A guard nobody has seen fail is not evidence (the header's own
+# rule), so this case plants one in a COPY and runs it. The copy is taken
+# BEFORE the suite below writes anything else into it -- the file on disk is
+# the file the guard just cleared, so the planted line is the only difference.
+PRELUDE_FIXTURE="$SANDBOX/planted-prelude.sh"
+# Plant the call, removing nothing: appended after GATE_CACHE_HOME_COUNT's
+# assignment, so the only thing wrong with the copy is the prelude call --
+# the red has to come from the guard, not from collateral the sed caused.
+# (An earlier form REPLACED the GATE_CACHE_REWRITE line, and the copy died of
+# the unbound variable at the deferred assertion before the guard ever ran.)
+sed '/^GATE_CACHE_HOME_COUNT=/a expect_eq "planted" "planted" "the guard must name this line"' \
+  "${BASH_SOURCE[0]}" > "$PRELUDE_FIXTURE"
+# The same script-under-test argument this run was given: the fixture lives
+# in the sandbox, so its default REPO_ROOT resolves to /tmp and dies at the
+# SCRIPT_UNDER_TEST check long before the guard it is there to prove.
+if bash "$PRELUDE_FIXTURE" "$SCRIPT_UNDER_TEST" >"$SANDBOX/planted.out" 2>&1; then
+  fail "a planted prelude expect_eq call turns the guard red (it ran GREEN)"
+else
+  pass "a planted prelude expect_eq call turns the guard red"
+fi
+OUT="$(cat "$SANDBOX/planted.out")"
+expect_out "the guard must name this line" \
+  "and the red output names the offending line"
+unset PRELUDE_FIXTURE
 
 section "the OUT matchers survive a pipe-buffer-crossing OUT (the macOS"
 echo    "parallel flake): grep -c, never grep -q, so no SIGPIPE-under-pipefail"

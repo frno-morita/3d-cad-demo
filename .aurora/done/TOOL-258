@@ -1,0 +1,5 @@
+owner: twilight.20260815-103406-2a2
+finished: 2026-08-15T10:48:40Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations leg red at base tip 0e880c8 (verified with my edit stashed): 4 D24-frozen line-number findings in PLAN.d/TOOL-254/256/257.md -- the IDEA-256 class, files owned by other rows (TOOL-257 under solarwind's live claim). My file scripts/task_selftest.sh carries no citations; selftest 1356 green seq+par, lint-chunks and shellcheck green.
