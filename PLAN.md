@@ -3256,9 +3256,45 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       the file's cell size and what full resolution costs so the refusal is
       advice seen coming, and `import_terrain_core` backstops the route that
       can never name a stride (full-res `importDem`, corner/`Window=`
-      windows) by refusing when no decimation fits. Warn-and-proceed stands
-      unchanged under the ceiling. Suite: 2036 tests pass, 2 ignored; all
-      four `check:core` legs green.
+       windows) by refusing when no decimation fits. Warn-and-proceed stands
+       unchanged under the ceiling. Suite: 2036 tests pass, 2 ignored; all
+       four `check:core` legs green.
+
+- [x] `TOOL-214` — the `Wall` command: a polyline-run wall tool with
+      `Width=`/`Height=`/`Justify=`, minting one `ElementClass::Wall` per
+      segment through `mint_extrusion`. **Done 2026-08-15**
+      (`corona.20260815-160042-3be`). Until this row the only route to a
+      typed Wall was `Box` with `classify` (D50) guessing from the shape —
+      so the element was a heuristic's side effect, and a run of four walls
+      was four commands. The new tool (`crate/src/command/tools/wall.rs`)
+      runs `Polyline`'s acquisition (corners, `Undo` pick-undo, Enter ends
+      the run) with `Left`/`Center`/`Right` as prompt keywords beside the
+      picks — resolved by the session's own keyword path (typed words
+      prefix-match the prompt's keywords) and recorded into the `Justify=`
+      option, so `Justify=Left`, a bare `Left` and the prefix `l` are one
+      instruction — plus `Width=` (0.2 m default) and `Height=` (3 m
+      default), refused at commit as `ToolError::BadOption` with the option
+      and expectation quoted. `Class=` is forced to `Wall` when untyped (a
+      stubby segment must never read `Generic`), and the user's own
+      `Class=`/`Level=` still outrank through the shared `ElementOptions`
+      capture; the level resolves once per run. Every segment mints through
+      the one mint: no side door, and the D49 placement frame is the mint's
+      own. The geometry is two readings of one wall over a shared frame
+      helper (`segment_frame`: rise = the CPlane's +Z, left = rise × dir) —
+      an upright plane takes the **plan** reading (ring = axis × width, the
+      sweep is the height, the `Box` shape exactly), a tilted one the
+      **section** reading (ring = axis × height standing on the picks, the
+      sweep is the width through it) — so the wall is always minted in the
+      frame the user drew on, never world-XY-only. Butt joints at corners;
+      mitring is Phase 7's. One undo record per run, refused options mint
+      nothing, a repeated corner is `DrawnCurve`'s own coincident-points
+      refusal. Registered in `command_registry`; the Toolbar gains the
+      button in the Draw group. `runner.rs`'s no-tool fixture command is
+      renamed `Wall` → `Stair` (the real `Wall` now exists). Trim/Extend
+      does **not** ride along: filed as its own row (a T-junction cleaner
+      is curve work with its own acquisition, not a wall option). Suite:
+      2054 tests pass, 2 ignored; all four `check:core` legs green;
+      `svelte-check` clean.
 
 - [x] `TOOL-261` — BigTIFF (43-magic) support in `read_geotiff`, so
       county-scale Lantmäteriet exports past 4 GB read. **Done 2026-08-15**

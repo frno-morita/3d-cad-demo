@@ -75,6 +75,7 @@ pub mod polyline;
 pub mod rectangle;
 pub mod runner;
 pub mod transform;
+pub mod wall;
 
 pub use boxes::BoxTool;
 pub use circle::Circle;
@@ -89,6 +90,7 @@ pub use polyline::Polyline;
 pub use rectangle::Rectangle;
 pub use runner::{Outcome, ToolContext, ToolRunner};
 pub use transform::{copy_element, CopyTool, MoveTool};
+pub use wall::WallTool;
 
 // The option name `CPlane Name=` registers, borrowed for the refusal that has to
 // name it: a literal in the sentence would drift from the option the registry

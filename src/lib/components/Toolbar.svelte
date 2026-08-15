@@ -71,6 +71,11 @@
           title: "Circle from a center and a radius; Diameter and 3Point at the prompts",
         },
         { command: "Box", title: "Box from two base corners and a height" },
+        {
+          command: "Wall",
+          title:
+            "Wall run along picked segments; Width=, Height= and Left/Center/Right beside the picks",
+        },
         { command: "ExtrudeCrv", title: "Extrude the last curve drawn by a distance" },
       ],
     },

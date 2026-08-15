@@ -88,7 +88,7 @@ use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
     BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Drape, Effect, ExtrudeCrv, Line,
-    MoveTool, Offset, Outcome, Polyline, Rectangle, Selection, ToolContext, ToolRunner,
+    MoveTool, Offset, Outcome, Polyline, Rectangle, Selection, ToolContext, ToolRunner, WallTool,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -680,6 +680,12 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // (`TOOL-264`) are declared on the tool's own `spec`, so the registry
         // takes them with the registration.
         runner.register::<ContourLabelTool>(&mut registry),
+        // `TOOL-214`'s `Wall`: the direct route to the typed element `Box`'s
+        // classify heuristic (D50) minted only by accident — a polyline-run
+        // wall with Width=/Height=/Justify= beside its picks, minting through
+        // `mint_extrusion` like every tool above. No alias: `w`/`wa` resolve
+        // by unique prefix until something else starts with one (D12).
+        runner.register::<WallTool>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");

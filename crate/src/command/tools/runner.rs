@@ -584,7 +584,7 @@ mod tests {
                 .register::<CPlaneTool>(&mut registry)
                 .expect("CPlane");
             registry
-                .insert(CommandSpec::new("Wall"))
+                .insert(CommandSpec::new("Stair"))
                 .expect("a command with no tool");
             let state = Snapshot::default();
             let history = History::new(&state);
@@ -1170,7 +1170,7 @@ mod tests {
     #[test]
     fn a_command_with_no_tool_is_left_to_its_caller() {
         let mut bench = Bench::new();
-        let outcome = bench.input("Wall");
+        let outcome = bench.input("Stair");
 
         assert!(matches!(outcome.reply, Reply::Started(_)));
         assert_eq!(outcome.commit, None);
