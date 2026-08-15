@@ -2865,6 +2865,28 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       mesh, not the EXACT key) is the remaining half of the selection-cost
       story and is unblocked.
 
+- [x] `TOOL-181` — selection/wireframe no longer builds the exact terrain
+      mesh. **Done 2026-08-15** (`corona.20260815-120049-c14`).
+      `Frame::outline` fetched the mesh it outlines by the exact
+      `(SolidId, EXACT)` cache key, so clicking the ground — the single
+      most frequent architect interaction — built the full 4.03 GB exact
+      mesh of a strided terrain solid even while the display path drew
+      the camera-chosen stride. The fetch is now
+      `mesh_with_stride(..., entry.stride, ...)` — the same display key
+      `sync_objects` uploaded the mesh under — which for a solid whose
+      display never left `EXACT` is the exact fetch it always was (the
+      two keys are one) and for a strided terrain is a cache hit on the
+      mesh on screen. The outline draws over the displayed geometry,
+      which is what the user sees; colours, weights and the
+      `TOOL-180` producer pair are untouched. Tests: a strided terrain
+      entry outlined by both producers (stub store, the `TOOL-56`
+      pattern) asserts the exact key is absent from the cache
+      afterwards — pinned by a new `TessCache::drop_exact` test hook
+      that makes an exact-key fetch observable as a re-insertion — and
+      an exact-displayed solid still fetches the exact key. Verified
+      against the defect: the keep-test fails on the old fetch.
+      `TOOL-182` (stride-aware pick and display) is unblocked.
+
 - [x] `TOOL-173` — suppress the run-mode auto-trigger when opencode resumes
       an existing session (`-s`/`--continue`). **Done 2026-08-14**
       (`parhelion.20260814-212849-89c`; finishing landed by

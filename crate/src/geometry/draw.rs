@@ -1054,7 +1054,21 @@ impl<M: DrawableMesh> Frame<'_, M> {
             // Skipped rather than logged because this runs once a frame, and a
             // producer that fills the console at 60 Hz costs more than the
             // missing lines.
-            let Ok(mesh) = self.meshes.mesh(self.topology, entry.solid, self.tol) else {
+            //
+            // `TOOL-181`: fetched by the entry's DISPLAY key — the stride the
+            // frame is actually drawing, which `sync_objects` uploaded this
+            // mesh under — not the exact key. Asking for the exact mesh here
+            // built the full terrain mesh (4.03 GB at the 8192² Stockholm
+            // fixture) on the single most frequent architect interaction — a
+            // click selecting the ground — even while the display path drew
+            // the strided one. For a solid whose recorded stride is
+            // [`DisplayStride::EXACT`] this call is the exact fetch it always
+            // was (the two keys are one), and the outline draws over the
+            // displayed geometry either way — which is what the user sees.
+            let Ok(mesh) =
+                self.meshes
+                    .mesh_with_stride(self.topology, entry.solid, entry.stride, self.tol)
+            else {
                 continue;
             };
             // `TOOL-180`: a heightfield-topped solid's wireframe is its
@@ -1063,9 +1077,9 @@ impl<M: DrawableMesh> Frame<'_, M> {
             // triangle, whose transient is ~10 GB on an exact terrain mesh
             // for a ~131 k-segment output. The pair names the walk the flat
             // mesh was built from: the grid the carrier holds and
-            // `entry.stride`, the stride the entry is drawn at (the display
-            // key `TOOL-181` fetches this same mesh by). `None` keeps the
-            // general path for every other solid.
+            // `entry.stride`, the stride the entry is drawn at — the display
+            // key the fetch above (`TOOL-181`) fetched this same mesh by.
+            // `None` keeps the general path for every other solid.
             let heightfield =
                 solid_heightfield_grid(self.topology, entry.solid).map(|grid| (grid, entry.stride));
             overlay.wireframe(
@@ -2575,6 +2589,85 @@ mod tests {
             lifted,
             before.vertex_count() / 2,
             "exactly the dragged solid's vertices moved, and by the drag"
+        );
+    }
+
+    // -- TOOL-181: the outline fetches the display key, never the exact one --
+
+    /// **The brief's keep-test**: a terrain solid the camera has coarsened is
+    /// outlined off the mesh on screen — selecting it builds no exact mesh.
+    ///
+    /// The evidence is the cache's own key set: `adopt_and_sync` leaves the
+    /// exact entry warm, `run_stride_hook` moves the display to a chosen
+    /// stride, and then the outline producers run for real (the stub store
+    /// holds the upload, so a fetched key is the only observable). After both
+    /// producers have run, the exact key's *absence* from the cache is the
+    /// assertion: one `meshes.mesh(...)` left on the outline path re-inserts
+    /// it, a 4 GB build at Stockholm scale, and no vertex count sees that.
+    #[test]
+    fn an_outlined_strided_solid_is_fetched_by_its_display_key() {
+        let (topology, _document, mut solids, mut objects, mut meshes) = terrain_entry();
+        let tol = tol();
+        let mut policy = test_policy();
+        let uploads = run_stride_hook(
+            &mut policy,
+            &topology,
+            &overhead_camera_at(DVec3::new(0.5, 0.5, 0.0), 8192.0),
+            &mut solids,
+            &mut objects,
+            &mut meshes,
+        );
+        assert_eq!(uploads, 1, "the fixture's camera chose a stride");
+        let stride = solids[0].stride;
+        assert!(stride > DisplayStride::EXACT);
+
+        // The premise: the exact mesh starts warm (the adoption sync built
+        // it), so the eviction below is what makes an exact-key fetch
+        // observable — without it the test would pass over a warm exact
+        // entry and assert nothing.
+        assert!(
+            meshes.is_cached(solids[0].solid),
+            "the exact entry starts warm"
+        );
+        meshes.drop_exact(solids[0].solid);
+
+        let selected = [solids[0].object.expect("drawn")];
+        let mut overlay = OverlayLines::new();
+        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &[]);
+        overlay.clear();
+        frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &selected);
+
+        assert!(
+            !meshes.is_cached(solids[0].solid),
+            "neither outline producer fetched the exact key"
+        );
+        assert!(
+            overlay.vertex_count() > 0,
+            "and the selection outline still drew — over the displayed mesh"
+        );
+    }
+
+    /// The regression guard for the EXACT-display case: a solid whose display
+    /// stride never left [`DisplayStride::EXACT`] is outlined off the exact
+    /// mesh — for it the display key IS the exact key, and the outline must
+    /// not go looking for a stride story the solid does not have.
+    #[test]
+    fn an_outlined_exact_solid_is_fetched_by_the_exact_key() {
+        let (topology, _document, solids, objects, mut meshes) = terrain_entry();
+        let tol = tol();
+        assert_eq!(
+            solids[0].stride,
+            DisplayStride::EXACT,
+            "no hook ran, so the display is the exact mesh"
+        );
+        meshes.drop_exact(solids[0].solid);
+
+        let mut overlay = OverlayLines::new();
+        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &[]);
+
+        assert!(
+            meshes.is_cached(solids[0].solid),
+            "an exact-displayed solid's outline fetched the exact key"
         );
     }
 

@@ -972,6 +972,16 @@ impl TessCache {
         self.meshes.contains_key(&(solid, DisplayStride::EXACT))
     }
 
+    /// Drop `solid`'s **exact** entry, leaving every display stride held.
+    /// Test support (`TOOL-181`): the outline producers' keep-test evicts
+    /// the exact mesh before running, so that a fetch under the exact key —
+    /// the defect `TOOL-181` removes — is observable as a re-insertion
+    /// rather than passing silently over a warm entry.
+    #[cfg(test)]
+    pub fn drop_exact(&mut self, solid: SolidId) {
+        self.meshes.remove(&(solid, DisplayStride::EXACT));
+    }
+
     /// Evict the coldest **display** entries until the charged total sits
     /// under [`TessCache::DISPLAY_BYTE_BUDGET`]. The exact entry is pinned
     /// per solid — volumes, exports and the validator read it, and dropping
