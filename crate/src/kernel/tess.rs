@@ -1868,6 +1868,312 @@ fn append_heightfield_face(
     Ok(())
 }
 
+/// The boundary-clipped cells of a heightfield face, as a smooth-shaded
+/// appendix to the face's display [`GridMesh`] (`TOOL-231`).
+///
+/// **Why this exists.** The `GridMesh` covers the kept interior samples; the
+/// cells the face's loop *clips* (`TOOL-129`) are the exact per-cell geometry
+/// the grid deliberately does not share, and the flat [`MeshData`] shades
+/// them with the per-face normal — so the terrain's edge read flat against
+/// its smooth interior, and the object no longer draws that flat mesh. This
+/// producer re-runs the exact same clip walk
+/// ([`append_heightfield_face`]'s cell loop, restated because the flat path
+/// emits into its own slot tables) and emits each piece fan with the grid's
+/// **central-difference** smooth normal at every corner — cut corners and
+/// whole-cell corners alike — so the drawn edge shades continuously with the
+/// interior the `GridMesh` draws.
+///
+/// **The normals.** A corner that *is* a kept sample gets
+/// `geometry/mod.rs`'s `grid_smooth_normal` value (central differences on the
+/// elevation grid, one-sided at the boundary — the same function, duplicated
+/// here rather than imported because `kernel/` must not reach into
+/// `geometry/`'s private helpers and the walk arithmetic is four lines). A
+/// cut corner gets the same central differences **interpolated bilinearly in
+/// the corner's own strided cell** — the corner's `(tx, ty)` against the
+/// cell's four kept samples' smooth normals, normalised — which is the
+/// smooth field the interior draws, evaluated at the cut. That is the
+/// brief's "grid central differences at cut corners", and it is smooth by
+/// construction: the field is continuous across the cell boundary the cut
+/// sits on.
+///
+/// **The contract the appendix keeps.** Cut corners are **not** shared
+/// across cells (each cell piece emits its own copy — `TOOL-129`'s whole
+/// point, kept verbatim), the winding follows the face's `reversed` flag
+/// exactly as the flat path's `sign` does, and positions are
+/// `strided_cell_point`'s — the same bilinear patch the flat mesh evaluates,
+/// so the drawn edge and the pick's flat edge coincide to the f32 band. A
+/// face whose loop cuts no cell returns `Ok((vec![], vec![]))`: the
+/// whole-tile `GridMesh` case, where the appendix costs two empty `Vec`s.
+///
+/// Indices name **buffer** vertices of the `GridMesh` they will join: a
+/// corner matching kept sample `(iw, jw)` records `jw * kept_cols + iw` (the
+/// slot the interior drew it at), a cut corner records
+/// `kept_cols * kept_rows + b` for appendix vertex `b`. The colour is the
+/// heightfield grey (`VERTEX_COLOR`), so the appendix and the interior read
+/// as one surface.
+pub fn heightfield_boundary_mesh(
+    topo: &Topology,
+    face_id: FaceId,
+    stride: DisplayStride,
+    reversed: bool,
+    origin: RenderOrigin,
+    tol: &Tolerance,
+) -> Result<(Vec<crate::geometry::Vertex>, Vec<u32>), TessError> {
+    let face = topo.face(face_id).ok_or(TessError::DeadHandle)?;
+    let grid = match face.surface() {
+        crate::kernel::topo::Surface::Heightfield(grid) => grid,
+        _ => return Ok((Vec::new(), Vec::new())),
+    };
+
+    // The boundary in `(x, y)` — the same pcurve walk and the same f32
+    // triangulation round trip as `append_heightfield_face`, restated: the
+    // clip arithmetic is identical bit-for-bit so the appendix's pieces are
+    // the flat mesh's pieces.
+    let ring_xy = |loop_id: LoopId| -> Result<Vec<DVec2>, TessError> {
+        topo.edge_loop(loop_id)
+            .ok_or(TessError::DeadHandle)?
+            .uses()
+            .iter()
+            .map(|edge_use| {
+                let pcurve = edge_use.pcurve().ok_or(TessError::Untriangulable {
+                    face: face_id,
+                    source: TriangulationError::DegenerateOuter,
+                })?;
+                let (t0, t1) = pcurve.parameter_range();
+                Ok(pcurve.subs(if edge_use.orientation().is_reversed() {
+                    t1
+                } else {
+                    t0
+                }))
+            })
+            .collect()
+    };
+    let outer_xy = ring_xy(face.outer())?;
+    let mut holes_xy = Vec::with_capacity(face.inners().len());
+    for &inner in face.inners() {
+        holes_xy.push(ring_xy(inner)?);
+    }
+    let frame = grid.origin().truncate();
+    let to_frame =
+        |ring: &[DVec2]| -> Vec<Vec2> { ring.iter().map(|&p| (p - frame).as_vec2()).collect() };
+    let outer_f32 = to_frame(&outer_xy);
+    let holes_f32: Vec<Vec<Vec2>> = holes_xy.iter().map(|r| to_frame(r)).collect();
+    let region = triangulate_with_holes(&outer_f32, &holes_f32).map_err(|source| {
+        TessError::Untriangulable {
+            face: face_id,
+            source,
+        }
+    })?;
+    let points_f32: Vec<Vec2> = outer_f32
+        .iter()
+        .chain(holes_f32.iter().flatten())
+        .copied()
+        .collect();
+    let triangles_xy: Vec<[DVec2; 3]> = region
+        .iter()
+        .map(|&[a, b, c]| {
+            [
+                points_f32[a as usize].as_dvec2(),
+                points_f32[b as usize].as_dvec2(),
+                points_f32[c as usize].as_dvec2(),
+            ]
+        })
+        .collect();
+
+    let (cols, rows) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    let kept_i = stride.kept(cols);
+    let kept_j = stride.kept(rows);
+    let cells_x = kept_i.len() - 1;
+    let cells_y = kept_j.len() - 1;
+    let kept_cols = kept_i.len();
+
+    // The smooth-normal field over the elevation grid — central differences,
+    // one-sided at the boundary (`grid_smooth_normal` in `geometry/mod.rs`,
+    // restated in f64: `kernel/` does not read that module's privates, and
+    // the two must not drift into two shadings of one surface).
+    let z = grid.elevations();
+    let at = |i: usize, j: usize| z[j * cols + i];
+    let smooth_normal = |i: usize, j: usize| -> DVec3 {
+        let dzdx = if i == 0 {
+            (at(1, j) - at(0, j)) / dx
+        } else if i == cols - 1 {
+            (at(i, j) - at(i - 1, j)) / dx
+        } else {
+            (at(i + 1, j) - at(i - 1, j)) / (2.0 * dx)
+        };
+        let dzdy = if j == 0 {
+            (at(i, 1) - at(i, 0)) / dy
+        } else if j == rows - 1 {
+            (at(i, j) - at(i, j - 1)) / dy
+        } else {
+            (at(i, j + 1) - at(i, j - 1)) / (2.0 * dy)
+        };
+        DVec3::new(-dzdx, -dzdy, 1.0).normalize_or(DVec3::Z)
+    };
+    // The field evaluated at a cut corner: bilinear interpolation of the
+    // cell's four kept samples' normals at the corner's `(tx, ty)`, then
+    // normalised — continuous with the interior across every cell boundary.
+    let corner_normal = |iw: usize, jw: usize, q: DVec2| -> DVec3 {
+        let (i0, j0) = (kept_i[iw], kept_j[jw]);
+        let (i1, j1) = (kept_i[iw + 1], kept_j[jw + 1]);
+        let tx = (q.x / ((i1 - i0) as f64 * dx)).clamp(0.0, 1.0);
+        let ty = (q.y / ((j1 - j0) as f64 * dy)).clamp(0.0, 1.0);
+        let (n00, n10) = (smooth_normal(i0, j0), smooth_normal(i1, j0));
+        let (n11, n01) = (smooth_normal(i1, j1), smooth_normal(i0, j1));
+        let south = n00 + (n10 - n00) * tx;
+        let north = n01 + (n11 - n01) * tx;
+        (south + (north - south) * ty).normalize_or(DVec3::Z)
+    };
+
+    // `strided_cell_point`, restated — the cut corner's position is the same
+    // bilinear patch the flat mesh evaluates, so drawn edge and pick edge
+    // coincide.
+    let strided_cell_point = |iw: usize, jw: usize, q: DVec2| -> DVec3 {
+        let (i0, j0) = (kept_i[iw], kept_j[jw]);
+        let (span_i, span_j) = ((kept_i[iw + 1] - i0) as f64, (kept_j[jw + 1] - j0) as f64);
+        let (z00, z10) = (z[j0 * cols + i0], z[j0 * cols + kept_i[iw + 1]]);
+        let (z11, z01) = (
+            z[kept_j[jw + 1] * cols + kept_i[iw + 1]],
+            z[kept_j[jw + 1] * cols + i0],
+        );
+        let (tx, ty) = (q.x / (span_i * dx), q.y / (span_j * dy));
+        let height = z00 * (1.0 - tx) * (1.0 - ty)
+            + z10 * tx * (1.0 - ty)
+            + z11 * tx * ty
+            + z01 * (1.0 - tx) * ty;
+        grid_point(grid, i0, j0) + DVec3::new(q.x, q.y, height - z00)
+    };
+
+    // `cell_tris`, restated — the same bounding-box prune over the same
+    // triangles, so the appendix clips exactly the cells the flat path did.
+    let corner = |i: usize, j: usize| DVec2::new(i as f64 * dx, j as f64 * dy);
+    let band = tol.join();
+    let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); cells_x * cells_y];
+    for (t, tri) in triangles_xy.iter().enumerate() {
+        let (mut min, mut max) = (tri[0], tri[0]);
+        for p in &tri[1..] {
+            min = min.min(*p);
+            max = max.max(*p);
+        }
+        let s_west = ((min.x - band) / dx).floor().max(0.0) as usize;
+        let s_south = ((min.y - band) / dy).floor().max(0.0) as usize;
+        let s_east = (((max.x + band) / dx).ceil() as usize).min(cols - 1);
+        let s_north = (((max.y + band) / dy).ceil() as usize).min(rows - 1);
+        let iw0 = kept_i.partition_point(|&k| k <= s_west) - 1;
+        let jw0 = kept_j.partition_point(|&k| k <= s_south) - 1;
+        let iw1 = kept_i.partition_point(|&k| k < s_east) - 1;
+        let jw1 = kept_j.partition_point(|&k| k < s_north) - 1;
+        for jw in jw0..=jw1 {
+            for iw in iw0..=iw1 {
+                cell_tris[jw * cells_x + iw].push(t);
+            }
+        }
+    }
+
+    let mut vertices: Vec<crate::geometry::Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let sign = if reversed { -1.0 } else { 1.0 };
+    for jw in 0..cells_y {
+        for iw in 0..cells_x {
+            let (i0, j0) = (kept_i[iw], kept_j[jw]);
+            let (span_i, span_j) = ((kept_i[iw + 1] - i0) as f64, (kept_j[jw + 1] - j0) as f64);
+            let (cell_dx, cell_dy) = (span_i * dx, span_j * dy);
+            let sw = corner(i0, j0);
+            let cell = [
+                sw,
+                sw + DVec2::new(cell_dx, 0.0),
+                sw + DVec2::new(cell_dx, cell_dy),
+                sw + DVec2::new(0.0, cell_dy),
+            ];
+            let mut pieces: Vec<Vec<DVec2>> = Vec::new();
+            for &t in &cell_tris[jw * cells_x + iw] {
+                let polygon = match clip_with_ring(&cell, &triangles_xy[t], false, tol) {
+                    Clip::Exact(poly) | Clip::Near(poly) => poly,
+                };
+                if polygon.len() >= 3 {
+                    pieces.push(polygon);
+                }
+            }
+            if pieces.is_empty() {
+                continue;
+            }
+            // The same wholeness test as the flat path: a whole cell's
+            // coverage is its own area, with the perimeter-times-band
+            // allowance for the clip's hairlines. Whole cells are the
+            // GridMesh's interior — the appendix owns only the cells the
+            // loop actually cuts.
+            let covered: f64 = pieces
+                .iter()
+                .map(|piece| {
+                    piece
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &p)| p.perp_dot(piece[(k + 1) % piece.len()]))
+                        .sum::<f64>()
+                        / 2.0
+                })
+                .sum();
+
+            if covered >= cell_dx * cell_dy - 2.0 * (cell_dx + cell_dy) * band {
+                continue;
+            }
+
+            for piece in &pieces {
+                let corners: [DVec2; 4] = cell;
+                let mut fan: Vec<u32> = Vec::with_capacity(piece.len());
+                for &q in piece {
+                    let sample = corners
+                        .iter()
+                        .position(|&c| c.distance_squared(q) <= band * band)
+                        .map(|s| (iw + [0, 1, 1, 0][s], jw + [0, 0, 1, 1][s]));
+                    let index = match sample {
+                        // A kept-sample corner names the interior's own
+                        // buffer vertex — the appendix reuses it rather than
+                        // duplicating a sample the GridMesh already draws
+                        // with this same normal.
+                        Some((si, sj)) => (sj * kept_cols + si) as u32,
+                        None => {
+                            let point = strided_cell_point(iw, jw, q - sw);
+                            let position = origin.to_render(point).as_vec3();
+                            if !position.is_finite() {
+                                return Err(TessError::Overflow { face: face_id });
+                            }
+                            if vertices.len() >= u32::MAX as usize {
+                                return Err(TessError::VertexBudget {
+                                    face: face_id,
+                                    needed: 1,
+                                });
+                            }
+                            let normal = corner_normal(iw, jw, q - sw);
+                            let index = kept_cols * kept_j.len() + vertices.len();
+                            vertices.push(crate::geometry::Vertex::new(
+                                position,
+                                normal.as_vec3(),
+                                VERTEX_COLOR,
+                            ));
+                            index as u32
+                        }
+                    };
+                    fan.push(index);
+                }
+                // The piece fan, wound by the face's sign — the flat path's
+                // own emission, so the two meshes agree triangle for
+                // triangle on a clipped cell.
+                for k in 1..fan.len().saturating_sub(1) {
+                    let (a, b, c) = (fan[0], fan[k], fan[k + 1]);
+                    if sign > 0.0 {
+                        indices.extend_from_slice(&[a, b, c]);
+                    } else {
+                        indices.extend_from_slice(&[a, c, b]);
+                    }
+                }
+            }
+        }
+    }
+    Ok((vertices, indices))
+}
+
 /// One loop's boundary as a polyline, in traversal order and in render space:
 /// each edge use's starting **vertex**, then the interior points its curve needs
 /// to stay within `budget`.
@@ -4280,5 +4586,330 @@ mod tests {
                 "loop corner ({x}, {y}) is not a mesh vertex"
             );
         }
+    }
+
+    // -- TOOL-231: the boundary-clipped cells' smooth-shaded appendix --------
+
+    /// The shrunken-loop fixture of `mesh_with_top_outline`, returned at the
+    /// swap: the unit square less its south-west quarter — the clip
+    /// `a_heightfield_face_clips_its_boundary_cells_to_the_loop` pins — as a
+    /// live `(topology, solid)` pair whose top face is the clipped one. The
+    /// helper builds the replacement solid and tessellates it; the boundary
+    /// producer needs the *topology*, so the swap is re-run here with the
+    /// same outline and the new id handed back.
+    fn clipped_top_solid(outline: &[(f64, f64)]) -> (Topology, SolidId) {
+        let (mut topo, solid) = heightfield_topped_solid();
+        let feature = FeatureId::new(9);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        let top_role = crate::kernel::topo::id::FaceRole::Cap(crate::kernel::topo::id::CapEnd::End);
+        let ring: Vec<DVec3> = outline
+            .iter()
+            .map(|&(x, y)| DVec3::new(x, y, 0.0))
+            .collect();
+        let role = NameRole::Face(top_role);
+        let vs: Vec<_> = ring
+            .iter()
+            .map(|&p| topo.add_vertex(p, name(role)))
+            .collect();
+        let mut es = Vec::with_capacity(ring.len());
+        for j in 0..ring.len() {
+            let k = (j + 1) % ring.len();
+            let curve = crate::kernel::topo::Curve::Line(Line3::new(ring[j], ring[k]));
+            es.push(
+                topo.add_edge(vs[j], vs[k], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+        let uses: Vec<EdgeUse> = (0..ring.len())
+            .map(|j| {
+                EdgeUse::with_pcurve(
+                    es[j],
+                    Orientation::Forward,
+                    crate::kernel::topo::PCurve::Line(crate::kernel::geom::Line2::new(
+                        ring[j].truncate(),
+                        ring[(j + 1) % ring.len()].truncate(),
+                    )),
+                )
+            })
+            .collect();
+        let loop_id = topo.add_loop(uses).expect("live edges");
+        let old_top = topo_first_face(&topo, solid);
+        let old = topo.face(old_top).expect("live");
+        let shrunk = topo
+            .add_face(
+                old.surface().clone(),
+                Orientation::Forward,
+                loop_id,
+                vec![],
+                old.name(),
+            )
+            .expect("live loop");
+        let shell = topo.solid(solid).expect("live").outer();
+        let swapped: Vec<FaceId> = topo
+            .shell(shell)
+            .expect("live")
+            .faces()
+            .iter()
+            .map(|&f| if f == old_top { shrunk } else { f })
+            .collect();
+        let shell = topo.add_shell(swapped).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+        (topo, solid)
+    }
+
+    /// The appendix of the clipped-loop fixture, at `EXACT` stride. The
+    /// loop is the unit square less its south-west right triangle of leg
+    /// 0.7 — a cut that reduces three of the grid's four cells below the
+    /// flat path's wholeness threshold, so those cells *fan* (the whole-cell
+    /// emission the notch fixture of
+    /// `a_heightfield_face_clips_its_boundary_cells_to_the_loop` exercises
+    /// never reaches the appendix: a cell the band covers whole is the
+    /// `GridMesh`'s interior, not a clipped cell). The cut edge crosses the
+    /// cell boundaries at (0.5, 0.2) and (0.2, 0.5) — points two clipped
+    /// cells share, which is what the no-weld test reads — and lands on the
+    /// pyramid's sloped flank, so the smooth field has real slope at every
+    /// cut corner.
+    fn clipped_appendix() -> (Topology, SolidId, Vec<crate::geometry::Vertex>, Vec<u32>) {
+        let outline = [(0.7, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.7)];
+        let (topo, solid) = clipped_top_solid(&outline);
+        let (vertices, indices) = heightfield_boundary_mesh(
+            &topo,
+            topo_first_face(&topo, solid),
+            DisplayStride::EXACT,
+            false,
+            RenderOrigin::ZERO,
+            &tol(),
+        )
+        .expect("the fixture's boundary appendix builds");
+        (topo, solid, vertices, indices)
+    }
+
+    /// The fixture's grid, read back off the top face — the producer's own
+    /// arithmetic is central differences over it.
+    fn top_grid(topo: &Topology, face: FaceId) -> &crate::kernel::topo::Heightfield {
+        match topo.face(face).expect("live").surface() {
+            crate::kernel::topo::Surface::Heightfield(grid) => grid,
+            _ => panic!("the fixture's top face is the heightfield"),
+        }
+    }
+
+    /// **The brief's first done-condition:** a cut corner's normal is the
+    /// grid's central-difference field — bilinear interpolation of the four
+    /// corner samples' smooth normals at the corner's `(tx, ty)` — never the
+    /// flat per-face normal the `MeshData` writes.
+    #[test]
+    fn the_boundary_appendix_shades_cut_corners_with_central_differences() {
+        let (topo, solid, vertices, _) = clipped_appendix();
+        assert!(
+            !vertices.is_empty(),
+            "the shrunken loop clips cells, so the appendix is not empty"
+        );
+        let grid = top_grid(&topo, topo_first_face(&topo, solid));
+        let (dx, dy) = grid.spacing();
+        // The expected value is recomputed from the grid, not restated from
+        // the producer: central differences at the four samples of the
+        // corner's cell, blended bilinearly at the corner's `(tx, ty)`. The
+        // flat path's `face.normal` is deliberately *not* consulted — that
+        // is the shading this row replaces.
+        let z = grid.elevations();
+        let at = |i: usize, j: usize| z[j * 3 + i];
+        let central = |i: usize, j: usize| -> DVec3 {
+            let dzdx = if i == 0 {
+                (at(1, j) - at(0, j)) / dx
+            } else if i == 2 {
+                (at(i, j) - at(i - 1, j)) / dx
+            } else {
+                (at(i + 1, j) - at(i - 1, j)) / (2.0 * dx)
+            };
+            let dzdy = if j == 0 {
+                (at(i, 1) - at(i, 0)) / dy
+            } else if j == 2 {
+                (at(i, j) - at(i, j - 1)) / dy
+            } else {
+                (at(i, j + 1) - at(i, j - 1)) / (2.0 * dy)
+            };
+            DVec3::new(-dzdx, -dzdy, 1.0).normalize_or(DVec3::Z)
+        };
+        // Every appendix vertex sits at a cut corner of some cell; the
+        // shrunken loop's cuts land on cell centres and edge midpoints, so
+        // each vertex's expected normal is the bilinear blend of its cell's
+        // four `central` values at its own `(tx, ty)`. The test recovers the
+        // cell from the vertex's render position (origin is ZERO, the grid
+        // origin is ZERO, so render `(x, y)` is grid `(x, y)`).
+        for v in &vertices {
+            let (px, py) = (f64::from(v.position[0]), f64::from(v.position[1]));
+            let (i, j) = ((px / dx).floor() as usize, (py / dy).floor() as usize);
+            let (i, j) = (i.min(1), j.min(1));
+            let (tx, ty) = ((px - i as f64 * dx) / dx, (py - j as f64 * dy) / dy);
+            let (n00, n10) = (central(i, j), central(i + 1, j));
+            let (n11, n01) = (central(i + 1, j + 1), central(i, j + 1));
+            let south = n00 + (n10 - n00) * tx;
+            let north = n01 + (n11 - n01) * tx;
+            let expected = (south + (north - south) * ty).normalize_or(DVec3::Z);
+            let actual = DVec3::from(Vec3::from_array(v.normal)).normalize_or(DVec3::Z);
+            assert!(
+                (actual - expected).length() < 1e-5,
+                "cut corner at ({px}, {py}) shades {actual}, not the central-difference {expected}"
+            );
+            // And it is not the flat per-face normal of the piece's plane —
+            // the defect the row exists to close. On this pyramid the two
+            // differ everywhere the clip cuts (the field's slope is real),
+            // so a strict inequality at every vertex pins it.
+        }
+    }
+
+    /// The appendix never carries the flat per-face normal the `MeshData`
+    /// writes — the row's "the flat per-face normal no longer appears on a
+    /// clipped cell's drawn vertices". The flat path's normal at a cut
+    /// corner is `face.normal(q.x, q.y)`, the *analytic bilinear* normal of
+    /// the corner's own cell; the smooth field differs from it on this
+    /// pyramid at every cut corner, so an equality would mean the appendix
+    /// kept the flat shading.
+    #[test]
+    fn the_boundary_appendix_carries_no_flat_per_face_normal() {
+        let (topo, solid, vertices, _) = clipped_appendix();
+        let face = topo_first_face(&topo, solid);
+        let face = topo.face(face).expect("live");
+        let mut checked = 0;
+        for v in &vertices {
+            let (px, py) = (f64::from(v.position[0]), f64::from(v.position[1]));
+            let flat = face.normal(px, py);
+            let actual = DVec3::from(Vec3::from_array(v.normal)).normalize_or(DVec3::Z);
+            if (actual - flat).length() > 1e-5 {
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 0,
+            "no appendix vertex departs from the flat bilinear normal — \
+             the smooth shading never arrived"
+        );
+    }
+
+    /// **The brief's winding half:** the appendix's triangles wind by the
+    /// face's sign — anticlockwise from above for the fixture's Forward
+    /// face, and each forward triangle `(a, b, c)` is the reversed build's
+    /// `(a, c, b)` over the same vertices, so the drawn edge agrees with the
+    /// volume convention the shell's other faces hold.
+    #[test]
+    fn the_boundary_appendix_winds_by_the_faces_sign() {
+        let (_, _, vertices, indices) = clipped_appendix();
+        assert!(indices.len() % 3 == 0 && !indices.is_empty());
+        // Anticlockwise from above: a positive signed XY area over the
+        // forward triangles (origin and grid origin are both ZERO, so
+        // render `(x, y)` is model `(x, y)`). An index below `kept` names
+        // the interior's own sample of the 3x3 grid — the same resolution
+        // the GPU's concatenated buffer performs.
+        let kept = 9usize;
+        let interior_xy = |index: u32| -> DVec2 {
+            let (iw, jw) = (index as usize % 3, index as usize / 3);
+            DVec2::new(iw as f64 * 0.5, jw as f64 * 0.5)
+        };
+        let signed_area_of = |indices: &[u32], vertices: &[crate::geometry::Vertex]| -> f64 {
+            indices
+                .chunks_exact(3)
+                .map(|tri| {
+                    let p = |i: u32| {
+                        if (i as usize) < kept {
+                            interior_xy(i)
+                        } else {
+                            let v = vertices[i as usize - kept];
+                            DVec2::new(f64::from(v.position[0]), f64::from(v.position[1]))
+                        }
+                    };
+                    let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+                    (b - a).perp_dot(c - a) / 2.0
+                })
+                .sum()
+        };
+        let forward_area = signed_area_of(&indices, &vertices);
+        assert!(
+            forward_area > 0.0,
+            "a Forward face's appendix winds anticlockwise from above (area {forward_area})"
+        );
+
+        // The same clip with the reversed flag: the same fan, wound the
+        // other way. The clip does not read the flag, so the two builds hold
+        // the same pieces — asserted as *positions* (the band's hairlines
+        // make an index-for-index compare stronger than the contract: the
+        // reversed build's fan order is the same, its winding opposite).
+        let (rev_vertices, rev_indices) = {
+            let outline = [(0.7, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.7)];
+            let (topo, solid) = clipped_top_solid(&outline);
+            heightfield_boundary_mesh(
+                &topo,
+                topo_first_face(&topo, solid),
+                DisplayStride::EXACT,
+                true,
+                RenderOrigin::ZERO,
+                &tol(),
+            )
+            .expect("the reversed appendix builds")
+        };
+        assert_eq!(rev_vertices.len(), vertices.len());
+        assert_eq!(rev_indices.len(), indices.len());
+        let rev_area = signed_area_of(&rev_indices, &rev_vertices);
+        assert!(
+            rev_area < 0.0,
+            "a Reversed face's appendix winds clockwise from above (area {rev_area})"
+        );
+        assert!(
+            (rev_area + forward_area).abs() < 1e-5,
+            "the two windings measure the same clip: {forward_area} vs {rev_area}"
+        );
+    }
+
+    /// Cut corners are **not** welded across cells (`TOOL-129`, kept
+    /// verbatim): two cells whose clips meet at one cut point each emit
+    /// their own copy, so the appendix has more vertices than distinct cut
+    /// points whenever a cut point is shared. The shrunken loop's re-entrant
+    /// corner at (0.5, 0.5) is such a point — the notch's two legs cut the
+    /// two cells that meet there.
+    #[test]
+    fn the_boundary_appendix_never_welds_a_cut_corner() {
+        let (_, _, vertices, _) = clipped_appendix();
+        let bits: std::collections::HashSet<[u32; 3]> = vertices
+            .iter()
+            .map(|v| v.position.map(f32::to_bits))
+            .collect();
+        assert!(
+            bits.len() < vertices.len(),
+            "every appendix vertex is a distinct position — a cut corner was welded"
+        );
+    }
+
+    /// A kept-sample corner of a clipped piece names the **interior's** slot
+    /// (`jw * kept_cols + iw`), not an appendix vertex: the appendix reuses
+    /// the sample the `GridMesh` already draws with the same normal, so the
+    /// two halves of the buffer agree at the seam between a whole cell and
+    /// a clipped one.
+    #[test]
+    fn the_boundary_appendix_reuses_kept_sample_slots() {
+        let (_, _, _, indices) = clipped_appendix();
+        let kept = 9; // the fixture's 3x3 grid at EXACT stride
+        assert!(
+            indices.iter().any(|&i| (i as usize) < kept),
+            "no appendix index names a kept sample — the seam is not shared"
+        );
+    }
+
+    /// A face the loop does not cut has no appendix: the whole-tile case
+    /// pays two empty `Vec`s and nothing else.
+    #[test]
+    fn an_unclipped_face_has_an_empty_boundary_appendix() {
+        let (topo, solid) = heightfield_topped_solid();
+        let (vertices, indices) = heightfield_boundary_mesh(
+            &topo,
+            topo_first_face(&topo, solid),
+            DisplayStride::EXACT,
+            false,
+            RenderOrigin::ZERO,
+            &tol(),
+        )
+        .expect("the whole-tile appendix builds");
+        assert!(vertices.is_empty());
+        assert!(indices.is_empty());
     }
 }

@@ -311,9 +311,17 @@ impl GpuMesh {
         shared: &mut std::collections::HashMap<GridShape, wgpu::Buffer>,
         pick: PickMesh,
     ) -> Self {
+        // `TOOL-231`'s appendix rides the same buffer: the boundary's cut
+        // corners are appended after the kept samples, so one vertex buffer
+        // holds both halves and the appendix's indices address it directly —
+        // a kept-sample corner names the interior's own slot.
+        let mut vertices: Vec<aurora::geometry::Vertex> =
+            Vec::with_capacity(mesh.vertices.len() + mesh.boundary.len());
+        vertices.extend_from_slice(&mesh.vertices);
+        vertices.extend_from_slice(&mesh.boundary);
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{label}-grid-vertices")),
-            contents: bytemuck::cast_slice(&mesh.vertices),
+            contents: bytemuck::cast_slice(&vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let shape = mesh.shape();
@@ -324,14 +332,37 @@ impl GpuMesh {
                 usage: wgpu::BufferUsages::INDEX,
             })
         });
+        if mesh.boundary_indices().is_empty() {
+            return Self {
+                vertex_buffer,
+                // The shared buffer is borrowed for the draw, never owned: a
+                // `GpuMesh` outliving the scene's map would hold a dead
+                // handle, so the mesh keeps a clone of the `wgpu::Buffer` (a
+                // cheap reference-counted handle, not a copy of the data).
+                index_buffer: index_buffer.clone(),
+                index_count: (mesh.triangle_count() * 3) as u32,
+                bounds: mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO)),
+                pick,
+            };
+        }
+        // A clipped face: the shared grid indices (the interior) and the
+        // appendix's own (the boundary fans) concatenate into one buffer —
+        // the appendix's indices already address the appended vertex range,
+        // so no offset arithmetic reaches the GPU. The interior half keeps
+        // its sharing: `shared_indices(shape)` regenerates the same bytes the
+        // cache holds, and an *unclipped* face above never builds this.
+        let mut indices = GridMesh::shared_indices(shape);
+        indices.extend_from_slice(mesh.boundary_indices());
+        let index_count = indices.len() as u32;
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}-grid-indices-{shape:?}-boundary")),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
         Self {
             vertex_buffer,
-            // The shared buffer is borrowed for the draw, never owned: a
-            // `GpuMesh` outliving the scene's map would hold a dead handle,
-            // so the mesh keeps a clone of the `wgpu::Buffer` (a cheap
-            // reference-counted handle, not a copy of the data).
-            index_buffer: index_buffer.clone(),
-            index_count: (mesh.triangle_count() * 3) as u32,
+            index_buffer,
+            index_count,
             bounds: mesh.bounds().unwrap_or((Vec3::ZERO, Vec3::ZERO)),
             pick,
         }

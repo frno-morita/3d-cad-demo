@@ -3138,6 +3138,45 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       not edited. Suite: 2031 tests pass across all four `check:core` legs;
       `svelte-check` clean.
 
+- [x] `TOOL-231` — a heightfield face's boundary-clipped cells shade smooth
+      with the interior. **Done 2026-08-15**
+      (`nightglow.20260815-150058-d0c`). TOOL-147's `GridMesh` drew the kept
+      interior smooth but the cells the loop clips still shaded flat — the
+      object no longer draws the flat `MeshData`, so the terrain's edge read
+      flat against its smooth interior. The fix is the brief's first option:
+      `GridMesh` grows a `boundary` appendix — the clipped cells' cut
+      corners appended after the kept samples in the same vertex buffer,
+      with their own explicit index run — and a new public producer
+      `kernel::tess::heightfield_boundary_mesh` re-runs
+      `append_heightfield_face`'s exact clip walk (same ring read, same f32
+      triangulation round trip, same per-cell clip and fan) emitting each
+      piece fan with the grid's central-difference field at every corner:
+      the sample value at a kept-sample corner (whose index names the
+      interior's own slot, so the seam between a whole cell and a clipped
+      one shares a vertex), the bilinear blend of the cell's four samples'
+      smooth normals at a cut corner. The normals helper itself
+      (`grid_smooth_normal`) is *duplicated* in `tess.rs` rather than
+      imported: `geometry/` reads the kernel but `kernel/` cannot read a
+      `geometry/` private, and the one public normal type the kernel
+      exports is the *flat* bilinear normal this row exists to replace —
+      the four-line duplication is documented at both sites as the drift
+      the comments name. `GpuMesh::upload_grid` (crate-wasm, the GPU half
+      the brief's pure files cannot touch) appends the boundary vertices
+      after the kept samples in one buffer and concatenates the appendix's
+      indices after the shared shape's, so an unclipped face keeps the
+      shared index buffer exactly and a clipped one pays one per-mesh index
+      buffer only. TOOL-129's contract is kept verbatim: cut corners are
+      never welded across cells (a shared cut point emits one copy per
+      cell), the pick and the exact volume still read the flat `MeshData`,
+      and `MeshData`'s flat contract is untouched. Tests: cut-corner
+      normals recompute as central differences blended at the corner's
+      `(tx, ty)`; no appendix vertex carries the flat bilinear normal; the
+      appendix winds anticlockwise for a Forward face and the reversed
+      build measures the same clip opposite-signed; a shared cut point
+      emits two copies; a kept-sample corner names an interior slot; an
+      unclipped face's appendix is empty. Suite: 2025 tests pass,
+      2 ignored; all four `check:core` legs green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

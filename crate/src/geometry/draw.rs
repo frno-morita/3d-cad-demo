@@ -339,27 +339,36 @@ fn solid_heightfield_grid(
     topology: &Topology,
     solid: SolidId,
 ) -> Option<&crate::kernel::topo::Heightfield> {
-    solid_heightfield_face(topology, solid).map(|(grid, _)| grid)
+    solid_heightfield_face(topology, solid).map(|(grid, _, _)| grid)
 }
 
-/// The heightfield carrier **and its face's orientation** (`TOOL-182`): the
-/// upload's pick copy needs the face's `flipped` flag so its winding agrees
-/// with the mesh the upload draws — [`solid_heightfield_grid`] keeps its
+/// The heightfield carrier, its face's id **and its orientation**
+/// (`TOOL-182`; the id since `TOOL-231`): the upload's pick copy needs the
+/// face's `flipped` flag so its winding agrees with the mesh the upload
+/// draws, and the display [`GridMesh`] needs the `FaceId` to emit the
+/// boundary-clipped cells' smooth-shaded appendix — the clip walk lives
+/// against the face, not the grid. [`solid_heightfield_grid`] keeps its
 /// grid-only answer for the callers (the outline producers, the stride
-/// walk) that never wind a triangle.
+/// walk) that never wind a triangle or clip a cell.
 fn solid_heightfield_face(
     topology: &Topology,
     solid: SolidId,
-) -> Option<(&crate::kernel::topo::Heightfield, bool)> {
+) -> Option<(
+    &crate::kernel::topo::Heightfield,
+    crate::kernel::topo::FaceId,
+    bool,
+)> {
     topology
         .solid(solid)
         .map(|solid| solid.outer())
         .and_then(|shell| topology.shell(shell))
         .and_then(|shell| {
-            shell.faces().iter().find_map(|&face| {
-                let face = topology.face(face)?;
+            shell.faces().iter().find_map(|&face_id| {
+                let face = topology.face(face_id)?;
                 match face.surface() {
-                    Surface::Heightfield(grid) => Some((grid, face.orientation().is_reversed())),
+                    Surface::Heightfield(grid) => {
+                        Some((grid, face_id, face.orientation().is_reversed()))
+                    }
                     _ => None,
                 }
             })
@@ -1100,9 +1109,15 @@ impl MeshQueue {
                 continue;
             };
             let (grid_mesh, pick_mesh) = match solid_heightfield_face(topology, entry.solid) {
-                Some((grid, flipped)) => {
-                    let grid_mesh =
-                        crate::geometry::heightfield_grid_mesh(grid, pending.stride, false, origin);
+                Some((grid, face, flipped)) => {
+                    let grid_mesh = crate::geometry::heightfield_grid_mesh(
+                        topology,
+                        face,
+                        pending.stride,
+                        false,
+                        origin,
+                        tol,
+                    );
                     let pick = stride_pick_mesh(grid, pending.stride, flipped, origin);
                     (Some(grid_mesh), pick)
                 }
@@ -1287,7 +1302,7 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         // per solid per frame. A heightfield-topped solid has exactly one
         // (`validate.rs` caps the carrier at one face), so the first is the
         // grid the display mesh coarsens.
-        let Some((grid, flipped)) = solid_heightfield_face(topology, entry.solid) else {
+        let Some((grid, face, flipped)) = solid_heightfield_face(topology, entry.solid) else {
             continue;
         };
 
@@ -1372,10 +1387,11 @@ pub fn sync_stride_meshes<M: DrawableMesh>(
         // `TOOL-147`: the smooth-shaded display mesh the object re-points at.
         // `grid` is the same carrier the stride was chosen from, and `chosen`
         // is the walk it re-tessellated at — so the [`GridMesh`] is the same
-        // walk's samples, one vertex each. The flat `mesh` is built only to
-        // keep the [`TessCache`] key warm for the exact volume.
+        // walk's samples, one vertex each, plus `TOOL-231`'s boundary
+        // appendix of the cells the loop clips. The flat `mesh` is built only
+        // to keep the [`TessCache`] key warm for the exact volume.
         let grid_mesh = Some(crate::geometry::heightfield_grid_mesh(
-            grid, chosen, false, origin,
+            topology, face, chosen, false, origin, tol,
         ));
         // `TOOL-182`: and the retained pick copy is the same walk's — the
         // re-stride replaces both halves of what the object draws and what
@@ -1527,7 +1543,7 @@ pub fn sync_objects<M: DrawableMesh>(
                 // mesh the pick reads. `None` for a solid with no heightfield,
                 // which is the box case.
                 let (grid_mesh, pick_mesh) = match solid_heightfield_face(topology, entry.solid) {
-                    Some((grid, flipped)) => {
+                    Some((grid, face, flipped)) => {
                         // `TOOL-182`: the pick copy the upload retains is the
                         // **strided walk**, not the flat mesh — the uploaded
                         // mesh's own geometry, at `24·V + 12·T` over the kept
@@ -1536,10 +1552,12 @@ pub fn sync_objects<M: DrawableMesh>(
                         // in the same statement as the [`GridMesh`], so the
                         // retained pick and the uploaded buffer are one walk.
                         let grid_mesh = crate::geometry::heightfield_grid_mesh(
-                            grid,
+                            topology,
+                            face,
                             entry.stride,
                             false,
                             origin,
+                            tol,
                         );
                         let pick = stride_pick_mesh(grid, entry.stride, flipped, origin);
                         (Some(grid_mesh), pick)
