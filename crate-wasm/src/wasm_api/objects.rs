@@ -1095,6 +1095,34 @@ pub(super) fn import_terrain_core(
         })
     };
 
+    // TOOL-213's backstop, for the route that can never name a stride: the
+    // `importDem` export imports at full-resolution defaults, and the
+    // command-line flow's own guard only prices the whole-grid answer — a
+    // window placed by corners or `Window=` lands here unpriced. So the core
+    // refuses what no display stride can admit: past the ceiling with no
+    // decimation left to name, the import cannot succeed, it can only be
+    // killed by the tab after the bytes are gone — and it refuses BEFORE the
+    // heightfields exist, which is the guard's whole point. Under the
+    // ceiling the D88 policy below stands exactly as written: the record
+    // warns, the import succeeds.
+    {
+        let retained = aurora::persist::estimate_retained_import(kept.0, kept.1);
+        if retained.retained_bytes > aurora::persist::RETAINED_IMPORT_CEILING_BYTES
+            && aurora::persist::stride_under_retained_ceiling(kept.0, kept.1).is_none()
+        {
+            return Err(format!(
+                "this terrain would retain ~{} — grid, display and pick meshes, \
+                 bounds cache and undo records — past the {} ceiling the WASM tab \
+                 holds (~4 GB; the measured 8192² tile is 5.7 GB at display \
+                 stride 8 and ~16 GB at full resolution), and no decimation \
+                 stride brings it under. Import a window of it instead, or \
+                 import it tiled (Tile=)",
+                format_bytes(retained.retained_bytes),
+                format_bytes(aurora::persist::RETAINED_IMPORT_CEILING_BYTES),
+            ));
+        }
+    }
+
     // 5. The nodata fill, declared or defaulted — never silent either way:
     //    the record carries the count and the elevation.
     let fill = import.fill.unwrap_or(NodataFill::Constant(0.0));
@@ -1247,11 +1275,19 @@ fn kept_bytes_at_stride(cols: usize, rows: usize, n: usize) -> u64 {
     c.saturating_mul(r).saturating_mul(8)
 }
 
-/// A byte count as the policy's sentences say it: `64 MB`. Mebibytes, as the
-/// estimate's own `8` is a power of two — the threshold and the grid sizes
-/// are both binary, so the words match the arithmetic without a rounding.
-fn format_bytes(bytes: u64) -> String {
-    format!("{} MB", bytes / (1024 * 1024))
+/// A byte count as the policy's sentences say it: `64 MB`, `3 GB`.
+/// Mebibytes, as the estimate's own `8` is a power of two — the threshold
+/// and the grid sizes are both binary, so the words match the arithmetic
+/// without a rounding. `pub(super)` since `TOOL-213`: the `ImportTerrain`
+/// command's prompt and refusal compose over the same estimates, and one
+/// wording keeps the two doors' sentences identical.
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{} GB", bytes / GIB)
+    } else {
+        format!("{} MB", bytes / (1024 * 1024))
+    }
 }
 
 /// `surface` with every elevation moved by `z_shift` — the datum offset and

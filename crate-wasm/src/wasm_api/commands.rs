@@ -98,7 +98,7 @@ use aurora::persist::NodataFill;
 
 use super::app::{App, Aurora};
 use super::mirrors::{PromptKey, PromptState};
-use super::objects::{TerrainImport, TerrainOutcome};
+use super::objects::{format_bytes, TerrainImport, TerrainOutcome};
 use super::pointer::SelectOp;
 
 use glam::DVec3;
@@ -189,6 +189,11 @@ struct TerrainScratch {
     ne: (f64, f64),
     /// The full-resolution sample counts, for the stride question's message.
     dims: (usize, usize),
+    /// The file's own cell size in metres (`TOOL-213`): the prompt states it
+    /// so the full-resolution cost the guard names reads against the grid's
+    /// own postings, and the decimated cell (`n × cell`) is what a typed
+    /// `Stride=n` buys.
+    cell: f64,
     /// The CRS name the sidecar declared, when it declared one — read at the
     /// door so the prompt can say what the file claims to be.
     crs: Option<String>,
@@ -2197,9 +2202,9 @@ impl App {
             scratch
                 .borrow()
                 .as_ref()
-                .map(|held| (held.sw, held.ne, held.dims, held.crs.clone()))
+                .map(|held| (held.sw, held.ne, held.dims, held.cell, held.crs.clone()))
         });
-        let Some((sw, ne, dims, crs)) = held else {
+        let Some((sw, ne, dims, cell, crs)) = held else {
             // The export that delivers the bytes runs first; reaching the
             // command without them is a programming error, not user input.
             log::error!("aurora: ImportTerrain started with no DEM bytes held");
@@ -2215,8 +2220,32 @@ impl App {
             Some(crs) => format!(", CRS {crs}"),
             None => ", no CRS declared".to_owned(),
         };
+        // TOOL-213's cost, said before the user answers anything: the file's
+        // own cell size, and what full resolution retains. The typed-answer
+        // guard refuses a `Stride=` whose retained set passes the ceiling —
+        // the prompt states the number so that refusal is advice seen
+        // coming, not a wall discovered after the fact. The window the user
+        // is about to place can only shrink the kept grid, so the whole-grid
+        // figure is the honest upper bound to state here.
+        let estimate = aurora::persist::estimate_retained_import(dims.0, dims.1);
+        let cost_said = match estimate.stride_to_fit {
+            Some(n) => format!(
+                "; at {cell} m cells the whole grid retains ~{} — past the {} ceiling, \
+                 so `Stride={n}` (~{} kept) is the least decimation admitted",
+                format_bytes(estimate.retained_bytes),
+                format_bytes(aurora::persist::RETAINED_IMPORT_CEILING_BYTES),
+                format_bytes(aurora::persist::retained_import_bytes(
+                    dims.0.div_ceil(n),
+                    dims.1.div_ceil(n)
+                )),
+            ),
+            None => format!(
+                "; at {cell} m cells the whole grid retains ~{}",
+                format_bytes(estimate.retained_bytes),
+            ),
+        };
         let message = format!(
-            "the grid covers ({:.1}, {:.1}) to ({:.1}, {:.1}) at {} × {} samples{crs_said} — \
+            "the grid covers ({:.1}, {:.1}) to ({:.1}, {:.1}) at {} × {} samples{crs_said}{cost_said} — \
              {ALL} imports it whole{}",
             sw.0,
             sw.1,
@@ -2325,6 +2354,50 @@ impl App {
                     glam::DVec2::new(a.x.max(b.x), a.y.max(b.y)),
                 )
             });
+        }
+        // TOOL-213's memory guard, on the typed-answer path where a stride
+        // can be named: the retained set of the *answered* window at the
+        // *answered* stride, estimated before a mesh exists, and refused —
+        // with the measured numbers and the `Stride=` that fits — when it
+        // passes the ceiling. This is the D88 amendment the row's brief
+        // states: past the ceiling the import cannot succeed, it can only be
+        // killed by the tab after the bytes are gone, so the refusal here is
+        // the advice seen coming that the prompt already priced.
+        //
+        // Windowed imports skip the estimate when the user placed corners or
+        // typed `Window=`: the kept shape then depends on the scan's own
+        // window resolution, and pricing it here would duplicate
+        // `plan_scan`'s arithmetic for the one case already shrunk by
+        // intent. The whole-grid `All` answer is the trap the guard exists
+        // for — it is the answer whose kept shape is the file's own.
+        if import.window.is_none() && held.corners.len() < 2 {
+            let (cols, rows) = held.dims;
+            let kept = import
+                .stride
+                .map_or((cols, rows), |n| (cols.div_ceil(n), rows.div_ceil(n)));
+            let estimate = aurora::persist::estimate_retained_import(kept.0, kept.1);
+            if estimate.retained_bytes > aurora::persist::RETAINED_IMPORT_CEILING_BYTES {
+                self.session.finish();
+                TERRAIN_SCRATCH.with(|scratch| *scratch.borrow_mut() = None);
+                let advice = match estimate.stride_to_fit {
+                    Some(n) => format!(
+                        "; `Stride={n}` keeps the import at ~{}",
+                        format_bytes(aurora::persist::retained_import_bytes(
+                            kept.0.div_ceil(n),
+                            kept.1.div_ceil(n)
+                        ))
+                    ),
+                    None => String::new(),
+                };
+                return Some(format!(
+                    "this import would retain ~{} — grid, display and pick meshes, \
+                     bounds cache and undo records — past the {} ceiling the WASM tab \
+                     holds (~4 GB; the measured 8192² tile is 5.7 GB at display \
+                     stride 8 and ~16 GB at full resolution){advice}",
+                    format_bytes(estimate.retained_bytes),
+                    format_bytes(aurora::persist::RETAINED_IMPORT_CEILING_BYTES),
+                ));
+            }
         }
         let result = self.import_terrain(&held.bytes, &import);
         self.session.finish();
@@ -2855,6 +2928,7 @@ impl Aurora {
                 sw: (sw.x, sw.y),
                 ne: (ne.x, ne.y),
                 dims: header.dimensions(),
+                cell: header.cell_size(),
                 crs: None,
                 corners: Vec::new(),
             });

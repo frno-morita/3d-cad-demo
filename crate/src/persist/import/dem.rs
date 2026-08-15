@@ -185,6 +185,52 @@ pub const MODEL_DOMAIN_HALF_EXTENT: f64 = 1e4;
 /// no revisiting — only its caller changes.
 pub const SIZE_WARNING_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The **retained-set** estimate past which an `ImportTerrain` run **refuses**
+/// rather than warns: **3 GiB** (task `TOOL-213`).
+///
+/// The ceiling is computed on what an import *keeps*, not on the grid alone
+/// — the grid is the small term. [`retained_import_bytes`] prices the kept
+/// samples' whole retention: the elevation grid **plus ~2 undo records**
+/// (one `History` push per command, the import's own and the next, each a
+/// grid clone — D88 measured 32.0 MB resident per push of a 2048² import,
+/// `pnpm perf:core:history`), the **f32 display meshes plus the retained f64
+/// `PickMesh`** the upload keeps (the flat shell `MeshData` at `36·V + 12·T`
+/// and its smooth-shaded `GridMesh` sibling at the same charge, plus the
+/// pick copy at `24·V + 12·T` — `PickMesh`'s own arithmetic), and the
+/// **`PickBoundsCache`** (48 B per retained triangle,
+/// [`crate::pick::pick_bounds_sync_charge`], charged only under
+/// [`crate::pick::PICK_BOUNDS_TRIANGLE_BUDGET`] — past TOOL-208's cap the
+/// cache builds nothing, so it costs nothing).
+///
+/// Where the number comes from. TOOL-176 measured the trap this ceiling
+/// stands against: the 8192² Stockholm grid retains **5.7 GB at display
+/// stride 8** and would retain **~16 GB at stride 1** (the brief's pinned
+/// formula: f32 meshes 8.6 GB + f64 `PickMesh` 8.1 GB over 134M triangles),
+/// against the browser's ~4 GB WASM address space — the stride-1 figure is
+/// a formula number because the probe machine OOM'd (exit 143) trying to
+/// measure it. The estimate deliberately prices the **stride-1** display set
+/// rather than the strided one the camera would later choose: the
+/// typed-answer guard answers before any display stride exists, and an
+/// import admitted on the camera's mercy is an import whose refusal the
+/// user never saw. 3 GiB is one tab-wall (~4 GB) minus the document, the
+/// GPU-uncached chrome and everything else the address space already holds
+/// — so a single import's retained set fits beside a working document, and
+/// two such imports warn at the second's own estimate rather than at the
+/// tab's kill.
+///
+/// **The D88 amendment, stated.** D88 accepted the cost and made
+/// [`SIZE_WARNING_THRESHOLD_BYTES`] a warning that never refuses; this row
+/// refuses, because the cost it prices is not the one D88 weighed. D88
+/// priced the codec and the per-undo snapshot cost of an import *that fits*;
+/// the retained set this ceiling gates is past the WASM address space
+/// itself, so the import cannot succeed — it can only be killed by the tab
+/// after the bytes are gone. A refusal that names the measured numbers and
+/// the `Stride=` that fits *is* the advice, seen coming. Per-import, not
+/// per-document: the summed multi-Site budget rides
+/// [`DemGrid::estimate_windows_bytes`]'s window list when `TOOL-149`'s tiled
+/// import lands, exactly as the warning threshold's own D12 note records.
+pub const RETAINED_IMPORT_CEILING_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
 /// How many lines a valid ESRI ASCII grid header can occupy before its first
 /// sample row: the six known keys in any order. A seventh key-shaped line is
 /// malformed; a non-key line opens the samples.
@@ -452,6 +498,97 @@ pub struct DemEstimate {
     /// is already under it — "no warning" and "warning with no advice" are
     /// different answers, and only the first is `None`.
     pub stride_to_fit: Option<usize>,
+}
+
+/// What an import **retains**, estimated before tessellation from the kept
+/// grid shape — the arithmetic the `ImportTerrain` memory guard
+/// (`TOOL-213`, [`RETAINED_IMPORT_CEILING_BYTES`]) refuses against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetainedEstimate {
+    /// Kept grid shape after window and stride, `(cols, rows)`.
+    pub cols: usize,
+    /// See `cols`.
+    pub rows: usize,
+    /// `cols × rows × 8`, saturating: the elevation `Vec<f64>` alone — the
+    /// unit one undo record is measured in (D88: 32 MB at 2048²).
+    pub grid_bytes: u64,
+    /// The whole retained set [`retained_import_bytes`] prices, saturating:
+    /// grids, display meshes, pick meshes, bounds cache, undo records.
+    pub retained_bytes: u64,
+    /// The smallest decimation stride whose retained set lands under
+    /// [`RETAINED_IMPORT_CEILING_BYTES`], or `None` when the import as
+    /// queried is already under it. The refusal sentence's advice: "no
+    /// refusal" and "refusal with no advice" are different answers, and only
+    /// the first is `None`.
+    pub stride_to_fit: Option<usize>,
+}
+
+/// The bytes one import of a kept `cols × rows` grid **retains** (task
+/// `TOOL-213`): every term [`RETAINED_IMPORT_CEILING_BYTES`]'s doc comment
+/// names, priced from the kept sample counts alone, so the guard answers
+/// *before* a mesh exists.
+///
+/// The terms, once each:
+///
+/// - **Grid ×3** — the elevation `Vec<f64>` plus ~2 undo records at one
+///   clone per `History` push (D88's 32 MB/push at 2048²). Two records, not
+///   a ring: the import's own push and the next command's are the records
+///   certain to coexist with the working grid.
+/// - **Display set** — the f32 display meshes plus the retained f64
+///   `PickMesh`, **at stride 1**: the flat shell `MeshData` (`36·V + 12·T`,
+///   the upload `GpuMesh` draws from), its smooth-shaded `GridMesh` sibling
+///   (same charge), and the pick copy (`24·V + 12·T`, `PickMesh`'s own
+///   arithmetic — the figure
+///   [`TessCache::DISPLAY_BYTE_BUDGET`](crate::kernel::tess::TessCache::DISPLAY_BYTE_BUDGET)'s
+///   citation also charges against an entry). `V = cols · rows`,
+///   `T = 2·(cols−1)·(rows−1)` — `fit_stride`'s walk arithmetic at full
+///   resolution, walls and boundary fans priced at the interior pair. Priced
+///   at stride 1, not at the stride the camera would later choose: the guard
+///   answers before any display stride exists, and an import admitted on the
+///   camera's mercy is an import whose refusal the user never saw — the
+///   stride-1 figure is the retention the *typed answer itself* commits to.
+/// - **`PickBoundsCache`** — 48 B per retained triangle
+///   ([`crate::pick::pick_bounds_sync_charge`]), charged only when the mesh
+///   sits under [`crate::pick::PICK_BOUNDS_TRIANGLE_BUDGET`]: past TOOL-208's
+///   cap the cache builds nothing, so it retains nothing.
+pub fn retained_import_bytes(cols: usize, rows: usize) -> u64 {
+    let grid_bytes = (cols as u64).saturating_mul(rows as u64).saturating_mul(8);
+    let vertices = (cols as u64).saturating_mul(rows as u64);
+    let triangles = 2u64
+        .saturating_mul(cols.saturating_sub(1) as u64)
+        .saturating_mul(rows.saturating_sub(1) as u64);
+    // Two f32 meshes (the flat shell and the smooth GridMesh, both 36·V +
+    // 12·T) plus the retained f64 PickMesh (24·V + 12·T).
+    let display = vertices
+        .saturating_mul(96)
+        .saturating_add(triangles.saturating_mul(36));
+    let cache = if triangles <= crate::pick::PICK_BOUNDS_TRIANGLE_BUDGET {
+        crate::pick::pick_bounds_sync_charge(triangles)
+    } else {
+        0
+    };
+    grid_bytes
+        .saturating_mul(3)
+        .saturating_add(display)
+        .saturating_add(cache)
+}
+
+/// The retained-set estimate of an import whose kept grid is `cols × rows`
+/// — [`retained_import_bytes`] plus the stride advice the refusal sentence
+/// names. The seam `TOOL-149`'s summed document budget rides: today one
+/// import is one kept grid, so the ceiling's caller passes one shape; when
+/// tiled import lands, the terms that scale (grids, undo records) sum over
+/// the tiles and the display terms price per tile, which is an edit to this
+/// function's caller, not to its arithmetic (D12).
+pub fn estimate_retained_import(cols: usize, rows: usize) -> RetainedEstimate {
+    let grid_bytes = (cols as u64).saturating_mul(rows as u64).saturating_mul(8);
+    RetainedEstimate {
+        cols,
+        rows,
+        grid_bytes,
+        retained_bytes: retained_import_bytes(cols, rows),
+        stride_to_fit: stride_under_retained_ceiling(cols, rows),
+    }
 }
 
 /// The grid's georeferencing, as the file declared it — normalised to a
@@ -1594,6 +1731,29 @@ fn stride_under_threshold(cols: usize, rows: usize) -> Option<usize> {
     Some(n)
 }
 
+/// The smallest stride `n ≥ 2` whose retained set
+/// ([`retained_import_bytes`]) lands under
+/// [`RETAINED_IMPORT_CEILING_BYTES`], or `None` when `cols × rows` already
+/// fits — [`stride_under_threshold`]'s twin, for the refusal's advice
+/// (`TOOL-213`). The same linear walk: the answer is small (the 8192²
+/// Stockholm grid fits at stride 2) and monotone in `n` — every term of the
+/// estimate falls as the stride rises — so the first fit is the least
+/// decimation the advice can name. `pub` because the refusal names what the
+/// file *cannot* do too: when even this walk finds no fit the sentence's
+/// advice is a window or a tile, and knowing that is a compare, not a loop
+/// the caller rewrites.
+pub fn stride_under_retained_ceiling(cols: usize, rows: usize) -> Option<usize> {
+    if retained_import_bytes(cols, rows) <= RETAINED_IMPORT_CEILING_BYTES {
+        return None;
+    }
+    let mut n = 2usize;
+    while retained_import_bytes(cols.div_ceil(n), rows.div_ceil(n)) > RETAINED_IMPORT_CEILING_BYTES
+    {
+        n += 1;
+    }
+    Some(n)
+}
+
 /// `ncols`/`nrows` must be a positive count within the planning cap.
 fn parse_count(word: &str, line: usize, key: &'static str) -> Result<usize, DemImportError> {
     let v = word
@@ -1950,6 +2110,132 @@ mod tests {
         let none = DemGrid::estimate_windows_bytes(&[]);
         assert_eq!(none.grid_bytes, 0);
         assert_eq!(none.stride_to_fit, None);
+    }
+
+    // ── The retained-set memory guard (TOOL-213) ────────────────────────
+
+    #[test]
+    fn the_retained_ceiling_is_where_the_brief_puts_it() {
+        // One tab-wall (~4 GB, TOOL-176's citation) minus the document and
+        // everything else the address space already holds.
+        assert_eq!(RETAINED_IMPORT_CEILING_BYTES, 3 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn the_ceiling_admits_what_the_tab_holds_and_refuses_what_it_cannot() {
+        // The ceiling is calibrated, not arbitrary: 8192² at stride 2 (kept
+        // 4096²) retains ~3.0 GiB by the formula — just under — while 8192²
+        // whole retains 12.0 GiB, three tab-walls over. The bound between
+        // them is the policy: the largest terrain the tab holds at full
+        // resolution beside a document is admitted; the county that OOM'd
+        // the probe machine is refused with the stride named.
+        let admitted = estimate_retained_import(4096, 4096);
+        assert!(admitted.retained_bytes <= RETAINED_IMPORT_CEILING_BYTES);
+        assert_eq!(admitted.stride_to_fit, None);
+        let refused = estimate_retained_import(8192, 8192);
+        assert!(refused.retained_bytes > RETAINED_IMPORT_CEILING_BYTES);
+    }
+
+    #[test]
+    fn the_retained_estimate_prices_every_term_once() {
+        // The pinned arithmetic, term by term, on a grid a test can name
+        // exactly: 1024 × 1024 — 1 M samples, ~2.1 M triangles.
+        let (cols, rows) = (1024usize, 1024usize);
+        let grid_bytes = (cols * rows * 8) as u64;
+        let vertices = (cols * rows) as u64;
+        let triangles = (2 * (cols - 1) * (rows - 1)) as u64;
+        // Two f32 meshes (flat shell + GridMesh, 36·V + 12·T each) plus the
+        // retained f64 PickMesh (24·V + 12·T): 96·V + 36·T.
+        let display = vertices * 96 + triangles * 36;
+        let cache = triangles * 48; // under PICK_BOUNDS_TRIANGLE_BUDGET
+        let estimate = estimate_retained_import(cols, rows);
+        assert_eq!(estimate.grid_bytes, grid_bytes);
+        assert_eq!(
+            estimate.retained_bytes,
+            3 * grid_bytes + display + cache,
+            "grid ×3 (grid + ~2 undo records at D88's 32 MB/push), the \
+             stride-1 display set at the pinned 96·V + 36·T, and the bounds \
+             cache at 48 B/triangle"
+        );
+        // 1024² retains ~288 MB — comfortably under, so nothing to advise.
+        assert_eq!(estimate.stride_to_fit, None);
+    }
+
+    #[test]
+    fn past_the_pick_bounds_budget_the_cache_costs_nothing() {
+        // TOOL-208's cap honoured: past 8 M triangles the cache builds
+        // nothing, so the estimate charges nothing for it — the guard
+        // refuses on the meshes, not on a cache that never exists.
+        // 4096 × 4096 is ~33.5 M triangles, past the cap.
+        let (cols, rows) = (4096usize, 4096usize);
+        let grid_bytes = (cols * rows * 8) as u64;
+        let vertices = (cols * rows) as u64;
+        let triangles = (2 * (cols - 1) * (rows - 1)) as u64;
+        assert!(triangles > crate::pick::PICK_BOUNDS_TRIANGLE_BUDGET);
+        let display = vertices * 96 + triangles * 36;
+        assert_eq!(
+            retained_import_bytes(cols, rows),
+            3 * grid_bytes + display,
+            "no cache term past the cap"
+        );
+    }
+
+    #[test]
+    fn the_measured_trap_is_priced_as_measured() {
+        // TOOL-176's pinned numbers, against the formula the guard refuses
+        // on: the 8192² Stockholm tile at stride 1 prices at 12.0 GiB — the
+        // brief's ~16 GB less the PickBoundsCache the stride-1 mesh is
+        // already past (TOOL-208's cap charges it nothing). The order of
+        // magnitude is the measured finding; the difference is a budget that
+        // landed after the finding did.
+        let full = retained_import_bytes(8192, 8192);
+        assert!(
+            (11..=16).contains(&(full / (1024 * 1024 * 1024))),
+            "stride 1 prices at the measured trap's own magnitude, got {full}"
+        );
+        // The 8192² whole-grid import refuses — and the advice is stride 2,
+        // whose kept 4096² grid lands the retained set back under the
+        // ceiling.
+        let estimate = estimate_retained_import(8192, 8192);
+        assert!(estimate.retained_bytes > RETAINED_IMPORT_CEILING_BYTES);
+        let n = estimate
+            .stride_to_fit
+            .expect("past the ceiling, a stride is named");
+        assert_eq!(n, 2, "the least decimation that fits is the advice");
+        assert!(
+            retained_import_bytes(8192 / n, 8192 / n) <= RETAINED_IMPORT_CEILING_BYTES,
+            "the named stride must land under the ceiling"
+        );
+        assert!(
+            retained_import_bytes(8192 / (n - 1), 8192 / (n - 1)) > RETAINED_IMPORT_CEILING_BYTES,
+            "one less must NOT land under (the answer is minimal)"
+        );
+    }
+
+    #[test]
+    fn under_the_ceiling_there_is_no_advice() {
+        // A site-scale import — 2048² at 2 m postings, the F9d fixture's own
+        // scale — retains ~1.1 GiB: the guard never speaks.
+        let estimate = estimate_retained_import(2048, 2048);
+        assert!(estimate.retained_bytes < RETAINED_IMPORT_CEILING_BYTES);
+        assert_eq!(estimate.stride_to_fit, None);
+    }
+
+    #[test]
+    fn the_retained_estimate_is_monotone_in_the_stride() {
+        // The refusal's walk is a first-fit search: every term falls as the
+        // stride rises, so the smallest fitting stride is the least
+        // decimation — the property `stride_under_retained_ceiling`'s linear
+        // walk stands on, asserted directly.
+        let mut previous = u64::MAX;
+        for n in 1..=8 {
+            let current = retained_import_bytes(8192usize.div_ceil(n), 8192usize.div_ceil(n));
+            assert!(
+                current <= previous,
+                "retained bytes must fall as the stride rises: stride {n} priced {current} after {previous}"
+            );
+            previous = current;
+        }
     }
 
     // ── The model-origin policy (TOOL-140) ──────────────────────────────

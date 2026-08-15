@@ -29,8 +29,10 @@ mod dem;
 mod dxf;
 
 pub use dem::{
-    import_dem, import_dem_tiled, import_dem_with_prj, plan_tiles, DemEstimate, DemGrid, DemHeader,
-    DemImportError, DemQuery, NodataFill, TilePlan, SIZE_WARNING_THRESHOLD_BYTES,
+    estimate_retained_import, import_dem, import_dem_tiled, import_dem_with_prj, plan_tiles,
+    retained_import_bytes, stride_under_retained_ceiling, DemEstimate, DemGrid, DemHeader,
+    DemImportError, DemQuery, NodataFill, RetainedEstimate, TilePlan,
+    RETAINED_IMPORT_CEILING_BYTES, SIZE_WARNING_THRESHOLD_BYTES,
 };
 pub use dxf::{
     import_dxf, ChainVertex, DxfDrawing, DxfEntity, DxfGeometry, DxfImportError, DxfUnit,

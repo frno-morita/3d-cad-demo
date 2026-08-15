@@ -3213,6 +3213,31 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       verifies. Suite: 2029 tests pass, 2 ignored; all four `check:core`
       legs green.
 
+- [x] `TOOL-213` — the terrain import memory guard: a retained-set ceiling
+      the typed `Stride=` answer is gated through, **amending D88's
+      warn-never-refuse policy for the typed-answer path**. **Done
+      2026-08-15** (`sundog.20260815-154352-809`). TOOL-144's estimator
+      warned at 64 MiB of *grid* and proceeded — and the typed `Stride=`
+      answer then applied whatever parsed, unbounded, against a retained set
+      TOOL-176 measured at 5.7 GB (8192² stride 8) and ~16 GB (stride 1)
+      past the browser's ~4 GB WASM space. The guard
+      (`persist::estimate_retained_import`, `RETAINED_IMPORT_CEILING_BYTES`
+      = 3 GiB) prices what an import *keeps* before any mesh exists: grid ×3
+      (the grid + ~2 undo records at D88's measured 32 MB/push), the
+      stride-1 display set (flat shell + `GridMesh` + f64 `PickMesh`,
+      96·V + 36·T) and the `PickBoundsCache` (48 B/tri under TOOL-208's cap,
+      zero past it). **The D88 amendment, recorded:** D88 priced an import
+      *that fits*; past the ceiling the import cannot succeed — it can only
+      be killed by the tab after the bytes are gone — so the whole-grid
+      `All` answer now refuses pre-tessellation with the measured numbers
+      and the `Stride=` that fits (8192² → `Stride=2`), the prompt states
+      the file's cell size and what full resolution costs so the refusal is
+      advice seen coming, and `import_terrain_core` backstops the route that
+      can never name a stride (full-res `importDem`, corner/`Window=`
+      windows) by refusing when no decimation fits. Warn-and-proceed stands
+      unchanged under the ceiling. Suite: 2036 tests pass, 2 ignored; all
+      four `check:core` legs green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation
