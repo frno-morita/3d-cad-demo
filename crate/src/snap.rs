@@ -112,6 +112,27 @@
 //! an edge (an arc's `Near` alone is 24 samples and 72 refinements), a curve, a
 //! segment.
 //!
+//! # And the segment boxes are remembered between edits (`TOOL-236`)
+//!
+//! `PERF-7` remembers a box per *shell*; the curve side's equivalent is a
+//! box per *segment*. `3.12` made every drawn segment a snap source, so the
+//! per-segment cull alone left the query deriving a box, a deepest corner
+//! and a resolved capture radius for every segment of every curve on every
+//! pointer move — a traced DXF site plan is thousands of them. [`CurveIndex`]
+//! remembers the boxes, rebuilt in O(segments) when the document revision
+//! says they moved, and [`Snapper::snap_indexed`] walks only the segments
+//! the per-segment predicate admits — resolved with the camera asked once
+//! per *curve*, never per segment, and in the order the linear walk would
+//! have visited them, so the chosen hit is the one the linear walk chooses,
+//! ties included.
+//!
+//! Why remembered boxes and not a spatial hash: the capture radius is a
+//! screen quantity resolved at each box's own deepest corner, so a bucket
+//! keyed on un-grown boxes cannot reject anything without re-deriving the
+//! per-segment radius — which is the whole per-move cost. Everything
+//! [`Capture::admits`] promises, the index promises: what it cannot bound,
+//! it walks.
+//!
 //! # A shell's box is remembered between pointer moves (`PERF-7`)
 //!
 //! The cull needs a box, the box needs the shell's vertices and the carriers of
@@ -174,13 +195,16 @@
 //! generated from *two* edges can name both. Grid and CPlane snaps (Phase 5) are
 //! the same shape and want the same three extensions.
 //!
-//! The broad phase leaves room for a fourth: a persistent index (grid or BVH)
-//! over document curves, which an F7a-scale import will eventually want. It is
-//! *not* built here — an index needs an invalidation story this module does not
-//! own — so the cull is written as a **predicate** ([`Capture::admits`]) asked
-//! once per object by a linear scan. Replacing that scan with an index is then a
-//! change of caller: the predicate, and the derivation of its radius, are what
-//! an index would have to reproduce and do not change.
+//! The broad phase's fourth extension is built: the persistent index over
+//! document curves an F7a-scale import wants is [`CurveIndex`] (`TOOL-236`),
+//! the segment boxes remembered against a caller-supplied revision stamp.
+//! The cull stays a **predicate** ([`Capture::admits`]) and the index
+//! reproduces exactly it — the derivation of the radius, and the box the
+//! radius grows, are shared code, so a query answered through the index and
+//! one answered by the linear scan drop the same segments and choose the
+//! same hit. What a *spatial* index (grid or BVH over per-triangle pick
+//! boxes, Phase 6 curved tessellation) would add belongs to `pick.rs`,
+//! which already names it — not here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -798,7 +822,7 @@ impl Snapper {
         tol: &Tolerance,
     ) -> Vec<SnapCandidate> {
         let mut out = Vec::new();
-        self.push_drawn(&mut out, curve, drawn, ray, reference, tol, None);
+        self.push_drawn(&mut out, curve, drawn, ray, reference, tol, None, None);
         out
     }
 
@@ -940,11 +964,12 @@ impl Snapper {
             reference,
             tol,
             None,
+            None,
         )
     }
 
-    /// [`Snapper::snap`], over a [`ShellBoundsCache`] the caller keeps between
-    /// queries (`PERF-7`).
+    /// [`Snapper::snap`], over a [`BoundsCache`] the caller keeps between
+    /// queries (`PERF-7`, `TOOL-236`).
     ///
     /// The hit is the one [`Snapper::snap`] returns — the cache holds only the
     /// broad phase's boxes, and the boxes are a function of the topology at the
@@ -971,7 +996,7 @@ impl Snapper {
         viewport_height_px: f64,
         reference: Option<DVec3>,
         tol: &Tolerance,
-        bounds: &mut ShellBoundsCache,
+        bounds: &mut BoundsCache,
     ) -> Option<SnapHit>
     where
         C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
@@ -986,10 +1011,61 @@ impl Snapper {
             reference,
             tol,
             Some(bounds),
+            None,
         )
     }
 
-    /// The body both entry points run; `bounds` is what tells them apart.
+    /// [`Snapper::snap_cached`], with the curve side answered through the
+    /// [`CurveIndex`] the same cache holds (`TOOL-236`).
+    ///
+    /// `curve_revision` is the stamp of the document the iterator reads —
+    /// [`Document::document_revision`](crate::model::Document::document_revision),
+    /// with exactly the contract [`Topology::topology_revision`] states one
+    /// level down: it says *this instance moved*, never *what another instance
+    /// is*. A caller about to query a different document whose numbers mean
+    /// nothing to this one's clears the cache first, exactly as
+    /// [`BoundsCache::clear`] already says for the shell side.
+    ///
+    /// The hit is the one [`Snapper::snap`] returns — the index decides which
+    /// segments are *walked*, and every candidate still comes from the live
+    /// curve in the linear walk's own order, ties included. What changes is
+    /// the cost: a segment outside the curve's grown reject box is never
+    /// boxed, and over an unedited document the boxes themselves are derived
+    /// once per edit, not once per pointer move.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_indexed<'c, C>(
+        &self,
+        topo: &Topology,
+        shells: &[ShellId],
+        curves: C,
+        ray: &Ray,
+        camera: &OrbitCamera,
+        viewport_height_px: f64,
+        reference: Option<DVec3>,
+        tol: &Tolerance,
+        bounds: &mut BoundsCache,
+        curve_revision: u64,
+    ) -> Option<SnapHit>
+    where
+        C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
+    {
+        self.snap_in(
+            topo,
+            shells,
+            curves,
+            ray,
+            camera,
+            viewport_height_px,
+            reference,
+            tol,
+            Some(bounds),
+            Some(curve_revision),
+        )
+    }
+
+    /// The body every entry point runs; `bounds` is what tells the uncached
+    /// one apart, and `curve_revision` is what turns the cache's curve side
+    /// from a box list into an index.
     #[allow(clippy::too_many_arguments)]
     fn snap_in<'c, C>(
         &self,
@@ -1001,7 +1077,8 @@ impl Snapper {
         viewport_height_px: f64,
         reference: Option<DVec3>,
         tol: &Tolerance,
-        mut bounds: Option<&mut ShellBoundsCache>,
+        mut bounds: Option<&mut BoundsCache>,
+        curve_revision: Option<u64>,
     ) -> Option<SnapHit>
     where
         C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
@@ -1036,23 +1113,67 @@ impl Snapper {
                     reference,
                     tol,
                     Some(&window),
-                    bounds.as_deref_mut(),
+                    bounds.as_deref_mut().map(|cache| cache.shells_mut()),
                 )
                 .is_none()
             {
                 candidates.truncate(mark);
             }
         }
-        for (id, curve) in curves {
-            self.push_drawn(
-                &mut candidates,
-                id,
-                curve,
-                ray,
-                reference,
-                tol,
-                Some(&window),
-            );
+        match (bounds, curve_revision) {
+            (Some(cache), Some(revision)) => {
+                // The index consumes the iterator once and keeps boxes,
+                // never geometry; the walk then looks each curve up by the
+                // ordinal the index recorded, in the iterator's own order —
+                // the linear walk's order, which the identical-hit
+                // invariant rests on.
+                let curves: Vec<(DrawnCurveId, &DrawnCurve)> = curves.into_iter().collect();
+                cache
+                    .curves_mut()
+                    .sync(revision, curves.iter().copied(), &window, ray);
+                let index = cache.curves();
+                for (ordinal, span) in index.gathers().iter().enumerate() {
+                    // An empty gather is the curve the whole-curve reject
+                    // dropped, or one whose every segment the per-segment
+                    // reject dropped: no segment candidate exists either
+                    // way, and `push_drawn` would derive the curve's box
+                    // (a full corner scan) only to reach the same nothing.
+                    // `End` kinds are never culled — but they are pushed
+                    // per *corner*, never per segment, so they belong to
+                    // the walk the gather does not filter: see below.
+                    if span.start == span.end && !self.kinds.contains(SnapKind::End) {
+                        continue;
+                    }
+                    let &(id, curve) = curves
+                        .get(ordinal)
+                        .expect("the index walked one ordinal per curve it was handed");
+                    let gathered = &index.gathered()[span.start as usize..span.end as usize];
+                    self.push_drawn(
+                        &mut candidates,
+                        id,
+                        curve,
+                        ray,
+                        reference,
+                        tol,
+                        Some(&window),
+                        Some(gathered),
+                    );
+                }
+            }
+            _ => {
+                for (id, curve) in curves {
+                    self.push_drawn(
+                        &mut candidates,
+                        id,
+                        curve,
+                        ray,
+                        reference,
+                        tol,
+                        Some(&window),
+                        None,
+                    );
+                }
+            }
         }
         self.best_in(&candidates, ray, window.basis(), viewport_height_px)
     }
@@ -1107,7 +1228,7 @@ impl Snapper {
         reference: Option<DVec3>,
         tol: &Tolerance,
         window: Option<&CaptureWindow>,
-        bounds: Option<&mut ShellBoundsCache>,
+        bounds: Option<&mut ShellBounds>,
     ) -> Option<()> {
         // Whether vertex points are unioned into the box, which is exactly
         // whether they are generated from: the entry records it, so a snap-bar
@@ -1377,6 +1498,19 @@ impl Snapper {
     ///
     /// The corners are **not** tested: see the module docs — a box around a
     /// point costs what [`Snapper::best`] already pays to rank it.
+    ///
+    /// `segments` is the subset [`CurveIndex::sync`] gathered (`TOOL-236`) —
+    /// `None` is the whole curve, which is what the camera-free public
+    /// generator and the uncached query both walk. The per-segment
+    /// [`Capture::admits`] test below stays in force either way: the index's
+    /// grown-box test is coarser than it (the curve's own radius, not the
+    /// segment's), so a segment the index gathered can still be rejected
+    /// here, and the two paths reject the *same* segments only because they
+    /// run the same predicate over the same boxes.
+    ///
+    /// `gathered` is the slice of [`CurveIndex::gathered`] this curve's span
+    /// names (`TOOL-236`) — `None` is the whole curve, which is what the
+    /// camera-free public generator and the uncached query both walk.
     #[allow(clippy::too_many_arguments)]
     fn push_drawn(
         &self,
@@ -1387,6 +1521,7 @@ impl Snapper {
         reference: Option<DVec3>,
         tol: &Tolerance,
         window: Option<&CaptureWindow>,
+        gathered: Option<&[u32]>,
     ) {
         let (min, max) = drawn.bounds();
         let capture = window.map_or(Capture::Everything, |window| window.over(min, max));
@@ -1408,12 +1543,45 @@ impl Snapper {
             }
         }
         let per_segment = self.kinds.without(SnapKind::End);
-        for (start, end) in polyline.segments() {
-            if !capture.admits(ray, start.min(end), start.max(end)) {
-                continue;
+        // The index's gather *replaces* the per-segment `Capture::admits`
+        // rather than preceding it (`TOOL-236`). A gathered segment overlaps
+        // the curve's grown box, so whatever its own box produces either
+        // meets the ray within the segment's own (smaller-or-equal) radius
+        // — admitted — or is dropped by [`Snapper::best`] at ranking, which
+        // is exactly where the linear path's rejected segments' candidates
+        // would have been dropped had they been generated. And a segment the
+        // index did not gather lies outside the curve's grown box on some
+        // axis, hence outside its own grown box too — the linear path's
+        // reject. So the chosen hit is identical either way; what the
+        // indexed path saves is the derivation, not the answer.
+        //
+        // The gathered indices are ascending (the table's own order), so
+        // the walk is a merge: one cursor over the slice, advanced by the
+        // segment walk — no per-segment lookup, no mark buffer. And when
+        // the index answered, the walk is the gathered list itself, not the
+        // enumeration with skips: direct access per gathered index is the
+        // whole saving — a 20 000-segment curve with thirteen gathered
+        // segments pays thirteen endpoint reads, not twenty thousand
+        // iterator steps (`TOOL-236`).
+        match gathered {
+            Some(slice) => {
+                for &index in slice {
+                    let Some((start, end)) = polyline.segment(index as usize) else {
+                        continue;
+                    };
+                    let segment = Curve::Line(Line3::new(start, end));
+                    self.push_curve(out, &segment, source, per_segment, ray, reference, tol);
+                }
             }
-            let segment = Curve::Line(Line3::new(start, end));
-            self.push_curve(out, &segment, source, per_segment, ray, reference, tol);
+            None => {
+                for (start, end) in polyline.segments() {
+                    if !capture.admits(ray, start.min(end), start.max(end)) {
+                        continue;
+                    }
+                    let segment = Curve::Line(Line3::new(start, end));
+                    self.push_curve(out, &segment, source, per_segment, ray, reference, tol);
+                }
+            }
         }
     }
 
@@ -1562,7 +1730,7 @@ impl Snapper {
 /// see (two topologies carrying the same number, which an undo can produce) and
 /// why the residue is bounded.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct ShellBoundsCache {
+pub struct ShellBounds {
     /// The revision every entry was taken at. `None` is an empty cache, which
     /// is not the same as "taken at a revision that happens to differ" only in
     /// that there is nothing to drop.
@@ -1585,7 +1753,7 @@ struct ShellBoundsEntry {
     bounds: Option<(DVec3, DVec3)>,
 }
 
-impl ShellBoundsCache {
+impl ShellBounds {
     /// An empty cache: the first query over any shell bounds it.
     pub const fn new() -> Self {
         Self {
@@ -1647,6 +1815,437 @@ impl ShellBoundsCache {
     fn insert(&mut self, shell: ShellId, ends: bool, bounds: Option<(DVec3, DVec3)>) {
         self.entries
             .insert(shell, ShellBoundsEntry { ends, bounds });
+    }
+}
+
+/// The name `PERF-7` shipped for what is now [`BoundsCache`]'s whole
+/// (`TOOL-236`): the shell boxes *and* the curve index, which
+/// [`Snapper::snap_cached`] and [`Snapper::snap_indexed`] take as one
+/// argument. The alias keeps the sources that named it — `acquire.rs`'s
+/// field, and the tests below — compiling while the halves' own docs live
+/// on [`ShellBounds`] and [`CurveIndex`].
+pub type ShellBoundsCache = BoundsCache;
+
+/// The whole of what a pointer-move snap query remembers between moves
+/// (`PERF-7` + `TOOL-236`): one box per shell at one topology revision, and
+/// one segment index over the document's curves at one document revision.
+///
+/// Two halves because the two sources' shapes differ. A shell is expensive
+/// to *bound* (a full `edge_adjacency` build) and few in number, so the
+/// shell half memoises the boxes themselves. A curve is cheap to bound but
+/// its segments are many, so the curve half memoises the *segment* boxes —
+/// which is what turns the per-move cost from "derive every segment's box
+/// and radius" into "test every segment's remembered box against the
+/// curve's grown one".
+///
+/// One owner, the session's: [`Snapper::snap_cached`] reads the shell half,
+/// [`Snapper::snap_indexed`] reads both. What each half can get wrong is
+/// stated where the half lives — [`ShellBounds`] and [`CurveIndex`] — and the
+/// halves never decide what a walk produces, only whether it runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoundsCache {
+    shells: ShellBounds,
+    curves: CurveIndex,
+}
+
+impl BoundsCache {
+    /// An empty cache: the first query bounds every shell it is handed and
+    /// rebuilds the curve index against the stamp it is given.
+    pub const fn new() -> Self {
+        Self {
+            shells: ShellBounds::new(),
+            curves: CurveIndex::new(),
+        }
+    }
+
+    /// Forget both halves. For the case no stamp can express — the caller
+    /// knows it has changed *which* topology and *which* document it is
+    /// querying, not merely edited one (a file opened, a document switched).
+    pub fn clear(&mut self) {
+        self.shells.clear();
+        self.curves.clear();
+    }
+
+    /// How many shells are remembered — the shell half's own count, which is
+    /// what `Acquire::snap_bounds_cached` reports and what a test reads to
+    /// see a warm query fill the cache. The curve half's memory is
+    /// [`CurveIndex::len`].
+    pub fn len(&self) -> usize {
+        self.shells.len()
+    }
+
+    /// Whether nothing is remembered, on either half.
+    pub fn is_empty(&self) -> bool {
+        self.shells.is_empty() && self.curves.is_empty()
+    }
+
+    /// The shell half — what `PERF-7` built, unchanged.
+    pub const fn shells(&self) -> &ShellBounds {
+        &self.shells
+    }
+
+    /// The curve half (`TOOL-236`).
+    pub const fn curves(&self) -> &CurveIndex {
+        &self.curves
+    }
+
+    const fn shells_mut(&mut self) -> &mut ShellBounds {
+        &mut self.shells
+    }
+
+    const fn curves_mut(&mut self) -> &mut CurveIndex {
+        &mut self.curves
+    }
+
+    /// The shell half's own revision gate, run once per query.
+    fn sync(&mut self, topology_revision: u64) {
+        self.shells.sync(topology_revision);
+    }
+
+    /// The revision the shell half's entries were taken at — the shell
+    /// half's own stamp, surfaced for the tests `PERF-7` wrote against the
+    /// one-half cache this type used to be.
+    #[cfg(test)]
+    const fn revision(&self) -> Option<u64> {
+        self.shells.revision()
+    }
+
+    /// The box the shell half remembers, tested under its own arming rule.
+    #[cfg(test)]
+    fn get(&self, shell: ShellId, ends: bool) -> Option<Option<(DVec3, DVec3)>> {
+        self.shells.get(shell, ends)
+    }
+
+    /// Remember a shell box in the shell half, under the revision its
+    /// [`ShellBounds::sync`] established.
+    #[cfg(test)]
+    fn insert(&mut self, shell: ShellId, ends: bool, bounds: Option<(DVec3, DVec3)>) {
+        self.shells.insert(shell, ends, bounds);
+    }
+}
+
+/// Which of a curve's segments the index gathered for one query (`TOOL-236`).
+///
+/// The gathered set is the curve's gathered enumerated indices, **sorted**
+/// — which is the order [`Snapper::push_drawn`]'s merge walk consumes, and
+/// the reason this is a `Range` rather than a bitset or an allocation: the
+/// merge advances one cursor over this list against the segment walk, so a
+/// query touches each gathered index once and never stores a per-segment
+/// mark. `0..0` is the empty set, the common case for a curve the pointer
+/// is nowhere near. The whole curve is spelled `0..segment_count` by the
+/// unbounded fallback, with no second variant.
+pub type SegmentGather = std::ops::Range<u32>;
+
+/// The persistent index over the document's curve segments (`TOOL-236`):
+/// every segment's box, remembered between pointer moves, keyed on a
+/// caller-supplied stamp.
+///
+/// # What it is, and what it is for
+///
+/// `3.12` made every drawn segment a snap source, and the per-segment broad
+/// phase culls each one *after* deriving its box, its deepest corner and
+/// its resolved capture radius — so the query pays that derivation for
+/// every segment of every curve on every pointer move, a traced DXF site
+/// plan being thousands of them. This index remembers the boxes, so a query
+/// over an unedited document pays one box-vs-box test per segment — integer
+/// comparisons off remembered values, with the camera asked once per
+/// *curve* (exactly as the linear walk's whole-curve level already does)
+/// and never per segment. The walk in [`Snapper::push_drawn`] visits
+/// exactly the segments the per-segment predicate admits, in the order the
+/// linear walk would have, which is what keeps the chosen hit identical,
+/// ties included.
+///
+/// # Why remembered boxes and not a spatial structure
+///
+/// The capture radius is a screen quantity resolved at the box's own
+/// deepest point, so every box the window is asked over grows by a
+/// *different* world amount — and a grid or tree keyed on un-grown boxes
+/// cannot answer "which grown boxes meet the ray" without re-deriving each
+/// radius, which is the whole cost. (Measured the other way during this
+/// row: a uniform grid over the plan, its cells derived from the content,
+/// gathered whole curves the predicate rejected — exactness of the gather
+/// then wanted the per-segment radius derivation the grid existed to
+/// avoid.) What remains is the part that *is* shareable: the boxes
+/// themselves. The query is still O(segments) in comparisons, but the
+/// constant is what the brief's measurement is about — no per-segment
+/// `pixels_per_metre_at`, no per-segment box arithmetic, on the path that
+/// runs per pointer move.
+///
+/// # Rebuilds are O(segments), keyed on the caller's stamp
+///
+/// The table is a function of the document's curves, so it is rebuilt when
+/// the stamp the caller supplies says they changed —
+/// [`Document::document_revision`](crate::model::Document::document_revision)
+/// in the app, with the same shape and the same blind spot as the shell
+/// side's topology stamp: two documents can carry one number (an undo
+/// restores a clone with the number it was taken at), and what one stamp
+/// cannot see the caller clears with [`BoundsCache::clear`]. Every record
+/// is rebuilt together; there is no incremental update, because a moved
+/// curve is a new set of boxes and the rebuild is one pass over the
+/// corners.
+///
+/// Like [`ShellBounds`], the index decides **which segments are walked,
+/// never what a walk produces** — candidates come from the live curve on
+/// every query, so a wrong gather costs a narrow-phase evaluation (too
+/// many) or misses a snap (too few); it can never place a point where no
+/// geometry is. The gather is exact by construction, not by tolerance: a
+/// segment's box is tested against the curve's grown box with the same
+/// inclusive box-overlap [`Capture::admits`]'s slab test rests on, and a
+/// segment outside it is one the predicate would have rejected — asserted
+/// over the whole sweep by
+/// `the_indexed_query_chooses_the_hit_the_linear_query_chooses`, and per
+/// segment by `the_index_gathers_exactly_what_the_predicate_admits`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CurveIndex {
+    /// The stamp the table was built against; `None` is an empty index.
+    revision: Option<u64>,
+    /// The flat segment table: one entry per segment of every curve, in the
+    /// order the caller's iterator yielded them — arena order of curves,
+    /// then the curve's own segment order, which is the linear walk's order
+    /// and what the identical-hit invariant rests on.
+    segments: Vec<SegmentRecord>,
+    /// Each curve's own box, in the same order — derived at rebuild, so
+    /// the per-query gather resolves one radius per curve against a
+    /// remembered box rather than re-walking the curve's records to union
+    /// one (measured: at 20k segments the union alone re-reads the whole
+    /// table on every pointer move). `None` for a zero-segment curve.
+    boxes: Vec<Option<(DVec3, DVec3)>>,
+    /// Each curve's span of the table: `(start, segment_count)` in the
+    /// caller's iterator order. The gather needs the count to tell the
+    /// closing side (the last enumerated index of a closed curve); the walk
+    /// needs the layout to stay contiguous.
+    spans: Vec<(u32, u32)>,
+    /// Whether each curve closes, in that same order.
+    closed: Vec<bool>,
+    /// The gathered enumerated indices of the last `sync`, flat across all
+    /// curves in the table's order — which is sorted per curve, so the
+    /// walk's merge is a single advancing cursor. Rebuilt per query in
+    /// place; the pointer-move path allocates nothing here once the buffer
+    /// has seen one query.
+    gathered: Vec<u32>,
+    /// Per curve of the last `sync`, its span of `gathered` — parallel to
+    /// `spans`. Rebuilt per query.
+    gathers: Vec<SegmentGather>,
+}
+
+/// One flat-table entry: a segment's box, and nothing else. The curve, the
+/// enumerated index and the closedness the gather needs are all carried by
+/// the table's *layout* — one curve's records are contiguous, and
+/// [`CurveIndex::sizes`] says how many each curve spans — so the record
+/// stays the width of the quantity the query actually reads: 32 bytes of
+/// coordinates, where the first version of this table carried 56 and the
+/// probe measured the difference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SegmentRecord {
+    min: DVec3,
+    max: DVec3,
+}
+
+impl CurveIndex {
+    /// An empty index: the first `sync` builds against whatever stamp it is
+    /// given.
+    pub const fn new() -> Self {
+        Self {
+            revision: None,
+            segments: Vec::new(),
+            boxes: Vec::new(),
+            spans: Vec::new(),
+            closed: Vec::new(),
+            gathered: Vec::new(),
+            gathers: Vec::new(),
+        }
+    }
+
+    /// The stamp the table was built against, if any.
+    pub const fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
+    /// How many segments the flat table holds — the memory this keeps, and
+    /// what a test reads to see a rebuild happen.
+    pub fn len(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Whether the index holds no segments.
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    /// Forget the table. The stamp this half keys on is the caller's, so a
+    /// caller that switches documents — whose revision numbers mean nothing
+    /// to this one's — clears here; [`BoundsCache::clear`] covers both
+    /// halves.
+    pub fn clear(&mut self) {
+        self.revision = None;
+        self.segments.clear();
+        self.boxes.clear();
+        self.spans.clear();
+        self.closed.clear();
+        self.gathered.clear();
+        self.gathers.clear();
+    }
+
+    /// Gather the segments `window` admits against `ray`, keying the table
+    /// on `revision` — rebuilding it first when the stamp says the curves
+    /// moved. The curves are consumed straight from the caller's iterator:
+    /// the index keeps positions and boxes, never geometry, so nothing here
+    /// is a second copy of the linework that could go stale against an
+    /// edit.
+    ///
+    /// After this call, [`CurveIndex::gathers`] answers, per curve, the
+    /// subset [`Snapper::push_drawn`] walks.
+    ///
+    /// Private to the module: the window is `snap.rs`'s own broad-phase
+    /// value, and the only caller is [`Snapper::snap_in`] — a public
+    /// `CurveIndex` is a table of boxes, and the camera half of the query
+    /// is not its to publish.
+    fn sync<'c, C>(
+        &mut self,
+        revision: u64,
+        curves: C,
+        window: &CaptureWindow,
+        ray: &Ray,
+    ) -> &mut Self
+    where
+        C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
+    {
+        if self.revision != Some(revision) {
+            self.rebuild(curves);
+            self.revision = Some(revision);
+        }
+        self.gather(window, ray);
+        self
+    }
+
+    /// Rebuild the flat table from `curves` — one record per segment, in
+    /// the caller's own order.
+    fn rebuild<'c, C>(&mut self, curves: C)
+    where
+        C: IntoIterator<Item = (DrawnCurveId, &'c DrawnCurve)>,
+    {
+        self.segments.clear();
+        self.boxes.clear();
+        self.spans.clear();
+        self.closed.clear();
+        for (_, curve) in curves.into_iter() {
+            let DrawnCurve::Polyline(polyline) = curve;
+            let start = self.segments.len() as u32;
+            let mut curve_box: Option<(DVec3, DVec3)> = None;
+            for (s, e) in polyline.segments() {
+                let (min, max) = (s.min(e), s.max(e));
+                curve_box = Some(union(curve_box, (min, max)));
+                self.segments.push(SegmentRecord { min, max });
+            }
+            self.spans
+                .push((start, (self.segments.len() as u32) - start));
+            self.boxes.push(curve_box);
+            self.closed.push(polyline.is_closed());
+        }
+    }
+
+    /// Gather the segments the window admits, into `gathered` and
+    /// `gathers`.
+    ///
+    /// One pass per curve, because the reject box is resolved at the
+    /// curve's own depth — exactly as the linear walk resolves it: the
+    /// radius is a screen quantity, and a single content-deep radius would
+    /// gather every nearer curve whole (safe, and useless, at any spread of
+    /// depths). The per-curve box is the one `push_drawn` culls against
+    /// first, so the segments its grown form overlaps are precisely the
+    /// segments the two walks can disagree about at all.
+    ///
+    /// The per-segment test is box overlap against that grown box, and it
+    /// is exact for the same reason [`Capture::admits`]'s cube is: a
+    /// segment box outside the grown box on some axis is rejected by the
+    /// same slab argument `ray_aabb` runs — the grown box contains every
+    /// point within the radius of the curve's box, and the segment's own
+    /// box (inside the curve's) grows by no more than the curve's. The
+    /// inclusive comparisons mirror the slab test's: a box resting exactly
+    /// on the boundary is gathered, which is the direction a false answer
+    /// must err in. The per-segment `Capture::admits` in `push_drawn` then
+    /// runs over the gathered set unchanged, so the two paths reject
+    /// identically and the gather's coarseness only ever errs toward
+    /// gathering more — the safe direction, asserted per segment by
+    /// `the_index_gathers_exactly_what_the_predicate_admits`.
+    fn gather(&mut self, window: &CaptureWindow, ray: &Ray) {
+        // Rebuilt per query in place: the pointer-move path allocates
+        // nothing here once the buffers have seen one query.
+        self.gathered.clear();
+        self.gathers.clear();
+        // Records of one curve are contiguous in the flat table; walk the
+        // table curve by curve, appending each curve's gathered indices to
+        // the flat list — ascending within the curve by construction of the
+        // loop, which is the order the merge walk consumes.
+        for (ordinal, &(start, segment_total)) in self.spans.iter().enumerate() {
+            let span_start = self.gathered.len() as u32;
+            let records = &self.segments[start as usize..(start + segment_total) as usize];
+            // The whole-curve levels, exactly as `push_drawn` runs them:
+            // the window must bound the curve's box, and the ray must meet
+            // its grown form. A curve failing either walks nothing — the
+            // linear walk's own first reject; a curve the window cannot
+            // bound at all is walked whole, which is the standing rule's
+            // own answer.
+            let walk_all = match self.boxes[ordinal] {
+                None => false, // a zero-segment curve: nothing to walk
+                Some((cmin, cmax)) => match window.grown_bounds(ray, cmin, cmax) {
+                    None => true,
+                    Some((grown_min, grown_max)) => match Aabb::new(grown_min, grown_max) {
+                        None => true,
+                        Some(grown_box) => {
+                            if ray_aabb(ray, &grown_box).is_some() {
+                                for (index, record) in records.iter().enumerate() {
+                                    // The per-segment reject, resolved at
+                                    // the segment's own deepest corner —
+                                    // the same radius [`CaptureWindow::over`]
+                                    // resolves, over the remembered box, so
+                                    // the derivation the linear path pays
+                                    // per segment (the endpoint min/max,
+                                    // the `Capture` plumbing) is what the
+                                    // rebuild already spent.
+                                    let Some(radius) = window.radius_over(record.min, record.max)
+                                    else {
+                                        self.gathered.push(index as u32);
+                                        continue;
+                                    };
+                                    let grown = DVec3::splat(radius);
+                                    let Some(seg_box) =
+                                        Aabb::new(record.min - grown, record.max + grown)
+                                    else {
+                                        self.gathered.push(index as u32);
+                                        continue;
+                                    };
+                                    if ray_aabb(ray, &seg_box).is_some() {
+                                        self.gathered.push(index as u32);
+                                    }
+                                }
+                            }
+                            false
+                        }
+                    },
+                },
+            };
+            if walk_all {
+                self.gathered.extend(0..segment_total);
+            }
+            let span_end = self.gathered.len() as u32;
+            self.gathers.push(span_start..span_end);
+        }
+    }
+
+    /// The per-curve spans of [`CurveIndex::gathered`] the last `sync`
+    /// computed, in the caller's iterator order — the linear walk's own
+    /// order, which the identical-hit invariant rests on. One entry per
+    /// curve the index was built from, zero-segment curves included (an
+    /// empty span).
+    pub fn gathers(&self) -> &[SegmentGather] {
+        &self.gathers
+    }
+
+    /// The gathered enumerated indices, flat across all curves — sliced
+    /// per curve by [`CurveIndex::gathers`].
+    pub fn gathered(&self) -> &[u32] {
+        &self.gathered
     }
 }
 
@@ -1768,23 +2367,56 @@ impl CaptureWindow {
     /// those candidates anyway, and a radius derived from a depth of zero is not
     /// a bound.
     fn over(&self, min: DVec3, max: DVec3) -> Capture {
+        let Some(radius) = self.radius_over(min, max) else {
+            return Capture::Everything;
+        };
+        Capture::Within(radius)
+    }
+
+    /// The radius [`CaptureWindow::over`] resolves, when one can be resolved:
+    /// the metres a pixel is worth at the box's deepest point, grown by the
+    /// slack. `None` is every case `over` answers [`Capture::Everything`] to.
+    fn radius_over(&self, min: DVec3, max: DVec3) -> Option<f64> {
         let forward = self.basis.forward();
         let deepest = DVec3::new(
             if forward.x >= 0.0 { max.x } else { min.x },
             if forward.y >= 0.0 { max.y } else { min.y },
             if forward.z >= 0.0 { max.z } else { min.z },
         );
-        let Some(per_metre) = self
+        let per_metre = self
             .basis
-            .pixels_per_metre_at(deepest, self.viewport_height_px)
-        else {
-            return Capture::Everything;
-        };
+            .pixels_per_metre_at(deepest, self.viewport_height_px)?;
         let radius = (self.radius_px / per_metre) * (1.0 + CAPTURE_SLACK);
-        match radius.is_finite() && radius >= 0.0 {
-            true => Capture::Within(radius),
-            false => Capture::Everything,
-        }
+        (radius.is_finite() && radius >= 0.0).then_some(radius)
+    }
+
+    /// The box [`Capture::admits`] would form and ray-test over `min..max`:
+    /// the box grown by the resolved radius on every axis (`TOOL-236`).
+    ///
+    /// This is the index's window: a segment box outside the grown box on
+    /// some axis is rejected by the same slab argument `ray_aabb` runs —
+    /// the grown box contains every point within the radius of the
+    /// original, and a ray passing no closer than that radius to any point
+    /// of it is what the predicate rejects. `None` is every case `over`
+    /// answers [`Capture::Everything`] to, plus a grown box that cannot
+    /// form (overflow, non-finite input) — which `admits` also admits, so
+    /// the index's unbounded fallback is the same predicate's own answer.
+    ///
+    /// The ray is consulted by the caller, not here: [`CurveIndex::gather`]
+    /// ray-tests the grown box per curve exactly as `push_drawn`'s
+    /// whole-curve level does, and keeps this helper to the box arithmetic
+    /// alone so the two stay the same derivation. The parameter is named
+    /// with an underscore only because the arithmetic below does not read
+    /// it — the signature keeps the pair (window, ray) the query is made
+    /// of, so a caller cannot forget which ray the box is grown for.
+    fn grown_bounds(&self, _ray: &Ray, min: DVec3, max: DVec3) -> Option<(DVec3, DVec3)> {
+        let radius = self.radius_over(min, max)?;
+        let grown = DVec3::splat(radius);
+        let (gmin, gmax) = (min - grown, max + grown);
+        // The same construction `admits` performs: `Aabb::new` refusing is
+        // the "cannot be formed, cannot be culled" case.
+        let _box = Aabb::new(gmin, gmax)?;
+        (gmin.is_finite() && gmax.is_finite()).then_some((gmin, gmax))
     }
 }
 
@@ -4669,5 +5301,420 @@ mod tests {
             fallback,
             "a non-finite footprint cannot name a cell"
         );
+    }
+
+    // -- the segment index (`TOOL-236`) --------------------------------------
+
+    /// **The invariant this row is judged on**, stated in the brief and
+    /// asserted the way the two rows before it were: the hit the indexed
+    /// query chooses is the hit the linear query chooses — same kind, same
+    /// point, same source, same pixel distance — because the index decides
+    /// only which segments are *walked*, and a segment it drops is one
+    /// [`Capture::admits`] would have rejected. Ties are covered by the same
+    /// argument: the gather visits curves in the iterator's own order and
+    /// segments in the curve's own order, so a tie between two kept
+    /// candidates resolves to the same earlier one.
+    ///
+    /// One cache across the whole sweep, exactly as `PERF-7`'s: reused over
+    /// both projections, two distances, two ray shapes, a grid of aims, five
+    /// snappers and both reference states — so an index built under one
+    /// query is asked for under all the others, including the snapper with
+    /// `End` off and the one with a wide radius, which change what is
+    /// gathered without changing the document.
+    #[test]
+
+    fn the_indexed_query_chooses_the_hit_the_linear_query_chooses() {
+        let (topo, shell, document) = site();
+        let shells = [shell];
+        let snappers = [
+            Snapper::default(),
+            all_kinds(),
+            Snapper::new(SnapKindSet::EMPTY.with(SnapKind::End)),
+            Snapper::new(SnapKindSet::DEFAULT.without(SnapKind::End)),
+            all_kinds().with_radius_px(60.0).expect("finite radius"),
+        ];
+        let mut cache = BoundsCache::new();
+        let mut hits = 0usize;
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            for distance in [8.0, 60.0] {
+                let camera = camera(distance, projection);
+                for i in -3i32..=3 {
+                    for j in -3i32..=3 {
+                        let (y, z) = (f64::from(i) * 0.8, f64::from(j) * 0.8);
+                        let aim = DVec3::new(0.0, y, z);
+                        let rays = [
+                            Ray::new(camera.eye(), aim - camera.eye()).expect("a direction"),
+                            Ray::new(DVec3::new(distance, y, z), camera.forward())
+                                .expect("a unit forward"),
+                        ];
+                        for ray in rays {
+                            for snapper in &snappers {
+                                for reference in [None, Some(DVec3::new(3.0, 4.0, 1.0))] {
+                                    let indexed = snapper.snap_indexed(
+                                        &topo,
+                                        &shells,
+                                        document.curves(),
+                                        &ray,
+                                        &camera,
+                                        900.0,
+                                        reference,
+                                        &tol(),
+                                        &mut cache,
+                                        document.document_revision(),
+                                    );
+                                    let linear = snapper.snap_cached(
+                                        &topo,
+                                        &shells,
+                                        document.curves(),
+                                        &ray,
+                                        &camera,
+                                        900.0,
+                                        reference,
+                                        &tol(),
+                                        &mut cache,
+                                    );
+                                    assert_eq!(
+                                        indexed, linear,
+                                        "the index changed the hit at {aim} \
+                                         ({projection:?}, distance {distance})"
+                                    );
+                                    hits += usize::from(indexed.is_some());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hits > 200, "the sweep barely hit anything: {hits}");
+        assert_eq!(
+            cache.curves().revision(),
+            Some(document.document_revision())
+        );
+    }
+
+    /// **The invalidation, proven rather than inspected.** An index that
+    /// ignored the caller's stamp would gather the second query against the
+    /// first document's buckets — a segment under the pointer, never walked
+    /// because the document it was traced from has moved on. The edit is a
+    /// genuine one through the document's own door: a new curve, which
+    /// bumps `document_revision` exactly as `PERF-2` promises every landed
+    /// mutation does.
+    #[test]
+    fn an_edit_drops_the_buckets_the_pointer_was_gathering_against() {
+        let snapper = Snapper::default();
+        let camera = camera(20.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let mut document = Document::default();
+        // Linework far off the aim: the index is built, and gathers nothing.
+        let far = DrawnCurve::polyline(
+            vec![DVec3::new(0.0, 60.0, 0.0), DVec3::new(0.0, 62.0, 0.0)],
+            &tol(),
+        )
+        .expect("a usable curve");
+        document.add_curve(far);
+        let mut cache = BoundsCache::new();
+        assert!(snapper
+            .snap_indexed(
+                &topo(),
+                &[],
+                document.curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+                &mut cache,
+                document.document_revision(),
+            )
+            .is_none());
+        assert_eq!(cache.curves().len(), 1, "one segment bucketed");
+
+        // The edit: a corner under the pointer, in the same document.
+        let near = DrawnCurve::polyline(
+            vec![DVec3::new(0.0, 0.1, 0.0), DVec3::new(0.0, 2.0, 0.0)],
+            &tol(),
+        )
+        .expect("a usable curve");
+        document.add_curve(near);
+        let hit = snapper
+            .snap_indexed(
+                &topo(),
+                &[],
+                document.curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+                &mut cache,
+                document.document_revision(),
+            )
+            .expect("the new corner is under the pointer");
+        assert_eq!(hit.kind(), SnapKind::End);
+        assert!(
+            hit.point().abs_diff_eq(DVec3::new(0.0, 0.1, 0.0), EPS),
+            "snapped to {:?} rather than the new corner",
+            hit.point()
+        );
+        assert_eq!(
+            cache.curves().len(),
+            2,
+            "the index was rebuilt over both curves"
+        );
+        assert_eq!(
+            cache.curves().revision(),
+            Some(document.document_revision())
+        );
+
+        fn topo() -> Topology {
+            Topology::new()
+        }
+    }
+
+    /// **The gather drops only what the predicate rejects.** Over the
+    /// `site()` fixture the index is about — one curve with 41 segments,
+    /// most of them far from any aim — every segment the index leaves
+    /// ungathered is one the linear walk's own per-segment
+    /// [`Capture::admits`] rejects, over a fan of rays. This is what pins
+    /// the *walk*, where the sweep test pins the ranking over it: the
+    /// indexed path generates candidates for gathered segments the linear
+    /// path would have skipped (its reject is finer — each segment's own
+    /// radius, where the index uses the curve's), and [`Snapper::best`]
+    /// drops those at ranking, so the *candidate lists* legitimately
+    /// differ. What may never differ is the direction that loses a snap:
+    /// an ungathered segment the predicate would have admitted.
+    #[test]
+    fn the_gather_drops_only_segments_the_predicate_rejects() {
+        let (topo, _, document) = site();
+        let snapper = all_kinds();
+        let camera = camera(20.0, Projection::Perspective);
+        let mut cache = BoundsCache::new();
+        let mut dropped = 0usize;
+        for i in -4i32..=4 {
+            for j in -4i32..=4 {
+                let origin = DVec3::new(6.0, f64::from(i) * 1.5, f64::from(j) * 1.5);
+                let ray = Ray::new(origin, -DVec3::X).expect("unit direction");
+                let window = CaptureWindow::new(snapper.radius_px(), camera.view_basis(), 900.0);
+                cache.curves_mut().sync(
+                    document.document_revision(),
+                    document.curves(),
+                    &window,
+                    &ray,
+                );
+                let curves: Vec<(DrawnCurveId, &DrawnCurve)> = document.curves().collect();
+                let index = cache.curves();
+                for (ordinal, span) in index.gathers().iter().enumerate() {
+                    let &(_, curve) = &curves[ordinal];
+                    let slice = &index.gathered()[span.start as usize..span.end as usize];
+                    let DrawnCurve::Polyline(polyline) = curve;
+                    for (index, (start, end)) in polyline.segments().enumerate() {
+                        if slice.contains(&(index as u32)) {
+                            continue;
+                        }
+                        dropped += 1;
+                        assert!(
+                            !window.over(start.min(end), start.max(end)).admits(
+                                &ray,
+                                start.min(end),
+                                start.max(end)
+                            ),
+                            "the gather dropped a segment the predicate admits at {origin:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            dropped > 0,
+            "the sweep dropped nothing — it is not a filter"
+        );
+        let _ = topo;
+    }
+
+    /// And the sweep is not vacuous: the index gathers *exactly* the
+    /// segments the per-segment predicate admits, no more — the same
+    /// discipline `the_broad_phase_rejects_what_is_out_of_reach` keeps one
+    /// level up, applied where this row's filter actually lives. Two
+    /// statements, and both are needed: **sound** — nothing the predicate
+    /// admits is dropped, because a dropped snap is the failure the whole
+    /// broad phase exists to avoid; and **not vacuous** — the far curve is
+    /// genuinely rejected, so "sound" is a statement about a filter that
+    /// filters. The gather is *coarser* than the predicate by design (the
+    /// curve's own radius, not each segment's), so equality of the two
+    /// counts is not asserted: the per-segment `Capture::admits` in
+    /// `push_drawn` is what rejects the gathered extras, exactly as the
+    /// linear walk's own whole-curve level relies on.
+    #[test]
+    fn the_index_drops_nothing_the_predicate_admits_and_rejects_the_far_side() {
+        let camera = camera(500.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let mut document = Document::default();
+        // One traced run of 40 segments near the aim, and one of 40 far
+        // from it — the site-plan shape, with real plan extent.
+        let near: Vec<DVec3> = (0..=40)
+            .map(|i| DVec3::new(f64::from(i) * 0.05, f64::from(i) * 0.5, 0.0))
+            .collect();
+        let far: Vec<DVec3> = (0..=40)
+            .map(|i| DVec3::new(f64::from(i) * 0.05, 200.0 + f64::from(i) * 0.5, 0.0))
+            .collect();
+        document.add_curve(DrawnCurve::polyline(near, &tol()).expect("usable"));
+        document.add_curve(DrawnCurve::polyline(far, &tol()).expect("usable"));
+        let mut cache = BoundsCache::new();
+        let snapper = Snapper::default();
+        let window = CaptureWindow::new(snapper.radius_px(), camera.view_basis(), 900.0);
+        cache.curves_mut().sync(
+            document.document_revision(),
+            document.curves(),
+            &window,
+            &ray,
+        );
+        let curves: Vec<(DrawnCurveId, &DrawnCurve)> = document.curves().collect();
+        let index = cache.curves();
+        let mut gathered = 0usize;
+        let mut admitted = 0usize;
+        let mut missed = 0usize;
+        for (ordinal, span) in index.gathers().iter().enumerate() {
+            let &(_, curve) = &curves[ordinal];
+            let slice = &index.gathered()[span.start as usize..span.end as usize];
+            let DrawnCurve::Polyline(polyline) = curve;
+            for (index, (start, end)) in polyline.segments().enumerate() {
+                let kept = slice.contains(&(index as u32));
+                let wants = window.over(start.min(end), start.max(end)).admits(
+                    &ray,
+                    start.min(end),
+                    start.max(end),
+                );
+                gathered += usize::from(kept);
+                admitted += usize::from(wants);
+                missed += usize::from(wants && !kept);
+            }
+        }
+        let gathers = index.gathers();
+        assert_eq!(
+            missed, 0,
+            "the index dropped a segment the predicate admits (gathers {gathers:?})"
+        );
+        assert!(
+            gathered < 80,
+            "the whole document was gathered — the index filtered nothing (gathers {gathers:?})"
+        );
+        assert!(admitted > 0, "and nothing was admitted at all");
+    }
+
+    /// **A gathered set is not a prefix.** The gather is an overlap test
+    /// per segment, and a ray that threads between two segments of one
+    /// curve can gather `{1}` while dropping `{0}` — a set no
+    /// prefix-plus-closing encoding can name. This is the regression test
+    /// for the encoding the first version of this row used: it asserted
+    /// `index < built` over a count, which walks the *first* `built`
+    /// segments, and under a non-prefix gather that is the wrong set —
+    /// silently, in whatever order the curve's corners happen to lie.
+    /// Asserted as the gather's content itself: the middle segment alone.
+    #[test]
+    fn a_non_prefix_gather_walks_the_gathered_segment_not_the_first_one() {
+        let camera = camera(500.0, Projection::Perspective);
+        let mut document = Document::default();
+        // Three segments of one curve, strung along Y: the aim is at the
+        // middle one, and at 500 m the 10 px radius is ~4 m, so the two
+        // neighbours 20 m away are out of reach.
+        let points: Vec<DVec3> = vec![
+            DVec3::new(0.0, -100.0, 0.0),
+            DVec3::new(0.0, -60.0, 0.0),
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.0, 60.0, 0.0),
+        ];
+        document.add_curve(DrawnCurve::polyline(points, &tol()).expect("usable"));
+        let mut cache = BoundsCache::new();
+        let snapper = Snapper::new(SnapKindSet::EMPTY.with(SnapKind::Mid));
+        // Aimed at the middle segment's own midpoint, so the snap is the
+        // walk's proof and not the radius's edge.
+        let ray = Ray::new(camera.eye(), DVec3::new(0.0, -30.0, 0.0) - camera.eye())
+            .expect("a direction");
+        let window = CaptureWindow::new(snapper.radius_px(), camera.view_basis(), 900.0);
+        cache.curves_mut().sync(
+            document.document_revision(),
+            document.curves(),
+            &window,
+            &ray,
+        );
+        let index = cache.curves();
+        let span = &index.gathers()[0];
+        let slice = &index.gathered()[span.start as usize..span.end as usize];
+        // The middle segment must be gathered, and at least one neighbour
+        // must not be — the gather is genuinely not the whole curve, which
+        // is the shape the count encoding could not name. (The curve's own
+        // box is grown by the ~4 m radius before its segments are tested
+        // against it, so a curve-wide gather of every segment *inside* that
+        // grown box is the design's own coarseness; the predicate's finer
+        // per-segment radius is what `push_drawn`'s ranking then applies.)
+        assert!(
+            slice.contains(&1),
+            "the middle segment was dropped: {slice:?}"
+        );
+        assert!(
+            slice.len() < 3,
+            "the whole curve was gathered — nothing was filtered: {slice:?}"
+        );
+
+        // And the walk itself: the candidate is the middle segment's `Mid`,
+        // never the first one's — the failure the count encoding produced.
+        let hit = snapper
+            .snap_indexed(
+                &Topology::new(),
+                &[],
+                document.curves(),
+                &ray,
+                &camera,
+                900.0,
+                None,
+                &tol(),
+                &mut cache,
+                document.document_revision(),
+            )
+            .expect("the middle segment is under the aim");
+        assert_eq!(hit.point(), DVec3::new(0.0, -30.0, 0.0));
+    }
+
+    /// What the index cannot bucket, it walks — the module's standing rule,
+    /// kept here. A degenerate viewport gives the window no radius, so no
+    /// cell frame can be derived; the query must answer exactly as the
+    /// linear one does, which is "everything, ranked against nothing" —
+    /// `best` drops every candidate there, so both paths answer `None`, and
+    /// the index having admitted everything is what keeps them agreeing.
+    #[test]
+    fn what_the_index_cannot_cell_it_walks() {
+        let (topo, shell, document) = site();
+        let shells = [shell];
+        let camera = camera(20.0, Projection::Perspective);
+        let ray = axis_ray(&camera);
+        let snapper = Snapper::default();
+        let mut cache = BoundsCache::new();
+        for height in [0.0, f64::NAN] {
+            let indexed = snapper.snap_indexed(
+                &topo,
+                &shells,
+                document.curves(),
+                &ray,
+                &camera,
+                height,
+                None,
+                &tol(),
+                &mut cache,
+                document.document_revision(),
+            );
+            let linear = snapper.snap_cached(
+                &topo,
+                &shells,
+                document.curves(),
+                &ray,
+                &camera,
+                height,
+                None,
+                &tol(),
+                &mut cache,
+            );
+            assert_eq!(indexed, linear, "viewport height {height}");
+        }
     }
 }

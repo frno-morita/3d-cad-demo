@@ -304,6 +304,26 @@ impl Polyline {
     /// circle, silently, on a green board. The wrap-around is stated here
     /// once, host-tested, and yields exactly [`Polyline::segment_count`]
     /// items.
+    /// The `index`-th segment as its two endpoints, in the same order
+    /// [`Polyline::segments`] enumerates — the direct-access counterpart,
+    /// for a walk that already knows which segments it wants (the snap
+    /// broad phase's gathered list, `TOOL-236`) and must not pay the
+    /// enumeration over the ones it does not. `None` at or past
+    /// [`Polyline::segment_count`], rather than a panic: the caller is
+    /// holding indices against a curve an edit may have replaced.
+    pub fn segment(&self, index: usize) -> Option<(DVec3, DVec3)> {
+        let open = self.points.len().saturating_sub(1);
+        match index.cmp(&open) {
+            std::cmp::Ordering::Less => Some((self.points[index], self.points[index + 1])),
+            // A closed ring's last segment is the wrap-around pair
+            // `segments` chains on; an open curve has no `open`-th segment.
+            std::cmp::Ordering::Equal if self.closed => {
+                Some((*self.points.last()?, self.points[0]))
+            }
+            _ => None,
+        }
+    }
+
     pub fn segments(&self) -> impl Iterator<Item = (DVec3, DVec3)> + '_ {
         // The closing side is the pair the wrap-around makes rather than a
         // pair in the list, so `windows(2)` cannot see it. A slice pattern

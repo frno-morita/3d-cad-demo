@@ -13,7 +13,7 @@ thousands of segments, each boxed per query. The chair's original proposal
 seats: the shell side already has its prefilter — the `crate/src/snap.rs`
 module doc (TOOL-91) ray/box-tests each shell's `pick::Aabb` grown by the
 capture radius via `pick::ray_aabb`, and `ShellBoundsCache`
-(`crate/src/snap.rs#struct ShellBoundsCache`, PERF-7) caches that box per
+(`crate/src/snap.rs#struct BoundsCache`, PERF-7) caches that box per
 ShellId (1141 µs → ~10 µs at 1000 solids, quoted in the module docs). A
 frustum cull on shells is
 redundant — the pointer is on screen, so the ray/box test already rejects

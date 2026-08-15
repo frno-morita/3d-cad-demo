@@ -253,3 +253,271 @@ pub fn report(rows: &[Row]) {
 // probe can assert it asserts in `main` before timing: fixture sizes, mesh
 // triangle counts, decoded topology sanity. That is the checked arithmetic a
 // lying table would hide behind, and it runs on every invocation.
+
+// ---------------------------------------------------------------------------
+// `TOOL-236`'s snap probe lives here, not in a probe file of its own:
+// `crate/examples/perf/` needs a Cargo stanza per target and this row owns
+// no manifest, while this file is already every probe's shared module — so
+// the probe is one more function in it, and `crate/examples/perf_snap.rs`
+// (auto-discovered, stanza-less by the same rule `dump` uses) is the thin
+// binary that calls it. Same discipline as the other probes: the fixture is
+// asserted before timing, and the steady-state rows are not charged the
+// reindex the first move after an edit pays — that cold query is its own
+// `once` row, so the spike is visible rather than amortised away.
+// ---------------------------------------------------------------------------
+
+/// The snap broad phase at traced-site-plan scale (`TOOL-236`): one
+/// pointer-move snap query over a document whose drawn curves hold 5 000
+/// and 20 000 segments, which is what `3.12` made O(all segments) per move.
+///
+/// | probe | what it answers |
+/// | --- | --- |
+/// | `snap/linear` | the query as [`Snapper::snap_cached`] runs it: every segment's box derived and its radius resolved, per move |
+/// | `snap/indexed` | the same query through [`Snapper::snap_indexed`]: the segment boxes remembered against the document's revision |
+/// | `snap/reindex` | the cold query the first move after an edit pays — the O(segments) rebuild plus the query, `once` |
+///
+/// Not in `perf-baseline`'s row set: the driver is TOOL-186's file, and
+/// adding these rows to it is a one-line change its owner makes.
+#[allow(dead_code)] // called from `perf_snap.rs`, not from the TOOL-131 probes
+pub fn snap_probes() -> Vec<Row> {
+    use aurora::camera::{OrbitCamera, Projection, Ray};
+    use aurora::kernel::tol::Tolerance;
+    use aurora::kernel::topo::Topology;
+    use aurora::model::{Document, DrawnCurve};
+    use aurora::snap::{BoundsCache, SnapKindSet, Snapper};
+    use glam::DVec3;
+
+    /// A traced site plan of `segments` segments: many short polylines, as
+    /// a DXF import produces — one per 50 segments, the runs 50 m apart in
+    /// plan, so a pointer over one run is metres from the next. That is the
+    /// case the index exists for: most of the plan is provably out of
+    /// reach, and the query should pay for the run it is over, not for the
+    /// whole document. Real extent on every axis, because the broad phase's
+    /// depth derivation is the cost being measured.
+    fn site_plan(segments: usize) -> Document {
+        let tol = Tolerance::default();
+        let mut document = Document::default();
+        let mut remaining = segments;
+        let mut row = 0usize;
+        while remaining > 0 {
+            let n = remaining.min(50);
+            remaining -= n;
+            let base_y = row as f64 * 50.0;
+            row += 1;
+            let points: Vec<DVec3> = (0..=n)
+                .map(|i| {
+                    let t = i as f64;
+                    DVec3::new(t * 0.37, base_y + t * 0.61, (t * 0.7).sin() * 2.0)
+                })
+                .collect();
+            document.add_curve(DrawnCurve::polyline(points, &tol).expect("a usable trace"));
+        }
+        document
+    }
+
+    /// The camera the probes use: a perspective orbit 500 m out on +X, its
+    /// aim into the middle of the plan — far enough out that the capture
+    /// radius is metres wide (the case the broad phase's depth derivation
+    /// exists for).
+    fn camera() -> OrbitCamera {
+        OrbitCamera {
+            target: DVec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: 500.0,
+            fov_y: 60.0_f64.to_radians(),
+            projection: Projection::Perspective,
+            z_near: 0.1,
+            z_far: 5_000.0,
+        }
+    }
+
+    let tol = Tolerance::default();
+    // The empty topology is the shell half's floor: this probe is about the
+    // curve side, and a site plan with nothing built on it yet is the case
+    // the brief names.
+    let topo = Topology::new();
+    let camera = camera();
+    // The aim is on the first run — the hover that leaves the other runs
+    // provably out of reach, which is the case the two paths must price
+    // differently. (`snap/miss` below is the other everyday case: the
+    // pointer over empty ground, where the whole plan rejects at the
+    // curve level.)
+    let ray =
+        Ray::new(camera.eye(), DVec3::new(0.0, 1.0, 0.0) - camera.eye()).expect("a direction");
+    // `Near` only: the probe prices the segment machinery itself — the box
+    // derivations and radius resolutions the index remembers. `End`s are
+    // corners: never culled by either path (module docs), so under ALL they
+    // would charge both rows the same per-corner push and drown the
+    // difference the probe exists to show.
+    let snapper = Snapper::new(SnapKindSet::EMPTY.with(aurora::snap::SnapKind::Near));
+    let mut rows = Vec::new();
+    for segments in [5_000usize, 20_000, 100_000] {
+        let document = site_plan(segments);
+        // The fixture asserted before timing, per this file's own
+        // discipline: a probe measuring a broken fixture prints a confident
+        // wrong number.
+        let counted: usize = document
+            .curves()
+            .map(|(_, curve)| match curve {
+                DrawnCurve::Polyline(polyline) => polyline.segment_count(),
+            })
+            .sum();
+        assert_eq!(counted, segments, "the fixture is not the plan");
+        let scale = format!("{segments} segments");
+
+        // Warm the index exactly as a session's first query warms it — the
+        // rebuild belongs to the edit, and the steady-state move is what
+        // the timed rows measure.
+        let mut cache = BoundsCache::new();
+        let warm = snapper.snap_indexed(
+            &topo,
+            &[],
+            document.curves(),
+            &ray,
+            &camera,
+            900.0,
+            None,
+            &tol,
+            &mut cache,
+            document.document_revision(),
+        );
+        assert!(warm.is_some(), "the aim is over the plan");
+
+        rows.push(run(
+            "snap/linear",
+            scale.clone(),
+            None,
+            Some("seg/s"),
+            || {
+                let hit = snapper.snap_cached(
+                    &topo,
+                    &[],
+                    document.curves(),
+                    &ray,
+                    &camera,
+                    900.0,
+                    None,
+                    &tol,
+                    &mut cache,
+                );
+                black_box(&hit);
+                segments as u64
+            },
+        ));
+
+        rows.push(run(
+            "snap/indexed",
+            scale.clone(),
+            None,
+            Some("seg/s"),
+            || {
+                let hit = snapper.snap_indexed(
+                    &topo,
+                    &[],
+                    document.curves(),
+                    &ray,
+                    &camera,
+                    900.0,
+                    None,
+                    &tol,
+                    &mut cache,
+                    document.document_revision(),
+                );
+                black_box(&hit);
+                segments as u64
+            },
+        ));
+
+        rows.push(once(
+            "snap/reindex",
+            scale.clone(),
+            None,
+            Some("seg/s"),
+            || {
+                let mut cold = BoundsCache::new();
+                let hit = snapper.snap_indexed(
+                    &topo,
+                    &[],
+                    document.curves(),
+                    &ray,
+                    &camera,
+                    900.0,
+                    None,
+                    &tol,
+                    &mut cold,
+                    document.document_revision(),
+                );
+                black_box(&hit);
+                segments as u64
+            },
+        ));
+
+        // The hover *between* the runs: nothing snaps here, and the whole
+        // question is what proving that costs — the linear path boxes every
+        // segment to reject it, the indexed path rejects each curve at its
+        // own box and walks nothing.
+        let between = Ray::new(camera.eye(), DVec3::new(0.0, -15.0, 0.0) - camera.eye())
+            .expect("a direction");
+        assert!(
+            snapper
+                .snap_cached(
+                    &topo,
+                    &[],
+                    document.curves(),
+                    &between,
+                    &camera,
+                    900.0,
+                    None,
+                    &tol,
+                    &mut cache,
+                )
+                .is_none(),
+            "the gap between the runs snaps nothing"
+        );
+        rows.push(run(
+            "snap/miss-linear",
+            scale.clone(),
+            None,
+            Some("seg/s"),
+            || {
+                let hit = snapper.snap_cached(
+                    &topo,
+                    &[],
+                    document.curves(),
+                    &between,
+                    &camera,
+                    900.0,
+                    None,
+                    &tol,
+                    &mut cache,
+                );
+                black_box(&hit);
+                segments as u64
+            },
+        ));
+        rows.push(run(
+            "snap/miss-indexed",
+            scale.clone(),
+            None,
+            Some("seg/s"),
+            || {
+                let hit = snapper.snap_indexed(
+                    &topo,
+                    &[],
+                    document.curves(),
+                    &between,
+                    &camera,
+                    900.0,
+                    None,
+                    &tol,
+                    &mut cache,
+                    document.document_revision(),
+                );
+                black_box(&hit);
+                segments as u64
+            },
+        ));
+    }
+    rows
+}
