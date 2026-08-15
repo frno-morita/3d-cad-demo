@@ -1,4 +1,4 @@
-### TOOL-184 -- Selection keep-test as a set: Frame::selection's selected.contains over a &[ObjectId] slice (draw.rs:586-588) is O(n*m) -- a marquee selecting 1000 of 1000 objects is 10^6 comparisons; build the set once per rebuild (the digest walk at draw.rs:362-372 already collects it)
+### TOOL-184 -- Selection keep-test as a set: Frame::selection's selected.contains over a &[ObjectId] slice (draw.rs:586-588) is O(n*m) -- a marquee selecting 1000 of 1000 objects is 10^6 comparisons; build the set once per rebuild (the digest walk at draw.rs:362-372 already collects it) ... done 2026-08-15
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (the surviving half of the

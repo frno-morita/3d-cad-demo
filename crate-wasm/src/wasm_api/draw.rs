@@ -779,9 +779,11 @@ impl App {
         }
         // Read before the destructure: membership is a question about two fields
         // at once ([`App::selected_objects`]), and the borrow below takes them
-        // apart. A `Vec` rather than a predicate closure, because the closure
-        // would borrow `self` for the whole loop.
-        let selected: Vec<ObjectId> = self.selected_objects().collect();
+        // apart. A `HashSet` rather than a predicate closure, because the
+        // closure would borrow `self` for the whole loop — and a set rather
+        // than a slice, so the producer's per-entry keep-test is O(1) instead
+        // of a scan of the selection (`TOOL-184`).
+        let selected: std::collections::HashSet<ObjectId> = self.selected_objects().collect();
         let App {
             renderer,
             scene,
@@ -804,8 +806,10 @@ impl App {
     /// Outline every selected solid's edges in the highlight colour (`2.10`).
     /// See [`Frame::selection`], which is where the rule lives.
     pub(super) fn draw_selection(&mut self) {
-        // Read before the destructure, for `draw_wireframe`'s reason.
-        let selected: Vec<ObjectId> = self.selected_objects().collect();
+        // Read before the destructure, for `draw_wireframe`'s reason — and a
+        // `HashSet` for its, so the per-entry keep-test is a lookup, not a
+        // scan (`TOOL-184`).
+        let selected: std::collections::HashSet<ObjectId> = self.selected_objects().collect();
         let App {
             renderer,
             scene,

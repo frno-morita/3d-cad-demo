@@ -46,7 +46,7 @@
 //! closure — the single line of the sync that genuinely names the GPU, left at
 //! the boundary where it belongs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use glam::{DAffine3, DMat4, DVec3};
 
@@ -1636,7 +1636,7 @@ impl<M: DrawableMesh> Frame<'_, M> {
     ///
     /// The view-mode toggle is the caller's: a producer that consulted a flag
     /// would be a producer that cannot be tested without one.
-    pub fn wireframe(&mut self, overlay: &mut OverlayLines, selected: &[ObjectId]) {
+    pub fn wireframe(&mut self, overlay: &mut OverlayLines, selected: &HashSet<ObjectId>) {
         // A selected solid's edges are [`Frame::selection`]'s, and this skip is
         // the whole of what makes that true (`2.10`). Both producers draw the
         // same lines from the same mesh through the same placement, and the
@@ -1647,7 +1647,12 @@ impl<M: DrawableMesh> Frame<'_, M> {
         // them.
         //
         // A *set* since `2.12`, which is the widened test `2.10` said this loop
-        // would take rather than a second producer.
+        // would take rather than a second producer. `TOOL-184` made the
+        // membership test a set lookup: the slice scan it replaced was O(the
+        // selection) per drawn entry per rebuild, so a marquee selecting 1000
+        // of 1000 objects was 10⁶ comparisons. The caller builds the set once
+        // from the slice it already collects, and the walk below is O(1) per
+        // entry.
         self.outline(overlay, WIREFRAME_COLOR, |object| {
             !selected.contains(&object)
         });
@@ -1683,7 +1688,7 @@ impl<M: DrawableMesh> Frame<'_, M> {
     /// [`draw_curves`] instead of here, and that is not an inconsistency: a
     /// curve's highlight replaces the line it would have drawn anyway rather
     /// than adding one — see there.
-    pub fn selection(&mut self, overlay: &mut OverlayLines, selected: &[ObjectId]) {
+    pub fn selection(&mut self, overlay: &mut OverlayLines, selected: &HashSet<ObjectId>) {
         if selected.is_empty() {
             return;
         }
@@ -3237,7 +3242,8 @@ mod tests {
         let mut overlay = OverlayLines::new();
         let tol = tol();
 
-        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &[]);
+        frame(&topology, &solids, &objects, &mut meshes, &tol)
+            .wireframe(&mut overlay, &HashSet::new());
 
         let all = vertices_in(&overlay, WIREFRAME_COLOR);
         assert!(all > 0, "two drawn solids contribute edges");
@@ -3248,7 +3254,7 @@ mod tests {
 
         // Half the lines, because the two fixtures are congruent.
         overlay.clear();
-        let selected = [solids[0].object.expect("drawn")];
+        let selected = HashSet::from([solids[0].object.expect("drawn")]);
         frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &selected);
         assert_eq!(
             vertices_in(&overlay, WIREFRAME_COLOR),
@@ -3263,13 +3269,14 @@ mod tests {
         let mut overlay = OverlayLines::new();
         let tol = tol();
 
-        frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &[]);
+        frame(&topology, &solids, &objects, &mut meshes, &tol)
+            .selection(&mut overlay, &HashSet::new());
         assert!(
             overlay.is_empty(),
             "an empty selection is not a producer that draws everything"
         );
 
-        let selected = [solids[1].object.expect("drawn")];
+        let selected = HashSet::from([solids[1].object.expect("drawn")]);
         frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &selected);
         let one = vertices_in(&overlay, SELECTION_COLOR);
         assert!(one > 0, "the selected solid is outlined");
@@ -3280,15 +3287,65 @@ mod tests {
         );
 
         overlay.clear();
-        let both = [
+        let both = HashSet::from([
             solids[0].object.expect("drawn"),
             solids[1].object.expect("drawn"),
-        ];
+        ]);
         frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &both);
         assert_eq!(
             vertices_in(&overlay, SELECTION_COLOR),
             one * 2,
             "every member of the set is outlined, not just the anchor"
+        );
+    }
+
+    // -- TOOL-184: the keep-test is a set lookup, not a slice scan ----------
+
+    /// **The brief's equivalence assertion**: with every drawn solid selected
+    /// (the marquee case that made the slice scan quadratic), the set-based
+    /// keep-test draws exactly what the slice drew — every selected solid
+    /// outlined by [`Frame::selection`], nothing left for [`Frame::wireframe`],
+    /// each exactly once.
+    #[test]
+    fn a_fully_selected_scene_is_outlined_exactly_once() {
+        const OBJECTS: u32 = 128;
+        let (topology, _document, solids, objects, mut meshes) = a_scene_of(OBJECTS, 0);
+        let tol = tol();
+        assert_eq!(
+            solids.len(),
+            OBJECTS as usize,
+            "the fixture drew every object it built"
+        );
+
+        let selected: HashSet<ObjectId> = solids.iter().filter_map(|entry| entry.object).collect();
+
+        // The empty set leaves the whole scene to the wireframe; the full set
+        // moves every line to the selection producer. The two totals must
+        // agree — the highlight replaces the wireframe's lines rather than
+        // adding to them — and the full-set wireframe must be empty.
+        let mut wireframe_only = OverlayLines::new();
+        frame(&topology, &solids, &objects, &mut meshes, &tol)
+            .wireframe(&mut wireframe_only, &HashSet::new());
+        let unselected = wireframe_only.vertex_count();
+
+        let mut overlay = OverlayLines::new();
+        frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &selected);
+        let outlined = overlay.vertex_count();
+        assert_eq!(
+            outlined, unselected,
+            "every selected solid is outlined, in arena order, exactly once"
+        );
+        assert_eq!(
+            outlined,
+            vertices_in(&overlay, SELECTION_COLOR),
+            "and every line the full-set frame drew is the highlight's"
+        );
+
+        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &selected);
+        assert_eq!(
+            vertices_in(&overlay, WIREFRAME_COLOR),
+            0,
+            "with the whole scene selected, the wireframe owns no solid's edges"
         );
     }
 
@@ -3315,8 +3372,9 @@ mod tests {
         );
 
         let mut overlay = OverlayLines::new();
-        let selected: Vec<ObjectId> = solids.iter().filter_map(|entry| entry.object).collect();
-        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &[]);
+        let selected: HashSet<ObjectId> = solids.iter().filter_map(|entry| entry.object).collect();
+        frame(&topology, &solids, &objects, &mut meshes, &tol)
+            .wireframe(&mut overlay, &HashSet::new());
         frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &selected);
 
         assert!(
@@ -3330,12 +3388,14 @@ mod tests {
         let (topology, _document, mut solids, objects, mut meshes) = two_boxes();
         let tol = tol();
         let mut before = OverlayLines::new();
-        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut before, &[]);
+        frame(&topology, &solids, &objects, &mut meshes, &tol)
+            .wireframe(&mut before, &HashSet::new());
 
         let shift = DVec3::new(0.0, 0.0, 5.0);
         solids[0].transform = DAffine3::from_translation(shift);
         let mut after = OverlayLines::new();
-        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut after, &[]);
+        frame(&topology, &solids, &objects, &mut meshes, &tol)
+            .wireframe(&mut after, &HashSet::new());
 
         assert_eq!(before.vertex_count(), after.vertex_count());
         let lifted = after
@@ -3390,9 +3450,10 @@ mod tests {
         );
         meshes.drop_exact(solids[0].solid);
 
-        let selected = [solids[0].object.expect("drawn")];
+        let selected = HashSet::from([solids[0].object.expect("drawn")]);
         let mut overlay = OverlayLines::new();
-        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &[]);
+        frame(&topology, &solids, &objects, &mut meshes, &tol)
+            .wireframe(&mut overlay, &HashSet::new());
         overlay.clear();
         frame(&topology, &solids, &objects, &mut meshes, &tol).selection(&mut overlay, &selected);
 
@@ -3422,7 +3483,8 @@ mod tests {
         meshes.drop_exact(solids[0].solid);
 
         let mut overlay = OverlayLines::new();
-        frame(&topology, &solids, &objects, &mut meshes, &tol).wireframe(&mut overlay, &[]);
+        frame(&topology, &solids, &objects, &mut meshes, &tol)
+            .wireframe(&mut overlay, &HashSet::new());
 
         assert!(
             meshes.is_cached(solids[0].solid),
@@ -3968,6 +4030,9 @@ mod tests {
             .filter_map(|entry| entry.object)
             .take(1)
             .collect();
+        // The producers take the set (`TOOL-184`); the digest folds the slice,
+        // because a key covers an ordered input.
+        let selected_set: HashSet<ObjectId> = selected.iter().copied().collect();
 
         // Before: what `rebuild_overlay` did on every frame, wireframe on.
         let mut overlay = OverlayLines::new();
@@ -3981,7 +4046,7 @@ mod tests {
                 solids: &solids,
                 objects: &store,
             }
-            .wireframe(&mut overlay, &selected);
+            .wireframe(&mut overlay, &selected_set);
             draw_curves(&mut overlay, &document, meshes.origin(), &[]);
             Frame {
                 topology: &topology,
@@ -3990,7 +4055,7 @@ mod tests {
                 solids: &solids,
                 objects: &store,
             }
-            .selection(&mut overlay, &selected);
+            .selection(&mut overlay, &selected_set);
         }
         let rebuild = started.elapsed() / FRAMES;
         let lines = overlay.vertex_count();
