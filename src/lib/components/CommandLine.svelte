@@ -34,12 +34,13 @@
   /**
    * Extra completion candidates for the **idle** prompt — command names.
    *
-   * Empty today, and deliberately a prop rather than a list built here (D12).
-   * A running prompt already ships its keywords in `PromptState`, so the
-   * dropdown works mid-command with no boundary change; completing a *command
-   * name* needs the registry's list to cross from Rust, which is one future
-   * export in `wasm_api.rs` — a file this row does not own. When it exists the
-   * shell passes it in and nothing in this component changes.
+   * Live since `TOOL-205`, and deliberately a prop rather than a list built
+   * here (D12). A running prompt already ships its keywords in `PromptState`,
+   * so the dropdown works mid-command with no boundary change; the command
+   * names cross from Rust at startup via `state.svelte.ts`'s `commandNames`,
+   * read once on `attach` because registrations are startup-only. The shell
+   * passes it in and nothing in this component resolves it — the filter
+   * below chooses what to *show*; what an input *means* stays in Rust.
    */
   let { commandNames = [] }: { commandNames?: string[] } = $props();
 

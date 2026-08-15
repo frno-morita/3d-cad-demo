@@ -94,8 +94,11 @@
     if (event.key === "Escape") {
       // Rhino's order, across presses: the first Escape cancels the running
       // command, the next deselects. `cancelCommand` runs when idle too, for
-      // its documented idle half — clearing a leftover error message.
+      // its documented idle half — clearing a leftover error message. The
+      // `Commands` overlay (TOOL-222) joins the same press: an answer panel
+      // is not a mode, so it goes first and the command line is untouched.
       event.preventDefault();
+      aurora.showCommands = false;
       const running = aurora.prompt.command !== undefined;
       aurora.cancelCommand();
       if (!running) aurora.clearSelection();
@@ -316,5 +319,26 @@
 
   {#if aurora.recovery}
     <RecoveryPrompt offer={aurora.recovery} />
+  {/if}
+
+  {#if aurora.showCommands}
+    <!--
+      The `Commands` listing (TOOL-222): the registry's canonical names and
+      aliases, scrollable, over the viewport the way the completion dropdown
+      hangs over the canvas — existing furniture, not a new surface. Rows are
+      the core's own `commandCatalog` verbatim, so a command registered
+      tomorrow is listed with no edit here; the typed command's one-line
+      answer still rides `prompt.error` for the seat that stays on the line.
+      Escape (the shell's keydown) or any later submission lowers it.
+    -->
+    <div
+      class="bg-popover text-popover-foreground absolute top-12 left-3 z-40 max-h-[60vh] w-80 overflow-y-auto rounded-lg border p-2 shadow-md"
+      data-slot="commands-listing"
+    >
+      <div class="text-muted-foreground px-1 pb-1 text-xs font-medium">Commands</div>
+      {#each aurora.commandCatalog as entry (entry)}
+        <div class="px-1 py-0.5 font-mono text-xs">{entry}</div>
+      {/each}
+    </div>
   {/if}
 </div>

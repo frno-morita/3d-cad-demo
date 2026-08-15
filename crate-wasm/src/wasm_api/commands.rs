@@ -615,6 +615,18 @@ const CONTOUR_INDEX: &str = "Index";
 /// way `Level` bare lists the levels.
 const SECTION: &str = "Section";
 
+/// The commands-listing command (`TOOL-222`): the registry's canonical names
+/// and aliases, typeable from inside the product.
+///
+/// A constant for [`DELETE`]'s reason, and a *one-shot* performed command like
+/// [`SECTION`] rather than a prompting one: it asks nothing, so bare `Commands`
+/// prints the listing and is over — [`App::commands_listing`] composes it from
+/// the live registry, and [`App::perform`]'s usual report channel carries it
+/// out. Rhino ships `CommandList` and the Help index for the same seat this
+/// serves: completion (`TOOL-205`) helps when the first letter is known; this
+/// is the answer when it is not.
+const COMMANDS: &str = "Commands";
+
 /// The application's one [`Registry`], and the [`ToolRunner`] that drives the
 /// tools in it.
 ///
@@ -785,6 +797,14 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // name (`Name=Section A`), free text for `Name=`'s reason — a frame
         // name is the user's, and a prompt cannot ask for it.
         CommandSpec::new(SECTION).option(NAME),
+        // `TOOL-222`. No alias: `Comm` resolves it by unique prefix (`Copy`,
+        // `ContourLabel` and `Contour` are all shorter), and the D12 argument
+        // is `SiteLocation`'s. No options: the listing needs no arguments, and
+        // `Help` stays unregistered rather than aliased to this — a synonym
+        // reserved now keeps the day a richer help surface lands from breaking
+        // a taught input (accepting is backwards-compatible; withdrawing is
+        // not).
+        CommandSpec::new(COMMANDS),
     ] {
         if let Err(error) = registry.insert(spec) {
             log::error!("aurora: command not registered: {error}");
@@ -826,6 +846,20 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
     }
 
     (registry, runner)
+}
+
+/// One row of the commands listing, shared by both routes (`TOOL-222`): the
+/// typed `Commands` sentence and the chrome's overlay read the same registry,
+/// so the row they print is composed once — `"Line (l)"`, or the bare name
+/// when no alias is attached. Aliases are *attached* (TOOL-212's plan plus
+/// the specs' own), never resolved for, so what prints is exactly what
+/// resolves.
+fn catalog_entry(spec: &CommandSpec) -> String {
+    let aliases = spec.aliases();
+    match aliases.is_empty() {
+        true => spec.name().to_owned(),
+        false => format!("{} ({})", spec.name(), aliases.join(", ")),
+    }
 }
 
 /// Which way along the undo ring one step is taken.
@@ -1437,6 +1471,7 @@ impl App {
             Some(UNDO) => self.rewind(Rewind::Undo).err(),
             Some(REDO) => self.rewind(Rewind::Redo).err(),
             Some(SECTION) => self.perform_section(),
+            Some(COMMANDS) => Some(self.commands_listing()),
             Some(other) => {
                 log::error!("aurora: `{other}` is registered but nothing performs it");
                 None
@@ -1945,6 +1980,33 @@ impl App {
             ),
             false => format!("Sections: {}", sections.join(", ")),
         }
+    }
+
+    /// `Commands`, the whole command (`TOOL-222`): every registered command's
+    /// canonical name with its aliases, composed from the live registry.
+    ///
+    /// **Derived, never listed** — the same rule `command_names` already keeps
+    /// for the dropdown: the content is `registry.iter()` read out, so a
+    /// command registered tomorrow is listed with no edit here, and a hand-
+    /// maintained table that drifts from the registry is impossible by
+    /// construction. Canonical name first, then the aliases in their
+    /// declaration order — the short forms are *attached* (TOOL-212's plan
+    /// plus the specs' own), not resolved for, so what prints is exactly what
+    /// resolves.
+    ///
+    /// Rides [`App::perform`]'s report channel, where `Section`'s listing and
+    /// `Distance`'s readout already go — no new surface, and the chrome's
+    /// overlay ([`Aurora::commandCatalog`], the D12 export the brief names)
+    /// renders the same answer as a scrollable list.
+    fn commands_listing(&self) -> String {
+        let mut entries: Vec<String> = self
+            .session
+            .registry()
+            .iter()
+            .map(|(_, spec)| catalog_entry(spec))
+            .collect();
+        entries.sort_by_key(|a| a.to_ascii_lowercase());
+        format!("Commands: {}", entries.join(", "))
     }
 
     /// `SiteLocation`, the question half (`F7b`): say where the document sits,
@@ -3141,6 +3203,38 @@ impl Aurora {
             .registry()
             .iter()
             .map(|(_, spec)| spec.name().to_owned())
+            .collect()
+    }
+
+    /// Every registered command's canonical name **with its aliases**, in
+    /// registration order (`TOOL-222`) — the structured half of the typed
+    /// `Commands` listing.
+    ///
+    /// One flat string per command: `"Line (l)"`, or the bare name when no
+    /// alias is attached. The chrome's `Commands` overlay renders these rows
+    /// verbatim; the typed command composes its own sentence from the same
+    /// registry, so the two routes can never disagree about what resolves —
+    /// both are derived from `registry.iter()`, and neither is a list a
+    /// hand-edit can let drift.
+    ///
+    /// **This is the D12 export the brief names**: any future palette or help
+    /// surface consumes this rather than re-parsing the typed sentence's
+    /// comma-joined prose, which is exactly the re-parse [`command_names`]'s
+    /// own doc warns a flat string invites. Aliases ride TOOL-212's table via
+    /// the attached specs, so the short forms a user taught themselves print
+    /// beside the name they answer to.
+    ///
+    /// A constant per application for [`command_names`]'s reason —
+    /// registrations are startup-only, so the chrome reads it once on attach
+    /// and never re-pulls.
+    #[wasm_bindgen(js_name = commandCatalog)]
+    pub fn command_catalog(&self) -> Vec<String> {
+        self.inner
+            .borrow()
+            .session
+            .registry()
+            .iter()
+            .map(|(_, spec)| catalog_entry(spec))
             .collect()
     }
 

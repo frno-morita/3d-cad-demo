@@ -1,4 +1,4 @@
-### TOOL-222 -- Commands command: a typeable listing of the registry's canonical names and aliases (Rhino ships CommandList/Help index; every seat types help eventually), so the 53-word vocabulary is discoverable from inside the product. The registry iterates cleanly (registry.rs:236-241); the work is one export and one display route. First-launch gap D6 is partly this (eval panel 2026-08-14, usability T2)
+### TOOL-222 -- Commands command: a typeable listing of the registry's canonical names and aliases (Rhino ships CommandList/Help index; every seat types help eventually), so the 53-word vocabulary is discoverable from inside the product. The registry iterates cleanly (registry.rs:236-241); the work is one export and one display route. First-launch gap D6 is partly this (eval panel 2026-08-14, usability T2) ... done 2026-08-15
 
 Filed by aurora.20260814-211647-f69 on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

@@ -1619,6 +1619,7 @@ fn every_registered_command_name_is_completable_at_the_idle_prompt() {
     // is asserted by name rather than by count because *which* name is
     // missing is the whole of the report.
     for performed in [
+        "Commands",
         "Contour",
         "Delete",
         "Hide",
@@ -1668,6 +1669,106 @@ fn every_registered_command_name_is_completable_at_the_idle_prompt() {
              a command that starts but is not completable. Restore the \
              derivation (map `spec.name()` over `registry().iter()`); if the \
              shape genuinely changed, widen this check."
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `TOOL-222` — the `Commands` listing must stay derived, on both routes
+//
+// `TOOL-205`'s completion gate pins the *names* crossing; this row's listing
+// is the other half of discoverability, and it has the same failure shape: a
+// route that answers from a hand-maintained list compiles, passes every leg,
+// and drifts from the registry the day a command lands. So both routes are
+// pinned to the derivation — `Commands` is registered and performed, and both
+// the typed sentence (`commands_listing`) and the structured export
+// (`commandCatalog`) read `registry().iter()` and nothing else.
+// ---------------------------------------------------------------------------
+
+/// The body of one `impl` item, found by a marker it carries: from the line
+/// the marker is on to the first lone `}` at column 0 — the same
+/// formatter-shaped rule `command_names_export` reads by, sound because
+/// `cargo fmt --check` is a `done` leg.
+fn fn_body_carrying(source: &str, marker: &str) -> Option<String> {
+    for (index, line) in source.lines().enumerate() {
+        if !line.contains(marker) {
+            continue;
+        }
+        let start = index;
+        let mut end = source.lines().count();
+        for (later, text) in source.lines().enumerate().skip(start + 1) {
+            if text == "}" {
+                end = later + 1;
+                break;
+            }
+        }
+        return Some(
+            source
+                .lines()
+                .take(end)
+                .skip(start)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    None
+}
+
+#[test]
+fn the_commands_listing_is_registered_performed_and_derived() {
+    let wasm_api = wasm_api_source();
+
+    // Registered *and* performed: a name the user can start but nothing
+    // answers is the exact defect `perform`'s `Some(other)` arm logs and this
+    // row refuses to ship. The const scan below already proves the
+    // registration (`CommandSpec::new(COMMANDS)`); this is the match arm.
+    assert!(
+        wasm_api.contains("Some(COMMANDS) =>"),
+        "no `Some(COMMANDS) =>` arm found in `perform` in {}. `Commands` is a \
+         performed command: registering it without the arm hands the user a \
+         command that starts, asks nothing and never ends.",
+        wasm_api_dir()
+    );
+
+    // The typed sentence is derived from the registry, never listed.
+    let Some(listing) = fn_body_carrying(&wasm_api, "fn commands_listing") else {
+        panic!(
+            "no `fn commands_listing` found in {}. The typed `Commands` \
+             sentence is composed there (TOOL-222); without it the `perform` \
+             arm has nothing to report.",
+            wasm_api_dir()
+        );
+    };
+    for required in ["registry()", "iter()", "catalog_entry"] {
+        assert!(
+            listing.contains(required),
+            "`commands_listing` no longer contains `{required}`:\n\n{listing}\n\n\
+             Its one job is to derive the sentence from the live registry, so \
+             a body that stops doing that can forget a command the registry \
+             resolves. Restore the derivation (map `catalog_entry` over \
+             `registry().iter()`)."
+        );
+    }
+
+    // The structured export is derived from the same registry, by the same
+    // row-composer -- the two routes cannot disagree about what resolves.
+    let Some(catalog) = fn_body_carrying(&wasm_api, "js_name = commandCatalog") else {
+        panic!(
+            "no `js_name = commandCatalog` export found in {}. The chrome's \
+             `Commands` overlay is fed by that getter (TOOL-222): without it \
+             the typed command is the only route and a future palette has \
+             nothing to consume.",
+            wasm_api_dir()
+        );
+    };
+    for required in ["registry()", "iter()", "catalog_entry"] {
+        assert!(
+            catalog.contains(required),
+            "the `commandCatalog` export no longer contains `{required}`:\n\n\
+             {catalog}\n\n\
+             Its one job is to derive the overlay's rows from the registry by \
+             the same composer the typed sentence uses. Restore the \
+             derivation (map `catalog_entry` over `registry().iter()`)."
         );
     }
 }

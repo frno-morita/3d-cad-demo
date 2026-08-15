@@ -1145,6 +1145,28 @@ export class AuroraState {
    */
   commandNames = $state<string[]>([]);
   /**
+   * Every registered command with its aliases, one row per command
+   * (`TOOL-222`) — the scrollable listing the `Commands` overlay shows.
+   *
+   * A straight copy of `commandCatalog()`, read once on `attach` beside
+   * `commandNames` and for its reason: registrations are startup-only, so
+   * the list is a constant per session and the cheapest crossing is the one
+   * not made again. Kept beside the names rather than derived from them —
+   * the aliases are the core's to name (TOOL-212's table), and re-parsing
+   * them out of a joined string here would be the second copy D12 forbids.
+   */
+  commandCatalog = $state<string[]>([]);
+  /**
+   * Whether the `Commands` overlay is on screen (`TOOL-222`).
+   *
+   * Written by `commandInput` when the typed word resolves to `Commands` and
+   * by nothing else — the core's own report still arrives in `prompt.error`
+   * as the one-line answer, and this flag is only the chrome's scrollable
+   * presentation of the same registry. Escape and any later submission lower
+   * it, so the overlay is a transient answer, not a mode.
+   */
+  showCommands = $state(false);
+  /**
    * The drawing constraints and object snaps, as the core holds them.
    *
    * Mirrors of core state, refreshed after every call that could change one —
@@ -1455,6 +1477,7 @@ export class AuroraState {
       // the registry appears on the next reload, which is the only way one
       // ever appears.
       this.commandNames = aurora.commandNames();
+      this.commandCatalog = aurora.commandCatalog();
       // App state before document state: `#openOnBoot` can wait on the
       // recovery prompt for as long as the user leaves it open, and the snap
       // bar and view toggles should not show guesses meanwhile. Both read
@@ -1572,6 +1595,17 @@ export class AuroraState {
     // orientation (TOOL-224), so the hint goes whatever the submission does —
     // a typo the core refuses is still proof the command line was found.
     this.dismissFirstRunHint();
+    // The `Commands` overlay (TOOL-222): the typed word still goes through the
+    // core — which resolves the name, runs the performed command and answers
+    // in `prompt.error` like any other — and this flag is the chrome's
+    // scrollable presentation of the same registry, read from the constant
+    // catalog rather than re-parsed out of the sentence. The word resolves
+    // exactly the way the core would (`Commands` in full, or the unique
+    // prefix `comm` — `Copy`/`Contour`/`ContourLabel` are all shorter), so
+    // the flag can never read a submission the core would refuse. Any other
+    // submission lowers it, so the overlay never outlives the answer it shows.
+    const typed = text.trim().toLowerCase();
+    this.showCommands = typed === "commands" || typed === "comm";
     this.#settleTerrainNotice(readPrompt(this.#aurora?.commandInput(text)));
     this.#afterModelChange();
   }
