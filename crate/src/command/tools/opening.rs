@@ -96,15 +96,12 @@
 //! breaks the base face — and the void is shaped to the family rather than
 //! the other way round:
 //!
-//! - **A door's void starts a millimetre above the host's base.** The
-//!   alternative — dropping the void's base under the floor — breaks the
-//!   wall's four vertical edges where they meet the floor, which is
-//!   `SubtractError::HostCut`, the op's own refusal of a face it would have
-//!   to split. Recessing inside is the family the op *accepts*: no host
-//!   edge entered, no coplanar pair, and the millimetre step of wall left
-//!   at the door's foot is invisible at every scale anyone details at —
-//!   the same honesty `6.1`'s own brief states for the family boundary,
-//!   applied from the tool side.
+//! - **A door's void sits flush with the host's base.** The void's base
+//!   lies in the wall's own base plane and breaks it whole — the eruption
+//!   family TOOL-279 taught the subtract op, which holes the wall's base
+//!   face from its boundary and trims the vertical edges at the void's
+//!   sides. A door on the floor is a true floor-to-head opening, with no
+//!   step left at its foot.
 //! - **Its top is `Height=` honest — never raised past the wall's head**,
 //!   for the same reason: a `Height=` that reaches the host's top is
 //!   refused with the clear height quoted, the measured sentence rather
@@ -185,14 +182,6 @@ impl OpeningKind {
 /// through: a void flush with a face is the boolean's coplanar boundary
 /// case. A millimetre is invisible at every scale anyone details at.
 const THROUGH_OVERSHOOT: f64 = 1.0e-3;
-
-/// How far a door's void base is recessed INSIDE the host above its base,
-/// so the wall's base face is holed rather than split: dropping the void
-/// under the floor instead would break the wall's vertical edges, which is
-/// the subtract op's `HostCut` family boundary. The recess leaves a
-/// millimetre step of wall at the door's foot — invisible at every scale
-/// anyone details at, and the shape the boolean accepts.
-const BASE_RECESS: f64 = 1.0e-3;
 
 /// A `Width=` / `Height=` value as typed, resolved at commit — the shape
 /// [`super::wall::WallTool`] established: the typed string is held so a typo
@@ -605,17 +594,12 @@ impl OpeningTool {
         );
 
         let centre = frame.axis_start + frame.axis_dir * along;
-        // The void's underside: the click's height, recessed a millimetre
-        // INSIDE the host when the opening sits on the host's base (a
-        // door): the wall's base face is holed from within, which is the
-        // subtract family's accepted shape — dropping the void under the
-        // floor would break the wall's vertical edges (`HostCut`). A
-        // window's sill is strictly inside already and keeps its height.
-        let z = if base - frame.base <= BASE_RECESS {
-            frame.base + BASE_RECESS
-        } else {
-            base
-        };
+        // The void's underside is the click's height, flush with the host's
+        // base when a door sits on the floor: the subtract op's eruption
+        // family (TOOL-279) accepts the base breaking the host's base plane
+        // whole, so there is no recess step at the door's foot. A window's
+        // sill is strictly inside already and keeps its height.
+        let z = base;
         // The through span, measured from the host's own faces and signed
         // OUTWARDS past each — never from the box's min corner, which an
         // inverted wall puts on the far side.
@@ -635,8 +619,7 @@ impl OpeningTool {
         // The sweep runs from the void's underside to the opening's honest
         // top — `base + height`, inside the host by the gate above — so the
         // void the user reads is exactly `Width=` x `Height=` at the click's
-        // height, and a door's millimetre recess at the foot is the
-        // boolean's clearance rather than the schedule's.
+        // height, flush with the floor for a door.
         let sweep = (base + height - z) * frame.up_dir.dot(DVec3::Z).signum();
         mint_extrusion(workspace, &footprint, sweep, &options)?;
         Ok(Effect::Model)
@@ -910,8 +893,9 @@ mod tests {
         assert_eq!(opening.class(), ElementClass::Opening);
         // The host is cut by the door's prism: 0.915 wide x the wall's own
         // thickness (the overshoot pokes past the faces and cuts nothing) x
-        // the height less the boolean's base recess.
-        let cut = 0.915 * 0.2 * (2.04 - BASE_RECESS);
+        // the full height — the void is flush with the base, so nothing is
+        // recessed.
+        let cut = 0.915 * 0.2 * 2.04;
         assert!(
             (bench.host_volume() - (before - cut)).abs() < 1.0e-9,
             "{} m3 cut of {}",
@@ -1064,7 +1048,7 @@ mod tests {
         tool.set_option("Height", Some("2.1"));
         tool.advance(&Answer::Number(2.5));
         assert_eq!(tool.commit(&mut bench.workspace()), Ok(Effect::Model));
-        let cut = 0.9 * 0.2 * (2.1 - BASE_RECESS);
+        let cut = 0.9 * 0.2 * 2.1;
         let before = 5.0 * 0.2 * 3.0;
         assert!(
             (bench.host_volume() - (before - cut)).abs() < 1.0e-9,

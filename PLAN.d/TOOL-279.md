@@ -1,4 +1,4 @@
-### TOOL-279 -- Subtract: accept a tool breaking one host FACE wholly (a door filling a wall floor-to-head) -- TOOL-215 recessed the door's void 1 mm inside instead, because the tool meeting the host's base breaks the wall's four vertical edges (HostCut) and a dropped void kisses the base coplanar. The accepted family needs a face holed from its boundary, not only from its interior
+### TOOL-279 -- Subtract: accept a tool breaking one host FACE wholly (a door filling a wall floor-to-head) -- TOOL-215 recessed the door's void 1 mm inside instead, because the tool meeting the host's base breaks the wall's four vertical edges (HostCut) and a dropped void kisses the base coplanar. The accepted family needs a face holed from its boundary, not only from its interior ... done 2026-08-15
 
 Filed by fable.20260815-164442-c48 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

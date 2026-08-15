@@ -46,13 +46,38 @@
 //! - each face of the tool meets each face of the host in at most one chord,
 //!   and the part of a tool face inside the host is one connected polygon.
 //!
-//! That is the shape openings have — a window or a door is a box driven through
-//! the interior of a wall's two large faces — which is the delivery Phase 6
-//! exists for. Everything else is a **typed refusal**: [`SubtractError`] has a
-//! variant per family boundary, naming the entities involved. Refusing is a
-//! correct outcome here; a silently wrong solid is not, and the measured
-//! precedent for that is `0.4g`, where three profile families built plausible
-//! volumes that `validate_solid` reported nothing about.
+//! That is the shape openings have — a window is a box driven through the
+//! interior of a wall's two large faces — which is the delivery Phase 6 exists
+//! for. Everything else is a **typed refusal**: [`SubtractError`] has a variant
+//! per family boundary, naming the entities involved. Refusing is a correct
+//! outcome here; a silently wrong solid is not, and the measured precedent for
+//! that is `0.4g`, where three profile families built plausible volumes that
+//! `validate_solid` reported nothing about.
+//!
+//! **One configuration beside that family is accepted, by construction rather
+//! than by relaxing the checks above: the eruption (TOOL-279).** The tool's
+//! base face lies *in* the host's own base plane, wholly **outside** the host's
+//! material — a door filling a wall floor-to-head is the named case, and
+//! TOOL-216's `IfcDoor` filling the consumer. Then every contact the family
+//! above forbids is decided, not grazed: the wall's vertical edges meet the
+//! tool's base plane exactly at the tool's corners and sides (on its
+//! *boundary*, never through an interior), the tool's base face is coplanar
+//! with the host's without overlapping it by so much as a corner, and the
+//! host's base face is not holed at all — it **loses a span of its outer
+//! boundary**, which is a notch, the representable half of a split: the
+//! polygon-boolean half (two loops deciding which bounds material) never
+//! arises. `validate_solid` accepts the notched face because it never bounded
+//! an outer loop's nesting, only the manifoldness of its edges.
+//!
+//! The assembly is unchanged: the eruption contributes no pierces — the tool's
+//! top face crosses no host face it survives — so the eruption's own span chain
+//! closes the cut tool faces where the pierce machinery has nothing to bridge,
+//! and the notched host face's outer loop is re-stitched around the broken
+//! edges' kept stubs. A tool meeting a host **edge** through its interior — a
+//! face split into two pieces — stays refused, as does a flush tool whose base
+//! so much as touches the host's base: within [`Tolerance::join`] of the
+//! boundary, "outside" has no answer, so the eruption exists only when its
+//! base clears the host's whole boundary by more than `join`.
 //!
 //! # Nothing is built until everything is checked
 //!
@@ -103,14 +128,16 @@
 //! guaranteed-distinct name for a refusal in exactly the nested case Phase 6
 //! exists to serve.
 
-use crate::kernel::geom::intersect::{edges_cross, segment_distance, Crossing, FlatEdge};
+use crate::kernel::geom::intersect::{
+    edges_cross, segment_distance, segments_cross, side_distance, Crossing, FlatEdge,
+};
 use crate::kernel::geom::{Line2, Line3, Plane};
 use crate::kernel::geotrait::ParametricSurface;
 use crate::kernel::tol::{unit, Tolerance};
 use crate::kernel::topo::carrier::{Curve, Surface};
 use crate::kernel::topo::entity::{EdgeUse, Orientation};
-use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, VertexId};
-use crate::kernel::topo::id::{FaceRole, FeatureId, NameRole, PersistentName};
+use crate::kernel::topo::handle::{EdgeId, FaceId, LoopId, ShellId, SolidId, TopoHandle, VertexId};
+use crate::kernel::topo::id::{EntityId, FaceRole, FeatureId, NameRole, PersistentName};
 use crate::kernel::topo::validate::shell_contains_point;
 use crate::kernel::topo::Topology;
 use glam::{DVec2, DVec3};
@@ -234,6 +261,18 @@ pub enum SubtractError {
         /// The host edge that enters the tool.
         edge: EdgeId,
         /// A tool face it crosses.
+        face: FaceId,
+    },
+    /// An eruption's base face, glued to the host's underside, lies on a face
+    /// that has a **hole** in it.
+    ///
+    /// A family boundary, not arithmetic: a hole's edge met by the base's plane
+    /// would be shortened the way an outer edge is, but a void's boundary
+    /// carries its own orientation bookkeeping, and the door that is the
+    /// eruption's reason never reaches it — its base spans a flat slab edge to
+    /// edge. Accepting it is additive beside this row when a case wants it.
+    EruptionIntoHole {
+        /// The host face carrying the hole.
         face: FaceId,
     },
     /// The part of one tool edge inside the host is not a single interval — the
@@ -379,6 +418,12 @@ impl fmt::Display for SubtractError {
                 f,
                 "host edge {} enters the tool through face {}, which would split a host face",
                 edge.entity().index(),
+                face.entity().index()
+            ),
+            Self::EruptionIntoHole { face } => write!(
+                f,
+                "the eruption's base lies on host face {}, which has a hole — an edge of a hole \
+                 cannot be shortened yet",
                 face.entity().index()
             ),
             Self::ToolReenters { edge, crossings } => write!(
@@ -734,6 +779,12 @@ struct Pierce {
     /// Parameter along the edge, from its `start` to its `end`.
     at: f64,
     point: DVec3,
+    /// The eruption seam this pierce is, when it is one: it lands ON the host
+    /// face's own boundary (the eruption measured it), so the section chain
+    /// it belongs to is open — a notch, not a hole (TOOL-279). The sentinel
+    /// names the seam vertex the fate assembly mints, so the pierce's vertex
+    /// and the stub's end are ONE vertex — the corner where three faces meet.
+    seam: Option<VertexId>,
 }
 
 /// The segment one tool face cuts across one host face, between two pierces.
@@ -822,11 +873,63 @@ struct Cut {
     chords: Vec<Chord>,
     /// The hole loops cut into each pierced host face.
     sections: BTreeMap<FaceId, Vec<Vec<Span>>>,
+    /// The open chord chains cut into each notched host face (TOOL-279): a
+    /// chain runs seam-to-seam and becomes part of the face's OUTER loop —
+    /// the notch's whole topology, which is why no hole loop is cut.
+    notches: BTreeMap<FaceId, Vec<Vec<Span>>>,
     /// What becomes of each tool face, index-aligned with `tool.faces`.
     shapes: Vec<Shape>,
     /// The part of each cut tool edge that lies inside the host, in the edge's
     /// own direction. Absent for an edge with nothing inside.
     runs: BTreeMap<EdgeId, (Node, Node)>,
+    /// The eruption plan, when one was detected (TOOL-279) — the base face,
+    /// the host-edge fates, the stubs and the base walk the build assembles.
+    eruption: Option<Eruption>,
+}
+
+/// What [`Cut::stitch_notch`] did with one consumed span of a host face's
+/// outer loop (TOOL-279).
+enum Stitch {
+    /// The notch's chord chain detoured through the cut and returned to the
+    /// same face: the walk continues past the gap.
+    Detour,
+    /// No chain touched the seam, so the gap was bridged by a jamb's bottom
+    /// run onto another split edge's stub — the piece ends there, and the
+    /// walk resumes at the named edge's remaining stub.
+    Bridged {
+        /// The split edge whose stub the bridge landed on, and which stub.
+        landed: (EdgeId, bool),
+    },
+}
+
+/// What becomes of one host edge (TOOL-279's half of the plan: a pierce never
+/// shortens a host edge, so without an eruption every fate is [`Fate::Whole`]).
+#[derive(Clone, Copy, Debug)]
+enum Fate {
+    /// Untouched.
+    Whole,
+    /// Retired: the eruption consumed it whole, and the two faces that met
+    /// along it become one.
+    Gone,
+    /// Trimmed to the surviving stub, from one original endpoint to `point`.
+    Trim {
+        /// The endpoint the stub keeps.
+        keep: VertexId,
+        /// Where the eruption's base plane cuts the edge.
+        point: DVec3,
+        /// The plan-time sentinel the seam vertex is minted under.
+        seam: VertexId,
+    },
+    /// Consumed in its middle: the eruption's base covers an interior span of
+    /// the edge, which survives as two stubs. A door through a wall's full
+    /// thickness does this to the two bottom edges under it.
+    Split {
+        /// The two plane points, ordered along the edge from `start` to `end`.
+        points: [DVec3; 2],
+        /// The plan-time sentinels of the two seam vertices, in the same
+        /// order as `points`.
+        seams: [VertexId; 2],
+    },
 }
 
 impl Cut {
@@ -846,33 +949,59 @@ impl Cut {
         if tool.shells.len() > 1 {
             return Err(SubtractError::ToolHasVoid);
         }
-        check_coplanar(&host, &tool, tol)?;
+
+        // TOOL-279's eruption is recognised from the *faces'* geometry before
+        // any band check runs, because every contact it makes is the
+        // undecidable band to the family checks: the base is coplanar with
+        // the host's own base by construction, and its corners sit in the
+        // plane. `check_coplanar` is told the decided pair, which is the one
+        // the eruption answers for; a base corner's containment is decided
+        // against the base's rings, not `shell_contains_point`'s band.
+        let mut tool_inside = BTreeMap::new();
+        let eruption = Eruption::detect(topo, &host, &tool, tol, &mut tool_inside)?;
+        check_coplanar_except(
+            &host,
+            &tool,
+            tol,
+            eruption.as_ref().map(|eruption| eruption.base),
+        )?;
 
         // Containment first, because it decides which of the three
         // configurations this is and because a grazing vertex must be reported
         // before anything derived from its side.
         let host_inside = classify(topo, &tool, &host, tol)?;
-        let tool_inside = classify(topo, &host, &tool, tol)?;
+        for (&vertex, &inside) in classify(topo, &host, &tool, tol)?.iter() {
+            tool_inside.entry(vertex).or_insert(inside);
+        }
+        let tool_inside = tool_inside;
         if host_inside.values().all(|&inside| inside) {
             return Err(SubtractError::HostConsumed);
         }
         // A host corner inside the tool means a host face would have to be
         // split, and the edges leaving that corner are what say so precisely —
         // so the edge sweep below is the diagnosis, and the corner test after it
-        // is unreachable for two closed solids.
-        check_host_edges(topo, &host, &tool, tol)?;
+        // is unreachable for two closed solids. The eruption's measured
+        // boundary answers the band where its own jamb faces meet the host.
+        check_host_edges_eruption(topo, &host, &tool, tol, eruption.as_ref())?;
         if host_inside.values().any(|&inside| inside) {
             return Err(SubtractError::Malformed(host.solid));
         }
 
-        let pierces = find_pierces(topo, &host, &tool, tol)?;
+        let pierces = find_pierces(topo, &host, &tool, tol, eruption.as_ref())?;
         let runs = trace_runs(topo, &tool, &pierces, &tool_inside)?;
-        let chords = find_chords(&host, &tool, &pierces, tol)?;
-        let sections = chain_sections(&host, &pierces, &chords, tol)?;
+        let chords = find_chords(&host, &tool, &pierces, tol, eruption.as_ref())?;
+        let (sections, notches) = chain_sections(&host, &pierces, &chords, tol)?;
         let cut_role = Self::cut_roles(&host, &tool)?;
-        let shapes = trim_tool_faces(topo, &tool, &pierces, &chords, &runs)?;
+        let shapes = trim_tool_faces(
+            topo,
+            &tool,
+            &pierces,
+            &chords,
+            &runs,
+            eruption.as_ref().map(|eruption| eruption.base),
+        )?;
 
-        if pierces.is_empty() {
+        if pierces.is_empty() && eruption.is_none() {
             // Nothing meets, so the tool is wholly in or wholly out. `Disjoint`
             // covers "outside the outer shell" and "inside a void the host
             // already has" alike: neither removes material.
@@ -889,8 +1018,10 @@ impl Cut {
             pierces,
             chords,
             sections,
+            notches,
             shapes,
             runs,
+            eruption,
         };
         cut.check_names()?;
         Ok(cut)
@@ -973,6 +1104,11 @@ impl Cut {
         // the middle of the build, which is where the "nothing is built until
         // everything is checked" contract would break.
         for pierce in &self.pierces {
+            if pierce.seam.is_some() {
+                // A seam pierce takes the fate assembly's own vertex and its
+                // name; no role is derived for it here.
+                continue;
+            }
             self.pierce_role(pierce)
                 .ok_or(SubtractError::Malformed(self.host.solid))?;
         }
@@ -985,6 +1121,35 @@ impl Cut {
                 .ok_or(SubtractError::Malformed(self.host.solid))?;
         }
         Ok(())
+    }
+
+    /// The name a seam vertex takes (TOOL-279): the three faces that meet at
+    /// it — the notched host face, the eruption's host partner face (the
+    /// floor it erupted through), and the jamb cut face the seam's tool edge
+    /// belongs to. The kept corner's own name would claim the corner's
+    /// generators, which is exactly the adjacency the seam does NOT have.
+    ///
+    /// The seam pierce for this sentinel names the tool edge and the notched
+    /// host face; the eruption names the partner. The base itself never
+    /// appears — it is retired.
+    fn seam_name(&self, sentinel: VertexId, feature: FeatureId) -> Option<PersistentName> {
+        let eruption = self.eruption.as_ref()?;
+        let pierce = self
+            .pierces
+            .iter()
+            .find(|pierce| pierce.seam == Some(sentinel))?;
+        // The jamb is the seam pierce's tool edge's other face — not the
+        // retired base.
+        let jamb = self.tool.edge_faces[&pierce.edge]
+            .iter()
+            .copied()
+            .find(|&face| face != eruption.base)?;
+        let roles = [
+            self.host.face_role(pierce.face)?,
+            self.host.face_role(eruption.host_face)?,
+            self.cut_role[&jamb],
+        ];
+        NameRole::vertex_of(&roles).map(|role| PersistentName::new(feature, role))
     }
 
     /// The name role of a pierce: the host face it lands on, and the two cut
@@ -1000,8 +1165,29 @@ impl Cut {
 
     /// The name role of the inside part of a tool edge: the two cut faces that
     /// meet along it, exactly as they met along the edge it came from.
+    ///
+    /// The eruption's bridge runs are the exception (TOOL-279): the run of a
+    /// tool edge lying in the base plane — base on one side, jamb on the
+    /// other — separates the jamb from the FLOOR the eruption erupted
+    /// through, since the base itself is retired. Its generators are the
+    /// eruption's host partner face and the jamb, not the two cut faces.
     fn run_role(&self, edge: EdgeId) -> Option<NameRole> {
         let [first, second] = self.tool.edge_faces[&edge];
+        if let Some(eruption) = self.eruption.as_ref() {
+            let jamb = if first == eruption.base {
+                Some(second)
+            } else if second == eruption.base {
+                Some(first)
+            } else {
+                None
+            };
+            if let Some(jamb) = jamb {
+                return NameRole::edge(
+                    self.host.face_role(eruption.host_face)?,
+                    self.cut_role[&jamb],
+                );
+            }
+        }
         NameRole::edge(self.cut_role[&first], self.cut_role[&second])
     }
 
@@ -1035,7 +1221,9 @@ impl Cut {
 
         // The host's own entities, copied so the result shares nothing with its
         // operands: a boolean whose result aliased its inputs would make the
-        // caller's next edit to either of them a change to both.
+        // caller's next edit to either of them a change to both. An eruption
+        // retires the edges it consumed whole and trims the ones it broke —
+        // the kept stub's far end is a stub vertex minted on the plane.
         for &vertex in &self.host.vertices {
             let entity = topo.vertex(vertex).ok_or(refused)?;
             let (point, name) = (entity.point(), entity.name());
@@ -1045,10 +1233,81 @@ impl Cut {
             let entity = topo.edge(edge).ok_or(refused)?;
             let (start, end) = (entity.start(), entity.end());
             let (curve, name) = (entity.curve().clone(), entity.name());
-            let new = topo
-                .add_edge(built.vertices[&start], built.vertices[&end], curve, name)
-                .ok_or(refused)?;
-            built.edges.insert(edge, new);
+            let fate = self
+                .eruption
+                .as_ref()
+                .and_then(|eruption| eruption.fates.get(&edge))
+                .copied()
+                .unwrap_or(Fate::Whole);
+            match fate {
+                Fate::Whole => {
+                    let new = topo
+                        .add_edge(built.vertices[&start], built.vertices[&end], curve, name)
+                        .ok_or(refused)?;
+                    built.edges.insert(edge, new);
+                }
+                Fate::Gone => {}
+                Fate::Trim { keep, point, seam } => {
+                    let drop = if keep == start { end } else { start };
+                    let name = self.seam_name(seam, feature).ok_or(refused)?;
+                    let stub = topo.add_vertex(point, name);
+                    let new = topo
+                        .add_edge(
+                            built.vertices[&keep],
+                            stub,
+                            Curve::Line(Line3::new(
+                                topo.vertex(built.vertices[&keep]).ok_or(refused)?.point(),
+                                point,
+                            )),
+                            name,
+                        )
+                        .ok_or(refused)?;
+                    built.edges.insert(edge, new);
+                    built.stubs.insert(drop, stub);
+                    built.seams.insert(seam, stub);
+                }
+                Fate::Split { points, seams } => {
+                    // Two stubs survive; the middle is the eruption's. The
+                    // built edge map keeps the FIRST stub under the edge's
+                    // own id and the second beside it, and the plan's
+                    // sentinels resolve to the two seam vertices.
+                    let [sentinel_lo, sentinel_hi] = seams;
+                    let vertex_a = topo.add_vertex(
+                        points[0],
+                        self.seam_name(sentinel_lo, feature).ok_or(refused)?,
+                    );
+                    let vertex_b = topo.add_vertex(
+                        points[1],
+                        self.seam_name(sentinel_hi, feature).ok_or(refused)?,
+                    );
+                    let first = topo
+                        .add_edge(
+                            built.vertices[&start],
+                            vertex_a,
+                            Curve::Line(Line3::new(
+                                topo.vertex(built.vertices[&start]).ok_or(refused)?.point(),
+                                points[0],
+                            )),
+                            name,
+                        )
+                        .ok_or(refused)?;
+                    let second = topo
+                        .add_edge(
+                            vertex_b,
+                            built.vertices[&end],
+                            Curve::Line(Line3::new(
+                                points[1],
+                                topo.vertex(built.vertices[&end]).ok_or(refused)?.point(),
+                            )),
+                            name,
+                        )
+                        .ok_or(refused)?;
+                    built.edges.insert(edge, first);
+                    built.split_seconds.insert(edge, second);
+                    built.seams.insert(sentinel_lo, vertex_a);
+                    built.seams.insert(sentinel_hi, vertex_b);
+                }
+            }
         }
 
         // The tool's surviving corners, renamed: their generators are the cut
@@ -1063,13 +1322,22 @@ impl Cut {
             built.vertices.insert(vertex, new);
         }
         for (index, pierce) in self.pierces.iter().enumerate() {
-            let role = self.pierce_role(pierce).ok_or(refused)?;
-            let new = topo.add_vertex(pierce.point, PersistentName::new(feature, role));
+            // A seam pierce's vertex is the fate assembly's own seam vertex:
+            // the corner where the notch chain, the stub and the bridge run
+            // meet is ONE vertex, not three at the same point.
+            let new = match pierce.seam {
+                Some(sentinel) => *built.seams.get(&sentinel).ok_or(refused)?,
+                None => {
+                    let role = self.pierce_role(pierce).ok_or(refused)?;
+                    topo.add_vertex(pierce.point, PersistentName::new(feature, role))
+                }
+            };
             built.pierces.insert(index, new);
         }
 
-        // The edges born on the cut: the inside part of a tool edge, and the
-        // chord where a tool face crosses a host face.
+        // The edges born on the cut: the inside part of a tool edge, the chord
+        // where a tool face crosses a host face, and the eruption's own spans —
+        // a run that never crossed a host face, built by the same rule.
         for (&edge, &(from, to)) in &self.runs {
             let role = self.run_role(edge).ok_or(refused)?;
             let (start, end) = (
@@ -1087,12 +1355,14 @@ impl Cut {
             built.chords.insert(index, new);
         }
 
-        // The host's faces, holed where the tool pierced them.
+        // The host's faces, holed where the tool pierced them — and, under an
+        // eruption, notched or split into pieces; a face the eruption retired
+        // into its neighbour (no piece) is left off the shell it stood on.
         let mut shells: Vec<Vec<FaceId>> = Vec::with_capacity(self.host.shells.len());
         for faces in &self.host.shell_faces {
             let mut built_faces = Vec::with_capacity(faces.len());
             for &face in faces {
-                built_faces.push(self.copy_host_face(topo, face, &built)?);
+                built_faces.extend(self.copy_host_face(topo, face, &built)?);
             }
             shells.push(built_faces);
         }
@@ -1110,9 +1380,10 @@ impl Cut {
             }
         }
 
-        // Nothing cut means the tool is a cavity of its own; anything else means
-        // its surviving faces are part of the host's own boundary now.
-        let cavity = self.pierces.is_empty();
+        // Nothing cut means the tool is a cavity of its own; anything else
+        // means its surviving faces are part of the host's own boundary now. An
+        // eruption cuts the host open, so it is never a cavity.
+        let cavity = self.pierces.is_empty() && self.eruption.is_none();
         if !cavity {
             shells[0].extend(cut_faces.iter().copied());
         }
@@ -1146,13 +1417,21 @@ impl Cut {
         topo.add_edge(from, to, curve, name).ok_or(refused)
     }
 
-    /// One host face, with its section loops added as holes.
+    /// One host face, with its section loops added as holes — and, under an
+    /// eruption, its outer loop re-stitched around the edges the eruption
+    /// broke or consumed (TOOL-279: the notch, and the split's representable
+    /// form). Inner loops never touch the eruption — a hole's edge met by the
+    /// base plane is refused in the plan, so they copy exactly. The answer is
+    /// one face per surviving piece: empty when every outer edge is gone (the
+    /// face retired into its neighbour), more than one when the eruption cut
+    /// clean across it (a door splits the wall's underside into the two
+    /// pieces beside the opening).
     fn copy_host_face(
         &self,
         topo: &mut Topology,
         face: FaceId,
         built: &Built,
-    ) -> Result<FaceId, SubtractError> {
+    ) -> Result<Vec<FaceId>, SubtractError> {
         let refused = SubtractError::BuilderRefusedHandle;
         let entity = topo.face(face).ok_or(refused)?;
         let (surface, orientation, name) = (
@@ -1161,16 +1440,297 @@ impl Cut {
             entity.name(),
         );
         let loops: Vec<LoopId> = entity.loops().collect();
-        let mut copied = Vec::with_capacity(loops.len());
-        for loop_id in loops {
-            copied.push(copy_loop(topo, loop_id, &built.edges)?);
+        if self.eruption.is_none() {
+            let mut copied = Vec::with_capacity(loops.len());
+            for loop_id in loops {
+                copied.push(copy_loop(topo, loop_id, &built.edges)?);
+            }
+            let mut inners = copied[1..].to_vec();
+            for spans in self.sections.get(&face).into_iter().flatten() {
+                inners.push(self.build_loop(topo, spans, built)?);
+            }
+            return topo
+                .add_face(surface, orientation, copied[0], inners, name)
+                .map(|face| vec![face])
+                .ok_or(refused);
         }
-        let mut inners = copied[1..].to_vec();
+        // A face the eruption does not touch takes the plain copy path even
+        // when one is planned elsewhere: the piece walk exists only for the
+        // faces whose outer loop the eruption re-shapes.
+        let touched = topo
+            .edge_loop(loops[0])
+            .ok_or(refused)?
+            .uses()
+            .iter()
+            .any(|edge_use| {
+                self.eruption
+                    .as_ref()
+                    .and_then(|eruption| eruption.fates.get(&edge_use.edge()))
+                    .is_some_and(|fate| !matches!(fate, Fate::Whole))
+            });
+        if !touched && !self.sections.contains_key(&face) {
+            let mut copied = Vec::with_capacity(loops.len());
+            for loop_id in loops {
+                copied.push(copy_loop(topo, loop_id, &built.edges)?);
+            }
+            let mut inners = copied[1..].to_vec();
+            for spans in self.sections.get(&face).into_iter().flatten() {
+                inners.push(self.build_loop(topo, spans, built)?);
+            }
+            return topo
+                .add_face(surface, orientation, copied[0], inners, name)
+                .map(|face| vec![face])
+                .ok_or(refused);
+        }
+        // The outer loop under an eruption, walked as PIECES (TOOL-279). A
+        // whole edge keeps its use, a trimmed edge keeps its kept half, a
+        // gone edge leaves nothing. A split edge's consumed span breaks the
+        // walk: the gap is bridged either by the notch's chord chain on this
+        // face (the front and back faces of a door — one piece, the loop
+        // detours through the cut) or by a bridge run that lands on another
+        // split edge's stub (the wall's underside — which then falls into
+        // one piece per component, the representable form of a split). Each
+        // stub is walked exactly once across all pieces, which is the walk's
+        // termination and its correctness in one set.
+        let outer_uses = topo.edge_loop(loops[0]).ok_or(refused)?.uses().to_vec();
+        // The two stubs of a split edge as this face walks them, in walk
+        // order. A stub's `mouth` is the seam it ENDS at, when it ends at the
+        // gap — the stub that instead STARTS there was entered from a bridge,
+        // and its gap is the one the bridge just crossed, so it carries none.
+        let stubs_of = |edge: EdgeId,
+                        orientation: Orientation|
+         -> Result<[(EdgeUse, Option<VertexId>); 2], SubtractError> {
+            let eruption = self
+                .eruption
+                .as_ref()
+                .ok_or(SubtractError::BuilderRefusedHandle)?;
+            let refused = SubtractError::BuilderRefusedHandle;
+            let fate = eruption.fates.get(&edge).copied().unwrap_or(Fate::Whole);
+            let Fate::Split { seams, .. } = fate else {
+                return Err(refused);
+            };
+            let first = *built.edges.get(&edge).ok_or(refused)?;
+            let second = *built.split_seconds.get(&edge).ok_or(refused)?;
+            let (mouth_a, mouth_b) = (
+                *built.seams.get(&seams[0]).ok_or(refused)?,
+                *built.seams.get(&seams[1]).ok_or(refused)?,
+            );
+            // The use walks the edge in the face's own sense: the built
+            // stubs run corner→seam / seam→corner in the edge's direction,
+            // so a Forward use ends the first stub at the gap and starts the
+            // second there; a Reversed use the other way round.
+            Ok(if orientation.is_reversed() {
+                [
+                    (EdgeUse::new(second, Orientation::Reversed), Some(mouth_b)),
+                    (EdgeUse::new(first, Orientation::Reversed), None),
+                ]
+            } else {
+                [
+                    (EdgeUse::new(first, Orientation::Forward), Some(mouth_a)),
+                    (EdgeUse::new(second, Orientation::Forward), None),
+                ]
+            })
+        };
+        let mut pieces: Vec<Vec<EdgeUse>> = Vec::new();
+        let mut stubs_walked: BTreeSet<(EdgeId, usize)> = BTreeSet::new();
+        let mut at = 0usize;
+        while at < outer_uses.len() {
+            let edge_use = &outer_uses[at];
+            let edge = edge_use.edge();
+            let fate = self
+                .eruption
+                .as_ref()
+                .and_then(|eruption| eruption.fates.get(&edge))
+                .copied()
+                .unwrap_or(Fate::Whole);
+            // Start a piece only at an unwalked split stub; anything else is
+            // reached by walking, never by starting.
+            if !matches!(fate, Fate::Split { .. })
+                || stubs_walked.contains(&(edge, 0)) && stubs_walked.contains(&(edge, 1))
+            {
+                at += 1;
+                continue;
+            }
+            let mut uses: Vec<EdgeUse> = Vec::new();
+            let start_index = at;
+            let mut index = at;
+            // The vertex the piece's own first stub starts at: the walk ends
+            // when it comes back to it.
+            let mut home: Option<VertexId> = None;
+            // The vertex the walk is currently at — the seam a bridge most
+            // recently landed on. The stub it meets next must START there.
+            let mut at_vertex: Option<VertexId> = None;
+            loop {
+                let edge_use = &outer_uses[index];
+                let edge = edge_use.edge();
+                let orientation = edge_use.orientation();
+                let fate = self
+                    .eruption
+                    .as_ref()
+                    .and_then(|eruption| eruption.fates.get(&edge))
+                    .copied()
+                    .unwrap_or(Fate::Whole);
+                match fate {
+                    Fate::Whole => {
+                        uses.push(EdgeUse::new(
+                            *built.edges.get(&edge).ok_or(refused)?,
+                            orientation,
+                        ));
+                    }
+                    Fate::Gone => {}
+                    Fate::Trim { keep, .. } => {
+                        let entity = topo.edge(edge).ok_or(refused)?;
+                        let kept_end = if orientation.is_reversed() {
+                            entity.end() == keep
+                        } else {
+                            entity.start() == keep
+                        };
+                        uses.push(EdgeUse::new(
+                            *built.edges.get(&edge).ok_or(refused)?,
+                            if kept_end {
+                                orientation
+                            } else {
+                                orientation.reversed()
+                            },
+                        ));
+                    }
+                    Fate::Split { .. } => {
+                        let stubs = stubs_of(edge, orientation)?;
+                        // The stub the walk meets: after a bridge, the one
+                        // starting at the landing vertex; a fresh piece takes
+                        // the first unwalked stub in walk order.
+                        let which = match at_vertex {
+                            Some(vertex) => [0, 1]
+                                .into_iter()
+                                .find(|&which| {
+                                    let (stub_use, _) = &stubs[which];
+                                    topo.edge(stub_use.edge()).is_some_and(|entity| {
+                                        let walk_start = if stub_use.orientation().is_reversed() {
+                                            entity.end()
+                                        } else {
+                                            entity.start()
+                                        };
+                                        walk_start == vertex
+                                    })
+                                })
+                                .ok_or(refused)?,
+                            None => {
+                                if stubs_walked.contains(&(edge, 0)) {
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        if stubs_walked.contains(&(edge, which)) {
+                            // A stub already walked — the piece would re-walk
+                            // it, which is the walk's own end.
+                            break;
+                        }
+                        let (stub_use, mouth) = stubs[which].clone();
+                        let stub_start = {
+                            let entity = topo.edge(stub_use.edge()).ok_or(refused)?;
+                            if stub_use.orientation().is_reversed() {
+                                entity.end()
+                            } else {
+                                entity.start()
+                            }
+                        };
+                        if home.is_none() {
+                            home = Some(stub_start);
+                        }
+                        stubs_walked.insert((edge, which));
+                        uses.push(stub_use);
+                        // A stub that starts at the gap has no gap of its
+                        // own to close: the bridge just crossed it.
+                        let Some(mouth) = mouth else {
+                            at_vertex = None;
+                            index += 1;
+                            if index >= outer_uses.len() {
+                                index = 0;
+                            }
+                            continue;
+                        };
+                        match self.stitch_notch(topo, face, mouth, &mut uses, built)? {
+                            Stitch::Detour => {
+                                let (other_use, _) = stubs[1 - which].clone();
+                                stubs_walked.insert((edge, 1 - which));
+                                uses.push(other_use);
+                                at_vertex = None;
+                            }
+                            Stitch::Bridged { landed } => {
+                                let (land_edge, _) = landed;
+                                let bridge_use = uses.last().ok_or(refused)?.clone();
+                                let landing = {
+                                    let entity = topo.edge(bridge_use.edge()).ok_or(refused)?;
+                                    if bridge_use.orientation().is_reversed() {
+                                        entity.start()
+                                    } else {
+                                        entity.end()
+                                    }
+                                };
+                                if Some(landing) == home {
+                                    // The bridge closed the piece at its own
+                                    // first corner.
+                                    break;
+                                }
+                                at_vertex = Some(landing);
+                                index = self.outer_index(&outer_uses, land_edge).ok_or(refused)?;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Advance along the outer loop, wrapping once.
+                index += 1;
+                if index >= outer_uses.len() {
+                    index = 0;
+                }
+                if index == start_index {
+                    break;
+                }
+                // The walk ends where a bridge already consumed the next
+                // stub it would meet.
+                let next_edge = outer_uses[index].edge();
+                if self.is_split(next_edge)
+                    && stubs_walked.contains(&(next_edge, 0))
+                    && stubs_walked.contains(&(next_edge, 1))
+                {
+                    break;
+                }
+            }
+            if !uses.is_empty() {
+                pieces.push(uses);
+            }
+            at = start_index + 1;
+        }
+        if pieces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut built_faces = Vec::with_capacity(pieces.len());
+        let mut inners = Vec::with_capacity(loops.len() - 1);
+        for loop_id in &loops[1..] {
+            inners.push(copy_loop(topo, *loop_id, &built.edges)?);
+        }
         for spans in self.sections.get(&face).into_iter().flatten() {
             inners.push(self.build_loop(topo, spans, built)?);
         }
-        topo.add_face(surface, orientation, copied[0], inners, name)
-            .ok_or(refused)
+        // The first piece carries the face's holes; the others are the
+        // components the eruption split it into, and carry none (a hole met
+        // by the base plane was refused in the plan).
+        for (index, piece) in pieces.into_iter().enumerate() {
+            let outer = topo.add_loop(piece).ok_or(refused)?;
+            let holes = if index == 0 {
+                std::mem::take(&mut inners)
+            } else {
+                Vec::new()
+            };
+            built_faces.push(
+                topo.add_face(surface.clone(), orientation, outer, holes, name)
+                    .ok_or(refused)?,
+            );
+        }
+        Ok(built_faces)
     }
 
     /// One tool face that survives entire: same loops, opposite sense.
@@ -1219,6 +1779,147 @@ impl Cut {
             .ok_or(refused)
     }
 
+    /// Bridge one consumed span of this face's outer loop (TOOL-279).
+    ///
+    /// `mouth` is the seam vertex the walk reached at the gap. Two answers:
+    ///
+    /// - [`Stitch::Detour`] — the notch's chord chain leaves from this seam
+    ///   and returns to the same face (a door's front face): it is appended,
+    ///   and the walk continues past the gap it spans.
+    /// - [`Stitch::Bridged`] — no chain touches this seam, so the gap is one
+    ///   the eruption cut clean across the face: the bridge is the run edge
+    ///   whose endpoints are this seam and the seam on the opposite split
+    ///   edge (a jamb's bottom run across the wall's underside). The walk
+    ///   continues on that edge's stub, which names the landing.
+    ///
+    /// Both are exact matches — seam vertices and pierce vertices are one,
+    /// by construction, so no tolerance enters the build.
+    fn stitch_notch(
+        &self,
+        topo: &mut Topology,
+        face: FaceId,
+        mouth: VertexId,
+        uses: &mut Vec<EdgeUse>,
+        built: &Built,
+    ) -> Result<Stitch, SubtractError> {
+        let refused = SubtractError::BuilderRefusedHandle;
+        // The notch chain that leaves this seam, if there is one.
+        if let Some(chains) = self.notches.get(&face) {
+            for chain in chains {
+                let (first, last) = (chain.first().ok_or(refused)?, chain.last().ok_or(refused)?);
+                let end_vertex = |span: &Span, which: bool| match *span {
+                    Span::Across { from, to, .. } => {
+                        built.pierces.get(&(if which { to } else { from })).copied()
+                    }
+                    _ => None,
+                };
+                let forward = end_vertex(first, false) == Some(mouth);
+                let backward = end_vertex(last, true) == Some(mouth);
+                if !forward && !backward {
+                    continue;
+                }
+                let walk: Vec<&Span> = if forward {
+                    chain.iter().collect()
+                } else {
+                    chain.iter().rev().collect()
+                };
+                for span in walk {
+                    let Span::Across { chord, from, to } = *span else {
+                        return Err(refused);
+                    };
+                    let from = if forward { from } else { to };
+                    let edge = *built.chords.get(&chord).ok_or(refused)?;
+                    let starts_at = topo
+                        .edge(edge)
+                        .is_some_and(|entity| entity.start() == built.pierces[&from]);
+                    uses.push(EdgeUse::new(
+                        edge,
+                        if starts_at {
+                            Orientation::Forward
+                        } else {
+                            Orientation::Reversed
+                        },
+                    ));
+                }
+                return Ok(Stitch::Detour);
+            }
+        }
+        // No chain: the bridge run whose one endpoint is this seam. It is
+        // the jamb's bottom run, and its other endpoint is the seam on the
+        // opposite split edge — the landing the caller walks on to.
+        for (&edge, &built_edge) in &built.runs {
+            let entity = topo.edge(built_edge).ok_or(refused)?;
+            let (start, end) = (entity.start(), entity.end());
+            let (landing, forward) = if start == mouth {
+                (end, true)
+            } else if end == mouth {
+                (start, false)
+            } else {
+                continue;
+            };
+            uses.push(EdgeUse::new(
+                built_edge,
+                if forward {
+                    Orientation::Forward
+                } else {
+                    Orientation::Reversed
+                },
+            ));
+            let landed = self.split_stub_at(topo, landing, built).ok_or(refused)?;
+            let _ = edge;
+            return Ok(Stitch::Bridged { landed });
+        }
+        Err(refused)
+    }
+
+    /// The split edge whose stub begins at `vertex`, as `(edge, second)` —
+    /// `second` says which of the edge's two stubs it is. Used to jump a
+    /// bridged walk to the stub it landed on.
+    fn split_stub_at(
+        &self,
+        topo: &Topology,
+        vertex: VertexId,
+        built: &Built,
+    ) -> Option<(EdgeId, bool)> {
+        let eruption = self.eruption.as_ref()?;
+        for (&edge, fate) in &eruption.fates {
+            let Fate::Split { .. } = fate else {
+                continue;
+            };
+            for (built_edge, second) in [
+                built.edges.get(&edge).copied(),
+                built.split_seconds.get(&edge).copied(),
+            ]
+            .into_iter()
+            .zip([false, true])
+            .filter_map(|(edge, second)| edge.map(|edge| (edge, second)))
+            {
+                let entity = topo.edge(built_edge)?;
+                if entity.start() == vertex || entity.end() == vertex {
+                    return Some((edge, second));
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether an edge's fate is [`Fate::Split`] — the piece walk's own
+    /// question, asked of every use it advances past.
+    fn is_split(&self, edge: EdgeId) -> bool {
+        self.eruption
+            .as_ref()
+            .and_then(|eruption| eruption.fates.get(&edge))
+            .is_some_and(|fate| matches!(fate, Fate::Split { .. }))
+    }
+
+    /// The position of `edge`'s use in `outer_uses` — the index a bridged
+    /// walk jumps to.
+    fn outer_index(&self, outer_uses: &[EdgeUse], edge: EdgeId) -> Option<usize> {
+        outer_uses
+            .iter()
+            .position(|edge_use| edge_use.edge() == edge)
+    }
+
     /// A loop over spans, each walked in the direction the assembly recorded.
     fn build_loop(
         &self,
@@ -1230,9 +1931,33 @@ impl Cut {
         let mut uses = Vec::with_capacity(spans.len());
         for span in spans {
             let (edge, forward) = match *span {
-                Span::Along { edge, from, .. } => {
-                    let (start, _) = self.runs[&edge];
-                    (built.runs[&edge], from == start)
+                Span::Along { edge, from, to } => {
+                    // A stub of a host edge the eruption consumed: it lives
+                    // in `built.edges` (the first stub) or `split_seconds`
+                    // (the second of a split edge) — never in `runs`, which
+                    // is a tool edge's map. The span's sentinel end names
+                    // the seam it reaches, which decides which stub it is.
+                    let host_stub = self.eruption.is_some() && !self.runs.contains_key(&edge);
+                    if host_stub {
+                        let seam_node = match (from, to) {
+                            (Node::Kept(_), Node::Kept(sentinel)) => sentinel,
+                            _ => return Err(SubtractError::BuilderRefusedHandle),
+                        };
+                        let seam = built.seams.get(&seam_node).ok_or(refused)?;
+                        let first = built.edges.get(&edge).ok_or(refused)?;
+                        if topo
+                            .edge(*first)
+                            .is_some_and(|entity| entity.start() == *seam || entity.end() == *seam)
+                        {
+                            (*first, true)
+                        } else {
+                            let second = built.split_seconds.get(&edge).ok_or(refused)?;
+                            (*second, true)
+                        }
+                    } else {
+                        let (start, _) = self.runs[&edge];
+                        (built.runs[&edge], from == start)
+                    }
                 }
                 Span::Across { chord, from, .. } => {
                     (built.chords[&chord], from == self.chords[chord].ends[0])
@@ -1280,13 +2005,28 @@ struct Built {
     runs: BTreeMap<EdgeId, EdgeId>,
     /// The edge built for each chord, by index.
     chords: BTreeMap<usize, EdgeId>,
+    /// The stub vertex minted for each dropped endpoint of a trimmed host
+    /// edge — and, for a split edge, the seam vertex nearest each original
+    /// corner, keyed by that corner.
+    stubs: BTreeMap<VertexId, VertexId>,
+    /// The second stub edge of a split host edge (the first lives in
+    /// `edges`): from the far seam vertex to the edge's own end corner.
+    split_seconds: BTreeMap<EdgeId, EdgeId>,
+    /// Every minted seam vertex by its plan-time sentinel id.
+    seams: BTreeMap<VertexId, VertexId>,
 }
 
 impl Built {
-    /// The vertex a node refers to.
+    /// The vertex a node refers to. A seam sentinel is a `Node::Kept` whose id
+    /// no operand carries; it resolves through `seams`, then `stubs`.
     fn node(&self, node: Node) -> Option<VertexId> {
         match node {
-            Node::Kept(vertex) => self.vertices.get(&vertex).copied(),
+            Node::Kept(vertex) => self
+                .vertices
+                .get(&vertex)
+                .or_else(|| self.seams.get(&vertex))
+                .or_else(|| self.stubs.get(&vertex))
+                .copied(),
             Node::Pierce(index) => self.pierces.get(&index).copied(),
         }
     }
@@ -1383,11 +2123,24 @@ pub(crate) fn ring_contains(ring: &[DVec2], p: DVec2, tol: &Tolerance) -> Contai
 
 /// No face of one solid may lie in the plane of an overlapping face of the
 /// other.
-fn check_coplanar(host: &Body, tool: &Body, tol: &Tolerance) -> Result<(), SubtractError> {
+///
+/// `except` is TOOL-279's decided pair: the eruption's base against the host
+/// face whose plane it shares. That pair's overlap question is answered by
+/// the eruption itself — strictly outside, ring against ring — so the band
+/// check here, which could only call it undecidable, is told the decision.
+fn check_coplanar_except(
+    host: &Body,
+    tool: &Body,
+    tol: &Tolerance,
+    except: Option<FaceId>,
+) -> Result<(), SubtractError> {
     for &face in &host.faces {
         let plane = host.plane(face);
         let normal = plane.normal(0.0, 0.0);
         for &other in &tool.faces {
+            if Some(other) == except {
+                continue;
+            }
             if !boxes_meet(host.bounds[&face], tool.bounds[&other], tol.join()) {
                 continue;
             }
@@ -1450,6 +2203,23 @@ pub(crate) fn crossing(
     segment: (DVec3, DVec3),
     tol: &Tolerance,
 ) -> Result<Option<(f64, DVec3)>, SubtractError> {
+    crossing_decided(body, face, edge, segment, tol, &|_| false)
+}
+
+/// [`crossing`] with one caller's decision beside the band: `clear` names
+/// the points where an in-band or boundary-indeterminate contact is *known*
+/// to be outside the face — TOOL-279's eruption base boundary is the one
+/// place that is measured rather than guessed, and it is passed in by the
+/// caller that measured it. The band rule itself is unchanged for every
+/// other point.
+fn crossing_decided(
+    body: &Body,
+    face: FaceId,
+    edge: EdgeId,
+    segment: (DVec3, DVec3),
+    tol: &Tolerance,
+    clear: &dyn Fn(DVec3) -> bool,
+) -> Result<Option<(f64, DVec3)>, SubtractError> {
     let plane = body.plane(face);
     let (near, far) = (
         plane.signed_distance(segment.0),
@@ -1474,11 +2244,20 @@ pub(crate) fn crossing(
                     face,
                     distance,
                 }),
-                Containment::Indeterminate { distance } => Err(SubtractError::Grazing {
-                    edge,
-                    face,
-                    distance,
-                }),
+                // `clear` is measured, never guessed: it names the one
+                // boundary a caller decided exactly, so the undecidable
+                // answer there becomes the decided one — clear, not inside.
+                Containment::Indeterminate { distance } => {
+                    if clear(point) {
+                        Ok(None)
+                    } else {
+                        Err(SubtractError::Grazing {
+                            edge,
+                            face,
+                            distance,
+                        })
+                    }
+                }
             };
         }
     }
@@ -1490,11 +2269,20 @@ pub(crate) fn crossing(
     match body.covers(face, point, tol) {
         Containment::Outside => Ok(None),
         Containment::Inside => Ok(Some((at, point))),
-        Containment::Indeterminate { distance } => Err(SubtractError::Grazing {
-            edge,
-            face,
-            distance,
-        }),
+        Containment::Indeterminate { distance } => {
+            if clear(point) {
+                // A crossing measured onto the eruption's own boundary is
+                // not a pierce: it is the corner where two decided contacts
+                // meet, and the eruption's own assembly walks it.
+                Ok(None)
+            } else {
+                Err(SubtractError::Grazing {
+                    edge,
+                    face,
+                    distance,
+                })
+            }
+        }
     }
 }
 
@@ -1511,17 +2299,469 @@ fn segment_of(
     Ok((start, end))
 }
 
-/// No edge of the host may enter the tool.
-fn check_host_edges(
+/// TOOL-279's half of the plan: the eruption's base face, the host edges it
+/// breaks and the stubs they keep, and the spans that close its neighbours.
+///
+/// An eruption is the one accepted configuration outside the pierce family —
+/// see the module header. Everything about it is decided against the tool's
+/// *boundary*, never its interior, which is what keeps it free of the grazing
+/// band: a contact that lands within [`Tolerance::join`] of the base's rings
+/// is not an eruption at all, and the family checks refuse it as they always
+/// did.
+struct Eruption {
+    /// The tool's base face — the one glued to the host's underside.
+    base: FaceId,
+    /// The host face the base lies coplanar with — the floor the eruption
+    /// erupted through. Retired in the result, but its role names the seam
+    /// vertices and bridge runs born on it.
+    host_face: FaceId,
+    /// Every host edge's fate, keyed over all of them so `Cut` stores the map
+    /// whole.
+    fates: BTreeMap<EdgeId, Fate>,
+    /// The stub halves of the host edges the eruption consumed, as the
+    /// trimmed tool faces walk them: from the kept corner to the seam point,
+    /// or between the two seam points of a split edge. Each is a
+    /// [`Span::Along`] whose edge is the host's own — the one place a span
+    /// carries an edge the tool does not own. A sentinel endpoint names a
+    /// seam vertex the build mints, through [`Built::stubs`].
+    stubs: Vec<Span>,
+    /// The base's outer loop, walked in the base face's own direction. Its
+    /// edges are whole and outside; they become [`Span::Erupt`] spans.
+    base_walk: Vec<(EdgeId, VertexId, VertexId)>,
+}
+
+impl Eruption {
+    /// The measured decision an eruption hands the family's band checks: a
+    /// point within `join` of the base's outer ring is *on the boundary*,
+    /// which the eruption measured exactly — there, and only there, the
+    /// undecidable answer becomes clear. Nowhere else is touched.
+    fn on_base_boundary(tool: &Body, base: FaceId, p: DVec3, tol: &Tolerance) -> bool {
+        let plane = tool.plane(base);
+        let Some((right, up)) = frame(plane.normal(0.0, 0.0)) else {
+            return false;
+        };
+        let origin = plane.origin();
+        let flat = |q: DVec3| DVec2::new((q - origin).dot(right), (q - origin).dot(up));
+        let point = flat(p);
+        let ring = flatten(&tool.rings[&base][0], flat);
+        ring.iter().enumerate().any(|(index, &from)| {
+            segment_distance(from, ring[(index + 1) % ring.len()], point) <= tol.join()
+        })
+    }
+}
+
+/// Mint the `index`-th seam sentinel [`VertexId`].
+fn seam_sentinel(index: usize) -> VertexId {
+    VertexId::from_entity(EntityId::new(u32::MAX - index as u32 - 1, 0))
+}
+
+impl Eruption {
+    /// Recognise the eruption configuration, or say there is none.
+    ///
+    /// `Ok(None)` is the ordinary answer — every contact the pierce family
+    /// reads, this module never ran. The errors are the configuration half-
+    /// recognised: coplanar-overlapping, decided-inside, and hole-carrying
+    /// cases belong to the family checks and surface as their refusals
+    /// unchanged.
+    fn detect(
+        topo: &Topology,
+        host: &Body,
+        tool: &Body,
+        tol: &Tolerance,
+        tool_inside: &mut BTreeMap<VertexId, bool>,
+    ) -> Result<Option<Self>, SubtractError> {
+        let malformed = SubtractError::Malformed(tool.solid);
+        for &face in &tool.faces {
+            let plane = tool.plane(face);
+            // The outward sense: which side of the plane holds the tool's
+            // material. The face's normal points away from it, so the tool's
+            // other vertices sit on the negative side.
+            let inside_side = tool.rings[&face]
+                .iter()
+                .flatten()
+                .chain(tool.points.values())
+                .map(|&p| plane.signed_distance(p))
+                .find(|distance| distance.abs() > tol.join());
+            let Some(inside_side) = inside_side else {
+                continue;
+            };
+            // The host's own base: a face whose plane this one matches. The
+            // tool's material side must face INTO the host — the eruption is
+            // the tool's underside, so its material rises to meet the host's;
+            // a face whose material points away (the tool's top) is skipped.
+            if inside_side < 0.0 {
+                continue;
+            }
+            let partner = host.faces.iter().copied().find(|&other| {
+                tol.parallel(plane.normal(0.0, 0.0), host.plane(other).normal(0.0, 0.0))
+                    && host.rings[&other]
+                        .iter()
+                        .flatten()
+                        .all(|&p| plane.signed_distance(p).abs() <= tol.join())
+            });
+            let Some(host_face) = partner else {
+                continue;
+            };
+
+            // Recognised: the base lies in a host face's plane, material on
+            // the far side. The coplanar-overlap and hole refusals are this
+            // configuration's own, in the family's vocabulary — anything
+            // decided against the boundary stays with the family checks. The
+            // pair itself is exempt from `check_coplanar`: the eruption
+            // decides the overlap question against the base's rings, which is
+            // the same decision, made once.
+            if !host.rings[&host_face][1..].is_empty() {
+                return Err(SubtractError::EruptionIntoHole { face: host_face });
+            }
+            // Overlap is undecidable coplanarity: a base corner inside the
+            // host face, or a host corner inside the base. Both surfaces are
+            // trimmed, so a point strictly inside either says the planes share
+            // area, which is `CoplanarFaces`' own meaning.
+            for ring in &tool.rings[&face] {
+                for &p in ring {
+                    if host.covers(host_face, p, tol) == Containment::Inside {
+                        return Err(SubtractError::CoplanarFaces {
+                            host: host_face,
+                            tool: face,
+                            distance: 0.0,
+                        });
+                    }
+                }
+            }
+            for ring in &host.rings[&host_face] {
+                for &p in ring {
+                    if tool.covers(face, p, tol) == Containment::Inside {
+                        return Err(SubtractError::CoplanarFaces {
+                            host: host_face,
+                            tool: face,
+                            distance: 0.0,
+                        });
+                    }
+                }
+            }
+            // The eruption breaks THROUGH the partner face, so base and
+            // partner must share a boundary span — their rings cross. With no
+            // crossing this is a merely coplanar neighbour — a window's sill
+            // face lying in the plane of an earlier opening's jamb — which
+            // the ordinary pierce family handles, not this row.
+            let Some((right, up)) = frame(plane.normal(0.0, 0.0)) else {
+                continue;
+            };
+            let origin = plane.origin();
+            let flat = |q: DVec3| DVec2::new((q - origin).dot(right), (q - origin).dot(up));
+            let base_ring = flatten(&tool.rings[&face][0], flat);
+            let host_ring = flatten(&host.rings[&host_face][0], flat);
+            let rings_cross = base_ring.iter().enumerate().any(|(i, &a0)| {
+                let a1 = base_ring[(i + 1) % base_ring.len()];
+                let a = Line2::new(a0, a1);
+                host_ring.iter().enumerate().any(|(j, &b0)| {
+                    let b1 = host_ring[(j + 1) % host_ring.len()];
+                    segments_cross(a, Line2::new(b0, b1), tol) == Crossing::Crosses
+                })
+            });
+            if !rings_cross {
+                continue;
+            }
+            // A base corner strictly inside the host is a tool vertex in the
+            // material: the family's own containment refusal (`classify` does
+            // not reach it, since the plane band masks it there — detect
+            // records its answer for the map the family checks then read).
+            for ring in &tool.rings[&face] {
+                for &p in ring {
+                    if host.holds(topo, p, tol) == Some(true) {
+                        return Err(SubtractError::Malformed(host.solid));
+                    }
+                }
+            }
+
+            // Decided. The base's corners are OUTSIDE for the family's
+            // containment map — they were never in the band by the covers
+            // checks above (an in-band corner would already have answered
+            // `Indeterminate`, and the errors refuse only `Inside`).
+            let entity = topo.face(face).ok_or(malformed)?;
+            let uses = topo.edge_loop(entity.outer()).ok_or(malformed)?.uses();
+            let mut base_walk = Vec::with_capacity(uses.len());
+            for edge_use in uses {
+                let edge = topo.edge(edge_use.edge()).ok_or(malformed)?;
+                let (mut from, mut to) = (edge.start(), edge.end());
+                if edge_use.orientation().is_reversed() {
+                    std::mem::swap(&mut from, &mut to);
+                }
+                base_walk.push((edge_use.edge(), from, to));
+                tool_inside.insert(from, false);
+                tool_inside.insert(to, false);
+            }
+            // The rest of the tool's vertices are decided against the host
+            // exactly: above the base plane strictly, so `holds` answers
+            // without the band. A refusal there is the family's own
+            // `Indeterminate`, with the vertex named.
+            for (&vertex, &point) in &tool.points {
+                if tool_inside.contains_key(&vertex) {
+                    continue;
+                }
+                let inside = host
+                    .holds(topo, point, tol)
+                    .ok_or(SubtractError::Indeterminate { vertex })?;
+                tool_inside.insert(vertex, inside);
+            }
+
+            // Every host edge the eruption touches, and what becomes of it.
+            // The plane an edge crosses once is a `Trim`; an edge lying in
+            // the plane with an interior span under the base is a `Split`
+            // (the door's own case — the bottom edges of the wall under the
+            // opening); both plane points land exactly on the base's own
+            // boundary, decided against the ring — inside it is the
+            // tool-meets-edge-interior split the family still refuses, and
+            // within the band is not this row's to guess.
+            let flat_frame = frame(plane.normal(0.0, 0.0));
+            let base_rings = &tool.rings[&face];
+            let mut fates: BTreeMap<EdgeId, Fate> =
+                host.edges.iter().map(|&edge| (edge, Fate::Whole)).collect();
+            let mut stubs = Vec::new();
+            let mut seams = 0usize;
+            for &edge in &host.edges {
+                let entity = topo
+                    .edge(edge)
+                    .ok_or(SubtractError::Malformed(host.solid))?;
+                let (start, end) = (entity.start(), entity.end());
+                let a = host.points[&start];
+                let b = host.points[&end];
+                let near = plane.signed_distance(a);
+                let far = plane.signed_distance(b);
+                if !near.is_finite() || !far.is_finite() {
+                    continue;
+                }
+                if near.abs() > tol.join() && far.abs() > tol.join() {
+                    continue;
+                }
+                let Some((right, up)) = flat_frame else {
+                    return Err(SubtractError::Malformed(tool.solid));
+                };
+                let origin = plane.origin();
+                let flat = |q: DVec3| DVec2::new((q - origin).dot(right), (q - origin).dot(up));
+                let ring2 = flatten(&base_rings[0], flat);
+                // Where a 3D point on the edge lands against the base's own
+                // ring: strictly inside is the refused split, in-band is
+                // undecidable, outside-or-on-boundary is the eruption. The
+                // band test is `ring_contains`'s own; the boundary-on case
+                // is the distance being within `join` while the angle sum
+                // says outside, which the three-valued answer separates.
+                // Where a 3D point on the edge lands against the base's own
+                // ring: strictly inside is the refused split; ON the ring —
+                // `Indeterminate`, the band the boundary lives in by
+                // construction — is the eruption's own measured contact;
+                // strictly outside is not this edge's to re-shape.
+                let on_base = |p: DVec3| -> Result<Option<bool>, SubtractError> {
+                    match ring_contains(&ring2, flat(p), tol) {
+                        Containment::Inside => Err(SubtractError::HostCut { edge, face }),
+                        Containment::Indeterminate { .. } => Ok(Some(true)),
+                        Containment::Outside => Ok(None),
+                    }
+                };
+                // The winding of the base ring in this frame, once: a
+                // corner's boundary side is measured against it.
+                let ring_winding: f64 = {
+                    let mut twice = 0.0;
+                    for (index, &from) in ring2.iter().enumerate() {
+                        let to = ring2[(index + 1) % ring2.len()];
+                        twice += from.perp_dot(to);
+                    }
+                    twice
+                };
+                let in_band = (near.abs() <= tol.join(), far.abs() <= tol.join());
+                match in_band {
+                    (false, false) => continue,
+                    (true, true) => {
+                        // Lying in the plane: the consumed span is the part
+                        // of the edge under the base, bounded where the
+                        // base's boundary crosses the edge — exactly, since
+                        // both are straight. Parameterise the edge from its
+                        // own start; measure every ring segment's side
+                        // against the edge's direction, and keep the
+                        // transitions. The ring's winding decides which side
+                        // is inside.
+                        let direction = b - a;
+                        let length2 = direction.length_squared();
+                        if length2 <= 0.0 || !length2.is_finite() {
+                            return Err(SubtractError::Malformed(host.solid));
+                        }
+                        let edge2 = Line2::new(flat(a), flat(b));
+                        // The transitions are symmetric — they bound the
+                        // consumed span from either side — so the ring's
+                        // winding never needs to say which side is inside.
+                        let _ = ring_winding;
+                        let mut transitions: Vec<f64> = Vec::new();
+                        for (index, &from) in ring2.iter().enumerate() {
+                            let to = ring2[(index + 1) % ring2.len()];
+                            let side_a = side_distance(Line2::new(from, to), edge2.start);
+                            let side_b = side_distance(Line2::new(from, to), edge2.end);
+                            if !side_a.is_finite() || !side_b.is_finite() {
+                                continue;
+                            }
+                            // The ring segment's own crossing with the edge's
+                            // carrier: both ends on one side, decided, means
+                            // no transition here; in-band means the ring
+                            // touches the edge, which is the eruption's own
+                            // corner shape and lands exactly on it.
+                            if side_a.abs() <= tol.join() && side_b.abs() <= tol.join() {
+                                continue;
+                            }
+                            if (side_a > tol.join()) == (side_b > tol.join())
+                                && (side_a < -tol.join()) == (side_b < -tol.join())
+                            {
+                                continue;
+                            }
+                            // Where along the edge the side changes, from the
+                            // two distances — linear, exact for straight edges.
+                            let t = side_a / (side_a - side_b);
+                            if !t.is_finite() || t < -tol.join() || t > 1.0 + tol.join() {
+                                continue;
+                            }
+                            transitions.push(t.clamp(0.0, 1.0));
+                        }
+                        transitions.sort_by(f64::total_cmp);
+                        transitions.dedup_by(|lo, hi| (*hi - *lo).abs() <= tol.join());
+                        // The base may swallow the edge whole (no transition:
+                        // the midpoint test decides), miss it (also none), or
+                        // consume one interior span — the door's own shape.
+                        // More than one span is outside this row.
+                        if transitions.is_empty() {
+                            let mid = a + direction * 0.5;
+                            match ring_contains(&ring2, flat(mid), tol) {
+                                Containment::Inside => {
+                                    fates.insert(edge, Fate::Gone);
+                                }
+                                Containment::Indeterminate { .. } => {
+                                    return Err(SubtractError::Grazing {
+                                        edge,
+                                        face,
+                                        distance: 0.0,
+                                    })
+                                }
+                                Containment::Outside => {}
+                            }
+                            continue;
+                        }
+                        let [lo, hi] = transitions.as_slice() else {
+                            continue;
+                        };
+                        let (lo, hi) = (*lo, *hi);
+                        if lo <= tol.join() && hi >= 1.0 - tol.join() {
+                            fates.insert(edge, Fate::Gone);
+                            continue;
+                        }
+                        if lo <= tol.join() || hi >= 1.0 - tol.join() {
+                            // The span reaches an endpoint: it is the Trim
+                            // shape, which the one-crossing arm below could
+                            // not see with both ends banded.
+                            continue;
+                        }
+                        let pa = a + direction * lo;
+                        let pb = a + direction * hi;
+                        // The span ends must sit ON the base's boundary —
+                        // never inside it, which is the refused split, and
+                        // never in the band, which is undecidable.
+                        if on_base(pa)? != Some(true) || on_base(pb)? != Some(true) {
+                            continue;
+                        }
+                        let sentinel_lo = seam_sentinel(seams);
+                        seams += 1;
+                        let sentinel_hi = seam_sentinel(seams);
+                        seams += 1;
+                        fates.insert(
+                            edge,
+                            Fate::Split {
+                                points: [pa, pb],
+                                seams: [sentinel_lo, sentinel_hi],
+                            },
+                        );
+                        stubs.push(Span::Along {
+                            edge,
+                            from: Node::Kept(start),
+                            to: Node::Kept(sentinel_lo),
+                        });
+                        stubs.push(Span::Along {
+                            edge,
+                            from: Node::Kept(sentinel_hi),
+                            to: Node::Kept(end),
+                        });
+                    }
+                    (true, false) | (false, true) => {
+                        // Crossed once: the crossing parameter along the
+                        // edge, from the banded end's own plane distance.
+                        let at = near / (near - far);
+                        if !(-tol.join()..=1.0 + tol.join()).contains(&at) || !at.is_finite() {
+                            continue;
+                        }
+                        let point = a + (b - a) * at;
+                        // Only a crossing decided exactly ON the base's
+                        // boundary is the eruption's: inside is the refused
+                        // split (`on_base` errors), and in the band or clear
+                        // of the ring is not this row's to re-shape — the
+                        // edge stays `Whole` and the family checks read it.
+                        if on_base(point)? != Some(true) {
+                            continue;
+                        }
+                        let keep = if in_band.0 { end } else { start };
+                        let sentinel = seam_sentinel(seams);
+                        seams += 1;
+                        fates.insert(
+                            edge,
+                            Fate::Trim {
+                                keep,
+                                point,
+                                seam: sentinel,
+                            },
+                        );
+                        stubs.push(Span::Along {
+                            edge,
+                            from: Node::Kept(keep),
+                            to: Node::Kept(sentinel),
+                        });
+                    }
+                }
+            }
+            return Ok(Some(Self {
+                base: face,
+                host_face,
+                fates,
+                stubs,
+                base_walk,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+/// No edge of the host may enter the tool. Under an eruption the band rule
+/// relaxes in one decided place: a host edge whose endpoint sits in a tool
+/// face's band is clear when that endpoint lies on the eruption base's own
+/// boundary — the door's jamb faces are exactly there, by construction, and
+/// the eruption measured it.
+fn check_host_edges_eruption(
     topo: &Topology,
     host: &Body,
     tool: &Body,
     tol: &Tolerance,
+    eruption: Option<&Eruption>,
 ) -> Result<(), SubtractError> {
     for &edge in &host.edges {
         let segment = segment_of(topo, edge, host.solid)?;
         for &face in &tool.faces {
-            if crossing(tool, face, edge, segment, tol)?.is_some() {
+            let crossed = match eruption {
+                Some(eruption) if face != eruption.base => {
+                    crossing_decided(tool, face, edge, segment, tol, &|point| {
+                        Eruption::on_base_boundary(tool, eruption.base, point, tol)
+                    })?
+                }
+                Some(eruption) if face == eruption.base => {
+                    // The base's own plane is the host's underside: every host
+                    // edge meeting it was measured in `Eruption::detect`.
+                    None
+                }
+                _ => crossing(tool, face, edge, segment, tol)?,
+            };
+            if crossed.is_some() {
                 return Err(SubtractError::HostCut { edge, face });
             }
         }
@@ -1529,18 +2769,28 @@ fn check_host_edges(
     Ok(())
 }
 
-/// Every point where a tool edge crosses a host face.
+/// Every point where a tool edge crosses a host face. Under an eruption the
+/// tool's bottom edges meet the host's large faces exactly at the eruption's
+/// boundary corners — measured, so the band there answers clear rather than
+/// undecidable.
 fn find_pierces(
     topo: &Topology,
     host: &Body,
     tool: &Body,
     tol: &Tolerance,
+    eruption: Option<&Eruption>,
 ) -> Result<Vec<Pierce>, SubtractError> {
     let mut pierces = Vec::new();
     for &edge in &tool.edges {
         let segment = segment_of(topo, edge, tool.solid)?;
         for &face in &host.faces {
-            let Some((at, point)) = crossing(host, face, edge, segment, tol)? else {
+            let crossed = match eruption {
+                Some(eruption) => crossing_decided(host, face, edge, segment, tol, &|point| {
+                    Eruption::on_base_boundary(tool, eruption.base, point, tol)
+                })?,
+                None => crossing(host, face, edge, segment, tol)?,
+            };
+            let Some((at, point)) = crossed else {
                 continue;
             };
             if host.shell_of[&face] > 0 {
@@ -1551,7 +2801,95 @@ fn find_pierces(
                 face,
                 at,
                 point,
+                seam: None,
             });
+        }
+    }
+    // The eruption's seams: a tool edge lying in the base plane meets a host
+    // face exactly where the base's boundary crosses that face — the notch's
+    // two corners. `crossing` cannot see them (the edge never crosses the
+    // plane), so they are measured here, straight from the fates — one
+    // pierce per seam, never one per stub that shares it.
+    if let Some(eruption) = eruption {
+        let mut recorded: BTreeSet<(VertexId, FaceId)> = BTreeSet::new();
+        for span in &eruption.stubs {
+            let Span::Along {
+                edge: host_edge,
+                from,
+                to,
+            } = *span
+            else {
+                continue;
+            };
+            // The seam is the stub's sentinel end — `to` for the stub that
+            // reaches the gap, `from` for the stub that leaves it.
+            let sentinel = match (from, to) {
+                (Node::Kept(vertex), Node::Kept(_)) if !host.points.contains_key(&vertex) => vertex,
+                (Node::Kept(_), Node::Kept(vertex)) if !host.points.contains_key(&vertex) => vertex,
+                _ => continue,
+            };
+            let Some(fate) = eruption.fates.get(&host_edge) else {
+                continue;
+            };
+            let (point, host_faces) = match fate {
+                Fate::Trim { point, seam, .. } if *seam == sentinel => {
+                    (*point, host.edge_faces[&host_edge])
+                }
+                Fate::Split { points, seams } if seams.contains(&sentinel) => {
+                    let index = if seams[0] == sentinel { 0 } else { 1 };
+                    (points[index], host.edge_faces[&host_edge])
+                }
+                _ => continue,
+            };
+            // The seam pierce belongs to the host face the notch opens — the
+            // one whose plane is NOT the base's (the base's partner is the
+            // floor the eruption erupted through).
+            for face in host_faces {
+                if host.rings[&face]
+                    .iter()
+                    .flatten()
+                    .all(|&p| tool.plane(eruption.base).signed_distance(p).abs() <= tol.join())
+                {
+                    continue;
+                }
+                // Which tool edge made this corner: the base-ring edge whose
+                // span covers the seam point — the jamb's bottom edge. The
+                // pierce's `at` is the parameter along it, exactly as a
+                // crossing would have measured.
+                let tool_edge = eruption
+                    .base_walk
+                    .iter()
+                    .map(|(edge, _, _)| *edge)
+                    .find_map(|candidate| {
+                        let entity = topo.edge(candidate)?;
+                        let a = topo.vertex(entity.start())?.point();
+                        let b = topo.vertex(entity.end())?.point();
+                        let along = b - a;
+                        let length2 = along.length_squared();
+                        if length2 <= 0.0 {
+                            return None;
+                        }
+                        let t = (point - a).dot(along) / length2;
+                        if !(-tol.join()..=1.0 + tol.join()).contains(&t)
+                            || (a + along * t - point).length() > tol.join()
+                        {
+                            return None;
+                        }
+                        Some((candidate, t.clamp(0.0, 1.0)))
+                    });
+                let Some((tool_edge, at)) = tool_edge else {
+                    continue;
+                };
+                if recorded.insert((sentinel, face)) {
+                    pierces.push(Pierce {
+                        edge: tool_edge,
+                        face,
+                        at,
+                        point,
+                        seam: Some(sentinel),
+                    });
+                }
+            }
         }
     }
     Ok(pierces)
@@ -1578,10 +2916,39 @@ fn trace_runs(
         crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
         let (from, to) = (inside[&start], inside[&end]);
 
+        // A seam pierce at an edge's very endpoint is the eruption's corner:
+        // the edge's own corner lies on the host's boundary by construction,
+        // and the seam pierce IS that corner — so the endpoint counts as
+        // kept (on the boundary, walked), not as a separate crossing.
+        let seam_at = |crossings: &[(f64, usize)], at: f64| -> Option<usize> {
+            crossings
+                .iter()
+                .position(|(t, index)| (*t - at).abs() <= 1.0e-9 && pierces[*index].seam.is_some())
+                .map(|position| crossings[position].1)
+        };
+        let start_seam = if from { None } else { seam_at(&crossings, 0.0) };
+        let end_seam = if to { None } else { seam_at(&crossings, 1.0) };
+        let from = from || start_seam.is_some();
+        let to = to || end_seam.is_some();
+        let start_node = match (inside[&start], start_seam) {
+            (_, Some(index)) => Node::Pierce(index),
+            (true, None) => Node::Kept(start),
+            (false, None) => Node::Kept(start),
+        };
+        let end_node = match (inside[&end], end_seam) {
+            (_, Some(index)) => Node::Pierce(index),
+            (true, None) => Node::Kept(end),
+            (false, None) => Node::Kept(end),
+        };
+        let crossings: Vec<(f64, usize)> = crossings
+            .into_iter()
+            .filter(|&(_, index)| Some(index) != start_seam && Some(index) != end_seam)
+            .collect();
+
         let run = match (from, to, crossings.as_slice()) {
-            (true, true, []) => Some((Node::Kept(start), Node::Kept(end))),
-            (true, false, [(_, index)]) => Some((Node::Kept(start), Node::Pierce(*index))),
-            (false, true, [(_, index)]) => Some((Node::Pierce(*index), Node::Kept(end))),
+            (true, true, []) => Some((start_node, end_node)),
+            (true, false, [(_, index)]) => Some((start_node, Node::Pierce(*index))),
+            (false, true, [(_, index)]) => Some((Node::Pierce(*index), end_node)),
             (false, false, []) => None,
             (false, false, [(_, first), (_, second)]) => {
                 Some((Node::Pierce(*first), Node::Pierce(*second)))
@@ -1600,16 +2967,23 @@ fn trace_runs(
     Ok(runs)
 }
 
-/// The chord each tool face cuts across each host face it meets.
+/// The chord each tool face cuts across each host face it meets. The
+/// eruption's base cuts none: it is trimmed off whole, so its (host face,
+/// base) pairs — the notch's two floor corners — are skipped here, and the
+/// open chain closes across them instead (TOOL-279).
 fn find_chords(
     host: &Body,
     tool: &Body,
     pierces: &[Pierce],
     tol: &Tolerance,
+    eruption: Option<&Eruption>,
 ) -> Result<Vec<Chord>, SubtractError> {
     let mut grouped: BTreeMap<(FaceId, FaceId), Vec<usize>> = BTreeMap::new();
     for (index, pierce) in pierces.iter().enumerate() {
         for &face in &tool.edge_faces[&pierce.edge] {
+            if Some(face) == eruption.map(|eruption| eruption.base) {
+                continue;
+            }
             grouped.entry((pierce.face, face)).or_default().push(index);
         }
     }
@@ -1668,11 +3042,25 @@ fn check_chords(
                 let side = Line2::new(from, ring[(position + 1) % ring.len()]);
                 match edges_cross(FlatEdge::Segment(here), FlatEdge::Segment(side), tol) {
                     Crossing::Clear => {}
-                    _ => {
+                    // A chord ending at a seam pierce meets the face's own
+                    // boundary there by construction (TOOL-279): the seam is
+                    // measured onto the boundary, and the chord does not
+                    // cross it — it ends on it. The crossing that matters is
+                    // the one strictly through the ring.
+                    Crossing::Crosses => {
                         return Err(SubtractError::SectionOffFace {
                             face,
                             tool: chord.tool,
                         })
+                    }
+                    Crossing::Indeterminate { .. } => {
+                        let seam_ended = chord.ends.iter().any(|&end| pierces[end].seam.is_some());
+                        if !seam_ended {
+                            return Err(SubtractError::SectionOffFace {
+                                face,
+                                tool: chord.tool,
+                            });
+                        }
                     }
                 }
             }
@@ -1695,23 +3083,34 @@ fn check_chords(
     Ok(())
 }
 
-/// Chain each pierced face's chords into the hole loops they bound.
+/// Chain each pierced face's chords into the hole loops they bound — and each
+/// notched face's into the open chains that become part of its outer loop
+/// (TOOL-279: the pair `(sections, notches)`).
 ///
 /// Every pierce joins exactly two chords in its face — a tool edge is shared by
 /// two tool faces, and each of them cuts one chord — so the chain is a walk with
-/// no choices in it. Anything else is a configuration outside this row's family.
+/// no choices in it, except at a seam pierce, which ends exactly one. Anything
+/// else is a configuration outside this row's family.
+/// The closed hole loops and the open notch chains [`chain_sections`]
+/// separates, each keyed by the host face they are cut into.
+type ChainedLoops = (
+    BTreeMap<FaceId, Vec<Vec<Span>>>,
+    BTreeMap<FaceId, Vec<Vec<Span>>>,
+);
+
 fn chain_sections(
     host: &Body,
     pierces: &[Pierce],
     chords: &[Chord],
     tol: &Tolerance,
-) -> Result<BTreeMap<FaceId, Vec<Vec<Span>>>, SubtractError> {
+) -> Result<ChainedLoops, SubtractError> {
     let mut by_face: BTreeMap<FaceId, Vec<usize>> = BTreeMap::new();
     for (index, chord) in chords.iter().enumerate() {
         by_face.entry(chord.face).or_default().push(index);
     }
 
-    let mut sections = BTreeMap::new();
+    let mut sections: BTreeMap<FaceId, Vec<Vec<Span>>> = BTreeMap::new();
+    let mut notches: BTreeMap<FaceId, Vec<Vec<Span>>> = BTreeMap::new();
     for (face, indices) in by_face {
         let mut at_pierce: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &index in &indices {
@@ -1719,25 +3118,67 @@ fn chain_sections(
                 at_pierce.entry(end).or_default().push(index);
             }
         }
-        if at_pierce.values().any(|chords| chords.len() != 2) {
+        // A seam pierce ends exactly one chord — the chain it belongs to is
+        // open by construction (TOOL-279's notch). Every other pierce joins
+        // exactly two.
+        if at_pierce.iter().any(|(end, chords)| {
+            let expected = if pierces[*end].seam.is_some() { 1 } else { 2 };
+            chords.len() != expected
+        }) {
             return Err(SubtractError::TangledSection { face });
         }
 
         let mut walked: BTreeSet<usize> = BTreeSet::new();
         let mut loops: Vec<Vec<Span>> = Vec::new();
-        for &start in &indices {
+        let mut chains: Vec<Vec<Span>> = Vec::new();
+        // Open chains are walked seam-in: a chord touching a seam starts one,
+        // so its whole chain is collected in one pass. Chords with no seam
+        // touch close into loops, walked from wherever they start.
+        let mut ordered: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&index| {
+                chords[index]
+                    .ends
+                    .iter()
+                    .any(|&end| pierces[end].seam.is_some())
+            })
+            .collect();
+        ordered.extend(indices.iter().copied().filter(|&index| {
+            !chords[index]
+                .ends
+                .iter()
+                .any(|&end| pierces[end].seam.is_some())
+        }));
+        for start in ordered {
             if !walked.insert(start) {
                 continue;
             }
+            // A seam-ended chord is oriented seam-first, so the whole chain
+            // walks seam-to-seam in one direction; a loop chord keeps its
+            // own ends.
+            let (opening, mut at) = {
+                let [a, b] = chords[start].ends;
+                if pierces[b].seam.is_some() && pierces[a].seam.is_none() {
+                    (b, a)
+                } else {
+                    (a, b)
+                }
+            };
             let mut spans = vec![Span::Across {
                 chord: start,
-                from: chords[start].ends[0],
-                to: chords[start].ends[1],
+                from: opening,
+                to: at,
             }];
-            let opening = chords[start].ends[0];
-            let mut at = chords[start].ends[1];
             let mut current = start;
+            // An open chain ends at a seam; a closed loop ends where it
+            // began. The seam's face is this one by construction.
+            let mut open = pierces[opening].seam.is_some() || pierces[at].seam.is_some();
             while at != opening {
+                if pierces[at].seam.is_some() {
+                    open = true;
+                    break;
+                }
                 let next = at_pierce[&at]
                     .iter()
                     .copied()
@@ -1756,17 +3197,29 @@ fn chain_sections(
                 current = next;
                 at = to;
             }
+            if open {
+                chains.push(spans);
+                continue;
+            }
             if spans.len() < 3 {
                 return Err(SubtractError::TangledSection { face });
             }
             loops.push(spans);
         }
 
-        wind_sections(host, pierces, face, &mut loops);
-        check_sections_apart(host, pierces, face, &loops, tol)?;
-        sections.insert(face, loops);
+        if !chains.is_empty() {
+            // A notch chain is ordered seam-to-seam the way the face's own
+            // outer loop walks it, in `copy_host_face` — the winding here is
+            // meaningless until it is stitched in.
+            notches.insert(face, chains);
+        }
+        if !loops.is_empty() {
+            wind_sections(host, pierces, face, &mut loops);
+            check_sections_apart(host, pierces, face, &loops, tol)?;
+            sections.insert(face, loops);
+        }
     }
-    Ok(sections)
+    Ok((sections, notches))
 }
 
 /// A hole winds clockwise about its face's **surface** normal
@@ -1779,6 +3232,8 @@ fn wind_sections(host: &Body, pierces: &[Pierce], face: FaceId, loops: &mut [Vec
             .iter()
             .map(|span| match *span {
                 Span::Across { from, .. } => pierces[from].point,
+                // Sections never carry this: host-edge stubs belong to the
+                // eruption's own loop assembly, which winds by construction.
                 Span::Along { .. } => DVec3::ZERO,
             })
             .collect();
@@ -1853,16 +3308,26 @@ fn vector_area(corners: &[DVec3]) -> DVec3 {
 }
 
 /// What becomes of each tool face, and the boundary of the part that survives.
+///
+/// The eruption's base face is passed in (`eruption_base`) only to be dropped:
+/// glued to the host's underside, none of it is in the result — the host's
+/// own floor is already there (TOOL-279). Every other face takes the ordinary
+/// path.
 fn trim_tool_faces(
     topo: &Topology,
     tool: &Body,
     pierces: &[Pierce],
     chords: &[Chord],
     runs: &BTreeMap<EdgeId, (Node, Node)>,
+    eruption_base: Option<FaceId>,
 ) -> Result<Vec<Shape>, SubtractError> {
     let malformed = SubtractError::Malformed(tool.solid);
     let mut shapes = Vec::with_capacity(tool.faces.len());
     for &face in &tool.faces {
+        if Some(face) == eruption_base {
+            shapes.push(Shape::Dropped);
+            continue;
+        }
         let entity = topo.face(face).ok_or(malformed)?;
         let outer = entity.outer();
         let inners: Vec<LoopId> = entity.inners().to_vec();
@@ -1960,6 +3425,9 @@ fn close_cut_face(
     // The surviving boundary inherits the tool face's winding, which is
     // anticlockwise about its surface normal — the property every later
     // orientation decision rests on, so it is asserted rather than assumed.
+    // Eruption spans never reach this: the eruption's own closure is wound
+    // by construction, so an `Erupt` span here means a pierce-driven face
+    // somehow met one, which is `OpenCutFace`'s own diagnosis.
     let polygon: Vec<DVec3> = closed
         .iter()
         .map(|span| match span.from() {
@@ -2035,6 +3503,64 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("; ")
         );
+    }
+
+    #[test]
+    fn a_tool_flush_with_the_hosts_base_erupts_through_it() {
+        let mut topo = Topology::new();
+        // A wall: 4 m long, 0.2 m thick, 3 m tall, on the ground plane.
+        let host = block(&mut topo, DVec3::ZERO, DVec3::new(4.0, 0.2, 3.0), 1);
+        // A 900 mm door, full height of the opening 2.04 m, breaking the
+        // host's base plane whole — the millimetre of overshoot through each
+        // large face is `opening.rs`'s own `THROUGH_OVERSHOOT`.
+        let tool = block(
+            &mut topo,
+            DVec3::new(1.5, -1.0e-3, 0.0),
+            DVec3::new(0.9, 0.202, 2.04),
+            2,
+        );
+        let result = subtract(&mut topo, host, tool, FeatureId::new(3), &tol())
+            .expect("a door filling a wall floor-to-head is the accepted eruption");
+
+        assert_sound(&topo, result);
+        // 4 × 0.2 × 3 less the part of the void that was inside the host:
+        // 0.9 × 0.2 × 2.04.
+        let expected = 4.0 * 0.2 * 3.0 - 0.9 * 0.2 * 2.04;
+        assert!(
+            (topo.solid_volume(result).expect("a solid") - expected).abs() < 1.0e-9,
+            "the eruption removes exactly the door's volume"
+        );
+        let solid = topo.solid(result).expect("a solid");
+        assert!(
+            solid.voids().is_empty(),
+            "an eruption opens the host's boundary; it does not leave a cavity"
+        );
+        assert_eq!(
+            euler_counts(&topo, solid.outer()).expect("counts").genus(),
+            Some(0),
+            "a notch is not a through hole"
+        );
+    }
+
+    /// The eruption is the one accepted configuration, not a relaxed family:
+    /// a void dropped a millimetre UNDER the host's base meets the wall's
+    /// vertical edges through the tool's own interior, which is the family's
+    /// `HostCut` boundary — unchanged by this row, asserted here because the
+    /// two shapes differ only in where the tool's base sits.
+    #[test]
+    fn a_tool_dropped_under_the_host_is_still_refused() {
+        let mut topo = Topology::new();
+        let host = block(&mut topo, DVec3::ZERO, DVec3::new(4.0, 0.2, 3.0), 1);
+        let tool = block(
+            &mut topo,
+            DVec3::new(1.5, -1.0e-3, -1.0e-3),
+            DVec3::new(0.9, 0.202, 2.04),
+            2,
+        );
+        assert!(matches!(
+            subtract(&mut topo, host, tool, FeatureId::new(3), &tol()),
+            Err(SubtractError::HostCut { .. })
+        ));
     }
 
     // -- The three configurations -------------------------------------------
@@ -2501,8 +4027,6 @@ mod tests {
             "the result shares no face with its host"
         );
     }
-
-    // -- Refusals: the family's boundary, stated as errors --------------------
 
     #[test]
     fn a_disjoint_tool_is_refused() {
