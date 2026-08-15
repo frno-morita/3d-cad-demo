@@ -12,7 +12,6 @@ use crate::command::history::History;
 use crate::command::history::Snapshot;
 use crate::command::registry::{CommandId, Registry, RegistryError};
 use crate::command::session::{Answer, CommandEvent, Reply, Session};
-use crate::model::DrawnCurveId;
 
 /// The pieces a running command reads and writes, borrowed for one event.
 ///
@@ -276,10 +275,10 @@ impl ToolRunner {
         self.answer_with_pick(answer, None, ctx)
     }
 
-    /// [`ToolRunner::answer`], with the curve the click picked told to the
-    /// tool first (`TOOL-262`).
+    /// [`ToolRunner::answer`], with what the click picked told to the tool
+    /// first (`TOOL-262`'s curve; `TOOL-215`'s element).
     ///
-    /// The pick is `pointer.rs`'s read of the curve under the click and the
+    /// The pick is `pointer.rs`'s read of what was under the click and the
     /// point on it, handed over exactly as the selection is at
     /// [`ToolRunner::start`]: one pick, told to the tool before the answer it
     /// belongs to resolves. `None` — the ordinary case, a typed point or a
@@ -288,7 +287,7 @@ impl ToolRunner {
     pub fn answer_with_pick(
         &mut self,
         answer: &Answer,
-        pick: Option<(DrawnCurveId, glam::DVec3)>,
+        pick: Option<super::Pick>,
         ctx: &mut ToolContext<'_>,
     ) -> Outcome {
         if !self.is_running() {
@@ -298,8 +297,8 @@ impl ToolRunner {
                 contour_label: None,
             };
         }
-        if let (Some(tool), Some((curve, at))) = (self.active.as_mut(), pick) {
-            tool.set_pick(curve, at);
+        if let (Some(tool), Some(pick)) = (self.active.as_mut(), pick) {
+            tool.set_pick(pick);
         }
         if let Answer::Point(point) = answer {
             ctx.session.set_last_point(*point);

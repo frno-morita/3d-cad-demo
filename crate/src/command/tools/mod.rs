@@ -71,6 +71,7 @@ pub mod extrude_crv;
 pub mod line;
 pub mod mint;
 pub mod offset;
+pub mod opening;
 pub mod polyline;
 pub mod rectangle;
 pub mod runner;
@@ -86,6 +87,7 @@ pub use extrude_crv::ExtrudeCrv;
 pub use line::Line;
 pub use mint::{ElementOptions, FeatureSeq};
 pub use offset::Offset;
+pub use opening::{Door, OpeningKind, OpeningTool, Window};
 pub use polyline::Polyline;
 pub use rectangle::Rectangle;
 pub use runner::{Outcome, ToolContext, ToolRunner};
@@ -156,6 +158,37 @@ impl Selection<'_> {
     pub const fn len(&self) -> usize {
         self.curves.len() + self.elements.len()
     }
+}
+
+/// What a click picked, told to the running tool on the way to its answer.
+/// Task `TOOL-262` shipped the seam carrying only the curve; `TOOL-215`
+/// widened it to the element under the click, for the host a `Door`/`Window`
+/// run names.
+///
+/// An enum rather than two `Option` fields, for the reason [`Selection`] is
+/// one struct: the two halves arrive together and a tool reads exactly one —
+/// a third kind (a sub-object pick) is a variant here and not a second thing
+/// for the runner to remember to hand over. The point travels with the id:
+/// it is the click's resolution, not a second answer. All `Copy` data — the
+/// tool stores the id, which is generational (invariant 7), and resolves it
+/// at commit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    /// The curve under the click and the point on it (`TOOL-262`).
+    Curve {
+        /// The curve, generational (invariant 7).
+        curve: DrawnCurveId,
+        /// The point on the curve nearest the click.
+        at: glam::DVec3,
+    },
+    /// The element under the click and the click's world point (`TOOL-215`).
+    Element {
+        /// The element, generational (invariant 7).
+        element: ElementId,
+        /// The click's world point — the host frame's projection target and
+        /// the opening's base height.
+        at: glam::DVec3,
+    },
 }
 
 /// One drawing command's behaviour: what it is called, what it asks, and what it
@@ -243,24 +276,28 @@ pub trait Tool: fmt::Debug + AsAny {
         let _ = selection;
     }
 
-    /// Take the curve a click picked, told rather than asked. Task `TOOL-262`.
+    /// Take what a click picked, told rather than asked. Task `TOOL-262`;
+    /// widened from curves to [`Pick`] by `TOOL-215`.
     ///
     /// [`Selection`] carries what was selected when the run *started*; this
-    /// carries what the user pointed at to *answer* the run — the curve under
-    /// the click and the point on it. The runner calls it on the way to
-    /// [`Tool::advance`], for the same reason it calls `set_selection` before
-    /// `begin`: the pick is an input the tool resolves, not an answer it
-    /// asked for. The id is a handle — generational (invariant 7) — so a tool
-    /// that keeps it until commit resolves it against the document then, and
-    /// refuses if the curve died in between.
+    /// carries what the user pointed at to *answer* the run — the curve or
+    /// element under the click and the point on it. The runner calls it on
+    /// the way to [`Tool::advance`], for the same reason it calls
+    /// `set_selection` before `begin`: the pick is an input the tool
+    /// resolves, not an answer it asked for. The id is a handle —
+    /// generational (invariant 7) — so a tool that keeps one until commit
+    /// resolves it against the document then, and refuses if it died in
+    /// between.
     ///
-    /// Defaults to doing nothing: every tool but `ContourLabelTool` answers
-    /// from points and has no pick to be told about. The default is the
-    /// hazard `set_selection` names — a runner path that forgot this call
-    /// would read as "no contour picked" and refuse silently — so it is a
-    /// separate hook rather than a second read of [`Selection`].
-    fn set_pick(&mut self, curve: DrawnCurveId, at: glam::DVec3) {
-        let _ = (curve, at);
+    /// Defaults to doing nothing: every tool but `ContourLabelTool` (curves)
+    /// and `OpeningTool` (elements) answers from points and has no pick to
+    /// be told about. The default is the hazard `set_selection` names — a
+    /// runner path that forgot this call would read as "nothing picked" and
+    /// refuse silently — so it is a separate hook rather than a second read
+    /// of [`Selection`].
+    ///
+    fn set_pick(&mut self, pick: Pick) {
+        let _ = pick;
     }
 
     /// Take the drawing context this run starts in: the session's active

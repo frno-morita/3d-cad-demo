@@ -3296,6 +3296,39 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       2054 tests pass, 2 ignored; all four `check:core` legs green;
       `svelte-check` clean.
 
+- [x] `TOOL-215` — the `Door`/`Window` opening command: click a host wall,
+      an along-distance along its axis, then `Width=` and `Height=` (width
+      along the wall first, the door-schedule reading order), minting
+      `Class=Opening` through `mint_extrusion` with 6.2's hosting path and
+      its refusals intact. **Done 2026-08-15** (`fable.20260815-164442-c48`).
+      Until this row the only route was `Box Class=Opening` drawn inside a
+      wall hoping the witness-point probe found one host. The tool
+      (`crate/src/command/tools/opening.rs`) is one `OpeningTool` under two
+      thin `Tool` wrappers — `Door` (0.915 × 2.04 m defaults) and `Window`
+      (1.2 × 1.2 m) — because the pair differ only in their schedule
+      defaults, and two registrations keep the reachability gate's
+      one-type-per-command shape. The host pick arrives through
+      `Tool::set_pick`, widened from TOOL-262's curves to a `Pick` enum with
+      an `Element` half (runner, `App::answer`, and `pointer.rs` all carry
+      it; `pointer.rs` resolves the clicked `ObjectId` to its element).
+      The along answer projects a clicked point onto the host's axis or
+      reads a typed distance (negative from the far end), gated strictly
+      inside the axis with the measurements quoted. The host frame is
+      recovered from the solid's bounding box, oriented from the min corner
+      so an inverted wall reads correctly. **The 6.1 subtract family is the
+      binding constraint**: it refuses host edges entering the tool and
+      coplanar pairs, so a door's void is recessed 1 mm inside the host
+      above the base (dropping it under the floor breaks the wall's four
+      vertical edges — measured), leaving an invisible step at the foot; the
+      top is gated strictly inside the host's top, both with `BadOption`
+      sentences quoting the measurements rather than the kernel's entity
+      ids. A door filling the wall floor-to-head is honestly out of the
+      family. What this row mints is **openings** — the IFC export already
+      emits `IfcOpeningElement` + `IFCRELVOIDSELEMENT`; the `IfcDoor`/
+      `IfcWindow` filling via `IfcRelFillsElement` is TOOL-216's, not this
+      row's. Suite: 2071 tests pass, 2 ignored; all four `check:core` legs
+      green; `svelte-check` clean.
+
 - [x] `TOOL-261` — BigTIFF (43-magic) support in `read_geotiff`, so
       county-scale Lantmäteriet exports past 4 GB read. **Done 2026-08-15**
       (`solstice2.20260815-160326-de7`). The row's premise — that the pinned

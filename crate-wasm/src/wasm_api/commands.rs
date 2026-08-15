@@ -87,8 +87,9 @@ use aurora::command::history::{History, HistoryError};
 use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Drape, Effect, ExtrudeCrv, Line,
+    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Door, Drape, Effect, ExtrudeCrv, Line,
     MoveTool, Offset, Outcome, Polyline, Rectangle, Selection, ToolContext, ToolRunner, WallTool,
+    Window,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -221,6 +222,14 @@ thread_local! {
     /// asked to remember is not its business.
     static CONTOUR_PICK: std::cell::RefCell<Option<(DrawnCurveId, glam::DVec3)>> =
         const { std::cell::RefCell::new(None) };
+
+    /// The host element a `Door`/`Window` click picked, told to the tool on
+    /// the way to its answer (`TOOL-215`): the element under the click and
+    /// the click's world point. The same one-turn shape as `CONTOUR_PICK`
+    /// above, for the same reason — the pick is state the command layer
+    /// hands to its tool, and `App` lives in a file this row does not own.
+    static HOST_PICK: std::cell::RefCell<Option<(ElementId, glam::DVec3)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Record the contour a click picked (`TOOL-262`). `pointer.rs` calls this as
@@ -234,6 +243,19 @@ pub(super) fn set_contour_pick(curve: DrawnCurveId, at: glam::DVec3) {
 /// [`App::answer`], so a pick cannot outlive the answer it was recorded for.
 fn take_contour_pick() -> Option<(DrawnCurveId, glam::DVec3)> {
     CONTOUR_PICK.with(|pick| pick.borrow_mut().take())
+}
+
+/// Record the host element a click picked (`TOOL-215`). `pointer.rs` calls
+/// this as it answers a `Door`/`Window` host prompt; the pick lives the one
+/// turn to [`App::answer`], which hands it to the tool.
+pub(super) fn set_host_pick(element: ElementId, at: glam::DVec3) {
+    HOST_PICK.with(|pick| *pick.borrow_mut() = Some((element, at)));
+}
+
+/// Take the recorded host pick, leaving none (`TOOL-215`). Read once, by
+/// [`App::answer`], so a pick cannot outlive the answer it was recorded for.
+fn take_host_pick() -> Option<(ElementId, glam::DVec3)> {
+    HOST_PICK.with(|pick| pick.borrow_mut().take())
 }
 
 /// What the app knew before an event reached the runner, and cannot work out
@@ -686,6 +708,14 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // `mint_extrusion` like every tool above. No alias: `w`/`wa` resolve
         // by unique prefix until something else starts with one (D12).
         runner.register::<WallTool>(&mut registry),
+        // `TOOL-215`'s `Door` and `Window`: two thin wrappers over one
+        // opening tool (they differ only in their schedule defaults), each
+        // minting a hosted `Opening` through the same mint — click the host
+        // wall, an along-distance, Width= then Height=, and 6.2's hosting
+        // path fires with its refusals intact. No aliases: `do` and `wi`
+        // resolve by unique prefix (D12).
+        runner.register::<Door>(&mut registry),
+        runner.register::<Window>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");
@@ -914,11 +944,18 @@ impl App {
     pub(super) fn answer(&mut self, answer: &Answer) -> Option<String> {
         let before = self.before_command();
         let curves = self.selected_curve_ids();
-        // The contour a `ContourLabel` pick named (`TOOL-262`), recorded by
-        // `pointer.rs` on the way here and handed to the tool now — the same
-        // seam `set_selection` uses, one pick rather than a set, told before
-        // the answer so the run resolves the pick it is about to commit.
-        let contour_pick = take_contour_pick();
+        // The pick a click named, recorded by `pointer.rs` on the way here
+        // and handed to the tool now — the same seam `set_selection` uses,
+        // one pick rather than a set, told before the answer so the run
+        // resolves the pick it is about to commit. `TOOL-262`'s contour for
+        // `ContourLabel`; `TOOL-215`'s host element for `Door`/`Window`.
+        let pick = match (take_contour_pick(), take_host_pick()) {
+            (Some((curve, at)), _) => Some(aurora::command::tools::Pick::Curve { curve, at }),
+            (None, Some((element, at))) => {
+                Some(aurora::command::tools::Pick::Element { element, at })
+            }
+            (None, None) => None,
+        };
         let App {
             session,
             state,
@@ -929,7 +966,7 @@ impl App {
         } = self;
         let outcome = runner.answer_with_pick(
             answer,
-            contour_pick,
+            pick,
             &mut ToolContext {
                 session,
                 state,

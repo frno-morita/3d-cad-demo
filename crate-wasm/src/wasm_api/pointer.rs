@@ -273,21 +273,38 @@ impl App {
             // running tool is about to operate on — so it does nothing at all.
             _ => return None,
         }
-        // The contour a `ContourLabel` pick names (`TOOL-262`): the curve
-        // under the click and the point on it, recorded for `App::answer` to
-        // hand the tool. Read at the one moment the curve is under the
-        // pointer — a click that names no curve records none, and the tool's
-        // own refusal says what that means. Only while that command is asking:
-        // every other point prompt has no pick to record.
-        let is_contour_label = self
+        // The pick a click names, recorded for `App::answer` to hand the
+        // tool. Read at the one moment the thing is under the pointer — a
+        // click that names none records none, and the tool's own refusal
+        // says what that means. Only while that command is asking: every
+        // other point prompt has no pick to record.
+        let active = self
             .session
             .active_command()
             .and_then(|id| self.session.registry().get(id))
-            .is_some_and(|spec| spec.name() == "ContourLabel");
-        if is_contour_label {
-            if let Some(hit) = self.curve_at(x_px, y_px) {
-                super::commands::set_contour_pick(hit.curve(), hit.point());
+            .map(|spec| spec.name().to_string());
+        match active.as_deref() {
+            // `TOOL-262`: the contour under the click and the point on it.
+            Some("ContourLabel") => {
+                if let Some(hit) = self.curve_at(x_px, y_px) {
+                    super::commands::set_contour_pick(hit.curve(), hit.point());
+                }
             }
+            // `TOOL-215`: the host element under the click and the click's
+            // world point — the wall a `Door`/`Window` opening is hosted in.
+            // The element is resolved through the same entry walk the
+            // selection uses, so a click on a hidden solid names nothing.
+            Some("Door") | Some("Window") => {
+                let element = self
+                    .object_at(x_px, y_px)
+                    .and_then(|object| entry_for(&self.solids, object).map(|entry| entry.element));
+                if let Some(element) = element {
+                    if let Some(acquired) = self.acquire_at(x_px, y_px) {
+                        super::commands::set_host_pick(element, acquired.point());
+                    }
+                }
+            }
+            _ => {}
         }
         // Re-acquired here rather than read out of `self.preview`: a click may
         // arrive with no pointer move before it — a stylus tap, or a pointer

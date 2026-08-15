@@ -152,10 +152,12 @@ impl Tool for ContourLabelTool {
     /// The pick the run was given, told rather than asked — the same seam
     /// [`Tool::set_selection`] uses, one pick rather than a set. The runner
     /// calls this on the way to the answer; the default no-op is what every
-    /// other tool sees.
-    fn set_pick(&mut self, curve: DrawnCurveId, at: glam::DVec3) {
-        self.curve = Some(curve);
-        self.anchor = Some(at);
+    /// other tool sees. An element pick is not this tool's to read.
+    fn set_pick(&mut self, pick: super::Pick) {
+        if let super::Pick::Curve { curve, at } = pick {
+            self.curve = Some(curve);
+            self.anchor = Some(at);
+        }
     }
 
     fn begin(&mut self) -> Step {
@@ -396,7 +398,10 @@ mod tests {
         let contour = bench.contour_at(12.5);
         let anchor = DVec3::new(2.0, 0.0, 12.5);
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(contour, anchor);
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: contour,
+            at: anchor,
+        });
         assert!(matches!(tool.begin(), Step::Ask(_)));
         let step = tool.advance(&Answer::Point(anchor));
         assert!(matches!(step, Step::Commit));
@@ -427,7 +432,10 @@ mod tests {
         let contour = bench.contour_at(12.345);
         let anchor = DVec3::new(2.0, 0.0, 12.345);
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(contour, anchor);
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: contour,
+            at: anchor,
+        });
         let _ = tool.begin();
         // Typed the way the session hands them over: `Height=2` in the
         // document's display unit (metres here), `Decimals=1` a bare count.
@@ -463,7 +471,10 @@ mod tests {
         let contour = bench.contour_at(5.0);
         let anchor = DVec3::new(2.0, 0.0, 5.0);
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(contour, anchor);
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: contour,
+            at: anchor,
+        });
         let _ = tool.begin();
         tool.set_option("Height", Some("500"));
         let _ = tool.advance(&Answer::Point(anchor));
@@ -485,7 +496,10 @@ mod tests {
         let contour = bench.contour_at(5.0);
         let anchor = DVec3::new(2.0, 0.0, 5.0);
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(contour, anchor);
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: contour,
+            at: anchor,
+        });
         let _ = tool.begin();
         tool.set_option("Height", Some("tall"));
         let _ = tool.advance(&Answer::Point(anchor));
@@ -506,7 +520,10 @@ mod tests {
 
         // The decimals half, the same shape.
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(contour, anchor);
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: contour,
+            at: anchor,
+        });
         let _ = tool.begin();
         tool.set_option("Decimals", Some("few"));
         let _ = tool.advance(&Answer::Point(anchor));
@@ -534,7 +551,10 @@ mod tests {
         let contour = bench.contour_at(7.654);
         let anchor = DVec3::new(2.0, 0.0, 7.654);
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(contour, anchor);
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: contour,
+            at: anchor,
+        });
         let _ = tool.begin();
         let _ = tool.advance(&Answer::Point(anchor));
         let effect = tool.commit(&mut bench.workspace()).expect("labels");
@@ -559,7 +579,10 @@ mod tests {
         let contour = bench.contour_at(1000.0);
         let anchor = DVec3::new(2.0, 0.0, 1000.0);
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(contour, anchor);
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: contour,
+            at: anchor,
+        });
         let _ = tool.begin();
         let _ = tool.advance(&Answer::Point(anchor));
         tool.commit(&mut bench.workspace()).expect("labels");
@@ -574,7 +597,10 @@ mod tests {
         let mut bench = Bench::default();
         let line = bench.line_at(5.0);
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(line, DVec3::new(2.0, 0.0, 5.0));
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: line,
+            at: DVec3::new(2.0, 0.0, 5.0),
+        });
         let _ = tool.begin();
         let _ = tool.advance(&Answer::Point(DVec3::new(2.0, 0.0, 5.0)));
         let error = tool
@@ -587,7 +613,10 @@ mod tests {
         let mut bench = Bench::default();
         let ramp = bench.ramp();
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(ramp, DVec3::new(2.0, 0.0, 0.5));
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: ramp,
+            at: DVec3::new(2.0, 0.0, 0.5),
+        });
         let _ = tool.begin();
         let _ = tool.advance(&Answer::Point(DVec3::new(2.0, 0.0, 0.5)));
         let error = tool
@@ -621,7 +650,10 @@ mod tests {
         let contour = bench.contour_at(5.0);
         let anchor = DVec3::new(2.0, 0.0, 5.0);
         let mut tool = ContourLabelTool::default();
-        tool.set_pick(contour, anchor);
+        tool.set_pick(crate::command::tools::Pick::Curve {
+            curve: contour,
+            at: anchor,
+        });
         let _ = tool.begin();
         let _ = tool.advance(&Answer::Point(anchor));
         assert!(bench.state.document.remove_curve(contour));

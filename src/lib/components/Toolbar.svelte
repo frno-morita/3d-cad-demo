@@ -76,6 +76,16 @@
           title:
             "Wall run along picked segments; Width=, Height= and Left/Center/Right beside the picks",
         },
+        {
+          command: "Door",
+          title:
+            "Door opening in a clicked wall; an along-distance, then Width= and Height= (0.915 × 2.04 m)",
+        },
+        {
+          command: "Window",
+          title:
+            "Window opening in a clicked wall at the picked height; an along-distance, then Width= and Height= (1.2 × 1.2 m)",
+        },
         { command: "ExtrudeCrv", title: "Extrude the last curve drawn by a distance" },
       ],
     },
