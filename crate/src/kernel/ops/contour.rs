@@ -14,7 +14,15 @@
 //! surface the document holds: **every emitted corner evaluates back onto the
 //! terrain within [`Tolerance::linear`]**, because it was *computed* on the
 //! interpolant, not re-sampled from a display mesh. The display stride
-//! (`TOOL-145`) is deliberately not read here — contours are not a LOD knob.
+//! (`TOOL-145`) is deliberately not read here — contours are not a LOD knob,
+//! and the contract test at the bottom of this file pins that as an *asserted
+//! invariant* rather than a comment (`TOOL-197`): the output of
+//! [`contour_heightfield`] is identical for a grid read directly and for the
+//! same grid behind a display-mesh build at stride 1 and stride 64 — the
+//! re-tessellation `TOOL-146` performs can never feed back into contour
+//! extraction, which is precisely the failure mode "a contour that changes
+//! shape as the camera moves" names. The signature takes the grid, not the
+//! mesh, and the test exists so that stays true.
 //!
 //! # The level is perturbed, and that is the whole numerical story
 //!
@@ -839,5 +847,148 @@ mod tests {
         assert!(!chains.is_empty(), "levels 2 and 3 both cross");
         // Every chain sits at one of the two crossed levels, on the surface.
         assert_on_surface(&grid, &chains);
+    }
+
+    /// **The contract this row exists to pin (`TOOL-197`): contours are the
+    /// level set of the sample grid, never of the display mesh** — so the
+    /// output of [`contour_heightfield`] is bit-identical whether the Site's
+    /// display stride is 1 or 64. The failure mode is `TOOL-146`'s
+    /// camera-driven re-tessellation feeding back into contour extraction: a
+    /// contour that changes shape as the camera moves is a lie about the
+    /// terrain. The one thing that could carry the feedback is the
+    /// [`TessCache`](crate::kernel::tess::TessCache) — the shared,
+    /// camera-mutated state the display path re-meshes into — and this
+    /// function's signature takes the `Heightfield`, not the cache or the
+    /// mesh. This test exists so that stays true: it re-meshes the shared
+    /// cache at the stride extremes and asserts the contours do not notice.
+    ///
+    /// Equality is on the full `Vec<ContourChain>` — every corner, in order,
+    /// exactly — because a contour "about the same" at a tolerance is
+    /// precisely the shape change the contract forbids.
+    #[test]
+    fn the_display_stride_cannot_reach_a_contour() {
+        use crate::kernel::tess::{DisplayStride, RenderOrigin, TessCache};
+
+        let t = tol();
+        // A grid with real relief: the cone of `a_closed_hill_yields_closed_loops`,
+        // which closes rings at several levels, so the chains are many and the
+        // equality is not vacuous. 9×9 over 8 m: at stride 64 the display
+        // walk keeps the four corners alone — as far from the exact mesh as
+        // the stride machinery can push.
+        let z: Vec<f64> = (0..81)
+            .map(|k| {
+                let (i, j) = (k % 9, k / 9);
+                let d = (i as f64 - 4.0).hypot(j as f64 - 4.0);
+                (4.0 - d).max(0.0)
+            })
+            .collect();
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 9, 9, z).expect("a hill");
+
+        // The one answer to "where are the contours", computed once.
+        let exact = contour_heightfield(&grid, 1.0, None, &t).expect("a legal interval");
+        assert!(
+            !exact.is_empty(),
+            "the fixture crosses levels — an empty output would prove nothing"
+        );
+
+        // The display path's shared state, holding the same grid at the
+        // camera's chosen stride. The heightfield-topped solid the cache
+        // tessellates is built beside it — `tess.rs`'s own fixture is
+        // private to that module, and what the test asserts never reads the
+        // mesh: the cache is exercised for its *mutation*, which is what a
+        // camera-driven stride change does to the one piece of shared state
+        // a contour extractor could wrongly read.
+        let (topo, solid) = heightfield_topped_solid_of(&grid);
+        let mut cache = TessCache::new(RenderOrigin::ZERO);
+        for k in [1, 64] {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            cache
+                .mesh_with_stride(&topo, solid, stride, &t)
+                .expect("the fixture tessellates at any stride");
+            let after = contour_heightfield(&grid, 1.0, None, &t).expect("a legal interval");
+            assert_eq!(
+                exact, after,
+                "a display build at stride {k} changed the contours — the camera moved the terrain"
+            );
+        }
+    }
+
+    /// The smallest solid the shared-cache exercise above needs: `grid` on a
+    /// full-extent boundary loop, as a single open face — `tess.rs`'s own
+    /// heightfield fixture is private to that module, and the display entry
+    /// point takes a `Topology`, so this builds the minimal carrier the walk
+    /// reads. What the test asserts never touches the mesh; this exists so
+    /// the cache mutation is the real one, not a stub.
+    fn heightfield_topped_solid_of(
+        grid: &Heightfield,
+    ) -> (
+        crate::kernel::topo::Topology,
+        crate::kernel::topo::handle::SolidId,
+    ) {
+        use crate::kernel::geom::Line3;
+        use crate::kernel::topo::entity::{EdgeUse, Orientation};
+        use crate::kernel::topo::id::{FeatureId, NameRole, PersistentName};
+        use crate::kernel::topo::{Curve, PCurve, Surface, Topology};
+
+        let feature = FeatureId::new(1);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        // The full-extent boundary at the grid's own collar: the loop covers
+        // every cell, so the tessellation is the whole-grid walk.
+        let (dx, dy) = grid.spacing();
+        let (cols, rows) = grid.dimensions();
+        let o = grid.origin();
+        let (w, h) = ((cols - 1) as f64 * dx, (rows - 1) as f64 * dy);
+        let z0 = grid.elevations()[0];
+        let corners = [
+            DVec3::new(o.x, o.y, z0),
+            DVec3::new(o.x + w, o.y, z0),
+            DVec3::new(o.x + w, o.y + h, z0),
+            DVec3::new(o.x, o.y + h, z0),
+        ];
+        let mut topo = Topology::new();
+        let vs: Vec<_> = corners
+            .iter()
+            .map(|&p| topo.add_vertex(p, name(NameRole::Body)))
+            .collect();
+        let mut es = Vec::with_capacity(4);
+        for j in 0..4 {
+            let k = (j + 1) % 4;
+            es.push(
+                topo.add_edge(
+                    vs[j],
+                    vs[k],
+                    Curve::Line(Line3::new(corners[j], corners[k])),
+                    name(NameRole::Body),
+                )
+                .expect("live vertices"),
+            );
+        }
+        let uses: Vec<_> = (0..4)
+            .map(|j| {
+                EdgeUse::with_pcurve(
+                    es[j],
+                    Orientation::Forward,
+                    PCurve::Line(crate::kernel::geom::Line2::new(
+                        corners[j].truncate(),
+                        corners[(j + 1) % 4].truncate(),
+                    )),
+                )
+            })
+            .collect();
+        let loop_id = topo.add_loop(uses).expect("live edges");
+        let face = topo
+            .add_face(
+                Surface::Heightfield(grid.clone()),
+                Orientation::Forward,
+                loop_id,
+                vec![],
+                name(NameRole::Body),
+            )
+            .expect("live loop");
+        let shell = topo.add_shell(vec![face]).expect("live face");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+        (topo, solid)
     }
 }
