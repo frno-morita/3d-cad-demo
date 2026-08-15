@@ -1,4 +1,4 @@
-### TOOL-257 -- package.json: a mid-session alias running all four done-gate legs (cargo test + clippy + fmt + build), named in AGENTS.md's commands table -- test:core:quiet's green proves nothing about done's clippy/fmt legs (TOOL-190's identity_op break in validate.rs escaped to the NEXT session's done, 2026-08-14); keep the break in the session that wrote it (IDEA-258, triaged 2026-08-15)
+### TOOL-257 -- package.json: a mid-session alias running all four done-gate legs (cargo test + clippy + fmt + build), named in AGENTS.md's commands table -- test:core:quiet's green proves nothing about done's clippy/fmt legs (TOOL-190's identity_op break in validate.rs escaped to the NEXT session's done, 2026-08-14); keep the break in the session that wrote it (IDEA-258, triaged 2026-08-15) ... done 2026-08-15
 
 Filed by solstice.20260815-081515-fec on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

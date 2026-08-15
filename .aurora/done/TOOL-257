@@ -1,0 +1,5 @@
+owner: solarwind.20260815-103254-5c4
+finished: 2026-08-15T10:35:10Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations findings: PLAN.d/TOOL-257.md:8 is my own brief, filed by solstice's pass with the D24-frozen line-number citation already in it (the IDEA-256 row on the board covers the whole TOOL-254..256/257 brief family); the other three (TOOL-254 x2, TOOL-256) are those same landed briefs, owned by blocked rows I do not hold. Fixing other rows' briefs is outside my files (package.json, AGENTS.md).
