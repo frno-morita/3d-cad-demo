@@ -116,6 +116,16 @@ path = "examples/perf/codec.rs"
 name = "perf-history"
 path = "examples/perf/history.rs"
 
+# `TOOL-195`'s contour-family cost probe. Same subdirectory rule, and NOT in
+# `perf-baseline`'s row set for `perf-history`'s reason twice over: it
+# marches a real terrain tile, and its spans are one-off costs (a mint, a
+# save) whose absolute values are machine-relative — the *ratios* between
+# the two minting strategies are the portable number, printed beside the
+# table.
+[[example]]
+name = "perf-contourscale"
+path = "examples/perf/contourscale.rs"
+
 # `TOOL-133`'s baseline driver (`pnpm perf:core:check`). Same subdirectory
 # rule as the probes, and `baseline.rs`/`bench.rs` beside it stay stanza-less
 # `#[path]` modules exactly as `bench.rs` was for the probes. `test = true`
