@@ -24,8 +24,9 @@
 //! by *including its source* — the pattern `bench.rs` already established,
 //! extended from one shared module to three. The rule that keeps it honest:
 //! **the probe file is the single source, and its `main` is a one-line call
-//! into the same `probes()` the driver calls**, so `perf-heightfield` alone
-//! and this driver measure byte-identical work.
+//! into the same `probes_at` the driver gates and calls**, so
+//! `perf-heightfield` alone and this driver measure byte-identical work at
+//! every admitted scale.
 //!
 //! # The thresholds are advisory, and that is the design
 //!
@@ -90,11 +91,169 @@ fn hardware() -> String {
     format!("{chip} ({os})")
 }
 
+/// RAM this machine can actually give a new fixture, in MiB — `None` when no
+/// route answers (a non-macOS, non-Linux host, or a restricted `/proc`).
+///
+/// This is the TOOL-207 detection seam, and it reads AVAILABLE memory, not
+/// total — the brief's own words ("predicted_heap vs available RAM"), and
+/// the only figure that answers the question the gate asks: what will the
+/// kernel let this process hold, today, beside whatever else is running?
+/// Total RAM was the first cut and it failed exactly where it had to: a
+/// 16 GB agent box shares itself with the agent's own harness (and, measured
+/// 2026-08-15, a second agent's benchmarking — the gate admitted the 8192²
+/// row on the strength of the 15.6 GB total while 8 GB was actually free,
+/// and the row was OOM-killed). A busy machine IS the OOM condition, so the
+/// gate reads the busy-aware figure. The instability this invites (the same
+/// code skips on a busy day and measures on a quiet one) is the designed
+/// behaviour, and it is safe because a skip is never silent: `--check` fails
+/// loudly on the un-measured rows, so a busy-day check reports what it could
+/// not measure rather than passing it.
+///
+/// Zero-dependency, like `hardware()` above and for its reason (D22).
+/// Linux: `MemAvailable` from `/proc/meminfo` (the kernel's own estimate of
+/// what a new process can claim without swapping; `MemTotal` as fallback).
+/// macOS: `vm_stat` free + inactive pages — the reclaimable set, the same
+/// quantity Activity Monitor calls available — falling back to the
+/// `hw.memsize` total when `vm_stat` does not parse. There is no
+/// cgroup/container-cap read: a capped agent container reads its HOST's
+/// figure, overestimates, and may build a row the cap then kills — the
+/// recorded limit of the seam (IDEA-250's OOM was on a bare 16 GB host,
+/// which this answers exactly).
+fn available_ram_mb() -> Option<f64> {
+    // Linux: `MemAvailable: <n> kB` (kernel ≥3.14), `MemTotal` as fallback.
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        let mut total = None;
+        for line in text.lines() {
+            let kb = |prefix: &str| {
+                line.strip_prefix(prefix)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|s| s.parse::<u64>().ok())
+            };
+            if let Some(kb) = kb("MemAvailable:") {
+                return Some(kb as f64 / 1024.0);
+            }
+            if let Some(kb) = kb("MemTotal:") {
+                total = Some(kb);
+            }
+        }
+        if let Some(kb) = total {
+            return Some(kb as f64 / 1024.0);
+        }
+    }
+    // macOS: `vm_stat` — free + inactive pages × the page size its header
+    // prints. Falling back to the `hw.memsize` total (a big Mac writing the
+    // baseline is rarely the machine at risk).
+    if let Ok(out) = std::process::Command::new("vm_stat").output() {
+        if let Ok(text) = String::from_utf8(out.stdout) {
+            let page = text
+                .lines()
+                .next()
+                .and_then(|l| l.split("page size of ").nth(1))
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<u64>().ok());
+            let field = |name: &str| {
+                text.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix(name)
+                        .and_then(|rest| rest.trim_end_matches('.').trim().parse::<u64>().ok())
+                })
+            };
+            if let (Some(page), Some(free), Some(inactive)) =
+                (page, field("Pages free:"), field("Pages inactive:"))
+            {
+                return Some((free + inactive) as f64 * page as f64 / (1024.0 * 1024.0));
+            }
+        }
+    }
+    if let Some(bytes) = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Some(bytes as f64 / (1024.0 * 1024.0));
+    }
+    None
+}
+
+/// The TOOL-207 memory gate, decided BEFORE anything is built: each scale's
+/// predicted peak RSS is compared against the machine's AVAILABLE RAM, and a
+/// scale that cannot fit is skipped wholesale — its rows are never built, so
+/// the OOM IDEA-250 measured (exit 143 at the 8192² exact mesh) never
+/// starts. One skip line per gated scale names the prediction and the limit.
+///
+/// The prediction is a measured peak, keyed to the pinned formula
+/// (`heightfield::predicted_heap_mb`, the one place the heap estimate
+/// exists):
+///
+/// * `predicted_heap_mb(n, 1)` prices the exact-mesh retained set (the
+///   scale's peak) — grid + f32 upload + f64 `PickMesh`. This is the
+///   formula's job, and it answers the column the baseline prints.
+/// * The fixture's PEAK RSS is larger than that priced heap — the exact
+///   mesh is built twice (the fixture's own, then the timed closure's),
+///   beside the strided families the same block holds. IDEA-250 measured
+///   the 8192² row's peak at ~10.7 GB RSS against a 5.6 GB priced heap.
+///   Deriving that factor would be a second, softer estimate; the gate
+///   instead pins the measured peaks below, one per scale, conservative
+///   (rounded up) so a machine is never admitted into a row that kills it.
+///
+/// The gate is per-SCALE, not per-row, because the whole 8192² family
+/// (subs/normal/project/tess, the strides, snap, pick) hangs off that one
+/// fixture peak; gating the peak gates every row in it. The solid/codec
+/// families carry no prediction (`heap_mb` unset, fixtures in megabytes) and
+/// are never gated.
+///
+/// What a skip does next is deliberate in both modes (the brief: never
+/// silently pass):
+///
+/// * `--check` fails LOUDLY: the skipped scale's records are re-measured by
+///   no fresh row, so `baseline::diff` errors "baseline record ... was not
+///   re-measured" and the run exits non-zero. A skipped comparison never
+///   reads as a pass.
+/// * `--write-baseline` writes the fitting rows and exits 0 — the machine
+///   could not have produced the gated rows, and the print below names what
+///   is missing. A full-table refresh belongs to a machine that fits every
+///   scale (TOOL-244).
+///
+/// When no RAM figure is available the gate cannot judge and admits every
+/// scale — the pre-TOOL-207 behaviour, so a machine the seam does not read
+/// loses nothing but the guard.
+fn heightfield_rows_gated(available_ram_mb: Option<f64>) -> Vec<bench::Row> {
+    /// The scales `heightfield::probes_at` walks, each with the peak RSS
+    /// (MiB) IDEA-250's measurement pins for its fixture — the number the
+    /// gate compares against the machine's AVAILABLE RAM. 8192² is the
+    /// measured 10.7 GB (the exact mesh, built twice, plus the strided
+    /// families); the smaller scales are their exact mesh's double-build,
+    /// priced by `predicted_heap_mb(n, 1)` ×2 and rounded up — never a live
+    /// measurement of THIS machine, so conservative by construction.
+    const SCALES: [(usize, f64); 3] = [(512, 512.0), (2048, 4096.0), (8192, 11_264.0)];
+    let admitted: Vec<usize> = match available_ram_mb {
+        None => SCALES.iter().map(|&(n, _)| n).collect(),
+        Some(limit) => SCALES
+            .iter()
+            .filter(|&&(n, peak)| {
+                if peak <= limit {
+                    true
+                } else {
+                    eprintln!(
+                        "perf-baseline: SKIP heightfield {n}x{n} — predicted peak {peak:.0} MiB RSS over this machine's {limit:.0} MiB available RAM; its rows are not built"
+                    );
+                    false
+                }
+            })
+            .map(|&(n, _)| n)
+            .collect(),
+    };
+    heightfield::probes_at(&admitted)
+}
+
 /// Run every probe once and return the whole fresh table, in the baseline
 /// file's row order: heightfield, solid, codec — the order `perf:core` runs
 /// the binaries, so the diff table reads like three v1 tables concatenated.
 fn fresh_rows() -> Vec<bench::Row> {
-    let mut rows = heightfield::probes();
+    let mut rows = heightfield_rows_gated(available_ram_mb());
     rows.extend(solid::probes());
     rows.extend(codec::probes());
     rows

@@ -89,6 +89,39 @@ fn pick_mb(vertices: usize, triangles: usize) -> f64 {
     (vertices * 24 + triangles * 12) as f64 / (1024.0 * 1024.0)
 }
 
+/// The predicted heap of the n²-terrain fixture whose display mesh uploads at
+/// stride `k`: grid + f32 upload + retained f64 [`PickMesh`], in MiB — the
+/// fixture's `heap` column, computed WITHOUT building the mesh.
+///
+/// The counts are the ones `tess.rs`'s own tests pin, at k=1 where they are
+/// exact: a fully covering loop keeps `kept²` top vertices
+/// (`kept = (n-1)/k + 1`), the planar backdrop is the walls' and base's 20
+/// unshared corners, and triangles are `2(kept-1)² + 10` — the measured 512²
+/// exact mesh is 262,164 = 512² + 20 vertices, 522,252 = 2·511² + 10
+/// triangles, asserting the formula at the one stride where the tessellator
+/// shares nothing across the top/wall seam. At k>1 the tessellator shares
+/// some boundary vertices between top and walls, so the true mesh is
+/// slightly SMALLER than the formula (512² k=8: 4,245 true vs 4,116+20=4,136
+/// predicted — the formula overestimates by ~3%), which is the direction a
+/// memory gate wants: conservative, never admitting a row that will not fit.
+/// TOOL-207 gates each perf row on this prediction against the machine's RAM
+/// before the row runs (a row that cannot fit is skipped loudly rather than
+/// dying mid-alloc, IDEA-250's exit 143), which is why the arithmetic is a
+/// function at all: the one place the estimate exists, so the gate and the
+/// column never read two different numbers. `pub` for the TOOL-207 driver,
+/// which gates a row on the prediction before asking `probes_at` to build
+/// anything.
+pub fn predicted_heap_mb(n: usize, k: usize) -> f64 {
+    let kept = (n - 1) / k + 1;
+    let kept_cells = kept - 1;
+    // The planar backdrop (four walls + base) is 5 faces × 4 unshared
+    // corners — `tess.rs` pins "faces do not share vertices" at 6 × 4 for a
+    // box; the top is the sixth.
+    let vertices = kept * kept + 20;
+    let triangles = 2 * kept_cells * kept_cells + 10;
+    grid_mb(n) + vertices as f64 * 32.0 / (1024.0 * 1024.0) + pick_mb(vertices, triangles)
+}
+
 /// The `(x, y)` Halton walk the query probes measure over: cheap,
 /// deterministic, covers the surface, and never revisits a point inside any
 /// realistic iteration count — which is what keeps a pure function honest
@@ -293,10 +326,15 @@ fn terrain_solid(grid: &Heightfield, tol: &Tolerance) -> (Topology, SolidId) {
     (topo, solid)
 }
 
-/// Run all four probes at every scale and return the rows. This is the
-/// driver's entry point as much as `main`'s: `bench.rs`'s calibration runs
-/// inside it, so a driver that wants the fresh table calls exactly this.
-pub fn probes() -> Vec<crate::bench::Row> {
+/// Run all four probes at each scale in `scales` and return the rows. This
+/// is the driver's entry point as much as `main`'s: `bench.rs`'s calibration
+/// runs inside it, so a driver that wants the fresh table calls exactly
+/// this. `scales` is the TOOL-207 gate's decision: the driver prices each
+/// scale's peak fixture by `predicted_heap_mb` BEFORE calling, and passes
+/// only the scales the machine holds — a gated scale's rows are never built,
+/// which is the whole point (building them is what OOM'd, IDEA-250). The
+/// standalone `main` passes every scale, the pre-gate behaviour.
+pub fn probes_at(scales: &[usize]) -> Vec<crate::bench::Row> {
     let tol = Tolerance::default();
     let mut rows = Vec::new();
 
@@ -307,25 +345,20 @@ pub fn probes() -> Vec<crate::bench::Row> {
     // (k=64 is 33k tri, k=8 2.1M tri ≈ 174 MB) and are the rows a budget
     // decision needs re-measured often, so `PERF_HEIGHTFIELD_ONLY_PICK=1`
     // runs ONLY them at 8192². The default path (no var) is byte-identical
-    // to before: every row, every scale, and `--write-baseline` output
+    // to before: every admitted scale, and `--write-baseline` output
     // unchanged. The var is deliberately not a general row-filter — one
     // named escape hatch, documented here, not a flag surface.
     let only_pick = std::env::var_os("PERF_HEIGHTFIELD_ONLY_PICK").is_some();
 
-    for &n in &[512usize, 2048, 8192] {
+    for &n in scales {
         if only_pick && n != 8192 {
             continue;
         }
         if only_pick && n == 8192 {
             // No grid, no tessellation: the plateau meshes are synthetic,
-            // and the heap column recomputes `heap8`'s formula (grid +
-            // f32 upload + f64 PickMesh) from the pinned counts.
-            let kept8 = (n - 1) / 8 + 1;
-            let vertices8 = kept8 * kept8 + 20;
-            let triangles8 = 2 * (kept8 - 1) * (kept8 - 1) + 10;
-            let heap8 = grid_mb(n)
-                + vertices8 as f64 * 32.0 / (1024.0 * 1024.0)
-                + pick_mb(vertices8, triangles8);
+            // and the heap column is `heap8` by the pinned formula (grid +
+            // f32 upload + f64 PickMesh — `predicted_heap_mb`, the one place
+            // the estimate exists).
             let span = 1000.0_f64;
             pick_sync_rows_at(
                 n,
@@ -333,7 +366,7 @@ pub fn probes() -> Vec<crate::bench::Row> {
                 span / (n - 1) as f64,
                 span,
                 span,
-                heap8,
+                predicted_heap_mb(n, 8),
                 &mut rows,
             );
             continue;
@@ -414,10 +447,20 @@ pub fn probes() -> Vec<crate::bench::Row> {
         let triangles = probe_mesh.triangle_count();
         assert_eq!(triangles, 2 * (n - 1) * (n - 1) + 10);
         // ~32 bytes per vertex (position + normal + colour), plus the grid,
-        // plus the f64 `PickMesh` the tab retains beside the upload.
-        let heap = grid_mb(n)
-            + probe_mesh.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0)
-            + pick_mb(probe_mesh.vertices.len(), triangles);
+        // plus the f64 `PickMesh` the tab retains beside the upload. The
+        // exact mesh is the strided family at k=1 — the one stride where the
+        // tessellator shares nothing across the top/wall seam — so the pinned
+        // formula is EXACT here and the assert restates it against the built
+        // mesh (the formula and the fixture cannot drift apart silently at
+        // the stride the memory gate prices).
+        let heap = predicted_heap_mb(n, 1);
+        assert_eq!(
+            heap,
+            grid_mb(n)
+                + probe_mesh.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0)
+                + pick_mb(probe_mesh.vertices.len(), triangles),
+            "the pinned formula is exact at k=1: no boundary sharing"
+        );
         drop(probe_mesh);
         rows.push(crate::bench::run(
             "heightfield/tess",
@@ -458,9 +501,14 @@ pub fn probes() -> Vec<crate::bench::Row> {
                 assert_eq!(strided, exact, "stride 1 is the exact mesh, bit for bit");
             }
             let strided_tris = strided.triangle_count();
-            let heap = grid_mb(n)
-                + strided.vertices.len() as f64 * 32.0 / (1024.0 * 1024.0)
-                + pick_mb(strided.vertices.len(), strided_tris);
+            // The heap column is the pinned formula, exact at k=1 and a
+            // conservative overestimate at k>1 (the tessellator shares some
+            // boundary vertices there, so the true mesh is smaller — the
+            // direction a memory gate wants). The pre-TOOL-207 code read the
+            // counts off the built mesh; the formula replaces that read so
+            // the driver can price the row without building it, and the two
+            // agree wherever the sharing does not apply.
+            let heap = predicted_heap_mb(n, k);
             drop(strided);
             rows.push(crate::bench::run(
                 "heightfield/tess-stride",
@@ -645,25 +693,13 @@ pub fn probes() -> Vec<crate::bench::Row> {
         // two numbers the pick rows need (the k=8 heap, and the backdrop
         // vertex count the stride-1 arithmetic below is pinned with) are
         // kept.
-        // The heap column is the formula `tess.rs`'s own tests pin (a fully
-        // covering loop: top vertices are the kept samples, `kept²`; the
-        // backdrop is the walls' and base's unshared corners, 20). Building
-        // the 67 MB f32 mesh only to read two counts off it is what OOM'd
-        // the 8192² runs on this 16 GB machine — the formula is the pinned
-        // arithmetic those tests assert, and the assert below restates it.
+        // The heap column is `predicted_heap_mb`, the formula `tess.rs`'s own
+        // tests pin (a fully covering loop: top vertices are the kept samples,
+        // `kept²`; the backdrop is the walls' and base's unshared corners,
+        // 20). Building the 67 MB f32 mesh only to read two counts off it is
+        // what OOM'd the 8192² runs on this 16 GB machine.
         let (heap8, backdrop) = if n == 8192 {
-            let kept8 = (n - 1) / 8 + 1;
-            let kept_cells8 = kept8 - 1;
-            // The planar backdrop (four walls + base) is 5 faces × 4
-            // unshared corners — `tess.rs` pins "faces do not share
-            // vertices" at 6 × 4 for a box; the top is the sixth.
-            let backdrop = 20;
-            let vertices = kept8 * kept8 + backdrop;
-            let triangles = 2 * kept_cells8 * kept_cells8 + 10;
-            let heap8 = grid_mb(n)
-                + vertices as f64 * 32.0 / (1024.0 * 1024.0)
-                + pick_mb(vertices, triangles);
-            (heap8, backdrop)
+            (predicted_heap_mb(n, 8), 20)
         } else {
             (0.0, 0)
         };
@@ -1062,7 +1098,7 @@ fn pick_sync_rows_at(
     }
 }
 
-#[allow(dead_code)] // only `probes()` runs under `perf-baseline`; this is the standalone entry
+#[allow(dead_code)] // only `probes_at()` runs under `perf-baseline`; this is the standalone entry
 fn main() {
-    crate::bench::report(&probes());
+    crate::bench::report(&probes_at(&[512, 2048, 8192]));
 }

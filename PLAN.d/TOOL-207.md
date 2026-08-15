@@ -1,4 +1,4 @@
-### TOOL-207 -- perf-baseline: memory-keyed scale gate for the 8192 rows -- gate each row by predicted_heap vs available RAM (the pinned formula in `crate/examples/perf/heightfield.rs#fn probes` computes it without building the mesh) and skip-with-a-printed-line instead of dying (exit 143, IDEA-250), so perf:core:check runs on agent-class machines (eval panel 2026-08-14, perf seat)
+### TOOL-207 -- perf-baseline: memory-keyed scale gate for the 8192 rows -- gate each row by predicted_heap vs available RAM (the pinned formula in `crate/examples/perf/heightfield.rs#fn probes` computes it without building the mesh) and skip-with-a-printed-line instead of dying (exit 143, IDEA-250), so perf:core:check runs on agent-class machines (eval panel 2026-08-14, perf seat) ... done 2026-08-15
 
 Filed by skyfire on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
