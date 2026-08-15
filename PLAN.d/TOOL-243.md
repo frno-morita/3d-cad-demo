@@ -1,4 +1,4 @@
-### TOOL-243 -- State the shared-memory plan for the terrain worker BEFORE any async stride re-mesh row is filed: heightfield elevations behind Arc/SharedArrayBuffer vs per-call structured clone -- the Scale seat measures a 512 MB grid clone at 0.5-1 s per re-mesh, which alone decides the worker's viability (WASM threads need SAB + COOP-COEP headers; the kernel cannot name wasm-bindgen, so a worker seam belongs in crate-wasm driving per-tile pure calls, not in tess.rs); this row's output is the decision record the worker row cites
+### TOOL-243 -- State the shared-memory plan for the terrain worker BEFORE any async stride re-mesh row is filed: heightfield elevations behind Arc/SharedArrayBuffer vs per-call structured clone -- the Scale seat measures a 512 MB grid clone at 0.5-1 s per re-mesh, which alone decides the worker's viability (WASM threads need SAB + COOP-COEP headers; the kernel cannot name wasm-bindgen, so a worker seam belongs in crate-wasm driving per-tile pure calls, not in tess.rs); this row's output is the decision record the worker row cites … done 2026-08-15
 
 Filed by kimik3.20260815-051246-2c2 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
@@ -44,3 +44,26 @@ carrier.
 consumer: per-tile re-mesh is the unit that makes an async cut worthwhile,
 and the per-tile pure-call shape this record fixes is exactly what a tiled
 worker drives. The decision names the extension; it does not build it.
+
+**Decided 2026-08-15 (`kimik3.20260815-110849-5c1`) — recorded as D94 in
+PLAN.md's decision log, which is the record this brief owed.** The three
+questions the row was filed to settle, answered there: elevations stay
+behind the `Arc<Vec<f64>>` TOOL-242 already landed (the shared-memory seam
+the ordering note above anticipated — "if the carrier is already Arc, the
+shared-memory half has its seam" — it is); per-call structured clone is
+refused at any grid size (the Scale seat's ~0.5-1 s is 30-60× a 16 ms frame
+per crossing, and TOOL-149 multiplies crossings — no sharper clone number
+can change the verdict, so none was run; TOOL-240's probe remains the
+upload-half measurement the future worker row's due diligence cites); and
+the only async candidate is the exact-mesh *build* — never the stride path
+after TOOL-235's prune — driven from `crate-wasm` as pure per-call kernel
+tessellation, with wasm-thread SAB sharing of the same allocation as the
+staged upgrade if TOOL-240 later shows the exact-path upload is itself a
+stall. One citation in this brief is corrected by the record: the seam
+above was attributed to a line range in `crate-wasm/src/wasm_api/draw.rs`,
+but `sync_stride_meshes` is pure kernel code at
+`crate/src/geometry/draw.rs#pub fn sync_stride_meshes` —
+`crate-wasm/src/wasm_api/draw.rs#pub(super) fn sync_scene` owns the call
+and the upload closure, which is what makes the "hand the boundary a
+ready MeshData+GridMesh pair" shape hold rather than merely sound right.
+TOOL-183 and TOOL-226 read D94 before building on the carrier.
