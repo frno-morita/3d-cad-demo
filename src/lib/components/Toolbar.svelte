@@ -86,7 +86,10 @@
           title:
             "Window opening in a clicked wall at the picked height; an along-distance, then Width= and Height= (1.2 × 1.2 m)",
         },
-        { command: "ExtrudeCrv", title: "Extrude the last curve drawn by a distance" },
+        {
+          command: "ExtrudeCrv",
+          title: "Extrude the selected curve, or the last one drawn, by a distance",
+        },
       ],
     },
     {
