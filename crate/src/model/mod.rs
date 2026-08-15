@@ -56,6 +56,7 @@
 //! | [`georef`] | `MapConversion` / `ProjectedCrs` (D8) |
 //! | [`level`] | `Level`: a named horizontal datum |
 //! | [`element`] | `ElementClass`, `Element`, `Provenance`, `Placement`, `Recipe` |
+//! | [`quantities`] | Measured quantities — volume, footprint, wall net area (`TOOL-156`) |
 //! | [`regen`] | Replaying a derived element's `Recipe` under the same id (`7.0`) |
 //! | [`document`] | `Document` root, the relation store, validation |
 //!
@@ -76,6 +77,7 @@ pub mod element;
 pub mod georef;
 pub mod level;
 pub mod property;
+pub mod quantities;
 pub mod regen;
 pub mod store;
 pub mod unit;
@@ -90,6 +92,10 @@ pub use element::{
 pub use georef::{CrsResolution, DatumResolution, MapConversion, ProjectedCrs, VerticalDatum};
 pub use level::Level;
 pub use property::{PropertySet, PropertyValue};
+pub use quantities::{
+    document_quantities, element_quantities, DocumentQuantities, ElementQuantities, QuantityGroup,
+    WallQuantities,
+};
 pub use regen::{regenerate, RegenError};
 pub use store::Arena;
 pub use unit::Unit;

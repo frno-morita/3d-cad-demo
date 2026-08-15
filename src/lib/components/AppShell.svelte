@@ -3,6 +3,7 @@
   import CommandLine from "./CommandLine.svelte";
   import ObjectPanel from "./ObjectPanel.svelte";
   import RecoveryPrompt from "./RecoveryPrompt.svelte";
+  import SchedulePanel from "./SchedulePanel.svelte";
   import SnapBar from "./SnapBar.svelte";
   import Toolbar from "./Toolbar.svelte";
   import Viewport from "./Viewport.svelte";
@@ -244,7 +245,19 @@
     <div class="min-w-0 flex-1">
       <Viewport />
     </div>
-    <ObjectPanel />
+    <!--
+      The two docks stack in one column (TOOL-156): the Schedule measures what
+      the Objects list names, and a second full-height column of chrome would
+      take the viewport's width for a table that needs a fraction of it.
+    -->
+    <div class="flex shrink-0 flex-col overflow-hidden">
+      <div class="min-h-0 flex-1 overflow-y-auto">
+        <ObjectPanel />
+      </div>
+      <div class="max-h-[45%] min-h-0 shrink-0 overflow-y-auto border-t">
+        <SchedulePanel />
+      </div>
+    </div>
   </main>
   <!--
     Below the viewport, which is where Rhino puts the snap bar: it reports and

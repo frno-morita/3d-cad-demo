@@ -452,6 +452,43 @@ export interface TerrainSummary {
 }
 "#;
 
+/// The TypeScript the chrome sees for [`QuantityRow`] (TOOL-156).
+///
+/// Written out for [`OBJECT_HANDLE_TS`]'s reason and pinned the same way, with
+/// [`OBJECT_SUMMARY_TS`]'s rule: **numbers and a word cross; the form is the
+/// chrome's.** The engine's own grouping — one row per `(class, level)` — is
+/// the schedule's shape, so the row carries the class's word and the level's
+/// name (resolved here, where the document is in hand, so the chrome never
+/// matches a handle back). Magnitudes cross in metres/m²/m³ exactly as the
+/// engine measures them; which unit to show, and to how many decimals, is the
+/// chrome's — the same split `ObjectSummary.extent` makes, and the reason no
+/// formatted string crosses.
+#[wasm_bindgen(typescript_custom_section)]
+const QUANTITY_ROW_TS: &str = r#"
+/**
+ * One row of the Schedule panel: the summed quantities of a `(class, level)`
+ * group, measured on read from the solid — never stored, never cached.
+ *
+ * The grouping is the engine's (`document_quantities`): the panel renders it,
+ * it does not re-derive it. `wallNetArea` is `null` for every class but Wall
+ * — a slab group has no net-area column, rather than a zero one.
+ */
+export interface QuantityRow {
+    /** The group's class, as the IFC entity word names it (`"Wall"`). */
+    readonly classLabel: string;
+    /** The group's level's name, or `null` for the unassigned group. */
+    readonly levelName: string | null;
+    /** How many elements the group holds — openings counted too. */
+    readonly count: number;
+    /** The summed volumes, in cubic metres. */
+    readonly volume: number;
+    /** The summed plan footprints, in square metres. */
+    readonly footprintArea: number;
+    /** The summed wall net areas, in square metres, or `null` off `Wall`. */
+    readonly wallNetArea: number | null;
+}
+"#;
+
 #[wasm_bindgen]
 extern "C" {
     /// An [`ObjectId`] as JavaScript sees it: `{index, generation}`.
@@ -492,6 +529,15 @@ extern "C" {
     /// for a value that lives for one edit.
     #[wasm_bindgen(typescript_type = "RecipeSummary")]
     pub type RecipeSummary;
+
+    /// One schedule row (TOOL-156): a `(class, level)` group's summed
+    /// quantities.
+    ///
+    /// A plain object for [`ImportSummary`]'s reason: the whole table is read
+    /// into the chrome's reactive state on each refresh and dropped, so a
+    /// class would owe a `free()` per row per refresh.
+    #[wasm_bindgen(typescript_type = "QuantityRow")]
+    pub type QuantityRow;
 }
 
 impl TerrainSummary {
@@ -605,6 +651,49 @@ impl ObjectSummary {
             &js_sys::Float64Array::from(&extent.to_array()[..]),
         );
         summary.unchecked_into()
+    }
+}
+
+impl QuantityRow {
+    /// Build one row from the engine's group and its level's resolved name
+    /// (TOOL-156).
+    ///
+    /// A helper rather than a `From`, for `ObjectSummary::new`'s reason: the
+    /// level name is resolved at the boundary (the engine carries the id, the
+    /// chrome carries the word), so the row composes values that have no
+    /// reason to be a tuple anywhere else. Magnitudes cross exactly as the
+    /// engine measures them — metres/m²/m³ — for `ObjectSummary.extent`'s
+    /// reason: which unit to show is the chrome's, and a formatted string
+    /// would bake it in on the wrong side of the boundary. `null` for the
+    /// level name and the wall column, for `elementName`'s reason: an
+    /// unassigned group and a non-wall class are answers, and a missing key
+    /// reads as one only until something iterates the object.
+    fn new(group: &aurora::model::QuantityGroup, level_name: Option<String>) -> Self {
+        let row = js_sys::Object::new();
+        // The class word is `ifc_type`'s own, so the schedule and the IFC
+        // export name one class one way — a second spelling here would be a
+        // second vocabulary for the user to learn.
+        set_value(
+            &row,
+            "classLabel",
+            &JsValue::from_str(group.class.ifc_type()),
+        );
+        match &level_name {
+            Some(name) => set_value(&row, "levelName", &JsValue::from_str(name)),
+            None => set_value(&row, "levelName", &JsValue::NULL),
+        }
+        set_u32(&row, "count", saturating_u32(group.count));
+        set_value(&row, "volume", &JsValue::from_f64(group.volume));
+        set_value(
+            &row,
+            "footprintArea",
+            &JsValue::from_f64(group.footprint_area),
+        );
+        match group.wall_net_area {
+            Some(net) => set_value(&row, "wallNetArea", &JsValue::from_f64(net)),
+            None => set_value(&row, "wallNetArea", &JsValue::NULL),
+        }
+        row.unchecked_into()
     }
 }
 
@@ -1247,6 +1336,28 @@ impl App {
             .collect()
     }
 
+    /// The Schedule panel's rows: the engine's groups, with each level's name
+    /// resolved against the document (TOOL-156).
+    ///
+    /// A thin serialisation of [`aurora::model::document_quantities`] — every
+    /// rule (the halving, the opening measure, the grouping) lives in the
+    /// pure module, where the host tests reach it; this resolves the display
+    /// words and nothing else. The level name is the document's own
+    /// (`Level::name`), `None` for the unassigned group, which the panel
+    /// labels rather than drops.
+    pub(super) fn quantity_rows(&self) -> Vec<QuantityRow> {
+        aurora::model::document_quantities(&self.state.document, &self.state.topology)
+            .into_iter()
+            .map(|group| {
+                let level_name = group
+                    .level
+                    .and_then(|id| self.state.document.level(id))
+                    .map(|level| level.name().to_owned());
+                QuantityRow::new(&group, level_name)
+            })
+            .collect()
+    }
+
     /// The element one `{index, generation}` pair names, or `None` when the
     /// pair names no live entry.
     ///
@@ -1616,6 +1727,29 @@ impl Aurora {
     #[wasm_bindgen(js_name = listObjects)]
     pub fn list_objects(&self) -> Vec<ObjectSummary> {
         self.inner.borrow().object_summaries()
+    }
+
+    /// The Schedule panel's table: every element's measured quantities,
+    /// grouped by class and level (TOOL-156).
+    ///
+    /// **A pull, like every other read here (D1), and the same one the object
+    /// list makes** — the chrome asks after every model change, on
+    /// `document_revision`, never per frame (invariant 6). The engine is
+    /// [`aurora::model::document_quantities`]: measured on read off the solid,
+    /// so the numbers and the model cannot disagree, and nothing here keys a
+    /// cache — a `SolidId`-keyed one is the known rewrite the row's brief
+    /// forbids (Phase 7 regen kills those handles), and measured-on-read is
+    /// what makes undo, redo and a load free.
+    ///
+    /// The level's *name* crosses rather than its handle: the panel groups
+    /// and labels by it, and matching a `LevelId` back across the boundary
+    /// would be a second resolution for a word the document already holds.
+    /// Magnitudes cross in metres/m²/m³ as the engine measures them — the
+    /// display unit is the chrome's to apply, as it is for
+    /// `ObjectSummary.extent`.
+    #[wasm_bindgen(js_name = documentQuantities)]
+    pub fn document_quantities(&self) -> Vec<QuantityRow> {
+        self.inner.borrow().quantity_rows()
     }
 
     /// Name the element a panel row names, or clear its name (`2.8`).

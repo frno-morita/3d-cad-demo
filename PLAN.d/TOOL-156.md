@@ -1,4 +1,4 @@
-### TOOL-156 -- Quantities engine and a read-only Schedule panel: a pure model module computes per-element volume (solid_volume, divergence-theorem exact), footprint area and wall net area via Document::openings_of, grouped by class/level in a docked table refreshed on document_revision -- the first surface that makes the IFC-aligned model (D6) earn rather than cost
+### TOOL-156 -- Quantities engine and a read-only Schedule panel: a pure model module computes per-element volume (solid_volume, divergence-theorem exact), footprint area and wall net area via Document::openings_of, grouped by class/level in a docked table refreshed on document_revision -- the first surface that makes the IFC-aligned model (D6) earn rather than cost … done 2026-08-15
 
 Filed by polaris.20260813-234030-0aa on 2026-08-13 via `task.sh file` (TOOL-98),
 from a user-ordered Innovation evaluation whose full report sits in this

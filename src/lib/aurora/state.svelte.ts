@@ -25,6 +25,7 @@ import type {
   ObjectSummary,
   PointerReadout,
   PromptState,
+  QuantityRow,
   RecipeSummary,
 } from "../../../pkg/aurora.js";
 // `PromptKey` and `PromptMode` are `wasm-bindgen` enums, so unlike the two
@@ -895,6 +896,20 @@ export class AuroraState {
    */
   wireframe = $state(false);
   objects = $state<ObjectEntry[]>([]);
+  /**
+   * The Schedule panel's rows: every element's measured quantities, grouped by
+   * class and level (TOOL-156).
+   *
+   * A mirror of `documentQuantities()`, re-read on every model change for
+   * `objects`'s reason — a draw, an undo, a load and a parameter edit each
+   * change what the solid measures, and none of them tells the panel.
+   * Measured-on-read in the core means this copy can never disagree with the
+   * document either: it is rebuilt whole from the pull, never adjusted
+   * incrementally. The numbers cross in metres/m²/m³ and are formatted at
+   * render against `displayUnit`, exactly as `ObjectEntry.detail` is — the
+   * same one conversion the levels list already makes.
+   */
+  schedule = $state<QuantityRow[]>([]);
   /**
    * The document's levels, lowest first (`1.8`).
    *
@@ -2617,6 +2632,13 @@ export class AuroraState {
     this.refreshDisplayUnit();
     this.refreshObjects();
     this.refreshLevels();
+    // The schedule rides the same paths (TOOL-156): a draw, a stretch, an
+    // opening cut, a parameter edit, an undo and a load each change what the
+    // solids measure, and measured-on-read means the only refresh is a full
+    // re-pull — there is no stored quantity to adjust. Pulled after the unit,
+    // for `objects`'s reason: the panel formats against the display unit at
+    // render, so a `Units` command's own refresh reads the new unit.
+    this.refreshSchedule();
     // The construction plane rides these paths too, and by two routes rather
     // than one: the `CPlane` command and its viewport picks move the active
     // plane, while `Level`, an undo and a load change which frames the document
@@ -2712,6 +2734,20 @@ export class AuroraState {
       elevation: summary.elevation,
       detail: lengthText(summary.elevation, this.displayUnit, this.displayUnitScale),
     }));
+  }
+
+  /**
+   * Re-read the schedule from the core (TOOL-156).
+   *
+   * The solid is the source, measured on read — the one pull that cannot go
+   * stale, because the core stores no quantity to drift from its geometry.
+   * Straight copy, for `refreshCPlanes`'s reason: the rows carry their own
+   * class word, level name and raw magnitudes, so nothing here decides what a
+   * group is or converts a unit (invariant 6 — presentation formats at
+   * render, where `displayUnit` is in hand).
+   */
+  refreshSchedule(): void {
+    this.schedule = this.#aurora?.documentQuantities() ?? [];
   }
 
   /**
