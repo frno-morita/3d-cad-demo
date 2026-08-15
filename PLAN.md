@@ -3050,6 +3050,31 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       (a state no pick can now produce) still draws nothing and highlights
       nothing. Suite: 2000 tests pass.
 
+- [x] `TOOL-272` — a stale contour (a Site's terrain re-imported out from
+      under it, `TOOL-196`'s stamp) no longer draws, picks or marquees as if
+      current. **Done 2026-08-15** (`solstice.20260815-144238-f13`). The
+      treatment the brief left to the row is recorded as **hide outright** —
+      the same shape `TOOL-142` gave a hidden Site's contours: the draw walk
+      (`draw_curves`), the pick walk (`App::curve_at`) and the marquee walk
+      (`App::marquee_catch`) each apply `Document::curve_is_stale` beside the
+      `curve_is_drawn` they already shared, so a contour the user cannot see
+      is one no click can mean. Hide-over-dimmed-badge was chosen on the
+      brief's own consistency rule — a contour visible *as stale* must not
+      silently frame, and a frame-excluded badge over the Site being looked
+      at reads as linework that lost its bounds; `validate`'s `StaleContour`
+      report (`TOOL-196`) is where the information a plain hide would lose
+      lives, and the explicit regenerate command remains the named follower.
+      Nothing is swept on read — a re-minting `set_curve_site` restores full
+      treatment, asserted. The fourth walk the brief names, the frame half
+      (`Document::curve_bounds`), is `document.rs`'s and was under a live
+      claim; its one-line filter plus the agreement test is filed as
+      `TOOL-274`. Tests: a parented contour drawn before a
+      `bump_heightfield_generation` is absent after (and highlights nothing,
+      hand-selected — the state no pick can now produce), a free-standing
+      curve beside it keeps drawing, and a re-minted contour draws again;
+      the re-mint freshness is pinned at the predicate every walk's filter
+      reads. Suite: 2012 tests pass, 2 ignored.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

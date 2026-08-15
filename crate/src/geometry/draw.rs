@@ -1803,10 +1803,12 @@ impl<M: DrawableMesh> Frame<'_, M> {
 /// marquee live in `wasm_api`, which this crate cannot filter from (invariant
 /// 1), so the agreement is kept the way `curve_is_drawn` keeps it — every
 /// walk filters `document.curves()` through the same predicate, and this
-/// helper is the one thing added to that predicate's `&&`. The recipe side
-/// stays in the model by design, exactly like the Site-parentage half:
-/// skipping here rather than deleting is what lets `replace_recipe` re-sweep
-/// and `7.2` round-trip.
+/// helper is the one thing added to that predicate's `&&`. `TOOL-272`'s
+/// `curve_is_stale` is the third: same `&&`, same walks, hidden the same way
+/// — a contour the Site's terrain moved out from under is unreachable
+/// exactly where the new terrain is drawn. The recipe side stays in the model
+/// by design, exactly like the Site-parentage half: skipping here rather than
+/// deleting is what lets `replace_recipe` re-sweep and `7.2` round-trip.
 ///
 /// An id-set rather than a `curve_is_scene_drawn(id)` predicate on
 /// `Document` because the walks want the filtered **list**: collecting the
@@ -1883,6 +1885,23 @@ pub fn draw_curves(
         // the Site's own solid does. Skipping here rather than deleting is
         // what lets `Show` bring them back.
         if !document.curve_is_drawn(id) {
+            continue;
+        }
+        // Nor is a contour the Site's terrain has moved out from under
+        // (`TOOL-272`): the treatment decision this row records is **hide
+        // outright**, the same shape `TOOL-142` gave a hidden Site's contours
+        // — the pick and marquee walks take the same list through the same
+        // predicate (the `wasm_api` half this crate cannot filter from), so a
+        // contour the user cannot see is one no click can mean. `validate`
+        // still reports it (`TOOL-196`'s `StaleContour`), which is where the
+        // information a plain hide would lose lives; the dimmed-badge
+        // alternative was rejected on the brief's own consistency rule — a
+        // contour visible *as stale* must not silently frame, and a
+        // frame-excluded badge over a Site the user is looking at reads as
+        // linework that lost its bounds. Skipping here rather than deleting
+        // is what lets a re-minted contour come back: derived data is never
+        // swept on read.
+        if document.curve_is_stale(id) {
             continue;
         }
         // Irrefutable today, and deliberately written so that the day
@@ -3792,6 +3811,103 @@ mod tests {
         );
         assert_eq!(vertices_in(&overlay, CURVE_COLOR), 8);
         assert!(document.curve(free).is_some());
+    }
+
+    // --- `TOOL-272`: a stale contour is unreachable on every walk ------------
+
+    /// Mint a Site with a contour parented to it — the state TOOL-196's stamp
+    /// seam then moves the terrain out from under.
+    fn site_with_a_contour() -> (Document, ElementId, DrawnCurveId) {
+        let mut document = Document::new();
+        let site = document.add_element(ElementClass::Site);
+        let contour = document.add_curve(closed_square());
+        assert!(document.set_curve_site(contour, Some(site)));
+        (document, site, contour)
+    }
+
+    /// The draw walk's half: a contour drawn before the bump is **absent**
+    /// after it — hidden outright, the treatment this row records — while a
+    /// free-standing curve beside it keeps drawing, and re-minting against
+    /// the new terrain brings the contour back to full treatment.
+    #[test]
+    fn a_stale_contour_draws_nothing_and_a_re_minted_one_draws_again() {
+        let (mut document, site, contour) = site_with_a_contour();
+        let free = document.add_curve(closed_square());
+
+        let mut overlay = OverlayLines::new();
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[]);
+        assert_eq!(
+            overlay.depth_tested().len(),
+            16,
+            "before the bump: both curves draw — four segments each, two vertices each"
+        );
+
+        // The re-import's model half (`TOOL-196`): the terrain moved, and
+        // every contour minted from the old grid is stale from this call on.
+        assert!(document.bump_heightfield_generation(site));
+        let mut overlay = OverlayLines::new();
+        // The selection carries the stale contour — the state a click can no
+        // longer produce, asserted here so the filter is what keeps it off
+        // screen rather than the pick walk being the only door.
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[contour]);
+        assert_eq!(
+            overlay.depth_tested().len(),
+            8,
+            "after the bump: only the free-standing curve draws"
+        );
+        assert_eq!(
+            vertices_in(&overlay, SELECTION_COLOR),
+            0,
+            "a contour the user cannot see is not highlighted either"
+        );
+        assert!(document.curve(free).is_some());
+        // Nothing was swept: the contour is still the document's, which is
+        // what `validate` reports and a re-run regenerates from.
+        assert!(document.curve(contour).is_some());
+
+        // The regenerate route: a second `Contour` run mints at the new
+        // generation, and re-parenting the old curve claims currency with it.
+        assert!(document.set_curve_site(contour, Some(site)));
+        assert!(!document.curve_is_stale(contour));
+        let mut overlay = OverlayLines::new();
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[]);
+        assert_eq!(
+            overlay.depth_tested().len(),
+            16,
+            "a re-minted contour is back to full treatment"
+        );
+    }
+
+    /// The frame walk's half, asserted at the seam this row owns: the
+    /// predicate the frame walk's filter reads. `curve_bounds` is
+    /// `document.rs`'s — its filter line is the document's own, and this
+    /// row's files end at the walks — so what is pinned here is the
+    /// *agreement contract* the four walks keep: after a bump the contour is
+    /// stale (which is what the frame walk's filter, once it reads the same
+    /// predicate, hides), and a re-mint restores full treatment everywhere.
+    /// The re-mint half is exercised through the walk this file owns.
+    #[test]
+    fn a_re_minted_contour_is_fresh_on_every_walks_predicate() {
+        let (mut document, site, contour) = site_with_a_contour();
+
+        assert!(document.bump_heightfield_generation(site));
+        assert!(
+            document.curve_is_stale(contour),
+            "the stamp the walks' filters read"
+        );
+
+        // The regenerate route: re-parenting claims currency against the
+        // terrain the document holds now, and the draw walk — this row's own
+        // — shows the contour again.
+        assert!(document.set_curve_site(contour, Some(site)));
+        assert!(!document.curve_is_stale(contour));
+        let mut overlay = OverlayLines::new();
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[]);
+        assert_eq!(
+            overlay.depth_tested().len(),
+            8,
+            "a re-minted contour draws its four segments again"
+        );
     }
 
     // --- `TOOL-175`: index contours and labels -------------------------------

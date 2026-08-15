@@ -526,8 +526,11 @@ impl App {
                 // A contour of a hidden Site is not pickable (`TOOL-142`):
                 // the pick walk applies the same `curve_is_drawn` the frame
                 // does, for `object_at`'s own reason — a curve the user cannot
-                // see is not a curve a click can mean.
+                // see is not a curve a click can mean. `TOOL-272`'s stale
+                // half rides the same rule: a contour the draw walk hid is
+                // not a curve a click can mean either.
                 .filter(|(id, _)| self.state.document.curve_is_drawn(*id))
+                .filter(|(id, _)| !self.state.document.curve_is_stale(*id))
                 .map(|(id, curve)| {
                     // Irrefutable today, and written so that the day
                     // `DrawnCurve::Arc` is minted this stops compiling — the same
@@ -921,8 +924,11 @@ impl App {
                 // The same drawn filter the objects half applies upstream
                 // (`TOOL-142`): a hidden Site's contours are not caught, for
                 // the same reason a hidden object is not — what a marquee can
-                // catch is what the frame shows.
+                // catch is what the frame shows. The stale half with it
+                // (`TOOL-272`): the draw walk hid it, so the marquee cannot
+                // catch it.
                 .filter(|(id, _)| self.state.document.curve_is_drawn(*id))
+                .filter(|(id, _)| !self.state.document.curve_is_stale(*id))
                 .map(|(id, curve)| {
                     // Irrefutable today, and written so that the day
                     // `DrawnCurve::Arc` is minted this stops compiling — the guard

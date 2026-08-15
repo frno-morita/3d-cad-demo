@@ -1,4 +1,4 @@
-### TOOL-272 -- Read Document::curve_is_stale in the draw/pick/marquee/frame curve walks: TOOL-196's stamp names stale contours in the model but no consumer reads it, so a re-imported Site's old contours still draw, pick and frame as if current
+### TOOL-272 -- Read Document::curve_is_stale in the draw/pick/marquee/frame curve walks: TOOL-196's stamp names stale contours in the model but no consumer reads it, so a re-imported Site's old contours still draw, pick and frame as if current ... done 2026-08-15
 
 Filed by sundog.20260815-141720-4f7 on 2026-08-15 via `task.sh file` (TOOL-98),
 as TOOL-196's recorded downstream: the model's half of the invalidation seam
