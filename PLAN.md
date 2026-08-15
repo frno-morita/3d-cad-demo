@@ -2837,6 +2837,34 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       TOOL-149's per-tile budgets and the named GPU-side accounting
       follow-up hang from.
 
+- [x] `TOOL-180` — the heightfield wireframe no longer walks triangles.
+      **Done 2026-08-15** (`kimik3.20260815-111521-23c`). `Frame::outline`
+      ran `MeshData::edges()` per rebuild — an O(3T) `HashMap` over every
+      index of the mesh, ~10 GB transient at the 8192² exact terrain — to
+      draw an outline that is, for a heightfield top, the kept-sample
+      walk's own perimeter plus the boundary cut. The new
+      `heightfield_wireframe_edges` (`crate/src/geometry/mod.rs`) emits
+      that set structurally: the top face is recovered as the connected
+      component of triangle 0 under shared-index adjacency (flat shading
+      shares no index across faces, so the walls never join it), a
+      relative lattice decode anchored by dominant 1/64 fraction bucket
+      and z-validated shift names each kept sample's slot, and the outline
+      is the perimeter runs (O(perimeter)), the whole-cell sides facing a
+      non-whole neighbour, and `edges()`'s own count==1 confined to the
+      piece fans' **index** pairs — O(clipped cells), never O(T). The one
+      subtlety the tests pin: across a whole/clipped seam the slot table's
+      band shares a corner, so a fan pair that is a whole cell's side is
+      internal (the surface continues) while a region-triangulation piece
+      split draws doubled in both producers — index-keyed counting matches
+      `edges()` on both. `OverlayLines::wireframe` takes an optional
+      `(&Heightfield, DisplayStride)`; walls and base keep `edges()`.
+      Tests: positional parity with `edges()` on a 9×7 grid at EXACT and
+      stride 2, parity on the boundary-cut L fixture (piece-split doubling
+      included), and a 65² count assertion (exactly 256 edges against
+      8 k triangles). TOOL-181 (the outline must fetch the display-stride
+      mesh, not the EXACT key) is the remaining half of the selection-cost
+      story and is unblocked.
+
 - [x] `TOOL-173` — suppress the run-mode auto-trigger when opencode resumes
       an existing session (`-s`/`--continue`). **Done 2026-08-14**
       (`parhelion.20260814-212849-89c`; finishing landed by

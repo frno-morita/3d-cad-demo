@@ -12,7 +12,7 @@ pub mod primitives;
 pub mod seed;
 pub mod triangulate;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
@@ -348,6 +348,521 @@ impl GridMesh {
     }
 }
 
+/// The wireframe of a strided heightfield walk, as canonical `[lo, hi]`
+/// index pairs sorted for determinism — [`MeshData::edges`]' contract,
+/// without its HashMap (`TOOL-180`).
+///
+/// A `MeshData` built by `kernel::tess`'s heightfield path shares every kept
+/// grid sample between the cells meeting at it (the slot table), so the top
+/// face's only singly-used edges are:
+///
+/// * the walk's **outer perimeter** — `2·(cols + rows) − 4` segments over the
+///   kept samples; and
+/// * **boundary-cut** edges, where the face's loop clips a cell out of its
+///   piece fan — present only on a face whose boundary cuts the grid.
+///
+/// Both halves need to know which mesh index holds which walk sample, and the
+/// mesh does not store it: the slot table fills lazily in cell-emission
+/// order (measured at 65²: `(0,0), (1,0), (1,1), (0,1), (2,0), (2,1), …`),
+/// so walk position `jw·cols + iw` is **not** the vertex's index. The mapping
+/// is recovered from the vertex **positions** instead — O(V) once, into flat
+/// `Vec`s: the cost this row exists to bound is `edges()`'s HashMap at
+/// ~50 B/key over 3T keys, not one pass over the output's own size. A kept
+/// sample's render `(x, y)` is `origin + (i·dx, j·dy)` exactly in f32 (the
+/// products are small integers times a spacing the f32 represents closely,
+/// and the addition is one rounding of the true value — the same narrowing
+/// the whole display path performs), so the inverse `(position − origin) /
+/// spacing`, rounded, names the sample's grid index, and the walk shape the
+/// caller passes identifies it outright: the caller is `Frame::outline`,
+/// whose pair is derived from the same grid and stride the mesh was built
+/// from. A vertex whose inverse lands off-grid, off the kept walk, or on a
+/// sample already claimed is a boundary-cut corner the piece fan emitted
+/// per-cell — the histogram half reads those.
+///
+/// The perimeter is then the four outer runs of the walk over the decoded
+/// map, and the boundary-cut half is the count==1 rule read off a per-**point**
+/// histogram over the top face's triangles — one `Vec<u32>`, never a map
+/// over edge keys. A cut edge's endpoint signature is exact: an interior
+/// sample is used by the cells around it (count > 1), a perimeter sample by
+/// its two cell runs (count 2), a fan-unique cut corner has count 1, and a
+/// doubled point marks the fan's closing side, which repeats the first side
+/// and must not emit twice. Walls and base never enter: the top face's
+/// indices are the mesh's prefix (`tess.rs` appends faces in shell order and
+/// the heightfield carrier is the shell's first face — the same fact
+/// `top_xy` in `tess.rs`'s own tests relies on), so a triangle naming an
+/// index at or past the decoded top-vertex count is not this producer's
+/// face.
+///
+/// Indices above `u32::MAX` cannot occur: the mesh the walk indexes already
+/// passed `TOOL-179`'s vertex-width guard.
+pub fn heightfield_wireframe_edges(
+    mesh: &MeshData,
+    grid: &crate::kernel::topo::Heightfield,
+    stride: crate::kernel::tess::DisplayStride,
+) -> Vec<[u32; 2]> {
+    let (cols, rows) = grid.dimensions();
+    let (dx, dy) = grid.spacing();
+    let k = stride.get();
+    // The walk's kept counts — `DisplayStride::kept`'s length, restated
+    // (private there; the arithmetic is two lines and `draw.rs` holds the
+    // same restatement for the stride pair it passes here).
+    let kept_cols = (cols - 1) / k + 1 + usize::from((cols - 1) % k != 0);
+    let kept_rows = (rows - 1) / k + 1 + usize::from((rows - 1) % k != 0);
+    let top_len = kept_cols.saturating_mul(kept_rows);
+    if kept_cols < 2 || kept_rows < 2 || mesh.vertices.is_empty() {
+        return Vec::new();
+    }
+
+    // The top face's triangles, identified structurally: the mesh is
+    // flat-shaded, so no vertex index is shared across faces — the top's
+    // triangles are exactly the connected component of triangle 0 under
+    // shared-index adjacency, and a wall's triangle (its own vertex
+    // copies, same positions) never joins it. `tess.rs` appends faces in
+    // shell order with the heightfield carrier first, so triangle 0 is the
+    // top's; union-find is over the buffer once, O(T · α).
+    let tri_count = mesh.triangle_count();
+    let mut parent: Vec<u32> = (0..tri_count as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    let mut owner: HashMap<u32, u32> = HashMap::new(); // vertex index → first triangle
+    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        for &i in tri {
+            if let Some(&other) = owner.get(&i) {
+                let (ra, rb) = (find(&mut parent, other), find(&mut parent, t as u32));
+                if ra != rb {
+                    parent[rb as usize] = ra;
+                }
+            } else {
+                owner.insert(i, t as u32);
+            }
+        }
+    }
+    let top_root = find(&mut parent, 0);
+    let mut top_tris: Vec<[u32; 3]> = Vec::new();
+    for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        if find(&mut parent, t as u32) == top_root {
+            top_tris.push([tri[0], tri[1], tri[2]]);
+        }
+    }
+
+    // The decode is *relative*, so the unknown render offset cancels:
+    // `(p − p₀) / spacing` is the source-grid index delta from vertex 0,
+    // the render origin and grid origin both dropping out of the
+    // difference. The one rounding the display path applied
+    // (`origin.to_render` of the f64 model point) moves a kept sample by
+    // far less than half a cell at any site scale f32 reaches, so
+    // `.round()` recovers the integer delta. Vertex 0 itself need not be a
+    // kept sample — a boundary clip can remove the first cells, leaving a
+    // cut corner at the head of the buffer — so the *shift* `(i₀, j₀)`
+    // from vertex 0's frame to the grid's is solved separately, and the
+    // elevations pin it: a true kept sample's z is the grid's elevation at
+    // its index (the f32 narrowing of the f64 value, bit-exact), and the
+    // right shift is the one where the most of the top's vertices
+    // z-validate. The candidate range is small by construction: the
+    // decoded span leaves at most `cols − span` shifts to try, and full
+    // coverage leaves none.
+    let kc = kept_cols as u32;
+    let mut slot = vec![u32::MAX; top_len]; // walk position → mesh index
+    let mut decode = vec![u32::MAX; mesh.vertices.len()]; // mesh index → walk position
+    let first = Vec3::from_array(mesh.vertices[0].position);
+    // The anchor must be a genuine *sample* vertex: vertex 0 can be a cut
+    // corner (a clip removing the first cells leaves one at the head of the
+    // buffer), and deltas taken from a non-sample are half-off the lattice
+    // everywhere. The lattice is recoverable from the top's own vertices:
+    // a kept sample's `(p − p₀)/spacing` is an integer whatever p₀ is, so
+    // the sample vertices share one fractional part per axis (the anchor's
+    // own fraction), and they are the majority — the cut corners scatter.
+    // The dominant fraction at 1/64 resolution names the lattice; the
+    // first vertex in that bucket anchors.
+    let mut exact: Vec<(f64, f64)> = vec![(0.0, 0.0); mesh.vertices.len()];
+    let mut frac_votes = [0u32; 64];
+    for &[t0, t1, t2] in &top_tris {
+        for &n in &[t0, t1, t2] {
+            let p = Vec3::from_array(mesh.vertices[n as usize].position);
+            let ex = (f64::from(p.x) - f64::from(first.x)) / dx;
+            let ey = (f64::from(p.y) - f64::from(first.y)) / dy;
+            exact[n as usize] = (ex, ey);
+            frac_votes[((ex - ex.floor()) * 64.0) as usize % 64] += 1;
+        }
+    }
+    let bucket = frac_votes
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &v)| v)
+        .map(|(b, _)| b)
+        .unwrap_or(0);
+    let anchor = top_tris
+        .iter()
+        .flat_map(|&[t0, t1, t2]| [t0, t1, t2])
+        .find(|&n| {
+            let (ex, _) = exact[n as usize];
+            let f = (ex - ex.floor()) * 64.0;
+            f >= bucket as f64 && f < bucket as f64 + 1.0
+        })
+        .unwrap_or(0);
+    let (ax, ay) = {
+        let p = Vec3::from_array(mesh.vertices[anchor as usize].position);
+        (f64::from(p.x), f64::from(p.y))
+    };
+    let mut delta: Vec<(i64, i64)> = vec![(0, 0); mesh.vertices.len()];
+    for (n, v) in mesh.vertices.iter().enumerate() {
+        let p = Vec3::from_array(v.position);
+        delta[n] = (
+            ((f64::from(p.x) - ax) / dx).round() as i64,
+            ((f64::from(p.y) - ay) / dy).round() as i64,
+        );
+    }
+    let elevations = grid.elevations();
+    let (mut min_di, mut min_dj) = (i64::MAX, i64::MAX);
+    let (mut max_di, mut max_dj) = (i64::MIN, i64::MIN);
+    for &[t0, t1, t2] in &top_tris {
+        for &i in &[t0, t1, t2] {
+            let (di, dj) = delta[i as usize];
+            min_di = min_di.min(di);
+            max_di = max_di.max(di);
+            min_dj = min_dj.min(dj);
+            max_dj = max_dj.max(dj);
+        }
+    }
+    // Every candidate shift keeping the top's decoded span in-grid. A
+    // shift is scored by how many of the top's vertices land on a walk
+    // sample whose elevation matches their z — a cut corner never
+    // validates (its z is bilinear between samples; coincidence is
+    // possible but loses the majority vote), and the correct shift
+    // validates every kept sample the face holds. Ties go to the
+    // lexicographically smallest shift — deterministic, and harmless: a
+    // tie means the mesh holds too few samples to tell, which is the
+    // empty-perimeter case anyway.
+    let mut best: Option<(usize, i64, i64)> = None; // (score, i0, j0)
+    let lo_i = -min_di;
+    let hi_i = cols as i64 - 1 - max_di;
+    let lo_j = -min_dj;
+    let hi_j = rows as i64 - 1 - max_dj;
+    if lo_i <= hi_i && lo_j <= hi_j {
+        for i0 in lo_i..=hi_i {
+            for j0 in lo_j..=hi_j {
+                let mut score = 0usize;
+                for &[t0, t1, t2] in &top_tris {
+                    for &n in &[t0, t1, t2] {
+                        let (di, dj) = delta[n as usize];
+                        let (i, j) = (di + i0, dj + j0);
+                        if i < 0 || j < 0 || i >= cols as i64 || j >= rows as i64 {
+                            continue;
+                        }
+                        let (i, j) = (i as usize, j as usize);
+                        if i % k != 0 || j % k != 0 {
+                            continue;
+                        }
+                        if mesh.vertices[n as usize].position[2] == elevations[j * cols + i] as f32
+                        {
+                            score += 1;
+                        }
+                    }
+                }
+                let better = match best {
+                    None => true,
+                    Some((s, bi, bj)) => score > s || (score == s && (i0, j0) < (bi, bj)),
+                };
+                if better {
+                    best = Some((score, i0, j0));
+                }
+            }
+        }
+    }
+    let (i0, j0) = match best {
+        Some((_, i0, j0)) => (i0, j0),
+        None => (0, 0),
+    };
+    if best.is_some() {
+        for &[t0, t1, t2] in &top_tris {
+            for &n in &[t0, t1, t2] {
+                let (di, dj) = delta[n as usize];
+                let (i, j) = (di + i0, dj + j0);
+                if i < 0 || j < 0 || i >= cols as i64 || j >= rows as i64 {
+                    continue;
+                }
+                let (i, j) = (i as usize, j as usize);
+                if i % k != 0 || j % k != 0 {
+                    continue;
+                }
+                // A kept sample must also be *on* the surface: the z check
+                // is what keeps a coincident impostor — same (x, y), wrong
+                // elevation — from taking the sample's slot.
+                if mesh.vertices[n as usize].position[2] != elevations[j * cols + i] as f32 {
+                    continue;
+                }
+                let (wi, wj) = (i / k, j / k);
+                let pos = wj * kept_cols + wi;
+                // Two vertices can land on one sample: the slot's own copy
+                // and a piece fan's, when a cut corner coincides with the
+                // sample (`TOOL-129`'s band maps it back to the corner).
+                // They are positionally identical, so the perimeter reads
+                // the first — and BOTH decode, or the fan's triangle is
+                // misclassified as a whole cell's and the pair count
+                // prices it.
+                if slot[pos] == u32::MAX {
+                    slot[pos] = n;
+                }
+                decode[n as usize] = pos as u32;
+            }
+        }
+    }
+
+    let mut edges = Vec::with_capacity(2 * (kept_cols + kept_rows));
+    // The perimeter: south and north rows, west and east columns, each run
+    // of the walk's own length — O(perimeter), the far edge's wider stride
+    // run appearing exactly as drawn. A sample no surviving cell uses stays
+    // `u32::MAX` and contributes nothing; its outline is the cut's own.
+    let mut push_run = |a: u32, b: u32| {
+        let (ia, ib) = (slot[a as usize], slot[b as usize]);
+        if ia != u32::MAX && ib != u32::MAX {
+            edges.push(if ia < ib { [ia, ib] } else { [ib, ia] });
+        }
+    };
+    for i in 0..kc - 1 {
+        push_run(i, i + 1);
+        push_run(
+            (kept_rows as u32 - 1) * kc + i,
+            (kept_rows as u32 - 1) * kc + i + 1,
+        );
+    }
+    for j in 0..kept_rows as u32 - 1 {
+        push_run(j * kc, (j + 1) * kc);
+        push_run(j * kc + kc - 1, (j + 1) * kc + kc - 1);
+    }
+
+    // The boundary-cut half, over the top's own component (computed
+    // above). The count==1 rule, confined to the piece fans and keyed by
+    // **index** pair exactly as `edges()` keys it: a boundary-cut corner
+    // is emitted per piece (`TOOL-129` shares nothing across cells), and
+    // the tests compare positionally (bit-pattern identity — the clip's
+    // shared triangle-edge arithmetic is f64 and exact between
+    // neighbouring cells, and the narrowing is one rounding, so the same
+    // coordinate arrives bit-identical — the property the tests'
+    // `positional_top_edge_set` relies on).
+    //
+    // **Whole cells never enter the map.** A whole cell's triangles are
+    // recognisable from the decode alone: all three corners are kept
+    // samples of one walk cell (positions `(wi, wj)`, `(wi+1, wj)`,
+    // `(wi+1, wj+1)` or the NW triangle's triple) — and its wireframe
+    // contribution is already the perimeter's. Only a piece fan's triangle
+    // (a clipped cell's) pays the pair count, so the map is O(clipped
+    // cells), never O(T): the 10 GB transient the brief names was
+    // `edges()`'s map over *every* triangle of an exact terrain mesh, and
+    // the perimeter walk plus this confinement is what removes it.
+    let mut pos_id: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut arena_of = vec![u32::MAX; mesh.vertices.len()];
+    let mut arena_count = 0u32;
+    // Whole-cell test: the triangle's decoded walk positions are exactly
+    // three of one cell's four corners. Cheap and exact: the position set
+    // must be a subset of `{sw, se, ne, nw}` for some `(ci, cj)`.
+    let whole_cell = |tri: &[u32]| -> bool {
+        let mut corners = [u32::MAX; 3];
+        for (n, &i) in tri.iter().enumerate() {
+            let d = decode[i as usize];
+            if d == u32::MAX {
+                return false;
+            }
+            corners[n] = d;
+        }
+        let (wi, wj) = (corners[0] % kc, corners[0] / kc);
+        corners[1..].iter().all(|&d| {
+            let (di, dj) = (d % kc, d / kc);
+            (di == wi || di == wi + 1) && (dj == wj || dj == wj + 1) && di <= wi + 1 && dj <= wj + 1
+        }) && corners.iter().all(|&d| {
+            let (di, dj) = (d % kc, d / kc);
+            di >= wi && dj >= wj
+        })
+    };
+    let mut fan_tris: Vec<[u32; 3]> = Vec::new();
+    // Whole-cell coverage, per walk cell: a whole cell's sides are interior
+    // only while the cell across them is whole too — the cell facing a
+    // clipped or removed neighbour contributes its side to the outline,
+    // which is the piece the perimeter (outer boundary only) and the fan
+    // pair count (clipped cells only) both miss.
+    let mut whole_cells = vec![false; (kept_cols - 1) * (kept_rows - 1)];
+    for &[t0, t1, t2] in &top_tris {
+        let tri = [t0, t1, t2];
+        if t0 == t1 || t1 == t2 || t0 == t2 {
+            continue; // `edges()`'s degenerate-sliver skip
+        }
+        if whole_cell(&tri) {
+            // SW corner of the cell: the smallest walk corner present.
+            let ci = [t0, t1, t2]
+                .iter()
+                .map(|&i| decode[i as usize] % kc)
+                .min()
+                .unwrap_or(0);
+            let cj = [t0, t1, t2]
+                .iter()
+                .map(|&i| decode[i as usize] / kc)
+                .min()
+                .unwrap_or(0);
+            if (ci as usize) < kept_cols - 1 && (cj as usize) < kept_rows - 1 {
+                whole_cells[cj as usize * (kept_cols - 1) + ci as usize] = true;
+            }
+            continue;
+        }
+        fan_tris.push(tri);
+    }
+    // The arena — one id per position — spans EVERY top vertex, the whole
+    // cells' slots included, so the `emitted` dedup below can see a fan
+    // copy and a slot copy of one point as the same pair.
+    for &[t0, t1, t2] in &top_tris {
+        for &i in &[t0, t1, t2] {
+            let i = i as usize;
+            if arena_of[i] == u32::MAX {
+                let key = mesh.vertices[i].position.map(f32::to_bits);
+                let id = *pos_id.entry(key).or_insert(arena_count);
+                if id == arena_count {
+                    arena_count += 1;
+                }
+                arena_of[i] = id;
+            }
+        }
+    }
+    // The boundary seam rule, shared by the whole-cell sides and the fan
+    // pair count below: a side is the outline exactly when the surface
+    // across it is gone. `edges()` reads that as "one triangle owns it"
+    // per *index* pair: across a seam the fan's copy and the whole cell's
+    // slot copy are positionally identical but index-distinct — except
+    // where the slot table's band maps the fan's corner back to the
+    // sample (a corner coincident with a kept sample shares the slot, so
+    // the side's pair counts 2 and `edges()` draws nothing). The producer
+    // must match that picture:
+    //
+    // * the fan pair count is `edges()`'s own rule, applied to the fans
+    //   only: **index** pairs used exactly once. A fan diagonal reuses the
+    //   fan's own copies (count 2, dropped); a side where the region
+    //   triangulation split the piece re-emits per piece (count 1 per
+    //   copy, both drawn — `edges()` draws the doubled seam too, and the
+    //   tests' positional parity carries the multiplicity);
+    // * a whole cell's side facing a clipped neighbour is **internal**
+    //   when the neighbour's fan covers it (the surface is continuous
+    //   across the tessellation seam — the band-shared count-2 case
+    //   above) — emit it only when no fan reaches it.
+    //
+    // `fan_covered` is the set of cell sides a fan triangle spans (both
+    // endpoints decoded, one step apart).
+    let cell_whole = |ci: i64, cj: i64| -> bool {
+        ci >= 0
+            && cj >= 0
+            && (ci as usize) < kept_cols - 1
+            && (cj as usize) < kept_rows - 1
+            && whole_cells[cj as usize * (kept_cols - 1) + ci as usize]
+    };
+    // The cell side between walk positions `pa` and `pb` — one when the
+    // two are one step apart in i or j, as `(min(wi), min(wj), ew?)`.
+    let side_key = |pa: u32, pb: u32| -> Option<(u32, u32, bool)> {
+        let (ia, ja) = (pa % kc, pa / kc);
+        let (ib, jb) = (pb % kc, pb / kc);
+        if ja == jb && ia + 1 == ib {
+            Some((ia, ja, true)) // east-west side, adjacent cells (ia, ja−1)/(ia, ja)
+        } else if ja == jb && ib + 1 == ia {
+            Some((ib, ja, true))
+        } else if ia == ib && ja + 1 == jb {
+            Some((ia, ja, false)) // north-south side, adjacent cells (ia−1, ja)/(ia, ja)
+        } else if ia == ib && jb + 1 == ja {
+            Some((ia, jb, false))
+        } else {
+            None
+        }
+    };
+    let mut pair_uses: HashMap<[u32; 2], u32> = HashMap::new();
+    let mut fan_covered: HashSet<(u32, u32, bool)> = HashSet::new();
+    for &[t0, t1, t2] in &fan_tris {
+        for (a, b) in [(t0, t1), (t1, t2), (t2, t0)] {
+            let key = if a < b { [a, b] } else { [b, a] };
+            *pair_uses.entry(key).or_insert(0) += 1;
+            let (da, db) = (decode[a as usize], decode[b as usize]);
+            if da != u32::MAX && db != u32::MAX {
+                if let Some(k) = side_key(da, db) {
+                    fan_covered.insert(k);
+                }
+            }
+        }
+    }
+    // The whole-cell boundary sides: a side of a whole cell facing an
+    // absent or clipped neighbour is outline — unless the neighbour's fan
+    // covers it, in which case the seam is internal (the surface continues;
+    // `edges()` sees the band-shared pair count of 2 and draws nothing).
+    let push_side = |a_pos: u32, b_pos: u32, edges: &mut Vec<[u32; 2]>| {
+        let (ia, ib) = (slot[a_pos as usize], slot[b_pos as usize]);
+        if ia != u32::MAX && ib != u32::MAX {
+            edges.push(if ia < ib { [ia, ib] } else { [ib, ia] });
+        }
+    };
+    for cj in 0..kept_rows as i64 - 1 {
+        for ci in 0..kept_cols as i64 - 1 {
+            if !cell_whole(ci, cj) {
+                continue;
+            }
+            let (cu, cv) = (ci as u32, cj as u32);
+            let (sw, se, ne, nw) = (
+                cv * kc + cu,
+                cv * kc + cu + 1,
+                (cv + 1) * kc + cu + 1,
+                (cv + 1) * kc + cu,
+            );
+            if !cell_whole(ci, cj - 1) && !fan_covered.contains(&(cu, cv, true)) {
+                push_side(sw, se, &mut edges);
+            }
+            if !cell_whole(ci + 1, cj) && !fan_covered.contains(&(cu + 1, cv, false)) {
+                push_side(se, ne, &mut edges);
+            }
+            if !cell_whole(ci, cj + 1) && !fan_covered.contains(&(cu, cv + 1, true)) {
+                push_side(nw, ne, &mut edges);
+            }
+            if !cell_whole(ci - 1, cj) && !fan_covered.contains(&(cu, cv, false)) {
+                push_side(sw, nw, &mut edges);
+            }
+        }
+    }
+    // One emission per cut edge: `edges()`'s own count==1 over the fan
+    // triangles' index pairs. Coincident copies across pieces are distinct
+    // indices here exactly as they are to `edges()`, so a doubled seam
+    // stays doubled — the sort+dedup at the end does NOT collapse it, and
+    // the tests compare positionally with multiplicity.
+    //
+    // One refinement, because the count above is over the fans alone while
+    // `edges()` counts the whole mesh: a fan pair whose endpoints are two
+    // adjacent walk samples of a side a WHOLE cell spans is internal — the
+    // whole cell's triangles use the same slot indices, so `edges()` sees
+    // a count of 2 and draws nothing. The map never priced the whole cells
+    // (that is the O(clipped) point), so the check is structural instead:
+    // decode both endpoints, and skip when either adjacent cell is whole.
+    for [t0, t1, t2] in fan_tris {
+        for (a, b) in [(t0, t1), (t1, t2), (t2, t0)] {
+            let key = if a < b { [a, b] } else { [b, a] };
+            if pair_uses.get(&key) != Some(&1) {
+                continue;
+            }
+            let (da, db) = (decode[a as usize], decode[b as usize]);
+            if da != u32::MAX && db != u32::MAX {
+                if let Some((ci, cj, east_west)) = side_key(da, db) {
+                    let adjacent_whole = if east_west {
+                        cell_whole(ci as i64, cj as i64 - 1) || cell_whole(ci as i64, cj as i64)
+                    } else {
+                        cell_whole(ci as i64 - 1, cj as i64) || cell_whole(ci as i64, cj as i64)
+                    };
+                    if adjacent_whole {
+                        continue; // the whole cell owns the surface across
+                    }
+                }
+            }
+            edges.push(key);
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+}
+
 /// The triangulation of a `cols × rows` vertex grid: two triangles per cell,
 /// the SW–NE diagonal the exact heightfield path holds, wound
 /// counter-clockwise seen from above — or flipped for a reversed face.
@@ -673,15 +1188,33 @@ impl OverlayLines {
     ///
     /// A mesh straight from [`kernel::tess`](crate::kernel::tess) already
     /// carries the offset, so its placement is [`RenderPlacement::IDENTITY`].
+    ///
+    /// `heightfield: Some((grid, stride))` routes the edge production through
+    /// [`heightfield_wireframe_edges`] — the kept-sample walk's O(perimeter)
+    /// producer (`TOOL-180`) — instead of [`MeshData::edges`]'s HashMap over
+    /// three keys per triangle, whose transient is ~10 GB on an exact
+    /// terrain-scale mesh for a ~131 k-segment output. The pair is the grid
+    /// the walk runs over and the stride the mesh was built at — the same
+    /// pair [`Frame::outline`](crate::geometry::draw::Frame) derives from the
+    /// solid and its entry; `None` is every other mesh, whose production is
+    /// unchanged.
     pub fn wireframe(
         &mut self,
         mesh: &MeshData,
+        heightfield: Option<(
+            &crate::kernel::topo::Heightfield,
+            crate::kernel::tess::DisplayStride,
+        )>,
         placement: RenderPlacement,
         color: [f32; 4],
         depth: OverlayDepth,
     ) {
         let transform = placement.matrix();
-        for [a, b] in mesh.edges() {
+        let edges = match heightfield {
+            Some((grid, stride)) => heightfield_wireframe_edges(mesh, grid, stride),
+            None => mesh.edges(),
+        };
+        for [a, b] in edges {
             let pa = Vec3::from_array(mesh.vertices[a as usize].position);
             let pb = Vec3::from_array(mesh.vertices[b as usize].position);
             self.line(
@@ -1051,6 +1584,7 @@ mod tests {
         let mut lines = OverlayLines::new();
         lines.wireframe(
             &mesh,
+            None,
             // A model-space placement at a zero origin, which is what
             // `from_model` reduces to there — the mesh is `RenderOrigin::ZERO`'s,
             // so the two spaces coincide and this stays a pure transform test.
@@ -1098,7 +1632,13 @@ mod tests {
 
         let mesh = prism_mesh_at(&footprint, 3.0, origin);
         let mut lines = OverlayLines::new();
-        lines.wireframe(&mesh, RenderPlacement::IDENTITY, RGBA, OverlayDepth::Tested);
+        lines.wireframe(
+            &mesh,
+            None,
+            RenderPlacement::IDENTITY,
+            RGBA,
+            OverlayDepth::Tested,
+        );
 
         let (mesh_lo, mesh_hi) = mesh.bounds().expect("the prism has bounds");
         let (lo, hi) = line_bounds(lines.depth_tested()).expect("the wireframe has bounds");
@@ -1300,5 +1840,406 @@ mod tests {
             .on_top()
             .iter()
             .all(|v| v.position.iter().all(|c| c.is_finite())));
+    }
+
+    // -- TOOL-180: the kept-sample walk's own wireframe producer -------------
+
+    use crate::kernel::tess::{tessellate_solid_with_stride, ChordBudget, DisplayMesh};
+
+    /// The heightfield-topped solid of `tess.rs`'s own fixture block,
+    /// duplicated in miniature: a flat `n × n` heightfield at unit spacing
+    /// over the unit square's lateral extent — copied the way
+    /// `draw.rs::terrain_entry` copies it, because the fixture is not
+    /// importable across modules and the topology is the kernel's to pin.
+    fn heightfield_topped_solid(
+        cols: usize,
+        rows: usize,
+    ) -> (Topology, crate::kernel::topo::SolidId) {
+        use crate::kernel::geom::{Line2, Line3, Plane};
+        use crate::kernel::topo::id::{CapEnd, FaceRole, NameRole, PersistentName};
+        use crate::kernel::topo::{EdgeUse, Orientation, PCurve, Surface};
+
+        let tol = Tolerance::default();
+        let feature = FeatureId::new(7);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        let wall = |j: usize| FaceRole::Sweep {
+            profile_edge: j as u32,
+        };
+        let top_role = FaceRole::Cap(CapEnd::End);
+        let base_role = FaceRole::Cap(CapEnd::Start);
+
+        let z: Vec<f64> = (0..rows)
+            .flat_map(|j| (0..cols).map(move |i| (i + j) as f64))
+            .collect();
+        let (dx, dy) = (1.0 / (cols - 1) as f64, 1.0 / (rows - 1) as f64);
+        let grid = Heightfield::new(DVec3::ZERO, dx, dy, cols, rows, z).expect("a valid grid");
+
+        let corner = |j: usize| {
+            let (x, y) = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)][j];
+            DVec3::new(x, y, 0.0)
+        };
+        let ground = |j: usize| DVec3::new(corner(j).x, corner(j).y, -1.0);
+
+        let mut topo = Topology::new();
+        let top_v: Vec<_> = (0..4)
+            .map(|j| {
+                let role =
+                    NameRole::vertex(wall((j + 3) % 4), wall(j), top_role).expect("distinct faces");
+                topo.add_vertex(corner(j), name(role))
+            })
+            .collect();
+        let base_v: Vec<_> = (0..4)
+            .map(|j| {
+                let role = NameRole::vertex(wall((j + 3) % 4), wall(j), base_role)
+                    .expect("distinct faces");
+                topo.add_vertex(ground(j), name(role))
+            })
+            .collect();
+        let straight = |topo: &Topology, a, b| {
+            crate::kernel::topo::Curve::Line(Line3::new(
+                topo.vertex(a).expect("just inserted").point(),
+                topo.vertex(b).expect("just inserted").point(),
+            ))
+        };
+        let mut top_e = Vec::with_capacity(4);
+        let mut base_e = Vec::with_capacity(4);
+        let mut side_e = Vec::with_capacity(4);
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            top_e.push(
+                topo.add_edge(
+                    top_v[j],
+                    top_v[next],
+                    straight(&topo, top_v[j], top_v[next]),
+                    name(NameRole::edge(wall(j), top_role).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+            base_e.push(
+                topo.add_edge(
+                    base_v[j],
+                    base_v[next],
+                    straight(&topo, base_v[j], base_v[next]),
+                    name(NameRole::edge(wall(j), base_role).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+            side_e.push(
+                topo.add_edge(
+                    top_v[j],
+                    base_v[j],
+                    straight(&topo, top_v[j], base_v[j]),
+                    name(NameRole::edge(wall((j + 3) % 4), wall(j)).expect("distinct faces")),
+                )
+                .expect("live vertices"),
+            );
+        }
+        let pcurve = |topo: &Topology, edge: crate::kernel::topo::EdgeId, sense: Orientation| {
+            let (a, b) = topo.edge(edge).expect("live").vertices(sense);
+            let pa = topo.vertex(a).expect("live").point();
+            let pb = topo.vertex(b).expect("live").point();
+            PCurve::Line(Line2::new(pa.truncate(), pb.truncate()))
+        };
+        let top_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| {
+                        EdgeUse::with_pcurve(
+                            top_e[j],
+                            Orientation::Forward,
+                            pcurve(&topo, top_e[j], Orientation::Forward),
+                        )
+                    })
+                    .collect(),
+            )
+            .expect("live edges");
+        let top_face = topo
+            .add_face(
+                Surface::Heightfield(grid),
+                Orientation::Forward,
+                top_loop,
+                vec![],
+                name(NameRole::Face(top_role)),
+            )
+            .expect("live loop");
+        let base_loop = topo
+            .add_loop(
+                (0..4)
+                    .map(|j| EdgeUse::new(base_e[j], Orientation::Forward))
+                    .collect(),
+            )
+            .expect("live edges");
+        let base_face = topo
+            .add_face(
+                Surface::Plane(
+                    Plane::new(DVec3::new(0.0, 0.0, -1.0), DVec3::X, DVec3::Y, &tol)
+                        .expect("valid plane"),
+                ),
+                Orientation::Reversed,
+                base_loop,
+                vec![],
+                name(NameRole::Face(base_role)),
+            )
+            .expect("live loop");
+        let mut faces = vec![top_face, base_face];
+        for j in 0..4 {
+            let next = (j + 1) % 4;
+            let wall_loop = topo
+                .add_loop(vec![
+                    EdgeUse::new(base_e[j], Orientation::Forward),
+                    EdgeUse::new(side_e[next], Orientation::Reversed),
+                    EdgeUse::new(top_e[j], Orientation::Reversed),
+                    EdgeUse::new(side_e[j], Orientation::Forward),
+                ])
+                .expect("live edges");
+            let along = corner(next).truncate() - corner(j).truncate();
+            let plane = Plane::new(ground(j), along.extend(0.0), DVec3::Z, &tol)
+                .expect("a wall has independent axes");
+            faces.push(
+                topo.add_face(
+                    Surface::Plane(plane),
+                    Orientation::Forward,
+                    wall_loop,
+                    vec![],
+                    name(NameRole::Face(wall(j))),
+                )
+                .expect("live loop"),
+            );
+        }
+        let shell = topo.add_shell(faces).expect("live faces");
+        let solid = topo
+            .add_solid(shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+        (topo, solid)
+    }
+
+    /// The heightfield grid of the solid's first (top) face — the producer
+    /// takes the grid itself, so the test reads it back the way
+    /// `draw.rs::solid_heightfield_grid` does.
+    fn first_heightfield_grid(
+        topo: &Topology,
+        solid: crate::kernel::topo::SolidId,
+    ) -> &Heightfield {
+        let shell = topo
+            .shell(topo.solid(solid).expect("live").outer())
+            .expect("live");
+        topo.face(shell.faces()[0])
+            .and_then(|face| match face.surface() {
+                crate::kernel::topo::Surface::Heightfield(grid) => Some(grid),
+                _ => None,
+            })
+            .expect("the fixture's first face is the heightfield")
+    }
+
+    /// Positional edges of an edge set, from the mesh it indexes — with only
+    /// the **heightfield top face's** edges kept. The flat mesh welds the
+    /// terrain top's kept samples across cells (the slot table), while the
+    /// walls and base stay flat-shaded with coincident per-face corners — so
+    /// a set compare over the whole solid would read the walls' lawful
+    /// duplication as a difference. The producer exists for the top face's
+    /// outline; the walls' wireframe is `edges()`' own, and both are in the
+    /// overlay either way. The fixture's terrain rises from `z = 0` with
+    /// every non-corner sample strictly above it, so a top-face edge has at
+    /// least one endpoint at `z > 0`, and a wall or base edge has both at
+    /// `z ≤ 0` — the filter is that disjunction, applied to both sets alike.
+    fn positional_top_edge_set(mesh: &MeshData, edges: &[[u32; 2]]) -> Vec<[[u32; 3]; 2]> {
+        let mut set: Vec<[[u32; 3]; 2]> = edges
+            .iter()
+            .map(|&[a, b]| {
+                let key = |i: u32| mesh.vertices[i as usize].position.map(f32::to_bits);
+                let (ka, kb) = (key(a), key(b));
+                if ka <= kb {
+                    [ka, kb]
+                } else {
+                    [kb, ka]
+                }
+            })
+            .filter(|[ka, kb]| f32::from_bits(ka[2]) > 0.0 || f32::from_bits(kb[2]) > 0.0)
+            .collect();
+        set.sort_unstable();
+        set
+    }
+
+    #[test]
+    fn the_heightfield_wireframe_matches_edges_positionally_on_a_small_grid() {
+        // The brief's correctness half: on a grid small enough for `edges()`
+        // to be cheap, the two producers must emit the same *positional* set
+        // — index identities differ (the flat mesh shares samples across the
+        // whole solid; the perimeter walk names the same points), so equality
+        // is asked of the points, not the indices.
+        let tol = Tolerance::default();
+        for stride in [
+            DisplayStride::EXACT,
+            DisplayStride::new(2).expect("non-zero"),
+        ] {
+            let (topo, solid) = heightfield_topped_solid(9, 7);
+            let mesh = tessellate_solid_with_stride(
+                &topo,
+                solid,
+                RenderOrigin::ZERO,
+                DisplayMesh::new(ChordBudget::DEFAULT, stride),
+                &tol,
+            )
+            .expect("a heightfield solid meshes");
+            let k = stride.get();
+            let grid = first_heightfield_grid(&topo, solid);
+            let wire = heightfield_wireframe_edges(&mesh, grid, stride);
+            assert_eq!(
+                positional_top_edge_set(&mesh, &wire),
+                positional_top_edge_set(&mesh, &mesh.edges()),
+                "stride {k}: the walk's wireframe is not the mesh's boundary"
+            );
+        }
+    }
+
+    /// Rebuild the fixture's top face on `outline` — `tess.rs`'s
+    /// `mesh_with_top_outline` pattern: a fresh face over the same
+    /// heightfield surface, swapped into the shell, the rest of the solid
+    /// read as a fixed backdrop.
+    fn heightfield_mesh_with_top_outline(
+        topo: &mut Topology,
+        solid: crate::kernel::topo::SolidId,
+        outline: &[(f64, f64)],
+    ) -> (MeshData, crate::kernel::topo::SolidId) {
+        use crate::kernel::geom::{Line2, Line3};
+        use crate::kernel::topo::id::{NameRole, PersistentName};
+        use crate::kernel::topo::{EdgeUse, Orientation, PCurve};
+
+        let feature = FeatureId::new(9);
+        let name = |role: NameRole| PersistentName::new(feature, role);
+        let role = NameRole::Face(crate::kernel::topo::id::FaceRole::Cap(
+            crate::kernel::topo::id::CapEnd::End,
+        ));
+        let ring: Vec<DVec3> = outline
+            .iter()
+            .map(|&(x, y)| DVec3::new(x, y, 0.0))
+            .collect();
+        let vs: Vec<_> = ring
+            .iter()
+            .map(|&p| topo.add_vertex(p, name(role)))
+            .collect();
+        let mut es = Vec::with_capacity(ring.len());
+        for j in 0..ring.len() {
+            let k = (j + 1) % ring.len();
+            let curve = crate::kernel::topo::Curve::Line(Line3::new(ring[j], ring[k]));
+            es.push(
+                topo.add_edge(vs[j], vs[k], curve, name(role))
+                    .expect("live vertices"),
+            );
+        }
+        let uses: Vec<EdgeUse> = (0..ring.len())
+            .map(|j| {
+                EdgeUse::with_pcurve(
+                    es[j],
+                    Orientation::Forward,
+                    PCurve::Line(Line2::new(
+                        ring[j].truncate(),
+                        ring[(j + 1) % ring.len()].truncate(),
+                    )),
+                )
+            })
+            .collect();
+        let loop_id = topo.add_loop(uses).expect("live edges");
+        let shell_id = topo.solid(solid).expect("live").outer();
+        let old_top = *topo
+            .shell(shell_id)
+            .expect("live shell")
+            .faces()
+            .first()
+            .expect("the top face is first");
+        let old = topo.face(old_top).expect("live face");
+        let shrunk = topo
+            .add_face(
+                old.surface().clone(),
+                Orientation::Forward,
+                loop_id,
+                vec![],
+                old.name(),
+            )
+            .expect("live loop");
+        let swapped: Vec<_> = topo
+            .shell(shell_id)
+            .expect("live shell")
+            .faces()
+            .iter()
+            .map(|&f| if f == old_top { shrunk } else { f })
+            .collect();
+        let new_shell = topo.add_shell(swapped).expect("live faces");
+        let new_solid = topo
+            .add_solid(new_shell, vec![], name(NameRole::Body))
+            .expect("live shell");
+        let mesh = tessellate_solid_with_stride(
+            topo,
+            new_solid,
+            RenderOrigin::ZERO,
+            DisplayMesh::EXACT,
+            &Tolerance::default(),
+        )
+        .expect("a clipped heightfield solid meshes");
+        (mesh, new_solid)
+    }
+
+    #[test]
+    fn a_boundary_cut_heightfield_wireframe_matches_edges_positionally() {
+        // The partial-coverage half: a top loop that cuts the grid's cells
+        // (tess.rs's own shrunken-loop outline — the unit square less its
+        // south-west quarter, cutting the corner cells at their centres).
+        // The cut corners ride the flat path per-cell (`TOOL-129`), and the
+        // producer's histogram half must recover exactly the cut `edges()`
+        // reports.
+        let (mut topo, solid) = heightfield_topped_solid(6, 5);
+        let outline = [
+            (0.5, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (0.0, 0.5),
+            (0.5, 0.5),
+        ];
+        let (mesh, new_solid) = heightfield_mesh_with_top_outline(&mut topo, solid, &outline);
+        let grid = first_heightfield_grid(&topo, new_solid);
+        let wire = heightfield_wireframe_edges(&mesh, grid, DisplayStride::EXACT);
+        assert_eq!(
+            positional_top_edge_set(&mesh, &wire),
+            positional_top_edge_set(&mesh, &mesh.edges()),
+            "the producer must recover the boundary cut, not just the perimeter"
+        );
+    }
+
+    #[test]
+    fn the_heightfield_wireframes_allocation_is_o_its_output() {
+        // The brief's performance half, asserted on the *producer* rather than
+        // on peak RSS: a producer that walks the kept samples allocates its
+        // output and one per-vertex histogram — never a map over three keys
+        // per triangle. So the emitted edge count is O(perimeter), not O(T),
+        // and the only heap the function touches is the output vector plus a
+        // `u32` per vertex: at the 8192² exact mesh that is ~131 k edges and
+        // a 256 MB histogram against `edges()`'s ~10 GB transient.
+        let tol = Tolerance::default();
+        let (topo, solid) = heightfield_topped_solid(65, 65);
+        let mesh = tessellate_solid_with_stride(
+            &topo,
+            solid,
+            RenderOrigin::ZERO,
+            DisplayMesh::EXACT,
+            &tol,
+        )
+        .expect("a heightfield solid meshes");
+        let wire = heightfield_wireframe_edges(
+            &mesh,
+            first_heightfield_grid(&topo, solid),
+            DisplayStride::EXACT,
+        );
+        let triangles = mesh.triangle_count();
+        assert!(
+            wire.len() < triangles / 10,
+            "{} edges against {triangles} triangles: the producer walked triangles",
+            wire.len()
+        );
+        // The walk's outline is exactly the top face's own: 2·(65 + 65) − 4
+        // perimeter segments on a full-coverage fixture — and the same set
+        // `edges()` reports for it (positionally compared in the test above;
+        // here the count is the O(output) statement).
+        assert_eq!(wire.len(), 2 * (65 + 65) - 4);
     }
 }

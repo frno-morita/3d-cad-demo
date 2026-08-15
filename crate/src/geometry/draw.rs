@@ -1057,8 +1057,20 @@ impl<M: DrawableMesh> Frame<'_, M> {
             let Ok(mesh) = self.meshes.mesh(self.topology, entry.solid, self.tol) else {
                 continue;
             };
+            // `TOOL-180`: a heightfield-topped solid's wireframe is its
+            // kept-sample walk's, not `MeshData::edges()`'s — the walk's
+            // perimeter is O(kept) and carries no HashMap over three keys per
+            // triangle, whose transient is ~10 GB on an exact terrain mesh
+            // for a ~131 k-segment output. The pair names the walk the flat
+            // mesh was built from: the grid the carrier holds and
+            // `entry.stride`, the stride the entry is drawn at (the display
+            // key `TOOL-181` fetches this same mesh by). `None` keeps the
+            // general path for every other solid.
+            let heightfield =
+                solid_heightfield_grid(self.topology, entry.solid).map(|grid| (grid, entry.stride));
             overlay.wireframe(
                 mesh,
+                heightfield,
                 // The same derivation `sync_objects` wrote into the object, from
                 // the same model-space transform: a dragged solid's outline
                 // moves with its shaded faces, and there is one place that knows
