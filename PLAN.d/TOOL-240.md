@@ -1,4 +1,4 @@
-### TOOL-240 -- Perf probe: main-thread cost of queue.write_buffer / create_buffer_init at terrain scale (64-256 MB) -- measures the upload half of the stride re-mesh stall (the Scale seat prices a 67 MB create_buffer_init at 10-20 ms GPU + one main-thread memcpy, unmeasured in-browser); feeds the worker-vs-timeslice decision (TOOL-243's gate) and TOOL-178's budget constant; the upload counter already exists at `crate-wasm/src/renderer.rs#pub frame_upload_bytes`
+### TOOL-240 -- Perf probe: main-thread cost of queue.write_buffer / create_buffer_init at terrain scale (64-256 MB) -- measures the upload half of the stride re-mesh stall (the Scale seat prices a 67 MB create_buffer_init at 10-20 ms GPU + one main-thread memcpy, unmeasured in-browser); feeds the worker-vs-timeslice decision (TOOL-243's gate) and TOOL-178's budget constant; the upload counter already exists at `crate-wasm/src/renderer.rs#pub frame_upload_bytes` ... done 2026-08-15
 
 Filed by kimik3.20260815-051246-2c2 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

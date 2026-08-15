@@ -36,6 +36,7 @@
 //! test both ride these counters).
 
 use wasm_bindgen::prelude::*;
+use wgpu::util::DeviceExt;
 
 use super::app::Aurora;
 
@@ -176,6 +177,36 @@ export interface PerfSnapshot {
 }
 "#;
 
+/// The upload probe's result (`TOOL-240`), as a plain object — the same
+/// `2.1a` shape [`PerfSnapshot`] takes, and pinned against its builder below
+/// by `crate/tests/purity.rs` for the same reason: one declaration in two
+/// languages, and a field the chrome reads as `undefined` is a blank row,
+/// not an error. All three numbers are the probe's own: `createMs` and
+/// `writeMs` are main-thread submission spans in milliseconds (each
+/// understates the true upload wall — `create_buffer_init` returns before
+/// the GPU copy completes), and `bytes` is the exact vertex-buffer count the
+/// probe uploaded (the fixture's own `size_of_val`, not the request).
+#[wasm_bindgen(typescript_custom_section)]
+const UPLOAD_PROBE_RESULT_TS: &str = r#"
+/**
+ * One `uploadProbe` measurement (`TOOL-240`): the main-thread cost of one
+ * `create_buffer_init` and one `write_buffer` of a `bytes`-sized mesh.
+ *
+ * A plain value with no `free()` and nothing to keep alive. Both spans are
+ * CPU-submission milliseconds — each understates the true upload wall, which
+ * the GPU-side completion would extend; the browser sees the main-thread
+ * stall, which is what TOOL-243's gate and TOOL-178's budget constant price.
+ */
+export interface UploadProbeResult {
+    /** Wall-clock ms of the `create_buffer_init` submission (the exact call every mesh upload makes). */
+    readonly createMs: number;
+    /** Wall-clock ms of the `write_buffer` submission into a resident buffer. */
+    readonly writeMs: number;
+    /** The exact vertex-buffer bytes uploaded (the fixture's own count, not the request). */
+    readonly bytes: number;
+}
+"#;
+
 #[wasm_bindgen]
 impl Aurora {
     /// Zero the perf counters. The `/perf` page resets before a measurement
@@ -259,6 +290,177 @@ impl Aurora {
             "meshQueueBytes",
             &JsValue::from_f64(perf.mesh_queue_bytes as f64),
         );
+        obj.into()
+    }
+
+    /// Time one `create_buffer_init` and one `write_buffer` of a `bytes`-sized
+    /// mesh, on the main thread, and return both spans (milliseconds) with the
+    /// exact byte count uploaded.
+    ///
+    /// **`TOOL-240`'s probe: the upload half of the stride re-mesh stall, priced
+    /// in-browser.** The kernel probes (`pnpm perf:core`) measure tessellation;
+    /// they cannot see this — the `create_buffer_init` a re-mesh pays to hand
+    /// the GPU its new mesh, and the `write_buffer` a re-upload of the same
+    /// shape pays. The Scale seat prices a 67 MB `create_buffer_init` at 10-20
+    /// ms GPU + one main-thread memcpy from code reading alone; this is the
+    /// number, measured where it actually happens. It feeds `TOOL-243`'s
+    /// worker-vs-timeslice gate (if the upload is the dominant stall, a
+    /// tessellating worker solves the wrong half) and `TOOL-178`'s TessCache
+    /// budget constant (eviction cost = re-upload on next request).
+    ///
+    /// Called from the `/perf` page's upload probe at 64 / 128 / 256 MiB — the
+    /// three sizes the brief names — and nowhere else. It is **not** in the
+    /// rAF loop and crosses the boundary only on a user-driven probe click, so
+    /// invariant 6 is unstrained.
+    ///
+    /// # What is timed, and what is deliberately not
+    ///
+    /// The `create_buffer_init` half is the **exact call** `GpuMesh::upload`
+    /// and `GpuMesh::upload_grid` make at the top of every mesh upload
+    /// (`scene.rs`'s two `create_buffer_init` sites) — a `VERTEX`-usage buffer
+    /// over the mesh's own vertex bytes. The probe measures *the call*, not a
+    /// synthetic stand-in's, so the number is the one a strided re-mesh pays.
+    /// The fixture is a `cols × 2` [`GridMesh`](aurora::geometry::GridMesh) of
+    /// pure `aurora::geometry` vertices at the asserted byte size, built here
+    /// and dropped before this call returns, so the probe never prices its own
+    /// scaffolding and the WASM heap peak stays one fixture tall (stated for
+    /// the 16 GB machine the 8192² row OOM-killed, IDEA-250). The grid's
+    /// shared index buffer is out of the count by design: it is one upload per
+    /// *shape* (`TOOL-147`), already amortised, and the brief prices the
+    /// vertex half.
+    ///
+    /// The `write_buffer` half writes the fixture's own vertex bytes into an
+    /// already-resident buffer — the shape a re-upload of an unchanged-size
+    /// mesh would take, measured alone so the two costs are never conflated.
+    ///
+    /// **The CPU-submit limit, stated where the number is read.** Both spans
+    /// time the *main-thread submission* only — `create_buffer_init` returns
+    /// before the GPU copy completes — so the printed number understates the
+    /// true upload wall, exactly as `baseline_web.tsv`'s own header records
+    /// for `mesh_upload_ms`. The browser cannot see the GPU-side completion
+    /// without a timestamp query this probe deliberately does not add
+    /// (`perf.rs`'s module header says why); the number here is the
+    /// main-thread stall, which is what the two consumers price.
+    ///
+    /// The result is a plain object `{ createMs, writeMs, bytes }` (the
+    /// [`UploadProbeResult`] shape above) — one boundary crossing, on the
+    /// probe's own click, in the same shape the page's rows print so
+    /// `baseline_web.tsv`'s eventual refresh is a copy (`TOOL-239`'s recorded
+    /// seam), never a conversion.
+    #[wasm_bindgen(js_name = uploadProbe)]
+    pub fn upload_probe(&self, bytes: f64) -> JsValue {
+        use aurora::geometry::{GridMesh, Vertex};
+        use glam::Vec3;
+
+        let mut app = self.inner.borrow_mut();
+        let app = &mut *app;
+        let performance = web_sys::window().and_then(|w| w.performance());
+        let now = || performance.as_ref().map(web_sys::Performance::now);
+
+        // Build the fixture OUTSIDE every timed span: the mesh construction is
+        // the probe's scaffolding, never the number. One fixture, dropped at
+        // the end of this call — the heap peak is its vertex buffer plus the
+        // two GPU buffers below, ~1.1× the fixture, so a 256 MiB run peaks
+        // under ~300 MiB, nowhere near the 10.7 GB RSS the 8192² row died at
+        // (IDEA-250, on the 16 GB machine this probe ran on).
+        //
+        // The shape is `cols × 2` kept samples: two rows, so the grid's
+        // triangulation is a real quad strip rather than the degenerate
+        // `rows == 1` walk whose shared indices are empty. `cols` is what the
+        // byte budget buys, halved for the second row, rounded down to a whole
+        // vertex (36 B). `vertex_bytes` is the fixture's own `size_of_val`,
+        // NOT the request — the number printed must be the one the GPU saw.
+        let vertex_size = std::mem::size_of::<Vertex>();
+        let cols = (bytes as usize / vertex_size / 2).max(1);
+        let n = cols * 2;
+        // Real extent in plan and a real up normal, so the upload is not a
+        // degenerate buffer a driver could special-case: a `cols × 2` strip,
+        // 10 cm between samples, facing up.
+        let vertices: Vec<Vertex> = (0..n)
+            .map(|i| {
+                Vertex::new(
+                    Vec3::new((i % cols) as f32 * 0.1, (i / cols) as f32 * 0.1, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    [0.62, 0.65, 0.68],
+                )
+            })
+            .collect();
+        let vertex_bytes = std::mem::size_of_val(vertices.as_slice());
+        assert!(
+            vertex_bytes >= bytes as usize * 9 / 10,
+            "the fixture underfilled its request: {vertex_bytes} B for a {bytes} B target"
+        );
+        // `GridMesh::indices` is private and lazy, so no struct literal is
+        // writable outside `geometry/` — a `Default` mutated field-by-field is
+        // the construction this file may make, and the cache starts empty
+        // exactly as `GridMesh::default()` leaves it.
+        let mut grid = GridMesh::default();
+        grid.vertices = vertices;
+        grid.cols = cols;
+        grid.rows = 2;
+        grid.flipped = false;
+        // The fixture discipline `bench.rs` states: a probe measuring a
+        // broken fixture prints a confident wrong number. Asserted before any
+        // span is timed.
+        debug_assert_eq!(grid.vertices.len(), n, "the grid lost vertices");
+        debug_assert_eq!(grid.triangle_count(), 2 * (cols - 1));
+        debug_assert!(vertex_bytes > 0, "an empty fixture uploads nothing");
+
+        // `create_buffer_init` of the mesh's vertex buffer — the exact call
+        // `GpuMesh::upload` / `GpuMesh::upload_grid` make at the top of every
+        // mesh upload (`scene.rs:262`, `scene.rs:314`). The probe measures
+        // THE CALL, not a stand-in's, so the number is the one a strided
+        // re-mesh pays; the buffer it creates is the measured artifact,
+        // dropped with this call. `VERTEX` usage, exactly as the live path.
+        let vertex_payload = bytemuck::cast_slice(&grid.vertices);
+        let create_start = now();
+        let created = app
+            .renderer
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tool240-upload-probe-create"),
+                contents: vertex_payload,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let create_ms = match (create_start, now()) {
+            (Some(a), Some(b)) => b - a,
+            _ => f64::NAN,
+        };
+
+        // `write_buffer` into a fresh, already-resident buffer of the same
+        // size — the re-upload-of-same-shape half, timed alone. The buffer is
+        // created empty (its creation is not the number; the write is), the
+        // fixture's vertex bytes are the payload, and the write is the span.
+        // `COPY_DST` only: the buffer is a stand-in for the resident mesh a
+        // real re-upload would target, never drawn.
+        let staging = app.renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tool240-upload-probe-write"),
+            size: vertex_bytes as u64,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let write_start = now();
+        app.renderer
+            .queue
+            .write_buffer(&staging, 0, bytemuck::cast_slice(&grid.vertices));
+        let write_ms = match (write_start, now()) {
+            (Some(a), Some(b)) => b - a,
+            _ => f64::NAN,
+        };
+
+        // The fixture, the measured vertex buffer and the staging buffer are
+        // all dropped with this call, ending the probe's heap cost with the
+        // measurement — GPU and WASM sides alike. Nothing the probe created
+        // outlives it: a 256 MiB run returns to its pre-run footprint, so the
+        // three sizes in sequence peak at ~1.1× one fixture, never the sum.
+        drop(created);
+        drop(staging);
+        drop(grid);
+
+        let obj = js_sys::Object::new();
+        super::set_value(&obj, "createMs", &JsValue::from_f64(create_ms));
+        super::set_value(&obj, "writeMs", &JsValue::from_f64(write_ms));
+        super::set_value(&obj, "bytes", &JsValue::from_f64(vertex_bytes as f64));
         obj.into()
     }
 }

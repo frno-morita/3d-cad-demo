@@ -521,3 +521,36 @@ pub fn snap_probes() -> Vec<Row> {
     }
     rows
 }
+
+// ---------------------------------------------------------------------------
+// `TOOL-240`'s upload probe is a browser-side measurement (the GPU half the
+// host cannot see), so its home is the boundary — but its **fixture shape
+// and byte-accounting are pure `aurora` geometry**, stated here so the
+// discipline is recorded beside every other probe's and the arithmetic is
+// the one `bench.rs`'s own header demands: asserted, never estimated. The
+// boundary (`crate-wasm/src/wasm_api/perf.rs#uploadProbe`) builds the same
+// shape inline — a `cols × 2` `GridMesh` at 64 / 128 / 256 MiB — and this
+// block is the record that shape answers to, kept here rather than in a
+// kernel module because `lib.rs` is SETUP-1's closed registration point and
+// one probe's scaffolding does not reopen it.
+//
+// **The shape, stated for both sides.** The probe uploads a
+// [`GridMesh`](aurora::geometry::GridMesh) of `cols × 2` kept samples —
+// two rows, so its triangulation is a real quad strip rather than the
+// degenerate `rows == 1` walk whose shared indices are empty. `cols` is the
+// byte budget halved for the second row, rounded down to a whole vertex
+// (36 B); the printed scale is the fixture's own `size_of_val`, NOT the
+// request. The shared index buffer is out of the count: it is one upload
+// per *shape* (`TOOL-147`), already amortised, and the brief prices the
+// vertex half. The fixture is dropped before the answer is returned, so the
+// WASM heap peak is one fixture plus the two GPU buffers (~1.1×), nowhere
+// near the 10.7 GB RSS the 8192² `perf-baseline` row was OOM-killed at on
+// the 16 GB machine (IDEA-250).
+//
+// **Memory discipline, stated where a later editor looks.** The three sizes
+// (64 / 128 / 256 MiB) run sequentially, each fixture dropped before the
+// next builds: the process peak is ~300 MiB at the largest, never the sum.
+// Nothing builds the *indexed* mesh the fixture's shape implies; the vertex
+// buffer is the whole heap cost, and the index buffer is generated only by
+// the GPU side, which uploads it once per shape and keeps no copy.
+// ---------------------------------------------------------------------------

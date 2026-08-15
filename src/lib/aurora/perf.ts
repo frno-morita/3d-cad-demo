@@ -7,10 +7,10 @@
 // generated package; only the wiring is the page's own.
 
 import { ensureWasm, isWebGPUSupported } from "./bridge";
-import type { Aurora, PerfSnapshot } from "../../../pkg/aurora.js";
+import type { Aurora, PerfSnapshot, UploadProbeResult } from "../../../pkg/aurora.js";
 
 export { ensureWasm, isWebGPUSupported };
-export type { Aurora, PerfSnapshot };
+export type { Aurora, PerfSnapshot, UploadProbeResult };
 
 /** One wall-clock span, milliseconds. */
 export interface TimedResult {

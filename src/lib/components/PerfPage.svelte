@@ -17,6 +17,7 @@
     isWebGPUSupported,
   } from "$lib/aurora/bridge";
   import type { Aurora, PerfSnapshot } from "$lib/aurora/perf";
+  import type { UploadProbeResult } from "$lib/aurora/perf";
 
   /** A scale the build probe runs at: N×N boxes on a 10 m grid, 5 m tall. */
   const GRID_SIZES = [10, 32, 100] as const;
@@ -24,6 +25,14 @@
   const ORBIT_FRAMES = 600;
   /** How long the live readout polls the core, ms. */
   const POLL_MS = 250;
+  /**
+   * The mesh sizes TOOL-240's upload probe times, in MiB: the three sizes
+   * the brief names, run sequentially. Each fixture is dropped before the
+   * next builds, so the WASM heap peak is ~1.1× one fixture (~300 MiB at the
+   * largest) — never the sum, and nowhere near the 10.7 GB RSS the 8192²
+   * perf-baseline row was OOM-killed at on the 16 GB machine (IDEA-250).
+   */
+  const UPLOAD_MIB = [64, 128, 256] as const;
 
   /** One printed row, TOOL-133's column order. */
   interface Row {
@@ -154,6 +163,56 @@
     }
   }
 
+  /**
+   * TOOL-240's upload probe: time `create_buffer_init` and `write_buffer` at
+   * each of UPLOAD_MIB, on the main thread, and print one row per call in
+   * baseline_web.tsv's 5-column shape (probe / scale / field / value /
+   * threshold) so TOOL-239's eventual refresh is a copy, never a conversion.
+   *
+   * The two numbers are the upload half of the stride re-mesh stall, priced
+   * in-browser where pnpm perf:core cannot see it. `createMs` rides the real
+   * Scene::upload_mesh path over a GridMesh (TOOL-147's shared-index
+   * dispatch); `writeMs` is the same vertex bytes written into an
+   * already-resident buffer. Both time the CPU SUBMISSION only —
+   * `create_buffer_init` returns before the GPU copy completes — so each
+   * understates the true upload wall, exactly as baseline_web.tsv's header
+   * records for mesh_upload_ms. The main-thread stall is the number
+   * TOOL-243's worker-vs-timeslice gate and TOOL-178's budget constant price.
+   *
+   * Deliberately OUT of `runAll`: the autorun capture (TOOL-245) reads
+   * `window.__auroraPerf`'s rows, and this probe's 256 MiB fixture has no
+   * place in a capture meant to run unattended on a quiet tree. A separate
+   * button keeps the two harnesses independent — a click here is a user
+   * driving one measurement, never the rAF loop.
+   */
+  async function runUploads() {
+    if (!core || running) return;
+    running = true;
+    log(`# aurora upload probe (TOOL-240) — ${new Date().toISOString()}`);
+    log(`# ${navigator.userAgent}`);
+    log("# both spans time the main-thread submission only — create_buffer_init");
+    log("# returns before the GPU copy completes, so each understates the true");
+    log("# upload wall (the CPU-submit limit baseline_web.tsv's header records).");
+    try {
+      for (const mib of UPLOAD_MIB) {
+        const bytes = mib * 1024 * 1024;
+        // One rAF so a prior fixture's drop reaches the allocator before the
+        // next builds; the peak stays ~1.1× one fixture, never the sum.
+        await new Promise((r) => requestAnimationFrame(r));
+        const r: UploadProbeResult = core.uploadProbe(bytes);
+        const scale = `${(r.bytes / (1024 * 1024)).toFixed(0)} MiB mesh`;
+        log(`web:upload/create_buffer_init\t${scale}\tms\t${r.createMs.toFixed(3)}\t-`);
+        log(`web:upload/write_buffer\t${scale}\tms\t${r.writeMs.toFixed(3)}\t-`);
+      }
+      log("# done");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log(`# error: ${message}`);
+    } finally {
+      running = false;
+    }
+  }
+
   onMount(() => {
     autorun = new URLSearchParams(window.location.search).has("autorun");
     webgpu = isWebGPUSupported();
@@ -244,6 +303,15 @@
         <button onclick={runAll} disabled={running || !core}>
           {running ? "running…" : "Run probes"}
         </button>
+        <button onclick={runUploads} disabled={running || !core} class="upload">
+          {running ? "running…" : "Upload probes"}
+        </button>
+        <p class="upload-note">
+          TOOL-240: time <code>create_buffer_init</code> / <code>write_buffer</code>
+          at 64 / 128 / 256 MiB on the main thread — the upload half of the
+          stride re-mesh stall, feeding TOOL-243's gate and TOOL-178's budget.
+          Prints in <code>baseline_web.tsv</code>'s shape for TOOL-239.
+        </p>
         <section>
           <h2>Rows</h2>
           {#if rows.length}
@@ -298,6 +366,14 @@
     cursor: pointer;
   }
   button:disabled { opacity: 0.5; cursor: default; }
+  button.upload { background: #4a5a2d; }
+  .upload-note {
+    font-size: 0.75rem;
+    color: #999;
+    max-width: 26rem;
+    margin: 0.25rem 0 0.5rem;
+  }
+  .upload-note code { color: #bbb; }
   table { border-collapse: collapse; font-size: 0.8rem; }
   th, td { text-align: left; padding: 0.15rem 0.6rem 0.15rem 0; white-space: nowrap; }
   th { color: #999; font-weight: normal; }
