@@ -409,6 +409,16 @@ impl SceneExt for Scene {
     /// answers are bit-identical to `raycast`'s by construction — the cull's
     /// boxes are built from the same three points the narrow phase tests — so
     /// the only observable difference is `triangle_tests_taken`.
+    ///
+    /// **A mesh past
+    /// [`PICK_BOUNDS_TRIANGLE_BUDGET`](aurora::pick::PICK_BOUNDS_TRIANGLE_BUDGET)
+    /// takes the uncached walk** (`TOOL-208`): its boxes would be a memory
+    /// the tab cannot hold (IDEA-249 — 6.4 GB over the stride-1 terrain),
+    /// and the measured win at that scale is inside the baseline driver's
+    /// own noise band. The walk here is unchanged — the budget is one
+    /// constant and one `if` inside `placed_hit_within_cached`, and the
+    /// cache each mesh still owns simply builds nothing for it. The pick
+    /// set is never thinned: coverage is correctness, the cache is cost.
     fn raycast(&self, ray: &Ray, tol: &Tolerance) -> Option<ObjectHit> {
         aurora::pick::raycast_cached(
             ray,

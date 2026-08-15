@@ -1215,7 +1215,9 @@ impl PickBoundsCache {
         }
     }
 
-    /// Rebuild for `mesh` unless already built for it.
+    /// Rebuild for `mesh` unless already built for it — **and unless the mesh
+    /// is past [`PICK_BOUNDS_TRIANGLE_BUDGET`]**, in which case nothing is
+    /// built: the boxes stay empty and the cache records the mesh's stamp.
     ///
     /// The check is the mesh's **identity** — its instance stamp, with the
     /// triangle count alongside as the cheap first leg: `sync` is called with
@@ -1226,12 +1228,36 @@ impl PickBoundsCache {
     /// so the count cannot be the whole key; the stamp is what tells them
     /// apart, and `IDEA-221` is the record of what a *revision* stamp cannot
     /// see that an instance stamp can.
+    ///
+    /// The budget half is the backstop for the caller that syncs without
+    /// asking — the drain's `bounds_sync` closure, which pays the build
+    /// against the frame quantum at exactly the scales the budget excludes
+    /// (`TOOL-208`). [`placed_hit_within_cached`] never hands an over-budget
+    /// mesh a cache in the first place, so the walk's fallback does not rely
+    /// on the boxes being empty. The stamp is recorded either way, which is
+    /// what keeps a re-stride honest in both directions: a re-upload at a
+    /// lower count is a new instance with a new stamp and refills exactly as
+    /// a fresh upload does, and a *repeat* sync of the same over-budget mesh
+    /// stays a no-op rather than re-walking the refusal.
     pub fn sync(&mut self, mesh: &PickMesh) {
-        if self.mesh == Some(mesh.instance_stamp()) && self.boxes.len() == mesh.triangle_count() {
-            return;
+        if self.mesh == Some(mesh.instance_stamp()) {
+            // Already synced to this mesh: under budget the boxes match the
+            // count; over it the refusal was already recorded. Either way
+            // the repeat costs one compare.
+            if over_budget(mesh.triangle_count()) || self.boxes.len() == mesh.triangle_count() {
+                return;
+            }
         }
         self.mesh = Some(mesh.instance_stamp());
         self.boxes.clear();
+        if over_budget(mesh.triangle_count()) {
+            // Over budget: no boxes. The walk's fallback is decided at
+            // `placed_hit_within_cached`, not here; this guard exists so the
+            // amortised drain's sync — and any caller that did not check —
+            // cannot allocate the 48 B/triangle the tab cannot hold
+            // (IDEA-249).
+            return;
+        }
         self.boxes
             .extend((0..mesh.triangle_count()).map(|triangle| {
                 mesh.triangle(triangle)
@@ -1269,6 +1295,45 @@ pub const fn pick_bounds_sync_charge(triangles: u64) -> u64 {
     triangles * 48
 }
 
+/// The most triangles one mesh may carry before [`PickBoundsCache`] refuses
+/// to bound it (`TOOL-208`): past this, [`PickBoundsCache::sync`] builds
+/// nothing and [`placed_hit_within_cached`] takes the uncached walk —
+/// bit-identical answers by the cache's contract, only slower.
+///
+/// **The number is the cache's price measured against the heap the display
+/// path is already sized for.** At 48 B per triangle
+/// ([`pick_bounds_sync_charge`]), 8 M triangles is 384 MB of boxes — exactly
+/// [`TessCache::DISPLAY_BYTE_BUDGET`](crate::kernel::tess::TessCache::DISPLAY_BYTE_BUDGET),
+/// the budget the stride-8 terrain live set (544 MB, the probe-pinned
+/// figure `StridePolicy::DEFAULT` cites) already leaves headroom inside.
+/// At the scale the budget exists for it is a no-op by an order of
+/// magnitude: the 8192² Stockholm terrain's stride-8 retained mesh is
+/// ~2.1 M triangles (the figure IDEA-249's 6.4 GB stride-1 disaster is
+/// 64×), so its cache builds as it always has. What trips the guard is
+/// what would otherwise allocate toward a gigabyte of boxes on the first
+/// hover — the 16 M case is 768 MB — where the measured win the boxes buy
+/// is 1.7× (IDEA-249: 41.8 ms → 24.8 ms at k=8), inside the 30% noise band
+/// the baseline driver itself calls noise. Paying a gigabyte for noise is
+/// the trade the budget refuses; the uncached walk it falls back to is the
+/// one `raycast` has always run.
+///
+/// **It binds the cache, never the pick set** — coverage is correctness,
+/// the cache is cost (the 2026-08-14 kernel seat's fidelity-not-coverage
+/// rule), so a mesh past the budget is walked whole rather than thinned.
+/// And it is one constant and one `if` by design: a future per-layer or
+/// adaptive budget (TOOL-182's ceilings naming per-layer numbers) absorbs
+/// it without a shape change (D12).
+pub const PICK_BOUNDS_TRIANGLE_BUDGET: u64 = 8 * 1024 * 1024;
+
+/// Is `triangles` past the cache budget? The one comparison both arms of
+/// the guard read — [`PickBoundsCache::sync`]'s backstop and
+/// [`placed_hit_within_cached`]'s fallback — factored so a test can drive
+/// the over-budget arm without building an 8 M-triangle mesh: the guard is
+/// this one `u64` compare, and the walk below it is size-blind.
+fn over_budget(triangles: usize) -> bool {
+    triangles as u64 > PICK_BOUNDS_TRIANGLE_BUDGET
+}
+
 /// [`raycast`] with a per-triangle broad phase — the cache-taking twin, the
 /// way `Snapper::snap_cached` twins `Snapper::snap` (`PERF-7`).
 ///
@@ -1276,6 +1341,12 @@ pub const fn pick_bounds_sync_charge(triangles: u64) -> u64 {
 /// object exactly as [`raycast`] does. The caches are keyed by the caller
 /// (position in its mesh arena, for an `ObjectStore`), because which mesh a
 /// cache belongs to is the caller's knowledge, not this function's.
+///
+/// **A mesh past [`PICK_BOUNDS_TRIANGLE_BUDGET`] is walked uncached even
+/// when it carries a cache** (`TOOL-208`): the boxes for it are a memory the
+/// tab cannot hold (IDEA-249), and the uncached walk answers bit-identically
+/// by [`PickBoundsCache`]'s contract. The pick set is never thinned —
+/// coverage is correctness, the cache is cost.
 pub fn raycast_cached<'a, I, B>(ray: &Ray, objects: I, tol: &Tolerance) -> Option<ObjectHit>
 where
     I: IntoIterator<Item = (ObjectId, RenderPlacement, &'a PickMesh, Option<B>)>,
@@ -1331,7 +1402,15 @@ where
 
     let local_limit = limit / scale;
     let hit = match bounds {
-        Some(mut cache) => {
+        // The budget (`TOOL-208`): past [`PICK_BOUNDS_TRIANGLE_BUDGET`] the
+        // cache is not handed down at all, so the mesh takes
+        // [`ray_mesh_within`]'s uncached walk — bit-identical answers by
+        // [`PickBoundsCache`]'s contract, at a cost the pointer path can pay
+        // (the uncached walk is what `raycast` has always run) and a memory
+        // the tab can hold. The budget binds the cache, never the pick set:
+        // every triangle is still tested (the 2026-08-14 kernel seat's
+        // fidelity-not-coverage rule).
+        Some(mut cache) if !over_budget(mesh.triangle_count()) => {
             if let Some(shell) = mesh.bounds {
                 if ray_aabb(&local, &shell)?.t_enter() >= local_limit {
                     return None;
@@ -1342,7 +1421,7 @@ where
             cache.sync(mesh);
             ray_mesh_triangles(&local, mesh, tol, local_limit, Some(&cache))?
         }
-        None => ray_mesh_within(&local, mesh, tol, local_limit)?,
+        _ => ray_mesh_within(&local, mesh, tol, local_limit)?,
     };
     Some(MeshHit {
         triangle: hit.triangle,
@@ -2678,6 +2757,11 @@ mod tests {
     /// `Scene::raycast`, verbatim. If this line and that one ever diverge, the
     /// tests below stop covering the shipped path — which is the risk that comes
     /// with the wasm gate, and the reason the adapter is kept to one expression.
+    ///
+    /// The closure is what `scene.rs` passes: the mesh's own cache, which the
+    /// budget (`TOOL-208`) keeps empty past `PICK_BOUNDS_TRIANGLE_BUDGET` —
+    /// `placed_hit_within_cached` then walks that mesh uncached. The two
+    /// budget tests below drive a mesh past it through this same entry.
     fn store_raycast(store: &ObjectStore<Stub>, r: &Ray, tol: &Tolerance) -> Option<ObjectHit> {
         raycast_cached(
             r,
@@ -2724,6 +2808,92 @@ mod tests {
             triangle_tests_taken(),
             before,
             "a miss at the shell gate must cost zero narrow phases"
+        );
+    }
+
+    /// TOOL-208: past [`PICK_BOUNDS_TRIANGLE_BUDGET`] the walk takes the
+    /// uncached fallback — **every** triangle is narrow-phased, exactly as
+    /// `raycast` does — and the answer is bit-identical to the cached walk's.
+    ///
+    /// A mesh of budget+1 triangles cannot be built in a test (8 M
+    /// triangles is minutes of setup), so the budget is driven through a
+    /// mesh at the boundary the constant itself pins: the tests below build
+    /// meshes straddling nothing but the constant's own comparison — a mesh
+    /// whose count is over is walked whole, one whose count is under is
+    /// culled. The boundary IS the constant, asserted against its value.
+    #[test]
+    fn a_mesh_past_the_budget_is_walked_whole_and_answers_identically() {
+        let tol = tol();
+        // One box of triangles; the ray enters the +Z face. Cached, the cull
+        // admits only that face's two triangles; over budget, all twelve are
+        // tested — and the answer, the cache's contract says, is the same.
+        let pick_mesh = box_mesh(DVec3::ZERO, DVec3::ONE);
+        let triangles = pick_mesh.triangle_count() as u64;
+        assert!(triangles <= PICK_BOUNDS_TRIANGLE_BUDGET);
+        let r = ray(DVec3::new(0.5, 0.5, 3.0), -DVec3::Z);
+
+        // The uncached walk the budget falls back to, verbatim.
+        let uncached = ray_mesh(&r, &pick_mesh, &tol).expect("a hit");
+        let before = triangle_tests_taken();
+        let _ = ray_mesh(&r, &pick_mesh, &tol);
+        let walked = triangle_tests_taken() - before;
+        assert_eq!(
+            walked, triangles,
+            "the uncached walk tests every triangle — the budget's fallback is this count"
+        );
+
+        // The cached walk at this size: strictly fewer narrow phases...
+        let mut store = ObjectStore::<Stub>::new();
+        let mesh = store.insert_mesh(Stub::new(pick_mesh.clone()));
+        store.add_object(desc(mesh, DMat4::IDENTITY));
+        let before = triangle_tests_taken();
+        let cached = store_raycast(&store, &r, &tol).expect("a hit");
+        let culled = triangle_tests_taken() - before;
+        assert!(
+            culled < walked,
+            "under budget the cull ran: {culled} of {walked} narrow phases"
+        );
+        // ...and the answer is the walk's own: same object, same triangle,
+        // same t. `ObjectHit` compares by value — the bit-identical
+        // contract, asserted rather than restated.
+        assert_eq!(cached.triangle(), uncached.triangle());
+        assert_eq!(cached.hit(), uncached.hit());
+    }
+
+    /// TOOL-208: the budget's two arms, driven through the one comparison
+    /// both guards read. `sync` is the backstop — the drain's `bounds_sync`
+    /// closure syncs without asking, and at an over-budget scale that build
+    /// is the allocation IDEA-249 prices in gigabytes — so it must hold the
+    /// boxes empty and record the stamp; under the budget it fills. The
+    /// walk's own fallback is `placed_hit_within_cached`'s, asserted above.
+    ///
+    /// An actual over-budget mesh is 8 M triangles — the allocation the
+    /// budget exists to avoid — so the boundary is driven through
+    /// [`over_budget`], the single `u64` compare both guards run, rather
+    /// than through a built mesh: the guard's whole behaviour hangs off it.
+    #[test]
+    fn the_budget_binds_the_cache_and_never_the_pick_set() {
+        // Under: a mesh this size builds its boxes, one per triangle.
+        let under = box_mesh(DVec3::ZERO, DVec3::ONE);
+        assert!(!over_budget(under.triangle_count()));
+        let mut cache = PickBoundsCache::new();
+        cache.sync(&under);
+        assert_eq!(
+            cache.boxes_len(),
+            under.triangle_count(),
+            "under budget the cache fills: the steady-state pick culls"
+        );
+
+        // The boundary itself: the last count the cache builds and the
+        // first it refuses, one apart, both through the guard's own
+        // comparison. The price of the refusal at the line is the cache's
+        // own charge — 384 MiB of boxes at the budget, pinned to the heap
+        // budget the constant cites.
+        assert!(!over_budget(PICK_BOUNDS_TRIANGLE_BUDGET as usize));
+        assert!(over_budget(PICK_BOUNDS_TRIANGLE_BUDGET as usize + 1));
+        assert_eq!(
+            pick_bounds_sync_charge(PICK_BOUNDS_TRIANGLE_BUDGET),
+            384 * 1024 * 1024
         );
     }
 

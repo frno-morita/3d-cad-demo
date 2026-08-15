@@ -1,4 +1,4 @@
-### TOOL-208 -- PickBoundsCache: triangle-count budget with uncached fallback -- measured win at terrain scale is 1.7x (41.8 -> 24.8 ms) for 6.4 GB (IDEA-249); one constant and one if at the sync call site; must land after the identity stamp so the fallback cannot serve the stale-box bug a second way (eval panel 2026-08-14, perf seat)
+### TOOL-208 -- PickBoundsCache: triangle-count budget with uncached fallback -- measured win at terrain scale is 1.7x (41.8 -> 24.8 ms) for 6.4 GB (IDEA-249); one constant and one if at the sync call site; must land after the identity stamp so the fallback cannot serve the stale-box bug a second way (eval panel 2026-08-14, perf seat) ... done 2026-08-15
 
 Filed by skyfire on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
