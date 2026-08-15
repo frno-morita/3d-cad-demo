@@ -37,12 +37,30 @@ publish = false
 name = "aurora"
 
 # Platform-independent, and now the WHOLE dependency list rather than the half
-# that was not target-gated. `cargo test` on the host builds these three and
+# that was not target-gated. `cargo test` on the host builds these and
 # nothing else, which is what keeps the suite at ~1 s.
 [dependencies]
 glam = "0.30"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
+# The GeoTIFF DEM codec (`TOOL-151`, D89's re-weigh). `geotiff-reader` is pure
+# Rust — no GPU/DOM stack, so invariant 1 holds and `crate/tests/purity.rs`
+# needs no `KNOWN` entry (its `FORBIDDEN` names only wgpu / wasm-bindgen /
+# web-sys). Pinned EXACTLY at 0.8.0 and nothing newer: 0.8.1 was published
+# 2026-08-13, inside D22's 3-day `minimumReleaseAge` floor, and is refused;
+# 0.8.0 (2026-07-25) is the newest version whose quarantine has lapsed. The
+# pin is the precise mechanism that keeps a `cargo update` from silently
+# adopting a still-quarantined release — re-weigh it only when a newer
+# version's own 3-day floor has lapsed, and record that as a decision.
+#
+# `default-features = false` deliberately: the default set pulls `rayon`
+# (parallel decode the DEM scan does not use — the window+stride reduction is
+# the kernel's own and already bounds what is read) and `local` (the
+# synchronous `tiff-reader` backend the `from_bytes` path needs). The `local`
+# feature is re-enabled explicitly below; `cog`/`cog-async` (reqwest + tokio +
+# lru + parking_lot) are the named D12 extension left OUT — the base reader is
+# synchronous and pure, and the async stack is exactly what the brief forbids.
+geotiff-reader = { version = "=0.8.0", default-features = false, features = ["local"] }
 
 # There is no `[profile.release]` here on purpose: profiles are honoured only at
 # the workspace root, and cargo warns that a member's are ignored.

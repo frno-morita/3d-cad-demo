@@ -1,0 +1,1 @@
+TOOL-261	28	TOOL-151,TOOL-213	crate/src/persist/import/dem.rs	BigTIFF (43-magic) support in read_geotiff: is_tiff already routes it to the GeoTIFF arm, but tiff-reader 0.8 refuses the 8-byte-offset variant; adopt it when the codec does, so county-scale Lantmäteriet exports >4GB read

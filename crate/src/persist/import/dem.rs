@@ -1,12 +1,12 @@
 //! DEM reading: the second importer. Task `F9b` (terrain pipeline `F9a`–`F9d`).
 //!
-//! [`import_dem`] is the format-detecting front door the `F9b` brief reserves:
-//! one backend lives behind it today — ESRI ASCII grid (`.asc`), the export
-//! every GIS tool and Lantmäteriet's elevation service hand you as a file —
-//! and a GeoTIFF backend slots in beside it the day a recorded decision adds a
-//! codec (D12; the manifest cannot take one unrecorded, and D22's hardening is
-//! why that decision exists). The door is what grows arms; callers never name
-//! a format.
+//! [`import_dem`] is the format-detecting front door the `F9b` brief reserves.
+//! Two backends live behind it — ESRI ASCII grid (`.asc`), the export every
+//! GIS tool and Lantmäteriet's elevation service hand you as a file, and
+//! GeoTIFF (`TOOL-151`, per D89's re-weigh: the `geotiff-reader` codec, added
+//! once its D22 quarantine had lapsed and the TIFF-only Lantmäteriet grid
+//! delivery named a real second use). The door sniffs the bytes and grows the
+//! arms; callers never name a format.
 //!
 //! What the caller gets is a [`DemGrid`]: **data**, not model — georeferenced
 //! elevations on a regular grid, with the file's own conventions normalised
@@ -109,8 +109,10 @@
 //! - **Not the app hook.** Nothing here opens a file, picks a window, or
 //!   mints an element — `F9d` owns the wasm seam and the import record.
 //! - **Not a datum authority.** The `.asc` format carries no CRS and no
-//!   vertical datum; [`DemHeader::crs_hint`] is `None` today and stays a hint
-//!   channel (a `.prj` sidecar or GeoTIFF tag later), never an interpretation.
+//!   vertical datum; a GeoTIFF names its horizontal CRS in its GeoKeys.
+//!   [`DemHeader::crs_hint`] surfaces whatever the file declared — `None` for
+//!   a bare `.asc`, a `.prj` sidecar's name, or a GeoTIFF's `EPSG:nnnn` — and
+//!   stays a hint channel, never an interpretation or a transform.
 //! - **Not a resampler unto itself.** Rotated grids do not parse; the stride
 //!   average is a decimation filter, not a general warp.
 //!
@@ -866,6 +868,16 @@ pub enum DemImportError {
         /// What the grid carried.
         rows: usize,
     },
+    /// The GeoTIFF backend (`TOOL-151`) could not stand behind the read: the
+    /// codec refused the bytes (a TIFF that is not a readable DEM), or the
+    /// file's own conventions are ones this importer does not read (a
+    /// rotated/skewed grid, a south-up or non-square cell, a band this reader
+    /// cannot interpret as elevations). The codec's own words are carried
+    /// verbatim so the record says what to fix, never a bare "read failed".
+    GeoTiffRead {
+        /// What the codec or the convention guard said, in words.
+        detail: String,
+    },
 }
 
 impl fmt::Display for DemImportError {
@@ -939,6 +951,7 @@ impl fmt::Display for DemImportError {
                 "the queried grid is {cols} × {rows}; a heightfield needs at least 2 × 2 samples \
                  to span a surface"
             ),
+            Self::GeoTiffRead { detail } => write!(f, "the GeoTIFF could not be read: {detail}"),
         }
     }
 }
@@ -946,14 +959,34 @@ impl fmt::Display for DemImportError {
 impl std::error::Error for DemImportError {}
 
 /// Import the DEM in `bytes`, reduced by `query` — the format-detecting front
-/// door. Today the one backend behind it is ESRI ASCII grid; see the module
-/// docs for the reservation.
+/// door. Two backends live behind it: ESRI ASCII grid and GeoTIFF (the
+/// reserved arm `TOOL-151` filled per D89's re-weigh); see the module docs.
+/// Callers never name a format — the door sniffs the bytes.
 ///
 /// No `&Tolerance`: nothing here is a tolerant comparison — the grid is the
 /// file's, exactly, and the kernel's own tolerance takes over the moment
 /// [`DemGrid::into_heightfield`] hands it across.
 pub fn import_dem(bytes: &[u8], query: &DemQuery) -> Result<DemGrid, DemImportError> {
+    // The door's whole detection: a TIFF opens with a two-byte byte-order mark
+    // and the 42 magic, little- or big-endian. Anything else falls through to
+    // the `.asc` text reader, whose own `UnknownFormat` arm is the refusal for
+    // bytes that name no format at all — so the two backends share one refusal
+    // vocabulary and a misparsed file is never silently re-read as the other.
+    if is_tiff(bytes) {
+        return read_geotiff(bytes, query);
+    }
     read_esri_ascii(bytes, query)
+}
+
+/// The TIFF magic, both byte orders: `II*\0` (little) / `MM\0*` (big). The
+/// BigTIFF variant (`43` instead of `42`) is refused inside the backend as
+/// unreadable today rather than detected away here — it is still a TIFF.
+fn is_tiff(bytes: &[u8]) -> bool {
+    let b = bytes;
+    (b.starts_with(b"II") && b.get(2) == Some(&42) && b.get(3) == Some(&0))
+        || (b.starts_with(b"MM") && b.get(2) == Some(&0) && b.get(3) == Some(&42))
+        || (b.starts_with(b"II") && b.get(2) == Some(&43) && b.get(3) == Some(&0))
+        || (b.starts_with(b"MM") && b.get(2) == Some(&0) && b.get(3) == Some(&43))
 }
 
 /// Import the DEM in `bytes` with its `.prj` sidecar in `prj` — the same read
@@ -1289,6 +1322,190 @@ fn read_esri_ascii(bytes: &[u8], query: &DemQuery) -> Result<DemGrid, DemImportE
             cols: plan.kept_cols,
             rows: plan.kept_rows,
             crs_hint: None,
+        },
+        elevations,
+    })
+}
+
+/// The GeoTIFF backend (`TOOL-151`, D89's re-weigh). The codec is
+/// `geotiff-reader` — pure Rust, so invariant 1 holds and no `purity.rs`
+/// exception is owed. It fills the SAME [`DemGrid`] the `.asc` path fills:
+/// same [`plan_scan`] window+stride arithmetic (never materialising the
+/// county — the pixel window is read once and reduced during the scan), same
+/// nodata-kept-as-`None` policy, same south-west-origin row-major contract.
+///
+/// The two conventions the `.asc` reader refuses, this reader refuses too,
+/// in its own words, because a GeoTIFF can express them where `.asc` cannot:
+/// a **rotated or skewed** grid (the affine transform has cross-terms) is the
+/// "rotated grids do not parse" rule of the module docs — this is a decimation
+/// filter, not a warp; and a **non-square** cell (`pixel_width ≠
+/// |pixel_height|`) breaks the square-cell contract `DemHeader::cell_size`
+/// carries, so it refuses rather than pick one axis and silently resample the
+/// other. A north-up, square-cell DEM is what Lantmäteriet's grid ships, and
+/// it is the only shape `into_heightfield` can draw without resampling.
+fn read_geotiff(bytes: &[u8], query: &DemQuery) -> Result<DemGrid, DemImportError> {
+    use geotiff_reader::GeoTiffFile;
+
+    // `from_bytes` takes ownership of the buffer; the caller's `&[u8]` is
+    // copied once. The codec then holds the TIFF and decodes windows out of it,
+    // which is the streamed posture the brief requires — no second copy of the
+    // raster is built to satisfy a borrow.
+    let file =
+        GeoTiffFile::from_bytes(bytes.to_vec()).map_err(|e| DemImportError::GeoTiffRead {
+            detail: format!("not a readable GeoTIFF: {e}"),
+        })?;
+
+    // ── The grid's declared shape, from the metadata, never from a sample ──
+    let transform = file.transform().ok_or(DemImportError::GeoTiffRead {
+        detail: "no georeferencing transform (tiepoint/pixel-scale or \
+                 transformation matrix); the file is a TIFF image, not a DEM"
+            .into(),
+    })?;
+    let ncols = file.width() as usize;
+    let nrows = file.height() as usize;
+    if ncols == 0 || nrows == 0 {
+        return Err(DemImportError::GeoTiffRead {
+            detail: "the raster is empty".into(),
+        });
+    }
+
+    // The convention guard, stated once: north-up and square-cell, or a typed
+    // refusal. Skew is the rotated grid; unequal axes are the non-square cell.
+    // The comparison is exact only against zero for skew (a file either
+    // declares a cross-term or it does not), and tolerant-free for the cell:
+    // the two axes of a square grid are written equal, so `!=` on the f64s is
+    // the file's own statement, not a tolerance guess.
+    if transform.skew_x != 0.0 || transform.skew_y != 0.0 {
+        return Err(DemImportError::GeoTiffRead {
+            detail: "a rotated or skewed grid (the transform has cross-terms); \
+                     this importer reads north-up grids only"
+                .into(),
+        });
+    }
+    let cell_x = transform.pixel_width;
+    let cell_y = transform.pixel_height;
+    if !(cell_x.is_finite() && cell_y.is_finite() && cell_x > 0.0 && cell_y != 0.0) {
+        return Err(DemImportError::GeoTiffRead {
+            detail: "a degenerate pixel scale (non-finite or non-positive)".into(),
+        });
+    }
+    if cell_x != cell_y.abs() {
+        return Err(DemImportError::UnsupportedCell {
+            detail: "the GeoTIFF's cell is not square (pixel_width ≠ |pixel_height|); \
+                     a DEM grid is square, and this importer does not resample",
+        });
+    }
+    let cell = cell_x;
+
+    // The south-west corner of the south-west cell — the `xllcorner/yllcorner`
+    // convention `DemHeader::origin` carries. For a north-up grid the transform
+    // origin is the NORTH-west corner, so y walks down `nrows` cells; a
+    // south-up file (positive pixel_height, the rare case) keeps its own
+    // origin's corner.
+    let (origin_x, origin_y) = if cell_y < 0.0 {
+        (
+            transform.origin_x,
+            transform.origin_y + nrows as f64 * cell_y,
+        )
+    } else {
+        (transform.origin_x, transform.origin_y)
+    };
+    let declared = DeclaredGrid {
+        ncols,
+        nrows,
+        xll: origin_x,
+        yll: origin_y,
+        cell,
+        // The GDAL nodata tag is a string the file writes; parsed to the f64
+        // sentinel the grid's holes compare against. An absent tag is `None`,
+        // exactly as a `.asc` with no `NODATA_value` key.
+        nodata: file.nodata().and_then(|s| s.trim().parse::<f64>().ok()),
+    };
+
+    // ── Plan: the SAME window+stride arithmetic the `.asc` scan uses ──
+    let plan = plan_scan(&declared, query)?;
+
+    // ── Scan: read the pixel window once, reduce into the kept blocks ──
+    //
+    // `read_band_window` decodes only the window's pixels (band 0 — a DEM is a
+    // single-band elevation raster), never the whole raster, so a county-size
+    // file is not materialised. The window is the plan's source rectangle in
+    // the file's own (north-first) row order: file row `fr` is source row
+    // `j = nrows - 1 - fr`, so the plan's kept source rows
+    // `[row0, row1)` are file rows `[nrows - row1, nrows - row0)`.
+    let col0 = plan.col_range.start;
+    let row0 = plan.row_range.start;
+    let win_cols = plan.col_range.len();
+    let win_rows = plan.row_range.len();
+    let file_row_off = nrows - plan.row_range.end;
+    let raster = file
+        .read_band_window::<f64>(0, file_row_off, col0, win_rows, win_cols)
+        .map_err(|e| DemImportError::GeoTiffRead {
+            detail: format!("the band could not be decoded as f64 elevations: {e}"),
+        })?;
+
+    // Accumulate into the kept blocks, identical to the `.asc` scan's reduce:
+    // a source sample (i, j) lands in block ((i - col0)/stride, (j - row0)/stride).
+    let mut sums = vec![0.0f64; plan.kept_cols * plan.kept_rows];
+    let mut counts = vec![0usize; plan.kept_cols * plan.kept_rows];
+    for wr in 0..win_rows {
+        // The window's row `wr` is file row `file_row_off + wr`, source row
+        // `j = nrows - 1 - (file_row_off + wr)`.
+        let j = nrows - 1 - (file_row_off + wr);
+        if !plan.row_range.contains(&j) {
+            continue;
+        }
+        let bj = (j - row0) / plan.stride;
+        for wc in 0..win_cols {
+            let i = col0 + wc;
+            let v = raster[[wr, wc]];
+            if !v.is_finite() {
+                return Err(DemImportError::GeoTiffRead {
+                    detail: "a non-finite elevation sample (NaN or infinite)".into(),
+                });
+            }
+            if declared.nodata == Some(v) {
+                continue; // a hole: neither sum nor count
+            }
+            let bi = (i - col0) / plan.stride;
+            let slot = bj * plan.kept_cols + bi;
+            sums[slot] += v;
+            counts[slot] += 1;
+        }
+    }
+
+    let elevations: Vec<Option<f64>> = sums
+        .iter()
+        .zip(counts.iter())
+        .map(|(&sum, &count)| {
+            if count == 0 {
+                None
+            } else {
+                let v = sum / count as f64;
+                debug_assert!(v.is_finite(), "an average of finite samples is finite");
+                Some(v)
+            }
+        })
+        .collect();
+
+    // The CRS hint is the one thing GeoTIFF carries that `.asc` never does:
+    // the GeoKeys' EPSG code, as the canonical `EPSG:nnnn` spelling the
+    // document's own `Crs=` option and `ProjectedCrs::named` already parse —
+    // so TOOL-143's guard meets the file where the document already is. No
+    // EPSG is `None` (the guard's `Undeclared` arm), never a guessed name.
+    let crs_hint = file.epsg().map(|code| format!("EPSG:{code}"));
+
+    Ok(DemGrid {
+        header: DemHeader {
+            origin: DVec2::new(
+                declared.xll + col0 as f64 * declared.cell,
+                declared.yll + row0 as f64 * declared.cell,
+            ),
+            cell: declared.cell * plan.stride as f64,
+            nodata: declared.nodata,
+            cols: plan.kept_cols,
+            rows: plan.kept_rows,
+            crs_hint,
         },
         elevations,
     })
@@ -2419,5 +2636,375 @@ mod tests {
             .expect("surface");
         assert_eq!(surface.dimensions(), (2, 2));
         assert_eq!(surface.origin(), DVec3::ZERO);
+    }
+
+    // ── GeoTIFF (TOOL-151) ───────────────────────────────────────────────
+    //
+    // The fixture is a hand-assembled minimal GeoTIFF — the byte-level
+    // counterpart of F9b's hand-written `.asc` text. It is built here, in
+    // code, so the test is host-run and self-contained: a classic little-endian
+    // TIFF, one strip of f64 samples, single band, north-up, square cells,
+    // with the four tags a DEM needs (ModelPixelScale 33550, ModelTiepoint
+    // 33922, GeoKeyDirectory 34735, GDAL_NODATA 42113). The same builder
+    // parameterises origin/cell/nodata/epsg so the nodata, window+stride and
+    // CRS tests each build the file they assert against.
+
+    /// One IFD entry: tag, type, count, and the value-or-offset slot.
+    /// `pack` writes the 12-byte record; short values are inlined.
+    struct Entry {
+        tag: u16,
+        typ: u16,
+        count: u32,
+        /// The 4 value/offset bytes, little-endian pre-packed.
+        slot: [u8; 4],
+    }
+    impl Entry {
+        fn ascii(tag: u16, value: u32) -> Self {
+            Entry {
+                tag,
+                typ: 2,
+                count: 0, // caller fixes when it knows the length
+                slot: value.to_le_bytes(),
+            }
+        }
+        fn short(tag: u16, value: u16) -> Self {
+            let mut slot = [0u8; 4];
+            slot[..2].copy_from_slice(&value.to_le_bytes());
+            Entry {
+                tag,
+                typ: 3,
+                count: 1,
+                slot,
+            }
+        }
+        fn long(tag: u16, value: u32) -> Self {
+            Entry {
+                tag,
+                typ: 4,
+                count: 1,
+                slot: value.to_le_bytes(),
+            }
+        }
+        fn rational_offset(tag: u16, typ: u16, count: u32, offset: u32) -> Self {
+            // Values too wide for the 4-byte slot live out-of-line; `slot`
+            // then holds the OFFSET to them, not the value.
+            Entry {
+                tag,
+                typ,
+                count,
+                slot: offset.to_le_bytes(),
+            }
+        }
+    }
+
+    /// The options a fixture GeoTIFF is built from — the knobs the tests turn.
+    struct TiffSpec {
+        cols: usize,
+        rows: usize,
+        /// South-west corner of the south-west cell, easting/northing.
+        origin: DVec2,
+        /// The pixel scale's X width (a square DEM's cell).
+        cell: f64,
+        /// The pixel scale's Y width; `None` is the square default (`cell`).
+        /// Set it to exercise the non-square refusal.
+        cell_y: Option<f64>,
+        nodata: Option<f64>,
+        epsg: Option<u16>,
+        /// Elevations in SOURCE row order (south-west first), `rows * cols`.
+        z: Vec<f64>,
+    }
+
+    /// Assemble a minimal north-up single-band f64 GeoTIFF. The layout is the
+    /// classic TIFF one: 8-byte header, the sample strip, the out-of-line tag
+    /// values, then the IFD. Everything is little-endian (`II*\0`).
+    fn geotiff_fixture(spec: &TiffSpec) -> Vec<u8> {
+        let TiffSpec {
+            cols,
+            rows,
+            origin,
+            cell,
+            cell_y,
+            nodata,
+            epsg,
+            z,
+        } = spec;
+        assert_eq!(z.len(), cols * rows, "one elevation per sample");
+        let cell_y = cell_y.unwrap_or(*cell);
+
+        let mut buf = Vec::new();
+        // Header: byte order, magic 42, offset to IFD (filled in at the end).
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // IFD offset placeholder
+
+        // The sample strip, in the file's NORTH-first row order: source row
+        // j (south-up) is file row `rows - 1 - j`, mirroring the `.asc` flip.
+        let strip_off = buf.len() as u32;
+        for fr in 0..*rows {
+            let j = rows - 1 - fr;
+            for i in 0..*cols {
+                buf.extend_from_slice(&z[j * cols + i].to_le_bytes());
+            }
+        }
+        let strip_bytes = (cols * rows * 8) as u32;
+
+        // Out-of-line tag values, each word-aligned.
+        let pad = |buf: &mut Vec<u8>| {
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+        };
+        // ModelPixelScale (33550): [cell, cell_y, 0].
+        pad(&mut buf);
+        let scale_off = buf.len() as u32;
+        for v in [*cell, cell_y, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        // ModelTiepoint (33922): raster (0,0,0) -> geo. A north-up file names
+        // the NORTH-west corner's Y here (origin.y + rows*cell_y), which is
+        // the corner the reader walks `rows` cells down from to find the
+        // south-west origin.
+        pad(&mut buf);
+        let tie_off = buf.len() as u32;
+        let nw_y = origin.y + *rows as f64 * cell_y;
+        for v in [0.0, 0.0, 0.0, origin.x, nw_y, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        // GeoKeyDirectory (34735): header {1,1,0,N} then the EPSG projected-CRS
+        // key {3072, 0, 1, epsg} when one is named.
+        let mut geokeys: Vec<u16> = vec![1, 1, 0, 0];
+        if let Some(code) = epsg {
+            geokeys[3] = 1;
+            geokeys.extend_from_slice(&[3072, 0, 1, *code]);
+        }
+        pad(&mut buf);
+        let geokey_off = buf.len() as u32;
+        for k in &geokeys {
+            buf.extend_from_slice(&k.to_le_bytes());
+        }
+        // GDAL_NODATA (42113): the sentinel as ASCII, NUL-terminated.
+        let nodata_ascii = nodata.map(|v| format!("{v}\0"));
+        let mut nodata_off_count = None;
+        if let Some(text) = &nodata_ascii {
+            pad(&mut buf);
+            let off = buf.len() as u32;
+            buf.extend_from_slice(text.as_bytes());
+            nodata_off_count = Some((off, text.len() as u32));
+        }
+
+        // The IFD. Entries are written in ascending tag order (TIFF wants
+        // sorted tags); the count goes in the header word, then the entries,
+        // then the next-IFD offset (0 = none).
+        let ifd_off = buf.len() as u32;
+        let mut entries: Vec<Entry> = vec![
+            Entry::long(256, *cols as u32), // ImageWidth
+            Entry::long(257, *rows as u32), // ImageLength
+            Entry::short(258, 64),          // BitsPerSample
+            Entry::short(259, 1),           // Compression: none
+            Entry::short(262, 1),           // Photometric: BlackIsZero
+            Entry::long(273, strip_off),    // StripOffsets
+            Entry::short(277, 1),           // SamplesPerPixel
+            Entry::long(278, *rows as u32), // RowsPerStrip
+            Entry::long(279, strip_bytes),  // StripByteCounts
+            // SampleFormat: 3 = IEEE floating point.
+            Entry::short(339, 3),
+            Entry::rational_offset(33550, 12, 3, scale_off), // ModelPixelScale (DOUBLE)
+            Entry::rational_offset(33922, 12, 6, tie_off),   // ModelTiepoint (DOUBLE)
+            Entry::rational_offset(34735, 3, geokeys.len() as u32, geokey_off), // GeoKeyDirectory (SHORT)
+        ];
+        if let Some((off, count)) = nodata_off_count {
+            let mut e = Entry::ascii(42113, off);
+            e.count = count;
+            entries.push(e);
+        }
+        entries.sort_by_key(|e| e.tag);
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for e in &entries {
+            buf.extend_from_slice(&e.tag.to_le_bytes());
+            buf.extend_from_slice(&e.typ.to_le_bytes());
+            buf.extend_from_slice(&e.count.to_le_bytes());
+            buf.extend_from_slice(&e.slot);
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD: none
+
+        // Patch the header's IFD offset.
+        buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
+        buf
+    }
+
+    /// The reference DEM as a GeoTIFF: the COASTAL tile's own numbers — 4 × 3
+    /// at 3 m from (658000, 6582000), nodata -9999 over the west water, and
+    /// the same twelve elevations — so the two backends read the SAME ground
+    /// and the cross-format test asserts one grid.
+    fn coastal_geotiff() -> Vec<u8> {
+        // Source row order (south-west first), mirroring COASTAL's parsed grid.
+        // North row: 12.0 12.5 13.0 13.5; middle: hole 12.2 12.8 13.2;
+        // south: hole hole 12.4 12.9.
+        let hole = -9999.0;
+        geotiff_fixture(&TiffSpec {
+            cols: 4,
+            rows: 3,
+            origin: DVec2::new(658000.0, 6582000.0),
+            cell: 3.0,
+            cell_y: None,
+            nodata: Some(hole),
+            epsg: Some(3011), // SWEREF99 18 00
+            z: vec![
+                hole, hole, 12.4, 12.9, // south row (source row 0)
+                hole, 12.2, 12.8, 13.2, // middle
+                12.0, 12.5, 13.0, 13.5, // north row
+            ],
+        })
+    }
+
+    #[test]
+    fn the_door_sniffs_a_tiff_and_routes_it_to_the_geotiff_backend() {
+        // The format detection is the door's one job: a TIFF magic routes to
+        // the GeoTIFF arm, and the `.asc` reader never sees it.
+        let grid =
+            import_dem(&coastal_geotiff(), &DemQuery::default()).expect("a readable GeoTIFF");
+        assert_eq!(grid.dimensions(), (4, 3));
+        assert_eq!(grid.header().origin(), DVec2::new(658000.0, 6582000.0));
+        assert_eq!(grid.header().cell_size(), 3.0);
+    }
+
+    #[test]
+    fn geotiff_and_asc_read_the_same_ground() {
+        // The cross-format invariant: the SAME tile as `.asc` and as GeoTIFF
+        // yields the same elevations, cell for cell, holes included.
+        let tiff = import_dem(&coastal_geotiff(), &DemQuery::default()).expect("tiff");
+        let asc = parse(COASTAL);
+        assert_eq!(tiff.dimensions(), asc.dimensions());
+        for j in 0..3 {
+            for i in 0..4 {
+                assert_eq!(
+                    tiff.elevation(i, j),
+                    asc.elevation(i, j),
+                    "cell ({i}, {j}) disagrees across formats"
+                );
+            }
+        }
+        assert_eq!(tiff.nodata_count(), asc.nodata_count());
+        assert_eq!(tiff.header().nodata_value(), Some(-9999.0));
+    }
+
+    #[test]
+    fn geotiff_nodata_cells_are_holes_and_round_trip_the_policy() {
+        // The nodata-tagged cell round-trips the fill policy exactly as the
+        // `.asc` water does: holes are `None` through the read, and the
+        // declared fill resolves them at the kernel boundary.
+        let grid = import_dem(&coastal_geotiff(), &DemQuery::default()).expect("tiff");
+        assert_eq!(grid.nodata_count(), 3);
+        assert_eq!(grid.elevation(0, 1), None, "open water stays a hole");
+        let surface = grid
+            .into_heightfield(DVec2::ZERO, NodataFill::Constant(0.0))
+            .expect("a declared fill");
+        assert_eq!(surface.elevations()[0], 0.0, "filled at sea level, by name");
+    }
+
+    #[test]
+    fn geotiff_window_and_stride_keep_the_streamed_discipline() {
+        // The window+stride reduction runs DURING the scan off the decoded
+        // pixel window, never materialising the county: the same arithmetic
+        // the `.asc` scan uses, asserted against the known tile.
+        let site = DVec2::new(658000.0, 6582000.0);
+        let window = Some((site, site + DVec2::splat(6.0)));
+        let full = import_dem(
+            &coastal_geotiff(),
+            &DemQuery {
+                window,
+                stride: None,
+            },
+        )
+        .expect("windowed");
+        assert_eq!(full.dimensions(), (2, 2));
+        assert_eq!(full.header().origin(), site);
+        // Stride 2 over the whole 4×3 tile: ⌈4/2⌉×⌈3/2⌉ = 2×2 kept blocks,
+        // each the block average (holes skipped) — the decimation filter, not
+        // a resample.
+        let dec = import_dem(
+            &coastal_geotiff(),
+            &DemQuery {
+                window: None,
+                stride: Some(2),
+            },
+        )
+        .expect("decimated");
+        assert_eq!(dec.dimensions(), (2, 2));
+        assert_eq!(dec.header().cell_size(), 6.0);
+        // South-west block: source cells (0..2, 0..2) = {hole, hole, hole,
+        // 12.2} → 12.2. South-east: (2..4, 0..2) = {12.4, 12.9, 12.8, 13.2}
+        // → 12.825.
+        assert_eq!(dec.elevation(0, 0), Some(12.2));
+        assert_eq!(dec.elevation(1, 0), Some(12.825));
+        // North-west partial block (rows 2..3 only, one source row): {12.0,
+        // 12.5} → 12.25 — the far-edge partial keeps its smaller average.
+        assert_eq!(dec.elevation(0, 1), Some(12.25));
+        assert_eq!(dec.elevation(1, 1), Some(13.25));
+    }
+
+    #[test]
+    fn geotiff_crs_hint_comes_from_the_geotiff_epsg_key() {
+        // The one fact GeoTIFF carries that `.asc` never does: the GeoKeys'
+        // EPSG code, as the canonical `EPSG:nnnn` spelling `ProjectedCrs` and
+        // the document's `Crs=` option already parse — so TOOL-143's guard
+        // meets the file where the document already is. No EPSG is `None`.
+        let grid = import_dem(&coastal_geotiff(), &DemQuery::default()).expect("tiff");
+        assert_eq!(grid.header().crs_hint(), Some("EPSG:3011"));
+        // Rebuild without the EPSG key: same grid, no hint — the guard's
+        // `Undeclared` arm, never a guessed name.
+        let bare = geotiff_fixture(&TiffSpec {
+            cols: 4,
+            rows: 3,
+            origin: DVec2::new(658000.0, 6582000.0),
+            cell: 3.0,
+            cell_y: None,
+            nodata: Some(-9999.0),
+            epsg: None,
+            z: vec![
+                -9999.0, -9999.0, 12.4, 12.9, -9999.0, 12.2, 12.8, 13.2, 12.0, 12.5, 13.0, 13.5,
+            ],
+        });
+        let grid = import_dem(&bare, &DemQuery::default()).expect("tiff without epsg");
+        assert_eq!(grid.header().crs_hint(), None);
+    }
+
+    #[test]
+    fn geotiff_convention_refusals_are_typed_and_in_words() {
+        // A non-square cell refuses rather than pick one axis and silently
+        // resample the other — the `UnsupportedCell` arm, shared with the
+        // `.asc` reader's non-positive-cellsize refusal.
+        let nonsquare = geotiff_fixture(&TiffSpec {
+            cols: 2,
+            rows: 2,
+            origin: DVec2::ZERO,
+            cell: 1.0,
+            cell_y: Some(2.0), // pixel_width 1 ≠ |pixel_height| 2
+            nodata: None,
+            epsg: None,
+            z: vec![1.0, 2.0, 3.0, 4.0],
+        });
+        assert!(matches!(
+            import_dem(&nonsquare, &DemQuery::default()),
+            Err(DemImportError::UnsupportedCell { .. })
+        ));
+
+        // A non-finite sample refuses typed, in words — never a poisoned
+        // average downstream. The strip's first sample is at byte offset 8.
+        let mut nan = geotiff_fixture(&TiffSpec {
+            cols: 2,
+            rows: 2,
+            origin: DVec2::ZERO,
+            cell: 1.0,
+            cell_y: None,
+            nodata: None,
+            epsg: None,
+            z: vec![1.0, 2.0, 3.0, 4.0],
+        });
+        nan[8..16].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(matches!(
+            import_dem(&nan, &DemQuery::default()),
+            Err(DemImportError::GeoTiffRead { .. })
+        ));
     }
 }

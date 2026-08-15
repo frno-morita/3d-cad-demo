@@ -1,4 +1,4 @@
-### TOOL-151 -- GeoTIFF DEM backend behind import_dem's reserved door, per D89: adopt geotiff-reader once its D22 quarantine has lapsed AND a second use for a TIFF reader exists (or a TIFF-only delivery with no .asc path shows up); fill DemGrid through the same struct and set crs_hint from GeoKeys
+### TOOL-151 -- GeoTIFF DEM backend behind import_dem's reserved door, per D89: adopt geotiff-reader once its D22 quarantine has lapsed AND a second use for a TIFF reader exists (or a TIFF-only delivery with no .asc path shows up); fill DemGrid through the same struct and set crs_hint from GeoKeys ... done 2026-08-15
 
 Filed by eval on 2026-08-14 via `task.sh file` (TOOL-98), as TOOL-139's
 phase-two follow-up: the decision (D89, PLAN.md) is DEFER, so this row holds
