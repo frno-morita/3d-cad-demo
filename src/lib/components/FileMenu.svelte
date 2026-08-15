@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Dialog, Popover, RadioGroup } from "bits-ui";
+  import { Popover, RadioGroup } from "bits-ui";
   import FileDown from "@lucide/svelte/icons/file-down";
   import FileInput from "@lucide/svelte/icons/file-input";
   import FilePlus from "@lucide/svelte/icons/file-plus";
@@ -11,6 +11,7 @@
 
   import { aurora, MODEL_EXPORTS, type DxfOptions } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
+  import * as Dialog from "$lib/components/ui/dialog";
   import { Label } from "$lib/components/ui/label";
 
   // New / Open / Save / Save As, as four buttons rather than a dropdown.
@@ -26,24 +27,26 @@
   // **Corrected by `F5b`, 2026-08-09:** this comment used to say that adding a
   // dropdown "means fetching a package, which D22 does not allow". It does not.
   // `bits-ui` is already a pinned devDependency and its installed tree carries
-  // `dropdown-menu`, `dialog`, `select` and `popover` primitives — what is
-  // missing is the styled wrapper over one, which is ordinary chrome work with
-  // no install. Left uncorrected the sentence decides UI shape twice over on a
-  // false premise (`F4b`'s three buttons, and the paragraph below).
+  // `dropdown-menu`, `dialog`, `select` and `popover` primitives — the styled
+  // wrapper over one is ordinary chrome work with no install (the dialog got
+  // its own under `components/ui/dialog/` in `TOOL-219`). Left uncorrected the
+  // sentence decides UI shape twice over on a false premise (`F4b`'s three
+  // buttons, and the paragraph below).
   //
   // Export is five more buttons (`F4b`, DXF from `F5b`, IFC from `F6b`), for
-  // the same reason and with one extra: the alternative to a submenu is a
-  // dialog asking which format, and there is no dialog component here either.
-  // Narrow buttons under one icon say the same thing in one click instead of
-  // two. They are labelled by format rather than "Export…" because the format
-  // is the whole of the decision — the receiving tool has already named it.
+  // the same reason: the alternative to a submenu is a dialog asking which
+  // format, and a format picker adds a click to every export instead of the
+  // one that wants something. Narrow buttons under one icon say the same
+  // thing in one click instead of two. They are labelled by format rather
+  // than "Export…" because the format is the whole of the decision — the
+  // receiving tool has already named it.
   //
   // DXF is the one export that asks something (`TOOL-210`): its two options
   // (which fact names a layer, local or site coordinates) are arguments the
   // core takes, so the button opens the dialog below instead of a picker, and
-  // `state.svelte.ts` holds the confirmed set. The dialog is composed here
-  // rather than under `components/ui/` — the styled wrapper is TOOL-219's
-  // row, and it swaps in without touching what the dialog *does*.
+  // `state.svelte.ts` holds the confirmed set. The dialog's chrome is
+  // `components/ui/dialog/` (`TOOL-219`); its content is composed here,
+  // because what the dialog *does* is this row's, not the wrapper's.
   //
   // IFC (`F6b`) does not join that wait: its writer takes no options at all,
   // and the one value it needs — the document identity its GlobalIds derive
@@ -100,6 +103,12 @@
   // currently have them, re-seeded from the last confirmed set every time the
   // dialog opens — so a cancel changes nothing, and re-opening starts from
   // what was last exported rather than from a cancelled edit.
+  //
+  // The dialog itself is composed from the styled wrapper under
+  // `components/ui/dialog/` (`TOOL-219`): the wrapper owns the overlay,
+  // positioning and chrome classes; what happens inside it — the two radio
+  // groups, the disabled-with-reason site option, the confirm — stays here,
+  // because that is TOOL-210's content, not the wrapper's.
   let dxfDraft = $state<DxfOptions>({ layers: "PerLevel", coordinates: "Local" });
 </script>
 
@@ -309,8 +318,8 @@
     non-null is the open state. Two radio groups, site coordinates disabled
     with the reason shown when the document carries no georeference (the
     mirror re-reads on every document change, so the hint is the truth of
-    this document). Composed from the bits-ui primitives inline, as the file
-    header notes: the styled wrapper is TOOL-219's row.
+    this document). The chrome is `components/ui/dialog/`'s (`TOOL-219`);
+    only the content lives here.
   -->
   <Dialog.Root
     open={aurora.dxfDialog !== null}
@@ -320,12 +329,10 @@
     }}
   >
     <Dialog.Portal>
-      <Dialog.Overlay class="fixed inset-0 z-50 bg-black/50" />
-      <Dialog.Content
-        class="border-border bg-popover text-popover-foreground fixed top-1/2 left-1/2 z-50 w-80 -translate-x-1/2 -translate-y-1/2 rounded-lg border p-4 shadow-lg"
-      >
-        <Dialog.Title class="text-sm font-medium">DXF export options</Dialog.Title>
-        <Dialog.Description class="text-muted-foreground mt-1 text-xs">
+      <Dialog.Overlay />
+      <Dialog.Content>
+        <Dialog.Title>DXF export options</Dialog.Title>
+        <Dialog.Description>
           The plan as a consultant opens it: which fact names a layer, and whose
           coordinates the file is measured in.
         </Dialog.Description>
