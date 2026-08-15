@@ -255,4 +255,19 @@ impl Aurora {
         app.export(|snapshot| persist::export_ifc(snapshot, document).map(String::into_bytes))
             .map_err(js_error)
     }
+
+    /// Whether the open document carries a georeference (`TOOL-210`).
+    ///
+    /// The one question the DXF options dialog cannot answer for itself:
+    /// [`PlanCoordinates::Site`] exports through the georeference and refuses
+    /// without one, so the dialog disables that option *with the reason* rather
+    /// than letting the refusal arrive after the fact — the read exists so the
+    /// refusal becomes unreachable, the way [`documentId`](Aurora::document_id)
+    /// made `NoDocumentIdentity` unreachable. It rides the same paths
+    /// (`SiteLocation`, an undo of one, a load), so the chrome re-reads it with
+    /// every other document mirror rather than tracking it.
+    #[wasm_bindgen(js_name = hasGeoreference)]
+    pub fn has_georeference(&self) -> bool {
+        self.inner.borrow().state.document.is_georeferenced()
+    }
 }

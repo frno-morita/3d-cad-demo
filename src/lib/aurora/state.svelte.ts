@@ -792,12 +792,33 @@ export interface ModelExport {
    * could not write.
    *
    * **Where an export's options are chosen, when it has any.** `exportDxf`
-   * takes two, and they are literals in the row below rather than defaults
-   * taken in Rust — the core deliberately refused to pick them (`F5b`), so an
-   * options dialog, when someone writes one, edits this closure and nothing
-   * across the boundary.
+   * takes two, read from {@link AuroraState.dxfOptions} below rather than
+   * defaulted in Rust — the core deliberately refused to pick them (`F5b`), so
+   * the options dialog edits that field and nothing across the boundary.
    */
   readonly write: (aurora: Aurora) => Uint8Array;
+}
+
+/**
+ * The DXF export's two answers, as the options dialog edits them (`TOOL-210`).
+ *
+ * **The seam the Phase 6 export extensions land in** (`D12`): a per-section
+ * layer split from `TOOL-206`'s persisted sections, and IFC's options when it
+ * grows some, arrive as *fields added here* — adding to a dialog's state is
+ * backwards-compatible where removing is not. Strings, not the boundary's
+ * enums, so the dialog's radio values and this object are the same values with
+ * no mapping table between them; `writeDxf` is the one place they cross.
+ *
+ * Session state, deliberately not persisted: the choice is per-export intent
+ * (whose tool is this file going into?), not a preference about the drawing —
+ * a settings store is its own conversation, and the brief rules one out of
+ * this row.
+ */
+export interface DxfOptions {
+  /** Which fact names a layer: `LayerPolicy.PerLevel` or `.PerClass`. */
+  layers: string;
+  /** Which frame the plan is written in: `PlanCoordinates.Local` or `.Site`. */
+  coordinates: string;
 }
 
 /**
@@ -856,21 +877,39 @@ export const MODEL_EXPORTS: readonly ModelExport[] = [
   {
     label: "DXF",
     title:
-      "Export the plan as DXF R2000: 2D linework in metres, one layer per level, " +
-      "in the document's own coordinates",
+      "Export the plan as DXF R2000: 2D linework in metres, with the layers and " +
+      "coordinate space the options dialog chose",
     // `image/vnd.dxf` is the registered type; a picker filters on it and the
     // download fallback labels the blob with it.
     format: { extension: ".dxf", description: "AutoCAD DXF (R2000)", mime: "image/vnd.dxf" },
-    // The two constants are the whole of the export-options UI, and they are
-    // here rather than in `wasm_api.rs` on purpose: the core takes both as
-    // arguments so that the day this becomes a dialog, the dialog's answers
-    // land in this call and the boundary is untouched. Per level and local are
-    // the core's own defaults — the flat plan needs the storeys apart, and
-    // `PlanCoordinates.Site` is a refusal on a document with no georeference,
-    // which is not a thing to hand somebody who pressed one button.
+    // The options cross as the enums the closure's `aurora` parameter cannot
+    // see: `write` takes only the handle, so the dialog's answers reach the
+    // core through the export door below rather than through this entry.
+    // `F5b` passed two constants here for the same signature reason, which is
+    // why the swap touches nothing across the boundary. Kept the constants
+    // rather than a throw: a call that skips `exportModel` — there is none
+    // today — gets the core's own defaults, not a broken export.
     write: (aurora) => aurora.exportDxf(LayerPolicy.PerLevel, PlanCoordinates.Local),
   },
 ];
+
+/**
+ * The DXF entry's writer, with the options the dialog last confirmed
+ * (`TOOL-210`).
+ *
+ * `MODEL_EXPORTS` is module scope and `write` takes only the core handle, so
+ * the one route from dialog state to the export call is the state object
+ * itself: {@link AuroraState.exportModel} swaps this in for `chosen.write`
+ * when the entry is DXF — the label comparison is the closed roster's own
+ * key, and it cannot collide because the table is closed. The other four
+ * formats take no options, so they pass straight through.
+ */
+function writeDxf(aurora: Aurora, options: DxfOptions): Uint8Array {
+  return aurora.exportDxf(
+    options.layers === "PerClass" ? LayerPolicy.PerClass : LayerPolicy.PerLevel,
+    options.coordinates === "Site" ? PlanCoordinates.Site : PlanCoordinates.Local,
+  );
+}
 
 // ---------------------------------------------------------------------------
 // The import report (`F7a`)
@@ -1135,6 +1174,27 @@ export class AuroraState {
   /** Whether a picker or a write is in flight, so the File buttons can wait. */
   fileBusy = $state(false);
   /**
+   * The DXF export's options as the dialog last confirmed them (`TOOL-210`).
+   *
+   * Session state, per the interface's doc: the choice is per-export intent,
+   * not a preference, so it starts at the core's own defaults on every load
+   * rather than being remembered in storage. Written only by
+   * {@link AuroraState.confirmDxfOptions}; read by {@link writeDxf} at the
+   * export itself.
+   */
+  dxfOptions = $state<DxfOptions>({ layers: "PerLevel", coordinates: "Local" });
+  /**
+   * The export waiting on its options dialog, or `null` when none is
+   * (`TOOL-210`).
+   *
+   * The dialog's whole choreography in one field: non-null opens it (DXF is
+   * the only format that sets it, so the entry is the one being asked about),
+   * confirm writes the answers to `dxfOptions` and re-enters `exportModel`,
+   * cancel clears it and nothing is written — the destination picker has not
+   * run yet, so abandoning the dialog abandons nothing.
+   */
+  dxfDialog = $state<ModelExport | null>(null);
+  /**
    * The recovery question boot is waiting on, or `null` outside that moment.
    *
    * Non-null exactly while `#recoverFromStore` awaits an answer, which is
@@ -1191,6 +1251,18 @@ export class AuroraState {
    * than each crossing the boundary for it.
    */
   head = $state<DocumentHead | undefined>(undefined);
+  /**
+   * Whether the open document carries a georeference (`TOOL-210`).
+   *
+   * A mirror of the boundary's `hasGeoreference()`, pulled from
+   * `#afterDocumentChange` beside the header's read and for its reason:
+   * `SiteLocation` and its `Clear` set or lift one, an undo walks either back,
+   * and a load replaces it, and none of those tells the chrome. The DXF options
+   * dialog reads it to disable the site-coordinates choice *with the reason
+   * shown* — so the `NotGeoreferenced` refusal the export would throw is one
+   * the chrome makes unreachable rather than one it reports after the fact.
+   */
+  georeferenced = $state(false);
 
   #aurora: Aurora | null = null;
   #files = new DocumentFiles();
@@ -2164,6 +2236,15 @@ export class AuroraState {
    * nobody notices.
    */
   async exportModel(chosen: ModelExport): Promise<void> {
+    // The options dialog goes first, before the busy flag and before the
+    // picker (`TOOL-210`): DXF is the one format whose writer takes answers,
+    // and asking after the destination is chosen would strand a cancelled
+    // dialog with a file already picked. The label is the closed roster's own
+    // key — see `writeDxf`.
+    if (chosen.label === "DXF" && this.dxfDialog === null) {
+      this.dxfDialog = chosen;
+      return;
+    }
     await this.#whileBusy(`Could not export ${chosen.label}`, async () => {
       const aurora = this.#aurora;
       if (aurora === null) return;
@@ -2172,8 +2253,32 @@ export class AuroraState {
         chosen.format,
       );
       if (destination === null) return;
-      await destination.write(copyOf(chosen.write(aurora)));
+      const write =
+        chosen.label === "DXF" ? (a: Aurora) => writeDxf(a, this.dxfOptions) : chosen.write;
+      await destination.write(copyOf(write(aurora)));
     });
+  }
+
+  /**
+   * The options dialog's Export button (`TOOL-210`): keep the answers and run
+   * the export the dialog was opened for.
+   *
+   * The answers are copied out of the dialog's draft rather than bound
+   * straight into `dxfOptions`, so a cancel leaves the *previous* confirmed
+   * set standing — the dialog edits its own draft, and this is the one write
+   * of the shared field.
+   */
+  async confirmDxfOptions(options: DxfOptions): Promise<void> {
+    const chosen = this.dxfDialog;
+    if (chosen === null) return;
+    this.dxfOptions = { ...options };
+    this.dxfDialog = null;
+    await this.exportModel(chosen);
+  }
+
+  /** The options dialog's Cancel: nothing chosen, nothing exported. */
+  cancelDxfOptions(): void {
+    this.dxfDialog = null;
   }
 
   /**
@@ -2846,6 +2951,10 @@ export class AuroraState {
     // it, a load replaces it, and the lineage banner reads it — so it is a
     // mirror re-read here, not a value each caller sets.
     this.head = this.#aurora?.documentHead();
+    // And the georeference with it (`TOOL-210`): `SiteLocation` sets or clears
+    // one and a load replaces it, so the DXF dialog's site-coordinates answer
+    // re-reads it on the same paths rather than holding a guess.
+    this.georeferenced = this.#aurora?.hasGeoreference() ?? false;
     this.refreshPrompt();
   }
 

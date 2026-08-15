@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Popover } from "bits-ui";
+  import { Dialog, Popover, RadioGroup } from "bits-ui";
   import FileDown from "@lucide/svelte/icons/file-down";
   import FileInput from "@lucide/svelte/icons/file-input";
   import FilePlus from "@lucide/svelte/icons/file-plus";
@@ -9,8 +9,9 @@
   import Save from "@lucide/svelte/icons/save";
   import Share from "@lucide/svelte/icons/share";
 
-  import { aurora, MODEL_EXPORTS } from "$lib/aurora/state.svelte";
+  import { aurora, MODEL_EXPORTS, type DxfOptions } from "$lib/aurora/state.svelte";
   import { Button } from "$lib/components/ui/button";
+  import { Label } from "$lib/components/ui/label";
 
   // New / Open / Save / Save As, as four buttons rather than a dropdown.
   //
@@ -37,11 +38,12 @@
   // two. They are labelled by format rather than "Export…" because the format
   // is the whole of the decision — the receiving tool has already named it.
   //
-  // The absent dialog is why DXF exports on its defaults: its two options
+  // DXF is the one export that asks something (`TOOL-210`): its two options
   // (which fact names a layer, local or site coordinates) are arguments the
-  // core takes and `state.svelte.ts` fills in, so a real options dialog goes in
-  // front of this button without anything below the chrome changing. Per class
-  // and site coordinates are therefore not reachable from the UI yet.
+  // core takes, so the button opens the dialog below instead of a picker, and
+  // `state.svelte.ts` holds the confirmed set. The dialog is composed here
+  // rather than under `components/ui/` — the styled wrapper is TOOL-219's
+  // row, and it swaps in without touching what the dialog *does*.
   //
   // IFC (`F6b`) does not join that wait: its writer takes no options at all,
   // and the one value it needs — the document identity its GlobalIds derive
@@ -93,6 +95,12 @@
   function when(ms: number): string {
     return ms > 0 ? new Date(ms).toLocaleString() : "time unknown";
   }
+
+  // The DXF options dialog's draft (`TOOL-210`): the answers as the radios
+  // currently have them, re-seeded from the last confirmed set every time the
+  // dialog opens — so a cancel changes nothing, and re-opening starts from
+  // what was last exported rather than from a cancelled edit.
+  let dxfDraft = $state<DxfOptions>({ layers: "PerLevel", coordinates: "Local" });
 </script>
 
 <div class="flex min-w-0 items-center gap-1">
@@ -294,6 +302,108 @@
   >
     {label}{aurora.modified && aurora.viewingRevision === null ? " •" : ""}
   </span>
+
+  <!--
+    The DXF options dialog (`TOOL-210`). `aurora.dxfDialog` holds the entry
+    waiting on it — DXF is the only format that sets the field, so its
+    non-null is the open state. Two radio groups, site coordinates disabled
+    with the reason shown when the document carries no georeference (the
+    mirror re-reads on every document change, so the hint is the truth of
+    this document). Composed from the bits-ui primitives inline, as the file
+    header notes: the styled wrapper is TOOL-219's row.
+  -->
+  <Dialog.Root
+    open={aurora.dxfDialog !== null}
+    onOpenChange={(open) => {
+      if (open) dxfDraft = { ...aurora.dxfOptions };
+      else aurora.cancelDxfOptions();
+    }}
+  >
+    <Dialog.Portal>
+      <Dialog.Overlay class="fixed inset-0 z-50 bg-black/50" />
+      <Dialog.Content
+        class="border-border bg-popover text-popover-foreground fixed top-1/2 left-1/2 z-50 w-80 -translate-x-1/2 -translate-y-1/2 rounded-lg border p-4 shadow-lg"
+      >
+        <Dialog.Title class="text-sm font-medium">DXF export options</Dialog.Title>
+        <Dialog.Description class="text-muted-foreground mt-1 text-xs">
+          The plan as a consultant opens it: which fact names a layer, and whose
+          coordinates the file is measured in.
+        </Dialog.Description>
+
+        <div class="mt-3 flex flex-col gap-1.5">
+          <Label class="text-xs font-medium">Layers</Label>
+          <RadioGroup.Root bind:value={dxfDraft.layers} class="flex flex-col gap-1">
+            <div class="flex items-center gap-2">
+              <RadioGroup.Item
+                value="PerLevel"
+                id="dxf-layers-level"
+                class="border-border data-[state=checked]:border-primary data-[state=checked]:bg-primary/10 size-3.5 rounded-full border"
+              />
+              <Label for="dxf-layers-level" class="text-xs font-normal"
+                >One layer per level</Label
+              >
+            </div>
+            <div class="flex items-center gap-2">
+              <RadioGroup.Item
+                value="PerClass"
+                id="dxf-layers-class"
+                class="border-border data-[state=checked]:border-primary data-[state=checked]:bg-primary/10 size-3.5 rounded-full border"
+              />
+              <Label for="dxf-layers-class" class="text-xs font-normal"
+                >One layer per element class</Label
+              >
+            </div>
+          </RadioGroup.Root>
+        </div>
+
+        <div class="mt-3 flex flex-col gap-1.5">
+          <Label class="text-xs font-medium">Coordinates</Label>
+          <RadioGroup.Root bind:value={dxfDraft.coordinates} class="flex flex-col gap-1">
+            <div class="flex items-center gap-2">
+              <RadioGroup.Item
+                value="Local"
+                id="dxf-coords-local"
+                class="border-border data-[state=checked]:border-primary data-[state=checked]:bg-primary/10 size-3.5 rounded-full border"
+              />
+              <Label for="dxf-coords-local" class="text-xs font-normal"
+                >Local — metres from the document origin</Label
+              >
+            </div>
+            <div class="flex items-center gap-2">
+              <RadioGroup.Item
+                value="Site"
+                id="dxf-coords-site"
+                disabled={!aurora.georeferenced}
+                class="border-border data-[state=checked]:border-primary data-[state=checked]:bg-primary/10 size-3.5 rounded-full border disabled:opacity-50"
+              />
+              <Label
+                for="dxf-coords-site"
+                class="text-xs font-normal {!aurora.georeferenced
+                  ? 'text-muted-foreground'
+                  : ''}"
+              >
+                Site — projected through the georeference
+                {#if !aurora.georeferenced}
+                  <span class="text-muted-foreground block"
+                    >No georeference set — place the site first</span
+                  >
+                {/if}
+              </Label>
+            </div>
+          </RadioGroup.Root>
+        </div>
+
+        <div class="mt-4 flex justify-end gap-2">
+          <Button variant="ghost" size="sm" onclick={() => aurora.cancelDxfOptions()}>
+            Cancel
+          </Button>
+          <Button size="sm" onclick={() => void aurora.confirmDxfOptions(dxfDraft)}>
+            Export
+          </Button>
+        </div>
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>
 
   {#if aurora.viewingRevision !== null}
     <!--
