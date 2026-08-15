@@ -339,6 +339,8 @@ pub(super) const fn class_keyword(class: ElementClass) -> &'static str {
         ElementClass::Opening => "Opening",
         ElementClass::Space => "Space",
         ElementClass::Site => "Site",
+        ElementClass::Door => "Door",
+        ElementClass::Window => "Window",
         ElementClass::Generic => "Generic",
     }
 }
@@ -561,6 +563,19 @@ pub fn mint_extrusion(
             undo_mint(workspace, id, solid);
             return Err(error);
         }
+    } else if class.can_fill_opening() {
+        // The door/window contract's other half (task `TOOL-216`): the element
+        // the user minted fills the opening it overlaps. The opening is
+        // already cut — `Door`/`Window` mint the void first and the filling
+        // second (see [`fill_opening`]'s note for the ordering) — so there is
+        // no host cut to compose here, only the opening to find and the
+        // filling's own solid to seat. Every refusal takes the mint back
+        // whole, as the voiding branch's does: no half-filling element.
+        let result = fill_opening(workspace, id, solid);
+        if let Err(error) = result {
+            undo_mint(workspace, id, solid);
+            return Err(error);
+        }
     }
     Ok(id)
 }
@@ -777,6 +792,176 @@ fn cut_host(
 fn undo_mint(workspace: &mut Workspace<'_>, opening: ElementId, opening_solid: SolidId) {
     workspace.state.document.remove_element(opening);
     workspace.state.topology.remove_solid(opening_solid);
+}
+
+/// Seat the door or window `mint_extrusion` just minted into the opening it
+/// overlaps (task `TOOL-216`), in the only order that leaves nothing
+/// half-done:
+///
+/// 1. the element's own sweep — the rectangular block the mint built — is
+///    replaced by the **opening's void solid**, so the filling element is
+///    exactly the hole it fills rather than a block beside it (a solid no
+///    element names any more is `0.4e`'s mark-and-sweep removal, the same
+///    rule the mint applies to its own defect solid);
+/// 2. the filling element is put on the opening's own level, so the pair
+///    reads one storey — the mint's elevation rule placed the filling on the
+///    level its own underside measures, which is the opening's, so this is
+///    declaring the fact rather than overriding it;
+/// 3. [`Document::fill`] links the two — infallible here (`debug_assert!`ed):
+///    the opening the probe found is a live void filled by nothing yet, so
+///    every check `fill` re-asks was answered before it was chosen.
+///
+/// **The opening is already cut before the filling exists.** `Door`/`Window`
+/// mint the void first and the filling second, so the opening's host is cut
+/// and re-seated while the filling's mint is still its own — a refused fill
+/// undoes the filling alone and leaves the hosted opening exactly as the
+/// first mint made it, which is the honest state: the hole is real whether
+/// or not what closes it could be named. That ordering is also why the
+/// filling keeps the void's solid rather than cutting anything itself —
+/// there is no host left to subtract from, and re-cutting would subtract the
+/// same prism twice.
+///
+/// **D12 — the solid this seats is the authored placeholder the brief
+/// scopes.** The parametric layer's door — leaf, frame, swing, hardware — is
+/// Phase 7's `Derived` element with its own recipe, and the opening's solid
+/// is the honest stand-in until then: it is exactly the hole, it moves with
+/// the re-cut when the opening moves, and it exports as the visible door a
+/// massing exchange already understands. Naming the swap now is what keeps
+/// it additive: nothing here guesses at a leaf thickness the parametric row
+/// will own.
+fn fill_opening(
+    workspace: &mut Workspace<'_>,
+    filling: ElementId,
+    filling_solid: SolidId,
+) -> Result<(), ToolError> {
+    let opening = {
+        // The shared borrow ends with this block, before anything is written —
+        // `choose_opening`'s own note says why the probe's family differs from
+        // `choose_host`'s, and the borrow discipline is the voiding branch's.
+        let document = &workspace.state.document;
+        let topology = &workspace.state.topology;
+        let tol = workspace.tol;
+        choose_opening(document, topology, tol, filling, filling_solid)
+    }?;
+    let (opening_solid, opening_level) = {
+        let element = workspace
+            .state
+            .document
+            .element(opening)
+            .expect("choose_opening returned a live element");
+        (
+            element
+                .solid()
+                .expect("choose_opening measured a solid behind the opening"),
+            element.level(),
+        )
+    };
+    let swapped = workspace
+        .state
+        .document
+        .element_mut(filling)
+        .is_some_and(|element| element.set_solid(Some(opening_solid)).is_ok());
+    debug_assert!(
+        swapped,
+        "the filling is live and Authored: mint_extrusion minted it this call"
+    );
+    workspace.state.topology.remove_solid(filling_solid);
+    workspace
+        .state
+        .document
+        .assign_level(filling, opening_level);
+    let linked = workspace.state.document.fill(opening, filling).is_ok();
+    debug_assert!(
+        linked,
+        "choose_opening asked the class and count rules, and the filling is new this call"
+    );
+    Ok(())
+}
+
+/// Choose the one opening `filling` fills, out of every void its solid
+/// overlaps — [`choose_host`]'s shape read from the other side of the
+/// door/window contract, with the same refusal sentences: **zero** overlapping
+/// openings is "the element missed the hole" ([`ToolError::NoHost`]), **two or
+/// more** is a question `RelationKind::Fills`'s one-filling cardinality says
+/// has no defined answer ([`ToolError::ManyHosts`]). The candidates' names are
+/// what a user acts on in both refusals, so the sentences the mint already
+/// owns are the ones reused — there is no opening-specific wording a user
+/// would read differently.
+///
+/// The class rule is asked through [`ElementClass::is_void`] — the predicate
+/// `Document::fill` re-asks at link time — so a non-void overlap (a second
+/// door beside the first) is never measured, and neither is the filling
+/// element itself, which cannot be an opening.
+///
+/// **The probe is a vertex read, not `Probe::overlaps`, and the difference
+/// is the whole case.** A door and its opening are the *same* prism, so the
+/// strict shell-containment `Probe::overlaps` asks finds nothing: every
+/// witness of each lies on the other's boundary, which reads as not inside
+/// (that is what lets a window driven flush with a wall face find its
+/// *host* from the wall's side instead). What names the pair here is the
+/// void being **covered** — every corner of the void inside the filling's
+/// bounds, within the working tolerance — which is exactly the state "this
+/// door closes this hole" is, and which a door merely *beside* the opening
+/// fails on the void's far corners. The bounds are the probe because the
+/// solids the mint seats are the void's own rectangular prism, so a corner
+/// inside the filling's bounds is on or inside the filling's solid.
+fn choose_opening(
+    document: &Document,
+    topology: &Topology,
+    tol: crate::kernel::tol::Tolerance,
+    filling: ElementId,
+    filling_solid: SolidId,
+) -> Result<ElementId, ToolError> {
+    let mut openings: Vec<(ElementId, String)> = Vec::new();
+    let Some(filling_probe) = Probe::of(topology, filling_solid, tol) else {
+        // Unreachable for the reason `choose_host` names: the mint built and
+        // validated this solid one call ago.
+        return Err(ToolError::NoHost {
+            candidates: Vec::new(),
+        });
+    };
+    let (fill_min, fill_max) = filling_probe.bounds;
+    let band = tol.linear();
+    for (id, element) in document.elements() {
+        if id == filling || !element.class().is_void() {
+            continue;
+        }
+        // An opening already filled has its one door: `Fills`'s cardinality
+        // admits no second, so it is not a candidate — asking the count here
+        // keeps a second door drawn across an already-fitted opening a
+        // `NoHost` ("no unfilled opening here") rather than a `ManyHosts`
+        // ambiguity the relation's own bound already answered.
+        if document.filling_of(id).is_some() {
+            continue;
+        }
+        let Some(candidate) = element
+            .solid()
+            .and_then(|solid| Probe::of(topology, solid, tol))
+        else {
+            continue;
+        };
+        // Every corner of the void inside the filling's bounds, within the
+        // working tolerance: the void covered by what closes it. The
+        // witness list holds the loop vertices and edge midpoints — the
+        // corners are the first of each pair — and a prism's bounds carry
+        // them all, so the read is exact for the solids the mint seats.
+        let covered = candidate.witnesses.iter().all(|p| {
+            p.cmpge(fill_min - DVec3::splat(band)).all()
+                && p.cmple(fill_max + DVec3::splat(band)).all()
+        });
+        if covered {
+            openings.push((id, element.name().unwrap_or("<unnamed>").to_string()));
+        }
+    }
+    match openings.len() {
+        0 => Err(ToolError::NoHost {
+            candidates: Vec::new(),
+        }),
+        1 => Ok(openings[0].0),
+        _ => Err(ToolError::ManyHosts {
+            candidates: openings.into_iter().map(|(_, name)| name).collect(),
+        }),
+    }
 }
 
 /// The lowest point the swept solid will occupy: the footprint's lowest corner,
@@ -1664,5 +1849,108 @@ mod tests {
             validate_solid(&bench.state.topology, host_solid, &bench.tol()).is_empty(),
             "the twice-cut host still validates"
         );
+    }
+
+    // -- the filling mint (IFC `IfcRelFillsElement`, task `TOOL-216`) --------
+
+    /// A door over the already-cut opening: the same prism, minted as
+    /// `Class=Door` — the shape `Door`/`Window` deliver, the opening's mint
+    /// having run first, so the probe's overlap is the boundary case
+    /// `choose_opening`'s note names.
+    fn door_over_opening(bench: &mut Bench) -> Result<ElementId, ToolError> {
+        let mut options = ElementOptions::default();
+        options.set("Class", Some("Door"));
+        mint_extrusion(
+            &mut bench.workspace(),
+            &opening_prism(2.0, -0.4, 1.0, 1.0, 1.0),
+            1.0,
+            &options,
+        )
+    }
+
+    /// The whole contract, measured: the door fills the opening, the opening
+    /// still voids the wall, the door keeps the void's solid and level, and
+    /// the document validates — what `Door` mints when its two runs land.
+    #[test]
+    fn a_door_minted_over_an_opening_fills_it_and_keeps_the_void() {
+        let mut bench = Bench::default();
+        let wall = wall(&mut bench);
+        let opening = window(&mut bench).expect("the opening hosts");
+        let opening_solid = bench
+            .state
+            .document
+            .element(opening)
+            .unwrap()
+            .solid()
+            .unwrap();
+
+        let door = door_over_opening(&mut bench).expect("the door fills");
+
+        // The filling relation, in both directions — `Document::fill`'s first
+        // non-test caller.
+        assert_eq!(bench.state.document.filling_of(opening), Some(door));
+        assert_eq!(bench.state.document.filled_by(door), Some(opening));
+        // The void is intact, and the host still knows its opening.
+        assert_eq!(bench.state.document.host_of(opening), Some(wall));
+        assert_eq!(bench.state.document.openings_of(wall), &[opening]);
+        // The door carries the void's own solid, not the block it swept: two
+        // solids in the topology (the cut host and the void), not three.
+        assert_eq!(
+            bench.state.document.element(door).unwrap().solid(),
+            Some(opening_solid)
+        );
+        assert_eq!(bench.state.topology.solids().len(), 2);
+        assert_eq!(bench.state.document.validate(), Vec::new());
+    }
+
+    /// A refused fill — a door minted where no opening is — undoes the door
+    /// alone and leaves the hosted opening exactly as its own mint made it:
+    /// the hole is real whether or not what closes it could be named.
+    #[test]
+    fn a_door_minted_over_nothing_is_refused_and_leaves_the_opening() {
+        let mut bench = Bench::default();
+        let wall = wall(&mut bench);
+        let opening = window(&mut bench).expect("the opening hosts");
+        let before = bench.state.clone();
+
+        // A door one and a half metres along the wall, where nothing is cut.
+        let mut options = ElementOptions::default();
+        options.set("Class", Some("Door"));
+        let refused = mint_extrusion(
+            &mut bench.workspace(),
+            &opening_prism(3.5, -0.4, 1.0, 1.0, 1.0),
+            1.0,
+            &options,
+        );
+        assert!(
+            matches!(refused, Err(ToolError::NoHost { .. })),
+            "{refused:?}"
+        );
+
+        // The opening, the host and the cut are exactly as they were.
+        assert_unchanged(&bench, &before);
+        assert_eq!(bench.state.document.filling_of(opening), None);
+        assert_eq!(bench.state.document.host_of(opening), Some(wall));
+    }
+
+    /// A second door over an already-filled opening is refused — the
+    /// relation's one-filling cardinality, read through the probe's
+    /// already-filled exclusion — and the first door keeps its opening.
+    #[test]
+    fn a_second_door_over_a_filled_opening_is_refused() {
+        let mut bench = Bench::default();
+        wall(&mut bench);
+        let opening = window(&mut bench).expect("the opening hosts");
+        let door = door_over_opening(&mut bench).expect("the first door fills");
+        let before = bench.state.clone();
+
+        let refused = door_over_opening(&mut bench);
+        assert!(
+            matches!(refused, Err(ToolError::NoHost { .. })),
+            "{refused:?}"
+        );
+
+        assert_unchanged(&bench, &before);
+        assert_eq!(bench.state.document.filling_of(opening), Some(door));
     }
 }

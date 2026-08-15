@@ -707,7 +707,12 @@ fn take_level(reader: &mut Reader<'_>) -> Result<Level, LoadError> {
 /// The class tag this schema writes. `Site` is v2 (`F9c`): a v1 file has no
 /// tag for it, and the v1 spelling of "a class this format does not know" is
 /// `Generic` — the same answer `take_class` gives a tag past its bound, so
-/// the write and the read agree about what a downgrade means.
+/// the write and the read agree about what a downgrade means. `Door` and
+/// `Window` (task `TOOL-216`) are 9 and 10 at **every** v2+ schema, the
+/// reserved-field answer `7.2` set and the module header records: no file
+/// written before this row can carry a filling element — nothing in the crate
+/// could mint one — so the new tags sit at values no existing file reaches,
+/// and `SchemaVersion::CURRENT` stays at 5.
 const fn class_tag(class: ElementClass, schema: SchemaVersion) -> u8 {
     match class {
         ElementClass::Wall => 0,
@@ -725,21 +730,42 @@ const fn class_tag(class: ElementClass, schema: SchemaVersion) -> u8 {
                 8
             }
         }
+        // A v1 file's read bound is 8, so a Door/Window written at v1 (the
+        // migration-writer's lossy case, `encode`'s own note) decodes as
+        // `Generic` — the tag table's own spelling of "a class this format
+        // does not know", the same downgrade `Site` takes.
+        ElementClass::Door => {
+            if schema.get() < 2 {
+                7
+            } else {
+                9
+            }
+        }
+        ElementClass::Window => {
+            if schema.get() < 2 {
+                7
+            } else {
+                10
+            }
+        }
     }
 }
 
 fn take_class(reader: &mut Reader<'_>, schema: SchemaVersion) -> Result<ElementClass, LoadError> {
     // The bound moved from 8 to 9 with `ElementClass::Site` (task `F9c`,
-    // schema v2): tags 0..=8 are the nine classes, and a tag **past 8**
-    // decodes to `Generic`. That fallback is the pre-existing rule —
+    // schema v2), and widens to 11 with `Door`/`Window` (task `TOOL-216`) at
+    // **no** bump — see `class_tag`'s note. The fallback rule is unchanged:
     // `take_class` never refused an unknown tag, because `Generic` exists
-    // precisely to receive a class a reader does not know — but its meaning
-    // shifted with the bound: a file written by a *later* build carrying a
-    // class this build does not have (tag 9+) reads as `Generic`, which is
-    // the honest answer for "classified as nothing this build knows". A v1
-    // file is read with its own bound, 8 — the tag it wrote means the same
-    // thing either way, but the walk must match the writer's.
-    let bound = if schema < SchemaVersion::new(2) { 8 } else { 9 };
+    // precisely to receive a class a reader does not know — a file written by
+    // a later build carrying a class this build does not have reads as
+    // `Generic`, the honest answer for "classified as nothing this build
+    // knows". A v1 file is read with its own bound, 8: the tag it wrote means
+    // the same thing either way, but the walk must match the writer's.
+    let bound = if schema < SchemaVersion::new(2) {
+        8
+    } else {
+        11
+    };
     Ok(match reader.tag(Part::ElementClass, bound)? {
         0 => ElementClass::Wall,
         1 => ElementClass::Slab,
@@ -749,6 +775,8 @@ fn take_class(reader: &mut Reader<'_>, schema: SchemaVersion) -> Result<ElementC
         5 => ElementClass::Opening,
         6 => ElementClass::Space,
         8 => ElementClass::Site,
+        9 => ElementClass::Door,
+        10 => ElementClass::Window,
         _ => ElementClass::Generic,
     })
 }
@@ -1103,14 +1131,21 @@ fn take_drawn_curve(
 const fn relation_kind_tag(kind: RelationKind) -> u8 {
     match kind {
         RelationKind::Voids => 0,
+        RelationKind::Fills => 1,
     }
 }
 
-/// One kind today, and the tag count is what refuses a second one from a newer
-/// Aurora rather than taking it for `Voids`.
+/// Tag `1` is `Fills` (task `TOOL-216`), spent at **no** schema bump — the
+/// same reserved-field answer `7.2` set for the recipe: no file written before
+/// this row can carry a filling relation — nothing in the crate could mint
+/// one — so the tag sits at a value no existing file reaches. The tag count
+/// stays what refuses a third kind from a newer Aurora rather than taking it
+/// for one of these.
 fn take_relation_kind(reader: &mut Reader<'_>) -> Result<RelationKind, LoadError> {
-    reader.tag(Part::RelationKind, 1)?;
-    Ok(RelationKind::Voids)
+    Ok(match reader.tag(Part::RelationKind, 2)? {
+        0 => RelationKind::Voids,
+        _ => RelationKind::Fills,
+    })
 }
 
 // -- stored named frames (`TOOL-106`) -----------------------------------------
@@ -1643,5 +1678,39 @@ mod tests {
                 extra: 1,
             })
         );
+    }
+
+    /// §4.3.4 for the door/window contract (task `TOOL-216`): the two new
+    /// class tags (9, 10) and the filling relation's tag (1) ride inside the
+    /// v5 layout — the reserved-field answer `7.2` set, which `class_tag`'s
+    /// note states — so the document comes back whole and `SchemaVersion::
+    /// CURRENT` never moved.
+    #[test]
+    fn a_filling_door_and_window_survive_the_round_trip() {
+        let mut document = Document::new();
+        let wall = document.add_element(ElementClass::Wall);
+        let opening = document.add_element(ElementClass::Opening);
+        document.void(wall, opening).expect("legal void");
+        let door = document.add_element(ElementClass::Door);
+        let window_opening = document.add_element(ElementClass::Opening);
+        document
+            .void(wall, window_opening)
+            .expect("a wall holds two voids");
+        let window = document.add_element(ElementClass::Window);
+        document.fill(opening, door).expect("legal fill");
+        document.fill(window_opening, window).expect("legal fill");
+
+        let back = decode(
+            &encode(&document, SchemaVersion::CURRENT).expect("a small document"),
+            SchemaVersion::CURRENT,
+        )
+        .expect("its own bytes");
+        assert_eq!(back, document);
+        // The relations came back as the kinds they were written as, not
+        // degraded to the one kind a v1 file knows.
+        assert_eq!(back.filling_of(opening), Some(door));
+        assert_eq!(back.filling_of(window_opening), Some(window));
+        assert_eq!(back.host_of(opening), Some(wall));
+        assert!(back.validate().is_empty());
     }
 }

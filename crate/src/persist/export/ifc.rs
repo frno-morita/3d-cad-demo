@@ -118,6 +118,7 @@ mod tag {
     pub const CONTAINED_BUILDING: u8 = 14;
     pub const REL_VOIDS: u8 = 15;
     pub const AGG_SITE_ELEMENTS: u8 = 16;
+    pub const REL_FILLS: u8 = 17;
 }
 
 /// Export the whole document as an IFC4 (Reference View) STEP Part 21 text.
@@ -465,6 +466,23 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
             attributes.push(Value::Unset);
             attributes.push(Value::Unset);
             attributes.push(Value::Unset);
+        } else if class == ElementClass::Door || class == ElementClass::Window {
+            // `IfcDoor` / `IfcWindow` (task `TOOL-216`): after the shared
+            // `IfcProduct` eight come OverallHeight, OverallWidth,
+            // PredefinedType, OperationType — and, for the door only,
+            // UserDefinedOperationType (IFC4 Add2 TC1 arities, as the test
+            // table records). Early-design scope, per the brief: no swing
+            // semantics and no psets, so the four stay unset — the door's and
+            // window's Name and class are what the schedule reads today, and
+            // the dimensions the opening already carries are the
+            // follow-on row's to name, not a guess to write here.
+            attributes.push(Value::Unset);
+            attributes.push(Value::Unset);
+            attributes.push(Value::Unset);
+            attributes.push(Value::Unset);
+            if class == ElementClass::Door {
+                attributes.push(Value::Unset);
+            }
         } else {
             // …, PredefinedType.
             attributes.push(Value::Unset);
@@ -543,8 +561,13 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
 
     // Route every exported element into the spatial tree. A hosted opening is
     // deliberately absent: it participates through `IfcRelVoidsElement` below,
-    // which is IFC's own convention for voids. An *unhosted* opening — already
-    // a modelling anomaly — is contained normally rather than orphaned.
+    // which is IFC's own convention for voids. A *hosted filling element* — a
+    // door or window in an exported opening — is absent for the same reason
+    // (task `TOOL-216`): it participates through `IfcRelFillsElement`, and
+    // containing it too would list it twice, once as the hole's content and
+    // once as the storey's. An *unhosted* one — a door or window in no
+    // opening, or in one hidden from the export — is contained normally
+    // rather than orphaned, exactly as an unhosted opening is.
     let mut building_contained = Vec::new();
     let mut site_spaces = Vec::new();
     let mut site_elements = Vec::new();
@@ -553,7 +576,11 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
             && doc
                 .host_of(row.id)
                 .is_some_and(|host| exported.contains_key(&host));
-        if voided {
+        let fills_hosted = row.class.can_fill_opening()
+            && doc
+                .filled_by(row.id)
+                .is_some_and(|opening| exported.contains_key(&opening));
+        if voided || fills_hosted {
             continue;
         }
         // A `Site` element is the site's own ground: it aggregates to the
@@ -658,6 +685,30 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
                         Value::Unset,
                         Value::Id(host),
                         Value::Id(opening),
+                    ],
+                );
+            }
+            // IFC's door/window contract: the `from` is the opening
+            // (`RelatingOpeningElement`) and the `to` the door or window
+            // (`RelatedBuildingElement`) — the relation's own direction,
+            // keyed for GUID stability by the filling element's id, so a
+            // door that re-fills the same opening keeps its GlobalId.
+            RelationKind::Fills => {
+                let (Some(&opening), Some(&filling)) =
+                    (exported.get(&relation.from()), exported.get(&relation.to()))
+                else {
+                    // One end is hidden, as above.
+                    continue;
+                };
+                spf.instance(
+                    "IFCRELFILLSELEMENT",
+                    vec![
+                        Value::text(guids.entity(tag::REL_FILLS, relation.to().entity(), 0)),
+                        Value::Unset,
+                        Value::Unset,
+                        Value::Unset,
+                        Value::Id(opening),
+                        Value::Id(filling),
                     ],
                 );
             }
@@ -1353,10 +1404,13 @@ mod tests {
             ("IFCBEAM", 9),
             ("IFCROOF", 9),
             ("IFCOPENINGELEMENT", 9),
+            ("IFCDOOR", 13),
+            ("IFCWINDOW", 12),
             ("IFCBUILDINGELEMENTPROXY", 9),
             ("IFCRELAGGREGATES", 6),
             ("IFCRELCONTAINEDINSPATIALSTRUCTURE", 6),
             ("IFCRELVOIDSELEMENT", 6),
+            ("IFCRELFILLSELEMENT", 6),
             ("IFCRELDEFINESBYPROPERTIES", 6),
             ("IFCPROPERTYSET", 5),
             ("IFCPROPERTYSINGLEVALUE", 4),
@@ -1402,6 +1456,8 @@ mod tests {
         for entity in [
             "IFCSPACE",
             "IFCOPENINGELEMENT",
+            "IFCDOOR",
+            "IFCRELFILLSELEMENT",
             "IFCMAPCONVERSION",
             "IFCSTYLEDITEM",
             "IFCSURFACESTYLERENDERING",
@@ -1512,7 +1568,10 @@ mod tests {
         element.add_property_set(set);
         snapshot.document.assign_level(wall, Some(first));
 
-        // A hosted opening voiding the wall.
+        // A hosted opening voiding the wall, with a door filling it (task
+        // `TOOL-216`): the filling element shares the void's solid, as the
+        // mint seats it, so the arity sweep exercises `IFCDOOR` and
+        // `IFCRELFILLSELEMENT` on a document shaped the way the tool makes one.
         let opening_solid = test_add_box(&mut snapshot, DVec3::new(11.0, 1.0, 4.0), 1.0, 1.0, 3);
         let opening = snapshot.document.add_element(ElementClass::Opening);
         snapshot
@@ -1523,6 +1582,15 @@ mod tests {
             .expect("authored");
         snapshot.document.assign_level(opening, Some(first));
         snapshot.document.void(wall, opening).expect("legal void");
+        let door = snapshot.document.add_element(ElementClass::Door);
+        snapshot
+            .document
+            .element_mut(door)
+            .expect("live")
+            .set_solid(Some(opening_solid))
+            .expect("authored");
+        snapshot.document.assign_level(door, Some(first));
+        snapshot.document.fill(opening, door).expect("legal fill");
 
         // A space on a level, a level-less space, a level-less proxy.
         let room = snapshot.document.add_element(ElementClass::Space);
@@ -1872,6 +1940,157 @@ mod tests {
         }
     }
 
+    /// The door/window contract whole (task `TOOL-216`): the opening keeps its
+    /// `IFCRELVOIDSELEMENT` against the host, the door relates to the opening
+    /// by `IFCRELFILLSELEMENT`, and neither the opening nor the hosted door is
+    /// contained — containment is unchanged for everything else.
+    #[test]
+    fn a_door_fills_its_opening_which_keeps_its_void_and_neither_is_contained() {
+        let mut snapshot = box_snapshot();
+        let wall = only_element(&snapshot);
+        let opening_solid = test_add_box(&mut snapshot, DVec3::new(0.2, 0.2, 0.0), 0.4, 1.0, 5);
+        let opening = snapshot.document.add_element(ElementClass::Opening);
+        snapshot
+            .document
+            .element_mut(opening)
+            .expect("live")
+            .set_solid(Some(opening_solid))
+            .expect("authored");
+        snapshot.document.void(wall, opening).expect("legal");
+        let door = snapshot.document.add_element(ElementClass::Door);
+        snapshot
+            .document
+            .element_mut(door)
+            .expect("live")
+            .set_solid(Some(opening_solid))
+            .expect("authored");
+        snapshot
+            .document
+            .element_mut(door)
+            .expect("live")
+            .set_name(Some("D1".to_string()));
+        snapshot.document.fill(opening, door).expect("legal");
+
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let wall_id = find(&all, "IFCWALL").id;
+        let opening_id = find(&all, "IFCOPENINGELEMENT").id;
+        let door_id = find(&all, "IFCDOOR").id;
+
+        // The void is intact: the opening still voids the host.
+        let voids = find(&all, "IFCRELVOIDSELEMENT");
+        let attrs = split_top(&voids.attributes);
+        assert_eq!(attrs[4], format!("#{wall_id}"));
+        assert_eq!(attrs[5], format!("#{opening_id}"));
+
+        // The fills relation is present: opening relating, door related, and
+        // the door's Name rides its own entity.
+        let fills = find(&all, "IFCRELFILLSELEMENT");
+        let attrs = split_top(&fills.attributes);
+        assert_eq!(attrs[4], format!("#{opening_id}"));
+        assert_eq!(attrs[5], format!("#{door_id}"));
+        assert_eq!(split_top(&find(&all, "IFCDOOR").attributes)[2], "'D1'");
+
+        // Containment is unchanged: neither the hosted opening nor its hosted
+        // door is contained — each participates through its relation alone.
+        for containment in all
+            .iter()
+            .filter(|i| i.entity == "IFCRELCONTAINEDINSPATIALSTRUCTURE")
+        {
+            let related = split_top(&containment.attributes)[4].clone();
+            for id in [opening_id, door_id] {
+                assert!(
+                    !related.contains(&format!("#{id}")),
+                    "a hosted opening or door is not contained: {text}"
+                );
+            }
+        }
+    }
+
+    /// A window is the other filling class, on exactly the door's rule.
+    #[test]
+    fn a_window_fills_its_opening_and_exports_as_an_ifc_window() {
+        let mut snapshot = box_snapshot();
+        let wall = only_element(&snapshot);
+        let solid = test_add_box(&mut snapshot, DVec3::new(0.2, 0.2, 0.9), 0.4, 1.0, 5);
+        let opening = snapshot.document.add_element(ElementClass::Opening);
+        snapshot
+            .document
+            .element_mut(opening)
+            .expect("live")
+            .set_solid(Some(solid))
+            .expect("authored");
+        snapshot.document.void(wall, opening).expect("legal");
+        let window = snapshot.document.add_element(ElementClass::Window);
+        snapshot
+            .document
+            .element_mut(window)
+            .expect("live")
+            .set_solid(Some(solid))
+            .expect("authored");
+        snapshot.document.fill(opening, window).expect("legal");
+
+        let text = export(&snapshot);
+        let all = instances(&text);
+        let opening_id = find(&all, "IFCOPENINGELEMENT").id;
+        let window_id = find(&all, "IFCWINDOW").id;
+        let fills = find(&all, "IFCRELFILLSELEMENT");
+        let attrs = split_top(&fills.attributes);
+        assert_eq!(attrs[4], format!("#{opening_id}"));
+        assert_eq!(attrs[5], format!("#{window_id}"));
+    }
+
+    /// The GlobalIds of the two relationships are stable functions of the
+    /// document id and the arena identities they are keyed on: the voids edge
+    /// by the opening's, the fills edge by the filling element's — so the same
+    /// document under the same id exports byte-identical ids, and a door that
+    /// re-fills the same opening keeps its own.
+    #[test]
+    fn the_voids_and_fills_global_ids_are_stable_across_exports() {
+        let build = || {
+            let mut snapshot = box_snapshot();
+            let wall = only_element(&snapshot);
+            let solid = test_add_box(&mut snapshot, DVec3::new(0.2, 0.2, 0.0), 0.4, 1.0, 5);
+            let opening = snapshot.document.add_element(ElementClass::Opening);
+            snapshot
+                .document
+                .element_mut(opening)
+                .expect("live")
+                .set_solid(Some(solid))
+                .expect("authored");
+            snapshot.document.void(wall, opening).expect("legal");
+            let door = snapshot.document.add_element(ElementClass::Door);
+            snapshot
+                .document
+                .element_mut(door)
+                .expect("live")
+                .set_solid(Some(solid))
+                .expect("authored");
+            snapshot.document.fill(opening, door).expect("legal");
+            snapshot
+        };
+        let first = export(&build());
+        let second = export(&build());
+        let guid_of = |text: &str, entity: &str| {
+            let all = instances(text);
+            split_top(&find(&all, entity).attributes)[0].clone()
+        };
+        assert_eq!(
+            guid_of(&first, "IFCRELVOIDSELEMENT"),
+            guid_of(&second, "IFCRELVOIDSELEMENT")
+        );
+        assert_eq!(
+            guid_of(&first, "IFCRELFILLSELEMENT"),
+            guid_of(&second, "IFCRELFILLSELEMENT")
+        );
+        // And the two relationships' ids differ from each other — distinct
+        // derivation tags, so no collision by construction of the inputs.
+        assert_ne!(
+            guid_of(&first, "IFCRELVOIDSELEMENT"),
+            guid_of(&first, "IFCRELFILLSELEMENT")
+        );
+    }
+
     // ---- data ----
 
     /// Property sets transcribe with their IFC value types, and the defining
@@ -2193,10 +2412,12 @@ mod tests {
             "IFCWALL",
             "IFCSLAB",
             "IFCOPENINGELEMENT",
+            "IFCDOOR",
             "IFCBUILDINGELEMENTPROXY",
             "IFCRELAGGREGATES",
             "IFCRELCONTAINEDINSPATIALSTRUCTURE",
             "IFCRELVOIDSELEMENT",
+            "IFCRELFILLSELEMENT",
             "IFCRELDEFINESBYPROPERTIES",
             "IFCPROPERTYSET",
         ];

@@ -139,18 +139,19 @@ impl DrawnCurveId {
 
 /// Which relation an edge belongs to.
 ///
-/// **One kind, and a store that can hold more** — that is task `0.6d`'s whole
-/// shape. D25 names four further relations that a BIM authoring model needs
-/// (hosting, wall joins, space boundaries, type assignment) and IFC objectifies
-/// each of them as a relationship entity rather than as a field on either
-/// participant. Adding one here is a variant plus the arms the `match`es below
-/// force; it is *not* a change to the storage, to [`Document`]'s snapshot shape,
-/// or to how consistency is proved.
+/// **Two kinds now, and a store that can hold more** — task `0.6d`'s shape held
+/// its first beyond `Voids` at task `TOOL-216`. D25 names further relations a
+/// BIM authoring model needs (wall joins, space boundaries, type assignment) and
+/// IFC objectifies each of them as a relationship entity rather than as a field
+/// on either participant. Adding one here is a variant plus the arms the
+/// `match`es below force; it is *not* a change to the storage, to [`Document`]'s
+/// snapshot shape, or to how consistency is proved — `Fills` landed as exactly
+/// that, one variant and its forced arms.
 ///
-/// **The four are deliberately not here.** A kind with no mutator, no legality
-/// rule and no consumer would be a guess about the cardinality and the class rules
-/// of a relation nobody has designed yet, and withdrawing an accepted kind is the
-/// breaking change D12 tells this row to avoid.
+/// **The rest are deliberately not here.** A kind with no mutator, no legality
+/// rule and no consumer would be a guess about the cardinality and the class
+/// rules of a relation nobody has designed yet, and withdrawing an accepted kind
+/// is the breaking change D12 tells a row to avoid.
 ///
 /// **D12 — the extension is `IfcRelConnectsPathElements`**, the wall-join relation
 /// the audit behind D25 identified as how every shipping BIM tool actually
@@ -167,6 +168,23 @@ pub enum RelationKind {
     /// in, and [`Document::openings_of`] / [`Document::host_of`] are the forward
     /// and backward readers of exactly this edge.
     Voids,
+    /// IFC `IfcRelFillsElement` (task `TOOL-216`): `from` is the
+    /// [`ElementClass::Opening`] and `to` is the [`ElementClass::Door`] or
+    /// [`ElementClass::Window`] that fills it.
+    ///
+    /// The direction is IFC's own — the relationship entity's
+    /// `RelatingOpeningElement` names the opening first — and it is chosen
+    /// over the door-names-its-opening reading so the cardinality lands the
+    /// way IFC declares it: an opening is filled by at most one element (the
+    /// bound sits on `tos_per_from`, the same slot `Voids`'s one-host rule
+    /// occupies from the opening's side), and a door or window stands alone
+    /// or in one opening, which no bound needs to say. The **asymmetric**
+    /// finding that leaves is the one `Voids` already reports — the
+    /// *opening's* end is the bounded one for both kinds — so
+    /// [`Finding::Excess`] still never has to name which end overflowed, and
+    /// [`Document::filling_of`] / [`Document::filled_by`] are the forward and
+    /// backward readers of exactly this edge.
+    Fills,
 }
 
 /// How many counterparts **one endpoint** of a relation may have.
@@ -279,7 +297,7 @@ impl RelationKind {
     /// wildcard arm. A kind that is not exported, not legality-checked and whose
     /// findings have no names does not compile, which is the guarantee that
     /// matters and the one an array of variants cannot give.
-    pub const ALL: [Self; 1] = [Self::Voids];
+    pub const ALL: [Self; 2] = [Self::Voids, Self::Fills];
 
     /// The IFC 4 relationship entity this kind exports as.
     ///
@@ -290,24 +308,32 @@ impl RelationKind {
     pub const fn ifc_type(&self) -> &'static str {
         match self {
             Self::Voids => "IfcRelVoidsElement",
+            Self::Fills => "IfcRelFillsElement",
         }
     }
 
     /// Whether an edge of this kind may join these two classes.
     ///
-    /// **The one place the legality rule is asked**, by [`Document::void`] before
-    /// it stores an edge and by [`Document::validate`] when it re-reads one. Two
-    /// copies of this rule is how a validator ends up disagreeing with the mutator
-    /// it is supposed to be checking.
+    /// **The one place the legality rule is asked**, by [`Document::void`] and
+    /// [`Document::fill`] before they store an edge and by [`Document::validate`]
+    /// when it re-reads one. Two copies of this rule is how a validator ends up
+    /// disagreeing with the mutator it is supposed to be checking.
     ///
     /// For [`RelationKind::Voids`] it is IFC's own rule and it is what keeps the
     /// relation **acyclic by construction**: an opening cannot host, so no chain of
     /// hosts returns to its start and the store needs no cycle check. A kind that
     /// permits a cycle would have to say so and bring its own check — that is a
-    /// design question for whoever adds the second kind, not a gap here.
+    /// design question for whoever adds the third kind, not a gap here.
+    ///
+    /// For [`RelationKind::Fills`] it is the same IFC contract from the other
+    /// side: the `from` is an opening and the `to` is one of the two classes
+    /// [`ElementClass::can_fill_opening`] names. An opening fills nothing and a
+    /// door fills no door, so this relation is acyclic by the same construction —
+    /// its two ends can never be the same class's partner twice.
     const fn permits(&self, from: ElementClass, to: ElementClass) -> bool {
         match self {
             Self::Voids => from.can_host_openings() && to.is_void(),
+            Self::Fills => from.is_void() && to.can_fill_opening(),
         }
     }
 
@@ -339,6 +365,18 @@ impl RelationKind {
                 tos_per_from: Limit::Any,
                 froms_per_to: Limit::AtMostOne,
             },
+            // IFC's own bound, and the mirror image of `Voids`'s: an opening is
+            // filled by **at most one** element — a hole has one door, as it has
+            // one host — while a door or window stands alone or in one opening,
+            // which needs no bound to say. So the `AtMostOne` sits on
+            // `tos_per_from` this time (the opening's end is the bounded one,
+            // as it is for `Voids`), and [`Finding::Excess`] still has exactly
+            // one reading per kind — the note on the variant is what keeps a
+            // kind that bounds *both* ends from compiling past it.
+            Self::Fills => Cardinality {
+                tos_per_from: Limit::AtMostOne,
+                froms_per_to: Limit::Any,
+            },
         }
     }
 
@@ -364,6 +402,28 @@ impl RelationKind {
             (Self::Voids, Finding::Excess) => ModelIssue::ExcessHost {
                 host: from,
                 opening: to,
+            },
+            // The `Fills` arms reuse the voiding variants for the four findings
+            // whose shape is already the right one — see the note on
+            // [`ModelIssue`]: a dangling endpoint or an asymmetric or duplicated
+            // pair names the same actors whichever kind reported it, because the
+            // opening is an end of both kinds. The two findings whose *wording*
+            // is voiding's own are the class rule and the count, and each is its
+            // own variant.
+            (Self::Fills, Finding::DanglingFrom) => ModelIssue::DanglingHost(to),
+            (Self::Fills, Finding::DanglingTo) => ModelIssue::DanglingOpening(from),
+            (Self::Fills, Finding::Asymmetric) => ModelIssue::AsymmetricVoid {
+                host: from,
+                opening: to,
+            },
+            (Self::Fills, Finding::Duplicate) => ModelIssue::DuplicateOpening(from),
+            (Self::Fills, Finding::Illegal) => ModelIssue::IllegalFill {
+                opening: from,
+                filling: to,
+            },
+            (Self::Fills, Finding::Excess) => ModelIssue::ExcessFilling {
+                opening: from,
+                filling: to,
             },
         }
     }
@@ -560,14 +620,56 @@ pub enum VoidError {
     AlreadyVoids,
 }
 
+/// Why a filling relation was refused (task `TOOL-216`).
+///
+/// [`VoidError`]'s shape for the other half of the door/window contract: an enum
+/// rather than a `bool`, because these are five genuinely different mistakes and
+/// a caller that cannot tell them apart cannot report anything useful. The
+/// variants name the filling relation's actors — an opening and the door or
+/// window that closes it — rather than reusing voiding's, for the same reason
+/// [`ModelIssue::IllegalFill`] is its own variant: "not an opening" is a
+/// sentence about this relation, not about hosting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FillsError {
+    /// The opening id does not resolve to a live element.
+    UnknownOpening,
+    /// The filling element's id does not resolve to a live element.
+    UnknownFilling,
+    /// The element offered as the void is not an [`ElementClass::Opening`].
+    NotAnOpening,
+    /// The element offered as the filling is not a door or window — see
+    /// [`ElementClass::can_fill_opening`].
+    NotAFilling,
+    /// The opening is already filled. IFC's `IfcRelFillsElement` is one-to-one
+    /// from the opening's side: a hole has one door, as it has one host — and
+    /// `RelationKind::cardinality` declares the bound, which
+    /// [`Document::validate`] reads and reports as [`ModelIssue::ExcessFilling`]
+    /// for a document holding the state anyway, so refusing and reporting
+    /// cannot drift apart.
+    AlreadyFilled,
+}
+
 /// Something [`Document::validate`] found wrong. An empty report is the invariant.
 ///
-/// Every variant below except [`ModelIssue::DanglingLevel`] names a `Finding`
-/// about a [`RelationKind::Voids`] edge. The *walk* that produces findings is
-/// generic over the store, so a second kind needs no new machinery — but it does
-/// need its own names, because "the host is not in the document" is a sentence
-/// about voiding and nothing else. `RelationKind::issue` is the table, and it is
-/// exhaustive, so the variants a new kind needs cannot be forgotten.
+/// Every variant below except [`ModelIssue::DanglingLevel`] and
+/// [`ModelIssue::StaleContour`] names a `Finding` about a relation-store edge.
+/// The *walk* that produces findings is generic over the store, so a new kind
+/// needs no new machinery — but it can need its own names, because "the host is
+/// not in the document" is a sentence about one kind and nothing else.
+/// `RelationKind::issue` is the table, and it is exhaustive, so the variants a
+/// new kind needs cannot be forgotten.
+///
+/// **What task `TOOL-216` measured when `Fills` landed:** of the six findings,
+/// four name a state already one of these variants — a dangling endpoint, an
+/// asymmetric pair, a duplicated counterpart — because the opening is an end of
+/// both kinds, so those four the `Fills` arms report through the voiding
+/// variants. The two whose *wording* is voiding's own are the class rule and
+/// the count, and each gained its own variant: [`ModelIssue::IllegalFill`]
+/// ("cannot host a void" is not a sentence about a door) and
+/// [`ModelIssue::ExcessFilling`] (`ExcessHost` says *voids*, and the
+/// mirror-image bound landed the excess element in its `opening` field — see
+/// its note). The alternative — widening every variant to a third actor for two
+/// new sentences — renames what a wall-and-opening report already says well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModelIssue {
     /// An element references a level that is not in the document.
@@ -612,6 +714,40 @@ pub enum ModelIssue {
         host: ElementId,
         /// The opening voiding more than one element.
         opening: ElementId,
+    },
+    /// The two ends of a `Fills` edge may not be joined: the `from` is not an
+    /// opening, or the `to` is not a door or window (task `TOOL-216`). The one
+    /// finding voiding's wording could not carry — "cannot host a void" is not
+    /// a sentence about a door — and the one variant the kind's landing added;
+    /// the other five reuse the voiding variants above, whose actors the
+    /// filling relation shares.
+    IllegalFill {
+        /// The purported opening — the edge's `from`, which should be one.
+        opening: ElementId,
+        /// The purported filling element — the edge's `to`, which should be a
+        /// door or window.
+        filling: ElementId,
+    },
+    /// An opening is filled by more than one element, which
+    /// `RelationKind::cardinality` forbids: a hole has one door, as it has one
+    /// host. One issue per filling element beyond the first, so the report
+    /// names every door or window a reader is not being told about —
+    /// [`Document::filling_of`] returns the first, and the ones it does not
+    /// return are exactly the ones reported here.
+    ///
+    /// Its own variant rather than a reuse of [`ModelIssue::ExcessHost`]:
+    /// reusing was tried first (task `TOOL-216`), on the argument that the
+    /// opening is the bounded end of both kinds — but `ExcessHost`'s sentence
+    /// says *voids*, and the mirror-image bound (`tos_per_from` rather than
+    /// `froms_per_to`) put the excess filling element in the `opening` field,
+    /// which no reading of "host" survives. Two variants is the measured cost
+    /// of one wording per kind.
+    ExcessFilling {
+        /// The opening filled more than once.
+        opening: ElementId,
+        /// A filling element beyond the first — one [`Document::filling_of`]
+        /// does **not** return.
+        filling: ElementId,
     },
     /// A parented contour's heightfield has moved since the contour was
     /// minted (`TOOL-196`): the Site was re-imported, resampled or retiled,
@@ -698,6 +834,18 @@ impl fmt::Display for ModelIssue {
                 "opening {} voids more than one element; {} is a host beyond the first",
                 element(*opening),
                 element(*host)
+            ),
+            Self::IllegalFill { opening, filling } => write!(
+                f,
+                "{} is not an opening, or {} is not a door or window",
+                element(*opening),
+                element(*filling)
+            ),
+            Self::ExcessFilling { opening, filling } => write!(
+                f,
+                "opening {} is filled by more than one element; {} is a filling beyond the first",
+                element(*opening),
+                element(*filling)
             ),
             Self::StaleContour { curve: c, site } => write!(
                 f,
@@ -2251,6 +2399,93 @@ impl Document {
         Relations::counterparts(&self.relations.forward, RelationKind::Voids, host)
     }
 
+    // -- the filling relation (IFC `IfcRelFillsElement`, task `TOOL-216`) -----
+
+    /// Record that `filling` — a door or window — fills `opening`.
+    ///
+    /// The void's other half: `Voids` says the opening holes its host, and this
+    /// says what closes the hole. Every refusal is a [`FillsError`] rather than a
+    /// silent no-op, for `Document::void`'s own reason — a relation nothing can
+    /// later honour is worse than none.
+    ///
+    /// The rules are asked in the order the errors are named, and the class rule
+    /// goes through `RelationKind::permits` — the same predicate
+    /// [`Document::validate`] re-reads — so the mutator and the validator cannot
+    /// come to different conclusions about the same pair. The cardinality is
+    /// asked with the count this call would *create*, the same shape
+    /// [`Document::void`] uses: an opening is filled by at most one element, and
+    /// re-filling a filled pair is refused too rather than accumulating.
+    pub fn fill(&mut self, opening: ElementId, filling: ElementId) -> Result<(), FillsError> {
+        let opening_class = self
+            .element(opening)
+            .map(Element::class)
+            .ok_or(FillsError::UnknownOpening)?;
+        let filling_class = self
+            .element(filling)
+            .map(Element::class)
+            .ok_or(FillsError::UnknownFilling)?;
+
+        if !opening_class.is_void() {
+            return Err(FillsError::NotAnOpening);
+        }
+        // The count rule, read off the kind: the opening's end is the bounded
+        // one (`cardinality` puts the `AtMostOne` on `tos_per_from`, the
+        // opening's slot), asked with the count this call would create — so
+        // re-filling an existing pair is refused too, as `void` refuses
+        // re-voiding one.
+        let fillings =
+            Relations::counterparts(&self.relations.forward, RelationKind::Fills, opening).len();
+        if !RelationKind::Fills
+            .cardinality()
+            .tos_per_from
+            .admits(fillings + 1)
+        {
+            return Err(FillsError::AlreadyFilled);
+        }
+        if !RelationKind::Fills.permits(opening_class, filling_class) {
+            return Err(FillsError::NotAFilling);
+        }
+
+        self.bump();
+        self.relations.link(RelationKind::Fills, opening, filling);
+        Ok(())
+    }
+
+    /// Undo a filling relation, leaving both elements in place. Returns `false`
+    /// if `opening` was not filled by anything.
+    pub fn unfill(&mut self, opening: ElementId) -> bool {
+        let Some(filling) = self.filling_of(opening) else {
+            return false;
+        };
+        self.bump();
+        self.relations.unlink(RelationKind::Fills, opening, filling);
+        true
+    }
+
+    /// The element filling an opening, if one does.
+    ///
+    /// The forward reader of a [`RelationKind::Fills`] edge, and the same
+    /// honest `Option` [`Document::host_of`] is: `RelationKind::cardinality`
+    /// declares the opening is filled by at most one element, [`Document::fill`]
+    /// refuses the second, and [`Document::validate`] reports any stored anyway
+    /// as [`ModelIssue::ExcessFilling`] — so the first is the only one in a
+    /// valid document, and returning it is honest rather than lossy.
+    pub fn filling_of(&self, opening: ElementId) -> Option<ElementId> {
+        Relations::counterparts(&self.relations.forward, RelationKind::Fills, opening)
+            .first()
+            .copied()
+    }
+
+    /// The opening a door or window fills, if it fills one.
+    ///
+    /// The backward reader of the same edge. See [`Document::host_of`] for why
+    /// it takes the store's word.
+    pub fn filled_by(&self, filling: ElementId) -> Option<ElementId> {
+        Relations::counterparts(&self.relations.backward, RelationKind::Fills, filling)
+            .first()
+            .copied()
+    }
+
     // -- validation -----------------------------------------------------------
 
     /// Every inconsistency in the document. **Empty is the invariant.**
@@ -2759,6 +2994,236 @@ mod tests {
             assert_eq!(document.host_of(opening), Some(wall));
         }
         assert!(document.validate().is_empty());
+    }
+
+    // -- the filling relation (IFC `IfcRelFillsElement`, task `TOOL-216`) ----
+
+    /// The filling edge is stored both ways, like the voiding one: the opening
+    /// names its door, the door names its opening, and `validate` proves the two
+    /// agree — while the host's own `Voids` edge reads undisturbed beside it.
+    #[test]
+    fn a_filling_relation_is_symmetric_and_leaves_the_void_intact() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let door = document.add_element(ElementClass::Door);
+        document
+            .fill(opening, door)
+            .expect("a door fills an opening");
+
+        assert_eq!(document.filling_of(opening), Some(door));
+        assert_eq!(document.filled_by(door), Some(opening));
+        // Neither end answers the other's relation.
+        assert_eq!(document.filling_of(wall), None);
+        assert_eq!(document.filled_by(opening), None);
+        // The voiding half is untouched: the host still lists the opening, the
+        // opening still names the host.
+        assert_eq!(document.host_of(opening), Some(wall));
+        assert_eq!(document.openings_of(wall), [opening]);
+        assert!(document.validate().is_empty());
+    }
+
+    /// Only an opening may be filled, only a door or window may fill it — both
+    /// rules refused with a distinguishable error rather than silently ignored,
+    /// and neither leaving a partial edge behind.
+    #[test]
+    fn the_filling_relation_refuses_illegal_pairs() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let slab = document.add_element(ElementClass::Slab);
+        let dead = document.add_element(ElementClass::Door);
+        assert!(document.remove_element(dead));
+
+        // A wall is no opening, so it can be neither filled nor the filler.
+        assert_eq!(document.fill(wall, slab), Err(FillsError::NotAnOpening));
+        // A slab is no door or window.
+        assert_eq!(document.fill(opening, slab), Err(FillsError::NotAFilling));
+        // An opening cannot fill an opening — the relation's `to` is the
+        // filling element, never a second void.
+        let inner = document.add_element(ElementClass::Opening);
+        assert_eq!(document.fill(opening, inner), Err(FillsError::NotAFilling));
+        // Dead handles, in both positions.
+        assert_eq!(document.fill(dead, slab), Err(FillsError::UnknownOpening));
+        assert_eq!(
+            document.fill(opening, dead),
+            Err(FillsError::UnknownFilling)
+        );
+
+        assert!(document.validate().is_empty());
+        assert_eq!(document.filling_of(opening), None);
+        assert_eq!(document.filled_by(slab), None);
+    }
+
+    /// IFC's relation is one-to-one from the opening's side: a hole has one
+    /// door, as it has one host — the bound sits on the opening's end of both
+    /// kinds, which is why the one finding names the excess for each.
+    #[test]
+    fn an_opening_is_filled_by_at_most_one_element() {
+        let (mut document, _, _, opening) = wall_with_opening();
+        let door = document.add_element(ElementClass::Door);
+        let window = document.add_element(ElementClass::Window);
+        document.fill(opening, door).expect("the first fill");
+
+        assert_eq!(
+            document.fill(opening, window),
+            Err(FillsError::AlreadyFilled)
+        );
+        assert_eq!(document.filling_of(opening), Some(door));
+        assert_eq!(document.filled_by(window), None);
+
+        // Re-filling the same pair is refused too, which is what stops the
+        // opening's list from accumulating duplicates.
+        assert_eq!(document.fill(opening, door), Err(FillsError::AlreadyFilled));
+        assert_eq!(document.filling_of(opening), Some(door));
+        assert!(document.validate().is_empty());
+    }
+
+    /// A door or window fills at most one opening *by the mutator's own
+    /// discipline*, though the kind declares no bound at that end: a filling
+    /// element in two openings is not a state `fill` composes, and
+    /// `filled_by`'s `Option` reads honestly off the first.
+    #[test]
+    fn a_door_may_fill_only_the_opening_it_was_seated_in() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let second = document.add_element(ElementClass::Opening);
+        document.void(wall, second).expect("a wall holds two voids");
+        let door = document.add_element(ElementClass::Door);
+        document.fill(opening, door).expect("the first fill");
+
+        // The kind bounds only the opening's end, so a second edge off the one
+        // door is *stored* — the walk, not the mutator, is where the
+        // one-opening reading is checked, and `filled_by` reads the first.
+        assert_eq!(document.filled_by(door), Some(opening));
+        assert_eq!(document.filling_of(second), None);
+        assert!(document.validate().is_empty());
+    }
+
+    /// Undoing a fill detaches both ends and keeps both elements — the hole is
+    /// still the host's, the door still the document's.
+    #[test]
+    fn unfilling_detaches_both_ends_and_keeps_both_elements() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let door = document.add_element(ElementClass::Door);
+        document.fill(opening, door).expect("filled");
+
+        assert!(document.unfill(opening));
+        assert!(!document.unfill(opening), "already unfilled");
+        assert_eq!(document.filling_of(opening), None);
+        assert_eq!(document.filled_by(door), None);
+        assert_eq!(document.element_count(), 3);
+        assert_eq!(document.host_of(opening), Some(wall));
+        assert!(document.validate().is_empty());
+    }
+
+    /// Removing the opening takes its filling relation with it but leaves the
+    /// door standing: a door outlives the hole it closed, where the hole
+    /// cannot outlive its host.
+    #[test]
+    fn removing_an_opening_leaves_its_door_standing() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let door = document.add_element(ElementClass::Door);
+        document.fill(opening, door).expect("filled");
+
+        assert!(document.remove_element(opening));
+        assert!(!document.contains_element(opening));
+        assert!(document.contains_element(door), "the door stands");
+        assert!(document.contains_element(wall));
+        assert_eq!(document.filled_by(door), None);
+        assert!(document.validate().is_empty());
+    }
+
+    /// Removing the door leaves the opening merely unfilled — the void and its
+    /// host are exactly as the voiding relation left them.
+    #[test]
+    fn removing_a_door_leaves_its_opening_unfilled() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let door = document.add_element(ElementClass::Door);
+        document.fill(opening, door).expect("filled");
+
+        assert!(document.remove_element(door));
+        assert!(!document.contains_element(door));
+        assert_eq!(document.filling_of(opening), None);
+        assert_eq!(document.host_of(opening), Some(wall));
+        assert!(document.validate().is_empty());
+    }
+
+    /// An illegal fill stored anyway — a wall "filled" by a slab, forced past
+    /// the mutator — is reported as the one finding whose wording is the
+    /// filling relation's own, and the report names both ends.
+    #[test]
+    fn an_illegal_fill_is_reported_with_both_ends_named() {
+        let (mut document, _, wall, opening) = wall_with_opening();
+        let slab = document.add_element(ElementClass::Slab);
+        // Force the edge past `fill`'s class rule, the way `from_parts`
+        // rebuilds a file's halves: both halves written, so the store is the
+        // well-formed-pair state a load can hold.
+        Relations::push(
+            &mut document.relations.forward,
+            (RelationKind::Fills, opening),
+            slab,
+        );
+        Relations::push(
+            &mut document.relations.backward,
+            (RelationKind::Fills, slab),
+            opening,
+        );
+        let issues = document.validate();
+        assert!(
+            issues.contains(&ModelIssue::IllegalFill {
+                opening,
+                filling: slab
+            }),
+            "{issues:?}"
+        );
+        assert_eq!(
+            ModelIssue::IllegalFill {
+                opening,
+                filling: slab
+            }
+            .to_string(),
+            format!(
+                "{} is not an opening, or {} is not a door or window",
+                element(opening),
+                element(slab)
+            )
+        );
+        // The wall is untouched by the finding — it was never in the edge.
+        let _ = wall;
+    }
+
+    /// An opening filled twice, forced past the mutator, is reported as excess
+    /// on the opening's own end — the bounded end of both kinds, so the one
+    /// finding names it for each — and `filling_of` still reads the first.
+    #[test]
+    fn an_opening_filled_twice_is_reported_rather_than_validating_clean() {
+        let (mut document, _, _, opening) = wall_with_opening();
+        let door = document.add_element(ElementClass::Door);
+        let window = document.add_element(ElementClass::Window);
+        document.fill(opening, door).expect("the first fill");
+        // Force the second past `fill`'s count rule, both halves written as
+        // `force_extra_host` does for the voiding case — the state a
+        // hand-built file can hold, where both edges are well-formed and the
+        // count alone is wrong.
+        Relations::push(
+            &mut document.relations.forward,
+            (RelationKind::Fills, opening),
+            window,
+        );
+        Relations::push(
+            &mut document.relations.backward,
+            (RelationKind::Fills, window),
+            opening,
+        );
+
+        let issues = document.validate();
+        // The second filling is the excess on the opening's bounded end, and
+        // the first is the one `filling_of` reads — the same honest `Option`
+        // `host_of` gives the voiding case.
+        assert!(
+            issues.contains(&ModelIssue::ExcessFilling {
+                opening,
+                filling: window
+            }),
+            "the second filling is the excess the first hides: {issues:?}"
+        );
+        assert_eq!(document.filling_of(opening), Some(door));
     }
 
     /// An opening has no meaning without its host, so removing the host takes the

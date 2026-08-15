@@ -3329,6 +3329,42 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       row's. Suite: 2071 tests pass, 2 ignored; all four `check:core` legs
       green; `svelte-check` clean.
 
+- [x] `TOOL-216` — IfcDoor/IfcWindow filling: `ElementClass::Door`/`Window`
+      plus `RelationKind::Fills`, exported as `IFCRELFILLSELEMENT` against the
+      hosted opening. **Done 2026-08-15** (`firn.20260815-171651-4e4`). The
+      2026-08-14 panel's BIM seat measured the gap: a consultant Revit import
+      of a TOOL-215 opening showed the hole but no door object, no schedule
+      row — acceptable for massing exchange, not for a door schedule. The two
+      new classes are physical, non-void and non-host, with
+      `ElementClass::can_fill_opening` the one predicate the relation asks
+      through `RelationKind::permits`. `Fills` runs Opening-from → filling-to
+      (IFC's own direction), the opening's end bounded `AtMostOne` on
+      `tos_per_from` — the mirror of `Voids`, which keeps `Finding::Excess`
+      single-reading. `Document::fill`/`unfill`/`filling_of`/`filled_by` and
+      `FillsError` mirror the voiding section. The mint seats a
+      `Class=Door`/`Window` extrusion into the opening it covers:
+      `choose_opening` is a **vertex/bounds read, not `Probe::overlaps`** —
+      identical prisms have no strictly-inside witnesses, so the void's
+      corners inside the filling's bounds are what names the pair — then the
+      filling swaps its block for the void's solid (an authored placeholder,
+      D12-named: Phase 7's parametric door replaces it), takes the opening's
+      level, and links. **`ModelIssue` gained two variants, not one**: reusing
+      `ExcessHost` for `Fills` was tried and is wrong — its Display says
+      *voids*, and the mirror-image bound landed the excess filling element in
+      its `opening` field — so `ExcessFilling` stands beside `IllegalFill`,
+      and the four shared findings (`DanglingHost`/`DanglingOpening`/
+      `AsymmetricVoid`/`DuplicateOpening`) carry because the opening is an end
+      of both kinds. IFC export gained the `REL_FILLS` tag, the
+      `IFCRELFILLSELEMENT` arm, per-class `IFCDOOR`(13)/`IFCWINDOW`(12)
+      arities, and the hosted filling element joins the opening's containment
+      exemption. Persist: class tags 9/10 and relation tag 1 ride inside the
+      v5 layout — **no schema bump** (7.2's reserved-field answer: no existing
+      file can carry a filling element), `SchemaVersion::CURRENT` stays 5.
+      `opening.rs`'s Door/Window tool still mints only the void; wiring its
+      second mint through this row's filling path is the follow-on the model
+      now supports. Suite: 2089 tests pass, 2 ignored; all four `check:core`
+      legs green.
+
 - [x] `TOOL-261` — BigTIFF (43-magic) support in `read_geotiff`, so
       county-scale Lantmäteriet exports past 4 GB read. **Done 2026-08-15**
       (`solstice2.20260815-160326-de7`). The row's premise — that the pinned

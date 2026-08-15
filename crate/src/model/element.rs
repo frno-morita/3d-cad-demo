@@ -142,6 +142,22 @@ pub enum ElementClass {
     /// `IfcSite` — the ground a project sits on, as an element: imported
     /// terrain (a DEM surface) is this, never a Wall/Slab/Proxy (task `F9c`).
     Site,
+    /// `IfcDoor` — the element that *fills* an opening, not the opening
+    /// itself: IFC keeps the hole (`IfcOpeningElement`, voiding its host) and
+    /// what closes it (`IfcDoor`, joined to the hole by `IfcRelFillsElement`)
+    /// as two entities, and the filling relation
+    /// ([`RelationKind::Fills`](super::RelationKind), task `TOOL-216`) is what
+    /// joins this to one. Until task `TOOL-215` a "door" was only ever the
+    /// void it leaves; this is the other half of the pair, physical matter the
+    /// schedule lists. Early-design scope, per the brief: no swing semantics,
+    /// no type operation — those are a follow-on row, and the class is
+    /// deliberately not where they would live anyway (`IfcDoorTypeOperationEnum`
+    /// belongs to the parametric layer, Phase 7).
+    Door,
+    /// `IfcWindow` — the other filling element, on exactly `Door`'s rule: a
+    /// physical element joined to its opening by `IfcRelFillsElement`, not a
+    /// void and not a host.
+    Window,
     /// `IfcBuildingElementProxy` — classified as nothing more specific.
     Generic,
 }
@@ -149,7 +165,7 @@ pub enum ElementClass {
 impl ElementClass {
     /// Every class. Adding a variant without extending this makes the exhaustive
     /// tests fail, which is the intent.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Wall,
         Self::Slab,
         Self::Column,
@@ -158,6 +174,8 @@ impl ElementClass {
         Self::Opening,
         Self::Space,
         Self::Site,
+        Self::Door,
+        Self::Window,
         Self::Generic,
     ];
 
@@ -176,6 +194,8 @@ impl ElementClass {
             Self::Opening => "IfcOpeningElement",
             Self::Space => "IfcSpace",
             Self::Site => "IfcSite",
+            Self::Door => "IfcDoor",
+            Self::Window => "IfcWindow",
             Self::Generic => "IfcBuildingElementProxy",
         }
     }
@@ -215,6 +235,21 @@ impl ElementClass {
     /// whether the caller is voiding or validating.
     pub const fn can_host_openings(&self) -> bool {
         self.is_physical()
+    }
+
+    /// Whether this class may **fill** an [`ElementClass::Opening`].
+    ///
+    /// The filling half of IFC's door/window contract (task `TOOL-216`): an
+    /// `IfcDoor` or `IfcWindow` is joined to the `IfcOpeningElement` it closes by
+    /// `IfcRelFillsElement`, and those are the only two classes that relation's
+    /// legality admits — the same predicate-shape [`is_void`] gives the voiding
+    /// relation, asked through the one place (`RelationKind::permits`) so the
+    /// mutator and the validator cannot drift apart. A filling element is
+    /// physical — it is the matter that closes the hole — but it is deliberately
+    /// **not** a host and never a void: `can_host_openings` does not name it, and
+    /// `is_physical`'s exclusion stays exactly the two absences.
+    pub const fn can_fill_opening(&self) -> bool {
+        matches!(self, Self::Door | Self::Window)
     }
 }
 
@@ -1312,12 +1347,37 @@ pub(crate) mod tests {
             ElementClass::Beam,
             ElementClass::Roof,
             ElementClass::Site,
+            ElementClass::Door,
+            ElementClass::Window,
             ElementClass::Generic,
         ] {
             assert!(
                 class.is_physical() && class.can_host_openings(),
                 "{class:?}"
             );
+        }
+    }
+
+    /// Exactly the two filling classes answer [`ElementClass::can_fill_opening`],
+    /// and they are the physical, non-void, non-host classes the filling
+    /// relation's legality is written against. If a third class ever fills an
+    /// opening, `RelationKind::permits` needs rereading — pinned here rather
+    /// than left to inspection, for `opening_is_the_only_void_class`'s reason.
+    #[test]
+    fn door_and_window_are_the_only_filling_classes() {
+        let fillings: Vec<ElementClass> = ElementClass::ALL
+            .into_iter()
+            .filter(ElementClass::can_fill_opening)
+            .collect();
+        assert_eq!(fillings, [ElementClass::Door, ElementClass::Window]);
+        for class in ElementClass::ALL {
+            if class.can_fill_opening() {
+                assert!(class.is_physical(), "{class:?} fills, so it is matter");
+                assert!(!class.is_void(), "{class:?} fills, so it is no void");
+            } else {
+                // A class that cannot fill is not excluded from anything else
+                // by that fact — hosting and voiding are their own rules.
+            }
         }
     }
 
