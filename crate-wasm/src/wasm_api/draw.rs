@@ -47,7 +47,7 @@ use glam::DVec3;
 use crate::scene::ObjectId;
 use aurora::camera::Projection;
 use aurora::command::acquire::{marker_ring, screen_axes};
-use aurora::geometry::draw::{self as model_draw, Frame};
+use aurora::geometry::draw::{self as model_draw, ContourLabel, Frame};
 use aurora::geometry::overlay::{digest_selection, Digest, OverlayKey};
 use aurora::geometry::OverlayDepth;
 use aurora::gumball::{Axis, Handle, HandleKind};
@@ -68,6 +68,12 @@ const RUBBER_BAND_COLOR: [f32; 4] = [0.98, 0.76, 0.24, 0.9];
 /// take?", and a user scanning for it should not have to distinguish it from the
 /// line it sits on the end of.
 const SNAP_MARKER_COLOR: [f32; 4] = [0.24, 0.84, 0.98, 1.0];
+
+/// Colour of a minted contour label's strokes (`TOOL-262`, persisted here by
+/// `TOOL-269`): near-black, depth-tested beside the contour it names — the
+/// constant the one-shot draw in `commands.rs` used before this file became the
+/// label's producer.
+const CONTOUR_LABEL_COLOR: [f32; 4] = [0.10, 0.11, 0.13, 1.0];
 
 /// Half-width of the snap marker, in **screen (CSS) pixels** (`3.9`).
 ///
@@ -118,6 +124,48 @@ const GUMBALL_ACTIVE_COLOR: [f32; 4] = [1.0, 0.85, 0.25, 1.0];
 /// stayed put. The snap marker is the opposite case and is right to be — it
 /// marks a point in the model, not part of a rigid widget.
 const GUMBALL_MARKER_HALF_PX: f64 = 4.0;
+
+thread_local! {
+    /// The label the last `ContourLabel` run minted, held for the model-half
+    /// rebuild to draw (`TOOL-269`).
+    ///
+    /// `TOOL-262` minted the label and drew it once, into the camera-free
+    /// overlay at settle time — which meant the *next* rebuild of that half
+    /// (a selection change, a curve edit, the wireframe toggle) cleared the
+    /// buffer and refilled it from the document, and the label was gone: it
+    /// is drawn annotation, not document state, so no producer read it. The
+    /// fix is the seam this file documents for every overlay line: a label is
+    /// an input to a camera-free producer, so it is recorded here and
+    /// [`App::draw_contour_label`] draws it on every rebuild like any other.
+    ///
+    /// **A thread-local rather than an `App` field, for the `CONTOUR_PICK`
+    /// precedent in `commands.rs`:** `App` lives in `wasm_api/app.rs`, which
+    /// this row does not own, and the label is state the draw composition
+    /// alone reads — the same "state the command layer alone owns" shape
+    /// `TerrainScratch` and `CONTOUR_PICK` already are. Written by
+    /// [`record_contour_label`] as a `ContourLabel` run settles, read by
+    /// [`App::draw_contour_label`] on the rebuild, and folded into the model
+    /// half's key so the frame the label arrives on rebuilds that half even
+    /// when nothing the document holds moved (the run reports
+    /// `Effect::Nothing` and stamps no revision).
+    ///
+    /// Not in the session, for `SiteScratch`'s reason: the session is the
+    /// parser and the prompt, and an annotation it was never asked to
+    /// remember is not its business. One label at a time by design — a new
+    /// run overwrites the cell, which is the command's own "the last pick is
+    /// the label" reading; a *list* of persistent labels is a document
+    /// entity (a `DrawnCurve::Text`), which `TOOL-262`'s brief ruled out.
+    static CONTOUR_LABEL: std::cell::RefCell<Option<ContourLabel>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Record the label a `ContourLabel` run minted (`TOOL-269`). `commands.rs`'s
+/// `settle` calls this where it used to draw the label itself: the label
+/// belongs to the model-half composition now, and `settle` no longer touches
+/// the overlay.
+pub(super) fn record_contour_label(label: ContourLabel) {
+    CONTOUR_LABEL.with(|cell| *cell.borrow_mut() = Some(label));
+}
 
 /// The colour of one gumball axis. See [`GUMBALL_AXIS_COLORS`].
 ///
@@ -430,7 +478,7 @@ impl App {
     ///
     /// | half | producers | rebuilt when |
     /// | --- | --- | --- |
-    /// | camera-free ([`Renderer::overlay_model`](crate::renderer::Renderer::overlay_model)) | [`App::draw_wireframe`], [`App::draw_curves`], [`App::draw_selection`] | [`App::overlay_model_key`] moves |
+    /// | camera-free ([`Renderer::overlay_model`](crate::renderer::Renderer::overlay_model)) | [`App::draw_wireframe`], [`App::draw_curves`], [`App::draw_selection`], [`App::draw_contour_label`] | [`App::overlay_model_key`] moves |
     /// | camera-dependent ([`Renderer::overlay_session`](crate::renderer::Renderer::overlay_session)) | [`App::draw_preview`], [`App::draw_gumball`] | [`App::overlay_session_key`] moves |
     ///
     /// **The line between them is "does this producer read the camera", and
@@ -477,13 +525,13 @@ impl App {
     /// frame is the two keys and the small half's producers.
     ///
     /// **The producers are separate calls and the clear is not one of them.**
-    /// There are five now — the wireframe view mode, the document's drawn curves
-    /// (`3.8`), `2.10`'s selection outline, `3.4`'s drawing preview and `4.1`'s
-    /// gumball — and they are independent: a rubber band must not vanish because
-    /// the wireframe is off, and the selection outline must not vanish because
-    /// it is. Clearing once per half here, and never inside a producer, is what
-    /// let the third, fourth and fifth be added by adding a call, and is what
-    /// lets a sixth be.
+    /// There are six now — the wireframe view mode, the document's drawn curves
+    /// (`3.8`), `2.10`'s selection outline, `TOOL-269`'s contour label, `3.4`'s
+    /// drawing preview and `4.1`'s gumball — and they are independent: a rubber
+    /// band must not vanish because the wireframe is off, and the selection
+    /// outline must not vanish because it is. Clearing once per half here, and
+    /// never inside a producer, is what let the third, fourth and fifth be added
+    /// by adding a call, and is what lets a seventh be.
     ///
     /// **Order is blend order within a depth class, not a priority.** The three
     /// depth-tested producers overlap on screen, the wireframe's colour is
@@ -526,6 +574,7 @@ impl App {
             self.draw_wireframe();
             self.draw_curves();
             self.draw_selection();
+            self.draw_contour_label();
             // After the producers, never before: a key recorded first would
             // claim the composition happened if one of them panicked or an early
             // return was added between the two.
@@ -611,11 +660,11 @@ impl App {
     /// Everything the **camera-free** producers read, as one comparable value
     /// (`PERF-1`, halved by `PERF-4`).
     ///
-    /// Covers [`App::draw_wireframe`], [`App::draw_curves`] and
-    /// [`App::draw_selection`] — and nothing else. Adding a producer to that
-    /// list means adding its inputs here; adding one that reads the camera
-    /// means putting it in the other half instead
-    /// ([`App::rebuild_overlay`]'s table).
+    /// Covers [`App::draw_wireframe`], [`App::draw_curves`],
+    /// [`App::draw_selection`] and [`App::draw_contour_label`] — and nothing
+    /// else. Adding a producer to that list means adding its inputs here;
+    /// adding one that reads the camera means putting it in the other half
+    /// instead ([`App::rebuild_overlay`]'s table).
     ///
     /// **The list below is the contract, and it is the thing to extend when a
     /// producer is added or an existing one learns to read something new.** An
@@ -637,9 +686,31 @@ impl App {
     /// move nothing on the CPU side of an overlay line.
     fn overlay_model_key(&self, shared: Digest) -> OverlayKey {
         let mut digest = shared;
-        // `draw_wireframe`'s view mode — the one input this half has that the
-        // other does not.
+        // `draw_wireframe`'s view mode — one of the two inputs this half has
+        // that the other does not.
         digest.bool(self.wireframe);
+        // `draw_contour_label`'s cell (`TOOL-269`): a `ContourLabel` run
+        // reports `Effect::Nothing` and stamps no revision, so without this
+        // fold the frame the label arrives on would leave the half as it was
+        // and the label would not appear until something else moved the key.
+        // `TOOL-264`'s style writes do stamp `document_revision`, and both
+        // land in the same rebuild either way. The text is folded byte-wise
+        // through the same `u64` leg every other input takes — a label whose
+        // text changed at the same spot is a different label.
+        CONTOUR_LABEL.with(|cell| {
+            let label = cell.borrow();
+            match label.as_ref() {
+                Some(label) => {
+                    digest.bool(true);
+                    digest.vec3(label.at);
+                    digest.f64(label.height);
+                    for byte in label.text.as_bytes() {
+                        digest.u64(u64::from(*byte));
+                    }
+                }
+                None => digest.bool(false),
+            }
+        });
         self.overlay_key_from(digest)
     }
 
@@ -772,6 +843,27 @@ impl App {
             &state.document,
             meshes.origin(),
             &selected,
+        );
+    }
+
+    /// Draw the label the last `ContourLabel` run minted, from the
+    /// [`CONTOUR_LABEL`] cell (`TOOL-269`). Camera-free: the text is laid out
+    /// in plan at a model point and reads no camera field, so it belongs to
+    /// this half — the half a selection change rebuilds, which is exactly the
+    /// rebuild that used to erase the one-shot draw this producer replaces.
+    /// Does not clear: see [`App::rebuild_overlay`].
+    pub(super) fn draw_contour_label(&mut self) {
+        let label = CONTOUR_LABEL.with(|cell| cell.borrow().clone());
+        let Some(label) = label else {
+            return;
+        };
+        model_draw::draw_contour_label(
+            &mut self.renderer.overlay_model,
+            self.meshes.origin(),
+            label.at,
+            label.height,
+            &label.text,
+            CONTOUR_LABEL_COLOR,
         );
     }
 

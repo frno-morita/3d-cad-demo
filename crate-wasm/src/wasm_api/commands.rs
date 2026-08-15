@@ -491,11 +491,6 @@ const FILL: &str = "Fill";
 /// resolution.
 const STRIDE: &str = "Stride";
 
-/// The contour label's colour (`TOOL-262`): the curve linework's own dark,
-/// so a label reads as part of the contour it names rather than as a
-/// selection or a preview. Opaque, for the same reason the curve colour is.
-const LABEL_COLOR: [f32; 4] = [0.10, 0.11, 0.13, 1.0];
-
 /// `ImportTerrain`'s tile option (`TOOL-149`): the tile size in metres,
 /// `Tile=2000` splitting the window into per-tile `Site` elements that
 /// share the document's one georef — LOD and culling act per tile, and an
@@ -998,25 +993,20 @@ impl App {
             self.follow_the_model(before);
         }
 
-        // The contour label hand-off (`TOOL-262`): a `ContourLabel` run with no
-        // style option typed reports `Effect::Nothing` — the model did not
-        // change — so no undo record is taken, but the label the run minted is
-        // still owed to the overlay. Since `TOOL-264` a run that set `Height=`
-        // or `Decimals=` reports `Model` instead, so the settings write rides
-        // the run's one record — and the label lands either way, because this
-        // hand-off is gated on the label and not on the effect. It is drawn
-        // into the model overlay now, so the text lands beside the contour the
-        // moment the pick commits.
+        // The contour label hand-off (`TOOL-262`, re-seated by `TOOL-269`): a
+        // `ContourLabel` run with no style option typed reports
+        // `Effect::Nothing` — the model did not change — so no undo record is
+        // taken, but the label the run minted is still owed to the overlay.
+        // Since `TOOL-264` a run that set `Height=` or `Decimals=` reports
+        // `Model` instead, so the settings write rides the run's one record —
+        // and the label lands either way, because this hand-off is gated on
+        // the label and not on the effect. It is *recorded* now, not drawn:
+        // `TOOL-269` made the label an input to the model-half composition
+        // (`wasm_api/draw.rs`'s `CONTOUR_LABEL` cell and producer), so the
+        // text survives the next model-half rebuild — the selection change
+        // that used to erase the one-shot draw this arm performed.
         if let Some(label) = outcome.contour_label {
-            let origin = self.meshes.origin();
-            aurora::geometry::draw::draw_contour_label(
-                &mut self.renderer.overlay_model,
-                origin,
-                label.at,
-                label.height,
-                &label.text,
-                LABEL_COLOR,
-            );
+            super::draw::record_contour_label(label);
         }
 
         // Three states are distinguishable here and only one of them is ours: a
