@@ -201,6 +201,15 @@ board_blob_field() { # board_blob_field <box> <ref-under-refs/aurora> <field>
 board_ls() { # board_ls <box> <namespace>  -> ref names, one per line
   git -C "$1" ls-remote board "refs/aurora/$2/*" 2>/dev/null | awk '{print $2}'
 }
+# The id a `file` call minted, out of the merged capture: "FILED <id>" on a
+# clean filing, "(the minted id <id> was burned ...)" on a pre-write refusal.
+# Defined in the prelude beside board_ls (TOOL-258's rule): the file chapter
+# and the TOOL-255 chapter both read it, and a chunk evals on its own.
+file_minted_id() { # file_minted_id  -> the id OUT's last FILED/burn named
+  printf '%s\n' "$OUT" \
+    | sed -n 's/^FILED \([A-Z]*-[0-9]*\).*/\1/p; s/.*(the minted id \([A-Z]*-[0-9]*\) was burned.*/\1/p' \
+    | tail -1
+}
 # Count the events rows of one KIND+TASK+RESULT in the `events` output held in
 # $OUT (TOOL-110: two chapters each assert the telemetry they earned, so the
 # reader lives up here where both can see it). Field positions in a row:
@@ -1434,15 +1443,16 @@ chunk_holding() { # chunk_holding <fixed-string>  -> chunk number, or 0
 #     report a count for. The soak reads only the events its own ten agents
 #     write, after that clear.
 chunk_prologue() { # chunk_prologue <n>
-  local n="$1" c_ws c_land c_reclaim c_soak c_fused
+  local n="$1" c_ws c_land c_reclaim c_soak c_fused c_filews
   [[ "$n" -gt 1 ]] && install_citations_fixture
   c_ws="$(chunk_holding 'section "workspace: created detached at the board tip')"
   c_land="$(chunk_holding 'section "land: the RACE')"
   c_reclaim="$(chunk_holding 'section "workspace remove: refuses dirty trees')"
   c_soak="$(chunk_holding 'section "workspace: TWENTY at once')"
   c_fused="$(chunk_holding 'section "start/finish (TOOL-76)')"
+  c_filews="$(chunk_holding "section \"file writes in the claim's tree")"
   case "$n" in
-    "$c_ws"|"$c_land"|"$c_reclaim"|"$c_soak"|"$c_fused") install_commitbox ;;
+    "$c_ws"|"$c_land"|"$c_reclaim"|"$c_soak"|"$c_fused"|"$c_filews") install_commitbox ;;
   esac
   [[ "$n" == "$c_land" ]] && install_commitbox_brief
   [[ "$n" == "$c_reclaim" ]] && install_commitbox_reclaim
@@ -4742,15 +4752,10 @@ write_task_rows "$FILEBOX/.aurora" \
 # floor -- burning a number costs nothing), and this box's own brief stubs and
 # titles name ids, so the number a `file` mint lands on is not stable to pin.
 # What is under test is the BEHAVIOUR, so each case reads the id it was handed
-# out of the command's own output and asserts against that. `file` prints
-# "FILED <id>" on stdout; a refusal burns and says "(the minted id <id> was
-# burned ...)" on stderr -- both are captured merged in OUT.
-file_minted_id() { # file_minted_id  -> the id OUT's last FILED/burn named
-  printf '%s\n' "$OUT" \
-    | sed -n 's/^FILED \([A-Z]*-[0-9]*\).*/\1/p; s/.*(the minted id \([A-Z]*-[0-9]*\) was burned.*/\1/p' \
-    | tail -1
-}
-
+# out of the command's own output and asserts against that -- file_minted_id
+# (prelude) reads it out of the merged capture, where `file` prints
+# "FILED <id>" on stdout and a refusal says "(the minted id <id> was
+# burned ...)" on stderr.
 file_run() { # file_run <args...>  -- merged output, like run()
   OUT="$(env -u AURORA_AGENT "$FILEBOX/scripts/task.sh" "$@" 2>&1)"
   STATUS=$?
@@ -6405,6 +6410,85 @@ for wsp in "$WS_D" "$WS_E" "$WS_S" "$WS_Z"; do
   [[ -n "$wsp" ]] || continue
   cgit worktree remove --force "$wsp" >/dev/null 2>&1 || true
 done
+
+fi  # git available
+
+# @chunk
+
+# TOOL-255: `file` refuses to write a row anywhere but the live claim's
+# workspace. The workspace chapter proves a workspace CAN be built and a
+# filing carried; this one proves the write-time guard that made the
+# stranding loud rather than silent (IDEA-242). Its own chunk because the
+# fixture is the commit box plus one claimed task, and a chunk prologue
+# rebuilds exactly that for a worker.
+if [[ "$GIT_READY" -eq 1 ]]; then
+
+section "file writes in the claim's tree (TOOL-255): a claimed filer in the"
+echo    "primary is refused BEFORE the mint and pointed at the workspace"
+echo    "resolved from the board -- the strand made loud at write time"
+
+# N is the box's one never-edited row, claimed here so the guard has a live
+# claim to key on. The workspace check itself reads the board, not the done
+# gate, so N's non-existent file is not in play -- and the filings below name
+# the box's REAL scripts/task.sh in files: so the column's existence check
+# passes in both trees.
+cbox claim N corona.20260809-000000-aaa
+expect_status 0 "N is claimed, so the filer's stem holds a live claim"
+wsp workspace N corona.20260809-000000-aaa
+expect_status 0 "and its workspace exists to be pointed at"
+WS_N255="$WS_PATH"
+
+# The guard's compare is against the board's claim, so the caller string
+# must resolve to the claim's owner STEM -- which a session id does.
+BEFORE_FILE="$(board_ls "$COMMITBOX" ids)"
+OUT="$(cenv "$COMMITBOX/scripts/task.sh" file task corona.20260809-000000-aaa \
+  --deps - --files scripts/task.sh -- "filed from the wrong tree" 2>&1)"
+STATUS=$?
+expect_status 1 "the claimed-shell-in-the-primary filing refuses"
+expect_out "live claim on 'N'" "naming the claim it keyed on"
+expect_out "WORKSPACE" "and the tree it should have written in"
+expect_out "$WORKBASE/N" "resolved from the board, not guessed from cwd"
+expect_out "NOTHING was minted" "and says the refusal preceded the mint"
+expect_eq "$(board_ls "$COMMITBOX" ids)" "$BEFORE_FILE" \
+  "no reservation was taken: a refusal before the mint burns nothing"
+expect_eq "$(find "$COMMITBOX/.aurora/tasks.d/" -name 'TOOL-*.tsv' | grep -c .)" "0" \
+  "no task row was written in the primary -- the refusal is total"
+expect_eq "$(find "$WS_N255/.aurora/tasks.d/" -name 'TOOL-*.tsv' 2>/dev/null | grep -c .)" "0" \
+  "and none in the workspace either"
+
+section "file: the same caller IN the workspace files there -- the guard"
+echo    "compares trees, not intentions, so the right tree passes"
+
+wbox "$WS_N255" file task corona.20260809-000000-aaa \
+  --deps - --files scripts/task.sh -- "filed from the claim's workspace"
+FW255="$(file_minted_id)"
+# The filing's OWN outcome is FILED; the exit code is 1 here because the box
+# carries four DELIBERATE overlap fixtures (A+D, B+E, DHL+DH, DIR+DL) that
+# lint finds against pre-existing rows, not against this one -- and `file`
+# propagates lint's exit. Asserting 0 would assert the box, not the guard.
+expect_ne "$FW255" "" "the workspace filing minted an id (the guard passed it)"
+expect_out "FILED $FW255" "as FILED <id>"
+expect_file "$WS_N255/.aurora/tasks.d/$FW255.tsv" \
+  "the row is in the WORKSPACE tree, where the claim's done and commit see it"
+expect_no_file "$COMMITBOX/.aurora/tasks.d/$FW255.tsv" \
+  "and NOT in the primary -- the claim's tree is one tree"
+
+section "file: claimless is untouched -- an ideas pass in the primary still"
+echo    "files where it stands, which is the whole of the --land route's base"
+
+OUT="$(cenv "$COMMITBOX/scripts/task.sh" file idea borealis.20260809-000000-bbb \
+  -- a claimless idea row 2>&1)"
+STATUS=$?
+FI255="$(file_minted_id)"
+expect_ne "$FI255" "" "a claimless idea filing in the primary minted an id"
+expect_out "FILED $FI255" "as FILED <id>"
+expect_file "$COMMITBOX/.aurora/ideas.d/$FI255.tsv" \
+  "the claimless row is in THIS tree -- no workspace is invented for it"
+
+# Clean up only what this chapter claimed; the workspaces stay for the
+# reclamation chapter's floor exactly as the workspace chapter left them.
+cbox release N corona.20260809-000000-aaa >/dev/null 2>&1 || true
+cgit worktree remove --force "$WS_N255" >/dev/null 2>&1 || true
 
 fi  # git available
 

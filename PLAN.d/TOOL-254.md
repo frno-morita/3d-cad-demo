@@ -7,6 +7,8 @@ lints, it does not invent design notes.
 
 **The evidence.** `crate/src/model/georef.rs#KNOWN_DATUM_OFFSETS` — `KNOWN_DATUM_OFFSETS`
 holds one seeded pair (`RH2000`/`RHB70`, offset 0.0). Every entry must be a
+**The evidence.** `crate/src/model/georef.rs#const KNOWN_DATUM_OFFSETS` holds
+one seeded pair (`RH2000`/`RHB70`, offset 0.0). Every entry must be a
 constant everywhere Aurora reads (it is baked into import records and exported
 IFC), but the bar for adding a pair — declared-identity between the two
 datums vs a measured constant with an accuracy class — lives only in this
@@ -32,6 +34,7 @@ proj dependency: a constant per pair is the right architecture at site scale
 (TOOL-193's brief, math committee 2026-08-14) and this row states the bar for
 it, nothing more. Do not touch the datum/CRS guard in
 `crate-wasm/src/wasm_api/objects.rs` (TOOL-213's). Do not weaken
+`crate-wasm/src/wasm_api/objects.rs#fn import_terrain_core` (TOOL-213's). Do not weaken
 invariant 4: any tolerance the comment names is explicit and belongs to the
 import record, not to kernel geometry.
 

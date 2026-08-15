@@ -6,6 +6,7 @@ and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
 **The evidence.** `package.json` — `test:core` and `test:core:quiet`
+**The evidence.** `package.json#test:core` — `test:core` and `test:core:quiet`
 run `cargo test` only; clippy and fmt live behind `lint:core`.
 AGENTS.md's mid-session advice names `test:core:quiet` as the run-mid-session
 command, so a green mid-session run proves nothing about `done`'s clippy/fmt

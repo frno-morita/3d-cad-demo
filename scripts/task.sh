@@ -966,6 +966,18 @@ workspace_path() { # workspace_path <id>
   printf '%s/%s\n' "$base" "$1"
 }
 
+# One spelling for a path that EXISTS, for string equality between a git
+# answer and $ROOT (TOOL-255). git physicalizes every path it reports --
+# rev-parse, worktree list -- while $ROOT keeps the logical spelling the
+# shell invoked (a symlinked repo path, macOS's /var -> /private/var). Two
+# spellings of one directory compare unequal as strings, which is exactly
+# the comparison cmd_file's workspace guard makes. `cd` + `pwd -P` is the
+# spelling git itself uses, and a path that does not exist answers empty so
+# the caller can skip the compare rather than refuse on a missing workspace.
+canonical_path() { # canonical_path <path-that-exists>
+  (cd "$1" 2>/dev/null && pwd -P)
+}
+
 # The integration branch: whatever the PRIMARY checkout has checked out. Read
 # from the shared .git's own HEAD, so the answer is the same asked from any
 # worktree. Empty (and return 1) when the primary is detached -- landing then
@@ -7349,11 +7361,14 @@ cmd_mint() {
 # and a refusal before the write burns the mint it just made so no path
 # leaves a reservation nothing will file (TOOL-80).
 #
-# Which tree is NOT decided here: TOOL-97's rule (rows are written in the
-# tree that holds the claim) makes every path this command writes relative
-# to $ROOT, the checkout the invocation is standing in. An agent in its
-# workspace files into the workspace; a claimless session in the primary
-# files there. Saying so out loud is the fjell rider below.
+# Which tree is decided AT THE WRITE, since TOOL-255: every path is still
+# built from $ROOT, but a filer whose stem holds a live claim from the WRONG
+# tree -- the claimed-shell-in-the-primary shape, whose rows used to strand
+# there untracked (measured on TOOL-69, PERF-3, and re-hit by
+# parhelion.20260814-175830-542 as IDEA-242) -- is refused and pointed at
+# the claim's workspace, resolved from the board rather than guessed from
+# cwd. A claimless run (an ideas pass, an evaluation follow-up) files in
+# whichever tree it stands in, exactly as before.
 
 file_usage() {
   echo "usage: task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> [--land] -- <title>" >&2
@@ -7364,8 +7379,9 @@ file_usage() {
   echo "  --deps/--files are required for a TASK, and refused rather than" >&2
   echo "  guessed: a wrong files: column is the one field that can put two" >&2
   echo "  agents in one file. An idea names neither -- a triage pass shapes it." >&2
-  echo "  File in the tree that holds your claim (TOOL-97); the hand-written" >&2
-  echo "  route in the skills stays documented and stays working." >&2
+  echo "  File in the tree that holds your claim (TOOL-97): with a live claim" >&2
+  echo "  anywhere else, this REFUSES before minting and names the workspace" >&2
+  echo "  resolved from the board (TOOL-255). Claimless, file where you stand." >&2
   echo "  --land (TOOL-246): the CLAIMLESS route -- atomically commit EXACTLY" >&2
   echo "  the artifacts this filing created (the new row + a task's brief)" >&2
   echo "  and land them on the integration line, so a filing by a run with no" >&2
@@ -7378,6 +7394,77 @@ file_usage() {
   echo "  AMENDING an existing coordination file (another task's brief, a dep" >&2
   echo "  edge, PLAN.md) is a shared-file edit and is NOT covered: it needs a" >&2
   echo "  claim, because two agents amending one file genuinely can collide." >&2
+  return 0
+}
+
+# The tree `cmd_file` may write in, given the caller it resolved (TOOL-255).
+# Answer is $ROOT, echoed, and the refusal is the whole function -- printing
+# it keeps the message one reader from the rule, the way die_unknown_task's
+# is.
+#
+# A filer whose STEM holds a live claim anywhere on the board must be standing
+# in that claim's workspace: a row written anywhere else strands untracked
+# where the claim's own show/lint/done/commit can never see it (TOOL-97's
+# failure mode, re-hit 2026-08-14 as IDEA-242). The workspace is resolved
+# FROM THE BOARD'S CLAIM, not from cwd: guessing from the invocation's
+# directory is the shape that stranded rows in the first place. The claim's
+# task id names the workspace directory, because D75 gives each claim exactly
+# one.
+#
+# Claimless callers file wherever they stand: an ideas pass or an evaluation
+# follow-up in the primary is a legal filing mode (idea-capture's own route),
+# and inventing a workspace for them would be worse than the stranding this
+# exists to end. --land (TOOL-246) is untouched: it stays claimless-only by
+# its own assertion, and this helper answers $ROOT for the caller it serves.
+#
+# The cwd compare is CANONICALISED on both sides: git reports physical paths
+# and $ROOT keeps the logical one, so a filer who reached their own workspace
+# through a symlinked path is not refused for it.
+file_target_tree() { # file_target_tree <who> -> echoes $ROOT, or refuses (exit 1)
+  local who="${1:-}"
+  [[ -n "$who" ]] || { printf '%s\n' "$ROOT"; return 0; }
+  # The claim table is what this decision reads, and cmd_file's own sync comes
+  # later, at its mint -- which is exactly the order that stranded rows: the
+  # refusal has to know about a claim BEFORE the mint below it runs.
+  board_sync
+  local stem cid owner ws ws_canon root_canon
+  stem="$(stem_of "$who")"
+  for cid in $CLAIM_IDS; do
+    [[ -n "$cid" ]] || continue
+    owner="$(owner_of "$cid")"
+    [[ -n "$owner" && "$owner" != "unknown" ]] || continue
+    [[ "$(stem_of "$owner")" == "$stem" ]] || continue
+    ws="$(workspace_path "$cid")" || { printf '%s\n' "$ROOT"; return 0; }
+    if [[ ! -d "$ws" ]]; then
+      # The claim is real and the workspace is gone (removed under a live
+      # claim, or never built): there is no tree to point at, and refusing
+      # here would make the recovery -- attach, then file -- impossible.
+      # carry_claim_files at the attach is the documented carry (TOOL-97).
+      printf '%s\n' "$ROOT"
+      return 0
+    fi
+    ws_canon="$(canonical_path "$ws")"
+    root_canon="$(canonical_path "$ROOT")"
+    [[ -n "$ws_canon" ]] || { printf '%s\n' "$ROOT"; return 0; }
+    if [[ "$root_canon" == "$ws_canon" ]]; then
+      printf '%s\n' "$ROOT"
+      return 0
+    fi
+    echo "error: '$stem' holds the live claim on '$cid' (owner $owner), so this" >&2
+    echo "  filing's tree is the claim's WORKSPACE -- and this command's tree is" >&2
+    echo "  $root_canon" >&2
+    echo "  A row written here strands untracked where '$cid's show/lint/done/" >&2
+    echo "  commit never see it (TOOL-255; measured on TOOL-69 and PERF-3, whose" >&2
+    echo "  sessions hunted 'unknown task' for ids on screen)." >&2
+    echo "  File from inside the workspace instead:" >&2
+    echo "    $ws/scripts/task.sh file <task|idea> $who --deps <csv> --files <csv> -- <title>" >&2
+    echo "  (or 'task.sh workspace $cid $who' re-attaches it when it is missing)." >&2
+    echo "  NOTHING was minted: this refusal happens before the mint, so no id" >&2
+    echo "  burned for it. A claimless run -- an ideas pass, an evaluation" >&2
+    echo "  follow-up -- files where it stands; this refusal is for a live claim." >&2
+    return 1
+  done
+  printf '%s\n' "$ROOT"
   return 0
 }
 
@@ -7466,6 +7553,15 @@ cmd_file() {
     exit 2
   fi
   who="$(resolve_caller "$who")"
+
+  # The claimed-shell-in-the-primary refusal (TOOL-255): rows are written in
+  # the tree that holds the claim, so a filer whose stem holds one from the
+  # WRONG tree is stopped BEFORE the mint -- the strand this exists to end
+  # was silent because nothing refused at write time. The helper's stdout is
+  # the same $ROOT either way; its refusal is the whole decision.
+  if ! file_target_tree "${who:-}" >/dev/null; then
+    exit 1
+  fi
 
   # ------------------------------------------------------------------ mint
   # cmd_mint's body, minus its prose: the id must land in a variable here, not

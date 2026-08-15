@@ -1,4 +1,4 @@
-### TOOL-255 -- task.sh file: write rows into the claim's workspace, not the command's cwd -- a session whose shell sits in the primary strands untracked rows there (TOOL-97's failure mode, re-hit 2026-08-14); resolve the live claim's workspace from the board and write there, or refuse when cwd is not that workspace (IDEA-242, triaged 2026-08-15)
+### TOOL-255 -- task.sh file: write rows into the claim's workspace, not the command's cwd -- a session whose shell sits in the primary strands untracked rows there (TOOL-97's failure mode, re-hit 2026-08-14); resolve the live claim's workspace from the board and write there, or refuse when cwd is not that workspace (IDEA-242, triaged 2026-08-15) ... done 2026-08-15
 
 Filed by solstice.20260815-081515-fec on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
