@@ -6963,6 +6963,35 @@ mint_record_of() { # mint_record_of <id>
   return 1
 }
 
+# Does the board hold a LIVE reservation for <id> owned by a DIFFERENT session
+# under <stem> than <who> (TOOL-248)? A reservation is "live" while no
+# coordination row has discharged it -- once the row lands the number is filed,
+# not reserved, and a later mint may take it by the normal CAS walk. The owner
+# is the `by` field of the mint record. Two records sharing a stem are one
+# agent to every ownership guard here (D33), so a mint must not hand a number
+# to a session whose same-stem runmate is about to file the same number -- the
+# collision 2026-08-15 measured between two kimik3 sessions over IDEA-260.
+#
+# Own-session records do not count: a session re-minting after a refusal holds
+# no LIVE reservation for the number (it never filed one), so the exclusion
+# keys on "a DIFFERENT session id under the same stem", not the stem alone.
+same_stem_reservation_exists() { # <id> <stem> <who>
+  local id="$1" stem="$2" who="$3" rec rby
+  rec="$(mint_record_of "$id")" || return 1
+  rby="${rec%%	*}"
+  [[ -n "$rby" && "$rby" != "unknown" ]] || return 1
+  # A reservation by the SAME session is this mint's own prior record, not a
+  # runmate's -- re-minting after a refusal must not trip on itself.
+  [[ "$rby" != "$who" ]] || return 1
+  # The exclusion keys on the STEM (D33): a different session id whose stem
+  # matches is a runmate, and its live reservation excludes this mint.
+  [[ "$(stem_of "$rby")" == "$stem" ]] || return 1
+  # Live means unfiled: if a coordination row already names this id, the
+  # reservation is discharged and the number is filed, not reserved.
+  if filing_source_of "$id" >/dev/null 2>&1; then return 1; fi
+  return 0
+}
+
 # One burn record as `<by>\t<at>\t<reason>`, or nothing (exit 1).
 burn_record_of() { # burn_record_of <id>
   local bid bby bat bwhy
@@ -7221,12 +7250,37 @@ cmd_mint() {
   # whose ROW is already filed is history, and this mint taking it by CAS
   # retires the stale ref with a fresh record. The landed scan is memoized
   # outside the loop: one read per mint, not one per try.
+  #
+  # The same-stem exclusion (TOOL-248): ownership keys on the STEM, so a mint
+  # by one session under a stem must exclude a concurrent mint by ANOTHER
+  # session under the SAME stem, regardless of either's claim state. The CAS
+  # below excludes a concurrent mint of the same NUMBER; it does NOT exclude
+  # two same-stem sessions racing to mint the next free number, because both
+  # see the number as free and one's ref create wins while the other walks to
+  # the next -- and 2026-08-15 measured exactly that: two kimik3 sessions each
+  # believed they held IDEA-260. So before the CAS we re-sync and check the
+  # reservations the board ALREADY holds for a live same-stem session: if one
+  # exists, this mint advances past it (re-mints the next number) rather than
+  # produce two same-stem holders of adjacent live reservations. The check
+  # rides the same fresh board read the CAS uses; it is not a separate
+  # read-then-write (TOOL-52's double-land is what that split caused).
   local tries=0 rc dlanded=""
   if [[ "$prefix" == "D" ]]; then
     dlanded="$(scan_landed_ids)"
   fi
+  local m_stem
+  m_stem="$(stem_of "${who:-}")"
   while :; do
-    if [[ "$prefix" == "D" ]] \
+    # Same-stem exclusion: advance past any number whose live reservation a
+    # DIFFERENT session under this stem already holds. A reservation's owner
+    # is the `by` field of its mint record; two records sharing a stem are
+    # one agent to every ownership guard here (D33), so this mint may not
+    # take a number a same-stem runmate is about to file.
+    if [[ -n "$m_stem" ]] && same_stem_reservation_exists "$id" "$m_stem" "${who:-}"; then
+      n=$((n + 1))
+      id="$prefix$sep$n"
+      tries=$((tries + 1))
+    elif [[ "$prefix" == "D" ]] \
         && mint_record_of "$id" >/dev/null 2>&1 \
         && grep -qxF -- "$id" <<< "$dlanded"; then
       n=$((n + 1))
@@ -7239,6 +7293,11 @@ cmd_mint() {
         | board_create_ref "refs/aurora/ids/$id" || rc=$?
       [[ "$rc" -eq 0 ]] && break
       [[ "$rc" -eq 1 ]] || board_die "mint push failed"
+      # Lost the CAS for this number: the board moved under us. Re-sync so the
+      # same-stem exclusion and the next number's floor read the state that
+      # just beat us -- the exclusion must see a runmate's reservation the
+      # moment it lands, not the snapshot from before the walk.
+      board_resync
       n=$((n + 1))
       id="$prefix$sep$n"
       tries=$(( tries + 1 ))
@@ -7420,16 +7479,30 @@ cmd_file() {
   esac
   n="$(next_free_number "$prefix")"
   id="$prefix$sep$n"
+  # The same-stem exclusion rides this CAS exactly as in cmd_mint (TOOL-248):
+  # a DIFFERENT session under this stem holding a live reservation for the
+  # number excludes this mint, which advances past it. The 2026-08-15
+  # collision came through THIS loop (both kimik3 sessions ran `task.sh
+  # file`), so the guard belongs here, not only in cmd_mint.
+  local f_stem
+  f_stem="$(stem_of "${who:-}")"
   while :; do
-    rc=0
-    printf 'id: %s\nby: %s\nat: %s\nnonce: %s-%s\n' \
-        "$id" "${who:-unknown}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$$" "$RANDOM" \
-      | board_create_ref "refs/aurora/ids/$id" || rc=$?
-    [[ "$rc" -eq 0 ]] && break
-    [[ "$rc" -eq 1 ]] || board_die "mint push failed"
-    n=$((n + 1))
-    id="$prefix$sep$n"
-    tries=$((tries + 1))
+    if [[ -n "$f_stem" ]] && same_stem_reservation_exists "$id" "$f_stem" "${who:-}"; then
+      n=$((n + 1))
+      id="$prefix$sep$n"
+      tries=$((tries + 1))
+    else
+      rc=0
+      printf 'id: %s\nby: %s\nat: %s\nnonce: %s-%s\n' \
+          "$id" "${who:-unknown}" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$$" "$RANDOM" \
+        | board_create_ref "refs/aurora/ids/$id" || rc=$?
+      [[ "$rc" -eq 0 ]] && break
+      [[ "$rc" -eq 1 ]] || board_die "mint push failed"
+      board_resync
+      n=$((n + 1))
+      id="$prefix$sep$n"
+      tries=$((tries + 1))
+    fi
     if [[ "$tries" -ge 200 ]]; then
       echo "error: 200 consecutive ids already reserved on the board -- not a" >&2
       echo "  race at any plausible agent count. Inspect: git ls-remote $BOARD_REMOTE 'refs/aurora/ids/*'" >&2
