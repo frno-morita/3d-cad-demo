@@ -68,20 +68,30 @@
 //! producer: the curves enter the document and the existing curve producer
 //! draws them like any other.
 //!
-//! # The seam: one chain carries exactly one level, readable off any corner
+//! # The seam: one chain carries exactly one level, and the run carries the
+//! whole family it walked
 //!
 //! Every chain in one run's output sits at a single elevation, because the
 //! walk marches one nudged level at a time and a chain never crosses cells
-//! the level does not. So a chain's level is read off **any** of its corners
-//! — [`ContourChain::level`] names that read, and the tests assert every
-//! corner agrees within `2·linear()`. This is the seam additive producers
-//! hang off (`TOOL-175`): an index-contour rule reads the level to decide a
-//! weight, and a contour label reads it to know what text to mint, and
-//! **neither re-marches the grid** — the extraction above is the one answer
-//! to "where are the contours", and a label or weight that re-walked the
-//! samples would be two answers to one question. The nudge (`linear()`) is
-//! below the contour's own reading tolerance, so a label that prints the
-//! level prints the un-nudged family member the user typed, not the nudge.
+//! the level does not. The chain **carries** that level — the un-nudged
+//! family member, stamped at mint, [`ContourChain::level`] — and the tests
+//! assert every corner agrees with it within `2·linear()`. This is the seam
+//! additive producers hang off (`TOOL-175`): an index-contour rule reads the
+//! level to decide a weight, and a contour label reads it to know what text
+//! to mint, and **neither re-marches the grid** — the extraction above is
+//! the one answer to "where are the contours", and a label or weight that
+//! re-walked the samples would be two answers to one question. The nudge
+//! (`linear()`) is below the contour's own reading tolerance, so a label
+//! that prints the level prints the un-nudged family member the user typed,
+//! not the nudge — which is exactly what carrying it guarantees: the corners
+//! sit *at* the nudge, so a level read off one would print it.
+//!
+//! The run carries the family too (`TOOL-199`): [`ContourOutcome::levels`]
+//! is every level the walk marched, ascending, un-nudged, **including the
+//! levels that crossed nothing** — a level nudged above the range top yields
+//! no chain, and without the family beside the chains that drop was silent:
+//! `Contour 5` over terrain topping at exactly 100.00 m said nothing about
+//! the 100 m line. The command's report now names it ("above the terrain").
 
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::Heightfield;
@@ -124,7 +134,8 @@ impl fmt::Display for ContourError {
 
 impl std::error::Error for ContourError {}
 
-/// One extracted chain: its corners in order, and whether it closes.
+/// One extracted chain: its corners in order, whether it closes, and the
+/// family level it was walked at.
 ///
 /// The two mint differently — a closed ring goes through
 /// `closed_polyline`, an open one through `polyline` — and the difference is
@@ -136,20 +147,57 @@ pub struct ContourChain {
     pub points: Vec<DVec3>,
     /// Does the last corner join back to the first?
     pub closed: bool,
+    /// The family level this chain was walked at — the un-nudged
+    /// `base + k·interval`, which is the elevation the user typed the family
+    /// in. Carried rather than re-derived because the corners sit at the
+    /// *nudged* level `linear()` above it: a label printing a corner's z
+    /// would print the nudge, and a caller re-deriving the level from one
+    /// would be a second answer to the question this field is the one answer
+    /// to.
+    pub level: f64,
 }
 
 impl ContourChain {
-    /// The elevation this chain sits at, read off its first corner — the seam
-    /// the module header names. One chain carries exactly one level by
+    /// The elevation this chain sits at — the family level it was walked at,
+    /// not a corner read. One chain carries exactly one level by
     /// construction (`assert_on_surface` pins every corner to it within
-    /// `2·linear()`), so any corner answers the same value; the first is the
-    /// one a reader always has. The label producer (`TOOL-175`) prints this,
-    /// and the index-contour rule compares it against the family interval.
-    ///
-    /// A chain always has at least one corner: `march` only pushes a chain of
-    /// two or more, so this never indexes an empty `points`.
+    /// `2·linear()`), and this is the level the label producer (`TOOL-175`)
+    /// prints and the index-contour rule compares against the family
+    /// interval — the un-nudged family member the user typed, never the
+    /// nudge.
     pub fn level(&self) -> f64 {
-        self.points[0].z
+        self.level
+    }
+}
+
+/// What one [`contour_heightfield`] run walked, beside the chains it found.
+///
+/// `chains` is the level set, as before. `levels` is the walked family
+/// itself: every `base + k·interval` the walk marched, in ascending order,
+/// **whether or not it crossed the terrain**. That second half is why the
+/// field exists (`TOOL-199`): a level nudged above the range top yields no
+/// chain and no other trace, so a report derived from the chains alone
+/// cannot say "12 contours at 11 levels (100 m above the terrain)" — the
+/// `Contour 5` run over terrain topping at exactly 100.00 m silently dropped
+/// the 100 m line. With the family here the caller counts levels, measures
+/// the gap between the top chain and the top level, and names what fell
+/// above (or below) the terrain.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContourOutcome {
+    /// The extracted chains, in walk (level-ascending) order.
+    pub chains: Vec<ContourChain>,
+    /// The walked levels, ascending, un-nudged — the family the interval,
+    /// base and range derived, including every level that crossed nothing.
+    pub levels: Vec<f64>,
+}
+
+impl ContourOutcome {
+    /// Flattening convenience for the caller that wants the level set alone:
+    /// the chains, exactly as `contour_heightfield` returned them before
+    /// `TOOL-199`. The levels are dropped, so a caller that would report
+    /// against the family takes the struct, not this.
+    pub fn into_chains(self) -> Vec<ContourChain> {
+        self.chains
     }
 }
 
@@ -169,13 +217,15 @@ impl ContourChain {
 ///
 /// A grid whose range crosses no level yields **no chains and no error**: a
 /// flat site at one elevation is not a failure, it is a site with no
-/// contours at this interval, and the caller reports the count it minted.
+/// contours at this interval, and the caller reports the count it minted —
+/// against [`ContourOutcome::levels`], which names the family it walked even
+/// when every level crossed nothing.
 pub fn contour_heightfield(
     grid: &Heightfield,
     interval: f64,
     base_elevation: Option<f64>,
     tol: &Tolerance,
-) -> Result<Vec<ContourChain>, ContourError> {
+) -> Result<ContourOutcome, ContourError> {
     // The nudge band, and the interval floor, are both stated against
     // `linear()` — the module header's whole numerical argument lives in
     // these two numbers.
@@ -221,17 +271,25 @@ pub fn contour_heightfield(
     // contour through a sample is the degenerate case the nudge exists to
     // avoid. The count invariant the brief names ("within one of R/h") is
     // exactly this fencepost, and the tests assert it as such.
+    //
+    // The family is recorded as it is walked, un-nudged and ascending — a
+    // level that crossed nothing leaves no other trace, and
+    // `ContourOutcome::levels` is the one place the drop is visible
+    // (`TOOL-199`).
     let first = ((lo - base) / interval).ceil() as i64;
     let last = ((hi - base) / interval).floor() as i64;
     let mut chains = Vec::new();
+    let mut levels = Vec::new();
     for k in first..=last {
-        let level = base + k as f64 * interval + nudge;
+        let family_level = base + k as f64 * interval;
         // A nudged level can land above the top sample (when
         // `base + k·interval == hi`): march it and it yields nothing, which
-        // is the correct contour for a level the terrain never reaches.
-        march(grid, level, &mut chains);
+        // is the correct contour for a level the terrain never reaches — and
+        // the level still lands in `levels`, so the caller can say so.
+        march(grid, family_level + nudge, family_level, &mut chains);
+        levels.push(family_level);
     }
-    Ok(chains)
+    Ok(ContourOutcome { chains, levels })
 }
 
 // ---------------------------------------------------------------------------
@@ -320,8 +378,12 @@ fn cell_chords(case: usize, centre_above: bool) -> &'static [(u8, u8)] {
     }
 }
 
-/// Run one level over the grid, appending its chains to `out`.
-fn march(grid: &Heightfield, level: f64, out: &mut Vec<ContourChain>) {
+/// Run one level over the grid, appending its chains to `out`. `level` is
+/// the nudged walk height; `family_level` is the un-nudged family member it
+/// came from, stamped on every chain the level yields (`ContourChain::level`
+/// is the one place the un-nudged value survives — the corners sit at the
+/// nudge).
+fn march(grid: &Heightfield, level: f64, family_level: f64, out: &mut Vec<ContourChain>) {
     let (cols, rows) = grid.dimensions();
     let (dx, dy) = grid.spacing();
     let origin = grid.origin();
@@ -493,6 +555,7 @@ fn march(grid: &Heightfield, level: f64, out: &mut Vec<ContourChain>) {
             out.push(ContourChain {
                 points: chain,
                 closed,
+                level: family_level,
             });
         }
     }
@@ -519,13 +582,15 @@ mod tests {
     /// Every corner of every chain lies on the surface within `linear()`, and
     /// every corner of one chain sits at one level — the two halves of the
     /// invariant the module header states, asserted once here so each
-    /// geometric test gets them for free. The chain's level is read off its
-    /// own first corner rather than passed in, because a run yields several
-    /// levels and each chain carries exactly one by construction.
+    /// geometric test gets them for free. The level is read off the *chain*
+    /// rather than passed in, because a run yields several levels and each
+    /// chain carries exactly one by construction — the un-nudged family
+    /// member, so the corner band around it is `2·linear()` (corners sit one
+    /// nudge above it) exactly as it was when the level came off a corner.
     fn assert_on_surface(grid: &Heightfield, chains: &[ContourChain]) {
         let t = tol();
         for chain in chains {
-            let level = chain.points[0].z;
+            let level = chain.level();
             for &p in &chain.points {
                 let back = height_at(grid, p);
                 assert!(
@@ -558,7 +623,8 @@ mod tests {
             (0..25).map(|k| (k % 5) as f64).collect(),
         )
         .expect("a ramp grid");
-        let chains = contour_heightfield(&grid, 1.0, None, &t).expect("a legal interval");
+        let outcome = contour_heightfield(&grid, 1.0, None, &t).expect("a legal interval");
+        let chains = &outcome.chains;
 
         // Levels at k·1 strictly inside [0, 4] after the nudge: k = 0, 1, 2,
         // 3 — k=4 lands at 4+nudge, above the top sample, and yields nothing.
@@ -570,8 +636,12 @@ mod tests {
             4,
             "levels 0..=3 cross; 4 is nudged off the top"
         );
+        // The walked family is all five multiples: the level the nudge pushed
+        // off the top is IN the report (`TOOL-199`), un-nudged and ascending.
+        assert_eq!(outcome.levels, vec![0.0, 1.0, 2.0, 3.0, 4.0]);
         for (index, chain) in chains.iter().enumerate() {
             assert!(!chain.closed, "a ramp contour ends on the boundary");
+            assert_eq!(chain.level(), index as f64, "the un-nudged family level");
             let level = index as f64 + t.linear();
             // Each corner sits at x == level: the ramp reproduces a plane
             // exactly, so the crossing is the exact x, not an approximation.
@@ -595,7 +665,7 @@ mod tests {
             // And it is *straight*: every corner has the same x, which the
             // assertion above already pinned — collinearity is the constant-x.
         }
-        assert_on_surface(&grid, &chains);
+        assert_on_surface(&grid, chains);
     }
 
     /// A closed hill — a cone peaking at the grid's centre — yields closed
@@ -615,7 +685,8 @@ mod tests {
             })
             .collect();
         let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 9, 9, z).expect("a hill");
-        let chains = contour_heightfield(&grid, 1.0, None, &t).expect("a legal interval");
+        let outcome = contour_heightfield(&grid, 1.0, None, &t).expect("a legal interval");
+        let chains = &outcome.chains;
 
         // Levels k·1 inside [0, 4] after the nudge: k = 0, 1, 2, 3 — the
         // base ring at z=0 is the *boundary* of the hill's support and the
@@ -626,15 +697,16 @@ mod tests {
             4,
             "levels 0..=3 close; 4 is nudged off the summit"
         );
-        for chain in &chains {
+        assert_eq!(outcome.levels, vec![0.0, 1.0, 2.0, 3.0, 4.0]);
+        for chain in chains {
             assert!(chain.closed, "a hill contour closes");
             assert!(chain.points.len() >= 3, "a ring has at least three corners");
         }
-        assert_on_surface(&grid, &chains);
+        assert_on_surface(&grid, chains);
         // A ring whose cells were stitched on a wrong diagonal is not planar
         // — the guard that sees connectivity at scale, where per-cell edge
         // bookkeeping does not reach.
-        assert_coplanar(&chains);
+        assert_coplanar(chains);
     }
 
     /// The count invariant the brief names: at interval *h* over a z-range
@@ -652,13 +724,13 @@ mod tests {
             (0..25).map(|k| (k % 5) as f64 * 0.5).collect(),
         )
         .expect("a ramp 0..=2");
-        let chains = contour_heightfield(&grid, 0.5, None, &t).expect("legal");
+        let outcome = contour_heightfield(&grid, 0.5, None, &t).expect("legal");
         let range = 2.0_f64;
         let expect = range / 0.5;
         assert!(
-            (chains.len() as f64 - expect).abs() <= 1.0,
+            (outcome.chains.len() as f64 - expect).abs() <= 1.0,
             "{} contours over range {range} at interval 0.5",
-            chains.len()
+            outcome.chains.len()
         );
     }
 
@@ -772,7 +844,8 @@ mod tests {
             ] {
                 let grid = Heightfield::new(DVec3::ZERO, 4.0, 3.0, 2, 2, z.to_vec())
                     .expect("an alternating saddle");
-                let chains = contour_heightfield(&grid, 1.0, Some(base), &t).expect("legal");
+                let outcome = contour_heightfield(&grid, 1.0, Some(base), &t).expect("legal");
+                let chains = &outcome.chains;
                 assert_eq!(
                     chains.len(),
                     2,
@@ -788,10 +861,10 @@ mod tests {
                     "{case_name}, centre {centre}: chords hug the corners on the \
                      opposite side of the level from the centre"
                 );
-                for chain in &chains {
+                for chain in chains {
                     assert!(!chain.closed);
                 }
-                assert_on_surface(&grid, &chains);
+                assert_on_surface(&grid, chains);
             }
         }
     }
@@ -825,8 +898,12 @@ mod tests {
     fn a_flat_site_crosses_no_level_and_is_not_an_error() {
         let t = tol();
         let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 4, 4, vec![3.0; 16]).expect("flat");
-        let chains = contour_heightfield(&grid, 1.0, None, &t).expect("legal");
-        assert!(chains.is_empty(), "z = 3 constant crosses no integer level");
+        let outcome = contour_heightfield(&grid, 1.0, None, &t).expect("legal");
+        assert!(
+            outcome.chains.is_empty(),
+            "z = 3 constant crosses no integer level"
+        );
+        assert_eq!(outcome.levels, vec![3.0], "the one walked level, uncrossed");
         // And one whose range *touches* levels exactly: z in {2, 4} on a
         // checkerboard, so every level 2, 3, 4 is a multiple of 1. The nudge
         // pulls 2 and 3 up into the interior (both crossed) and pushes 4
@@ -843,10 +920,44 @@ mod tests {
             vec![2.0, 3.0, 2.0, 3.0, 4.0, 3.0, 2.0, 3.0, 2.0],
         )
         .expect("a hill 2..=4");
-        let chains = contour_heightfield(&grid, 1.0, None, &t).expect("legal");
-        assert!(!chains.is_empty(), "levels 2 and 3 both cross");
+        let outcome = contour_heightfield(&grid, 1.0, None, &t).expect("legal");
+        assert!(!outcome.chains.is_empty(), "levels 2 and 3 both cross");
+        // The family is 2, 3, 4: 4 is the level the nudge pushed above the
+        // summit — walked, uncrossed, and now reported (`TOOL-199`).
+        assert_eq!(outcome.levels, vec![2.0, 3.0, 4.0]);
         // Every chain sits at one of the two crossed levels, on the surface.
-        assert_on_surface(&grid, &chains);
+        assert_on_surface(&grid, &outcome.chains);
+    }
+
+    /// The report the row exists for (`TOOL-199`): terrain topping at
+    /// **exactly** a family level — the `Contour 5` case the brief names —
+    /// mints no contour at that level, and the outcome still names it, so
+    /// the caller can say "above the terrain" instead of dropping the line.
+    #[test]
+    fn a_level_at_the_range_top_is_walked_and_reported() {
+        let t = tol();
+        // The brief's own fixture, reduced: a ramp peaking at exactly
+        // 100.00 m, contoured at 5 m. The top family level (100) is nudged
+        // above every sample and crosses nothing.
+        let z: Vec<f64> = (0..25).map(|k| (k % 5) as f64 * 25.0).collect();
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 5, 5, z).expect("a 0..=100 ramp");
+        let outcome = contour_heightfield(&grid, 5.0, None, &t).expect("legal");
+        // 0, 5, …, 100 — 21 walked levels, the top one uncrossed.
+        assert_eq!(outcome.levels.len(), 21);
+        assert_eq!(outcome.levels[20], 100.0);
+        let top_crossed = outcome
+            .chains
+            .iter()
+            .fold(f64::NEG_INFINITY, |top, c| top.max(c.level()));
+        assert_eq!(top_crossed, 95.0, "the 100 m line crosses nothing");
+        // And every chain's stamped level is a family member, in order.
+        for chain in &outcome.chains {
+            assert!(
+                outcome.levels.contains(&chain.level()),
+                "a chain's level is one the walk walked"
+            );
+        }
+        assert_on_surface(&grid, &outcome.chains);
     }
 
     /// **The contract this row exists to pin (`TOOL-197`): contours are the
@@ -887,7 +998,7 @@ mod tests {
         // The one answer to "where are the contours", computed once.
         let exact = contour_heightfield(&grid, 1.0, None, &t).expect("a legal interval");
         assert!(
-            !exact.is_empty(),
+            !exact.chains.is_empty(),
             "the fixture crosses levels — an empty output would prove nothing"
         );
 

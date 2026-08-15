@@ -334,21 +334,68 @@ fn terrain_report(outcome: &TerrainOutcome) -> String {
     )
 }
 
-/// The sentence one completed `Contour` owes the user (`TOOL-142`): how many
-/// contours the run minted at the interval they typed, and — when the kernel
-/// refused a chain — that some were degenerate. Composed here for
+/// The sentence one completed `Contour` owes the user (`TOOL-142`, widened by
+/// `TOOL-199`): how many contours the run minted at the interval they typed,
+/// **at how many of the levels it walked** — and, when the family reached
+/// past the terrain, which levels crossed nothing. A level nudged above the
+/// range top yields no chain, so a count of chains alone cannot say "12
+/// contours at 11 levels (100 m above the terrain)"; `levels` is the
+/// kernel-walked family, which is the only place the drop is visible, and
+/// the chains carry their own levels, which is what measures the gap. When
+/// the kernel refused a chain, that some were degenerate. Composed here for
 /// `terrain_report`'s reason: the chrome shows the string, and the command's
 /// reader just typed the interval, so the message answers it back in the
 /// display unit.
-fn contour_report(minted: usize, degenerate: usize, interval: f64, unit: Unit) -> String {
-    let interval = format_length(interval, unit);
-    let mut report = match minted {
-        0 => format!("no contours at a {interval} interval — the terrain crosses no level"),
-        1 => format!("1 contour at a {interval} interval"),
-        n => format!("{n} contours at a {interval} interval"),
+fn contour_report(
+    minted: usize,
+    degenerate: usize,
+    chains: &[aurora::kernel::ops::contour::ContourChain],
+    levels: &[f64],
+    interval: f64,
+    unit: Unit,
+) -> String {
+    let interval_text = format_length(interval, unit);
+    let crossed = levels
+        .iter()
+        .filter(|&&level| chains.iter().any(|c| c.level() == level))
+        .count();
+    let mut report = match (minted, levels.len(), crossed) {
+        (0, 0, _) => {
+            format!("no contours at a {interval_text} interval — the terrain crosses no level")
+        }
+        (0, n, _) => format!(
+            "no contours at a {interval_text} interval — \
+             the terrain crosses none of the {n} level(s) walked"
+        ),
+        (1, _, _) => format!("1 contour at a {interval_text} interval"),
+        (n, _, _) => format!("{n} contours at a {interval_text} interval"),
     };
+    if minted > 0 && crossed != levels.len() {
+        report.push_str(&format!(
+            " at {crossed} of the {} level(s) walked",
+            levels.len()
+        ));
+    }
     if degenerate > 0 {
         report.push_str(&format!(" ({degenerate} degenerate chain(s) skipped)"));
+    }
+    // The family members that crossed nothing, named — the 100 m line of the
+    // brief. Chains sit at the nudge, so membership is against the stamped
+    // un-nudged level, exact by construction.
+    let missed: Vec<f64> = levels
+        .iter()
+        .copied()
+        .filter(|&level| !chains.iter().any(|c| c.level() == level))
+        .collect();
+    if !missed.is_empty() {
+        let mut named = String::new();
+        for (index, level) in missed.iter().enumerate() {
+            if index > 0 {
+                named.push_str(", ");
+            }
+            named.push_str(&format_length(*level, unit));
+        }
+        report.push_str(&format!("; above or below the terrain: {named}"));
     }
     report
 }
@@ -2508,14 +2555,17 @@ impl App {
         };
 
         let tol = *self.state.document.tolerance();
-        let chains =
+        let outcome =
             match aurora::kernel::ops::contour::contour_heightfield(&grid, interval, base, &tol) {
-                Ok(chains) => chains,
+                Ok(outcome) => outcome,
                 Err(error) => {
                     self.session.finish();
                     return Some(error.to_string());
                 }
             };
+        // The walked family beside the chains (`TOOL-199`): the report names
+        // the levels that crossed nothing, which only `levels` can see.
+        let aurora::kernel::ops::contour::ContourOutcome { chains, levels } = outcome;
 
         // Mint, then finish, then push. Each chain is one `DrawnCurve`,
         // parented to the Site so hide/show/delete of the Site takes the
@@ -2556,7 +2606,9 @@ impl App {
         if minted > 0 {
             self.history.push(&self.state);
         }
-        Some(contour_report(minted, degenerate, interval, unit))
+        Some(contour_report(
+            minted, degenerate, &chains, &levels, interval, unit,
+        ))
     }
 
     /// The heightfield one Site element's solid carries, if it carries one:

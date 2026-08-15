@@ -191,8 +191,9 @@ fn march_flat(grid: &Heightfield, interval: f64, tol: &Tolerance) -> FlatFamily 
         let up = hi - base;
         let down = base - lo;
         let span_interval = (2.0 * up.max(down)).max(1.0e3 * nudge);
-        for chain in
-            contour_heightfield(grid, span_interval, Some(base), tol).expect("a legal interval")
+        for chain in contour_heightfield(grid, span_interval, Some(base), tol)
+            .expect("a legal interval")
+            .into_chains()
         {
             let span = ChainSpan {
                 start: points.len(),
