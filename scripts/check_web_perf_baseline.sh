@@ -10,17 +10,21 @@
 # cannot see. This script is the tripwire for a regression in that half:
 # the half TOOL-134 exists to see.
 #
-# # No headless driver, and that is stated, not worked around
+# # No headless driver IN THIS REPO, and that is stated, not worked around
 #
-# The repo has NO browser-automation dependency (D22 forbids adding one
-# without a recorded decision, and none is recorded). WebGPU under a
-# headless driver is driver-dependent in a way a CI image cannot promise
-# either. So this script does not drive a browser: it checks the recorded
-# baseline file's FORMAT (every line parses, every threshold is a ratio),
-# then prints the exact manual procedure for refreshing it, and exits 0 —
+# This repo has NO browser-automation dependency (D22; D91 decided the
+# headless capture harness lives in its OWN repository — TOOL-245 — so this
+# repo's pnpm-only guard posture never has to admit a browser-driver tree).
+# WebGPU under a headless driver is also driver-dependent in a way a CI
+# image cannot promise. So this script does not drive a browser: it checks
+# the recorded baseline file's FORMAT (every line parses, every threshold is
+# a ratio), then prints the exact procedure for refreshing it, and exits 0 —
 # advisory by posture, matching TOOL-133's first landing. A regression is
-# caught by a human running `pnpm perf:web` against the printed rows, the
-# same way `perf:core` was checked before TOOL-133 landed.
+# caught by running the capture repo (or the manual `pnpm perf:web` page)
+# against the printed rows, the same way `perf:core` was checked before
+# TOOL-133 landed. The capture repo's run produces a NUMBER artifact; a
+# later CI advisory job (TOOL-239) diffs the artifact, it does not run
+# WebGPU.
 #
 # The `mesh_upload_ms` caveat is repeated on every run because the counter
 # is the one this file records: it times the CPU queue-submission only
@@ -70,10 +74,20 @@ echo "NOTE: mesh_upload_ms times the CPU queue-submission only"
 echo "      (create_buffer_init returns before the GPU copy completes),"
 echo "      so the counter UNDERSTATES the true upload wall."
 echo
-echo "To check the live numbers against this baseline:"
+echo "To check the live numbers against this baseline, either:"
+echo "  headless (TOOL-245/D91) — the capture harness is its OWN repository"
+echo "  (sibling 'aurora-perf-capture', depends on this repo, never the"
+echo "  reverse; a browser-driver tree never enters this repo's package.json):"
+echo "  1. (there)  pnpm install && pnpm build   # vite build of THIS repo"
+echo "  2. (there)  pnpm capture                  # drives /perf.html?autorun=1,"
+echo "                                            # writes captures/<stamp>.tsv"
+echo "  3. compare the artifact against $BASELINE"
+echo "or manually:"
 echo "  1. pnpm perf:web            # builds the WASM and opens /perf"
 echo "  2. click 'Run probes'       # the rows print in the page and its log"
+echo "     (or open /perf.html?autorun=1: the page runs itself and exposes the"
+echo "     rows on window.__auroraPerf — the seam the capture harness reads)"
 echo "  3. compare against $BASELINE"
-echo "  4. refresh the file from a run on THIS machine when the probe set"
-echo "     changes on purpose (numbers are machine-relative)"
+echo "Refresh the file from a run on THIS machine when the probe set"
+echo "changes on purpose (numbers are machine-relative)."
 exit 0

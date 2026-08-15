@@ -1,0 +1,5 @@
+owner: zenith.20260815-103146-ffa
+finished: 2026-08-15T10:57:52Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations leg red is pre-existing board debt: 4 frozen findings sit in PLAN.d/TOOL-254.md, TOOL-256.md, TOOL-257.md — committed at c51e96a (ideas pass 2026-08-15, hours before this claim), files this row does not own; IDEA-256 tracks exactly this D24-frozen-citation class and TOOL-258 is queued for the guard. This session's files (src/lib/components/PerfPage.svelte, scripts/check_web_perf_baseline.sh) carry no citations. The other three legs (cargo test, clippy+fmt, wasm32 clippy) passed in the same run.

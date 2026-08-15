@@ -42,6 +42,25 @@
   let rows: Row[] = [];
   let logLines: string[] = [];
 
+  // The ?autorun machine-readout channel (TOOL-245). The capture harness is
+  // its own repository (D91) — it drives this page from outside with
+  // `?autorun=1`, waits on the state below, and reads the rows off
+  // `window.__auroraPerf` instead of scraping the DOM. The seam is exactly
+  // the counters TOOL-134 already computes; the interactive page is
+  // unchanged without the query flag.
+  interface AutorunState {
+    readonly state: "booting" | "ready" | "running" | "done" | "error";
+    readonly rows?: readonly string[];
+    readonly error?: string;
+  }
+  let autorun = false;
+  let autorunState: AutorunState = { state: "booting" };
+
+  function publishAutorun(next: AutorunState) {
+    autorunState = next;
+    (window as unknown as { __auroraPerf: AutorunState }).__auroraPerf = next;
+  }
+
   function log(line: string) {
     logLines = [...logLines, line];
   }
@@ -114,6 +133,7 @@
     running = true;
     rows = [];
     logLines = [];
+    if (autorun) publishAutorun({ state: "running" });
     log(`# aurora web perf — ${new Date().toISOString()}`);
     log(`# ${navigator.userAgent}`);
     try {
@@ -124,26 +144,53 @@
         await orbitProbe(`${n * n} boxes`);
       }
       log("# done");
+      if (autorun) publishAutorun({ state: "done", rows: logLines });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log(`# error: ${message}`);
+      if (autorun) publishAutorun({ state: "error", error: message, rows: logLines });
     } finally {
       running = false;
     }
   }
 
   onMount(() => {
+    autorun = new URLSearchParams(window.location.search).has("autorun");
     webgpu = isWebGPUSupported();
+    if (autorun && !webgpu) {
+      publishAutorun({ state: "error", error: "WebGPU is not available in this browser" });
+    }
     if (!webgpu) return;
     let cancelled = false;
     let poll: ReturnType<typeof setInterval> | null = null;
     void (async () => {
-      const handle = await createRenderer(canvas);
-      if (cancelled) return;
-      core = handle;
-      core.start();
-      core.seed();
-      core.zoomToFit();
-      poll = setInterval(() => {
-        live = core?.perfSnapshot() ?? null;
-      }, POLL_MS);
+      try {
+        const handle = await createRenderer(canvas);
+        if (cancelled) return;
+        core = handle;
+        core.start();
+        core.seed();
+        core.zoomToFit();
+        poll = setInterval(() => {
+          live = core?.perfSnapshot() ?? null;
+        }, POLL_MS);
+        if (autorun) {
+          publishAutorun({ state: "ready" });
+          // The harness waits on `ready`, so by this point its poller is
+          // already attached; the extra rAF keeps the run off the same tick
+          // the renderer booted on.
+          requestAnimationFrame(() => void runAll());
+        }
+      } catch (err) {
+        if (autorun) {
+          publishAutorun({
+            state: "error",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } else {
+          throw err;
+        }
+      }
     })();
     return () => {
       cancelled = true;
@@ -161,8 +208,14 @@
     <p>
       Browser-side probe (TOOL-134): frame time, draw calls and buffer upload —
       the GPU half <code>pnpm perf:core</code> cannot see. Rows print in
-      TOOL-133's record shape so the two harnesses read as one report.
+      TOOL-133's shape so the two harnesses read as one report.
     </p>
+    {#if autorun}
+      <p class="autorun">
+        autorun (TOOL-245): <code>{autorunState.state}</code> — the capture
+        harness reads <code>window.__auroraPerf</code> for the rows.
+      </p>
+    {/if}
   </header>
 
   {#if !webgpu}
@@ -257,4 +310,5 @@
     overflow-x: auto;
   }
   .warn { color: #d8a03c; }
+  .autorun { color: #7cb3f0; font-size: 0.85rem; }
 </style>

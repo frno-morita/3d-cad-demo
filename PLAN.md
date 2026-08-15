@@ -2671,6 +2671,34 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       counters later (D12, the brief's named extension). Nothing gates on the
       output: advisory, like TOOL-133.
 
+- [x] `TOOL-245` — the headless perf-capture harness scaffolded as its OWN
+      repository (`aurora-perf-capture`, a sibling checkout), per D91.
+      **Done 2026-08-15** (`zenith.20260815-103146-ffa`). The dependency
+      direction is the decision: the capture repo runs `puppeteer-core`
+      against a SYSTEM Chromium (`AURORA_CHROME`, else PATH — it downloads no
+      browser ever, the same posture D22 keeps here) driving this repo's
+      built `dist/perf.html?autorun=1`, so the browser-driver tree never
+      enters this repo's `devDependencies` and nothing in this repo depends
+      on the harness. This repo's side of the seam is exactly two touchpoints,
+      both additive: `PerfPage.svelte` gained an `?autorun=1` mode that runs
+      the full probe set unattended and publishes
+      `{state: booting|ready|running|done|error, rows, error}` on
+      `window.__auroraPerf` (the interactive page is unchanged without the
+      flag), and `check_web_perf_baseline.sh`'s printed procedure now names
+      the headless route beside the manual one. The harness writes
+      `captures/<stamp>.tsv` in `baseline_web.tsv`'s row shape (probe, scale,
+      field, value, `-`) — the recorded-number artifact TOOL-239's CI
+      advisory job can later diff without running a browser (D12, the
+      brief's named extension; the contract — page, counters, artifact shape —
+      lives in the capture repo's `src/contract.mjs` and its README). D46's
+      deferred browser smoke test rides the same harness as `pnpm smoke`
+      (canvas non-blank via composited screenshot, one command round-trip via
+      the autorun seam). Verified end-to-end on this browser-less machine:
+      `pnpm build` builds this repo's `dist`, and `pnpm capture` / `pnpm
+      smoke` report "no usable Chromium" and exit 2 — the correct, intended
+      result where no browser exists, matching TOOL-134's record. Advisory
+      only, never CI-gated; headless WebGPU flakiness stands as recorded.
+
 - [x] `TOOL-144` — terrain size policy at import + the undo-ring measurement
       D88 priced around. **Done 2026-08-14**
       (`kimik3.20260814-085948-fb8`). Two halves. **Measure:** the new
