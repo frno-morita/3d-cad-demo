@@ -39,20 +39,26 @@ import type { Plugin } from "@opencode-ai/plugin"
 //    The soundest gate available without that signal is a startup history
 //    query over the session list, combining the two facts that DO
 //    separate the common cases: a resume displays a populated session, and —
-  //    in the dominant resume-after-crash / resume-of-recent-work case — that
-  //    session's `time.updated` is recent. So the trigger stands down when the
-  //    newest session here is populated AND updated within RESUME_FRESH_MS
-  //    AND still has a live worker (`session.status` ≠ idle) — TOOL-260 added
-  //    the third leg after measuring that recency alone matched every
-  //    back-to-back start in the fleet's normal day. A fresh `opencode .` the
-  //    next morning has a newest session whose `time.updated` is
-  //    hours-to-days old, so the menu still fires. The residue the API gap
-  //    cannot cover: a resumed session sitting open at IDLE (suppressed by
-  //    the timestamp alone — conservative and correct), and resuming a
-  //    session last touched long ago — both are documented, the typed path
-  //    (run-mode.md) covers them, and if opencode later exposes a
-  //    session-resume/selected event or a displayed-session getter this gate
-  //    should be replaced by it.
+//    in the dominant resume-after-crash / resume-of-recent-work case — that
+//    session's `time.updated` is recent. So the trigger stands down when the
+//    newest session here is populated AND updated within RESUME_FRESH_MS.
+//    (TOOL-260 added a third leg — `session.status` busy — to let a start
+//    right after a session CLOSED still fire; that leg is REMOVED below,
+//    because busy also marks a CONCURRENT session mid-work in another
+//    terminal, measured 2026-08-15: a fresh `opencode .` during the
+//    TOOL-213 finish was suppressed on "resumed and busy" while nothing
+//    was resumed. A concurrent busy session is not a resume, and the
+//    trigger lands only in this TUI's fresh empty home screen — opencode
+//    creates a NEW session for it, so the concurrent conversation is
+//    never touched — so busy is no reason to stand down.) A fresh
+//    `opencode .` the next morning has a newest session whose
+//    `time.updated` is hours-to-days old, so the menu still fires. The
+//    residue the API gap cannot cover: a resumed session sitting open at
+//    IDLE (suppressed by the timestamp alone — conservative and correct),
+//    and resuming a session last touched long ago — both are documented,
+//    the typed path (run-mode.md) covers them, and if opencode later
+//    exposes a session-resume/selected event or a displayed-session
+//    getter this gate should be replaced by it.
 //
 // Degradation: headless modes (`opencode run`, `opencode serve`) have no TUI;
 // the cycle drains and logs a warning. `opencode run <prompt>` submits
@@ -101,19 +107,19 @@ export const RunModeMenu: Plugin = async ({ client }) => {
 
   // Positive confirmation that delivering the trigger is safe (fact 4): the
   // newest session is NOT a live resume. Unsafe = newest session is populated
-  // (has messages) AND updated within RESUME_FRESH_MS AND still ALIVE — and
-  // alive is measured, not assumed: `session.status` reports `busy`/`retry`
-  // only while a processor is attached and working that session. A session
-  // the user just CLOSED (or a finished agent session) is `idle` in the same
-  // window, and TOOL-260's measurement is why the distinction matters: under
-  // the multi-agent fleet a start within 30 s of the previous process exiting
-  // is the DOMINANT case, so recency alone suppressed the menu on almost
-  // every ordinary start while firing it in exactly the crash-recovery window
-  // the gate exists to exclude. A resume sitting OPEN at idle still
-  // suppresses on the timestamp alone (the `connected` TUI attached to it is
-  // why this cycle runs at all); what the status probe removes is the dead
-  // process's residue. Everything else — no sessions, an empty newest, or a
-  // newest last touched long ago — is a fresh start and the menu fires.
+  // (has messages) AND updated within RESUME_FRESH_MS. That is the whole gate:
+  // the `session.status` leg TOOL-260 added (busy suppresses, idle fires) is
+  // deliberately GONE, because `busy` cannot tell a live `-s`/`--continue`
+  // resume from a CONCURRENT session mid-work in another terminal — and the
+  // trigger is harmless to a concurrent session: submitted against a fresh
+  // home screen it makes opencode CREATE a new session, so the busy one
+  // keeps its conversation untouched. Suppressing on busy therefore only
+  // ever cost the menu on clean starts (measured 2026-08-15, fresh start
+  // during a concurrent finish) and never protected anything. A genuinely
+  // resumed session — its TUI navigated to a populated one — is still caught
+  // by the populated+fresh legs. Everything else — no sessions, an empty
+  // newest, or a newest last touched long ago — is a fresh start and the
+  // menu fires.
   async function safeToDeliver(): Promise<boolean> {
     try {
       const sessions = (await client.session.list()).data ?? []
@@ -123,14 +129,9 @@ export const RunModeMenu: Plugin = async ({ client }) => {
       if (!fresh) return true // newest is old: no live resume — safe
       const messages =
         (await client.session.messages({ path: { id: newest.id } })).data ?? []
-      if (messages.length === 0) return true // a just-updated EMPTY session is a fresh start
-      // The TOOL-260 leg: a populated, recently-updated newest session is
-      // still safe when NOTHING is working it — the process that stamped
-      // `time.updated` has exited (a clean close or a finished agent
-      // session), and this fresh start is not its resume. A live resume
-      // being actively processed reports busy/retry and keeps suppressing.
-      const status = (await client.session.status()).data ?? {}
-      return status[newest.id]?.type === "idle"
+      // A populated, just-updated newest session is the live-resume shape —
+      // stand down. An EMPTY just-updated one is a fresh start: fire.
+      return messages.length === 0
     } catch {
       // Cannot prove it is safe: treat as not safe. The typed path
       // (run-mode.md) still gives the menu when the user asks for it.
@@ -172,7 +173,7 @@ export const RunModeMenu: Plugin = async ({ client }) => {
       // firing blind is exactly what lands a trigger in a resumed
       // conversation.
       if (!(await safeToDeliver())) {
-        void log("info", "a populated session is live (resumed and busy); run-mode trigger suppressed")
+        void log("info", "a populated session is live (resumed); run-mode trigger suppressed")
         done = true
         return
       }
