@@ -3378,6 +3378,34 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       `wasm_api/view.rs` (the boundary pairing). Suite: 2039 tests pass, 2
       ignored; all four `check:core` legs green.
 
+- [x] `TOOL-276` — the terrain import retained-set estimate re-priced for
+      `TOOL-226`: the guard no longer charges a `PickMesh` soup or a
+      `PickBoundsCache` a heightfield never builds. **Done 2026-08-15**
+      (`crepuscule.20260815-164548-481`). `retained_import_bytes` now prices
+      what an import actually retains: grid ×3 (grid + ~2 undo records,
+      unchanged), the stride-1 display set at **72·V + 24·T** — the flat
+      shell `MeshData` (36·V + 12·T) plus the `GridMesh`'s kept-sample
+      vertices (36·V) and one shared `GridShape` index buffer (12·T),
+      counted once — and **no pick term at all**: the `GridPick` walk
+      retains the `Arc`-shared grid itself, already counted in the grid
+      term, so the f64 soup (24·V + 12·T) and the 48 B/triangle cache are
+      exactly zero, not re-created "for estimation". The ceiling
+      (`RETAINED_IMPORT_CEILING_BYTES`, 3 GiB) and D88's warn-never-refuse
+      stance below it are unchanged — a price correction, not a policy
+      change; the ceiling constant's doc comment now records the re-price
+      beside TOOL-176's measured trap. The guard's behaviour change,
+      pinned in its tests: whole-grid imports to 4729² (2.9987 GiB) are
+      admitted where the soup price refused from 4730² up (3.998 GiB at
+      4700²'s neighbour), and past 8194² the typed `Stride=` advice is
+      stride 2 where the soup price demanded stride 3 — the 8192²
+      Stockholm refusal still stands (9.0 GiB), with stride 2 the advice
+      at 2.25 GiB kept. Tests: the term-by-term pin re-derived (72·V +
+      24·T, no pick term), a no-pick-structure-at-any-size assertion past
+      TOOL-208's old cap, the calibration pair re-anchored, and a
+      two-boundary re-price test reproducing the old arithmetic inline.
+      Suite: 1899 lib tests pass, 2 ignored; all four `check:core` legs
+      green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation
