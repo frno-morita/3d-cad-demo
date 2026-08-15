@@ -85,7 +85,21 @@ impl SchemaVersion {
     /// stored-frames tail keeps its absent-when-empty rule. A file below v4
     /// decodes the settings as that default: the honest "the format had
     /// nowhere to put it" reading, the same shape as the v1 georef datum arm.
-    pub const CURRENT: Self = Self(4);
+    ///
+    /// `5` since task `TOOL-203`: the `DOC ` chunk carries the document's
+    /// sections (`TOOL-152` — a name and a `CPlane` per stored cut) after the
+    /// contour settings and before the stored-frames tail. The position is
+    /// one a v4 file *can* reach — the stored-frames tail is optional and may
+    /// be absent entirely, so a v4 reader handed v5 bytes would either
+    /// misread the section count as a frame count or refuse the block as
+    /// trailing bytes, and a v5 reader handed v4 bytes would read the frame
+    /// count (or the chunk's end) as the section count. Same shape as v3 and
+    /// v4, same answer: at v5 the block is **always written** — a document
+    /// with no stored cut writes a `0` count, the version itself
+    /// disambiguates, and the stored-frames tail keeps its absent-when-empty
+    /// rule. A file below v5 decodes the list as empty: the honest reading
+    /// of a file written before a section could be saved at all.
+    pub const CURRENT: Self = Self(5);
 
     /// The oldest this build reads.
     ///

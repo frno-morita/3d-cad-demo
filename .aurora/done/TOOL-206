@@ -1,0 +1,5 @@
+owner: unknown
+finished: 2026-08-15T14:57:06Z
+forced: yes
+forced_failure: none
+reason: satisfied by TOOL-203, landed in the same session: the sections block persisted at schema v5 (always-present, Vec insertion order kept, duplicate names encoded verbatim) with the round-trip and refusal tests TOOL-206's own brief specifies -- the row was filed against the same defect TOOL-203 closes, so it is a duplicate, not new work

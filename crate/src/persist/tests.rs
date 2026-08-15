@@ -381,6 +381,10 @@ fn parametric() -> Snapshot {
         document.level_arena().clone(),
         document.curve_arena().clone(),
         stored_frames,
+        document
+            .sections()
+            .map(|(n, f)| (n.to_owned(), f))
+            .collect(),
         std::collections::BTreeMap::new(),
         document.contour_index(),
         *document.tolerance(),
@@ -1069,7 +1073,8 @@ fn a_count_larger_than_the_chunk_is_refused_before_anything_is_reserved() {
     // (slots and free list for each of the three arenas) | 2 relation halves
     // | the v3 curve-owner count (`TOOL-142`) | the v4 contour settings
     // (`TOOL-263`: a u32 cadence and an f64 interval, the (5, 1.0) default)
-    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4 + 4 + 4 + 8);
+    // | the v5 section count (`TOOL-203`, zero — no cut stored)
+    assert_eq!(payload.len(), 3 * 8 + 1 + 1 + 6 * 4 + 2 * 4 + 4 + 4 + 8 + 4);
 
     let level_slots = 3 * 8 + 1 + 1;
     payload[level_slots..level_slots + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1315,12 +1320,13 @@ fn a_document_whose_relation_halves_disagree_is_refused() {
     let payload = doc::encode(&snapshot.document, SchemaVersion::CURRENT).expect("a document");
 
     // The backward half ends just before the v3 curve-owner count
-    // (`TOOL-142`, four bytes) and the v4 contour settings (`TOOL-263`,
-    // twelve), and its last four bytes are its one counterpart's
-    // generation. Moving that on leaves the forward half naming an edge the
-    // backward half no longer agrees about.
+    // (`TOOL-142`, four bytes), the v4 contour settings (`TOOL-263`,
+    // twelve) and the v5 section count (`TOOL-203`, four — a `0` count,
+    // this document storing no cut), and its last four bytes are its one
+    // counterpart's generation. Moving that on leaves the forward half
+    // naming an edge the backward half no longer agrees about.
     let mut damaged = payload;
-    let at = damaged.len() - 4 - 4 - 12;
+    let at = damaged.len() - 4 - 4 - 12 - 4;
     damaged[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     let asymmetric = doc::decode(&damaged, SchemaVersion::CURRENT).expect("structurally sound");
     assert!(
@@ -1511,6 +1517,7 @@ fn the_recipe_costs_an_authored_element_no_bytes() {
                 blank.level_arena().clone(),
                 blank.curve_arena().clone(),
                 std::collections::BTreeMap::new(),
+                Vec::new(),
                 std::collections::BTreeMap::new(),
                 blank.contour_index(),
                 *blank.tolerance(),
@@ -1733,29 +1740,61 @@ const FIXTURE_V4: &[u8] = include_bytes!("fixtures/v4.aurora");
 
 /// v4 decodes, and decodes as the same document v1, v2 and v3 did — the
 /// settings riding the file are the default, which is what every earlier
-/// fixture's migration arm answers too.
+/// fixture's migration arm answers too. The writer half of the pair,
+/// `this_build_writes_the_v4_fixture`, is **retired by the v5 bump
+/// (`TOOL-203`)** exactly as v3's was by v4: this build writes v5, and this
+/// test is the standing promise about v4. The v5 pair lives beside the
+/// fixture below.
 #[test]
 fn the_frozen_v4_fixture_still_decodes() {
     let file = decode(FIXTURE_V4).expect("v4 must keep opening forever");
 
     assert_eq!(file.head.schema, SchemaVersion::new(4));
     assert_eq!(file.snapshot, wall_with_opening());
+    assert_eq!(
+        file.snapshot.document.sections().count(),
+        0,
+        "a file that records no sections has none"
+    );
     assert_eq!(file.view.as_ref().map(|camera| camera.distance), Some(42.0));
     assert!(!file.head.document.is_nil());
 }
 
-/// This build writes exactly the v4 bytes for the fixture document — the
-/// pair of [`the_frozen_v4_fixture_still_decodes`], and the assertion that
+/// The bytes of the **fifth** schema version, committed with `TOOL-203`: the
+/// `DOC ` chunk carries the sections block after the contour settings — here
+/// a `0` count, the fixture document storing no cut, so the whole of the
+/// format change in this file is four zero bytes.
+///
+/// The bump is documented at [`SchemaVersion::CURRENT`]: the stored-frames
+/// tail is optional and may be absent entirely, so the section count and the
+/// frame count cannot share one version number — the same sentence v3 and v4
+/// carry. The v1, v2, v3 and v4 fixtures stand beside it and decode forever.
+const FIXTURE_V5: &[u8] = include_bytes!("fixtures/v5.aurora");
+
+/// v5 decodes, and decodes as the same document v1 through v4 did: no cut is
+/// stored, which the `0` count reads as *absent* — never invented.
+#[test]
+fn the_frozen_v5_fixture_still_decodes() {
+    let file = decode(FIXTURE_V5).expect("v5 must keep opening forever");
+
+    assert_eq!(file.head.schema, SchemaVersion::new(5));
+    assert_eq!(file.snapshot, wall_with_opening());
+    assert_eq!(file.view.as_ref().map(|camera| camera.distance), Some(42.0));
+    assert!(!file.head.document.is_nil());
+}
+
+/// This build writes exactly the v5 bytes for the fixture document — the
+/// pair of [`the_frozen_v5_fixture_still_decodes`], and the assertion that
 /// the encoder change rode the bump rather than slipping past it.
 ///
 /// **Minting the fixture** (done once, at the bump):
-/// `cargo test -p aurora-kernel --lib persist::tests::mint_the_v4_fixture --
-/// --ignored` writes `fixtures/v4.aurora` from the same document, and this
+/// `cargo test -p aurora-kernel --lib persist::tests::mint_the_v5_fixture --
+/// --ignored` writes `fixtures/v5.aurora` from the same document, and this
 /// test then pins it. The bytes are deterministic — the document's handles
 /// and names are fixed — so a mismatch here means the encoder changed without
 /// a schema bump.
 #[test]
-fn this_build_writes_the_v4_fixture() {
+fn this_build_writes_the_v5_fixture() {
     let mut source = saved(wall_with_opening());
     source.view = Some(OrbitCamera {
         distance: 42.0,
@@ -1764,17 +1803,17 @@ fn this_build_writes_the_v4_fixture() {
 
     assert_eq!(
         encode(&source).expect("the fixture document"),
-        FIXTURE_V4,
+        FIXTURE_V5,
         "the encoder changed without a schema bump and a new fixture"
     );
 }
 
-/// The generator [`this_build_writes_the_v4_fixture`] names: write the v4
+/// The generator [`this_build_writes_the_v5_fixture`] names: write the v5
 /// fixture from the document the assertion builds. `#[ignore]`d so the suite
 /// never rewrites a frozen file; run it explicitly, once, at the bump.
 #[test]
-#[ignore = "rewrites the frozen v4 fixture; run only at a schema bump"]
-fn mint_the_v4_fixture() {
+#[ignore = "rewrites the frozen v5 fixture; run only at a schema bump"]
+fn mint_the_v5_fixture() {
     let mut source = saved(wall_with_opening());
     source.view = Some(OrbitCamera {
         distance: 42.0,
@@ -1783,9 +1822,107 @@ fn mint_the_v4_fixture() {
     let bytes = encode(&source).expect("the fixture document");
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/persist/fixtures/v4.aurora"
+        "/src/persist/fixtures/v5.aurora"
     );
     std::fs::write(path, bytes).expect("the fixture is writable");
+}
+
+// -- sections (`TOOL-203`) ------------------------------------------------------
+
+/// A **stored section** survives the round trip — the whole of what the row
+/// exists for: a cut made before the save comes back from its own bytes
+/// rather than vanishing from the drawing list it was stored into.
+#[test]
+fn a_section_survives_the_round_trip() {
+    let mut document = wall_with_opening().document;
+    let tolerance = *document.tolerance();
+    let frame = CPlane::from_parts(
+        DVec3::new(1.5, -2.0, 3.25),
+        DVec3::X,
+        DVec3::Y,
+        DVec3::Z,
+        &tolerance,
+    )
+    .expect("orthonormal within tolerance");
+    document.add_section("Section A", frame);
+    document.add_section("Section A", CPlane::world());
+
+    let back = doc::decode(
+        &doc::encode(&document, SchemaVersion::CURRENT).expect("a document"),
+        SchemaVersion::CURRENT,
+    )
+    .expect("its own bytes");
+
+    let sections: Vec<(&str, CPlane)> = back.sections().collect();
+    assert_eq!(sections.len(), 2, "both cuts under one name survive");
+    assert_eq!(sections[0].0, "Section A");
+    assert_eq!(sections[0].1, frame);
+    assert_eq!(sections[1].1, CPlane::world(), "insertion order is content");
+    assert_eq!(back, document);
+}
+
+/// **A file below v5 had nowhere to put a section** — the migration arm
+/// `head.rs`'s CURRENT note states: the v4 fixture decodes to the empty
+/// list, which is the honest reading of a file written before a section
+/// could be saved at all, and the encoder writing that document *at* v4
+/// drops the list the same way — the honest lossiness of "save as the old
+/// format", matching the datum note on `doc::encode`.
+#[test]
+fn a_section_saved_as_v4_is_dropped_as_the_format_demands() {
+    let mut document = wall_with_opening().document;
+    document.add_section("Section A", CPlane::world());
+
+    let back = doc::decode(
+        &doc::encode(&document, SchemaVersion::new(4)).expect("a v4 spelling"),
+        SchemaVersion::new(4),
+    )
+    .expect("its own bytes");
+
+    assert_eq!(back.sections().count(), 0, "v4 has nowhere to put a cut");
+    assert_eq!(back, wall_with_opening().document);
+}
+
+/// The stamp contract `TOOL-196`'s note on this row's brief asks to pin: a
+/// saved document whose parented contour was **fresh** decodes with
+/// `curve_is_stale == false` and `validate()` empty — so the day somebody
+/// moves the stamp write out of [`Document::set_curve_site`], the decode
+/// path fails a test rather than silently saving documents whose contours
+/// all read stale.
+#[test]
+fn a_fresh_contour_decodes_fresh() {
+    let mut document = wall_with_opening().document;
+    let site = document.add_element(ElementClass::Site);
+    let tolerance = *document.tolerance();
+    let contour = document.add_curve(
+        DrawnCurve::polyline(
+            vec![DVec3::new(0.0, 0.0, 1.0), DVec3::new(1.0, 0.0, 1.0)],
+            &tolerance,
+        )
+        .expect("a contour"),
+    );
+    assert!(document.set_curve_site(contour, Some(site)));
+    assert!(
+        !document.curve_is_stale(contour),
+        "minted at the current generation"
+    );
+
+    let back = doc::decode(
+        &doc::encode(&document, SchemaVersion::CURRENT).expect("a document"),
+        SchemaVersion::CURRENT,
+    )
+    .expect("its own bytes");
+
+    assert!(
+        !back.curve_is_stale(contour),
+        "a decoded document's parented contour reads fresh — the state it \
+         was saved in, re-stamped at 0 by the decode loop's own door"
+    );
+    assert!(
+        back.validate().is_empty(),
+        "and nothing reports it: {:?}",
+        back.validate()
+    );
+    assert_eq!(back, document);
 }
 
 // -- the contour view settings (`TOOL-263`) -------------------------------------
@@ -1821,14 +1958,16 @@ fn a_contour_interval_this_build_would_not_write_is_refused() {
     let mut document = wall_with_opening().document;
     document.set_contour_index(4, 2.0);
     let clean = doc::encode(&document, SchemaVersion::CURRENT).expect("a document");
-    // The settings are the v4 block: twelve bytes at the chunk's end (no
-    // stored frames follow them in this document), the interval the last
-    // eight.
-    let interval_at = clean.len() - 8;
+    // The settings are the v4 block: twelve bytes ahead of the v5 section
+    // count (`TOOL-203`, four — a `0` count, this document storing no cut)
+    // at the chunk's end (no stored frames follow either), the interval the
+    // last eight of the twelve.
+    let interval_at = clean.len() - 4 - 8;
+    let interval_to = interval_at + 8;
 
     for value in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
         let mut damaged = clean.clone();
-        damaged[interval_at..].copy_from_slice(&value.to_le_bytes());
+        damaged[interval_at..interval_to].copy_from_slice(&value.to_le_bytes());
         assert_eq!(
             doc::decode(&damaged, SchemaVersion::CURRENT),
             Err(LoadError::Refused {
@@ -1841,7 +1980,7 @@ fn a_contour_interval_this_build_would_not_write_is_refused() {
     // And the small-but-legal: below the kernel's run-time floor, stored
     // exactly as `Tolerance` stores what it is given.
     let mut small = clean.clone();
-    small[interval_at..].copy_from_slice(&1e-5f64.to_le_bytes());
+    small[interval_at..interval_to].copy_from_slice(&1e-5f64.to_le_bytes());
     let back = doc::decode(&small, SchemaVersion::CURRENT).expect("a legal small interval");
     assert_eq!(back.contour_index(), (4, 1e-5));
 }

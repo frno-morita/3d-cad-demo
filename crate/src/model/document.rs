@@ -2472,7 +2472,14 @@ impl Document {
     }
 
     /// A document from decoded parts, with an **empty** relation store — the
-    /// edges arrive through [`Document::link_half_unchecked`].
+    /// edges arrive through [`Document::link_half_unchecked`]. The sections
+    /// arrive **as a parameter** (`TOOL-203`, schema v5): handed over in the
+    /// one call rather than replayed through [`Document::add_section`],
+    /// because the model's door has nothing to rule on here — a name is a
+    /// string and a `CPlane` is checked by construction — and what the
+    /// stored-frames handover exists for is the bump one entry at a time,
+    /// which the relation halves' walk does not need of a list the decode
+    /// walk just checked.
     ///
     /// Every value here has already been through its own checked constructor
     /// ([`Tolerance::new`], [`Level::new`], [`MapConversion::new`],
@@ -2505,7 +2512,7 @@ impl Document {
     /// therefore the round trip, not the signature:
     /// `every_representative_document_round_trips` in
     /// `crate/src/persist/tests.rs` covers the halves.
-    // Nine parameters and every one a field: the compile-guard this
+    // Ten parameters and every one a field: the compile-guard this
     // constructor exists to be *is* the exhaustive list, so bucketing them
     // into a struct would defeat it (`F1`'s note above). `snap.rs` and
     // `objects.rs` carry the same allow for the same reason.
@@ -2515,6 +2522,7 @@ impl Document {
         levels: Arena<Level>,
         curves: Arena<DrawnCurve>,
         stored_frames: BTreeMap<String, CPlane>,
+        sections: Vec<(String, CPlane)>,
         curve_owners: BTreeMap<DrawnCurveId, ElementId>,
         contour_index: (u32, f64),
         tolerance: Tolerance,
@@ -2526,11 +2534,16 @@ impl Document {
             levels,
             curves,
             stored_frames,
-            // Not persisted yet: a section made before the save is kept in
-            // memory only, exactly as one made before `sections` existed is.
-            // The persist half of `TOOL-152` is its own follow-up row; see
-            // [`Document::sections`].
-            sections: Vec::new(),
+            // Persisted since `TOOL-203` (schema v5): it arrives here because
+            // the decoder reads it out of the `DOC ` chunk, and a file below
+            // v5 decodes it as the empty list — the migration arm `head.rs`'s
+            // CURRENT note states. The list's entries are handed over as
+            // read rather than replayed through [`Document::add_section`]
+            // because the value is what is checked (a `CPlane` by
+            // construction, the decoder's own `CPlane::from_parts` arm on the
+            // wire) where a stored frame's handover exists for the bump —
+            // see the decoder's own note beside `put_sections`.
+            sections,
             // Persisted since `TOOL-263` (schema v4): it arrives here because
             // the decoder reads it out of the `DOC ` chunk, and a file below
             // v4 decodes it as the `(5, 1.0)` default — the migration arm
@@ -4851,6 +4864,7 @@ mod tests {
             built.level_arena().clone(),
             built.curve_arena().clone(),
             built.stored_frames.clone(),
+            built.sections.clone(),
             built.curve_owners.clone(),
             built.contour_index(),
             *built.tolerance(),
@@ -5170,6 +5184,7 @@ mod tests {
             Arena::new(),
             Arena::new(),
             BTreeMap::new(),
+            Vec::new(),
             BTreeMap::new(),
             Document::new().contour_index(),
             Tolerance::default(),
@@ -5487,6 +5502,7 @@ mod tests {
             Arena::new(),
             Arena::new(),
             BTreeMap::new(),
+            Vec::new(),
             BTreeMap::new(),
             Document::new().contour_index(),
             Tolerance::default(),

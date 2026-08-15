@@ -3075,6 +3075,41 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       the re-mint freshness is pinned at the predicate every walk's filter
       reads. Suite: 2012 tests pass, 2 ignored.
 
+- [x] `TOOL-203` — the document's stored section cuts persist to `.aurora`
+      under schema v5; a save/reload no longer silently loses every stored
+      cut. **Done 2026-08-15** (`borealis.20260815-144200-d26`).
+      `SchemaVersion::CURRENT` 4 → 5: a count and that many
+      `name | origin | x | y | z` entries, **always written** after the v4
+      contour settings and before the stored-frames tail — the
+      always-written answer v3's owner count and v4's settings took, for the
+      same two-optional-tail reason (`head.rs`'s CURRENT note carries the
+      sentence a third time). The block keeps the `Vec`'s semantics the
+      model stores — insertion order kept verbatim, a repeated name encoded
+      as content (`remove_sections_named` exists because two cuts may share
+      a name) — rather than lifting the stored frames' `BTreeMap`
+      ascending-name and duplicate-refusal rules, which is exactly the
+      divergence `TOOL-211` was filed to pin. The one refusal is the frame
+      check every `CPlane` on the wire owes §4.3.3 (`CPlane::from_parts`
+      inside the document's own tolerance band, refused as a new
+      `Part::Section`); the four vectors go out verbatim, `F1a`'s rule, so
+      an oblique cut comes back bit-for-bit. `from_parts` takes the list as
+      a tenth parameter (the compile-guard kept) and hands it over as read —
+      the value is what is checked, where the stored-frames handover exists
+      for the per-entry bump. A file below v5 decodes the list as empty (the
+      honest "the format predates a persistable section" arm), and a section
+      saved *as* v4 is dropped, matching the datum's honest lossiness. The
+      dump's layout walk re-emits the block at v5 and reports the cuts even
+      off a refused `DOC `, beside the stored frames. The TOOL-196 note on
+      the brief is pinned as `a_fresh_contour_decodes_fresh`: a saved
+      document whose parented contour was fresh decodes with
+      `curve_is_stale == false` and `validate()` empty. `fixtures/v5.aurora`
+      minted beside v1..v4; the v4 writer test retired as v3's was by v4.
+      Two rows filed against the same defect were retired with it:
+      `TOOL-206` (the persist row, duplicate) and `TOOL-211` (the round-trip
+      test), both satisfied by this one's own gate. Suite: 1858 lib tests
+      pass, 2 ignored; the full workspace suite and all four `check:core`
+      legs green.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

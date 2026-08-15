@@ -10,6 +10,7 @@
 //! relations          forward half | backward half
 //! curve owners       count | { curve | site } ...        (v3+, always present)
 //! contour settings   index cadence | interval            (v4+, always present)
+//! sections           count | { name | origin | x | y | z } ...   (v5+, always present)
 //! stored frames      [ count | { name | origin | x | y | z } ... ]   (may be absent)
 //! ```
 //!
@@ -191,6 +192,44 @@
 //! document's own `PartialEq` answer `false` to itself, which is the refusal
 //! a *value* owes §4.3.3, not a re-stated kernel rule.
 //!
+//! ## The sections ride at v5, always written (`TOOL-203`)
+//!
+//! A document carries its stored section cuts — a name and a `CPlane` per
+//! cut ([`Document::sections`](crate::model::Document::sections),
+//! `TOOL-152`) — as a count and that many `name | origin | x | y | z`
+//! entries between the contour settings and the stored-frames tail, **always
+//! present at v5**: the version itself disambiguates, so a `0` count is the
+//! ordinary "no sections stored" spelling, and the two-optional-tail
+//! ambiguity `head.rs`'s CURRENT note states is why this block could not
+//! share the stored frames' absent-when-empty rule one tail later. A file
+//! below v5 decodes the list as empty — the honest "the format predates a
+//! persistable section" reading, the same shape as the v1 georef datum arm —
+//! and a section made before the save reads exactly as one made before
+//! `sections` existed did.
+//!
+//! The four vectors go out **verbatim**, in the list's own insertion order,
+//! and that order is where this block differs from the stored frames' on
+//! purpose: [`Document::sections`](crate::model::Document::sections) is a
+//! `Vec`, not a map — two sections may legitimately share a name, and the
+//! insertion order is the export's — so a repeated name is **content**, not
+//! the no-defined-reading the `BTreeMap` half refuses, and "unsorted" is not
+//! a spelling of the same document either. The one refusal that survives is
+//! the frame check every `CPlane` on the wire owes §4.3.3, and the verbatim
+//! rule is `F1a`'s unchanged: a frame rebuilt through `CPlane::new` would
+//! re-normalise, and 94% of rotated frames — every section plane worth
+//! storing — would come back unequal, making `decode(encode(s)) == s`
+//! (§4.3.4) false of exactly the documents this block exists for.
+//!
+//! **Why a bump and not `7.2`'s reserved-field answer.** The block sits at a
+//! position a v4 file *can* reach — the stored-frames tail after it is
+//! optional and may be absent entirely, so a v4 reader handed v5 bytes would
+//! misread the section count as a frame count, and a v5 reader handed v4
+//! bytes would misread the frame count (or the chunk's end) as the section
+//! count. `head.rs`'s CURRENT note carries the same sentence for v3 and v4:
+//! two optional count-prefixed tail blocks cannot share one version number,
+//! so the number moves — to **5** — and `fixtures/v5.aurora` lands beside
+//! the four that stand.
+//!
 //! ## Both halves of the relation store are written
 //!
 //! [`Document::relations`] reads the forward half, which is the *definition* of
@@ -322,6 +361,16 @@ pub(super) fn encode(document: &Document, schema: SchemaVersion) -> Result<Vec<u
     if schema.get() >= 4 {
         put_contour_settings(&mut out, document);
     }
+    // The sections ride at v5 only (`head.rs`'s CURRENT note): at an older
+    // schema the block does not exist — writing v5 bytes under a v4 head
+    // would make the file misread its own frame tail as the section count,
+    // the same misread the v3 and v4 bumps exist to prevent. A document
+    // with no stored cut writes a `0` count, and a section saved as v4 is
+    // **dropped** — the v4 format has nowhere to put it — the honest
+    // lossiness of "save as the old format", matching the datum note above.
+    if schema.get() >= 5 {
+        put_sections(&mut out, document)?;
+    }
     put_stored_frames(&mut out, document)?;
 
     Ok(out)
@@ -433,6 +482,17 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
         false => (5, 1.0),
     };
 
+    // The sections (`TOOL-203`) sit between the contour settings and the
+    // stored frames at v5 — the order `encode` writes them, which is the only
+    // order this walk may take. The version is the disambiguation `head.rs`'s
+    // CURRENT note states: a v5 file always carries the block (a `0` count is
+    // "no sections stored"), and a file below v5 predates a persistable
+    // section entirely, so the honest reading of all four is the empty list.
+    let sections = match schema.get() >= 5 {
+        true => take_sections(&mut reader, &tolerance)?,
+        false => Vec::new(),
+    };
+
     let stored = take_stored_frames(&mut reader, &tolerance)?;
 
     // What a decoder did not read, it did not check. The container refuses bytes
@@ -454,11 +514,22 @@ pub(super) fn decode(payload: &[u8], schema: SchemaVersion) -> Result<Document, 
     // entry at a time — to keep "the edges a decoder then writes bump it like
     // any other landed mutation" true of every byte of the tail.
     let stored: BTreeMap<String, CPlane> = stored.into_iter().collect();
+    // The sections arrive whole in the same call: the list is handed over as
+    // read rather than replayed through `Document::add_section` one entry at
+    // a time, because there is nothing for the model's door to rule on —
+    // a name is a string and a `CPlane` is checked by construction (the
+    // `CPlane::from_parts` arm in `take_sections` is a file not being a way
+    // past it), and a repeated name is *legal* content here, not a corrupt
+    // map to refuse — while the stored frames' handover above exists to land
+    // the bump one entry at a time. `add_section` is still the only door a
+    // user action takes; this is the decode path, which `from_parts`'s own
+    // doc calls the value-already-checked handover.
     let mut document = Document::from_parts(
         elements,
         levels,
         curves,
         stored,
+        sections,
         BTreeMap::new(),
         contour_index,
         tolerance,
@@ -1227,6 +1298,68 @@ fn take_contour_settings(reader: &mut Reader<'_>) -> Result<(u32, f64), LoadErro
     Ok((index_every, interval))
 }
 
+// -- sections (`TOOL-203`) ------------------------------------------------------
+
+/// Write the document's stored section cuts. Called only at v5 (`encode`
+/// gates on the schema), where the block is **always present** — a `0` count
+/// is the ordinary "no sections stored" spelling, legal here because the
+/// schema version itself tells the reader the block exists, which is what the
+/// bump bought (the same answer the curve-owner count took at v3 and the
+/// contour settings took at v4, for the same two-optional-tail reason).
+///
+/// Each entry is a name and the frame's four vectors, written **verbatim** in
+/// the list's own insertion order — the stored frames' verbatim rule (`F1a`:
+/// 94% of rotated frames come back unequal when re-normalised) with one
+/// deliberate difference: the order is *content* here, not determinism
+/// scaffolding. [`Document::sections`] is a `Vec` because two sections may
+/// share a name and the order is the export's, so the file keeps it exactly
+/// — which is also what makes equal documents encode to identical bytes
+/// (§4.3.1): there is no map order to normalise into.
+fn put_sections(out: &mut Vec<u8>, document: &Document) -> Result<(), SaveError> {
+    let sections: Vec<(&str, CPlane)> = document.sections().collect();
+    put_count(out, Part::Section, sections.len())?;
+    for (name, frame) in sections {
+        put_text(out, Part::Section, name)?;
+        put_dvec3(out, frame.origin());
+        put_dvec3(out, frame.x_axis());
+        put_dvec3(out, frame.y_axis());
+        put_dvec3(out, frame.z_axis());
+    }
+    Ok(())
+}
+
+/// Read the stored section cuts. Called only at v5, where the block is
+/// always present — see [`put_sections`] for why a `0` count is legal here
+/// and would not be under the stored frames' absent-when-empty rule.
+///
+/// Refused, one way only: an axis triple `CPlane::from_parts` will not accept
+/// in the document's own tolerance band — §4.3.3, a file is not a way past a
+/// check. The stored frames' *other* two refusals do not apply, by design: a
+/// repeated name is legal content ([`Document::sections`] is a `Vec`, and
+/// `remove_sections_named` exists precisely because two cuts may share a
+/// name), and insertion order is content, so there is no "unsorted" spelling
+/// of the same list to refuse.
+fn take_sections(
+    reader: &mut Reader<'_>,
+    tolerance: &Tolerance,
+) -> Result<Vec<(String, CPlane)>, LoadError> {
+    let refused = LoadError::Refused {
+        part: Part::Section,
+    };
+    let count = take_len(reader, Part::Section, FRAME_ENTRY_BYTES)?;
+    let mut sections = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = take_text(reader)?;
+        let origin = reader.dvec3()?;
+        let x = reader.dvec3()?;
+        let y = reader.dvec3()?;
+        let z = reader.dvec3()?;
+        let frame = CPlane::from_parts(origin, x, y, z, tolerance).ok_or(refused)?;
+        sections.push((name, frame));
+    }
+    Ok(sections)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1272,6 +1405,116 @@ mod tests {
         document.remove_stored_frame("");
         assert_eq!(document.stored_frames().count(), 0);
         document
+    }
+
+    /// §4.3.4 for the sections block (`TOOL-203`): the list comes back whole —
+    /// insertion order kept, both cuts under one name kept, and each frame's
+    /// axes the `f64` triples that were written rather than re-derived ones
+    /// (`F1a`'s rule, which is exactly the stored frames' above).
+    #[test]
+    fn sections_survive_the_round_trip() {
+        let mut document = with_stored_frames();
+        let tolerance = *document.tolerance();
+        let [origin, x, y, z] = turned();
+        let oblique =
+            CPlane::from_parts(origin, x, y, z, &tolerance).expect("orthonormal within tolerance");
+        // Two cuts under ONE name, at different frames: the case a map could
+        // not carry, which is the whole of why the list is a `Vec`
+        // (`Document::sections`'s own words) — and why the codec keeps
+        // insertion order rather than sorting.
+        document.add_section("A", oblique);
+        document.add_section("A", CPlane::world());
+
+        let back = decode(
+            &encode(&document, SchemaVersion::CURRENT).expect("a small document"),
+            SchemaVersion::CURRENT,
+        )
+        .expect("its own bytes");
+        assert_eq!(back, document);
+
+        let sections: Vec<(&str, CPlane)> = back.sections().collect();
+        assert_eq!(sections.len(), 2, "both cuts under one name survive");
+        assert_eq!(sections[0].0, "A");
+        assert_eq!(sections[1].0, "A");
+        assert_eq!(sections[0].1.origin(), origin);
+        assert_eq!(sections[0].1.x_axis(), x, "axes must not be re-derived");
+        assert_eq!(sections[0].1.y_axis(), y, "axes must not be re-derived");
+        assert_eq!(sections[0].1.z_axis(), z, "axes must not be re-derived");
+        assert_eq!(sections[1].1, CPlane::world(), "insertion order is content");
+    }
+
+    /// Every way the sections block can be a thing this build would never
+    /// write is a refusal, not a repair (§4.3.3): an axis triple no `CPlane`
+    /// constructor accepts, and the trailing byte a well-formed tail must not
+    /// be followed by. What is deliberately NOT here is the stored frames'
+    /// repeat-and-order pair — a repeated name and any insertion order are
+    /// content in a `Vec`, which `sections_survive_the_round_trip` pins by
+    /// carrying both. The zero count is legal here — the version itself says
+    /// the block exists, which is the whole of what the bump bought and why
+    /// this block does not share the frames' absent-when-empty rule — so
+    /// `without_stored_frames` above, which stores no cut, is the standing
+    /// witness for it.
+    #[test]
+    fn a_sections_block_this_build_would_not_write_is_refused() {
+        // The v5 prefix: everything up to the section count, with the block
+        // itself absent. `without_stored_frames` holds no sections either, so
+        // its v5 encoding ends exactly at the count this block rewrites.
+        let mut prefix =
+            encode(&without_stored_frames(), SchemaVersion::new(5)).expect("no sections");
+        prefix.truncate(prefix.len() - 4); // drop the `0` section count
+        let world = [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z];
+        let entry = |out: &mut Vec<u8>, name: &str, axes: [DVec3; 4]| {
+            put_text(out, Part::Section, name).expect("a short name");
+            for axis in axes {
+                put_dvec3(out, axis);
+            }
+        };
+        // A block ends the chunk: at v5 the stored-frames tail is
+        // absent-when-empty, so the *last* entry's four vectors are the
+        // prefix that tail's absence is read against — and a truncation
+        // there would read as a damaged count rather than as the cut's own
+        // damage. One well-formed frame rides behind the block under test
+        // so a refusal lands on the cut, where the reader looking for it
+        // will find it.
+        let block = |entries: &[(&str, [DVec3; 4])]| {
+            let mut out = prefix.clone();
+            put_count(&mut out, Part::Section, entries.len()).expect("a short list");
+            for (name, axes) in entries {
+                entry(&mut out, name, *axes);
+            }
+            put_count(&mut out, Part::NamedFrame, 1).expect("one frame");
+            entry(&mut out, "frame", world);
+            out
+        };
+        let at = SchemaVersion::new(5);
+
+        // An axis triple no `CPlane` constructor would accept: a file is not
+        // a way past a check.
+        let skewed = [DVec3::ZERO, DVec3::X, DVec3::X, DVec3::Z];
+        assert_eq!(
+            decode(&block(&[("A", skewed)]), at),
+            Err(LoadError::Refused {
+                part: Part::Section
+            })
+        );
+
+        // A well-formed block ends where the frames begin, and what a
+        // decoder did not read it did not check: the one byte appended to
+        // the frame block's end is trailing damage, not a second spelling.
+        let mut trailing = block(&[("A", world)]);
+        assert!(
+            decode(&trailing, at).is_ok(),
+            "the block itself is fine: {:?}",
+            decode(&trailing, at).err()
+        );
+        trailing.push(0);
+        assert_eq!(
+            decode(&trailing, at),
+            Err(LoadError::TrailingBytes {
+                part: Part::Document,
+                extra: 1,
+            })
+        );
     }
 
     /// §4.3.4 for the new block, and `F1a`'s verbatim rule with it: the frames

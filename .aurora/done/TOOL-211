@@ -1,0 +1,5 @@
+owner: unknown
+finished: 2026-08-15T14:57:41Z
+forced: yes
+forced_failure: none
+reason: satisfied by TOOL-203, landed in the same session: persist::doc::tests::sections_survive_the_round_trip pins decode(encode(d)) == d with two same-named sections stored in insertion order, asserting both the duplicate names and the order survive -- the Vec-vs-BTreeMap distinction the row exists to pin

@@ -400,7 +400,10 @@ fn document_section(report: &mut Report, framing: &Framing<'_>) -> Option<Docume
             // The refusal may BE the stored-frame block — a repeated name or a
             // skewed axis triple refuses the whole chunk, and a dump that said
             // nothing about those frames would hide the fault it exists to
-            // show. Read what is readable, in place, in the tool's style.
+            // show. Read what is readable, in place, in the tool's style —
+            // the sections first: at v5 they are the block ahead of the
+            // frames, and the same sentence covers a skewed cut.
+            report_wire_sections(report, payload, schema);
             report_wire_stored_frames(report, payload, schema);
             return None;
         }
@@ -524,6 +527,7 @@ fn document_section(report: &mut Report, framing: &Framing<'_>) -> Option<Docume
         ));
     }
 
+    report_sections(report, &sections_of(&document), None);
     report_stored_frames(report, &frames, None);
 
     Some(document)
@@ -548,6 +552,85 @@ fn stored_frames_of(document: &Document) -> Vec<(String, CPlane)> {
         .stored_frames()
         .map(|(name, frame)| (name.to_string(), frame))
         .collect()
+}
+
+/// The sections as the *document* iterates them: insertion order, the list
+/// `TOOL-152` stores — where two rows may share a name, which the stored
+/// frames above may never.
+fn sections_of(document: &Document) -> Vec<(String, CPlane)> {
+    document
+        .sections()
+        .map(|(name, frame)| (name.to_string(), frame))
+        .collect()
+}
+
+/// The `sections` field and one row per cut, in [`report_stored_frames`]'s
+/// shape and for its reason: a file whose sections are the problem is a file
+/// this command exists to read. `note` carries how the list was read when
+/// that was not the plain decoded document.
+fn report_sections(report: &mut Report, sections: &[(String, CPlane)], note: Option<&str>) {
+    match note {
+        None => report.field("sections", &sections.len().to_string()),
+        Some(note) => report.field("sections", &format!("{}  ({note})", sections.len())),
+    }
+    for (name, frame) in sections {
+        report.item(&stored_frame(name, frame));
+    }
+}
+
+/// The document section's section rows when `DOC ` was refused: the v5 block
+/// is re-emitted by the layout walk and re-read straight off the wire, in
+/// place, because the refusal the reader came to understand may live in
+/// exactly these entries — a skewed axis triple in a cut refuses the whole
+/// chunk, and a dump that said nothing about those cuts would hide it.
+fn report_wire_sections(report: &mut Report, payload: &[u8], schema: SchemaVersion) {
+    let Some(block) = sections_block(payload, schema) else {
+        return;
+    };
+    let mut reader = Reader::new(block);
+    let Ok(declared) = reader.u32() else {
+        return;
+    };
+    let mut sections = Vec::new();
+    let mut note = vec!["read off a refused chunk".to_string()];
+    let mut index = 0usize;
+    while reader.remaining() > 0 {
+        index += 1;
+        let Ok(name) = reader.text() else {
+            note.push(format!("stopped inside entry {index}"));
+            break;
+        };
+        let axes = reader
+            .dvec3()
+            .and_then(|origin| Ok((origin, reader.dvec3()?, reader.dvec3()?, reader.dvec3()?)));
+        let Ok((origin, x, y, z)) = axes else {
+            note.push(format!("stopped inside entry {index}"));
+            break;
+        };
+        match CPlane::from_parts(origin, x, y, z, &Tolerance::default()) {
+            Some(frame) => sections.push((name.to_string(), frame)),
+            None => {
+                note.push("an axis triple builds no plane — the codec refuses this".to_string());
+                sections.push((
+                    format!("{name}  [x {x:?}  y {y:?}  z {z:?}]"),
+                    CPlane::from_parts(origin, DVec3::X, DVec3::Y, DVec3::Z, &Tolerance::default())
+                        .expect("the world axes build a plane"),
+                ));
+            }
+        }
+    }
+    if sections.len() != declared as usize {
+        note.push(format!("declared {declared}, readable {}", sections.len()));
+    }
+    report_sections(report, &sections, Some(&note.join("; ")));
+}
+
+/// The sections block of a `DOC ` payload, count and entries together,
+/// located by [`stored_frame_block`]'s layout walk — which re-emits exactly
+/// these bytes at v5, and answers `None` below it: a v4 file's sections are
+/// absent, not empty, the same distinction the codec keeps.
+fn sections_block(payload: &[u8], schema: SchemaVersion) -> Option<&[u8]> {
+    stored_frame_block(payload, schema).ok()?.0
 }
 
 /// The `stored frames` field and one row per frame. `note` carries how the
@@ -606,7 +689,7 @@ fn wire_stored_frames(payload: &[u8], schema: SchemaVersion) -> WireFrames {
     };
 
     let entries = match stored_frame_block(payload, schema) {
-        Ok(entries) => entries,
+        Ok((_, entries)) => entries,
         Err(error) => {
             out.note.push(format!("unreadable — {error}"));
             return out;
@@ -659,8 +742,12 @@ fn wire_stored_frames(payload: &[u8], schema: SchemaVersion) -> WireFrames {
 /// stopped. What is left is the block `take_stored_frames` reads, count and
 /// entries together, or the walk's own refusal where the layout itself ran
 /// out.
-fn stored_frame_block(payload: &[u8], schema: SchemaVersion) -> Result<&[u8], String> {
+fn stored_frame_block(
+    payload: &[u8],
+    schema: SchemaVersion,
+) -> Result<(Option<&[u8]>, &[u8]), String> {
     let mut reader = Reader::new(payload);
+    let mut sections: Option<&[u8]> = None;
     let walk = (|| -> Result<(), super::error::LoadError> {
         use super::error::Part;
         use super::wire::{take_entity, take_len, take_text};
@@ -759,6 +846,28 @@ fn stored_frame_block(payload: &[u8], schema: SchemaVersion) -> Result<&[u8], St
             reader.u32()?;
             reader.f64()?;
         }
+
+        // The v5 sections block (`TOOL-203`): a count and that many
+        // name|frame entries, always present where the file's own schema
+        // reaches them — a file below v5 ends the settings (or what precedes
+        // them) into the stored frames, and reading those bytes as the
+        // section count is the misread the bump exists to prevent. The count
+        // is NOT skipped the way the arenas are: the block's own length is
+        // what this walk returns, so it is re-emitted verbatim for
+        // `wire_stored_frames` to re-read — and it is the check that tells
+        // "this v4 file's stored frames" apart from "this v5 file's section
+        // count" when the schema lies.
+        if schema.get() >= 5 {
+            let start = reader.position();
+            let entries = take_len(&mut reader, Part::Section, 4 + 4 * (3 * 8))?;
+            for _ in 0..entries {
+                take_text(&mut reader)?;
+                for _ in 0..4 {
+                    reader.dvec3()?;
+                }
+            }
+            sections = Some(&payload[start..reader.position()]);
+        }
         Ok(())
     })();
 
@@ -767,7 +876,7 @@ fn stored_frame_block(payload: &[u8], schema: SchemaVersion) -> Result<&[u8], St
     let rest = &payload[reader.position()..];
     if rest.is_empty() {
         // The v1 spelling of "none stored": the block is absent, not zero.
-        return Ok(rest);
+        return Ok((sections, rest));
     }
     // The count stands ahead of the entries and is the codec's own refusal
     // when it declares nothing or more than the block can hold; the walk
@@ -788,7 +897,7 @@ fn stored_frame_block(payload: &[u8], schema: SchemaVersion) -> Result<&[u8], St
                 .to_string(),
         );
     }
-    Ok(&rest[4..])
+    Ok((sections, &rest[4..]))
 }
 
 /// One element, skipped field by field on the walk to the stored-frame block.
@@ -1458,7 +1567,7 @@ mod tests {
         // locates it. The codec refuses a repeated name — and the whole
         // document with it — and the dump must still say what the block
         // carried.
-        let block =
+        let (_, block) =
             stored_frame_block(&payload, SchemaVersion::CURRENT).expect("a locatable block");
         let prefix_len = payload.len() - block.len() - 4; // entries, then their count
         let mut duplicated = payload[..prefix_len].to_vec();

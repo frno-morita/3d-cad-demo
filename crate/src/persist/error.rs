@@ -109,6 +109,16 @@ pub enum Part {
     /// triple here, a `NaN` elevation there — and a reader sent to the wrong one
     /// is a reader looking for a plane the file does not contain.
     NamedFrame,
+    /// A **section cut** stored against the document (`TOOL-152`): one
+    /// `(name, CPlane)` pair of the list [`Document::sections`] iterates,
+    /// persisted since `TOOL-203`.
+    ///
+    /// Distinct from [`Part::NamedFrame`], which is the *unique-named* map a
+    /// section's frame is ordinarily copied out of: the two carry the same
+    /// value shape but different rules — sections keep insertion order and
+    /// may repeat a name, frames may not — and a refusal that named the
+    /// wrong one would send a reader to the wrong half of the tail.
+    Section,
     /// The vertex arena.
     Vertices,
     /// The edge arena.
@@ -171,6 +181,7 @@ impl Part {
             Self::ContourIndex => "the contour view settings",
             Self::DrawnCurve => "a drawn curve",
             Self::NamedFrame => "a stored named construction plane",
+            Self::Section => "a stored section cut",
             Self::Vertices => "the vertex arena",
             Self::Edges => "the edge arena",
             Self::Loops => "the loop arena",
@@ -791,6 +802,7 @@ mod tests {
             Part::ContourIndex,
             Part::DrawnCurve,
             Part::NamedFrame,
+            Part::Section,
             Part::Vertices,
             Part::Edges,
             Part::Loops,
