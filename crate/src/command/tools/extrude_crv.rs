@@ -273,10 +273,10 @@ mod tests {
     }
 
     #[test]
-    fn it_answers_to_the_rhino_name_and_declares_both_overrides() {
+    fn it_answers_to_the_rhino_name_and_declares_all_three_overrides() {
         let spec = ExtrudeCrv::spec();
         assert_eq!(spec.name(), "ExtrudeCrv");
-        assert_eq!(spec.options(), ["Class", "Level"]);
+        assert_eq!(spec.options(), ["Class", "Level", "Name"]);
     }
 
     #[test]

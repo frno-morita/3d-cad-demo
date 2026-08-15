@@ -571,12 +571,8 @@ impl OpeningTool {
         // rule `WallTool` applies to `Wall` and for the same reason: a
         // stubby void must never come out `Generic`.
         let mut options = ElementOptions::default();
-        if let Some(class) = self.options.shared.resolve_class()? {
-            options.set(
-                ElementOptions::CLASS,
-                Some(super::mint::class_keyword(class)),
-            );
-        } else {
+        self.options.shared.forward(&mut options);
+        if options.resolve_class()?.is_none() {
             options.set(ElementOptions::CLASS, Some("Opening"));
         }
         // The level is the shared resolution, off the opening's own
@@ -641,7 +637,7 @@ impl OpeningTool {
     }
 
     /// The shared half of both specs: the two schedule numbers beside the
-    /// shared two.
+    /// shared three.
     fn spec_options(spec: CommandSpec) -> CommandSpec {
         ElementOptions::declare(spec).option(WIDTH).option(HEIGHT)
     }
@@ -825,15 +821,15 @@ mod tests {
         tool.commit(&mut bench.workspace())
     }
 
-    /// The spec names the command and declares the four options — the two
-    /// schedule numbers beside the shared two.
+    /// The spec names the command and declares the five options — the two
+    /// schedule numbers beside the shared three.
     #[test]
     fn the_spec_names_the_command_and_declares_its_options() {
         assert_eq!(<Door as Tool>::spec().name(), "Door");
         assert_eq!(<Window as Tool>::spec().name(), "Window");
         assert_eq!(
             <Door as Tool>::spec().options(),
-            ["Class", "Level", "Width", "Height"]
+            ["Class", "Level", "Name", "Width", "Height"]
         );
     }
 

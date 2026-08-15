@@ -66,7 +66,10 @@ use std::f64::consts::FRAC_PI_2;
 
 use glam::{DVec2, DVec3};
 
-use super::dxf::{DxfOptions, LayerPolicy, PlanCoordinates};
+use super::dxf::{
+    layer_base, layer_key, symbol_name, DxfOptions, LayerKey, LayerPolicy, PlanCoordinates,
+    UNNAMED_LEVEL,
+};
 use super::ExportError;
 use crate::command::history::Snapshot;
 use crate::cplane::CPlane;
@@ -76,17 +79,7 @@ use crate::kernel::ops::section::section_plane;
 use crate::kernel::tess::{ChordBudget, TessError};
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::{Curve, EdgeId, FaceId, LoopId, Orientation, SolidId, Topology};
-use crate::model::{
-    Document, DrawnCurve, DrawnCurveId, Element, ElementClass, ElementId, LevelId, MapConversion,
-};
-
-/// The layer level-less elements land on under [`LayerPolicy::PerLevel`].
-///
-/// Named rather than dropped on DXF's own layer `0`: layer `0` has meaning to a
-/// CAD user (it is the one blocks inherit from), and quietly filing a storey-less
-/// wall there would put export output somewhere a consultant reads as "the
-/// default", not as "Aurora had nothing to say about this".
-const UNASSIGNED_LAYER: &str = "Unassigned";
+use crate::model::{Document, DrawnCurve, DrawnCurveId, Element, ElementId, MapConversion};
 
 /// The layer drawn curves land on under either policy.
 ///
@@ -94,9 +87,6 @@ const UNASSIGNED_LAYER: &str = "Unassigned";
 /// policies switch on: `model/curve.rs` states it outright — a curve is not an
 /// element, has no class and no level, and "no semantic walk sees it".
 const CURVE_LAYER: &str = "Curves";
-
-/// What a level with no usable name is called, before de-duplication.
-const UNNAMED_LEVEL: &str = "Level";
 
 /// What a section with no usable name is called, before de-duplication.
 const UNNAMED_SECTION: &str = "Section";
@@ -275,23 +265,25 @@ impl<'a> Frame<'a> {
 /// — while two DXF layers may not, so without a suffix the two storeys' linework
 /// would merge into one layer and the distinction the user made would be gone
 /// from the file.
+///
+/// The *rule* a name resolves from is not here: [`layer_base`] and [`layer_key`]
+/// in `dxf.rs` own it, shared with the IFC export's layer assignment so the two
+/// exports never diverge on one document (TOOL-227). What stays here is what is
+/// this walk's own: curves and sections, which the IFC export does not draw.
 struct Layers {
     policy: LayerPolicy,
     /// Which source has already been given which name.
-    minted: BTreeMap<LayerKey, String>,
+    minted: BTreeMap<PlanLayerKey, String>,
     /// Every name handed out, so the next one can avoid it.
     taken: BTreeSet<String>,
 }
 
-/// What a layer name is minted *for*. Ordered so the map is deterministic.
+/// What a plan layer name is minted *for*: the shared element key, or a source
+/// only the plan draws. Ordered so the map is deterministic.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LayerKey {
-    /// One level, by arena slot — stable across a save (invariant 7).
-    Level(u32),
-    /// Every element with no level.
-    Unassigned,
-    /// One element class.
-    Class(ElementClass),
+enum PlanLayerKey {
+    /// An element's own key, resolved through `dxf.rs`'s shared rule.
+    Element(LayerKey),
     /// Every drawn curve.
     Curves,
     /// One stored section, by its index in the document's list — stable across
@@ -310,53 +302,43 @@ impl Layers {
         }
     }
 
-    /// The layer `element` belongs on under this policy.
+    /// The layer `element` belongs on under this policy: the shared base name,
+    /// de-duplicated against everything this walk has already handed out.
     fn of(&mut self, document: &Document, element: &Element) -> String {
-        match self.policy {
-            LayerPolicy::PerClass => {
-                let class = element.class();
-                self.resolve(LayerKey::Class(class), &format!("{class:?}"))
-            }
-            LayerPolicy::PerLevel => match element.level() {
-                None => self.resolve(LayerKey::Unassigned, UNASSIGNED_LAYER),
-                Some(level) => self.level(document, level),
-            },
-        }
+        self.resolve(
+            PlanLayerKey::Element(layer_key(element, self.policy)),
+            &layer_base(document, element, self.policy),
+        )
     }
 
     /// The layer drawn curves belong on.
     fn curves(&mut self) -> String {
-        self.resolve(LayerKey::Curves, CURVE_LAYER)
+        self.resolve(PlanLayerKey::Curves, CURVE_LAYER)
     }
 
     /// The layer one section's cut loops belong on: the section's own name,
     /// suffixed when another source took it first.
     ///
     /// The name arrives with an index because the caller walks the stored
-    /// list; see [`LayerKey::Section`]. A section with no usable name is a
+    /// list; see [`PlanLayerKey::Section`]. A section with no usable name is a
     /// `Section`, not a `Level` — the fallback is the caller's, so an
     /// empty-named level and an empty-named section do not share one.
     fn section(&mut self, index: u32, name: &str) -> String {
-        self.resolve_with(LayerKey::Section(index), name, UNNAMED_SECTION)
-    }
-
-    fn level(&mut self, document: &Document, level: LevelId) -> String {
-        let name = document.level(level).map_or("", crate::model::Level::name);
-        self.resolve(LayerKey::Level(level.entity().index()), name)
+        self.resolve_with(PlanLayerKey::Section(index), name, UNNAMED_SECTION)
     }
 
     /// The name for `key`, minting one from `base` the first time it is asked.
     ///
     /// The suffix loop terminates because [`Layers::taken`] is finite and each
     /// pass proposes a name it has not proposed before.
-    fn resolve(&mut self, key: LayerKey, base: &str) -> String {
+    fn resolve(&mut self, key: PlanLayerKey, base: &str) -> String {
         self.resolve_with(key, base, UNNAMED_LEVEL)
     }
 
     /// [`Layers::resolve`] with the caller's own empty-name fallback: a level
     /// falls back to `Level`, a section to `Section` — see
     /// [`Layers::section`].
-    fn resolve_with(&mut self, key: LayerKey, base: &str, fallback: &str) -> String {
+    fn resolve_with(&mut self, key: PlanLayerKey, base: &str, fallback: &str) -> String {
         if let Some(name) = self.minted.get(&key) {
             return name.clone();
         }
@@ -370,33 +352,6 @@ impl Layers {
         self.taken.insert(candidate.clone());
         self.minted.insert(key, candidate.clone());
         candidate
-    }
-}
-
-/// `raw` as a DXF symbol name, or `fallback` when nothing usable is left.
-///
-/// R2000 symbol names may not carry control characters or any of
-/// `< > / \ " : ; ? * | = '`, and are capped at 255 characters. Offending
-/// characters become `_` rather than being dropped, so two names that differ
-/// only in punctuation stay two names.
-fn symbol_name(raw: &str, fallback: &str) -> String {
-    const RESERVED: [char; 12] = ['<', '>', '/', '\\', '"', ':', ';', '?', '*', '|', '=', '\''];
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_control() || RESERVED.contains(&c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .take(255)
-        .collect();
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() {
-        fallback.to_string()
-    } else {
-        cleaned.to_string()
     }
 }
 
@@ -950,7 +905,10 @@ mod tests {
         )
         .expect("three boxes draw");
         let names: Vec<&str> = by_level.iter().map(|s| s.layer.as_str()).collect();
-        assert_eq!(names, ["Level 2", "Level 2-1", UNASSIGNED_LAYER]);
+        assert_eq!(
+            names,
+            ["Level 2", "Level 2-1", super::super::dxf::UNASSIGNED_LAYER]
+        );
 
         let by_class = plan(
             &snapshot,

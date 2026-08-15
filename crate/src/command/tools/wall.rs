@@ -477,12 +477,8 @@ impl Tool for WallTool {
         // exists to kill (D50, the brief's done-condition). The user's own
         // `Class=` still outranks: it is forwarded verbatim.
         let mut options = ElementOptions::default();
-        if let Some(class) = self.options.shared.resolve_class()? {
-            options.set(
-                ElementOptions::CLASS,
-                Some(super::mint::class_keyword(class)),
-            );
-        } else {
+        self.options.shared.forward(&mut options);
+        if options.resolve_class()?.is_none() {
             options.set(ElementOptions::CLASS, Some("Wall"));
         }
         // The level is resolved once for the whole run: `mint_extrusion` owns
@@ -621,7 +617,7 @@ mod tests {
         assert_eq!(spec.name(), "Wall");
         assert_eq!(
             spec.options(),
-            ["Class", "Level", "Width", "Height", "Justify"]
+            ["Class", "Level", "Name", "Width", "Height", "Justify"]
         );
     }
 

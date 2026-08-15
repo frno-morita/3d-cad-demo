@@ -246,14 +246,19 @@ impl Aurora {
     /// `IfcPolygonalFaceSet` cannot carry exactly and which the export declines
     /// to chord silently.
     #[wasm_bindgen(js_name = exportIfc)]
-    pub fn export_ifc(&self) -> Result<Vec<u8>, JsValue> {
+    pub fn export_ifc(&self, layers: LayerPolicy) -> Result<Vec<u8>, JsValue> {
         let app = self.inner.borrow();
         // Copied out before the closure, which borrows nothing of `app` itself:
         // `DocumentId` is `Copy`, so this is a read of the header and not a
-        // second handle on it.
+        // second handle on it. The layer policy crosses as an argument exactly
+        // as `exportDxf`'s two options do — the chrome passes a constant until
+        // an options dialog replaces it, per this module's D12 seam.
         let document = app.head.document;
-        app.export(|snapshot| persist::export_ifc(snapshot, document).map(String::into_bytes))
-            .map_err(js_error)
+        let layers = persist::LayerPolicy::from(layers);
+        app.export(|snapshot| {
+            persist::export_ifc(snapshot, document, layers).map(String::into_bytes)
+        })
+        .map_err(js_error)
     }
 
     /// Whether the open document carries a georeference (`TOOL-210`).

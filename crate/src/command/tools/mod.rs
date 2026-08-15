@@ -49,8 +49,9 @@
 //! runner sees anything. So a tool that needs `Height=3.2` must capture it when
 //! [`Reply::OptionSet`](crate::command::session::Reply::OptionSet) arrives, not
 //! read it back afterwards. [`Tool::set_option`] is that hook, added by `3.3`
-//! when `Class=` and `Level=` needed it; [`ElementOptions`](mint::ElementOptions)
-//! is the capture the minting tools share.
+//! when `Class=` and `Level=` needed it (`Name=` joined them in TOOL-227);
+//! [`ElementOptions`](mint::ElementOptions) is the capture the minting tools
+//! share.
 //!
 //! # What is deliberately not here
 //!

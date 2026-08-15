@@ -54,7 +54,7 @@
 //!
 //! # Rule 3 — the level comes from the drawing, and `Level=` overrides it
 //!
-//! [`ElementOptions`] declares two options on every minting command:
+//! [`ElementOptions`] declares three options on every minting command:
 //!
 //! | typed | meaning |
 //! | --- | --- |
@@ -63,6 +63,8 @@
 //! | `Level=` | no level at all: the placement is model-absolute |
 //! | `Class=Slab` | that class, instead of [`classify`]'s answer |
 //! | `Class=` | back to [`classify`]'s answer |
+//! | `Name=W1` | the element's own name (TOOL-227), trimmed, stored verbatim |
+//! | `Name=` | nameless — as an unset option, since a name has no default to decline |
 //!
 //! A [`Document`] the crate creates has **no levels** — `Document::new` adds
 //! none — so the default is `None` and the placement is the identity for
@@ -181,7 +183,8 @@ impl Default for FeatureSeq {
     }
 }
 
-/// A `Class=` / `Level=` value as typed, held until the command commits.
+/// A `Class=` / `Level=` / `Name=` value as typed, held until the command
+/// commits.
 ///
 /// Three states rather than an `Option<Option<String>>`, because a bare `Key=`
 /// is a real instruction — "no level" — and not a missing one. See
@@ -203,13 +206,15 @@ impl Override {
             Some(text) if !text.trim().is_empty() => Self::Named(text.trim().to_string()),
             // A bare `Key=` and a `Key=   ` are the same instruction. Trimming
             // here rather than at every resolver keeps "  Ground " from being a
-            // level nobody can name.
+            // level nobody can name — and keeps a `Name=` of pure padding from
+            // being an element named "  " the exports' fallbacks must rescue.
             _ => Self::Cleared,
         };
     }
 }
 
-/// The two options every element-minting tool accepts, captured as they are set.
+/// The three options every element-minting tool accepts, captured as they are
+/// set.
 ///
 /// **Captured, not read back.** `Session::finish` takes the active command, so
 /// `Session::options` is empty by the time a tool commits — including on the
@@ -220,6 +225,7 @@ impl Override {
 pub struct ElementOptions {
     class: Override,
     level: Override,
+    name: Override,
 }
 
 impl ElementOptions {
@@ -227,27 +233,75 @@ impl ElementOptions {
     pub const CLASS: &'static str = "Class";
     /// The canonical name of the level override.
     pub const LEVEL: &'static str = "Level";
+    /// The canonical name of the name override (TOOL-227).
+    pub const NAME: &'static str = "Name";
 
-    /// Declare both options on a command's spec.
+    /// Declare all three options on a command's spec.
     ///
     /// Taken and returned by value so it chains with the rest of
     /// [`CommandSpec`]'s builder, and applied through one function so that two
     /// minting tools cannot end up accepting differently spelled options.
     #[must_use]
     pub fn declare(spec: CommandSpec) -> CommandSpec {
-        spec.option(Self::CLASS).option(Self::LEVEL)
+        spec.option(Self::CLASS)
+            .option(Self::LEVEL)
+            .option(Self::NAME)
     }
 
     /// Record one [`Reply::OptionSet`](crate::command::session::Reply::OptionSet).
     ///
     /// `key` is the registry's canonical spelling, not the abbreviation typed, so
     /// this compares whole names. An option this type does not know is ignored
-    /// rather than refused: a tool may declare its own beside these two.
+    /// rather than refused: a tool may declare its own beside these three.
     pub fn set(&mut self, key: &str, value: Option<&str>) {
         if key.eq_ignore_ascii_case(Self::CLASS) {
             self.class.set(value);
         } else if key.eq_ignore_ascii_case(Self::LEVEL) {
             self.level.set(value);
+        } else if key.eq_ignore_ascii_case(Self::NAME) {
+            self.name.set(value);
+        }
+    }
+
+    /// The name the user asked the element to carry, or `None` when the option
+    /// was never typed or was typed bare.
+    ///
+    /// The class and level overrides need their `Cleared` state because each has
+    /// a *derived* default to decline (`classify`, the elevation rule). A name
+    /// has none — an element is nameless until somebody names it — so `Name=`
+    /// and an unset option land on the same state, and the trimmed text is the
+    /// whole answer. `Element::set_name` stores it verbatim from here; it is
+    /// already trimmed and non-empty, which is what the exporters' fallback
+    /// names assume.
+    pub fn resolve_name(&self) -> Option<String> {
+        match &self.name {
+            Override::Named(typed) => Some(typed.clone()),
+            Override::Unset | Override::Cleared => None,
+        }
+    }
+
+    /// Copy the `Class=` and `Name=` overrides this capture holds into `other`.
+    ///
+    /// Both forward as the *spelling* the option accepts, so the second
+    /// capture's `set` re-parses them through the same path the user's own
+    /// typing took. A bare `Class=` forwards as "unset", which is what every
+    /// one of these tools means by it: the parametric `Box` declines the twin
+    /// override, `WallTool` and `OpeningTool` force their own class instead.
+    /// The level is deliberately **not** here: each forwarding tool resolves
+    /// it once for the whole run and writes it with [`ElementOptions::set`]
+    /// itself — `WallTool` off the run's base, `OpeningTool` off the
+    /// opening's, the parametric `Box` not at all (its twin's placement is the
+    /// derived element's to keep). A tool that mints through a second
+    /// [`ElementOptions`] calls this so a typed `Class=` or `Name=` reaches
+    /// the mint identically instead of each tool re-deriving the forward list
+    /// (and forgetting the newest option, which is how a typed `Name=` would
+    /// have silently landed nowhere).
+    pub fn forward(&self, other: &mut Self) {
+        if let Ok(Some(class)) = self.resolve_class() {
+            other.set(Self::CLASS, Some(class_keyword(class)));
+        }
+        if let Some(name) = self.resolve_name() {
+            other.set(Self::NAME, Some(&name));
         }
     }
 
@@ -328,7 +382,8 @@ impl ElementOptions {
 ///
 /// `pub(super)` so the parametric `Box` (TOOL-155) forwards its resolved
 /// `Class=` to the twin mint in the spelling the option accepts — one naming
-/// table, exactly as one spelling is the point of the `match`.
+/// table, exactly as one spelling is the point of the `match` — and so
+/// `ElementOptions`'s own tests can forward a resolved `Name=` the same way.
 pub(super) const fn class_keyword(class: ElementClass) -> &'static str {
     match class {
         ElementClass::Wall => "Wall",
@@ -531,6 +586,7 @@ pub fn mint_extrusion(
 
     let class = class_override.unwrap_or_else(|| classify(footprint, height));
     let placement = placement_on(&workspace.state.document, level);
+    let name = options.resolve_name();
     let id = workspace.state.document.add_element(class);
     workspace.state.document.assign_level(id, level);
     let wired = workspace
@@ -539,6 +595,7 @@ pub fn mint_extrusion(
         .element_mut(id)
         .is_some_and(|element| {
             element.set_placement(placement);
+            element.set_name(name);
             element.set_solid(Some(solid)).is_ok()
         });
     debug_assert!(
@@ -980,6 +1037,7 @@ pub(super) fn base_elevation(footprint: &[DVec3], height: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Tool;
     use super::*;
     use crate::command::history::Snapshot;
     use crate::kernel::tol::Tolerance;
@@ -1364,12 +1422,104 @@ mod tests {
     }
 
     /// An option this type does not own is not its business: a tool may declare
-    /// its own beside these two.
+    /// its own beside these three.
     #[test]
     fn an_unrelated_option_is_ignored() {
         let mut options = ElementOptions::default();
         options.set("Height", Some("3"));
         assert_eq!(options, ElementOptions::default());
+    }
+
+    // -- TOOL-227: `Name=` ---------------------------------------------------
+
+    /// A typed name reaches the element, trimmed; unset and bare both mean
+    /// nameless, and neither is the string "  " the exports would have to
+    /// rescue.
+    #[test]
+    fn a_typed_name_reaches_the_element_and_a_bare_one_is_nameless() {
+        let mut bench = Bench::default();
+
+        let mut options = ElementOptions::default();
+        options.set("Name", Some("  Party wall  "));
+        assert_eq!(options.resolve_name().as_deref(), Some("Party wall"));
+        let id = mint_extrusion(&mut bench.workspace(), &square(4.0), 0.2, &options)
+            .expect("a square sweeps");
+        let element = bench.state.document.element(id).expect("just minted");
+        assert_eq!(element.name(), Some("Party wall"), "trimmed, then verbatim");
+
+        // Never typed: nameless, as every element was before the option existed.
+        let id = mint_extrusion(
+            &mut bench.workspace(),
+            &square(2.0),
+            1.0,
+            &ElementOptions::default(),
+        )
+        .expect("another square");
+        assert_eq!(bench.state.document.element(id).unwrap().name(), None);
+
+        // Typed bare: also nameless — a name has no derived default to
+        // decline, so `Name=` and an unset option land on the same state.
+        let mut options = ElementOptions::default();
+        options.set("Name", None);
+        assert_eq!(options.resolve_name(), None);
+        let id = mint_extrusion(&mut bench.workspace(), &square(3.0), 1.0, &options)
+            .expect("a third square");
+        assert_eq!(bench.state.document.element(id).unwrap().name(), None);
+
+        // Whitespace-only is the bare instruction, not a name of spaces.
+        options.set("Name", Some("   "));
+        assert_eq!(options.resolve_name(), None);
+    }
+
+    /// The declaration itself is the claim, swept across every minting
+    /// command: `declare` puts the three options on each spec once, so no
+    /// tool can spell one away — and the four `spec()` lists are asserted
+    /// here rather than trusted, because those lists are the reachability
+    /// surface the session resolves `Name=` against.
+    #[test]
+    fn every_minting_command_declares_all_three_options() {
+        let specs: [(&str, CommandSpec); 5] = [
+            ("Box", super::super::BoxTool::spec()),
+            ("ExtrudeCrv", super::super::ExtrudeCrv::spec()),
+            ("Wall", super::super::WallTool::spec()),
+            ("Door", <super::super::Door as Tool>::spec()),
+            ("Window", <super::super::Window as Tool>::spec()),
+        ];
+        for (key, spec) in specs {
+            for option in ["Class", "Level", "Name"] {
+                assert!(
+                    spec.options().iter().any(|o| o == option),
+                    "{key} does not declare {option}"
+                );
+            }
+        }
+    }
+
+    /// A tool that mints through a second capture forwards `Class=` and
+    /// `Name=` — and forgets neither, which is the drift `forward` exists to
+    /// prevent. The level is each tool's own to resolve, so it does not ride.
+    #[test]
+    fn forwarding_carries_class_and_name_but_not_level() {
+        let mut source = ElementOptions::default();
+        source.set("Class", Some("Wall"));
+        source.set("Name", Some("W1"));
+        source.set("Level", Some("Ground"));
+
+        let mut forwarded = ElementOptions::default();
+        source.forward(&mut forwarded);
+        assert_eq!(forwarded.resolve_class(), Ok(Some(ElementClass::Wall)));
+        assert_eq!(forwarded.resolve_name().as_deref(), Some("W1"));
+        // The level stays the second capture's to resolve: forwarding it
+        // would re-resolve a name against a document the source already read.
+        assert!(matches!(forwarded.level, Override::Unset));
+
+        // A bare `Class=` declines the override: the forward carries nothing,
+        // so WallTool's own forced class is what the mint sees.
+        let mut source = ElementOptions::default();
+        source.set("Class", None);
+        let mut forwarded = ElementOptions::default();
+        source.forward(&mut forwarded);
+        assert_eq!(forwarded.resolve_class(), Ok(None));
     }
 
     /// The whole path, measured rather than inspected: a 5 x 4 m footprint swept

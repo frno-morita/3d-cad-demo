@@ -880,13 +880,15 @@ export const MODEL_EXPORTS: readonly ModelExport[] = [
     // which an IFC-SPF file is — there is no registered `*/ifc` — so it is what
     // the picker filters on beside the extension the user recognises.
     format: { extension: ".ifc", description: "IFC4 (STEP Part 21)", mime: "model/step" },
-    // No options, and no dialog owed: unlike DXF this writer takes nothing from
-    // the chrome. The one value it needs — the document's identity, which every
-    // GlobalId derives from — is read from the core's own header rather than
-    // passed from here, so there is no second place identity lives. A document
-    // that has never had one refuses with a sentence saying to save it, which
-    // the boot path makes unreachable: `newDocument` mints one.
-    write: (aurora) => aurora.exportIfc(),
+    // The layer policy is a constant here, exactly as `exportDxf`'s two options
+    // were until TOOL-210's dialog: the core takes it as an argument so an
+    // options dialog replaces the constant and nothing across the boundary
+    // changes (TOOL-227). The document's identity, which every GlobalId derives
+    // from, is still read from the core's own header rather than passed from
+    // here, so there is no second place identity lives; a document that has
+    // never had one refuses with a sentence saying to save it, which the boot
+    // path makes unreachable: `newDocument` mints one.
+    write: (aurora) => aurora.exportIfc(LayerPolicy.PerLevel),
   },
   {
     label: "glTF",

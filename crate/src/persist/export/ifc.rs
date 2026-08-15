@@ -52,6 +52,15 @@
 //!   appearance is a different statement from "painted the default colour"
 //!   (D51) — so an uncoloured document's bytes are exactly what they were
 //!   before styles existed.
+//! - **Layers.** One `IfcPresentationLayerAssignment` per level or per class,
+//!   grouping the face sets (TOOL-227): the consultant's filter axis, which is
+//!   what the brief's "two walls of different construction are byte-identical
+//!   except colour" measurement came down to. The grouping follows the same
+//!   [`LayerPolicy`] the DXF plan consumes and the names come from the same
+//!   rule (`dxf.rs`'s [`layer_base`]), so a layer in one export covers the
+//!   same elements in the other. The assignment groups the **face set**, the
+//!   representation item IFC4's `AssignedItems` admits — a body-less element
+//!   is assigned to nothing, the style mint's orphan rule.
 //!
 //!   `IfcSurfaceStyleRendering` rather than its supertype
 //!   `IfcSurfaceStyleShading`, which in IFC4 carries the same two facts:
@@ -91,12 +100,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::DVec3;
 
 use super::super::head::DocumentId;
+use super::dxf::{layer_base, layer_key, symbol_name, LayerKey, LayerPolicy, UNNAMED_LEVEL};
 use super::spf::{Spf, SpfId, Value};
 use super::ExportError;
 use crate::command::history::Snapshot;
 use crate::kernel::topo::id::EntityId;
 use crate::kernel::topo::{Curve, LoopId, SolidId, Topology, VertexId};
-use crate::model::{ElementClass, ElementId, RelationKind};
+use crate::model::{Document, ElementClass, ElementId, RelationKind};
 
 /// GUID derivation namespaces, one per entity family, so two IFC entities keyed
 /// by the same arena id (an element and its property set, say) can never
@@ -142,12 +152,22 @@ mod tag {
 /// documents, which silently breaks the diff-by-GlobalId workflow the ids
 /// exist for.
 ///
+/// `layers` chooses how the file groups elements into
+/// `IfcPresentationLayerAssignment`s — per level or per class, the same
+/// [`LayerPolicy`] the DXF plan consumes (TOOL-227). It is an argument rather
+/// than a hardcoded default for `export_dxf`'s own reason, written where that
+/// argument was added: options are the caller's to compose, and a constant
+/// chosen here would be the breaking change an options dialog forces later.
+/// The layer *names* come from `dxf.rs`'s [`layer_base`]/[`symbol_name`], so a
+/// consultant filtering the IFC and the DXF of one document reads one
+/// grouping, never two that merely agree today.
+///
 /// ```
 /// use aurora::command::history::Snapshot;
 /// use aurora::kernel::ops::extrude::{extrude, Profile};
 /// use aurora::kernel::topo::id::FeatureId;
 /// use aurora::model::ElementClass;
-/// use aurora::persist::{export_ifc, DocumentId};
+/// use aurora::persist::{export_ifc, DocumentId, LayerPolicy};
 /// use glam::DVec3;
 ///
 /// let mut snapshot = Snapshot::default();
@@ -174,17 +194,27 @@ mod tag {
 ///     .set_solid(Some(solid))
 ///     .expect("authored");
 ///
-/// let ifc = export_ifc(&snapshot, DocumentId::from_bytes([7; 16])).expect("a box exports");
+/// let ifc = export_ifc(&snapshot, DocumentId::from_bytes([7; 16]), LayerPolicy::PerLevel)
+///     .expect("a box exports");
 /// assert!(ifc.starts_with("ISO-10303-21;"));
 /// assert!(ifc.contains("FILE_SCHEMA(('IFC4'));"));
 /// assert!(ifc.contains("IFCWALL("));
 /// assert!(ifc.contains("IFCPOLYGONALFACESET("));
 /// ```
-pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, ExportError> {
+pub fn export_ifc(
+    snapshot: &Snapshot,
+    document: DocumentId,
+    layers: LayerPolicy,
+) -> Result<String, ExportError> {
     if document.is_nil() {
         return Err(ExportError::NoDocumentIdentity);
     }
     let doc = &snapshot.document;
+    // Minted against the whole document, before the visibility walk, so a
+    // hidden element's storey keeps the same layer name it had when it was
+    // drawn: de-duplication order is arena order, and filtering first would
+    // let visibility rename the survivors.
+    let layer_names = LayerNames::new(doc, layers);
     let topo = &snapshot.topology;
     let guids = GuidSpace::new(document);
     let mut spf = Spf::new("ViewDefinition [ReferenceView_V1.2]", "IFC4");
@@ -422,7 +452,7 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
             vec![Value::Id(parent_placement), Value::Id(relative)],
         );
 
-        let representation = match element.solid() {
+        let (representation, layer) = match element.solid() {
             Some(solid) => {
                 // The style is minted here rather than beside the colour read
                 // so a coloured element with **no** body leaves no orphan in
@@ -431,9 +461,17 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
                 let style = element
                     .color_override()
                     .map(|color| styles.style(&mut spf, color));
-                Value::Id(body(&mut spf, context, topo, id, solid, style)?)
+                let body = body(&mut spf, context, topo, id, solid, style)?;
+                // The layer's key rides beside the face-set id: `AssignedItems`
+                // is SET [1:?], so a layer that named a body-less element would
+                // point at nothing the file holds — the same orphan rule the
+                // style mint above already follows.
+                (
+                    Value::Id(body.shape),
+                    Some((body.face_set, layer_names.key(element))),
+                )
             }
-            None => Value::Unset,
+            None => (Value::Unset, None),
         };
 
         let mut attributes = vec![
@@ -556,6 +594,7 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
             class,
             storey_index,
             entity,
+            layer,
         });
     }
 
@@ -666,6 +705,31 @@ pub fn export_ifc(snapshot: &Snapshot, document: DocumentId) -> Result<String, E
             building,
         );
     }
+    // The layer assignments (TOOL-227): one `IfcPresentationLayerAssignment`
+    // per layer any exported body landed on, its `AssignedItems` the face
+    // sets. Written after the element walk so every face-set id exists; the
+    // names were minted before it, so a hidden element's storey keeps the
+    // layer name it had when drawn. An item belongs to at most one layer
+    // (IFC4's `LayerAssignment` is [0:1]), and each face set is one item, so
+    // the pairing is total over the exported bodies.
+    let mut assigned: BTreeMap<LayerKey, Vec<SpfId>> = BTreeMap::new();
+    for row in &rows {
+        if let Some((set, key)) = &row.layer {
+            assigned.entry(*key).or_default().push(*set);
+        }
+    }
+    for (key, items) in assigned {
+        spf.instance(
+            "IFCPRESENTATIONLAYERASSIGNMENT",
+            vec![
+                Value::text(layer_names.name(key)),
+                Value::Unset,
+                Value::List(items.into_iter().map(Value::Id).collect()),
+                Value::Unset,
+            ],
+        );
+    }
+
     for relation in doc.relations() {
         match relation.kind() {
             RelationKind::Voids => {
@@ -737,6 +801,9 @@ struct Row {
     class: ElementClass,
     storey_index: Option<usize>,
     entity: SpfId,
+    /// The face-set id paired with its layer's key — `None` for a body-less
+    /// element, which no `AssignedItems` may name.
+    layer: Option<(SpfId, LayerKey)>,
 }
 
 /// The alpha byte of a colour a viewer may draw without blending.
@@ -815,6 +882,63 @@ impl Styles {
         );
         self.minted.push((color, style));
         style
+    }
+}
+
+/// Layer names, minted once per [`LayerKey`] against the whole document, in
+/// arena order — the rule `plan.rs`'s `Layers` applies to the DXF walk, run
+/// here so the IFC file's `IfcPresentationLayerAssignment`s spell the same
+/// names (TOOL-227). The base name and the key are `dxf.rs`'s
+/// [`layer_base`]/[`layer_key`]; the cleaner and the empty-name fallback are
+/// its [`symbol_name`]/[`UNNAMED_LEVEL`]; what is this walk's own is only the
+/// de-duplication suffix loop, identical to `Layers::resolve`'s so two levels
+/// sharing a name stay two layers in both exports.
+///
+/// Minted for **every** element, visible or not, so hiding an element does not
+/// rename the survivors' layers: the walk's order is the de-duplication order,
+/// and filtering first would make a layer's suffix a function of the user's
+/// visibility toggles.
+struct LayerNames {
+    policy: LayerPolicy,
+    minted: BTreeMap<LayerKey, String>,
+}
+
+impl LayerNames {
+    fn new(document: &Document, policy: LayerPolicy) -> Self {
+        let mut taken = std::collections::BTreeSet::new();
+        let mut minted = BTreeMap::new();
+        for (_, element) in document.elements() {
+            let key = layer_key(element, policy);
+            if minted.contains_key(&key) {
+                continue;
+            }
+            let base = symbol_name(&layer_base(document, element, policy), UNNAMED_LEVEL);
+            let mut candidate = base.clone();
+            let mut suffix = 0u32;
+            while taken.contains(&candidate) {
+                suffix += 1;
+                candidate = symbol_name(&format!("{base}-{suffix}"), UNNAMED_LEVEL);
+            }
+            taken.insert(candidate.clone());
+            minted.insert(key, candidate);
+        }
+        Self { policy, minted }
+    }
+
+    /// The key `element` lands under, re-derived rather than stored: the
+    /// constructor's walk keyed on exactly this.
+    fn key(&self, element: &crate::model::Element) -> LayerKey {
+        layer_key(element, self.policy)
+    }
+
+    /// The resolved name for `key`. `expect` rather than a fallback: the
+    /// constructor minted every element's key, so a miss is a bug in this
+    /// module, not data.
+    fn name(&self, key: LayerKey) -> String {
+        self.minted
+            .get(&key)
+            .expect("the constructor minted every element's key")
+            .clone()
     }
 }
 
@@ -922,7 +1046,7 @@ fn body(
     element: ElementId,
     solid: SolidId,
     style: Option<SpfId>,
-) -> Result<SpfId, ExportError> {
+) -> Result<BodyIds, ExportError> {
     let dead = ExportError::NoGeometry { element };
     let shells: Vec<_> = topo.solid(solid).ok_or(dead)?.shells().collect();
 
@@ -1019,14 +1143,31 @@ fn body(
             Value::List(vec![Value::Id(set)]),
         ],
     );
-    Ok(spf.instance(
+    let shape = spf.instance(
         "IFCPRODUCTDEFINITIONSHAPE",
         vec![
             Value::Unset,
             Value::Unset,
             Value::List(vec![Value::Id(representation)]),
         ],
-    ))
+    );
+    Ok(BodyIds {
+        shape,
+        face_set: set,
+    })
+}
+
+/// The two ids one element's body mints, handed back together (TOOL-227): the
+/// `IfcProductDefinitionShape` the element's `Representation` attribute names,
+/// and the `IfcPolygonalFaceSet` inside it, which is the representation item a
+/// layer's `AssignedItems` groups — IFC4 assigns layers to items, and the
+/// shape representation wrapper above is a representation, not one (the same
+/// reason `IfcStyledItem` hangs on the set and not the wrapper).
+struct BodyIds {
+    /// The `IfcProductDefinitionShape` id.
+    shape: SpfId,
+    /// The `IfcPolygonalFaceSet` id.
+    face_set: SpfId,
 }
 
 /// One loop's corner indices into the shared point list, in export winding, or
@@ -1163,7 +1304,13 @@ mod tests {
     }
 
     fn export(snapshot: &Snapshot) -> String {
-        export_ifc(snapshot, doc_id()).expect("the fixture exports")
+        export_ifc(snapshot, doc_id(), LayerPolicy::PerLevel).expect("the fixture exports")
+    }
+
+    /// [`export`] under a policy: the layer tests run the same fixture through
+    /// both groupings.
+    fn export_with(snapshot: &Snapshot, layers: LayerPolicy) -> String {
+        export_ifc(snapshot, doc_id(), layers).expect("the fixture exports")
     }
 
     /// A snapshot owning `topology` with one element of `class` holding `solid`.
@@ -1433,6 +1580,9 @@ mod tests {
             ("IFCUNITASSIGNMENT", 1),
             ("IFCMAPCONVERSION", 8),
             ("IFCPROJECTEDCRS", 7),
+            // Name, Description, AssignedItems, Identifier — IFC4 Add2 TC1's
+            // direct direction (TOOL-227).
+            ("IFCPRESENTATIONLAYERASSIGNMENT", 4),
         ]
         .into_iter()
         .collect();
@@ -2396,6 +2546,288 @@ mod tests {
         snapshot
     }
 
+    // ---- layers (TOOL-227) ----
+
+    /// Every `IFCPRESENTATIONLAYERASSIGNMENT` in the file, as
+    /// (name, assigned ids).
+    fn layer_assignments(text: &str) -> Vec<(String, Vec<u32>)> {
+        instances(text)
+            .iter()
+            .filter(|i| i.entity == "IFCPRESENTATIONLAYERASSIGNMENT")
+            .map(|i| {
+                let attrs = split_top(&i.attributes);
+                let name = attrs[0]
+                    .strip_prefix('\'')
+                    .and_then(|n| n.strip_suffix('\''))
+                    .expect("a string name")
+                    .to_string();
+                let items = split_top(strip_parens(&attrs[2]))
+                    .iter()
+                    .map(|reference| {
+                        reference
+                            .trim_start_matches('#')
+                            .parse()
+                            .expect("an item id")
+                    })
+                    .collect();
+                (name, items)
+            })
+            .collect()
+    }
+
+    /// The `IFCPOLYGONALFACESET` ids, in file order.
+    fn face_set_ids(text: &str) -> Vec<u32> {
+        instances(text)
+            .iter()
+            .filter(|i| i.entity == "IFCPOLYGONALFACESET")
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// Per level, the default: one assignment per storey holding every
+    /// exported body on it, the level-less bucket shared, and a body-less
+    /// element assigned to nothing.
+    #[test]
+    fn layers_follow_the_level_and_never_name_a_bodiless_element() {
+        let mut snapshot = Snapshot::default();
+        let ground = snapshot
+            .document
+            .add_level(Level::new("Ground", 0.0).expect("finite"));
+        let first = snapshot
+            .document
+            .add_level(Level::new("First", 3.0).expect("finite"));
+
+        let on_ground = test_add_box(&mut snapshot, DVec3::ZERO, 1.0, 1.0, 1);
+        let on_first = test_add_box(&mut snapshot, DVec3::X * 4.0, 1.0, 1.0, 2);
+        let level_less = test_add_box(&mut snapshot, DVec3::X * 8.0, 1.0, 1.0, 3);
+        for (solid, level) in [
+            (on_ground, Some(ground)),
+            (on_first, Some(first)),
+            (level_less, None),
+        ] {
+            let id = snapshot.document.add_element(ElementClass::Wall);
+            let element = snapshot.document.element_mut(id).expect("live");
+            element.set_solid(Some(solid)).expect("authored");
+            snapshot.document.assign_level(id, level);
+        }
+        // A body-less element: exports, but has no representation item a
+        // layer's AssignedItems may name.
+        snapshot.document.add_element(ElementClass::Space);
+
+        let text = export(&snapshot);
+        let layers = layer_assignments(&text);
+        let names: Vec<&str> = layers.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Ground", "First", "Unassigned"], "{text}");
+
+        // Every exported face set is assigned exactly once, and the level-less
+        // wall shares the one bucket rather than landing on a storey.
+        let mut assigned: Vec<u32> = layers
+            .iter()
+            .flat_map(|(_, items)| items.iter().copied())
+            .collect();
+        assigned.sort_unstable();
+        assert_eq!(assigned, face_set_ids(&text));
+        let unassigned = &layers[2].1;
+        assert_eq!(unassigned.len(), 1, "the level-less wall alone");
+    }
+
+    /// Per class: the grouping a quantity surveyor filters by, and two classes
+    /// on one storey stay two layers.
+    #[test]
+    fn layers_can_group_by_class_instead() {
+        let mut snapshot = Snapshot::default();
+        let ground = snapshot
+            .document
+            .add_level(Level::new("Ground", 0.0).expect("finite"));
+        for (class, feature) in [(ElementClass::Wall, 1), (ElementClass::Slab, 2)] {
+            let solid = test_add_box(
+                &mut snapshot,
+                DVec3::X * 4.0 * f64::from(feature),
+                1.0,
+                1.0,
+                feature,
+            );
+            let id = snapshot.document.add_element(class);
+            snapshot
+                .document
+                .element_mut(id)
+                .expect("live")
+                .set_solid(Some(solid))
+                .expect("authored");
+            snapshot.document.assign_level(id, Some(ground));
+        }
+
+        let layers = layer_assignments(&export_with(&snapshot, LayerPolicy::PerClass));
+        let names: Vec<&str> = layers.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Wall", "Slab"],
+            "arena order, as the walk drew them"
+        );
+    }
+
+    /// Two levels sharing a name stay two layers — `level.rs`'s architectural/
+    /// structural datum case — exactly as the DXF walk keeps them apart.
+    #[test]
+    fn two_levels_sharing_a_name_stay_two_layers() {
+        let mut snapshot = Snapshot::default();
+        let architectural = snapshot
+            .document
+            .add_level(Level::new("Level 2", 7.0).expect("finite"));
+        let structural = snapshot
+            .document
+            .add_level(Level::new("Level 2", 7.0).expect("finite"));
+        for (level, feature) in [(architectural, 1), (structural, 2)] {
+            let solid = test_add_box(
+                &mut snapshot,
+                DVec3::X * 4.0 * f64::from(feature),
+                1.0,
+                1.0,
+                feature,
+            );
+            let id = snapshot.document.add_element(ElementClass::Wall);
+            snapshot
+                .document
+                .element_mut(id)
+                .expect("live")
+                .set_solid(Some(solid))
+                .expect("authored");
+            snapshot.document.assign_level(id, Some(level));
+        }
+
+        let text = export(&snapshot);
+        let layers = layer_assignments(&text);
+        let names: Vec<&str> = layers.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Level 2", "Level 2-1"], "{text}");
+        assert_eq!(layers[0].1.len(), 1);
+        assert_eq!(layers[1].1.len(), 1);
+    }
+
+    /// A hidden element's storey keeps the layer name it had when the element
+    /// was drawn: the mint walks the whole document, so visibility cannot
+    /// rename the survivors.
+    #[test]
+    fn hiding_an_element_does_not_rename_the_surviving_layers() {
+        let build = |hide_second: bool| {
+            let mut snapshot = Snapshot::default();
+            let architectural = snapshot
+                .document
+                .add_level(Level::new("Level 2", 7.0).expect("finite"));
+            let structural = snapshot
+                .document
+                .add_level(Level::new("Level 2", 7.0).expect("finite"));
+            let mut ids = Vec::new();
+            for (level, feature) in [(architectural, 1), (structural, 2)] {
+                let solid = test_add_box(
+                    &mut snapshot,
+                    DVec3::X * 4.0 * f64::from(feature),
+                    1.0,
+                    1.0,
+                    feature,
+                );
+                let id = snapshot.document.add_element(ElementClass::Wall);
+                snapshot
+                    .document
+                    .element_mut(id)
+                    .expect("live")
+                    .set_solid(Some(solid))
+                    .expect("authored");
+                snapshot.document.assign_level(id, Some(level));
+                ids.push(id);
+            }
+            if hide_second {
+                snapshot
+                    .document
+                    .element_mut(ids[1])
+                    .expect("live")
+                    .set_visible(false);
+            }
+            snapshot
+        };
+        let visible: Vec<String> = layer_assignments(&export(&build(false)))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let hidden: Vec<String> = layer_assignments(&export(&build(true)))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(visible, ["Level 2", "Level 2-1"]);
+        assert_eq!(hidden, ["Level 2"], "the hidden body exports no layer");
+        // And the surviving name is the FIRST level's — not re-minted as if
+        // the hidden one's storey had never existed.
+        assert_eq!(hidden[0], visible[0]);
+    }
+
+    /// DXF and IFC name one element's layer identically on one document —
+    /// the divergence the shared naming rule exists to prevent, pinned at the
+    /// exports where a consultant would read it.
+    #[test]
+    fn dxf_and_ifc_never_diverge_on_a_documents_layer_names() {
+        use super::super::dxf::{export_dxf, DxfOptions};
+        let mut snapshot = Snapshot::default();
+        let ground = snapshot
+            .document
+            .add_level(Level::new("Ground Floor", 0.0).expect("finite"));
+        let solid = test_add_box(&mut snapshot, DVec3::ZERO, 1.0, 1.0, 1);
+        let id = snapshot.document.add_element(ElementClass::Wall);
+        snapshot
+            .document
+            .element_mut(id)
+            .expect("live")
+            .set_solid(Some(solid))
+            .expect("authored");
+        snapshot.document.assign_level(id, Some(ground));
+        let loose = test_add_box(&mut snapshot, DVec3::X * 4.0, 1.0, 1.0, 2);
+        let loose_id = snapshot.document.add_element(ElementClass::Slab);
+        snapshot
+            .document
+            .element_mut(loose_id)
+            .expect("live")
+            .set_solid(Some(loose))
+            .expect("authored");
+
+        for policy in [LayerPolicy::PerLevel, LayerPolicy::PerClass] {
+            let ifc_layers: BTreeSet<String> = layer_assignments(&export_with(&snapshot, policy))
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            let dxf = export_dxf(&snapshot, &[], &DxfOptions::default().with_layers(policy))
+                .expect("a plan");
+            // The DXF carries its layers on the entities' group-8 records; the
+            // IFC's set must be a subset of them (the plan adds its own curve
+            // and section layers, which are not elements).
+            let dxf_layers: BTreeSet<String> = parse_dxf_tags(&dxf)
+                .into_iter()
+                .filter(|(code, _)| *code == 8)
+                .map(|(_, value)| value)
+                .collect();
+            assert!(
+                ifc_layers.is_subset(&dxf_layers),
+                "policy {policy:?}: IFC {ifc_layers:?} vs DXF {dxf_layers:?}"
+            );
+            assert_eq!(
+                ifc_layers.len(),
+                2,
+                "two elements, two layers under {policy:?}"
+            );
+        }
+    }
+
+    /// A flat read of a DXF's (code, value) pairs — the smallest slice of
+    /// `dxf.rs`'s own test reader, duplicated here rather than shared so the
+    /// two writers' test rigs stay their own.
+    fn parse_dxf_tags(text: &str) -> Vec<(u16, String)> {
+        let mut lines = text.lines();
+        let mut tags = Vec::new();
+        while let Some(code) = lines.next() {
+            let code: u16 = code.trim().parse().expect("a group code");
+            let value = lines.next().expect("every code has a value").to_string();
+            tags.push((code, value));
+        }
+        tags
+    }
+
     // ---- GlobalIds ----
 
     /// Every GlobalId in the file is 22 characters of IFC's base-64 alphabet,
@@ -2470,8 +2902,12 @@ mod tests {
             "a save/load round-trip must not churn a single GlobalId"
         );
 
-        let other = export_ifc(&reloaded.snapshot, DocumentId::from_bytes([8; 16]))
-            .expect("exports under any identity");
+        let other = export_ifc(
+            &reloaded.snapshot,
+            DocumentId::from_bytes([8; 16]),
+            LayerPolicy::PerLevel,
+        )
+        .expect("exports under any identity");
         assert_ne!(first, other, "a different document derives different ids");
     }
 
@@ -2482,7 +2918,7 @@ mod tests {
     #[test]
     fn a_nil_document_id_is_refused() {
         assert_eq!(
-            export_ifc(&box_snapshot(), DocumentId::NIL).err(),
+            export_ifc(&box_snapshot(), DocumentId::NIL, LayerPolicy::PerLevel).err(),
             Some(ExportError::NoDocumentIdentity)
         );
     }
@@ -2563,7 +2999,7 @@ mod tests {
         let snapshot = snapshot_of(topology, solid);
         let element = only_element(&snapshot);
         assert_eq!(
-            export_ifc(&snapshot, doc_id()).err(),
+            export_ifc(&snapshot, doc_id(), LayerPolicy::PerLevel).err(),
             Some(ExportError::CurvedEdge { element })
         );
     }
@@ -2579,7 +3015,7 @@ mod tests {
         let snapshot = snapshot_of(topology, solid);
         let element = only_element(&snapshot);
         assert_eq!(
-            export_ifc(&snapshot, doc_id()).err(),
+            export_ifc(&snapshot, doc_id(), LayerPolicy::PerLevel).err(),
             Some(ExportError::NonFiniteGeometry { element })
         );
     }

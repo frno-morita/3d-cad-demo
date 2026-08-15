@@ -97,14 +97,20 @@ use std::fmt::Write as _;
 use super::plan::{plan, PlanGeometry, PlanShape};
 use super::ExportError;
 use crate::command::history::Snapshot;
+use crate::model::{Document, Element, ElementClass};
 
-/// Which fact about an element decides the DXF layer it is drawn on.
+/// Which fact about an element decides the export layer it lands on.
 ///
-/// A DXF layer is an **export artefact** (§6.2): the model has no `Layer` entity
+/// A layer is an **export artefact** (§6.2): the model has no `Layer` entity
 /// and D20 says it never will, so this is a choice made at export and stored
 /// nowhere. Both answers are useful to different readers — a consultant wants
-/// storeys apart, a quantity surveyor wants classes apart — which is why it is a
-/// choice and not a convention.
+/// storeys apart, a quantity surveyor wants classes apart — which is why it is
+/// a choice and not a convention.
+///
+/// One enum serves both writers that group by it (TOOL-227): the DXF plan and
+/// the IFC4 export's `IfcPresentationLayerAssignment`. The *name* each element
+/// resolves to under the policy is [`layer_base`], here, so the two exports
+/// can never diverge on one document.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LayerPolicy {
     /// One layer per [`Level`](crate::model::Level), by name. Elements with no
@@ -116,6 +122,103 @@ pub enum LayerPolicy {
     PerLevel,
     /// One layer per [`ElementClass`](crate::model::ElementClass).
     PerClass,
+}
+
+/// The layer level-less elements land on under [`LayerPolicy::PerLevel`].
+///
+/// Named rather than dropped on DXF's own layer `0`: layer `0` has meaning to a
+/// CAD user (it is the one blocks inherit from), and quietly filing a storey-less
+/// wall there would put export output somewhere a consultant reads as "the
+/// default", not as "Aurora had nothing to say about this".
+pub(super) const UNASSIGNED_LAYER: &str = "Unassigned";
+
+/// The layer name `element` resolves to under `policy`, before the caller's
+/// de-duplication.
+///
+/// **The one place the naming rule lives** (TOOL-227): the DXF plan's shape
+/// walk (`plan.rs`) and the IFC export's `IfcPresentationLayerAssignment` both
+/// mint from this, so one document under one policy names the same element the
+/// same way in both files — a consultant filtering the IFC by layer and the
+/// DXF by layer is reading one grouping, not two that merely agree today.
+/// De-duplication is *not* here: two levels may share a name, and how a
+/// collision is suffixed is each walk's business (they must also agree, which
+/// `plan.rs`'s `Layers` and `ifc.rs`'s minted map both guarantee by arena
+/// order).
+pub(super) fn layer_base(document: &Document, element: &Element, policy: LayerPolicy) -> String {
+    match policy {
+        LayerPolicy::PerClass => format!("{:?}", element.class()),
+        LayerPolicy::PerLevel => match element.level() {
+            None => UNASSIGNED_LAYER.to_string(),
+            Some(level) => document
+                .level(level)
+                .map_or("", crate::model::Level::name)
+                .to_string(),
+        },
+    }
+}
+
+/// What a level with no usable name is called, before de-duplication.
+///
+/// The fallback every layer mint shares — `plan.rs` for its shapes, `ifc.rs`
+/// for its assignments — so an unnamed level is `Level` in both exports, and a
+/// section's own fallback (`Section`) stays the plan's business.
+pub(super) const UNNAMED_LEVEL: &str = "Level";
+
+/// `raw` as a layer/symbol name, or `fallback` when nothing usable is left.
+///
+/// DXF's own constraint, stated here because it binds every layer name either
+/// export mints (TOOL-227): R2000 symbol names may not carry control
+/// characters or any of `< > / \ " : ; ? * | = '`, and are capped at 255
+/// characters. Offending characters become `_` rather than being dropped, so
+/// two names that differ only in punctuation stay two names. IFC layer names
+/// pass through the same cleaner so the two exports spell one level's layer
+/// identically — an IFC name has no reserved-character rule of its own, so
+/// DXF's is the stricter and the shared one.
+pub(super) fn symbol_name(raw: &str, fallback: &str) -> String {
+    const RESERVED: [char; 12] = ['<', '>', '/', '\\', '"', ':', ';', '?', '*', '|', '=', '\''];
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || RESERVED.contains(&c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(255)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// One element's layer key under `policy`: the level's arena slot (stable
+/// across a save, invariant 7), the shared level-less bucket, or the class.
+/// `plan.rs`'s `LayerKey` and the IFC mint key on exactly this, so a layer in
+/// one export covers the same elements as its twin in the other (TOOL-227).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum LayerKey {
+    /// One level, by arena slot.
+    Level(u32),
+    /// Every element with no level.
+    Unassigned,
+    /// One element class.
+    Class(ElementClass),
+}
+
+/// The key `element` falls under: [`layer_base`]'s de-duplication half, shared
+/// for the same reason the base name is.
+pub(super) fn layer_key(element: &Element, policy: LayerPolicy) -> LayerKey {
+    match policy {
+        LayerPolicy::PerClass => LayerKey::Class(element.class()),
+        LayerPolicy::PerLevel => match element.level() {
+            None => LayerKey::Unassigned,
+            Some(level) => LayerKey::Level(level.entity().index()),
+        },
+    }
 }
 
 /// Which coordinates the file is written in — §6's "site coordinates vs local
@@ -1425,5 +1528,61 @@ mod tests {
         // The layer table names it too: an entity on a layer the table does
         // not hold is a file some readers refuse.
         assert!(text.contains("2\nSection A\n"), "the layer record");
+    }
+
+    /// Every element's layer in the DXF is spelled exactly as the IFC export's
+    /// assignment names it — the equality half of the non-divergence rule
+    /// (TOOL-227), whose other half (`ifc.rs`'s subset test) runs in the BIM
+    /// writer's own module. Curves and sections add layers only the plan
+    /// draws, so the element keys must match as *sets* against the full DXF
+    /// table minus the plan-only entries.
+    #[test]
+    fn every_element_layer_matches_the_ifc_assignments_name() {
+        let mut snapshot = Snapshot::default();
+        let ground = snapshot
+            .document
+            .add_level(Level::new("Ground Floor", 0.0).expect("finite"));
+        let solid = add_box(&mut snapshot, DVec3::ZERO, 4.0, 3.0);
+        let id = snapshot.document.add_element(ElementClass::Wall);
+        snapshot
+            .document
+            .element_mut(id)
+            .expect("live")
+            .set_solid(Some(solid))
+            .expect("authored");
+        snapshot.document.assign_level(id, Some(ground));
+        // A level-less element, exercising the shared bucket.
+        let loose = add_box(&mut snapshot, DVec3::X * 8.0, 1.0, 1.0);
+        let loose_id = snapshot.document.add_element(ElementClass::Slab);
+        snapshot
+            .document
+            .element_mut(loose_id)
+            .expect("live")
+            .set_solid(Some(loose))
+            .expect("authored");
+
+        for policy in [LayerPolicy::PerLevel, LayerPolicy::PerClass] {
+            let expected: BTreeSet<String> = [&id, &loose_id]
+                .into_iter()
+                .map(|element| {
+                    let element = snapshot.document.element(*element).expect("live");
+                    symbol_name(
+                        &layer_base(&snapshot.document, element, policy),
+                        UNNAMED_LEVEL,
+                    )
+                })
+                .collect();
+            let text = export_dxf(&snapshot, &[], &DxfOptions::default().with_layers(policy))
+                .expect("a plan");
+            let dxf_layers: BTreeSet<String> = parse(&text)
+                .layers()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            assert!(
+                expected.is_subset(&dxf_layers),
+                "policy {policy:?}: elements' layers {expected:?} missing from {dxf_layers:?}"
+            );
+        }
     }
 }

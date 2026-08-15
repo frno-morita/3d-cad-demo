@@ -186,17 +186,13 @@ impl BoxTool {
         // the call `remove_element` can remove; its solid survives the removal
         // because the derived element takes it over first, through the same
         // door `regen::rebuild` writes an adopted solid through. The twin's
-        // options carry `Class=` only: the level is the one resolved above —
-        // applied to the derived element directly — and a forwarded `Level=`
-        // would both re-resolve what is already read and turn a bare `Level=`
-        // into the twin's placement, which is the derived element's to keep.
+        // options carry `Class=` and `Name=` only (`forward`'s contract): the
+        // level is the one resolved above — applied to the derived element
+        // directly — and a forwarded `Level=` would both re-resolve what is
+        // already read and turn a bare `Level=` into the twin's placement,
+        // which is the derived element's to keep.
         let mut twin_options = ElementOptions::default();
-        if let Some(class) = self.options.resolve_class()? {
-            twin_options.set(
-                ElementOptions::CLASS,
-                Some(super::mint::class_keyword(class)),
-            );
-        }
+        self.options.forward(&mut twin_options);
         let twin = mint_extrusion(workspace, &footprint, height, &twin_options)?;
         let (solid, placement) = workspace
             .state
@@ -253,7 +249,7 @@ impl Tool for BoxTool {
     }
 
     fn set_option(&mut self, key: &str, value: Option<&str>) {
-        // Captured beside the shared two rather than inside them, because it
+        // Captured beside the shared three rather than inside them, because it
         // is this tool's own: `ElementOptions` deliberately ignores what it
         // does not own. Read at commit, so a run that sets it twice takes the
         // last answer — the registry's rule for every option. A bare
@@ -343,10 +339,10 @@ mod tests {
     }
 
     #[test]
-    fn it_answers_to_the_rhino_name_and_declares_all_three_overrides() {
+    fn it_answers_to_the_rhino_name_and_declares_all_four_overrides() {
         let spec = BoxTool::spec();
         assert_eq!(spec.name(), "Box");
-        assert_eq!(spec.options(), ["Class", "Level", "Parametric"]);
+        assert_eq!(spec.options(), ["Class", "Level", "Name", "Parametric"]);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use aurora::persist::{
     encode, export_dxf, export_glb, export_ifc, export_obj, export_stl, DocumentFile, DxfOptions,
+    LayerPolicy,
 };
 
 use crate::format::{InputFormat, OutputFormat};
@@ -108,7 +109,7 @@ fn write(file: &DocumentFile, to: OutputFormat) -> Result<Vec<u8>, Refusal> {
         .map_err(Refusal::Export)?
         .into_bytes(),
         OutputFormat::Glb => export_glb(snapshot).map_err(Refusal::Export)?,
-        OutputFormat::Ifc => export_ifc(snapshot, file.head.document)
+        OutputFormat::Ifc => export_ifc(snapshot, file.head.document, LayerPolicy::default())
             .map_err(Refusal::Export)?
             .into_bytes(),
         OutputFormat::Obj => export_obj(snapshot).map_err(Refusal::Export)?.into_bytes(),

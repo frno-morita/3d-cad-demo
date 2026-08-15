@@ -95,7 +95,7 @@ use std::process::ExitCode;
 use aurora::kernel::topo::{validate_solid, EntityRef};
 use aurora::persist::{
     decode, export_dxf, export_glb, export_ifc, export_obj, export_stl, DocumentFile, DxfOptions,
-    ExportError,
+    ExportError, LayerPolicy,
 };
 
 fn main() -> ExitCode {
@@ -402,7 +402,9 @@ fn export(file: &DocumentFile, format: Format) -> Result<Vec<u8>, ExportError> {
     Ok(match format {
         Format::Dxf => export_dxf(snapshot, &[], &DxfOptions::default())?.into_bytes(),
         Format::Glb => export_glb(snapshot)?,
-        Format::Ifc => export_ifc(snapshot, file.head.document)?.into_bytes(),
+        Format::Ifc => {
+            export_ifc(snapshot, file.head.document, LayerPolicy::default())?.into_bytes()
+        }
         Format::Obj => export_obj(snapshot)?.into_bytes(),
         Format::Stl => export_stl(snapshot)?,
     })
