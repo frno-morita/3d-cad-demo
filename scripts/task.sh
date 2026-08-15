@@ -3510,7 +3510,7 @@ show_log() {
 # frequently in a file the reader neither owns nor may edit. blame_context says
 # *who else is live*; this says *which file*, which is the half that was missing.
 offending_files() { # offending_files <log>
-  local log="$1" path
+  local log="$1" path root_phys
   # Strip ANSI colour first: rustfmt colours its diff even when redirected.
   sed 's/\x1b\[[0-9;]*[mK]//g' "$log" \
     | sed -n \
@@ -3519,6 +3519,15 @@ offending_files() { # offending_files <log>
         -e 's|^[[:space:]]*--> \([^: ]*\):[0-9]\{1,\}:[0-9]\{1,\}.*$|\1|p' \
     | while IFS= read -r path; do
         path="${path#"$ROOT"/}"
+        # rustfmt reports the PHYSICAL path; ROOT is logical (cd/pwd is -L).
+        # On macOS TMPDIR lives under /var, a symlink to /private/var, so a
+        # sandboxed crate's `Diff in /private/var/...` line never prefix-matched
+        # ROOT=/var/... -- the file read as unheld and a fmt red exited 5 for a
+        # break in the claim's own file (TOOL-174, measured on macOS 26).
+        if [[ "$path" == /* ]]; then
+          root_phys="$(cd "$ROOT" && pwd -P)"
+          path="${path#"$root_phys"/}"
+        fi
         # cargo reports a span relative to the directory it ran in. At the
         # WORKSPACE root (SETUP-3) that is already repo-relative -- `crate/src/…`
         # or `crate-wasm/src/…` -- but a leg run against a member manifest, or an
@@ -5053,7 +5062,7 @@ cmd_commit() {
   # does (D71), so either path in the commit re-runs the checker.
   local citations="$ROOT/scripts/check_citations.sh" clog
   if git -C "$ROOT" show --name-only --format= HEAD 2>/dev/null |
-       grep -q '^PLAN\.md$\|^PLAN\.d/'; then
+       grep -qE '^PLAN\.md$|^PLAN\.d/'; then
     if [[ ! -x "$citations" ]]; then
       echo >&2
       echo "citations NOT CHECKED -- scripts/check_citations.sh is missing or not" >&2

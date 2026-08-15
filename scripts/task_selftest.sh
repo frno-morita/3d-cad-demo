@@ -143,14 +143,19 @@ GATE_CACHE_REWRITE="$(diff "$SCRIPT_UNDER_TEST" "$TASK" | grep -c '^[<>]')"
 # 6 = TOOL-101's poll + backoff (4) and this one (2). Not wired into the
 # --wait section's own diff count on purpose: that assertion pins the
 # DELAY constants to each other, this one pins the cache isolation.
-expect_eq "$GATE_CACHE_REWRITE" "6" \
-  "the sandbox copy differs by the two delays AND the cache-home rewrite, nothing else"
-# Literal `$SANDBOX` in the rewritten line, matched fixed-string so neither
-# grep nor the shell expands it; the directive tells the linter that is the
-# point rather than a quoting slip.
-# shellcheck disable=SC2016
-expect_eq "$(grep -cF 'AURORA_GATE_CACHE_HOME:-$SANDBOX/gate-cache' "$TASK")" "1" \
-  "and its cache home is INSIDE the sandbox, so a suite entry can never skip a real gate"
+# The rewritten line holds the EXPANDED sandbox path -- the sed replacement
+# above sits in double quotes, so `$SANDBOX` was expanded on the way in. An
+# earlier form of this check grepped for the literal text `$SANDBOX` and so
+# could only ever count 0; it was never seen to fail because it ran before
+# expect_eq existed (see below). The expansion is also the point: the line
+# must name THIS sandbox, so a suite entry can never skip a real gate.
+GATE_CACHE_HOME_COUNT="$(grep -cF "AURORA_GATE_CACHE_HOME:-$SANDBOX/gate-cache" "$TASK")"
+# The two assertions these values feed sit AFTER expect_eq's definition (see
+# "deferred prelude assertions" below): expect_eq is a shell function, and a
+# function defined at line ~790 does not exist at line ~150. Called here it
+# failed 'command not found' on every chunk worker -- which increments no
+# counter, so the prelude's two load-bearing checks ran NOWHERE and printed
+# their noise beside every chunk's transcript (measured on macOS, TOOL-174).
 # `stats` (D76) execs its collector by ROOT-relative path, so the sandboxed
 # task.sh needs the sibling beside it -- taken from beside the script under
 # test, so testing an edited task.sh tests its edited collector too.
@@ -917,6 +922,33 @@ expect_no_claim() { # expect_no_claim <box> <id> <description>
 }
 
 section() { printf '\n%s\n' "$1"; }
+
+# Deferred prelude assertions. The sandbox-rewrite checks above the board
+# section run BEFORE expect_eq exists (the prelude is straight-line code and
+# the assertion functions are defined only here), so calling expect_eq there
+# was 'command not found' on every chunk worker -- an exit no counter sees,
+# which made the suite's two isolation guarantees silently inert (measured on
+# macOS, TOOL-174: 'expect_eq: command not found' beside every chunk).
+#
+# The values are captured where the rewrite happens and asserted here, where
+# pass/fail exist -- but only in the SEQUENTIAL run and the DISPATCHER: a
+# chunk worker re-runs this whole prelude, and a counted assertion per worker
+# would inflate the parallel total by 2 x chunks against the --jobs 1
+# reference, which must agree check for check. A worker whose rewrite failed
+# is not safe to run at all (its gate cache is the REAL one), so there the
+# same condition is a hard prelude stop: the dispatcher reports the chunk as
+# 'ended without writing its result', which is loud and counted.
+if [[ -z "${SELFTEST_CHUNK:-}" ]]; then
+  expect_eq "$GATE_CACHE_REWRITE" "6" \
+    "the sandbox copy differs by the two delays AND the cache-home rewrite, nothing else"
+  expect_eq "$GATE_CACHE_HOME_COUNT" "1" \
+    "and its cache home is INSIDE the sandbox, so a suite entry can never skip a real gate"
+elif [[ "$GATE_CACHE_REWRITE" != "6" || "$GATE_CACHE_HOME_COUNT" != "1" ]]; then
+  echo "chunk worker $SELFTEST_CHUNK: sandbox rewrite wrong" \
+    "(diff lines: $GATE_CACHE_REWRITE, cache-home hits: $GATE_CACHE_HOME_COUNT);" \
+    "refusing to run against the real gate cache" >&2
+  exit 1
+fi
 
 # ----------------------------------------------------------------- commit box
 #
