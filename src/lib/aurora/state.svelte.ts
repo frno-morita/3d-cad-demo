@@ -678,6 +678,38 @@ function pickWithInput(accept: string): Promise<File | null> {
   });
 }
 
+/**
+ * The localStorage key the first-run hint's dismissal lives under (`TOOL-224`).
+ *
+ * One key for the whole surface, not one per hint: the first hint is the only
+ * one today, and a second surface gets its own constant over the same two
+ * helpers — the seam D12 says to leave room for, without inventing the
+ * registry that would generalise it before it exists.
+ */
+const FIRST_RUN_HINT_KEY = "aurora.firstRunHintDismissed";
+
+/**
+ * Read the dismissal, `false` when none was recorded — including where
+ * localStorage itself is unavailable (private mode, a denied permission): an
+ * unreadable store shows the hint, which is the state a first launch is in.
+ */
+function readFirstRunHintDismissed(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(FIRST_RUN_HINT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Record the dismissal. Best-effort: a refused write costs one re-show. */
+function writeFirstRunHintDismissed(): void {
+  try {
+    globalThis.localStorage?.setItem(FIRST_RUN_HINT_KEY, "1");
+  } catch {
+    // Nothing to do: the hint shows once more next launch.
+  }
+}
+
 /** The pre-File-System-Access way to save: hand the browser a blob to download. */
 function download(bytes: DocumentBytes, name: string, mime: string): void {
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
@@ -1217,6 +1249,51 @@ export class AuroraState {
   recovery = $state<RecoveryOffer | null>(null);
 
   // -------------------------------------------------------------------------
+  // The first-run orientation hint (`TOOL-224`, usability T-N2)
+  //
+  // One dismissible line over the viewport naming the three starter shapes and
+  // pointing at the command line. It exists because the starter scene (D44) is
+  // load-bearing — so on first launch the object list is NOT empty and the
+  // ObjectPanel empty-state onboarding copy is never seen; this is the
+  // orientation that copy would have given.
+  //
+  // Dismissal is persisted in **localStorage, not the document store**: the
+  // hint is about the *app*, not the drawing, so the answer follows the user
+  // across documents. A per-document answer would re-show it on the first
+  // restore of every drawing the user ever opens — the exact boot the brief
+  // says must not show it — and a document that came from someone else's file
+  // would inherit their dismissal or lack of it. localStorage is also the
+  // seam a future what's-new or hint surface wants (D12): one read on boot,
+  // one write on dismiss, and no schema to migrate.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Whether the first-run orientation hint is on screen.
+   *
+   * Read once from localStorage at construction — `true` only when no
+   * dismissal was ever recorded — and lowered exactly once, by
+   * {@link dismissFirstRunHint}, which writes the same store. Never re-armed
+   * within a session: a `newDocument` after dismissing is not a first run,
+   * and the hint's whole point is that it answers "what am I looking at" once
+   * per user, not once per drawing.
+   */
+  firstRunHint = $state(readFirstRunHintDismissed() === false);
+
+  /**
+   * Dismiss the orientation hint — the explicit ✕, or the first command
+   * submitted (`commandInput`, the door every command comes through: the
+   * command line, the toolbar, right-click Enter). Idempotent, and the write
+   * it makes is the one the next boot reads; a storage failure only means the
+   * hint shows once more next launch, which is the failure direction the
+   * hint's purpose prefers.
+   */
+  dismissFirstRunHint(): void {
+    if (!this.firstRunHint) return;
+    this.firstRunHint = false;
+    writeFirstRunHintDismissed();
+  }
+
+  // -------------------------------------------------------------------------
   // The lineage browser (`F8`)
   //
   // What the File menu shows, and the one flag that makes an old revision
@@ -1491,6 +1568,10 @@ export class AuroraState {
    * the pending prompt's default keyword when one is running.
    */
   commandInput(text: string): void {
+    // First, before the core answers: submitting *any* line is the user's own
+    // orientation (TOOL-224), so the hint goes whatever the submission does —
+    // a typo the core refuses is still proof the command line was found.
+    this.dismissFirstRunHint();
     this.#settleTerrainNotice(readPrompt(this.#aurora?.commandInput(text)));
     this.#afterModelChange();
   }

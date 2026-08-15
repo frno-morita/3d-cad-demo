@@ -1,4 +1,4 @@
-### TOOL-224 -- First-run orientation hint over the seeded scene: the seed STAYS (D44 -- the starter scene is content the host gate and visual baselines read), but on first launch the list is not empty so the ObjectPanel empty-state copy is never seen. A dismissible one-line hint naming the three demo shapes and pointing at the command line, dismissed on first command submitted, dismissal persisted in the document store so a restored boot never shows it (eval panel 2026-08-14, usability T-N2)
+### TOOL-224 -- First-run orientation hint over the seeded scene: the seed STAYS (D44 -- the starter scene is content the host gate and visual baselines read), but on first launch the list is not empty so the ObjectPanel empty-state copy is never seen. A dismissible one-line hint naming the three demo shapes and pointing at the command line, dismissed on first command submitted, dismissal persisted in the document store so a restored boot never shows it (eval panel 2026-08-14, usability T-N2) ... done 2026-08-15
 
 Filed by aurora.20260814-211647-f69 on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

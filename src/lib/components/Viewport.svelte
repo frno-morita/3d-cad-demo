@@ -539,6 +539,31 @@
   {/if}
 
   <!--
+    First-run orientation hint (`TOOL-224`). One line naming the three starter
+    shapes and pointing at the command line, shown exactly once: the first
+    command submitted or the ✕ dismisses it, and the dismissal is persisted so
+    a restored boot never re-shows it. Deliberately NOT pointer-events-none —
+    the ✕ has to be clickable, which the gesture legend below never needed.
+  -->
+  {#if aurora.status === "ready" && aurora.firstRunHint}
+    <div
+      class="bg-background/90 text-muted-foreground absolute top-3 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-sm"
+    >
+      <span>
+        The starter scene: an L-plan mass, a box and a column — yours to edit or
+        delete. Type a command to draw — try <span class="text-foreground font-medium">Line</span>.
+      </span>
+      <button
+        type="button"
+        class="text-muted-foreground hover:text-foreground -mr-1 px-1 leading-none"
+        title="Dismiss"
+        aria-label="Dismiss the orientation hint"
+        onclick={() => aurora.dismissFirstRunHint()}>✕</button
+      >
+    </div>
+  {/if}
+
+  <!--
     Orientation hint; the grid is metric so this doubles as a scale legend.
     The gesture list is the one thing here that has to stay true: since `2.12` a
     left-drag on empty space selects instead of orbiting (D60), and a hint that

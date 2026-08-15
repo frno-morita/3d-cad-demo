@@ -3213,6 +3213,28 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       verifies. Suite: 2029 tests pass, 2 ignored; all four `check:core`
       legs green.
 
+- [x] `TOOL-224` — the first-run orientation hint: one dismissible line over
+      the viewport naming the three starter shapes and pointing at the
+      command line. **Done 2026-08-15** (`parhelion2.20260815-161342-fcb`).
+      The starter scene stays load-bearing (D44), so on first launch the
+      object list is NOT empty and the ObjectPanel empty-state onboarding
+      copy is never seen — this is the orientation that copy would have
+      given. The hint (`AuroraState.firstRunHint`, the banner in
+      `Viewport.svelte`) names the L-plan mass, the box and the column,
+      suggests `Line`, and dismisses on the first command submitted —
+      `commandInput` is the door every command comes through, so the toolbar
+      and right-click Enter dismiss it too — or on an explicit ✕. Dismissal
+      persists in **localStorage** (`aurora.firstRunHintDismissed`), not the
+      document store: the hint is about the *app*, not the drawing, so the
+      answer follows the user across documents — a per-document answer would
+      re-show the hint on the first restore of every drawing ever opened,
+      the exact boot the brief says must not show it. Unavailable storage
+      reads as "not dismissed", which is the failure direction a first-launch
+      hint prefers. The D12 seam the brief names is the one localStorage
+      read/one write pair a future what's-new surface reuses. Suite: 2036
+      tests pass, 2 ignored; all four `check:core` legs green;
+      `svelte-check` clean.
+
 - [x] `TOOL-213` — the terrain import memory guard: a retained-set ceiling
       the typed `Stride=` answer is gated through, **amending D88's
       warn-never-refuse policy for the typed-answer path**. **Done
