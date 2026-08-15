@@ -7,21 +7,24 @@ lints, it does not invent design notes.
 
 **The evidence.** `scripts/check_citations.sh` on the integration tip
 reports three `frozen` findings, all in solstice-pass briefs filed
-2026-08-15: `PLAN.d/TOOL-254.md:8` (`crate/src/model/georef.rs:191-198`),
-`PLAN.d/TOOL-254.md:34` (`crate-wasm/src/wasm_api/objects.rs:771-785`),
-`PLAN.d/TOOL-256.md:8` (`scripts/task.sh:4566`). Same family as IDEA-256
-(the TOOL-205..211 briefs), but those rows were filed AFTER IDEA-256's
-correction landed, so the tip is red again: every session's `done`
-citations leg fails on lines the finisher did not write, and TOOL-257's
-`done` on 2026-08-15 had to `--force` past them.
+2026-08-15: two in `PLAN.d/TOOL-254.md` (its evidence section naming
+`crate/src/model/georef.rs`'s offsets table, and its boundary section
+naming `crate-wasm/src/wasm_api/objects.rs`'s CRS guard, both by line
+number) and one in `PLAN.d/TOOL-256.md` (its evidence section naming
+`scripts/task.sh`'s `blame_context` call by line number). Same family as
+IDEA-256 (the TOOL-205..211 briefs), but those rows were filed AFTER
+IDEA-256's correction landed, so the tip is red again: every session's
+`done` citations leg fails on lines the finisher did not write, and
+TOOL-257's `done` on 2026-08-15 had to `--force` past them. cite:unchecked
+— the findings are line-number citations, which this paragraph describes
+without quoting any.
 
 **What done looks like.** The three citations read as `file#anchor` where
-the target is a named item (a Rust fn/const: `georef.rs#KNOWN_DATUM_OFFSETS`
-shape; `task.sh#blame_context` shape) or the file alone where nothing
-names it, per D24 — and `check_citations.sh` reports 0 findings on the
-tip. Prose meaning unchanged; only the citation form moves. TOOL-257.md's
-own finding was already converted by solarwind.20260815-103254-5c4 and is
-NOT part of this row.
+the target is a named item (a Rust const/fn, a shell function) or the
+file alone where nothing names it, per D24 — and `check_citations.sh`
+reports 0 findings on the tip. Prose meaning unchanged; only the citation
+form moves. TOOL-257.md's own finding was already converted by
+solarwind.20260815-103254-5c4 and is NOT part of this row.
 
 **What it must not do.** Do not edit any other brief — TOOL-254's owner
 is its blocked row, TOOL-256's likewise; this row touches exactly the two
