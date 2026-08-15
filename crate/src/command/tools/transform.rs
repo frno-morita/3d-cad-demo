@@ -287,8 +287,13 @@ fn move_element(
         // Refused for a `Provenance::Derived` element, whose geometry is
         // regeneration's to write and not a command's (**D25**). The rollback
         // above is what makes checking it *here*, after the image exists,
-        // equivalent to checking it first.
-        .map_err(|GeometryError::Derived| ToolError::DerivedObject)
+        // equivalent to checking it first. `NotASite` is `replace_site_solid`'s
+        // refusal (`TOOL-196`), unreachable through `set_solid` — matched so
+        // this arm stays honest if the error ever gains a reachable variant.
+        .map_err(|error| match error {
+            GeometryError::Derived => ToolError::DerivedObject,
+            GeometryError::NotASite => unreachable!("set_solid refuses only Derived"),
+        })
 }
 
 /// What a duplication produced.
@@ -404,7 +409,10 @@ pub fn copy_element(
     // provenance-carrying constructor turns this into a refusal a user reads.
     element
         .set_solid(Some(image))
-        .map_err(|GeometryError::Derived| ToolError::DerivedObject)?;
+        .map_err(|error| match error {
+            GeometryError::Derived => ToolError::DerivedObject,
+            GeometryError::NotASite => unreachable!("set_solid refuses only Derived"),
+        })?;
     Ok(Copied {
         element: copy,
         solid: image,

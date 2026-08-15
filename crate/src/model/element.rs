@@ -464,6 +464,9 @@ pub enum GeometryError {
     /// replace and not the caller's to write. [`Element::explode`] takes ownership
     /// of the geometry first, and is the only way through.
     Derived,
+    /// The verb names a Site — [`Document::replace_site_solid`] is the model's
+    /// "the terrain moved" (`TOOL-196`) — and this element is not one.
+    NotASite,
 }
 
 /// The refusal in the words a user should read, so no call site has to invent
@@ -485,6 +488,7 @@ impl fmt::Display for GeometryError {
             Self::Derived => {
                 "this element's geometry is derived, so regeneration owns it; explode it first"
             }
+            Self::NotASite => "this verb replaces a Site's terrain, and this element is not a Site",
         };
         f.write_str(text)
     }

@@ -1,0 +1,1 @@
+TOOL-272	24	TOOL-196,TOOL-266	crate/src/geometry/draw.rs,crate-wasm/src/wasm_api/pointer.rs	Read Document::curve_is_stale in the draw/pick/marquee/frame curve walks: TOOL-196s stamp names stale contours in the model but no consumer reads it, so a re-imported Sites old contours still draw, pick and frame as if current

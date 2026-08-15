@@ -827,7 +827,13 @@ fn take_element(
         // the input §4.3.3 is about.
         element
             .set_solid(Some(SolidId::from_entity(solid)))
-            .map_err(|GeometryError::Derived| LoadError::DerivedGeometry)?;
+            // `NotASite` is `replace_site_solid`'s refusal (`TOOL-196`),
+            // unreachable through `set_solid` — matched so a future reachable
+            // variant is decided here, not absorbed.
+            .map_err(|error| match error {
+                GeometryError::Derived => LoadError::DerivedGeometry,
+                GeometryError::NotASite => unreachable!("set_solid refuses only Derived"),
+            })?;
     }
 
     Ok((element, level))

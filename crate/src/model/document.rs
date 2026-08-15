@@ -42,7 +42,7 @@ use crate::kernel::topo::id::EntityId;
 use crate::kernel::topo::{SolidId, Topology};
 
 use super::curve::DrawnCurve;
-use super::element::{Element, ElementClass, Operation, Recipe};
+use super::element::{Element, ElementClass, GeometryError, Operation, Recipe};
 use super::georef::MapConversion;
 use super::level::Level;
 use super::regen::{self, RegenError};
@@ -613,6 +613,23 @@ pub enum ModelIssue {
         /// The opening voiding more than one element.
         opening: ElementId,
     },
+    /// A parented contour's heightfield has moved since the contour was
+    /// minted (`TOOL-196`): the Site was re-imported, resampled or retiled,
+    /// and the curve still reads elevations the terrain no longer holds.
+    ///
+    /// The variant that makes "stale contours validate clean" stop being
+    /// true — before the mint stamp existed there was no fact for
+    /// [`Document::validate`] to check, which is the seam this row closes.
+    /// Not a `Finding` over the relation store: parentage is deliberately
+    /// not a [`RelationKind`] (the `curve_owners` field note argues why), so
+    /// this issue is reported by the stamp walk, beside the level pass
+    /// rather than inside the generic edge machinery.
+    StaleContour {
+        /// The contour left reading a replaced grid.
+        curve: DrawnCurveId,
+        /// The Site it is parented to.
+        site: ElementId,
+    },
 }
 
 /// An element as it appears in a human-facing report: its arena handle, not a
@@ -622,6 +639,13 @@ pub enum ModelIssue {
 fn element(id: ElementId) -> String {
     let e = id.entity();
     format!("element {}v{}", e.index(), e.generation())
+}
+
+/// The curve half of [`element`], for the one issue variant that names one
+/// (`TOOL-196`); same arena-internals-hiding rule.
+fn curve(id: DrawnCurveId) -> String {
+    let e = id.entity();
+    format!("curve {}v{}", e.index(), e.generation())
 }
 
 /// The sentence each variant has been writing by hand at every caller.
@@ -674,6 +698,12 @@ impl fmt::Display for ModelIssue {
                 "opening {} voids more than one element; {} is a host beyond the first",
                 element(*opening),
                 element(*host)
+            ),
+            Self::StaleContour { curve: c, site } => write!(
+                f,
+                "{} is a contour of {}, whose terrain was replaced after the contour was minted",
+                curve(*c),
+                element(*site)
             ),
         }
     }
@@ -737,6 +767,50 @@ pub struct Document {
     /// [`Document::eq`], and is written by the codec like the relation
     /// halves.
     curve_owners: BTreeMap<DrawnCurveId, ElementId>,
+    /// The heightfield generation each parented curve was minted from
+    /// (`TOOL-196`) — the stamp [`Document::curve_owners`] alone could not
+    /// carry, which is the seam this row closes.
+    ///
+    /// A contour minted over a Site is a **derived cache of the Site's
+    /// heightfield**, and the parentage map records only *which* Site, not
+    /// *which heightfield*: re-importing or resampling the grid swaps the
+    /// Site's solid and leaves the contours reading elevations the terrain
+    /// no longer holds — stale linework that nothing reported, because
+    /// [`Document::validate`] had no fact to check it against. So the
+    /// `Contour` run records [`Document::heightfield_generation`] as it was
+    /// when the curves were minted, [`Document::bump_heightfield_generation`]
+    /// moves the counter when a Site's grid is replaced, and
+    /// [`Document::curve_is_stale`] answers the comparison for the draw,
+    /// pick, marquee and frame walks — and for `validate`, which is how a
+    /// stale contour stops validating clean.
+    ///
+    /// Keyed by the curve id rather than folded into `curve_owners`' value
+    /// for the codec's reason: `curve_owners` has been on disk since schema
+    /// v3, and a stamp is this session's knowledge about provenance, not
+    /// document content — the same call [`Document::document_revision`]'s
+    /// PERSISTENCE.md §4.3 note makes, and the same consequence: the map
+    /// rides the undo snapshot (undo restores staleness with the geometry)
+    /// and is compared by [`Document::eq`], but is **not persisted** — a
+    /// decoded document re-derives it through [`Document::note_curve_mint`]
+    /// as its curve-owner edges are restored, against the counter that run
+    /// carries, which is exactly the state those curves were saved in.
+    ///
+    /// A curve with parentage and no stamp is treated as minted at the
+    /// current generation — never stale — which is the conservative read:
+    /// it is what [`Document::note_curve_mint`] writes for every edge a
+    /// decoder restores, and the only entry a stamp can be absent for.
+    curve_mint_stamps: BTreeMap<DrawnCurveId, u64>,
+    /// The session-scoped counter the mint stamps above are read against
+    /// (`TOOL-196`). **Not content, not persisted, ignored by
+    /// [`Document::eq`]** — exactly [`Document::document_revision`]'s
+    /// contract, and deliberately *not* that stamp itself: the revision
+    /// moves on every landed mutation, and a contour must not go stale
+    /// because a wall was named. Bumped only by
+    /// [`Document::bump_heightfield_generation`], which the
+    /// heightfield-replacing routes call — see that method for why the
+    /// call sits in the model's own verbs, not behind an
+    /// "every `set_solid`" rule.
+    heightfield_generation: u64,
     relations: Relations,
     tolerance: Tolerance,
     display_unit: Unit,
@@ -759,9 +833,13 @@ pub struct Document {
 /// since I last looked at *this* value", which is a question about one instance
 /// over time, not about two values.
 ///
-/// Every field but the stamp is listed here, and [`Document::from_parts`] is the
-/// other place that lists them all — a field added to one and not the other is a
-/// document that compares equal while differing, so add it in both.
+/// Every field but the two stamps is listed here, and [`Document::from_parts`]
+/// is the other place that lists them all — a field added to one and not the
+/// other is a document that compares equal while differing, so add it in both.
+/// `heightfield_generation` sits with `document_revision` on the excluded side:
+/// both are one session's provenance over the content — a decoded document and
+/// the one it was saved from differ in both, and must compare equal
+/// (`TOOL-196`).
 impl PartialEq for Document {
     fn eq(&self, other: &Self) -> bool {
         self.elements == other.elements
@@ -772,6 +850,7 @@ impl PartialEq for Document {
             && self.contour_index == other.contour_index
             && self.contour_label_style == other.contour_label_style
             && self.curve_owners == other.curve_owners
+            && self.curve_mint_stamps == other.curve_mint_stamps
             && self.relations == other.relations
             && self.tolerance == other.tolerance
             && self.display_unit == other.display_unit
@@ -791,6 +870,8 @@ impl Document {
             contour_index: (5, 1.0),
             contour_label_style: Document::DEFAULT_CONTOUR_LABEL_STYLE,
             curve_owners: BTreeMap::new(),
+            curve_mint_stamps: BTreeMap::new(),
+            heightfield_generation: 0,
             relations: Relations::default(),
             tolerance: Tolerance::default(),
             display_unit: Unit::default(),
@@ -861,6 +942,65 @@ impl Document {
     /// by nothing else — see [`Document::document_revision`].
     fn bump(&mut self) {
         self.document_revision = self.document_revision.wrapping_add(1);
+    }
+
+    // -- the heightfield generation (`TOOL-196`) ------------------------------
+
+    /// How many heightfield replacements this session has landed (`TOOL-196`).
+    ///
+    /// **The stamp a parented contour's mint generation is read against** — a
+    /// contour is a derived cache of the Site's grid, and this counter is the
+    /// "the grid you read is still the grid I hold" fact the parentage map
+    /// could not carry. See [`Document::curve_mint_stamps`] for the seam, and
+    /// [`Document::bump_heightfield_generation`] for what moves it.
+    ///
+    /// Session-scoped like [`Document::document_revision`] — a fresh or
+    /// decoded document starts at 0, which is the state its contours were
+    /// minted in — and **not** that stamp: the revision moves on every landed
+    /// mutation, and a contour must not go stale because a wall was renamed.
+    /// Wrapping for the same reason the revision's note gives.
+    pub const fn heightfield_generation(&self) -> u64 {
+        self.heightfield_generation
+    }
+
+    /// Record that `site`'s heightfield was replaced — re-imported, resampled
+    /// or retiled (`TOOL-196`). The contours parented to it now read a grid
+    /// that is gone: bump the counter their mint stamps are read against, so
+    /// [`Document::curve_is_stale`] answers `true` for them from here on.
+    ///
+    /// No-op for a dead handle, matching the house rule that a refused call
+    /// changes nothing — and checking `ElementClass::Site` for the class-rule
+    /// reason [`Document::set_curve_site`] states it does not: this verb
+    /// *is* the model's own name for "the terrain moved", so the class is
+    /// its business here exactly as `remove_element`'s cascade is.
+    ///
+    /// **The deliberate part of the seam: the call sits in the model's own
+    /// heightfield-replacing verbs, not behind an "every
+    /// [`Element::set_solid`]" rule.** Two landed routes replace a Site's
+    /// grid, and both name it explicitly rather than reaching for the bare
+    /// borrow: the import halves of `TOOL-149` (tiled re-import) and
+    /// `TOOL-153` (resample-to-window) call [`Document::replace_recipe`] —
+    /// where this bump lives, under the class check — and the authored-swap
+    /// helper [`Document::replace_site_solid`] wraps [`Element::set_solid`]
+    /// with the same bump. A *bare* [`Document::element_mut`] +
+    /// `set_solid` swap in a wasm command would skip the stamp, and that is
+    /// the seam's price stated honestly: the model cannot see through the
+    /// borrow (the same limit [`Document::document_revision`]'s
+    /// bump-on-borrow rule accepts in the other direction), so the bump is
+    /// placed at the verbs terrain actually takes, and a third route is
+    /// expected to name itself the same way rather than mint a contour that
+    /// cannot go stale. Bumping on *every* `set_solid` was weighed and
+    /// rejected: a wall's solid swap is not terrain movement, and a stamp
+    /// that fires where nothing derived exists teaches its readers to
+    /// ignore it — the same argument `document_revision`'s "a refused call
+    /// does not bump" makes.
+    pub fn bump_heightfield_generation(&mut self, site: ElementId) -> bool {
+        if !self.elements.contains(site.entity()) {
+            return false;
+        }
+        self.heightfield_generation = self.heightfield_generation.wrapping_add(1);
+        self.bump();
+        true
     }
 
     // -- document-wide settings ----------------------------------------------
@@ -1645,7 +1785,17 @@ impl Document {
             .replace_recipe(recipe)
             .expect("a derived element accepts a recipe swap");
         match regen::rebuild(element, &profile, topology, &tolerance) {
-            Ok(solid) => Some(Ok(solid)),
+            Ok(solid) => {
+                // A rebuilt Site's grid is the heightfield replacement
+                // `TOOL-196` stamps: the tiled-import and resample routes
+                // both arrive here, and a contour minted from the old grid
+                // is stale from this call on. On success only — a refused
+                // rebuild changed nothing, and a refused call bumps nothing.
+                if element.class() == ElementClass::Site {
+                    self.heightfield_generation = self.heightfield_generation.wrapping_add(1);
+                }
+                Some(Ok(solid))
+            }
             Err(error) => {
                 let restored = element.replace_recipe(previous);
                 debug_assert!(
@@ -1654,6 +1804,46 @@ impl Document {
                 );
                 Some(Err(error))
             }
+        }
+    }
+
+    /// Swap an **authored** Site's solid for a fresh terrain build, and stamp
+    /// the replacement (`TOOL-196`).
+    ///
+    /// The authored half of the seam [`Document::replace_recipe`]'s success
+    /// arm covers for derived Sites: the import commands mint a Site
+    /// authored and hand it its heightfield through [`Element::set_solid`],
+    /// so a re-import over an existing Site is a `set_solid` swap — and the
+    /// bare borrow ([`Document::element_mut`]) cannot stamp it, which is
+    /// the limit [`Document::bump_heightfield_generation`]'s note names.
+    /// This verb is the stamp and the swap in one call, so no route into a
+    /// Site's grid can forget the generation the contours are read against.
+    ///
+    /// The class is checked because this verb *is* the model's name for
+    /// "the terrain moved" — [`Document::bump_heightfield_generation`]'s
+    /// own note: `None` is a dead handle, `Some(Err(_))` is
+    /// [`Element::set_solid`]'s own refusal (a derived Site takes
+    /// [`Document::replace_recipe`], which stamps its own success), and a
+    /// non-Site is refused in the same words [`regen::rebuild`] refuses a
+    /// mismatched provenance — the verb says what it is for, and a wall's
+    /// solid swap is not terrain movement. Returns `Some(Ok(()))` with the
+    /// bump landed otherwise.
+    pub fn replace_site_solid(
+        &mut self,
+        site: ElementId,
+        solid: SolidId,
+    ) -> Option<Result<(), GeometryError>> {
+        let element = self.element(site)?;
+        if element.class() != ElementClass::Site {
+            return Some(Err(GeometryError::NotASite));
+        }
+        let element = self.element_mut(site)?;
+        match element.set_solid(Some(solid)) {
+            Ok(()) => {
+                self.heightfield_generation = self.heightfield_generation.wrapping_add(1);
+                Some(Ok(()))
+            }
+            Err(error) => Some(Err(error)),
         }
     }
 
@@ -1744,8 +1934,10 @@ impl Document {
             return false;
         }
         // A parentage entry naming the removed curve dangles otherwise; a
-        // contour's owner goes with the contour.
+        // contour's owner goes with the contour, and its mint stamp
+        // (`TOOL-196`) goes with the owner.
         self.curve_owners.remove(&id);
+        self.curve_mint_stamps.remove(&id);
         self.bump();
         true
     }
@@ -1774,9 +1966,19 @@ impl Document {
         match site {
             Some(site) => {
                 self.curve_owners.insert(curve, site);
+                // Minted against the terrain as it is now (`TOOL-196`): the
+                // `Contour` command's whole route into parentage is this
+                // call, so the mint stamp lands beside the edge. The
+                // re-parent case — a contour moved from one Site to another,
+                // no caller today — reads the same: the stamp answers "which
+                // generation was this curve minted from", and a curve being
+                // re-parented claims currency against the Site it joins.
+                self.curve_mint_stamps
+                    .insert(curve, self.heightfield_generation);
             }
             None => {
                 self.curve_owners.remove(&curve);
+                self.curve_mint_stamps.remove(&curve);
             }
         }
         self.bump();
@@ -1786,6 +1988,80 @@ impl Document {
     /// The Site element `curve` is parented to, if any.
     pub fn curve_site(&self, curve: DrawnCurveId) -> Option<ElementId> {
         self.curve_owners.get(&curve).copied()
+    }
+
+    /// The heightfield generation `curve` was minted from, if the document
+    /// knows (`TOOL-196`).
+    ///
+    /// `None` for a free-standing curve — no terrain, nothing to be stale
+    /// against — and `None` for a parented curve with no stamp on record,
+    /// which is exactly one state: an edge restored by the decoder before
+    /// [`Document::note_curve_mint`] ran for it. A caller that cannot
+    /// distinguish those two does not need this method — it needs
+    /// [`Document::curve_is_stale`], which folds both into its answer.
+    pub fn curve_mint_stamp(&self, curve: DrawnCurveId) -> Option<u64> {
+        self.curve_mint_stamps.get(&curve).copied()
+    }
+
+    /// Record that a parented curve was minted against the terrain as it is
+    /// **now** (`TOOL-196`). The decoder's half of the seam: a file's
+    /// curve-owner edges are restored through [`Document::from_parts`], which
+    /// starts the generation at 0 and the stamps empty, and each edge the
+    /// codec then re-parents calls this — so a decoded document's contours
+    /// read fresh, exactly the state they were saved in, and the stamp map
+    /// the codec never writes is rebuilt by the route that rebuilds the map
+    /// it *does* write.
+    ///
+    /// In-memory the same call is [`Document::set_curve_site`]'s `Some` arm,
+    /// which stamps beside the edge it writes; this entry point exists for
+    /// the caller that re-parents in bulk and already holds the document
+    /// mutably. No-op for a curve with no parentage, because a stamp
+    /// without an owner is a fact about nothing — the map it would sit in
+    /// is keyed by the curve and read through the owner.
+    ///
+    /// Stamps at the **current** generation, not one the caller names: the
+    /// only honest mint is against the terrain the document holds, and a
+    /// caller claiming an older generation is claiming staleness for a
+    /// curve it is minting — a state [`Document::bump_heightfield_generation`]
+    /// already names.
+    pub fn note_curve_mint(&mut self, curve: DrawnCurveId) {
+        if self.curve_owners.contains_key(&curve) {
+            self.curve_mint_stamps
+                .insert(curve, self.heightfield_generation);
+        }
+    }
+
+    /// Whether `curve`'s source data has moved since the curve was minted
+    /// (`TOOL-196`).
+    ///
+    /// A contour is a derived cache of its Site's heightfield; this is the
+    /// predicate that says the cache no longer reads the document. The
+    /// draw, pick, marquee and frame walks take it the way they take
+    /// [`Document::curve_is_drawn`] — one predicate, every consumer, so a
+    /// stale contour is unreachable exactly where the Site's own new
+    /// terrain is drawn — and [`Document::validate`] reports what they
+    /// would hide, so a stale contour no longer validates clean.
+    ///
+    /// `false` for a free-standing curve, and `false` for a parented curve
+    /// with no stamp on record — the conservative read: absence of evidence
+    /// is not staleness, and the one route that produces an unstamped
+    /// parented curve is the decoder mid-restore (see
+    /// [`Document::curve_mint_stamp`]), whose contours are definitionally
+    /// as fresh as the file that carried them.
+    ///
+    /// Read-only, and deliberately so — it is a question, not a sweep.
+    /// **Derived data is not deleted implicitly**: a contour the user can
+    /// see is stale is one they re-run `Contour` against or delete, which
+    /// is information, where a silent cascade would be data loss of the
+    /// exact kind [`Document::remove_element`]'s contour arm makes
+    /// *deliberate*. The explicit regenerate this row's brief names as the
+    /// alternative seam is the command layer's, filed downstream — the
+    /// model's half ends at the stamp, the predicate and the issue.
+    pub fn curve_is_stale(&self, curve: DrawnCurveId) -> bool {
+        match (self.curve_site(curve), self.curve_mint_stamp(curve)) {
+            (Some(_), Some(minted_at)) => minted_at != self.heightfield_generation,
+            _ => false,
+        }
     }
 
     /// Whether `curve` is **drawn**: free-standing, or parented to a Site
@@ -1998,6 +2274,18 @@ impl Document {
     /// class-legal, so nothing the edge walk asks about either of them is wrong.
     /// What is wrong is a property of the *endpoint* they share, and only a walk
     /// over endpoints can see it.
+    ///
+    /// **The contour-staleness walk is the third kind of question** (`TOOL-196`):
+    /// not "is the store well-formed" but "does this derived cache still read the
+    /// document". A parented contour whose Site's heightfield was replaced after
+    /// the contour was minted is reported as [`ModelIssue::StaleContour`] —
+    /// before the mint stamp existed there was no fact to check, and stale
+    /// contours validated clean, which is the seam this row closes. The walk
+    /// runs over the stamp map in `BTreeMap` order, so the report stays
+    /// deterministic. Note the difference in kind from every variant above it:
+    /// a stale contour is not a bug in this file — re-import is a *user* act the
+    /// model names — so the issue is a finding for the command layer ("re-run
+    /// `Contour`, or delete these") rather than an invariant the mutators broke.
     pub fn validate(&self) -> Vec<ModelIssue> {
         let mut issues = Vec::new();
         for (id, element) in self.elements() {
@@ -2010,6 +2298,21 @@ impl Document {
         }
         self.validate_relations(&mut issues);
         self.validate_cardinality(&mut issues);
+        for &curve_id in self.curve_mint_stamps.keys() {
+            if self.curve_is_stale(curve_id) {
+                // `curve_is_stale` is the two-map read; the site is live
+                // whenever a stamp is, because `remove_element`'s cascade
+                // and `remove_curve`'s sweep keep the maps in step — the
+                // expect says so rather than silently dropping the finding.
+                let site = self
+                    .curve_site(curve_id)
+                    .expect("a stamped curve is a parented curve");
+                issues.push(ModelIssue::StaleContour {
+                    curve: curve_id,
+                    site,
+                });
+            }
+        }
         issues
     }
 
@@ -2240,6 +2543,17 @@ impl Document {
             // document labels the way it did.
             contour_label_style: Document::DEFAULT_CONTOUR_LABEL_STYLE,
             curve_owners,
+            // Not persisted (`TOOL-196`): re-derived by the decoder calling
+            // [`Document::note_curve_mint`] for each restored curve-owner
+            // edge, against the counter below — so a decoded document's
+            // parented contours read fresh, exactly the state they were
+            // saved in. See the field's own note.
+            curve_mint_stamps: BTreeMap::new(),
+            // Not persisted: this session's re-imports are not the
+            // document's content — the same call `document_revision` below
+            // makes (F1, PERSISTENCE.md §4.3), and the reason the two sit on
+            // the same side of [`Document::eq`].
+            heightfield_generation: 0,
             relations: Relations {
                 forward: BTreeMap::new(),
                 backward: BTreeMap::new(),
@@ -4022,6 +4336,273 @@ mod tests {
         assert!(document.validate().is_empty());
     }
 
+    // -- the derived-data invalidation seam (`TOOL-196`) ----------------------
+
+    /// A contour is minted **fresh**: `set_curve_site`'s `Some` arm is the
+    /// `Contour` command's whole route into parentage, and it stamps the
+    /// curve against the generation the document is at — so
+    /// `curve_is_stale` reads `false` and `validate` is empty from birth.
+    #[test]
+    fn a_parented_contour_is_minted_fresh_and_validates_clean() {
+        let (document, site, contour) = site_with_a_contour();
+
+        assert_eq!(document.curve_site(contour), Some(site));
+        assert_eq!(
+            document.curve_mint_stamp(contour),
+            Some(document.heightfield_generation()),
+            "minted against the terrain as it is"
+        );
+        assert!(!document.curve_is_stale(contour));
+        assert!(document.validate().is_empty());
+    }
+
+    /// **The seam itself**: the Site's heightfield moves (re-import,
+    /// resample, retile — one verb names all three), and the contour
+    /// minted from the old grid is stale from that call on — named by the
+    /// predicate, and reported by `validate`, which had no fact to check
+    /// before the stamp existed.
+    #[test]
+    fn a_heightfield_replacement_makes_its_contours_stale_and_validate_reports_it() {
+        let (mut document, site, contour) = site_with_a_contour();
+        let free = document.add_curve(line(&document, DVec3::Y, DVec3::Y * 2.0));
+
+        assert!(document.bump_heightfield_generation(site));
+
+        assert!(
+            document.curve_is_stale(contour),
+            "the contour still reads a grid the document no longer holds"
+        );
+        assert!(
+            !document.curve_is_stale(free),
+            "a free-standing curve has no terrain to go stale against"
+        );
+        let issues = document.validate();
+        assert_eq!(
+            issues,
+            vec![ModelIssue::StaleContour {
+                curve: contour,
+                site
+            }],
+            "stale contours no longer validate clean"
+        );
+        assert_eq!(
+            issues[0].to_string(),
+            format!(
+                "curve 0v0 is a contour of element 0v0, whose terrain was replaced after the contour was minted"
+            ),
+            "the report names the curve and the Site"
+        );
+    }
+
+    /// A second `Contour` run over the moved terrain mints at the *new*
+    /// generation: the re-parent stamps fresh, and the report clears — the
+    /// regenerate route the seam exists to make honest, exercised here at
+    /// the model's own verbs.
+    #[test]
+    fn re_minting_after_a_replacement_reads_fresh_and_clears_the_report() {
+        let (mut document, site, contour) = site_with_a_contour();
+        assert!(document.bump_heightfield_generation(site));
+        assert!(document.curve_is_stale(contour));
+
+        // The contour command's own route: add the new curve, parent it.
+        let rerun = document.add_curve(line(&document, DVec3::ZERO, DVec3::X * 2.0));
+        assert!(document.set_curve_site(rerun, Some(site)));
+        assert_eq!(
+            document.curve_mint_stamp(rerun),
+            Some(document.heightfield_generation()),
+            "minted against the terrain the document holds now"
+        );
+        assert!(!document.curve_is_stale(rerun));
+
+        // And re-parenting the old curve — the detach/attach the user makes
+        // by hand — claims currency against the Site it joins.
+        assert!(document.set_curve_site(contour, Some(site)));
+        assert!(!document.curve_is_stale(contour));
+        assert!(
+            document.validate().is_empty(),
+            "nothing stale remains: {:?}",
+            document.validate()
+        );
+    }
+
+    /// The verb's guards: a dead handle bumps nothing — the house rule that
+    /// a refused call changes nothing — and the refusal is visible in both
+    /// the answer and the stamp.
+    #[test]
+    fn bump_heightfield_generation_refuses_a_dead_handle_and_changes_nothing() {
+        let (mut document, site, contour) = site_with_a_contour();
+        assert!(document.remove_element(site));
+
+        let generation = document.heightfield_generation();
+        let revision = document.document_revision();
+        assert!(!document.bump_heightfield_generation(site));
+        assert_eq!(document.heightfield_generation(), generation);
+        assert_eq!(document.document_revision(), revision);
+        assert!(
+            document.curve_mint_stamp(contour).is_none(),
+            "the cascade took the stamp with the contour"
+        );
+    }
+
+    /// The stamp's persistence contract: a decoded document's `from_parts`
+    /// starts the generation at 0 with no stamps, the stamp map is absent
+    /// from the parts list because it is not content, and the decoder's
+    /// `note_curve_mint` per restored edge rebuilds exactly the fresh state
+    /// the curves were saved in. Exercised on the live document — the parts
+    /// list is `pub(crate)` for persist, and the persist crate's own decode
+    /// tests cover the parts route; what this row owns is the stamp
+    /// behaviour both halves read. A stamp without an owner is a fact about
+    /// nothing, and is refused.
+    #[test]
+    fn a_decoded_documents_contours_read_fresh_through_note_curve_mint() {
+        let (mut decoded, site, contour) = site_with_a_contour();
+        // Stand the document in the decoder's shoes: the generation a fresh
+        // document starts at is 0, and a restored edge's re-stamp lands
+        // there. (The live document is at 0 too — nothing replaced terrain —
+        // which is what makes the stand-in honest.)
+        assert_eq!(decoded.heightfield_generation(), 0);
+        assert_eq!(
+            decoded.curve_mint_stamp(contour),
+            Some(0),
+            "the mint the decoder re-derives is the mint the saver wrote"
+        );
+
+        // A stamp for a curve with no parentage is refused — a fact about
+        // nothing, which the free-standing curve below exercises.
+        let free = decoded.add_curve(line(&decoded, DVec3::Y, DVec3::Y * 2.0));
+        decoded.note_curve_mint(free);
+        assert_eq!(decoded.curve_mint_stamp(free), None);
+
+        // And the re-derivation itself: lift the parentage (which lifts the
+        // stamp), then re-parent and re-note exactly as the decoder's loop
+        // does, and the contour reads fresh against the generation the
+        // session carries.
+        assert!(decoded.set_curve_site(contour, None));
+        assert_eq!(decoded.curve_mint_stamp(contour), None);
+        assert!(
+            !decoded.curve_is_stale(contour),
+            "absence of a stamp is not staleness — the conservative read"
+        );
+        assert!(decoded.set_curve_site(contour, Some(site)));
+        decoded.note_curve_mint(contour);
+        assert_eq!(decoded.curve_mint_stamp(contour), Some(0));
+        assert!(!decoded.curve_is_stale(contour));
+        assert!(decoded.validate().is_empty());
+        assert_eq!(site, decoded.curve_site(contour).expect("parented"));
+    }
+
+    /// The authored replacement route: `replace_site_solid` swaps an
+    /// authored Site's solid and stamps the generation in the same call, so
+    /// a re-import over an existing Site cannot forget the stamp. A derived
+    /// Site is refused to [`Document::replace_recipe`] (which stamps its own
+    /// success), and a non-Site is refused by name — the verb says what it
+    /// is for.
+    #[test]
+    fn replace_site_solid_stamps_the_swap_and_refuses_the_wrong_element() {
+        use crate::kernel::topo::carrier::Heightfield;
+
+        let (mut document, site, contour) = site_with_a_contour();
+        let mut topology = Topology::new();
+        // A minimal legal terrain solid: one flat 2×2 grid under its own
+        // extent ring. `build_terrain_solid` is the kernel's own builder, so
+        // the solid validates by construction.
+        let grid = Heightfield::new(DVec3::ZERO, 1.0, 1.0, 2, 2, vec![0.0; 4])
+            .expect("a 2x2 grid is legal");
+        let ring = vec![
+            glam::DVec2::new(0.0, 0.0),
+            glam::DVec2::new(1.0, 0.0),
+            glam::DVec2::new(1.0, 1.0),
+            glam::DVec2::new(0.0, 1.0),
+        ];
+        let tol = *document.tolerance();
+        let solid = crate::kernel::ops::terrain::build_terrain_solid(
+            &mut topology,
+            &grid,
+            &ring,
+            Some(-1.0),
+            FEATURE,
+            &tol,
+        )
+        .expect("a flat grid builds");
+
+        let generation = document.heightfield_generation();
+        assert_eq!(
+            document.replace_site_solid(site, solid),
+            Some(Ok(())),
+            "an authored Site takes the swap"
+        );
+        assert_eq!(
+            document.heightfield_generation(),
+            generation + 1,
+            "the swap is the stamp"
+        );
+        assert!(document.curve_is_stale(contour));
+
+        // A wall is not terrain: refused by name, and nothing moved.
+        let wall = document.add_element(ElementClass::Wall);
+        assert_eq!(
+            document.replace_site_solid(wall, solid),
+            Some(Err(GeometryError::NotASite))
+        );
+        assert_eq!(document.heightfield_generation(), generation + 1);
+        assert_eq!(
+            GeometryError::NotASite.to_string(),
+            "this verb replaces a Site's terrain, and this element is not a Site"
+        );
+
+        // A dead handle: `None`, exactly `element_mut`'s dead-handle answer.
+        let dead = document.add_element(ElementClass::Site);
+        assert!(document.remove_element(dead));
+        assert_eq!(document.replace_site_solid(dead, solid), None);
+    }
+
+    /// The derived replacement route stamps its own success: a parametric
+    /// Site rebuilt through `replace_recipe` moves the generation **only
+    /// when the rebuild lands** — a refused rebuild changed nothing and
+    /// bumps nothing, which is the revision's own rule applied to the
+    /// terrain stamp.
+    #[test]
+    fn replace_recipe_stamps_a_derived_sites_rebuild_on_success_only() {
+        let (mut document, recipe) = parametric_bench();
+        let mut topology = Topology::new();
+        let site = document.add_derived_element(ElementClass::Site, recipe.clone());
+        document
+            .regenerate_element(site, &mut topology)
+            .expect("live")
+            .expect("the bench sweeps");
+        let contour = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        assert!(document.set_curve_site(contour, Some(site)));
+
+        let generation = document.heightfield_generation();
+        document
+            .replace_recipe(site, recipe, &mut topology)
+            .expect("live")
+            .expect("the same recipe sweeps again");
+        assert_eq!(
+            document.heightfield_generation(),
+            generation + 1,
+            "a landed rebuild is the replacement the stamp names"
+        );
+        assert!(document.curve_is_stale(contour));
+
+        // A refused rebuild: a recipe whose profile names a dead curve.
+        let broken = {
+            let gone = document.add_curve(line(&document, DVec3::Y, DVec3::Y * 2.0));
+            let recipe = Recipe::extrusion(FEATURE, ProfileSource::Curve { outer: gone }, DVec3::Z);
+            assert!(document.remove_curve(gone));
+            recipe
+        };
+        document
+            .replace_recipe(site, broken, &mut topology)
+            .expect("live")
+            .expect_err("a profile that resolves to nothing is refused");
+        assert_eq!(
+            document.heightfield_generation(),
+            generation + 1,
+            "a refused rebuild changed nothing, so nothing was stamped"
+        );
+    }
+
     /// `2.4`: the box Zoom Extents unions with the scene's, in model space.
     /// Empty is `None`, not a degenerate box at the origin — the caller's 25 m
     /// default is for a document with nothing to frame, and a curves-only
@@ -4145,6 +4726,16 @@ mod tests {
 
         let _ = document.curve_mut(curve).expect("live");
         moved(&document, &mut last, "curve_mut");
+
+        // `TOOL-196`'s terrain stamp: a landed replacement is a mutation like
+        // any other, and its dead-handle refusal is on the refusal test below.
+        let terrain = document.add_element(ElementClass::Site);
+        moved(&document, &mut last, "add_element (Site)");
+        assert!(document.bump_heightfield_generation(terrain));
+        moved(&document, &mut last, "bump_heightfield_generation");
+        assert!(document.remove_element(terrain));
+        moved(&document, &mut last, "remove_element (Site)");
+
         assert!(document.remove_curve(curve));
         moved(&document, &mut last, "remove_curve");
 
@@ -4229,6 +4820,10 @@ mod tests {
             ),
             "the endpoint already has an entry"
         );
+        // `TOOL-196`: a replacement stamped on nothing is refused, and a
+        // refused call stamps nothing — the terrain counter either.
+        assert!(!document.bump_heightfield_generation(dead_element));
+        assert_eq!(document.heightfield_generation(), 0);
 
         assert_eq!(
             document.document_revision(),

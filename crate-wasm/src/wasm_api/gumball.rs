@@ -386,8 +386,14 @@ impl App {
         // day a second arrives this stops compiling as an irrefutable pattern.
         element
             .set_solid(Some(image))
-            .map_err(|GeometryError::Derived| {
-                "a derived object cannot be dragged; explode it first".to_owned()
+            // `NotASite` is `replace_site_solid`'s refusal (`TOOL-196`),
+            // unreachable through `set_solid` — the comment above's "the day
+            // a second arrives this stops compiling", answered.
+            .map_err(|error| match error {
+                GeometryError::Derived => {
+                    "a derived object cannot be dragged; explode it first".to_owned()
+                }
+                GeometryError::NotASite => unreachable!("set_solid refuses only Derived"),
             })?;
         Ok(image)
     }
