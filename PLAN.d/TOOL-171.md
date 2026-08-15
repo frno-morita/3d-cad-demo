@@ -1,4 +1,4 @@
-### TOOL-171 -- Add the Surface (place-on-terrain) toggle to the snap bar: one row in SNAP_KINDS beside the existing seven, wired through the existing setSnapKind/isSnapKind crossing TOOL-141 landed -- the mode is unreachable from the UI until this row lands
+### TOOL-171 -- Add the Surface (place-on-terrain) toggle to the snap bar: one row in SNAP_KINDS beside the existing seven, wired through the existing setSnapKind/isSnapKind crossing TOOL-141 landed -- the mode is unreachable from the UI until this row lands ... done 2026-08-15
 
 Filed by zodiacal.20260814-071602-e80 on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

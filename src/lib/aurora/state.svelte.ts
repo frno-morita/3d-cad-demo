@@ -176,6 +176,7 @@ export const SNAP_KINDS: ReadonlyArray<{ kind: SnapKind; label: string; title: s
   { kind: SnapKind.Perpendicular, label: "Perp", title: "Snap perpendicular from the last point" },
   { kind: SnapKind.Tangent, label: "Tan", title: "Snap tangent from the last point" },
   { kind: SnapKind.Near, label: "Near", title: "Snap to the nearest point on an edge" },
+  { kind: SnapKind.Surface, label: "Surf", title: "Place points on the terrain surface" },
 ];
 
 /**
