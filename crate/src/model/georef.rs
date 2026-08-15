@@ -177,23 +177,29 @@ impl VerticalDatum {
 /// `b_minus_a` is the same height in `b`.
 ///
 /// **The bar for an entry is that the offset is a constant everywhere Aurora
-/// reads.** RH2000 (Sweden, EPSG:5613) and RHB70 (Sweden's older national
-/// system) stand in exactly that relation: the two national realisations
-/// differ by a uniform 0.0 m declared identity for the epoch pair Lantmäteriet
-/// publishes them for, and the *regional* differences that exist between
-/// RHB70's local height zones are exactly why this table is short — a
-/// place-dependent difference is not a constant, and a constant stated for
-/// one is the silent-shift failure under a registry's blessing.
+/// reads.** The one pair here is deliberately approximate, and a constant per
+/// pair is the right architecture only because the approximation is
+/// decimetre-class: nationally RH2000 (Sweden, EPSG:5613) and RHB70 (the
+/// older national system) differ by a *spatially varying* amount — RHB70 sits
+/// about +0.2 m below RH2000 around Stockholm, and the figure moves across
+/// the country — so the seeded 0.0 m is not an identity Lantmäteriet declared;
+/// it is "no measurable shift at drawing scale" recorded as a number. The
+/// *regional* differences inside RHB70's local height zones are why this table
+/// stays short: a place-dependent difference is not a constant, and a
+/// constant stated for one is the silent-shift failure under a registry's
+/// blessing. An entry whose true difference grows past drawing tolerance is
+/// out — it belongs to a geoid model, not to this table.
 ///
 /// Comparison is [`VerticalDatum::same_as`]'s: case-insensitive, trimmed.
 /// A pair not in this table is [`DatumResolution::Refused`] — never a
 /// guessed offset.
 const KNOWN_DATUM_OFFSETS: &[(&str, &str, f64)] = &[
     // RH2000 and the RHB70 realisation Lantmäteriet delivers legacy data in
-    // are declared one height for import purposes: the offset a file gets is
-    // zero, *recorded*, which is what makes "the same datum, declared" and
-    // "a datum shift of zero, applied" answerable as two different facts in
-    // the import record.
+    // are treated as one height for import purposes: the offset a file gets
+    // is zero, *recorded*, which is what makes "the same datum, declared"
+    // and "a datum shift of zero, applied" answerable as two different facts
+    // in the import record. The zero is approximate — decimetre-class, not
+    // an identity; see the table-level note.
     ("RH2000", "RHB70", 0.0),
 ];
 
