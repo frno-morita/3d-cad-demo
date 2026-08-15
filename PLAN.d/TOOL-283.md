@@ -8,10 +8,11 @@ lints, it does not invent design notes.
 **The evidence.** Four seams TOOL-227 had to leave, each measured in this
 session's diff:
 
-1. **The parametric twin's `Name=` is dropped.** `boxes.rs:193-200`: the
-   authored twin mints with the forwarded `Name=` on the *twin* element, then
-   `remove_element(twin)` deletes it — the derived element the user keeps is
-   minted by `add_derived_element` with no name. A typed
+1. **The parametric twin's `Name=` is dropped.** `commit_parametric` in
+   `crate/src/command/tools/boxes.rs`: the authored twin mints with the
+   forwarded `Name=` on the *twin* element, then `remove_element(twin)`
+   deletes it — the derived element the user keeps is minted by
+   `add_derived_element` with no name. A typed
    `Box ... Name=W1 Parametric=Yes` produces a **nameless** box, and
    `regen::rebuild` can never re-derive one (the recipe holds no name). The
    twin's `placement` is adopted the same way and survives; the name is the
