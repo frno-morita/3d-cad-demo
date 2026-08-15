@@ -461,6 +461,33 @@ impl DisplayMesh {
 /// silhouette error a camera can see. `DisplayStride::EXACT` returns 0 by
 /// construction — it drops nothing.
 ///
+/// **The bound is EXACT, not a conservative estimate** (the 2026-08-14 math
+/// committee, numerics + heightfield seats): within one strided cell both the
+/// fine surface and the coarsened surface are the bilinear interpolants of
+/// their corners, and a bilinear-minus-bilinear difference is affine in each
+/// axis plus the single cross term
+/// `(i−i0)(j−j0)/((i1−i0)(j1−j0)) · (z00−z10−z01+z11)`, which is monotone in
+/// each axis on the cell. The extreme deviation over the cell is therefore
+/// attained at one of the cell's four corners — which are samples the loop
+/// below evaluates (only the far-edge append can make a strided cell corner a
+/// *skipped* sample, and those the loop measures), so the max it returns IS
+/// the greatest deviation of the grid from the coarsened surface, not an
+/// upper estimate of it. No margin, safety factor, or inflation belongs on
+/// top of this number.
+///
+/// **The consumer contract** (`TOOL-146`'s camera rule, and any rule like
+/// it): this is a **vertical** deviation, and a silhouette error is measured
+/// in the view plane. A vertical displacement `dz` of a ridgeline seen at
+/// graze angle `g` (the elevation of the view direction above the horizontal
+/// plane) shifts the silhouette by `dz / tan(g)` in plan — at 6° grazing a
+/// 0.068 m vertical bound is a ~0.7 m plan-view silhouette shift, more than
+/// ten times the number returned here. A rule that prices silhouette error in
+/// pixels must therefore consume `heightfield_stride_error_bound /
+/// tan(graze)` — with the graze angle taken at the ridge being priced, not at
+/// the probe point's depth alone — and size its deadband against that
+/// amplified figure, or ridgelines swim at grazing views while the unscaled
+/// number still fits the threshold.
+///
 /// **It is also the pick-accuracy bound** (`TOOL-185`): `TOOL-182` retains the
 /// strided display walk as the pick mesh, so a pick hit on a strided
 /// heightfield sits on the coarsened bilinear surface and is off the exact
