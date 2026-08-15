@@ -50,18 +50,20 @@ load-bearing details the claimer needs:
 
 1. **The origin fold.** The frustum predicate must run on
    `view_projection * translate(+origin.offset())` composed with the f32
-   widened bounds+placement (8 corners, as `ObjectStore::bounds` already
-   does at `crate-wasm/src/wasm_api/objects.rs:711-727`). The raw
+   widened bounds+placement (8 corners; the per-mesh bounds live on
+   `GpuMesh` at `crate-wasm/src/scene.rs#fn bounds`). The raw
    model-space `view_projection` against render-space placements would
    cull every object at site scale. The brief's "the same space
    `ObjectData` placements live in" is right; this names the fold the
    first test will hit.
 2. **Predicate placement.** `crate/src/camera.rs`, taking the
-   `pick::Aabb` (pick.rs:355, the f64 box) as a *parameter*, not importing
-   render types — a frustum is a property of the projection, camera.rs
-   already owns `view_projection` (camera.rs:370), the WebGPU `[0,1]`
+   `pick::Aabb` (`crate/src/pick.rs#pub struct Aabb`, the f64 box) as a
+   *parameter*, not importing render types — a frustum is a property of
+   the projection, camera.rs already owns `view_projection`
+   (`crate/src/camera.rs#fn view_projection`), the WebGPU `[0,1]`
    clip convention and the ortho negative-near-plane quirk
-   (camera.rs:363-365). Signature `(Frustum, &Aabb) -> bool`, both f64,
+   (`crate/src/camera.rs#fn projection_matrix`, "nothing behind the pivot
+   gets clipped"). Signature `(Frustum, &Aabb) -> bool`, both f64,
    host-tested (perspective + ortho, behind-the-eye, straddling a plane).
    The planes form (not a bare view_projection bool) is what TOOL-204's
    section clip reuses as a seventh plane — that is the named D12

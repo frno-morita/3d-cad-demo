@@ -10,10 +10,12 @@ algorithmics seat). `3.12` made drawn curves snap sources, so snapping is
 now O(all document segments) per pointer move — a traced DXF site plan is
 thousands of segments, each boxed per query. The chair's original proposal
 (a bounds prefilter over *shells*) was challenged and withdrawn from two
-seats: the shell side already has its prefilter — `crate/src/snap.rs:79-113`
-(TOOL-91) ray/box-tests each shell's Aabb grown by the capture radius, and
-snap.rs:115-130 (PERF-7) caches that box per ShellId (1141 µs → ~10 µs at
-1000 solids, quoted in the module docs). A frustum cull on shells is
+seats: the shell side already has its prefilter — the `crate/src/snap.rs`
+module doc (TOOL-91) ray/box-tests each shell's `pick::Aabb` grown by the
+capture radius via `pick::ray_aabb`, and `ShellBoundsCache`
+(`crate/src/snap.rs#struct ShellBoundsCache`, PERF-7) caches that box per
+ShellId (1141 µs → ~10 µs at 1000 solids, quoted in the module docs). A
+frustum cull on shells is
 redundant — the pointer is on screen, so the ray/box test already rejects
 off-screen shells. The **unfixed** cost is the curve/segment side, which
 has no index at all.

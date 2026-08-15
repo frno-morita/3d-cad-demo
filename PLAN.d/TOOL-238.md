@@ -1,4 +1,4 @@
-### TOOL-238 -- perf-baseline: compare the stamped hardware against the running machine at --check time and loudly warn (or refuse) on mismatch -- the header stamps hardware (baseline_driver.rs:67-69: 'only meaningful against the machine that measured it') and never READS it; a foreign-machine comparison fires on hardware, not code (measured 2026-08-15: an unattributed ~4 Mtri/s sidecar vs 5.1 fresh would have cried wolf at ratio 0.78); the cheapest change that makes the 30% band honest again
+### TOOL-238 -- perf-baseline: compare the stamped hardware against the running machine at --check time and loudly warn (or refuse) on mismatch -- the header stamps hardware (`baseline_driver.rs#fn hardware`: 'only meaningful against the machine that measured it') and never READS it; a foreign-machine comparison fires on hardware, not code (measured 2026-08-15: an unattributed ~4 Mtri/s sidecar vs 5.1 fresh would have cried wolf at ratio 0.78); the cheapest change that makes the 30% band honest again
 
 Filed by kimik3.20260815-051246-2c2 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
@@ -6,8 +6,8 @@ and filling them is still the session's work -- the command mints, writes and
 lints, it does not invent design notes.
 
 **The evidence.** The 2026-08-15 Performance evaluation panel (Measurement
-& gates seat). `crate/examples/perf/baseline_driver.rs:67-69` stamps the
-hardware in the baseline header and states the file "is only meaningful
+& gates seat). `crate/examples/perf/baseline_driver.rs#fn hardware` stamps
+the hardware in the baseline header and states the file "is only meaningful
 against the machine that measured it" — and **never reads it back**. The
 30% band (baseline.rs:44-52) exists to absorb *intra*-machine load noise; it
 does not absorb *inter*-machine drift. Measured 2026-08-15 on an Apple M4
