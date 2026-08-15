@@ -205,6 +205,210 @@ pub struct DemQuery {
     pub stride: Option<usize>,
 }
 
+/// One tile of a tiled import: the window [`plan_tiles`] computed for it, in
+/// the file's own easting/northing.
+///
+/// The plan's rule is the seam rule the brief records: adjacent tiles share
+/// their edge **decimation block** — the east edge of one tile's window
+/// reaches one block into its neighbour, so the two reads average the seam
+/// from the same source cells and carry bit-identical elevations along it.
+/// A caller passes each window to [`import_dem`] (or [`import_dem_tiled`],
+/// which does exactly that), and the per-tile grids it gets back abut
+/// exactly: the overlap is data, not error.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TilePlan {
+    /// This tile's window, `(min, max)` in the file's easting/northing,
+    /// already extended one decimation block into each neighbour that
+    /// exists. The first and last tile on an axis are not extended past the
+    /// overall window — there is no neighbour there to share with.
+    pub window: (DVec2, DVec2),
+}
+
+/// Split a window into per-tile windows of at most `tile` metres on a side,
+/// for an import that lands as N Site elements rather than one (task
+/// `TOOL-149`).
+///
+/// The grid is described by its header numbers rather than read, so the plan
+/// costs nothing against the file: `origin` is the grid's south-west corner,
+/// `cell` its source cell size, `ncols`/`nrows` its declared sample counts —
+/// exactly the fields a caller has after one header-only pass of
+/// [`import_dem`] (the `F9d` flow reads the header first to place its
+/// window).
+///
+/// The split is along whole **decimation blocks**: the reads the plan feeds
+/// run at `stride` (see [`import_dem_tiled`]), whose accumulation blocks are
+/// anchored at each window's own south-west — so a seam that must carry
+/// bit-identical elevations on both sides can only fall on a block boundary
+/// the two reads share. A tile is therefore `max(1, floor(tile / (cell ·
+/// stride)))` blocks wide, each window is extended one **block** into the
+/// neighbour that exists, and both reads average the seam's block from the
+/// same source cells — identical sums, identical counts, identical bits. At
+/// full resolution (`stride` 1) a block is one cell, which is the intuitive
+/// rule: adjacent tiles share their edge column of samples.
+///
+/// `window` is the overall window the caller would have passed to
+/// [`DemQuery::window`] (`None` is the whole grid), resolved against the
+/// grid's own edges first — the tiles partition the *kept* extent, and a
+/// window that keeps no samples is [`DemImportError::WindowEmpty`], exactly
+/// as the single-window read refuses it.
+///
+/// The order is south-west first, row-major — the order an import record
+/// lists the tiles in, and the order [`import_dem_tiled`] returns them.
+///
+/// # The extension this leaves room for (D12)
+///
+/// A mixed-resolution mosaic (coarse context tiles, fine site tiles) is this
+/// function with a per-zone stride: the window list it returns is the plan's
+/// whole output, and a zone list is additive beside it. What is deliberately
+/// not here is a *tile count* form — a count is the size divided by the
+/// extent, which the caller composing the option owns; this function's one
+/// question is "how wide is a tile in metres".
+pub fn plan_tiles(
+    origin: DVec2,
+    cell: f64,
+    ncols: usize,
+    nrows: usize,
+    window: Option<(DVec2, DVec2)>,
+    tile: f64,
+    stride: usize,
+) -> Result<Vec<TilePlan>, DemImportError> {
+    // The overall window, resolved against the grid exactly as `plan_scan`
+    // resolves a `DemQuery::window`: the kept source ranges, floored and
+    // ceiled onto the grid's own edges. Duplicating the arithmetic here
+    // rather than reaching into `plan_scan` is deliberate — that function's
+    // output is a `ScanPlan` for one read, and the tiled import's invariant
+    // is that *this* arithmetic and the per-tile reads agree cell for cell,
+    // which two spellings of one rule cannot drift from.
+    let (cols, rows) = match window {
+        None => (0..ncols, 0..nrows),
+        Some((min, max)) => {
+            if !(min.is_finite() && max.is_finite()) || min.x >= max.x || min.y >= max.y {
+                return Err(DemImportError::WindowEmpty);
+            }
+            let i0 = ((min.x - origin.x) / cell).floor().clamp(0.0, ncols as f64) as usize;
+            let i1 = ((max.x - origin.x) / cell).ceil().clamp(0.0, ncols as f64) as usize;
+            let j0 = ((min.y - origin.y) / cell).floor().clamp(0.0, nrows as f64) as usize;
+            let j1 = ((max.y - origin.y) / cell).ceil().clamp(0.0, nrows as f64) as usize;
+            if i0 >= i1 || j0 >= j1 {
+                return Err(DemImportError::WindowEmpty);
+            }
+            (i0..i1, j0..j1)
+        }
+    };
+    // The tile width in decimation blocks. A tile smaller than one block is
+    // one block — the kept grid's own resolution is the floor, and a `tile`
+    // of 0 or a non-finite one is not a plan, it is a mistake in the
+    // caller's option.
+    if !(tile.is_finite() && tile > 0.0) {
+        return Err(DemImportError::UnsupportedCell {
+            detail: "a tile size is a positive number of metres",
+        });
+    }
+    let stride = stride.max(1);
+    let block = cell * stride as f64;
+    let step = ((tile / block).floor() as usize).max(1);
+
+    // One axis of the plan: split `range` into tiles of `step` blocks
+    // (`step * stride` cells), each extended one block into the neighbour
+    // that exists. The extension is a whole block, not a cell, for the
+    // reason the type docs state: the reads' accumulation blocks anchor at
+    // each window's own start, so only a block-aligned seam is averaged
+    // from the same source cells on both sides.
+    let axis = |range: std::ops::Range<usize>| {
+        let mut spans = Vec::new();
+        let mut start = range.start;
+        while start < range.end {
+            let end = (start + step * stride).min(range.end);
+            // The shared block: one full block past the split, clipped at
+            // the window's own edge — except when the split already IS the
+            // edge, where no neighbour exists to share with.
+            let shared = if end == range.end {
+                end
+            } else {
+                (end + stride).min(range.end)
+            };
+            spans.push((start, shared));
+            start = end;
+        }
+        spans
+    };
+
+    let west = origin.x + cols.start as f64 * cell;
+    let south = origin.y + rows.start as f64 * cell;
+    let mut plans = Vec::new();
+    for (j0, j1) in axis(rows.clone()) {
+        for (i0, i1) in axis(cols.clone()) {
+            plans.push(TilePlan {
+                window: (
+                    DVec2::new(
+                        west + (i0 - cols.start) as f64 * cell,
+                        south + (j0 - rows.start) as f64 * cell,
+                    ),
+                    DVec2::new(
+                        west + (i1 - cols.start) as f64 * cell,
+                        south + (j1 - rows.start) as f64 * cell,
+                    ),
+                ),
+            });
+        }
+    }
+    Ok(plans)
+}
+
+/// Import the DEM in `bytes` as **tiles** — [`import_dem`] once per window of
+/// [`plan_tiles`], so a municipality-scale grid lands as N abutting grids
+/// rather than one unimportable one (task `TOOL-149`).
+///
+/// The bytes are scanned once per tile: the reader is a streaming scan with
+/// no index, and the alternative — one scan holding N accumulation buffers —
+/// is the same complexity spent where the caller cannot see it. At the sizes
+/// this exists for (a 1 km² tile at 2 m is 250 k samples; forty of them is
+/// Stockholm), the re-scan is seconds of parse against hundreds of megabytes
+/// of grid that would not fit in memory any other way, which is the trade
+/// the brief records.
+///
+/// Every tile is read at the query's stride, so the seam rule holds by
+/// construction: adjacent tiles share one decimation block of source cells
+/// (see [`plan_tiles`]), both reads average it from the same samples, and
+/// identical sums over identical counts are bit-identical. The returned
+/// grids are in [`plan_tiles`]' order, and each carries its own header — the
+/// per-tile origin the `Site` element's heightfield lands at.
+pub fn import_dem_tiled(
+    bytes: &[u8],
+    query: &DemQuery,
+    tile: f64,
+) -> Result<Vec<DemGrid>, DemImportError> {
+    if query.stride == Some(0) {
+        return Err(DemImportError::ZeroStride);
+    }
+    // The header pass: the plan is computed from the file's declared
+    // numbers, never from kept samples. This read at `DemQuery::default()`
+    // is what the `F9d` flow already does to place its window; the per-tile
+    // reads below are the ones whose kept samples survive.
+    let header = import_dem(bytes, &DemQuery::default())?;
+    let plans = plan_tiles(
+        header.header().origin(),
+        header.header().cell_size(),
+        header.header().dimensions().0,
+        header.header().dimensions().1,
+        query.window,
+        tile,
+        query.stride.unwrap_or(1),
+    )?;
+    plans
+        .iter()
+        .map(|plan| {
+            import_dem(
+                bytes,
+                &DemQuery {
+                    window: Some(plan.window),
+                    stride: query.stride,
+                },
+            )
+        })
+        .collect()
+}
+
 /// What an import will cost in memory, estimated **before minting** from the
 /// file's declared header and the query — the arithmetic of
 /// [`plan_scan`], run without reading a sample (task `TOOL-144`).
@@ -1766,6 +1970,286 @@ mod tests {
                 },
             ),
             Err(DemImportError::ZeroStride)
+        );
+    }
+
+    // ── Tiling (TOOL-149) ───────────────────────────────────────────────
+
+    /// A synthetic grid builder: `cols × rows` at `cell` metres from
+    /// `origin`, each sample's elevation its own linear index — every cell
+    /// distinct, so a seam comparison that passes is never passing on two
+    /// cells that happen to agree.
+    fn synthetic_grid(cols: usize, rows: usize, origin: DVec2, cell: f64) -> String {
+        let mut text = format!(
+            "ncols {cols}\nnrows {rows}\nxllcorner {}\nyllcorner {}\ncellsize {cell}\n",
+            origin.x, origin.y
+        );
+        // The file is north row first: file row 0 is source row `rows - 1`.
+        for file_row in 0..rows {
+            let j = rows - 1 - file_row;
+            for i in 0..cols {
+                text.push_str(&format!("{} ", (j * cols + i) as f64));
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn the_plan_partitions_the_window_and_shares_edge_blocks() {
+        // A 10 × 10 grid at 1 m, tiled at 4 m: 3 × 3 tiles (4 + 4 + 2
+        // cells). The brief's seam rule, read off the plan itself.
+        let plans = plan_tiles(DVec2::ZERO, 1.0, 10, 10, None, 4.0, 1).expect("a valid plan");
+        assert_eq!(plans.len(), 9, "3 × 3 tiles, south-west first");
+        // South-west tile: cells 0..4 in each axis, shared one cell past.
+        assert_eq!(
+            plans[0].window,
+            (DVec2::new(0.0, 0.0), DVec2::new(5.0, 5.0))
+        );
+        // Its eastern neighbour starts where the first tile's split was —
+        // cell 4 is in BOTH windows, which is the whole rule.
+        assert_eq!(
+            plans[1].window,
+            (DVec2::new(4.0, 0.0), DVec2::new(9.0, 5.0))
+        );
+        // The easternmost tile is not extended past the window: no
+        // neighbour lives there to share with.
+        assert_eq!(
+            plans[2].window,
+            (DVec2::new(8.0, 0.0), DVec2::new(10.0, 5.0))
+        );
+        // North row of tiles starts at the first row's split.
+        assert_eq!(
+            plans[3].window,
+            (DVec2::new(0.0, 4.0), DVec2::new(5.0, 9.0))
+        );
+    }
+
+    #[test]
+    fn the_plan_aligns_seams_to_the_decimation() {
+        // The property the seam identity stands on at stride > 1: every
+        // split lands on a whole multiple of the stride from the window's
+        // start, so both reads' accumulation blocks cover the same source
+        // cells. 10 × 10 at stride 2, tiled at 5 m: blocks are 2 m, so a
+        // 5 m tile is 2 blocks = 4 cells, and the shared extension is a
+        // whole 2-cell block.
+        let plans = plan_tiles(DVec2::ZERO, 1.0, 10, 10, None, 5.0, 2).expect("a valid plan");
+        // 10 cells ÷ 4-cell tiles = 3 tiles an axis (4 + 4 + 2).
+        assert_eq!(plans.len(), 9);
+        assert_eq!(
+            plans[0].window,
+            (DVec2::new(0.0, 0.0), DVec2::new(6.0, 6.0)),
+            "4 cells of tile plus the 2-cell shared block"
+        );
+        assert_eq!(
+            plans[1].window,
+            (DVec2::new(4.0, 0.0), DVec2::new(10.0, 6.0)),
+            "the seam block [4, 6) is in BOTH windows, block-aligned"
+        );
+    }
+
+    #[test]
+    fn the_plan_tiles_a_window_not_the_grid_and_a_miss_refuses() {
+        // The window's kept cells are what partitions: a window inset one
+        // cell from a 10 × 10 grid keeps 8 × 8, and tiles at 4 m split
+        // 2 × 2 from the window's own corner.
+        let plans = plan_tiles(
+            DVec2::ZERO,
+            1.0,
+            10,
+            10,
+            Some((DVec2::new(1.0, 1.0), DVec2::new(9.0, 9.0))),
+            4.0,
+            1,
+        )
+        .expect("a valid plan");
+        assert_eq!(plans.len(), 4);
+        assert_eq!(
+            plans[0].window,
+            (DVec2::new(1.0, 1.0), DVec2::new(6.0, 6.0))
+        );
+        // A window missing the grid refuses exactly as the single read
+        // does — the tiled import is not a second opinion on emptiness.
+        assert_eq!(
+            plan_tiles(
+                DVec2::ZERO,
+                1.0,
+                10,
+                10,
+                Some((DVec2::new(100.0, 100.0), DVec2::new(200.0, 200.0))),
+                4.0,
+                1,
+            ),
+            Err(DemImportError::WindowEmpty)
+        );
+    }
+
+    #[test]
+    fn a_tile_smaller_than_one_block_is_one_block_and_a_bad_size_refuses() {
+        let plans = plan_tiles(DVec2::ZERO, 2.0, 4, 4, None, 0.5, 1).expect("clamped to one cell");
+        assert_eq!(plans.len(), 16, "every cell its own tile");
+        // At stride 2 the floor is one 4 m block: a 3 m tile still splits
+        // a 4 × 4 grid 2 × 2.
+        let plans = plan_tiles(DVec2::ZERO, 2.0, 4, 4, None, 3.0, 2).expect("one block minimum");
+        assert_eq!(plans.len(), 4);
+        assert!(matches!(
+            plan_tiles(DVec2::ZERO, 2.0, 4, 4, None, 0.0, 1),
+            Err(DemImportError::UnsupportedCell { .. })
+        ));
+        assert!(matches!(
+            plan_tiles(DVec2::ZERO, 2.0, 4, 4, None, f64::NAN, 1),
+            Err(DemImportError::UnsupportedCell { .. })
+        ));
+    }
+
+    #[test]
+    fn the_tiled_read_covers_the_window_exactly() {
+        // The brief's first host test: the union of the tiles' kept cells
+        // is the whole-grid read's kept cells — none lost, none invented,
+        // and the only duplicates are the shared seam cells.
+        let text = synthetic_grid(10, 10, DVec2::ZERO, 1.0);
+        let whole = import_dem(text.as_bytes(), &DemQuery::default()).expect("the whole read");
+        let tiles =
+            import_dem_tiled(text.as_bytes(), &DemQuery::default(), 4.0).expect("the tiled read");
+        assert_eq!(tiles.len(), 9);
+        // Sum of kept cells = the whole grid's cells + one extra row or
+        // column per interior seam: 10·10 + (2 seams × 10 rows) +
+        // (2 seams × 10 cols) + (4 seam corners) is the cell-count form;
+        // the extent form below is the one the user sees.
+        let kept: usize = tiles
+            .iter()
+            .map(|t| {
+                let (c, r) = t.dimensions();
+                c * r
+            })
+            .sum();
+        let seams_x = 2usize;
+        let seams_y = 2usize;
+        assert_eq!(
+            kept,
+            100 + seams_x * 10 + seams_y * 10 + seams_x * seams_y,
+            "the whole grid plus exactly the shared seam cells"
+        );
+        // The union of tile extents is the whole read's extent.
+        let sw = whole.header().origin();
+        let ne = whole.header().extent_ne();
+        let min = tiles
+            .iter()
+            .fold(DVec2::INFINITY, |a, t| a.min(t.header().origin()));
+        let max = tiles
+            .iter()
+            .fold(DVec2::NEG_INFINITY, |a, t| a.max(t.header().extent_ne()));
+        assert_eq!(min, sw);
+        assert_eq!(max, ne);
+    }
+
+    #[test]
+    fn seam_elevations_are_bit_identical_across_two_tiles() {
+        // The brief's second host test — the correctness question TOOL-129's
+        // session log left open, answered here: adjacent tiles meet along a
+        // shared decimation block, and because both sides average the same
+        // source cells the kept elevations agree BIT FOR BIT, at full
+        // resolution and under decimation alike.
+        let text = synthetic_grid(10, 10, DVec2::ZERO, 1.0);
+        for stride in [None, Some(2)] {
+            let query = DemQuery {
+                window: None,
+                stride,
+            };
+            let tiles = import_dem_tiled(text.as_bytes(), &query, 4.0).expect("tiles");
+            // West and middle tiles of the south row: the west tile's east
+            // kept column is the middle tile's west kept column.
+            let (west, middle) = (&tiles[0], &tiles[1]);
+            let (wc, wr) = west.dimensions();
+            let (_, mr) = middle.dimensions();
+            assert_eq!(wr, mr, "same stride, same row count");
+            for j in 0..wr {
+                assert_eq!(
+                    west.elevation(wc - 1, j),
+                    middle.elevation(0, j),
+                    "seam row {j} at stride {stride:?} must be bit-identical"
+                );
+            }
+            // And at full resolution the seam elevation is the SOURCE
+            // sample, not an interpolation: the seam at source column 4 is
+            // the grid's own (j · 10 + 4).
+            if stride.is_none() {
+                for j in 0..wr {
+                    assert_eq!(west.elevation(wc - 1, j), Some((j * 10 + 4) as f64));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tiled_import_and_a_single_import_draw_the_same_ground() {
+        // The brief's third host test, stated as the surface the two routes
+        // would draw: the tiles' combined extent is the single window's,
+        // and every sample the single read keeps appears, identical, in
+        // exactly one tile's interior (the seams are shared edges, where
+        // the two tiles that meet hold the same value by construction).
+        //
+        // 9 × 5 cells at 2 m, the window the grid's own span, tiles at
+        // 8 m = 4 cells: the plan splits at cells 0, 4, 8 in x and 0, 4 in
+        // y — 3 × 2 tiles (widths 4, 4, 1 and depths 4, 1, each shared one
+        // cell into the neighbour that exists).
+        let text = synthetic_grid(9, 5, DVec2::new(100.0, 200.0), 2.0);
+        let window = Some((DVec2::new(100.0, 200.0), DVec2::new(118.0, 210.0)));
+        let query = DemQuery {
+            window,
+            stride: None,
+        };
+        let single = import_dem(text.as_bytes(), &query).expect("the single-window read");
+        let tiles = import_dem_tiled(text.as_bytes(), &query, 8.0).expect("the tiled read");
+        assert_eq!(tiles.len(), 6, "3 × 2 tiles from the 4-cell split");
+        // The combined easting span equals the single window's, exactly —
+        // the drawn ground's X extent does not depend on the route.
+        let span_tiles = tiles[2].header().extent_ne().x - tiles[0].header().origin().x;
+        let span_single = single.header().extent_ne().x - single.header().origin().x;
+        assert_eq!(span_tiles, span_single);
+        // Every kept sample of the single read appears identically in the
+        // tile whose interior holds it: tile (tx, ty) starts at source cell
+        // (4·tx, 4·ty), and the seam column between two tiles is held by
+        // both, identically (the seam test above is that claim's own).
+        for ty in 0..2 {
+            for tx in 0..3 {
+                let tile = &tiles[ty * 3 + tx];
+                let (tc, tr) = tile.dimensions();
+                for j in 0..tr {
+                    for i in 0..tc {
+                        let at = tile.elevation(i, j);
+                        let whole = single.elevation(4 * tx + i, 4 * ty + j);
+                        assert_eq!(
+                            at, whole,
+                            "tile ({tx}, {ty}) cell ({i}, {j}) disagrees with the single read"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_size_estimator_sums_a_tiled_imports_tiles() {
+        // TOOL-144's D12 note, exercised against the real tiles: the summed
+        // estimate over the per-tile kept shapes is what the warning judges,
+        // and it equals the single-window estimate plus the shared seams —
+        // the honest number for what the import puts in memory.
+        let text = synthetic_grid(10, 10, DVec2::ZERO, 1.0);
+        let tiles =
+            import_dem_tiled(text.as_bytes(), &DemQuery::default(), 4.0).expect("the tiled read");
+        let shapes: Vec<(usize, usize)> = tiles.iter().map(|t| t.dimensions()).collect();
+        let summed = DemGrid::estimate_windows_bytes(&shapes);
+        let single = import_dem(text.as_bytes(), &DemQuery::default())
+            .expect("the single read")
+            .estimate_grid_bytes();
+        assert!(
+            summed.grid_bytes > single.grid_bytes,
+            "the seams cost something, and the estimate says so"
+        );
+        assert_eq!(
+            summed.grid_bytes - single.grid_bytes,
+            (2 * 10 + 2 * 10 + 4) * 8
         );
     }
 

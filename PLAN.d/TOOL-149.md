@@ -1,4 +1,4 @@
-### TOOL-149 -- Tiled terrain import: split a large DEM window into per-tile Site elements (one heightfield each) sharing one georef, so LOD (TOOL-146) and culling (TOOL-148) act per tile and the undo ring prices one tile per snapshot -- the municipality-scale answer Gap F deferred until LOD and culling exist to exploit it
+### TOOL-149 -- Tiled terrain import: split a large DEM window into per-tile Site elements (one heightfield each) sharing one georef, so LOD (TOOL-146) and culling (TOOL-148) act per tile and the undo ring prices one tile per snapshot -- the municipality-scale answer Gap F deferred until LOD and culling exist to exploit it ... done 2026-08-15
 
 Filed by eval on 2026-08-13 via `task.sh file` (TOOL-98), last row of the
 terrain-performance chain. This is the evaluation's Gap F, filed now

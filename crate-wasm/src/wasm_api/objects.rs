@@ -99,7 +99,9 @@ use aurora::model::{
     CrsResolution, DatumResolution, Document, Element, ElementClass, ElementId, LevelId,
     MapConversion, ProjectedCrs, VerticalDatum,
 };
-use aurora::persist::{import_dem_with_prj, DemImportError, DemQuery, NodataFill};
+use aurora::persist::{
+    import_dem_tiled, import_dem_with_prj, DemGrid, DemImportError, DemQuery, NodataFill,
+};
 
 use super::app::{App, Aurora};
 use super::set_value;
@@ -316,13 +318,24 @@ const TERRAIN_SUMMARY_TS: &str = r#"
  */
 export interface TerrainSummary {
     /**
-     * The `Site` element minted, so the chrome can name it, select it or
-     * point a later call at it. Opaque — see `ObjectHandle`.
+     * The first `Site` element minted, so the chrome can name it, select it
+     * or point a later call at it. Opaque — see `ObjectHandle`. A tiled
+     * import (`tiles > 1`) mints one element per tile; the object panel
+     * lists them all, and this handle names the first.
      */
     readonly id: ObjectHandle;
-    /** Kept sample columns of the grid that arrived. */
+    /**
+     * How many tiles the import split into (`TOOL-149`). `1` for the
+     * ordinary single-window import.
+     */
+    readonly tiles: number;
+    /**
+     * Kept sample columns of the grids that arrived — summed across tiles
+     * (`TOOL-144`'s window-list rule: the record speaks of the terrain's
+     * total extent, not a list of tile sizes).
+     */
     readonly cols: number;
-    /** Kept sample rows. */
+    /** Kept sample rows, summed across tiles. */
     readonly rows: number;
     /**
      * Kept cell size in metres — after decimation, so the record says what
@@ -427,6 +440,7 @@ impl TerrainSummary {
     fn from_outcome(id: ObjectHandle, outcome: &TerrainOutcome) -> Self {
         let summary = js_sys::Object::new();
         set_value(&summary, "id", &id);
+        set_u32(&summary, "tiles", saturating_u32(outcome.tiles));
         set_u32(&summary, "cols", saturating_u32(outcome.kept.0));
         set_u32(&summary, "rows", saturating_u32(outcome.kept.1));
         set_value(&summary, "cellSize", &JsValue::from_f64(outcome.kept.2));
@@ -652,6 +666,12 @@ pub(super) struct TerrainImport {
     pub window: Option<(glam::DVec2, glam::DVec2)>,
     /// The decimation stride. `None` is full resolution.
     pub stride: Option<usize>,
+    /// The tile size in metres (`Tile=2000`): `Some` splits the window into
+    /// per-tile Site elements sharing the document's one georef, so LOD and
+    /// culling act per tile and an undo snapshot prices one tile at a time
+    /// (task `TOOL-149`). `None` is the single-window import — the default,
+    /// and the only path today a caller who never names the option takes.
+    pub tile_size: Option<f64>,
     /// The source's vertical datum, as declared by the user (`Datum=RH2000`)
     /// — an `.asc` carries none, so the file never answers this itself.
     /// `None` leaves the resolution to the document's own declaration.
@@ -671,15 +691,23 @@ pub(super) struct TerrainImport {
 }
 
 /// What [`import_terrain_core`] established and the caller still needs: the
-/// minted solid, and every fact the import record is built from.
+/// minted solids, and every fact the import record is built from.
 pub(super) struct TerrainOutcome {
-    /// The solid the `Site` element carries — the caller finds the drawn
-    /// object from it after adoption.
-    pub solid: SolidId,
-    /// Kept grid shape, `(cols, rows)`, and cell size after decimation.
+    /// The solids the `Site` elements carry, in tile order (one for the
+    /// single-window path) — the caller finds the drawn objects from them
+    /// after adoption.
+    pub solids: Vec<SolidId>,
+    /// Kept grid shape, `(cols, rows)`, and cell size after decimation —
+    /// summed per axis over the tiles (`TOOL-144`'s window-list rule: the
+    /// record speaks of the terrain's total extent, not a list of tile
+    /// sizes). The cell size is every tile's, which is one number because
+    /// every tile reads at the same stride.
     pub kept: (usize, usize, f64),
-    /// The fill applied: `(cells, elevation)`, or `None` when the grid had
-    /// no holes.
+    /// How many tiles the window split into — 1 for the single-window
+    /// path, so a record that never names it is never wrong about it.
+    pub tiles: usize,
+    /// The fill applied: `(cells, elevation)`, summed over the tiles, or
+    /// `None` when no tile had holes.
     pub filled: Option<(usize, f64)>,
     /// The datum the import proceeded under — the user's declaration, else
     /// the document's — or `None` when neither side said, which the record
@@ -687,13 +715,14 @@ pub(super) struct TerrainOutcome {
     pub datum: Option<String>,
     /// Metres added to each source height by the datum decision.
     pub datum_offset: f64,
-    /// The base the solid sealed at, in model heights.
+    /// The base the solids sealed at, in model heights.
     pub base: f64,
     /// The map window the terrain occupies: `[x0, y0, x1, y1]` in the grid's
-    /// own easting/northing.
+    /// own easting/northing — the tiles' union, which is the single-window
+    /// read's own extent when there is one tile.
     pub window: [f64; 4],
     /// The size policy's warning (`TOOL-144`): `Some(sentence)` when the
-    /// kept grid's estimated bytes pass
+    /// kept grids' estimated bytes pass
     /// [`SIZE_WARNING_THRESHOLD_BYTES`](aurora::persist::SIZE_WARNING_THRESHOLD_BYTES),
     /// naming the estimate, the threshold and the stride that lands under
     /// it. `None` under the threshold. The import succeeded either way —
@@ -741,25 +770,55 @@ pub(super) fn import_terrain_core(
     bytes: &[u8],
     import: &TerrainImport,
 ) -> Result<TerrainOutcome, TerrainRefusal> {
-    // 1. F9b's reader: the bytes become a grid, windowed and decimated
-    //    during the scan so the full county never exists in memory. The
-    //    `.prj` sidecar rides in when the caller has one — the CRS hint the
-    //    grid format itself never carries (TOOL-143).
+    // 1. F9b's reader: the bytes become grids, windowed and decimated
+    //    during the scan so the full county never exists in memory. TOOL-149's
+    //    tiled import reads one grid per tile — adjacent tiles share their
+    //    edge decimation block, so the seam elevations are bit-identical by
+    //    construction — and the single-window path is the one-tile list, so
+    //    everything below loops and the two doors cannot drift. The `.prj`
+    //    sidecar's CRS hint (TOOL-143) is a fact about the file, so it is
+    //    lifted once, beside the reads, and the guard below applies it to
+    //    the import as a whole.
     let query = DemQuery {
         window: import.window,
         stride: import.stride,
     };
-    let grid = import_dem_with_prj(bytes, import.prj.as_deref(), &query)
-        .map_err(|error: DemImportError| error.to_string())?;
+    let (grids, crs_hint): (Vec<DemGrid>, Option<String>) = match import.tile_size {
+        Some(tile) => {
+            let grids = import_dem_tiled(bytes, &query, tile)
+                .map_err(|error: DemImportError| error.to_string())?;
+            let hint = match import.prj.as_deref() {
+                Some(prj) => import_dem_with_prj(bytes, Some(prj), &DemQuery::default())
+                    .map_err(|error: DemImportError| error.to_string())?
+                    .header()
+                    .crs_hint()
+                    .map(str::to_owned),
+                None => None,
+            };
+            (grids, hint)
+        }
+        None => {
+            let grid = import_dem_with_prj(bytes, import.prj.as_deref(), &query)
+                .map_err(|error: DemImportError| error.to_string())?;
+            let hint = grid.header().crs_hint().map(str::to_owned);
+            (vec![grid], hint)
+        }
+    };
 
-    // 2. TOOL-140's origin policy: the georef's position when there is one,
-    //    the window's own corner when there is not, and a typed refusal when
-    //    the placed window leaves the D8 band.
+    // 2. TOOL-140's origin policy, per tile: the georef's position when
+    //    there is one, each tile re-anchored to its own corner when there is
+    //    not, and a typed refusal when any placed tile leaves the D8 band.
+    //    One policy over the tiles, exactly as the type's own D12 note
+    //    states: a county of tiles refuses only at the band's edge.
     let georef = document.georef();
     let document_origin = georef.map(|map| glam::DVec2::new(map.eastings(), map.northings()));
-    let model_origin = grid
-        .resolve_model_origin(document_origin)
-        .map_err(|error: DemImportError| error.to_string())?;
+    let mut model_origins = Vec::with_capacity(grids.len());
+    for grid in &grids {
+        model_origins.push(
+            grid.resolve_model_origin(document_origin)
+                .map_err(|error: DemImportError| error.to_string())?,
+        );
+    }
 
     // 3. TOOL-143's CRS rule, F9c's twin in the horizontal: the file's
     //    sidecar declaration against the document's target CRS. A mismatch
@@ -768,7 +827,6 @@ pub(super) fn import_terrain_core(
     //    guard exists to forbid. No georef is no authority at all, as for
     //    the datum rule: the import proceeds with nothing to compare, and
     //    the record states the file's declaration as a fact, not a match.
-    let crs_hint = grid.header().crs_hint().map(str::to_owned);
     let source_crs = crs_hint.as_deref().map(ProjectedCrs::named);
     let crs = match georef {
         Some(map) => {
@@ -811,30 +869,43 @@ pub(super) fn import_terrain_core(
         })
         .map(str::to_owned);
 
-    // The kept facts, read before the grid is moved into the heightfield:
-    // the record reports what the terrain *is*, and a window that clipped
-    // the grid reports the grid's own extent, never the requested bbox.
-    let kept = {
+    // The kept facts, read before the grids move into the heightfields: the
+    // record reports what the terrain *is* — the summed kept samples per
+    // axis (TOOL-144's window-list rule), the tiles' union window, the
+    // holes over all tiles, and the lowest measured elevation anywhere in
+    // the import, which the base and the `LowestMeasured` fill both read.
+    let tiles = grids.len();
+    let cell = grids[0].header().cell_size();
+    let mut kept = (0usize, 0usize, cell);
+    let (mut sw, mut ne) = (glam::DVec2::INFINITY, glam::DVec2::NEG_INFINITY);
+    let mut holes = 0usize;
+    let mut lowest: Option<f64> = None;
+    let mut shapes = Vec::with_capacity(tiles);
+    for grid in &grids {
         let header = grid.header();
-        (
-            header.dimensions().0,
-            header.dimensions().1,
-            header.cell_size(),
-        )
-    };
-    let sw = grid.header().origin();
-    let ne = grid.header().extent_ne();
+        kept.0 = kept.0.saturating_add(header.dimensions().0);
+        kept.1 = kept.1.saturating_add(header.dimensions().1);
+        shapes.push(header.dimensions());
+        sw = sw.min(header.origin());
+        ne = ne.max(header.extent_ne());
+        holes += grid.nodata_count();
+        let tile_lowest = grid.elevations().iter().flatten().copied().reduce(f64::min);
+        lowest = match (lowest, tile_lowest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
     let window = [sw.x, sw.y, ne.x, ne.y];
-    let holes = grid.nodata_count();
-    let lowest = grid.elevations().iter().flatten().copied().reduce(f64::min);
 
-    // TOOL-144's size policy: the estimate comes off the grid just read,
-    // before it moves into the heightfield. The warning is composed here —
-    // the one place the estimate, the threshold and the suggested stride
-    // are all in hand — and crosses as the record's own sentence; the
-    // import proceeds regardless, which is the policy's whole point.
+    // TOOL-144's size policy, over the whole import as its D12 note
+    // records: the estimate sums the tiles, so the threshold stays one
+    // number over the import rather than being re-litigated per tile. The
+    // warning is composed here — the one place the estimate, the threshold
+    // and the suggested stride are all in hand — and crosses as the
+    // record's own sentence; the import proceeds regardless, which is the
+    // policy's whole point.
     let size_warning = {
-        let estimate = grid.estimate_grid_bytes();
+        let estimate = DemGrid::estimate_windows_bytes(&shapes);
         estimate.stride_to_fit.map(|n| {
             format!(
                 "this terrain is ~{} of grid, past the {} size policy; \
@@ -853,23 +924,7 @@ pub(super) fn import_terrain_core(
         NodataFill::Constant(v) => Some(v),
         NodataFill::LowestMeasured => lowest,
     };
-    let surface = grid
-        .into_heightfield(model_origin, fill)
-        .map_err(|error: DemImportError| error.to_string())?;
 
-    // 6. TOOL-137's builder over F9a's surface. The boundary is the grid's
-    //    own parameter box, so every corner sits on a measured sample and
-    //    every chord runs along the interpolant's own rows. The cell size is
-    //    `kept`'s, read above from the same header.
-    let (cols, rows) = surface.dimensions();
-    let width = (cols - 1) as f64 * kept.2;
-    let depth = (rows - 1) as f64 * kept.2;
-    let boundary = [
-        glam::DVec2::new(0.0, 0.0),
-        glam::DVec2::new(width, 0.0),
-        glam::DVec2::new(width, depth),
-        glam::DVec2::new(0.0, depth),
-    ];
     // Heights become model heights here: the datum offset is F9c's, and the
     // orthogonal height is where the georef puts the model origin — an
     // ungeoreferenced document has neither, so the source heights stand.
@@ -878,46 +933,55 @@ pub(super) fn import_terrain_core(
         Some(base) => base + z_shift,
         None => lowest.unwrap_or(0.0) + z_shift - 1.0,
     };
-    let feature = features.issue();
-    let solid = build_terrain_solid(
-        topology,
-        &shift_heightfield(surface, z_shift),
-        &boundary,
-        Some(base),
-        feature,
-        &tol,
-    )
-    .map_err(|error| error.to_string())?;
 
-    // The gate every solid passes, `add_solid`'s rule: a defective B-rep is
-    // removed again rather than drawn, and the refusal names the count.
-    let defects = validate_solid(topology, solid, &tol);
-    if !defects.is_empty() {
-        topology.remove_solid(solid);
-        return Err(format!(
-            "the terrain solid did not validate ({} defect(s)); nothing was imported",
-            defects.len()
-        ));
+    // 6. Per tile: F9a's surface, TOOL-137's builder, the validation gate,
+    //    and the `Site` element (authored, D88; levelled like any minted
+    //    element; the D49 placement rule applied to the shared base). Every
+    //    refusal above lands before a solid exists; a tile whose solid
+    //    fails the gate is removed, as are the tiles already built — the
+    //    document is only ever written with a complete import, which is the
+    //    single-window path's own refusal contract widened to the loop.
+    let level = level_below(document, base);
+    let placement = placement_on(document, level);
+    let mut solids = Vec::with_capacity(tiles);
+    for (grid, model_origin) in grids.into_iter().zip(model_origins) {
+        let solid = match build_tile_solid(
+            topology,
+            features,
+            &tol,
+            grid,
+            model_origin,
+            fill,
+            z_shift,
+            base,
+        ) {
+            Ok(solid) => solid,
+            Err(refusal) => {
+                for &built in &solids {
+                    topology.remove_solid(built);
+                }
+                return Err(refusal);
+            }
+        };
+        solids.push(solid);
+        // The element: `Site`, one per tile, so LOD (TOOL-146) and culling
+        // (TOOL-148) act per tile and an undo snapshot prices one tile.
+        let element = document.add_element(ElementClass::Site);
+        document.assign_level(element, level);
+        let wired = document.element_mut(element).is_some_and(|element| {
+            element.set_placement(placement);
+            element.set_solid(Some(solid)).is_ok()
+        });
+        debug_assert!(
+            wired,
+            "add_element just issued this id and mints an Authored element"
+        );
     }
 
-    // 7. The element: `Site`, authored (D88), levelled like any minted
-    //    element, its placement the D49 rule applied to the terrain's base.
-    let element = document.add_element(ElementClass::Site);
-    let level = level_below(document, base);
-    document.assign_level(element, level);
-    let placement = placement_on(document, level);
-    let wired = document.element_mut(element).is_some_and(|element| {
-        element.set_placement(placement);
-        element.set_solid(Some(solid)).is_ok()
-    });
-    debug_assert!(
-        wired,
-        "add_element just issued this id and mints an Authored element"
-    );
-
     Ok(TerrainOutcome {
-        solid,
+        solids,
         kept,
+        tiles,
         filled: match (holes, fill_elevation) {
             (0, _) => None,
             (cells, Some(elevation)) => Some((cells, elevation)),
@@ -935,6 +999,63 @@ pub(super) fn import_terrain_core(
         size_warning,
         crs,
     })
+}
+
+/// Build one tile's terrain solid: the grid's surface at its own model
+/// origin, TOOL-137's builder over the grid's parameter box, and the
+/// `validate_solid` gate every minted solid passes.
+///
+/// Free-standing out of [`import_terrain_core`]'s loop so the per-tile work
+/// reads as one numbered step of the single-window path it was factored
+/// from — the two doors cannot drift because there is one function. A solid
+/// that fails the gate is removed here, before the caller's loop learns of
+/// it, which is `add_solid`'s own rule.
+#[allow(clippy::too_many_arguments)]
+fn build_tile_solid(
+    topology: &mut Topology,
+    features: &mut FeatureSeq,
+    tol: &Tolerance,
+    grid: DemGrid,
+    model_origin: glam::DVec2,
+    fill: NodataFill,
+    z_shift: f64,
+    base: f64,
+) -> Result<SolidId, TerrainRefusal> {
+    let surface = grid
+        .into_heightfield(model_origin, fill)
+        .map_err(|error: DemImportError| error.to_string())?;
+    // The boundary is the grid's own parameter box, so every corner sits on
+    // a measured sample and every chord runs along the interpolant's own
+    // rows — the single-window path's rule, per tile.
+    let (dx, dy) = surface.spacing();
+    let (cols, rows) = surface.dimensions();
+    let width = (cols - 1) as f64 * dx;
+    let depth = (rows - 1) as f64 * dy;
+    let boundary = [
+        glam::DVec2::new(0.0, 0.0),
+        glam::DVec2::new(width, 0.0),
+        glam::DVec2::new(width, depth),
+        glam::DVec2::new(0.0, depth),
+    ];
+    let feature = features.issue();
+    let solid = build_terrain_solid(
+        topology,
+        &shift_heightfield(surface, z_shift),
+        &boundary,
+        Some(base),
+        feature,
+        tol,
+    )
+    .map_err(|error| error.to_string())?;
+    let defects = validate_solid(topology, solid, tol);
+    if !defects.is_empty() {
+        topology.remove_solid(solid);
+        return Err(format!(
+            "a terrain tile did not validate ({} defect(s)); nothing was imported",
+            defects.len()
+        ));
+    }
+    Ok(solid)
 }
 
 /// `cols × rows` decimated by `n`, in `Vec<f64>` bytes — the number the size
@@ -1090,15 +1211,24 @@ impl App {
         )?;
         self.history.push(&self.state);
         self.adopt_document_solids();
-        let object = self
-            .solids
-            .iter()
-            .find(|entry| entry.solid == outcome.solid)
-            .and_then(|entry| entry.object)
-            .ok_or_else(|| {
-                "the terrain validated but did not tessellate; nothing is drawn".to_owned()
-            })?;
-        let summary = TerrainSummary::new(object.into(), &outcome);
+        // Every tile must have tessellated and drawn — one missing object is
+        // the same refusal the single-window path names, because a seam the
+        // user can see into is worse than no import. The record's handle is
+        // the first tile's, which the doc comment on `TerrainSummary.id`
+        // states; the panel lists every tile regardless.
+        let mut objects = Vec::with_capacity(outcome.solids.len());
+        for &solid in &outcome.solids {
+            let object = self
+                .solids
+                .iter()
+                .find(|entry| entry.solid == solid)
+                .and_then(|entry| entry.object)
+                .ok_or_else(|| {
+                    "a terrain tile validated but did not tessellate; nothing is drawn".to_owned()
+                })?;
+            objects.push(object);
+        }
+        let summary = TerrainSummary::new(objects[0].into(), &outcome);
         Ok((summary, outcome))
     }
 

@@ -1,0 +1,5 @@
+owner: pulsar.20260815-102755-fc6
+finished: 2026-08-15T10:43:32Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: PLAN.citations leg fails on PLAN.d/TOOL-254,256,257 line-number cites — pre-existing, filed by ideas pass c51e96a, owned by live claims (umbra/zenith/twilight); not files I own, not my break

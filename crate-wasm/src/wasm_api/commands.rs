@@ -295,8 +295,12 @@ fn terrain_report(outcome: &TerrainOutcome) -> String {
         Some(warning) => format!(" — {warning}"),
         None => String::new(),
     };
+    let tiled = match outcome.tiles {
+        1 => String::new(),
+        n => format!(" in {n} tiles"),
+    };
     format!(
-        "terrain imported: {} × {} samples at {:.3} m, {datum}{crs}{filled}, base {:.3} m{size}",
+        "terrain imported{tiled}: {} × {} samples at {:.3} m, {datum}{crs}{filled}, base {:.3} m{size}",
         outcome.kept.0, outcome.kept.1, outcome.kept.2, outcome.base
     )
 }
@@ -457,6 +461,13 @@ const FILL: &str = "Fill";
 /// `Stride=5` keeping one averaged sample per 5 × 5 block. Unset is full
 /// resolution.
 const STRIDE: &str = "Stride";
+
+/// `ImportTerrain`'s tile option (`TOOL-149`): the tile size in metres,
+/// `Tile=2000` splitting the window into per-tile `Site` elements that
+/// share the document's one georef — LOD and culling act per tile, and an
+/// undo snapshot prices one tile at a time. Unset is the single-window
+/// import.
+const TILE: &str = "Tile";
 
 /// `ImportTerrain`'s window option (`F9d`): the map bbox to import,
 /// `Window=658000,6582000,658400,658400` as the file's own easting/northing —
@@ -2219,6 +2230,21 @@ impl App {
             Some(None) => None,
             None => None,
         };
+        let tile_size = match self.session.option(TILE) {
+            Some(Some(typed)) => {
+                let typed = typed.trim();
+                let magnitude: f64 = typed
+                    .parse()
+                    .map_err(|_| format!("{TILE}= expects a number of metres, got `{typed}`"))?;
+                let metres = unit.convert_to_metres(magnitude, 1);
+                if !(metres.is_finite() && metres > 0.0) {
+                    return Err(format!("{TILE}= expects a positive number of metres"));
+                }
+                Some(metres)
+            }
+            Some(None) => None,
+            None => None,
+        };
         let fill = match self.session.option(FILL) {
             Some(Some(typed)) => {
                 let typed = typed.trim();
@@ -2262,6 +2288,7 @@ impl App {
         Ok(TerrainImport {
             window,
             stride,
+            tile_size,
             datum,
             base,
             fill,
