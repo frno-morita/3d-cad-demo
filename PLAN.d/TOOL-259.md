@@ -1,4 +1,4 @@
-### TOOL-259 -- PLAN.d/TOOL-254.md+TOOL-256.md: convert 3 residual D24-frozen line-number citations (georef.rs:191-198, objects.rs:771-785, task.sh:4566) to file#anchor or file-only form -- solstice-pass briefs filed 2026-08-15 with the frozen shape, red on the integration tip (IDEA-256's family, new filings after its TOOL-205..211 correction); every session's done citations leg fails on them until converted
+### TOOL-259 -- PLAN.d/TOOL-254.md+TOOL-256.md: convert 3 residual D24-frozen line-number citations (georef.rs:191-198, objects.rs:771-785, task.sh:4566) to file#anchor or file-only form -- solstice-pass briefs filed 2026-08-15 with the frozen shape, red on the integration tip (IDEA-256's family, new filings after its TOOL-205..211 correction); every session's done citations leg fails on them until converted ... done 2026-08-15
 
 Filed by solarwind.20260815-103254-5c4 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
