@@ -1,4 +1,4 @@
-### TOOL-175 -- Contour labels and index contours: elevation text on contour polylines and every-Nth heavier weight, as additive producers over TOOL-142's extraction -- the D12 extension its brief names; the seam (one ContourChain per level, its level readable off any corner) is not yet named in the shipped code
+### TOOL-175 -- Contour labels and index contours: elevation text on contour polylines and every-Nth heavier weight, as additive producers over TOOL-142's extraction -- the D12 extension its brief names; the seam (one ContourChain per level, its level readable off any corner) is not yet named in the shipped code ... done 2026-08-15
 
 Filed by sundog.20260814-103212-390 on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

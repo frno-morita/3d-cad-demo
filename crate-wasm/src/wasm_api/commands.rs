@@ -495,6 +495,12 @@ const CONTOUR: &str = "Contour";
 /// the whole family to …, 2, 7, 12, …
 const CONTOUR_BASE: &str = "Base";
 
+/// `Contour`'s index option (`TOOL-175`): every Nth level's chains are marked
+/// index and drawn heavier, so a 5-interval contour set reads like a
+/// Rhino/AutoCAD topo — light intermediates, heavy index. Unset is `Index=5`;
+/// `Index=0` switches the marking off (every chain intermediate).
+const CONTOUR_INDEX: &str = "Index";
+
 /// The section command (`TOOL-152`): store a section cut against the
 /// document, on a named frame the document already holds.
 ///
@@ -631,10 +637,13 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
             .option(STRIDE)
             .option(WINDOW),
         // `TOOL-142`. No alias: `Co` resolves it by unique prefix, and `c` is
-        // `Circle`'s exact alias and stays one (D12). One option: the base
+        // `Circle`'s exact alias and stays one (D12). Two options: the base
         // elevation the levels anchor to (`Base=`), in the display unit like
-        // any typed length.
-        CommandSpec::new(CONTOUR).option(CONTOUR_BASE),
+        // any typed length, and since `TOOL-175` the index interval (`Index=`),
+        // a count — every Nth level drawn heavier.
+        CommandSpec::new(CONTOUR)
+            .option(CONTOUR_BASE)
+            .option(CONTOUR_INDEX),
         // `TOOL-152`. No alias: `Sec` resolves it by unique prefix, and the
         // D12 argument is `SiteLocation`'s. One option: the stored frame's
         // name (`Name=Section A`), free text for `Name=`'s reason — a frame
@@ -2398,6 +2407,30 @@ impl App {
             }
             _ => None,
         };
+        // `Index=` (`TOOL-175`): every Nth level marked index and drawn
+        // heavier. A count, not a length, so no unit conversion — `Index=5`
+        // means the same thing under a millimetre document as under a metre
+        // one. Unset keeps the document's existing setting (or 5 on a fresh
+        // document); `Index=0` switches the marking off.
+        let index_option = self
+            .session
+            .option(CONTOUR_INDEX)
+            .and_then(|typed| typed.map(str::to_owned));
+        let index_every: u32 = match index_option {
+            Some(typed) => {
+                let typed = typed.trim();
+                match typed.parse::<u32>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        self.session.finish();
+                        return Some(format!(
+                            "{CONTOUR_INDEX}= expects a whole-number count, got `{typed}`"
+                        ));
+                    }
+                }
+            }
+            _ => self.state.document.contour_index_every(),
+        };
         let site = match self.contour_site() {
             Ok(site) => site,
             Err(refusal) => {
@@ -2452,6 +2485,14 @@ impl App {
                 }
             }
         }
+        // Record the contour view settings the draw producer reads (`TOOL-175`):
+        // the interval this run minted at and the index cadence. Both are
+        // document state inside the `Snapshot`, so undo restores them with the
+        // curves they describe — but they are a view setting, not geometry, so
+        // like the section list they ride the undo ring without a DOC schema
+        // bump. One record for the whole run, unchanged: the curves and these
+        // settings are one act.
+        self.state.document.set_contour_index(index_every, interval);
         self.session.finish();
         if minted > 0 {
             self.history.push(&self.state);

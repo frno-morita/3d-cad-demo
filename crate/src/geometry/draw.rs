@@ -1105,6 +1105,13 @@ pub fn draw_curves(
     origin: RenderOrigin,
     selected: &[DrawnCurveId],
 ) {
+    // The contour index settings (`TOOL-175`), read once: a contour whose
+    // level is a multiple of `every · interval` is an index contour and draws
+    // heavier. The weight is derived from each curve's own z at draw time —
+    // contours are minted level-constant by construction
+    // (`contour.rs`'s seam), so the level is read off any corner.
+    let (index_every, index_interval) = document.contour_index();
+    let index_band = index_every as f64 * index_interval;
     for (id, curve) in document.curves() {
         // A contour parented to a hidden Site is not drawn (`TOOL-142`):
         // `curve_is_drawn` is the one predicate the draw, pick, marquee and
@@ -1131,6 +1138,36 @@ pub fn draw_curves(
             CURVE_COLOR
         };
 
+        // Index contour (`TOOL-175`): heavier, drawn as the segment plus a
+        // second stroke offset perpendicular to it in plan. `LineList` has no
+        // line width (WebGPU), so weight is a parallel stroke, not a GPU knob.
+        // The read is from the curve's own level: every corner of one contour
+        // is at one level, so the first corner answers for the chain. An
+        // authored polyline that happens to be level-constant at a multiple of
+        // the band reads heavy too — the same honesty `sections` accepts: the
+        // draw is a *view* of level-constant curves, not a per-curve mark.
+        let index = index_band > 0.0 && !polyline.points().is_empty() && {
+            let level = polyline.points()[0].z;
+            // A multiple of the band, tested by the distance to the
+            // nearest multiple — robust to the wrap-around at fract == 1
+            // (a level a hair under the next multiple reads as that
+            // multiple), and scaled so a 1e4 m site elevation still reads
+            // right where an absolute epsilon would not.
+            level.is_finite()
+                && (level / index_band)
+                    .round()
+                    .mul_add(index_band, -level)
+                    .abs()
+                    < 1.0e-6 * index_band
+        };
+        // The perpendicular offset, in plan, that makes the second stroke read
+        // as one heavier line rather than a double line: a fraction of a
+        // millimetre, far under the tolerance and far under a pixel at any
+        // readable zoom, so the two strokes fuse on screen. Along the curve's
+        // own plane normal projected into plan; `None` for a vertical chain,
+        // which has no plan direction and draws a single stroke.
+        let offset = index.then(|| contour_index_offset(polyline)).flatten();
+
         // A plain loop over the one definition of the curve's segments,
         // closing side included (`2.4`, folding `IDEA-164`). The wrap-around
         // used to be restated here, in a wasm-gated body no runner compiles
@@ -1151,7 +1188,189 @@ pub fn draw_curves(
                 color,
                 OverlayDepth::Tested,
             );
+            // The heavier second stroke, offset in model space before the
+            // render conversion so the offset is a model distance, not a
+            // render-space one (invariant 3: only the conversion is applied
+            // here, and it is linear).
+            if let Some(step) = offset {
+                overlay.line(
+                    origin.to_render(start + step),
+                    origin.to_render(end + step),
+                    color,
+                    OverlayDepth::Tested,
+                );
+            }
         }
+    }
+}
+
+/// The plan-projected perpendicular offset for an index contour's second
+/// stroke (`TOOL-175`). Derived from the curve's own segments: the average
+/// plan direction of the polyline, turned 90° in plan and scaled to the
+/// sub-millimetre weight. `None` for a degenerate curve with no plan
+/// direction (a perfectly vertical chain), which draws a single stroke.
+fn contour_index_offset(polyline: &crate::model::Polyline) -> Option<DVec3> {
+    // The weight: a quarter of a millimetre — readable as a heavier line at
+    // architectural zoom, and far under `Tolerance::linear` (a tenth of a
+    // millimetre) is *not* the argument here, because this is a screen
+    // gesture, not a measurement: the two strokes must sit close enough to
+    // read as one line, not far enough apart to be two.
+    const WEIGHT: f64 = 2.5e-4;
+    let mut direction = DVec3::ZERO;
+    for (start, end) in polyline.segments() {
+        let d = end - start;
+        // Only the plan component decides the perpendicular; a vertical
+        // segment has no plan direction to turn.
+        let plan = DVec3::new(d.x, d.y, 0.0);
+        if plan.length_squared() > 0.0 {
+            direction += plan;
+        }
+    }
+    let length = direction.length();
+    if length <= 0.0 {
+        return None;
+    }
+    let direction = direction / length;
+    // 90° anticlockwise in plan (Z-up, right-handed): (-dy, dx, 0).
+    let perpendicular = DVec3::new(-direction.y, direction.x, 0.0);
+    Some(perpendicular * WEIGHT)
+}
+
+// ---------------------------------------------------------------------------
+// Contour labels (`TOOL-175`): elevation text as vector strokes.
+//
+// There is no text pipeline: WebGPU's `LineList` draws lines, and the chrome
+// is thin by invariant 6, so elevation text is minted as line segments from a
+// tiny vector stroke-font, in the same overlay as the contours it labels.
+// This is the brief's "the app's existing text/path producer": the only path
+// producer is the overlay, and a label is a path that happens to read as a
+// number. A label is *not* a new curve type — nothing here enters the
+// document or the `DrawnCurve` enum; it is drawn text, placed in plan beside
+// a picked contour.
+// ---------------------------------------------------------------------------
+
+/// The stroke definition of one glyph: unit-space line segments in a 1×2 box
+/// (x right, y up), which `stroke_text` places at the text size.
+///
+/// A deliberately tiny face — digits, a minus, a point and a space, the whole
+/// of an elevation number — kept small so the honest reading of a label is
+/// "drawn text", not "a font". Each segment is `(x0, y0, x1, y1)` in the
+/// glyph box; the alphabet is the digits and the two signs an elevation
+/// needs, nothing more.
+type Glyph = &'static [(f64, f64, f64, f64)];
+
+/// The glyph for one character, or `None` for one the face does not carry
+/// (which `stroke_text` skips rather than drawing wrong).
+fn glyph(c: char) -> Option<Glyph> {
+    // Unit box: x in [0, 1], y in [0, 2]. A digit is drawn in the lower half
+    // plus ascender, reading like a simplex/single-stroke engineering digit.
+    let strokes: Glyph = match c {
+        '0' => &[
+            (0.0, 0.0, 1.0, 0.0),
+            (1.0, 0.0, 1.0, 2.0),
+            (1.0, 2.0, 0.0, 2.0),
+            (0.0, 2.0, 0.0, 0.0),
+        ],
+        '1' => &[(0.5, 0.0, 0.5, 2.0)],
+        '2' => &[
+            (0.0, 2.0, 1.0, 2.0),
+            (1.0, 2.0, 1.0, 1.0),
+            (1.0, 1.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+        ],
+        '3' => &[
+            (0.0, 2.0, 1.0, 2.0),
+            (1.0, 2.0, 1.0, 1.0),
+            (1.0, 1.0, 0.4, 1.0),
+            (1.0, 1.0, 1.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+        ],
+        '4' => &[
+            (0.0, 2.0, 0.0, 1.0),
+            (0.0, 1.0, 1.0, 1.0),
+            (1.0, 2.0, 1.0, 0.0),
+        ],
+        '5' => &[
+            (1.0, 2.0, 0.0, 2.0),
+            (0.0, 2.0, 0.0, 1.0),
+            (0.0, 1.0, 1.0, 1.0),
+            (1.0, 1.0, 1.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+        ],
+        '6' => &[
+            (1.0, 2.0, 0.0, 2.0),
+            (0.0, 2.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (1.0, 0.0, 1.0, 1.0),
+            (1.0, 1.0, 0.0, 1.0),
+        ],
+        '7' => &[(0.0, 2.0, 1.0, 2.0), (1.0, 2.0, 0.0, 0.0)],
+        '8' => &[
+            (0.0, 0.0, 1.0, 0.0),
+            (1.0, 0.0, 1.0, 2.0),
+            (1.0, 2.0, 0.0, 2.0),
+            (0.0, 2.0, 0.0, 0.0),
+            (0.0, 1.0, 1.0, 1.0),
+        ],
+        '9' => &[
+            (1.0, 1.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0, 2.0),
+            (0.0, 2.0, 1.0, 2.0),
+            (1.0, 2.0, 1.0, 0.0),
+        ],
+        '-' => &[(0.0, 1.0, 1.0, 1.0)],
+        '.' => &[(0.4, 0.0, 0.6, 0.0)],
+        '+' => &[(0.0, 1.0, 1.0, 1.0), (0.5, 0.5, 0.5, 1.5)],
+        ' ' => &[],
+        _ => return None,
+    };
+    Some(strokes)
+}
+
+/// Lay `text` out as line segments in plan at `height` metres, its baseline
+/// starting at `at` (model space, the z of which is kept), reading along +X.
+/// The strokes are appended to `overlay` in `color`, depth-tested like the
+/// contour they label.
+///
+/// This is the label producer the brief names: elevation text minted beside a
+/// picked contour polyline, reading the level off the chain
+/// ([`crate::kernel::ops::contour::ContourChain::level`]), placed in plan.
+/// The text is a number — the elevation in the document's display unit — and
+/// the face carries exactly what a number needs, no more.
+pub fn draw_contour_label(
+    overlay: &mut OverlayLines,
+    origin: RenderOrigin,
+    at: DVec3,
+    height: f64,
+    text: &str,
+    color: [f32; 4],
+) {
+    // The advance per glyph: the unit box is 1 wide, and a half-box of
+    // tracking keeps digits from touching. The height is the glyph box's 2
+    // units, so the scale is height / 2.
+    let scale = height / 2.0;
+    let advance = 1.5 * scale;
+    let mut pen = at;
+    for c in text.chars() {
+        let Some(strokes) = glyph(c) else {
+            // A character the face does not carry is skipped: the elevation
+            // digits and signs always land, and anything else is not part of
+            // the number.
+            pen.x += advance;
+            continue;
+        };
+        for &(x0, y0, x1, y1) in strokes {
+            let a = DVec3::new(pen.x + x0 * scale, pen.y + y0 * scale, pen.z);
+            let b = DVec3::new(pen.x + x1 * scale, pen.y + y1 * scale, pen.z);
+            overlay.line(
+                origin.to_render(a),
+                origin.to_render(b),
+                color,
+                OverlayDepth::Tested,
+            );
+        }
+        pen.x += advance;
     }
 }
 
@@ -2409,6 +2628,136 @@ mod tests {
             (f64::from(x) + 1000.0).abs() < 1e-3,
             "the origin is subtracted exactly once, by the producer: x was {x}"
         );
+    }
+
+    // --- `TOOL-175`: index contours and labels -------------------------------
+
+    /// A level-constant contour at elevation `z`, minted the way `Contour`
+    /// mints it: an open polyline whose corners all sit at that one level.
+    fn contour_at(z: f64) -> DrawnCurve {
+        DrawnCurve::polyline(
+            vec![
+                DVec3::new(0.0, 0.0, z),
+                DVec3::new(4.0, 0.0, z),
+                DVec3::new(4.0, 3.0, z),
+            ],
+            &tol(),
+        )
+        .expect("a contour")
+    }
+
+    #[test]
+    fn an_index_contour_draws_a_heavier_stroke_and_an_intermediate_one_plain() {
+        // Interval 1, index every 5: the band is 5, so the level-5 contour is
+        // index and the level-1 and level-3 contours are intermediates.
+        let mut document = Document::new();
+        document.set_contour_index(5, 1.0);
+        document.add_curve(contour_at(5.0)); // index
+        document.add_curve(contour_at(1.0)); // intermediate
+        document.add_curve(contour_at(3.0)); // intermediate
+        let mut overlay = OverlayLines::new();
+
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[]);
+
+        // The two intermediates draw one stroke per segment (2 segments each,
+        // 4 vertices), the index draws two (the stroke plus its offset pair):
+        // 4 + 4 + 8 = 16 vertices.
+        assert_eq!(
+            overlay.depth_tested().len(),
+            16,
+            "the index contour carries a second, offset stroke"
+        );
+    }
+
+    #[test]
+    fn the_index_marks_every_nth_level_and_zero_switches_it_off() {
+        let mut document = Document::new();
+        document.set_contour_index(5, 1.0);
+        document.add_curve(contour_at(10.0)); // index: 2·5
+        document.add_curve(contour_at(7.0)); // not a multiple of 5
+        let mut overlay = OverlayLines::new();
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[]);
+        // Index (2 segments × 2 strokes × 2 vertices) + plain (2 × 1 × 2).
+        assert_eq!(overlay.depth_tested().len(), 8 + 4);
+
+        // Index=0 switches the marking off: every chain is intermediate.
+        let mut document = Document::new();
+        document.set_contour_index(0, 1.0);
+        document.add_curve(contour_at(10.0));
+        let mut overlay = OverlayLines::new();
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[]);
+        assert_eq!(
+            overlay.depth_tested().len(),
+            4,
+            "a 0 cadence is every chain intermediate"
+        );
+    }
+
+    #[test]
+    fn the_index_weight_reads_a_large_site_elevation() {
+        // A Stockholm-scale elevation, where an absolute-epsilon multiple test
+        // would lose to the f64 ulp: level 1000 m at band 5 is exactly the
+        // 200th multiple, and must still read index.
+        let mut document = Document::new();
+        document.set_contour_index(5, 1.0);
+        document.add_curve(contour_at(1000.0));
+        let mut overlay = OverlayLines::new();
+        draw_curves(&mut overlay, &document, RenderOrigin::ZERO, &[]);
+        assert_eq!(
+            overlay.depth_tested().len(),
+            8,
+            "a 1 km contour at the band's multiple is heavier, not lost to ulp"
+        );
+    }
+
+    #[test]
+    fn a_contour_label_is_laid_out_as_strokes_in_plan() {
+        let mut overlay = OverlayLines::new();
+        draw_contour_label(
+            &mut overlay,
+            RenderOrigin::ZERO,
+            DVec3::new(1.0, 2.0, 5.0),
+            2.0,
+            "125",
+            CURVE_COLOR,
+        );
+        // Three digits, each a handful of segments, two vertices apiece.
+        assert!(
+            overlay.depth_tested().len() >= 3 * 2,
+            "elevation text is drawn, not dropped"
+        );
+        // And it sits in plan at the anchor's z: every vertex at render z = 5.
+        for v in overlay.depth_tested() {
+            assert!((f64::from(v.position[2]) - 5.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_label_skips_characters_the_face_does_not_carry() {
+        // The face carries digits and signs only; a letter is skipped (its pen
+        // advances) rather than drawn wrong, so an elevation is never garbled.
+        let mut overlay = OverlayLines::new();
+        draw_contour_label(
+            &mut overlay,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            2.0,
+            "12A3",
+            CURVE_COLOR,
+        );
+        // The three digits draw; the `A` contributes nothing.
+        let with_letter = overlay.depth_tested().len();
+
+        let mut digits_only = OverlayLines::new();
+        draw_contour_label(
+            &mut digits_only,
+            RenderOrigin::ZERO,
+            DVec3::ZERO,
+            2.0,
+            "123",
+            CURVE_COLOR,
+        );
+        assert_eq!(with_letter, digits_only.depth_tested().len());
     }
 
     // --- selection resolution ------------------------------------------------

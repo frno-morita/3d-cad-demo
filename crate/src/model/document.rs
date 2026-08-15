@@ -705,6 +705,12 @@ pub struct Document {
     /// the frame whose XY plane is the cut. See [`Document::sections`] for
     /// why this is a `Vec` and not a map, and why the frame is a copy.
     sections: Vec<(String, CPlane)>,
+    /// The contour view settings the draw producer reads (`TOOL-175`): how
+    /// often a contour level is an *index* level drawn heavier, and the
+    /// interval the most recent `Contour` run minted at. See
+    /// [`Document::set_contour_index`] for why this is a view setting that
+    /// rides the undo ring but not the DOC schema.
+    contour_index: (u32, f64),
     /// Which Site element each **parented** curve belongs to (`TOOL-142`).
     ///
     /// A contour minted over a Site is parented to that Site's
@@ -756,6 +762,7 @@ impl PartialEq for Document {
             && self.curves == other.curves
             && self.stored_frames == other.stored_frames
             && self.sections == other.sections
+            && self.contour_index == other.contour_index
             && self.curve_owners == other.curve_owners
             && self.relations == other.relations
             && self.tolerance == other.tolerance
@@ -773,6 +780,7 @@ impl Document {
             curves: Arena::new(),
             stored_frames: BTreeMap::new(),
             sections: Vec::new(),
+            contour_index: (5, 1.0),
             curve_owners: BTreeMap::new(),
             relations: Relations::default(),
             tolerance: Tolerance::default(),
@@ -1172,6 +1180,40 @@ impl Document {
             self.bump();
         }
         removed
+    }
+
+    // -- contour index (`TOOL-175`) ---------------------------------------------
+
+    /// How often a contour level is an *index* level: every `every`-th level
+    /// is drawn heavier (a `0` switches the marking off), and `interval` is
+    /// the z-interval the most recent `Contour` run minted at.
+    ///
+    /// Read by the curve draw producer, which marks a contour index when its
+    /// level is a multiple of `every · interval` — the weight is derived from
+    /// the curve's own z at draw time, never stored per curve.
+    pub const fn contour_index(&self) -> (u32, f64) {
+        self.contour_index
+    }
+
+    /// How often a contour level is an index level — the `every` half of
+    /// [`Document::contour_index`], for the caller that set only that.
+    pub const fn contour_index_every(&self) -> u32 {
+        self.contour_index.0
+    }
+
+    /// Record the contour view settings a `Contour` run minted at.
+    ///
+    /// **A view setting, not geometry, and not persisted to DOC** — the same
+    /// shape as [`Document::sections`], which is in the [`Snapshot`] (undo
+    /// restores it with the curves it describes) but which
+    /// [`Document::from_parts`] resets on load rather than carrying in a DOC
+    /// block. The interval is measured in metres and must be finite and
+    /// positive (the kernel's own floor); a `0` for `every` switches the
+    /// marking off. Bumps the revision like any other landed mutation, so the
+    /// frame's overlay key moves and the heavier contours redraw.
+    pub fn set_contour_index(&mut self, every: u32, interval: f64) {
+        self.contour_index = (every, interval);
+        self.bump();
     }
 
     // -- elements -------------------------------------------------------------
@@ -2121,6 +2163,9 @@ impl Document {
             // The persist half of `TOOL-152` is its own follow-up row; see
             // [`Document::sections`].
             sections: Vec::new(),
+            // Not persisted: a view setting, kept in memory only, for
+            // `sections`'s reason. See [`Document::set_contour_index`].
+            contour_index: (5, 1.0),
             curve_owners,
             relations: Relations {
                 forward: BTreeMap::new(),
@@ -2842,6 +2887,25 @@ mod tests {
         }
         document.set_display_unit(Unit::Metre);
         assert_eq!(document, before);
+    }
+
+    /// The contour index setting (`TOOL-175`) is document state: it reads back
+    /// as set, it is compared by `eq` (so undo and the round trip see it), and
+    /// it bumps the revision so the frame redraws the heavier contours.
+    #[test]
+    fn the_contour_index_is_a_document_setting() {
+        let mut document = Document::new();
+        assert_eq!(document.contour_index(), (5, 1.0), "the topo default");
+        let before = document.clone();
+
+        document.set_contour_index(10, 2.0);
+        assert_eq!(document.contour_index(), (10, 2.0));
+        assert_eq!(document.contour_index_every(), 10);
+        assert_ne!(document, before, "a landed setting is a mutation");
+
+        // A 0 cadence — the marking switched off — is a legal, distinct value.
+        document.set_contour_index(0, 2.0);
+        assert_eq!(document.contour_index(), (0, 2.0));
     }
 
     /// The tolerance is versioned with the document (D8), and arrives already

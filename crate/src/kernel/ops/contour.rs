@@ -59,6 +59,21 @@
 //! [`DrawnCurve`](crate::model::DrawnCurve) constructors. And not a render
 //! producer: the curves enter the document and the existing curve producer
 //! draws them like any other.
+//!
+//! # The seam: one chain carries exactly one level, readable off any corner
+//!
+//! Every chain in one run's output sits at a single elevation, because the
+//! walk marches one nudged level at a time and a chain never crosses cells
+//! the level does not. So a chain's level is read off **any** of its corners
+//! — [`ContourChain::level`] names that read, and the tests assert every
+//! corner agrees within `2·linear()`. This is the seam additive producers
+//! hang off (`TOOL-175`): an index-contour rule reads the level to decide a
+//! weight, and a contour label reads it to know what text to mint, and
+//! **neither re-marches the grid** — the extraction above is the one answer
+//! to "where are the contours", and a label or weight that re-walked the
+//! samples would be two answers to one question. The nudge (`linear()`) is
+//! below the contour's own reading tolerance, so a label that prints the
+//! level prints the un-nudged family member the user typed, not the nudge.
 
 use crate::kernel::tol::Tolerance;
 use crate::kernel::topo::Heightfield;
@@ -113,6 +128,21 @@ pub struct ContourChain {
     pub points: Vec<DVec3>,
     /// Does the last corner join back to the first?
     pub closed: bool,
+}
+
+impl ContourChain {
+    /// The elevation this chain sits at, read off its first corner — the seam
+    /// the module header names. One chain carries exactly one level by
+    /// construction (`assert_on_surface` pins every corner to it within
+    /// `2·linear()`), so any corner answers the same value; the first is the
+    /// one a reader always has. The label producer (`TOOL-175`) prints this,
+    /// and the index-contour rule compares it against the family interval.
+    ///
+    /// A chain always has at least one corner: `march` only pushes a chain of
+    /// two or more, so this never indexes an empty `points`.
+    pub fn level(&self) -> f64 {
+        self.points[0].z
+    }
 }
 
 /// Walk `grid` and extract the level sets at every multiple of `interval`
