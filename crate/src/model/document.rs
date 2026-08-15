@@ -2345,11 +2345,14 @@ impl Document {
     /// **`TOOL-142` landed the first half of that filter**: a contour parented
     /// to a hidden Site is skipped, for the scene's `bounds` own reason —
     /// zoom-extents frames what can be *seen*, and a hidden Site's contours
-    /// cannot be.
+    /// cannot be. **`TOOL-274` landed the second**: a *stale* contour is
+    /// skipped beside it — the same predicate the draw, pick and marquee
+    /// walks read (`TOOL-272`), so a contour invisible on every walk cannot
+    /// silently widen the frame.
     pub fn curve_bounds(&self) -> Option<(DVec3, DVec3)> {
         let mut bounds: Option<(DVec3, DVec3)> = None;
         for (id, curve) in self.curves() {
-            if !self.curve_is_drawn(id) {
+            if !self.curve_is_drawn(id) || self.curve_is_stale(id) {
                 continue;
             }
             let (lo, hi) = curve.bounds();
@@ -5336,6 +5339,55 @@ mod tests {
             "with the Site hidden, only the free-standing curve frames"
         );
         assert_ne!(before, document.curve_bounds());
+    }
+
+    /// `TOOL-274`: a *stale* contour does not widen the frame either — the
+    /// frame walk's half of the agreement the draw, pick and marquee walks
+    /// keep (`TOOL-272`). A parented contour translated to where it decides
+    /// the box frames before `bump_heightfield_generation`, is absent after,
+    /// and frames again after a re-minting `set_curve_site` — the full
+    /// assertion `draw.rs`'s
+    /// `a_re_minted_contour_is_fresh_on_every_walks_predicate` pins as the
+    /// walks' agreement contract, exercised here on the walk this file owns.
+    #[test]
+    fn curve_bounds_skip_a_stale_contour_until_it_is_re_minted() {
+        let (mut document, site, contour) = site_with_a_contour();
+        // Move the contour out to where it decides the box while it counts.
+        let tol = *document.tolerance();
+        document
+            .curve_mut(contour)
+            .expect("live")
+            .transform(
+                glam::DAffine3::from_translation(DVec3::new(100.0, 0.0, 0.0)),
+                &tol,
+            )
+            .expect("a translation");
+        let visible = document.add_curve(line(&document, DVec3::ZERO, DVec3::X));
+        assert_eq!(
+            document.curve_bounds(),
+            Some((DVec3::ZERO, DVec3::new(101.0, 0.0, 0.0))),
+            "fresh from the mint, the contour frames beside the free curve"
+        );
+
+        // The terrain moves: the contour is stale, and a curve the user
+        // cannot see on any walk must not silently frame.
+        assert!(document.bump_heightfield_generation(site));
+        assert!(document.curve_is_stale(contour));
+        assert_eq!(
+            document.curve_bounds(),
+            document.curve(visible).map(|curve| curve.bounds()),
+            "stale: only the free-standing curve frames"
+        );
+
+        // The regenerate route: re-parenting claims currency against the
+        // terrain the document holds now, and the contour frames again.
+        assert!(document.set_curve_site(contour, Some(site)));
+        assert!(!document.curve_is_stale(contour));
+        assert_eq!(
+            document.curve_bounds(),
+            Some((DVec3::ZERO, DVec3::new(101.0, 0.0, 0.0))),
+            "re-minted, the contour is back in the frame"
+        );
     }
 
     // -- the revision stamp (`PERF-2`) ---------------------------------------

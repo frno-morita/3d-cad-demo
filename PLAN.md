@@ -3075,6 +3075,23 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       the re-mint freshness is pinned at the predicate every walk's filter
       reads. Suite: 2012 tests pass, 2 ignored.
 
+- [x] `TOOL-274` — the frame walk joins the agreement: `Document::curve_bounds`
+      reads `curve_is_stale` beside the `curve_is_drawn` it already shared,
+      so a stale contour — invisible on the draw, pick and marquee walks
+      since `TOOL-272` — no longer silently widens Zoom Extents. **Done
+      2026-08-15** (`moonbeam.20260815-203227-67a`). `TOOL-272`'s recorded
+      leftover: the brief named four walks and that row's files column owned
+      three; the fourth is the document's own and was under a live claim at
+      the time. One filter line, the treatment the seam already set — one
+      predicate, every consumer (`TOOL-142`/`TOOL-196`), no sweep-on-read, no
+      new field. The host test is the full assertion `draw.rs`'s
+      `a_re_minted_contour_is_fresh_on_every_walks_predicate` pins as the
+      walks' agreement contract, moved to the walk this file owns: a parented
+      contour translated to where it decides the box frames before
+      `bump_heightfield_generation`, is absent after (only the free-standing
+      curve frames), and frames again after a re-minting `set_curve_site`.
+      Suite: 2100 tests pass, 2 ignored.
+
 - [x] `TOOL-203` — the document's stored section cuts persist to `.aurora`
       under schema v5; a save/reload no longer silently loses every stored
       cut. **Done 2026-08-15** (`borealis.20260815-144200-d26`).
