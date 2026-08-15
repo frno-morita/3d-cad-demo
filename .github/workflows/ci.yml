@@ -121,6 +121,51 @@ jobs:
       - name: cargo clippy (wasm32)
         run: cargo clippy --manifest-path Cargo.toml --workspace --target wasm32-unknown-unknown -- -D warnings
 
+  # The Rust perf baseline's tripwire (TOOL-239). Advisory by posture: the
+  # 30% band in crate/examples/perf/baseline.rs absorbs INTRA-machine noise,
+  # not INTER-machine drift, so the check is only honest on one stable
+  # machine — the pinned runner is the closest thing CI has. A red here means
+  # "the code got slower on THIS machine", which is why it lives in CI and
+  # not in `task.sh done`: an advisory on foreign hardware fires on the
+  # hardware, not the code, and this repo has 12 FORCED dones on record
+  # proving agents push through a predictably-red advisory.
+  # continue-on-error is load-bearing, not a detail — the step reports on
+  # the PR and never blocks a merge, matching the web-perf step below.
+  #
+  # No pnpm install, no node: the check is pure cargo, same posture as the
+  # `core` job. The TOOL-207 memory gate skips the 8192² rows when the
+  # runner's available RAM cannot fit them — a skip fails --check LOUDLY
+  # (exit 1) by design, which the advisory posture absorbs; the day that is
+  # noise rather than signal, TOOL-238's hardware-stamp comparison is what
+  # makes a red on the pinned runner mean "code". TOOL-244 owns refreshing
+  # the baseline itself.
+  perf:
+    name: Rust perf baseline (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: perf-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: perf-${{ runner.os }}-
+
+      # `pnpm install` is deliberately absent, same posture as `core`: the
+      # check is pure cargo. setup-node + corepack exist only so the pnpm
+      # that runs the script is the pinned one.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+
+      - run: pnpm perf:core:check
+
   web:
     name: Svelte chrome — typecheck
     runs-on: ubuntu-latest
