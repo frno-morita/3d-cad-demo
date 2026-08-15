@@ -7297,7 +7297,7 @@ cmd_mint() {
 # files there. Saying so out loud is the fjell rider below.
 
 file_usage() {
-  echo "usage: task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> -- <title>" >&2
+  echo "usage: task.sh file <task|idea> <who> --deps <csv|-> --files <csv|-> [--land] -- <title>" >&2
   echo "  Mint the id, write the row (and a task's PLAN.d/<id>.md stub), and" >&2
   echo "  run lint on the result, in ONE call (TOOL-98) -- the measured saving" >&2
   echo "  is the mint and lint round trips, not the writing: the brief and the" >&2
@@ -7307,6 +7307,13 @@ file_usage() {
   echo "  agents in one file. An idea names neither -- a triage pass shapes it." >&2
   echo "  File in the tree that holds your claim (TOOL-97); the hand-written" >&2
   echo "  route in the skills stays documented and stays working." >&2
+  echo "  --land (TOOL-246): the CLAIMLESS route -- atomically commit EXACTLY" >&2
+  echo "  the artifacts this filing created (the new row + a task's brief)" >&2
+  echo "  and land them on the integration line, so a filing by a run with no" >&2
+  echo "  claim (an evaluation or ideas pass) never strands uncommitted." >&2
+  echo "  Refused while you hold a live claim or the tree is dirty: a claimed" >&2
+  echo "  filing still rides its session's finishing commit, and a dirty tree" >&2
+  echo "  means work in flight no coordination land may sweep up." >&2
   return 0
 }
 
@@ -7318,7 +7325,7 @@ cmd_file() {
   esac
   shift
 
-  local who="" deps="" files="" have_deps=0 have_files=0
+  local who="" deps="" files="" have_deps=0 have_files=0 do_land=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --deps)
@@ -7327,6 +7334,8 @@ cmd_file() {
       --files)
         [[ $# -ge 2 ]] || { echo "error: --files wants a value ('-' for none)" >&2; exit 2; }
         files="$2"; have_files=1; shift 2 ;;
+      --land)
+        do_land=1; shift ;;
       --)
         shift; break ;;
       -*)
@@ -7584,7 +7593,7 @@ EOF
     strays="$strays    $path"$'\n'
   done < <(git -C "$ROOT" status --porcelain --untracked-files=all \
              -- .aurora/tasks.d .aurora/ideas.d PLAN.d 2>/dev/null)
-  if [[ -n "$strays" ]]; then
+  if [[ -n "$strays" && "$do_land" -eq 0 ]]; then
     echo
     echo "note: UNTRACKED coordination file(s) in this tree -- written is not"
     echo "  yet committed (TOOL-115 was lint-clean and invisible to every other"
@@ -7592,9 +7601,172 @@ EOF
     printf '%s' "$strays"
     echo "  They ride the session's finishing commit whole. Filing in a tree"
     echo "  that never commits -- an ad-hoc tree, a scratch checkout -- strands"
-    echo "  them the same way, so file where the claim lives (TOOL-97)."
+    echo "  them the same way, so file where the claim lives (TOOL-97). A"
+    echo "  claimless run (evaluation/ideas pass) has no finishing commit: its"
+    echo "  route is --land (TOOL-246), which lands the filing in this call."
+  fi
+  # ------------------------------------------------------------- land (TOOL-246)
+  # The CLAIMLESS route: publish the artifacts this filing just created, in
+  # this same call, so a filing by a run with no claim (an evaluation or an
+  # ideas pass) never outlives its command uncommitted. The claimed path is
+  # unchanged and still rides the finishing commit -- this leg refuses while
+  # the filer holds a claim, so the two never cross.
+  #
+  # It runs even when the ambient board lint is red ($qrc != 0): lint's
+  # findings here are about PRE-EXISTING rows (this board carries standing
+  # idea-gap/wave findings no filing caused), and holding a clean new row
+  # hostage to a defect it did not cause would strand exactly the claimless
+  # filing this route exists to save. The row's OWN hygiene was enforced
+  # before the write; the land's job is only that the filing not strand.
+  if [[ "$do_land" -eq 1 ]]; then
+    local -a artifacts=("$rowpath")
+    [[ -n "$brief" ]] && artifacts+=("$brief")
+    file_land_artifacts "$id" "$kind" "${who:-unknown}" "${artifacts[@]}" || return 1
   fi
   if [[ "$qrc" -ne 0 ]]; then return 1; fi
+  return 0
+}
+
+# Atomically commit and land EXACTLY the coordination artifacts a `file`
+# call created (TOOL-246). The claimed path keeps its whole-tree finishing
+# commit; this is the claimless counterpart, and it is narrow by design:
+#
+#   * only ever the paths handed in -- the new row and, for a task, its
+#     brief stub. Never a whole-tree commit (the fe095c8 configuration the
+#     primary commit guard refuses), never source. A brand-new row is
+#     path-disjoint by construction (D69), so it cannot collide with
+#     another filing; what a claimless run lacks is not isolation but a
+#     LANDING path.
+#   * refused while the filer holds a live claim -- a claimed filing rides
+#     its session's finishing commit, and this route must not become a way
+#     to lift one artifact out of that commit.
+#   * refused on a dirty tree -- uncommitted work in the tree means
+#     something in flight that a coordination land must not sweep up or
+#     publish past.
+#   * no done-gate, ever: a coordination row carries no buildable code, so
+#     the gate that guards two green landings combining red has nothing to
+#     run on. lint already ran in cmd_file; the land replays and pushes.
+file_land_artifacts() { # <id> <kind> <who> <abspath...>
+  local id="$1" kind="$2" who="$3"; shift 3
+  command -v git >/dev/null 2>&1 || { echo "error: git is not installed" >&2; return 1; }
+
+  # Claims are board refs: a live claim ANYWHERE under this stem refuses,
+  # from this tree or another -- the same keying claim/mine/release use.
+  # CLAIM_TABLE is a newline-delimited string, so the owner comes from
+  # owner_of, not an array subscript.
+  local c_stem="${who%%.*}" cid cowner
+  for cid in $CLAIM_IDS; do
+    [[ -n "$cid" ]] || continue
+    cowner="$(owner_of "$cid")"
+    [[ -n "$cowner" && "$cowner" != "unknown" ]] || continue
+    if [[ "${cowner%%.*}" == "$c_stem" ]]; then
+      echo "error: --land is the CLAIMLESS route, and '$c_stem' holds the live" >&2
+      echo "  claim on '$cid' (owner $cowner). A claimed filing rides its" >&2
+      echo "  session's finishing commit instead -- file without --land." >&2
+      echo "  The row is written: ${id} is on disk and its id stays minted." >&2
+      return 1
+    fi
+  done
+
+  # A dirty tree means work in flight. One rebase in the shared git dir is
+  # also visible work -- refuse it the same way.
+  if rebase_in_progress; then
+    echo "error: a rebase is in progress in this checkout. Finish or abort it" >&2
+    echo "  before landing a coordination filing; the row stays on disk." >&2
+    return 1
+  fi
+  if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+    echo "error: --land refuses a dirty tree -- the land is exactly the new" >&2
+    echo "  coordination row and brief, and uncommitted work in the tree is" >&2
+    echo "  something in flight it must not sweep up or publish past:" >&2
+    git -C "$ROOT" status --short 2>/dev/null | sed 's/^/    /' >&2
+    echo "  Commit or stash it, or file without --land and let the session's" >&2
+    echo "  own finish carry the row. ${id} is on disk and its id stays minted." >&2
+    return 1
+  fi
+
+  local branch
+  if ! branch="$(integration_branch)"; then
+    echo "error: the primary checkout is not on a branch; there is no" >&2
+    echo "  integration line to land the filing on. The row stays on disk." >&2
+    return 1
+  fi
+
+  # Stage EXACTLY the artifacts and commit them on HEAD. The tree is clean
+  # and every path is one this filing created, so the commit holds nothing
+  # else -- not the whole-tree shape the primary guard exists to refuse.
+  local p rel
+  local -a rels=()
+  for p in "$@"; do
+    [[ -f "$p" ]] || continue
+    rel="${p#"$ROOT"/}"
+    rels+=("$rel")
+  done
+  if [[ "${#rels[@]}" -eq 0 ]]; then
+    echo "error: nothing of ${id}'s filing is on disk to land." >&2
+    return 1
+  fi
+  if ! git -C "$ROOT" add -- "${rels[@]}" 2>/dev/null; then
+    echo "error: could not stage the filing's artifacts; the row stays on disk." >&2
+    return 1
+  fi
+  if ! git -C "$ROOT" commit --quiet -m "$id: file $kind row (claimless land, TOOL-246)" -- "${rels[@]}" 2>/dev/null; then
+    echo "error: the filing's commit failed; the row stays on disk (staged)." >&2
+    return 1
+  fi
+  echo "committed ${id}'s filing at $(git -C "$ROOT" rev-parse --short HEAD)"
+
+  # Land that commit on the integration line: fast-forward-only, the push's
+  # own rule the compare-and-swap (D65). A moved line is replayed across and
+  # re-pushed -- coordination rows are path-disjoint, so a replay cannot
+  # conflict -- and there is deliberately NO regate: the gate guards two
+  # green builds combining red, and a row+brief has no build to break.
+  local tip attempt=0 err rc=0
+  while :; do
+    attempt=$(( attempt + 1 ))
+    if [[ "$attempt" -gt "$LAND_MAX_ATTEMPTS" ]]; then
+      echo "REFUSING after $LAND_MAX_ATTEMPTS attempts: every land push lost its race." >&2
+      echo "  That many landings in a row is the too-many-agents-landing signal" >&2
+      echo "  (D65). ${id}'s commit stays on this tree's HEAD -- recover it with" >&2
+      echo "  a later land, or reset and let the filing ride a session commit." >&2
+      return 1
+    fi
+    tip="$(board_branch_tip "$branch")" || tip=""
+    if [[ -z "$tip" ]]; then
+      ensure_board_branch "$branch" || return 1
+      tip="$(board_branch_tip "$branch")"
+    fi
+    if ! git -C "$ROOT" merge-base --is-ancestor "$tip" HEAD 2>/dev/null; then
+      echo "-- integration line moved: rebasing the filing onto $(git -C "$ROOT" rev-parse --short "$tip")"
+      if ! git -C "$ROOT" rebase --quiet "$tip" 2>/dev/null; then
+        # A path-disjoint filing cannot conflict; if git still stopped, leave
+        # the replay for the user rather than guess.
+        echo "REFUSING: the replay onto the integration tip stopped (measured" >&2
+        echo "  impossible for a path-disjoint filing). ${id}'s commit is on" >&2
+        echo "  this tree's HEAD; finish or abort the rebase by hand." >&2
+        return 1
+      fi
+    fi
+    err="$(mktemp "${TMPDIR:-/tmp}/aurora-board.XXXXXX")"
+    rc=0
+    git -C "$ROOT" push --quiet "$BOARD_REMOTE" "HEAD:refs/heads/$branch" 2>"$err" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      rm -f "$err"
+      break
+    fi
+    if grep -Eq '\[(remote )?rejected\]' "$err"; then
+      rm -f "$err"
+      echo "-- lost the landing race (someone landed first); refetching"
+      board_resync
+      continue
+    fi
+    board_die "landing push failed" "$err"
+  done
+
+  board_resync
+  echo "LANDED ${id}'s filing on board '$branch' -- the row is visible to every"
+  echo "  checkout, and this tree is clean of it. From the primary:"
+  echo "    ./scripts/task.sh sync    # fast-forward the user's checkout to it"
   return 0
 }
 
