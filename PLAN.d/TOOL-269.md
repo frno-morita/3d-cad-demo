@@ -7,12 +7,12 @@ lints, it does not invent design notes.
 
 **The evidence.** `TOOL-262`'s `settle` arm in `crate-wasm/src/wasm_api/commands.rs`
 drew the minted label straight into `renderer.overlay_model` at commit time.
-`wasm_api/draw.rs#rebuild_overlay` clears that half and refills it from the
-document whenever `overlay_model_key` moves — a selection change being the
-common case — and the label is drawn annotation, not document state (D48:
-`Effect::Nothing`, no undo record), so no producer read it back. The label
-vanished on the first rebuild after it appeared, which kimik3's session log
-recorded as the row's filing evidence.
+`crate-wasm/src/wasm_api/draw.rs#fn rebuild_overlay` clears that half and
+refills it from the document whenever `overlay_model_key` moves — a selection
+change being the common case — and the label is drawn annotation, not document
+state (D48: `Effect::Nothing`, no undo record), so no producer read it back.
+The label vanished on the first rebuild after it appeared, which kimik3's
+session log recorded as the row's filing evidence.
 
 **What done looks like.** A label minted by a `ContourLabel` pick is on screen
 after an arbitrary number of model-half rebuilds — selection changes, curve
