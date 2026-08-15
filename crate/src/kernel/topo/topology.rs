@@ -804,10 +804,15 @@ impl Topology {
     /// the grid — the interior relief the corner polygon cannot see. Boundary
     /// cells are then clipped to the loop in the surface's own `(x, y)`
     /// parameter space, so a loop that does not follow the grid lines still
-    /// meets its neighbours along the shared boundary polyline. The whole-cell
-    /// rule is [`tess`](crate::kernel::tess)'s: a centre within `join` of the
-    /// ring is kept, which is conservative — a boundary cell protrudes past
-    /// the loop as a skirt rather than leaving a gap against the neighbour.
+    /// meets its neighbours along the shared boundary polyline.
+    ///
+    /// On a boundary cell the mesh and this volume agree in the *direction* of
+    /// conservatism, not in value: [`tess`](crate::kernel::tess) clips a
+    /// crossed cell exactly against the ring's half-planes while
+    /// [`heightfield_loop_fan_volume`] below keeps the cell whole by
+    /// `ring_contains(centre).unwrap_or(true)`, so for a diagonal boundary the
+    /// two answers differ at O(cell) — both conservative, both erring toward
+    /// keeping rather than gapping, and nothing compares the numbers.
     ///
     /// `None` if any handle in the face's boundary is dead, exactly as
     /// [`Topology::loop_polygon`] reports it.
@@ -923,9 +928,13 @@ fn fan_volume(points: &[DVec3], origin: DVec3) -> f64 {
 /// surface over the loop's footprint *is* the face, and the boundary polyline
 /// the fan needs is the grid's own samples, not the corner polygon. A cell
 /// whose centre the loop covers contributes its four samples, in the loop's
-/// winding; a centre within `join` of the ring is *kept*, the same
-/// conservative whole-cell rule [`tess`](crate::kernel::tess) uses, so the
-/// mesh and the topological volume agree on a boundary cell.
+/// winding; a centre within `join` of the ring is *kept* — the conservative
+/// direction, erring toward keeping a boundary cell whole rather than gapping
+/// it. That is a *direction* agreement with the mesh, not a value agreement:
+/// [`tess`](crate::kernel::tess) clips a boundary cell exactly against the
+/// ring's half-planes, so the mesh's boundary area and this volume's
+/// whole-cell boundary genuinely differ at O(cell) for a diagonal loop, and
+/// nothing compares the two numbers.
 ///
 /// The topology is passed whole rather than as an edge resolver so the pcurve
 /// fallback can read the vertices too — this is a volume query, not a
