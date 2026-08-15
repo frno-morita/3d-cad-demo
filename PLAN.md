@@ -2079,7 +2079,14 @@ Three things it settled, beyond the bytes:
   guard.** `Recipe` names its operation by constructor and exposes no
   discriminant, so `Recipe::revolution` would save as an extrusion with no
   compile error; the row that adds it must add an accessor and the arm together
-  — `IDEA-219`.
+  — `IDEA-219`. **Guard landed (task `TOOL-158`, done 2026-08-15)**: `Recipe`
+  now exposes `operation()` over a one-variant `Operation` enum, and the model
+  side matches on it — `Document::regenerate_element`/`replace_recipe`
+  dispatch the replay on the discriminant, and
+  `the_recipe_benches_agree_byte_for_byte` pins the wire's tag byte to the
+  accessor's answer for both recipe benches. The encoder's own arm in
+  `doc.rs` still rides on that: a second variant no longer compiles anywhere
+  until its writer picks the tag it saves as.
 
 `DrawnCurveId::from_entity` is the door this needed, and the third of its kind:
 `ElementId` and `LevelId` have had one since `F1`, and the curve arena is

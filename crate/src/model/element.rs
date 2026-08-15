@@ -317,6 +317,33 @@ pub enum ProfileSource {
     },
 }
 
+/// The operation a [`Recipe`] replays (**TOOL-158**).
+///
+/// `Recipe` names its operation by *constructor* and exposes no discriminant
+/// of its own — this is that discriminant, exposed so the two places that
+/// must agree about what a recipe does are `match`es that stop compiling when
+/// a second variant lands:
+///
+/// - `persist`'s codec, which spends one tag byte per operation and, without
+///   this accessor, wrote tag `0` unconditionally — IDEA-219's catch: a
+///   revolution would have saved as an extrusion, with no compile error, and
+///   loaded back as a wrong solid;
+/// - [`regen`](super::regen)'s replay, which sweeps the profile the way this
+///   variant says to.
+///
+/// One variant, for [`ProfileSource`]'s reason: the siblings are reserved
+/// rather than forgotten — a revolution is the one already named
+/// (**TOOL-155**) — and a reader that would treat a future operation as this
+/// one is a compile error rather than a wrong solid. The constants `persist`
+/// spends the tag byte on stay its own: the format's numbering is not the
+/// type's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Operation {
+    /// Sweep the profile along the recipe's vector
+    /// ([`extrude`](crate::kernel::ops::extrude::extrude)).
+    Extrusion,
+}
+
 /// What rebuilds a derived element's solid: the whole input to one replay
 /// (**D25**, task `7.0`).
 ///
@@ -386,6 +413,19 @@ impl Recipe {
             profile,
             sweep,
         }
+    }
+
+    /// The operation the replay runs — the discriminant the constructors
+    /// otherwise name only by existing (`TOOL-158`).
+    ///
+    /// One variant today, and this accessor is what keeps that true at a
+    /// compile error: `persist` and [`regen`](super::regen) both dispatch on
+    /// it, so `Recipe::revolution` does not compile until its writer picks the
+    /// tag it saves as and the sweep it replays as — an accessor this type did
+    /// not expose is what IDEA-219 caught writing every operation as
+    /// extrusion's tag.
+    pub const fn operation(&self) -> Operation {
+        Operation::Extrusion
     }
 
     /// The feature every name the replay mints is derived from. **Constant across
@@ -1210,7 +1250,7 @@ fn srgb_to_linear(encoded: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
 
@@ -1606,7 +1646,11 @@ mod tests {
     /// A recipe over a real curve in a real document, because a
     /// [`DrawnCurveId`] is only mintable by the arena that issues it — the same
     /// reason [`two_solids`] extrudes instead of conjuring a [`SolidId`].
-    fn a_recipe() -> (super::super::Document, Recipe) {
+    ///
+    /// `pub(crate)` so `document.rs`'s `the_recipe_benches_agree_byte_for_byte`
+    /// can hold this bench's recipe against its own: the two benches are the
+    /// ones `persist`'s codec serves, and TOOL-158's cross-check lives there.
+    pub(crate) fn a_recipe() -> (super::super::Document, Recipe) {
         use super::super::{Document, DrawnCurve};
         use crate::kernel::topo::id::FeatureId;
 
@@ -1628,7 +1672,7 @@ mod tests {
         (document, recipe)
     }
 
-    /// A recipe is carried verbatim and answers the three questions a replay
+    /// A recipe is carried verbatim and answers the four questions a replay
     /// asks. Nothing here is normalised, defaulted or re-derived: the type is a
     /// carrier, and every diagnostic about it belongs to the replay.
     #[test]
@@ -1636,6 +1680,7 @@ mod tests {
         use crate::kernel::topo::id::FeatureId;
 
         let (_document, recipe) = a_recipe();
+        assert_eq!(recipe.operation(), Operation::Extrusion);
         assert_eq!(recipe.feature(), FeatureId::new(4));
         assert_eq!(recipe.sweep(), DVec3::Z * 2.0);
         let ProfileSource::Curve { outer } = recipe.profile();

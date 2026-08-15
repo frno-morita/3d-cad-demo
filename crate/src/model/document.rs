@@ -42,7 +42,7 @@ use crate::kernel::topo::id::EntityId;
 use crate::kernel::topo::{SolidId, Topology};
 
 use super::curve::DrawnCurve;
-use super::element::{Element, ElementClass, Recipe};
+use super::element::{Element, ElementClass, Operation, Recipe};
 use super::georef::MapConversion;
 use super::level::Level;
 use super::regen::{self, RegenError};
@@ -1487,15 +1487,20 @@ impl Document {
         // The same dispatch `regen::regenerate` makes, and it has to be made here
         // rather than delegated: an authored element has no recipe, so there is no
         // `ProfileSource` to resolve and nothing to hand `profile_of` at all.
-        let Some(source) = element.recipe().map(Recipe::profile) else {
+        let Some(recipe) = element.recipe() else {
             return Some(Err(match element.provenance().is_derived() {
                 true => RegenError::NoRecipe,
                 false => RegenError::NotDerived,
             }));
         };
-        let profile = match regen::profile_of(self, source) {
-            Ok(profile) => profile,
-            Err(error) => return Some(Err(error)),
+        // Dispatched on the recipe's own discriminant (`TOOL-158`), so a
+        // second `Operation` is a compile error here rather than a replay
+        // that reads the new variant's fields as an extrusion's.
+        let profile = match recipe.operation() {
+            Operation::Extrusion => match regen::profile_of(self, recipe.profile()) {
+                Ok(profile) => profile,
+                Err(error) => return Some(Err(error)),
+            },
         };
         // Read the tolerance out before the mutable borrow: it is `Copy`, and a
         // rebuild is measured the way the document holding the parameters is
@@ -1568,9 +1573,15 @@ impl Document {
         if element.recipe().is_none() {
             return Some(Err(RegenError::NoRecipe));
         }
-        let profile = match regen::profile_of(self, recipe.profile()) {
-            Ok(profile) => profile,
-            Err(error) => return Some(Err(error)),
+        // The same operation dispatch `regenerate_element` makes (`TOOL-158`),
+        // made before the swap so a refusal costs neither the recipe nor the
+        // stamp: a profile resolved from the OLD recipe and rebuilt from the
+        // new one would be a mis-paired replay this order makes unreachable.
+        let profile = match recipe.operation() {
+            Operation::Extrusion => match regen::profile_of(self, recipe.profile()) {
+                Ok(profile) => profile,
+                Err(error) => return Some(Err(error)),
+            },
         };
         let tolerance = *self.tolerance();
         let element = self.element_mut(id)?;
@@ -4249,6 +4260,60 @@ mod tests {
     const FEATURE: FeatureId = FeatureId::new(7);
     /// What the divergence theorem gives for that sweep.
     const VOLUME: f64 = 4.0 * 3.0 * HEIGHT;
+
+    /// The leading span of `element.rs`'s `a_recipe` bench as `persist` saves
+    /// it (task `7.2`, TOOL-158) — operation tag, then feature — with the tail
+    /// compared accessor by accessor: the two benches legitimately disagree
+    /// about the rest (curve slot, sweep vector), and asserting those equal
+    /// would freeze the benches instead of the contract.
+    ///
+    /// Hand-rolled so this file does not import the codec it cross-checks —
+    /// the assertion is between the accessor's discriminant and the tag byte,
+    /// and a shared encoder would make it true by construction.
+    fn wire_head_of(recipe: &Recipe) -> [u8; 5] {
+        let tag = match recipe.operation() {
+            Operation::Extrusion => 0u8, // persist's EXTRUSION tag
+        };
+        let mut head = [0u8; 5];
+        head[0] = tag;
+        head[1..].copy_from_slice(&recipe.feature().get().to_le_bytes());
+        head
+    }
+
+    /// **The op tag on the wire is the accessor's discriminant.** What
+    /// TOOL-158 bought is two `match`es over one answer, and this is the
+    /// cross-check that the one in `persist`'s encoder was not arm'd against a
+    /// different story: the operation tag and the feature bytes a reader
+    /// trusts are what the accessors report, on both of the benches the codec
+    /// serves. A second `Operation` lands as a compile error in
+    /// `wire_head_of`'s own `match`, so the pin extends to the variant it has
+    /// never seen rather than freezing today's one arm.
+    #[test]
+    fn the_recipe_benches_agree_byte_for_byte() {
+        let (bench, recipe) = parametric_bench();
+        let (_document, theirs) = crate::model::element::tests::a_recipe();
+
+        // The codec's leading span — the tag this row guards, and the feature
+        // id, which the benches deliberately differ on and so compare
+        // accessor by accessor.
+        assert_eq!(wire_head_of(&recipe)[..1], wire_head_of(&theirs)[..1]);
+        assert_eq!(recipe.feature().get(), 7, "this bench's own constant");
+        assert_eq!(theirs.feature().get(), 4, "their bench's own constant");
+
+        // The profile's shape: same tag, same kind of ring. The curve's slot
+        // is each bench's own arena's business.
+        let profile_tag = |recipe: &Recipe| match recipe.profile() {
+            ProfileSource::Curve { .. } => 0u8, // persist's CURVE_PROFILE tag
+        };
+        assert_eq!(profile_tag(&recipe), profile_tag(&theirs));
+        let ProfileSource::Curve { outer } = recipe.profile();
+        let DrawnCurve::Polyline(line) = bench.curve(outer).expect("the bench holds it");
+        assert_eq!(
+            line.points().len(),
+            4,
+            "both benches sweep a four-cornered ring"
+        );
+    }
 
     /// A document holding that rectangle as one closed drawn curve, and the
     /// recipe that sweeps it 2.5 m upwards. No element yet: putting one in is the

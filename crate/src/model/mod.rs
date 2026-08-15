@@ -87,7 +87,7 @@ pub use document::{
     Document, DrawnCurveId, ElementId, LevelId, ModelIssue, Relation, RelationKind, VoidError,
 };
 pub use element::{
-    Element, ElementClass, GeometryError, Placement, ProfileSource, Provenance, Recipe,
+    Element, ElementClass, GeometryError, Operation, Placement, ProfileSource, Provenance, Recipe,
 };
 pub use georef::{CrsResolution, DatumResolution, MapConversion, ProjectedCrs, VerticalDatum};
 pub use level::Level;
