@@ -1,4 +1,4 @@
-### TOOL-178 -- TessCache byte accounting + eviction: the (SolidId, DisplayStride) key accumulates one mesh per revisited stride band (tess.rs:781); add content-byte introspection and a stated LRU/budget policy so hysteresis cannot accumulate past the WASM heap
+### TOOL-178 -- TessCache byte accounting + eviction: the (SolidId, DisplayStride) key accumulates one mesh per revisited stride band (tess.rs:781); add content-byte introspection and a stated LRU/budget policy so hysteresis cannot accumulate past the WASM heap ... done 2026-08-15
 
 Filed by lightpillar.20260814-132105-7ee on 2026-08-14 via `task.sh file` (TOOL-98),
 from the 2026-08-14 Performance evaluation panel (Scale seat).

@@ -2776,6 +2776,36 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       stale. D12 room: the per-pick arming is the seam for typed point
       filters (Rhino's `.x`/`.xy` family).
 
+- [x] `TOOL-178` — TessCache byte accounting + eviction. **Done 2026-08-15**
+      (`parhelion.20260815-102838-aea`). The `(SolidId, DisplayStride)` cache
+      (`crate/src/kernel/tess.rs`) now exposes `content_bytes()` (Σ 36·V +
+      12·T per held `MeshData`) and enforces a stated LRU policy against
+      `TessCache::DISPLAY_BYTE_BUDGET` (**384 MiB**, document-wide — the
+      2026-08-15 panel's correction that per-solid budgets do not sum across
+      hysteresis × N tiles). The per-entry charge is `60·V + 24·T` — MeshData
+      plus the retained `PickMesh` (24·V + 12·T) charged once where it
+      derives, ~168 MB against TOOL-176's probe-pinned 544 MB stride-8 live
+      set; the `GridMesh` mint is churn (GC'd per re-mesh), priced at zero,
+      and the GPU-side buffer wall is named out of scope. `CacheEntry` gains
+      a `last_used` stamp (a monotonic counter, not a clock the pure crate
+      cannot name); an insert that overflows evicts the **coldest display
+      stride** until the charged total fits, and the per-solid
+      `DisplayStride::EXACT` entry is **pinned** — volumes, exports and the
+      validator must not pay a full re-tessellation because the camera
+      orbited (the Kernel seat's condition). The key contract TOOL-145/146
+      rely on is untouched: eviction removes cold entries wholesale, never
+      merges strides or shares meshes across keys, and an evicted stride
+      re-tessellates under its own key on next request — so the `crate-wasm`
+      upload path cannot dangle (its `MeshId`s point at GPU buffers, never
+      into the cache), a contract `Scene::upload_mesh`'s doc now states.
+      Host tests drive an orbit across band revisits asserting the charged
+      total stays under a scaled budget, the evicted entry is the coldest,
+      and the exact entry survives pressure it entered first into. The
+      budget number may move when TOOL-176's probes do; the policy is the
+      deliverable. D12 room: `content_bytes`/`entry_charge` are the seam
+      TOOL-149's per-tile budgets and the named GPU-side accounting
+      follow-up hang from.
+
 - [x] `TOOL-173` — suppress the run-mode auto-trigger when opencode resumes
       an existing session (`-s`/`--continue`). **Done 2026-08-14**
       (`parhelion.20260814-212849-89c`; finishing landed by

@@ -1,0 +1,5 @@
+owner: parhelion.20260815-102838-aea
+finished: 2026-08-15T10:40:54Z
+forced: yes
+forced_failure: PLAN.md citations -- an anchor no longer resolves, or a live section has gone back to citing a line number (D24)
+reason: citations leg red on 4 pre-existing findings, all in PLAN.d/TOOL-254/256/257.md (other sessions' briefs, D24 line-number rot filed before this base); TOOL-178's own files cite nothing stale — every other leg (cargo test 1752 passed, clippy, fmt, wasm32 clippy) is green

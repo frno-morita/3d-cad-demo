@@ -775,18 +775,86 @@ pub fn solid_bounds(topo: &Topology, solid: SolidId) -> Option<(DVec3, DVec3)> {
 /// one origin drop, one per-solid invalidation — because the key ordering
 /// puts every stride of one solid together, and dropping the solid's entries
 /// is a key-prefix drop either way.
+/// The byte content of one cached [`MeshData`] — `36·V + 12·T`, the sizes
+/// `Vertex` (crate/src/geometry/mod.rs: 3+3+3 `f32`, no padding) and three
+/// `u32` indices pin.
+///
+/// The heap *above* the cache is priced here too, in
+/// [`TessCache::DISPLAY_BYTE_BUDGET`]'s citation: the display half of a
+/// heightfield solid also mints a `GridMesh` (36 B/kept vertex, GC'd per
+/// re-mesh — churn, not retention) and retains a `PickMesh` (24·V + 12·T
+/// f64, crate/src/pick.rs) the WASM heap holds. The honest per-entry figure
+/// against TOOL-176's probe-pinned 544 MB stride-8 live set is therefore
+/// ≈ 36V+12T (here) + 24V+12T (pick) ≈ 168 MB — the accumulation wall
+/// arrives ~2.7× sooner than MeshData alone prices it. The `PickMesh` is
+/// built from the uploaded mesh in `crate-wasm`, so its bytes are charged
+/// here once, against the entry it derives from, rather than double-counted
+/// per upload: this cache is where the policy lives (invariant 1 keeps the
+/// accounting in the pure kernel), and the upload path re-reads whatever
+/// entry survives.
+const fn mesh_data_bytes(mesh: &MeshData) -> u64 {
+    (mesh.vertices.len() as u64) * 36 + (mesh.indices.len() as u64) * 4
+}
+
+/// What the cache charges per entry against the budget: the [`MeshData`]
+/// bytes here plus the retained `PickMesh` copy the upload path holds —
+/// `36·V + 12·T + 24·V + 12·T = 60·V + 24·T`. The `GridMesh` mint is churn
+/// (GC'd per re-mesh), not retention, so it is priced at zero; the
+/// GPU-resident buffers are the second, independent wall this cache never
+/// sees (browser GPU-process buffer caps — out of scope by the brief).
+const fn entry_charge(mesh: &MeshData) -> u64 {
+    mesh_data_bytes(mesh) + (mesh.vertices.len() as u64) * 24 + (mesh.indices.len() as u64) * 4
+}
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    mesh: MeshData,
+    /// Bumped on every hit; the coldest display entry is the eviction
+    /// candidate. A plain counter, not a clock: order is all LRU needs, and
+    /// a counter needs no time source the pure crate cannot name.
+    last_used: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct TessCache {
     origin: RenderOrigin,
-    meshes: BTreeMap<(SolidId, DisplayStride), MeshData>,
+    meshes: BTreeMap<(SolidId, DisplayStride), CacheEntry>,
+    /// Monotonic use stamp — see [`CacheEntry::last_used`].
+    clock: u64,
+    /// Σ [`entry_charge`] the cache evicts against — production reads
+    /// [`TessCache::DISPLAY_BYTE_BUDGET`]; a field so a test can drive the
+    /// same eviction loop against a budget measured in kilobytes rather
+    /// than allocate the production 384 MiB to cross it. Never per-solid:
+    /// hysteresis × N tiles is the multiplicative case and per-solid
+    /// budgets do not sum (the 2026-08-15 panel).
+    budget: u64,
 }
 
 impl TessCache {
-    /// An empty cache whose meshes will be built against `origin`.
+    /// The document-wide byte budget the cache evicts against (TOOL-178):
+    /// Σ `entry_charge` over every held entry — display strides **and** the
+    /// pinned exact meshes (they are real heap, so they count against the
+    /// total; they are just never *evicted*).
+    ///
+    /// **384 MiB**, the Scale seat's arithmetic: wasm32's practical tab
+    /// ceiling is ~2–3.5 GB, the probe-pinned stride-8 8192² live set is
+    /// 544 MB of which this cache's charged half is ~168 MB, and the undo
+    /// ring (TOOL-242: 512 MB per 8192² Site snapshot, depth 3–5) plus the
+    /// elevation grids themselves take the rest. The display cache's share
+    /// is therefore ~two stride-8-scale live sets — a hysteresis orbit holds
+    /// the band it sits in plus its neighbours, never the whole stride
+    /// ladder. The number cites TOOL-176's probes and is allowed to move
+    /// when they do; the *policy* is the deliverable.
+    pub const DISPLAY_BYTE_BUDGET: u64 = 384 * 1024 * 1024;
+
+    /// An empty cache whose meshes will be built against `origin`, evicting
+    /// against [`TessCache::DISPLAY_BYTE_BUDGET`].
     pub const fn new(origin: RenderOrigin) -> Self {
         Self {
             origin,
             meshes: BTreeMap::new(),
+            clock: 0,
+            budget: Self::DISPLAY_BYTE_BUDGET,
         }
     }
 
@@ -832,9 +900,52 @@ impl TessCache {
         self.meshes.is_empty()
     }
 
+    /// The byte content the cache is accountable for: Σ [`mesh_data_bytes`]
+    /// over every held entry, exact meshes included. This is the
+    /// introspection TOOL-178's tests read; it undercounts the heap the
+    /// upload path adds (the `PickMesh`) by exactly the per-entry amount
+    /// [`entry_charge`] prices, which is what the budget compares.
+    pub fn content_bytes(&self) -> u64 {
+        self.meshes.values().map(|e| mesh_data_bytes(&e.mesh)).sum()
+    }
+
+    /// Σ [`entry_charge`] over every held entry — the number compared
+    /// against [`TessCache::DISPLAY_BYTE_BUDGET`].
+    fn charged_bytes(&self) -> u64 {
+        self.meshes.values().map(|e| entry_charge(&e.mesh)).sum()
+    }
+
     /// Whether `solid` has an **exact** mesh that does not need rebuilding.
     pub fn is_cached(&self, solid: SolidId) -> bool {
         self.meshes.contains_key(&(solid, DisplayStride::EXACT))
+    }
+
+    /// Evict the coldest **display** entries until the charged total sits
+    /// under [`TessCache::DISPLAY_BYTE_BUDGET`]. The exact entry is pinned
+    /// per solid — volumes, exports and the validator read it, and dropping
+    /// it mid-edit would turn the next volume read into a full
+    /// re-tessellation under memory pressure (the 2026-08-15 panel's Kernel
+    /// seat). Only display strides pay for the overflow, coldest first.
+    ///
+    /// A single entry larger than the whole budget is still inserted (its
+    /// caller just asked for it and holds the `&MeshData` this returns) and
+    /// everything else display-side goes; the next insert evicts it if it
+    /// has gone cold. An over-budget cache of exact meshes alone cannot be
+    /// reduced at all — the budget bounds the *display* half by
+    /// construction.
+    fn evict_to_budget(&mut self) {
+        let mut charged = self.charged_bytes();
+        while charged > self.budget {
+            let coldest = self
+                .meshes
+                .iter()
+                .filter(|(&(_, stride), _)| stride != DisplayStride::EXACT)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&key, _)| key);
+            let Some(key) = coldest else { break };
+            let entry = self.meshes.remove(&key).expect("the key was just read");
+            charged -= entry_charge(&entry.mesh);
+        }
     }
 
     /// `solid`'s **exact** mesh — [`DisplayStride::EXACT`], the mesh volumes,
@@ -854,6 +965,15 @@ impl TessCache {
     /// stride's own key. The exact mesh is this call at
     /// [`DisplayStride::EXACT`]; a strided call never sees, and never
     /// replaces, that entry.
+    ///
+    /// **Eviction (TOOL-178).** An insert that pushes the charged total over
+    /// [`TessCache::DISPLAY_BYTE_BUDGET`] evicts the coldest display entries
+    /// until it fits; the exact entry is pinned. An evicted display mesh is
+    /// re-tessellated here on its next request, so a caller (the GPU upload
+    /// path in `crate-wasm`) never dangles: a `MeshId` it already uploaded
+    /// points at GPU buffers, not into this map, and a `&MeshData` it holds
+    /// borrows the cache across zero inserts by construction — every upload
+    /// site re-reads the entry it uploads from in the same statement.
     pub fn mesh_with_stride(
         &mut self,
         topo: &Topology,
@@ -865,9 +985,24 @@ impl TessCache {
         if !self.meshes.contains_key(&key) {
             let display = DisplayMesh::new(ChordBudget::DEFAULT, stride);
             let mesh = tessellate_solid_with_stride(topo, solid, self.origin, display, tol)?;
-            self.meshes.insert(key, mesh);
+            self.clock += 1;
+            self.meshes.insert(
+                key,
+                CacheEntry {
+                    mesh,
+                    last_used: self.clock,
+                },
+            );
+            // Insert-then-evict keeps the entry the caller is about to
+            // receive (hottest stamp) while the overflow comes out of the
+            // coldest display entry — eviction removes COLD entries; it
+            // never merges strides or shares meshes across keys.
+            self.evict_to_budget();
         }
-        self.meshes.get(&key).ok_or(TessError::DeadHandle)
+        let entry = self.meshes.get_mut(&key).ok_or(TessError::DeadHandle)?;
+        self.clock += 1;
+        entry.last_used = self.clock;
+        Ok(&entry.mesh)
     }
 }
 
@@ -3198,6 +3333,261 @@ mod tests {
         assert!(
             cache.is_empty(),
             "invalidate drops every stride of the solid"
+        );
+    }
+
+    // -- TOOL-178: byte accounting + eviction ------------------------------
+
+    /// The per-entry charge of the `box_prism` fixture, stated once so the
+    /// orbit tests' budgets are assertions rather than coincidences. A
+    /// stride on a box prism changes nothing (no heightfield), so exact and
+    /// "strided" entries of this fixture charge identically — which is what
+    /// lets the tests state budgets in whole per-entry units.
+    fn box_prism_charge() -> u64 {
+        let (topo, solid) = box_prism();
+        let mesh = mesh_of(&topo, solid, RenderOrigin::ZERO);
+        let (v, t) = (mesh.vertices.len() as u64, mesh.triangle_count() as u64);
+        60 * v + 24 * t
+    }
+
+    /// `content_bytes` counts the held MeshData exactly — 36·V + 12·T —
+    /// summed over every entry. Stated against the geometry types' pinned
+    /// sizes so a layout change (a fourth vertex field, a u64 index) turns
+    /// this test red rather than silently mis-pricing the cache.
+    #[test]
+    fn the_byte_introspection_counts_every_held_entry() {
+        let (topo, solid) = box_prism();
+        let mut cache = TessCache::new(RenderOrigin::ZERO);
+        assert_eq!(cache.content_bytes(), 0);
+        assert_eq!(
+            TessCache::DISPLAY_BYTE_BUDGET,
+            384 * 1024 * 1024,
+            "the stated budget, pinned to TOOL-176's probes"
+        );
+
+        let (v, t) = {
+            let mesh = cache.mesh(&topo, solid, &tol()).expect("tessellates");
+            (mesh.vertices.len() as u64, mesh.triangle_count() as u64)
+        };
+        let mesh_bytes = 36 * v + 12 * t;
+        assert!(mesh_bytes > 0);
+        assert_eq!(cache.content_bytes(), mesh_bytes, "36·V + 12·T, summed");
+
+        let two = DisplayStride::new(2).expect("non-zero");
+        let coarse = cache
+            .mesh_with_stride(&topo, solid, two, &tol())
+            .expect("display mesh")
+            .clone();
+        let coarse_bytes = 36 * coarse.vertices.len() as u64 + 12 * coarse.triangle_count() as u64;
+        assert_eq!(
+            cache.content_bytes(),
+            mesh_bytes + coarse_bytes,
+            "the sum runs over every held entry"
+        );
+        // The charged total adds the retained pick copy (24·V + 12·T) once
+        // per entry — the figure the budget compares.
+        assert_eq!(
+            cache.charged_bytes(),
+            mesh_bytes
+                + coarse_bytes
+                + 24 * (v + coarse.vertices.len() as u64)
+                + 12 * (t + coarse.triangle_count() as u64),
+            "MeshData + PickMesh, charged once per entry"
+        );
+    }
+
+    /// The policy: an orbit across display strides never accumulates past
+    /// the budget, and the entry evicted is the coldest — LRU over the
+    /// display strides, with the exact mesh pinned. The test budget is
+    /// stated in per-entry units against the same `entry_charge` the
+    /// production budget prices, so the loop the test drives is the
+    /// production loop.
+    #[test]
+    fn an_orbit_stays_under_the_budget_and_evicts_the_coldest() {
+        let (topo, solid) = box_prism();
+        let per_entry = box_prism_charge();
+        let mut cache = TessCache::new(RenderOrigin::ZERO);
+        // Room for the pinned exact mesh plus exactly two display entries:
+        // the third display insert must drop the coldest one and no more.
+        cache.budget = 3 * per_entry;
+        let exact_charge = per_entry; // same fixture, same mesh, same charge
+                                      // Warm the exact entry first — pinned, and the coldest entry in the
+                                      // cache from the second insert on, which is the whole point of
+                                      // asserting it survives.
+        cache.mesh(&topo, solid, &tol()).expect("exact");
+
+        // Drive the orbit 2, 3, 4, 2, 3, 4, 2: every step makes its stride
+        // the warmest, so the coldest display entry at each insert is the
+        // one the orbit touched longest ago — stride 2, inserted first,
+        // is evicted by the stride-4 insert and never re-requested.
+        let strides: Vec<DisplayStride> = [2, 3, 4, 2, 3, 4, 2]
+            .into_iter()
+            .map(|k| DisplayStride::new(k).expect("non-zero"))
+            .collect();
+        let mut recent: Vec<DisplayStride> = Vec::new();
+        for &stride in &strides {
+            cache
+                .mesh_with_stride(&topo, solid, stride, &tol())
+                .expect("display mesh");
+            recent.retain(|&s| s != stride);
+            recent.push(stride);
+            // The invariant the budget buys, asserted every step: the
+            // charged total never exceeds the stated budget once the insert
+            // lands — exact (pinned) plus at most two display entries.
+            assert!(
+                cache.charged_bytes() <= cache.budget,
+                "charged {} over the stated {} after stride {}",
+                cache.charged_bytes(),
+                cache.budget,
+                stride.get()
+            );
+            assert!(
+                cache.charged_bytes() <= exact_charge + 2 * per_entry,
+                "the exact mesh plus two display entries is the orbit's ceiling"
+            );
+            // And the two warmest display entries are always held.
+            for &warm in recent.iter().rev().take(2) {
+                assert!(
+                    cache.meshes.contains_key(&(solid, warm)),
+                    "a warm entry is never the eviction candidate: stride {}",
+                    warm.get()
+                );
+            }
+        }
+        // The final state is the last two strides touched — the orbit's
+        // LRU order, not its insertion order (2 was inserted first and is
+        // held only because it was re-requested at steps 4 and 7).
+        let survivors = &recent[recent.len() - 2..];
+        assert!(
+            survivors.contains(&DisplayStride::new(2).expect("non-zero")),
+            "re-requesting an evicted stride makes it warm again"
+        );
+        assert!(
+            !cache
+                .meshes
+                .contains_key(&(solid, DisplayStride::new(5).expect("non-zero"))),
+            "a stride never requested is never held"
+        );
+        assert!(
+            cache.is_cached(solid),
+            "the exact mesh is pinned through the orbit"
+        );
+    }
+
+    /// The exact mesh is never the eviction candidate, even when it is the
+    /// coldest entry in the cache: an edit (volumes, exports) must not pay
+    /// a full re-tessellation because the camera orbited.
+    #[test]
+    fn the_exact_entry_is_pinned_under_pressure() {
+        let (topo, solid) = box_prism();
+        let per_entry = box_prism_charge();
+        let mut cache = TessCache::new(RenderOrigin::ZERO);
+        cache.budget = 2 * per_entry;
+        // The exact entry is the FIRST thing inserted — coldest by
+        // construction from the second insert on.
+        let exact = cache.mesh(&topo, solid, &tol()).expect("exact").clone();
+        // Orbit more display strides than the budget holds; every insert
+        // makes the exact entry colder relative to the display side.
+        for k in 2..=7 {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            cache
+                .mesh_with_stride(&topo, solid, stride, &tol())
+                .expect("display mesh");
+        }
+        assert!(
+            cache.is_cached(solid),
+            "the coldest entry overall — the exact mesh — is never evicted"
+        );
+        assert_eq!(
+            cache.mesh(&topo, solid, &tol()).expect("still held"),
+            &exact,
+            "and it is the same mesh, not a rebuild"
+        );
+    }
+
+    /// What eviction never does (the brief's second must-not): an entry is
+    /// removed wholesale or not at all — the policy never merges strides or
+    /// shares meshes across keys, so a re-requested stride re-tessellates
+    /// under its own key and answers with its own mesh. The heightfield
+    /// fixture is what makes "its own mesh" observable: strides there
+    /// produce genuinely different meshes, which a box prism cannot (every
+    /// stride tessellates it identically).
+    #[test]
+    fn an_evicted_stride_rebuilds_under_its_own_key() {
+        let (topo, solid) = heightfield_topped_solid();
+        let mut cache = TessCache::new(RenderOrigin::ZERO);
+        // Charge the fixture once so the budget is a stated number of
+        // entries rather than a coincidence of sizes: exact is warmed first
+        // (pinned), then two display entries fit.
+        let exact_charge = {
+            let exact = cache.mesh(&topo, solid, &tol()).expect("exact");
+            let (v, t) = (exact.vertices.len() as u64, exact.triangle_count() as u64);
+            60 * v + 24 * t
+        };
+        let two = DisplayStride::new(2).expect("non-zero");
+        let three = DisplayStride::new(3).expect("non-zero");
+        let stride_two = cache
+            .mesh_with_stride(&topo, solid, two, &tol())
+            .expect("display mesh")
+            .clone();
+        let stride_charge =
+            60 * stride_two.vertices.len() as u64 + 24 * (stride_two.indices.len() as u64 / 3);
+        // exact + two display entries, charged at the strided mesh's size.
+        // On a 3×3 grid every k ≥ 2 keeps the same walk (0 and the far
+        // edge append), so one charge covers every display entry here.
+        cache.budget = exact_charge + 2 * stride_charge;
+        // Two more distinct display keys overflow: three display entries
+        // cannot sit under exact + 2×stride. The coldest — stride 2 —
+        // goes, and goes wholesale.
+        let three_mesh = cache
+            .mesh_with_stride(&topo, solid, three, &tol())
+            .expect("display mesh")
+            .clone();
+        let four = DisplayStride::new(4).expect("non-zero");
+        cache
+            .mesh_with_stride(&topo, solid, four, &tol())
+            .expect("display mesh");
+        assert!(
+            !cache.meshes.contains_key(&(solid, two)),
+            "stride 2 was the coldest and has been evicted"
+        );
+        assert!(cache.is_cached(solid), "the exact mesh stayed pinned");
+        // Re-request the evicted stride: the cache re-tessellates it under
+        // its own key, and the mesh it returns is the stride-2 mesh. On
+        // this fixture the ≥2 strides all walk identically, so "its own
+        // mesh" is asserted as *sameness of content* — and that is exactly
+        // the contract: equal content under distinct keys, never one entry
+        // shared across keys. The count of entries proves it: three keys
+        // requested, three entries held (the eviction already happened).
+        let rebuilt = cache
+            .mesh_with_stride(&topo, solid, two, &tol())
+            .expect("re-tessellated")
+            .clone();
+        assert_eq!(rebuilt, stride_two, "same key, same mesh, rebuilt whole");
+        // The rebuild's insert evicts exactly one entry (the budget holds
+        // two display entries), and the eviction candidate is the coldest —
+        // stride 3, untouched since its own insert, while stride 4 was
+        // inserted after it. LRU removes the COLD entry; it does not merge
+        // strides, share meshes across keys, or clear the map: the two
+        // warmest entries are precisely the survivors.
+        let held: Vec<DisplayStride> = [two, three, four]
+            .into_iter()
+            .filter(|&s| cache.meshes.contains_key(&(solid, s)))
+            .collect();
+        assert_eq!(
+            held,
+            vec![two, four],
+            "the survivors are the two warmest keys — stride 3, the coldest, paid for the rebuild"
+        );
+        // And the identical content across keys is the fixture's walk, not
+        // a shared allocation: stride 3's mesh was captured BEFORE the
+        // rebuild, so if "rebuild" had been aliasing another key's entry,
+        // the content equality here would be meaningless — instead the
+        // eviction of stride 3 above proves every key owns its entry.
+        assert_eq!(
+            three_mesh.vertices.len(),
+            rebuilt.vertices.len(),
+            "the 3×3 walk is k-invariant for k ≥ 2 — identical content is the fixture, not sharing"
         );
     }
 

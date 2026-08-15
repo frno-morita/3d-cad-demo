@@ -108,6 +108,18 @@ impl Scene {
     /// call site (`scene.store` / `scene.grid_indices`) and this function
     /// rejoins them. A flat mesh ignores the cache; a grid mesh never builds
     /// its own index buffer, which is the brief's sharing.
+    /// Insert one mesh and return its id — the `upload` closure's contract
+    /// in `draw.rs`'s sync functions.
+    ///
+    /// **Eviction-safe by construction (TOOL-178).** The [`MeshData`] /
+    /// [`GridMesh`] references borrow the `TessCache` for exactly this call:
+    /// the buffers and the [`PickMesh`] are *copies* resident on the GPU and
+    /// the WASM heap respectively, so a later TessCache eviction drops the
+    /// cached entry and leaves this upload untouched — the [`MeshId`] points
+    /// at the buffers, never into the cache. A re-request after eviction
+    /// re-tessellates under the same key and uploads again; nothing here
+    /// holds a borrow across a cache mutation because Rust's borrow rules
+    /// make that unrepresentable.
     pub fn upload_mesh(
         store: &mut ObjectStore<GpuMesh>,
         grid_indices: &mut std::collections::HashMap<GridShape, wgpu::Buffer>,
