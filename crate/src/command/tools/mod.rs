@@ -66,6 +66,7 @@ pub mod boxes;
 pub mod circle;
 pub mod contour_label;
 pub mod cplane;
+pub mod distance;
 pub mod drape;
 pub mod extrude_crv;
 pub mod level;
@@ -83,6 +84,7 @@ pub use boxes::BoxTool;
 pub use circle::Circle;
 pub use contour_label::ContourLabelTool;
 pub use cplane::CPlaneTool;
+pub use distance::Distance;
 pub use drape::Drape;
 pub use extrude_crv::ExtrudeCrv;
 pub use level::LevelTool;
@@ -342,6 +344,30 @@ pub trait Tool: fmt::Debug + AsAny {
     /// it described a plane — which is why the runner applies nothing on
     /// [`Effect::Nothing`] without needing a second check.
     fn context(&self) -> Option<CPlane> {
+        None
+    }
+
+    /// The sentence a completed **read-only query** owes the user, read by the
+    /// runner exactly once — after [`Tool::commit`], before the tool drops.
+    /// Task `TOOL-218`, and [`Distance`](distance::Distance) is the producer
+    /// that proves the shape.
+    ///
+    /// A query computes its answer at commit — the points are all collected,
+    /// and the document's display unit is readable only there — but a
+    /// committed command is over and its prompt text is cleared, so the
+    /// answer cannot ride a prompt. It rides the runner instead, the way
+    /// [`Tool::context`] does: carried out of the tool on
+    /// [`Outcome::report`](runner::Outcome::report) and handed to the one
+    /// channel that survives the command's end, `PromptState::error` —
+    /// `2.15`'s precedent at the boundary, where a completed command's
+    /// sentence is exactly what that field carries.
+    ///
+    /// `None` from every tool that is not a query, and from a query run that
+    /// ended before it could answer — which is what tells the settle half
+    /// there is nothing to say. A tool that *refused* says so through
+    /// [`ToolError`] instead; this is the success sentence, never a second
+    /// error channel.
+    fn report(&self) -> Option<&str> {
         None
     }
 

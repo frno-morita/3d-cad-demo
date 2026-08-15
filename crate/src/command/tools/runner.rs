@@ -88,6 +88,13 @@ pub struct Outcome {
     /// state the runner records, and a dropped tool takes it with it. `None`
     /// from every other run and from a `ContourLabel` that refused.
     pub contour_label: Option<crate::geometry::draw::ContourLabel>,
+    /// The sentence a read-only query run answered with (`TOOL-218`), read out
+    /// of the tool through [`Tool::report`](super::Tool::report) in the same
+    /// turn it committed — the hand-off [`Tool::context`](super::Tool::context)
+    /// pioneered. Owned, because the tool drops before the caller reads it.
+    /// `None` from every other run, from a query Enter ended early, and on
+    /// every event that did not commit.
+    pub report: Option<String>,
 }
 
 /// One registered tool: the command it answers to, and how to build a fresh
@@ -158,6 +165,11 @@ pub struct ToolRunner {
     /// hands it to the app (`TOOL-262`). `take`n by every `Outcome` built, so
     /// it can never outlive the run that minted it.
     pending_label: Option<crate::geometry::draw::ContourLabel>,
+    /// The sentence the last query commit composed (`TOOL-218`), held on the
+    /// same terms as `pending_label` and `take`n by the same `Outcome`s. A
+    /// committed tool drops with the run, and the report it holds is the only
+    /// copy — so it is read out in `commit`, before the drop.
+    pending_report: Option<String>,
 }
 
 impl ToolRunner {
@@ -167,6 +179,7 @@ impl ToolRunner {
             tools: Vec::new(),
             active: None,
             pending_label: None,
+            pending_report: None,
         }
     }
 
@@ -239,6 +252,7 @@ impl ToolRunner {
             reply,
             commit,
             contour_label: self.pending_label.take(),
+            report: self.pending_report.take(),
         }
     }
 
@@ -295,6 +309,7 @@ impl ToolRunner {
                 reply: Reply::Noop,
                 commit: None,
                 contour_label: None,
+                report: None,
             };
         }
         if let (Some(tool), Some(pick)) = (self.active.as_mut(), pick) {
@@ -308,6 +323,7 @@ impl ToolRunner {
             reply: Reply::Answered(answer.clone()),
             commit,
             contour_label: self.pending_label.take(),
+            report: self.pending_report.take(),
         }
     }
 
@@ -419,6 +435,16 @@ impl ToolRunner {
                 self.pending_label = tool.label().cloned();
             }
         }
+        // The query report hand-off (`TOOL-218`): read the answer out of the
+        // tool before it drops, the way `Tool::context` is read above — but
+        // through the trait method this time, because a report is not one
+        // tool's annotation to downcast for: it is the shape the whole
+        // read-only query family (`Area`, `Radius`, `Angle`) shares. Read on
+        // success only: a refusal already said its sentence through
+        // `ToolError`, and a `report` left over from it would be stale.
+        if result.is_ok() {
+            self.pending_report = tool.report().map(str::to_owned);
+        }
         let reply = ended.cloned().unwrap_or_else(|| ctx.session.finish());
         if matches!(result, Ok(Effect::Model)) {
             ctx.history.record(&reply, ctx.state);
@@ -435,6 +461,7 @@ mod tests {
     use crate::command::tools::boxes::BoxTool;
     use crate::command::tools::circle::Circle;
     use crate::command::tools::cplane::CPlaneTool;
+    use crate::command::tools::distance::Distance;
     use crate::command::tools::extrude_crv::ExtrudeCrv;
     use crate::command::tools::line::Line;
     use crate::command::tools::polyline::Polyline;
@@ -582,6 +609,9 @@ mod tests {
             runner
                 .register::<CPlaneTool>(&mut registry)
                 .expect("CPlane");
+            runner
+                .register::<Distance>(&mut registry)
+                .expect("Distance");
             registry
                 .insert(CommandSpec::new("Stair"))
                 .expect("a command with no tool");
@@ -703,6 +733,45 @@ mod tests {
             bench.only_curve().points(),
             [DVec3::new(2.0, 3.0, 0.0), DVec3::new(7.0, 3.0, 0.0)]
         );
+    }
+
+    /// `TOOL-218`'s hand-off, end to end through the command line: a `Distance`
+    /// run commits with `Effect::Nothing` — a query writes nothing an undo
+    /// record could hold — and its answer rides [`Outcome::report`] out of the
+    /// tool before the tool drops.
+    ///
+    /// Pinned here rather than only in `distance.rs` because the hand-off is
+    /// the runner's half: the tool composes the sentence, and a runner that
+    /// never read [`Tool::report`] would leave every query answering into the
+    /// void with a fully green tool suite.
+    #[test]
+    fn a_distance_query_reports_through_the_outcome() {
+        let mut bench = Bench::new();
+        bench.input("Distance");
+        bench.input("1,1,0");
+        let outcome = bench.input("4,5,0");
+
+        assert_eq!(outcome.commit, Some(Ok(Effect::Nothing)));
+        assert_eq!(
+            outcome.report.as_deref(),
+            Some("Distance: 5 m, dx: 3 m, dy: 4 m, dz: 0 m")
+        );
+        assert_eq!(bench.session.mode(), Mode::Idle);
+        assert!(
+            !bench.history.can_undo(),
+            "a query takes no record — there is nothing to undo"
+        );
+        assert_eq!(bench.curve_count(), 0);
+        assert_eq!(bench.elements(), 0);
+
+        // And a run Enter ends early has nothing to say: `report` is `None`,
+        // not a stale answer from a run that never measured.
+        let mut bench = Bench::new();
+        bench.input("Distance");
+        bench.input("1,1,0");
+        let outcome = bench.input("");
+        assert_eq!(outcome.commit, Some(Ok(Effect::Nothing)));
+        assert_eq!(outcome.report, None);
     }
 
     /// Escape at *every* prompt of the command, not just the first: nothing is

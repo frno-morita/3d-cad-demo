@@ -1,4 +1,4 @@
-### TOOL-218 -- Distance command: two points -> distance and delta readout in the prompt (display-unit suffix via the promptUnit badge, CommandLine.svelte:75-79, 1.7-correct). The most-typed query in CAD and the vocabulary has NO read-only query command at all -- a reviewer first move with a model. Pure kernel tool on the existing two-point acquisition pattern; no new boundary shape (eval panel 2026-08-14, usability P9/T-N3)
+### TOOL-218 -- Distance command: two points -> distance and delta readout in the prompt (display-unit suffix via the promptUnit badge, CommandLine.svelte:75-79, 1.7-correct). The most-typed query in CAD and the vocabulary has NO read-only query command at all -- a reviewer first move with a model. Pure kernel tool on the existing two-point acquisition pattern; no new boundary shape (eval panel 2026-08-14, usability P9/T-N3) ... done 2026-08-15
 
 Filed by aurora.20260814-211647-f69 on 2026-08-14 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

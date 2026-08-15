@@ -87,9 +87,9 @@ use aurora::command::history::{History, HistoryError};
 use aurora::command::registry::{CommandId, CommandSpec, Registry};
 use aurora::command::session::{Answer, CommandEvent, Expect, Prompt, Reply};
 use aurora::command::tools::{
-    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Door, Drape, Effect, ExtrudeCrv,
-    LevelTool, Line, MoveTool, Offset, Outcome, Polyline, Rectangle, Selection, ToolContext,
-    ToolRunner, WallTool, Window,
+    BoxTool, CPlaneTool, Circle, ContourLabelTool, CopyTool, Distance, Door, Drape, Effect,
+    ExtrudeCrv, LevelTool, Line, MoveTool, Offset, Outcome, Polyline, Rectangle, Selection,
+    ToolContext, ToolRunner, WallTool, Window,
 };
 use aurora::kernel::topo::{SolidId, Surface};
 use aurora::model::{
@@ -722,6 +722,12 @@ pub(super) fn command_registry() -> (Registry, ToolRunner) {
         // rule: two commands cannot share one, and `Lev` resolves this by
         // unique prefix. No alias, for `Level`'s own D12 argument.
         runner.register::<LevelTool>(&mut registry),
+        // `TOOL-218`'s `Distance`: the vocabulary's first read-only query —
+        // two points in, the distance and deltas out through the runner's
+        // `report` hand-off, nothing drawn and nothing recorded. No alias
+        // here: the table is TOOL-212's (`registry.rs`), and `di` resolves it
+        // by unique prefix today (`Drape`/`Door` share only `d`).
+        runner.register::<Distance>(&mut registry),
     ] {
         if let Err(error) = registration {
             log::error!("aurora: tool not registered: {error}");
@@ -1088,13 +1094,15 @@ impl App {
     /// the undo record, the adoption below — must be keyed in one place or the
     /// two routes drift the first time either grows a step.
     ///
-    /// **Returns the sentence the event owes the user, from either of the two
-    /// places one can arise** (`2.15`): a tool's *commit* refusal, said in the
-    /// kernel's own terms (`ToolError`), or [`App::perform`]'s refusal of a
-    /// command no tool runs. `None` on every other path. The two cannot
-    /// collide, and the guards below are what make that a property rather than
-    /// a hope: `perform` is reached only while `outcome.commit` is `None`,
-    /// which is exactly when there is no commit refusal to carry.
+    /// **Returns the sentence the event owes the user, from any of the three
+    /// places one can arise** (`2.15`; the third since `TOOL-218`): a tool's
+    /// *commit* refusal, said in the kernel's own terms (`ToolError`); a
+    /// read-only query's *answer*, carried on [`Outcome::report`]; or
+    /// [`App::perform`]'s refusal of a command no tool runs. `None` on every
+    /// other path. No two can collide, and the guards below are what make that
+    /// a property rather than a hope: `perform` is reached only while
+    /// `outcome.commit` is `None`, and a commit is `Ok` or `Err` — so at most
+    /// one of the three sentences exists.
     ///
     /// It rides the return value because the session cannot be handed an error
     /// from outside: its error field belongs to the *input* path, is private
@@ -1120,6 +1128,11 @@ impl App {
             }
             _ => None,
         };
+        // The query's answer (`TOOL-218`): a completed read-only command owes
+        // its readout exactly where a refusal would have gone, and the two
+        // cannot collide — a commit is either `Ok` or `Err`, so at most one of
+        // the two sentences exists.
+        let report = outcome.report.clone();
 
         // The one effect that touches the `Snapshot` is the one that can change
         // which solids the document references — which is the same condition the
@@ -1164,11 +1177,12 @@ impl App {
         // tool means `is_running`, and a committing one means `commit` is
         // `Some`.
         //
-        // `refused` leaves by this arm and only this one: a commit that refused
-        // is a `Some` commit, so the `perform` branch above cannot have run, and
-        // neither can the match below (`2.15`).
+        // `refused` and `report` leave by this arm and only this one: a commit
+        // that resolved either way is a `Some` commit, so the `perform` branch
+        // above cannot have run, and neither can the match below (`2.15`). The
+        // two sentences cannot coexist — a commit is `Ok` or `Err`, never both.
         if self.runner.is_running() || outcome.commit.is_some() {
-            return refused;
+            return refused.or(report);
         }
         match (&outcome.reply, self.running_command().as_deref()) {
             (Reply::Answered(Answer::Keyword(keyword)), Some(UNITS)) => {
