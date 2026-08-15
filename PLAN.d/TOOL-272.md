@@ -8,7 +8,7 @@ landed there and deliberately switched no consumer.
 `curve_is_stale(curve) -> bool` (`crate/src/model/document.rs`) and a
 `ModelIssue::StaleContour` arm of `Document::validate` — but the four scene
 walks still gate on `curve_is_drawn` alone
-(`crate/src/geometry/draw.rs#fn push_drawn`'s filter,
+(`crate/src/geometry/draw.rs#fn draw_curves`' filter,
 `crate-wasm/src/wasm_api/pointer.rs`'s pick and marquee filters, and
 `Document::curve_bounds`'s frame walk). So a Site re-imported through
 `replace_site_solid`/`replace_recipe` (both stamp the replacement) keeps its
