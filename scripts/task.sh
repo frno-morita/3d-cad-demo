@@ -3604,22 +3604,65 @@ owner_other_claims() { # owner_other_claims <exclude-id> <who>
 # (TOOL-47). The closing advice differs by that one bit and must: pointing a
 # timing collision at `--force` is exactly the misuse that would make the one
 # marker meaning "someone overrode a red gate" mean "someone was unlucky".
-blame_context() { # blame_context <id> [foreign]
-  local self="$1" foreign="${2:-0}" id any=0
+#
+# [blamed-files] is the one filter the caller applies (TOOL-256, IDEA-255), and
+# it is set ONLY for the citations leg: that leg's findings open with their
+# file (`FINDING anchor PLAN.d/TOOL-205.md:21: ...`), no `-->` span for
+# offending_files to read, and its red is landed work by construction -- the
+# checker reads committed text and every tree shares one PLAN.md -- so a claim
+# not covering a finding's file cannot be its cause. Measured 2026-08-14 on
+# TOOL-229: six innocent live claims printed beside such a red. Passed, the
+# block is FILTERED to the claims whose files: column intersects the list; an
+# empty intersection says "landed work, not a neighbour" in one line instead
+# of naming nobody relevant. Empty [blamed-files] keeps the old unfiltered
+# block -- the attributable legs pass it always (a break in your own file can
+# still be a neighbour's edit to a file you both share, and TOOL-5's list is
+# who to coordinate with, not who is guilty), and a filter with no input would
+# read six live claims as zero.
+blame_context() { # blame_context <id> [foreign] [blamed-files]
+  local self="$1" foreign="${2:-0}" blamed="${3:-}"
+  local id files any=0 live=0 relevant
   while IFS=$'\t' read -r id _w _d files _t; do
     if [[ "$id" != "$self" ]] && is_claimed "$id"; then
-      if [[ "$any" -eq 0 ]]; then
-        echo >&2
-        echo "Other agents hold claims right now:" >&2
+      live=1
+      relevant=1
+      if [[ -n "$blamed" ]]; then
+        relevant=""
+        local b_path
+        while IFS= read -r b_path; do
+          [[ -n "$b_path" ]] || continue
+          if [[ -n "$(shared_files "$b_path" "$files")" ]]; then
+            relevant=1
+            break
+          fi
+        done <<< "$blamed"
       fi
-      any=1
-      printf '  %-11s %s since %s\n' "$id" "$(owner_of "$id")" "$(claimed_at "$id")" >&2
-      echo "            files: $files" >&2
+      if [[ -n "$relevant" ]]; then
+        if [[ "$any" -eq 0 ]]; then
+          echo >&2
+          if [[ -n "$blamed" ]]; then
+            echo "Other agents hold claims on files this leg's findings name:" >&2
+          else
+            echo "Other agents hold claims right now:" >&2
+          fi
+        fi
+        any=1
+        printf '  %-11s %s since %s\n' "$id" "$(owner_of "$id")" "$(claimed_at "$id")" >&2
+        echo "            files: $files" >&2
+      fi
     fi
   done < <(rows)
   echo >&2
   if [[ "$any" -eq 0 ]]; then
-    echo "No other claims are live, so this failure is almost certainly yours." >&2
+    if [[ -n "$blamed" && "$live" -eq 1 ]]; then
+      # The finding names files, and no live claim's column covers any of them.
+      # Naming the claims anyway is the measured defect this branch exists for.
+      echo "No live claim owns a file this leg's findings name -- this is" >&2
+      echo "landed work, not a neighbour's in-flight edit. Read the findings" >&2
+      echo "above as the tree's own state, not as something to wait out." >&2
+    else
+      echo "No other claims are live, so this failure is almost certainly yours." >&2
+    fi
   elif [[ "$foreign" -eq 1 ]]; then
     echo "Coordinate with that owner if you like. Do NOT revert or 'fix' their work," >&2
     echo "and do NOT --force: see the way through printed above." >&2
@@ -3629,6 +3672,17 @@ blame_context() { # blame_context <id> [foreign]
     echo "Coordinate with that owner. Do NOT revert or 'fix' their work." >&2
     echo "If you are genuinely finished, re-run with: --force <reason>" >&2
   fi
+  return 0
+}
+
+# offending_files parses `-->` spans and rustfmt diffs -- the forms the RUST
+# legs print (TOOL-5). The citations leg's findings name their file differently:
+# `FINDING  anchor   PLAN.d/TOOL-205.md:21: ...` opens with the repo-relative
+# path and a line number, which is all the attribution above needs. Extracted
+# here rather than by widening offending_files, whose every caller keys on the
+# Rust forms and whose grammar a second shape would only loosen.
+citation_finding_files() { # citation_finding_files <log>
+  sed -n 's/^FINDING  *[a-z]*  *\([^: ][^: ]*\):[0-9][0-9]*:.*$/\1/p' "$1" | sort -u
   return 0
 }
 
@@ -4629,15 +4683,37 @@ cmd_done() {
       show_log "$log"
     fi
 
+    # The file set the rest of this refusal talks about (TOOL-256). For the
+    # attributable legs it is `blamed`, the offending_files parse, and it feeds
+    # ONLY the FILES-NAMED block below: in a shared tree a break in your own
+    # file can still be a neighbour's edit to a file you both share, so those
+    # legs keep the UNFILTERED neighbour list they have always printed
+    # (TOOL-5's contract -- hiding a live neighbour there is worse than naming
+    # an innocent one, and TOOL-47's verdict line above already answers "is it
+    # mine?"). For the citations leg -- whose findings carry no `-->` span but
+    # still open with their file -- it is citation_finding_files, and it feeds
+    # BOTH the block and the blame filter: a doc gate's red is landed work by
+    # construction (the checker reads committed text, and every tree shares one
+    # PLAN.md), so a claim not covering a finding's file cannot be its cause,
+    # and naming six innocent claims beside it was the measured defect
+    # (IDEA-255). A leg whose findings carry no path at all leaves the list
+    # empty, and both consumers fall back to their old behaviour: no files
+    # block, and the unfiltered neighbour list.
+    local blamed_files="$blamed" blame_files=""
+    if [[ "$leg" == "citations" ]]; then
+      blame_files="$(citation_finding_files "$log")"
+      [[ -z "$blamed_files" ]] && blamed_files="$blame_files"
+    fi
+
     # Name the files before naming the other claimants: "which file broke" is
     # what makes "is it mine?" answerable (TOOL-5).
     local blamed_file
-    if [[ -n "$blamed" ]]; then
+    if [[ -n "$blamed_files" ]]; then
       echo >&2
       echo "Files named in the output:" >&2
       while IFS= read -r blamed_file; do
         printf '  %s\n' "$blamed_file" >&2
-      done <<< "$blamed"
+      done <<< "$blamed_files"
       echo >&2
       echo "Compare these against your claim's 'files:' list. Touch only yours." >&2
     fi
@@ -4651,7 +4727,7 @@ cmd_done() {
       echo "so '$id' cannot be cleared or blamed automatically here. Read the output." >&2
     fi
 
-    blame_context "$id" "$(( is_foreign || is_unheld ))"
+    blame_context "$id" "$(( is_foreign || is_unheld ))" "$blame_files"
 
     if [[ "$force" -eq 0 && ( "$is_foreign" -eq 1 || "$is_unheld" -eq 1 ) ]]; then
       echo >&2

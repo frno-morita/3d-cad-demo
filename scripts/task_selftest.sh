@@ -2924,6 +2924,41 @@ run "done" C
 expect_status 1 "a citations failure is never auto-attributed, even with a live neighbour"
 expect_no_out "NOT YOUR BREAK" "because a PLAN.md line number cannot answer whose break it is"
 expect_out "cannot be cleared or blamed automatically" "and the silence is explained rather than left to read as guilt"
+
+# ...but the finding's FILE is printed, and the neighbour list is filtered by
+# it (TOOL-256, IDEA-255). C owns crate/src/c.rs, D crate/src/d.rs; the broken
+# fixture's single finding names PLAN.md, which no live claim holds -- so the
+# old block naming D anyway is now one line saying "landed work", and the
+# 2026-08-14 TOOL-229 shape (six innocent claims under a red none of them
+# could cause) cannot recur.
+expect_out "Files named in the output:" "the citations leg's findings still name their file"
+expect_out "  PLAN.md" "which here is PLAN.md itself"
+expect_no_out "Other agents hold claims" "and the unfiltered neighbour list is gone when the findings exclude it"
+expect_out "landed work, not a neighbour" "replaced by the one-line verdict the brief fixes"
+expect_no_out "  D substorm" "and D is not named as a suspect it could never have been"
+
+# The filter NARROWS, never invents: a neighbour whose files: column covers a
+# finding's file is still named, with the block otherwise unchanged (TOOL-47's
+# shared-tree attribution is correct when it is true). PLAN.d/ carries no row
+# in this sandbox, so `lint` ordering is not at stake in claiming one.
+reset_state
+write_crate green
+write_sandbox_plan broken
+"$TASK" claim C corona >/dev/null 2>&1
+# A row owning the file the finding names, added as a bare row file -- the
+# suite's write_task_rows wipes tasks.d first, and C/D must survive.
+printf '%s\n' 'PL|0|-|PLAN.md|Phi owns the plan file on purpose' | tr '|' '\t' \
+  > "$SANDBOX/.aurora/tasks.d/PL.tsv"
+"$TASK" claim PL substorm >/dev/null 2>&1
+run "done" C
+expect_status 1 "a citations red with a claim on the finding's file still refuses"
+expect_out "Other agents hold claims on files this leg's findings name:" "and that claim IS named -- the filter keeps true positives"
+expect_out "  PLAN.md" "with its files: column beside it as before"
+expect_no_out "landed work, not a neighbour" "and the landed-work line does not fire while a suspect is live"
+"$TASK" release PL >/dev/null 2>&1
+rm -f "$SANDBOX/.aurora/tasks.d/PL.tsv"
+"$TASK" claim D substorm >/dev/null 2>&1
+
 run "done" C --wait 60
 expect_status 1 "--wait does not poll a leg whose findings cannot be attributed"
 expect_no_out_re '^  waiting ' "so an unattributable break is never waited out"

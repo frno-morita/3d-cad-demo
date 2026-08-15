@@ -1,4 +1,4 @@
-### TOOL-256 -- cmd_done: per-finding attribution for red legs in the primary checkout -- a citations-leg red whose findings all sit in files the finisher does not own still prints the 'Other agents hold claims' block naming six innocent live claims (measured 2026-08-14, TOOL-229 docs-only --force); filter blame_context by the findings' files (IDEA-255, triaged 2026-08-15)
+### TOOL-256 -- cmd_done: per-finding attribution for red legs in the primary checkout -- a citations-leg red whose findings all sit in files the finisher does not own still prints the 'Other agents hold claims' block naming six innocent live claims (measured 2026-08-14, TOOL-229 docs-only --force); filter blame_context by the findings' files (IDEA-255, triaged 2026-08-15) ... done 2026-08-15
 
 Filed by solstice.20260815-081515-fec on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,
