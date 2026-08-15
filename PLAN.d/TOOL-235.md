@@ -1,4 +1,4 @@
-### TOOL-235 -- tess.rs strided heightfield prune: bucket region triangles by strided cell, not source cell -- tess.rs:1420-1443 walks each region triangle's bbox in SOURCE cells (O(grid) per stride choice; measured ~0.9 s of the 0.96 s k=64 call, ~1 s of every k=8 re-mesh at 8192²), so coarse strides pay the cost they exist to avoid; map triangles to strided cells directly (partition_point on kept walks), bit-identical output
+### TOOL-235 -- tess.rs strided heightfield prune: bucket region triangles by strided cell, not source cell -- tess.rs:1420-1443 walks each region triangle's bbox in SOURCE cells (O(grid) per stride choice; measured ~0.9 s of the 0.96 s k=64 call, ~1 s of every k=8 re-mesh at 8192²), so coarse strides pay the cost they exist to avoid; map triangles to strided cells directly (partition_point on kept walks), bit-identical output … done 2026-08-15
 
 Filed by kimik3.20260815-051246-2c2 on 2026-08-15 via `task.sh file` (TOOL-98).
 The heading shape is D71's; the four sections are the task-proposal skill's,

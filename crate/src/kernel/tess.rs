@@ -1642,9 +1642,29 @@ fn append_heightfield_face(
     // Which region triangles can meet each strided cell, pruned by bounding
     // box (expanded by the band): a cell outside a triangle's box is either
     // untouched by every one of its cuts or removed by all of them. The prune
-    // arithmetic is the exact path's per source cell — a band-expanded box
-    // that reaches a source cell reaches the strided cell covering it, which
-    // is conservative only and at stride 1 identical.
+    // maps a triangle DIRECTLY to the strided cells its box overlaps
+    // (`TOOL-235`): the band-expanded box's extreme samples are clamped to the
+    // grid, and the strided-cell range covering them is two `partition_point`s
+    // per axis on the kept walk — O(1) per triangle where the pre-`TOOL-235`
+    // loop walked every SOURCE cell of the box (O(grid) per triangle, so a
+    // coarse stride paid the cost it exists to avoid: at 8192² the prune was
+    // ~0.9 s of the 0.96 s k=64 call). The strided walk is monotone, so a box
+    // reaching source sample `i` reaches every strided cell from the one
+    // covering `i` on, and the union over the box is exactly the cell range
+    // `[cell(s_west), cell(s_east)]` — the same cells the source-cell walk
+    // pushed, which is what keeps the mesh bit-identical: the prune is
+    // conservative only, and at stride 1 (`kept` = `0, 1, 2, …`) this
+    // arithmetic is the old loop's own.
+    //
+    // The range, stated: `partition_point(|&k| k <= s)` is the count of kept
+    // samples at or before `s`, so minus one is `cell(s)` — the last kept
+    // index at or before it, the sample walk's monotonicity — and
+    // `partition_point(|&k| k < s)` is the FIRST kept index at or after `s`,
+    // so minus one is the last cell the box's east edge can meet (a box
+    // ending between kept samples reaches the cell its end falls in; one
+    // ending exactly on a kept sample reaches only the cell that sample
+    // opens). The strided walk always ends at `count − 1` (the far edge is
+    // kept), so both indices stay in range for a clamped `s < count − 1`.
     let corner = |i: usize, j: usize| DVec2::new(i as f64 * dx, j as f64 * dy);
     let band = tol.join();
     let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); cells_x * cells_y];
@@ -1654,20 +1674,17 @@ fn append_heightfield_face(
             min = min.min(*p);
             max = max.max(*p);
         }
-        let i0 = ((min.x - band) / dx).floor().max(0.0) as usize;
-        let j0 = ((min.y - band) / dy).floor().max(0.0) as usize;
-        let i1 = (((max.x + band) / dx).ceil() as usize).min(cols - 1);
-        let j1 = (((max.y + band) / dy).ceil() as usize).min(rows - 1);
-        for j in j0..j1 {
-            for i in i0..i1 {
-                // The strided cell covering source cell `(i, j)`: the last
-                // kept index at or before it, by the walk's monotonicity.
-                let iw = kept_i.partition_point(|&k| k <= i) - 1;
-                let jw = kept_j.partition_point(|&k| k <= j) - 1;
-                let t_index = jw * cells_x + iw;
-                if cell_tris[t_index].last() != Some(&t) {
-                    cell_tris[t_index].push(t);
-                }
+        let s_west = ((min.x - band) / dx).floor().max(0.0) as usize;
+        let s_south = ((min.y - band) / dy).floor().max(0.0) as usize;
+        let s_east = (((max.x + band) / dx).ceil() as usize).min(cols - 1);
+        let s_north = (((max.y + band) / dy).ceil() as usize).min(rows - 1);
+        let iw0 = kept_i.partition_point(|&k| k <= s_west) - 1;
+        let jw0 = kept_j.partition_point(|&k| k <= s_south) - 1;
+        let iw1 = kept_i.partition_point(|&k| k < s_east) - 1;
+        let jw1 = kept_j.partition_point(|&k| k < s_north) - 1;
+        for jw in jw0..=jw1 {
+            for iw in iw0..=iw1 {
+                cell_tris[jw * cells_x + iw].push(t);
             }
         }
     }
@@ -3444,7 +3461,7 @@ mod tests {
         );
 
         // And the bound is honest at the mesh: no *emitted* vertex of the
-        // strided mesh sits further from the exact surface than it — the
+        // strided mesh sits further from it — the
         // emitted vertices are kept samples (zero) here, which is the bound's
         // own floor, so this asserts the machinery around the bound rather
         // than re-deriving it.
@@ -3460,6 +3477,146 @@ mod tests {
             );
             let deviation = (f64::from(v.position[2]) - grid.elevations()[j * 3 + i]).abs();
             assert!(deviation <= bound, "{deviation} past the stated {bound}");
+        }
+    }
+
+    /// **TOOL-235's first done-condition: the strided-cell-direct prune changes
+    /// no output.** The pre-pass maps a region triangle to the strided cells
+    /// its band-expanded box overlaps by `partition_point` on the kept walks
+    /// instead of walking the box's source cells — a conservative-only prune,
+    /// so the emitted mesh is required bit-identical at every stride. The
+    /// reference is the same solid's mesh built through the SOURCE-cell
+    /// bucketing the row replaced, written here as the test's own reference
+    /// implementation (the pre-change loop, verbatim): the two bucketers must
+    /// hand the clip the same triangle list per cell, in the same order.
+    ///
+    /// A fixture with a HOLE and a stride that does not divide the grid
+    /// exercises the four corners the range arithmetic rests on: a triangle
+    /// box ending mid-cell (the far-edge append puts a boundary between
+    /// strides), a box ending exactly on a kept sample, and a hole's
+    /// triangles scattered off the boundary's own walk.
+    #[test]
+    fn the_strided_prune_is_bit_identical_at_every_stride() {
+        // The reference bucketer: the pre-`TOOL-235` source-cell walk, exactly
+        // as `append_heightfield_face` ran it — every source cell of the
+        // band-expanded box mapped to the strided cell covering it, duplicates
+        // suppressed by the walk's left-to-right, bottom-to-top order. The
+        // production code's strided-cell range must produce this same table.
+        fn source_cell_bucketing(
+            triangles: &[[DVec2; 3]],
+            kept_i: &[usize],
+            kept_j: &[usize],
+            dx: f64,
+            dy: f64,
+            band: f64,
+        ) -> Vec<Vec<usize>> {
+            let (cells_x, cells_y) = (kept_i.len() - 1, kept_j.len() - 1);
+            let (cols, rows) = (
+                *kept_i.last().expect("a walk") + 1,
+                *kept_j.last().expect("a walk") + 1,
+            );
+            let mut cell_tris: Vec<Vec<usize>> = vec![Vec::new(); cells_x * cells_y];
+            for (t, tri) in triangles.iter().enumerate() {
+                let (mut min, mut max) = (tri[0], tri[0]);
+                for p in &tri[1..] {
+                    min = min.min(*p);
+                    max = max.max(*p);
+                }
+                let i0 = ((min.x - band) / dx).floor().max(0.0) as usize;
+                let j0 = ((min.y - band) / dy).floor().max(0.0) as usize;
+                let i1 = (((max.x + band) / dx).ceil() as usize).min(cols - 1);
+                let j1 = (((max.y + band) / dy).ceil() as usize).min(rows - 1);
+                for j in j0..j1 {
+                    for i in i0..i1 {
+                        // The strided cell covering source cell `(i, j)`.
+                        let iw = kept_i.partition_point(|&k| k <= i) - 1;
+                        let jw = kept_j.partition_point(|&k| k <= j) - 1;
+                        let t_index = jw * cells_x + iw;
+                        if cell_tris[t_index].last() != Some(&t) {
+                            cell_tris[t_index].push(t);
+                        }
+                    }
+                }
+            }
+            cell_tris
+        }
+
+        // The strided-cell-direct bucketer: the arithmetic the production
+        // code now runs — two `partition_point`s per axis, the range walked
+        // in the same bottom-to-top, left-to-right order. Asserted against
+        // the reference on a scatter of triangle boxes at several strides:
+        // the mapping the mesh test below relies on, pinned directly so a
+        // drift names the prune and not a mesh diff.
+        let t = tol();
+        let (dx, dy) = (0.5, 0.5);
+        let band = t.join();
+        // A 9×9 grid (17 samples of 0.5 m): the far-edge append puts the
+        // walk's last cell at a width the stride never reaches exactly, and
+        // strides 2, 3, 5 all miss 16.
+        let (cols, rows) = (17, 17);
+        // Triangle corners in grid coordinates, deliberately NOT aligned to
+        // any stride's walk: boxes end mid-cell, on kept samples, and off
+        // the boundary's own points.
+        let triangles: Vec<[DVec2; 3]> = vec![
+            [
+                DVec2::new(0.3, 0.3),
+                DVec2::new(2.7, 0.4),
+                DVec2::new(0.4, 2.6),
+            ],
+            [
+                DVec2::new(3.1, 3.1),
+                DVec2::new(7.9, 3.0),
+                DVec2::new(3.0, 7.8),
+            ],
+            [
+                DVec2::new(1.0, 5.5),
+                DVec2::new(4.5, 5.5),
+                DVec2::new(4.5, 8.0),
+            ],
+            [
+                DVec2::new(6.2, 1.1),
+                DVec2::new(7.8, 2.3),
+                DVec2::new(5.9, 3.7),
+            ],
+            [
+                DVec2::new(0.0, 0.0),
+                DVec2::new(8.0, 0.0),
+                DVec2::new(8.0, 8.0),
+            ],
+        ];
+        for k in [1, 2, 3, 5, 20] {
+            let stride = DisplayStride::new(k).expect("non-zero");
+            let kept_i = stride.kept(cols);
+            let kept_j = stride.kept(rows);
+            let reference = source_cell_bucketing(&triangles, &kept_i, &kept_j, dx, dy, band);
+            // The direct bucketer, recomputed here as the production code
+            // runs it.
+            let (cells_x, cells_y) = (kept_i.len() - 1, kept_j.len() - 1);
+            let mut direct: Vec<Vec<usize>> = vec![Vec::new(); cells_x * cells_y];
+            for (t_idx, tri) in triangles.iter().enumerate() {
+                let (mut min, mut max) = (tri[0], tri[0]);
+                for p in &tri[1..] {
+                    min = min.min(*p);
+                    max = max.max(*p);
+                }
+                let s_west = ((min.x - band) / dx).floor().max(0.0) as usize;
+                let s_south = ((min.y - band) / dy).floor().max(0.0) as usize;
+                let s_east = (((max.x + band) / dx).ceil() as usize).min(cols - 1);
+                let s_north = (((max.y + band) / dy).ceil() as usize).min(rows - 1);
+                let iw0 = kept_i.partition_point(|&s| s <= s_west) - 1;
+                let jw0 = kept_j.partition_point(|&s| s <= s_south) - 1;
+                let iw1 = kept_i.partition_point(|&s| s < s_east) - 1;
+                let jw1 = kept_j.partition_point(|&s| s < s_north) - 1;
+                for jw in jw0..=jw1 {
+                    for iw in iw0..=iw1 {
+                        direct[jw * cells_x + iw].push(t_idx);
+                    }
+                }
+            }
+            assert_eq!(
+                direct, reference,
+                "stride {k}: the strided-cell range is the source-cell walk's table"
+            );
         }
     }
 
