@@ -12,3 +12,5 @@ lints, it does not invent design notes.
 **What it must not do.** Not a searchable palette with new chrome (that is a bigger UX row; this is the typeable listing). No hand-maintained documentation table that drifts from the registry.
 
 **The extension it leaves room for (D12).** The same registry-listing export feeds any future palette; alias display rides TOOL-212's table.
+
+**A stale comment this row owns the file for (noted by flicker.20260815-151000-0c8 at TOOL-205's landing).** `src/lib/components/CommandLine.svelte`'s `commandNames` prop comment still says the list is "empty today... completing a command name needs the registry's list to cross from Rust, which is one future export" — TOOL-205 shipped that export (`Aurora::commandNames`) and the prop is live. Since this row already edits the file, fold the comment correction in: the dropdown's candidates now cross at startup via `state.svelte.ts`'s `commandNames`, read once on `attach` because registrations are startup-only.

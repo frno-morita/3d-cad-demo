@@ -3110,6 +3110,34 @@ Filed from that pass, all three over `scripts/task.sh` and therefore a chain:
       pass, 2 ignored; the full workspace suite and all four `check:core`
       legs green.
 
+- [x] `TOOL-205` — the registry's command names cross to the chrome, so the
+      idle prompt's completion dropdown offers every registered command.
+      **Done 2026-08-15** (`flicker.20260815-151000-0c8`). One getter
+      (`Aurora::commandNames` in `wasm_api/commands.rs`) maps `spec.name()`
+      over `session.registry().iter()` — derived from the registry, never a
+      list that could forget a name — canonical names only: aliases stay
+      typed-only (their job is to be short), and options belong to the
+      running command's own prompt, which already ships them. The chrome
+      reads it **once on `attach`** into a new `commandNames` state field —
+      registrations are startup-only, so there is nothing to mirror and no
+      re-pull — and `AppShell` passes it to `<CommandLine>`'s prop, which has
+      waited for it since `1.11` shipped the dropdown empty. Section, Offset,
+      SiteLocation, Level, Units, Contour, ImportTerrain, CPlane, Drape,
+      ContourLabel and the performed set are all completable at the idle
+      prompt today. The TOOL-50/53 gate gains its third leg in
+      `crate/tests/registry_reachability.rs`: the registered-name scan
+      (const-literal `CommandSpec::new` calls plus each tool's own spec,
+      floor-asserted by name against all 14 performed commands) paired with a
+      check that the export exists *and derives* — a getter that stops
+      mapping `spec.name()` over the registry turns the test red (verified by
+      mutation), so a future performed command cannot ship dark to
+      completion. The D12 extension named in the brief — argument/option
+      completion — is left room for by the list crossing as names rather than
+      a flat string. `CommandLine.svelte`'s prop comment still says "empty
+      today"; the file is not this row's, so the stale sentence is reported,
+      not edited. Suite: 2031 tests pass across all four `check:core` legs;
+      `svelte-check` clean.
+
 ### Wave 2.5 — the four rows D25 puts before Phase 3
 
 `0.3a`, `0.6b`, `0.6c`, `0.6d`. **Read D25 first**; these are its implementation

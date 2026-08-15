@@ -1101,6 +1101,18 @@ export class AuroraState {
    */
   prompt = $state<Prompt>(idlePrompt());
   /**
+   * Every registered command's canonical name, for the idle prompt's
+   * completion dropdown (`TOOL-205`).
+   *
+   * **Read once on `attach`, never refreshed** — and that is a property of
+   * the list, not an optimisation: registrations are startup-only
+   * (`command_registry`), so the answer cannot change within a session, and
+   * the cheapest crossing is the one not made. It is a straight copy of the
+   * boundary's list rather than a mirror like `objects` precisely because
+   * there is nothing to mirror: no undo, load or command can edit it.
+   */
+  commandNames = $state<string[]>([]);
+  /**
    * The drawing constraints and object snaps, as the core holds them.
    *
    * Mirrors of core state, refreshed after every call that could change one —
@@ -1360,6 +1372,11 @@ export class AuroraState {
       this.#aurora = aurora;
       aurora.start();
       this.status = "ready";
+      // The registry's command names are a startup constant (see the field),
+      // so they are read once here and never re-pulled: a command added to
+      // the registry appears on the next reload, which is the only way one
+      // ever appears.
+      this.commandNames = aurora.commandNames();
       // App state before document state: `#openOnBoot` can wait on the
       // recovery prompt for as long as the user leaves it open, and the snap
       // bar and view toggles should not show guesses meanwhile. Both read

@@ -257,7 +257,7 @@
     Above the toolbar, which is where Rhino puts it: the command line is the
     primary input surface, and the toolbar is a set of shortcuts into it.
   -->
-  <CommandLine bind:this={commandLine} />
+  <CommandLine bind:this={commandLine} commandNames={aurora.commandNames} />
   <Toolbar />
   <main class="flex min-h-0 flex-1">
     <div class="min-w-0 flex-1">

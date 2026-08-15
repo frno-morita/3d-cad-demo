@@ -2936,6 +2936,43 @@ impl Aurora {
         self.inner.borrow().session.prompt_state().into()
     }
 
+    /// Every registered command's canonical name, in registration order
+    /// (`TOOL-205`).
+    ///
+    /// The one list the idle prompt's completion dropdown offers: the widget's
+    /// `commandNames` prop has waited for it since `1.11` shipped the dropdown
+    /// with an empty list. A mid-command prompt needs nothing here — its
+    /// keywords already cross in [`PromptState`] — so this answers the one
+    /// question a prompt cannot: what commands exist at all.
+    ///
+    /// **Canonical names only — no aliases, no options.** The dropdown
+    /// completes what the user is starting to type, and submitting a canonical
+    /// name is always right where submitting an alias adds a second spelling
+    /// to learn; an alias's whole job is to stay short and be typed. Options
+    /// belong to a running command's own prompt, which already ships them.
+    ///
+    /// **Canonical names, not every resolvable token, is also the shape the
+    /// named extension needs** (**D12**): argument/option completion asks
+    /// "what does *this* command take", which is a per-name lookup — so the
+    /// list crosses as names rather than a flat string that would need
+    /// re-parsing the day a second column joins it.
+    ///
+    /// A constant per application: registrations are startup-only
+    /// ([`command_registry`]), so the chrome reads it once on attach rather
+    /// than re-pulling after every model change — the cheapest crossing there
+    /// is, and a new command's absence until reload is a dev-cycle detail, not
+    /// state a user can stale.
+    #[wasm_bindgen(js_name = commandNames)]
+    pub fn command_names(&self) -> Vec<String> {
+        self.inner
+            .borrow()
+            .session
+            .registry()
+            .iter()
+            .map(|(_, spec)| spec.name().to_owned())
+            .collect()
+    }
+
     /// Undo the last completed command.
     ///
     /// One record per completed command, which is the rule `1.2` built and

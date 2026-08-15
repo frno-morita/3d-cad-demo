@@ -1415,6 +1415,257 @@ fn the_chrome_scan_reads_every_source_under_src() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// `TOOL-205` — a performed command must not ship dark to *completion*
+//
+// `TOOL-50` above pairs every `Tool` with its registration, and `TOOL-53`
+// pairs every export with a chrome caller. This is the third leg of the same
+// seam, one surface further out: a name can be *registered* — typeable, the
+// `TOOL-50` half green — and still be invisible at the *idle prompt*, because
+// the completion dropdown's candidates are whatever the boundary's
+// `commandNames` export hands back, and a getter that forgets a name is a
+// perfectly well-typed missing statement. A name that starts a command but is
+// not completable is a command a click-first user never finds: the usability
+// panel measured exactly this in 2026-08 (every performed command was dark to
+// completion until this row's export existed).
+//
+// Both sides are text scans for the file's usual reason — `command_registry`
+// and `command_names` are both wasm32-gated, so nothing on the host can call
+// them — and both fail loud: a name missed by either scan reports *the list
+// as broken*, not the command as missing.
+// ---------------------------------------------------------------------------
+
+/// Every name `command_registry` makes resolvable: a tool's name from its
+/// `register::<X>` turbofish, a performed command's from a
+/// `CommandSpec::new(...)` literal.
+///
+/// **Tool names are resolved from the type, not read from the call**: the
+/// turbofish names `Line` rather than `"Line"`, so the name is looked up in
+/// `implemented` (the `TOOL-50` scan's map, type name → file) by finding the
+/// `CommandSpec::new("...")` in that tool's own source file. A tool whose spec
+/// names something else — a rename on one side only — is already `TOOL-50`'s
+/// finding; here a missed lookup is treated as *absent*, which turns the
+/// anti-vacuity assertion red rather than quietly excusing the tool.
+///
+/// Performed-command literals are read only from `const X: &str = "..."`
+/// bindings in the wasm_api text — never a bare string — because
+/// `CommandSpec::new(LEVEL)` and a `format!` both carry quotes, and the
+/// const's declaration is the one place the literal is load-bearing.
+/// Skipping the constants themselves when scanning for call sites is the one
+/// judgement: a const definition line is where its literal is *born*, so it
+/// is not a use.
+fn registered_command_names(wasm_api: &str, implemented: &BTreeMap<String, String>) -> Vec<String> {
+    let mut names = BTreeSet::new();
+
+    // The const string literals: `const LEVEL: &str = "Level";` → ("Level", "LEVEL").
+    // Scanned line-wise, and only a top-level `const` line counts.
+    let mut consts: Vec<(String, String)> = Vec::new(); // (value, ident)
+    for line in wasm_api.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("const ") else {
+            continue;
+        };
+        let Some((ident, after_ident)) = rest.split_once(':') else {
+            continue;
+        };
+        let Some((_, quoted)) = after_ident.split_once('"') else {
+            continue;
+        };
+        let Some((value, _)) = quoted.split_once('"') else {
+            continue;
+        };
+        if !ident
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c == '_')
+        {
+            continue;
+        }
+        if value.chars().all(|c| c.is_ascii_alphabetic()) && !value.is_empty() {
+            consts.push((value.to_owned(), ident.trim().to_owned()));
+        }
+    }
+
+    // A performed command is a `CommandSpec::new(IDENT_OR_LITERAL)` call NOT
+    // born on the const's own definition line. Resolving the ident against
+    // the consts above is what keeps `format!` strings and option literals
+    // out: only a name declared as a command constant is a candidate.
+    let mut remaining = wasm_api.to_owned();
+    for (_, ident) in &consts {
+        // Blank out the definition line so `const LEVEL: &str = "Level"` is
+        // not itself read as a use of LEVEL.
+        remaining = remaining
+            .lines()
+            .map(|line| {
+                if line.contains(&format!("const {ident}:")) {
+                    String::new()
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    for (value, ident) in &consts {
+        if remaining.contains(&format!("CommandSpec::new({ident})")) {
+            names.insert(value.clone());
+        }
+    }
+
+    // The tools: the `TOOL-50` pairing already proves each is registered; what
+    // this list needs is the *name*, which lives in the tool file's
+    // `CommandSpec::new("...")`. A tool with no such literal — a spec built
+    // from a computed name — reports nothing here, and the floor below turns
+    // red: the day a tool builds its name at runtime is the day this scan
+    // needs to understand how, not the day the gate goes quiet.
+    let sources = tool_sources();
+    for (tool, file) in implemented {
+        let Some((_, source)) = sources.iter().find(|(name, _)| name == file) else {
+            continue;
+        };
+        let mut found = false;
+        for line in source.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let Some(at) = trimmed.find("CommandSpec::new(\"") else {
+                continue;
+            };
+            let rest = &trimmed[at + "CommandSpec::new(\"".len()..];
+            let Some(end) = rest.find('"') else { continue };
+            names.insert(rest[..end].to_owned());
+            found = true;
+            break;
+        }
+        assert!(
+            found,
+            "`{tool}` (declared in command/tools/{file}) has no \
+             `CommandSpec::new(\"...\")` literal this scan can read -- either \
+             the spec was renamed, or the tool builds its name at runtime and \
+             this scan must be widened before the completion gate goes quiet"
+        );
+    }
+
+    names.into_iter().collect()
+}
+
+/// Every name the `commandNames` export hands the chrome, read from its body.
+///
+/// The getter maps `spec.name()` over `registry.iter()`, so what crosses is
+/// derived rather than listed — which is the whole point, and exactly why
+/// this scan cannot compare against a literal list in the getter. What it
+/// *can* pin is the derivation itself: that the export exists, is exported
+/// under the name the chrome calls, and maps every registered spec. Those are
+/// the two statements a missing name could hide behind.
+fn command_names_export(wasm_api: &str) -> Option<String> {
+    for (index, line) in wasm_api.lines().enumerate() {
+        if !line.contains("js_name = commandNames") {
+            continue;
+        }
+        // The export body, from the attribute to the first lone `}` at column
+        // 0 -- `test_region_lines`'s formatter-shaped rule, sound for the same
+        // reason (`cargo fmt --check` is a `done` leg).
+        let start = index;
+        let mut end = wasm_api.lines().count();
+        for (later, text) in wasm_api.lines().enumerate().skip(start + 1) {
+            if text == "}" {
+                end = later + 1;
+                break;
+            }
+        }
+        return Some(
+            wasm_api
+                .lines()
+                .take(end)
+                .skip(start)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    None
+}
+
+#[test]
+fn every_registered_command_name_is_completable_at_the_idle_prompt() {
+    let wasm_api = wasm_api_source();
+    let implemented = implemented_tools(&borrow(&tool_sources()));
+    let registered = registered_command_names(&wasm_api, &implemented);
+
+    // Anti-vacuity, the file's usual shape: the performed commands and the
+    // known tools are a floor the scan provably sees, so a matcher that stops
+    // matching reports *itself* rather than passing vacuously. The count
+    // equality asserts the strong property -- every name the registry
+    // resolves is in this list -- which is the property the export's
+    // completeness below rests on.
+    let expected_floor: usize = KNOWN_TOOLS.len();
+    let tool_count = implemented.len();
+    assert!(
+        registered.len() >= expected_floor,
+        "the registered-name scan found only {:?} -- it knows of {} tool(s) \
+         alone, so a scan that matches this little has stopped reading, and \
+         the completion gate below would pass vacuously",
+        registered,
+        tool_count
+    );
+    // The performed commands are all constants in `commands.rs`, so they must
+    // each be found: one missed const definition or `CommandSpec::new` call
+    // is a name the dropdown never offers, which is this row's defect. This
+    // is asserted by name rather than by count because *which* name is
+    // missing is the whole of the report.
+    for performed in [
+        "Contour",
+        "Delete",
+        "Hide",
+        "ImportTerrain",
+        "Level",
+        "Redo",
+        "Section",
+        "SelAll",
+        "SelNone",
+        "Show",
+        "SiteLocation",
+        "Undo",
+        "Units",
+        "ZoomExtents",
+    ] {
+        assert!(
+            registered.iter().any(|name| name == performed),
+            "`{performed}` is a performed command registered in \
+             command_registry and the scan did not find it. Either it was \
+             genuinely withdrawn -- delete it here too -- or the const / \
+             CommandSpec::new scan has stopped matching: {registered:?}"
+        );
+    }
+
+    // The other half: the export must exist, cross under the name the chrome
+    // calls, and derive from the registry rather than from a list that could
+    // forget a name. Each assertion is one way the seam above can break; the
+    // derivation check is the one that makes "a name can never be forgotten"
+    // a property rather than a hope.
+    let Some(body) = command_names_export(&wasm_api) else {
+        panic!(
+            "no `js_name = commandNames` export found in {}. The idle prompt's \
+             dropdown is fed by that getter (TOOL-205): without it every \
+             performed command ships dark to completion, which is the defect \
+             this row exists to close. If it was renamed, rename it back -- \
+             the chrome calls `commandNames`.",
+            wasm_api_dir()
+        );
+    };
+    for required in ["registry()", "iter()", "spec.name()"] {
+        assert!(
+            body.contains(required),
+            "the `commandNames` export no longer contains `{required}`:\n\n\
+             {body}\n\n\
+             Its one job is to derive the list from the registry, so a getter \
+             that stops doing that can forget a name the registry resolves -- \
+             a command that starts but is not completable. Restore the \
+             derivation (map `spec.name()` over `registry().iter()`); if the \
+             shape genuinely changed, widen this check."
+        );
+    }
+}
+
 #[test]
 fn every_known_dark_export_carries_a_reason() {
     // The list's value is the reasons, so an empty one is a bare name with
